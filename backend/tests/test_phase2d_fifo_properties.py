@@ -1,4 +1,9 @@
-"""Deterministic properties of the Phase 2D FIFO policy."""
+"""Deterministic properties of the Phase 2D FIFO policy.
+
+These are unit oracles for pure snapshots, not evidence that runtime SQL
+selected the authoritative locked head.  TX-ALLOCATE PostgreSQL tests own that
+database/lock proof.
+"""
 
 from dataclasses import replace
 from itertools import permutations
@@ -70,3 +75,36 @@ def test_pausing_overrides_both_empty_and_fitting_fifo_cases(free: int) -> None:
         assert result.assessment is PolicyAssessment.LISTING_NOT_ACTIVE
         assert result.head is None
         assert result.available_gpu_count == free
+
+
+def test_running_and_terminal_rows_with_smaller_sequences_are_ignored() -> None:
+    jobs = (
+        JobSnapshot(UUID(int=20), LISTING, "RUNNING", -10, 1),
+        JobSnapshot(UUID(int=21), LISTING, "COMPLETED", -9, 1),
+        JobSnapshot(UUID(int=22), LISTING, "FAILED", -8, 1),
+        JobSnapshot(UUID(int=23), LISTING, "CANCELLED", -7, 1),
+        FIRST,
+    )
+
+    result = assess_fifo(ListingSnapshot(LISTING, "ACTIVE", 6, 0), jobs)
+
+    assert result.head is FIRST
+    assert result.assessment is PolicyAssessment.ELIGIBLE
+
+
+def test_signed_bigint_enqueue_sequence_boundaries_keep_fifo_order() -> None:
+    minimum = JobSnapshot(UUID(int=30), LISTING, "QUEUED", -(2**63), 1)
+    maximum = JobSnapshot(UUID(int=31), LISTING, "QUEUED", 2**63 - 1, 1)
+
+    result = assess_fifo(
+        ListingSnapshot(LISTING, "ACTIVE", 2, 0),
+        (maximum, minimum),
+    )
+
+    assert result.head is minimum
+
+
+@pytest.mark.parametrize("sequence", [-(2**63) - 1, 2**63])
+def test_enqueue_sequence_outside_signed_bigint_is_rejected(sequence: int) -> None:
+    with pytest.raises(ValueError, match="enqueue_seq"):
+        JobSnapshot(UUID(int=32), LISTING, "QUEUED", sequence, 1)
