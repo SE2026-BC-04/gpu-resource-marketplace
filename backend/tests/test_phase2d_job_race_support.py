@@ -1,6 +1,7 @@
 """Prove the snapshot assertion rejects broken fixtures without invoking SQL."""
 
 from dataclasses import replace
+from datetime import UTC, datetime
 from uuid import UUID
 
 import pytest
@@ -16,6 +17,7 @@ from phase2d_job_race_support import (
 
 
 LISTING, HEAD, LATER, ATTEMPT, EVENT = (UUID(int=value) for value in range(1, 6))
+DEADLINE = datetime(2026, 11, 29, tzinfo=UTC)
 
 
 def snapshot() -> JobRaceSnapshot:
@@ -24,9 +26,9 @@ def snapshot() -> JobRaceSnapshot:
         total_gpu_count=4,
         allocated_gpu_count=3,
         job_statuses={HEAD: "RUNNING", LATER: "QUEUED"},
-        allocations=(AllocationRow(HEAD, LISTING, 3, "ACTIVE"),),
-        attempts=(AttemptRow(HEAD, ATTEMPT),),
-        outbox=(OutboxRow(ATTEMPT, EVENT, "EXECUTE_JOB"),),
+        allocations=(AllocationRow(HEAD, LISTING, 3, "ACTIVE", None),),
+        attempts=(AttemptRow(HEAD, ATTEMPT, DEADLINE),),
+        outbox=(OutboxRow(ATTEMPT, EVENT, "EXECUTE_JOB", "PENDING", 0),),
     )
 
 
@@ -50,7 +52,7 @@ def test_no_write_paths_require_empty_graph(head_status: HeadStatus) -> None:
 
     check(settled, head_status)
 
-    leaked_attempt = replace(settled, attempts=(AttemptRow(HEAD, ATTEMPT),))
+    leaked_attempt = replace(settled, attempts=(AttemptRow(HEAD, ATTEMPT, DEADLINE),))
     with pytest.raises(AssertionError, match="unexpected Allocation, Attempt or Outbox"):
         check(leaked_attempt, head_status)
 
@@ -66,31 +68,55 @@ def test_no_write_paths_require_empty_graph(head_status: HeadStatus) -> None:
             {
                 "total_gpu_count": 8,
                 "allocated_gpu_count": 6,
-                "allocations": (AllocationRow(HEAD, LISTING, 3, "ACTIVE"),) * 2,
+                "allocations": (AllocationRow(HEAD, LISTING, 3, "ACTIVE", None),) * 2,
             },
             "exactly one",
             id="duplicate-allocation",
         ),
         pytest.param(
-            {"attempts": (AttemptRow(HEAD, ATTEMPT), AttemptRow(HEAD, UUID(int=6)))},
+            {
+                "attempts": (
+                    AttemptRow(HEAD, ATTEMPT, DEADLINE),
+                    AttemptRow(HEAD, UUID(int=6), DEADLINE),
+                )
+            },
             "exactly one",
             id="duplicate-attempt",
         ),
         pytest.param(
-            {"allocations": (AllocationRow(HEAD, UUID(int=6), 3, "ACTIVE"),)},
+            {"allocations": (AllocationRow(HEAD, UUID(int=6), 3, "ACTIVE", None),)},
             "not bound",
             id="wrong-listing",
         ),
-        pytest.param({"attempts": (AttemptRow(LATER, ATTEMPT),)}, "another Job", id="wrong-job"),
         pytest.param(
-            {"outbox": (OutboxRow(UUID(int=6), EVENT, "EXECUTE_JOB"),)},
+            {"attempts": (AttemptRow(LATER, ATTEMPT, DEADLINE),)},
+            "another Job",
+            id="wrong-job",
+        ),
+        pytest.param(
+            {"outbox": (OutboxRow(UUID(int=6), EVENT, "EXECUTE_JOB", "PENDING", 0),)},
             "another Attempt",
             id="wrong-attempt",
         ),
         pytest.param(
-            {"outbox": (OutboxRow(ATTEMPT, EVENT, "OTHER"),)},
+            {"outbox": (OutboxRow(ATTEMPT, EVENT, "OTHER", "PENDING", 0),)},
             "unexpected Outbox event type",
             id="wrong-event-type",
+        ),
+        pytest.param(
+            {"allocations": (AllocationRow(HEAD, LISTING, 3, "ACTIVE", DEADLINE),)},
+            "not bound",
+            id="active-allocation-released",
+        ),
+        pytest.param(
+            {"outbox": (OutboxRow(ATTEMPT, EVENT, "EXECUTE_JOB", "ACKED", 0),)},
+            "not pending",
+            id="wrong-outbox-state",
+        ),
+        pytest.param(
+            {"outbox": (OutboxRow(ATTEMPT, EVENT, "EXECUTE_JOB", "PENDING", 1),)},
+            "lease version",
+            id="wrong-outbox-version",
         ),
     ],
 )

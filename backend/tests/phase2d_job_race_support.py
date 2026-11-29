@@ -6,6 +6,7 @@ snapshots from a fresh read after both real transactions have finished.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
@@ -19,12 +20,14 @@ class AllocationRow:
     listing_id: UUID
     gpu_count: int
     state: str
+    released_at: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
 class AttemptRow:
     job_id: UUID
     attempt_id: UUID
+    hard_deadline_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +35,8 @@ class OutboxRow:
     attempt_id: UUID
     event_id: UUID
     event_type: str
+    state: str
+    lease_version: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,9 +81,14 @@ def assert_head_race_snapshot(
     (allocation,) = snapshot.allocations
     (attempt,) = snapshot.attempts
     (event,) = snapshot.outbox
-    assert allocation == AllocationRow(head_id, snapshot.listing_id, requested_gpu_count, "ACTIVE"), (
+    assert allocation == AllocationRow(
+        head_id, snapshot.listing_id, requested_gpu_count, "ACTIVE", None
+    ), (
         "reservation is not bound to the expected Job, Listing and GPU count"
     )
     assert attempt.job_id == head_id, "Attempt belongs to another Job"
+    assert attempt.hard_deadline_at.tzinfo is not None, "Attempt deadline must be timezone-aware"
     assert event.attempt_id == attempt.attempt_id, "Outbox belongs to another Attempt"
     assert event.event_type == "EXECUTE_JOB", "unexpected Outbox event type"
+    assert event.state == "PENDING", "new allocation Outbox is not pending"
+    assert event.lease_version == 0, "new allocation Outbox has an unexpected lease version"
