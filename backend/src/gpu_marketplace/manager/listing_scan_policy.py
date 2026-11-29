@@ -2,6 +2,14 @@
 
 Candidate IDs are hints. This policy only orders inspections. The allocation
 transaction rechecks each Listing independently under its own locks.
+
+The production snapshot is a pending cross-owner port: TV2 supplies a
+read-only query ordered by PostgreSQL's native ``uuid`` order, and TV1 owns
+calling that port and retaining the in-memory cursor.  Native PostgreSQL UUID
+order and Python ``UUID`` order both compare the same 128-bit value.  The read
+needs only candidate visibility; it never authorizes an allocation.  TV2's
+``allocate_one_listing`` transaction remains authoritative and rechecks the
+Listing, FIFO head, signer readiness, and capacity under its approved locks.
 """
 
 from bisect import bisect_right
@@ -40,6 +48,10 @@ def plan_listing_scan(
     """
     if type(max_listings) is not int or max_listings < 1:
         raise ValueError("max_listings must be a positive integer")
+
+    for previous, current in zip(ordered_ids, ordered_ids[1:]):
+        if current <= previous:
+            raise ValueError("ordered_ids must be strictly ascending and unique")
 
     size = len(ordered_ids)
     start = 0 if cursor is None else bisect_right(ordered_ids, cursor)

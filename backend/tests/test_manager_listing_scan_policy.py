@@ -108,6 +108,32 @@ def test_empty_snapshot_preserves_last_inspected_cursor() -> None:
     assert batch.cursor_after(0) == listing(9)
 
 
+@pytest.mark.parametrize(
+    "candidates",
+    [
+        pytest.param((listing(2), listing(1)), id="descending"),
+        pytest.param((listing(1), listing(1)), id="duplicate"),
+        pytest.param((listing(1), listing(3), listing(2)), id="late-inversion"),
+    ],
+)
+def test_rejects_snapshot_that_is_not_strictly_sorted_and_unique(
+    candidates: tuple[UUID, ...],
+) -> None:
+    with pytest.raises(ValueError, match="strictly ascending and unique"):
+        plan_listing_scan(candidates, cursor=None, max_listings=1)
+
+
+def test_python_uuid_order_matches_the_native_128_bit_value() -> None:
+    candidates = (
+        UUID("00000000-0000-0000-ffff-ffffffffffff"),
+        UUID("00000000-0000-0001-0000-000000000000"),
+        UUID("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+    )
+
+    assert tuple(sorted(candidates)) == tuple(sorted(candidates, key=lambda value: value.int))
+    assert plan_listing_scan(candidates, cursor=None, max_listings=3).listing_ids == candidates
+
+
 @pytest.mark.parametrize("max_listings", [0, -1, True, 2.5])
 def test_rejects_invalid_scan_budget(max_listings: int) -> None:
     with pytest.raises(ValueError, match="max_listings"):
