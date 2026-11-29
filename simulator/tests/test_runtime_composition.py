@@ -1110,6 +1110,130 @@ def test_32_resistant_deliveries_remain_within_admission_capacity() -> None:
                 owned_future.result(timeout=2)
 
 
+def test_33_registration_waits_for_authoritative_callback_task_under_guard_contention() -> None:
+    callback_entered = Event()
+    cancellation_seen = Event()
+    observer_started = Event()
+    callback_release = asyncio.Event()
+
+    class ObservedLock(asyncio.Lock):
+        async def acquire(self) -> bool:
+            task = asyncio.current_task()
+            if task is not None and task.get_coro().__qualname__.endswith(
+                "TestOnlyRuntimeComposition._deliver_callback_owned"
+            ):
+                observer_started.set()
+            return await super().acquire()
+
+    class ObservedRegistry(dict):
+        def get(self, key, default=None):
+            task = asyncio.current_task()
+            if task is not None and task.get_coro().__qualname__.endswith(
+                "TestOnlyRuntimeComposition._deliver_callback_owned"
+            ):
+                observer_started.set()
+            return super().get(key, default)
+
+    def resistant_callback(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            202,
+            headers={"content-type": "application/json"},
+            stream=HeldCallbackStream(
+                callback_entered,
+                callback_release,
+                cancellation_seen=cancellation_seen,
+                resist_cancellation=True,
+            ),
+            request=request,
+        )
+
+    attempt_b = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    job_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    with runtime_context(
+        callback_handler=resistant_callback,
+        callback_policy=retry_policy(total_timeout_seconds=5, max_attempts=1),
+        threaded_client=True,
+        worker_count=1,
+        max_in_flight=1,
+    ) as (runtime, client, _, signer):
+        async def hold_registration_guard() -> ObservedLock:
+            callback_client = runtime._callback_client
+            lock = ObservedLock()
+            await lock.acquire()
+            callback_client._guard = lock
+            callback_client._in_flight = ObservedRegistry()
+            return lock
+
+        lock = asyncio.run_coroutine_threadsafe(
+            hold_registration_guard(), client.loop
+        ).result(timeout=1)
+        producer: Future[object] | None = None
+        guard_held = True
+        try:
+            body = valid_dispatch()
+            due = START - timedelta(seconds=119)
+            hard = due + timedelta(seconds=120)
+            body["finish_due_at"] = due.isoformat(timespec="microseconds").replace("+00:00", "Z")
+            body["hard_deadline_at"] = hard.isoformat(timespec="microseconds").replace("+00:00", "Z")
+            assert post(client, body).status_code == 202
+            producer = runtime.execution_futures[ATTEMPT_ID]
+            assert observer_started.wait(2), "callback owner did not reach registration handshake"
+
+            async def release_registration_guard() -> None:
+                lock.release()
+
+            asyncio.run_coroutine_threadsafe(
+                release_registration_guard(), client.loop
+            ).result(timeout=1)
+            guard_held = False
+            assert callback_entered.wait(2)
+            with pytest.raises(TimeoutError):
+                producer.result(timeout=2)
+            assert cancellation_seen.is_set()
+            assert runtime.active_execution_count == 1
+            assert runtime.available_execution_capacity == 0
+            assert runtime.registration_count == 1
+            assert post(
+                client,
+                valid_dispatch(attempt_b) | {"job_id": job_b},
+            ).status_code == 503
+            assert runtime.registration_count == 1
+            assert len(signer.calls) == 1
+
+            async def actual_delivery_is_live() -> bool:
+                entry = runtime._callback_client._in_flight.get(
+                    "77777777-7777-4777-8777-777777777777"
+                )
+                return entry is not None and not entry.task.done()
+
+            assert asyncio.run_coroutine_threadsafe(
+                actual_delivery_is_live(), client.loop
+            ).result(timeout=1)
+            cached = client.app.state.attempt_cache.snapshot(UUID(ATTEMPT_ID))
+            assert cached.state is AttemptState.FINISHED
+            assert cached.receipt is not None
+            receipt_bytes = cached.receipt.raw_envelope
+
+            client.loop.call_soon_threadsafe(callback_release.set)
+            producer.result(timeout=2)
+            assert runtime.active_execution_count == 0
+            assert runtime.available_execution_capacity == 1
+            final = client.app.state.attempt_cache.snapshot(UUID(ATTEMPT_ID))
+            assert final.state is AttemptState.FINISHED
+            assert final.receipt is not None
+            assert final.receipt.raw_envelope is receipt_bytes
+            assert runtime.callback_results.get(str(final.receipt.result_id)) is not None
+            assert not isinstance(
+                runtime.callback_results[str(final.receipt.result_id)], CallbackAccepted
+            )
+        finally:
+            if guard_held:
+                client.loop.call_soon_threadsafe(lock.release)
+            client.loop.call_soon_threadsafe(callback_release.set)
+            if producer is not None and not producer.done():
+                producer.result(timeout=2)
+
+
 def test_27_shutdown_cancels_queued_future_but_retains_running_capacity() -> None:
     running_started, release_running = Event(), Event()
     second_attempt_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"

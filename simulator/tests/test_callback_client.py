@@ -16,6 +16,7 @@ from gpu_marketplace_simulator.callback_client import (
     CallbackAccepted,
     CallbackClientError,
     CallbackConflict,
+    CallbackDeliveryHandle,
     CallbackDeadlineExceeded,
     CallbackProtocolError,
     CallbackRejected,
@@ -141,6 +142,8 @@ def test_success_posts_exact_frozen_bytes_and_uses_callback_token_only() -> None
 
     run(scenario())
     assert len(observed) == 1
+    assert observed[0].method == "POST"
+    assert observed[0].url.path == CALLBACK_PATH
     assert observed[0].content == raw
     assert observed[0].headers["authorization"] == f"Bearer {CALLBACK_TOKEN}"
     assert MANAGER_TOKEN not in observed[0].headers["authorization"]
@@ -620,3 +623,466 @@ def test_client_does_not_use_network_until_deliver_is_called() -> None:
     assert requests == []
     run(client.aclose())
     assert requests == []
+
+
+def test_registration_handle_joins_equal_bytes_and_preserves_conflict_contract() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    requests: list[bytes] = []
+    deadline = START + timedelta(minutes=1)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.content)
+        started.set()
+        await release.wait()
+        return success_response(request)
+
+    async def scenario() -> None:
+        client = make_client(handler)
+        try:
+            raw = envelope_bytes(whitespace=True)
+            first_bytes = bytes(bytearray(raw))
+            second_bytes = bytes(bytearray(raw))
+            assert first_bytes == second_bytes and first_bytes is not second_bytes
+            first = await client._register_delivery(
+                receipt(first_bytes), hard_deadline_at=deadline
+            )
+            second = await client._register_delivery(
+                receipt(second_bytes), hard_deadline_at=deadline
+            )
+            assert isinstance(first, CallbackDeliveryHandle)
+            assert first._delivery is second._delivery
+            await started.wait()
+            with pytest.raises(InvalidFrozenReceipt) as changed_bytes:
+                await client._register_delivery(
+                    receipt(envelope_bytes()), hard_deadline_at=deadline
+                )
+            assert str(changed_bytes.value) == (
+                "Concurrent delivery reused a result_id with different receipt context."
+            )
+            with pytest.raises(InvalidFrozenReceipt):
+                await client._register_delivery(
+                    receipt(second_bytes), hard_deadline_at=deadline + timedelta(seconds=1)
+                )
+            release.set()
+            assert await client._await_delivery(first) == CallbackAccepted(RESULT_ID, "STORED", 1)
+            assert await client._await_delivery(second) == CallbackAccepted(RESULT_ID, "STORED", 1)
+        finally:
+            release.set()
+            await client.aclose()
+
+    run(scenario())
+    assert requests == [envelope_bytes(whitespace=True)]
+
+
+def test_registration_handle_is_immutable_minimally_exposed_and_redacted() -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        started.set()
+        await release.wait()
+        return success_response(request)
+
+    async def scenario() -> None:
+        client = make_client(handler)
+        try:
+            raw = envelope_bytes(whitespace=True)
+            handle = await client._register_delivery(
+                receipt(raw), hard_deadline_at=START + timedelta(minutes=1)
+            )
+            await started.wait()
+            public = {name for name in dir(handle) if not name.startswith("_")}
+            assert public == {"done", "observe", "request_cancel", "result_id"}
+            assert handle.result_id == RESULT_ID
+            assert CALLBACK_TOKEN not in repr(handle)
+            assert raw.decode() not in repr(handle)
+            assert CALLBACK_TOKEN not in str(handle)
+            assert raw.decode() not in str(handle)
+            assert not hasattr(handle, "task")
+            assert not hasattr(handle, "client")
+            assert not hasattr(handle, "registry")
+            with pytest.raises(AttributeError):
+                handle.result_id = "changed"  # type: ignore[misc]
+            release.set()
+            await client._await_delivery(handle)
+        finally:
+            release.set()
+            await client.aclose()
+
+    run(scenario())
+
+
+def test_registration_handle_rejects_task_operations_from_worker_thread() -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        started.set()
+        await release.wait()
+        return success_response(request)
+
+    async def scenario() -> None:
+        client = make_client(handler)
+        try:
+            handle = await client._register_delivery(
+                receipt(), hard_deadline_at=START + timedelta(minutes=1)
+            )
+            await started.wait()
+
+            def call_from_worker() -> list[str]:
+                refused = []
+                for operation in (
+                    handle.done,
+                    lambda: handle.observe(lambda _: None),
+                    handle.request_cancel,
+                ):
+                    with pytest.raises(RuntimeError, match="owning event loop"):
+                        operation()
+                    refused.append("refused")
+                return refused
+
+            assert await asyncio.to_thread(call_from_worker) == ["refused"] * 3
+            assert not handle.done()
+            release.set()
+            await client._await_delivery(handle)
+        finally:
+            release.set()
+            await client.aclose()
+
+    run(scenario())
+
+
+def test_registration_handle_normalizes_terminal_result_once_and_observes_done_task() -> None:
+    requests = 0
+    outcomes: list[CallbackAccepted | Exception] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return success_response(request)
+
+    async def scenario() -> None:
+        client = make_client(handler)
+        discarded = asyncio.Event()
+        observed_twice = asyncio.Event()
+        original_discard = client._discard_finished
+        observation_count = 0
+
+        def observe_outcome(outcome: CallbackAccepted | Exception) -> None:
+            nonlocal observation_count
+            outcomes.append(outcome)
+            observation_count += 1
+            if observation_count == 2:
+                observed_twice.set()
+
+        def retain_completed_entry(result_id: str, task: asyncio.Task[CallbackAccepted]) -> None:
+            discarded.set()
+
+        client._discard_finished = retain_completed_entry  # type: ignore[method-assign]
+        try:
+            first = await client._register_delivery(
+                receipt(), hard_deadline_at=START + timedelta(minutes=1)
+            )
+            first.observe(observe_outcome)
+            await client._await_delivery(first)
+            await discarded.wait()
+            assert first.done()
+
+            joined = await client._register_delivery(
+                receipt(), hard_deadline_at=START + timedelta(minutes=1)
+            )
+            joined.observe(observe_outcome)
+            assert joined._delivery is first._delivery
+            assert await client._await_delivery(joined) == CallbackAccepted(RESULT_ID, "STORED", 1)
+            await observed_twice.wait()
+            assert requests == 1
+        finally:
+            client._discard_finished = original_discard  # type: ignore[method-assign]
+            current = client._in_flight.get(RESULT_ID)
+            if current is not None:
+                original_discard(RESULT_ID, current.task)
+            await client.aclose()
+
+    run(scenario())
+    assert len(outcomes) == 2
+    assert outcomes == [CallbackAccepted(RESULT_ID, "STORED", 1)] * 2
+
+
+def test_registration_cancellation_while_waiting_for_guard_creates_no_delivery() -> None:
+    requests = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return success_response(request)
+
+    async def scenario() -> None:
+        client = make_client(handler)
+        registration_waiting = asyncio.Event()
+
+        class TrackingLock(asyncio.Lock):
+            async def acquire(self) -> bool:
+                task = asyncio.current_task()
+                if task is not None and task.get_coro().__name__ == "_register_delivery":
+                    registration_waiting.set()
+                return await super().acquire()
+
+        lock = TrackingLock()
+        client._guard = lock
+        await lock.acquire()
+        try:
+            registration = asyncio.create_task(
+                client._register_delivery(
+                    receipt(), hard_deadline_at=START + timedelta(minutes=1)
+                )
+            )
+            await registration_waiting.wait()
+            registration.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await registration
+            lock.release()
+            assert client._in_flight == {}
+        finally:
+            if lock.locked():
+                lock.release()
+            await client.aclose()
+
+    run(scenario())
+    assert requests == 0
+
+
+def test_registration_handle_pre_guard_cancel_and_close_race_create_no_orphan() -> None:
+    requests = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return success_response(request)
+
+    async def scenario() -> None:
+        client = make_client(handler)
+        registration_waiting = asyncio.Event()
+        close_waiting = asyncio.Event()
+
+        class TrackingLock(asyncio.Lock):
+            async def acquire(self) -> bool:
+                task = asyncio.current_task()
+                if task is not None:
+                    name = task.get_coro().__name__
+                    if name == "_register_delivery":
+                        registration_waiting.set()
+                    elif name == "aclose":
+                        close_waiting.set()
+                return await super().acquire()
+
+        lock = TrackingLock()
+        client._guard = lock
+        await lock.acquire()
+        try:
+            closer = asyncio.create_task(client.aclose())
+            await close_waiting.wait()
+            registration = asyncio.create_task(
+                client._register_delivery(
+                    receipt(), hard_deadline_at=START + timedelta(minutes=1)
+                )
+            )
+            await registration_waiting.wait()
+            lock.release()
+            with pytest.raises(InvalidCallbackConfiguration, match="closed"):
+                await registration
+            await closer
+            assert client._in_flight == {}
+        finally:
+            if lock.locked():
+                lock.release()
+            if not client._closed:
+                await client.aclose()
+
+    run(scenario())
+    assert requests == 0
+
+
+def test_registration_deadline_is_not_extended_by_guard_contention() -> None:
+    fake_time = FakeTime()
+    requests = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return success_response(request)
+
+    async def scenario() -> None:
+        client = make_client(handler, fake_time=fake_time)
+        registration_waiting = asyncio.Event()
+
+        class TrackingLock(asyncio.Lock):
+            async def acquire(self) -> bool:
+                task = asyncio.current_task()
+                if task is not None and task.get_coro().__name__ == "_register_delivery":
+                    registration_waiting.set()
+                return await super().acquire()
+
+        lock = TrackingLock()
+        client._guard = lock
+        await lock.acquire()
+        try:
+            registration = asyncio.create_task(
+                client._register_delivery(
+                    receipt(), hard_deadline_at=START + timedelta(seconds=1)
+                )
+            )
+            await registration_waiting.wait()
+            fake_time.now += timedelta(seconds=2)
+            fake_time.elapsed += 2
+            lock.release()
+            handle = await registration
+            with pytest.raises(CallbackDeadlineExceeded):
+                await client._await_delivery(handle)
+            assert requests == 0
+        finally:
+            if lock.locked():
+                lock.release()
+            await client.aclose()
+
+    run(scenario())
+    assert requests == 0
+
+
+def test_joined_handles_cancel_once_and_keep_resistant_delivery_owned_through_aclose() -> None:
+    started = asyncio.Event()
+    cancellation_seen = asyncio.Event()
+    release = asyncio.Event()
+    cancellation_count = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal cancellation_count
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancellation_count += 1
+            cancellation_seen.set()
+            await release.wait()
+            raise
+        return success_response(request)
+
+    async def scenario() -> None:
+        client = make_client(handler)
+        try:
+            deadline = START + timedelta(minutes=1)
+            first = await client._register_delivery(receipt(), hard_deadline_at=deadline)
+            second = await client._register_delivery(receipt(), hard_deadline_at=deadline)
+            first.observe(lambda _: None)
+            second.observe(lambda _: None)
+            await started.wait()
+            first.request_cancel()
+            second.request_cancel()
+            closer = asyncio.create_task(client.aclose())
+            await cancellation_seen.wait()
+            assert cancellation_count == 1
+            assert not first.done()
+            release.set()
+            await closer
+            assert first.done()
+            assert cancellation_count == 1
+        finally:
+            release.set()
+            if not client._closed:
+                await client.aclose()
+
+    run(scenario())
+
+
+def test_registration_validation_error_types_and_redaction_are_unchanged(caplog) -> None:
+    token = CALLBACK_TOKEN
+    raw = envelope_bytes(whitespace=True)
+    requests = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return (
+            httpx.Response(401, request=request)
+            if requests == 1
+            else httpx.Response(403, request=request)
+            if requests == 2
+            else success_response(request)
+        )
+
+    async def scenario() -> None:
+        client = make_client(handler)
+        try:
+            with pytest.raises(InvalidFrozenReceipt, match="deliver requires"):
+                await client._register_delivery(
+                    object(), hard_deadline_at=START + timedelta(minutes=1)  # type: ignore[arg-type]
+                )
+            with pytest.raises(InvalidCallbackConfiguration, match="aware UTC"):
+                await client._register_delivery(
+                    receipt(), hard_deadline_at=datetime(2026, 11, 1)
+                )
+            invalid_clock_client = make_client(handler)
+            invalid_clock_client._clock = lambda: datetime(2026, 11, 1)  # type: ignore[assignment]
+            try:
+                with pytest.raises(InvalidCallbackConfiguration, match="clock value.*aware UTC"):
+                    await invalid_clock_client._register_delivery(
+                        receipt(), hard_deadline_at=START + timedelta(minutes=1)
+                    )
+            finally:
+                await invalid_clock_client.aclose()
+            oversized_client = make_client(handler, retry_policy=policy(max_request_bytes=8))
+            try:
+                with pytest.raises(InvalidFrozenReceipt, match="request-size limit"):
+                    await oversized_client._register_delivery(
+                        receipt(), hard_deadline_at=START + timedelta(minutes=1)
+                    )
+            finally:
+                await oversized_client.aclose()
+            assert requests == 0
+
+            handle = await client._register_delivery(
+                receipt(raw), hard_deadline_at=START + timedelta(seconds=61)
+            )
+            outcome = []
+            handle.observe(outcome.append)
+            result = await client._await_delivery(handle)
+            assert result == CallbackAccepted(RESULT_ID, "STORED", 3)
+            assert len(outcome) == 1
+            assert outcome[0] == result
+            assert token not in caplog.text
+            assert raw.decode() not in caplog.text
+            assert token not in str(outcome[0])
+            assert raw.decode() not in str(outcome[0])
+        finally:
+            await client.aclose()
+
+    run(scenario())
+    assert requests == 3
+
+    async def cancellation_scenario() -> None:
+        started, never = asyncio.Event(), asyncio.Event()
+
+        async def cancellation_handler(request: httpx.Request) -> httpx.Response:
+            started.set()
+            await never.wait()
+            return success_response(request)
+
+        client = make_client(cancellation_handler)
+        try:
+            handle = await client._register_delivery(
+                receipt(raw), hard_deadline_at=START + timedelta(minutes=1)
+            )
+            outcomes = []
+            handle.observe(outcomes.append)
+            await started.wait()
+            handle.request_cancel()
+            with pytest.raises(asyncio.CancelledError) as canceled:
+                await client._await_delivery(handle)
+            assert CALLBACK_TOKEN not in str(canceled.value)
+            assert raw.decode() not in str(canceled.value)
+            assert len(outcomes) == 1
+            assert isinstance(outcomes[0], CallbackDeadlineExceeded)
+        finally:
+            await client.aclose()
+
+    run(cancellation_scenario())
+    assert token not in caplog.text
+    assert raw.decode() not in caplog.text

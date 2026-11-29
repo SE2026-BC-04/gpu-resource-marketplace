@@ -348,3 +348,72 @@ These are local results in the previously validated WSL Simulator environment,
 not GitHub Actions or owner acceptance. The changes remain Stage A/test-injected
 only. PR #73 must remain OPEN/Draft/HOLD pending exact-HEAD TV1/TV3/TV4 review,
 fresh CI-only authorization and applicable independent L2 approvals.
+
+## Callback registration handle — authorized follow-up (supersedes prior proposal)
+
+**Status:** `DRAFT — LOCAL IMPLEMENTATION; NOT OWNER ACCEPTED`. This section
+supersedes the proposed callback owner-discovery mechanism above. Authorization
+is TV1 DEC-P2E-STAGE-A-REG-HANDLE-01
+([comment 7249823451](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/73#issuecomment-7249823451));
+TV3 supplied `ACK_WITH_ACTIONS` for handle shape and shared idempotent
+cancellation ([comment 7250820911](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/73#issuecomment-7250820911)).
+These authorize implementation review only; they are not final acceptance,
+CI authorization, L2 approval, or merge authorization.
+
+### Ownership contract
+
+`SimulatorCallbackClient._register_delivery()` now atomically creates or joins
+the existing result-ID delivery and returns an immutable, loop-bound
+`CallbackDeliveryHandle` for that exact `_InFlightDelivery`. The handle exposes
+only `result_id`, `done()`, `observe(callback)`, and `request_cancel()`; it does
+not expose the task, receipt bytes, registry, client, or credentials. Runtime
+composition obtains the handle directly, attaches its completion observer
+synchronously before its next suspension point, and awaits that same delivery
+through `_await_delivery()`. Public `deliver()` remains a wrapper over the same
+registration and await path, preserving same-result-ID idempotency and conflict
+checks. No scheduler sleep, private registry lookup, or worker-thread asyncio
+Task access is used for owner linking.
+
+Cancellation is loop-affine and idempotent across joined handles. The first
+`request_cancel()` marks the shared delivery and cancels its task once; later
+requests do not send a second cancellation into transport cleanup. Runtime
+thread-side deadline/shutdown requests are recorded until the handle is linked,
+then applied on the callback loop. Completion is observed from the actual
+registered task, normalized once, and delivered to the producer through its
+thread-safe completion Future. Producer termination and the existing
+Option-A/Future-fenced capacity release policy remain authoritative. This adds
+no cache state, retry policy, callback activation, or exactly-once claim.
+
+### Regression evidence at implementation candidate
+
+Baseline was exact `445035fde35f0ac7702db34a00e65dce77276089` (tree
+`e35be48964aaf6df025c6c1b1e54f22d0e300bcb`). On a detached baseline worktree,
+the new deterministic guard-contention regression failed as intended:
+`test_33_registration_waits_for_authoritative_callback_task_under_guard_contention`
+reported `Failed: DID NOT RAISE TimeoutError` (`1 failed in 1.72s`). Its captured
+log SHA-256 was
+`3a39a8b18b42a61f8af44652a00d621fa9494f4ae3aa40884bc9e96e1baf516f`.
+On the candidate, the same regression passed (`1 passed in 3.02s`): after the
+registration barrier is released, the HTTP dispatch completes while callback
+ownership remains attached to the authoritative shared delivery. No arbitrary
+sleep or timeout relaxation was added.
+
+The final candidate verification recorded before publication is:
+
+| Check | Result |
+|---|---|
+| Callback client suite | **PASS — 61 passed** |
+| Stage A runtime composition suite | **PASS — 33 passed** |
+| Full Simulator suite | **PASS — 412 passed**, one existing Starlette/httpx deprecation warning |
+| Dispatch/cache, deterministic, Signed Result V1 and interoperability focused set | **PASS — 316 passed** |
+| Ownership/concurrency subset | **PASS — 10/10 subprocess runs; 23 passed per run (230 executions)** |
+| `uv lock --check --offline --project simulator` | **PASS — 30 packages resolved; lock unchanged** |
+| `python3 -m compileall -q simulator/src/gpu_marketplace_simulator simulator/tests` | **PASS** |
+| `git diff --check` | **PASS** before this evidence-only addition; rerun on final staged diff before commit |
+| Ruff | **NOT_RUN** — executable unavailable; no dependency added |
+| GitHub Actions for the resulting candidate SHA | **NOT_RUN** — fresh exact-HEAD CI-only authorization remains required |
+
+All test outcomes above are local Simulator-environment evidence, not GitHub CI
+or owner acceptance. Production provider/key custody, real callback service,
+Manager/Backend integration, live PostgreSQL, Stage B/C/D, and runtime
+activation remain outside this authorization. PR #73 must remain OPEN/Draft/HOLD.

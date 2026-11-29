@@ -10,7 +10,7 @@ import json
 import math
 import re
 import time
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, final
 from uuid import UUID
 
 import httpx
@@ -163,11 +163,95 @@ class CallbackAccepted:
     attempts: int
 
 
-@dataclass(frozen=True, slots=True)
+CallbackDeliveryOutcome = CallbackAccepted | Exception
+
+
+@dataclass(slots=True, eq=False)
 class _InFlightDelivery:
     raw_envelope: bytes
     deadline: datetime
     task: asyncio.Task[CallbackAccepted]
+    loop: asyncio.AbstractEventLoop
+    cancel_requested: bool = False
+
+    def request_cancel(self) -> None:
+        if asyncio.get_running_loop() is not self.loop:
+            raise RuntimeError("Callback delivery operation must run on its owning event loop.")
+        if self.cancel_requested or self.task.done():
+            return
+        self.cancel_requested = True
+        self.task.cancel()
+
+
+@final
+class CallbackDeliveryHandle:
+    """Immutable, loop-bound view of one shared callback delivery owner.
+
+    Joined handles share cancellation because matching registrations require an
+    identical receipt and hard deadline. The handle deliberately exposes no
+    Task, receipt bytes, registry, client or credential.
+    """
+
+    __slots__ = ("_result_id", "_delivery", "_loop")
+
+    def __init__(self, result_id: str, delivery: _InFlightDelivery) -> None:
+        object.__setattr__(self, "_result_id", result_id)
+        object.__setattr__(self, "_delivery", delivery)
+        object.__setattr__(self, "_loop", delivery.loop)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("CallbackDeliveryHandle is immutable.")
+
+    @property
+    def result_id(self) -> str:
+        return self._result_id
+
+    def done(self) -> bool:
+        self._assert_loop()
+        return self._delivery.task.done()
+
+    def observe(self, callback: Callable[[CallbackDeliveryOutcome], None]) -> None:
+        self._assert_loop()
+        if not callable(callback):
+            raise TypeError("callback must be callable")
+
+        def notify(task: asyncio.Task[CallbackAccepted]) -> None:
+            try:
+                outcome: CallbackDeliveryOutcome = task.result()
+            except asyncio.CancelledError:
+                outcome = CallbackDeadlineExceeded(
+                    attempts=0,
+                    last_failure="cancelled",
+                    delivery_uncertain=True,
+                )
+            except Exception as error:
+                outcome = error
+            except BaseException:
+                outcome = CallbackClientError("Callback delivery terminated unexpectedly.")
+            callback(outcome)
+
+        self._delivery.task.add_done_callback(notify)
+
+    def request_cancel(self) -> None:
+        self._assert_loop()
+        self._delivery.request_cancel()
+
+    def _assert_loop(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError as error:
+            raise RuntimeError(
+                "CallbackDeliveryHandle operations require its owning event loop."
+            ) from error
+        if loop is not self._loop:
+            raise RuntimeError(
+                "CallbackDeliveryHandle operations require its owning event loop."
+            )
+
+    def __repr__(self) -> str:
+        return f"CallbackDeliveryHandle(result_id={self._result_id!r})"
+
+    __str__ = __repr__
 
 
 def _is_canonical_uuid4(value: str) -> bool:
@@ -277,6 +361,16 @@ class SimulatorCallbackClient:
         hard_deadline_at: datetime,
     ) -> CallbackAccepted:
         """Deliver/replay exact receipt bytes only while the supplied deadline allows."""
+        handle = await self._register_delivery(receipt, hard_deadline_at=hard_deadline_at)
+        return await self._await_delivery(handle)
+
+    async def _register_delivery(
+        self,
+        receipt: FrozenCallbackReceipt,
+        *,
+        hard_deadline_at: datetime,
+    ) -> CallbackDeliveryHandle:
+        """Atomically register or join a delivery and return its actual owner."""
         if self._closed:
             raise InvalidCallbackConfiguration("Callback client is closed.")
         if not isinstance(receipt, FrozenCallbackReceipt):
@@ -286,6 +380,7 @@ class SimulatorCallbackClient:
         deadline = _utc(hard_deadline_at, "hard_deadline_at")
         now = _utc(self._clock(), "clock value")
         deadline_mono = self._monotonic() + max(0.0, (deadline - now).total_seconds())
+        loop = asyncio.get_running_loop()
 
         async with self._guard:
             if self._closed:
@@ -296,18 +391,26 @@ class SimulatorCallbackClient:
                     raise InvalidFrozenReceipt(
                         "Concurrent delivery reused a result_id with different receipt context."
                     )
-                task = current.task
+                delivery = current
             else:
                 task = asyncio.create_task(self._deliver_owned(receipt, deadline, deadline_mono))
-                self._in_flight[receipt.result_id] = _InFlightDelivery(
-                    receipt.raw_envelope, deadline, task
-                )
+                delivery = _InFlightDelivery(receipt.raw_envelope, deadline, task, loop)
+                self._in_flight[receipt.result_id] = delivery
                 task.add_done_callback(
                     lambda completed, result_id=receipt.result_id: self._discard_finished(
                         result_id, completed
                     )
                 )
-        return await asyncio.shield(task)
+            return CallbackDeliveryHandle(receipt.result_id, delivery)
+
+    async def _await_delivery(self, handle: CallbackDeliveryHandle) -> CallbackAccepted:
+        """Await the same registered task used by both the public and owner APIs."""
+        if not isinstance(handle, CallbackDeliveryHandle):
+            raise TypeError("handle must be a CallbackDeliveryHandle")
+        handle._assert_loop()
+        if handle._delivery.loop is not asyncio.get_running_loop():
+            raise RuntimeError("Callback delivery handle belongs to another client loop.")
+        return await asyncio.shield(handle._delivery.task)
 
     async def aclose(self) -> None:
         """Stop new work and cancel in-flight transport; cancellation is never success."""
@@ -316,8 +419,8 @@ class SimulatorCallbackClient:
                 return
             self._closed = True
             tasks = [entry.task for entry in self._in_flight.values()]
-            for task in tasks:
-                task.cancel()
+            for entry in self._in_flight.values():
+                entry.request_cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self._client.aclose()
