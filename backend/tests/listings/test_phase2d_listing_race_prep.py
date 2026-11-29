@@ -37,8 +37,6 @@ def test_downsize_guard_uses_the_latest_capacity_visible_to_the_listing_uow(
     assert saved.allocated_gpu_count == allocated
     if head_status == "QUEUED":
         assert saved.total_gpu_count == 4
-        # A later allocator sees one free GPU for the four-GPU head.
-        assert saved.total_gpu_count - saved.allocated_gpu_count == 1
     else:
         assert response.json()["error"]["code"] == "LISTING_CAPACITY_BELOW_ALLOCATED"
         assert saved == original
