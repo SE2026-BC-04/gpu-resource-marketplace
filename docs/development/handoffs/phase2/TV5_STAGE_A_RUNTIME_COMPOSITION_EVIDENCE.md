@@ -417,3 +417,17 @@ All test outcomes above are local Simulator-environment evidence, not GitHub CI
 or owner acceptance. Production provider/key custody, real callback service,
 Manager/Backend integration, live PostgreSQL, Stage B/C/D, and runtime
 activation remain outside this authorization. PR #73 must remain OPEN/Draft/HOLD.
+
+### Final T1 parity and implementation commit identity
+
+The unchanged callback transport parity test
+`test_success_posts_exact_frozen_bytes_and_uses_callback_token_only` was run
+on both detached baseline `445035fde35f0ac7702db34a00e65dce77276089` and the
+registration-handle implementation; both runs **PASS (1 passed each)**. This
+checks the existing POST path, Bearer token, JSON content type, request bytes,
+and absence of protocol/header changes. The implementation commit is
+`eba46bcf00b4dea78dfc13ec73c1754b01d665a3`, parent
+`445035fde35f0ac7702db34a00e65dce77276089`, code-commit tree
+`c7e5dcde3939f0e6635349e1397c389aa4687812`. A following documentation-only
+commit records this parity run; no source behavior changed after the full
+Simulator suite passed.
