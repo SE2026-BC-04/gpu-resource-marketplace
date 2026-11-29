@@ -18,6 +18,11 @@ import time
 from typing import Callable, Mapping
 from uuid import UUID
 
+from gpu_marketplace_simulator.signed_v1 import (
+    EnvelopeValidationError,
+    envelope_from_json,
+)
+
 
 _DISPATCH_KEYS = frozenset({
     "outbox_event_id", "job_id", "attempt_id", "worker_id", "listing_id",
@@ -56,14 +61,29 @@ class AttemptState(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class Receipt:
+    """Immutable original envelope bytes plus canonical structural identity evidence.
+
+    Envelope parsing validates the V1 structure only; it does not verify the
+    Ed25519 signature or trusted key identity.
+    """
+
     result_id: UUID
     raw_envelope: bytes
+    _attempt_id: UUID = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.result_id) is not UUID or self.result_id.version != 4:
             raise ValueError("result_id must be UUIDv4")
         if type(self.raw_envelope) is not bytes or not self.raw_envelope:
             raise ValueError("receipt must contain nonempty immutable raw bytes")
+        try:
+            parsed = envelope_from_json(self.raw_envelope)
+        except EnvelopeValidationError:
+            raise ValueError("receipt is not a valid Signed Result V1 envelope") from None
+        payload = parsed.envelope.payload
+        if payload.result_id != str(self.result_id):
+            raise ValueError("receipt result_id does not match envelope")
+        object.__setattr__(self, "_attempt_id", UUID(payload.attempt_id))
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +270,8 @@ class AttemptCache:
                     or entry.state is not AttemptState.IN_FLIGHT
                     or entry.producer_token is not admission._producer_token):
                 raise InvalidTransition("attempt is absent, changed or already finished")
+            if receipt._attempt_id != admission.attempt_id:
+                raise InvalidTransition("receipt attempt does not match admission")
             finished_at = self._now()
             entry.state = AttemptState.FINISHED
             entry.receipt = receipt
