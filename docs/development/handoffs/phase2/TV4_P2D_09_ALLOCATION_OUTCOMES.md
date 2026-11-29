@@ -11,11 +11,13 @@
 | `LISTING_NOT_ACTIVE` | `Blocked(LISTING_NOT_ACTIVE)` |
 | `ELIGIBLE` | No policy no-write result. TV2 still owns all guards, writes and the COMMIT decision. |
 
-TV2 can inject the concrete constructors once the interface is agreed. Return a business outcome to TV1 only after the UoW has closed. Its port still owns `SIGNER_NOT_READY`, `LISTING_NOT_FOUND`, `LOCK_BUSY`, `Allocated`, `CommitOutcomeUnknown` and a sanitized `DependencyUnavailable`. A lock-busy result indicates rollback and can be reconsidered on a later pass. A dependency error is not an empty queue. Neither case should cause a FIFO bypass or an immediate local retry.
+TV2 can inject the concrete constructors once the interface is agreed. The authoritative port decides pre-policy outcomes before invoking this mapping: signer failure is `Blocked(SIGNER_NOT_READY)`, a missing Listing is `Noop(LISTING_NOT_FOUND)`, and lock contention is `Noop(LOCK_BUSY)`. Only after those checks pass may a FIFO assessment be mapped. Any mapped no-write result is returned to TV1 only after a no-op COMMIT/rollback boundary has completed and the Session is closed. A lock-busy result indicates rollback and can be reconsidered on a later scan. A dependency error is not an empty queue. Neither case should cause a FIFO bypass or an immediate local retry.
+
+The final TV2 result type for an uncertain allocation COMMIT is not frozen by this PR. Until the TV2 port is accepted, do not state that `CommitOutcomeUnknown` is an exception raised by `allocate_one_listing`; preserve the port's existing typed outcome and keep it distinct from the separate `reconcile_allocation` read/result contract.
 
 ## Reconciliation test cases for the real port
 
-Start from the original `(listing_id, job_id, attempt_id, event_id)` reported with an unknown COMMIT. Compare with a fresh read through TV2's actual port; record calls to TV1's allocation boundary and verify no second reservation while the outcome is uncertain. Use trusted before/after snapshots from a disposable PostgreSQL cluster.
+Start from the original `(listing_id, job_id, attempt_id, event_id)` associated with the port's typed unknown-COMMIT outcome. Compare with a fresh `reconcile_allocation` read through TV2's actual port; record calls to TV1's allocation boundary and verify no second reservation while the outcome is uncertain. Use trusted before/after snapshots from a disposable PostgreSQL cluster.
 
 | Case | Expected authoritative result and follow-up | Status |
 |---|---|---|
