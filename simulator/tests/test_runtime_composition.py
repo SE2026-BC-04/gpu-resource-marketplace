@@ -19,7 +19,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from gpu_marketplace_simulator.attempt_cache import AttemptState, Receipt
 from gpu_marketplace_simulator.attempt_cache_adapter import AttemptAdmissionUnavailable
-from gpu_marketplace_simulator.callback_client import CallbackAccepted, CallbackRetryPolicy
+from gpu_marketplace_simulator.callback_client import (
+    CallbackAccepted,
+    CallbackDeadlineExceeded,
+    CallbackRetryPolicy,
+)
 from gpu_marketplace_simulator.deterministic import (
     SimulationInput,
     _derive_seed_value,
@@ -246,6 +250,24 @@ class HeldCallbackStream(httpx.AsyncByteStream):
             if self.resist_cancellation:
                 await self.release.wait()
             raise
+        yield b'{"receipt_status":"STORED","result_id":"77777777-7777-4777-8777-777777777777"}'
+
+
+class LateAcceptanceStream(httpx.AsyncByteStream):
+    """Ignore cancellation, then return a valid ACK after the hard deadline."""
+
+    def __init__(self, entered: Event, release: asyncio.Event, cancellation_seen: Event) -> None:
+        self.entered = entered
+        self.release = release
+        self.cancellation_seen = cancellation_seen
+
+    async def __aiter__(self):
+        self.entered.set()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.cancellation_seen.set()
+            await self.release.wait()
         yield b'{"receipt_status":"STORED","result_id":"77777777-7777-4777-8777-777777777777"}'
 
 
@@ -878,14 +900,22 @@ def test_26_cancellation_resistant_transport_keeps_close_owner_until_released() 
         client.begin_shutdown()
         client.wait_shutdown()
         try:
-            producer_future.result(timeout=2)
             assert cancellation_seen.wait(1)
             assert runtime.shutdown_drained is False
             assert runtime.shutdown_cleanup_complete is False
             assert runtime.callback_close_started is True
             assert runtime._callback_client._client.is_closed is False
-            assert runtime.active_execution_count == 0
-            assert runtime.available_execution_capacity == 8
+            with pytest.raises(TimeoutError):
+                producer_future.result(timeout=0.05)
+            assert runtime.active_execution_count == 1
+            assert runtime.available_execution_capacity == 7
+            async def inner_delivery_alive() -> bool:
+                entry = runtime._callback_client._in_flight.get(str(cached.receipt.result_id))
+                return entry is not None and not entry.task.done()
+
+            assert asyncio.run_coroutine_threadsafe(
+                inner_delivery_alive(), client.loop
+            ).result(timeout=1)
             assert len(requests) == 1
             assert len(signer.calls) == 1
             assert not isinstance(
@@ -896,6 +926,7 @@ def test_26_cancellation_resistant_transport_keeps_close_owner_until_released() 
             assert current.receipt.raw_envelope is cached.receipt.raw_envelope
         finally:
             client.loop.call_soon_threadsafe(callback_release.set)
+            producer_future.result(timeout=2)
 
         async def finish_cleanup() -> None:
             assert runtime._callback_close_task is not None
@@ -904,6 +935,8 @@ def test_26_cancellation_resistant_transport_keeps_close_owner_until_released() 
         asyncio.run_coroutine_threadsafe(finish_cleanup(), client.loop).result(timeout=3)
         assert runtime.shutdown_cleanup_complete is True
         assert runtime._callback_client._client.is_closed is True
+        assert runtime.active_execution_count == 0
+        assert runtime.available_execution_capacity == 8
 
         async def remaining_deliveries() -> int:
             return len(runtime._callback_client._in_flight)
@@ -912,6 +945,169 @@ def test_26_cancellation_resistant_transport_keeps_close_owner_until_released() 
         for worker in tuple(runtime._executor._threads):
             worker.join(timeout=2)
             assert not worker.is_alive()
+
+
+def _near_deadline_dispatch(attempt_id: str, job_id: str) -> dict[str, object]:
+    body = valid_dispatch(attempt_id)
+    body["job_id"] = job_id
+    due = START - timedelta(seconds=119, microseconds=900_000)
+    hard = due + timedelta(seconds=120)
+    body["finish_due_at"] = due.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    body["hard_deadline_at"] = hard.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return body
+
+
+def test_31_hard_deadline_keeps_actual_owner_and_isolates_other_delivery() -> None:
+    entered, cancellation_seen = Event(), Event()
+    release = asyncio.Event()
+    attempt_a = ATTEMPT_ID
+    attempt_b = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    job_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    receipt_a: dict[str, object] = {}
+
+    def callback_handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)["payload"]
+        if payload["attempt_id"] == attempt_a:
+            receipt_a["result_id"] = payload["result_id"]
+            return httpx.Response(
+                202,
+                headers={"content-type": "application/json"},
+                stream=LateAcceptanceStream(entered, release, cancellation_seen),
+                request=request,
+            )
+        return httpx.Response(
+            202,
+            json={"receipt_status": "STORED", "result_id": payload["result_id"]},
+            request=request,
+        )
+
+    with runtime_context(
+        callback_handler=callback_handler,
+        callback_policy=retry_policy(total_timeout_seconds=5, max_attempts=1),
+        threaded_client=True,
+        result_ids=("77777777-7777-4777-8777-777777777777", "88888888-8888-4888-8888-888888888888"),
+        max_in_flight=2,
+    ) as (runtime, client, requests, signer):
+        try:
+            assert post(client, _near_deadline_dispatch(attempt_a, JOB_ID)).status_code == 202
+            assert entered.wait(2)
+            producer_a = runtime.execution_futures[attempt_a]
+            assert cancellation_seen.wait(2)
+            with pytest.raises(TimeoutError):
+                producer_a.result(timeout=0.05)
+            assert runtime.active_execution_count == 1
+            assert runtime.available_execution_capacity == 1
+
+            async def actual_task_live() -> bool:
+                entry = runtime._callback_client._in_flight.get(str(receipt_a["result_id"]))
+                return entry is not None and not entry.task.done()
+
+            assert asyncio.run_coroutine_threadsafe(actual_task_live(), client.loop).result(timeout=1)
+            assert runtime._callback_client._closed is False
+            assert runtime._callback_client._client.is_closed is False
+            original_a = client.app.state.attempt_cache.snapshot(UUID(attempt_a)).receipt
+            assert original_a is not None
+            assert post(client, _near_deadline_dispatch(attempt_a, JOB_ID)).status_code == 202
+            assert runtime.registration_count == 1
+            assert len(signer.calls) == 1
+
+            assert post(client, valid_dispatch(attempt_b) | {"job_id": job_b}).status_code == 202
+            assert runtime.wait_for_attempt(attempt_b, timeout=2)
+            result_b = runtime.callback_results.get("88888888-8888-4888-8888-888888888888")
+            assert isinstance(result_b, CallbackAccepted)
+            assert runtime.active_execution_count == 1
+            assert runtime.available_execution_capacity == 1
+            assert len(signer.calls) == 2
+
+            client.loop.call_soon_threadsafe(release.set)
+            producer_a.result(timeout=2)
+            result_a = runtime.callback_results.get(str(receipt_a["result_id"]))
+            assert isinstance(result_a, Exception)
+            assert not isinstance(result_a, CallbackAccepted)
+            current = client.app.state.attempt_cache.snapshot(UUID(attempt_a))
+            assert current.state is AttemptState.FINISHED
+            assert current.receipt is not None
+            assert str(current.receipt.result_id) == receipt_a["result_id"]
+            assert current.receipt.raw_envelope is original_a.raw_envelope
+            assert isinstance(runtime.callback_results.get(str(receipt_a["result_id"])), CallbackDeadlineExceeded)
+            assert len(requests) == 2
+            assert runtime.active_execution_count == 0
+            assert runtime.available_execution_capacity == 2
+
+        finally:
+            client.loop.call_soon_threadsafe(release.set)
+            for owned_future in tuple(runtime.execution_futures.values()):
+                owned_future.result(timeout=2)
+
+
+def test_32_resistant_deliveries_remain_within_admission_capacity() -> None:
+    release = asyncio.Event()
+    entered_by_attempt = {
+        ATTEMPT_ID: Event(),
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa": Event(),
+    }
+    cancelled_by_attempt = {key: Event() for key in entered_by_attempt}
+
+    def callback_handler(request: httpx.Request) -> httpx.Response:
+        attempt = json.loads(request.content)["payload"]["attempt_id"]
+        return httpx.Response(
+            202,
+            headers={"content-type": "application/json"},
+            stream=HeldCallbackStream(
+                entered_by_attempt[attempt],
+                release,
+                cancellation_seen=cancelled_by_attempt[attempt],
+                resist_cancellation=True,
+            ),
+            request=request,
+        )
+
+    attempt_b = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    attempt_c = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    with runtime_context(
+        callback_handler=callback_handler,
+        callback_policy=retry_policy(total_timeout_seconds=5, max_attempts=1),
+        threaded_client=True,
+        result_ids=(
+            "77777777-7777-4777-8777-777777777777",
+            "88888888-8888-4888-8888-888888888888",
+        ),
+        max_in_flight=2,
+        worker_count=2,
+    ) as (runtime, client, _, signer):
+        try:
+            assert post(client, _near_deadline_dispatch(ATTEMPT_ID, JOB_ID)).status_code == 202
+            assert post(client, _near_deadline_dispatch(
+                attempt_b, "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+            )).status_code == 202
+            assert all(event.wait(2) for event in entered_by_attempt.values())
+            assert all(event.wait(2) for event in cancelled_by_attempt.values())
+
+            assert runtime.active_execution_count == 2
+            assert runtime.available_execution_capacity == 0
+            assert runtime.registration_count == 2
+            producer_futures = {
+                attempt: runtime.execution_futures[attempt]
+                for attempt in (ATTEMPT_ID, attempt_b)
+            }
+            assert post(client, valid_dispatch(attempt_c)).status_code == 503
+            assert runtime.registration_count == 2
+            assert len(signer.calls) == 2
+
+            async def live_inner_count() -> int:
+                return sum(not entry.task.done() for entry in runtime._callback_client._in_flight.values())
+
+            assert asyncio.run_coroutine_threadsafe(live_inner_count(), client.loop).result(timeout=1) == 2
+            client.loop.call_soon_threadsafe(release.set)
+            for attempt in (ATTEMPT_ID, attempt_b):
+                producer_futures[attempt].result(timeout=2)
+            assert runtime.active_execution_count == 0
+            assert runtime.available_execution_capacity == 2
+
+        finally:
+            client.loop.call_soon_threadsafe(release.set)
+            for owned_future in tuple(runtime.execution_futures.values()):
+                owned_future.result(timeout=2)
 
 
 def test_27_shutdown_cancels_queued_future_but_retains_running_capacity() -> None:

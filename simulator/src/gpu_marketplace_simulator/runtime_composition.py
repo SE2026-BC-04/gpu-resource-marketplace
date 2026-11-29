@@ -30,6 +30,7 @@ from gpu_marketplace_simulator.attempt_cache_adapter import (
 )
 from gpu_marketplace_simulator.callback_client import (
     CallbackAccepted,
+    CallbackDeadlineExceeded,
     CallbackRetryPolicy,
     FrozenCallbackReceipt,
     SimulatorCallbackClient,
@@ -59,6 +60,16 @@ class _ExecutionRegistration:
     callback_wait_wake: Event = field(default_factory=Event)
     accepted: bool = False
     capacity_released: bool = False
+
+
+@dataclass(slots=True, eq=False)
+class _CallbackTaskOwner:
+    """Loop-owned handle for the callback client's actual delivery task."""
+
+    completion: Future[CallbackAccepted | Exception] = field(default_factory=Future)
+    cancel_requested: Event = field(default_factory=Event)
+    task: asyncio.Task[CallbackAccepted] | None = None
+    hard_deadline_monotonic: float = 0.0
 
 
 def _canonical_service_token(value: str) -> bool:
@@ -176,6 +187,9 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
         self._registration_count = 0
         self._callback_results: dict[str, CallbackAccepted | Exception] = {}
         self._callback_waiters: set[Event] = set()
+        # Bounded by producer permits. Values are observed/cancelled only on
+        # the callback client's owning event loop.
+        self._callback_owners: set[_CallbackTaskOwner] = set()
         self._closed = False
         self._shutdown_drained: bool | None = None
         self._shutdown_cleanup_complete: bool | None = None
@@ -308,8 +322,19 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
             },
         )
         self._wake_callback_waiters()
+        self._mark_callback_owners_uncertain_on_shutdown()
         self._cancel_queued_producers()
         self._start_callback_close()
+
+    def _mark_callback_owners_uncertain_on_shutdown(self) -> None:
+        """Fence callback outcomes at shutdown expiry; aclose owns cancellation."""
+        with self._guard:
+            owners = tuple(self._callback_owners)
+        for owner in owners:
+            owner.cancel_requested.set()
+        # The single callback-client aclose owner performs the one actual
+        # cancellation pass below; cancelling here as well could deliver a
+        # second cancellation into a transport that is draining cooperatively.
 
     def _cancel_queued_producers(self) -> None:
         with self._guard:
@@ -501,14 +526,23 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
         hard_deadline_at = datetime.fromisoformat(
             dispatch.hard_deadline_at.replace("Z", "+00:00")
         )
+        owner = _CallbackTaskOwner(
+            hard_deadline_monotonic=time.monotonic() + max(
+                0.0,
+                (hard_deadline_at - self._clock().astimezone(timezone.utc)).total_seconds(),
+            )
+        )
+        with self._guard:
+            self._callback_owners.add(owner)
         callback_future = asyncio.run_coroutine_threadsafe(
             self._deliver_callback_owned(
                 receipt,
                 hard_deadline_at=hard_deadline_at,
+                owner=owner,
             ),
             loop,
         )
-        callback_future.add_done_callback(lambda _: callback_wait_wake.set())
+        owner.completion.add_done_callback(lambda _: callback_wait_wake.set())
         with self._guard:
             self._callback_waiters.add(callback_wait_wake)
             shutting_down = self._closed
@@ -516,27 +550,97 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
             callback_wait_wake.set()
         try:
             callback_result = self._await_callback_result(
-                callback_future, callback_wait_wake, hard_deadline_at
+                owner, callback_wait_wake, hard_deadline_at
             )
         finally:
             with self._guard:
                 self._callback_waiters.discard(callback_wait_wake)
+                self._callback_owners.discard(owner)
         with self._guard:
             self._callback_results[str(result_id)] = callback_result
         return result_id
 
     async def _deliver_callback_owned(
-        self, receipt: FrozenCallbackReceipt, *, hard_deadline_at: datetime
+        self,
+        receipt: FrozenCallbackReceipt,
+        *,
+        hard_deadline_at: datetime,
+        owner: _CallbackTaskOwner,
     ) -> CallbackAccepted:
         if self._callback_closing:
-            raise RuntimeError("callback delivery owner is closing")
-        return await self._callback_client.deliver(
-            receipt, hard_deadline_at=hard_deadline_at
+            error = RuntimeError("callback delivery owner is closing")
+            if not owner.completion.done():
+                owner.completion.set_result(error)
+            raise error
+
+        # Run the public client operation as a distinct loop task. After one
+        # scheduler turn, its shielded _deliver_owned task has either been
+        # installed in the client's result_id registry or the public operation
+        # has already terminated. This loop-confined observer links the owner
+        # to that actual task; it never reads the registry from the producer
+        # thread and does not alter the callback-client contract.
+        public_task = asyncio.create_task(
+            self._callback_client.deliver(
+                receipt, hard_deadline_at=hard_deadline_at
+            ),
+            name=f"stage-a-callback-public-{receipt.result_id}",
         )
+        public_task.add_done_callback(
+            lambda completed: self._publish_callback_completion(
+                owner, completed, only_if_unlinked=True
+            )
+        )
+        await asyncio.sleep(0)
+        entry = self._callback_client._in_flight.get(receipt.result_id)
+        actual_task = entry.task if entry is not None else public_task
+        owner.task = actual_task
+        actual_task.add_done_callback(
+            lambda completed: self._publish_callback_completion(
+                owner, completed
+            )
+        )
+        if owner.cancel_requested.is_set() and not actual_task.done():
+            actual_task.cancel()
+        return await public_task
+
+    def _publish_callback_completion(
+        self,
+        owner: _CallbackTaskOwner,
+        task: asyncio.Task[CallbackAccepted],
+        *,
+        only_if_unlinked: bool = False,
+    ) -> None:
+        """Publish exactly one normalized outcome after the observed task ends."""
+        if owner.completion.done() or (only_if_unlinked and owner.task is not None):
+            return
+        try:
+            outcome: CallbackAccepted | Exception = task.result()
+        except asyncio.CancelledError:
+            outcome = CallbackDeadlineExceeded(
+                attempts=0, last_failure="cancelled", delivery_uncertain=True
+            )
+        except Exception as error:
+            outcome = error
+        except BaseException:
+            outcome = RuntimeError("Callback delivery terminated unexpectedly.")
+        else:
+            with self._guard:
+                shutdown_deadline = self._shutdown_deadline
+            now = time.monotonic()
+            hard_expired = now >= owner.hard_deadline_monotonic
+            shutdown_expired = shutdown_deadline is not None and now >= shutdown_deadline
+            if owner.cancel_requested.is_set() or hard_expired or shutdown_expired:
+                outcome = CallbackDeadlineExceeded(
+                    attempts=outcome.attempts,
+                    last_failure="deadline",
+                    delivery_uncertain=True,
+                )
+        if not owner.completion.done():
+            owner.completion.set_result(outcome)
 
     def _await_callback_result(
         self,
-        callback_future: Future[CallbackAccepted],
+        owner: _CallbackTaskOwner,
         wake: Event,
         hard_deadline_at: datetime,
     ) -> CallbackAccepted | Exception:
@@ -544,15 +648,12 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
             0.0, (hard_deadline_at - self._clock().astimezone(timezone.utc)).total_seconds()
         )
         while True:
-            if callback_future.done():
-                try:
-                    return callback_future.result(timeout=0)
-                except Exception as error:
-                    return error
+            if owner.completion.done():
+                return owner.completion.result(timeout=0)
 
             wake.clear()
             # Recheck after clearing so a completion signal cannot be lost.
-            if callback_future.done():
+            if owner.completion.done():
                 continue
             with self._guard:
                 shutdown_deadline = self._shutdown_deadline
@@ -563,12 +664,22 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
             )
             remaining = deadline - now
             if remaining <= 0:
-                callback_future.cancel()
-                try:
-                    return callback_future.result(timeout=0)
-                except Exception as error:
-                    return error
+                owner.cancel_requested.set()
+                shutdown_expired = shutdown_deadline is not None and now >= shutdown_deadline
+                if not shutdown_expired:
+                    loop = self._loop
+                    if loop is not None and not loop.is_closed():
+                        loop.call_soon_threadsafe(self._cancel_callback_task_on_loop, owner)
+                # Keep this producer Future (and its admission permit) alive
+                # until the actual loop-owned task supplies terminal evidence.
+                return owner.completion.result()
             wake.wait(remaining)
+
+    @staticmethod
+    def _cancel_callback_task_on_loop(owner: _CallbackTaskOwner) -> None:
+        task = owner.task
+        if task is not None and not task.done():
+            task.cancel()
 
     def _producer_done(
         self,

@@ -260,3 +260,91 @@ are not counted as test passes. The full local verification is not GitHub CI.
   local Stage A testing and is not authorized to land. TV3's renewed exact-HEAD
   ACK, two independent human L2 approvals, and separate TV1 merge authorization
 remain outstanding.
+
+## Callback-task ownership P2 remediation — proposed HEAD after e257682
+
+**Authorization:** `DEC-P2E-STAGE-A-CALLBACK-OWNER-02`, TV1 comment
+[#73 comment 7249186448](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/73#issuecomment-7249186448)
+authorizes test-first Simulator-local code on the existing #73 Draft branch.
+It clarifies that the `run_coroutine_threadsafe` bridge and the public
+`deliver()` wrapper are not authoritative when `deliver()` shields its inner
+`_deliver_owned` task. The callback client contract, `callback_client.py`,
+wire format and public APIs remain unchanged.
+
+### Baseline RED and confirmed ownership gap
+
+Against exact baseline `e2576824aca1180c0b7ee5bb8297f474d679bed2` / tree
+`7250bbf4ba95eb6552ca9ecf9074a0b609417048`, a temporary copy of test_26 with
+the corrected live-owner oracle failed as intended:
+
+```text
+assert runtime.available_execution_capacity == 7
+E assert 8 == 7
+1 failed in 0.90s
+```
+
+The callback transport's inner stream was still held after cancellation, but
+the worker observed the cancelled bridge, returned, and completed the original
+producer Future. `_producer_done` therefore released the permit while the
+shielded `_deliver_owned` task remained in the callback client's in-flight
+registry. The test ran in the existing Simulator venv outside the restricted
+sandbox; a sandbox attempt stalled during ASGI harness startup and is not used
+as regression evidence.
+
+### Owner handle and behavior
+
+The Stage A composition now creates a bounded `_CallbackTaskOwner` per
+producer-held callback. On the callback event loop, a scheduling barrier allows
+the public `deliver()` operation to install its result-ID entry; a
+loop-confined observer links the owner to that actual inner task (or to the
+already-terminal public task if no inner task was created). The worker thread
+never reads or mutates `_in_flight` or an asyncio Task. A thread-safe completion
+Future receives one normalized result, exception or cancellation only from the
+observed task's terminal callback.
+
+At an individual hard deadline, only that task is cancelled on its owning
+loop. The shared callback client remains open. The worker keeps its original
+producer Future and capacity permit until terminal evidence arrives, so
+cancellation-resistant delivery remains counted against `max_in_flight`; a
+late HTTP acceptance becomes `CallbackDeadlineExceeded`, not timely
+`CallbackAccepted`. At shutdown expiry, the runtime marks owners uncertain and
+the existing single `aclose()` task performs the cancellation pass. Avoiding a
+second concurrent `Task.cancel()` is necessary because a second cancellation
+could interrupt a transport's cancellation cleanup. FINISHED receipts,
+`result_id` and exact raw bytes remain unchanged.
+
+The owner registry is protected by the runtime guard and bounded by producer
+capacity. `_producer_done` remains the only permit-release authority. Existing
+Option A, D-16 Option B, no-rerun behavior, receipt identity binding and
+shutdown monotonic budget are unchanged. The observer deliberately depends on
+the callback client's loop-confined in-flight registry as a Stage A internal
+integration seam; any callback-client refactor must preserve this observation
+or obtain a separately reviewed owner-handle contract before composition.
+
+### Added/strengthened regressions
+
+| Test | Evidence |
+|---|---|
+| test_26 — resistant transport during shutdown | The shutdown deadline returns NOT_DRAINED with cleanup incomplete. The inner delivery remains live, producer Future remains pending, and one capacity slot remains held. After the explicit release barrier, inner task terminates, Future completes and capacity is released once; client close completes and no delivery remains in flight. |
+| test_31 — individual deadline and isolation | Cancellation-resistant callback A keeps its owner/permit. Healthy callback B still receives a valid acceptance and shared client stays open. A duplicate A dispatch reuses the retained receipt with no new signer/producer. A's transport later returns a valid ACK after deadline; result is normalized to `CallbackDeadlineExceeded`, while original FINISHED bytes and result ID remain identical. |
+| test_32 — bounded capacity | Two resistant inner tasks occupy both configured permits; a third distinct Attempt receives 503 and creates no producer. Releasing the explicit barrier terminates both tasks and releases both permits. |
+| existing test_24/25/27–30 and 21–23 | Cooperative cancellation, same-receipt retry, queued/RUNNING Future ownership, close race, repeated shutdown, registration race and earlier Future fencing continue to pass. |
+
+### Verification on the remediation working tree
+
+| Check | Command / result |
+|---|---|
+| Stage A composition tests | `simulator/.venv/bin/python -B -m pytest -p no:cacheprovider simulator/tests/test_runtime_composition.py -q` — **PASS, 32 passed** (the final test file is also included in the full-suite run below). |
+| Full Simulator suite | `simulator/.venv/bin/python -B -m pytest -p no:cacheprovider simulator/tests -q` — **PASS, 402 passed**, one existing Starlette/httpx deprecation warning. |
+| Focused component compatibility | Dispatch, Dispatch/Cache, Attempt Cache, Callback Client, deterministic vectors, Node/JCS interop, Signed Result V1 tests — **PASS, 368 passed**. |
+| Repeated ownership/race subset | 17 node IDs (tests 08, 14–16, 19, 21–32), ten separate pytest processes — **PASS, 10/10 runs; 17 passed per run (170 executions)**. |
+| Compile | `simulator/.venv/bin/python -B -m compileall -q simulator/src/gpu_marketplace_simulator simulator/tests/test_runtime_composition.py` — **PASS**. |
+| Dependency lock | `uv lock --check --offline --project simulator` — **PASS**, 30 packages resolved, lock unchanged. |
+| Whitespace | `git diff --check` and `git diff --cached --check` — **PASS** on the final staged diff. |
+| Ruff | **NOT_RUN** — no Ruff executable is available in the existing environment; no dependency was added. |
+| GitHub Actions for resulting SHA | **NOT_RUN**. The prior #85 run is evidence only for baseline e257682/tree 7250bbf; fresh exact-SHA/tree CI-only authorization is required. |
+
+These are local results in the previously validated WSL Simulator environment,
+not GitHub Actions or owner acceptance. The changes remain Stage A/test-injected
+only. PR #73 must remain OPEN/Draft/HOLD pending exact-HEAD TV1/TV3/TV4 review,
+fresh CI-only authorization and applicable independent L2 approvals.
