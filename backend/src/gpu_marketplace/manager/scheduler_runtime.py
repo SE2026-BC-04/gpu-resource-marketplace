@@ -28,15 +28,17 @@ def create_scheduler_group_runner(
     cycle: SchedulingCycle,
     initial_scan_immediately: bool,
     is_transient_failure: Callable[[Exception], bool],
+    scan_interval_seconds: float = DEFAULT_SCAN_INTERVAL_SECONDS,
     wait_for_interval: WaitForInterval | None = None,
     monotonic_clock: Callable[[], float] | None = None,
 ) -> GroupRunner:
     """Create a runner for the Supervisor's scheduling/allocation group.
 
     Startup timing and transient classification remain explicit inputs. The
-    Scheduler retains its accepted cadence and owns its normal stop-aware wait;
-    optional wait/clock injection is passed through for deterministic tests.
-    Each completed scan, including an empty scan, reports progress through the
+    scan cadence defaults to the Scheduler's accepted interval and is validated
+    by ``SchedulerOrchestrator``, which owns the normal stop-aware wait; optional
+    wait/clock injection is passed through for deterministic tests. Each
+    completed scan, including an empty scan, reports progress through the
     Supervisor heartbeat. This signal is progress only and is not readiness.
     """
 
@@ -57,7 +59,7 @@ def create_scheduler_group_runner(
             stop_event=context.stop_event,
             claim_allowed=lambda: context.claims_allowed,
             initial_scan_immediately=initial_scan_immediately,
-            scan_interval_seconds=DEFAULT_SCAN_INTERVAL_SECONDS,
+            scan_interval_seconds=scan_interval_seconds,
             is_transient_failure=is_transient_failure,
             on_cycle_completed=context.heartbeat,
             **scheduler_options,  # type: ignore[arg-type]

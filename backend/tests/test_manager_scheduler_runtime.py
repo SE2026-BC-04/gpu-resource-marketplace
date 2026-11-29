@@ -37,6 +37,7 @@ def _runner(
     *,
     wait_for_interval: WaitForInterval | None = None,
     is_transient_failure: Callable[[Exception], bool] | None = None,
+    scan_interval_seconds: float | None = None,
 ) -> GroupRunner:
     kwargs: dict[str, object] = {
         "cycle": cycle,
@@ -45,6 +46,8 @@ def _runner(
     }
     if wait_for_interval is not None:
         kwargs["wait_for_interval"] = wait_for_interval
+    if scan_interval_seconds is not None:
+        kwargs["scan_interval_seconds"] = scan_interval_seconds
     return create_scheduler_group_runner(**kwargs)  # type: ignore[arg-type]
 
 
@@ -71,7 +74,7 @@ class _ControlledDeadline:
         await self.expire.wait()
 
 
-def test_int01_scheduler_uses_supervisor_stop_event_and_stops_cadence() -> None:
+def test_int01_default_scan_cadence_uses_supervisor_stop_event() -> None:
     async def scenario() -> None:
         stop_event = asyncio.Event()
         wait_started = asyncio.Event()
@@ -102,6 +105,65 @@ def test_int01_scheduler_uses_supervisor_stop_event_and_stops_cadence() -> None:
 
         assert observed_events == [stop_event]
         assert cycles == 1
+        _assert_no_pending_manager_tasks()
+
+    asyncio.run(scenario())
+
+
+def test_int17_scheduler_accepts_a_custom_scan_cadence() -> None:
+    async def scenario() -> None:
+        stop_event = asyncio.Event()
+        observed_intervals: list[float] = []
+        cycles = 0
+
+        async def cycle() -> None:
+            nonlocal cycles
+            cycles += 1
+
+        async def wait_for_interval(event: asyncio.Event, interval: float) -> bool:
+            observed_intervals.append(interval)
+            event.set()
+            return True
+
+        supervisor = ManagerSupervisor(
+            runners=_required_runners(
+                _runner(
+                    cycle,
+                    wait_for_interval=wait_for_interval,
+                    scan_interval_seconds=7.5,
+                )
+            ),
+            stop_event=stop_event,
+        )
+        await asyncio.wait_for(supervisor.run(), timeout=2)
+
+        assert observed_intervals == [7.5]
+        assert cycles == 1
+        _assert_no_pending_manager_tasks()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "scan_interval_seconds",
+    [0.0, -1.0, float("nan"), float("inf"), True],
+)
+def test_int18_invalid_scan_cadence_uses_scheduler_validation(
+    scan_interval_seconds: float,
+) -> None:
+    async def scenario() -> None:
+        async def cycle() -> None:
+            raise AssertionError("invalid cadence must fail before a cycle starts")
+
+        supervisor = ManagerSupervisor(
+            runners=_required_runners(
+                _runner(cycle, scan_interval_seconds=scan_interval_seconds)
+            )
+        )
+        with pytest.raises(ManagerSupervisorError) as exc:
+            await asyncio.wait_for(supervisor.run(), timeout=2)
+
+        assert exc.value.cause_type == "ValueError"
         _assert_no_pending_manager_tasks()
 
     asyncio.run(scenario())
