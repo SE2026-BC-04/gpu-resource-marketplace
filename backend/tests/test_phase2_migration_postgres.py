@@ -762,6 +762,85 @@ def test_a_blocked_downgrade_fails_closed_on_the_lock_timeout_and_loses_nothing(
         assert row_counts(connection)["execution_attempts"] == 1
 
 
+@pytest.mark.parametrize("level", ["REPEATABLE READ", "SERIALIZABLE"])
+def test_downgrade_guard_refuses_a_stronger_isolation_level_before_requesting_any_lock(
+    parent_database: Engine, alembic_config: Config, level: str
+) -> None:
+    """TV4 P1: a snapshot fixed before the locks would hide a row committed while the guard waits, so refuse first."""
+    command.upgrade(alembic_config, "head")
+    with parent_database.connect().execution_options(isolation_level=level) as connection:
+        transaction = connection.begin()
+        try:
+            with pytest.raises(RuntimeError, match="READ COMMITTED") as caught:
+                r1_module().run_downgrade_guard(connection)
+            assert level.lower() in str(caught.value) and "no DDL was run" in str(caught.value)
+            held = connection.execute(
+                text(
+                    "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
+                    "WHERE l.pid = pg_backend_pid() AND l.mode = 'AccessExclusiveLock' "
+                    "AND c.relnamespace = 'public'::regnamespace AND c.relname = ANY(CAST(:t AS text[]))"
+                ),
+                {"t": list(PHASE2_TABLES)},
+            ).scalar_one()
+            assert held == 0
+        finally:
+            transaction.rollback()
+    assert user_tables(parent_database) == EXPECTED_TABLES | PHASE2_TABLES
+
+
+def test_downgrade_guard_accepts_the_default_read_committed_level(parent_database: Engine, alembic_config: Config) -> None:
+    command.upgrade(alembic_config, "head")
+    with parent_database.connect() as connection:
+        transaction = connection.begin()
+        try:
+            assert connection.execute(text("SELECT current_setting('transaction_isolation')")).scalar_one() == "read committed"
+            r1_module().run_downgrade_guard(connection)  # empty tables: passes
+        finally:
+            transaction.rollback()
+
+
+def test_downgrade_through_alembic_under_serializable_refuses_instead_of_dropping_a_concurrently_committed_row(
+    parent_database: Engine, alembic_config: Config, test_database: TestDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The TV4 interleaving: a stronger session level, a writer that commits while the downgrade is running.
+
+    The downgrade must refuse at once (it must not queue behind the writer on a stale snapshot), drop nothing, and the
+    writer's committed row must survive.
+    """
+    command.upgrade(alembic_config, "head")
+    with parent_database.begin() as connection:
+        seed = seed_phase1(connection)
+    monkeypatch.setenv(
+        "GPU_MARKETPLACE_DATABASE_URL",
+        make_url(test_database.url)
+        .update_query_dict({"options": "-c default_transaction_isolation=serializable"})
+        .render_as_string(hide_password=False),
+    )
+    writer = parent_database.connect()
+    writer_transaction = writer.begin()
+    try:
+        attempt_id = insert_attempt(writer, seed.job_id)  # uncommitted while the downgrade runs
+        with pytest.raises(RuntimeError, match="READ COMMITTED"):
+            command.downgrade(alembic_config, PARENT)
+        writer_transaction.commit()
+    finally:
+        if writer_transaction.is_active:
+            writer_transaction.rollback()
+        writer.close()
+    assert user_tables(parent_database) == EXPECTED_TABLES | PHASE2_TABLES
+    assert alembic_version(parent_database) == [R1_REVISION]
+    with parent_database.connect() as connection:
+        assert connection.execute(
+            text("SELECT count(*) FROM execution_attempts WHERE attempt_id = :id"), {"id": attempt_id}
+        ).scalar_one() == 1
+
+
+def test_the_isolation_check_runs_before_any_lock_in_the_guard_source() -> None:
+    source = (VERSIONS / "0006_phase2b_schema.py").read_text(encoding="utf-8")
+    body = source[source.index("def run_downgrade_guard") :]
+    assert body.index("require_read_committed(bind)") < body.index("LOCK TABLE")
+
+
 def test_the_migration_applies_a_bounded_lock_timeout_when_none_is_configured() -> None:
     assert r1_module().DEFAULT_LOCK_TIMEOUT == "10s"
 

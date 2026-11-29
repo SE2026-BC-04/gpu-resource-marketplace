@@ -51,7 +51,9 @@ Safety gates (PR #70 review by TV1; none of them grants, revokes or changes anyt
   locks on all six tables in a fixed order (``LOCK_ORDER``), checks them empty and the same transaction drops them, so a
   writer that commits after the check cannot lose its row: it waits for the lock and then either sees the tables gone
   or is checked after it. A bounded ``lock_timeout`` (``DEFAULT_LOCK_TIMEOUT`` unless the session already has one)
-  turns an indefinitely blocked downgrade into a clean refusal. To remove populated Phase 2 tables, recreate the
+  turns an indefinitely blocked downgrade into a clean refusal. The guard also refuses unless the transaction runs at
+  READ COMMITTED (``require_read_committed``): under REPEATABLE READ or SERIALIZABLE the snapshot is fixed before the
+  locks are granted, so a row committed while the downgrade waits would not be seen by the emptiness check. To remove populated Phase 2 tables, recreate the
   disposable database instead. Reverting this file in Git does not undo an applied revision.
 
 Dispatch payload ownership: ``ck_execution_outbox_payload_shape`` pins only the exact ten-key set, the fixed
@@ -220,13 +222,34 @@ def run_preflight(bind: sa.engine.Connection, heads: Sequence[str]) -> None:
         )
 
 
+def require_read_committed(bind: sa.engine.Connection) -> None:
+    """The downgrade emptiness check is only sound when each statement takes a fresh snapshot (READ COMMITTED).
+
+    Under REPEATABLE READ or SERIALIZABLE the transaction snapshot is fixed by the first query of the transaction
+    (Alembic's own ``alembic_version`` read, or the reads before the locks). ``LOCK TABLE`` does not refresh it, so a
+    writer that commits while the guard waits for its ACCESS EXCLUSIVE lock would be invisible to the later
+    ``EXISTS`` checks and the drop that follows would destroy that committed row. Refuse before any lock is requested; the
+    isolation level cannot be changed once the transaction has run a query.
+    """
+    isolation = bind.execute(sa.text("SELECT current_setting('transaction_isolation')")).scalar_one()
+    if isolation != "read committed":
+        raise RuntimeError(
+            f"Phase 2B R1 downgrade refused: the transaction isolation level is {isolation!r} but the emptiness "
+            "check needs READ COMMITTED (a stronger level keeps a snapshot taken before the table locks, so a row "
+            "committed while the downgrade waits for them would not be seen and would be dropped); set "
+            "default_transaction_isolation to 'read committed' for the migration session and rerun; no DDL was run"
+        )
+
+
 def run_downgrade_guard(bind: sa.engine.Connection) -> None:
     """Lock the six tables, then refuse to drop accepted evidence: any row in any of them blocks the downgrade.
 
     The ACCESS EXCLUSIVE locks are taken before the emptiness check and live until the surrounding transaction ends,
     so the same transaction that passes this check also drops the tables (``downgrade()``). A concurrent writer
-    cannot commit a row between the check and the drop; it queues behind the lock instead.
+    cannot commit a row between the check and the drop; it queues behind the lock instead. The transaction must run
+    at READ COMMITTED (``require_read_committed``), otherwise the checks after the locks would read a stale snapshot.
     """
+    require_read_committed(bind)
     require_public_schema_resolution(bind, LOCK_ORDER, "no DDL was run")
     if bind.execute(sa.text("SELECT current_setting('lock_timeout')")).scalar_one() in ("0", "0ms"):
         bind.execute(sa.text(f"SET LOCAL lock_timeout = '{DEFAULT_LOCK_TIMEOUT}'"))
