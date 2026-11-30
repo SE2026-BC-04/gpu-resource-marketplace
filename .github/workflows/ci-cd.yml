@@ -231,7 +231,10 @@ jobs:
           GPU_MARKETPLACE_ALLOW_DESTRUCTIVE_DB_TESTS: "1"
         run: |
           mkdir -p artifacts
-          uv run --project backend --locked --group dev pytest backend/tests tests -rs \
+          env -u GPU_MARKETPLACE_JWT_SECRET \
+            -u GPU_MARKETPLACE_LISTING_CURSOR_SECRET \
+            -u GPU_MARKETPLACE_JOBS_CURSOR_SECRET \
+            uv run --project backend --locked --group dev pytest backend/tests tests -rs \
             --junitxml=artifacts/backend-postgres.xml
       - name: Sanitize backend test report before artifact upload
         if: always()

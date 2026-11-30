@@ -164,11 +164,13 @@ def test_smoke_cleanup_removes_only_its_local_images_and_preserves_ci_archive_im
     ) == ("down", "--volumes", "--remove-orphans")
 
 
-def test_compose_failure_diagnostics_redact_credentials_and_dsn_values() -> None:
+def test_compose_failure_diagnostics_redact_credentials_and_dsn_values(monkeypatch) -> None:
     output = (
         "POSTGRES_PASSWORD=database-secret\n"
+        "POSTGRES_PASSWORD=runner-generated-secret\n"
         "could not connect to postgresql://app:database-secret@127.0.0.1/test"
     )
+    monkeypatch.setenv("POSTGRES_PASSWORD", "runner-generated-secret")
 
     sanitized = compose_smoke.sanitize_diagnostics(
         output,
@@ -179,8 +181,9 @@ def test_compose_failure_diagnostics_redact_credentials_and_dsn_values() -> None
     )
 
     assert "database-secret" not in sanitized
+    assert "runner-generated-secret" not in sanitized
     assert "postgresql://app:database-secret@127.0.0.1/test" not in sanitized
-    assert sanitized.count("[REDACTED]") == 2
+    assert sanitized.count("[REDACTED]") == 3
 
 
 def test_compose_failure_diagnostics_redact_ambient_ci_secrets(monkeypatch) -> None:

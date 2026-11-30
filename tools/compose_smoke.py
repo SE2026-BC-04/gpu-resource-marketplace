@@ -121,13 +121,11 @@ def read_env_values(env_file: Path) -> dict[str, str]:
 def sanitize_diagnostics(output: str, values: dict[str, str]) -> str:
     """Redact credential and connection-string values before logging or archiving output."""
     sensitive_names = ("PASSWORD", "SECRET", "TOKEN", "DATABASE_URL", "PRIVATE_KEY")
-    candidates = dict(values)
-    candidates.update(
-        {
-            name: value
-            for name, value in os.environ.items()
-            if any(marker in name.upper() for marker in sensitive_names)
-        }
+    candidates = list(values.items())
+    candidates.extend(
+        (name, value)
+        for name, value in os.environ.items()
+        if any(marker in name.upper() for marker in sensitive_names)
     )
     hidden = sorted(
         {
