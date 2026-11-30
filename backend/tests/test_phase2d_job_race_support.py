@@ -12,6 +12,7 @@ from phase2d_job_race_support import (
     HeadStatus,
     JobRaceSnapshot,
     OutboxRow,
+    assert_cancel_first_snapshot,
     assert_head_race_snapshot,
 )
 
@@ -44,6 +45,34 @@ def check(state: JobRaceSnapshot, head_status: HeadStatus = "RUNNING") -> None:
 
 def test_accepts_one_graph_for_the_original_head() -> None:
     check(snapshot())
+
+
+def test_accepts_replacement_head_when_cancel_commits_before_selection() -> None:
+    after_cancel = JobRaceSnapshot(
+        listing_id=LISTING,
+        total_gpu_count=4,
+        allocated_gpu_count=3,
+        job_statuses={HEAD: "CANCELLED", LATER: "RUNNING"},
+        allocations=(AllocationRow(LATER, LISTING, 3, "ACTIVE", None),),
+        attempts=(AttemptRow(LATER, ATTEMPT, DEADLINE),),
+        outbox=(OutboxRow(ATTEMPT, EVENT, "EXECUTE_JOB", "PENDING", 0),),
+    )
+
+    assert_cancel_first_snapshot(
+        after_cancel,
+        cancelled_head_id=HEAD,
+        replacement_head_id=LATER,
+        requested_gpu_count=3,
+    )
+
+    invalid = replace(after_cancel, job_statuses={HEAD: "CANCELLED", LATER: "QUEUED"})
+    with pytest.raises(AssertionError, match="unexpected Job state or FIFO bypass"):
+        assert_cancel_first_snapshot(
+            invalid,
+            cancelled_head_id=HEAD,
+            replacement_head_id=LATER,
+            requested_gpu_count=3,
+        )
 
 
 @pytest.mark.parametrize("head_status", ["QUEUED", "CANCELLED"])
