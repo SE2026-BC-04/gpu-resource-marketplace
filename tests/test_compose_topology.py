@@ -63,6 +63,23 @@ def test_frontend_compose_builds_production_bundle_for_selected_api_host_port() 
     assert "file = indexFile;" in production_server
 
 
+def test_app_images_are_commit_tagged_and_api_manager_share_one_backend_build() -> None:
+    compose = yaml.safe_load((ROOT / "compose.yaml").read_text(encoding="utf-8"))
+    services = compose["services"]
+
+    assert services["api"]["image"] == "${GPM_IMAGE_NAMESPACE:-gpu-resource-marketplace}/backend:${GPM_IMAGE_TAG:-local}"
+    assert services["manager"]["image"] == services["api"]["image"]
+    assert services["manager"]["pull_policy"] == "never"
+    assert "build" not in services["manager"]
+    for service_name in ("frontend", "api", "simulator"):
+        assert services[service_name]["pull_policy"] == "${GPM_PULL_POLICY:-build}"
+        build = services[service_name]["build"]
+        assert build["labels"]["org.opencontainers.image.source"] == (
+            "https://github.com/SE2026-BC-04/gpu-resource-marketplace"
+        )
+        assert build["labels"]["org.opencontainers.image.revision"] == "${GPM_SOURCE_SHA:-local}"
+
+
 def test_readme_local_setup_fails_fast_uses_root_alembic_config_and_syncs_runtime_dsns() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
@@ -113,3 +130,70 @@ def test_smoke_env_file_is_not_overridden_by_ambient_process_values(
     assert isinstance(child_env, dict)
     assert "GPU_MARKETPLACE_LISTING_CURSOR_SECRET" not in child_env
     assert "POSTGRES_HOST_PORT" not in child_env
+
+
+def test_smoke_uses_a_project_scoped_local_image_namespace(tmp_path: Path, monkeypatch) -> None:
+    env_file = tmp_path / "smoke.env"
+    env_file.write_text("POSTGRES_HOST_PORT=45678\n", encoding="utf-8")
+    monkeypatch.delenv("GPM_IMAGE_NAMESPACE", raising=False)
+    monkeypatch.delenv("GPM_IMAGE_TAG", raising=False)
+    captured: dict[str, object] = {}
+
+    def capture_run(command, **kwargs):
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(compose_smoke.subprocess, "run", capture_run)
+    compose_smoke.compose(env_file, "isolated-smoke", "config")
+
+    child_env = captured["env"]
+    assert isinstance(child_env, dict)
+    assert child_env["GPM_IMAGE_NAMESPACE"] == "gpu-marketplace-smoke/isolated-smoke"
+    assert child_env["GPM_IMAGE_TAG"] == "local"
+
+
+def test_smoke_cleanup_removes_only_its_local_images_and_preserves_ci_archive_images() -> None:
+    assert compose_smoke.smoke_cleanup_args({}) == (
+        "down", "--volumes", "--remove-orphans", "--rmi", "all"
+    )
+    assert compose_smoke.smoke_cleanup_args(
+        {"GPM_IMAGE_NAMESPACE": "ghcr.io/example/repo", "GPM_CI_ARTIFACT_DIR": "ci-artifacts"}
+    ) == ("down", "--volumes", "--remove-orphans")
+    assert compose_smoke.smoke_cleanup_args(
+        {"GPM_IMAGE_NAMESPACE": "custom/team/repo"}
+    ) == ("down", "--volumes", "--remove-orphans")
+
+
+def test_compose_failure_diagnostics_redact_credentials_and_dsn_values() -> None:
+    output = (
+        "POSTGRES_PASSWORD=database-secret\n"
+        "could not connect to postgresql://app:database-secret@127.0.0.1/test"
+    )
+
+    sanitized = compose_smoke.sanitize_diagnostics(
+        output,
+        {
+            "POSTGRES_PASSWORD": "database-secret",
+            "GPU_MARKETPLACE_DATABASE_URL": "postgresql://app:database-secret@127.0.0.1/test",
+        },
+    )
+
+    assert "database-secret" not in sanitized
+    assert "postgresql://app:database-secret@127.0.0.1/test" not in sanitized
+    assert sanitized.count("[REDACTED]") == 2
+
+
+def test_compose_failure_diagnostics_redact_ambient_ci_secrets(monkeypatch) -> None:
+    monkeypatch.setenv("GPM_CI_MANAGER_DB_PASSWORD", "manager-secret-value")
+    monkeypatch.setenv(
+        "GPU_MARKETPLACE_MIGRATION_DATABASE_URL",
+        "postgresql+psycopg://owner:manager-secret-value@127.0.0.1/test",
+    )
+
+    sanitized = compose_smoke.sanitize_diagnostics(
+        "connection failed for postgresql+psycopg://owner:manager-secret-value@127.0.0.1/test",
+        {},
+    )
+
+    assert "manager-secret-value" not in sanitized
+    assert "postgresql+psycopg://owner:manager-secret-value@127.0.0.1/test" not in sanitized

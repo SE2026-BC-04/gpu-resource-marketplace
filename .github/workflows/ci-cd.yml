@@ -1,0 +1,523 @@
+name: Compose CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Do not cancel an in-flight verification/build: the exact tested tree and its evidence stay intact.
+concurrency:
+  group: ci-cd-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate source, locks, and Compose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify and record the exact tested tree
+        id: source
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          set -euo pipefail
+          tested_tree_sha="$(git rev-parse HEAD)"
+          test "$tested_tree_sha" = "$EVENT_SHA"
+          source_sha="${PR_HEAD_SHA:-$EVENT_SHA}"
+          base_sha="${PR_BASE_SHA:-}"
+          mkdir -p artifacts
+          python - "$EVENT_NAME" "$source_sha" "$base_sha" "$tested_tree_sha" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          event, source_sha, base_sha, tested_tree_sha = sys.argv[1:]
+          record = {
+              "event": event,
+              "source_sha": source_sha,
+              "base_sha": base_sha or None,
+              "tested_tree_sha": tested_tree_sha,
+          }
+          Path("artifacts/source-context.json").write_text(
+              json.dumps(record, indent=2) + "\n", encoding="utf-8"
+          )
+          print(json.dumps(record, sort_keys=True))
+          PY
+          echo "tested_tree_sha=$tested_tree_sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Source under test"
+            echo "- Event: \`$EVENT_NAME\`"
+            echo "- Source SHA: \`$source_sha\`"
+            echo "- Base SHA: \`${base_sha:-not-applicable}\`"
+            echo "- Tested tree SHA: \`$tested_tree_sha\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source-context-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/source-context.json
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.12.15
+      - name: Check workflow action pins and untrusted-event boundaries
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          workflow_root = Path(".github/workflows")
+          failures = []
+          for path in sorted(workflow_root.glob("*.yml")):
+              content = path.read_text(encoding="utf-8")
+              if re.search(r"(?m)^\s*pull_request_target\s*:", content):
+                  failures.append(f"{path}: pull_request_target is not allowed")
+              if re.search(r"(?im)^\s*(?:packages|deployments):\s*write\s*$", content):
+                  failures.append(f"{path}: publication/deployment write permission is not allowed in CI")
+              for line_number, line in enumerate(content.splitlines(), start=1):
+                  match = re.match(r"\s*-?\s*uses:\s*(\S+)", line)
+                  if not match:
+                      continue
+                  reference = match.group(1)
+                  if reference.startswith("./"):
+                      continue
+                  if not re.fullmatch(r"[^/@\s]+/[^@\s]+@[0-9a-f]{40}", reference):
+                      failures.append(f"{path}:{line_number}: action is not pinned to a full commit SHA")
+          if failures:
+              raise SystemExit("\n".join(failures))
+          print("PASS: workflow actions use full SHA pins and no privileged PR event or write permission is configured")
+          PY
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: 0.13.4
+          enable-cache: true
+      - uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
+        with:
+          version: v2.39.4
+      - name: Check locked Python dependencies
+        run: |
+          uv lock --project backend --check
+          uv lock --project simulator --check
+      - name: Check migration graph and Python compilation
+        run: |
+          uv sync --project backend --locked --group dev
+          uv run --project backend --locked python - <<'PY'
+          from alembic.config import Config
+          from alembic.script import ScriptDirectory
+
+          heads = ScriptDirectory.from_config(Config("backend/alembic.ini")).get_heads()
+          if len(heads) != 1:
+              raise SystemExit(f"expected one Alembic head, found {len(heads)}")
+          print(f"PASS: exactly one Alembic head ({heads[0]})")
+          PY
+          python -m compileall -q backend/src backend/tests simulator/src simulator/tests tools
+      - name: Validate development and disposable test Compose configurations
+        run: |
+          docker compose --env-file .env.example -f compose.yaml config --quiet
+          docker compose --env-file .env.example -f compose.yaml -f compose.test.yaml config --quiet
+
+  backend-postgres:
+    name: Backend and PostgreSQL tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Assert this job is testing the event tree
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
+        with:
+          version: v2.39.4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.12.15
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: 0.13.4
+          enable-cache: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.0
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install test dependencies and Chromium
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Install locked backend dependencies
+        run: uv sync --project backend --locked --group dev
+      - name: Create per-run disposable database identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          password="$(openssl rand -hex 32)"
+          token="$(openssl rand -hex 16)"
+          project="gpm-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          api_password="$(openssl rand -hex 32)"
+          manager_password="$(openssl rand -hex 32)"
+          for value in "$password" "$token" "$api_password" "$manager_password"; do
+            echo "::add-mask::$value"
+          done
+          jwt_secret="$(openssl rand -hex 32)"
+          listing_secret="$(openssl rand -hex 32)"
+          jobs_secret="$(openssl rand -hex 32)"
+          for value in "$jwt_secret" "$listing_secret" "$jobs_secret"; do
+            echo "::add-mask::$value"
+          done
+          {
+            echo "POSTGRES_USER=postgres"
+            echo "POSTGRES_DB=postgres"
+            echo "POSTGRES_PASSWORD=$password"
+            echo "POSTGRES_HOST_PORT=5432"
+            echo "GPU_MARKETPLACE_API_DATABASE_URL=postgresql+psycopg://postgres:${password}@127.0.0.1:5432/gpu_marketplace"
+            echo "GPU_MARKETPLACE_MANAGER_DATABASE_URL=postgresql+psycopg://postgres:${password}@127.0.0.1:5432/gpu_marketplace"
+            echo "GPU_MARKETPLACE_JWT_SECRET=$jwt_secret"
+            echo "GPU_MARKETPLACE_LISTING_CURSOR_SECRET=$listing_secret"
+            echo "GPU_MARKETPLACE_JOBS_CURSOR_SECRET=$jobs_secret"
+            echo "GPM_CI_PROJECT=$project"
+            echo "GPM_CI_CLUSTER_TOKEN=$token"
+            echo "GPM_CI_API_DB_PASSWORD=$api_password"
+            echo "GPM_CI_MANAGER_DB_PASSWORD=$manager_password"
+          } >> "$GITHUB_ENV"
+      - name: Start isolated Compose PostgreSQL and mark its test database
+        shell: bash
+        run: |
+          set -euo pipefail
+          compose=(docker compose -p "$GPM_CI_PROJECT" -f compose.yaml -f compose.test.yaml)
+          "${compose[@]}" up --detach --wait --wait-timeout 120 postgres
+          binding="$("${compose[@]}" port postgres 5432)"
+          port="${binding##*:}"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          [[ "$port" != "5432" ]]
+          "${compose[@]}" exec --no-TTY postgres psql -v ON_ERROR_STOP=1 -U postgres -q \
+            -c "CREATE DATABASE gpm_disposable_test_cluster" \
+            -c "COMMENT ON DATABASE gpm_disposable_test_cluster IS '${GPM_CI_CLUSTER_TOKEN}'" \
+            -c "CREATE DATABASE gpu_marketplace_test" \
+            -c "COMMENT ON DATABASE gpu_marketplace_test IS 'gpu-marketplace-disposable-test-db'"
+          test_url="postgresql+psycopg://postgres:${POSTGRES_PASSWORD}@127.0.0.1:${port}/gpu_marketplace_test"
+          echo "GPU_MARKETPLACE_TEST_DATABASE_URL=$test_url" >> "$GITHUB_ENV"
+          echo "GPU_MARKETPLACE_TEST_CLUSTER_TOKEN=$GPM_CI_CLUSTER_TOKEN" >> "$GITHUB_ENV"
+          echo "CI test PostgreSQL published on loopback port $port; only the Compose test project owns its volume."
+      - name: Run backend, database, browser E2E, and topology suites
+        env:
+          GPU_MARKETPLACE_ALLOW_DESTRUCTIVE_DB_TESTS: "1"
+        run: |
+          mkdir -p artifacts
+          uv run --project backend --locked --group dev pytest backend/tests tests -rs \
+            --junitxml=artifacts/backend-postgres.xml
+      - name: Sanitize backend test report before artifact upload
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          values = sorted(
+              {
+                  value for name, value in os.environ.items()
+                  if len(value) >= 8 and any(
+                      marker in name.upper()
+                      for marker in ("PASSWORD", "SECRET", "TOKEN", "DATABASE_URL", "PRIVATE_KEY")
+                  )
+              },
+              key=len,
+              reverse=True,
+          )
+          report_dir = Path("artifacts")
+          if report_dir.exists():
+              for report in report_dir.glob("*.xml"):
+                  content = report.read_text(encoding="utf-8")
+                  for value in values:
+                      content = content.replace(value, "[REDACTED]")
+                  report.write_text(content, encoding="utf-8")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: backend-postgres-junit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/*.xml
+          if-no-files-found: error
+          retention-days: 7
+      - name: Verify runtime roles and migration head on the same disposable cluster
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GPU_MARKETPLACE_MIGRATION_DATABASE_URL="$GPU_MARKETPLACE_TEST_DATABASE_URL"
+          export GPU_MARKETPLACE_API_DB_PASSWORD="$GPM_CI_API_DB_PASSWORD"
+          export GPU_MARKETPLACE_MANAGER_DB_PASSWORD="$GPM_CI_MANAGER_DB_PASSWORD"
+          uv run --project backend --locked python -m gpu_marketplace.common.db_roles
+          export GPU_MARKETPLACE_DATABASE_URL="$GPU_MARKETPLACE_TEST_DATABASE_URL"
+          uv run --project backend --locked alembic -c backend/alembic.ini upgrade head
+          uv run --project backend --locked alembic -c backend/alembic.ini current
+          uv run --project backend --locked python tools/verify_alembic_head.py
+      - name: Show Compose database state on failure
+        if: failure()
+        shell: bash
+        run: |
+          if [[ -n "${GPM_CI_PROJECT:-}" ]]; then
+            docker compose -p "$GPM_CI_PROJECT" -f compose.yaml -f compose.test.yaml ps --all || true
+            docker compose -p "$GPM_CI_PROJECT" -f compose.yaml -f compose.test.yaml logs --no-color --tail=120 postgres \
+              | sed -E "s/${POSTGRES_PASSWORD:-}/[REDACTED]/g; s/${GPM_CI_CLUSTER_TOKEN:-}/[REDACTED]/g" || true
+          fi
+      - name: Remove only this disposable Compose database
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${GPM_CI_PROJECT:-}" ]]; then
+            docker compose -p "$GPM_CI_PROJECT" -f compose.yaml -f compose.test.yaml down --volumes --remove-orphans
+          fi
+
+  simulator:
+    name: Simulator regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Assert this job is testing the event tree
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.12.15
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: 0.13.4
+          enable-cache: true
+      - run: uv sync --project simulator --locked --group dev
+      - name: Run Simulator regression suite
+        run: |
+          mkdir -p artifacts
+          uv run --project simulator --locked --group dev pytest simulator/tests -rs \
+            --junitxml=artifacts/simulator.xml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: simulator-junit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/simulator.xml
+          if-no-files-found: error
+          retention-days: 7
+
+  frontend:
+    name: Frontend tests, typecheck, and production build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Assert this job is testing the event tree
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.0
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - name: Run Frontend tests with JUnit evidence
+        run: |
+          mkdir -p artifacts
+          npm test -- --reporter=junit --outputFile=artifacts/frontend-vitest.xml
+        working-directory: frontend
+      - run: npm run typecheck
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: frontend-vitest-junit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: frontend/artifacts/frontend-vitest.xml
+          if-no-files-found: error
+          retention-days: 7
+
+  compose-integration:
+    name: Five-service Compose smoke and image build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Assert this job is testing the event tree
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
+        with:
+          version: v2.39.4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.12.15
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: 0.13.4
+          enable-cache: true
+      - name: Verify this job tests the event's exact tree and select immutable image tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          repository="${GITHUB_REPOSITORY,,}"
+          {
+            echo "GPM_IMAGE_NAMESPACE=ghcr.io/${repository}"
+            echo "GPM_IMAGE_TAG=${GITHUB_SHA}"
+            echo "GPM_PULL_POLICY=build"
+            echo "GPM_SOURCE_SHA=${GITHUB_SHA}"
+            echo "GPM_CI_ARTIFACT_DIR=${RUNNER_TEMP}/compose-evidence"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/compose-evidence"
+      - run: uv sync --project backend --locked
+      - name: Start a pre-existing local stack to verify smoke cleanup isolation
+        env:
+          FRONTEND_HOST_PORT: "25173"
+          API_HOST_PORT: "28000"
+          POSTGRES_HOST_PORT: "25432"
+          GPM_IMAGE_NAMESPACE: gpu-resource-marketplace
+          GPM_IMAGE_TAG: local
+          GPM_PULL_POLICY: build
+          GPM_SOURCE_SHA: ${{ github.sha }}
+        run: docker compose --env-file .env.example -p gpu-resource-marketplace up --build --detach
+      - name: Run Compose health, HTTP, PostgreSQL-role, isolation, and cleanup smoke
+        run: uv run --project backend --locked python tools/compose_smoke.py
+      - name: Stop the pre-existing local stack without deleting its volume
+        if: always()
+        env:
+          FRONTEND_HOST_PORT: "25173"
+          API_HOST_PORT: "28000"
+          POSTGRES_HOST_PORT: "25432"
+          GPM_IMAGE_NAMESPACE: gpu-resource-marketplace
+          GPM_IMAGE_TAG: local
+          GPM_PULL_POLICY: build
+          GPM_SOURCE_SHA: ${{ github.sha }}
+        run: docker compose --env-file .env.example -p gpu-resource-marketplace down
+      - name: Verify build provenance and prepare the tested image archive
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          images=()
+          for service in frontend backend simulator; do
+            image="${GPM_IMAGE_NAMESPACE}/${service}:${GPM_IMAGE_TAG}"
+            revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")"
+            [[ "$revision" == "$GITHUB_SHA" ]]
+            image_id="$(docker image inspect --format '{{.Id}}' "$image")"
+            printf '%s\t%s\t%s\n' "$service" "$image" "$image_id" >> artifacts/image-build-manifest.tsv
+            images+=("$image")
+          done
+          docker image save --output artifacts/verified-compose-images.tar "${images[@]}"
+          sha256sum artifacts/verified-compose-images.tar > artifacts/verified-compose-images.tar.sha256
+          cp "$RUNNER_TEMP/compose-evidence/compose-smoke.log" artifacts/compose-smoke.log 2>/dev/null || true
+          printf '{"event":"%s","source_sha":"%s","tested_tree_sha":"%s","image_tag":"%s"}\n' \
+            "$GITHUB_EVENT_NAME" "$GITHUB_SHA" "$(git rev-parse HEAD)" "$GPM_IMAGE_TAG" \
+            > artifacts/build-provenance.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: compose-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/compose-evidence/compose-smoke.log
+          if-no-files-found: ignore
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
+        with:
+          name: ci-image-candidate-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 2
+  local-setup-powershell:
+    name: PowerShell local setup regression
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Assert this job is testing the event tree
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Checkout differs from event SHA' }
+      - name: Test stale owner DSN replacement and setup fail-fast behavior
+        shell: pwsh
+        run: ./tools/test_local_setup.ps1
+
+  quality-gate:
+    name: Required technical quality gate
+    if: always()
+    needs:
+      - validate
+      - backend-postgres
+      - simulator
+      - frontend
+      - compose-integration
+      - local-setup-powershell
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Fail on failure, cancellation, or unexpected skip
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import sys
+
+          results = json.loads(os.environ["RESULTS"])
+          required = ("validate", "backend-postgres", "simulator", "frontend", "compose-integration", "local-setup-powershell")
+          failed = {name: results.get(name, {}).get("result", "missing") for name in required
+                    if results.get(name, {}).get("result") != "success"}
+          if failed:
+              print("Required technical checks did not all succeed:", json.dumps(failed, sort_keys=True), file=sys.stderr)
+              raise SystemExit(1)
+          print("PASS: all required validation, test, integration and platform jobs succeeded")
+          PY
+
+  verified-main-artifact:
+    name: Retain verified main image archive
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [quality-gate, compose-integration]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-image-candidate-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts
+      - name: Verify archive checksum and source provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum --check artifacts/verified-compose-images.tar.sha256
+          python - "$GITHUB_SHA" artifacts/build-provenance.json <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          expected = sys.argv[1]
+          manifest = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+          if manifest.get("source_sha") != expected or manifest.get("tested_tree_sha") != expected:
+              raise SystemExit("image archive source/tested-tree SHA does not match this main commit")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-compose-images-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30

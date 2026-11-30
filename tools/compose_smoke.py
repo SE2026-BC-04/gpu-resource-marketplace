@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -38,6 +39,8 @@ def compose(
     # applied last (for example the disposable owner DSN used only by Alembic).
     for name in read_env_values(env_file):
         child_env.pop(name, None)
+    child_env.setdefault("GPM_IMAGE_NAMESPACE", f"gpu-marketplace-smoke/{project}")
+    child_env.setdefault("GPM_IMAGE_TAG", "local")
     if process_env:
         child_env.update(process_env)
     return subprocess.run(
@@ -113,6 +116,52 @@ def read_env_values(env_file: Path) -> dict[str, str]:
             name, value = line.split("=", 1)
             values[name] = value
     return values
+
+
+def sanitize_diagnostics(output: str, values: dict[str, str]) -> str:
+    """Redact credential and connection-string values before logging or archiving output."""
+    sensitive_names = ("PASSWORD", "SECRET", "TOKEN", "DATABASE_URL", "PRIVATE_KEY")
+    candidates = dict(values)
+    candidates.update(
+        {
+            name: value
+            for name, value in os.environ.items()
+            if any(marker in name.upper() for marker in sensitive_names)
+        }
+    )
+    hidden = sorted(
+        {
+            value
+            for name, value in candidates.items()
+            if len(value) >= 8 and any(marker in name.upper() for marker in sensitive_names)
+        },
+        key=len,
+        reverse=True,
+    )
+    for value in hidden:
+        output = output.replace(value, "[REDACTED]")
+    return output
+
+
+def smoke_cleanup_args(environment: Mapping[str, str]) -> tuple[str, ...]:
+    """Remove isolated local tags; preserve explicit CI/custom image references."""
+    args = ["down", "--volumes", "--remove-orphans"]
+    if not environment.get("GPM_CI_ARTIFACT_DIR") and not environment.get("GPM_IMAGE_NAMESPACE"):
+        args.extend(("--rmi", "all"))
+    return tuple(args)
+
+
+def collect_failure_diagnostics(env_file: Path, project: str) -> str:
+    """Collect bounded Compose logs and persist only their sanitized form."""
+    result = compose(env_file, project, "logs", "--no-color", "--tail", "200")
+    raw = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    sanitized = sanitize_diagnostics(raw, read_env_values(env_file))
+    artifact_directory = os.environ.get("GPM_CI_ARTIFACT_DIR")
+    if artifact_directory:
+        target_directory = Path(artifact_directory)
+        target_directory.mkdir(parents=True, exist_ok=True)
+        (target_directory / "compose-smoke.log").write_text(sanitized, encoding="utf-8")
+    return sanitized
 
 
 def check_http(url: str) -> bytes:
@@ -553,8 +602,18 @@ def main() -> int:
             compose(
                 smoke_env,
                 PROJECT,
+                "build",
+                "frontend",
+                "simulator",
+            ),
+            "remaining application image builds",
+        )
+        require_compose_success(
+            compose(
+                smoke_env,
+                PROJECT,
                 "up",
-                "--build",
+                "--no-build",
                 "--detach",
                 "--wait",
                 "--wait-timeout",
@@ -668,7 +727,7 @@ def main() -> int:
                 smoke_env,
                 PROJECT,
                 "up",
-                "--build",
+                "--no-build",
                 "--detach",
                 "--wait",
                 "--wait-timeout",
@@ -713,11 +772,29 @@ def main() -> int:
         print("PASS: committed Client data survives Compose down/up with its PostgreSQL volume")
         exit_code = 0
     except (OSError, subprocess.SubprocessError, RuntimeError, json.JSONDecodeError) as exc:
-        print(f"FAIL: {exc}", file=sys.stderr)
+        detail = str(exc)
+        diagnostic_env = smoke_env or inspect_env
+        if diagnostic_env is not None:
+            try:
+                detail = sanitize_diagnostics(detail, read_env_values(diagnostic_env))
+            except OSError:
+                detail = type(exc).__name__
+        print(f"FAIL: {detail}", file=sys.stderr)
+        if smoke_project_created and smoke_env is not None:
+            try:
+                print("Sanitized Compose diagnostics (last 200 lines per service):", file=sys.stderr)
+                print(collect_failure_diagnostics(smoke_env, PROJECT), file=sys.stderr)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as diagnostic_error:
+                print(
+                    f"Could not collect Compose diagnostics ({type(diagnostic_error).__name__})",
+                    file=sys.stderr,
+                )
     finally:
         if smoke_project_created and smoke_env is not None:
             try:
-                cleanup = compose(smoke_env, PROJECT, "down", "--volumes", "--remove-orphans")
+                # Local smoke images use a unique project-scoped namespace. Remove only
+                # those tags locally; CI keeps the exact tested images for its archive.
+                cleanup = compose(smoke_env, PROJECT, *smoke_cleanup_args(os.environ))
                 if cleanup.returncode:
                     print(f"Smoke-project cleanup failed: {cleanup.stderr.strip()}", file=sys.stderr)
                     exit_code = 1

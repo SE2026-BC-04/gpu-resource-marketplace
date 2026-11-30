@@ -2,8 +2,13 @@ name: gpu-resource-marketplace
 
 services:
   frontend:
+    image: ${GPM_IMAGE_NAMESPACE:-gpu-resource-marketplace}/frontend:${GPM_IMAGE_TAG:-local}
+    pull_policy: ${GPM_PULL_POLICY:-build}
     build:
       context: ./frontend
+      labels:
+        org.opencontainers.image.source: https://github.com/SE2026-BC-04/gpu-resource-marketplace
+        org.opencontainers.image.revision: ${GPM_SOURCE_SHA:-local}
       args:
         VITE_API_BASE_URL: http://localhost:${API_HOST_PORT:-8000}
     ports:
@@ -17,8 +22,13 @@ services:
       retries: 4
 
   api:
+    image: ${GPM_IMAGE_NAMESPACE:-gpu-resource-marketplace}/backend:${GPM_IMAGE_TAG:-local}
+    pull_policy: ${GPM_PULL_POLICY:-build}
     build:
       context: ./backend
+      labels:
+        org.opencontainers.image.source: https://github.com/SE2026-BC-04/gpu-resource-marketplace
+        org.opencontainers.image.revision: ${GPM_SOURCE_SHA:-local}
     environment:
       GPU_MARKETPLACE_DATABASE_URL: ${GPU_MARKETPLACE_API_DATABASE_URL:?Set GPU_MARKETPLACE_API_DATABASE_URL in .env}
       GPU_MARKETPLACE_JWT_SECRET: ${GPU_MARKETPLACE_JWT_SECRET:?Set GPU_MARKETPLACE_JWT_SECRET in .env}
@@ -34,8 +44,9 @@ services:
         condition: service_healthy
 
   manager:
-    build:
-      context: ./backend
+    image: ${GPM_IMAGE_NAMESPACE:-gpu-resource-marketplace}/backend:${GPM_IMAGE_TAG:-local}
+    # API builds the shared image in normal full-stack startup; never pull an unrelated tag.
+    pull_policy: never
     command: ["python", "-m", "gpu_marketplace.manager"]
     environment:
       GPU_MARKETPLACE_DATABASE_URL: ${GPU_MARKETPLACE_MANAGER_DATABASE_URL:?Set GPU_MARKETPLACE_MANAGER_DATABASE_URL in .env}
@@ -52,8 +63,13 @@ services:
       retries: 3
 
   simulator:
+    image: ${GPM_IMAGE_NAMESPACE:-gpu-resource-marketplace}/simulator:${GPM_IMAGE_TAG:-local}
+    pull_policy: ${GPM_PULL_POLICY:-build}
     build:
       context: ./simulator
+      labels:
+        org.opencontainers.image.source: https://github.com/SE2026-BC-04/gpu-resource-marketplace
+        org.opencontainers.image.revision: ${GPM_SOURCE_SHA:-local}
     environment:
       SIMULATOR_LOG_LEVEL: ${SIMULATOR_LOG_LEVEL:-INFO}
     networks: [app]
