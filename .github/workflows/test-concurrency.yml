@@ -54,7 +54,7 @@ jobs:
           SOURCE_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE_COMMIT_SHA: ${{ github.event.pull_request.base.sha || '' }}
           EVENT_SHA: ${{ github.sha }}
-          PR_REPEAT_COUNT: "1"
+          PR_REPEAT_COUNT: "3"
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
