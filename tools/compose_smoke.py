@@ -130,7 +130,7 @@ def sanitize_diagnostics(output: str, values: dict[str, str]) -> str:
     hidden = sorted(
         {
             value
-            for name, value in candidates.items()
+            for name, value in candidates
             if len(value) >= 8 and any(marker in name.upper() for marker in sensitive_names)
         },
         key=len,
