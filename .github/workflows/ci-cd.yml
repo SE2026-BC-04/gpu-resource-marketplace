@@ -32,21 +32,29 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           set -euo pipefail
-          tested_tree_sha="$(git rev-parse HEAD)"
-          test "$tested_tree_sha" = "$EVENT_SHA"
+          tested_commit_sha="$(git rev-parse HEAD)"
+          test "$tested_commit_sha" = "$EVENT_SHA"
+          tested_tree_sha="$(git rev-parse 'HEAD^{tree}')"
           source_sha="${PR_HEAD_SHA:-$EVENT_SHA}"
           base_sha="${PR_BASE_SHA:-}"
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            tested_merge_sha="$EVENT_SHA"
+          else
+            tested_merge_sha=""
+          fi
           mkdir -p artifacts
-          python - "$EVENT_NAME" "$source_sha" "$base_sha" "$tested_tree_sha" <<'PY'
+          python - "$EVENT_NAME" "$source_sha" "$base_sha" "$tested_merge_sha" "$tested_commit_sha" "$tested_tree_sha" <<'PY'
           import json
           import sys
           from pathlib import Path
 
-          event, source_sha, base_sha, tested_tree_sha = sys.argv[1:]
+          event, source_sha, base_sha, tested_merge_sha, tested_commit_sha, tested_tree_sha = sys.argv[1:]
           record = {
               "event": event,
-              "source_sha": source_sha,
-              "base_sha": base_sha or None,
+              "source_commit_sha": source_sha,
+              "base_commit_sha": base_sha or None,
+              "tested_merge_commit_sha": tested_merge_sha or None,
+              "tested_commit_sha": tested_commit_sha,
               "tested_tree_sha": tested_tree_sha,
           }
           Path("artifacts/source-context.json").write_text(
@@ -58,8 +66,10 @@ jobs:
           {
             echo "### Source under test"
             echo "- Event: \`$EVENT_NAME\`"
-            echo "- Source SHA: \`$source_sha\`"
-            echo "- Base SHA: \`${base_sha:-not-applicable}\`"
+            echo "- Source commit SHA: \`$source_sha\`"
+            echo "- Base commit SHA: \`${base_sha:-not-applicable}\`"
+            echo "- Tested merge commit SHA: \`${tested_merge_sha:-not-applicable}\`"
+            echo "- Tested commit SHA: \`$tested_commit_sha\`"
             echo "- Tested tree SHA: \`$tested_tree_sha\`"
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -109,6 +119,27 @@ jobs:
         run: |
           uv lock --project backend --check
           uv lock --project simulator --check
+      - name: Audit locked Python dependencies
+        env:
+          UV_PREVIEW: "1"
+        run: |
+          uv audit --project backend
+          uv audit --project simulator
+      - name: Lint GitHub Actions workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=1.7.12
+          expected_sha256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          archive="actionlint_${version}_linux_amd64.tar.gz"
+          curl --fail --silent --show-error --location \
+            "https://github.com/rhysd/actionlint/releases/download/v${version}/${archive}" \
+            --output "$RUNNER_TEMP/$archive"
+          printf '%s  %s\n' "$expected_sha256" "$RUNNER_TEMP/$archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/actionlint"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/actionlint" actionlint
+          "$RUNNER_TEMP/actionlint/actionlint" -version
+          "$RUNNER_TEMP/actionlint/actionlint" .github/workflows/*.yml
       - name: Check migration graph and Python compilation
         run: |
           uv sync --project backend --locked --group dev
@@ -347,6 +378,9 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
         working-directory: frontend
+      - name: Audit locked Node dependencies
+        working-directory: frontend
+        run: npm audit --package-lock-only
       - name: Run Frontend tests with JUnit evidence
         run: |
           mkdir -p artifacts
@@ -386,6 +420,9 @@ jobs:
           enable-cache: true
       - name: Verify this job tests the event's exact tree and select immutable image tags
         shell: bash
+        env:
+          SOURCE_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_COMMIT_SHA: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -437,27 +474,85 @@ jobs:
           GPM_PULL_POLICY: build
           GPM_SOURCE_SHA: ${{ github.sha }}
         run: docker compose --env-file .env.example -p gpu-resource-marketplace down
-      - name: Verify build provenance and prepare the tested image archive
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Archive the exact images exercised by Compose
         shell: bash
+        env:
+          SOURCE_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_COMMIT_SHA: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           set -euo pipefail
           mkdir -p artifacts
           images=()
           for service in frontend backend simulator; do
             image="${GPM_IMAGE_NAMESPACE}/${service}:${GPM_IMAGE_TAG}"
-            revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")"
-            [[ "$revision" == "$GITHUB_SHA" ]]
-            image_id="$(docker image inspect --format '{{.Id}}' "$image")"
-            printf '%s\t%s\t%s\n' "$service" "$image" "$image_id" >> artifacts/image-build-manifest.tsv
             images+=("$image")
           done
-          docker image save --output artifacts/verified-compose-images.tar "${images[@]}"
-          sha256sum artifacts/verified-compose-images.tar > artifacts/verified-compose-images.tar.sha256
-          cp "$RUNNER_TEMP/compose-evidence/compose-smoke.log" artifacts/compose-smoke.log 2>/dev/null || true
-          printf '{"event":"%s","source_sha":"%s","tested_tree_sha":"%s","image_tag":"%s"}\n' \
-            "$GITHUB_EVENT_NAME" "$GITHUB_SHA" "$(git rev-parse HEAD)" "$GPM_IMAGE_TAG" \
-            > artifacts/build-provenance.json
+          python - "${images[@]}" <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          refs = sys.argv[1:]
+          services = ("frontend", "backend", "simulator")
+          if len(refs) != len(services):
+              raise SystemExit("expected exactly the Frontend, Backend, and Simulator images")
+          tested_commit = subprocess.check_output(
+              ["git", "rev-parse", "HEAD"], text=True
+          ).strip()
+          tested_tree = subprocess.check_output(
+              ["git", "rev-parse", "HEAD^{tree}"], text=True
+          ).strip()
+          if tested_commit != os.environ["GITHUB_SHA"]:
+              raise SystemExit("image archive source differs from the tested commit")
+          event = os.environ["GITHUB_EVENT_NAME"]
+          source = os.environ["SOURCE_COMMIT_SHA"]
+          base = os.environ.get("BASE_COMMIT_SHA") or None
+          merge = tested_commit if event == "pull_request" else None
+          if event == "pull_request" and (not base or source == tested_commit):
+              raise SystemExit("PR provenance must identify source head, base, and tested merge commits separately")
+          if event != "pull_request" and (source != tested_commit or base is not None):
+              raise SystemExit("main-push provenance must identify its source commit and omit PR-only SHAs")
+          images = []
+          for service, reference in zip(services, refs, strict=True):
+              inspected = json.loads(
+                  subprocess.check_output(["docker", "image", "inspect", reference], text=True)
+              )[0]
+              labels = inspected["Config"].get("Labels") or {}
+              revision = labels.get("org.opencontainers.image.revision")
+              if revision != tested_commit:
+                  raise SystemExit(f"{service} image revision does not match the tested commit")
+              images.append({
+                  "service": service,
+                  "reference": reference,
+                  "image_id": inspected["Id"],
+                  "revision": revision,
+              })
+          record = {
+              "event": event,
+              "source_commit_sha": source,
+              "base_commit_sha": base,
+              "tested_merge_commit_sha": merge,
+              "tested_commit_sha": tested_commit,
+              "tested_tree_sha": tested_tree,
+              "images": images,
+          }
+          Path("artifacts/image-provenance.json").write_text(
+              json.dumps(record, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+          docker image save --output artifacts/compose-images.tar "${images[@]}"
+          sha256sum artifacts/compose-images.tar > artifacts/compose-images.tar.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compose-image-transport-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/compose-images.tar
+            artifacts/compose-images.tar.sha256
+            artifacts/image-provenance.json
+          if-no-files-found: error
+          retention-days: 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -465,13 +560,118 @@ jobs:
           path: ${{ runner.temp }}/compose-evidence/compose-smoke.log
           if-no-files-found: ignore
           retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
+  image-archive-roundtrip:
+    name: Download, restore, and verify tested Compose images
+    needs: [compose-integration]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: ci-image-candidate-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: artifacts/
-          if-no-files-found: error
-          retention-days: 2
+          persist-credentials: false
+      - uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
+        with:
+          version: v2.39.4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: compose-image-transport-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts
+      - name: Verify archive transfer, provenance, and restored image identity
+        shell: bash
+        env:
+          SOURCE_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_COMMIT_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          TESTED_COMMIT_SHA: ${{ github.sha }}
+          IMAGE_NAMESPACE: ghcr.io/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TESTED_COMMIT_SHA"
+          actual_tree="$(git rev-parse 'HEAD^{tree}')"
+          sha256sum --check artifacts/compose-images.tar.sha256
+          python - "$actual_tree" <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          import tarfile
+          from pathlib import Path
+
+          expected_tree = sys.argv[1]
+          record = json.loads(Path("artifacts/image-provenance.json").read_text(encoding="utf-8"))
+          event = os.environ["EVENT_NAME"]
+          tested = os.environ["TESTED_COMMIT_SHA"]
+          source = os.environ["SOURCE_COMMIT_SHA"]
+          base = os.environ.get("BASE_COMMIT_SHA") or None
+          expected = {
+              "event": event,
+              "source_commit_sha": source,
+              "base_commit_sha": base,
+              "tested_merge_commit_sha": tested if event == "pull_request" else None,
+              "tested_commit_sha": tested,
+              "tested_tree_sha": expected_tree,
+          }
+          for name, value in expected.items():
+              if record.get(name) != value:
+                  raise SystemExit(f"provenance field {name} does not match the tested event")
+          image_namespace = os.environ["IMAGE_NAMESPACE"].lower()
+          refs = [
+              f"{image_namespace}/{service}:{tested}"
+              for service in ("frontend", "backend", "simulator")
+          ]
+          images = record.get("images")
+          if not isinstance(images, list) or len(images) != 3:
+              raise SystemExit("image manifest must contain exactly three service images")
+          if [item.get("reference") for item in images] != refs:
+              raise SystemExit("image manifest does not contain exactly the tested service references")
+          if [item.get("service") for item in images] != ["frontend", "backend", "simulator"]:
+              raise SystemExit("image manifest service order/content is invalid")
+          if any(item.get("revision") != tested for item in images):
+              raise SystemExit("image manifest contains a revision other than the tested commit")
+          with tarfile.open("artifacts/compose-images.tar", "r") as archive:
+              member = archive.extractfile("manifest.json")
+              if member is None:
+                  raise SystemExit("Docker image archive has no manifest.json")
+              entries = json.load(member)
+              archive_refs = sorted(
+                  tag for entry in entries for tag in (entry.get("RepoTags") or [])
+              )
+              if len(entries) != 3 or archive_refs != sorted(refs):
+                  raise SystemExit("Docker archive does not contain exactly the three expected image tags")
+              entries_by_reference = {
+                  tag: entry
+                  for entry in entries
+                  for tag in (entry.get("RepoTags") or [])
+              }
+              for image in images:
+                  entry = entries_by_reference[image["reference"]]
+                  config_file = archive.extractfile(entry["Config"])
+                  if config_file is None:
+                      raise SystemExit("Docker archive is missing an image config")
+                  restored_id = "sha256:" + hashlib.sha256(config_file.read()).hexdigest()
+                  if restored_id != image["image_id"]:
+                      raise SystemExit("Docker archive config identity differs from the tested image ID")
+          subprocess.run(["docker", "image", "load", "--input", "artifacts/compose-images.tar"], check=True)
+          for image in images:
+              restored = json.loads(
+                  subprocess.check_output(["docker", "image", "inspect", image["reference"]], text=True)
+              )[0]
+              if restored["Id"] != image["image_id"]:
+                  raise SystemExit(f"restored {image['service']} image ID changed during transfer")
+              labels = restored["Config"].get("Labels") or {}
+              if labels.get("org.opencontainers.image.revision") != tested:
+                  raise SystemExit(f"restored {image['service']} image source label is not the tested commit")
+          print("PASS: archive checksum, provenance, exact three-image manifest, image IDs, and restored labels verified")
+          PY
+          {
+            echo "### Compose image archive round-trip"
+            echo "- Source commit: $SOURCE_COMMIT_SHA"
+            echo "- Base commit: ${BASE_COMMIT_SHA:-not-applicable}"
+            echo "- Tested merge commit: ${{ github.event_name == 'pull_request' && github.sha || 'not-applicable' }}"
+            echo "- Tested tree: $actual_tree"
+            echo "- Restored images: Frontend, Backend (shared by API/Manager), Simulator"
+          } >> "$GITHUB_STEP_SUMMARY"
   local-setup-powershell:
     name: PowerShell local setup regression
     runs-on: windows-2022
@@ -497,6 +697,7 @@ jobs:
       - simulator
       - frontend
       - compose-integration
+      - image-archive-roundtrip
       - local-setup-powershell
     runs-on: ubuntu-24.04
     steps:
@@ -510,7 +711,7 @@ jobs:
           import sys
 
           results = json.loads(os.environ["RESULTS"])
-          required = ("validate", "backend-postgres", "simulator", "frontend", "compose-integration", "local-setup-powershell")
+          required = ("validate", "backend-postgres", "simulator", "frontend", "compose-integration", "image-archive-roundtrip", "local-setup-powershell")
           failed = {name: results.get(name, {}).get("result", "missing") for name in required
                     if results.get(name, {}).get("result") != "success"}
           if failed:
@@ -522,31 +723,74 @@ jobs:
   verified-main-artifact:
     name: Retain verified main image archive
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [quality-gate, compose-integration]
+    needs: [quality-gate, image-archive-roundtrip]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
       actions: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ci-image-candidate-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: compose-image-transport-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts
-      - name: Verify archive checksum and source provenance
+      - name: Verify main archive checksum, source, tree, and image identity
         shell: bash
         run: |
           set -euo pipefail
-          sha256sum --check artifacts/verified-compose-images.tar.sha256
-          python - "$GITHUB_SHA" artifacts/build-provenance.json <<'PY'
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          actual_tree="$(git rev-parse 'HEAD^{tree}')"
+          sha256sum --check artifacts/compose-images.tar.sha256
+          python - "$GITHUB_SHA" "$actual_tree" artifacts/image-provenance.json <<'PY'
           import json
           import sys
           from pathlib import Path
 
           expected = sys.argv[1]
-          manifest = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-          if manifest.get("source_sha") != expected or manifest.get("tested_tree_sha") != expected:
-              raise SystemExit("image archive source/tested-tree SHA does not match this main commit")
+          expected_tree = sys.argv[2]
+          manifest = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+          if manifest.get("event") != "push":
+              raise SystemExit("release image archive was not built by a main push")
+          if manifest.get("source_commit_sha") != expected:
+              raise SystemExit("image archive source commit does not match this main commit")
+          if manifest.get("base_commit_sha") is not None or manifest.get("tested_merge_commit_sha") is not None:
+              raise SystemExit("main image provenance must not report PR base or merge commits")
+          if manifest.get("tested_commit_sha") != expected or manifest.get("tested_tree_sha") != expected_tree:
+              raise SystemExit("image archive tested commit/tree does not match this main run")
+          images = manifest.get("images")
+          if not isinstance(images, list) or [item.get("service") for item in images] != ["frontend", "backend", "simulator"]:
+              raise SystemExit("release archive must contain exactly the three tested service images")
+          for item in images:
+              if item.get("revision") != expected or not item.get("image_id", "").startswith("sha256:"):
+                  raise SystemExit("release archive contains an image with unverified identity or provenance")
+          PY
+          docker image load --input artifacts/compose-images.tar
+          python - "$GITHUB_SHA" "ghcr.io/${GITHUB_REPOSITORY,,}" artifacts/image-provenance.json <<'PY'
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          tested = sys.argv[1]
+          image_namespace = sys.argv[2]
+          manifest = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+          expected_references = [
+              f"{image_namespace}/{service}:{tested}"
+              for service in ("frontend", "backend", "simulator")
+          ]
+          if [image.get("reference") for image in manifest["images"]] != expected_references:
+              raise SystemExit("retained archive references do not match the exact tested Compose tags")
+          for image in manifest["images"]:
+              inspected = json.loads(
+                  subprocess.check_output(["docker", "image", "inspect", image["reference"]], text=True)
+              )[0]
+              labels = inspected["Config"].get("Labels") or {}
+              if inspected["Id"] != image["image_id"] or labels.get("org.opencontainers.image.revision") != tested:
+                  raise SystemExit(f"retained image identity/provenance mismatch: {image['service']}")
+          print("PASS: accepted-main archive checksum and all restored image IDs/revision labels match")
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

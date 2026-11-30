@@ -13,6 +13,8 @@ services:
         VITE_API_BASE_URL: http://localhost:${API_HOST_PORT:-8000}
     ports:
       - "127.0.0.1:${FRONTEND_HOST_PORT:-5173}:5173"
+    environment:
+      GPU_MARKETPLACE_PUBLIC_API_URL: ${GPU_MARKETPLACE_PUBLIC_API_URL:-}
     networks: [frontend]
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
