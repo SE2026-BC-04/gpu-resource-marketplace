@@ -122,6 +122,21 @@ jobs:
           print(f"PASS: exactly one Alembic head ({heads[0]})")
           PY
           python -m compileall -q backend/src backend/tests simulator/src simulator/tests tools
+      - name: Generate temporary secrets for Compose interpolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          jwt_secret="$(openssl rand -hex 32)"
+          listing_secret="$(openssl rand -hex 32)"
+          jobs_secret="$(openssl rand -hex 32)"
+          for value in "$jwt_secret" "$listing_secret" "$jobs_secret"; do
+            echo "::add-mask::$value"
+          done
+          {
+            echo "GPU_MARKETPLACE_JWT_SECRET=$jwt_secret"
+            echo "GPU_MARKETPLACE_LISTING_CURSOR_SECRET=$listing_secret"
+            echo "GPU_MARKETPLACE_JOBS_CURSOR_SECRET=$jobs_secret"
+          } >> "$GITHUB_ENV"
       - name: Validate development and disposable test Compose configurations
         run: |
           docker compose --env-file .env.example -f compose.yaml config --quiet
@@ -380,6 +395,21 @@ jobs:
             echo "GPM_CI_ARTIFACT_DIR=${RUNNER_TEMP}/compose-evidence"
           } >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/compose-evidence"
+      - name: Generate temporary API secrets for the pre-existing local stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          jwt_secret="$(openssl rand -hex 32)"
+          listing_secret="$(openssl rand -hex 32)"
+          jobs_secret="$(openssl rand -hex 32)"
+          for value in "$jwt_secret" "$listing_secret" "$jobs_secret"; do
+            echo "::add-mask::$value"
+          done
+          {
+            echo "GPU_MARKETPLACE_JWT_SECRET=$jwt_secret"
+            echo "GPU_MARKETPLACE_LISTING_CURSOR_SECRET=$listing_secret"
+            echo "GPU_MARKETPLACE_JOBS_CURSOR_SECRET=$jobs_secret"
+          } >> "$GITHUB_ENV"
       - run: uv sync --project backend --locked
       - name: Start a pre-existing local stack to verify smoke cleanup isolation
         env:
