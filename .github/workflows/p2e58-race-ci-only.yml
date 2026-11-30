@@ -1,0 +1,136 @@
+name: CI_ONLY - PR58 exact source race 10x DO_NOT_MERGE
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/p2e58-race-ci-only.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  pr58-race-10x:
+    if: ${{ github.event.pull_request.head.ref == 'ci-only/p2e-58-race-03ed13f' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout immutable PR58 source (not CI-only PR merge)
+        uses: actions/checkout@v4
+        with:
+          ref: 03ed13fd6b0afba4dc87b24a1e8e113aeeb9a445
+          persist-credentials: false
+      - name: Verify pinned source HEAD and Git tree; log separate workflow commit
+        shell: bash
+        env:
+          WORKFLOW_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p race-evidence
+          source_head="$(git rev-parse HEAD)"
+          source_tree="$(git rev-parse 'HEAD^{tree}')"
+          {
+            echo "source_head=${source_head}"
+            echo "source_tree=${source_tree}"
+            echo "accepted_main=4f76f6ca586ee7404c134de1820b10e9a9c66abc"
+            echo "ci_only_workflow_commit=${WORKFLOW_HEAD}"
+            echo "ci_only_pr_merge_ref=${GITHUB_SHA}"
+          } | tee race-evidence/identity.txt
+          test "${source_head}" = "03ed13fd6b0afba4dc87b24a1e8e113aeeb9a445"
+          test "${source_tree}" = "1ac9b894dcfc68301b381b21343bc15f394423bf"
+          test "${WORKFLOW_HEAD}" != "${source_head}"
+      - name: Set up Python 3.12 and locked uv
+        uses: actions/setup-python@v5
+        with:
+          python-version: 3.12.15
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: 0.13.4
+      - name: Install only locked simulator dev dependencies
+        run: uv sync --project simulator --locked --group dev
+      - name: Collect exactly the three named races
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --project simulator --locked --group dev pytest --collect-only -q \
+            simulator/tests/test_dispatch.py::test_http_concurrent_identical_posts_authorize_one_producer \
+            simulator/tests/test_dispatch.py::test_http_concurrent_contradictory_posts_have_one_retained_identity \
+            simulator/tests/test_dispatch.py::test_unauthorized_request_racing_with_authorized_request_never_admits_unauthorized \
+            2>&1 | tee race-evidence/collection.log
+          grep -Eq '3 tests? collected' race-evidence/collection.log
+      - name: Run ten independent pytest processes (3 races each)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python --version | tee race-evidence/versions.txt
+          uv --version | tee -a race-evidence/versions.txt
+          uv run --project simulator --locked --group dev pytest --version | tee -a race-evidence/versions.txt
+          printf 'round\tpassed\tfailed\tskipped\texit_code\tduration_seconds\tresult\n' > race-evidence/rounds.tsv
+          completed=0
+          passed_total=0
+          for i in $(seq 1 10); do
+            round="$(printf '%02d' "$i")"
+            started="$SECONDS"
+            set +e
+            timeout 90s uv run --project simulator --locked --group dev pytest -q \
+              simulator/tests/test_dispatch.py::test_http_concurrent_identical_posts_authorize_one_producer \
+              simulator/tests/test_dispatch.py::test_http_concurrent_contradictory_posts_have_one_retained_identity \
+              simulator/tests/test_dispatch.py::test_unauthorized_request_racing_with_authorized_request_never_admits_unauthorized \
+              2>&1 | tee "race-evidence/round-${round}.log"
+            rc=${PIPESTATUS[0]}
+            set -e
+            elapsed=$((SECONDS - started))
+            if [[ "$rc" -eq 0 ]] && grep -Eq '(^|[[:space:]])3 passed in ' "race-evidence/round-${round}.log" && ! grep -Eq '[1-9][0-9]* (failed|skipped|xfailed|xpassed|error)' "race-evidence/round-${round}.log"; then
+              printf '%s\t3\t0\t0\t0\t%s\tPASS\n' "$round" "$elapsed" >> race-evidence/rounds.tsv
+              completed=$((completed + 1))
+              passed_total=$((passed_total + 3))
+            else
+              printf '%s\t0\tunknown\tunknown\t%s\t%s\tBLOCKED\n' "$round" "$rc" "$elapsed" >> race-evidence/rounds.tsv
+              echo "Race round ${round} failed or timed out (exit ${rc}). NO PASS claim." >&2
+              exit 1
+            fi
+          done
+          test "$completed" -eq 10
+          test "$passed_total" -eq 30
+          test "$(git rev-parse HEAD)" = "03ed13fd6b0afba4dc87b24a1e8e113aeeb9a445"
+          test "$(git rev-parse 'HEAD^{tree}')" = "1ac9b894dcfc68301b381b21343bc15f394423bf"
+          printf 'RACE_10_OF_10_PASS: %s rounds, %s individual tests\n' "$completed" "$passed_total" | tee race-evidence/summary.txt
+      - name: Create evidence manifest even on failure
+        if: always()
+        shell: bash
+        env:
+          WORKFLOW_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mkdir -p race-evidence
+          python - <<'PY'
+          import csv
+          import json
+          from pathlib import Path
+          root = Path("race-evidence")
+          rows = []
+          tsv = root / "rounds.tsv"
+          if tsv.is_file():
+              with tsv.open(encoding="utf-8") as source:
+                  rows = list(csv.DictReader(source, delimiter="\t"))
+          passed = sum(int(x["passed"]) for x in rows if x["passed"].isdigit() and x["result"] == "PASS")
+          result = {
+              "source_head": "03ed13fd6b0afba4dc87b24a1e8e113aeeb9a445",
+              "source_tree": "1ac9b894dcfc68301b381b21343bc15f394423bf",
+              "accepted_main": "4f76f6ca586ee7404c134de1820b10e9a9c66abc",
+              "workflow_commit": __import__("os").environ["WORKFLOW_HEAD"],
+              "rounds": rows,
+              "completed_pass_rounds": sum(x["result"] == "PASS" for x in rows),
+              "passed_test_invocations": passed,
+              "result": "RACE_10_OF_10_PASS" if len(rows) == 10 and all(x["result"] == "PASS" for x in rows) and passed == 30 and (root / "summary.txt").is_file() else "BLOCKED_OR_NOT_RUN",
+          }
+          (root / "manifest.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(result, indent=2))
+          PY
+      - name: Upload bounded race evidence (including failures)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr58-race-10x-evidence
+          path: race-evidence/
+          if-no-files-found: warn
+          retention-days: 7
