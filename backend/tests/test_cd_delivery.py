@@ -11,7 +11,10 @@ from typing import Self
 
 import pytest
 
-from tools.cd.compose_contract import validate_effective_compose, validate_public_api_origin
+from tools.cd.compose_contract import (
+    validate_effective_compose,
+    validate_public_api_origin,
+)
 from tools.cd.deploy_controller import (
     DeploymentBlocked,
     DeploymentController,
