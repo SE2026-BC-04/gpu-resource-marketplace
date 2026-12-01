@@ -143,3 +143,19 @@ TV1 accepted Phase 3D v0.2 and selected P3E-D01..12 option A on 2026-12-01 at PR
 | P3E-ACC-05 | unique half-open 7d and reason validation, scoped comparison, effective correction once, no forced dispute, OPEN hold at day23, early resolved vs cutoff and independent settlement |
 | P3E-ACC-06 | complete role browser E2E, authoritative stage/no fake progress, stale/offline/wrong chain/expired/legacy, storage/proof/history privacy, polling and benchmark handoff |
 Extend integrated path with optional prepared immutable input/pin before usable quote, explicit abandon/late-funding branch, independent synthetic report pending/available/unavailable after accepted terminal. Report not V1 digest preimage, no report for unaccepted/cancelled/fallback; report availability never gates terminal/release/dispute/anchor/settlement. Reuse accepted P2 baseline and separate authorized runtime. Existing acceptance groups and 736 profiles unchanged; exact tests/fixtures/ACK pending.
+
+## UI Design selection alignment — U01 subcases (NOT_RUN)
+TV1 accepted Phase 3E v0.2 and selected UI-D01..12 option A on 2026-12-02 (Asia/Bangkok) at PR #95 @ `a9bb4a47c968555219577268f131a7c465d8d79a`. See [UI Design v0.2](PHASE3_UI_DESIGN.md). This approves visual, UX, frontend architecture and ownership directions, not revised-text acceptance, actual asset/font/dependency licenses, visual reference capture, accessibility conformance, exact API/DTO, release sizing, stakeholder/independent human approval, cross-owner ACK, code, runtime activation or merge.
+| Subcase | Required proof |
+|---|---|
+| U01-A | owner-approved Foxism brand/tokens/type, original/licensed asset provenance and permitted reference captures; explicit separately approved alternative/exception if unavailable |
+| U01-B | candidate route inventory, deep link/role/back/forward, backend RBAC, volatile JWT/reload/logout/account-switch and no private response leak |
+| U01-C | actual Marketplace/optional immutable attachment/quote/exact wallet consent/canonical bind/DB admission and abandon recovery |
+| U01-D | Provider owner-safe Listing/price/version/capacity/registry/reputation and distinct signer readiness |
+| U01-E | read-only Admin truthful per-source diagnostics/holds, stale/unknown and no privileged actions/private evidence |
+| U01-F | shared wallet adapter, JWT/SIWE separation, exact approval, FXTC vs gas, bounded faucet, wrong-chain/rebind/rejected action and canonical status |
+| U01-G | private temp/durable, quota/reserve/immutable upload/copy/delete/hold and role isolation, synthetic report integrity separate |
+| U01-H | eligible dispute/accepted receipt/retained owner proof, original vs effective and independent anchor/settlement/artifact projections |
+| U01-I | actual 1440/768/390 viewport captures, 320 CSS px reflow, WCAG2.2 AA target, 44px primary controls, contrast/keyboard/assistive/manual checks |
+| U01-J | loading/empty/stale/unknown/offline/expired/reorg/conflict, bounded polling, no fake metrics/progress or session/role leak |
+Preserve original U01 owner-approved reference and real backend role E2E requirement, no automatic exception; no new requirement IDs. Actual screenshot and reference capture, asset/font/dependency review, typed API, production build/typecheck, browser tests/console and accessibility evidence pending. No screenshot-only pass or fake DB/chain fixture in production. Exact test IDs File14. Polling calibration independent from unchanged benchmark profile.

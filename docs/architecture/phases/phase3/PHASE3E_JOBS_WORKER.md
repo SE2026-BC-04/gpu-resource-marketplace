@@ -2,10 +2,10 @@
 
 **Version:** v0.2 / 2026-12-01  
 **Owner:** TV5 — Jobs & Worker Simulator  
-**Status:** DRAFT / TV1_P3E_DIRECTIONS_APPROVED / REVISED_P3E_REVIEW_PENDING / CODE_HOLD / DO_NOT_MERGE  
+**Status:** DRAFT / TV1_P3E_V0.2_APPROVED / CODE_HOLD / DO_NOT_MERGE  
 **Evidence:** design only; all new API, contract, PostgreSQL race, storage, browser, chain and integrated benchmark tests NOT_RUN.  
 **Accepted design baseline (unchanged):** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).  
-**Reviewed proposal:** PR #95 @ `27d0d218ac30fc056efaa179cd087b2d7fb17c53`, 2026-12-01. TV1 explicitly accepted Phase3D v0.2 and selected P3E-D01..12 all A; no additional requirements. Revised v0.2 awaits confirmation. No independent approval inferred.
+**Reviewed proposal:** PR #95 @ `27d0d218ac30fc056efaa179cd087b2d7fb17c53`, 2026-12-01. TV1 explicitly accepted Phase3D v0.2 and selected P3E-D01..12 all A; no additional requirements. TV1 accepted revised v0.2 at PR #95 @ a9bb4a47c968555219577268f131a7c465d8d79a on 2026-12-02; subsequent UI alignment does not independently approve changed text. No independent approval inferred.
 
 ## 1. Goal, authority and decision ledger
 Complete Client journey: choose a simulated GPU Listing, optionally prepare a private input artifact, link wallet and obtain immutable funded quote, escrow fund/bind, exactly one committed Job or durable no-Job decision, FIFO execution, verified evidence, independent ResultAnchor/settlement, scoped dispute, private report and dual storage, truthful history and role-scoped UI. Preserve Phase1/2 Jobs, cancellation, Simulator wire, V1 signed receipt, retry/deadline, reputation and retention. No actual GPU rental/workload, execution of attachments, real payment, chain-controlled capacity, storage access in Simulator, new execution state machine, manual finalization/arbitration or expanded oracle access.
@@ -294,4 +294,8 @@ TV1 ACK IF02/04/05/06/07/08/09/10/12 durable intent/admission/offline, runtime/a
 | E-P2-02 | role-safe Client UI/history, stage progress and polling calibration | actual browser/privacy/load evidence |
 | E-P2-03 | explicit permitted durable export only, protected evidence not copied, hold/revoke/delete | export classification/allowlist/backup/retention approval |
 | E-P2-04 | candidate paths, six packages/18 tasks and acceptance | File13/ACK and tests |
-All 12 findings addressed at design level, not technically closed. TV1 accepted Phase3D v0.2 at 27d0d218; 12 Phase3E directions selected at that HEAD. Revised Phase3E v0.2 pending. No normative docs, code, migration, tests, rebase or deployment. PUB, CODE_AUTHORIZED, RUNTIME_INTEGRATION, DEPLOYMENT and MERGE HOLD. Next file: Phase3 UI Design (File12).
+All 12 findings addressed at design level, not technically closed. TV1 accepted Phase3D v0.2 at 27d0d218; 12 Phase3E directions selected at that HEAD. Phase3E v0.2 accepted by TV1 at a9bb4a47; revised UI Design v0.2 pending. No normative docs, code, migration, tests, rebase or deployment. PUB, CODE_AUTHORIZED, RUNTIME_INTEGRATION, DEPLOYMENT and MERGE HOLD. Next file: Phase3 Task Assignment (File13).
+
+## UI Design alignment
+TV1 accepted Phase 3E v0.2 and selected UI-D01..12 option A on 2026-12-02 (Asia/Bangkok) at PR #95 @ `a9bb4a47c968555219577268f131a7c465d8d79a`. See [UI Design v0.2](PHASE3_UI_DESIGN.md). This approves visual, UX, frontend architecture and ownership directions, not revised-text acceptance, actual asset/font/dependency licenses, visual reference capture, accessibility conformance, exact API/DTO, release sizing, stakeholder/independent human approval, cross-owner ACK, code, runtime activation or merge.
+TV5 uses TV1 shared dark-first primitives and role routes; English Client dashboard, /intents, /jobs and detail, guided one optional immutable attachment/quote/funding, distinct abandon/cancel/refund, stage-based receipt/anchor/dispute/settlement/report, storage and permitted owner proof/export (D15 pending). Wallet UI uses TV3 single shared adapter, /transactions role-scoped; no private data in public Explorer, no fake progress/202 success. Preserve in-memory session/relogin and 2s/5s polling calibration, keyboard/responsive evidence. P3E-02D/03C/04D/05C/06A/B mapping unchanged; exact DTO/route/ACK and implementation evidence pending.
