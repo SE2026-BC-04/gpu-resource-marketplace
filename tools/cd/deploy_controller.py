@@ -726,7 +726,7 @@ class DockerComposeOperations:
                             raise DeploymentBlocked("deployment Compose interpolation values contain unsupported characters")
                         handle.write(f"{key}={value}\n")
                 env_file = temporary_env
-            except Exception:  # noqa: BLE001 - remove the temporary file for every write failure, then re-raise.
+            except Exception:  # Remove the temporary file for every write failure, then re-raise.
                 temporary_env.unlink(missing_ok=True)
                 raise
         command = [self.docker, "compose", "--project-name", self.inputs.project_name,
@@ -971,7 +971,7 @@ class DockerComposeOperations:
             try:
                 with urlopen(request, timeout=remaining) as response:
                     responses.append((response.status, response.geturl(), dict(response.headers.items())))
-            except Exception as exc:  # noqa: BLE001 - redact transport exceptions that may contain request details.
+            except Exception as exc:  # Redact transport exceptions that may contain request details.
                 raise DeploymentBlocked("public HTTPS ingress smoke did not complete") from exc
         root_status, root_url, _ = responses[0]
         _validate_public_root_response(root_status, root_url, origin)

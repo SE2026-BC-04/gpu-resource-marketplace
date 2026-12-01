@@ -3,15 +3,11 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
-import sys
 import tarfile
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-
-REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-if str(REPOSITORY_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPOSITORY_ROOT))
+from typing import Self
 
 import pytest
 
@@ -459,7 +455,7 @@ def test_public_ingress_smoke_uses_frontend_and_unmodified_api_preflight_paths(
                 "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, X-Request-ID",
             } if preflight else {"Content-Type": "text/html"}
 
-        def __enter__(self) -> _Response:
+        def __enter__(self) -> Self:
             return self
 
         def __exit__(self, *_: object) -> None:
@@ -531,16 +527,16 @@ def test_application_recovery_is_reported_only_after_readiness_checks(
 
     class _Response:
         status = 200
-        headers = {
-            "Access-Control-Allow-Origin": "https://market.example",
-            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-            "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, X-Request-ID",
-        }
 
         def __init__(self, url: str) -> None:
             self.url = url
+            self.headers = {
+                "Access-Control-Allow-Origin": "https://market.example",
+                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, X-Request-ID",
+            }
 
-        def __enter__(self) -> _Response:
+        def __enter__(self) -> Self:
             return self
 
         def __exit__(self, *_: object) -> None:
