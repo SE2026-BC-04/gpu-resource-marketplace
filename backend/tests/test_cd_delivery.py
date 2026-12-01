@@ -27,8 +27,8 @@ from tools.cd.deploy_controller import (
     _validate_public_root_response,
     _verify_release_order,
     load_release,
-    validate_policy,
     validate_migration_compatibility,
+    validate_policy,
 )
 from tools.cd.publisher import VerifiedImagePublisher, verify_archive
 from tools.cd.workflow_policy import validate_workflows
