@@ -183,25 +183,25 @@ Each bounded task has objective, changed paths, test-first oracle and source/con
 
 | Task | Proposed branch | Dependencies and bounded result |
 |---|---|---|
-| P3A-01A | docs/p3a-01-baseline-evidence | P2 accepted evidence ledger; no code |
-| P3A-02A | feat/p3a-02a-chain-config-manifest | approved TV3 ABI/config; validation, allowlist, manifests |
-| P3A-02B | feat/p3a-02b-rpc-adapter | 02A; typed bounded RPC and failure tests |
-| P3A-02C | feat/p3a-02c-anvil-local-profile | 02A + TV3 deployment contract; reproducible isolated local tooling |
-| P3A-03A | feat/p3a-03a-chain-outbox-relayer | 02B + accepted TV2 IF05/TV3 ABI; isolated claim/fencing orchestration, no live broadcast until 03B |
-| P3A-03B | feat/p3a-03b-nonce-reconciliation | 03A + accepted nonce persistence and signing capability; durable signed-before-broadcast, unknown/replacement proof; activation still HOLD |
-| P3A-04A | feat/p3a-04a-finalized-indexer | 02B + TV2/3 event/checkpoint; separate pending/finalized, atomic commit, no admission activation |
-| P3A-04B | feat/p3a-04b-reorg-recovery | 04A; generation invalidation, reorg and quarantine |
-| P3A-05A | feat/p3a-05a-runtime-supervision | 01A + IF12; reuse supervisor/executor and process-local health, isolated lifecycle tests |
-| P3A-05B | feat/p3a-05b-admission-runtime | 03B/04B + TV2/4/5 accepted funded policy + 05A runtime contract; durable offline admission/abort |
-| P3A-05C | feat/p3a-05c-adjudication-maintenance | 05A + TV2/3/5 accepted dispute/storage/settlement/anchor capabilities; isolated loops |
-| P3A-05D | feat/p3a-05d-runtime-composition | 01A, 02C, 03B, 04B, 05A/B/C + accepted P3 modules; exact composition, separately authorized activation/integration |
-| P3A-06A | feat/p3a-06a-foxism-design-system | File12 approval; shared primitives/tokens/accessible layouts |
-| P3A-06B | feat/p3a-06b-app-shell-landing | 06A; routes/role guards/landing; no fake metrics |
-| P3A-06C | feat/p3a-06c-admin-dashboard | 06A/B + IF10 accepted read API; read-only role/freshness |
-| P3A-07A | feat/p3a-07a-observability | reviewed runtime interfaces; redacted diagnostics and metrics |
-| P3A-07B | ci/p3a-07b-integrated-pipeline | accepted testable components, exact evidence; expand single primary workflow |
-| P3A-07C | test/p3a-07c-load-recovery | 05D, 06C, 07A/B + full integrated features; load/recovery/security/restore proof |
-| P3A-07D | chore/p3a-07d-release-candidate | 07C + all acceptance/gates; immutable RC and reviewed scripts |
+| P3A-01A | docs/p3a-01-baseline-evidence | P2 accepted evidence ledger; no code; File13 hard predecessors: none; review L0 |
+| P3A-02A | feat/p3a-02a-chain-config-manifest | approved TV3 ABI/config; validation, allowlist, manifests; File13 hard predecessors: C01A; review L2 |
+| P3A-02B | feat/p3a-02b-rpc-adapter | 02A; typed bounded RPC and failure tests; File13 hard predecessors: A02A; review L2 |
+| P3A-02C | feat/p3a-02c-anvil-local-profile | 02A + TV3 deployment contract; reproducible isolated local tooling; File13 hard predecessors: A02A, C01B; review L2 |
+| P3A-03A | feat/p3a-03a-chain-outbox-relayer | 02B + accepted TV2 IF05/TV3 ABI; isolated claim/fencing orchestration, no live broadcast until 03B; File13 hard predecessors: A02B, B04D; review L2 |
+| P3A-03B | feat/p3a-03b-nonce-reconciliation | 03A + accepted nonce persistence and signing capability; durable signed-before-broadcast, unknown/replacement proof; activation still HOLD; File13 hard predecessors: A03A; review L2 |
+| P3A-04A | feat/p3a-04a-finalized-indexer | 02B + TV2/3 event/checkpoint; separate pending/finalized, atomic commit, no admission activation; File13 hard predecessors: A02B, B04B; review L2 |
+| P3A-04B | feat/p3a-04b-reorg-recovery | 04A; generation invalidation, reorg and quarantine; File13 hard predecessors: A04A; review L2 |
+| P3A-05A | feat/p3a-05a-runtime-supervision | 01A + IF12; reuse supervisor/executor and process-local health, isolated lifecycle tests; File13 hard predecessors: A01A; review L2 |
+| P3A-05B | feat/p3a-05b-admission-runtime | 03B/04B + TV2/4/5 accepted funded policy + 05A runtime contract; durable offline admission/abort; File13 hard predecessors: A03B, A04B, A05A, E02C, D03C; review L3 |
+| P3A-05C | feat/p3a-05c-adjudication-maintenance | 05A + TV2/3/5 accepted dispute/storage/settlement/anchor capabilities; isolated loops; File13 hard predecessors: A05A, B06A, C04A, C04B, E03B, E04C, E05B; review L3 |
+| P3A-05D | feat/p3a-05d-runtime-composition | 01A, 02C, 03B, 04B, 05A/B/C + accepted P3 modules; exact composition, separately authorized activation/integration; File13 hard predecessors: A01A, A02C, A05B, A05C, A07A, A07B, C05A, C05B, D01B, E01B, E03A, C03A, C02B, C03D, C04C; review L3 |
+| P3A-06A | feat/p3a-06a-foxism-design-system | File12 approval; shared primitives/tokens/accessible layouts; File13 hard predecessors: none; review L1 |
+| P3A-06B | feat/p3a-06b-app-shell-landing | 06A; routes/role guards/landing; no fake metrics; File13 hard predecessors: A06A, A02A; review L2 |
+| P3A-06C | feat/p3a-06c-admin-dashboard | 06A/B + IF10 accepted read API; read-only role/freshness; File13 hard predecessors: A06B, A07A, A04B, B06A; review L2 |
+| P3A-07A | feat/p3a-07a-observability | reviewed runtime interfaces; redacted diagnostics and metrics; File13 hard predecessors: A05A, A04A; review L2 |
+| P3A-07B | ci/p3a-07b-integrated-pipeline | accepted testable components, exact evidence; expand single primary workflow; File13 hard predecessors: A02C, A07A, B05A, C01B, A03B, A04B; review L2 |
+| P3A-07C | test/p3a-07c-load-recovery | 05D, 06C, 07A/B + full integrated features; load/recovery/security/restore proof; File13 hard predecessors: A05D, A06C, A07B, B06B, C05C, D06C, E06B; review L1* |
+| P3A-07D | chore/p3a-07d-release-candidate | 07C + all acceptance/gates; immutable RC and reviewed scripts; File13 hard predecessors: A07C; review L2 |
 
 Critical path: accepted P2 and accepted TV2 schema/capabilities + TV3 ABI -> gateway/indexer -> TV4/5 admission/marketplace flows -> runtime composition -> full load/recovery/RC. Chain foundation and UI shell may run parallel only with their own accepted contracts and coding gate. 03A isolated adapter cannot broadcast; 04A cannot enable admission absent 04B and integration gate. 05B/C use accepted 05A contract, 07A instrumentation/07B CI may be introduced incrementally as dependencies land; no circular requirement that a workflow or runtime must already be activated to test an isolated slice. Final task allocation reviewed in File13. All PRs current diff reviewed by eligible humans, L2/L3 >=2 where applicable, source+consumer ACK, no author self-approve/self-merge. No merge permission by this plan.
 
@@ -270,3 +270,7 @@ Admission Worker uses durable PENDING/ADMITTED/ABORTED_NO_JOB, owner abandon/adm
 ## UI Design alignment
 TV1 accepted Phase 3E v0.2 and selected UI-D01..12 option A on 2026-12-02 (Asia/Bangkok) at PR #95 @ `a9bb4a47c968555219577268f131a7c465d8d79a`. See [UI Design v0.2](PHASE3_UI_DESIGN.md). This approves visual, UX, frontend architecture and ownership directions, not revised-text acceptance, actual asset/font/dependency licenses, visual reference capture, accessibility conformance, exact API/DTO, release sizing, stakeholder/independent human approval, cross-owner ACK, code, runtime activation or merge.
 P3A-06A shared original Fox Core/Obsidian Orange English UI tokens/accessible primitives, 06B SPA/role shell/login/landing/docs and sanitized Explorer directory using TV3 manifests, 06C read-only Admin per-source diagnostics/health/holds. Retain existing in-memory JWT/backend scope, shared API/session/polling and TV3 wallet adapter, no dependency install until reviewed. Admin5s calibration; no per-refresh RPC, no fake READY or private telemetry. U01-A..J and actual visual/reference/role/keyboard/contrast evidence; 06A/B before shared layouts, 07B/C integration. No new task/role/process or normative change; exact API/dependency/sizing/ACK pending.
+
+## Task Assignment alignment — canonical task ordering
+TV1 accepted UI Design v0.2 and selected TA-D01..12 option A on 2026-12-02 (Asia/Bangkok) at PR #95 @ `4620145cf0df4a4be26e554071499d303f416a38`. See [Task Assignment v0.3](PHASE3_TASK_ASSIGNMENT.md). This approves task/dependency/reviewer-routing/governance directions only, not revised-text acceptance, final specialist contracts, actual stakeholder/human approval, ACK, evidence, merge or code/runtime permission.
+[File13 §5](PHASE3_TASK_ASSIGNMENT.md) is the selected 86-node/225-edge graph; task rows above record the same short-ID predecessors and provisional review class, while original contract and runtime conditions remain applicable. A/B/C/D/E map to P3A/P3B/P3C/P3D/P3E. No implicit reverse hard dependency from full integration; any discovered incompatible prerequisite requires recorded graph revision. TV1 A01A master baseline; B01A/D01A/E01A domain appendices. A05B consumes E02C and D03C after accepted A03B/A04B/A05A. A05C consumes B06A, C04A/B, E03B/04C/05B, A05A; A05D composition after accepted prerequisite list, A07B pipeline prepares testable slices before A05D, C05A/B isolated proof before A05D. B06B/C05C/D06/E06B after authorized composition; A07C integrates evidence then A07D candidate, G5 final sign-off. G4 verification/activation separate, no public activation or safe-exit bypass. TV1 UI/Explorer/read-only Admin ownership unchanged. One task/branch/PR from accepted main, one primary active implementation PR per owner; no code, branch or merge authorization. Specialist and actual evidence review pending.

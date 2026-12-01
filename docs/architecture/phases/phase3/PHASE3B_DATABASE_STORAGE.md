@@ -255,23 +255,23 @@ Restore isolated first; disable new admission, signer send, automatic refund and
 
 | Task | Proposed branch | Dependencies and bounded result |
 |---|---|---|
-| P3B-01A | docs/p3b-01-baseline-evidence | accepted P2 graph, role and execution evidence; docs only |
-| P3B-01B | feat/p3b-01b-dispute-schema | 01A; original two tables + reviewed correction FK |
-| P3B-01C | feat/p3b-01c-dispute-grants-guards | 01B + TV3 ACL; real-role protection |
-| P3B-02A | feat/p3b-02a-open-dispute-tx | 01C + TV5 policy; unique trusted-time filing |
-| P3B-03A | feat/p3b-03a-reputation-correction | 01C + TV3/4/5; atomic correction component, isolated before resolve activation |
-| P3B-02B | feat/p3b-02b-scoped-adjudication | 02A/03A + TV3 compare capability; resolution UoW |
-| P3B-03B | feat/p3b-03b-retention-policy | 02B/03A; original hold/purge and lifetime counts; expanded cleanup activation later |
-| P3B-04A | feat/p3b-04a-wallet-provider-db | IF01/11 + TV3; binding/challenge/registry/faucet schema and versioned persistence; faucet delivery waits 04D |
-| P3B-04B | feat/p3b-04b-chain-projection-schema | 04A + TV1/3; chain instance/checkpoint/blocks/events/escrow projection and generation |
-| P3B-04D | feat/p3b-04d-action-nonce-persistence | 04B + IF05; chain_actions/lanes/attempts, signed-before-send persistence, gated consumers |
-| P3B-05A | test/p3b-05a-seaweedfs-compatibility | D07 and separately authorized test-only gate; pinned actual S3 evidence |
-| P3B-05B | feat/p3b-05b-storage-quota-manifest | 05A; global/owner reserve and immutable manifest |
-| P3B-05C | feat/p3b-05c-artifact-lifecycle | 05B + IF09/TV5; copy/pin/association/delete port |
-| P3B-04C | feat/p3b-04c-funded-admission-tx | 04A/B/D,05C + TV1/4/5; admission_control/job_intents/price/version mapping and atomic funded/abort/cutover contract; isolated, no activation |
-| P3B-04E | feat/p3b-04e-settlement-anchor-db | 02B/03A/04C/D; obligations/decisions and atomic terminal/refund handoffs |
-| P3B-06A | feat/p3b-06a-cleanup-restore | 03B/04E/05C; cross-system guarded purge, tombstones and restore reconciliation |
-| P3B-06B | test/p3b-06b-db-role-race-acceptance | all accepted slices and TV1/3/4/5 test contracts; integrated real-role/race proof |
+| P3B-01A | docs/p3b-01-baseline-evidence | accepted P2 graph, role and execution evidence; docs only; File13 hard predecessors: none; review L0 |
+| P3B-01B | feat/p3b-01b-dispute-schema | 01A; original two tables + reviewed correction FK; File13 hard predecessors: B01A; review L2 |
+| P3B-01C | feat/p3b-01c-dispute-grants-guards | 01B + TV3 ACL; real-role protection; File13 hard predecessors: B01B; review L2 |
+| P3B-02A | feat/p3b-02a-open-dispute-tx | 01C + TV5 policy; unique trusted-time filing; File13 hard predecessors: B01C; review L2 |
+| P3B-03A | feat/p3b-03a-reputation-correction | 01C + TV3/4/5; atomic correction component, isolated before resolve activation; File13 hard predecessors: B01C; review L2 |
+| P3B-02B | feat/p3b-02b-scoped-adjudication | 02A/03A + TV3 compare capability; resolution UoW; File13 hard predecessors: B02A, B03A, C04A; review L2 |
+| P3B-03B | feat/p3b-03b-retention-policy | 02B/03A; original hold/purge and lifetime counts; expanded cleanup activation later; File13 hard predecessors: B02B, B03A; review L2 |
+| P3B-04A | feat/p3b-04a-wallet-provider-db | IF01/11 + TV3; binding/challenge/registry/faucet schema and versioned persistence; faucet delivery waits 04D; File13 hard predecessors: B01A, C01A; review L3 |
+| P3B-04B | feat/p3b-04b-chain-projection-schema | 04A + TV1/3; chain instance/checkpoint/blocks/events/escrow projection and generation; File13 hard predecessors: B04A, C01A; review L3 |
+| P3B-04D | feat/p3b-04d-action-nonce-persistence | 04B + IF05; chain_actions/lanes/attempts, signed-before-send persistence, gated consumers; File13 hard predecessors: B04B; review L3 |
+| P3B-05A | test/p3b-05a-seaweedfs-compatibility | D07 and separately authorized test-only gate; pinned actual S3 evidence; File13 hard predecessors: none; review L1* |
+| P3B-05B | feat/p3b-05b-storage-quota-manifest | 05A; global/owner reserve and immutable manifest; File13 hard predecessors: B05A; review L3 |
+| P3B-05C | feat/p3b-05c-artifact-lifecycle | 05B + IF09/TV5; copy/pin/association/delete port; File13 hard predecessors: B05B; review L2 |
+| P3B-04C | feat/p3b-04c-funded-admission-tx | 04A/B/D,05C + TV1/4/5; admission_control/job_intents/price/version mapping and atomic funded/abort/cutover contract; isolated, no activation; File13 hard predecessors: B04A, B04B, B04D, B05C, D03A; review L3 |
+| P3B-04E | feat/p3b-04e-settlement-anchor-db | 02B/03A/04C/D; obligations/decisions and atomic terminal/refund handoffs; File13 hard predecessors: B02B, B03A, B04C, B04D, C03C; review L3 |
+| P3B-06A | feat/p3b-06a-cleanup-restore | 03B/04E/05C; cross-system guarded purge, tombstones and restore reconciliation; File13 hard predecessors: B03B, B04E, B05C; review L2 |
+| P3B-06B | test/p3b-06b-db-role-race-acceptance | all accepted slices and TV1/3/4/5 test contracts; integrated real-role/race proof; File13 hard predecessors: A05D, B06A, C04C, D03C, E02C, E03A, E04C; review L1* |
 
 Order is dependency-based, not suffix alphabetical. Clarifying safety sequencing: 04A persistence may be schema/port only until 04D durable mint/action handoff; 03B cannot activate expanded purge before 04E/06A protect obligations; 04C funded create and cutover stay disabled until 04E and integrated gates. 05A may run independent of P2 once its own scope/approval is available. Avoid circular TV1/TV2 dependency: TV2 port tests use accepted typed contracts and real disposable PostgreSQL with independent harnesses; full runtime integration/load evidence later after TV1/3/4/5 composition. Each PR test-first, one task/branch/PR from verified accepted main after explicit gate, source/consumer ACK and required independent reviews; File13 finalizes. No branches/tasks/code authorized here.
 
@@ -321,3 +321,7 @@ TV2 job_intents logical PENDING/ADMITTED/ABORTED_NO_JOB with stable key/fingerpr
 ## UI Design alignment
 TV1 accepted Phase 3E v0.2 and selected UI-D01..12 option A on 2026-12-02 (Asia/Bangkok) at PR #95 @ `a9bb4a47c968555219577268f131a7c465d8d79a`. See [UI Design v0.2](PHASE3_UI_DESIGN.md). This approves visual, UX, frontend architecture and ownership directions, not revised-text acceptance, actual asset/font/dependency licenses, visual reference capture, accessibility conformance, exact API/DTO, release sizing, stakeholder/independent human approval, cross-owner ACK, code, runtime activation or merge.
 TV2 supplies role-scoped bounded SQL/pagination/read model and source freshness for approved candidate UI routes (not new backend endpoints by route count). Storage UI shows actual configured quota/used/reserved/immutable version/pin/hold/delete confirmation, separate report digest and approved export; no frontend authority, private proof/report D15 policy before access. Public aggregate/Explorer allowlist, no personal mapping joins; Admin read-only sanitized data/hold diagnostics, no raw oracle/private files. Unknown vs zero and retained vs lifetime counts distinguished; exact DTO/ACL/query/retention/privacy/ACK pending, no schema additions.
+
+## Task Assignment alignment — canonical task ordering
+TV1 accepted UI Design v0.2 and selected TA-D01..12 option A on 2026-12-02 (Asia/Bangkok) at PR #95 @ `4620145cf0df4a4be26e554071499d303f416a38`. See [Task Assignment v0.3](PHASE3_TASK_ASSIGNMENT.md). This approves task/dependency/reviewer-routing/governance directions only, not revised-text acceptance, final specialist contracts, actual stakeholder/human approval, ACK, evidence, merge or code/runtime permission.
+[File13 §5](PHASE3_TASK_ASSIGNMENT.md) is the selected 86-node/225-edge graph; task rows above record the same short-ID predecessors and provisional review class, while original contract and runtime conditions remain applicable. A/B/C/D/E map to P3A/P3B/P3C/P3D/P3E. No implicit reverse hard dependency from full integration; any discovered incompatible prerequisite requires recorded graph revision. TV2 one serialized migration lane even where DAG-independent; reconcile current Alembic parent and accepted P2 schema, no competing heads. B04C consumes D03A pure pricing and B04A/B/D/05C, D02B uses B04C persistence not reverse. C04A after B01C then B02B resolution; B04E durable terminal/refund/settlement/anchor/report descriptor, E03B/04C consumes. TV2 owns role SQL/read ports B03A/B04A/B/C/E/B05B/C/B06A; no second transaction/store engine. B06A guarded cleanup/restore before A05C; B06B real-role integration after separately authorized A05D. One task/branch/PR from accepted main, one primary active implementation PR per owner; no code, branch or merge authorization. Specialist and actual evidence review pending.

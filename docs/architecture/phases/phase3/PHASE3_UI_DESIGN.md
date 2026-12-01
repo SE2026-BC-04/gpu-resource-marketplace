@@ -2,10 +2,10 @@
 
 **Version:** v0.2 / 2026-12-02  
 **Owner:** TV1 shared foundation; TV4 marketplace/provider/network; TV5 client/jobs/storage/dispute/history; TV3 wallet/security; TV2 read models and storage contracts.  
-**Status:** DRAFT / TV1_UI_DIRECTIONS_APPROVED / REVISED_UI_REVIEW_PENDING / CODE_HOLD / DO_NOT_MERGE  
+**Status:** DRAFT / TV1_UI_V0.2_APPROVED / CODE_HOLD / DO_NOT_MERGE  
 **Evidence:** design only; visual capture, browser, accessibility, API integration, build, security and new performance evidence NOT_RUN.  
 **Accepted design baseline (unchanged):** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).  
-**Reviewed proposal:** PR #95 @ `a9bb4a47c968555219577268f131a7c465d8d79a`. TV1 accepted Phase3E v0.2 and selected UI-D01..12 all A on 2026-12-02 (Asia/Bangkok); no additional requirements. Revised v0.2 awaits confirmation. No independent approval inferred.
+**Reviewed proposal:** PR #95 @ `a9bb4a47c968555219577268f131a7c465d8d79a`. TV1 accepted Phase3E v0.2 and selected UI-D01..12 all A on 2026-12-02 (Asia/Bangkok); no additional requirements. TV1 accepted revised v0.2 at PR #95 @ 4620145cf0df4a4be26e554071499d303f416a38 on 2026-12-02; later alignment is not independent approval of changed text. No independent approval inferred.
 
 ## 1. Goal, decision ledger and design authority
 Deliver a coherent Foxism public website and authenticated application for simulated GPU resource discovery, funded Jobs, verifiable signed evidence, private storage, testnet settlement, Provider operations and read-only Admin diagnostics. Phase3 is feature-complete and release-ready; Phase4 deployment only. Design does not change repository/service/package names, token contract metadata, accepted Phase1/2 business semantics, four-contract architecture or schema count. No real GPU execution, payment, staking, APY, mining, node sale, physical hardware/location claims, affiliation or fabricated revenue.
@@ -375,4 +375,8 @@ Retain original U01 reference/real backend/full role E2E gate; subcases not new 
 | UI-P2-05 | existing stack, candidate routing, polling and dependency boundaries | dependency freeze/measurements/tests |
 | UI-P2-06 | existing 86 task mapping and U01-A..J | File13/14 detailed task/test evidence and ACK |
 
-All 12 findings addressed in design or assigned explicit open evidence action; none technically closed. TV1 accepted Phase3E v0.2 at a9bb4a47; 12 UI directions selected at that HEAD. Revised UI Design v0.2 pending. No normative changes, implementation, production asset creation, package install, tests, rebase, runtime or merge authorization. PUB, CODE_AUTHORIZED, RUNTIME_INTEGRATION, DEPLOYMENT and MERGE HOLD. Next file: Phase3 Task Assignment (File13).
+All 12 findings addressed in design or assigned explicit open evidence action; none technically closed. TV1 accepted Phase3E v0.2 at a9bb4a47; 12 UI directions selected at that HEAD. UI Design v0.2 accepted by TV1 at 4620145c; revised Task Assignment v0.3 pending. No normative changes, implementation, production asset creation, package install, tests, rebase, runtime or merge authorization. PUB, CODE_AUTHORIZED, RUNTIME_INTEGRATION, DEPLOYMENT and MERGE HOLD. Next file: Phase3 Acceptance Criteria (File14).
+
+## Task Assignment alignment
+TV1 accepted UI Design v0.2 and selected TA-D01..12 option A on 2026-12-02 (Asia/Bangkok) at PR #95 @ `4620145cf0df4a4be26e554071499d303f416a38`. See [Task Assignment v0.3](PHASE3_TASK_ASSIGNMENT.md). This approves task/dependency/reviewer-routing/governance directions only, not revised-text acceptance, final specialist contracts, actual stakeholder/human approval, ACK, evidence, merge or code/runtime permission.
+TV1 A06A/B/C shared UI shell, Explorer and Admin; TV3 C03A single shared wallet adapter consumed by TV4/5; TV4 and TV5 feature scopes unchanged. File13 canonical task graph controls hard predecessors, UI routes/DTO/reference and asset gates remain. U01-A..J and actual role E2E after separately authorized composition, no test-only fixture as release proof. No new tasks; exact review/ACK/effort and reference/contrast/dependency evidence pending.

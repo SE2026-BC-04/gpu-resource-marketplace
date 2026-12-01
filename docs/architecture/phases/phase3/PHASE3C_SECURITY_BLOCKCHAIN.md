@@ -258,22 +258,22 @@ Existing identity and wire_v1.py retained. Candidate paths, no files created. Ge
 
 | Task | Proposed branch | Dependencies and bounded result |
 |---|---|---|
-| P3C-01A | docs/p3c-01a-security-abi | full design review and dependency contracts; exact ABI/threat/roles/vectors docs |
-| P3C-01B | feat/p3c-01b-foundry-foundation | 01A; pinned build/test foundation |
-| P3C-02A | feat/p3c-02a-compute-token | 01B; ERC20/cap, no arbitrary mint or live deployment |
-| P3C-02B | feat/p3c-02b-bounded-faucet | 02A + accepted TV2 claim contract; cap/replay/epoch and durable handoff |
-| P3C-03A | feat/p3c-03a-wallet-binding | IF01 + TV2 persistence; exact SIWE/rebind proof |
-| P3C-03B | feat/p3c-03b-provider-registry | 01A/B + IF11; isolated registry, bind integration requires 03A |
-| P3C-02C | feat/p3c-02c-eip712-escrow-fund | 02A/03B + TV4 quote/TV2 terms; isolated fund/guard tests |
-| P3C-02D | feat/p3c-02d-escrow-bind-reclaim | 02C + IF04; time boundary and safe unbound exit |
-| P3C-03C | feat/p3c-03c-result-commitment | accepted V1 parser/verifier and TV2/5 contract; deterministic vectors |
-| P3C-03D | feat/p3c-03d-result-anchor | 03C + IF06; immutable publish/replay |
-| P3C-04A | feat/p3c-04a-dispute-comparison | accepted D14 scoped capability contract TV2/5; no broad oracle grant |
-| P3C-04B | feat/p3c-04b-escrow-settlement | 02D + D12/IF08 accepted policy; state/conservation/eligibility handoff |
-| P3C-04C | feat/p3c-04c-role-recovery-policy | role guards from first slice, 02B/03B/03D/04B; governance/revoke/pause/drain/runbook |
-| P3C-05A | test/p3c-05a-abi-golden-vectors | accepted typed interfaces; consolidated cross-language vectors |
-| P3C-05B | test/p3c-05b-contract-invariants | all four contracts + 04C; multi-actor and static proof |
-| P3C-05C | test/p3c-05c-chain-security-integration | 05A/B + 03A/04A + accepted TV1/2/4/5 integrations; Anvil E2E and approved Sepolia rehearsal |
+| P3C-01A | docs/p3c-01a-security-abi | full design review and dependency contracts; exact ABI/threat/roles/vectors docs; File13 hard predecessors: none; review L3 |
+| P3C-01B | feat/p3c-01b-foundry-foundation | 01A; pinned build/test foundation; File13 hard predecessors: C01A; review L2 |
+| P3C-02A | feat/p3c-02a-compute-token | 01B; ERC20/cap, no arbitrary mint or live deployment; File13 hard predecessors: C01B; review L3 |
+| P3C-02B | feat/p3c-02b-bounded-faucet | 02A + accepted TV2 claim contract; cap/replay/epoch and durable handoff; File13 hard predecessors: C02A, B04A, B04D; review L3 |
+| P3C-03A | feat/p3c-03a-wallet-binding | IF01 + TV2 persistence; exact SIWE/rebind proof; File13 hard predecessors: B04A, C01A; review L2 |
+| P3C-03B | feat/p3c-03b-provider-registry | 01A/B + IF11; isolated registry, bind integration requires 03A; File13 hard predecessors: C01B; review L3 |
+| P3C-02C | feat/p3c-02c-eip712-escrow-fund | 02A/03B + TV4 quote/TV2 terms; isolated fund/guard tests; File13 hard predecessors: C02A, C03B, D03A; review L3 |
+| P3C-02D | feat/p3c-02d-escrow-bind-reclaim | 02C + IF04; time boundary and safe unbound exit; File13 hard predecessors: C02C; review L2 |
+| P3C-03C | feat/p3c-03c-result-commitment | accepted V1 parser/verifier and TV2/5 contract; deterministic vectors; File13 hard predecessors: C01A; review L2 |
+| P3C-03D | feat/p3c-03d-result-anchor | 03C + IF06; immutable publish/replay; File13 hard predecessors: C03C, C01B; review L3 |
+| P3C-04A | feat/p3c-04a-dispute-comparison | accepted D14 scoped capability contract TV2/5; no broad oracle grant; File13 hard predecessors: B01C, C01A; review L2 |
+| P3C-04B | feat/p3c-04b-escrow-settlement | 02D + D12/IF08 accepted policy; state/conservation/eligibility handoff; File13 hard predecessors: C02D; review L2 |
+| P3C-04C | feat/p3c-04c-role-recovery-policy | role guards from first slice, 02B/03B/03D/04B; governance/revoke/pause/drain/runbook; File13 hard predecessors: C02B, C03B, C03D, C04B; review L2 |
+| P3C-05A | test/p3c-05a-abi-golden-vectors | accepted typed interfaces; consolidated cross-language vectors; File13 hard predecessors: C02D, C03D, C03A, C04B, C02B, B04C, D03A; review L1* |
+| P3C-05B | test/p3c-05b-contract-invariants | all four contracts + 04C; multi-actor and static proof; File13 hard predecessors: C04C; review L1* |
+| P3C-05C | test/p3c-05c-chain-security-integration | 05A/B + 03A/04A + accepted TV1/2/4/5 integrations; Anvil E2E and approved Sepolia rehearsal; File13 hard predecessors: A05D, C05A, C05B, E02C, E03B, B04E; review L1* |
 
 Each task one branch/PR from verified accepted main, test-first incl. negative role checks and needed local vectors in each slice, not defer to 05A/B. 02A/B/02C/02D isolated tests only until complete exits/settlement/recovery and explicit activation; no partial live escrow that locks funds with no safe exit. Registry/anchor/claim not activated before their dependency/runtime gates. Avoid circular dependency: TV1/2 adapters/SQL and TV3 Solidity tests use accepted typed ports and independent harnesses before full integration, no reliance on open PR. File13 finalizes task split, separate test/code/runtime/publication/deploy gates; no branch or coding authorized by this document.
 
@@ -318,3 +318,7 @@ EIP712/escrow unchanged; signed terms can still fund until expiry despite owner 
 ## UI Design alignment
 TV1 accepted Phase 3E v0.2 and selected UI-D01..12 option A on 2026-12-02 (Asia/Bangkok) at PR #95 @ `a9bb4a47c968555219577268f131a7c465d8d79a`. See [UI Design v0.2](PHASE3_UI_DESIGN.md). This approves visual, UX, frontend architecture and ownership directions, not revised-text acceptance, actual asset/font/dependency licenses, visual reference capture, accessibility conformance, exact API/DTO, release sizing, stakeholder/independent human approval, cross-owner ACK, code, runtime activation or merge.
 Single TV3 reviewed wallet/ABI/network adapter consumed by TV1/4/5: JWT separate from SIWE, explicit chain/binding/rebind checks, exact allowance and distinct FXTC/native test gas/faucet; no seed/private key or privileged signer methods. UI shows canonical status distinct from submitted/mined/202, no auto-retry unknown transactions. Public /explorer approved four-contract deployment directory only, /transactions role-scoped, no public Job/escrow/anchor mapping, raw evidence or salt. Owner retained proof and report export gated by D15 exact allowlist/TTL; Admin read-only. Wallet mobile/browser compatibility, dependency versions/license, exact DTO and privacy/security ACK pending, no contract changes.
+
+## Task Assignment alignment — canonical task ordering
+TV1 accepted UI Design v0.2 and selected TA-D01..12 option A on 2026-12-02 (Asia/Bangkok) at PR #95 @ `4620145cf0df4a4be26e554071499d303f416a38`. See [Task Assignment v0.3](PHASE3_TASK_ASSIGNMENT.md). This approves task/dependency/reviewer-routing/governance directions only, not revised-text acceptance, final specialist contracts, actual stakeholder/human approval, ACK, evidence, merge or code/runtime permission.
+[File13 §5](PHASE3_TASK_ASSIGNMENT.md) is the selected 86-node/225-edge graph; task rows above record the same short-ID predecessors and provisional review class, while original contract and runtime conditions remain applicable. A/B/C/D/E map to P3A/P3B/P3C/P3D/P3E. No implicit reverse hard dependency from full integration; any discovered incompatible prerequisite requires recorded graph revision. C01A exact ABI/threat/role docs before source implementation; C03A owns shared frontend web3 adapter and SIWE proof consuming B04A; C02C owns offchain quote signer plus reviewed EIP712 fund contract, no duplicate signer in TV4/5. C04A narrow compare after B01C, not full B02B; B02B uses accepted compare. C03C accepted V1 prerequisite outside DAG. C05A/B isolated vectors/invariants before A05D; C05C integration after authorized A05D, separately approved Sepolia rehearsal only. Exact ABI/role/adapter and source/consumer ACK pending. One task/branch/PR from accepted main, one primary active implementation PR per owner; no code, branch or merge authorization. Specialist and actual evidence review pending.

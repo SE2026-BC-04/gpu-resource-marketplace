@@ -246,24 +246,24 @@ Candidate paths only; exact accepted tree/package names and shared ports before 
 | P3E-06 | Client dashboard/history, browser and full acceptance | all |
 | Task | Proposed branch | Dependency and bounded result |
 |---|---|---|
-| P3E-01A | docs/p3e-01a-baseline-evidence | accepted P2 SHA/tree/interface/role/CI evidence |
-| P3E-01B | test/p3e-01b-execution-regression | 01A, accepted #59/#60/#73 or successors, real Backend/Manager/PostgreSQL/TV3/4 |
-| P3E-04A | feat/p3e-04a-storage-client-ports | P3B-05A/B, IF09; consume TV2 storage |
-| P3E-04B | feat/p3e-04b-immutable-job-attachment | 04A, P3B-05C; copy/pin/prep; isolated contract |
-| P3E-02A | feat/p3e-02a-quote-intent-api | TV4 pricing/version, TV2/3 accepted snapshot/sign/attachment ports; isolated before live integration |
-| P3E-02B | feat/p3e-02b-funding-projections | 02A, TV1 canonical projection/IF03/04 |
-| P3E-02C | feat/p3e-02c-funded-admission-handoff | 02A/B,04B,P3B-04C, abandon/abort/cutover race and no live activation |
-| P3E-02D | feat/p3e-02d-client-funding-ui | 02A/B/C, TV3 wallet, TV1 shell |
-| P3E-03A | feat/p3e-03a-job-read-cancel-refund | 02C, TV2 cancel/refund and P3B-04E obligations |
-| P3E-03B | feat/p3e-03b-accepted-evidence-handoff | 01B,P3B-04E, accepted V1/TV3 commitment, owner proof contract |
-| P3E-04C | feat/p3e-04c-synthetic-result-artifact | 03B,04A/B; approved report policy and durable work port |
-| P3E-03C | feat/p3e-03c-job-lifecycle-ui | 03A/B,IF10 TV1/2; report projection from 04C for complete UI |
-| P3E-04D | feat/p3e-04d-client-storage-ui | 04A/B/C, TV1 shell, approved export |
-| P3E-05A | feat/p3e-05a-dispute-filing-api | P3B-02A, IF07; owner filing |
-| P3E-05B | feat/p3e-05b-dispute-settlement-projections | 05A,P3B-02B/04E,TV3/1 authorized resolution/settlement |
-| P3E-05C | feat/p3e-05c-dispute-ui | 05A/B,03C |
-| P3E-06A | feat/p3e-06a-client-dashboard-history | accepted role read models,02D/03C/04D/05C,TV1 shell |
-| P3E-06B | test/p3e-06b-integrated-client-acceptance | all slices, P3A-05D approved runtime and complete safe exits; handoff TV1 07C benchmark |
+| P3E-01A | docs/p3e-01a-baseline-evidence | accepted P2 SHA/tree/interface/role/CI evidence; File13 hard predecessors: none; review L0 |
+| P3E-01B | test/p3e-01b-execution-regression | 01A, accepted #59/#60/#73 or successors, real Backend/Manager/PostgreSQL/TV3/4; File13 hard predecessors: E01A; review L1* |
+| P3E-04A | feat/p3e-04a-storage-client-ports | P3B-05A/B, IF09; consume TV2 storage; File13 hard predecessors: B05B; review L1 |
+| P3E-04B | feat/p3e-04b-immutable-job-attachment | 04A, P3B-05C; copy/pin/prep; isolated contract; File13 hard predecessors: E04A, B05C; review L2 |
+| P3E-02A | feat/p3e-02a-quote-intent-api | TV4 pricing/version, TV2/3 accepted snapshot/sign/attachment ports; isolated before live integration; File13 hard predecessors: D03C, B04C, C03A, E04B; review L2 |
+| P3E-02B | feat/p3e-02b-funding-projections | 02A, TV1 canonical projection/IF03/04; File13 hard predecessors: E02A, A04B; review L2 |
+| P3E-02C | feat/p3e-02c-funded-admission-handoff | 02A/B,04B,P3B-04C, abandon/abort/cutover race and no live activation; File13 hard predecessors: E02A, E02B, E04B, B04C; review L2 |
+| P3E-02D | feat/p3e-02d-client-funding-ui | 02A/B/C, TV3 wallet, TV1 shell; File13 hard predecessors: E02C, C03A, A06B; review L2 |
+| P3E-03A | feat/p3e-03a-job-read-cancel-refund | 02C, TV2 cancel/refund and P3B-04E obligations; File13 hard predecessors: E02C, B04E; review L2 |
+| P3E-03B | feat/p3e-03b-accepted-evidence-handoff | 01B,P3B-04E, accepted V1/TV3 commitment, owner proof contract; File13 hard predecessors: E01B, B04E, C03C; review L2 |
+| P3E-04C | feat/p3e-04c-synthetic-result-artifact | 03B,04A/B; approved report policy and durable work port; File13 hard predecessors: E03B, E04B; review L2 |
+| P3E-03C | feat/p3e-03c-job-lifecycle-ui | 03A/B,IF10 TV1/2; report projection from 04C for complete UI; File13 hard predecessors: E03A, E03B, E04C, A06B; review L1 |
+| P3E-04D | feat/p3e-04d-client-storage-ui | 04A/B/C, TV1 shell, approved export; File13 hard predecessors: E04C, A06B; review L1 |
+| P3E-05A | feat/p3e-05a-dispute-filing-api | P3B-02A, IF07; owner filing; File13 hard predecessors: B02A; review L2 |
+| P3E-05B | feat/p3e-05b-dispute-settlement-projections | 05A,P3B-02B/04E,TV3/1 authorized resolution/settlement; File13 hard predecessors: E05A, B02B, B04E, C04B, A04B; review L2 |
+| P3E-05C | feat/p3e-05c-dispute-ui | 05A/B,03C; File13 hard predecessors: E05B, E03C; review L1 |
+| P3E-06A | feat/p3e-06a-client-dashboard-history | accepted role read models,02D/03C/04D/05C,TV1 shell; File13 hard predecessors: E02D, E03C, E04D, E05C, A06B; review L1 |
+| P3E-06B | test/p3e-06b-integrated-client-acceptance | all slices, P3A-05D approved runtime and complete safe exits; handoff TV1 07C benchmark; File13 hard predecessors: E06A, A05D; review L1* |
 Dependency order, not suffix order. TV2/3/4 may develop and test approved typed contracts independently of TV5 UI, TV5 may use accepted ports in isolated tests after task code authorization; do not create cycle requiring P3A-05D/full integrated acceptance for isolated slices. P3A-05D consumes accepted composition-ready slice evidence; P3E-06B runs after separately authorized runtime composition, not prerequisite of all isolated ports. No live funded admission until Phase2 closure, complete cancel/refund/settlement/anchor and financial recovery, storage/attachment and writer cutover gates. Test-first and negative/race tests in each slice, no deferral of safety tests to 06B. One task/branch/PR from accepted main, independent reviews and source/consumer ACK; File13 finalizes assignment, no branch or code permission here. Totals candidate TV1 19 + TV2 17 + TV3 16 + TV4 16 + TV5 18 = 86 tasks; 7+6+5+6+6=30 packages. Not created/authorized PRs.
 
 ## 13. Acceptance and cross-owner ACK
@@ -299,3 +299,7 @@ All 12 findings addressed at design level, not technically closed. TV1 accepted 
 ## UI Design alignment
 TV1 accepted Phase 3E v0.2 and selected UI-D01..12 option A on 2026-12-02 (Asia/Bangkok) at PR #95 @ `a9bb4a47c968555219577268f131a7c465d8d79a`. See [UI Design v0.2](PHASE3_UI_DESIGN.md). This approves visual, UX, frontend architecture and ownership directions, not revised-text acceptance, actual asset/font/dependency licenses, visual reference capture, accessibility conformance, exact API/DTO, release sizing, stakeholder/independent human approval, cross-owner ACK, code, runtime activation or merge.
 TV5 uses TV1 shared dark-first primitives and role routes; English Client dashboard, /intents, /jobs and detail, guided one optional immutable attachment/quote/funding, distinct abandon/cancel/refund, stage-based receipt/anchor/dispute/settlement/report, storage and permitted owner proof/export (D15 pending). Wallet UI uses TV3 single shared adapter, /transactions role-scoped; no private data in public Explorer, no fake progress/202 success. Preserve in-memory session/relogin and 2s/5s polling calibration, keyboard/responsive evidence. P3E-02D/03C/04D/05C/06A/B mapping unchanged; exact DTO/route/ACK and implementation evidence pending.
+
+## Task Assignment alignment — canonical task ordering
+TV1 accepted UI Design v0.2 and selected TA-D01..12 option A on 2026-12-02 (Asia/Bangkok) at PR #95 @ `4620145cf0df4a4be26e554071499d303f416a38`. See [Task Assignment v0.3](PHASE3_TASK_ASSIGNMENT.md). This approves task/dependency/reviewer-routing/governance directions only, not revised-text acceptance, final specialist contracts, actual stakeholder/human approval, ACK, evidence, merge or code/runtime permission.
+[File13 §5](PHASE3_TASK_ASSIGNMENT.md) is the selected 86-node/225-edge graph; task rows above record the same short-ID predecessors and provisional review class, while original contract and runtime conditions remain applicable. A/B/C/D/E map to P3A/P3B/P3C/P3D/P3E. No implicit reverse hard dependency from full integration; any discovered incompatible prerequisite requires recorded graph revision. E02A consumes D03C/B04C/C03A/E04B; E02B canonical projection after A04B; E02C isolated funded handoff before A05B, no full runtime prerequisite. E03A/E03B consume B04E and accepted Phase2 dependencies; E04C report after E03B/E04B with TV2 manifest/obligation and TV1 maintenance; E05B read projection not a second resolver. E02D consumes TV3 C03A shared wallet adapter; E06B actual acceptance after authorized A05D. TV5 reuse Simulator/V1 and no storage/oracle access, exact source/consumer ACK pending. One task/branch/PR from accepted main, one primary active implementation PR per owner; no code, branch or merge authorization. Specialist and actual evidence review pending.

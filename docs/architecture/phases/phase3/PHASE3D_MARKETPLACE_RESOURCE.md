@@ -276,22 +276,22 @@ Candidate paths only; no new files created outside design docs. Reuse accepted p
 
 | Task | Proposed branch | Dependencies and bounded result |
 |---|---|---|
-| P3D-01A | docs/p3d-01a-baseline-evidence | accepted P2 SHA/tree, scheduler/DB/Simulator/role closure; docs only |
-| P3D-01B | test/p3d-01b-scheduler-policy-integration | 01A, accepted #64/#76 or successors and DB contracts |
-| P3D-03A | feat/p3d-03a-exact-pricing-policy | D12/TV2/3 accepted exact integer contract, isolated pure tests |
-| P3D-04A | feat/p3d-04a-provider-readiness | IF11 and TV1/2/3 accepted projection/identity contract |
-| P3D-05A | feat/p3d-05a-reputation-read-model | TV2 accepted aggregate/correction contract |
-| P3D-02A | feat/p3d-02a-marketplace-catalog | 03A/04A/05A, TV2 bounded queries/cursor |
-| P3D-02B | feat/p3d-02b-versioned-listing-management | 03A, TV2 versioned Listing UoW/migration |
-| P3D-03B | feat/p3d-03b-quote-eligibility-policy | 03A/04A, TV2 snapshot/version contract; 02B before live integration |
-| P3D-03C | feat/p3d-03c-funded-quote-integration | 03B/02B, TV3/5 accepted quote/intent contracts; no live funding activation |
-| P3D-02C | feat/p3d-02c-marketplace-ui | 02A/B, TV1 shell and TV5 quote interface; E2E readiness needs 03C |
-| P3D-04B | feat/p3d-04b-provider-resource-ui | 02B/04A, TV1 shell |
-| P3D-04C | feat/p3d-04c-provider-dashboard | 04A/B/05A, IF10 TV2/5 role read models |
-| P3D-05B | feat/p3d-05b-public-network-overview | TV1/2 accepted aggregate read model and privacy review |
-| P3D-06A | test/p3d-06a-browser-acceptance | 02C/04B/C/05B and accepted integrated role flows |
-| P3D-06B | test/p3d-06b-funded-listing-races | 01B/02B/03C/04A and accepted TV2/1/5 admission/registry/runtime |
-| P3D-06C | test/p3d-06c-marketplace-performance-handoff | 06A/B, TV1 approved benchmark profile |
+| P3D-01A | docs/p3d-01a-baseline-evidence | accepted P2 SHA/tree, scheduler/DB/Simulator/role closure; docs only; File13 hard predecessors: none; review L0 |
+| P3D-01B | test/p3d-01b-scheduler-policy-integration | 01A, accepted #64/#76 or successors and DB contracts; File13 hard predecessors: D01A; review L1 |
+| P3D-03A | feat/p3d-03a-exact-pricing-policy | D12/TV2/3 accepted exact integer contract, isolated pure tests; File13 hard predecessors: C01A; review L1 |
+| P3D-04A | feat/p3d-04a-provider-readiness | IF11 and TV1/2/3 accepted projection/identity contract; File13 hard predecessors: A04A, C03A, B04A, C03B; review L2 |
+| P3D-05A | feat/p3d-05a-reputation-read-model | TV2 accepted aggregate/correction contract; File13 hard predecessors: B03A; review L1 |
+| P3D-02A | feat/p3d-02a-marketplace-catalog | 03A/04A/05A, TV2 bounded queries/cursor; File13 hard predecessors: D03A, D04A, D05A, B04C; review L1 |
+| P3D-02B | feat/p3d-02b-versioned-listing-management | 03A, TV2 versioned Listing UoW/migration; File13 hard predecessors: D03A, B04C; review L2 |
+| P3D-03B | feat/p3d-03b-quote-eligibility-policy | 03A/04A, TV2 snapshot/version contract; 02B before live integration; File13 hard predecessors: D03A, D04A, B04C; review L2 |
+| P3D-03C | feat/p3d-03c-funded-quote-integration | 03B/02B, TV3/5 accepted quote/intent contracts; no live funding activation; File13 hard predecessors: D03B, D02B, C02D, C03A; review L2 |
+| P3D-02C | feat/p3d-02c-marketplace-ui | 02A/B, TV1 shell and TV5 quote interface; E2E readiness needs 03C; File13 hard predecessors: D02A, D02B, A06B, D03C; review L1 |
+| P3D-04B | feat/p3d-04b-provider-resource-ui | 02B/04A, TV1 shell; File13 hard predecessors: D02B, D04A, A06B; review L1 |
+| P3D-04C | feat/p3d-04c-provider-dashboard | 04A/B/05A, IF10 TV2/5 role read models; File13 hard predecessors: D04B, D05A, E03A, A04B; review L1 |
+| P3D-05B | feat/p3d-05b-public-network-overview | TV1/2 accepted aggregate read model and privacy review; File13 hard predecessors: A06B, D04A, D05A, B04B; review L2 |
+| P3D-06A | test/p3d-06a-browser-acceptance | 02C/04B/C/05B and accepted integrated role flows; File13 hard predecessors: D02C, D04C, D05B, A05D, E02D; review L1 |
+| P3D-06B | test/p3d-06b-funded-listing-races | 01B/02B/03C/04A and accepted TV2/1/5 admission/registry/runtime; File13 hard predecessors: D01B, D02B, D03C, D04A, A05D, E02C; review L1* |
+| P3D-06C | test/p3d-06c-marketplace-performance-handoff | 06A/B, TV1 approved benchmark profile; File13 hard predecessors: D06A, D06B; review L1 |
 
 Dependency order, not suffix order. Clarification: price/eligibility pure contracts and SQL persistence can test independently using accepted typed ports; TV4 not blocked on TV3 deployment just to test policy, TV2 not blocked on TV4 UI. Do not require final integrated acceptance to build independent ports (avoid circular dependency). No live funded quote/admit/registry activation until related complete escrow exits, versioned DB writer/cutover and TV1 runtime gates. Role and unit/negative/race tests test-first per slice, 06A/B/C consolidated proof not first tests. One task/branch/PR from accepted main after explicit gate, independent review and all affected source/consumer ACK; File13 finalizes task plan. No branch created or code authorized here.
 
@@ -332,3 +332,7 @@ TV4 price/Listing/Provider readiness feeds TV5 stable Intent/quote, optional imm
 ## UI Design alignment
 TV1 accepted Phase 3E v0.2 and selected UI-D01..12 option A on 2026-12-02 (Asia/Bangkok) at PR #95 @ `a9bb4a47c968555219577268f131a7c465d8d79a`. See [UI Design v0.2](PHASE3_UI_DESIGN.md). This approves visual, UX, frontend architecture and ownership directions, not revised-text acceptance, actual asset/font/dependency licenses, visual reference capture, accessibility conformance, exact API/DTO, release sizing, stakeholder/independent human approval, cross-owner ACK, code, runtime activation or merge.
 TV4 consumes TV1 dark-first shared primitives/role shell, owns backend-filtered GPU cards/detail, unallocated capacity not immediate run, exact FXTC, ACTIVE/PAUSED vs canonical financial readiness and separate signer warning, optimistic Listing forms and Provider console/assigned views/reputation. Public /network sanitized aggregate only, no geographic or actual GPU claims; history role components shared with TV5. 5s catalog/provider/15s network calibration, no RPC per refresh. P3D-02C/04B/04C/05B/06A existing tasks, route/DTO/visual/owner ACK and actual tests pending.
+
+## Task Assignment alignment — canonical task ordering
+TV1 accepted UI Design v0.2 and selected TA-D01..12 option A on 2026-12-02 (Asia/Bangkok) at PR #95 @ `4620145cf0df4a4be26e554071499d303f416a38`. See [Task Assignment v0.3](PHASE3_TASK_ASSIGNMENT.md). This approves task/dependency/reviewer-routing/governance directions only, not revised-text acceptance, final specialist contracts, actual stakeholder/human approval, ACK, evidence, merge or code/runtime permission.
+[File13 §5](PHASE3_TASK_ASSIGNMENT.md) is the selected 86-node/225-edge graph; task rows above record the same short-ID predecessors and provisional review class, while original contract and runtime conditions remain applicable. A/B/C/D/E map to P3A/P3B/P3C/P3D/P3E. No implicit reverse hard dependency from full integration; any discovered incompatible prerequisite requires recorded graph revision. D03A pure pricing before B04C; D02B versioned management and D03B eligibility consume accepted B04C, D03C pricing/eligibility port before E02A Intent orchestration. D04A uses A04A/C03A/B04A/C03B, no financial activation before reorg/freshness gates. TV4 UI consumes A06B and shared C03A adapter, E03A role-safe job views for D04C, no duplicate wallet/signer/SQL. D06A/B integrated after A05D, D06C handoff A07C; no duplicate release benchmark. One task/branch/PR from accepted main, one primary active implementation PR per owner; no code, branch or merge authorization. Specialist and actual evidence review pending.
