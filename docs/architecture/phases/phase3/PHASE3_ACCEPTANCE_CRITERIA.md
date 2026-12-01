@@ -131,3 +131,15 @@ TV1 accepted Phase 3C v0.2 and selected P3D-D01..10 option A on 2026-12-01 at PR
 | P3D-ACC-05 | role-scoped assigned Jobs/payout, lifetime reputation correction and N/A, sanitized DB aggregate with stale/unknown, bounded visible-tab polling/no RPC |
 | P3D-ACC-06 | browser E2E/accessibility/version conflicts, real DB barrier races and workload/sizing evidence; original PERF-736-V1 retained, funded request-to-QUEUED p95 and separate full path/finality |
 The integration path above corrects earlier sequential anchor/dispute wording without changing selected D12/RM-D07. Calibration polling 5s/15s and rotating scan work/pool budgets not release guarantees. Exact IDs/fixtures/ACK pending.
+
+## Phase 3E selection alignment — candidate proof (NOT_RUN)
+TV1 accepted Phase 3D v0.2 and selected P3E-D01..12 option A on 2026-12-01 at PR #95 @ `27d0d218ac30fc056efaa179cd087b2d7fb17c53`. See [Phase 3E v0.2](PHASE3E_JOBS_WORKER.md). This approves Client workflow, execution reuse, durable decisions, storage/report/proof/dispute and API/task directions including calibration candidates, not final DTO/DDL/SQL/encoding/retention/access policy, implementation evidence, stakeholder or independent human approval, cross-owner ACK, code, runtime activation or merge.
+| Subcase | Required proof |
+|---|---|
+| P3E-ACC-01 | accepted Phase2 dependencies incl #59/#60/#73 or successors; exact deterministic/V1, cache/handle/callback ownership, actual Backend/Manager/DB, on-time Inbox before fallback after restart |
+| P3E-ACC-02 | stable scoped intent replay incl attachment, abandon/admit mutually exclusive, offline worker, fixed deadlines, late signed fund/bind, original payer reclaim, unknown commit/reorg restore, no legacy bypass/duplicate Job/refund |
+| P3E-ACC-03 | QUEUED-only cancel/repeat409 and allocate race; exact V1 accepted finalization/release/rep/anchor obligation, owner retained proof and independent confirmation orders |
+| P3E-ACC-04 | one optional immutable TEMP_JOB attachment prepared/pinned before usable quote; copy/delete/quota races, report distinct digest and bounded durable recovery without GPU hold/state change, authorized export/hold/expiry/restore |
+| P3E-ACC-05 | unique half-open 7d and reason validation, scoped comparison, effective correction once, no forced dispute, OPEN hold at day23, early resolved vs cutoff and independent settlement |
+| P3E-ACC-06 | complete role browser E2E, authoritative stage/no fake progress, stale/offline/wrong chain/expired/legacy, storage/proof/history privacy, polling and benchmark handoff |
+Extend integrated path with optional prepared immutable input/pin before usable quote, explicit abandon/late-funding branch, independent synthetic report pending/available/unavailable after accepted terminal. Report not V1 digest preimage, no report for unaccepted/cancelled/fallback; report availability never gates terminal/release/dispute/anchor/settlement. Reuse accepted P2 baseline and separate authorized runtime. Existing acceptance groups and 736 profiles unchanged; exact tests/fixtures/ACK pending.

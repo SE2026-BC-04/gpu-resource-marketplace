@@ -1,56 +1,297 @@
-# Phase 3E — Job Experience, Simulation and Disputes
+# Foxism Phase 3E — Client Jobs, Simulation, Evidence and Storage
 
-**Version:** v0.1 / 2026-12-01  
-**Owner proposed:** TV5  
-**Status:** DRAFT / PROPOSED_FOR_OWNER_REVIEW / CODE_HOLD  
-**Evidence:** design only; all new tests NOT_RUN.  
-**Baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).
+**Version:** v0.2 / 2026-12-01  
+**Owner:** TV5 — Jobs & Worker Simulator  
+**Status:** DRAFT / TV1_P3E_DIRECTIONS_APPROVED / REVISED_P3E_REVIEW_PENDING / CODE_HOLD / DO_NOT_MERGE  
+**Evidence:** design only; all new API, contract, PostgreSQL race, storage, browser, chain and integrated benchmark tests NOT_RUN.  
+**Accepted design baseline (unchanged):** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).  
+**Reviewed proposal:** PR #95 @ `27d0d218ac30fc056efaa179cd087b2d7fb17c53`, 2026-12-01. TV1 explicitly accepted Phase3D v0.2 and selected P3E-D01..12 all A; no additional requirements. Revised v0.2 awaits confirmation. No independent approval inferred.
 
-## Goal
-Reuse accepted Phase 2 Simulator-local stack and Stage A only after gates; no redesign of cache, dispatch or callback semantics. Job submission funded by approved chain escrow, client full lifecycle and dispute UI, private artifact delivery. All GPU execution remains deterministic simulation. Worker signed claim != ground truth; verification and finalization remain authoritative Manager/TV3/TV2 path.
+## 1. Goal, authority and decision ledger
+Complete Client journey: choose a simulated GPU Listing, optionally prepare a private input artifact, link wallet and obtain immutable funded quote, escrow fund/bind, exactly one committed Job or durable no-Job decision, FIFO execution, verified evidence, independent ResultAnchor/settlement, scoped dispute, private report and dual storage, truthful history and role-scoped UI. Preserve Phase1/2 Jobs, cancellation, Simulator wire, V1 signed receipt, retry/deadline, reputation and retention. No actual GPU rental/workload, execution of attachments, real payment, chain-controlled capacity, storage access in Simulator, new execution state machine, manual finalization/arbitration or expanded oracle access.
+TV5 owns Job application workflow, intent/quote/attachment handoffs, execution integration policy, Client/read UI and Simulator-local implementation under separate gates. TV1 owns Admission Worker, Manager loops, Gateway, Adjudicator/Maintenance orchestration and shell; TV2 SQL/UoW, grants, locks, artifact lifecycle, settlement/retention; TV3 wallet/crypto/ABI/authorized comparison; TV4 commercial policy/FIFO. Reuse shared ports; never create second transaction engine, signer, scheduler, storage repository or chain client.
+See [Master](PHASE3_MASTER_ARCHITECTURE.md), [Register](PHASE3_DECISION_REGISTER.md), [Interfaces](PHASE3_INTERFACE_CONTRACTS.md), [Phase3A](PHASE3A_SYSTEM_INTEGRATION.md), [Phase3B](PHASE3B_DATABASE_STORAGE.md), [Phase3C](PHASE3C_SECURITY_BLOCKCHAIN.md), [Phase3D](PHASE3D_MARKETPLACE_RESOURCE.md), [Phase2E](../phase2/Phase_2E_v1.8.md), [API](../../../design/api-contract.md), [DB](../../../design/database-design.md), [ADR-004](../../decisions/ADR-004-signed-result.md), [ADR-005](../../decisions/ADR-005-retry-timeout-internal-auth.md), [ADR-006](../../decisions/ADR-006-dispute-retention.md), [Phase2 L2 sync](../../decisions/DEC-P2-L2-SOURCE-SYNC-01.md). Existing normative sources remain unchanged until approved CR-D04 synchronization.
 
-## Packages
-| ID | Scope |
+| ID | Selected A | Remaining review |
+|---|---|---|
+| P3E-D01 | Reuse accepted #54/#55/#57/#58/#59/#60/#73 or successors; real Backend/Manager/PostgreSQL closure before funded runtime, no Simulator redesign | exact accepted dependency tree, ACK and evidence |
+| P3E-D02 | PENDING/ADMITTED/ABORTED_NO_JOB durable logical decisions; funding/progress separate projections; stable request key and payload fingerprint | physical schema/atomicity/replay retention |
+| P3E-D03 | authenticated abandon before admission, serialize with admit; late funding and safe reclaim/refund; not Job cancel | exact command/idempotency and race proof |
+| P3E-D04 | keep TX-CANCEL QUEUED-only and repeated cancel 409; versioned async admission; 202 not QUEUED; reconcile unknown commit | atomic refund handoff and API proof |
+| P3E-D05 | at most one optional immutable TEMP_JOB attachment per Intent; prepare/pin before usable quote, durable-to-temp snapshot, exact demo-v1 | lifecycle/ownership/quota and pin proof |
+| P3E-D06 | bounded synthetic JSON report from accepted evidence/permitted metadata, separate integrity digest; durable post-terminal preparation, no GPU hold or Job change on storage failure | exact report allowlist/size/retry/obligation design |
+| P3E-D07 | explicit owner-authorized input and permitted synthetic report copy; no auto-copy raw receipt/oracle/dispute evidence; quota/hold/delete guards | export classification/D15 privacy |
+| P3E-D08 | atomic mandatory anchor obligation IF06; owner-authorized retained proof package, independent anchorId, no public salt/raw evidence | exact proof DTO/access/TTL and commitment vectors |
+| P3E-D09 | unique 7d filing, reason max1000 characters candidate, scoped automatic adjudication/effective classification/OPEN hold; early resolution and TX name normative delta | trusted-time/role/decision/race and normative sync |
+| P3E-D10 | authoritative stage-based progress; 2s active Intent/Job detail, 5s dashboard/list calibration, no fake execution percent/WebSocket | measured refresh/load and DTOs |
+| P3E-D11 | versioned Intent/Job/Dispute/Storage/History contracts, shared UoW, role-scoped SQL, v1 compatibility/cutover fence, no expired/foreign existence leaks | exact routes, DTOs and compatibility/error tests |
+| P3E-D12 | six packages, 18 proposed task PRs in dependency order; test-first, source/consumer ACK; integrated acceptance after runtime gate | File13 assignment and gate proof |
+
+## 2. Accepted execution dependency closure
+Observed read-only main@8bb64a23a8cbc5a9dd26d3d4c75d9c28a7e64db5 (tree 5b6b2da9e5eadff54c8402c43293abf5e970e00c), distinct from accepted design base; status rechecked 2026-12-01. Existing backend jobs/{router,service,submit,cancel,ports,projections,reference}.py, frontend ui/jobs/JobsPage.tsx and SessionJobsPage.tsx; Simulator deterministic/signed_v1/attempt_cache/dispatch modules.
+| PR | Observed state / HEAD | Scope |
+|---|---|---|
+| #32/#33/#34/#40 | MERGED | Jobs frontend, QUEUED cancel and PostgreSQL harness/adapter |
+| #50 | MERGED | Phase2E design, not runtime closure |
+| #54 | MERGED @ 4f5515396d0350c333b385d45fb22adae24fe566 | deterministic demo-v1-public1 |
+| #55 | MERGED @ d4a734e191f4bc629c8dac23520bc90a6557b143 | JCS/Ed25519 V1 |
+| #57 | MERGED @ f918e1902dc3043dfb43d9c25979066257df9607 | bounded concurrent Attempt cache |
+| #58 | MERGED @ 03ed13fd6b0afba4dc87b24a1e8e113aeeb9a445 | internal dispatch |
+| #59 | OPEN/Draft @ 065518fcd023677bd556369a02aa7e06d3eae459 | callback transport, not live mounting |
+| #60 | OPEN/Draft @ 6eb520d8dd2b9a3d9fb5b9bf8246f7919d42ada4 | dispatch/cache; base still feat/p2e-07-dispatch |
+| #73 | OPEN/Draft @ cbe12f1ab441d9c8240bc7eb2d604e543e14a5c7 | Stage A test-only composition, stacked on #60 |
+| #72 | OPEN/Draft @ fb58642c9db16b0498956f808effb371e96d3459 | TV3 independent V1 verifier dependency |
+P3E-01A rechecks accepted successors/merge tree and source versions, resolves #60/#73 dependency compatibility after #58 merge, reconciles canonical parser, registration-handle ownership, callback ownership and cancellation lifecycle. Existing stacked branches are historical, not permission to stack Phase3 tasks. Record exact CI/head/tree, real PostgreSQL grants/lock/ingress/finalize and Manager/Simulator full-path test evidence; source/consumer ACK and independent reviews. PR #73 test-only evidence or earlier-head CI is NOT proof of production startup, real callback/Backend/Manager/PostgreSQL or new Phase3 runtime. Preserve simulator-local boundaries and approved Stage A gate; no new activation, no reinterpretation of CI-only as code grant. Full accepted Phase2 closure required before funded runtime, isolated Phase3 task tests only after their own gate.
+
+## 3. Architecture, independent decisions and time authorities
+```mermaid
+flowchart TD
+ C[Authenticated Client and optional attachment] --> Q[Immutable Quote and Intent]
+ Q --> S[TV3 signed EIP712 terms]
+ S --> F[Client approve and fund]
+ F --> B[TV1 canonical fund and bind]
+ B --> A{Atomic DB admission}
+ A -->|Admit| J[QUEUED]
+ A -->|Definitive no Job| X[ABORTED_NO_JOB and safe refund recovery]
+ A -->|Unknown or transient| R[Pending reconciliation]
+ J -->|Cancel wins| K[CANCELLED and refund handoff]
+ J -->|Allocate wins| M[RUNNING and frozen dispatch]
+ M --> W[Simulator signed V1 callback]
+ W --> V[Verified context or deadline fallback]
+ V --> T[Atomic terminal and GPU release]
+ T --> H[Eligible Anchor obligation]
+ T --> D[Dispute and settlement eligibility]
+ T --> O[Eligible synthetic report preparation]
+```
+Logical call flow; not extra HTTP processes. Financial authority is configured chain and canonical projection, admission/execution/capacity/effective outcome are committed DB authority. JWT authentication/ownership for Client requests; trusted DB time after required locks for admission, ingress, terminal, dispute and retention; chain block.timestamp for fund/bind/reclaim. Browser time/countdown display only. No RPC, storage transfer or remote signing under domain locks. Preserve Phase3B reviewed Global Lock Order (operation-specific Worker advisory before Listing where required, Listing before Job; new intent/storage/financial edges reviewed by TV2), READ COMMITTED/UoW, no independent repository commits or shared Session. Unknown commit reconcile durable IDs before retry; deep reorg quarantines affected financial actions, never rolls back Job terminal/release.
+
+## 4. Quote, Intent, funded admission and abandon
+IF01/02/04/09/11: TV5 authenticated Client validates listingId, positive integer gpu_count/duration_seconds (existing int32 bounds, count <= total capacity not free), optional owner-authorized attachment; TV4 exact price/eligibility, TV2 immutable snapshot and identity, TV3 typed quote signing outside locks with fenced usable publish. Request candidate:
+```json
+{"listing_id":"listing-uuid","gpu_count":2,"duration_seconds":60,"attachment_object_id":null}
+```
+At most one optional immutable TEMP_JOB attachment (Section 8). Idempotency-Key scoped to authenticated Client and operation; existing proposed printable ASCII 8..128 header bounds to review for v2. Normalize request including attachment content identity/version (server-resolved, not caller proof) and stable request fingerprint; one logical Intent/quote/escrow, same key/same request returns existing retained authorized projection, changed payload 409. Reconcile unknown outcome before retry. Identical retry must not prepare/copy extra objects or reserve extra quota, issue another quote/escrow or assign new deadline. Durable minimal admission/abort and non-reuse markers survive Job detail purge per D15 exact approved horizon. If authorized identity mapping is expired, do not fabricate Job/history or create again from consumed escrow. Never accept caller-supplied payer/payee, price/amount, funded flag, chain verification, oracle or state fields.
+
+Snapshot includes listing/price versions, exact positive integer FXTC base units price*count*duration within configured cap and uint256, owner/Provider ref/version, both wallet binding versions, immutable terms, chain/escrow/token/registry/deployment versions and escrowId, chain expiry and fixed DB deadline. EIP712 schema from Phase3C unchanged. No GPU reserve, Job or enqueue_seq before admission. Chain expiry 30min and fixed DB deadline 60min from intent issuance candidates; no resetting on retry/quote sign or finality; exact clock derivation/release values pending. Usable quote only after attachment ready/pinned and sign CAS recheck, before deadline. Client signs exact necessary token approval and fund itself, test gas separate. UI can supply transaction hash as observation hint only, never authority. TV1 verifies finalized deposit, authorized bind before chain expiry, finalized BOUND against manifest/generation and freshness (explicit Anvil test policy vs Sepolia finalized). No new bind action intentionally issued for already abandoned/aborted intent, subject to in-flight transaction race; revoke off-chain usability and track chain through expiry/reconciliation, no instant revocation claim.
+
+| Durable logical Intent state | Meaning |
 |---|---|
-| P3E-01 | Phase 2 execution closure and E2E regression (confirm #59/#60/#73 status at gate) |
-| P3E-02 | Quote/funding/intent UI and idempotent admission integration |
-| P3E-03 | Job list/details, progress projection, terminal output and cancellation |
-| P3E-04 | Storage upload/manifest/download, quota and temp/durable distinction |
-| P3E-05 | Dispute filing/status/evidence view, correction and escrow status |
-| P3E-06 | Client dashboard, history, transaction links, browser E2E |
+| PENDING | no committed admit/abort decision yet |
+| ADMITTED | unique consumed funded escrow and durable admitted marker/Job mapping; persists as decision even if retained Job purged |
+| ABORTED_NO_JOB | durable mutually exclusive no-Job decision; not proof of refund or of no deposit |
+Only PENDING -> ADMITTED or ABORTED_NO_JOB, never reopen or reuse escrow. Awaiting signature/fund/bind/finality, stale, quarantine, refund pending/finalized are independent derived projections, not additional Job states. Physical column/enum and exact reason/status set pending TV2/5. Admission Worker processes durable authorized intents even if Client offline/JWT expired; recheck current account/role/binding/ownership from DB, never store/replay expired JWT.
 
-## Lifecycle
-Before job: wallet binding, quote, fund, bind, confirm, admission; browser retries reuse stable intent. Pending funding is NOT QUEUED and does not occupy capacity. After job: unchanged QUEUED -> RUNNING -> COMPLETED/FAILED, QUEUED -> CANCELLED only; no invented execution states. Separate progress stages for chain and result anchoring. On wrong network, wallet rejection, expired quote, listing paused, rejected admission, RPC failure and reorg show truthful pending/error/refund state. No wait in submission HTTP for simulator or chain confirmations; use asynchronous intent status. Existing TX-SUBMIT job creation/reference atomic. Job cancellation race only DB winner; refund only after committed CANCELLED. No refund while RUNNING; no UI action that manually forces terminal.
+Funded TX-SUBMIT locked recheck: current release cutover, unique pending intent, finalized canonical BOUND/projection generation/freshness, exact escrow terms/consumption, Listing ACTIVE and current commercial/price/total capacity, current verified Client/Provider wallet and canonical Provider version, immutable attachment owner/version/pin (if supplied), trusted DB time strictly before persisted admission deadline. No new Ed25519 financial admission gate; Phase2 allocation gate separate. Commit one QUEUED Job, protected simulation reference, enqueue_seq under Listing lock, escrow consumption/admission mapping and attachment association/pin transfer together; or durable ABORTED_NO_JOB and applicable refund/reconciliation obligation. Retry ADMITTED returns existing decision, never second Job. Late finalization of timely bind can admit only before fixed DB deadline and all checks still valid. Actual commercial/price/binding/Provider change invalidates old quote (allocation/release/no-op not version bumps). Transient unavailability may remain PENDING until deadline; definitive invalidity/deadline permits durable abort after resolving unknown outcome. Do not auto-reprice or extend expiry.
 
-Simulator receives only approved dispatch fields, never protected oracle or user private wallet. Generated output is synthetic; upload only supported opaque synthetic data, no real code execution. V1 receipt bytes unchanged; do not append storage or blockchain fields without versioned CR. Artifact integrity manifest must not be represented as part of V1 unless actual existing result_digest binding proven; expose separate verified scope. Job detail displays result signature status, chain commitment status, failure taxonomy and timestamps; chain lag does not alter terminal status. If no accepted receipt, dispute not eligible. 
-Dispute form only owner/eligible job within 7d, backend decides trusted time; display deadline and read-only OPEN/RESOLVED decision, no client chosen oracle outcome. Keep original receipt visible while retained; after upheld dispute show effective reputation/outcome separately. Do not disclose hidden reference or arbitrary raw evidence. Settlement awaits decision/cutoff, independent of GPU capacity. Expired history UI clearly reports retention and permanent chain link policy.
+Authenticated abandon command (candidate POST /api/v2/job-intents/{id}/abandon), owner CLIENT only, reason server-derived and optional command identity scoped; serialize with admission and signature publication through same intent fence/UoW. PENDING with no admission proven -> ABORTED_NO_JOB + durable finance reconciliation and attachment cleanup eligibility handoff; ADMITTED -> conflict/read authorized Job, use normal Job cancel if QUEUED; already ABORTED -> return same decision (candidate idempotent read response, not second effect). Unknown commit or unresolved admission is reconciled, never optimistic abort success. Late signed funding and in-flight bind monitored; no blind refund, no Job from aborted intent. Browser logout/closing tab alone is not abandon. Exact authorization, body/status/command replay semantics and lock graph pending.
 
-Dependencies TV1/2/3/4 IF02/04/06/07/08/09/10; R03/R04/R05/R06/R09/B02/B06/S01/U01. Exact Phase 2 dependencies and callback compatibility must be rechecked at coding gate. All NOT_RUN.
+## 5. Execution, escrow, cancel and refund
+```mermaid
+stateDiagram-v2
+ [*] --> QUEUED
+ QUEUED --> RUNNING: atomic allocation
+ QUEUED --> CANCELLED: owner cancel wins
+ RUNNING --> COMPLETED: accepted SUCCESS
+ RUNNING --> FAILED: accepted failure or authorized fallback
+```
+Keep these five jobs.status states. Pending Intent is not a Job. No new FUNDING/REFUNDING/ANCHORING/DISPUTED/UPLOADING state. QUEUED has no GPU allocation; RUNNING holds allocation; terminal release once. Original receipt and terminal Job status/timestamps unchanged by dispute; show effective outcome separately. Escrow NONE -> FUNDED -> BOUND -> PAID or REFUNDED; FUNDED -> REFUNDED only via expired-unbound reclaim, no automatic BOUND timeout exit; preserve Phase3C exact role/state/amount/recipient guards. BOUND not ADMITTED. Legacy jobs no retrocharge/fake escrow/mandatory anchor.
 
-## Requirements alignment
-TV1 selected RM-D01..07 (all A) on 2026-12-01 at PR #95 @ `cf804c13277dc843ed6fa0ee5db67559c7e1e221`; see [Requirements Matrix](PHASE3_REQUIREMENTS_MATRIX.md) v0.3. These are requirement-level decisions; specialist contracts, exact parameters, stakeholder acceptance, normative synchronization, ACKs, human reviews and separate coding/merge gates remain pending.
-Client UI exposes eligible test-credit faucet/test gas preparation, validated quote and confirmed Provider/funding admission. Input attachment is owner-authorized opaque artifact metadata only; exact internal simulation_input remains {workload_profile: demo-v1}; no arbitrary compute, no execution of uploaded file, no fake signed digest binding. Separate authoritative progress, verified receipt, anchor, dispute and settlement states; anchor retry independent of settlement, legacy exception; no chain delay changes execution state. Transaction history/explorer role-scoped and truthful. Cutover/retry and no-retrocharge scenarios mandatory; exact DTO/API pending.
+| Condition | Authorized financial policy |
+|---|---|
+| No fund and proven abort | no token transfer; reconcile through signed-quote/late-funding horizon |
+| FUNDED unbound | original payer reclaim at/after chain expiry under contract, no bind after expiry |
+| BOUND and proven durable no-Job abort | authorized full refund via immutable decision and outbox |
+| QUEUED cancel commits | CANCELLED + durable eligible refund handoff |
+| RUNNING | no user cancel or user-triggered refund |
+| Terminal without eligible accepted receipt | eligible full refund via authorized terminal/fallback decision |
+| Eligible accepted verified receipt (SUCCESS or failure) | effective SUCCESS full payout; effective fault full refund only after D12 eligibility |
+| OPEN dispute / unsafe finance / reorg / ambiguous outcome | hold affected transfer and reconcile, not terminal/release |
+Fixed original payer/payee/amount, no arbitrary recipient, partial/prorata, fee or retrocharge. Exact durable handoff for cancel: same TX-CANCEL records refund obligation or durable decision work (then serialized TX-SETTLEMENT-DECISION creates immutable decision+outbox atomically), no losable gap and no network I/O. Preserve v1 owner-only, no-body cancel and same v2 business semantics: Listing-before-Job lock, check current QUEUED/owner, one winner vs allocation, no receipt/allocation/reputation from cancel; return 200 committed CANCELLED not refund confirmation. Repeat CANCELLED/RUNNING/COMPLETED/FAILED -> 409 JOB_NOT_CANCELLABLE and zero new mutations, UI read after unknown response. No refund just because timeout, missing restored Job row, raw rejected receipt or client-provided transaction flag. Resolve unknown commit and reorg via durable identity/canonical proof before deciding; after ADMITTED no no-Job refund even after purge. Recovery can continue offline; unbound original payer wallet reclaim is user action, not a promise of operator-controlled transfer.
 
-## Technical alignment
-TV1 accepted Requirements Matrix v0.3 and selected P3-D01..D18 option A, including product display name **Foxism**, on 2026-12-01 at PR #95 @ `fa751de84a965b93e633969e0039fa174b854225`. See Decision Register v0.6. This records selected architecture directions, not acceptance of revised specialist contracts, current diff, independent stakeholder/human review, implementation or merge. Inferix remains a reference only.
-D06 funded saga with confirmed bound escrow, D16 canonical finalized Sepolia state and explicit local policy; no legacy bypass. JWT + EOA, exact integer quote, D12 full payout/refund subject to dispute eligibility; independent anchor and settlement, no retrocharge/mandatory legacy anchor. SeaweedFS via S3 adapter after compatibility gate; opaque files, exact demo-v1 unchanged. Foxism Client UI and truthful independent states. Exact input/manifest/DTO/ABI/locks pending.
+## 6. Simulator, dispatch, callback, finalization and deadlines
+Keep exact demo-v1 input and algorithm demo-v1-public1, SHA-256/JCS public deterministic derivation, nine-field synthetic output, buckets 80/10/10 (SUCCESS/WORKER_FAULT/JOB_FAULT), work_units 0..999999, normative vectors V1-V4. No real GPU, code execution or new workload profile. Publicly reproducible reference is not secret anti-cheat, actual compute proof or fraud detection. TX-SUBMIT persists protected reference; no Simulator DB/storage credential, wallet secret, chain signer or oracle access.
+POST /internal/v1/executions exact 10 keys: outbox_event_id,job_id,attempt_id,worker_id,listing_id,gpu_count,duration_seconds,simulation_input,finish_due_at,hard_deadline_at; simulation_input exactly {"workload_profile":"demo-v1"}. No extra attachment/escrow/price/wallet/seed/oracle or user-provided workload field. Auth uses MANAGER_DISPATCH_TOKEN, not JWT or callback token. Preserve accepted dispatch validation/body/auth/error and bounded admission; HTTP202 means accepted Attempt, not execution success. D-16 Option B retained-cache identical fingerprint dedup, altered same ID ->409 EXECUTION_CONFLICT while retained; after cache loss/cold restart deterministic rerun possible, no persistent Simulator store or claim of historical conflict detection. Manager sends only frozen ten-key Outbox payload, stable logical attempt/event/deadline, no second allocation/attempt. #60 Option A FAILED_NO_RECEIPT case retains IN_FLIGHT/owned capacity and emits invariant diagnostic; do not falsely complete or release permit on uncertain producer ownership. Preserve registration-handle/permit/callback ownership, bounded drain and fencing from accepted successors; no new execution recovery policy authorized. Distinguish local producer capacity from PostgreSQL GPU allocation (deadline fallback unaffected).
 
-## Interface alignment
-TV1 accepted Decision Register v0.6 and selected IF-D01..09 option A on 2026-12-01 at PR #95 @ `d53e058e33b1a29ad5793ddbab33bcb503fb31fe`. See [Interface Contracts v0.2](PHASE3_INTERFACE_CONTRACTS.md). This is interface-direction approval, not acceptance of revised DTO/ABI/DDL/lock details, current diff, stakeholder or independent human approval, ACK, code or merge.
-TV5 separate versioned Quote/Intent + funded admission; no old create bypass. Stable request/intent/escrow IDs, immutable signed terms; fixed DB admission deadline separate from chain expiry; timely bind finalized late may admit if all checks hold before DB deadline. Rebind invalidates unadmitted quote, safe reconciliation/refund; never redirect admitted funds. Preserve TX-SUBMIT/ALLOCATE/CANCEL and V1; accepted receipt and anchor obligation atomic; TX-OPEN-DISPUTE baseline name; settlement independent. Stage/immutable object attachment only, demo-v1 exact. Truthful 202 pending vs 201 committed, distinct status/expiry and replay. Exact route/DTO/status mapping pending.
+| ADR-005 boundary | Value |
+|---|---|
+| finish_due_at | trusted started_at + requested duration_seconds |
+| first missing receipt probe | finish_due_at + 10s |
+| hard_deadline_at | finish_due_at + 120s |
+| callback retry | same receipt bytes/ID, backoff 2/4/8/16/30... bounded by deadline hint |
+| on-time Inbox candidate | DB received_at < hard_deadline_at after Job lock |
+No retry extends trusted deadline; at equality late. PAUSED stops new allocation, not approved same RUNNING attempt repair. Manager prioritizes committed unprocessed on-time Inbox evidence before fallback, including restart after deadline. No valid candidate after processing -> FAILED/SYSTEM_FAULT once, release and no Worker penalty. Rejected/malformed/late raw receipt alone not terminal/refund.
 
-## Phase 3A alignment
-TV1 accepted Interface Contracts v0.2 and selected P3A-D01..08 option A on 2026-12-01 at PR #95 @ `319af509e091e655a1e1dcc4710d65fe5c22fe5d`. See [Phase 3A v0.2](PHASE3A_SYSTEM_INTEGRATION.md). These are topology/architecture and calibration-plan decisions, not acceptance of revised text, final production parameters, independent stakeholder/human approval, cross-owner ACK, code, runtime activation or merge.
-Admission Worker continues authorized durable intent when Client offline, rechecks account/role/ownership/binding without storing/replaying JWT; exact TX-SUBMIT/abort and idempotent unknown outcome TV2/5. Chain expiry 30min/DB deadline 60min calibration, timely bind late finality permitted before fixed DB deadline only, safe abort/refund. Manager/Simulator three existing loops/deadlines, V1 and demo-v1 unchanged; RPC/storage outage not global execution blocker. Maintenance prepares anchor from accepted evidence via scoped capability, independent settlement; no oracle or signer access. Pending #59/#60/#73 and other P2 dependencies require accepted evidence, not open PR baseline. TV5 UI uses independent pending/finalized/freshness projections.
+POST /internal/v1/results/callback uses separate SIMULATOR_CALLBACK_TOKEN; strict original raw V1 envelope, D-01 Option C retains raw and SHA-256 plus trusted context duplicate probe, same result_id conflicting digest/context ->409 RESULT_ID_COLLISION; exact retry ->202 DUPLICATE, first committed ingress ->202 STORED. A 202 only confirms Inbox commit, not verified/finalized. Regenerated receipt after cache loss may have new UUIDv4 result_id; retry of one receipt must retain exact raw bytes/ID. Signature Ed25519 canonical RFC8785 JCS and ADR-004 prefix, raw 64 bytes canonical base64url-no-padding, strict V1 11 signed fields: schema_version,result_id,job_id,attempt_id,worker_id,listing_id,outcome,failure_reason,result_digest,finished_at,key_id. SUCCESS/null or FAILED/WORKER_FAULT or FAILED/JOB_FAULT; SYSTEM_FAULT Manager-owned only. No new storage/chain fields or parser fork. G1 key proof, approved Worker key rotation and two-active-key quiesce unchanged. TV3 pure typed V-OUT verify outside locks; TV1 Manager orchestration; TV2 TX-FINALIZE locked recheck current RUNNING/Attempt/Worker/Listing/key/evidence/time and uniqueness. TV5 policy/handoff only, callback never directly finalizes.
 
-## Phase 3B alignment
-TV1 accepted Phase 3A v0.2 and selected P3B-D01..10 option A on 2026-12-01 at PR #95 @ `5f4ac462ac81731bfa98a7b6eacedd3317b21a75`. See [Phase 3B v0.2](PHASE3B_DATABASE_STORAGE.md). This approves schema/transaction/storage directions and calibration plan, not final DDL, grants, lock proof, release quotas, retention exception approval by an independent stakeholder, current diff, human review, ACK, code, runtime or merge.
-TV5 uses durable Quote/Intent, consumed escrow and atomic funded cutover, no legacy bypass; preserve Listing-before-Job for submit/cancel/dispute/finalization and accepted receipt/anchor obligation same commit. Explicit durable-to-temp immutable snapshot/copy before attachment admission, separate quota, live intent/job pin and guarded hold/delete; no file execution, demo-v1 unchanged, no storage outage blocks GPU release. Show actual pending/refund/expired/deletion status, no claim purged object or missing restore row proves no admission. Exact DTO/transaction/attachment and D15 field proof pending.
+| Verified/terminal condition | Job | Lifetime reputation | Mandatory funded anchor |
+|---|---|---|---|
+| accepted SUCCESS | COMPLETED | successful +1 | yes |
+| accepted WORKER_FAULT | FAILED | worker_fault +1 | yes |
+| accepted JOB_FAULT | FAILED | neither | yes |
+| rejected raw candidate | no terminal from candidate | neither | no |
+| authorized deadline fallback | FAILED/SYSTEM_FAULT | neither | no |
+| QUEUED cancel | CANCELLED | neither | no |
+TX-FINALIZE commits accepted immutable receipt, terminal, GPU release and applicable reputation contribution/aggregate once, plus required durable anchor obligation for eligible funded accepted evidence and durable synthetic report preparation descriptor as applicable. Report obligation must be lightweight/local, no synchronous report creation/quota reservation or remote I/O prerequisite; TV2 to prove exact atomic durable work/materialization using reviewed schema/ports without lost task (alternative existing durable terminal scan only if equivalent proof and approval). Chain/storage availability or quota failure must not cause rejection of otherwise valid terminal business effects, hold GPU or convert success to failure; ordinary DB rollback/reconciliation still applies. No silent drop of anchor obligation. Storage and chain retries isolated from Manager progress.
 
-## Phase 3C alignment
-TV1 accepted Phase 3B v0.2 and selected P3C-D01..12 option A on 2026-12-01 at PR #95 @ `5661791f518fa48a6e3bd4db4e2aa17754418a1c`. See [Phase 3C v0.2](PHASE3C_SECURITY_BLOCKCHAIN.md). This approves security/ABI design directions and candidate calibration, not final executable ABI, key provisioning, release parameters, stakeholder/human approval, cross-owner ACK, code, deployment or merge.
-TV5 wallet SIWE/ERC191 direct proof while JWT unchanged, exact FXTC approval/fund with signed EIP712 provider/version/deployment terms, finalized bound admission not mere tx receipt. Original payer reclaims expired-unbound; bound abort/refund only durable decision, immutable payer/payee. Accepted V1 unchanged; SHA256 length/domain encoding of exact signing bytes/raw signature and salted Keccak with independent anchorId, terminal obligation atomic, anchor independent from settlement. Invalid raw receipt does not immediately terminal/refund; preserve fallback. Effective classification determines transfer, not UPHELD/REJECTED label. UI separate test token/gas and pending/finalized/expired/quarantine; exact ABI/DTO/vectors pending.
+## 7. Result Anchor, proof, dispute and settlement
+### 7.1 Independent commitment and retained proof
+Use IF06/Phase3C exact V1 evidence and selected SHA-256 domain/length-encoded signing bytes + raw signature, Keccak-256 abi.encode scheme/chain/contract/deployment/independent random anchorId and 32-byte CSPRNG salt. TV3 defines frozen constants/vectors, TV2 persists stable anchor obligation/preparation context with terminal; TV1/authorized capability prepares fixed commitment while evidence retained, never generates new salt/ID on retry or waits for settlement. Gateway publishes via ANCHOR_PUBLISHER_ROLE, finalized canonical projection. Do not expose raw Job/escrow linkage, raw receipt or salt on chain or public API; no mandatory legacy backfill. D15 minimal outstanding retry material survives detail expiry, no indefinite raw evidence retention.
 
-## Phase 3D alignment — File11 review pending
-TV1 accepted Phase 3C v0.2 and selected P3D-D01..10 option A on 2026-12-01 at PR #95 @ `5f97586096e3089040d06d631ffd780ec918e28d`. See [Phase 3D v0.2](PHASE3D_MARKETPLACE_RESOURCE.md). This approves marketplace, pricing/version/readiness, FIFO, API and task directions, including calibration candidates, not final DTO/DDL/SQL, executable contracts, release sizing, stakeholder/independent human approval, cross-owner ACK, code, runtime activation or merge.
-TV5 owns v2 Quote/Intent and Client funding flow, consumes TV4 exact price/eligibility and TV2 immutable commercial/price/Provider/binding snapshot. Count <= total not current free, no quote reserve, FIFO enqueue_seq only in atomic funded admission. Strict version invalidation incl pause/resume and late signed funding; no silent reprice; durable no-Job/refund only if proven, reconcile unknown COMMIT. Registry/wallet canonical readiness gate separate from Ed25519 allocation guard; admitted jobs continue under P2 even if chain/price changes. Candidate v2 routes and shared legacy fencing, assigned Jobs role projection for TV4, truthful independent anchor/settlement/dispute and no compulsory filing; exact API/DTO/status/ownership/ACK pending.
+Owner-authorized proof package candidate for owning Client of retained eligible evidence: exact accepted V1 signed evidence/signing-byte reconstruction data, verification key/context allowed under ADR-004, commitment scheme/domain/chain/anchor contract/deployment/opaque anchorId, salt, commitment and canonical proof status/safe explorer link. Exact allowlist, serialization, size, access audit/recheck and proof TTL must be approved by TV2/3 and stakeholder D15 before activation. Worker/Admin keep existing role-safe receipt views; do not automatically grant proof-package export to other roles or new broad oracle access. No protected reference, JWT, private key or other Client data. Owner auth rechecked at fetch, no public link, no proof package rebuilt after required evidence/salt is purged. A downloaded proof may persist outside system control; disclose this and chain permanence, no promise anonymity or recall. Confirmation proves commitment publication, not actual GPU use or outcome truth; independent pending/finalized/quarantined/not-applicable evidence states. Anchor and settlement never require one another's confirmation.
+
+### 7.2 Dispute
+Use TX-OPEN-DISPUTE (DB name); existing API label TX-DISPUTE-FILE and prior IF alias TX-FILE-DISPUTE refer to same operation, no second transaction. CLIENT owner only, terminal COMPLETED/FAILED with accepted eligible verified receipt and retained required evidence, unique disputes.job_id, no cancel/unaccepted/system fallback. Reason body candidate {"reason":"..."} trim, nonempty, max1000 Unicode characters; exact codepoint/byte/parser bounds pending, no caller-selected filed_at/result_id/decision/outcome/oracle. Listing-before-Job locks then trusted DB decision_at in [terminal_at,terminal_at+604800s), equality rejected even if HTTP arrived earlier. Commit OPEN once, repeated filing conflict, no reopen. User may view persisted state/decision, not manual adjudicate. UI timer advisory only. Filing does not require anchor confirmation or storage report availability; required DB evidence determines eligibility.
+
+Scoped automatic Adjudicator compares immutable accepted claim with protected reference through TV2/3 reviewed narrow capability, no broad Manager/Finalizer/API/Simulator/Admin oracle SELECT. Match -> REJECTED; proven mismatch -> UPHELD, missing evidence/outage -> remain OPEN and retry, no fabricated result. TX-RESOLVE-DISPUTE rechecks state/context and commits resolution, immutable receipt preservation and exactly one effective classification/contribution net delta. Digest-only mismatch may leave counters unchanged. D12 settlement uses corrected/current effective outcome, not UPHELD/REJECTED label; no OPEN transfer; at/after 7d cutoff with no OPEN OR earlier after unique timely dispute RESOLVED. Serialize with filing and trusted time; immutable settlement decision + outbox atomic; separate durable eligibility handoff permitted only with reviewed no-loss proof. No chain/storage I/O under DB locks. Job status/receipt remain original, no reopen/reallocation.
+
+CONFIRMED_IMPACT: current FR-DP-03/API design language includes adjudication after filing window and Manager reference read; selected Phase3 early-resolution/early-settlement option, scoped adjudication and TX naming require explicit normative sync after full review. Do not silently change those source docs now or implement early adjudication before the gate.
+| Retention/hold rule | Value |
+|---|---|
+| Dispute filing | half-open 7 days / 604800 seconds |
+| Normal Job detail and TEMP_JOB retention | terminal+23d, active jobs retained |
+| OPEN at expiry | durable evidence hold/exception marker, no hard maximum until RESOLVED |
+| Warning / escalation | WARNING <=1h of detection, CRITICAL at 24h detection if still OPEN |
+| Healthy adjudication retry | 15min |
+| Already-expired detail cleanup after resolution | <=1h under approved healthy cleanup policy |
+Keep required signed evidence/key/reference/dispute/attribution and required artifact holds; no arbitrary proof expansion or auto-export. Audit retention +23d from creation, lifetime reputation survives cleanup, D15 minimal pending finance/anchor/non-reuse separate. No purge of required evidence to make quota room, no refund merely because detail expired. Exact public metadata/access/backup/restore policy pending independent stakeholder review.
+
+## 8. Dual private storage, one attachment and report
+Reuse IF09/TV2 storage ports and pinned SeaweedFS S3 compatibility gate. Private buckets, backend-controlled keys/ACL, no Simulator access. Candidate calibration: DURABLE_USER 1GiB per Client; TEMP_JOB 512MiB; max file 50MiB; URL TTL 5min; reservation TTL 30min; unattached TEMP TTL 24h; global physical capacity/transfer/file count and actual values require sizing. Separate used/reserved/quota and global reservation; no quota bypass by copying or pending delete. UI reads actual backend configuration.
+```mermaid
+flowchart TD
+ F[Local file or authorized durable file] --> R[Reserve quota and staging or copy]
+ R --> V[Verify actual bytes size and digest]
+ V --> M[Immutable TEMP_JOB manifest]
+ M --> P[Durable intent/preparation pin]
+ P --> Q[Usable signed quote]
+ Q --> A[Atomic funded Job association]
+ A --> H[Job retention or evidence hold]
+```
+At most one optional input attachment per Intent. Validate owner/purpose/immutable content version and permitted bounded file/type metadata, no user-selected S3 key/path/arbitrary URL. Local reserve/upload/staging -> verify actual bytes and immutable finalize; DURABLE_USER -> explicit separately charged TEMP_JOB snapshot/copy with source pin while copy in flight. No byte mutation after finalize, no overwrite via still-valid upload URL. Prepare immutable manifest and pin to stable Intent/preparation identity before usable signed quote; atomic quote snapshot/association/fence ensures cleanup cannot delete between steps. Stable retry reuses same object/copy/reservation, changed attachment changes logical request fingerprint; no attachment replacement after quote without new intent. Exact physical schema/preparation ordering/lock and pin expiry rules pending TV2, no additional table implicitly approved. Transfer pin to Job on atomic admission; after durable abort and proven no Job, release pin and clean temporary snapshot only when no other live intent/job/copy/hold and legal eligibility. Do not delay financial decision waiting for S3 delete. Owner deleting durable original cannot affect immutable job snapshot. No arbitrary code, model/container execution or attachment content read by Simulator; exact demo-v1 unchanged.
+
+### 8.1 Synthetic result report
+Selected A: one bounded synthetic JSON report candidate per accepted eligible Job/receipt, generated by authorized application/Maintenance path from permitted retained accepted evidence and safe metadata, not a raw 9-field output preimage. Label simulation-only and distinguish original signed claim from effective dispute outcome. Candidate minimal fields: report_schema_version, simulation label, approved opaque/report-local identifier if needed, requested GPU count/duration, original claimed outcome/failure_reason and clearly labeled signed result digest reference only if export-allowlisted. Exact fields/serialization/maximum report byte size, sensitive identifiers and public-linkability review pending; no full raw signed envelope/signature/key/salt/oracle/expected outcome/PII in ordinary report. Do not claim V1 result_digest covers report bytes or input attachment. Compute a separate manifest digest over actual finalized report bytes, verify actual size/content, store immutable version under TEMP_JOB and owner ACL. If later dispute changes effective classification, keep report immutable and original claim clearly labeled; UI shows current effective status separately, no rewrite of signed evidence or report pretending it contains final decision. No report generated from rejected receipt, CANCELLED or system fallback without accepted evidence. Legacy report eligibility optional only if retained authorized accepted evidence; no fabricated historical report or mandatory backfill.
+
+Durable post-terminal preparation identity binds accepted receipt/Job and report schema/version, deterministic or explicitly persisted immutable permitted snapshot/fingerprint, bounded retries and once-only object/manifest creation, reconcile crash after upload before finalize. No separate table count assumption; TV2/1 review existing manifest/outbox/preparation descriptor and scheduling/expiry. Terminal does not wait for artifact availability; reserve quota and external I/O outside domain locks, failure states OUTPUT_PENDING/RETRY_PENDING/AVAILABLE/UNAVAILABLE (logical projection), actual quota/permanent/retention boundary reason, not Job states. No unbounded retry beyond eligible evidence/retention or indefinite preservation of full raw data for report. If preparation fails or evidence no longer available, mark truthful unavailable and preserve independent anchor/dispute obligations. Guard against late report creation after retention/delete/hold transition; no orphan leak or resurrect purged detail. Required dispute evidence independent of convenience report; do not create fake report as substitute.
+
+### 8.2 Export, access and deletion
+Explicit owner-authorized copy of Client-owned input and permitted synthetic report to DURABLE_USER, separate quota, immutable destination, atomic authorization/version/pin, source retention and hold not relaxed. Report export allowlist must exclude protected oracle/raw receipt/dispute evidence, sensitive internal linkability/identifiers and any retention-controlled data not approved for durable persistence; no auto-copy protected evidence, no use of export to evade retention. Exact report export redaction/eligibility D15/TV2/3 approval before enabling; retained authorized receipt/proof downloads separate from durable copy. External downloaded bytes cannot be recalled. Private signed URL short TTL only if validated compatibility and ACL permit; old URL may remain valid until expiry, use bounded backend proxy if current authorization required. No public bucket/path or cross-tenant URL. Owner delete for eligible durable or unattached temp only; attached live Job/Intent/hold protected. Mark delete pending and restrict new access, external delete exact immutable version, confirm then complete/accounting once; pending/unknown not deleted. Restore reconcile missing objects, manifests/quota/pins and financial mapping; no claim purged object proves no admission. Storage outage does not stop GPU release or valid DB dispute if required evidence available.
+
+## 9. Client dashboard, authoritative projections and history
+TV5 consumes IF10; SQL owner/role scope before data returned. Client only own intents/jobs/storage/disputes/authorized wallet and history; Worker assigned Job/read-safe evidence and own payout as permitted, no Client private files; Admin read-only sanitized operational views, no manual state/financial/dispute controls. Keep retained current Job counts, not lifetime totals; separate FXTC token balance and native test gas, explicit canonical freshness, test-only. Do not invent real-time availability, execution percentage or transaction success.
+| Proposed route | UI scope |
+|---|---|
+| /dashboard | own retained Job counts, pending intents, wallet/faucet/gas and quota, open disputes |
+| /jobs, /jobs/new, /jobs/:id | role-safe list/detail, Marketplace selection, optional attachment, quote/funding, QUEUED-only cancel |
+| /wallet, /transactions | authorized wallet/claim/gas, exact approval/fund, independent chain and finance history |
+| /storage | TEMP/DURABLE quota/reservation, upload/copy/list/download/delete states |
+| /disputes | own eligible filing, OPEN/RESOLVED, deadline, effective outcome |
+File12 final routes/visuals/branding; no copied Inferix identity/assets. Job detail separate intent/funding, execution, verification, anchor, dispute, settlement, artifact availability and source observedAt/version/finality/freshness. Stages derived from durable/canonical data; wallet submitted/pending is not confirmed, 202 is not QUEUED/verified. Elapsed time from trusted started_at display only, not % complete. Unknown/stale/quarantine/not-applicable (legacy)/expired vs known zero, explicit error/loading/empty/wrong chain/offline, no hidden stale account data. No public proof or raw internal ID in explorer links; allowlist explorer by configured network. For own retained mapping show authorized history; after purge show limited D15-approved tombstone/history only, no promise lifetime detail or expose existence of foreign resource. Legacy no fabricated escrow/anchor.
+Polling calibration 2s visible active Intent/funding or QUEUED/RUNNING Job detail, 5s dashboard/job list and when needed authorized history/storage (manual refresh also); stop/reduce hidden tab, unmount/logout/account switch, no overlapping requests, bounded backoff, abort/cancel stale response, no RPC per refresh or WebSocket/SSE requirement. Avoid excessive polling terminal/unchanged states; exact intervals/limits measured, no modification to ADR-007 baseline workload. UI labels reflect persisted action/deadline/status, not hardcoded candidate quotas/TTLs or fabricated progress.
+
+## 10. Versioned API and compatibility
+Preserve existing v1 /api/v1/jobs submit/read/cancel, /signed-result, /dispute and /api/v1/dashboard/client contracts where compatible (design status is not proof all routes mounted). After funded cutover fence ALL new unfunded create paths including stale binaries; retained identical legacy retry only, no retrocharge; same domain UoW for v1/v2, not parallel state engines.
+| Candidate method/route | Scope |
+|---|---|
+| POST /api/v2/job-intents | CLIENT, persist immutable logical intent and prepare/sign quote |
+| GET /api/v2/job-intents and /{id} | owning CLIENT, stable replay and independent projection |
+| POST /api/v2/job-intents/{id}/abandon | owning CLIENT, serialized no-Job decision/reconciliation |
+| GET /api/v2/jobs and /{id} | role-scoped list/detail |
+| POST /api/v2/jobs/{id}/cancel | owning CLIENT, shared TX-CANCEL |
+| GET /api/v2/jobs/{id}/signed-result | authorized accepted evidence only |
+| GET /api/v2/jobs/{id}/anchor | role-safe status, owner retained proof package under reviewed access (exact proof retrieval subroute pending) |
+| POST /api/v2/jobs/{id}/dispute | owning CLIENT, unique filing |
+| GET /api/v2/jobs/{id}/dispute | authorized read |
+| GET /api/v2/jobs/{id}/artifacts | owner-authorized manifests, no arbitrary object paths |
+| GET /api/v2/dashboard/client | CLIENT |
+| GET /api/v2/transactions | role-scoped canonical/pending history, no cross-account leak |
+| GET /api/v2/storage/objects and /quota | CLIENT owner |
+| POST /api/v2/storage/uploads | reserve unique staging transfer |
+| POST /api/v2/storage/uploads/{id}/finalize | owner, immutable verified manifest |
+| POST /api/v2/storage/objects/{id}/download or /copy | owner-authorized capability/copy |
+| DELETE /api/v2/storage/objects/{id} | owner, legal eligibility and durable delete saga |
+Candidate paths and names, not frozen API. Reuse wallet/faucet/provider IF01/11 and TV4 versioned routes. No POST /jobs direct new release-mode path independent of funded TX-SUBMIT; admission worker durable operation, no caller-supplied funded flags. Stable request/intent/action IDs and exact amount strings, bounded validation, safe error envelope and X-Request-ID; existing Job list keyset submitted_at DESC,id DESC default20/max100 scoped cursor, other list keysets/pagination/filter/index bounds pending. No body/SQL/query of protected data exposed. Role ownership in SQL, auth/role before expensive body/upload, unknown fields rejected; exact body/response size, parser constraints and DTO/error mapping review.
+201 means corresponding resource committed (Intent creation may have quote signing pending, not Job created; dispute OPEN created, not resolved), 200 confirmed read/replay or committed cancel/abandon per contract, 202 durable accepted async work not successful Job admission/refund/delete/verification; 400 malformed/extra/filter/cursor, 401/403 auth/role, uniform 404 missing/nonowned/expired detail without unauthorized existence disclosure, 409 state/idempotency/version/conflict (repeat cancel 409), 413 body size, 422 validation, 429 rate limit, 503 unavailable safe operation. Exact status/error codes for quota/proof/abandon/storage and version compatibility pending. Do not fail entire DB read due only to chain/storage staleness if safe data still available. No 410 revealing foreign/expired existence. Internal dispatch/callback wire unchanged. API contract/normative edits only after approved change control.
+
+## 11. Candidate source layout
+```text
+backend/src/gpu_marketplace/
+  jobs/ router.py service.py submit.py cancel.py ports.py projections.py reference.py  # existing
+        intents.py funded_submit.py admission_policy.py refund_handoff.py artifacts.py evidence.py  # candidate
+  disputes/ router.py service.py projections.py  # TV5 application/read, TV2 UoW, TV3 comparison
+  storage/                                     # TV2
+  result_verification/                         # TV3
+  blockchain/                                  # TV1/3
+  repositories/ manager/                       # TV2 / TV1
+simulator/src/gpu_marketplace_simulator/
+  deterministic.py signed_v1.py attempt_cache.py dispatch.py  # existing
+  callback_client.py                            # #59 dependency; reuse accepted #73 composition
+frontend/src/
+  api/ jobs.ts intents.ts disputes.ts storage.ts
+  ui/jobs/ JobsPage.tsx SessionJobsPage.tsx      # existing
+           NewJobPage.tsx FundingPage.tsx JobDetailPage.tsx JobLifecycle.tsx
+  ui/storage/ ui/disputes/ ui/dashboard/ClientDashboard.tsx ui/transactions/
+backend/tests/
+```
+Candidate paths only; exact accepted tree/package names and shared ports before task. No production source files added, new process/table/endpoint or coding authorization implied.
+
+## 12. Six work packages and 18 bounded task PRs
+| Package | Goal | Dependencies |
+|---|---|---|
+| P3E-01 | accepted Phase2 execution closure/regression | TV1/2/3/4 and Simulator |
+| P3E-02 | Quote/Funding/Intent, abandon and admission | IF01/02/04/09/11, TV1/2/3/4 |
+| P3E-03 | Job reads/cancel/refund, accepted evidence/anchor | IF04/06/08/10, TV1/2/3 |
+| P3E-04 | private dual storage, immutable attachment and report | IF09 TV2, Maintenance |
+| P3E-05 | dispute filing/status and settlement read flow | IF07/08 TV1/2/3 |
+| P3E-06 | Client dashboard/history, browser and full acceptance | all |
+| Task | Proposed branch | Dependency and bounded result |
+|---|---|---|
+| P3E-01A | docs/p3e-01a-baseline-evidence | accepted P2 SHA/tree/interface/role/CI evidence |
+| P3E-01B | test/p3e-01b-execution-regression | 01A, accepted #59/#60/#73 or successors, real Backend/Manager/PostgreSQL/TV3/4 |
+| P3E-04A | feat/p3e-04a-storage-client-ports | P3B-05A/B, IF09; consume TV2 storage |
+| P3E-04B | feat/p3e-04b-immutable-job-attachment | 04A, P3B-05C; copy/pin/prep; isolated contract |
+| P3E-02A | feat/p3e-02a-quote-intent-api | TV4 pricing/version, TV2/3 accepted snapshot/sign/attachment ports; isolated before live integration |
+| P3E-02B | feat/p3e-02b-funding-projections | 02A, TV1 canonical projection/IF03/04 |
+| P3E-02C | feat/p3e-02c-funded-admission-handoff | 02A/B,04B,P3B-04C, abandon/abort/cutover race and no live activation |
+| P3E-02D | feat/p3e-02d-client-funding-ui | 02A/B/C, TV3 wallet, TV1 shell |
+| P3E-03A | feat/p3e-03a-job-read-cancel-refund | 02C, TV2 cancel/refund and P3B-04E obligations |
+| P3E-03B | feat/p3e-03b-accepted-evidence-handoff | 01B,P3B-04E, accepted V1/TV3 commitment, owner proof contract |
+| P3E-04C | feat/p3e-04c-synthetic-result-artifact | 03B,04A/B; approved report policy and durable work port |
+| P3E-03C | feat/p3e-03c-job-lifecycle-ui | 03A/B,IF10 TV1/2; report projection from 04C for complete UI |
+| P3E-04D | feat/p3e-04d-client-storage-ui | 04A/B/C, TV1 shell, approved export |
+| P3E-05A | feat/p3e-05a-dispute-filing-api | P3B-02A, IF07; owner filing |
+| P3E-05B | feat/p3e-05b-dispute-settlement-projections | 05A,P3B-02B/04E,TV3/1 authorized resolution/settlement |
+| P3E-05C | feat/p3e-05c-dispute-ui | 05A/B,03C |
+| P3E-06A | feat/p3e-06a-client-dashboard-history | accepted role read models,02D/03C/04D/05C,TV1 shell |
+| P3E-06B | test/p3e-06b-integrated-client-acceptance | all slices, P3A-05D approved runtime and complete safe exits; handoff TV1 07C benchmark |
+Dependency order, not suffix order. TV2/3/4 may develop and test approved typed contracts independently of TV5 UI, TV5 may use accepted ports in isolated tests after task code authorization; do not create cycle requiring P3A-05D/full integrated acceptance for isolated slices. P3A-05D consumes accepted composition-ready slice evidence; P3E-06B runs after separately authorized runtime composition, not prerequisite of all isolated ports. No live funded admission until Phase2 closure, complete cancel/refund/settlement/anchor and financial recovery, storage/attachment and writer cutover gates. Test-first and negative/race tests in each slice, no deferral of safety tests to 06B. One task/branch/PR from accepted main, independent reviews and source/consumer ACK; File13 finalizes assignment, no branch or code permission here. Totals candidate TV1 19 + TV2 17 + TV3 16 + TV4 16 + TV5 18 = 86 tasks; 7+6+5+6+6=30 packages. Not created/authorized PRs.
+
+## 13. Acceptance and cross-owner ACK
+| Acceptance | Required proof (all NOT_RUN) |
+|---|---|
+| P3E-ACC-01 | accepted Phase2 closure, demo-v1 fixtures, dispatch/cache/callback duplicate/restart/ownership/permit, V-OUT/deadline/release and real DB regression; R02/R04/R05/R11 |
+| P3E-ACC-02 | stable intent key/fingerprint, exact price/version/funding and canonical admission, offline continuation, abandon/admit/late fund/bind/reclaim/unknown commit, legacy cutover no duplicate Job/refund; R03/B02/B03/B05 |
+| P3E-ACC-03 | five-state Job, cancel/allocate single winner, exact V1 acceptance+release+rep+anchor obligation, retained proof role/expiry and independent anchor/settlement confirmation; R04/R05/B04/B05/B06 |
+| P3E-ACC-04 | private S3 compatibility, one optional immutable attachment and pin/copy/quota/owner/delete races, no execution, report digest separate, crash/retry/quota/retention no GPU hold or fake report, permitted export/hold/restore; S01/S02/R08 |
+| P3E-ACC-05 | unique trusted 7d cutoff, scoped roles, OPEN hold and retry/alert, immutable receipt and effective correction once; early resolved vs cutoff settlement with independent anchor; R06/R07/R08/B06 |
+| P3E-ACC-06 | role browser complete funding/admit/run/cancel/dispute/receipt/anchor/storage/history, stale/wrong chain/offline/unknown/expired, access/keyboard/error/refresh, legacy and integrated benchmark evidence; R09/R10/R12/R14/U01 |
+Test actual PostgreSQL barriers and least-privilege roles (not mocks only), actual SeaweedFS storage when compatible, Anvil E2E and separately authorized Sepolia rehearsal. Include half-open DB and chain time boundaries, on-time candidate before deadline fallback after restart, no anchor for raw invalid/cancel/no accepted receipt, no mandatory dispute filing, independent anchor and settlement confirmation orders, output pending/unavailable while Job terminal. Restore missing admission row -> reconcile/quarantine not blind refund; OPEN hold at day23, no auto-copy protected evidence. Exact SHA/tree/manifest/DDL/roles, reproducible commands/logs, independent reviewers and source/consumer ACK needed.
+Keep PERF-736-V1 ADR-007 baseline unchanged (552 Client/147 Worker/37 Admin, 1x/5x and 3 runs per profile/scale). Separate approved 736 funded workload with canonical funded fixture, p95 reads <=2s and successful confirmed-funded request-to-persisted QUEUED <=3s, unexpected 5xx <1%, zero safety violations; 202 not success, no fake DB funding, separate actual end-to-end chain/funding-to-QUEUED measurement. UI polling 2s/5s and storage workload need measured sizing, not added silently to old mix. No benchmark/run/CI performed here.
+TV1 ACK IF02/04/05/06/07/08/09/10/12 durable intent/admission/offline, runtime/anchor/settlement/artifact scheduling and integration; TV2 ACK exact locks/schema/identity/role/cutover and attachment/retention/obligations/refund/compare UoW; TV3 ACK SIWE/EIP712, V1/verifier, proof privacy/commitment, scoped adjudication and role/ABI; TV4 ACK price/readiness/versions/FIFO and role projections. TV5 source IF02/06/07 and consumer IF01/03/04/08/09/10/11/12; each actual source/consumer records exact SHA/version, impact and evidence per change-control. No ACK inferred. CONFIRMED_IMPACT Phase1/2 FR-JL-01..06, FR-SR, FR-DP, FR-DB, API §§8/10/12/13, DB/ADR/retention/test and load contracts; preserve normative until explicit synchronization. Early adjudication, scoped reference access, TX alias, funded legacy fencing, new storage/proof/report/API/privacy and D15 exceptions require review. No stakeholder or independent human approval.
+
+## 14. Findings ledger
+| Finding | v0.2 response | Still required |
+|---|---|---|
+| E-P1-01 | exact observed dependency ledger and P2 closure gate, reuse not redesign | accepted dependency/real runtime and exact CI evidence |
+| E-P1-02 | three durable Intent decisions separate from chain/Job projections | physical DTO/DDL and atomic proof |
+| E-P1-03 | stable replay/fingerprint and serialized abandon | unknown commit and concurrent command tests |
+| E-P1-04 | separate deadlines, late funding, durable no-Job and canonical safe refund branches | time/restore/reorg and financial race proof |
+| E-P1-05 | one optional immutable attachment, pre-usable-quote pin and durable snapshot | TV2 schema/transfer/cleanup/quota/role proof |
+| E-P1-06 | bounded immutable report with distinct integrity digest and durable post-terminal recovery | exact report field/size/retry and no-loss work design |
+| E-P1-07 | atomic independent Anchor obligation and owner-authorized retained proof | commitment vectors/field allowlist/D15 access/TTL and recovery |
+| E-P1-08 | scoped unique filing/resolution, effective settlement, normative delta and hold | normative sync/DB time/role/eligibility/race proof |
+| E-P2-01 | candidate versioned shared-UoW API and error semantics | frozen DTO/status/routes and compatibility tests |
+| E-P2-02 | role-safe Client UI/history, stage progress and polling calibration | actual browser/privacy/load evidence |
+| E-P2-03 | explicit permitted durable export only, protected evidence not copied, hold/revoke/delete | export classification/allowlist/backup/retention approval |
+| E-P2-04 | candidate paths, six packages/18 tasks and acceptance | File13/ACK and tests |
+All 12 findings addressed at design level, not technically closed. TV1 accepted Phase3D v0.2 at 27d0d218; 12 Phase3E directions selected at that HEAD. Revised Phase3E v0.2 pending. No normative docs, code, migration, tests, rebase or deployment. PUB, CODE_AUTHORIZED, RUNTIME_INTEGRATION, DEPLOYMENT and MERGE HOLD. Next file: Phase3 UI Design (File12).
