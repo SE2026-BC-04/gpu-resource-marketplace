@@ -2,10 +2,10 @@
 
 **Version:** v0.2 / 2026-12-01  
 **Owner:** TV3 — security and blockchain  
-**Status:** DRAFT / TV1_P3C_DIRECTIONS_APPROVED / REVISED_P3C_REVIEW_PENDING / CODE_HOLD / DO_NOT_MERGE  
+**Status:** DRAFT / TV1_P3C_V0.2_APPROVED / CODE_HOLD / DO_NOT_MERGE  
 **Evidence:** design only; all new compiler, unit, fuzz, invariant, static, integration and deployment tests NOT_RUN.  
 **Accepted design baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659), unchanged.  
-**Reviewed proposal:** PR #95 @ `5661791f518fa48a6e3bd4db4e2aa17754418a1c`, 2026-12-01. TV1 accepted Phase3B v0.2 and selected P3C-D01..12 all A; no additional requirements. Revised v0.2 awaits confirmation. No independent approval inferred.
+**Reviewed proposal:** PR #95 @ `5661791f518fa48a6e3bd4db4e2aa17754418a1c`, 2026-12-01. TV1 accepted Phase3B v0.2 and selected P3C-D01..12 all A; no additional requirements. TV1 accepted revised v0.2 at PR #95 @ 5f97586096e3089040d06d631ffd780ec918e28d on 2026-12-01; subsequent Phase3D alignment does not approve changed text or independent review.
 
 ## 1. Scope and decision ledger
 See [Master](PHASE3_MASTER_ARCHITECTURE.md), [Decisions](PHASE3_DECISION_REGISTER.md), [Interfaces](PHASE3_INTERFACE_CONTRACTS.md), [Phase3A](PHASE3A_SYSTEM_INTEGRATION.md), [Phase3B](PHASE3B_DATABASE_STORAGE.md), [Phase2C](../phase2/Phase_2C_v0.9.md), [ADR-004](../../decisions/ADR-004-signed-result.md) and [oracle source sync](../../decisions/DEC-P2-L2-SOURCE-SYNC-01.md). Preserve existing JWT HS256/900s, strict Ed25519/JCS V1, V-OUT locked context recheck, Worker key rotation, protected oracle, FIFO, immutable terminal/release and 7d/23d retention. Observed main@8bb64a23a8cbc5a9dd26d3d4c75d9c28a7e64db5 includes identity and wire_v1.py but no Solidity implementation. PR #72 pure verifier observed OPEN/Draft @ fb58642c9db16b0498956f808effb371e96d3459; requires accepted dependency for integrated proof. No rebase or Phase2 closure inferred.
@@ -305,4 +305,8 @@ TV1 ACK IF03/05/06/08/11/12: manifest, roles, signer lane, canonical verificatio
 | C-P2-02 | Foundry candidate profile, 12 invariants, static/E2E | pinned toolchain and actual evidence |
 | C-P2-03 | paths, 5 packages/16 tasks and cross-owner ACK | File13 assignment and real ACK |
 
-13 findings addressed at design level, not technically closed. TV1 accepted Phase3B v0.2 at 5661791f; 12 Phase3C directions selected at that HEAD. Revised Phase3C v0.2 pending. No normative docs, code, deployment, tests or rebase; PUB, CODE_AUTHORIZED, RUNTIME_INTEGRATION, DEPLOYMENT and MERGE HOLD. Next file: Phase3D Marketplace & Resource.
+13 findings addressed at design level, not technically closed. TV1 accepted Phase3B v0.2 at 5661791f; 12 Phase3C directions selected at that HEAD. Phase3C v0.2 accepted by TV1 at 5f975860; revised Phase3D v0.2 pending. No normative docs, code, deployment, tests or rebase; PUB, CODE_AUTHORIZED, RUNTIME_INTEGRATION, DEPLOYMENT and MERGE HOLD. Next file: Phase3E Jobs & Worker.
+
+## Phase 3D alignment
+TV1 accepted Phase 3C v0.2 and selected P3D-D01..10 option A on 2026-12-01 at PR #95 @ `5f97586096e3089040d06d631ffd780ec918e28d`. See [Phase 3D v0.2](PHASE3D_MARKETPLACE_RESOURCE.md). This approves marketplace, pricing/version/readiness, FIFO, API and task directions, including calibration candidates, not final DTO/DDL/SQL, executable contracts, release sizing, stakeholder/independent human approval, cross-owner ACK, code, runtime activation or merge.
+TV4 exact positive FXTC base-unit price/checked quote total <= uint256 and configured token cap (not balance guarantee); commercial/price versions off-chain, EIP712 typed schema unchanged. Registry active/version/payee checked fund and bind, current finalized projection and binding/listing/price version at admit. No allocation/release version bump; pause/resume invalidate unadmitted quote, monitor late funding; admitted escrow immutable. EVM financial readiness does not replace Ed25519 allocation readiness or impose new chain execution gate. TV3 review public aggregate allowlist/privacy and exact v2 readiness/quote handoff; no new contract or release cap approved.
