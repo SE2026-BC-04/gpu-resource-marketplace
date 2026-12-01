@@ -1,13 +1,13 @@
 # Docker Compose CI/CD Design
 
-**Status:** Implementation proposal on `codex/devops-compose-ci-cd`
-**Baseline:** `origin/main` at `6a6ef03b843c1937bdc5dacd6cbc35636994fb88`
+**Status:** Compose CI/CD implementation merged by PR #94; this branch retires the superseded foundation workflow.
+**Baseline:** PR #94 base `6a6ef03b843c1937bdc5dacd6cbc35636994fb88`; current main `ebf5b472e08d8c03705083f97d6c8254d813d95c`
 **Scope:** Local, disposable CI, and future deployment orchestration for the existing five-service MVP.
 **Change class:** L1 infrastructure implementation within the accepted Docker Compose stack. No API, database schema, business rule, or Phase 2 runtime contract changes.
 
 ## 1. Repository audit
 
-The baseline had one GitHub Actions workflow, `.github/workflows/foundation.yml`, with four independent jobs: Python/PostgreSQL and browser tests, Frontend tests/build, Compose smoke, and PowerShell local-setup regression. The workflow already locked Python and npm dependencies, installed Chromium, applied Alembic, provisioned API/Manager roles, and tested the Simulator separately.
+The pre-PR #94 baseline had one GitHub Actions workflow, `.github/workflows/foundation.yml`, with four independent jobs: Python/PostgreSQL and browser tests, Frontend tests/build, Compose smoke, and PowerShell local-setup regression. This paragraph records that historical baseline. PR #94 replaced it with the Compose CI/CD pipeline while preserving its required coverage.
 
 The current `main` includes the Simulator dispatch endpoint from PR #58, alongside the five-service `compose.yaml`. Compose pins the PostgreSQL, Python, and Node base images by digest; uses a persistent named PostgreSQL volume for local/deployment use; binds host ports to loopback; and keeps Simulator off the database networks. The Frontend builds Vite assets and serves the production build. Manager remains in Foundation mode; this design does not wire Phase 2 groups or provision/activate Simulator dispatch credentials.
 
@@ -43,15 +43,15 @@ flowchart TD
     N[External registry and deployment] -. blocked prerequisites .-> O[Future authorized stage]
 ```
 
-`ci-cd.yml` is the primary workflow. It runs for all pull requests, including stacked PRs whose base is another branch, and pushes to `main`. Pull requests run against GitHub's proposed merge tree (`github.sha`); the workflow separately records PR head/base SHAs and asserts that the checked out tree equals the event SHA. Main builds use the exact main commit. `pull_request_target` is never used.
+`ci-cd.yml` is the sole primary CI/CD workflow. It runs for all pull requests, including stacked PRs whose base is another branch, and pushes to `main`. `test-concurrency.yml` is a separate manually dispatched race-verification workflow, not another primary pipeline. Pull requests run against GitHub's proposed merge tree (`github.sha`); the workflow separately records PR head/base SHAs and asserts that the checked out tree equals the event SHA. Main builds use the exact main commit. `pull_request_target` is never used.
 
 Required jobs run in parallel where their environments are independent. Backend/PostgreSQL and Compose integration use separate uniquely named projects and separate disposable databases. They do not start or stop a developer's local project. One `quality-gate` checks every required job result and fails on failure, cancellation, missing result, or skip. No human review or manual approval job is part of CI.
 
-The existing `foundation.yml` remains enabled during transition. Its action references were upgraded to immutable Node 24-compatible pins while retaining its current checks. It can be removed only after the new workflow has passed exact-HEAD GitHub Actions and a reviewer confirms equivalent coverage. Until then, duplicated checks are intentional and temporary.
+The foundation workflow stayed enabled during the transition. The post-merge Compose CI/CD run #46619762031 passed all 9 jobs, the post-merge foundation run #46619762060 passed all 4 jobs, the image archive round-trip and main-only retention passed, and the exact-SHA concurrency runs passed. `main` now requires `Required technical quality gate` with `enforcement_level=everyone`; this cutover retires the duplicate foundation workflow without changing the accepted coverage.
 
-### Foundation workflow coverage mapping
+### Historical foundation workflow coverage mapping
 
-| Existing `foundation.yml` requirement | Replacement `ci-cd.yml` coverage | Status |
+| Prior `foundation.yml` requirement | Current `ci-cd.yml` coverage | Status |
 |---|---|---|
 | Backend/root pytest, disposable PostgreSQL, browser E2E, DB safety markers | `backend-postgres` runs the same suites against a uniquely named Compose cluster, random loopback port, safety markers, and Chromium | Preserved; split into a separately visible job |
 | Runtime DB roles, Alembic upgrade/current, single-head verification | `backend-postgres` provisions API/Manager roles and verifies the live Alembic head; `validate` checks the graph | Preserved and expanded |
@@ -134,4 +134,4 @@ No deploy job is created yet. The real host/SSH or equivalent access mechanism, 
 
 The existing Python topology tests parse the primary Compose YAML and exercise smoke helper behavior, including the JUnit evidence guard. Compose config validation, image builds, healthchecks, PostgreSQL integration, browser E2E, the five-service and standalone Manager smoke, archive transfer/restore, and exact-HEAD CI require Docker and GitHub Actions. `actionlint` validates workflow syntax and common GitHub contexts/action inputs; the regex pin scanner and secret-pattern scan remain narrow checks, not comprehensive security scans. If unavailable locally, mark those checks `NOT_RUN`; only exact-HEAD workflow runs establish runtime evidence.
 
-The implementation is reviewable on `codex/devops-compose-ci-cd`. `foundation.yml` remains in place until the replacement has passed exact-HEAD GitHub Actions. External GHCR publication and deployment remain disabled pending registry and target details; CI artifact retention is not a deployment or public registry publication.
+The foundation workflow is removed on branch `chore/devops-retire-foundation-ci` after the documented transition evidence and required-check enforcement were verified. External GHCR publication and deployment remain disabled pending registry and target details; CI artifact retention is not a deployment or public registry publication.
