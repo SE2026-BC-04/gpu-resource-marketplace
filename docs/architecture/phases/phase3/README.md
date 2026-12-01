@@ -1,22 +1,120 @@
-# Phase 3 — Design review package
+# Phase 3 — Design review package and governance
 
-**Version:** v0.1 / 2026-12-01  
-**Owner proposed:** TV1  
-**Status:** DRAFT / PROPOSED_FOR_OWNER_REVIEW / CODE_HOLD  
-**Evidence:** design only; all new tests NOT_RUN.  
-**Baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).
+**Version:** v0.2 / 2026-12-01  
+**Owner:** TV1 — team lead  
+**Status:** DRAFT / TV1_GOVERNANCE_DIRECTIONS_APPROVED / REVISED_README_REVIEW_PENDING / CODE_HOLD / DO_NOT_MERGE  
+**Evidence:** documentation review only; all new implementation/acceptance tests NOT_RUN.  
+**Source baseline (unchanged):** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).  
+**Reviewed proposal:** PR #95 @ `e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6`, 2026-12-01. The following records TV1's stated decisions in project review; not independent GitHub PR approval, stakeholder approval or authorization to merge/code.
 
-## Purpose
-Phase 3 is the final feature-complete, integrated, release-ready phase. Phase 4 is deployment only. The team lead requested blockchain and an Inferix-style web experience and authorized preparation of design documents. This is not stakeholder acceptance of a changed SRS, specific contract, new role, service, table, endpoint, migration, or code. No runtime activation.
+## 1. Purpose and authority
+Phase 3 is the final feature-complete, integrated and release-ready phase. Phase 4 is deployment only. Selected direction: simulated GPU and centralized Manager, real local/testnet blockchain with valueless test credits, mandatory funded new release-mode Jobs, separate temporary and durable Client storage, and complete Inferix-referenced UI. Preserve accepted Phase 1/2 invariants and legacy Jobs. See [Master Architecture](PHASE3_MASTER_ARCHITECTURE.md) and [CR-P3-BLOCKCHAIN-01](../../../development/change-requests/CR-P3-BLOCKCHAIN-01.md). TV1 accepted Master v0.2 at 80020aa and CR v0.2 at `e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6`. Independent stakeholder acceptance, technical decisions, normative sync, exact-HEAD ACKs, independent human reviews and implementation remain pending.
 
-## Review order
-1. [Master architecture](PHASE3_MASTER_ARCHITECTURE.md) and [scope CR](../../../development/change-requests/CR-P3-BLOCKCHAIN-01.md).
-2. [Requirements matrix](PHASE3_REQUIREMENTS_MATRIX.md) and [decision register](PHASE3_DECISION_REGISTER.md).
-3. [Interface contracts](PHASE3_INTERFACE_CONTRACTS.md), [blockchain design](PHASE3C_SECURITY_BLOCKCHAIN.md), [storage design](PHASE3B_DATABASE_STORAGE.md).
-4. [Runtime integration](PHASE3A_SYSTEM_INTEGRATION.md), [marketplace](PHASE3D_MARKETPLACE_RESOURCE.md), [jobs](PHASE3E_JOBS_WORKER.md), [UI specification](PHASE3_UI_DESIGN.md).
-5. [Dependency/task plan](PHASE3_TASK_ASSIGNMENT.md), [acceptance](PHASE3_ACCEPTANCE_CRITERIA.md), [release](PHASE3_RELEASE_READINESS.md).
+Authority precedence: accepted SRS/FR/NFR and ADRs > accepted detailed designs > [Team Contribution Rules](../../../development/team-contribution-rules.md), [Change Control](../../../development/change-control.md) and [Inter-Phase Change Control](../../../development/interphase-change-control.md) > task instruction. This README supplements existing rules; it does not replace them or grant an exception.
 
-Each owner self-reviews their proposed work package and creates a separate docs PR after TV1 direction review. Record upstream and each downstream ACK, independently review exact revised HEAD, and obtain separate L2/L3 decisions before implementation. No assumption that open Phase 2 PRs are merged or runtime-ready. Do not rewrite accepted Phase 2 specifications in this draft.
+## 2. TV1 governance decisions (File 03)
+| ID | Selected decision | Consequence |
+|---|---|---|
+| RD-D01 | TV1 reviews all 15 documents first; then members refine and cross-review their packages | Do not assign Phase 3 specialist implementation or independent member docs branches prematurely |
+| RD-D02 | Explicit written clarification controls over the form's B selection: merge PR #95 first through normal gates, then branch from updated main | No stacked member docs PRs based on unmerged #95; publication is a proposal baseline, not normative activation |
+| RD-D03 | After full design review, stakeholder acceptance and normative synchronization, authorize individual tasks when their dependencies are accepted | No blanket Phase 3 coding authorization; no requirement to wait for unrelated Phase 2 slices when a separately authorized task is genuinely independent |
+| RD-D04 | One bounded task / one branch / one PR; merge in dependency order | No personal mega-branch, no incompatible partial contract/migration merges |
 
-## Owner review outcome
-Record D01–D18 as APPROVE / REVISE / DEFER / REJECT with rationale and exact HEAD. Scope change needs explicit stakeholder/owner acceptance plus synchronized normative sources before code. Two independent human reviews for L2/L3; no self-approval. All ACKs pending. Phase 2 work proceeds unchanged.
+RD-D02 specifies desired future order only; no merge is authorized by this decision. Do not self-approve/self-merge. PR #95 author is TV1; another eligible account must merge after all applicable gates pass. If the proposal publication is classified L3 and requires stakeholder acceptance or additional ACKs before merge, obtain them first; no bypass by calling it docs-only. Revised README v0.2 confirmation remains pending.
+
+## 3. TV1 review inventory (15 files)
+| No. | Document | Review state |
+|---|---|---|
+| 01 | [Master Architecture](PHASE3_MASTER_ARCHITECTURE.md) | TV1 accepted v0.2 @ 80020aa |
+| 02 | [Scope CR](../../../development/change-requests/CR-P3-BLOCKCHAIN-01.md) | TV1 accepted v0.2 @ e1b7fa5 |
+| 03 | [README](README.md) | RD-D01..04 selected @ e1b7fa5; revised text pending |
+| 04 | [Requirements Matrix](PHASE3_REQUIREMENTS_MATRIX.md) | Pending full review |
+| 05 | [Decision Register](PHASE3_DECISION_REGISTER.md) | Pending full review; prior MA/CR/RD records not blanket approval |
+| 06 | [Interface Contracts](PHASE3_INTERFACE_CONTRACTS.md) | Pending |
+| 07 | [Phase 3A Runtime Integration](PHASE3A_SYSTEM_INTEGRATION.md) | Pending |
+| 08 | [Phase 3B Database & Storage](PHASE3B_DATABASE_STORAGE.md) | Pending |
+| 09 | [Phase 3C Security & Blockchain](PHASE3C_SECURITY_BLOCKCHAIN.md) | Pending |
+| 10 | [Phase 3D Marketplace & Resource](PHASE3D_MARKETPLACE_RESOURCE.md) | Pending |
+| 11 | [Phase 3E Jobs & Worker](PHASE3E_JOBS_WORKER.md) | Pending |
+| 12 | [UI Design](PHASE3_UI_DESIGN.md) | Pending |
+| 13 | [Task Assignment](PHASE3_TASK_ASSIGNMENT.md) | Pending |
+| 14 | [Acceptance Criteria](PHASE3_ACCEPTANCE_CRITERIA.md) | Pending |
+| 15 | [Release Readiness](PHASE3_RELEASE_READINESS.md) | Pending |
+
+Track owner decision, exact reviewed source SHA, document version, rationale and open actions. At this revision 2/15 texts accepted by TV1; File 03 directions selected, not revised-text acceptance. A status on one file does not approve the entire package or later diffs.
+
+## 4. Development sequence and proposal publication
+1. TV1 finishes all 15 initial document reviews on #95. Resolve cross-document inconsistencies and record decisions, explicit pending items, scope exclusions and review provenance.
+2. Proposal-publication gate PUB: review the complete latest docs-only diff, satisfy applicable stakeholder/owner decisions, source and affected-consumer ACKs for publication scope, required independent human reviews (L3: two), applicable CI and repository protection. Keep pending specialist contracts visibly PROPOSED/CODE_HOLD. Record a separate explicit merge decision; TV1 as author cannot merge #95. If any required publication gate is not met, HOLD #95 and do not open member implementation or stacked docs branches. An initial publication on main is not a normative SRS/ADR replacement, code authorization or completed design sign-off.
+3. After #95 is actually merged and verified, record merge commit, accepted proposal tree and latest main SHA. Each owner starts separate scoped docs PR(s) from updated main containing the merged proposal. Refresh base and check intervening changes; no unmerged #95 branch as base. TV1 coordinates overlapping shared-interface edits; independently review member proposals and re-review revised HEADs. These are design tasks, not implementation. Notify each affected source/consumer before adopting contract changes.
+4. Finish specialist and cross-owner design review, resolve blockers, obtain/confirm independent stakeholder L3 acceptance. Only then synchronize normative SRS, FR, NFR, ADR, API, DB, module, test and affected phase documents per CR-D04; obtain approvals/ACKs and merge those normative changes through the applicable normal gates. Any earlier stakeholder decision for proposal publication does not replace this review of final scope and deltas. Never silently rewrite accepted Phase 2 behavior.
+5. Pin accepted dependency evidence for each task; obtain explicit TV1 CODE_AUTHORIZED for that specific slice only after G1/G2. Independent isolated slices may proceed only if actually authorized with accepted dependencies; do not consume open PRs as accepted runtime contracts. Unrelated Phase 2 work continues.
+6. Implement test-first in narrow task branches; review and merge by dependency; then separately authorize runtime composition, full integration, acceptance and RC. Phase 4 deploys the approved exact RC only.
+
+```mermaid
+flowchart TD
+  A[TV1 review 15 initial docs] --> B[Proposal publication gates for PR 95]
+  B --> C[Independent eligible maintainer merges docs proposal]
+  C --> D[Verify merged proposal on main]
+  D --> E[Owner docs branches from updated main]
+  E --> F[Specialist design and cross-owner review]
+  F --> G[Stakeholder acceptance and normative sync]
+  G --> H[Approved contracts and task dependency evidence]
+  H --> I[Explicit slice code gate]
+  I --> J[Task PRs then runtime integration]
+  J --> K[Acceptance and RC]
+  K --> L[Phase 4 deployment]
+```
+
+## 5. Ownership and Git workflow
+Proposed responsibility, not detailed task approval: TV1 integration/gateway/shell/admin/release; TV2 DB/storage/retention; TV3 verification/security/contracts/wallet; TV4 listings/scheduler/provider/market; TV5 Jobs/Simulator/client/dispute/artifacts. See [Task Assignment](PHASE3_TASK_ASSIGNMENT.md) and A–E documents for review.
+
+After publication: docs/<task>-<slug> from current main; after coding gate: feat/<task>-<slug>, test/<task>-<slug>, fix/<task>-<slug> as appropriate. One task/branch/PR, one coherent intent, target main, explicit dependency order, review current diff. Coordinate shared interfaces; keep atomic schema/contract changes together. Record task ID, Mục tiêu, Quy trình thực hiện, scope, affected paths, FR/NFR/ADR/test IDs, dependency SHA, acceptance and evidence. CI-only branches explicitly DO_NOT_MERGE. Never direct-push or force-push main, self-approve/self-merge, bypass branch protection or substitute Codex for human review.
+
+| Class | Minimum independent human reviews | Prior authorization |
+|---|---:|---|
+| L0 | 1 | authorized non-normative docs task |
+| L1 | 1 | accepted contract and assigned authorized slice |
+| L2 | 2 | team-lead design/change approval |
+| L3 | 2 | explicit stakeholder/owner decision and updated SRS/ADR/acceptance before implementation |
+
+Human approval must cover current diff; new commit requires renewed confirmation under contribution rules. Owner decision, cross-owner ACK and independent PR approval are distinct; none substitutes for another. GitHub protection still applies. Merge action always separately authorized.
+
+## 6. Gate ledger
+| Gate | Required condition | Status |
+|---|---|---|
+| G0 DESIGN_AUTHORIZED | initial docs preparation | AUTHORIZED, design only |
+| PUB proposal publication | 15-file initial TV1 review + applicable stakeholder/owner/ACK/reviews/CI + explicit separate merge decision for #95 | HOLD |
+| G1 DESIGN_SCOPE | member design review complete, stakeholder acceptance, synchronized approved normative baseline | PENDING |
+| G2 CROSS_OWNER | source + all actual affected consumers ACK; required independent human reviews and other normal gates | PENDING |
+| G3 CODE_AUTHORIZED | G1/G2, approved task contracts and accepted dependencies, explicit task-specific TV1 decision | HOLD |
+| G4 RUNTIME_INTEGRATION | accepted merged implementations, migrations/grants, compatible interfaces, integration evidence and explicit activation decision | HOLD |
+| G5 RELEASE_ACCEPTANCE | all [acceptance criteria](PHASE3_ACCEPTANCE_CRITERIA.md) and [release gates G-RC1..8](PHASE3_RELEASE_READINESS.md), exact RC and owner sign-off | HOLD |
+| G6 DEPLOYMENT | approved exact RC, approved target/environment, deployment authorization | HOLD |
+
+PUB is deliberately not G1 or G3: merging an explicitly labelled proposal is not acceptance of final design. All gates are cumulative as applicable; G1/G2 must both close before G3. All new runtime/tests NOT_RUN. Do not confuse planned, approved design, implemented, tested or released.
+
+## 7. Inter-Phase Impact & Dual Acknowledgement
+Before editing/merging a specialist design, record source and all actual affected consumers. Apply NO_IMPACT / POTENTIAL_IMPACT / CONFIRMED_IMPACT and corresponding warning/hold rules in the existing interphase policy. This package has confirmed proposed impacts on Phase 1 Job submission/auth/listings and Phase 2 DB/finalization/scheduler/Simulator/verification, plus new cross-owner interfaces. All concrete ACKs pending. TV1 cannot sign for other owners. Scope-publication ACK does not approve an unreviewed ABI/schema.
+
+Each docs/handoff PR must include:
+- Source owner, affected consumer owners and leader; task/PR and exact base -> reviewed SHA; changed assumptions/interfaces and impact classification.
+- Relevant FR/NFR/ADR/API/DB/test IDs, migration or compatibility actions, owners and unresolved blockers; notify impacted owners and link evidence.
+- Source confirmation and each consumer ACK_COMPATIBLE / ACK_WITH_ACTIONS / REJECTED or BLOCKED with person, date, reviewed SHA, scope and evidence link; mandatory actions closed or explicitly accepted verified transition before merge/consumption.
+- Actual test evidence or NOT_RUN/BLOCKED, change-control decision and gate status AWAITING_CROSS_PHASE_ACK / BLOCKED_INTERPHASE / CLOSED.
+
+Record exact-HEAD re-review after relevant changes. Use [Interface Contracts](PHASE3_INTERFACE_CONTRACTS.md) for P3-IF-01..12. Preserve old contracts until accepted normative updates; do not report all consumers ACK when any are pending.
+
+## 8. Review finding ledger
+| Finding | v0.2 treatment |
+|---|---|
+| RD-P1-01 | Master and CR TV1 approvals recorded with exact reviewed revisions |
+| RD-P1-02 | #95 proposal publication first; owner docs from updated main only |
+| RD-P1-03 | Distinct PUB, G1..G6, review/merge/code/runtime authority |
+| RD-P1-04 | CR-D04 design-first normative sync, no coding before closure |
+| RD-P2-01 | Inter-phase impact and dual ACK checklist |
+| RD-P2-02 | Ordered 15-file review inventory |
+| RD-P2-03 | Narrow task/branch/PR and dependency workflow |
+| RD-P2-04 | Acceptance and release references, Phase 4 deploy only |
+
+TV1 confirmed four governance directions on 2026-12-01 @ `e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6`, with RD-D02 written clarification controlling. Revised README v0.2 review pending. No independent stakeholder or human review fabricated. No merge, no code, no runtime activation. Next file: Requirements Matrix.

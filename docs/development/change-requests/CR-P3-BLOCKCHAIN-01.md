@@ -3,7 +3,7 @@
 **Version:** v0.2 / 2026-12-01  
 **Requester / review owner:** TV1 (team lead, `@thangSy221105`); independent stakeholder/owner acceptance pending  
 **Classification:** L3 — scope/architecture expansion  
-**Status:** DRAFT / TV1_SCOPE_APPROVED / REVISED_CR_REVIEW_PENDING / STAKEHOLDER_PENDING / CODE_HOLD / DO_NOT_MERGE  
+**Status:** DRAFT / TV1_SCOPE_APPROVED / TV1_CR_V0.2_APPROVED / STAKEHOLDER_PENDING / CODE_HOLD / DO_NOT_MERGE  
 **Evidence:** documentation review only; implementation, migration, runtime and acceptance tests NOT_RUN.  
 **Accepted baseline (unchanged):** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).  
 **Reviewed proposal:** PR #95 @ `80020aa821abd28b065373db20edceed4a8999b9`, UTC date 2026-12-01. TV1 explicitly accepted Master Architecture v0.2 at that exact HEAD before CR review. This records the supplied team-lead decisions, not an independent GitHub reviewer approval, stakeholder approval or acceptance of this revised CR text.
@@ -27,7 +27,7 @@ C — actual GPU execution, mainnet, real payments, valuable assets or decentral
 | CR-D03 | Accept potential permanent blockchain metadata; detailed history remains subject to retention; approve minimization separately | Public-chain immutability is not a privacy or erasure guarantee; D15 exact fields, purpose, access, expiry and backup policy pending |
 | CR-D04 | Synchronize normative sources after full Phase 3 design review, before any Phase 3 coding gate | Avoid contradictory partial updates; accepted Phase 1/2 baseline remains effective |
 
-Decision record: TV1 scope APPROVED at the reviewed HEAD above; revised v0.2 text awaits TV1 confirmation. No additional requirements stated. MA-D1..D6 remain accepted directions. CR-D01..04 are not P3-D01..18 and do not approve unreviewed technical choices.
+Decision record: TV1 scope APPROVED at the reviewed HEAD above. On 2026-12-01 TV1 explicitly accepted CR v0.2 at PR #95 @ e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6. This acceptance is restricted to that reviewed text; no stakeholder, independent human or merge approval inferred. No additional requirements stated. MA-D1..D6 remain accepted directions. CR-D01..04 are not P3-D01..18 and do not approve unreviewed technical choices.
 
 ## 3. Impact and normative synchronization matrix
 Preserve all original 21 FR and 33 NFR IDs and safety invariants; propose 9 additional FR and 4 additional NFR (30/37 candidate totals only). Some original requirements need scoped amendments, especially FR-JL-01 funded admission and NFR-P03 latency measurement; retaining IDs does not imply identical endpoint behavior. Final IDs and exact deltas require Requirements Matrix and Test Design review.
@@ -43,7 +43,7 @@ Preserve all original 21 FR and 33 NFR IDs and safety invariants; propose 9 addi
 | [API Contract](../../design/api-contract.md) §8 POST /api/v1/jobs, read/cancel, auth and callback contracts | Existing submit returns 201 (200 identical retry), accepts exactly listing_id/gpu_count/duration_seconds; review version/compatibility for quote/intent/funding/admission; add wallet/storage/transaction views; no bypass or silent DTO/error change | TV5/2/3/4/1 |
 | [Module Design](../../design/module-design.md), [Test Design](../../design/test-design.md) | Update dependencies, owner interfaces, test IDs/oracles; preserve existing acceptance tests or explicitly review replacements | all |
 
-These paths are future synchronization targets only. CR-D04: finish Phase 3 design review; obtain independent stakeholder/owner scope acceptance; synchronize affected normative documents with reviewed decisions and traceability; obtain affected source/consumer ACKs and applicable independent human reviews of current diff; separately authorize bounded coding slices. Unrelated Phase 2 work continues. No implementation against conflicting main. Record CR links and supersession rationale in future normative PRs.
+These paths are future synchronization targets only. CR-D04: finish full Phase 3 design review (initial TV1 review, then proposal publication of #95 only after its applicable gates and separate merge authorization, then member docs from updated main and specialist review per [README](../../architecture/phases/phase3/README.md)); obtain/confirm independent stakeholder/owner scope acceptance; synchronize affected normative documents with reviewed decisions and traceability; obtain affected source/consumer ACKs and applicable independent human reviews of current diff; separately authorize bounded coding slices. Proposal publication is not normative sync or code authorization; do not bypass any required stakeholder/ACK/review gate for publication. Unrelated Phase 2 work continues. No implementation against conflicting main. Record CR links and supersession rationale in future normative PRs.
 
 ## 4. Compatibility and migration (CR-D02)
 - Existing Jobs remain intact subject to normal retention, not indefinite history. Preserve QUEUED/RUNNING/terminal states, enqueue_seq, references, accepted receipts, contributions and dispute rules. No retroactive invoice, escrow, debit, settlement or mandatory anchor for legacy Jobs. Legacy execution/read/cancel/finalization/dispute behavior continues.
@@ -77,11 +77,11 @@ Rollback: rehearse backups and compatible migration/restore on disposable data b
 ## 7. Finding and approval ledger
 | Finding | v0.2 treatment | Remaining review |
 |---|---|---|
-| CR-P1-01 | Exact Master v0.2 and CR SHA, TV1 decisions recorded | Revised CR confirmation |
+| CR-P1-01 | Exact Master v0.2 and CR SHA, TV1 decisions recorded | CR v0.2 accepted by TV1 at e1b7fa5; other gates pending |
 | CR-P1-02 | FR/NFR/ADR/API/DB/test impact mapping | Exact deltas during specialist review |
 | CR-P1-03 | Legacy/no retrocharge and funded cutover invariants | TV1/2/5 migration/compatibility/race tests |
 | CR-P1-04 | Metadata permanence in principle, retention/minimization boundaries | Stakeholder + D15 exact fields/retention/privacy policy |
 | CR-P2-01 | P3-F07 required dual storage synchronized in draft matrix | TV2/5 quota, copy/delete, storage/test detail |
 | CR-P2-02 | Rollback, fail-closed, evidence/versioning plan | R14 restore/rollback rehearsal, exact evidence |
 
-TV1 scope decision: APPROVED, 2026-12-01 at reviewed HEAD `80020aa821abd28b065373db20edceed4a8999b9`, limited to four decisions above. Revised CR v0.2 confirmation: PENDING. Independent stakeholder/owner acceptance: PENDING (not inferred). Source/consumer ACK TV1/2/3/4/5: PENDING, no ACK on behalf of another owner. Independent human L3 reviews: PENDING (two required on current diff). Normative synchronization: PENDING per CR-D04. CODE_AUTHORIZED, RUNTIME_INTEGRATION and MERGE: HOLD. This docs-only revision does not modify main or authorize code, migration, runtime activation or deployment.
+TV1 scope decision: APPROVED, 2026-12-01 at reviewed HEAD `80020aa821abd28b065373db20edceed4a8999b9`, limited to four decisions above. Revised CR v0.2 confirmation: TV1_APPROVED, 2026-12-01 @ e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6. Independent stakeholder/owner acceptance: PENDING (not inferred). Source/consumer ACK TV1/2/3/4/5: PENDING, no ACK on behalf of another owner. Independent human L3 reviews: PENDING (two required on current diff). Normative synchronization: PENDING per CR-D04. CODE_AUTHORIZED, RUNTIME_INTEGRATION and MERGE: HOLD. This docs-only revision does not modify main or authorize code, migration, runtime activation or deployment.

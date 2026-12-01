@@ -1,12 +1,12 @@
 # Phase 3 Decision Register
 
-**Version:** v0.3 / 2026-12-01 (Master Architecture and scope decision ledger)  
+**Version:** v0.4 / 2026-12-01 (MA, CR and README governance ledger; technical decisions unchanged)  
 **Owner proposed:** TV1  
 **Status:** DRAFT / PROPOSED_FOR_OWNER_REVIEW / CODE_HOLD  
 **Evidence:** design only; all new tests NOT_RUN.  
 **Baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).
 
-Direction recorded from team lead conversation: prepare Phase 3 as feature-complete; include blockchain and closely follow Inferix UI; Phase 4 deploy only. On 2026-12-01 TV1 explicitly chose A for all six Master Architecture review questions on PR #95 @ `3f54b71b9f7b54d8fc7aa85a2224514c361b9fa8` (MA-D1..MA-D6, see Master Architecture §0). These are direction-level selections, not approval of this entire register or specific implementation contracts. TV1 subsequently approved Master v0.2 at `80020aa821abd28b065373db20edceed4a8999b9` and selected CR-D01..04 A at that HEAD. See CR v0.2 for exact record. TV1 scope approval is not independent stakeholder L3 acceptance; revised CR text, normative-source synchronization, affected-owner ACK, two independent human reviews and separate code/merge gates are pending. Review must record decision, rationale, approver/date and exact source HEAD; no inferred approval.
+Direction recorded from team lead conversation: prepare Phase 3 as feature-complete; include blockchain and closely follow Inferix UI; Phase 4 deploy only. On 2026-12-01 TV1 explicitly chose A for all six Master Architecture review questions on PR #95 @ `3f54b71b9f7b54d8fc7aa85a2224514c361b9fa8` (MA-D1..MA-D6, see Master Architecture §0). These are direction-level selections, not approval of this entire register or specific implementation contracts. TV1 subsequently approved Master v0.2 at `80020aa821abd28b065373db20edceed4a8999b9` and selected CR-D01..04 A at that HEAD. See CR v0.2 for exact record. TV1 explicitly confirmed CR v0.2 on 2026-12-01 @ e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6 and selected RD-D01..04 (see README, written clarification controls RD-D02). TV1 scope approval is not independent stakeholder L3 acceptance; revised README text, normative-source synchronization, affected-owner ACK, two independent human reviews and separate code/merge gates remain pending. Review must record decision, rationale, approver/date and exact source HEAD; no inferred approval.
 
 | ID | Proposal | Alternative / risk to resolve | State |
 |---|---|---|---|
@@ -30,7 +30,7 @@ Direction recorded from team lead conversation: prepare Phase 3 as feature-compl
 | P3-D18 | Non-upgradeable v1 contracts; versioned redeploy/drain; restricted authority | proxy/multisig governance; key rotation/emergency refund runbook | PROPOSED |
 
 ## Blocking review decisions
-Before schema/contracts/code: confirm revised CR, obtain stakeholder scope acceptance and complete full design review then normative sync per CR-D04; settle D06/12 state transitions and timeouts; D14 least privilege; D15 retention and wallet privacy; D16 chain and reconciliation; D17 quotas and storage lifecycle; D18 role/upgrade policy. Confirm affected owners including Phase 2 contract owners. No numbers are implied by choice of library.
+Before schema/contracts/code: CR v0.2 accepted by TV1; follow README publication/owner-docs review sequence, obtain stakeholder scope acceptance and complete full design review then normative sync per CR-D04; settle D06/12 state transitions and timeouts; D14 least privilege; D15 retention and wallet privacy; D16 chain and reconciliation; D17 quotas and storage lifecycle; D18 role/upgrade policy. Confirm affected owners including Phase 2 contract owners. No numbers are implied by choice of library.
 
 ## Master Architecture direction rationale
 - MA-D1/D2/D6: reuse Phase 2 and avoid real GPU/consensus scope; execution authority remains DB/Manager, not chain.
@@ -38,4 +38,7 @@ Before schema/contracts/code: confirm revised CR, obtain stakeholder scope accep
 - MA-D4: distinguish Job-scoped retention from durable Client data; quotas, permitted artifact copying and delete/backup policy pending.
 - MA-D5: preserve the seven-day half-open filing rule and unique-dispute semantics while allowing earlier settlement eligibility after the unique timely dispute resolves; no early payout on OPEN dispute. Economic outcome mapping and chain finality still pending.
 
-Six MA directions and four CR decisions have been reviewed by TV1; Master v0.2 accepted at `80020aa821abd28b065373db20edceed4a8999b9`. CR-D01..04 mapping: scope/phase boundary (D01/D11 and selected dual storage/UI); legacy compatibility (D06); metadata permanence in principle (D15); design-first normative sync (all affected decisions). D02, precise D03 network, D04 token implementation, D07 storage implementation, D08, D09 details, D10 topology, D12 economics, D13/D14, D15 exact policy, D16, D17 limits and D18 remain open as applicable. Revised CR v0.2 confirmation, stakeholder acceptance and specialist reviews pending; no human ACK is fabricated.
+Six MA directions and four CR decisions have been reviewed by TV1; Master v0.2 accepted at `80020aa821abd28b065373db20edceed4a8999b9`. CR-D01..04 mapping: scope/phase boundary (D01/D11 and selected dual storage/UI); legacy compatibility (D06); metadata permanence in principle (D15); design-first normative sync (all affected decisions). D02, precise D03 network, D04 token implementation, D07 storage implementation, D08, D09 details, D10 topology, D12 economics, D13/D14, D15 exact policy, D16, D17 limits and D18 remain open as applicable. CR v0.2 confirmation by TV1 recorded at e1b7fa5; stakeholder acceptance and specialist reviews pending; no human ACK is fabricated.
+
+## README governance decisions (not technical P3-D approvals)
+RD-D01 initial TV1 review all 15 files; RD-D02 written clarification overrides form B: #95 proposal publication merge under separate normal gates before member docs branches from updated main; RD-D03 full review and normative sync before per-task authorization with accepted dependencies; RD-D04 one bounded task/branch/PR in dependency order. Selected by TV1 @ e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6 (2026-12-01). Revised README v0.2 pending. No merge authorization, code gate or stakeholder acceptance implied. PUB distinct from G1/G2/G3. Existing no-self-merge and independent review requirements remain.
