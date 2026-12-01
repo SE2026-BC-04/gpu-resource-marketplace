@@ -178,6 +178,7 @@ class _FakeDocker:
         self.fail_first_push_after_commit = fail_first_push_after_commit
         self.pull_error = pull_error
         self.pushes = 0
+        self.push_refs: list[str] = []
 
     @staticmethod
     def _digest(ref: str) -> str:
@@ -211,6 +212,7 @@ class _FakeDocker:
         if args[0] == "push":
             self.pushes += 1
             ref = args[1]
+            self.push_refs.append(ref)
             image = dict(self.images[ref], RepoDigests=[])
             digest = self._digest(ref)
             self.registry[ref] = {"image": image, "digest": digest}
@@ -242,7 +244,8 @@ def test_publisher_reconciles_unknown_push_outcome_and_writes_complete_manifest(
     assert [item["service"] for item in result["images"]] == ["frontend", "backend", "simulator"]
     assert all("@sha256:" in item["digest_reference"] for item in result["images"])
     assert (tmp_path / "release.json").is_file()
-    assert fake.pushes == 1
+    assert fake.pushes == len(provenance["images"])
+    assert len(set(fake.push_refs)) == len(provenance["images"])
 
 
 def test_publisher_fails_closed_on_conflicting_existing_tag_without_manifest(tmp_path: Path) -> None:
@@ -510,7 +513,7 @@ def test_application_recovery_is_reported_only_after_readiness_checks(
     operations.release = current
     operations.policy = policy
     operations.compose_env = {"GPM_DEPLOY_COMPOSE_PROJECT": "gpm-production"}
-    deploy_inputs.state_directory.mkdir()
+    _prepare_protected_state_directory(deploy_inputs.state_directory)
     observed_commands: list[str] = []
 
     def fake_compose(*args: str, env_file: Path | None = None,
@@ -594,6 +597,11 @@ def deploy_inputs(tmp_path: Path) -> DeploymentInputs:
     )
 
 
+def _prepare_protected_state_directory(path: Path) -> None:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.chmod(0o700)
+
+
 class _FakeOperations:
     def __init__(self, *, fail: str | None = None) -> None:
         self.calls: list[str] = []
@@ -658,7 +666,7 @@ def test_duplicate_release_is_durably_recorded_without_redeploying(
     deploy_inputs: DeploymentInputs, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("tools.cd.deploy_controller.platform.system", lambda: "Linux")
-    deploy_inputs.state_directory.mkdir()
+    _prepare_protected_state_directory(deploy_inputs.state_directory)
     release_record = json.loads(_release(deploy_inputs.state_directory).read_text(encoding="utf-8"))
     state = {
         "status": "SUCCEEDED",
@@ -681,7 +689,7 @@ def test_duplicate_release_rejects_malformed_previous_image_list(
     deploy_inputs: DeploymentInputs, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("tools.cd.deploy_controller.platform.system", lambda: "Linux")
-    deploy_inputs.state_directory.mkdir()
+    _prepare_protected_state_directory(deploy_inputs.state_directory)
     release_record = json.loads(_release(deploy_inputs.state_directory).read_text(encoding="utf-8"))
     release_record["images"] = ["malformed"]
     (deploy_inputs.state_directory / "deployment-state.json").write_text(json.dumps({
@@ -721,7 +729,7 @@ def test_readiness_failure_restores_only_previous_application_digests(
     deploy_inputs: DeploymentInputs, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("tools.cd.deploy_controller.platform.system", lambda: "Linux")
-    deploy_inputs.state_directory.mkdir()
+    _prepare_protected_state_directory(deploy_inputs.state_directory)
     previous = json.loads(_release(deploy_inputs.state_directory).read_text())
     (deploy_inputs.state_directory / "deployment-state.json").write_text(json.dumps({
         "status": "SUCCEEDED", "last_successful_release": previous,
@@ -762,8 +770,11 @@ def test_backup_policy_accepts_matching_current_evidence_and_rejects_stale_resto
     now = datetime.now(UTC)
     policy = {
         "policy_id": "owner-policy-1", "host_id": "host-1",
+        "database_identity": "marketplace-primary",
         "maintenance_authorization_ref": "decision-1",
         "migration_compatibility_decision_ref": "decision-2",
+        "backup_verification_ref": "backup-verifier-1",
+        "restore_authority_ref": "restore-authority-1",
         "backup_retention_days": 30, "backup_cadence_hours": 24,
         "backup_rpo_seconds": 3600, "backup_rto_seconds": 7200,
         "backup_key_custody_ref": "key-owner-1", "restore_test_interval_days": 30,
@@ -773,16 +784,24 @@ def test_backup_policy_accepts_matching_current_evidence_and_rejects_stale_resto
         "resource_limits": {"api": "measured"}, "logging_policy": {"max_size": "measured"},
     }
     backup_policy = {key: policy[key] for key in (
+        "database_identity", "restore_authority_ref",
         "backup_retention_days", "backup_cadence_hours", "backup_rpo_seconds",
         "backup_rto_seconds", "backup_key_custody_ref", "restore_test_interval_days",
         "host_sizing_evidence_ref", "resource_limits_evidence_ref",
     )}
     evidence = {
-        "verified": True, "encrypted": True, "off_host": True,
+        "verified": True, "integrity_verified": True, "encrypted": True, "off_host": True,
         "backup_id": "backup-1", "storage_location": "external-target",
+        "target_database_identity": policy["database_identity"],
+        "verification_ref": policy["backup_verification_ref"],
+        "restore_authority_ref": policy["restore_authority_ref"],
         "sha256": "a" * 64, "policy": backup_policy,
         "created_at": now.isoformat(),
-        "restore_test": {"status": "passed", "completed_at": now.isoformat()},
+        "restore_test": {
+            "status": "passed", "backup_id": "backup-1",
+            "target_database_identity": "disposable-restore-target",
+            "verification_ref": "restore-check-1", "completed_at": now.isoformat(),
+        },
     }
     validate_policy(policy, evidence)
     evidence["restore_test"]["completed_at"] = (now - timedelta(days=31)).isoformat()
@@ -803,7 +822,7 @@ def test_deployment_readiness_requires_all_five_running_and_healthy_services() -
 def test_compose_failure_is_redacted_and_temporary_interpolation_is_removed(
     deploy_inputs: DeploymentInputs, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    deploy_inputs.state_directory.mkdir()
+    _prepare_protected_state_directory(deploy_inputs.state_directory)
     operations = DockerComposeOperations(deploy_inputs)
     operations.compose_env = {"GPM_DEPLOY_COMPOSE_PROJECT": "gpm-production"}
     seen: dict[str, str] = {}
