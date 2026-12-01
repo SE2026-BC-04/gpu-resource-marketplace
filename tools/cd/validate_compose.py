@@ -15,6 +15,10 @@ from tools.cd.compose_contract import (
 )
 
 
+class _ComposeContractMismatch(ValueError):
+    """A safe validator diagnostic that contains no rendered env values."""
+
+
 def _write(path: Path, body: str, *, secret: bool = False) -> None:
     path.write_text(body, encoding="utf-8")
     if secret and os.name == "posix":
@@ -83,7 +87,10 @@ def validate_with_compose(root: Path, docker: str = "docker") -> None:
         if result.returncode:
             # Compose output may include resolved environment values; intentionally do not echo it.
             raise RuntimeError("Docker Compose could not render the deployment configuration")
-        config = json.loads(result.stdout)
+        try:
+            config = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            raise RuntimeError("Docker Compose returned invalid JSON") from None
         expected_limits = {
             "frontend": {"cpus": values["GPM_DEPLOY_FRONTEND_CPU_LIMIT"], "memory": values["GPM_DEPLOY_FRONTEND_MEMORY_LIMIT"]},
             "api": {"cpus": values["GPM_DEPLOY_API_CPU_LIMIT"], "memory": values["GPM_DEPLOY_API_MEMORY_LIMIT"]},
@@ -91,25 +98,31 @@ def validate_with_compose(root: Path, docker: str = "docker") -> None:
             "simulator": {"cpus": values["GPM_DEPLOY_SIMULATOR_CPU_LIMIT"], "memory": values["GPM_DEPLOY_SIMULATOR_MEMORY_LIMIT"]},
             "postgres": {"cpus": values["GPM_DEPLOY_POSTGRES_CPU_LIMIT"], "memory": values["GPM_DEPLOY_POSTGRES_MEMORY_LIMIT"]},
         }
-        validate_effective_compose(
-            config, backend_ref=refs["backend"], frontend_ref=refs["frontend"],
-            simulator_ref=refs["simulator"], volume_name=values["GPM_DEPLOY_POSTGRES_VOLUME"],
-            public_api_origin=validate_public_api_origin(origin),
-            resource_limits=expected_limits,
-            logging_policy={"max-size": values["GPM_DEPLOY_LOG_MAX_SIZE"],
-                            "max-file": values["GPM_DEPLOY_LOG_MAX_FILES"]},
-        )
-        for service in ("frontend", "api", "manager", "simulator", "postgres"):
-            if not config["services"][service].get("deploy", {}).get("resources", {}).get("limits"):
-                raise ValueError(f"{service} has no explicitly configured measured resource limits")
-        for service in ("api", "manager", "postgres"):
-            if config["services"][service].get("env_file") is None:
-                raise ValueError(f"{service} does not use its scoped host environment file")
-        api_env = config["services"]["api"].get("environment") or {}
-        if any("SECRET" in key or "DATABASE_URL" in key for key in api_env):
-            raise ValueError("API secrets or DSN bypass the scoped environment file")
-        if config["services"]["postgres"].get("ports"):
-            raise ValueError("PostgreSQL host port is present in the effective configuration")
+        try:
+            validate_effective_compose(
+                config, backend_ref=refs["backend"], frontend_ref=refs["frontend"],
+                simulator_ref=refs["simulator"], volume_name=values["GPM_DEPLOY_POSTGRES_VOLUME"],
+                public_api_origin=validate_public_api_origin(origin),
+                resource_limits=expected_limits,
+                logging_policy={"max-size": values["GPM_DEPLOY_LOG_MAX_SIZE"],
+                                "max-file": values["GPM_DEPLOY_LOG_MAX_FILES"]},
+            )
+            for service in ("frontend", "api", "manager", "simulator", "postgres"):
+                if not config["services"][service].get("deploy", {}).get("resources", {}).get("limits"):
+                    raise ValueError(f"{service} has no explicitly configured measured resource limits")
+            for service in ("api", "manager", "postgres"):
+                if config["services"][service].get("env_file") is None:
+                    raise ValueError(f"{service} does not use its scoped host environment file")
+            api_env = config["services"]["api"].get("environment") or {}
+            if any("SECRET" in key or "DATABASE_URL" in key for key in api_env):
+                raise ValueError("API secrets or DSN bypass the scoped environment file")
+            if config["services"]["postgres"].get("ports"):
+                raise ValueError("PostgreSQL host port is present in the effective configuration")
+        except ValueError as exc:
+            # These messages come only from fixed contract rules; do not print Compose output.
+            raise _ComposeContractMismatch(str(exc)) from None
+        except (KeyError, TypeError):
+            raise _ComposeContractMismatch("effective Compose output is missing required fields") from None
 
 
 def main() -> int:
@@ -117,6 +130,9 @@ def main() -> int:
         validate_with_compose(Path(__file__).resolve().parents[2])
         print("PASS: effective deployment Compose preserves five services, verified digests, scoped env files, stable volume, and network boundaries")
         return 0
+    except _ComposeContractMismatch as exc:
+        print(f"FAIL: deployment Compose contract mismatch ({exc})", file=sys.stderr)
+        return 1
     except Exception as exc:  # noqa: BLE001 - avoid printing expanded Compose or env-file diagnostics.
         print(f"FAIL: deployment Compose validation failed ({type(exc).__name__})", file=sys.stderr)
         return 1
