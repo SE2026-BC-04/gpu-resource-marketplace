@@ -96,3 +96,15 @@ TV1 accepted Interface Contracts v0.2 and selected P3A-D01..08 option A on 2026-
 | P3A-ACC-06 | Foxism shell/landing/Admin read-only role/true freshness, no private data |
 | P3A-ACC-07 | exact CI/CD and image/ABI manifests, SeaweedFS compatibility, restore/rollback, baseline/funded 736-VU and actual funding-to-QUEUED campaign, Sepolia rehearsal separate |
 Calibration (including 30/60min, 30/45s and resource values) requires measured tuning and affected-owner ACK; exact test IDs and release thresholds still pending. Preserve ADR-007 source profile; no fabricated funding/202 count. No test executed.
+
+## Phase 3B selection alignment — candidate proof (NOT_RUN)
+TV1 accepted Phase 3A v0.2 and selected P3B-D01..10 option A on 2026-12-01 at PR #95 @ `5f4ac462ac81731bfa98a7b6eacedd3317b21a75`. See [Phase 3B v0.2](PHASE3B_DATABASE_STORAGE.md). This approves schema/transaction/storage directions and calibration plan, not final DDL, grants, lock proof, release quotas, retention exception approval by an independent stakeholder, current diff, human review, ACK, code, runtime or merge.
+| Subcase | Required proof |
+|---|---|
+| P3B-ACC-01 | accepted P2 R1/R2/guards and schema graph, original two tables and 18 candidate new tables reviewed; actual grants/ORM/constraints under isolated PostgreSQL16 roles |
+| P3B-ACC-02 | Listing-before-Job trusted time, unique eligible dispute, scoped compare, once-only correction; no broad oracle SELECT |
+| P3B-ACC-03 | 23d terminal detail and audit TTL, OPEN hold no max, warning <=1h and critical detected_at+24h, 15min retry and expired cleanup <=1h; independent minimal chain obligations/tombstones |
+| P3B-ACC-04 | exact integer and version constraints, atomic rebind/admit/abort/cutover, no consumed escrow reuse, finalized generation/nonce/action/unknown commit races |
+| P3B-ACC-05 | pinned SeaweedFS S3 compatibility, staged immutable content and copy/pin, real quota/global guard/ACL, hold/delete and orphan recovery |
+| P3B-ACC-06 | additive upgrade/fresh install, no retrocharge/destructive downgrade, coordinated encrypted DB/object backup and restore reconciliation with lost off-chain records, quarantine instead of blind refund, real multi-session lock/role tests and measured sizing |
+Candidate quota/TTL and backup RPO/RTO not release defaults; no new FR/NFR or acceptance claim. Exact test IDs/fixtures and D15 policy/ACK pending.
