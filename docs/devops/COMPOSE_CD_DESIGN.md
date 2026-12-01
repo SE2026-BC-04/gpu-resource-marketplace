@@ -1,6 +1,6 @@
 # DEVOPS-05 — Docker Compose Continuous Delivery and Deployment Design
 
-**Status:** Owner policies approved; design finalized for landing review. Infrastructure details and implementation remain gated. This document does not authorize registry publication, deployment, or Phase 2 activation.
+**Status:** Owner policies approved. Consolidated implementation is in progress on `feat/devops-compose-cd`; exact-HEAD CI evidence and independent review remain pending. Registry publication, deployment, and Phase 2 activation remain disabled.
 **Decision source:** TV1 authorization `Finalize PR #97 and consolidate CD implementation`, 2026-12-01.
 
 **Baseline:** `main@9461696aac110b567604345cdc657b44a4490ebe`
@@ -19,6 +19,8 @@ The approved target policy is one Linux host running the existing five Compose s
 Registry publication and deployment remain disabled until their separate explicit activation gates are set. Publication readiness is independent of deployment infrastructure readiness. A successful CI run or image publication does not authorize deployment or activate Phase 2 Manager/Simulator behavior.
 
 ## 2. Current repository assessment
+
+The following assessment records the accepted CI/main baseline used to finalize PR #97. It predates the consolidated implementation on `feat/devops-compose-cd`; the implementation status and added jobs are recorded in Section 11 below.
 
 ### 2.1 Verified CI/CD and image archive
 
@@ -272,13 +274,13 @@ Never treat a named Docker volume snapshot as a tested backup without PostgreSQL
 | `publish-verified-images` | Main push only; after successful gate and archive round-trip; exact repository; publication flag true | One cohesive job retrieves the same-run/attempt archive, verifies it, authenticates, serially publishes, reconciles existing tags, resolves/pulls digests, verifies identities, and writes the complete manifest. Only this job gets `contents: read` and `packages: write`; no rebuild, OIDC, deployment, or attestation permission. |
 | `deploy-and-record` | Main path after a complete manifest; only when separate deployment flag is true | One job invokes the host-side controller. Controller holds the host lock from preflight through migration, Compose update, readiness, recovery/rollback, and durable recording. Protected Environment may restrict main/credentials but has no required reviewers or per-run human approval. |
 
-The exact job IDs and conditions will be finalized during authorized implementation. The primary workflow stays `.github/workflows/ci-cd.yml`; no new primary workflow or Human Review job is proposed. PR and main paths remain separate. The publisher must never run on a PR/fork, non-main ref, wrong repository, disabled flag, failed/skipped/cancelled/missing quality gate, missing archive round-trip, wrong run/attempt, or unverified commit/tree. Main-only archive retention must remain independent of publication being enabled. Deployment is a later automatic stage after explicit activation, with no per-deployment reviewer gate; Phase 2 runtime remains separately disabled.
+The current implementation uses these job IDs and conditions. The primary workflow remains `.github/workflows/ci-cd.yml`; no new primary workflow or Human Review job is proposed. PR and main paths remain separate. The publisher must never run on a PR/fork, non-main ref, wrong repository, disabled flag, failed/skipped/cancelled/missing quality gate, missing archive round-trip, wrong run/attempt, or unverified commit/tree. Main-only archive retention remains independent of publication being enabled. Deployment is a later automatic stage after explicit activation, with no per-deployment reviewer gate; Phase 2 runtime remains separately disabled.
 
 ## 8. Consolidated CD implementation — one branch and one PR
 
-The remaining registry and deployment mechanisms are one cohesive implementation, not separate DEVOPS-06 through DEVOPS-09 branches. TV1's implementation authorization is contingent on PR #97 being merged. Only after that merge, create branch `feat/devops-compose-cd` from current `main` and deliver one implementation PR. Do not create the branch or begin implementation before the merge gate.
+The registry and deployment mechanisms are one cohesive implementation, not separate DEVOPS-06 through DEVOPS-09 branches. PR #97's design is merged. TV1 authorized the implementation on `feat/devops-compose-cd` from latest `main`; this branch is the sole implementation PR and does not imply merge or activation authorization.
 
-The single PR includes:
+The single implementation PR on `feat/devops-compose-cd` includes:
 
 1. Extend the existing `.github/workflows/ci-cd.yml` with only `publish-verified-images` and `deploy-and-record`. Keep exactly the two permanent workflows: `ci-cd.yml` and `test-concurrency.yml`. Preserve existing CI jobs and the required quality gate. Publication and deployment flags are independent, fail-closed, and default to disabled. No Human Review job is added.
 2. Publish exactly the three Compose-tested images from the same successful CI run/attempt archive, without rebuilding. Verify archive checksum, provenance, source/tested SHA and tree, run/attempt, expected image identities, labels, and platform. Serialize publication; reconcile retries and unknown push outcomes; fail on conflicting tag identities; pull back by registry digest. Produce the complete release manifest only after all three images verify.
@@ -315,6 +317,18 @@ Write deterministic tests before implementation. Demonstrate RED/GREEN for behav
 | Measured host CPU/RAM/disk/network/log budgets | Do not invent resource limits or claim capacity validation. |
 
 These gaps do not prevent implementation or disposable testing of the publisher, validators, controller state machine, or fail-closed behavior. They do prevent actual deployment and must remain visibly pending in the runbook and activation checklist.
+
+## 11. Consolidated implementation status
+
+The implementation branch contains the publisher, effective Compose validator, host deployment controller, disposable-registry harness, deployment overlay, and tests. It extends the existing primary workflow with only `publish-verified-images` and `deploy-and-record`; `.github/workflows/test-concurrency.yml` remains the only other workflow. The main-only archive retention and `Required technical quality gate` definitions are preserved.
+
+Both activations remain off by default. `GPM_REGISTRY_PUBLISH_ENABLED` must equal the exact string `true` for the publisher job to run; `GPM_DEPLOY_ENABLED` is a separate gate and also requires a completed publication plus a configured self-hosted Linux runner. The deployment controller independently requires `GPM_PHASE2_ENABLED=false`. No live publication or deployment has been performed by this implementation.
+
+The controller takes application digest references from the verified release manifest on each run and writes a short-lived protected Compose interpolation file. Operators do not update image references by hand. The persistent host configuration file supplies only nonsecret settings and inert sentinels for base-Compose interpolation; API, Manager, PostgreSQL, and migration credentials remain in separate host-managed files with restrictive permissions.
+
+The backup gate validates a protected, policy-matched evidence record, its recorded SHA-256, encryption/off-host fields, timestamps, and restore-test status. The controller does not fetch the backup object or perform a restore itself. A separately operated backup verifier and real restore evidence are infrastructure prerequisites; a JSON record alone is not proof that backup bytes or restoration were independently verified.
+
+Local Python, Docker Compose, actionlint, Ruff, and workflow execution were unavailable during this work session. Until exact-HEAD GitHub Actions and the disposable-registry job complete, all code, test, Compose, and CI results remain `NOT_RUN`. See [COMPOSE_CD_RUNBOOK.md](COMPOSE_CD_RUNBOOK.md) for host inputs and the activation checklist.
 
 ## 9. Acceptance criteria for future CD implementation
 

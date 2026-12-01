@@ -1,0 +1,104 @@
+"""Structural security checks for the two approved GitHub Actions workflows."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+import sys
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / ".github" / "workflows"
+REQUIRED_CI = {
+    "validate", "backend-postgres", "simulator", "frontend",
+    "compose-integration", "image-archive-roundtrip", "local-setup-powershell",
+    "quality-gate", "verified-main-artifact",
+}
+SHA_PIN = re.compile(r"[^/@\s]+/[^@\s]+@[0-9a-f]{40}$")
+
+
+def _load(path: Path) -> dict:
+    result = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    if not isinstance(result, dict):
+        raise ValueError(f"workflow root is not a mapping: {path.name}")
+    return result
+
+
+def validate_workflows(root: Path = ROOT) -> None:
+    workflow_dir = root / ".github" / "workflows"
+    workflow_paths = list(workflow_dir.glob("*.yml")) + list(workflow_dir.glob("*.yaml"))
+    files = sorted(path.name for path in workflow_paths)
+    if files != ["ci-cd.yml", "test-concurrency.yml"]:
+        raise ValueError("repository must retain exactly the primary and concurrency workflows")
+    ci = _load(workflow_dir / "ci-cd.yml")
+    all_docs = {path.name: path.read_text(encoding="utf-8") for path in workflow_paths}
+    for name, content in all_docs.items():
+        if re.search(r"(?m)^\s*pull_request_target\s*:", content):
+            raise ValueError(f"{name} must not use pull_request_target")
+        for line_no, line in enumerate(content.splitlines(), 1):
+            match = re.match(r"\s*-?\s*uses:\s*(\S+)", line)
+            if match and not match.group(1).startswith("./") and not SHA_PIN.fullmatch(match.group(1)):
+                raise ValueError(f"{name}:{line_no} action is not pinned to a full commit SHA")
+    permissions = ci.get("permissions") or {}
+    if permissions != {"contents": "read"}:
+        raise ValueError("workflow-wide permissions must remain contents: read")
+    jobs = ci.get("jobs") or {}
+    missing = REQUIRED_CI - set(jobs)
+    if missing:
+        raise ValueError("existing mandatory CI jobs are missing: " + ", ".join(sorted(missing)))
+    gate = jobs["quality-gate"]
+    if gate.get("name") != "Required technical quality gate" or gate.get("if") != "always()":
+        raise ValueError("the protected Required technical quality gate must remain unconditional")
+    expected_gate = REQUIRED_CI - {"quality-gate", "verified-main-artifact"}
+    if set(gate.get("needs") or []) != expected_gate:
+        raise ValueError("required quality gate dependencies changed or omit mandatory verification")
+    for job_name, job in jobs.items():
+        job_permissions = job.get("permissions") or {}
+        writes = {key: value for key, value in job_permissions.items() if str(value).lower() == "write"}
+        if writes and job_name != "publish-verified-images":
+            raise ValueError(f"unauthorized write permission in job {job_name}")
+
+    publisher = jobs.get("publish-verified-images")
+    if not publisher:
+        raise ValueError("verified image publisher job is missing")
+    if set(publisher.get("permissions") or {}) != {"contents", "packages"}:
+        raise ValueError("publisher must have only contents and package permissions")
+    if publisher["permissions"].get("contents") != "read" or publisher["permissions"].get("packages") != "write":
+        raise ValueError("only the publisher may receive packages: write")
+    if set(publisher.get("needs") or []) != {"quality-gate", "compose-integration", "image-archive-roundtrip"}:
+        raise ValueError("publisher must wait for the required gate and same-run archive evidence")
+    condition = str(publisher.get("if", ""))
+    for fragment in ("github.event_name", "refs/heads/main", "GPM_REGISTRY_PUBLISH_ENABLED",
+                     "quality-gate.result", "image-archive-roundtrip.result"):
+        if fragment not in condition:
+            raise ValueError("publisher activation condition is incomplete")
+    if publisher.get("concurrency", {}).get("cancel-in-progress") != "false":
+        raise ValueError("publisher must serialize without canceling an active publication")
+
+    deploy = jobs.get("deploy-and-record")
+    if not deploy:
+        raise ValueError("deployment controller job is missing")
+    if deploy.get("permissions") not in (None, {"contents": "read"}):
+        raise ValueError("deployment job must not receive additional GitHub write permissions")
+    if set(deploy.get("needs") or []) != {"publish-verified-images"}:
+        raise ValueError("deployment must consume a complete verified publication")
+    deploy_condition = str(deploy.get("if", ""))
+    if "GPM_DEPLOY_ENABLED" not in deploy_condition or "refs/heads/main" not in deploy_condition:
+        raise ValueError("deployment activation must be separate and restricted to accepted main")
+    if "deployments: write" in "\n".join(all_docs.values()):
+        raise ValueError("deployment permissions must not be granted to CI")
+
+
+def main() -> int:
+    try:
+        validate_workflows()
+    except Exception as exc:
+        print(f"FAIL: workflow security policy validation ({type(exc).__name__})", file=sys.stderr)
+        return 1
+    print("PASS: two-workflow structure, action SHA pins, read-only baseline, required gate, and separately gated CD jobs")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

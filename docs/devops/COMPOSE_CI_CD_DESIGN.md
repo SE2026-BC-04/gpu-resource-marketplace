@@ -135,3 +135,13 @@ No deploy job is created yet. The real host/SSH or equivalent access mechanism, 
 The existing Python topology tests parse the primary Compose YAML and exercise smoke helper behavior, including the JUnit evidence guard. Compose config validation, image builds, healthchecks, PostgreSQL integration, browser E2E, the five-service and standalone Manager smoke, archive transfer/restore, and exact-HEAD CI require Docker and GitHub Actions. `actionlint` validates workflow syntax and common GitHub contexts/action inputs; the regex pin scanner and secret-pattern scan remain narrow checks, not comprehensive security scans. If unavailable locally, mark those checks `NOT_RUN`; only exact-HEAD workflow runs establish runtime evidence.
 
 The foundation workflow is removed on branch `chore/devops-retire-foundation-ci` after the documented transition evidence and required-check enforcement were verified. External GHCR publication and deployment remain disabled pending registry and target details; CI artifact retention is not a deployment or public registry publication.
+
+## 10. Consolidated CD implementation status
+
+The accepted DEVOPS-05 design is being implemented as one PR on `feat/devops-compose-cd`. This extends `.github/workflows/ci-cd.yml` with `publish-verified-images` and `deploy-and-record`; it does not add workflows. Existing mandatory CI jobs, the technical quality gate, and the independent `test-concurrency.yml` workflow remain in place.
+
+Publication and deployment have separate exact-string activation gates and remain disabled by default. The publisher consumes only the same run/attempt's verified archive and does not build images. The deploy job requires a successful complete publication and a configured self-hosted Linux host. No registry push, host deployment, production database mutation, or Phase 2 runtime activation has been performed.
+
+The current worktree does not have Python 3.12/uv, Docker, actionlint, or Ruff available on PATH, so local Python tests, Compose rendering, local-registry round-trip, static workflow lint, and CI are `NOT_RUN` pending exact-HEAD Actions. The previous CI baseline remains historical evidence and must not be represented as verification of this implementation commit.
+
+The regex action-pin scanner, actionlint, dependency audit, and secret-pattern scan each cover different limited areas. None is a comprehensive supply-chain, secret, source-code, container, or deployed-host security assessment. The controller's backup gate validates a protected evidence record; it does not independently retrieve backup bytes or execute a restore.
