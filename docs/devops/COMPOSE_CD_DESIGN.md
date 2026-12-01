@@ -1,7 +1,7 @@
 # DEVOPS-05 — Docker Compose Continuous Delivery and Deployment Design
 
 **Status:** Owner policies approved; design finalized for landing review. Infrastructure details and implementation remain gated. This document does not authorize registry publication, deployment, or Phase 2 activation.
-**Decision source:** TV1 authorization `Finalize DEVOPS-05 and Implement DEVOPS-06`, 2026-12-01.
+**Decision source:** TV1 authorization `Finalize PR #97 and consolidate CD implementation`, 2026-12-01.
 
 **Baseline:** `main@9461696aac110b567604345cdc657b44a4490ebe`
 
@@ -14,7 +14,7 @@
 
 Keep `.github/workflows/ci-cd.yml` as the only primary pipeline and `.github/workflows/test-concurrency.yml` as the specialized concurrency workflow. Once publication is explicitly activated, each successful protected-main push should publish its exact three tested images after `Required technical quality gate`, by retagging and pushing the verified archive without rebuilding. A repository-wide serialized publisher resolves registry digests and writes one complete release manifest only after all images pass pull-back verification. Deployment is a separate automatic path, enabled only after explicit deployment activation; a single host-side controller owns migration, service update, readiness checks, recovery, and the durable deployment record under one lock. No per-deployment human approval is required.
 
-The approved target policy is one Linux host running the existing five Compose services, with HTTPS ingress, public repository-linked GHCR packages, host-managed protected environment files as the initial secret-delivery model, encrypted off-host backups with tested restoration, measured host sizing, compatible migrations, digest-based application rollback, and no automatic registry cleanup. The provider, host, domain, exact deployment authentication, numeric backup retention/RPO/RTO, and resource budgets remain unresolved deployment parameters. They do not block the registry-independent DEVOPS-06 implementation.
+The approved target policy is one Linux host running the existing five Compose services, with HTTPS ingress, public repository-linked GHCR packages, host-managed protected environment files as the initial secret-delivery model, encrypted off-host backups with tested restoration, measured host sizing, compatible migrations, digest-based application rollback, and no automatic registry cleanup. The provider, host, domain, exact deployment authentication, numeric backup retention/RPO/RTO, maintenance policy, and resource budgets remain unresolved deployment inputs. The consolidated CD implementation must represent these inputs explicitly and fail closed when deployment prerequisites are missing.
 
 Registry publication and deployment remain disabled until their separate explicit activation gates are set. Publication readiness is independent of deployment infrastructure readiness. A successful CI run or image publication does not authorize deployment or activate Phase 2 Manager/Simulator behavior.
 
@@ -55,13 +55,13 @@ Compose networks already separate browser ingress, application traffic, database
 
 ### 2.3 Frontend API URL, configuration, and secrets
 
-The local development configuration passes `VITE_API_BASE_URL` as a build argument. The Frontend runtime server also reads `GPU_MARKETPLACE_PUBLIC_API_URL` and serves `/runtime-config.js` with `Cache-Control: no-store`; the browser runtime setting takes precedence over the Vite build fallback. The runtime URL must be an absolute HTTP(S) URL without credentials. This allows a verified Frontend image to be promoted without embedding environment credentials or rebuilding it for a different host.
+The local development configuration passes `VITE_API_BASE_URL` as a build argument. The Frontend runtime server also reads `GPU_MARKETPLACE_PUBLIC_API_URL` and serves `/runtime-config.js` with `Cache-Control: no-store`; the browser runtime setting takes precedence over the Vite build fallback. In deployment, `GPU_MARKETPLACE_PUBLIC_API_URL` must be the HTTPS origin only (for example, `https://market.example`), with no `/api/v1` path, credentials, query, or fragment. The existing Frontend clients append their `/api/v1` request paths. Local development may continue to use the existing HTTP Vite fallback. This lets a verified Frontend image be promoted without embedding environment credentials or rebuilding it for a different host.
 
 Preferred deployment routing is one public HTTPS origin:
 
 - `/` routes to Frontend.
-- `/api/` routes to API.
-- `GPU_MARKETPLACE_PUBLIC_API_URL` is set to the public same-origin API base, for example `https://market.example/api/v1`.
+- `/api/` routes to API and forwards the complete request path unchanged, including `/api/v1`; the ingress must not strip or add the API prefix.
+- `GPU_MARKETPLACE_PUBLIC_API_URL` is set to the public HTTPS origin only, for example `https://market.example`.
 - API CORS is restricted to the exact public Frontend origin; it is not used as an authorization boundary.
 
 TLS termination may be provided by an existing external ingress or a host-managed reverse proxy. No reverse-proxy container is added to Compose. The actual domain, ingress owner, certificate renewal and firewall are not yet known. If an external ingress cannot reach loopback-bound host ports, its secured host-to-proxy route must be designed before changing the bindings; never expose PostgreSQL to solve ingress connectivity.
@@ -147,7 +147,7 @@ ghcr.io/se2026-bc-04/gpu-resource-marketplace-simulator
 
 These names follow GHCR's `ghcr.io/NAMESPACE/IMAGE_NAME` form and are approved by TV1 for this repository. The Backend package is shared by API and Manager. The publisher uses repository-scoped `GITHUB_TOKEN` with `contents: read` and `packages: write` only in that job. Do not create a personal access token for CI publication. Link each package to this repository so package access is managed through the repository relationship. Public visibility permits anonymous image pulls; restrict writers to the authorized repository workflow and maintainers. No package is created and no image is published until activation.
 
-The current workflow's validation step rejects all `packages: write` and `deployments: write` declarations. DEVOPS-06 must revise this guard narrowly: allow `packages: write` only on the exact publisher job, with trusted-main/repository/event conditions, publication flag, successful required gate, successful archive round-trip dependency, and same-run archive validation; reject it in every other job, especially PR jobs. No `deployments: write`, SSH, production environment credential, OIDC, or attestation write permission is needed for DEVOPS-06. Preserve read-only permissions for all existing CI jobs, immutable action SHA pins, and no `pull_request_target`. Add negative tests for PR/fork/non-main events, missing or failed gate/archive dependencies, disabled activation, unexpected publisher jobs, and all unauthorized writes.
+The current workflow's validation step rejects all `packages: write` and `deployments: write` declarations. The consolidated CD implementation must revise this guard narrowly: allow `packages: write` only on the exact publisher job, with trusted-main/repository/event conditions, publication flag, successful required gate, successful archive round-trip dependency, and same-run archive validation; reject it in every other job, especially PR jobs. No `deployments: write`, SSH, production environment credential, OIDC, or attestation write permission is needed for registry publication. Preserve read-only permissions for all existing CI jobs, immutable action SHA pins, and no `pull_request_target`. Add negative tests for PR/fork/non-main events, missing or failed gate/archive dependencies, disabled activation, unexpected publisher jobs, and all unauthorized writes.
 
 ### 4.2 Build once, publish the verified archive
 
@@ -177,7 +177,7 @@ Create one machine-readable complete-release manifest only after all three pushe
 
 Upload the complete JSON manifest as a workflow artifact associated with the publishing run/attempt. Do not label an unverified build as a release. If publication is partial, leave already-pushed commit-tagged images quarantined/unreferenced: do not create or upload the release manifest, do not deploy, and retry idempotently only after checking each existing digest. The release manifest is the completeness marker for the three-image set.
 
-The current custom JSON provenance plus checksums are unsigned evidence, not a cryptographically signed attestation. Signed attestations remain a separately evaluated enhancement and are outside DEVOPS-06 authorization; they would require a separate approval for `id-token: write`/`attestations: write` and corresponding verification. Do not imply signature or broaden current CI permissions.
+The current custom JSON provenance plus checksums are unsigned evidence, not a cryptographically signed attestation. Signed attestations remain a separately evaluated enhancement and are outside this implementation authorization; they would require a separate approval for `id-token: write`/`attestations: write` and corresponding verification. Do not imply signature or broaden current CI permissions.
 
 ### 4.4 Retention
 
@@ -208,9 +208,9 @@ Use the validator on the effective merged configuration before migration or cont
 
 ### 5.3 Network, HTTPS, and browser routing
 
-Terminate public TLS at the selected existing external ingress or a host-managed proxy. Route the same public origin's `/` to Frontend and `/api/` to API. Do not add a sixth Compose service solely for reverse proxying. If the host proxy runs outside Compose, it should connect only to loopback-bound Frontend/API ports; database, Manager and Simulator remain unexposed. Set the exact public Frontend origin in API CORS.
+Terminate public TLS at the selected existing external ingress or a host-managed proxy. Route the same public origin's `/` to Frontend and `/api/` to API, preserving the original URI path unchanged so `/api/v1/...` reaches the API as `/api/v1/...`. Do not strip or duplicate `/api`. Do not add a sixth Compose service solely for reverse proxying. If the host proxy runs outside Compose, it should connect only to loopback-bound Frontend/API ports; database, Manager and Simulator remain unexposed. Set the exact public HTTPS origin in API CORS.
 
-Set `GPU_MARKETPLACE_PUBLIC_API_URL` at Frontend runtime to the absolute same-origin API URL. It is public configuration, never a credential. The immutable image's `VITE_API_BASE_URL` remains a build-time fallback for local development; the runtime config is what allows image promotion across hostnames without rebuild. Deployment checks must reject embedded username/password, token-like query parameters, or a non-HTTPS public URL.
+Set `GPU_MARKETPLACE_PUBLIC_API_URL` at Frontend runtime to the public HTTPS origin only, such as `https://market.example` (no `/api/v1`, other path, credentials, query, or fragment). The existing Auth and authorized request clients append `/api/v1` to their request paths. The proxy must forward `/api/` requests without stripping or rewriting that prefix. This is public configuration, never a credential. The immutable image's `VITE_API_BASE_URL` remains a build-time fallback for local development; the runtime config allows image promotion across hostnames without rebuild. Deployment validation must reject a non-HTTPS origin, a non-root URL path, embedded username/password, query, or fragment.
 
 ### 5.4 Secret and deployment-credential boundaries
 
@@ -274,35 +274,47 @@ Never treat a named Docker volume snapshot as a tested backup without PostgreSQL
 
 The exact job IDs and conditions will be finalized during authorized implementation. The primary workflow stays `.github/workflows/ci-cd.yml`; no new primary workflow or Human Review job is proposed. PR and main paths remain separate. The publisher must never run on a PR/fork, non-main ref, wrong repository, disabled flag, failed/skipped/cancelled/missing quality gate, missing archive round-trip, wrong run/attempt, or unverified commit/tree. Main-only archive retention must remain independent of publication being enabled. Deployment is a later automatic stage after explicit activation, with no per-deployment reviewer gate; Phase 2 runtime remains separately disabled.
 
-## 8. Implementation task breakdown
+## 8. Consolidated CD implementation — one branch and one PR
 
-These are future tasks, not code authorization:
+The remaining registry and deployment mechanisms are one cohesive implementation, not separate DEVOPS-06 through DEVOPS-09 branches. TV1's implementation authorization is contingent on PR #97 being merged. Only after that merge, create branch `feat/devops-compose-cd` from current `main` and deliver one implementation PR. Do not create the branch or begin implementation before the merge gate.
 
-| Order | Task | Acceptance focus | Gate / owner |
-|---|---|---|---|
-| 0 | Implement DEVOPS-06 GHCR publisher on a branch after this design PR lands. | Publication disabled by default; same-run archive validation; narrow job permissions; serialized retries/conflicts; digest pull-back; complete manifest; no registry publication until activation. | TV1 authorization already granted for DEVOPS-06 after design landing; independent L1 review. |
-| 1 | Add publisher/permission validation and mocked-registry tests; run disposable local-registry tests where available. | Negative event/permission tests, retries, partial/unknown pushes, SHA tag conflict, no rebuild, manifest completeness, redaction. | TV1 + independent DevOps/security review. |
-| 2 | Activate GHCR publication only under a separate explicit owner authorization. | Publish the first authorized protected-main run; verify exactly three public images and manifest from the tested archive. | TV1 activation gate; DEVOPS-06 implementation alone does not activate it. |
-| 3 | Prepare host/domain/ingress and dedicated deployment authentication. | Provider/host/domain, firewall/TLS, identity mechanism and tested access model. | Pending D3/D4 implementation parameters; does not block DEVOPS-06. |
-| 4 | Add effective-config-validated digest-only `compose.deploy.yaml` and host controller. | Exactly five existing services; no builds or PostgreSQL host ports; shared Backend digest; preserved volume; Simulator off DB networks; full lifecycle lock. | Separate deployment authorization and cross-owner DB/security review. |
-| 5 | Wire protected host-managed environment files, backup, migration and recovery runbooks. | File permissions/rotation/exposure; encrypted off-host backups; isolated restore drill; approved numeric RPO/RTO/expiry; compatible migration and no-downgrade behavior. | Pending D5/D6 parameters and TV2/TV3 ACK where applicable; does not block DEVOPS-06. |
-| 6 | Measure target host and run authorized staging deployment/recovery exercise. | CPU/RAM/disk/network/log budgets from measurements; host health and safe rollback; no Phase 2 activation. | Pending D3/D7 host parameters and explicit deployment authorization. |
-| 7 | Keep Phase 2 runtime activation separate. | Separate Phase 2 G2/runtime acceptance; publication/deployment cannot turn on Manager groups or Simulator credentials implicitly. | TV1 and affected module owners. |
+The single PR includes:
 
-### 8.1 DEVOPS-06 file-level and test-first plan (after PR #97 lands)
+1. Extend the existing `.github/workflows/ci-cd.yml` with only `publish-verified-images` and `deploy-and-record`. Keep exactly the two permanent workflows: `ci-cd.yml` and `test-concurrency.yml`. Preserve existing CI jobs and the required quality gate. Publication and deployment flags are independent, fail-closed, and default to disabled. No Human Review job is added.
+2. Publish exactly the three Compose-tested images from the same successful CI run/attempt archive, without rebuilding. Verify archive checksum, provenance, source/tested SHA and tree, run/attempt, expected image identities, labels, and platform. Serialize publication; reconcile retries and unknown push outcomes; fail on conflicting tag identities; pull back by registry digest. Produce the complete release manifest only after all three images verify.
+3. Add digest-only `compose.deploy.yaml` and validate the effective merged configuration. It must preserve exactly the existing five services, the stable PostgreSQL volume, private database network boundaries, Simulator isolation, identical Backend digest for API and Manager, and no application builds or PostgreSQL host port.
+4. Implement runtime Frontend URL validation and deployment configuration without changing Frontend application code. `GPU_MARKETPLACE_PUBLIC_API_URL` is the HTTPS origin only; the ingress forwards `/api/` paths unchanged, including `/api/v1`. Keep local development's current Vite fallback.
+5. Implement least-privilege deployment configuration using protected host-managed environment files, redaction, and separate runtime, migration, and deploy identities. The workflow/controller must refuse to proceed when required infrastructure inputs or verified backup evidence are missing.
+6. Implement one host-side controller that holds one continuous host lock across preflight, backup verification, compatible migration, digest-based service update, health checks, recovery/rollback, and durable deployment outcome recording. It must never downgrade the database, delete the persistent volume, or claim a deployment succeeded without a durable record.
+7. Add operational runbooks, activation checks, and the relevant unit, integration, disposable local-registry, effective Compose, and failure/recovery tests. Infrastructure-independent behavior is implemented and tested in this PR; production values and live outcomes remain explicit unavailable inputs.
 
-Proposed isolated branch: `feat/devops-06-ghcr-image-publication`. Do not create it or change production code until this design PR is merged.
+No publisher build step, live GHCR write, host deployment, production database mutation, or Phase 2 runtime activation is permitted during implementation verification. Keep main archive retention unchanged. Use existing CI jobs and the required gate; do not add another permanent workflow.
 
-| Proposed path | Responsibility |
+### 8.1 Test-first verification plan
+
+Write deterministic tests before implementation. Demonstrate RED/GREEN for behavioral defects, not missing-module/import failures.
+
+| Test area | Required evidence |
 |---|---|
-| `.github/workflows/ci-cd.yml` | Add one fail-closed, main-only publisher job after the existing quality gate and archive round-trip. Keep existing jobs read-only, main archive retention unchanged, and publication disabled by default. |
-| `tools/workflow_permissions.py` | Replace the current broad regex denial with a narrow policy parser that allows only the exact authorized publisher job and rejects all other write permissions/unsafe conditions. |
-| `tools/publish_verified_images.py` | Verify the exact run/attempt archive and provenance; perform registry operations through an injectable adapter; reconcile retries; write/upload the complete manifest only after all three digests verify. No build or deployment behavior. |
-| `tests/test_workflow_permissions.py` | Negative tests for unexpected writes/jobs, `pull_request_target`, PR/fork/non-main publisher conditions, missing publication flag, gate/archive dependency gaps, and secret-bearing permissions. |
-| `tests/test_verified_image_publisher.py` | Unit tests with fake registry operations for source/repository/run/attempt/tree/checksum/provenance/image/label/platform validation; auth/network/timeout outcomes; existing matching/conflicting SHA tags; partial publish; retries; concurrency config; digest mismatch; complete-manifest-only; and secret redaction. |
-| `tests/test_image_publisher_local_registry.py` | Docker-backed push/pull/digest integration against an ephemeral loopback-only disposable registry, with isolated cleanup and no GHCR access. If Docker/local registry is unavailable, report `NOT_RUN`. |
+| Workflow and permission policy | Only the two existing workflow files remain; exactly the two authorized CD jobs are added; publisher permissions are narrowly scoped; default flags are off; PR/fork/non-main runs, missing/failed/skipped/cancelled gates, missing archive, wrong run/attempt, and unexpected write permissions fail closed. |
+| Verified-image publisher | Fake-registry tests cover exact archive/provenance identity, three expected images, no rebuild, matching and conflicting SHA tags, partial and unknown push outcomes, retries, concurrency, digest pull-back, complete-manifest-only, and log/secret redaction. |
+| Disposable registry | Push/pull/digest verification against an isolated loopback-only registry with project-scoped cleanup; never authenticate to or write GHCR. If Docker/local registry is unavailable, report `NOT_RUN`. |
+| Effective deployment Compose | Parse the rendered merged configuration and test the five-service invariant, digest-only images, shared Backend digest, preserved named volume, PostgreSQL host-port prohibition, private DB network, Simulator isolation, and absence of builds. Missing or malformed infrastructure values fail closed without printing secrets. |
+| Runtime URL and routing | Accept an HTTPS origin such as `https://market.example`; reject `/api/v1`, other non-root paths, credentials, query, fragment, and non-HTTPS deployment origins. Verify the documented proxy forwards `/api/v1/...` unchanged. Keep local Vite development behavior. |
+| Deployment controller | Use fake host/command/backup/migration ports and deterministic barriers to cover the continuous lock, preflight refusal, missing/stale backup evidence, compatible migration, update/readiness, interrupted execution, recovery, idempotent reconciliation, durable outcome records, and redaction. No production host or database is used. |
+| Full regression | Run existing backend, Simulator, frontend, Compose, archive, workflow safety and quality-gate checks. Preserve CI coverage; report actual counts and every skipped test as `NOT_RUN`. Verify exact source/head/tree and tested merge-tree evidence. |
 
-Run the tests first and show RED/GREEN for behavior defects, not import failures. Reuse the current `validate`, Backend/PostgreSQL, Compose, archive round-trip, and required-gate jobs; do not add a permanent workflow. The `validate` job's YAML parser/test dependency placement must be handled using the existing locked Python dependency set. Preserve the exact current 30-day main archive behavior and require a separate TV1 activation before the publisher can write to GHCR.
+### 8.2 External infrastructure inputs that remain pending
+
+| Pending input | Implementation behavior until supplied |
+|---|---|
+| Host/provider/domain, DNS/TLS, firewall and ingress owner | Deployment preflight refuses activation; no host is contacted. |
+| Concrete authentication for the dedicated deployment identity | Deployment credential wiring stays disabled; never invent SSH keys or provider credentials. |
+| Numeric backup retention/expiry/cadence, RPO/RTO, key custody and tested restore evidence | Deployment preflight refuses migration or service mutation. |
+| Migration maintenance policy, maintenance window and recovery authority | Deployment preflight refuses production database changes. |
+| Measured host CPU/RAM/disk/network/log budgets | Do not invent resource limits or claim capacity validation. |
+
+These gaps do not prevent implementation or disposable testing of the publisher, validators, controller state machine, or fail-closed behavior. They do prevent actual deployment and must remain visibly pending in the runbook and activation checklist.
 
 ## 9. Acceptance criteria for future CD implementation
 
@@ -331,8 +343,9 @@ The findings are resolved at the design level. Their implementation behaviors re
 11. Deployment is disabled by default and follows only separate explicit activation. After activation it runs automatically without a per-deployment human approval or Human Review job. Any protected Environment restricts branch access and credentials but has no required reviewers. Phase 2 activation remains independently gated.
 12. The initial secret-delivery model is an outside-repository protected host-managed env file, with permissions, rotation, service scoping, inspection exposure, and redaction documented/tested. This does not claim current Compose already wires that file.
 13. Encrypted off-host backup and tested restore are prerequisites. Numeric backup retention/expiry, cadence, RPO/RTO, and resource budgets remain explicit owner inputs; deployment fails closed while required values or evidence are missing. No automatic database downgrade or persistent-volume deletion occurs.
-14. Registry publication readiness is independent of host/deployment readiness. Pending provider/domain/authentication details, numeric backup objectives, and measured host sizing do not block isolated DEVOPS-06 implementation but do block production deployment.
+14. Registry publication readiness is independent of host/deployment readiness. Pending provider/domain/authentication details, numeric backup objectives, maintenance policy, and measured host sizing do not block infrastructure-independent implementation and disposable tests, but do block live deployment.
 15. Record source/base/tested commit and tree, archive provenance/checksum, registry digest set, expected migration head, exact CI evidence, and failure/recovery outcomes. `NOT_RUN` is never `PASS`.
+16. Set `GPU_MARKETPLACE_PUBLIC_API_URL` to the HTTPS origin only (for example, `https://market.example`), with no `/api/v1` or other path. Existing Frontend clients append `/api/v1`; the HTTPS ingress routes `/api/` to API and forwards the complete path unchanged. Reject invalid deployment URL forms and preserve local Vite development configuration.
 
 ## 10. TV1 decision register and unresolved deployment inputs
 
@@ -355,13 +368,13 @@ The findings are resolved at the design level. Their implementation behaviors re
 
 | Input | Owner / consequence |
 |---|---|
-| Host provider, Linux host, domain, DNS/TLS, firewall, ingress owner | TV1/host owner; blocks production deployment, not DEVOPS-06 publisher work. |
-| Concrete authentication for the dedicated deploy identity | TV1/security/host owner; blocks deployment credential wiring, not image publication. |
+| Host provider, Linux host, domain, DNS/TLS, firewall, ingress owner | TV1/host owner; blocks production deployment, not infrastructure-independent CD implementation or disposable tests. |
+| Concrete authentication for the dedicated deploy identity | TV1/security/host owner; blocks live deployment credential wiring, not the publisher or fail-closed controller implementation. |
 | Numeric backup expiry/retention, cadence, RPO/RTO, key custody, and restore cadence | TV1 + TV2; fail deployment preflight until approved and tested. |
 | Measured host CPU/RAM/disk/network budgets, resource limits, and log retention/alerts | TV1/host owner; required before sizing or resource constraints are configured. |
 | Migration maintenance window and recovery authority | TV1 + TV2; required before production migration/deployment. |
 
-These pending infrastructure parameters do not block DEVOPS-06 because the publisher only consumes CI-verified images and has no host/database deployment authority. Final disposition for this document is `CD_DESIGN_FINALIZED / OWNER_POLICIES_APPROVED / READY_FOR_LANDING`; production deployment and registry activation remain unauthorized.
+These pending infrastructure inputs do not block implementation and testing of infrastructure-independent components. The publisher consumes CI-verified images; deployment validation/controller code must refuse to contact or mutate a host until every required input and evidence item is supplied. Final disposition for this document is `CD_DESIGN_FINALIZED / OWNER_POLICIES_APPROVED / READY_FOR_LANDING`; production deployment and registry activation remain unauthorized.
 
 ## 11. Sources and project references
 
