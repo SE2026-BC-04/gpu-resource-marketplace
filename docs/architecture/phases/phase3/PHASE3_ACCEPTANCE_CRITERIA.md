@@ -28,7 +28,7 @@ All cases NOT_RUN. Map to requirements matrix; this is proposed minimum, not rep
 | B03 | contract fuzz/invariant: deposit = held + paid + refunded (account for defined state); terminal transfer once, unauthorized mint/settle, replay, reentrancy, wrong amount, expiry, refund policy; no valuable token |
 | B04 | only accepted verified receipt anchored, stable versioned commitment vector; tampered salt/digest fails; no raw receipt or internal ID |
 | B05 | RPC outage, unknown broadcast, nonce replacement, crash/restart, duplicate logs, shallow/deep reorg; durable reconcile, no duplicate money or job, no DB lock network I/O; stale status honest |
-| B06 | settlement vs filing at boundary, upheld correction/refund, rejected payout as policy, open hold, chain outage after resolution; no early/duplicate transfer |
+| B06 | settlement vs filing at boundary; UPHELD applies proven correction once, REJECTED retains effective classification, full payout iff effective SUCCESS else full refund when eligible; OPEN hold, chain outage after resolution; invalid raw receipt not immediate terminal/refund, no early/duplicate transfer |
 | B07 | chain allowlist/mainnet refusal, secrets separated, audit redaction, no personal/receipt data on-chain, privacy/permanence disclosure |
 | S01 | cross-tenant object/URL denial, oversized/traversal, quota races, digest, orphan/failed delete recovery, retention hold, separate durable delete |
 | S02 | storage outage/restart, restore and backlog, no scheduler lock or capacity leaks |
@@ -108,3 +108,14 @@ TV1 accepted Phase 3A v0.2 and selected P3B-D01..10 option A on 2026-12-01 at PR
 | P3B-ACC-05 | pinned SeaweedFS S3 compatibility, staged immutable content and copy/pin, real quota/global guard/ACL, hold/delete and orphan recovery |
 | P3B-ACC-06 | additive upgrade/fresh install, no retrocharge/destructive downgrade, coordinated encrypted DB/object backup and restore reconciliation with lost off-chain records, quarantine instead of blind refund, real multi-session lock/role tests and measured sizing |
 Candidate quota/TTL and backup RPO/RTO not release defaults; no new FR/NFR or acceptance claim. Exact test IDs/fixtures and D15 policy/ACK pending.
+
+## Phase 3C selection alignment — candidate proof (NOT_RUN)
+TV1 accepted Phase 3B v0.2 and selected P3C-D01..12 option A on 2026-12-01 at PR #95 @ `5661791f518fa48a6e3bd4db4e2aa17754418a1c`. See [Phase 3C v0.2](PHASE3C_SECURITY_BLOCKCHAIN.md). This approves security/ABI design directions and candidate calibration, not final executable ABI, key provisioning, release parameters, stakeholder/human approval, cross-owner ACK, code, deployment or merge.
+| Subcase | Required proof |
+|---|---|
+| P3C-ACC-01 | four exact ABI/manifest/type/role versions, deployment identity and allowlisted chain, no mainnet |
+| P3C-ACC-02 | FXTC supply/day cap, claim replay/cooldown/epoch/expiry, signed quote field/domain/registry tamper, escrow state/conservation and safe exits |
+| P3C-ACC-03 | SIWE ERC191 atomic nonce/rebind, canonical Provider version, exact V1 SHA256+Keccak vectors and independent anchor ID, no raw evidence/public Job-escrow link |
+| P3C-ACC-04 | effective-classification correction incl UPHELD with unchanged/success classification, scoped oracle and no premature refund, pause/revoke/quarantine and old-version drain/supply conservation |
+| P3C-ACC-05 | pinned unit/fuzz/invariant/static/cross-language/Anvil integration and approved Sepolia RC rehearsal, real DB/Gateway race/role/reorg/unknown-outcome tests |
+CI 1024 fuzz, 256x64 invariant; RC 10000 fuzz, 1000x128 invariant calibration; test successful handler transitions, not vacuous all-revert PASS. Exact seeds/test IDs/fixtures/toolchain/release evidence pending.

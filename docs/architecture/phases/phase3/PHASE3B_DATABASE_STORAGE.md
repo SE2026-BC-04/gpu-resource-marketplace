@@ -2,10 +2,10 @@
 
 **Version:** v0.2 / 2026-12-01  
 **Owner:** TV2 — database and storage, coordinated by TV1  
-**Status:** DRAFT / TV1_P3B_DIRECTIONS_APPROVED / REVISED_P3B_REVIEW_PENDING / CODE_HOLD / DO_NOT_MERGE  
+**Status:** DRAFT / TV1_P3B_V0.2_APPROVED / CODE_HOLD / DO_NOT_MERGE  
 **Evidence:** design only; no DDL applied; all new role, migration, PostgreSQL race, SeaweedFS compatibility, backup/restore and load tests NOT_RUN.  
 **Accepted design baseline (unchanged):** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).  
-**Reviewed proposal:** PR #95 @ `5f4ac462ac81731bfa98a7b6eacedd3317b21a75`, 2026-12-01. TV1 explicitly accepted Phase 3A v0.2 at this HEAD and selected P3B-D01..10 all A; no additional requirements. Revised v0.2 text awaits confirmation. No independent approval inferred.
+**Reviewed proposal:** PR #95 @ `5f4ac462ac81731bfa98a7b6eacedd3317b21a75`, 2026-12-01. TV1 explicitly accepted Phase 3A v0.2 at this HEAD and selected P3B-D01..10 all A; no additional requirements. TV1 accepted revised v0.2 at PR #95 @ 5661791f518fa48a6e3bd4db4e2aa17754418a1c on 2026-12-01; subsequent Phase3C alignment does not approve changed text or independent review.
 
 ## 1. Scope and decisions
 See [Master](PHASE3_MASTER_ARCHITECTURE.md), [Decisions](PHASE3_DECISION_REGISTER.md), [Interface Contracts](PHASE3_INTERFACE_CONTRACTS.md), [Phase3A](PHASE3A_SYSTEM_INTEGRATION.md), [CR](../../../development/change-requests/CR-P3-BLOCKCHAIN-01.md), [Database Design](../../../design/database-design.md), [Phase2B](../phase2/Phase_2B_v1.3.md) and [oracle restriction](../../decisions/DEC-P2-L2-SOURCE-SYNC-01.md). Preserve the accepted 18-table original design and Phase1/2 contracts until explicit normative sync. TV2 owns persistence, SQL, UoW and grants; TV3 owns ABI/cryptographic/adjudication policy, TV4 price/FIFO/readiness, TV5 Job and artifacts policy, TV1 orchestration. No change to V1, demo-v1, execution deadlines, original 7d/23d or lifetime reputation.
@@ -304,4 +304,8 @@ TV1 ACK: nonce/action/checkpoint/fencing/leases, bounded UoW and storage/restore
 | B-P2-02 | Listing-before-Job and detection-based warning/critical clock | normative-aligned transaction tests |
 | B-P2-03 | six packages/17 tasks and six acceptance groups | final assignment/test IDs and actual evidence |
 
-All 12 findings addressed at design level, not technically closed. TV1 accepted Phase3A v0.2 at 5f4ac462; 10 Phase3B directions selected at that HEAD. Revised Phase3B v0.2 pending. No normative docs modified, no rebase, no stakeholder approval or ACK inferred, no implementation or execution. PUB, CODE_AUTHORIZED, RUNTIME_INTEGRATION, DEPLOYMENT and MERGE HOLD. Next file: Phase3C Security & Blockchain.
+All 12 findings addressed at design level, not technically closed. TV1 accepted Phase3A v0.2 at 5f4ac462; 10 Phase3B directions selected at that HEAD. Phase3B v0.2 accepted by TV1 at 5661791f; revised Phase3C v0.2 pending. No normative docs modified, no rebase, no stakeholder approval or ACK inferred, no implementation or execution. PUB, CODE_AUTHORIZED, RUNTIME_INTEGRATION, DEPLOYMENT and MERGE HOLD. Next file: Phase3D Marketplace & Resource.
+
+## Phase 3C alignment
+TV1 accepted Phase 3B v0.2 and selected P3C-D01..12 option A on 2026-12-01 at PR #95 @ `5661791f518fa48a6e3bd4db4e2aa17754418a1c`. See [Phase 3C v0.2](PHASE3C_SECURITY_BLOCKCHAIN.md). This approves security/ABI design directions and candidate calibration, not final executable ABI, key provisioning, release parameters, stakeholder/human approval, cross-owner ACK, code, deployment or merge.
+TV2 exact uint256 NUMERIC bounds, FXTC 18-decimal and supply/faucet candidate values, account/wallet/global reservations incl pending and epoch/expiry reconciliation; enforce per-chain cap across token reuse, do not infer account cooldown from contract. Persist typed quote providerRef/providerVersion/deploymentId and immutable token/registry manifest; canonical fund/bind version then locked admission recheck. SIWE exact server challenge + >=128-bit nonce, 5min candidate. Independent random anchorId not escrowId; persist stable salt/commitment/action before evidence purge, no public mapping, exact D15 allowlist/TTL pending. Immutable decision uses effective classification (UPHELD alone not refund), raw invalid receipt does not cause terminal. Preserve 36-table candidate count; any additional physical cap/claim/role schema needs review. Final DDL/SQL/ACL not approved.
