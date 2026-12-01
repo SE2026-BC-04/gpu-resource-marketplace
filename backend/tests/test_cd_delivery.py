@@ -2,10 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
 import subprocess
+import sys
 import tarfile
-from datetime import datetime, timedelta, timezone
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+if str(REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_ROOT))
 
 import pytest
 
@@ -18,7 +24,12 @@ from tools.cd.deploy_controller import (
     _lock_is_held,
     _release_compose_environment,
     _services_healthy,
+    _validate_preflight_response,
+    _validate_public_root_response,
+    _verify_release_order,
+    load_release,
     validate_policy,
+    validate_migration_compatibility,
 )
 from tools.cd.publisher import VerifiedImagePublisher, verify_archive
 from tools.cd.workflow_policy import validate_workflows
@@ -277,19 +288,278 @@ def test_publisher_does_not_overwrite_when_existing_tag_lookup_is_ambiguous(tmp_
 
 def _release(tmp_path: Path) -> Path:
     sha = "1" * 40
+    tree = "2" * 40
+    repository = "se2026-bc-04/gpu-resource-marketplace"
+    run_id = "12345"
+    workflow_url = f"https://github.com/{repository}/actions/runs/{run_id}"
     record = {
-        "schema_version": 1, "repository": "se2026-bc-04/gpu-resource-marketplace",
-        "tested_commit_sha": sha, "expected_alembic_head": "0006_phase2b_schema",
-        "images": [
-            {"service": service,
-             "digest_reference": f"ghcr.io/se2026-bc-04/gpu-resource-marketplace-{service}@sha256:{index * 64:064x}",
-             "manifest_digest": f"sha256:{index * 64:064x}"}
-            for index, service in enumerate(("frontend", "backend", "simulator"), start=1)
-        ],
+        "schema_version": 1, "event": "push", "repository": repository,
+        "source_commit_sha": sha, "source_tree_sha": tree,
+        "base_commit_sha": None, "base_tree_sha": None,
+        "tested_commit_sha": sha, "tested_tree_sha": tree,
+        "tested_merge_commit_sha": None, "tested_merge_tree_sha": None,
+        "workflow_run_id": run_id, "workflow_run_attempt": "1",
+        "workflow_url": workflow_url,
+        "quality_gate": {"name": "Required technical quality gate", "result": "success", "url": workflow_url},
+        "archive_sha256": "a" * 64, "archive_artifact_id": "98765",
+        "provenance_sha256": "b" * 64, "provenance_schema_version": 2,
+        "created_at": datetime.now(UTC).isoformat(),
+        "expected_alembic_head": "0006_phase2b_schema",
+        "images": [],
     }
+    for index, service in enumerate(("frontend", "backend", "simulator"), start=1):
+        package = f"ghcr.io/{repository}-{service}"
+        digest = f"sha256:{index:064x}"
+        record["images"].append({
+            "service": service,
+            "source_reference": f"ghcr.io/{repository}/{service}:{sha}",
+            "tag_reference": f"{package}:{sha}",
+            "digest_reference": f"{package}@{digest}",
+            "manifest_digest": digest,
+            "image_id": f"sha256:{index + 10:064x}",
+            "config_digest": f"sha256:{index + 10:064x}",
+            "revision": sha, "os": "linux", "architecture": "amd64",
+        })
     path = tmp_path / "release.json"
-    path.write_text(json.dumps(record), encoding="utf-8")
+    raw = json.dumps(record)
+    path.write_text(raw, encoding="utf-8")
+    path.with_suffix(path.suffix + ".sha256").write_text(
+        f"{hashlib.sha256(raw.encode()).hexdigest()}  {path.name}\n", encoding="utf-8"
+    )
     return path
+
+
+def test_release_manifest_is_bound_to_checksum_commit_and_workflow_attempt(tmp_path: Path) -> None:
+    path = _release(tmp_path)
+    record = load_release(
+        path, "SE2026-BC-04/gpu-resource-marketplace", "1" * 40, "12345", "1",
+    )
+    assert record["tested_commit_sha"] == "1" * 40
+
+    with pytest.raises(DeploymentBlocked, match="exact main commit"):
+        load_release(path, "SE2026-BC-04/gpu-resource-marketplace", "3" * 40, "12345", "1")
+    with pytest.raises(DeploymentBlocked, match="workflow run or attempt"):
+        load_release(path, "SE2026-BC-04/gpu-resource-marketplace", "1" * 40, "12345", "2")
+
+    path.write_text(path.read_text(encoding="utf-8").replace('"event": "push"', '"event": "pull_request"'), encoding="utf-8")
+    with pytest.raises(DeploymentBlocked, match="checksum is invalid"):
+        load_release(path, "SE2026-BC-04/gpu-resource-marketplace", "1" * 40, "12345", "1")
+
+
+def test_release_order_requires_exact_checkout_and_previous_release_ancestry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = json.loads(_release(tmp_path).read_text(encoding="utf-8"))
+    previous = {**release, "tested_commit_sha": "0" * 40}
+    calls: list[list[str]] = []
+
+    def git_success(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(command)
+        if command[-2:] == ["rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(command, 0, release["tested_commit_sha"], "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("tools.cd.deploy_controller.subprocess.run", git_success)
+    _verify_release_order(tmp_path, previous, release)
+    assert len(calls) == 2
+
+    def stale_checkout(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(command, 0, "f" * 40, "")
+
+    monkeypatch.setattr("tools.cd.deploy_controller.subprocess.run", stale_checkout)
+    with pytest.raises(DeploymentBlocked, match="exact tested release commit"):
+        _verify_release_order(tmp_path, None, release)
+
+    def divergent_history(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if command[-2:] == ["rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(command, 0, release["tested_commit_sha"], "")
+        return subprocess.CompletedProcess(command, 1, "", "")
+
+    monkeypatch.setattr("tools.cd.deploy_controller.subprocess.run", divergent_history)
+    with pytest.raises(DeploymentBlocked, match="verified descendant"):
+        _verify_release_order(tmp_path, previous, release)
+
+
+def test_migration_and_app_rollback_compatibility_are_bound_to_exact_revisions() -> None:
+    release = {
+        "tested_commit_sha": "1" * 40,
+        "expected_alembic_head": "0006_phase2b_schema",
+    }
+    previous = {
+        "tested_commit_sha": "0" * 40,
+        "expected_alembic_head": "0005_phase2a_schema",
+    }
+    policy = {
+        "migration_compatibility_decision_ref": "owner-decision-1",
+        "migration_compatibility": {
+            "compatible": True,
+            "decision_ref": "owner-decision-1",
+            "from_revision": "0005_phase2a_schema",
+            "to_revision": "0006_phase2b_schema",
+            "target_release_sha": "1" * 40,
+        },
+        "rollback_compatibility_decision_ref": "owner-decision-2",
+        "rollback_compatibility": {
+            "compatible": True,
+            "decision_ref": "owner-decision-2",
+            "previous_release_sha": "0" * 40,
+            "target_release_sha": "1" * 40,
+            "previous_schema_head": "0005_phase2a_schema",
+            "target_schema_head": "0006_phase2b_schema",
+        },
+    }
+    validate_migration_compatibility(policy, "0005_phase2a_schema", release, previous)
+
+    with pytest.raises(DeploymentBlocked, match="actual database and release"):
+        validate_migration_compatibility(policy, "0004_old_schema", release, previous)
+    policy["rollback_compatibility"]["target_release_sha"] = "2" * 40
+    with pytest.raises(DeploymentBlocked, match="rollback compatibility evidence"):
+        validate_migration_compatibility(policy, "0005_phase2a_schema", release, previous)
+
+
+def test_public_ingress_probes_require_same_https_origin_and_api_cors_contract() -> None:
+    origin = "https://market.example"
+    _validate_public_root_response(200, "https://market.example/", origin)
+    _validate_public_root_response(200, "https://market.example/api/v1/auth/login", origin,
+                                   "/api/v1/auth/login")
+    with pytest.raises(DeploymentBlocked, match="public HTTPS ingress"):
+        _validate_public_root_response(200, "https://other.example/", origin)
+    with pytest.raises(DeploymentBlocked, match="public HTTPS ingress"):
+        _validate_public_root_response(200, "http://market.example/", origin)
+    with pytest.raises(DeploymentBlocked, match="public HTTPS ingress"):
+        _validate_public_root_response(200, "https://market.example/", origin,
+                                       "/api/v1/auth/login")
+
+    _validate_preflight_response(200, {
+        "Access-Control-Allow-Origin": origin,
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, X-Request-ID",
+    }, origin)
+    with pytest.raises(DeploymentBlocked, match="API preflight"):
+        _validate_preflight_response(200, {
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Headers": "Authorization, Content-Type",
+        }, origin)
+
+
+def test_public_ingress_smoke_uses_frontend_and_unmodified_api_preflight_paths(
+    deploy_inputs: DeploymentInputs, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    operations = DockerComposeOperations(deploy_inputs)
+    observed: list[tuple[str, str, float]] = []
+
+    class _Response:
+        def __init__(self, url: str, *, preflight: bool) -> None:
+            self.status = 200
+            self.url = url
+            self.headers = {
+                "Access-Control-Allow-Origin": "https://market.example",
+                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, X-Request-ID",
+            } if preflight else {"Content-Type": "text/html"}
+
+        def __enter__(self) -> _Response:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def geturl(self) -> str:
+            return self.url
+
+    def fake_urlopen(request: object, *, timeout: float) -> _Response:
+        url = request.full_url  # type: ignore[attr-defined]
+        method = request.get_method()  # type: ignore[attr-defined]
+        observed.append((url, method, timeout))
+        return _Response(url, preflight=method == "OPTIONS")
+
+    monkeypatch.setattr("tools.cd.deploy_controller.urlopen", fake_urlopen)
+    operations._verify_public_ingress(time.monotonic() + 30)
+
+    assert [(url, method) for url, method, _ in observed] == [
+        ("https://market.example/", "GET"),
+        ("https://market.example/api/v1/auth/login", "OPTIONS"),
+    ]
+    assert all(timeout > 0 for _, _, timeout in observed)
+
+
+def test_application_recovery_is_reported_only_after_readiness_checks(
+    deploy_inputs: DeploymentInputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "target").mkdir()
+    (tmp_path / "previous").mkdir()
+    current = json.loads(_release(tmp_path / "target").read_text(encoding="utf-8"))
+    previous = json.loads(_release(tmp_path / "previous").read_text(encoding="utf-8"))
+    previous["tested_commit_sha"] = "0" * 40
+    previous["expected_alembic_head"] = "0005_phase2a_schema"
+    for image in previous["images"]:
+        image["revision"] = "0" * 40
+    policy = {
+        "rollback_compatibility_decision_ref": "rollback-owner-decision",
+        "rollback_compatibility": {
+            "compatible": True,
+            "decision_ref": "rollback-owner-decision",
+            "previous_release_sha": "0" * 40,
+            "target_release_sha": "1" * 40,
+            "previous_schema_head": "0005_phase2a_schema",
+            "target_schema_head": "0006_phase2b_schema",
+        },
+        "readiness_timeout_seconds": 5,
+    }
+    operations = DockerComposeOperations(deploy_inputs)
+    operations.release = current
+    operations.policy = policy
+    operations.compose_env = {"GPM_DEPLOY_COMPOSE_PROJECT": "gpm-production"}
+    deploy_inputs.state_directory.mkdir()
+    observed_commands: list[str] = []
+
+    def fake_compose(*args: str, env_file: Path | None = None,
+                     check: bool = True) -> subprocess.CompletedProcess[str]:
+        observed_commands.append(args[0])
+        if args[0] == "up":
+            assert env_file is not None
+            env_contents = env_file.read_text(encoding="utf-8")
+            assert previous["images"][1]["digest_reference"] in env_contents
+            return subprocess.CompletedProcess(list(args), 0, "", "")
+        services = [
+            {"Service": name, "State": "running", "Health": "healthy"}
+            for name in ("frontend", "api", "manager", "simulator", "postgres")
+        ]
+        return subprocess.CompletedProcess(list(args), 0,
+                                           "\n".join(json.dumps(item) for item in services), "")
+
+    class _Response:
+        status = 200
+        headers = {
+            "Access-Control-Allow-Origin": "https://market.example",
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, X-Request-ID",
+        }
+
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        def __enter__(self) -> _Response:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def geturl(self) -> str:
+            return self.url
+
+    monkeypatch.setattr(operations, "_compose", fake_compose)
+    monkeypatch.setattr("tools.cd.deploy_controller._read_protected_json", lambda _: policy)
+    monkeypatch.setattr(
+        "tools.cd.deploy_controller.urlopen",
+        lambda request, *, timeout: _Response(request.full_url),
+    )
+
+    operations.recover(previous)
+
+    assert observed_commands == ["up", "ps"]
+    assert operations.compose_env["GPM_DEPLOY_BACKEND_IMAGE"] == previous["images"][1]["digest_reference"]
 
 
 def test_compose_image_digests_are_taken_from_the_verified_release_manifest(tmp_path: Path) -> None:
@@ -320,6 +590,8 @@ def deploy_inputs(tmp_path: Path) -> DeploymentInputs:
         deployment_policy_file=tmp_path / "policy.json", compose_root=tmp_path,
         state_directory=tmp_path / "state", lock_file=tmp_path / "lock",
         project_name="gpm-production", postgres_volume="stable-volume", expected_host_id="host-1",
+        expected_release_sha="1" * 40,
+        expected_workflow_run_id="12345", expected_workflow_attempt="1",
     )
 
 
@@ -327,13 +599,14 @@ class _FakeOperations:
     def __init__(self, *, fail: str | None = None) -> None:
         self.calls: list[str] = []
         self.fail = fail
+        self.current_database_revision = "0005_phase2a_schema"
 
     def _call(self, name: str) -> None:
         self.calls.append(name)
         if self.fail == name:
             raise RuntimeError("secret connection string must never be recorded")
 
-    def preflight(self, release: dict) -> None:
+    def preflight(self, release: dict, previous: dict | None) -> None:
         self._call("preflight")
 
     def verify_backup(self) -> None:
@@ -380,6 +653,44 @@ def test_deployment_controller_records_one_continuous_success_path(deploy_inputs
     stored = json.loads((deploy_inputs.state_directory / "deployment-state.json").read_text())
     assert stored["last_successful_release"]["tested_commit_sha"] == "1" * 40
     assert "secret connection string" not in json.dumps(stored)
+
+
+def test_duplicate_release_is_durably_recorded_without_redeploying(
+    deploy_inputs: DeploymentInputs, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("tools.cd.deploy_controller.platform.system", lambda: "Linux")
+    deploy_inputs.state_directory.mkdir()
+    release_record = json.loads(_release(deploy_inputs.state_directory).read_text(encoding="utf-8"))
+    state = {
+        "status": "SUCCEEDED",
+        "host_id": deploy_inputs.expected_host_id,
+        "last_successful_release": release_record,
+    }
+    state_path = deploy_inputs.state_directory / "deployment-state.json"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    operations = _FakeOperations()
+
+    result = DeploymentController(deploy_inputs, operations).run()
+
+    assert result["status"] == "ALREADY_CURRENT"
+    assert operations.calls == []
+    stored = json.loads(state_path.read_text(encoding="utf-8"))
+    assert stored["last_duplicate_release_request"]["workflow_run_id"] == "12345"
+
+
+def test_duplicate_release_rejects_malformed_previous_image_list(
+    deploy_inputs: DeploymentInputs, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("tools.cd.deploy_controller.platform.system", lambda: "Linux")
+    deploy_inputs.state_directory.mkdir()
+    release_record = json.loads(_release(deploy_inputs.state_directory).read_text(encoding="utf-8"))
+    release_record["images"] = ["malformed"]
+    (deploy_inputs.state_directory / "deployment-state.json").write_text(json.dumps({
+        "status": "SUCCEEDED", "host_id": deploy_inputs.expected_host_id,
+        "last_successful_release": release_record,
+    }), encoding="utf-8")
+    with pytest.raises(DeploymentBlocked, match="stored release image"):
+        DeploymentController(deploy_inputs, _FakeOperations()).run()
 
 
 def test_host_lock_covers_preflight_backup_migration_update_and_readiness(
@@ -449,7 +760,7 @@ def test_backup_gate_requires_owner_policy_and_recent_restore_evidence() -> None
 
 
 def test_backup_policy_accepts_matching_current_evidence_and_rejects_stale_restore() -> None:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     policy = {
         "policy_id": "owner-policy-1", "host_id": "host-1",
         "maintenance_authorization_ref": "decision-1",

@@ -5,12 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import tarfile
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Protocol
 
 SERVICES = ("frontend", "backend", "simulator")
@@ -228,12 +228,14 @@ class VerifiedImagePublisher:
                 "manifest_digest": manifest_digest,
                 "image_id": pulled["image_id"],
                 "config_digest": pulled["config_digest"],
+                "revision": tested_sha,
                 "os": pulled["os"],
                 "architecture": pulled["architecture"],
             })
 
         record = {
             "schema_version": 1,
+            "event": provenance["event"],
             "repository": provenance["repository"],
             "source_commit_sha": source_context["source_commit_sha"],
             "source_tree_sha": source_context["source_tree_sha"],
@@ -252,7 +254,7 @@ class VerifiedImagePublisher:
             "archive_artifact_id": provenance.get("archive_artifact_id"),
             "provenance_sha256": provenance.get("provenance_sha256"),
             "provenance_schema_version": provenance["provenance_schema_version"],
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": datetime.now(UTC).isoformat(),
             "expected_alembic_head": expected_alembic_head,
             "images": released,
         }

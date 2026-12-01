@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
-from tools.cd.compose_contract import validate_effective_compose, validate_public_api_origin
+from tools.cd.compose_contract import (
+    validate_effective_compose,
+    validate_public_api_origin,
+)
 
 
 def _write(path: Path, body: str, *, secret: bool = False) -> None:
@@ -114,7 +117,7 @@ def main() -> int:
         validate_with_compose(Path(__file__).resolve().parents[2])
         print("PASS: effective deployment Compose preserves five services, verified digests, scoped env files, stable volume, and network boundaries")
         return 0
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - avoid printing expanded Compose or env-file diagnostics.
         print(f"FAIL: deployment Compose validation failed ({type(exc).__name__})", file=sys.stderr)
         return 1
 

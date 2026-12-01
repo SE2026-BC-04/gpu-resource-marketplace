@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
-from pathlib import Path
 import re
 import sys
+from pathlib import Path
 
 from tools.cd.publisher import DockerRunner, VerifiedImagePublisher, verify_archive
 
@@ -102,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"PASS: published and digest-verified {len(record['images'])} images; complete manifest written")
         return 0
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - redact Docker and registry diagnostics from command output.
         print(f"FAIL: image promotion stopped ({type(exc).__name__})", file=sys.stderr)
         return 1
 

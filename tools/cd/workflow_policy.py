@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import yaml
 
@@ -21,7 +21,7 @@ SHA_PIN = re.compile(r"[^/@\s]+/[^@\s]+@[0-9a-f]{40}$")
 def _load(path: Path) -> dict:
     result = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     if not isinstance(result, dict):
-        raise ValueError(f"workflow root is not a mapping: {path.name}")
+        raise TypeError(f"workflow root is not a mapping: {path.name}")
     return result
 
 
@@ -93,7 +93,7 @@ def validate_workflows(root: Path = ROOT) -> None:
 def main() -> int:
     try:
         validate_workflows()
-    except Exception as exc:
+    except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
         print(f"FAIL: workflow security policy validation ({type(exc).__name__})", file=sys.stderr)
         return 1
     print("PASS: two-workflow structure, action SHA pins, read-only baseline, required gate, and separately gated CD jobs")

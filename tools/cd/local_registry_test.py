@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 from tools.cd.publish_cli import main as publish_main
 
@@ -43,7 +43,7 @@ def main() -> int:
             raise ValueError("local registry manifest lost source commit identity")
         print("PASS: loopback registry accepted and returned all three exact tested images by digest")
         return 0
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - keep disposable registry diagnostics sanitized.
         print(f"FAIL: disposable registry test stopped ({type(exc).__name__})", file=sys.stderr)
         return 1
     finally:

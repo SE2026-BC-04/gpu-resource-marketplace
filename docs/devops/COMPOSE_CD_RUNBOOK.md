@@ -11,7 +11,7 @@ The repository keeps exactly two workflows:
 
 `publish-verified-images` consumes the image tar, checksum, provenance and artifact ID from the same successful workflow run and attempt. It tags and pushes those restored images; it does not rebuild them. It verifies all three package digests by pulling them back, compares image/config identity and source labels, and writes a release manifest only after every image passes.
 
-`deploy-and-record` runs only after complete publication when its independent flag is enabled. It must run on the configured self-hosted Linux host. One controller lock covers preflight, backup-evidence validation, migration, Compose update, health checks, app-only recovery and durable result recording. The controller refuses an unresolved prior `IN_PROGRESS` deployment record.
+`deploy-and-record` runs only after complete publication when its independent flag is enabled. It must run on the configured self-hosted Linux host. One controller lock covers preflight, backup-evidence validation, migration, Compose update, service and public-ingress health checks, app-only recovery and durable result recording. The controller refuses an unresolved prior `IN_PROGRESS` deployment record.
 
 ## 2. Activation gates
 
@@ -24,7 +24,7 @@ Publisher also requires `GPM_REGISTRY_PUSH_ATTEMPTS` to be explicitly set from 1
 
 Before enabling publication, an owner must configure the approved repository-linked GHCR packages and decide their visibility and writer policy. The workflow is the intended sole automated writer. Registry publication is not performed by this implementation branch.
 
-Before enabling deployment, resolve every item in [Section 8](#8-activation-checklist). The deployment job must use a dedicated self-hosted Linux runner label (`GPM_DEPLOY_RUNNER_LABEL`) attached to the selected host. The runner must have Docker Engine/Compose, Python 3, `sha256sum`, host configuration files and the exact required host environment variables. It must not be a general-purpose runner shared with untrusted workloads.
+Before enabling deployment, resolve every item in [Section 9](#9-activation-checklist). The deployment job must use a dedicated self-hosted Linux runner label (`GPM_DEPLOY_RUNNER_LABEL`) attached to the selected host. The runner must have Docker Engine/Compose, Python 3, `sha256sum`, host configuration files and the exact required host environment variables. It must not be a general-purpose runner shared with untrusted workloads.
 
 ## 3. Release and provenance records
 
@@ -63,11 +63,21 @@ The result record is written atomically and durably under the deployment state d
 
 ## 6. Backup-evidence boundary
 
-The host policy and backup-evidence JSON files must be protected regular files. The controller checks explicit policy fields and matching backup identity, recorded checksum syntax, encrypted/off-host flags, timestamps, and restore-test status/age. **It does not fetch the backup object, hash backup bytes itself, or execute a restore test.** Those records are assertions supplied by the selected backup system. Before deployment activation, an independently operated backup verifier must produce trustworthy evidence tied to the actual encrypted off-host backup and a real tested restore. Do not treat a syntactically valid JSON record as proof of backup safety.
+The host policy and backup-evidence JSON files must be protected regular files. The controller checks explicit policy fields and matching backup identity, recorded checksum syntax, encrypted/off-host and integrity flags, timestamps, and restore-test status/age. The restore record must identify the same backup and a separate disposable restore target. **The controller does not fetch the backup object, hash backup bytes itself, or execute a restore test.** Those records are assertions supplied by the selected backup system. Before deployment activation, an independently operated backup verifier must produce trustworthy evidence tied to the actual encrypted off-host backup and a real tested restore. Do not treat a syntactically valid JSON record as proof of backup safety.
 
 Retention, cadence, RPO/RTO, key custody, restore interval, host sizing, per-service limits, log rotation, readiness budget, migration compatibility approval, maintenance window and recovery authority must come from recorded owner decisions and measurements. The implementation invents no production values.
 
-## 7. Recovery
+## 7. Deployment preflight and readiness checks
+
+Before any migration, the controller requires the checked-out Git `HEAD` to equal the manifest's exact tested main commit. For an update, that commit must descend from the last successfully recorded release. The release manifest and its checksum are bound to the current repository, main commit, workflow run and attempt; a stale or mismatched manifest is rejected. All three digest-pinned images are pulled before mutation and their image/config IDs, revision labels and platform are compared with the CI manifest. The host must use Docker Compose 2.39.4 or newer for the validated override behavior.
+
+The controller reads the current Alembic revision from PostgreSQL using the exact Backend image, then requires an owner-recorded migration compatibility decision matching the observed current revision, target head and target commit. When a prior release exists, a second decision must match both releases and schema heads before migration. This is also required before application-only recovery; a database downgrade is never attempted.
+
+The stable PostgreSQL volume must already exist under its approved name. If the Compose project already has a PostgreSQL container, the controller verifies that it mounts exactly that volume at `/var/lib/postgresql/data`. It does not create, replace or delete persistent database storage as part of preflight.
+
+After all five Compose services report `running` and `healthy`, one external smoke check verifies HTTPS `GET /` on the configured origin and `OPTIONS /api/v1/auth/login`. The latter sends the required authorization, content-type, idempotency and request-ID headers and verifies that the response preserves the same HTTPS origin and API path. Both probes share the explicit `readiness_timeout_seconds` budget. The smoke is an acceptance check of the preconfigured ingress; this repository does not configure the host, DNS, TLS or reverse proxy.
+
+## 8. Recovery
 
 | Situation | Safe response |
 |---|---|
@@ -80,7 +90,7 @@ Retention, cadence, RPO/RTO, key custody, restore interval, host sizing, per-ser
 | Host/runner terminates while record is `IN_PROGRESS` | Keep the host lock/state intact. Inspect running services, PostgreSQL migration head and host logs; document a reconciliation decision before clearing/replacing state. |
 | Deployment state write fails | Treat outcome as unknown. Inspect the host and database before any rerun; the controller cannot claim success without durable state. |
 
-## 8. Activation checklist
+## 9. Activation checklist
 
 - [ ] Independent L1 review and PR merge under existing repository policy.
 - [ ] Exact-HEAD CI passes, including Compose contract render, Python tests, disposable local-registry round-trip, actionlint, Ruff, dependency audits, and all preserved mandatory jobs.
