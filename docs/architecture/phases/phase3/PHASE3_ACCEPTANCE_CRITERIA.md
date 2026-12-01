@@ -2,7 +2,7 @@
 
 **Version:** v0.2 / 2026-12-02  
 **Owner proposed:** TV1 + all owners  
-**Status:** DRAFT / TV1_ACCEPTANCE_DIRECTIONS_APPROVED / REVISED_ACCEPTANCE_REVIEW_PENDING / CODE_HOLD / DO_NOT_MERGE  
+**Status:** DRAFT / TV1_ACCEPTANCE_V0.2_AND_AC_ADD_01_APPROVED_AT_d55db49d / CODE_HOLD / DO_NOT_MERGE  
 **Evidence:** design only; structural traceability checked; all new application/acceptance tests NOT_RUN.  
 **Baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).
 
@@ -543,5 +543,10 @@ Phase4 deploy exact approved RC only; no features to fix missing Phase3 gates.
 | AC-P2-02 | deterministic crash/reorg/unknown/outage matrix | actual fault harness and evidence |
 | AC-P2-03 | exact evidence status schema and flaky HOLD | real results/reviews |
 | AC-P2-04 | specialist ownership and G4/G5 sequence, controlled grouping | actual per-task/group plan and approvals |
-All 16 findings addressed in design or assigned explicit pending evidence; none technically closed. Structural validation only, no application tests, no mock PASS, no normative changes. TV1 accepted Task Assignment v0.3 @37a3af56, AC-D01..12 selected and controlled grouping requested; revised Acceptance Criteria v0.2 pending. No grouping/branch creation/code/runtime/merge permission. PUB/G3/G4/G5/G6 and MERGE HOLD. Next file: Phase3 Release Readiness (File15).
+All 16 findings addressed in design or assigned explicit pending evidence; none technically closed. Structural validation only, no application tests, no mock PASS, no normative changes. TV1 accepted Task Assignment v0.3 @37a3af56, AC-D01..12 selected and controlled grouping requested; Acceptance Criteria v0.2 and AC-ADD-01 accepted at d55db49d; RR-D01..12 selected; revised Release Readiness v0.2 pending. No grouping/branch creation/code/runtime/merge permission. PUB/G3/G4/G5/G6 and MERGE HOLD. Next step: TV1 confirms Release Readiness v0.2 and current alignment diff, then separate final package consistency and PUB review of PR #95. No code or merge authorization.
 
+
+## Release Readiness alignment
+TV1 explicitly accepted Acceptance Criteria v0.2 and AC-ADD-01 controlled task grouping and selected RR-D01..12 option A, with no additional requirements, on 2026-12-02 (Asia/Bangkok) at PR #95 @ `d55db49d7f3ed1c920fdf20ac4dd73c4c4c5af8d`. This records approval of the pinned File14 text and grouping policy, and release-design directions only. Revised Release Readiness v0.2, final package consistency review, independent stakeholder/human approval, source/consumer ACKs, actual evidence, publication, code, runtime, registry/deployment activation and merge remain unapproved.
+[Release Readiness v0.2](PHASE3_RELEASE_READINESS.md) defines G-RC1..8/G5 exact accepted RC and G6 target-specific authorization. Phase3 feature-complete and release-ready; Phase4 deploy-only. Preserve 30 FR/37 NFR, 24 system acceptance groups/30 specialist groups, 86 logical task IDs/300 task-to-group links, 30 packages, 225-edge/17-layer DAG, 12 interfaces and 18 architecture decisions. AC-ADD-01 policy accepted; no concrete task group selected or authorized. All new tests NOT_RUN. PUB/G3/G4/G5/G6, registry publication, deployment and MERGE HOLD.
+File14 v0.2 and AC-ADD-01 accepted at exact prior HEAD, not acceptance of later diff. G-RC1..8 mandatory evidence and 12 planned benchmark runs unchanged; A07D candidate preparation before G5 final approval. Exact manifest checksum binds evidence and separate protected sign-off; Phase4 target G6 verification, no deployment based only on technical CI or registry publication. Restore drill every RC and material recovery change, 24h/7d/RPO24h/RTO4h calibration, D15 and chain quarantine; actual evidence pending. No new test IDs or claims.
