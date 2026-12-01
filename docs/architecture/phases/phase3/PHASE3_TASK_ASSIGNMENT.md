@@ -39,3 +39,7 @@ Design parallel with Phase 2; initial TV1 review before assignment of specialist
 
 ## Gate ledger
 G0 DESIGN_AUTHORIZED for draft. PUB proposal-publication merge gate #95 HOLD. G1 specialist design + stakeholder CR + normative docs synchronization PENDING. G2 owner/cross-owner ACK and applicable independent human reviews (two for L2/L3) PENDING. G3 slice CODE_AUTHORIZED HOLD. G4 runtime integration HOLD. G5 acceptance/release HOLD. G6 Phase 4 deployment HOLD. Source/consumer ACK record for each IF in interface doc: owner, consumers, scope, decision, reviewed SHA, evidence, unresolved actions. All pending.
+
+## Requirements alignment
+TV1 selected RM-D01..07 (all A) on 2026-12-01 at PR #95 @ `cf804c13277dc843ed6fa0ee5db67559c7e1e221`; see [Requirements Matrix](PHASE3_REQUIREMENTS_MATRIX.md) v0.3. These are requirement-level decisions; specialist contracts, exact parameters, stakeholder acceptance, normative synchronization, ACKs, human reviews and separate coding/merge gates remain pending.
+TV1 funded benchmark/gateway/independent chain retry; TV2 cutover, minimal D15 records and artifact/quota; TV3 bounded faucet/test gas, mandatory Provider reference/anchor, escrow/security; TV4 exact listing price/Provider readiness; TV5 opaque attachments, funded admission, status/history UI. Coordinate shared handoffs; no new task authorization or finalized assignment implied.

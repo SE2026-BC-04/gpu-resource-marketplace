@@ -26,3 +26,7 @@ Provision target host/network/volumes, domain/DNS/TLS, secrets and allowed chain
 
 ## Limits
 No verified hardware computation, no financial value, no unconditional recovery during DB loss or deep reorg, chain metadata permanent; retention policy exceptions documented. Local/testnet availability and operator trust limitations disclosed. All release gates HOLD; no deployment or runtime tests performed.
+
+## Requirements alignment
+TV1 selected RM-D01..07 (all A) on 2026-12-01 at PR #95 @ `cf804c13277dc843ed6fa0ee5db67559c7e1e221`; see [Requirements Matrix](PHASE3_REQUIREMENTS_MATRIX.md) v0.3. These are requirement-level decisions; specialist contracts, exact parameters, stakeholder acceptance, normative synchronization, ACKs, human reviews and separate coding/merge gates remain pending.
+G-RC3 includes all 30 candidate FR and G-RC6 all applicable 37 candidate NFR after normative approval; bounded eligible test-credit faucet/gas preparation, priced listings and confirmed Provider reference, dual storage with demo-v1 unchanged, and independent mandatory anchor and settlement are release capability requirements. Prove legacy cutover/no retrocharge, both anchor and settlement under failure/retry, funded benchmark alongside baseline regression, approved D15 retention, role-scoped history/explorer and actual testnet rehearsal. Exact threshold/profile and technical decisions pending; all release gates HOLD.

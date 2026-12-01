@@ -32,3 +32,7 @@ Backup/restore policy and bucket lifecycle must preserve evidence holds and enfo
 
 ## Work packages
 P3B-01 schema/grants + phase2 baseline; P3B-02 disputes and narrow oracle; P3B-03 reputation/retention transactions; P3B-04 wallet/intents/outbox/indexer DB; P3B-05 object manifests/quota; P3B-06 cleanup/restore and role/race tests. ACK TV1/3/4/5 before migration.
+
+## Requirements alignment
+TV1 selected RM-D01..07 (all A) on 2026-12-01 at PR #95 @ `cf804c13277dc843ed6fa0ee5db67559c7e1e221`; see [Requirements Matrix](PHASE3_REQUIREMENTS_MATRIX.md) v0.3. These are requirement-level decisions; specialist contracts, exact parameters, stakeholder acceptance, normative synchronization, ACKs, human reviews and separate coding/merge gates remain pending.
+Review valid price/version and confirmed Provider eligibility on atomic funded admission, legacy cutover and replay mapping; no fictitious escrow for old Jobs. TEMP_JOB/DURABLE_USER capability and explicit attachment ACL/manifest; opaque artifact only, no change to exact demo-v1 wire. Store separate durable anchor/settlement work and minimum precomputed commitment retry payload under reviewed D15 policy so 23d cleanup does not erase necessary obligations or preserve entire history indefinitely. Faucet claim replay/rate bookkeeping, chain registry projection and role-scoped transaction views need reviewed schema/grants. Exact tables/locks/retention pending.

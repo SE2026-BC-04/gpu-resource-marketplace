@@ -1,62 +1,137 @@
 # Phase 3 Requirements and Traceability
 
-**Version:** v0.2 / 2026-12-01 (scope alignment only; full matrix review pending)  
-**Owner proposed:** TV1 + all owners  
-**Status:** DRAFT / PROPOSED_FOR_OWNER_REVIEW / CODE_HOLD  
-**Evidence:** design only; all new tests NOT_RUN.  
-**Baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).
+**Version:** v0.3 / 2026-12-01  
+**Owner:** TV1 + all owners (detailed task assignments pending)  
+**Status:** DRAFT / TV1_REQUIREMENT_DIRECTIONS_APPROVED / REVISED_MATRIX_REVIEW_PENDING / CODE_HOLD / DO_NOT_MERGE  
+**Evidence:** design only; all new test and implementation evidence NOT_RUN.  
+**Accepted baseline (unchanged):** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).  
+**Reviewed proposal:** PR #95 @ `cf804c13277dc843ed6fa0ee5db67559c7e1e221`, 2026-12-01. TV1 explicitly accepted README v0.2 at this HEAD and selected all seven RM options A. No additional requirements stated. This records TV1's decisions, not independent stakeholder/human approval or acceptance of this revised text.
 
-Baseline FR v1.2 (21 FR) and NFR v1.2 (33 NFR) remain binding. Existing phase tests must be repeated on integrated RC. No row implies current implementation. Proposed extension IDs are provisional until stakeholder CR acceptance and normative synchronization. TV1 approved scope direction at HEAD 80020aa (CR-D01..04); this alignment does not approve the full requirements matrix. Preserve original IDs and invariants; explicit amendment of FR-JL-01/API behavior and NFR-P03 measurement may be needed for funded asynchronous submission, not a silent change to baseline targets.
+## 1. Source authority and coverage
+Original [FR v1.2](../../../functional-requirements.md) (21 FR), [NFR v1.2](../../../non-functional-requirements.md) (33 NFR), [API](../../../design/api-contract.md), [DB](../../../design/database-design.md), [Test Design](../../../design/test-design.md), [ADR-007](../../decisions/ADR-007-load-test-configuration.md), and accepted Phase 2 contracts remain binding until explicit normative synchronization under [CR-P3-BLOCKCHAIN-01](../../../development/change-requests/CR-P3-BLOCKCHAIN-01.md) and README. Keep all 54 baseline IDs and 13 proposed extension IDs: **30 FR + 37 NFR = 67 candidate requirements**, all original P0 and extension P0 for the intended Phase 3 release. No new ID or out-of-scope expansion inferred. Preserve original test oracles, with explicitly reviewed scoped compatibility amendments, not a replacement of detailed source requirements. R01..R14/B01..B07/S01..S02/U01 are candidate acceptance groups; each specialist must map concrete existing/new test IDs and evidence later. No normative source modified here.
 
-## Original functional requirements
-| FR | Owner | Completion / acceptance group |
+## 2. TV1 requirement decisions
+| ID | Selected direction | Implementation detail still pending |
 |---|---|---|
-| FR-WR-01 | TV3/4 | key registry/readiness, R01 |
-| FR-WR-02 | TV4 | listing validation/owner, R01 |
-| FR-WR-03 | TV4/2 | capacity/pause race, R02 |
-| FR-WR-04 | TV4 | catalog, reputation, R01 |
-| FR-JL-01 | TV5/2 | submit and reference, R03 |
-| FR-JL-02 | TV4 | strict FIFO, R02 |
-| FR-JL-03 | TV1/2/4 | allocate/release/pause, R02 |
-| FR-JL-04 | TV5/2 | cancel vs allocate, R02 |
-| FR-JL-05 | TV1/3/5 | deterministic verified terminal/fallback, R04 |
-| FR-JL-06 | TV5 | timestamps/fault taxonomy, R04 |
-| FR-SR-01 | TV3/5 | key custody, R05 |
-| FR-SR-02 | TV5/3 | canonical V1 tamper vectors, R05 |
-| FR-SR-03 | TV3/2 | verify plus locked context, R05 |
-| FR-SR-04 | TV3/1 | replay/invalid/fallback, R05 |
-| FR-DP-01 | TV5/2 | eligible filing, cutoff and unique, R06 |
-| FR-DP-02 | TV3/2 | protected oracle and decision, R06 |
-| FR-DP-03 | TV1/2/5 | immutable evidence, retry and hold, R06/R08 |
-| FR-RP-01 | TV2/4 | lifetime aggregate, R07 |
-| FR-RP-02 | TV2/3 | idempotent correction, R07 |
-| FR-DB-01 | TV4/5/1 | role-specific dashboards, R09 |
-| FR-DB-02 | TV4/5 | authoritative refresh/poll, R09 |
+| RM-D01 | 30 FR / 37 NFR candidate total; detailed subcriteria instead of separate IDs | final SRS wording and exact tests |
+| RM-D02 | Preserve 736 VUs and API thresholds; add funded-admission profile, separate chain confirmation measurement | ADR-007 amendment/profile, finality, measurable funding-to-admission/recovery thresholds |
+| RM-D03 | Bounded Test Token Faucet for eligible accounts and test-gas preparation | token standard, gas provisioning, eligible roles, limits, abuse controls, RPC/testnet availability |
+| RM-D04 | Valid price required for listings accepting new Jobs; exact integer token base-unit quote based on count and duration | denomination, positive amount bounds, overflow/range, price/quote version, legacy backfill and readiness |
+| RM-D05 | File management and simulated artifacts; preserve exact demo-v1 dispatch; no executable workloads | allowed object types/size, ownership, quota, permitted export/copy, integrity and lifecycle |
+| RM-D06 | Mandatory on-chain Provider reference; reputation authority PostgreSQL; on-chain reputation snapshot optional, not release blocker | provider ID/address/version, registry ABI, readiness/rebind/reorg and legacy migration |
+| RM-D07 | Mandatory anchor of eligible accepted verified funded-mode V1 receipts, independent of settlement; both durable and acceptance-tested | commitment encoding, finality, outbox/retry, D15 retention/minimization and alert/recovery policy |
 
-## Original NFR coverage (33)
-| IDs | Evidence group |
-|---|---|
-| NFR-P01–P05 (5) | R10: 736 concurrent active VUs, 10min ADR-007; p95 read <=2s, submit <=3s, unexpected 5xx <1%; correctness mandatory |
-| NFR-R01–R08 (8) | R02/R04/R05/R06/R11: committed data survives, recovery target 120s, capacity/replay/dispute/pause and durable deadline safety |
-| NFR-S01–S07 (7) | R05/R09/R12: auth/ownership, secrets, context, replay, protected oracle, redacted audit |
-| NFR-D01–D08 (8) | R06/R07/R08: active identities, 23d, coupled deletion, logs, lifetime counters, corrections, hold, 7d filing |
-| NFR-M01–M04, NFR-O01 (5) | R13: modular boundaries, CI, fresh setup, external config, CR first substantive response <=18h |
+Legacy Jobs retain the CR-D02 exception: no retroactive escrow, charge, mandatory anchor or fabricated chain history. "All receipts" in RM-D07 refers to new release-mode Jobs with accepted verified receipts; this explicit compatibility interpretation prevents contradicting CR-D02. TV1 revised-text review pending.
 
-## Proposed Phase 3 expansion (P0 subject to approval)
-| ID | Requirement | Owner / acceptance |
+## 3. Original 21 functional requirements — end-to-end acceptance
+| ID | Owner(s) | Required acceptance / Phase 3 delta | Group |
+|---|---|---|---|
+| FR-WR-01 | TV3/4 | Registered pre-created Worker and correct historical Ed25519 public key/context; secret never exposed. Wallet/registry is separate from signing identity. | R01/R05/B01 |
+| FR-WR-02 | TV4 | Own listing, valid model/VRAM/count; invalid input/foreign ownership rejected; new funded-mode acceptance additionally requires valid price and provider readiness. | R01/B02 |
+| FR-WR-03 | TV4/2 | Capacity cannot fall below allocated or largest queued request; model/VRAM immutable with nonterminal Jobs; pause blocks new submit/allocation, running finishes, resume FIFO. | R01/R02 |
+| FR-WR-04 | TV4 | Catalog/detail actual availability and reputation; paused history retained, only ready ACTIVE listing admits new funded Job. | R01/R09/B01 |
+| FR-JL-01 | TV5/2/1 | Valid single-listing count/duration/owner and ACTIVE checks; atomic exactly one QUEUED Job and immutable protected reference; new funded-mode Job requires canonical confirmed bound escrow, legacy preserved. Explicit API/FR delta pending. | R03/B02 |
+| FR-JL-02 | TV4/2 | Strict per-listing enqueue_seq FIFO; blocked head not bypassed; allocate multiple in order only if capacity allows. Quote/funding not a queue entry. | R02 |
+| FR-JL-03 | TV1/2/4 | Atomic allocation and release; no overallocation; PAUSED blocks admission/new allocation; running continues; chain/storage lag cannot retain terminal GPU. | R02/R04 |
+| FR-JL-04 | TV5/2 | Only own QUEUED can cancel; RUNNING conflict; cancel/allocate one winner; funded cancel refund only after committed cancel. | R02/B03/B06 |
+| FR-JL-05 | TV1/3/5/2 | Deterministic simulator and verified result or bounded FAILED/SYSTEM_FAULT fallback; only valid RUNNING terminal transition; release and effect at most once. | R04/R05 |
+| FR-JL-06 | TV5/2 | Persist trusted submitted/start/finish/terminal times as specified; WORKER_FAULT/JOB_FAULT/SYSTEM_FAULT; separate pending intent/chain stages, no invented Job states. | R04/R09 |
+| FR-SR-01 | TV3/5 | Ed25519 private key only Simulator secrets; public key/key_id registry; no requirement for key rotation UI. | R05/R12 |
+| FR-SR-02 | TV5/3 | Exact RFC8785 JCS Ed25519 11-field V1 payload unchanged; one-field mutation invalid; no wallet/storage/chain fields silently appended. | R05/B04 |
+| FR-SR-03 | TV3/2 | Verify signature, registered key, Job/Worker/Listing/attempt/context/RUNNING, unique acceptance and locked V-OUT recheck; valid signature not compute truth. | R05 |
+| FR-SR-04 | TV3/1 | Reject tamper/wrong context/replay; no duplicate effects/invalid penalty; bounded retry then system fault fallback, release once. | R05/R04 |
+| FR-DP-01 | TV5/2 | Owner, eligible terminal Job, retained accepted receipt, one dispute, trusted locked DB instant in half-open 7d window; exact cutoff rejected. | R06/B06 |
+| FR-DP-02 | TV3/2 | Compare immutable protected reference with signed claim; mismatch UPHELD, match REJECTED; least-privilege adjudicator only. | R06/R12 |
+| FR-DP-03 | TV1/2/5 | Persist immutable original receipt and resolution/justification; retry idempotent, OPEN hold, warning <=1h, critical at 24h unresolved, healthy retry 15min, expired cleanup <=1h after resolution. | R06/R08/B06 |
+| FR-RP-01 | TV2/4 | Lifetime success/worker-fault counters, one effective contribution, exclude cancel/unfinished/invalid/JOB_FAULT/SYSTEM_FAULT; zero denom N/A; expiry never decrements. | R07 |
+| FR-RP-02 | TV2/3 | Upheld correction subtract old/add correct and resolve once atomically; original receipt immutable. | R07/B06 |
+| FR-DB-01 | TV4/5/1 | Client own Jobs/results/disputes; Worker own listings/assigned Jobs/reputation; Admin read-only system/queue/results/disputes; added role-scoped wallet/escrow/storage/chain state. | R09/U01 |
+| FR-DB-02 | TV4/5 | Refresh/poll authoritative backend state, label stale/pending; no mandatory WebSocket or fake metrics/progress. | R09/U01 |
+
+## 4. Original 33 non-functional requirements — individually traceable
+Numeric goals are acceptance targets, not measured results. Preserve exact baseline semantics and source tests; map new coverage without silently changing approved workload.
+| ID | Required acceptance | Owner(s) | Group |
+|---|---|---|---|
+| NFR-P01 | ADR-007 valid 736 active VU profile, per-run throughput/p95/errors/queue/DB evidence | TV1/all | R10 |
+| NFR-P02 | server-side successful read p95 <=2s each valid run | TV1/4/5 | R10 |
+| NFR-P03 | valid successful admission creates exactly one QUEUED Job, server p95 <=3s; funded profile explicit amendment, no 202 Pending counted | TV1/2/5 | R03/R10/B02 |
+| NFR-P04 | external unexpected HTTP 5xx <1% each valid run; separate expected 4xx/transport | TV1/all | R10 |
+| NFR-P05 | zero capacity/FIFO/authorization/double-finalization/counter violations, regardless of latency | all | R02/R05/R07/R10/R12 |
+| NFR-R01 | committed Jobs, allocations, deadlines/results/disputes survive Manager restart, DB intact | TV1/2/5 | R11 |
+| NFR-R02 | runnable work recovery target <=120s after Manager restart with DB connectivity | TV1/2/5 | R11 |
+| NFR-R03 | atomic capacity in submit/allocate/cancel/edit races | TV2/4/5 | R02 |
+| NFR-R04 | retry terminal receipt, release and reputation effects at most once | TV1/2/3/5 | R04/R05/R07 |
+| NFR-R05 | dispute/reputation adjustment once, no negative counters | TV2/3 | R06/R07 |
+| NFR-R06 | concurrent pause/resume/cancel/allocate obey state and one-winner rules | TV2/4/5 | R02 |
+| NFR-R07 | bounded invalid/missing-receipt retry then FAILED/SYSTEM_FAULT release; no Worker penalty | TV1/3/5 | R04/R05 |
+| NFR-R08 | durable execution deadlines and recovery, no RAM-only truth; no Manager oracle read | TV1/2/5 | R11/R12 |
+| NFR-S01 | every nonpublic API auth, 401 invalid/missing, 403 wrong role | TV3/all | R09/R12 |
+| NFR-S02 | object ownership and read-only Admin; no cross-tenant data | all | R09/R12/S01 |
+| NFR-S03 | Ed25519 secrets absent repo/API/frontend/logs; dev secret injection | TV3/5 | R05/R12 |
+| NFR-S04 | exact canonical V1, correct registered historical key/context; tamper fails | TV3/5 | R05 |
+| NFR-S05 | unique result ID and one accepted final result, replay no duplicate | TV2/3/5 | R05 |
+| NFR-S06 | immutable reference created before verification; no Client/Worker/Simulator/Phase2 Manager oracle access | TV2/3/5 | R03/R06/R12 |
+| NFR-S07 | audit actor/target/action/time/outcome/correlation with redaction | TV1/2/3 | R12 |
+| NFR-D01 | user/Worker/listing/key metadata/lifetime counters survive cleanup | TV2/3 | R08 |
+| NFR-D02 | terminal+23d eligibility; active not expired; ordinary cleanup target <=1h | TV1/2 | R08 |
+| NFR-D03 | coupled deletion of job detail, receipt/reference/resolved dispute/contribution; no orphan FKs; D15 minimal chain metadata separate | TV2 | R08/S01/B07 |
+| NFR-D04 | audit TTL 23d from creation, redacted cleanup metrics | TV1/2 | R08/R12 |
+| NFR-D05 | durable lifetime counters, N/A, cleanup no decrement | TV2/4 | R07/R08 |
+| NFR-D06 | correct contribution before purge; original receipt immutable; OPEN hold | TV2/3 | R06/R07/R08 |
+| NFR-D07 | restart/retry cleanup, no dangling evidence/deleted active identities/negative counters | TV1/2 | R08/R11/S02 |
+| NFR-D08 | locked DB half-open 7d, unique eligible dispute, OPEN hold no max, WARNING <=1h after detection, CRITICAL at 24h OPEN, healthy 15min retry, expired purge <=1h after resolution | TV1/2/3/5 | R06/R08 |
+| NFR-M01 | preserve original six business module boundaries; scoped normative amendment for additional chain/storage modules in modular monolith, isolate trust | TV1/all | R12/R13 |
+| NFR-M02 | automated CI and actual correctness tests (race/restart/sign/replay/dispute/reputation/cleanup and approved new cases) | all | R13 |
+| NFR-M03 | fresh documented local setup of accepted processes plus reviewed local test chain/private storage | TV1 | R13/R14 |
+| NFR-M04 | external configuration and .env.example; no tracked secrets/user data; pin versions | TV1/3 | R12/R13 |
+| NFR-O01 | record received time, owner, triage/priority and first substantive response <=18 elapsed hours, not completion SLA | TV1/all | R13 |
+
+## 5. Nine new functional requirements — P0 candidate acceptance
+| ID | Owner(s) | Mandatory subcriteria | Group |
+|---|---|---|---|
+| P3-F01 Wallet | TV3/2/5 | JWT-authenticated link proof, nonce domain/account/chain/expiry and one-time consumption; wrong signature/chain/owner/replay rejected; no secret requested. EOA-only and rebind details still D13. | B01/B07 |
+| P3-F02 Funded admission and pricing | TV5/1/2/4/3 | Server-derived valid listing price, count and duration; integer base-unit arithmetic, no float/overflow; versioned expiring quote and payer/payee snapshot. Confirm canonical bound escrow then recheck readiness/listing/owner/price and create exactly one QUEUED Job/reference. Insufficient credit, absent confirmation, wrong chain, stale/paused price/listing, duplicate intent, expiry fail closed; funded refusal durable abort/refund. Preserve legacy Jobs and retries, no retrocharge or unfunded new path during/after cutover. | R03/B02 |
+| P3-F03 Test token, faucet, escrow | TV3/1/2 | Eligible verified accounts can obtain bounded valueless test credits and prepare allowed test-network gas; deny unauthorized/replay/excess claims, mint and payout roles isolated; no real payment/mainnet/valuable asset. Test gas distinct from credit balance; local/testnet provisioning plan documented and availability verified, no promise of free public gas. Exact amount conserved, mutually exclusive payout/refund at most once, no arbitrary withdrawal; economics/limits D04/D12/D18 pending. | B03/B07 |
+| P3-F04 Evidence, history and explorer | TV3/1/5 | Mandatory durable anchor request for each eligible accepted verified funded-mode V1 receipt, stable versioned commitment, no raw evidence/Job UUID/PII; no anchor invalid/unaccepted receipts, legacy exception. Confirmed chain evidence independently verifiable while authorized proof retained; pending/reverted/reorg visible. Role-scoped transactions and sanitized explorer link, actual canonical status; no fake success. Anchor and settlement separately retry/accept, no dependency of one on other's confirmation. | B04/B05/B07/U01 |
+| P3-F05 Gateway/recovery | TV1/2/3 | Durable outbox, nonce lease/replay, event/checkpoint/projection atomicity, unknown broadcast, retry/restart, shallow/deep reorg reconciliation, independent action IDs for registry/anchor/settlement. Fail closed on unsafe new funding, preserve running execution, alert on pending financial/evidence operations. | B05/R11 |
+| P3-F06 Dispute-aware settlement | TV2/3/5/1 | Authorized narrow oracle, trusted 7d cutoff and unique dispute; settled only after cutoff without OPEN or earlier after unique timely resolved dispute; OPEN always blocks; atomic eligibility/outbox vs filing; no eligible receipt/cancel/no Job refund policy separately reviewed. Settlement uses DB verified effective decision, not anchor confirmation; no duplicate financial transfer or original receipt modification. | R06/R07/B03/B06 |
+| P3-F07 Dual storage | TV2/5 | Private TEMP_JOB and DURABLE_USER, owner-authorized upload/download/list/delete/attach, quota reservation, size/type/hash validation, object manifest, staged orphan cleanup, hold/expiry and distinct durable lifecycle. Opaque authorized input attachment is managed metadata only; preserve exact internal simulation_input={workload_profile: demo-v1}, no user code/model/CUDA/container execution or hidden oracle. No artifact authenticity claim beyond actual approved digest binding; separate artifact integrity. | S01/S02/R08/R12 |
+| P3-F08 Complete role UI | TV1/4/5/3 | All approved routes usable with real backend data: public landing/network, login, marketplace/provider, Jobs, wallet/faucet, storage, dispute, history/explorer, read-only admin. Responsive, accessible, loading/empty/error/wrong-chain/pending/stale states; separate intent/funding, Job progress, receipt verification, anchor, dispute, settlement, storage; progress only from authoritative projections, no invented execution percent. Review Inferix reference fidelity separately. | R09/U01 |
+| P3-F09 Provider registration and reputation | TV4/3/2/1 | Pre-created Worker wallet verified; confirmed canonical on-chain opaque Provider reference required for new funded admission (no public signup); reference/version/payee match, wrong role/chain/stale/reorg fail closed for affected admission, legacy execution unaffected. DB capacity and lifetime reputation authoritative; optional on-chain reputation snapshot not acceptance blocker. Exact registry lifecycle/address rotation D18/IF11 pending. | R01/R07/B01/B05/U01 |
+
+## 6. Four new NFR — P0 candidate acceptance
+| ID | Owner(s) | Required acceptance | Group |
+|---|---|---|---|
+| P3-N01 security/privacy | TV3/2/1 | local/approved testnet allowlist, no real-value asset, separate wallet/Ed25519/relayer/faucet/adjudicator credentials; least privilege; redact secrets, no raw IDs/receipt/oracle/PII on-chain; disclose permanent/linkable metadata. D15 policy exact fields/expiry/backup and minimal durable obligations pending. | B07/R12 |
+| P3-N02 isolation/performance | TV1/2/5 | no network I/O inside DB UoW/locks; bounded executor/queue/pool and explicit subsystem readiness; RPC/storage outage not block running finalization/capacity release; preserve 736-VU and read/admission targets, separate funded E2E timings, budgets/limits pending. | B05/S02/R10/R11 |
+| P3-N03 financial/evidence correctness | TV3/1/2 | integer conservation, no duplicate admission/payout/refund/anchor; authenticated roles and canonical events, reorg/fenced retries and durable independent anchor/settlement; fail-closed unsafe finance, no retroactive reversal of execution. Never delete pending obligation/retry data blindly or retain all evidence indefinitely; D15 minimum records and recovery policy pending. | B02/B03/B04/B05/B06/R08 |
+| P3-N04 release readiness | TV1/all | reproducible fresh local/testnet rehearsal, exact artifact/ABI/schema/config, reviewed backup/restore and migration cutover, safe fail-closed rollback, observability and all approved UI/functional/security/load gates; Phase4 deploy exact RC only. | R13/R14/U01 |
+
+## 7. Benchmark and acceptance profile (RM-D02)
+Baseline regression: preserve ADR-007 PERF-736-V1 (552 Client,147 Worker,37 Admin; 120s ramp,600s plateau,1 outstanding HTTP action/VU,5s post-action think time, fixed seed/action mix; three independent restored-fixture runs per SCA-1X/SCA-5X; reference environment and validity guards, >=1000 reads and >=500 accepted submits per run, no cross-run averaging). Execute on accepted baseline or isolated compatible regression fixture/profile; no legacy unfunded-create bypass in Phase 3 release.
+
+Propose separate versioned funded profile PERF-736-P3-FUNDED (name candidate, exact ADR amendment pending): same 736 role split, ramp/plateau/runs, reproducibility and safety targets; preserve comparable read/admission action mix and document additional wallet/funding/chain load. Use a real local test chain and valid funded-intent fixture for measured admission; also run separate actual quote/faucet/funding/binding/confirmation-to-QUEUED end-to-end campaign with controlled replenishment and documented concurrency. No fake confirmed DB flags or skipping chain validation. Report separately:
+- successful read API server p95 <=2s and valid confirmed-funding admission server p95 <=3s returning persisted QUEUED (not 202 Pending).
+- unexpected external 5xx <1%, zero invariant violations, fixture and generator validity guards; queue age/DB contention, throughput, dropped actions, recovery and backlogs.
+- quote/intent response, user signing/gas preparation where applicable, deposit/bind confirmation, confirmed funding-to-QUEUED and total quote/funding-to-QUEUED latency and success/refund rates; local/testnet network and finality conditions recorded. No new numeric chain SLA selected; finite recovery/escalation budgets and E2E target must be reviewed before release acceptance. Public testnet smoke is not comparable 736-VU evidence.
+Exact workload mix, accepted admission API and load tool/profile changes require L2/L3 and ADR-007/NFR-P03 sync. R10 must not silently reclassify pending requests as successful or drop difficult actions.
+
+## 8. End-to-end branches and scope exclusions
+Worker wallet -> confirmed Provider reference -> priced ready ACTIVE Listing; Client login/wallet -> bounded faucet/test gas -> private input/attachment if desired -> quote -> canonical funded/bound intent -> QUEUED/refund branch -> FIFO execution -> signed receipt/verification -> terminal release -> parallel commitment and dispute-gated settlement -> authoritative status/history and retention. Dispute window starts at terminal, not anchor; no dispute required on every eligible Job. Independent anchor and settlement work items need separate idempotency and durable retry, including settlement-confirmed while anchor pending, and anchor-confirmed while settlement pending/OPEN. If anchor remains pending across 23d expiry, preserve only authorized minimum precomputed commitment/retry and obligation data under D15; no full evidence retention by default and no reconstructing from deleted receipts. D15 must settle exact proof/expiry/obligation design before coding.
+Legacy migration must preserve old queued/running/terminal Jobs and disputes within normal retention and never retrocharge; concurrent cutover and retries tested. No actual GPU/code execution, new Job states, wallet-only login, public Worker signup, multi-listing/advanced scheduling, valuable token/real payment/mainnet, or manual dispute arbitration. Optional reputation snapshot not required.
+
+## 9. Findings and remaining decisions
+| Finding | v0.3 treatment | Pending proof/design |
 |---|---|---|
-| P3-F01 | Authenticated wallet ownership binding; EOA-only v1 | TV3/2 B01 |
-| P3-F02 | Mandatory chain-confirmed test-credit funding for new release-mode Jobs, expiring quote and idempotent submission; preserve legacy Jobs without retroactive charges | TV5/1/2 B02 |
-| P3-F03 | Solidity escrow/test token, deterministic settlement/refund and conservation | TV3 B03 |
-| P3-F04 | Verified evidence commitment, transaction status and verification UI | TV3/1 B04 |
-| P3-F05 | Durable chain outbox/indexer, crash/reorg reconciliation | TV1/2 B05 |
-| P3-F06 | Dispute-aware escrow and authorized oracle adjudication | TV3/5/2 B06 |
-| P3-F07 | Required private temporary Job storage and separate durable Client-owned storage capability; explicit ownership/quota/delete and distinct retention lifecycles | TV2/5 S01 |
-| P3-F08 | Inferix-referenced complete responsive role UI, live backend | TV1/4/5 U01 |
-| P3-F09 | Provider wallet/registry references and reputation display | TV4/3 B01/U01 |
-| P3-N01 | No value, no mainnet, secret separation, immutable metadata disclosure | TV3 B07 |
-| P3-N02 | External RPC/storage latency does not block DB locks or scheduler | TV1/2 B05/S02 |
-| P3-N03 | Conservation, reorg handling, bounded retries, no double payout | TV3/1 B03/B05 |
-| P3-N04 | Reproducible local/testnet release and deployment-only Phase 4 | TV1 R14 |
+| RM-P1-01 | 21 FR + 33 NFR individual traceability, 9/4 extensions | exact test IDs and evidence in File14 / normative sync |
+| RM-P1-02 | separate funded profile and latency boundaries | ADR-007 amendment, exact workloads and chain targets |
+| RM-P1-03 | bounded faucet/test gas under F03 | TV3/1 eligibility, limits, gas source, abuse tests |
+| RM-P1-04 | valid integer price, quote/version under F02 | TV4/2/3 bounds and legacy price cutover |
+| RM-P1-05 | opaque simulated attachments, demo-v1 unchanged under F07 | TV2/5 artifact schema/integrity/ACL |
+| RM-P1-06 | cutover, old retries and no retrocharge under F02 | TV1/2/5 real migration/races |
+| RM-P1-07 | mandatory Provider reference under F09 | TV3/4/1 ABI, readiness/version/reorg |
+| RM-P2-01 | independent status/progress projections under F08 | TV1/4/5 DTO and UI tests |
+| RM-P2-02 | role-scoped history/explorer under F04/F08 | TV1/3/5 route/visibility/retention |
+| RM-P2-03 | six original modules preserved; scoped M01 extension | TV1 architecture/ADR review |
 
-P3-F07 dual storage capability is required by MA-D4/CR-D01; explicit Client usage may be optional, but the capability is not. Quota, copy/export, delete, backup and exact model remain pending. CR-D03 accepts permanent public-chain metadata in principle; D15 exact minimization and separate financial metadata retention policy still require approval. Any removal of approved scope requires explicit change decision; cannot mark incomplete feature PASS. Every test maps to code SHA, environment, run ID, logs and reviewer.
+TV1 selected seven requirement directions at reviewed HEAD above; revised Matrix v0.3 confirmation pending. Related specialist drafts have alignment notes, not approval. Inter-phase CONFIRMED_IMPACT: Phase1 auth/listings/jobs/API; Phase2 DB/finalization/scheduler/verification/Simulator and test/load contracts; source/each consumer ACK PENDING. Independent stakeholder acceptance, normative synchronization, PUB, human review, CODE_AUTHORIZED, runtime and merge not authorized. Next file: Decision Register.

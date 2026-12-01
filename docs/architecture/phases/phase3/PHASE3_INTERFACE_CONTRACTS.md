@@ -20,7 +20,7 @@ Conceptual contracts only. Existing API paths, DTOs, JWT, Phase 2 wire, locks an
 | P3-IF-08 | TV2/3 -> TV1 | SettlementDecision(effective classification, dispute state, cutoff, generation); atomic close decision + outbox; cannot race filing |
 | P3-IF-09 | TV2 -> TV5/4 | Object manifest/ACL/upload and download authorization, bounded short-lived URL, no oracle exposure |
 | P3-IF-10 | TV1/2 -> UI | Read models for separate job/escrow/anchor/dispute status, stale timestamp, sanitized public chain link |
-| P3-IF-11 | TV3 -> TV1/4 | Provider registry/wallet snapshot; DB capacity remains authoritative |
+| P3-IF-11 | TV3 -> TV1/4 | Confirmed canonical opaque Provider registry/wallet/version snapshot for new funded admission; DB capacity/reputation remain authoritative |
 | P3-IF-12 | TV1 -> TV2/3/4/5 | Bounded worker lifecycle, readiness, retry/dead-letter, config and version gates |
 
 ## Proposed admission saga
@@ -31,9 +31,13 @@ Conceptual contracts only. Existing API paths, DTOs, JWT, Phase 2 wire, locks an
 5. No unilateral refund for bound escrow during admitted job. Terminal decision or durable no-job abort authorizes settlement/refund. If chain unavailable display pending; never bypass funded path. Deep reorg freezes affected financial commands and reconciles; no undoing terminal job or double release. Bound but no job recovery SLA and escalation pending.
 
 ## Settlement race
-After terminal, derive eligibility and effective classification in DB. For accepted receipt, lock Job before trusted clock; filing allowed only t < terminal+7d. Settlement eligibility requires t >= cutoff and no OPEN dispute, or a resolved unique dispute with no possible new filing (policy D12). Persist unique immutable settlement instruction and outbox under same transaction as adjudication/eligibility decision. Chain rechecks escrow state and unique action. No execution callback can release tokens directly. For cancellation/no eligible receipt, refund only after durable terminal/no-job decision. Retention cannot erase open dispute or pending financial obligations; minimum financial projection retention must be approved in D15, separated from detailed job evidence.
+After terminal, derive eligibility and effective classification in DB. For accepted receipt, lock Job before trusted clock; filing allowed only t < terminal+7d. Settlement eligibility requires t >= cutoff and no OPEN dispute, or a resolved unique dispute with no possible new filing (policy D12). Persist unique immutable settlement instruction and outbox under same transaction as adjudication/eligibility decision. Chain rechecks escrow state and unique action. No execution callback can release tokens directly. For cancellation/no eligible receipt, refund only after durable terminal/no-job decision. Retention cannot erase OPEN dispute evidence or necessary pending obligation state; D15 must approve separate minimal financial/anchor retry data, not indefinite detailed Job evidence. Anchor confirmation is not a settlement precondition (RM-D07); separate idempotency, retry and status.
 
 ## State and error presentation
 Independent intent, job, receipt verification, anchor, dispute, settlement states. Distinguish pending confirmation, rejected admission, refundable, tx reverted, RPC unavailable, reorg review; no fake success. Existing Phase 1/2 API behavior migration and versioning need explicit L2 delta. Idempotency keys scoped by authenticated account + operation + payload hash; conflicts reject. Stable operation IDs and lease fences; browser cannot choose terminal outcome/settlement.
  
 ACK register: all P3-IF-01..12 PENDING; source and all listed consumers must ACK exact revised HEAD; no code before approved API/DB/ABI contracts.
+
+## Requirements alignment (not final interface approval)
+TV1 selected RM-D01..07 (all A) on 2026-12-01 at PR #95 @ `cf804c13277dc843ed6fa0ee5db67559c7e1e221`; see [Requirements Matrix](PHASE3_REQUIREMENTS_MATRIX.md) v0.3. These are requirement-level decisions; specialist contracts, exact parameters, stakeholder acceptance, normative synchronization, ACKs, human reviews and separate coding/merge gates remain pending.
+IF02/04 must validate integer base-unit quote, provider readiness and durable cutover; IF01/03/11 require reviewed bounded faucet/test gas handoffs and confirmed Provider reference for new admissions; IF06 must preserve eligible accepted-receipt anchor retry independent of IF08 settlement, including after detailed expiry under D15; IF09 attachment is opaque metadata only, no change to demo-v1 dispatch; IF10 independently projects progress, verification, anchor, settlement, storage and role-scoped history/explorer. Exact DTOs/ABI, gas/faucet interfaces and acceptance remain pending. All ACKs pending.

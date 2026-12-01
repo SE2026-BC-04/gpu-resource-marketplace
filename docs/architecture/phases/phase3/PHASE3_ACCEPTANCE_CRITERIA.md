@@ -38,3 +38,19 @@ All cases NOT_RUN. Map to requirements matrix; this is proposed minimum, not rep
 Worker lists resource -> authenticated Client links wallet -> quote -> test token funding/binding canonical confirmation -> admitted QUEUED -> FIFO allocate -> simulated dispatch -> valid signed receipt -> terminal and GPU release once -> commitment confirmed -> eligible dispute filed and resolved -> effective reputation correct -> authorized settlement/refund once -> visible dashboard and history -> retention/hold lifecycle. Repeat for success, worker fault, job/system fault, cancellation, invalid receipt, duplicate callback, chain unavailable/reorg and restart. No actual GPU claim.
 
 Evidence row per case: ID, requirement, owner, exact SHA/tree, dependency versions/chain ID/contract addresses, test command, fixture, start/end, expected/actual, log/artifact URL, PASS/FAIL/NOT_RUN/BLOCKED, reviewer. Mandatory safety failures block release regardless of test count; NFR numeric targets assessed per approved baseline (no silently changed thresholds).
+
+## Requirements alignment — candidate subcases (File 14 full review pending)
+TV1 selected RM-D01..07 (all A) on 2026-12-01 at PR #95 @ `cf804c13277dc843ed6fa0ee5db67559c7e1e221`; see [Requirements Matrix](PHASE3_REQUIREMENTS_MATRIX.md) v0.3. These are requirement-level decisions; specialist contracts, exact parameters, stakeholder acceptance, normative synchronization, ACKs, human reviews and separate coding/merge gates remain pending.
+These subcases expand existing group IDs without new FR/NFR IDs; actual test IDs and results pending.
+| Subcase | Requirement / pass oracle |
+|---|---|
+| R01-price / B02-price | Invalid/missing/stale price rejects new funded admission; exact count*duration*base-unit price and no overflow; prior Jobs intact. |
+| B01-registry | Correct verified Worker and confirmed canonical opaque reference required for new admission; stale/reorg/wrong wallet rejected, existing execution unaffected. |
+| B02-cutover | Preserve pre-cutover queued/running/terminal/disputes; concurrent cutover and old retries create no new unfunded Job or retrocharge, no fake escrow. |
+| B03-faucet | Eligible bounded test-credit claim, unauthorized/replayed/excess claim denied, supply conservation and distinct test-gas readiness on allowed chain; no mainnet. Exact limits pending. |
+| B04-independent | Settlement confirmed with anchor pending/reverted, and anchor confirmed with OPEN dispute/settlement pending; retry each action independently; no double transfer/anchor, no effect on original receipt or GPU release. Legacy not retro-anchored. |
+| B04-expiry / R08 | Pending anchor across expiry resumes from approved minimal durable commitment/retry data, no full evidence indefinitely retained; D15 exact policy required. |
+| S01-attach | Owner-authorized opaque input/attachment and output integrity, deny cross-tenant, oversized/quota/path abuse; no arbitrary execution, exact demo-v1 wire, no false digest coverage. |
+| U01-history | Distinct role-correct progress, receipt/anchor/settlement statuses, faucet/gas, quote, transaction history and sanitized explorer, stale/reorg/empty/errors visible. |
+| R10-funded | Preserve ADR-007 regression and separate versioned funded workload at 736 role-mixed VUs; 2s reads, 3s successful confirmed-funded admission, <1% unexpected 5xx, zero invariant violations; separate actual chain/quote/funding-to-QUEUED evidence, no 202 counted, no release bypass. Exact profile and chain targets pending. |
+Mandatory integrated scenario above is a happy-path illustration, not a required serialization of anchor before dispute/settlement. RM-D07 permits independent anchor and settlement and requires both to be proven; not all eligible Jobs have disputes. Public testnet smoke is not load acceptance. All NOT_RUN.
