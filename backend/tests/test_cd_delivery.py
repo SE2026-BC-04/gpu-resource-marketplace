@@ -845,6 +845,20 @@ def test_ci_contains_only_two_workflows_and_fail_closed_cd_jobs() -> None:
     validate_workflows()
 
 
+def test_workflow_policy_rejects_replacing_the_publisher_fifo_queue(tmp_path: Path) -> None:
+    source = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+    target = tmp_path / ".github" / "workflows"
+    target.mkdir(parents=True)
+    for name in ("ci-cd.yml", "test-concurrency.yml"):
+        content = (source / name).read_text(encoding="utf-8")
+        if name == "ci-cd.yml":
+            content = content.replace("queue: max", "queue: single", 1)
+        (target / name).write_text(content, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="publisher must use queue: max"):
+        validate_workflows(tmp_path)
+
+
 def test_workflow_policy_rejects_a_third_permanent_workflow(tmp_path: Path) -> None:
     target = tmp_path / ".github" / "workflows"
     target.mkdir(parents=True)

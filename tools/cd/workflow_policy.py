@@ -58,6 +58,8 @@ def validate_workflows(root: Path = ROOT) -> None:
         writes = {key: value for key, value in job_permissions.items() if str(value).lower() == "write"}
         if writes and job_name != "publish-verified-images":
             raise ValueError(f"unauthorized write permission in job {job_name}")
+        if "queue" in (job.get("concurrency") or {}) and job_name != "publish-verified-images":
+            raise ValueError(f"unsupported concurrency queue in job {job_name}")
 
     publisher = jobs.get("publish-verified-images")
     if not publisher:
@@ -73,8 +75,11 @@ def validate_workflows(root: Path = ROOT) -> None:
                      "quality-gate.result", "image-archive-roundtrip.result"):
         if fragment not in condition:
             raise ValueError("publisher activation condition is incomplete")
-    if publisher.get("concurrency", {}).get("cancel-in-progress") != "false":
-        raise ValueError("publisher must serialize without canceling an active publication")
+    publisher_concurrency = publisher.get("concurrency") or {}
+    if (not publisher_concurrency.get("group")
+            or publisher_concurrency.get("queue") != "max"
+            or publisher_concurrency.get("cancel-in-progress") != "false"):
+        raise ValueError("publisher must use queue: max and preserve serialized active publications")
 
     deploy = jobs.get("deploy-and-record")
     if not deploy:
