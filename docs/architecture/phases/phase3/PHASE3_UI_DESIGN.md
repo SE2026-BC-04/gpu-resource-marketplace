@@ -1,0 +1,35 @@
+# Phase 3 UI/UX — Inferix reference specification
+
+**Version:** v0.1 / 2026-12-01  
+**Owner proposed:** TV1 shared shell; TV4 marketplace/provider; TV5 client; TV3 wallet  
+**Status:** DRAFT / PROPOSED_FOR_OWNER_REVIEW / CODE_HOLD  
+**Evidence:** design only; all new tests NOT_RUN.  
+**Baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).
+
+## Reference and fidelity
+Reference [inferix.io](https://inferix.io/) accessed 2026-12-01: current homepage has a concise infrastructure hero, primary/secondary CTA, compute-fabric motif, numbered technology sections, technology-to-service section, use-case list, technology heritage and footer legacy links. It is not necessarily the old Web3 landing. Legacy network dashboard linked at https://dash.inferix.io/ and visual computing MVP linked on current homepage. Dashboard visual capture and pixel comparison NOT_RUN; no exact colors/fonts/assets measured. Before UI coding capture permitted desktop/mobile references, record date/URL and design tokens, get owner ACK on screen-by-screen target. Closely reproduce layout, visual hierarchy, spacing, responsive behavior and motion where permitted; use own logo, brand, content and licensed/original graphics. No impersonation, copied proprietary asset or misleading claim of affiliation. No copying source code absent license. 
+Proposed direction pending visual audit: technology-oriented high-contrast theme, generous hero whitespace, structured grid, restrained accent, subtle compute-network illustration, consistent rounded controls, dashboard left navigation and data panels. Colors/type to be sampled from approved reference or chosen with contrast review; no claim green/dark mockup is exact Inferix style.
+
+## Information architecture
+| Route candidate | Audience | Key acceptance |
+|---|---|---|
+| / | public | hero, compute concept, technology, use cases, heritage, footer; visible simulation label; Launch App |
+| /login | public | baseline login; no wallet bypass |
+| /network | public aggregate | actual sanitized counts, simulated network label |
+| /marketplace, /marketplace/:id | client | filter GPU/model/VRAM/availability, details, quote CTA |
+| /dashboard, /jobs, /jobs/:id, /jobs/new | client | pending intent, quote/wallet, queued/running/terminal, cancel, receipt, result |
+| /provider, /provider/resources, /provider/workers | worker | own listings, edit/pause, assigned jobs, simulated worker status, reputation |
+| /wallet, /transactions | authenticated eligible | connect/link, test balance, faucet policy, approval/deposit/settlement statuses |
+| /storage | client | TEMP vs DURABLE, quota, upload/delete/download |
+| /disputes | client | own eligible dispute, deadline and resolution |
+| /explorer | public sanitized / authenticated own | approved chain, tx status, commitment, no internal job ID or PII |
+| /admin, /admin/monitoring | admin | read-only role data, queue, verifier errors, disputes/retention holds, chain health |
+| /docs | public | user guides, simulation and test token caveats |
+
+Route names proposals; preserve existing routes or add approved redirects; public exposure requires RBAC review. No real prices, fake provider metrics or investment language.
+
+## Shared design system deliverables
+Tokens (color, typography, spacing, radius, grid, elevation, motion), responsive header, app shell/sidebar, cards, form, table, modal, status chips, pagination, skeleton, error/empty state, wallet network indicator, accessible alerts. Document keyboard/tab order, focus, contrast WCAG AA target, reduced motion; desktop/tablet/mobile reference captures at 1440/768/390 widths proposed. Avoid exact copy of trademarks/copyrighted imagery. Separate live data from Storybook/test fixtures; no production hardcoded metrics. 
+Flows: login -> marketplace -> quote -> wallet connect/link -> token approval -> fund/bind pending -> job created -> run -> signed receipt -> dispute/settlement -> history; provider listing edit/pause; admin read-only. Pending/rejected/reorg/outage/wrong network/unlinked wallet/expired quote/insufficient test credit/empty listing/expired data/offline/loading all designed. Display separate Job, funding and settlement statuses; no optimistic claim confirmed until authoritative response.
+## Review gate
+U01 requires owner comparison against captured references, desktop/mobile screenshots, complete route inventory and role/E2E tests, real backend data, no broken links, no console/runtime errors, accessible interactions. No visual fidelity claimed now. UI owner ACK TV1/TV4/TV5; TV3 auth/wallet security ACK.

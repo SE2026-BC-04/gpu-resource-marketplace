@@ -1,0 +1,28 @@
+# Phase 3D — Marketplace, Provider and Resource Management
+
+**Version:** v0.1 / 2026-12-01  
+**Owner proposed:** TV4  
+**Status:** DRAFT / PROPOSED_FOR_OWNER_REVIEW / CODE_HOLD  
+**Evidence:** design only; all new tests NOT_RUN.  
+**Baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).
+
+## Goal
+Finish catalog, listing management and provider dashboards; maintain strict per-listing FIFO and PostgreSQL capacity. Blockchain registry is a reference to provider wallet/opaque resource identifier, not scheduling authority. Worker remains existing role; no public registration, real GPU detection, live prices, hardware attestation, auto-matching, multi-worker jobs, backfilling or fair-share.
+
+## Packages
+| ID | Scope |
+|---|---|
+| P3D-01 | Verify Phase 2 Scheduler integration and pause/cancel/allocate races |
+| P3D-02 | Listing card/detail, filters/search, availability and owner-safe CRUD |
+| P3D-03 | Exact simulated integer price/quote snapshot with TV2/3/5 |
+| P3D-04 | Provider registry/wallet state, provider listing/assigned-job dashboard |
+| P3D-05 | Reputation display and network overview from real DB/read models |
+| P3D-06 | Role UI/browser/acceptance and handoff |
+
+## Behaviors
+Listing ACTIVE/PAUSED unchanged: pause blocks new submission and allocation, running finishes. Capacity edit cannot drop below allocated or largest queued request per baseline, model/VRAM edit guard preserved. Quote does not reserve capacity; funding confirmation requires fresh admission recheck. Price/worker address snapshot immutable in escrow; listing changes either invalidate stale quote before admission and refund or follow approved version policy; no silent reprice. UI show counts from backend and stale indicator; no hardcoded capacity or chain derived availability. Reputation N/A at denominator zero; lifetime aggregates remain after history purge; disclose cannot reconstruct deleted evidence. Exclude invalid receipt/noneligible outcomes. Provider sees only owned listings/assigned jobs and appropriate escrow status; no client file/secret/oracle.
+
+## Pages
+Marketplace list/detail (filters, cards, detail CTA), provider overview, create/edit listing, pause/resume confirmation, assigned jobs, reputation, wallet status, transaction links, public network aggregate view. Use shared Inferix-referenced layout and token labels. No false live network claims; all GPU data explicitly simulated. Verify responsive, loading/empty/error, 401/403, stale pending chain; keyboard accessible.
+
+Dependencies TV1 runtime/indexer and shell, TV2 quote/schema/queries, TV3 wallet/registry/escrow, TV5 job admission. ACK IF02/10/11/12; R01/R02/R07/R09/B01/U01. All tests NOT_RUN.

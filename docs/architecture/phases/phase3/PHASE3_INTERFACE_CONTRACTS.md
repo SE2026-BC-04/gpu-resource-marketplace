@@ -1,0 +1,39 @@
+# Phase 3 Cross-owner Interfaces
+
+**Version:** v0.1 / 2026-12-01  
+**Owner proposed:** TV1  
+**Status:** DRAFT / PROPOSED_FOR_OWNER_REVIEW / CODE_HOLD  
+**Evidence:** design only; all new tests NOT_RUN.  
+**Baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).
+
+Conceptual contracts only. Existing API paths, DTOs, JWT, Phase 2 wire, locks and transactions unchanged until approved delta. Names below are design identifiers, not implemented paths.
+
+| ID | Source -> consumer | Proposed handoff / invariant |
+|---|---|---|
+| P3-IF-01 | TV3 -> TV2/5 | WalletChallenge(account, chain, nonce, domain, expiry), atomic one-use verification, binding version |
+| P3-IF-02 | TV4/5 -> TV2/3 | Quote(intent UUID, opaque escrow id, listing version, payer/provider wallet snapshot, exact integer units, expiry); ownership/server-derived price |
+| P3-IF-03 | TV3 -> TV1/2 | ABI, chainId, contract address/version, confirmed events with blockHash/logIndex and opaque id; no raw user/job id |
+| P3-IF-04 | TV1 -> TV2/5 | ConfirmedFunding + bound state, canonical version, idempotent admission; TX-SUBMIT rechecks quote/listing/pause/ownership and atomically creates reference/job |
+| P3-IF-05 | TV2 -> TV1/3 | Transactional chain outbox event (kind, immutable opaque id, payload digest, generation, lease fence); no RPC in transaction |
+| P3-IF-06 | TV3/5 -> TV2/1 | Accepted verified terminal receipt commitment request; preserve original V1; no unverified anchor |
+| P3-IF-07 | TV5 -> TV2/3 | TX-FILE-DISPUTE uses trusted locked DB clock, one/eligible/owner; adjudicator sees only scoped immutable evidence |
+| P3-IF-08 | TV2/3 -> TV1 | SettlementDecision(effective classification, dispute state, cutoff, generation); atomic close decision + outbox; cannot race filing |
+| P3-IF-09 | TV2 -> TV5/4 | Object manifest/ACL/upload and download authorization, bounded short-lived URL, no oracle exposure |
+| P3-IF-10 | TV1/2 -> UI | Read models for separate job/escrow/anchor/dispute status, stale timestamp, sanitized public chain link |
+| P3-IF-11 | TV3 -> TV1/4 | Provider registry/wallet snapshot; DB capacity remains authoritative |
+| P3-IF-12 | TV1 -> TV2/3/4/5 | Bounded worker lifecycle, readiness, retry/dead-letter, config and version gates |
+
+## Proposed admission saga
+1. Authenticated request creates expiring intent and server quote; validate listing/role, no capacity reservation. Snapshot payee and pricing/version. Use random opaque escrow ID (not UUID of Job).
+2. User approves exact test-token allowance and deposits against intent terms authenticated by contract (authorized signed quote or prior registration; D06 review). Contract forbids altered payer/payee/amount/chain/expiry and duplicate ID.
+3. Indexer verifies canonical deposit. Relayer binds escrow before quote expiry; wait required confirmation. Unbound expired escrow may refund to original payer; bind/refund race mutually exclusive on-chain.
+4. Only after canonical bound confirmation may TV2 TX-SUBMIT create a single QUEUED job and protected reference; revalidate listing/owner/price/version and role. Lock intent row, maintain existing listing/job lock order by explicit cross-review; no network I/O. Stable unique intent->job mapping. If admission refused, persist ABORTED and refund request; bind alone never guarantees capacity. Crash after binding resumes admission or durable abort; no second job.
+5. No unilateral refund for bound escrow during admitted job. Terminal decision or durable no-job abort authorizes settlement/refund. If chain unavailable display pending; never bypass funded path. Deep reorg freezes affected financial commands and reconciles; no undoing terminal job or double release. Bound but no job recovery SLA and escalation pending.
+
+## Settlement race
+After terminal, derive eligibility and effective classification in DB. For accepted receipt, lock Job before trusted clock; filing allowed only t < terminal+7d. Settlement eligibility requires t >= cutoff and no OPEN dispute, or a resolved unique dispute with no possible new filing (policy D12). Persist unique immutable settlement instruction and outbox under same transaction as adjudication/eligibility decision. Chain rechecks escrow state and unique action. No execution callback can release tokens directly. For cancellation/no eligible receipt, refund only after durable terminal/no-job decision. Retention cannot erase open dispute or pending financial obligations; minimum financial projection retention must be approved in D15, separated from detailed job evidence.
+
+## State and error presentation
+Independent intent, job, receipt verification, anchor, dispute, settlement states. Distinguish pending confirmation, rejected admission, refundable, tx reverted, RPC unavailable, reorg review; no fake success. Existing Phase 1/2 API behavior migration and versioning need explicit L2 delta. Idempotency keys scoped by authenticated account + operation + payload hash; conflicts reject. Stable operation IDs and lease fences; browser cannot choose terminal outcome/settlement.
+ 
+ACK register: all P3-IF-01..12 PENDING; source and all listed consumers must ACK exact revised HEAD; no code before approved API/DB/ABI contracts.

@@ -1,0 +1,28 @@
+# Phase 3 Release Readiness / Phase 4 deployment-only
+
+**Version:** v0.1 / 2026-12-01  
+**Owner proposed:** TV1  
+**Status:** DRAFT / PROPOSED_FOR_OWNER_REVIEW / CODE_HOLD  
+**Evidence:** design only; all new tests NOT_RUN.  
+**Baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).
+
+## Release gates
+| Gate | Required evidence | State |
+|---|---|---|
+| G-RC1 Scope | approved L3 CR, revised FR/NFR/ADR/API/DB/test and phase docs, all decisions/ACK | HOLD |
+| G-RC2 Phase2 | accepted dependency commits, migrations/grants, execution E2E | HOLD |
+| G-RC3 Features | all 21 FR + approved extension FR, complete role UI | HOLD |
+| G-RC4 Correctness | DB races, receipt verification, dispute/retention, escrow conservation, reorg | HOLD |
+| G-RC5 Security | RBAC, oracle isolation, wallet/contract tests, secrets/dependency scan; no unresolved critical/high issue without explicit disposition | HOLD |
+| G-RC6 Performance | 736 VUs and recovery evidence per ADR-007/NFR, chain latency separately | HOLD |
+| G-RC7 Operations | backup/restore, evidence holds, metrics, bounded shutdown, external config, rollback rehearsal | HOLD |
+| G-RC8 Release | versioned images, SBOM/dependency lock, Compose, migration plan, ABI/address deployment manifest, CI exact SHA, docs, owner sign-off | HOLD |
+
+## Candidate manifest
+Record git SHA/tree/tag, backend/frontend/simulator/container digests, migration head, contract source/bytecode/ABI hash, chain IDs and address manifest per env, configuration schema, secret inventory (names not values), storage version and bucket policies, tests/logs, rollback compatibility and known limits. Local disposable Anvil profile and approved public testnet rehearsal; no mainnet. Contract deployment must be scripted/idempotent, verify bytecode/address/roles/chain ID and funding policy. Seed data synthetic, no committed private keys. Freeze artifacts and release docs at Phase 3 exit.
+
+## Phase 4 only
+Provision target host/network/volumes, domain/DNS/TLS, secrets and allowed chain RPC; deploy exact RC images and reviewed migration/scripts; configure approved contract addresses or run already-reviewed deployment script, verify hashes and roles, backup, smoke test, observe, go-live/rollback. No new feature, API schema, contract logic, UI redesign or untested migration. If blocker found, stop rollout, restore safe state, return defect to release engineering, rebuild/retest/reapprove RC before retry. Smart contracts non-upgradeable proposal: rollback app does not undo finalized transfers; drain/reconcile old version, never redeploy silently against existing balances. Production wording means deployed simulation application on approved test chain, not actual compute/payment service.
+
+## Limits
+No verified hardware computation, no financial value, no unconditional recovery during DB loss or deep reorg, chain metadata permanent; retention policy exceptions documented. Local/testnet availability and operator trust limitations disclosed. All release gates HOLD; no deployment or runtime tests performed.

@@ -1,0 +1,28 @@
+# Phase 3E — Job Experience, Simulation and Disputes
+
+**Version:** v0.1 / 2026-12-01  
+**Owner proposed:** TV5  
+**Status:** DRAFT / PROPOSED_FOR_OWNER_REVIEW / CODE_HOLD  
+**Evidence:** design only; all new tests NOT_RUN.  
+**Baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).
+
+## Goal
+Reuse accepted Phase 2 Simulator-local stack and Stage A only after gates; no redesign of cache, dispatch or callback semantics. Job submission funded by approved chain escrow, client full lifecycle and dispute UI, private artifact delivery. All GPU execution remains deterministic simulation. Worker signed claim != ground truth; verification and finalization remain authoritative Manager/TV3/TV2 path.
+
+## Packages
+| ID | Scope |
+|---|---|
+| P3E-01 | Phase 2 execution closure and E2E regression (confirm #59/#60/#73 status at gate) |
+| P3E-02 | Quote/funding/intent UI and idempotent admission integration |
+| P3E-03 | Job list/details, progress projection, terminal output and cancellation |
+| P3E-04 | Storage upload/manifest/download, quota and temp/durable distinction |
+| P3E-05 | Dispute filing/status/evidence view, correction and escrow status |
+| P3E-06 | Client dashboard, history, transaction links, browser E2E |
+
+## Lifecycle
+Before job: wallet binding, quote, fund, bind, confirm, admission; browser retries reuse stable intent. Pending funding is NOT QUEUED and does not occupy capacity. After job: unchanged QUEUED -> RUNNING -> COMPLETED/FAILED, QUEUED -> CANCELLED only; no invented execution states. Separate progress stages for chain and result anchoring. On wrong network, wallet rejection, expired quote, listing paused, rejected admission, RPC failure and reorg show truthful pending/error/refund state. No wait in submission HTTP for simulator or chain confirmations; use asynchronous intent status. Existing TX-SUBMIT job creation/reference atomic. Job cancellation race only DB winner; refund only after committed CANCELLED. No refund while RUNNING; no UI action that manually forces terminal.
+
+Simulator receives only approved dispatch fields, never protected oracle or user private wallet. Generated output is synthetic; upload only supported opaque synthetic data, no real code execution. V1 receipt bytes unchanged; do not append storage or blockchain fields without versioned CR. Artifact integrity manifest must not be represented as part of V1 unless actual existing result_digest binding proven; expose separate verified scope. Job detail displays result signature status, chain commitment status, failure taxonomy and timestamps; chain lag does not alter terminal status. If no accepted receipt, dispute not eligible. 
+Dispute form only owner/eligible job within 7d, backend decides trusted time; display deadline and read-only OPEN/RESOLVED decision, no client chosen oracle outcome. Keep original receipt visible while retained; after upheld dispute show effective reputation/outcome separately. Do not disclose hidden reference or arbitrary raw evidence. Settlement awaits decision/cutoff, independent of GPU capacity. Expired history UI clearly reports retention and permanent chain link policy.
+
+Dependencies TV1/2/3/4 IF02/04/06/07/08/09/10; R03/R04/R05/R06/R09/B02/B06/S01/U01. Exact Phase 2 dependencies and callback compatibility must be rechecked at coding gate. All NOT_RUN.

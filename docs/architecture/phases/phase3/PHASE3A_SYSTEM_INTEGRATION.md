@@ -1,0 +1,30 @@
+# Phase 3A — Runtime Integration, Chain Gateway and Operations
+
+**Version:** v0.1 / 2026-12-01  
+**Owner proposed:** TV1  
+**Status:** DRAFT / PROPOSED_FOR_OWNER_REVIEW / CODE_HOLD  
+**Evidence:** design only; all new tests NOT_RUN.  
+**Baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).
+
+## Goal
+Integrate accepted Phase 2 Manager runtime with Phase 3 modules without replacing supervisor/executor or mixing chain I/O with transaction logic. Own architecture, runtime release gates, UI shell and landing implementation; contract semantics TV3, schema/UoW TV2.
+
+## Work packages
+| ID | Scope | Precondition / evidence |
+|---|---|---|
+| P3A-01 | Pin Phase 2 accepted SHA, migration head, grants, interface and full E2E evidence | P2 gate, no open PR assumed |
+| P3A-02 | Chain RPC port, versioned ABI/config, local node profile | D02/03/16 + IF03 |
+| P3A-03 | Durable outbox relayer; nonce serialization per chain/account | TV2 IF05, TV3 ABI |
+| P3A-04 | Canonical event indexer and reconciliation | IF03/04; crash, reorg fixtures |
+| P3A-05 | Runtime wiring; dispute/cleanup/chain isolated bounded cycles | IF07/08/12 |
+| P3A-06 | Design system, public shell, landing, Admin dashboard | UI review |
+| P3A-07 | Metrics, CI, release package, integration/load/recovery | RC gates |
+
+## Runtime
+Keep accepted scheduler, dispatch and inbox/finalization loops; use separate bounded admission for chain/dispute/cleanup work. Pin executor budgets, queue depth, DB pools and cadence in sizing review. No waiting RPC under SQL locks, no shared Session across tasks, no endless retries. Stop admission, drain within reviewed budget, persist unfinished work; restart reclaims leases and resumes from durable state. Chain not-ready only blocks funded admission and chain commands, not running job finalization, release or existing dispute evidence. Database unready fails closed.
+
+Relayer reserves nonce under durable lease before signing, persists transaction intent and signed hash before broadcast where feasible, checks receipt and canonical chain state after timeout before replacement; same business action across replacement. Never send arbitrary different payment with same nonce. Redact credentials and signed secret material. Event indexer scans bounded ranges, persists canonical checkpoint and logs transactionally, uses chainId/contract/version/blockHash/txHash/logIndex identity; duplicate no effect. Reorg: roll back only unconfirmed/reversible projection, rescan common ancestor; deep reorg affecting admitted job or settled escrow quarantines affected finance records, alerts and reconciles without mutating terminal execution history. No claim exactly-once transport.
+
+Metrics: queue age, executor saturation, DB contention, outbox pending/oldest, chain head lag, confirmation age, RPC failure, nonce stalls, reorg depth, unresolved holds, object purge backlog. Readiness per subsystem; liveness no external RPC requirement; no secrets/PII in logs. Admin read-only; operational emergency procedures outside user role.
+
+Tests: P3 acceptance B05/R11/R14; fault injection before/after commit, broadcast unknown, duplicate event, replacement, restart, shallow/deep reorg, chain outage during finalization, shutdown saturation. All NOT_RUN.
