@@ -1,4 +1,4 @@
-# Phase 3 — Design review package and governance
+# Foxism — Phase 3 design review package and governance
 
 **Version:** v0.2 / 2026-12-01  
 **Owner:** TV1 — team lead  
@@ -8,7 +8,7 @@
 **Reviewed proposal:** PR #95 @ `e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6`, 2026-12-01. The following records TV1's stated decisions in project review; not independent GitHub PR approval, stakeholder approval or authorization to merge/code.
 
 ## 1. Purpose and authority
-Phase 3 is the final feature-complete, integrated and release-ready phase. Phase 4 is deployment only. Selected direction: simulated GPU and centralized Manager, real local/testnet blockchain with valueless test credits, mandatory funded new release-mode Jobs, separate temporary and durable Client storage, and complete Inferix-referenced UI. Preserve accepted Phase 1/2 invariants and legacy Jobs. See [Master Architecture](PHASE3_MASTER_ARCHITECTURE.md) and [CR-P3-BLOCKCHAIN-01](../../../development/change-requests/CR-P3-BLOCKCHAIN-01.md). TV1 accepted Master v0.2 at 80020aa, CR v0.2 at `e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6`, and README v0.2 at `cf804c13277dc843ed6fa0ee5db67559c7e1e221`. Independent stakeholder acceptance, technical decisions, normative sync, exact-HEAD ACKs, independent human reviews and implementation remain pending.
+Phase 3 is the final feature-complete, integrated and release-ready phase. Phase 4 is deployment only. Selected direction: simulated GPU and centralized Manager, real local/testnet blockchain with valueless test credits, mandatory funded new release-mode Jobs, separate temporary and durable Client storage, and complete Foxism-branded UI using Inferix only as design reference. Preserve accepted Phase 1/2 invariants and legacy Jobs. See [Master Architecture](PHASE3_MASTER_ARCHITECTURE.md) and [CR-P3-BLOCKCHAIN-01](../../../development/change-requests/CR-P3-BLOCKCHAIN-01.md). TV1 accepted Master v0.2 at 80020aa, CR v0.2 at `e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6`, and README v0.2 at `cf804c13277dc843ed6fa0ee5db67559c7e1e221`. Requirements Matrix v0.3 accepted at fa751de84a965b93e633969e0039fa174b854225; all 18 P3-D directions and Foxism display name selected at that HEAD. Revised Decision Register v0.6, specialist details, stakeholder acceptance, normative sync, exact-HEAD ACKs, independent human reviews and implementation remain pending.
 
 Authority precedence: accepted SRS/FR/NFR and ADRs > accepted detailed designs > [Team Contribution Rules](../../../development/team-contribution-rules.md), [Change Control](../../../development/change-control.md) and [Inter-Phase Change Control](../../../development/interphase-change-control.md) > task instruction. This README supplements existing rules; it does not replace them or grant an exception.
 
@@ -20,7 +20,7 @@ Authority precedence: accepted SRS/FR/NFR and ADRs > accepted detailed designs >
 | RD-D03 | After full design review, stakeholder acceptance and normative synchronization, authorize individual tasks when their dependencies are accepted | No blanket Phase 3 coding authorization; no requirement to wait for unrelated Phase 2 slices when a separately authorized task is genuinely independent |
 | RD-D04 | One bounded task / one branch / one PR; merge in dependency order | No personal mega-branch, no incompatible partial contract/migration merges |
 
-RD-D02 specifies desired future order only; no merge is authorized by this decision. Do not self-approve/self-merge. PR #95 author is TV1; another eligible account must merge after all applicable gates pass. If the proposal publication is classified L3 and requires stakeholder acceptance or additional ACKs before merge, obtain them first; no bypass by calling it docs-only. TV1 confirmed README v0.2 on 2026-12-01 @ cf804c13277dc843ed6fa0ee5db67559c7e1e221. RM-D01..07 selected at that HEAD; revised Matrix v0.3 pending.
+RD-D02 specifies desired future order only; no merge is authorized by this decision. Do not self-approve/self-merge. PR #95 author is TV1; another eligible account must merge after all applicable gates pass. If the proposal publication is classified L3 and requires stakeholder acceptance or additional ACKs before merge, obtain them first; no bypass by calling it docs-only. TV1 confirmed README v0.2 on 2026-12-01 @ cf804c13277dc843ed6fa0ee5db67559c7e1e221. RM-D01..07 selected at that HEAD; Matrix v0.3 accepted by TV1 at fa751de. P3-D01..18 and Foxism display name selected; revised Decision Register v0.6 pending.
 
 ## 3. TV1 review inventory (15 files)
 | No. | Document | Review state |
@@ -28,8 +28,8 @@ RD-D02 specifies desired future order only; no merge is authorized by this decis
 | 01 | [Master Architecture](PHASE3_MASTER_ARCHITECTURE.md) | TV1 accepted v0.2 @ 80020aa |
 | 02 | [Scope CR](../../../development/change-requests/CR-P3-BLOCKCHAIN-01.md) | TV1 accepted v0.2 @ e1b7fa5 |
 | 03 | [README](README.md) | TV1 accepted v0.2 @ cf804c1 |
-| 04 | [Requirements Matrix](PHASE3_REQUIREMENTS_MATRIX.md) | RM-D01..07 selected @ cf804c1; revised v0.3 pending |
-| 05 | [Decision Register](PHASE3_DECISION_REGISTER.md) | Pending full review; prior MA/CR/RD records not blanket approval |
+| 04 | [Requirements Matrix](PHASE3_REQUIREMENTS_MATRIX.md) | TV1 accepted v0.3 @ fa751de |
+| 05 | [Decision Register](PHASE3_DECISION_REGISTER.md) | P3-D01..18 A and Foxism selected @ fa751de; revised v0.6 pending |
 | 06 | [Interface Contracts](PHASE3_INTERFACE_CONTRACTS.md) | Pending |
 | 07 | [Phase 3A Runtime Integration](PHASE3A_SYSTEM_INTEGRATION.md) | Pending |
 | 08 | [Phase 3B Database & Storage](PHASE3B_DATABASE_STORAGE.md) | Pending |
@@ -41,7 +41,7 @@ RD-D02 specifies desired future order only; no merge is authorized by this decis
 | 14 | [Acceptance Criteria](PHASE3_ACCEPTANCE_CRITERIA.md) | Pending |
 | 15 | [Release Readiness](PHASE3_RELEASE_READINESS.md) | Pending |
 
-Track owner decision, exact reviewed source SHA, document version, rationale and open actions. At this revision 3/15 texts accepted by TV1; File 04 directions selected, not revised-text acceptance. A status on one file does not approve the entire package or later diffs.
+Track owner decision, exact reviewed source SHA, document version, rationale and open actions. At this revision 4/15 texts accepted by TV1; File 05 directions selected, not revised-text acceptance. A status on one file does not approve the entire package or later diffs.
 
 ## 4. Development sequence and proposal publication
 1. TV1 finishes all 15 initial document reviews on #95. Resolve cross-document inconsistencies and record decisions, explicit pending items, scope exclusions and review provenance.
@@ -117,4 +117,8 @@ Record exact-HEAD re-review after relevant changes. Use [Interface Contracts](PH
 | RD-P2-03 | Narrow task/branch/PR and dependency workflow |
 | RD-P2-04 | Acceptance and release references, Phase 4 deploy only |
 
-TV1 confirmed four governance directions on 2026-12-01 @ `e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6`, with RD-D02 written clarification controlling. README v0.2 accepted by TV1 at cf804c1; revised Requirements Matrix v0.3 pending. No independent stakeholder or human review fabricated. No merge, no code, no runtime activation. Next file: Decision Register.
+TV1 confirmed four governance directions on 2026-12-01 @ `e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6`, with RD-D02 written clarification controlling. README v0.2 accepted at cf804c1; Matrix v0.3 accepted at fa751de; revised Decision Register v0.6 pending. No independent stakeholder or human review fabricated. No merge, no code, no runtime activation. Next file: Interface Contracts.
+
+## Technical alignment
+TV1 accepted Requirements Matrix v0.3 and selected P3-D01..D18 option A, including product display name **Foxism**, on 2026-12-01 at PR #95 @ `fa751de84a965b93e633969e0039fa174b854225`. See Decision Register v0.6. This records selected architecture directions, not acceptance of revised specialist contracts, current diff, independent stakeholder/human review, implementation or merge. Inferix remains a reference only.
+No repository or package rename; Foxism branding details at UI review. All specialist compatibility and coding gates remain HOLD.

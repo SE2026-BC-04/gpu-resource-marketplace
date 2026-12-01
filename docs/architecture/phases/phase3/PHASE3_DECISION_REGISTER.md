@@ -1,48 +1,98 @@
-# Phase 3 Decision Register
+# Phase 3 Decision Register — Foxism
 
-**Version:** v0.5 / 2026-12-01 (RM direction alignment; technical review pending)  
-**Owner proposed:** TV1  
-**Status:** DRAFT / PROPOSED_FOR_OWNER_REVIEW / CODE_HOLD  
-**Evidence:** design only; all new tests NOT_RUN.  
-**Baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).
+**Version:** v0.6 / 2026-12-01  
+**Owner:** TV1 — team lead  
+**Status:** DRAFT / TV1_TECHNICAL_DIRECTIONS_APPROVED / REVISED_REGISTER_REVIEW_PENDING / STAKEHOLDER_PENDING / CODE_HOLD / DO_NOT_MERGE  
+**Evidence:** design decisions only; all new compatibility, contract, runtime, migration and acceptance tests NOT_RUN.  
+**Accepted baseline (unchanged):** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).  
+**Reviewed proposal:** PR #95 @ `fa751de84a965b93e633969e0039fa174b854225`, 2026-12-01. TV1 explicitly accepted Requirements Matrix v0.3 at that HEAD and selected all eighteen A options. Written addition: product name Foxism, not Inferix. This records the supplied TV1 decisions, not a GitHub independent PR approval, independent stakeholder acceptance or approval of the revised v0.6 text.
 
-Direction recorded from team lead conversation: prepare Phase 3 as feature-complete; include blockchain and closely follow Inferix UI; Phase 4 deploy only. On 2026-12-01 TV1 explicitly chose A for all six Master Architecture review questions on PR #95 @ `3f54b71b9f7b54d8fc7aa85a2224514c361b9fa8` (MA-D1..MA-D6, see Master Architecture §0). These are direction-level selections, not approval of this entire register or specific implementation contracts. TV1 subsequently approved Master v0.2 at `80020aa821abd28b065373db20edceed4a8999b9` and selected CR-D01..04 A at that HEAD. See CR v0.2 for exact record. TV1 explicitly confirmed CR v0.2 on 2026-12-01 @ e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6 and selected RD-D01..04 (see README, written clarification controls RD-D02). TV1 scope approval is not independent stakeholder L3 acceptance; revised Requirements Matrix text, normative-source synchronization, affected-owner ACK, two independent human reviews and separate code/merge gates remain pending. Review must record decision, rationale, approver/date and exact source HEAD; no inferred approval.
+## 1. Decision authority and provenance
+| Review | Accepted by TV1 / exact reviewed revision |
+|---|---|
+| Master Architecture v0.2 | 80020aa821abd28b065373db20edceed4a8999b9 |
+| CR-P3-BLOCKCHAIN-01 v0.2 | e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6 |
+| README v0.2 | cf804c13277dc843ed6fa0ee5db67559c7e1e221 |
+| Requirements Matrix v0.3 | fa751de84a965b93e633969e0039fa174b854225 |
+| Decision Register v0.5 options P3-D01..D18 | fa751de84a965b93e633969e0039fa174b854225; all A selected; revised v0.6 pending |
 
-| ID | Proposal | Alternative / risk to resolve | State |
+MA-D1..D6 were selected at 3f54b71b9f7b54d8fc7aa85a2224514c361b9fa8; CR-D01..04 at 80020aa; RD-D01..04 at e1b7fa5 (written clarification controls RD-D02); RM-D01..07 at cf804c1. See Master, CR, README and Matrix for exact rationales. Review-question IDs are not interchangeable with P3-D IDs. Original 21 FR/33 NFR and 9/4 extensions = 30/37 candidate requirements; no new normative baseline until CR-D04. #95 proposal publication under separate PUB gate, member docs from verified updated main, then detailed review/normative synchronization before individual code gates. Unrelated Phase 2 work continues.
+
+## 2. Selected technical directions (18/18)
+All rows are TV1_DIRECTION_APPROVED on the reviewed HEAD above; L2/L3 source/consumer ACK, applicable independent review, stakeholder scope acceptance, specific parameters and normative changes remain pending. Alternatives recorded for rationale only.
+
+| ID | Selected A | Rejected/deferred alternative and rationale | Primary owners / impact |
 |---|---|---|---|
-| P3-D01 | Hybrid off-chain execution / on-chain settlement | baseline no blockchain; fully on-chain rejected for queue/privacy/latency | TV1_DIRECTION_APPROVED (MA-D2); L3 pending |
-| P3-D02 | EVM Solidity + pinned OpenZeppelin/Foundry, Anvil | Solana/Fabric; tooling compatibility | PROPOSED L3 |
-| P3-D03 | Local + approved testnet (Sepolia candidate); no mainnet | local-only if testnet infeasible; chain finality policy | TV1_DIRECTION_APPROVED (MA-D1); exact chain/config pending |
-| P3-D04 | ERC-20 test credit, bounded faucet, zero financial value | non-transferable internal credits; abuse controls | Test-credit direction (MA-D3); bounded eligible faucet and test-gas capability selected RM-D03; ERC-20, limits/gas source pending |
-| P3-D05 | Keep simulation only; no real GPU or public onboarding | real GPU is a separate CR; preserve trust disclaimer | BASELINE preserved; TV1_DIRECTION_APPROVED (MA-D1) |
-| P3-D06 | Quote/fund/bind/admit saga; mandatory funded release path | optional legacy mode only during migration, no bypass | TV1_DIRECTION_APPROVED (MA-D3/CR-D02); retain legacy Jobs, no retrocharge; saga/cutover L2/L3 pending |
-| P3-D07 | Private S3-compatible storage (MinIO candidate) | DB/local files; quota, TTL, licensing/image selection | Dual storage selected (MA-D4); S3/MinIO selection L3 pending |
-| P3-D08 | Domain-separated salted commitment; V1 remains unchanged | raw receipt on-chain conflicts with privacy | Mandatory independent anchor direction RM-D07; encoding, retry and retention pending |
-| P3-D09 | Inferix reference layout/style, own assets/brand | exact screenshot-derived targets pending permission and capture | DIRECTION / details pending |
-| P3-D10 | Modular monolith + bounded chain adapter, separate privileges | separate service; avoid lock/budget coupling | Centralized Manager selected (MA-D6); adapter topology L3 pending |
-| P3-D11 | Phase 3 release ready, Phase 4 deploy only | earlier P2A-DEC-04 timing needs supersession | TV1_DIRECTION_APPROVED (CR-D01/D04); stakeholder and normative sync pending |
-| P3-D12 | fixed-price simulation escrow; dispute-gated full payout/refund | pro-rata/fees/slashing deferred; effective oracle outcome policy | TV1_DIRECTION_APPROVED (MA-D5 timing, RM-D04 exact pricing, RM-D07 independent anchor); economics/ABI pending |
-| P3-D13 | JWT plus one EOA wallet binding per chain/account | wallet-only auth / contract wallets; replay and rebind risk | PROPOSED L2 |
-| P3-D14 | Separate narrow adjudicator capability, not Manager-wide oracle SELECT | security-definer function vs separate DB role; exact grants/SQL pending | PROPOSED L2 |
-| P3-D15 | Chain metadata permanence exception, no direct identifiers; local detail purge | public wallet/amount/time linkability; no erasure/anonymity guarantee | TV1_SCOPE_DIRECTION_APPROVED (CR-D03); exact minimization/retention/backup policy and stakeholder L3 pending |
-| P3-D16 | Chain safe/finalized policy + deep-reorg fail-closed financial state | numeric confirmations/timeouts pending chain/RPC test | PROPOSED |
-| P3-D17 | Durable user storage separate from job history; quota/delete; backup expiry | alternative restricted storage; exact limits pending | TV1_DIRECTION_APPROVED (MA-D4 dual storage); quota/delete/backup L3 pending |
-| P3-D18 | Non-upgradeable v1 contracts; versioned redeploy/drain; restricted authority | proxy/multisig governance; key rotation/emergency refund runbook | Mandatory Provider reference RM-D06; optional reputation snapshot; contract topology and governance pending |
+| P3-D01 | Hybrid off-chain execution / on-chain settlement and commitments | Fully on-chain queue/capacity harms latency/privacy; off-chain-only misses scope | TV1/all; DB/job authority retained |
+| P3-D02 | EVM, Solidity, OpenZeppelin Contracts, Foundry (Forge/Cast/Anvil) | Solana/Rust and Fabric add stack/change burden; EVM wallet/contract testing ecosystem fits | TV3/1/4/5; pinned compatible dependencies and toolchain gate |
+| P3-D03 | Anvil local + Ethereum Sepolia public testnet; no mainnet | local-only lacks public rehearsal; mainnet/real value excluded | TV1/3; chain allowlist, RPC/gas/finality and rehearsal |
+| P3-D04 | ERC-20 test credits + bounded eligible faucet, separate test gas, zero intended financial value | nontransferable/DB credits do not fit selected escrow workflow | TV3/1/2/5; mint/claim/allowance/conservation |
+| P3-D05 | Deterministic Simulator, centralized Manager; no physical GPU or public Worker onboarding | real CUDA/Docker workloads and distributed execution require separate CR | TV5/all; preserve demo-v1 and Signed Result V1 |
+| P3-D06 | Quote -> Fund -> Bind -> Admit durable saga; mandatory confirmed funding | create-before-pay or pre-reserve GPU permits unpaid jobs or capacity starvation | TV5/2/3/4/1; atomic admission, retry/abort/refund, legacy cutover |
+| P3-D07 | SeaweedFS via private S3-compatible adapter, compatibility gate | MinIO Community no longer default; filesystem requires more custom object lifecycle; hosted S3 dependency | TV2/1/5; verify chosen release/image/license and required S3 operations |
+| P3-D08 | Salted domain-separated versioned commitment for accepted eligible V1 evidence | direct unsalted hash or full receipt increases linkability/privacy exposure | TV3/5/2/1; independent anchor retry, no V1 modification |
+| P3-D09 | Foxism original brand/design system, Inferix-referenced layout and interaction | generic admin UI misses goal; copying proprietary brand/assets not authorized | TV1/4/5/3; reference capture and visual/role UI approval |
+| P3-D10 | Modular monolith with isolated bounded background processes/capabilities | all-in-one process couples RPC to scheduling; microservices add operational consistency complexity | TV1/2/3/5; resource/credential isolation |
+| P3-D11 | Phase 3 feature-complete, verified release-ready; Phase 4 deploy exact RC only | new Phase 4 feature work conflicts with scope | TV1/all; supersede only future EVM timing after CR/normative approval |
+| P3-D12 | Fixed-price integer quote; effective SUCCESS full payout; failures/cancel/no-Job abort full refund | pro-rata metering, protocol fees, staking/slashing deferred | TV3/2/4/5/1; explicit dispute-gated outcome matrix |
+| P3-D13 | JWT HS256/900s retained + EOA wallet proof, one active wallet/account/chain and unique active wallet/chain | wallet-only bypasses accepted identity/RBAC; contract wallets deferred | TV3/2/5/4; challenge/rebind and immutable payee snapshot |
+| P3-D14 | Dedicated adjudicator + scoped DB capability, no broad oracle SELECT | Manager-wide oracle privilege or on-chain reference breaks trust | TV2/3/1; least privilege, eligible evidence only |
+| P3-D15 | Minimal permanent chain metadata + off-chain retention | permanent detailed history violates baseline; erasure from public chain impossible to guarantee | TV2/3/1; separate necessary obligation data and policy |
+| P3-D16 | Canonical confirmation + finalized policy; deep-reorg financial quarantine | mined-only/hash-only insufficient for funded admission | TV1/3/2; chain-specific finality, recovery and fail-closed |
+| P3-D17 | Private TEMP_JOB and DURABLE_USER + quota and explicit lifecycle | temporary-only contradicts approved scope; unlimited unsafe | TV2/5/1; quotas/size/TTL/delete/backup at File08 |
+| P3-D18 | Four non-upgradeable v1 contracts, restricted roles and versioned redeploy/drain | six contracts increase interactions; upgradeable proxy introduces admin/storage-layout risk | TV3/1/2; ABI, roles, invariant tests, drain old versions |
 
-## Blocking review decisions
-Before schema/contracts/code: CR v0.2 accepted by TV1; follow README publication/owner-docs review sequence, obtain stakeholder scope acceptance and complete full design review then normative sync per CR-D04; settle D06/12 state transitions and timeouts; D14 least privilege; D15 retention and wallet privacy; D16 chain and reconciliation; D17 quotas and storage lifecycle; D18 role/upgrade policy. Confirm affected owners including Phase 2 contract owners. No numbers are implied by choice of library.
+## 3. Stack and compatibility boundaries
+Retain React 19/TypeScript/Vite, FastAPI/Pydantic2, SQLAlchemy2/psycopg3, PostgreSQL16/Alembic, centralized Manager and deterministic Simulator, Ed25519/JCS, Docker Compose and GitHub Actions. EVM additions: Solidity/OpenZeppelin/Foundry; web3.py backend and wagmi/viem + MetaMask frontend are proposed integration defaults from D02 review, exact versions and compatibility still gated. Anvil chain ID 31337 candidate, Sepolia 11155111 (validate configuration and network availability at rehearsal); local deterministic CI/load and explicit reorg tests, public testnet smoke not 736-VU benchmark. No fallback to mainnet or silent chain substitution; if testnet availability changes, revisit D03. No commitment to unverified dependency releases.
 
-## Master Architecture direction rationale
-- MA-D1/D2/D6: reuse Phase 2 and avoid real GPU/consensus scope; execution authority remains DB/Manager, not chain.
-- MA-D3: prevent unfunded new Jobs; requires reviewed admission/abort/refund saga, canonical confirmation, legacy compatibility and idempotency.
-- MA-D4: distinguish Job-scoped retention from durable Client data; quotas, permitted artifact copying and delete/backup policy pending.
-- MA-D5: preserve the seven-day half-open filing rule and unique-dispute semantics while allowing earlier settlement eligibility after the unique timely dispute resolves; no early payout on OPEN dispute. Economic outcome mapping and chain finality still pending.
+ERC-20 test token names/symbol/decimals not frozen (TGPU and 18 decimals were examples). Use exact integer base units, positive bounded quote, safe allowance/transfers. Mint/faucet policy and gas source, caps, cooldowns, role eligibility, anti-abuse and token name/symbol require File09 review. No financial promise, redemption, listing of tradable assets or real payment. Foxism is the product display name, not an instruction to rename repository, service identifiers, package names, token symbol, DNS or deployment resources. Those require reviewed compatibility or naming choices.
 
-Six MA directions and four CR decisions have been reviewed by TV1; Master v0.2 accepted at `80020aa821abd28b065373db20edceed4a8999b9`. CR-D01..04 mapping: scope/phase boundary (D01/D11 and selected dual storage/UI); legacy compatibility (D06); metadata permanence in principle (D15); design-first normative sync (all affected decisions). D02, precise D03 network, D04 token implementation, D07 storage implementation, D08, D09 details, D10 topology, D12 economics, D13/D14, D15 exact policy, D16, D17 limits and D18 remain open as applicable. CR v0.2 confirmation by TV1 recorded at e1b7fa5; stakeholder acceptance and specialist reviews pending; no human ACK is fabricated.
+SeaweedFS is selected **conditional on compatibility gate**, not claimed tested. TV2/TV1 must demonstrate pinned image/version/license, actual S3 API/SDK, private buckets/credentials, object keys/metadata/hash, bounded upload/download, presigned URL expiry and revocation limitations, ACL and quota enforcement, deletion/idempotent cleanup/hold, persistence across restart and backup/restore. DB authorization and quota remain authoritative; object-store capability never bypasses owner checks. Do not silently substitute another storage engine after failure; HOLD and return D07 for review. Validation plans reviewed before coding; any test-only execution requires separate authorization. No cluster/distributed deployment required for the MVP.
 
-## README governance decisions (not technical P3-D approvals)
-RD-D01 initial TV1 review all 15 files; RD-D02 written clarification overrides form B: #95 proposal publication merge under separate normal gates before member docs branches from updated main; RD-D03 full review and normative sync before per-task authorization with accepted dependencies; RD-D04 one bounded task/branch/PR in dependency order. Selected by TV1 @ e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6 (2026-12-01). README v0.2 accepted by TV1 at cf804c1. No merge authorization, code gate or stakeholder acceptance implied. PUB distinct from G1/G2/G3. Existing no-self-merge and independent review requirements remain.
+## 4. Transaction and evidence decision boundaries
+### D06 funded admission
+Use immutable server quote (payer/payee, chain/contract, opaque ID, listing and binding versions, exact integer units, expiry). EIP-712 authenticated quote is a candidate implementation; exact typed fields/nonce/signature or registration mechanism to be reviewed with IF02/03/04. Confirm canonical deposit, bind before expiry, confirm binding under D16, atomically recheck quote/listing/Provider/wallet/ownership and cutover; create one QUEUED Job/reference or persist mutually exclusive ABORTED_NO_JOB plus refund instruction. Quote/funding never reserves GPUs or enqueue order. Expired unbound reclaim is safe contract branch; bound orphan refunds require durable proof of no admission. No automatic timeout refund of potentially admitted bound escrow. Preserve legacy Jobs, no retrocharge or mandatory retro-anchor, no new unfunded path. Separate deadlines, lock ordering, recovery and ABI pending.
 
-## Requirements review ledger
-TV1 selected RM-D01..07 (all A) on 2026-12-01 at PR #95 @ `cf804c13277dc843ed6fa0ee5db67559c7e1e221`; see [Requirements Matrix](PHASE3_REQUIREMENTS_MATRIX.md) v0.3. These are requirement-level decisions; specialist contracts, exact parameters, stakeholder acceptance, normative synchronization, ACKs, human reviews and separate coding/merge gates remain pending.
-RM-D01 candidate 30 FR/37 NFR; RM-D02 preserve 736 and API goals with separate funded profile; RM-D03 bounded faucet/test gas (D04/D13); RM-D04 valid exact price (D06/D12); RM-D05 opaque simulated artifacts, demo-v1 unchanged (D07/D17); RM-D06 mandatory Provider reference, optional reputation snapshot (D18/D13); RM-D07 required anchor independent of settlement (D08/D12/D15/D16). None selects EVM network, library, token decimal count, chain finality, quota, faucet amount or payout matrix.
+### D12 economic policy (selected, implementation pending)
+| Durable effective outcome / eligibility | Escrow action |
+|---|---|
+| No admitted Job with durable abort; or expired unbound escrow per guarded contract path | full refund to original payer |
+| Committed QUEUED cancellation | full refund |
+| Effective SUCCESS, settlement eligible | full payout to immutable payee |
+| Effective WORKER_FAULT, JOB_FAULT or SYSTEM_FAULT, settlement eligible | full refund |
+| Terminal invalid/no accepted receipt with reviewed bounded failure path | full refund; no artificial dispute hold |
+| OPEN eligible dispute, not yet eligible, unsafe/unconfirmed funding or financial reorg quarantine | hold, no final transfer |
+
+Fixed quote = price per GPU-second in integer base units × count × requested duration; no fees, partial payout, pro-rata or slashing. For every eligible accepted verified receipt (including a claimed failure), wait for half-open DB-clock 7d filing window to end with no OPEN dispute, or earlier unique timely dispute RESOLVED. Timely OPEN always blocks even after cutoff. UPHELD does not itself imply refund: use corrected effective classification, not raw receipt claim. Serialize filing and settlement instruction under reviewed Job lock, persist immutable idempotent action with outbox. No contract payout based solely on callback, wallet or anchor. RM-D07: anchor and settlement confirmations independent; GPU release at terminal is independent of both. Exact outcome/eligibility SQL, ABI, timing/retry/escalation pending.
+
+### D08/D15 evidence and retention
+V1 bytes unchanged; precompute salted domain-separated commitment from accepted canonical signed evidence while retained; candidate Keccak-256 with unambiguous typed/fixed encoding including domain/version, chain, anchor contract and random salt (32-byte candidate). Review exact encoding and test vectors with TV3/5. Publish required anchor for eligible funded-mode receipts independently of settlement. Public wallet/amount/tx/time/opaque references may remain linkable; no raw receipt, internal Job ID, personal data, oracle or dispute reason on-chain. Preserve terminal+23d detailed retention, 23d audit, OPEN hold, lifetime reputation and legacy compatibility. Separate minimal pending settlement/anchor action payload and financial reconciliation records from detailed history; no blanket indefinite retention. D15 exact field inventory/access, legal/retention exception, linkage/salt/proof expiry, backup and retry horizons must be approved in File08/09; after proof expires do not claim full evidence remains verifiable. Do not reconstruct from deleted receipts.
+
+### D13/D14 identity and adjudication
+Use existing authenticated role and prove EOA ownership off-chain (SIWE/ERC-4361-style candidate, purpose/account/domain/chain/nonce/expiry, atomic consume). One active binding per account/chain, one active address per chain; rebind after fresh proof, cannot redirect existing escrow. No EIP-1271 in v1, no seed/private key handling, no JWT change. Separate adjudicator process/credential with scoped eligible-dispute capability; security-definer function is a candidate, not approved SQL: fixed safe search_path, no PUBLIC execute, narrow owner/grants and transaction/lock proof. Do not expand Manager/Finalizer, API, Client/Worker/Admin/Simulator oracle SELECT. Exact output/eligibility/roles reviewed by TV2/3.
+
+### D16 finality and trust
+Canonical receipt/event/state verification against configured chainId, contract address/version, block hash and successful receipt; on Sepolia funded admission requires the reviewed finalized canonical policy for Provider and bound escrow, not transaction hash or mined-only. Safe/latest may inform pending display, not substitute for required finality. RPC failure, inconsistent/stale finality or wrong chain fails closed for new affected funding/actions. Exact RPC trust source, acceptable lag, polling, timeout/replacement and deep-reorg runbook pending. Anvil has explicit deterministic test confirmation/reorg policy; do not claim public consensus finality from local mining. Quarantine affected financial state on deep reorg, reconcile idempotently; never roll back committed terminal execution or double release GPU.
+
+## 5. Four contract topology (D18)
+| Contract | Required responsibility |
+|---|---|
+| ComputeToken.sol | ERC-20 test credits, restricted mint and cap/claim controls; bounded faucet via approved authorized mechanism |
+| GPURegistry.sol | mandatory canonical opaque Provider reference, verified wallet/version, registrar authorization; no capacity or reputation authority |
+| JobEscrow.sol | authenticated quote terms, fund/bind, guarded expired-unbound reclaim, authorized abort/terminal refund or payout; includes DisputeSettlement responsibility |
+| ResultAnchor.sol | independent versioned eligible receipt commitment, authorized publisher, stable uniqueness; no dependency on payout/settlement confirmation |
+
+Exactly four core non-upgradeable v1 contracts; no separate DisputeSettlement or required ReputationAnchor contract. Optional on-chain reputation snapshot deferred from core v1; PostgreSQL authoritative. Do not introduce a fifth faucet or proxy contract without explicit design review. Split quote signer, binder, registrar, mint/faucet, anchor publisher, settlement and governance authority; application Admin read-only, no arbitrary withdrawal of locked funds. Pause new funding/binding without blocking reviewed safe exits/existing obligations. Pin source/bytecode/ABI/chain/address/version; versioned redeploy requires drain/reconciliation/ongoing settlement and anchor recovery for old contracts. Key rotation, role grant/revoke, emergency pause/refund policy, and multi-signature governance details pending File09. Solidity/ABI implementation not authorized.
+
+## 6. Remaining specialist decisions / evidence
+| Review | Blocking detail / evidence |
+|---|---|
+| File06 IF contracts | DTOs, signed quote/ABI/registry/faucet handoffs, action IDs, all actual source/consumer ACKs, admission/settlement/anchor state and lock contracts |
+| File07 system | isolated process topology, budgets/pools, finality/RPC, reorg, nonce/checkpoint, deadlines and funded benchmark |
+| File08 DB/storage | additive cutover migration, least privilege, D15 field/expiry/backup policy, SeaweedFS compatibility, quota/max file/URL TTL/hold/delete (prior sizing examples 1 GB/512 MB/50 MB/5 min not approved limits) |
+| File09 security | exact four ABIs, token metadata/supply/faucet, signer/role/quote and SIWE/commitment vectors, fuzz/invariants, D12 race and versioned redeploy |
+| Files10/11 marketplace/jobs | integer price bounds and version, readiness, client flow, legacy retries, opaque attachments unchanged demo-v1 |
+| File12 UI | Foxism brand, original/authorized assets, reference captures and route/role design, responsive/accessibility review |
+| Files13–15 | bounded task/dependency ownership, actual tests, 736-VU funded profile and baseline regression, release/restore/rollback evidence |
+
+No numeric quota, test-credit cap, confirmation count, quote/intent TTL, RPC SLA or deployment versions inferred. Specialist documents remain drafts, all implementation/test evidence NOT_RUN. Independent stakeholder acceptance and source/consumer ACK pending, L2/L3 reviews pending; PUB, CODE_AUTHORIZED, RUNTIME_INTEGRATION and MERGE HOLD. No normative docs modified. Next file: Interface Contracts. Revised v0.6 awaits TV1 confirmation.

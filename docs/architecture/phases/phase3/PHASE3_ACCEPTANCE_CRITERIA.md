@@ -54,3 +54,17 @@ These subcases expand existing group IDs without new FR/NFR IDs; actual test IDs
 | U01-history | Distinct role-correct progress, receipt/anchor/settlement statuses, faucet/gas, quote, transaction history and sanitized explorer, stale/reorg/empty/errors visible. |
 | R10-funded | Preserve ADR-007 regression and separate versioned funded workload at 736 role-mixed VUs; 2s reads, 3s successful confirmed-funded admission, <1% unexpected 5xx, zero invariant violations; separate actual chain/quote/funding-to-QUEUED evidence, no 202 counted, no release bypass. Exact profile and chain targets pending. |
 Mandatory integrated scenario above is a happy-path illustration, not a required serialization of anchor before dispute/settlement. RM-D07 permits independent anchor and settlement and requires both to be proven; not all eligible Jobs have disputes. Public testnet smoke is not load acceptance. All NOT_RUN.
+
+## Technical selection alignment — candidate proof (NOT_RUN)
+TV1 accepted Requirements Matrix v0.3 and selected P3-D01..D18 option A, including product display name **Foxism**, on 2026-12-01 at PR #95 @ `fa751de84a965b93e633969e0039fa174b854225`. See Decision Register v0.6. This records selected architecture directions, not acceptance of revised specialist contracts, current diff, independent stakeholder/human review, implementation or merge. Inferix remains a reference only.
+| Subcase | Required proof |
+|---|---|
+| B02-finality | canonical successful receipt and finalized Provider/bound escrow on Sepolia; mined-only/wrong-chain/stale or inconsistent finality cannot admit; explicit local confirmation/reorg policy tested separately |
+| B03-D12 | all effective outcomes and no-Job abort/cancel refund or payout exactly once; eligible receipt failure waits for dispute eligibility too, OPEN blocks, UPHELD uses effective classification; no fee/pro-rata/slash |
+| B03-D18 | four core non-upgradeable contracts, role negative tests, safe exits/pause, no arbitrary withdrawal, versioned redeploy/drain with old obligations; supply/conservation/fuzz |
+| B04-D08 | salted domain/chain/contract/version encoding vectors, independent anchor and settlement and D15 expiry behavior |
+| B01-D13 / R12-D14 | unique active EOA binding, replay/rebind/old payee snapshot, unchanged JWT/RBAC, real-role scoped adjudicator grant proof; no broad Manager SELECT |
+| S01-D07 / S02-D17 | SeaweedFS pinned S3 compatibility gate, owner ACL, presigned TTL behavior, quota, hold/delete, restart/persistence/restore, no public bucket |
+| U01-Foxism | approved Foxism brand, all role routes, original/licensed graphics, reference fidelity without Inferix identity/affiliation |
+| R14-D03 | Anvil repeatable CI/local load; Sepolia real testnet rehearsal, allowed network/ABI/roles, no mainnet; no silent substitutions |
+Exact tests/parameters remain specialist review items; no measured results.
