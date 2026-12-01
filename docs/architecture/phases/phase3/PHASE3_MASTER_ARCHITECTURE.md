@@ -2,7 +2,7 @@
 
 **Version:** v0.2 / 2026-12-01  
 **Owner proposed:** TV1  
-**Status:** DRAFT / TV1_DIRECTION_APPROVED_WITH_REVISIONS / REVISED_TEXT_REVIEW_PENDING / CODE_HOLD  
+**Status:** DRAFT / TV1_MASTER_V0.2_APPROVED / STAKEHOLDER_PENDING / CODE_HOLD  
 **Evidence:** design only; all new tests NOT_RUN.  
 **Baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).
 
@@ -19,7 +19,7 @@ Reviewed source: PR #95 @ `3f54b71b9f7b54d8fc7aa85a2224514c361b9fa8`, 2026-12-01
 | MA-D5 | For eligible accepted receipts: settle at/after seven-day filing cutoff with no OPEN dispute, or earlier after resolution of the unique timely dispute | P3-D12 (timing only) |
 | MA-D6 | Centralized Manager and on-chain transactions; no distributed execution-manager network | P3-D10 (runtime placement details pending) |
 
-CR-P3-BLOCKCHAIN-01 and stakeholder decision remain PROPOSED/PENDING. Reconcile FR/NFR, existing ADRs and affected owners before the normative baseline changes. Do not infer any other P3-D approval.
+On 2026-12-01 TV1 explicitly approved Master Architecture v0.2 at PR #95 @ `80020aa821abd28b065373db20edceed4a8999b9` and selected all four CR-D01..04 options A (scope, legacy compatibility, metadata permanence in principle, deferred normative sync). See [CR-P3-BLOCKCHAIN-01](../../../development/change-requests/CR-P3-BLOCKCHAIN-01.md) v0.2. This subsequent record confirms the reviewed v0.2 text, not independent stakeholder acceptance, specialist decisions or code/merge authorization. TV1 scope decision APPROVED; revised CR text and stakeholder acceptance PENDING. Reconcile FR/NFR, ADRs and affected owners after design-package review and before any Phase 3 coding gate. Do not infer any other P3-D approval.
 
 ## 1. Outcome and authority
 Deliver a reproducible web-based GPU **simulation** marketplace with all original requirements complete, mandatory confirmed blockchain-backed test-credit funding for new Jobs in the Phase 3 release mode, role-specific product UI, separate temporary Job and durable Client storage, and operational readiness. Phase 4 only deploys the exact candidate. No real GPU workload, payment, valuable token, public provider registration, distributed hardware attestation, multi-listing allocation, advanced scheduler, or decentralized consensus implementation. Do not claim a decentralized execution network: Manager and oracle remain trusted centralized services.
@@ -109,7 +109,7 @@ One listing/job; FIFO per listing; never exceed capacity; pause blocks new submi
 
 ## 9. Implementation approach and dependency gates
 Keep Phase 1/2 stable until affected owners ACK; local deterministic EVM and private object-store profiles; feature gating for rollout only, not permanent acceptance bypass; no direct branch stacking without documented base/dependency. Contract addresses/chain IDs/ABI versions pinned. No chain call in TX-SUBMIT/TX-ALLOCATE/TX-FINALIZE.
-1. Accept stakeholder L3 scope and revised normative sources; obtain each affected owner ACK; pin and verify accepted Phase 2 dependency SHA, migration and runtime evidence.
+1. Complete Phase 3 design-package review; obtain stakeholder L3 scope acceptance, synchronize and review affected normative sources per CR-D04, obtain affected-owner ACKs and independent reviews; pin and verify accepted Phase 2 dependency SHA, migration and runtime evidence.
 2. Review interfaces and test oracles first: original Dispute/Retention/Dashboard completion, escrow/quote admission and settlement race, wallet/ABI, schema/grants, storage lifecycle and quota.
 3. After separate slice CODE_AUTHORIZED, develop isolated contract/schema/storage work and UI design system against approved interfaces; then gateway/indexer and funded admission/marketplace integration. Do not require all Phase 2 work before independently authorized isolated slices, but no runtime integration with unaccepted dependencies.
 4. Integrate full role UI, test successful/failure/refund/reorg/dispute paths, retention, security, 736 active-user workload and recovery; package exact RC with deployment/rollback rehearsal. Phase 4 deploys only approved artifacts.
@@ -127,4 +127,4 @@ Keep Phase 1/2 stable until affected owners ACK; local deterministic EVM and pri
 | P2-03 | Logical runtime/trust boundaries added | TV1/2/3/5 process/container placement and sizing |
 | P2-04 | Reference capture/visual fidelity explicitly pending | TV1/4/5 UI review |
 
-Inter-phase impact: CONFIRMED_IMPACT to Phase 1 submit/read/auth and Phase 2 DB/finalization/dispute handoffs in the proposed Phase 3 release mode. TV1 direction only; TV2–TV5 ACK and independent human reviews PENDING. No normative baseline changes. All implementation/test evidence NOT_RUN. Six directions recorded; revised Master Architecture text awaits review. Next file: CR-P3-BLOCKCHAIN-01; other design files remain draft pending their own reviews.
+Inter-phase impact: CONFIRMED_IMPACT to Phase 1 submit/read/auth and Phase 2 DB/finalization/dispute handoffs in the proposed Phase 3 release mode. TV1 approved Master v0.2 at 80020aa and four CR scope decisions; source/consumer ACKs and independent stakeholder/human reviews remain PENDING. No normative baseline changes. All implementation/test evidence NOT_RUN. Revised CR v0.2 awaits confirmation; other design files remain draft pending their own reviews. Coding and merge HOLD.
