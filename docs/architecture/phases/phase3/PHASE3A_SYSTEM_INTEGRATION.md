@@ -1,42 +1,252 @@
-# Phase 3A — Runtime Integration, Chain Gateway and Operations
+# Foxism Phase 3A — Runtime Integration, Chain Gateway and Operations
 
-**Version:** v0.1 / 2026-12-01  
-**Owner proposed:** TV1  
-**Status:** DRAFT / PROPOSED_FOR_OWNER_REVIEW / CODE_HOLD  
-**Evidence:** design only; all new tests NOT_RUN.  
-**Baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).
+**Version:** v0.2 / 2026-12-01  
+**Owner:** TV1 — system integration lead  
+**Status:** DRAFT / TV1_P3A_DIRECTIONS_APPROVED / REVISED_P3A_REVIEW_PENDING / CODE_HOLD / DO_NOT_MERGE  
+**Evidence:** design only; all new compatibility, runtime, fault, load and release tests NOT_RUN.  
+**Accepted design baseline (unchanged):** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).  
+**Reviewed proposal:** PR #95 @ `319af509e091e655a1e1dcc4710d65fe5c22fe5d`, 2026-12-01. TV1 explicitly accepted Interface Contracts v0.2 and selected P3A-D01..08 all A; no additional requirements stated. Revised Phase 3A text awaits confirmation. No independent approval inferred.
 
-## Goal
-Integrate accepted Phase 2 Manager runtime with Phase 3 modules without replacing supervisor/executor or mixing chain I/O with transaction logic. Own architecture, runtime release gates, UI shell and landing implementation; contract semantics TV3, schema/UoW TV2.
+## 1. Scope, authority and selected directions
+Integrate accepted Phase2 Manager and Simulator runtime, preserve supervisor/executor and existing three logical execution loops, add chain and maintenance capabilities without replacing core execution. TV1 owns orchestration/gateway/runtime adapters, shell/landing/read-only Admin and release coordination; TV2 owns SQL/UoW/migrations/grants/storage, TV3 ABI/cryptography/scoped adjudication, TV4 FIFO/listings/pricing/Provider policy, TV5 Jobs/Simulator/Client flows. See [Master](PHASE3_MASTER_ARCHITECTURE.md), [Requirements](PHASE3_REQUIREMENTS_MATRIX.md), [Decisions](PHASE3_DECISION_REGISTER.md), [Interfaces](PHASE3_INTERFACE_CONTRACTS.md), [README](README.md), [CR](../../../development/change-requests/CR-P3-BLOCKCHAIN-01.md), [Phase2A](../phase2/Phase_2A_v0.9.md) and [ADR-007](../../decisions/ADR-007-load-test-configuration.md). Accepted normative contracts remain binding until CR-D04 synchronization. TV1 decisions do not override L2/L3 rules or ACKs.
 
-## Work packages
-| ID | Scope | Precondition / evidence |
+| ID | Selected A | Effect / outstanding detail |
 |---|---|---|
-| P3A-01 | Pin Phase 2 accepted SHA, migration head, grants, interface and full E2E evidence | P2 gate, no open PR assumed |
-| P3A-02 | Chain RPC port, versioned ABI/config, local node profile | D02/03/16 + IF03 |
-| P3A-03 | Durable outbox relayer; nonce serialization per chain/account | TV2 IF05, TV3 ABI |
-| P3A-04 | Canonical event indexer and reconciliation | IF03/04; crash, reorg fixtures |
-| P3A-05 | Runtime wiring; dispute/cleanup/chain isolated bounded cycles | IF07/08/12 |
-| P3A-06 | Design system, public shell, landing, Admin dashboard | UI review |
-| P3A-07 | Metrics, CI, release package, integration/load/recovery | RC gates |
+| P3A-D01 | Four new backend processes: Gateway, Admission, Adjudicator, Maintenance; shared backend image | Separate capabilities, failure domains and bounded budgets; final grants/entrypoints pending |
+| P3A-D02 | Anvil one RPC; Sepolia primary + independent finalized-block verification source, fail closed on disagreement | RPC trust and lag/freshness/quarantine; provider identity/config pending |
+| P3A-D03 | Durable signer lane, one unresolved transaction per chain/signer; signed tx persisted before broadcast | Stable action, fenced nonce, reconcile unknown/replacement; fee/role policy pending |
+| P3A-D04 | Finalized cursor separate from pending observer; atomic checkpoint and generation fencing | Pending UI cannot grant admission; index/reorg proof pending |
+| P3A-D05 | Adopt Section 8 calibration profile | Candidate sizing only; measure, obtain ACKs and freeze release config |
+| P3A-D06 | Chain fund/bind expiry 30 min, fixed DB admission deadline 60 min candidates | Separate clocks and late finality; validate durations/derivation with TV2/3/5 |
+| P3A-D07 | Supervisor fail-fast on fatal; verifiable process-local heartbeat/readiness; 30s drain/45s Compose grace candidates | No false DB-only health; numeric/automatic restart policy pending |
+| P3A-D08 | Retain 7 work packages and 19 proposed bounded task PRs; extend existing ci-cd.yml | No duplicate primary pipeline; assignments/activation/RC gates pending |
 
-## Runtime
-Keep accepted scheduler, dispatch and inbox/finalization loops; use separate bounded admission for chain/dispute/cleanup work. Pin executor budgets, queue depth, DB pools and cadence in sizing review. No waiting RPC under SQL locks, no shared Session across tasks, no endless retries. Stop admission, drain within reviewed budget, persist unfinished work; restart reclaims leases and resumes from durable state. Chain not-ready only blocks funded admission and chain commands, not running job finalization, release or existing dispute evidence. Database unready fails closed.
+## 2. Phase 2 dependency closure (P3A-01)
+Source inspection during File07 review: main@9461696aac110b567604345cdc657b44a4490ebe (tree c4c40b8dd7dca0dcfa4c8db57311f34b7f51d1a6), PR #96 retired foundation workflow. At update, main@8bb64a23a8cbc5a9dd26d3d4c75d9c28a7e64db5 (tree 5b6b2da9e5eadff54c8402c43293abf5e970e00c), PR #97 merged Compose CD design (docs only in that merge). These are observations, NOT a new accepted execution baseline, rebase or P2 closure. The design branch retains the original baseline above. At inspected runtime snapshot, Manager has supervisor/bounded_executor/scheduler/outbox/config/service and migration 0006_phase2b_schema.py; manager/__main__.py calls run_manager without complete group_runners; no integrated Manager acceptance inferred. Current five-service smoke/image checks and archived verified images are not execution E2E.
 
-Relayer reserves nonce under durable lease before signing, persists transaction intent and signed hash before broadcast where feasible, checks receipt and canonical chain state after timeout before replacement; same business action across replacement. Never send arbitrary different payment with same nonce. Redact credentials and signed secret material. Event indexer scans bounded ranges, persists canonical checkpoint and logs transactionally, uses chainId/contract/version/blockHash/txHash/logIndex identity; duplicate no effect. Reorg: roll back only unconfirmed/reversible projection, rescan common ancestor; deep reorg affecting admitted job or settled escrow quarantines affected finance records, alerts and reconciles without mutating terminal execution history. No claim exactly-once transport.
+| Owner / dependency | Observed open PRs on 2026-12-01 | Closure evidence needed |
+|---|---|---|
+| TV1 Manager | #65, #86, #87, #91, #92 | accepted supervisor/executor ownership, scheduler/outbox/inbox wiring, callback/finalization and bounded lifecycle |
+| TV2 DB | #66 (design contract), additional approved DB transactions still required | accepted B-IF-07A/discovery and schema/grants, TX-ALLOCATE/dispatch/inbox/finalization/commit-unknown proofs |
+| TV3 verifier | #72 | accepted pure Ed25519 verifier/V-OUT, key/readiness and locked context handoff |
+| TV4 scheduler | #64, #76 and other affected scheduler slices | strict FIFO and real PostgreSQL allocation/pause/race evidence |
+| TV5 simulator | #59, #60, #73 | accepted dispatch/cache/callback and runtime composition including registration-handle and shutdown proof |
 
-Metrics: queue age, executor saturation, DB contention, outbox pending/oldest, chain head lag, confirmation age, RPC failure, nonce stalls, reorg depth, unresolved holds, object purge backlog. Readiness per subsystem; liveness no external RPC requirement; no secrets/PII in logs. Admin read-only; operational emergency procedures outside user role.
+List is illustrative of observed blockers, not exhaustive or approval of other PRs. #60/#73 stacked bases must be reconciled to accepted main dependencies. Do not consume an open PR or CI-only branch as accepted runtime dependency. Before each task, pin source/merge SHA and tree, exact interface version, migration head, grants, independent approvals/ACKs and actual CI/real DB evidence. P3A-01A must capture full submit -> FIFO allocation -> signed callback -> verification -> terminal/release, timeout, cancel/allocate, duplicate, unknown commit, restart and resource isolation. Block runtime integration until accepted; independent RPC pure ports/local tooling or shell tasks may proceed only after their own approved contracts, G1/G2 and explicit slice gate. No automatic rebase, merge or authorization here.
 
-Tests: P3 acceptance B05/R11/R14; fault injection before/after commit, broadcast unknown, duplicate event, replacement, restart, shallow/deep reorg, chain outage during finalization, shutdown saturation. All NOT_RUN.
+## 3. Runtime and trust topology (D01)
+Keep shared modular backend image/codebase, no new microservice HTTP hops, broker or Kubernetes. Five existing services frontend, api, manager, simulator, postgres. Four new backend process services (chain-gateway, admission-worker, adjudicator, maintenance-worker), private object-storage (SeaweedFS conditional D07), anvil only in local/CI profile: 11 proposed local application services, 10 in Sepolia profile excluding optional operator tooling/HTTPS ingress/one-shot migrations. Same tested backend digest for API, Manager and four process services. Migrations and contract deployments are controlled one-shot commands, not startup side effects. Existing deployment five-service design must be reviewed for Phase3 extension before release; do not silently alter current Compose or CD contract.
 
-## Requirements alignment
-TV1 selected RM-D01..07 (all A) on 2026-12-01 at PR #95 @ `cf804c13277dc843ed6fa0ee5db67559c7e1e221`; see [Requirements Matrix](PHASE3_REQUIREMENTS_MATRIX.md) v0.3. These are requirement-level decisions; specialist contracts, exact parameters, stakeholder acceptance, normative synchronization, ACKs, human reviews and separate coding/merge gates remain pending.
-Independent registry/anchor/settlement durable actions and reconciliation, no shared success flag or settlement waiting on anchor. Required confirmed Provider projection gates new funded admission only; preserve running execution during RPC outage/reorg. Review bounded faucet/test gas operational provisioning, separately credentialed. Preserve PERF-736-V1 regression and design versioned funded workload with 736 VUs, API p95 goals and separate E2E quote/chain/confirmation/admission measurements; no production legacy admission bypass, no 202 counted as admitted. Exact sizing and chain targets pending.
+| Process | Required loops / capability | Explicit exclusions |
+|---|---|---|
+| manager | existing Scheduler, dispatch Outbox, Inbox/finalize; TV3 pure V1 verifier | no chain RPC dependency, no oracle SELECT |
+| chain-gateway | Relayer, finalized Indexer, pending observer and reconciliation; separate signer-role capabilities, DB chain UoW | no arbitrary transfers, no broad Job/oracle reads, no TX-SUBMIT authority |
+| admission-worker | durable authorized intent, canonical projected eligibility, TV2 funded TX-SUBMIT/admit/abort/reconcile | no private signer/relayer key, no oracle; never replay expired user JWT |
+| adjudicator | bounded scoped eligible-dispute comparison and TV2 resolution UoW | no broad oracle table SELECT or arbitrary settlement signing |
+| maintenance-worker | eligibility decision work, accepted-evidence anchor preparation, retention and storage cleanup as isolated logical loops | no oracle, no chain signer, no deletion of OPEN holds, no arbitrary access |
+| api | JWT/RBAC, role-scoped reads and authorized commands | no bypass of admission/funding or direct private-key handling in browser |
+| simulator | exact demo-v1, V1 sign/callback | no DB/chain/oracle credentials |
 
-## Technical alignment
-TV1 accepted Requirements Matrix v0.3 and selected P3-D01..D18 option A, including product display name **Foxism**, on 2026-12-01 at PR #95 @ `fa751de84a965b93e633969e0039fa174b854225`. See Decision Register v0.6. This records selected architecture directions, not acceptance of revised specialist contracts, current diff, independent stakeholder/human review, implementation or merge. Inferix remains a reference only.
-D02/03 select EVM, Anvil local/CI/736-VU funded benchmark and Sepolia public rehearsal only; version-pinned web3.py candidate, validate chain ID/contracts and RPC. D16 public-testnet canonical finalized policy for Provider/funding/binding, explicit local deterministic test policy, fail closed on stale/inconsistent finality; deep-reorg financial quarantine. D10 isolated bounded gateway/adjudicator/cleanup processes within shared modular backend, exact placement/budget pending; no Manager oracle access. Four versioned contracts and independent anchor/settlement; persist old-version obligations through redeploy. SeaweedFS compatibility and failure isolation, release scripts and Foxism shell; exact RPC/nonce/pool/deadline policies pending.
+Maintenance operations use operation-specific least-privilege credentials/pools and scoped capabilities; co-location does not authorize a union of unrestricted DB grants. TV2/3 review grants and process-compromise trust assumptions; if capability separation cannot be proven, HOLD and revisit D01. Settlement decision is TV2/3 domain policy, TV1 only schedules; anchor prep uses accepted-evidence capability, never protected reference. TV2 owns all transaction units, TV5 intent policy, TV3 signer and ABI. Separate networks/egress: no public DB/Manager/Simulator/worker RPC, private object storage and controlled signed access/proxy, allowed chain RPC only for Gateway/appropriate user wallet; preserve existing local browser and DB network contracts and protect credentials per service.
 
-## Interface alignment — File07 design review pending
-TV1 accepted Decision Register v0.6 and selected IF-D01..09 option A on 2026-12-01 at PR #95 @ `d53e058e33b1a29ad5793ddbab33bcb503fb31fe`. See [Interface Contracts v0.2](PHASE3_INTERFACE_CONTRACTS.md). This is interface-direction approval, not acceptance of revised DTO/ABI/DDL/lock details, current diff, stakeholder or independent human approval, ACK, code or merge.
-TV1 to define IF03/04/05/12 canonical contiguous event/projection/checkpoint generation and freshness fence, RPC trust and deep-reorg quarantine, per-signer/chain durable nonce lease and unknown-broadcast/commit reconciliation, stable action IDs and independent anchor/settlement retries. Fixed persisted DB admission deadline separate from chain expiry; timely bind late finality valid only before DB deadline with locked recheck. Keep RPC/HTTP/storage outside locks, bound pools/drain, no exactly-once network claim; D15 minimum old-version obligations. TV2 lock-matrix, TV3 ABI, TV4 pricing/readiness and TV5 admission dependencies remain pending; exact timeouts/process placement/budgets File07.
+```mermaid
+flowchart TD
+  UI[Foxism frontend and wallet] --> API[FastAPI]
+  API --> DB[(PostgreSQL durable intent/domain/outbox)]
+  DB --> AW[Admission Worker]
+  AW --> DB
+  DB --> M[Manager]
+  M --> S[Simulator]
+  S --> M
+  M --> DB
+  DB --> AD[Scoped Adjudicator]
+  AD --> DB
+  DB --> MW[Maintenance Worker]
+  MW --> DB
+  MW --> OS[Private SeaweedFS]
+  DB --> G[Chain Gateway]
+  G --> EVM[Anvil or Sepolia]
+  EVM --> G
+  G --> DB
+```
+Startup is dependency-local: validate each process config/schema/grants, recover durable work, start supervised loops, enable only that subsystem when ready. RPC/storage unavailable must NOT be a global prerequisite to Manager start or running-job recovery. New funded admission requires fresh authorized canonical Provider/escrow, listing/quote/versions, valid deadline and required attachment readiness; chain failure blocks affected financial operations only. DB unready fails closed. No auto-deployment/auto-migration on restart. Admission runs even if browser disconnects: original authenticated intent persisted, capability rechecks current account/role/ownership/binding, no stored/reused JWT as internal credential; one admit or durable abort with safe canonical refund.
+
+## 4. Candidate source layout
+Existing paths verified under backend/src/gpu_marketplace, frontend/src/ui, tools, compose.yaml and .github/workflows/ci-cd.yml. New paths are proposals; preserve accepted package names and service boundaries (Foxism product name is not repository/package rename).
+```text
+backend/src/gpu_marketplace/
+  manager/                         # existing supervisor/executor/scheduler/outbox/config/service
+  blockchain/                      # TV1 proposed
+    ports.py config.py manifest.py rpc.py
+    relayer.py nonce.py indexer.py finality.py reconciliation.py
+    service.py __main__.py
+  runtime/                         # TV1 proposed adapters
+    admission.py adjudication.py maintenance.py lifecycle.py health.py
+  observability/                   # TV1 proposed, shared metrics/logging
+  domain/ repositories/            # TV2 SQL/UoW and models
+  storage/ disputes/               # TV2/3/5 specialist modules, exact locations pending
+  identity/ result_verification/   # TV3
+  listings/ jobs/                  # TV4/TV5
+backend/migrations/ backend/tests/
+contracts/src/ contracts/test/ contracts/script/  # TV3 four contracts
+frontend/src/ui/shell/ design-system/ landing/ admin/  # TV1 candidate paths
+frontend/src/ui/listings/ frontend/src/ui/jobs/       # existing TV4/5
+simulator/                         # TV5
+configs/chains/ configs/release/   # manifests, nonsecret config only
+tools/local_setup.ps1 tools/chain/ tools/release/
+tests/performance/
+compose.yaml compose.test.yaml .github/workflows/ci-cd.yml
+```
+Use versioned ports from IF03/04/05/12 and accepted DB capabilities; no SQL or Solidity business policy duplication in orchestration. New shared code reuse must not couple Manager's failure domain to Gateway.
+
+## 5. Chain Gateway: relayer and durable signer lanes (D03)
+1. Domain UoW persists immutable action identity and payload fingerprint, then commits. Claim in Outbox-only UoW after reserving bounded execution capacity, with lease/version and fencing. Do not take Listing/Job locks from claim/ACK.
+2. Reserve durable lane/nonce for configured chain identity + signer address (including deployment/genesis identity in disposable local reset policy). One unresolved transaction per lane initially; different signer lanes parallel. Guard against other writers on same signer account, require exclusive ownership or HOLD. No external unmanaged transactions from service accounts.
+3. Build validated ABI call and immutable action semantics, sign outside DB locks. Persist exact signed transaction bytes (protected/restricted storage), hash, nonce, chain/contract/version, action fingerprint and attempt before broadcast; if durable persist cannot be established, do not broadcast. Recover signed bytes after crash; never log them or keys.
+4. Broadcast outside SQL lock. Mark submission observation with fenced CAS; timeouts/unknown results require lookup of same signed hash, nonce, replacement history and canonical contract effect. Unknown commit is not rollback. Restart reconciles before sending; rebroadcast exact bytes when appropriate. Replacement only after approved policy and same nonce/action semantics (fee fields may differ); never arbitrary payment or blind next nonce. A reverted consumed nonce is not business success; next attempt only after durable canonical reconciliation/role and retry eligibility. Bound pending nonce stalls and alert rather than dropping financial obligations. If an external signer/nonce conflict is detected, quarantine lane and reconcile.
+5. Indexer confirms actual canonical business event/state, not merely mined receipt. Outbox ACK cannot turn an unfinalized action into finalized success. Same business action IDs across replacements, independent anchor/settlement IDs. Maintain old contract versions until drained/reconciled.
+
+One unresolved transaction per signer favors safety over throughput; measure queue age, confirmation latency, signer bottleneck and actual 736-VU funded campaign. Multiple signers per role or pipelining require separately reviewed design/roles/nonce proof. No exactly-once transport claim. D15 minimal durable mappings, signed-tx retention/access and obligation horizons await TV2/3. Retry budgets bound each cycle, not erase unresolved obligations.
+
+## 6. Canonical indexer and reorg (D02/D04)
+Local Anvil uses one allowed RPC and explicit deterministic local confirmation/snapshot/revert policy; chain reset identity and manifests cannot silently reuse old financial records. Sepolia uses primary and independent verification RPC. Validate configured chain identity/ID, deployed manifest addresses/versions and bytecode, finalized block height/hash from both sources at same common finalized height; verify relevant receipt/log/block association and canonical state with reviewed cross-source policy (not compare two latest heads, and matching block hash alone is not proof that arbitrary decoded event data is correct). Verification unavailable, stale/inconsistent finality or disagreement blocks affected financial admissions/actions; no silent one-RPC fallback. Provider independence, trust assumption, exact receipt/log verification and source failover require specialist ACK. Never use pending observer as authority. This is trusted-RPC verification, not independently validating Ethereum consensus.
+
+Bound RPC operations and block range; decode approved ABI and event identity (chain/contract/version/blockHash/txHash/logIndex); validate parent continuity and event contents. Finalized cursor persists contiguous events, projections and checkpoint atomically under expected generation; never skip blocks/logs when provider truncates or a block exceeds batch limits. Pending observer records non-authoritative observations separately with retraction/replacement. On shallow reorg discard/retract only reversible observations and rescan from common ancestor. Detected inconsistent finalized history/deep reorg advances affected generation/fences readiness, quarantines affected financial projections/actions/lanes, alerts and reconciles canonical obligations before resuming under reviewed operator policy. No rollback of committed Job terminal/once-only GPU release/reputation correction. Admission locks/rechecks projection generation, freshness and readiness against invalidation; DB locks cannot atomically lock external blockchain or exclude a not-yet-detected reorg.
+
+Freshness candidate 30s since last successful canonical verification, distinct from finalized head lag and confirmation age. A fresh repeated old finalized head is not sufficient evidence of healthy finality; finality progress/lag thresholds and clock skew policy remain separate pending. Public Sepolia smoke separate from local benchmark.
+
+## 7. Execution, deadline and failure handling
+Chain fund/bind expiry candidate 30 minutes from reviewed chain time when quote issued, fixed DB admission deadline candidate 60 minutes from persisted intent creation. Exact time derivation/expiry equality, quote signing delay, validity skew and ranges reviewed with TV2/3/5. No extension on retry; chain time and DB time are distinct authorities. Timely bind finalized after chain expiry may admit only before DB deadline and all locked checks; stale wallet/Provider/listing/price/attachment or definitive refusal yields durable ABORTED_NO_JOB; ambiguous commit reconciled first. If stale signed quote funds after rebind/abort before chain expiry, continue discovery through canonical finality and refund safely. No blind bound timeout; guard expired unbound reclaim, admitted escrow never no-Job refund.
+
+Preserve Phase2 Scheduler/dispatch/inbox loops and exact V1 + V-OUT; each complete synchronous SQLAlchemy UoW in one bounded executor context, no shared Session, no RPC/HTTP/object transfer under locks. Terminal commit includes accepted receipt and durable anchor obligation plus release/effects; independent settlement decision/outbox. Existing running execution not blocked on chain/storage/anchor or maintenance outage.
+| Failure | Safe response |
+|---|---|
+| Chain unavailable/stale/disagreement | affected funding/admission and chain actions fail closed; pending intent recovery, existing jobs finalize/release |
+| Storage unavailable | affected uploads/downloads or required attachment admission blocked; existing simulation completes, no fabricated artifact |
+| Adjudicator unavailable | OPEN evidence hold and retry/alert; no settlement that requires resolution, execution continues |
+| Maintenance unavailable | retain pending obligations and cleanup work; alerts, no hold violation, Manager unaffected |
+| Manager unavailable | no new allocation/dispatch/finalize through Manager; independent safe reads/commands/obligation recovery, visible degraded |
+| DB unavailable | no unauthenticated/fabricated mutations or financial send from stale work, liveness/static public only where safe |
+| Fatal invalid config/grants/manifest | fail closed affected process, no claims; controlled stop |
+| Deep reorg | affected finance quarantine, no execution reversal or duplicate transfer |
+
+## 8. Technical parameters and calibration plan (D05/D06/D07)
+### 8.1 Preserve accepted Phase2 parameters
+Scheduler default configurable 2s; ADR-005 due scan 2s, execution outbox lease 30s, Simulator HTTP connect 2s / total 5s, persisted backoff 2/4/8/16/30s; missing receipt probe finish_due_at+10s, hard deadline finish_due_at+120s; NFR runnable work recovery target <=120s with DB intact. No chain-derived change to Job deadlines or existing 128-attempt ADR-007 load-fixture cap. Existing Manager numeric pool/drain policies still require Phase2 evidence/ACK.
+
+### 8.2 Selected calibration profile, NOT release defaults
+| Candidate | Value |
+|---|---:|
+| RPC connect timeout | 2s |
+| RPC total operation deadline | 10s |
+| concurrent RPC operations (aggregate Gateway instance) | 8 |
+| local / Sepolia poll cadence | 2s / 6s |
+| indexer starting block range | 128 blocks |
+| chain outbox lease | 60s |
+| lease renewal | 20s |
+| unresolved tx per signer lane | 1 |
+| last successful canonical verification freshness | 30s |
+| retry backoff | 2/4/8/16/30s + bounded jitter |
+| chain fund/bind expiry | 30 min candidate |
+| fixed DB admission deadline | 60 min candidate from intent |
+| new background drain | 30s candidate |
+| Compose stop grace | 45s candidate |
+
+Use monotonic bounded RPC total deadlines including retry handling, with per-source/call concurrency accounting; no unbounded SDK implicit retries. Lease renewal requires same owner/generation and DB-time policy, stops on lost fence; lease is not a network timeout or shutdown wait. Exact finality lag, event/log byte/count limit, claim batch, jitter bounds, replacement policy, retry/escalation/circuit-breaker, SQL lock/statement/connection timeouts, startup budget, heartbeat/stall and external restart policy pending. No new SLA for chain confirmation.
+
+### 8.3 Executor and DB capacity
+| New process | Active DB executor workers | Max pending | Initial DB connection budget |
+|---|---:|---:|---:|
+| chain-gateway | 4 | 8 | 4 |
+| admission-worker | 2 | 4 | 2 |
+| adjudicator | 2 | 2 | 2 |
+| maintenance-worker | 2 | 4 | 2 |
+| Total (one replica each) | 10 | 18 | 10 |
+
+Candidate active+pending cap 28 across new DB units only; per-operation capability pools split within process total, no unbounded pool overflow; pending slots never authorize speculative over-claim. Separate RPC capacity (8 aggregate per Gateway instance) from DB workers; ensure reserved service capacity/fairness among relayer/indexer/reconciliation and maintenance subloops. API/Manager and DB pool budgets not included; TV2/4/5 must jointly size all engines, replicas, connection reserves, migration/monitoring and Postgres max_connections, CPU/memory/IO and actual resource contention. Apply no extra replica until total budget reviewed; do not equate 10 DB workers with 736 active VUs or throughput. Calibration values may change only through measured evidence and owner ACK before release; no production sizing promise.
+
+### 8.4 Liveness, readiness, shutdown
+Preserve Phase2 supervisor fail-fast for fatal required-group exit/stall; recoverable faults degraded/retry with bounded work, do not repeatedly restart loop in memory or mislabel an idle loop stalled. Track per-group heartbeat, last progress/work age and health from actual process, with testable redacted diagnostic channel if external probe needed (exact IPC/file/socket/endpoint mechanism pending, no existing Manager HTTP endpoint implied). A DB-only SELECT 1 is DB connectivity only, not Manager readiness. Liveness does not require chain/storage RPC; readiness per component and API capability, no global dependency lockout. Stale heartbeat cannot report healthy; distinguish idle, saturated, dependency unavailable and fatal. No unauthenticated diagnostic containing private data.
+SIGINT/SIGTERM closes claims, drains bounded in-flight work, waits for synchronous UoW finish/rollback and Session close; cancelling coroutine does not stop thread. 30s/45s candidates for new processes, coordinate with SQL/RPC timeouts and separately review existing Manager numeric policy. On timeout report incomplete shutdown and recover via durable state/lease fencing after termination, not claim clean stop. Dispose engines only when safe; never assume unknown commit rolled back. Compose external restart policy/limits and health transport pending independent review, no auto-restart activation or runtime deployment authorization.
+
+## 9. Seven work packages and 19 candidate task PRs (D08)
+Each bounded task has objective, changed paths, test-first oracle and source/consumer evidence; split only by reviewed change if scope too large. One task / branch / PR from verified current main after accepted dependency and explicit coding gate; docs P3A-01A records evidence only. Do not implement financial effects in incomplete adapter slices. All below planned, no branches created.
+| Package | Objective | Primary dependency / deliverable |
+|---|---|---|
+| P3A-01 | Phase2 accepted baseline | accepted SHA/tree, migration/grants, ACK and execution/recovery E2E |
+| P3A-02 | Chain RPC/config/manifest/local tooling | TV3 ABI, D02/03/16, IF03 |
+| P3A-03 | Durable Relayer and nonce lanes | TV2 IF05, TV3 role/ABI |
+| P3A-04 | Finalized Indexer and reorg recovery | TV2 event/projection/checkpoint, IF03/04/11 |
+| P3A-05 | Runtime composition | accepted P2 and P3 source/consumer contracts, IF04/06/07/08/09/12 |
+| P3A-06 | Foxism design system, shell, landing, Admin | File12 UI, IF10 role read model |
+| P3A-07 | Observability, CI/CD, load/recovery/RC | integrated features, gates and exact tested artifacts |
+
+| Task | Proposed branch | Dependencies and bounded result |
+|---|---|---|
+| P3A-01A | docs/p3a-01-baseline-evidence | P2 accepted evidence ledger; no code |
+| P3A-02A | feat/p3a-02a-chain-config-manifest | approved TV3 ABI/config; validation, allowlist, manifests |
+| P3A-02B | feat/p3a-02b-rpc-adapter | 02A; typed bounded RPC and failure tests |
+| P3A-02C | feat/p3a-02c-anvil-local-profile | 02A + TV3 deployment contract; reproducible isolated local tooling |
+| P3A-03A | feat/p3a-03a-chain-outbox-relayer | 02B + accepted TV2 IF05/TV3 ABI; isolated claim/fencing orchestration, no live broadcast until 03B |
+| P3A-03B | feat/p3a-03b-nonce-reconciliation | 03A + accepted nonce persistence and signing capability; durable signed-before-broadcast, unknown/replacement proof; activation still HOLD |
+| P3A-04A | feat/p3a-04a-finalized-indexer | 02B + TV2/3 event/checkpoint; separate pending/finalized, atomic commit, no admission activation |
+| P3A-04B | feat/p3a-04b-reorg-recovery | 04A; generation invalidation, reorg and quarantine |
+| P3A-05A | feat/p3a-05a-runtime-supervision | 01A + IF12; reuse supervisor/executor and process-local health, isolated lifecycle tests |
+| P3A-05B | feat/p3a-05b-admission-runtime | 03B/04B + TV2/4/5 accepted funded policy + 05A runtime contract; durable offline admission/abort |
+| P3A-05C | feat/p3a-05c-adjudication-maintenance | 05A + TV2/3/5 accepted dispute/storage/settlement/anchor capabilities; isolated loops |
+| P3A-05D | feat/p3a-05d-runtime-composition | 01A, 02C, 03B, 04B, 05A/B/C + accepted P3 modules; exact composition, separately authorized activation/integration |
+| P3A-06A | feat/p3a-06a-foxism-design-system | File12 approval; shared primitives/tokens/accessible layouts |
+| P3A-06B | feat/p3a-06b-app-shell-landing | 06A; routes/role guards/landing; no fake metrics |
+| P3A-06C | feat/p3a-06c-admin-dashboard | 06A/B + IF10 accepted read API; read-only role/freshness |
+| P3A-07A | feat/p3a-07a-observability | reviewed runtime interfaces; redacted diagnostics and metrics |
+| P3A-07B | ci/p3a-07b-integrated-pipeline | accepted testable components, exact evidence; expand single primary workflow |
+| P3A-07C | test/p3a-07c-load-recovery | 05D, 06C, 07A/B + full integrated features; load/recovery/security/restore proof |
+| P3A-07D | chore/p3a-07d-release-candidate | 07C + all acceptance/gates; immutable RC and reviewed scripts |
+
+Critical path: accepted P2 and accepted TV2 schema/capabilities + TV3 ABI -> gateway/indexer -> TV4/5 admission/marketplace flows -> runtime composition -> full load/recovery/RC. Chain foundation and UI shell may run parallel only with their own accepted contracts and coding gate. 03A isolated adapter cannot broadcast; 04A cannot enable admission absent 04B and integration gate. 05B/C use accepted 05A contract, 07A instrumentation/07B CI may be introduced incrementally as dependencies land; no circular requirement that a workflow or runtime must already be activated to test an isolated slice. Final task allocation reviewed in File13. All PRs current diff reviewed by eligible humans, L2/L3 >=2 where applicable, source+consumer ACK, no author self-approve/self-merge. No merge permission by this plan.
+
+## 10. Cross-owner handoffs and evidence
+| Source | TV1 dependency / TV1 output | IF |
+|---|---|---|
+| TV2 | UoW, unique intent/escrow/action, global lock matrix, generation/nonce/checkpoint, scoped roles, storage/retention; TV1 supplies bounded orchestration and recovery contract | 04/05/06/07/08/09/12 |
+| TV3 | EIP-712, four ABI/manifest, wallet/registry, signer roles, commitment and oracle policy; TV1 supplies canonical event/relayer/finality interface | 01/03/05/06/07/08/11 |
+| TV4 | valid price/listing/Provider versions, FIFO and readiness; TV1 supplies canonical projections and shared shell | 02/04/10/11 |
+| TV5 | intent/admission, exact receipt and callback/Simulator, attachments, Client UI; TV1 supplies offline durable orchestration and status | 02/04/06/07/09/10/12 |
+
+Actual affected source/consumer list per IF and TV2 global lock order need confirmation. Record review SHA, dependency SHA/tree, contract version, test/evidence links and required actions per interphase policy. All ACKs PENDING. No broad Manager oracle access or separate business-policy implementation in TV1 code.
+
+## 11. UI, observability, CI/CD and release
+Foxism shared React19/TypeScript/Vite design primitives, role guards, public landing/network, read-only Admin diagnostics (Manager/chain/storage/DB readiness, pending/lag/queue, sanitized aggregates), shared shell for TV4/5. UI details File12; no Inferix identity/asset reuse without rights, no fake live GPU data. IF10 projections independent, pending/stale/quarantine clearly labelled, actual timestamps. Admin cannot sign, pause chain, modify escrow or access raw oracle.
+
+Redacted structured logs with correlation/action/intent IDs scoped to internal authorized diagnostics; no private keys, signed tx bytes, JWT, DSNs, raw protected evidence or PII. Metrics: loop heartbeat/progress, due queue age, executor/pool/DB contention, RPC latency/errors/saturation, finalized/pending lag, verification freshness, per-lane unresolved age, reorg depth, anchor/settlement backlog, holds/storage cleanup, admission latency and retry. Bounded cardinality (do not use user/job/wallet IDs as metric labels), alerts and thresholds reviewed.
+
+Extend only existing .github/workflows/ci-cd.yml primary workflow, retain specialized test-concurrency.yml per current rules, do not restore retired foundation pipeline (#96). Respect #97 DEVOPS-05 design at main@8bb64a2: exact tested image archive/digests, main-only controlled publisher, no PR secrets/writes, separate publication and deployment activation, single host lock through deployment/migration/smoke/rollback/outcome, host-protected secrets, encrypted off-host backups and tested restore. Current five-service/three-app-image CD scope must be explicitly reviewed for Phase3 11/10-service topology, same backend digest for all backend processes, pinned external image/ABI/SeaweedFS manifests and compatibility. Do not assume #97 authorizes publication/deploy or that extended CD already works. No new workflow/Compose/config changes in this docs PR. Test release on disposable Anvil and approved Sepolia environment, never mainnet. Build once, verify/publish exact artifacts only under separate permission, no auto deployment; Phase4 deploy approved RC only. File15 resolves target host/domain, backup retention/RPO/RTO, rollback compatibility, governance, manifests and activation. 8vCPU/16GiB reference SUT is not a production minimum.
+
+## 12. Acceptance and fault-injection matrix
+All NOT_RUN; test IDs are candidate subcases of R/B/S/U and actual exact-HEAD CI/test fixtures/commands required. Preserve PERF-736-V1, 552 Client/147 Worker/37 Admin, 120s ramp/600s plateau, 5s think time, one outstanding HTTP action/VU, three runs each restored 1x/5x fixture, 8vCPU/16GiB/SSD SUT and separate 4vCPU/8GiB k6 generator. Maintain source workload mix/validity guard and 128 Simulator test cap. New versioned PERF-736-P3-FUNDED on real local Anvil with canonical funding fixtures and separate actual funding/confirmation-to-QUEUED campaign; no simulated DB confirmation flag, no 202 counted as admitted, no unfunded release bypass, public Sepolia smoke not load proof. Read p95 <=2s, successful confirmed-funded Job admission p95 <=3s, unexpected 5xx <1%, zero invariant violations, original regression preserved. Record actual finality/signer queue, phase latency, pool/cpu/memory/IO saturation, failure/recovery; chain end-to-end target and funded profile still require ADR-007 normative review. One unresolved nonce lane may bottleneck; measure without silently relaxing benchmark or adding unsafe signers.
+| Acceptance | Required pass evidence |
+|---|---|
+| P3A-ACC-01 | accepted P2 baseline, schema/grants, full execution, cancellation, deadlines, duplicate and restart; R02/R04/R05/R11 |
+| P3A-ACC-02 | config/ABI/chain identity, wrong chain/version, bounded timeout, independent Sepolia RPC disagreement/unavailable/stalled finality, Anvil reset/reorg; B01/B02/B05/B07 |
+| P3A-ACC-03 | crash before/after durable signature and broadcast, unknown commit, stale lease, nonce conflict/replacement, consumed revert, old-version obligations, no double action; B03/B05 |
+| P3A-ACC-04 | contiguous atomic events/projection/checkpoint, duplicate/conflict/gap/batch limits, stale generation/admission race, reorg quarantine, pending not authority; B02/B05 |
+| P3A-ACC-05 | browser offline, exact split deadlines/late finality/rebind refund, isolated real-role processes, no chain/storage/maintenance/adjudicator failure blocks terminal release; saturation, heartbeat/stall, SIGTERM/SIGKILL, DB timeout/unknown commit; R03/R11/R12/B02/B04/B06/S02 |
+| P3A-ACC-06 | Foxism shell/landing/Admin, role guards and truthful independent freshness/read models; R09/U01 |
+| P3A-ACC-07 | actual SeaweedFS compatibility, full E2E/Foundry/Compose/CI/PowerShell, 736-VU regression/funded profile, restart and restore, exact digest/ABI/manifest and safe RC rehearsal; R10/R13/R14/B03/B05/B07/S01/S02 |
+
+## 13. Findings and review ledger
+| Finding | v0.2 design response | Still required |
+|---|---|---|
+| A-P1-01 | P2 closure ledger and exact baseline/evidence gate | all required P2 dependencies accepted, actual E2E |
+| A-P1-02 | four new process capabilities, 11 local/10 Sepolia services | actual grants/network/Compose compatibility |
+| A-P1-03 | durable signer lane and signed-before-broadcast, reconcile/replacement | TV2/3 nonce schema, signing/fee/role tests |
+| A-P1-04 | independent RPC trust, finalized/pending cursor and freshness/reorg | RPC provider/verification policy, lag and proof |
+| A-P1-05 | selected calibration profile, per-process bounded pool and capacity | measured sizing/ACK and release values |
+| A-P1-06 | offline admission worker and durable authorization | atomic TX-SUBMIT/abort, deadlines and race evidence |
+| A-P1-07 | process-local heartbeat/readiness/fatal/drain policy | exact health channel/stall/SQL/restart budgets |
+| A-P2-01 | candidate paths, 7 packages and 19 task PRs | specialist/task review and accepted dependency SHAs |
+| A-P2-02 | cross-owner handoff/ACK matrix | actual source/consumer ACK |
+| A-P2-03 | preserve ci-cd.yml and #96/#97 CD design, review expanded topology | reviewed CD delta, exact artifact/activation proof |
+| A-P2-04 | seven acceptance groups and fault/load matrix | exact tests and actual evidence |
+
+TV1 accepted Interface Contracts v0.2 at 319af509e; eight Phase3A directions selected at that HEAD. Revised Phase3A v0.2 confirmation pending. Candidate deadlines/budgets not production defaults; no rebase of #95 or normative source changes. CONFIRMED_IMPACT to Phase2 runtime/DB/verification/scheduler/Simulator and existing DevOps/CD design; all affected source/consumer ACKs and stakeholder/independent reviews PENDING. PUB, CODE_AUTHORIZED, RUNTIME_INTEGRATION, registry publication/deployment and MERGE HOLD. Next file: Phase3B Database & Storage.

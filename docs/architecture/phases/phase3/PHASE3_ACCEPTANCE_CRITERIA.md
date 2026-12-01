@@ -83,3 +83,16 @@ TV1 accepted Decision Register v0.6 and selected IF-D01..09 option A on 2026-12-
 | R09/U01-IF10 | independent role status/freshness, pending 202 not QUEUED, legacy/expired/reorg, no fake data |
 | R11/14-IF12 | bounded isolation/drain, no network under locks, stale lease/restart and running finalization during chain/storage outage |
 Exact test IDs/fixtures, SQL lock proofs, versions and results pending; no additional acceptance claim.
+
+## Phase 3A selection alignment — candidate proof (NOT_RUN)
+TV1 accepted Interface Contracts v0.2 and selected P3A-D01..08 option A on 2026-12-01 at PR #95 @ `319af509e091e655a1e1dcc4710d65fe5c22fe5d`. See [Phase 3A v0.2](PHASE3A_SYSTEM_INTEGRATION.md). These are topology/architecture and calibration-plan decisions, not acceptance of revised text, final production parameters, independent stakeholder/human approval, cross-owner ACK, code, runtime activation or merge.
+| Subcase | Required proof |
+|---|---|
+| P3A-ACC-01 | exact accepted P2 dependencies/schema/grants and full execution/recovery evidence, not open PR CI |
+| P3A-ACC-02 | allowed chain/ABI/identity, bounded RPC, Sepolia independent common finalized verification/disagreement/stall, local reset policy |
+| P3A-ACC-03 | one unresolved durable signer lane, signed bytes persisted before broadcast, unknown commit/broadcast/replacement/revert/lease loss, no duplicate effect |
+| P3A-ACC-04 | separate pending/finalized views, atomic contiguous event/projection/checkpoint, generation invalidation and reorg quarantine, no terminal rollback |
+| P3A-ACC-05 | offline durable admission, distinct deadlines/rebind/refund; process isolation, saturation and heartbeat/stall, bounded drain and abnormal termination; chain/storage outage cannot block Manager recovery/terminal release |
+| P3A-ACC-06 | Foxism shell/landing/Admin read-only role/true freshness, no private data |
+| P3A-ACC-07 | exact CI/CD and image/ABI manifests, SeaweedFS compatibility, restore/rollback, baseline/funded 736-VU and actual funding-to-QUEUED campaign, Sepolia rehearsal separate |
+Calibration (including 30/60min, 30/45s and resource values) requires measured tuning and affected-owner ACK; exact test IDs and release thresholds still pending. Preserve ADR-007 source profile; no fabricated funding/202 count. No test executed.
