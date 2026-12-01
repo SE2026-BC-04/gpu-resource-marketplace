@@ -68,3 +68,18 @@ TV1 accepted Requirements Matrix v0.3 and selected P3-D01..D18 option A, includi
 | U01-Foxism | approved Foxism brand, all role routes, original/licensed graphics, reference fidelity without Inferix identity/affiliation |
 | R14-D03 | Anvil repeatable CI/local load; Sepolia real testnet rehearsal, allowed network/ABI/roles, no mainnet; no silent substitutions |
 Exact tests/parameters remain specialist review items; no measured results.
+
+## Interface selection alignment — candidate proof (NOT_RUN)
+TV1 accepted Decision Register v0.6 and selected IF-D01..09 option A on 2026-12-01 at PR #95 @ `d53e058e33b1a29ad5793ddbab33bcb503fb31fe`. See [Interface Contracts v0.2](PHASE3_INTERFACE_CONTRACTS.md). This is interface-direction approval, not acceptance of revised DTO/ABI/DDL/lock details, current diff, stakeholder or independent human approval, ACK, code or merge.
+| Subcase | Required proof |
+|---|---|
+| B01-IF01/11 | atomic challenge consume and binding-version rebind race; old unadmitted quote invalid, admitted payee unchanged; bounded faucet claim/replay and distinct test gas |
+| B02-IF02/04 | EIP-712 wrong domain/fields/signature; integer quote and no reserve; timely bind finalized after chain expiry but before DB deadline can admit, exact DB deadline rejects, late funding after abort/rebind reconciled; no unfunded cutover path |
+| B02/B05-IF04/05 | unknown commit/broadcast/replacement, stable action, lease takeover, consumed escrow after purge, no double admission/refund; D15 minimum records |
+| B05-IF03 | atomic contiguous event/projection/checkpoint, stale generation fence, invalidation/admit race, canonical finality and deep reorg; no external chain atomicity assumption |
+| B04-IF06 | accepted terminal+anchor obligation same commit; crash, independent settlement, precompute before expiry and minimum durable retry |
+| B06-IF07/08 | same Job-lock trusted clock at cutoff, one OPEN/RESOLVED correction, durable decision/outbox, cancellation/abort/no receipt refund and no double transfer |
+| S01/S02-IF09 | actual immutable final content, staging overwrite race, quota reserve/finalize, owner ACL, presigned URL lifetime and proxy authorization, hold/delete/attach race, orphan cleanup/restore |
+| R09/U01-IF10 | independent role status/freshness, pending 202 not QUEUED, legacy/expired/reorg, no fake data |
+| R11/14-IF12 | bounded isolation/drain, no network under locks, stale lease/restart and running finalization during chain/storage outage |
+Exact test IDs/fixtures, SQL lock proofs, versions and results pending; no additional acceptance claim.
