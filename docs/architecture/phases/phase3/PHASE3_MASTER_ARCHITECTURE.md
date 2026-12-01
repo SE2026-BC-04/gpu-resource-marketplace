@@ -1,13 +1,28 @@
 # Phase 3 Master Architecture — Hybrid Blockchain GPU Marketplace
 
-**Version:** v0.1 / 2026-12-01  
+**Version:** v0.2 / 2026-12-01  
 **Owner proposed:** TV1  
-**Status:** DRAFT / PROPOSED_FOR_OWNER_REVIEW / CODE_HOLD  
+**Status:** DRAFT / TV1_DIRECTION_APPROVED_WITH_REVISIONS / REVISED_TEXT_REVIEW_PENDING / CODE_HOLD  
 **Evidence:** design only; all new tests NOT_RUN.  
 **Baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659).
 
+## 0. TV1 review record — Master Architecture
+
+Reviewed source: PR #95 @ `3f54b71b9f7b54d8fc7aa85a2224514c361b9fa8`, 2026-12-01. Team lead explicitly selected all six A options in the Master Architecture review and requested revision before the next file. No additional requirements stated. This records direction approval only, not stakeholder acceptance of L3, independent review, cross-owner ACK, revised-text approval, merge or coding authorization. The six review-question labels below are not the P3-D register IDs.
+
+| Review item | TV1-selected direction | Register mapping |
+|---|---|---|
+| MA-D1 | Simulated GPU, actual blockchain on local/testnet; no mainnet/value-bearing payments | P3-D03, D05 |
+| MA-D2 | Hybrid: off-chain execution, on-chain transactions and evidence | P3-D01 |
+| MA-D3 | Mandatory test-token escrow before creation of every new Phase 3 funded-mode Job | P3-D06, D04 (test-credit direction only) |
+| MA-D4 | Both temporary Job storage and separate durable Client storage | P3-D07, D17 (technology/limits pending) |
+| MA-D5 | For eligible accepted receipts: settle at/after seven-day filing cutoff with no OPEN dispute, or earlier after resolution of the unique timely dispute | P3-D12 (timing only) |
+| MA-D6 | Centralized Manager and on-chain transactions; no distributed execution-manager network | P3-D10 (runtime placement details pending) |
+
+CR-P3-BLOCKCHAIN-01 and stakeholder decision remain PROPOSED/PENDING. Reconcile FR/NFR, existing ADRs and affected owners before the normative baseline changes. Do not infer any other P3-D approval.
+
 ## 1. Outcome and authority
-Deliver a reproducible web-based GPU **simulation** marketplace with all original requirements complete, blockchain-backed test-credit transactions, role-specific product UI, storage and operational readiness. Phase 4 only deploys the exact candidate. No real GPU workload, payment, valuable token, public provider registration, distributed hardware attestation, multi-listing allocation, advanced scheduler, or decentralized consensus implementation. Do not claim a decentralized execution network: Manager and oracle remain trusted centralized services.
+Deliver a reproducible web-based GPU **simulation** marketplace with all original requirements complete, mandatory confirmed blockchain-backed test-credit funding for new Jobs in the Phase 3 release mode, role-specific product UI, separate temporary Job and durable Client storage, and operational readiness. Phase 4 only deploys the exact candidate. No real GPU workload, payment, valuable token, public provider registration, distributed hardware attestation, multi-listing allocation, advanced scheduler, or decentralized consensus implementation. Do not claim a decentralized execution network: Manager and oracle remain trusted centralized services.
  
 Sources at pinned baseline: [vision](../../../project-vision-and-scope.md), [FR](../../../functional-requirements.md), [NFR](../../../non-functional-requirements.md), [ADR-001..008](../../decisions/), [Phase 2](../phase2/), [database design](../../../design/database-design.md), [API](../../../design/api-contract.md), [change control](../../../development/change-control.md). Existing vision/FR/ADR-008 exclude blockchain; P2A-DEC-04 documents future Phase 4 EVM integration. CR-P3-BLOCKCHAIN-01 proposes superseding only that timing/scope, not Phase 2 execution behavior. No normative source edited yet.
 
@@ -47,11 +62,69 @@ Backend modular monolith remains; existing API, Manager and Simulator process bo
 | Job artifacts | private object store + DB ACL/manifest | public IPFS, arbitrary URLs |
 | Time | trusted DB clock for filing/retention; chain timestamp for its own protocol limits | browser time |
 
-## 5. Core use cases
-Worker creates/pauses listing; Client searches then prepares expiring quote, links wallet, locks test credits, receives confirmed funding, submits job atomically via reviewed admission saga. Manager retains FIFO, assigns, dispatches, verifies, finalizes and releases exactly once. Eligible receipt opens existing seven-day dispute window; protected adjudication changes effective reputation, not original receipt. Settlement waits for eligible dispute cutoff and any timely OPEN dispute to resolve. No escrow dependency holds GPU after terminal. Failed/cancelled admission has explicit refund workflow. User sees independent execution, storage, chain and dispute statuses. Admin remains read-only.
+## 5. Core use cases and lifecycle
+
+### 5.1. Provider registration and resource management
+Existing authenticated Worker links a verified wallet, creates/edits/pauses a simulated Listing. PostgreSQL remains authority for ownership, listing state and capacity. An on-chain provider/registry reference is a proposed design, not the source of available GPU count; exact registry requirement remains under P3-D18/contract review. Public provider registration and physical GPU attestation remain out of scope.
+
+### 5.2. Funded admission and execution
+1. Authenticated Client links wallet, chooses one Listing, count and duration, prepares server-generated expiring quote with immutable payer/payee, units and version. Quote/intent does not create a Job or reserve GPUs.
+2. Client locks test credits in escrow. The proposed IF-04 saga validates canonical deposit and bound escrow under a reviewed chain finality policy; a submitted/pending transaction or a browser claim is not confirmed funding. No unfunded new Job in release mode.
+3. In one reviewed DB admission UoW, revalidate authenticated ownership, quote, Listing ACTIVE, version and limits, and atomically create exactly one QUEUED Job plus protected simulation reference. FIFO begins at actual accepted Job admission (not quote time or blockchain submission time); preserve Phase 2 lock-order and capacity rules. A confirmed deposit does not guarantee Job admission or allocation.
+4. Manager schedules, dispatches, receives V1 signed receipt, verifies and finalizes via existing Phase 2 contracts. Terminal transition, GPU release and effective reputation apply at most once. Chain or storage outage must not keep a terminal Job holding GPU; exact storage failure classification and artifact recovery are pending. Existing historical Jobs without escrow are never retroactively charged. Legacy admission path may remain for migration/testing only, not a release-mode bypass.
+5. Publish verified result commitment via durable outbox, asynchronous to Job finalization. Anchor pending/failure is a separate state; must not rewrite original receipt or delay the existing DB-based dispute filing window. Whether anchor confirmation gates settlement is a separate decision still pending.
+
+### 5.3. Dispute and settlement
+For an eligible Job with accepted verified receipt, the existing filing window is the half-open interval [terminal_at, terminal_at + 604800 seconds), using the trusted DB decision instant after the Job lock. At most one timely dispute per Job. A resolved unique dispute cannot be reopened or replaced. Settlement may become eligible at/after the cutoff with no OPEN dispute, or earlier after that unique timely dispute has been resolved. OPEN disputes block settlement until resolution even after seven days. Filing and settlement decisions must serialize under reviewed locks. The original receipt remains immutable; upheld adjudication atomically adjusts the effective reputation classification once. Outcome-to-payout/refund policy, settlement instruction, chain confirmation and liveness bounds remain P3-D12/D16 design review items. Cancellation/no eligible receipt and no-Job abort use the separately reviewed refund path, not an artificial seven-day dispute hold. No dispute or escrow dependency holds GPU capacity after terminal commit.
+
+### 5.4. Two storage lifecycles
+TEMP_JOB stores authorized synthetic inputs/outputs and Job-linked evidence; follow 23-day detailed-history eligibility and OPEN-dispute hold. DURABLE_USER is a separate private Client-owned quota domain, with explicit persistence and owner deletion, not implicitly deleted at Job expiry. Never automatically copy protected references, receipts or dispute evidence into durable storage to evade retention. Define the permitted explicit user artifact export/copy policy, access controls, limits, orphan cleanup, backup and expiry before code; storage technology and exact quota/TTL remain open. No real workload execution.
+
+### 5.5. User and operational experience
+Show independent intent/funding, execution, verification, anchor, dispute, settlement and storage statuses. Provide transparent pending/failed/refundable states rather than fake success. Admin remains read-only; contract/service privileges are separate from user roles. Inferix-inspired visual fidelity must be reviewed against permitted reference captures; no affiliation or live GPU claim.
 
 ## 6. Non-negotiable invariants
 One listing/job; FIFO per listing; never exceed capacity; pause blocks new submissions/allocations; only QUEUED cancel; terminal immutable; stable attempt and V1 bytes; V-OUT plus locked recheck; existing signer fence and proof gate; exactly-once release/effective reputation. JWT HS256/900s and role ownership unchanged. Phase 2 Manager has no oracle SELECT; separate L2 reviewed adjudicator access. Retention 23d with OPEN evidence hold; no on-chain personal data or full receipt; explicit immutable financial metadata exception needed. No live credentials or actual value.
 
-## 7. Implementation approach
-Keep Phase 1/2 stable until affected owners ACK; local deterministic EVM and object-store profiles; feature gating for rollout only, not permanent acceptance bypass; no direct branch stacking without documented base/dependency. Contract addresses/chain IDs/ABI versions pinned. No chain call in TX-SUBMIT/TX-ALLOCATE/TX-FINALIZE. Phase 3 release requires original and approved extension requirements, end-to-end chain execution, role UI, restore, security, reproducible load and release artifacts. All design choices and evidence pending.
+## 7. Failure and trust boundaries (proposed safeguards; detailed design pending)
+
+| Failure | Required architectural behavior / proof obligation |
+|---|---|
+| Escrow funded/bound but admission rejected or process crashes | Durable intent, unique admission mapping and mutually exclusive ADMITTED vs ABORTED_NO_JOB decisions under reviewed locks. Resume admission or persist abort + refund instruction; no duplicate Job or premature refund of an admitted Job. Unbound expiry reclaim only after safe contract guard. Bound-orphan refund requires durable proof of no admission, not blind timeout. Operator/RPC outage may delay refund; bounded retry, alert, escalation and recovery SLA pending. |
+| Chain/RPC unavailable while Job runs | Continue trusted DB/Phase 2 execution, finalization and release; persist anchor/settlement requests and reconcile after recovery. Block new funded admission when canonical funding cannot be established. Never invent confirmation. |
+| Reorganization affects previously confirmed funding or settlement | Quarantine affected financial state and reconcile confirmed contract/projection; no rollback of committed terminal execution history or double release. Finality parameters and deep-reorg response pending. |
+| Filing races with settlement | Lock Job before trusted DB clock, enforce one dispute, atomically record eligibility/instruction and durable outbox. No early or duplicate settlement. |
+| Oracle access | Preserve Phase 2 Manager/Finalizer no SELECT. Adjudication obtains only separately approved least-privilege access to necessary immutable reference/evidence; API roles, Simulator, Worker, Client and Admin cannot retrieve oracle. |
+| Retention vs permanent chain history | Do not publish full receipts, private data or internal Job IDs. Use opaque identifier and proposed salted versioned commitment. Public wallet/address/amount/timing may remain linkable forever; no anonymity or erasure guarantee. Separate minimal financial obligation/projection state from detailed evidence; D15 exception and cleanup boundaries require stakeholder approval. Do not keep all Job detail indefinitely for unresolved chain actions. Preserve OPEN dispute hold and lifetime counters. |
+| Storage outage or partial deletion | Durable object-manifest/cleanup saga and owner ACL; coordinate DB/object lifecycle and evidence hold; no false deletion or false success. Exact failure and backup policy pending. |
+
+## 8. Runtime and deployment boundaries (logical proposal, not approved container topology)
+- Browser React: untrusted input, no service/signing secrets; wallet signs user transactions directly against allowlisted chain/contract.
+- API FastAPI: JWT/RBAC and request validation; existing API DB privileges; no arbitrary oracle read or contract settlement role.
+- Manager: centralized Phase 2 supervisor and bounded execution; Scheduler/Verifier/Finalizer remain existing logical modules; no RPC or object I/O inside a DB transaction.
+- Worker Simulator: isolated process and Ed25519 signer, no protected oracle access and no wallet/relayer secret.
+- Adjudicator: narrowly authorized protected evidence path; separate capability/credential boundary, exact placement and SQL/grants require L2 review.
+- Chain gateway/relayer/indexer: bounded isolated logical workers, dedicated minimal service credentials, durable DB outbox/projection; exact process/container placement, budgets and trust model require L3 review.
+- PostgreSQL: transaction authority; private object storage: authorized bytes and manifests; EVM: test-credit/escrow/commitment state. Wallet and authorized gateway reach EVM directly; database does not call RPC. Runtime readiness is subsystem-specific; no external RPC liveness dependency for running-job finalization.
+
+## 9. Implementation approach and dependency gates
+Keep Phase 1/2 stable until affected owners ACK; local deterministic EVM and private object-store profiles; feature gating for rollout only, not permanent acceptance bypass; no direct branch stacking without documented base/dependency. Contract addresses/chain IDs/ABI versions pinned. No chain call in TX-SUBMIT/TX-ALLOCATE/TX-FINALIZE.
+1. Accept stakeholder L3 scope and revised normative sources; obtain each affected owner ACK; pin and verify accepted Phase 2 dependency SHA, migration and runtime evidence.
+2. Review interfaces and test oracles first: original Dispute/Retention/Dashboard completion, escrow/quote admission and settlement race, wallet/ABI, schema/grants, storage lifecycle and quota.
+3. After separate slice CODE_AUTHORIZED, develop isolated contract/schema/storage work and UI design system against approved interfaces; then gateway/indexer and funded admission/marketplace integration. Do not require all Phase 2 work before independently authorized isolated slices, but no runtime integration with unaccepted dependencies.
+4. Integrate full role UI, test successful/failure/refund/reorg/dispute paths, retention, security, 736 active-user workload and recovery; package exact RC with deployment/rollback rehearsal. Phase 4 deploys only approved artifacts.
+ 
+## 10. Review findings and closure ledger
+| File 01 finding | v0.2 treatment | Remaining owner review |
+|---|---|---|
+| P1-01 | Durable admission/abort/refund and crash/retry described | TV1/2/3/5 IF-02/04/05, ABI/lock proof and refund SLA |
+| P1-02 | Chain outage isolation described | TV1/2/3/5 budgets, finality and recovery tests |
+| P1-03 | MA-D5 settlement timing clarified against IF-08 | TV2/3/5 exact atomic close/filing protocol and economic matrix |
+| P1-04 | Data boundary and minimal financial metadata exception flagged | TV1/2/3 stakeholder D15 retention/chain privacy |
+| P1-05 | Narrow adjudicator access required | TV2/3/1 D14 role/grant proof |
+| P2-01 | Dual storage mandatory direction recorded | TV2/5 D07/D17 quota, TTL, copy/delete/backup |
+| P2-02 | Contract responsibilities still logical | TV3 ABI/minimal contract topology D18 |
+| P2-03 | Logical runtime/trust boundaries added | TV1/2/3/5 process/container placement and sizing |
+| P2-04 | Reference capture/visual fidelity explicitly pending | TV1/4/5 UI review |
+
+Inter-phase impact: CONFIRMED_IMPACT to Phase 1 submit/read/auth and Phase 2 DB/finalization/dispute handoffs in the proposed Phase 3 release mode. TV1 direction only; TV2–TV5 ACK and independent human reviews PENDING. No normative baseline changes. All implementation/test evidence NOT_RUN. Six directions recorded; revised Master Architecture text awaits review. Next file: CR-P3-BLOCKCHAIN-01; other design files remain draft pending their own reviews.
