@@ -731,8 +731,13 @@ def test_readiness_failure_restores_only_previous_application_digests(
     monkeypatch.setattr("tools.cd.deploy_controller.platform.system", lambda: "Linux")
     _prepare_protected_state_directory(deploy_inputs.state_directory)
     previous = json.loads(_release(deploy_inputs.state_directory).read_text())
+    previous["tested_commit_sha"] = "0" * 40
+    previous["expected_alembic_head"] = "0005_phase2a_schema"
+    for image in previous["images"]:
+        image["revision"] = "0" * 40
     (deploy_inputs.state_directory / "deployment-state.json").write_text(json.dumps({
-        "status": "SUCCEEDED", "last_successful_release": previous,
+        "status": "SUCCEEDED", "host_id": deploy_inputs.expected_host_id,
+        "last_successful_release": previous,
     }))
     ops = _FakeOperations(fail="readiness")
     with pytest.raises(DeploymentBlocked):
@@ -852,7 +857,7 @@ def test_workflow_policy_rejects_replacing_the_publisher_fifo_queue(tmp_path: Pa
     for name in ("ci-cd.yml", "test-concurrency.yml"):
         content = (source / name).read_text(encoding="utf-8")
         if name == "ci-cd.yml":
-            content = content.replace("queue: max", "queue: single", 1)
+            content = content.replace("      queue: max\n", "      queue: single\n", 1)
         (target / name).write_text(content, encoding="utf-8")
 
     with pytest.raises(ValueError, match="publisher must use queue: max"):

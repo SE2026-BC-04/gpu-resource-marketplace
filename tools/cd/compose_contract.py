@@ -69,7 +69,12 @@ def validate_effective_compose(config: dict, *, backend_ref: str, frontend_ref: 
         if not limits.get("cpus") or not limits.get("memory"):
             raise ValueError(f"{name} must have measured CPU and memory limits")
         if resource_limits is not None and limits != resource_limits[name]:
-            raise ValueError(f"{name} limits do not match the approved host measurements")
+            mismatched_fields = sorted(
+                key for key in ("cpus", "memory")
+                if limits.get(key) != resource_limits[name].get(key)
+            )
+            fields = ", ".join(mismatched_fields) or "resource shape"
+            raise ValueError(f"{name} resource limit fields do not match the expected Compose contract: {fields}")
         logging = service.get("logging") or {}
         options = logging.get("options") or {}
         if (logging.get("driver") != "local" or not options.get("max-size")
