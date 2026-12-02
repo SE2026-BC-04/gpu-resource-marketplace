@@ -564,6 +564,27 @@ class ManagerResourceAdmission:
                 ("executor_slots",),
             )
 
+        # Logical capacity may include slots in other physical pools. Do not
+        # let a lane spend those slots on this executor while another lane's
+        # reservation for the same executor is still unused.
+        executor_protected = sum(
+            max(
+                self._budget.reservations[other].executor_slots
+                - self._used_by_lane[other].executor_slots,
+                0,
+            )
+            for other in ManagerResourceLane
+            if other is not lane and self._lane_executors[other] is executor
+        )
+        if (
+            executor_used + resources.executor_slots + executor_protected
+            > executor.capacity
+        ):
+            return (
+                ManagerResourceRejectionReason.PROTECTED_RESERVATION,
+                ("executor_slots",),
+            )
+
         protected = _sum_vectors(
             _positive_difference(
                 self._budget.reservations[other], self._used_by_lane[other]

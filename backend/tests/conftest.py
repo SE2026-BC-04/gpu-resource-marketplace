@@ -1,5 +1,6 @@
 import os
 import secrets
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -11,6 +12,10 @@ from sqlalchemy.engine import Connection, Engine
 
 from gpu_marketplace.common.db_roles import bootstrap_roles
 from db_safety import TestDatabase, UnsafeTestDatabase, resolve_test_database, verify_cluster
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+if str(REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_ROOT))
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 NOT_RUN_REASON = (
