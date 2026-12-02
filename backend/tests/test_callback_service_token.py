@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import traceback
 from pathlib import Path
 
 import pytest
@@ -91,6 +92,102 @@ def test_invalid_token_is_rejected_without_echoing_the_value(bad) -> None:
     assert "canonical" in text
     if value:
         assert value not in text
+
+
+# ------------------------------------------- startup diagnostics (TV1 C-R01)
+
+
+def _malformed(kind: str) -> str:
+    """A refused value that is recognisable if any diagnostic repeats it."""
+    if kind == "short":
+        return "Zq7SecretShort0123456789"
+    if kind == "long":
+        return "Zq7SecretLong" + "k" * 90
+    if kind == "strange-characters":
+        return "Zq7Secret+/=!*()<>{}" + "m" * 22
+    return _noncanonical_with_dirty_trailing_bits()
+
+
+MALFORMED_KINDS = ["short", "long", "strange-characters", "dirty-trailing-bits"]
+
+
+def _renderings(error: ValidationError) -> dict[str, str]:
+    return {
+        "str": str(error),
+        "repr": repr(error),
+        "errors": repr(error.errors()),
+        "json": error.json(),
+        "traceback": "".join(traceback.format_exception(error)),
+    }
+
+
+@pytest.mark.parametrize("source", ["environment", "dotenv-file"])
+@pytest.mark.parametrize("kind", MALFORMED_KINDS)
+def test_settings_diagnostics_never_repeat_a_refused_secret(
+    kind, source, tmp_path, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    secret = _malformed(kind)
+    env_file = None
+    if source == "environment":
+        monkeypatch.setenv("GPU_MARKETPLACE_SIMULATOR_CALLBACK_TOKEN", secret)
+    else:
+        monkeypatch.delenv("GPU_MARKETPLACE_SIMULATOR_CALLBACK_TOKEN", raising=False)
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            f'GPU_MARKETPLACE_SIMULATOR_CALLBACK_TOKEN="{secret}"\n'
+            if kind != "strange-characters"
+            else f"GPU_MARKETPLACE_SIMULATOR_CALLBACK_TOKEN={secret}\n",
+            encoding="utf-8",
+        )
+    with caplog.at_level(logging.DEBUG), pytest.raises(ValidationError) as caught:
+        Settings(_env_file=env_file)
+    # The operator still learns which setting is wrong and why.
+    (detail,) = caught.value.errors()
+    assert detail["loc"] == ("simulator_callback_token",)
+    assert "canonical" in detail["msg"]
+    marker = secret[:12]
+    for name, text in _renderings(caught.value).items():
+        assert marker not in text, name
+    assert marker not in caplog.text
+
+
+@pytest.mark.parametrize("kind", MALFORMED_KINDS)
+def test_api_startup_with_a_refused_secret_emits_nothing_secret(
+    kind, tmp_path, monkeypatch: pytest.MonkeyPatch, caplog, capsys
+) -> None:
+    from gpu_marketplace.api import __main__ as api_main
+
+    secret = _malformed(kind)
+    monkeypatch.chdir(tmp_path)  # no developer .env file takes part
+    monkeypatch.setenv("GPU_MARKETPLACE_SIMULATOR_CALLBACK_TOKEN", secret)
+    monkeypatch.setattr(api_main.uvicorn, "run", lambda *a, **k: pytest.fail("server started"))
+    with caplog.at_level(logging.DEBUG), pytest.raises(ValidationError) as caught:
+        api_main.main()
+    captured = capsys.readouterr()
+    emitted = [caplog.text, captured.out, captured.err, *_renderings(caught.value).values()]
+    assert all(secret[:12] not in text for text in emitted)
+
+
+def test_a_refused_secret_stays_hidden_when_another_setting_is_also_wrong(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = _malformed("short")
+    monkeypatch.setenv("GPU_MARKETPLACE_SIMULATOR_CALLBACK_TOKEN", secret)
+    with pytest.raises(ValidationError) as caught:
+        Settings(_env_file=None, api_port=70000)
+    assert {error["loc"][0] for error in caught.value.errors()} == {
+        "api_port",
+        "simulator_callback_token",
+    }
+    assert all(secret[:12] not in text for text in _renderings(caught.value).values())
+
+
+@pytest.mark.parametrize("value", [b"Zq7SecretBytes-0123456789", 70123456789012345])
+def test_a_non_text_value_is_refused_without_being_repeated(value) -> None:
+    with pytest.raises(ValidationError) as caught:
+        settings_with(value)
+    marker = "Zq7SecretBytes" if isinstance(value, bytes) else str(value)
+    assert all(marker not in text for text in _renderings(caught.value).values())
 
 
 # ------------------------------------------------------------------- dependency
@@ -277,6 +374,62 @@ def test_module_imports_no_database_code() -> None:
         ".json(",
     ):
         assert forbidden not in text, forbidden
+
+
+# --------------------------------------- isolated guard contract (TV1 C-R02)
+#
+# These pin behaviour that already held before the remediation.
+
+
+def _request_whose_body_must_not_be_read(*authorization: str) -> Request:
+    async def receive() -> dict[str, object]:
+        raise AssertionError("the guard read the request body")
+
+    headers = [(b"authorization", value.encode("ascii")) for value in authorization]
+    return Request({"type": "http", "headers": headers}, receive)
+
+
+def test_distinct_provisioning_refuses_the_other_direction_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    callback, dispatch = new_service_token(), new_service_token()
+    assert callback != dispatch
+    monkeypatch.setenv("GPU_MARKETPLACE_SIMULATOR_CALLBACK_TOKEN", callback)
+    guard_token = Settings(_env_file=None).simulator_callback_token
+
+    accepted = _request_whose_body_must_not_be_read(f"Bearer {callback}")
+    assert check_callback_token(accepted, guard_token) is None
+    refused = check_callback_token(
+        _request_whose_body_must_not_be_read(f"Bearer {dispatch}"), guard_token
+    )
+    assert refused is not None
+    assert (refused.status_code, refused.code) == (401, "UNAUTHENTICATED")
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    [
+        pytest.param(lambda good, other: [], id="missing"),
+        pytest.param(lambda good, other: [f"Bearer {good}", f"Bearer {other}"], id="good-then-bad"),
+        pytest.param(lambda good, other: [f"Bearer {other}", f"Bearer {good}"], id="bad-then-good"),
+        pytest.param(lambda good, other: [f"Bearer {good}, Bearer {good}"], id="comma-joined"),
+        pytest.param(lambda good, other: [f"Bearer	{good}"], id="tab-separator"),
+        pytest.param(lambda good, other: ["Bearer " + "A" * 4096], id="oversized"),
+    ],
+)
+def test_malformed_or_repeated_credentials_are_401_without_reading_the_body(authorization) -> None:
+    good, other = new_service_token(), new_service_token()
+    request = _request_whose_body_must_not_be_read(*authorization(good, other))
+    failure = check_callback_token(request, SecretStr(good))
+    assert failure is not None
+    assert (failure.status_code, failure.code) == (401, "UNAUTHENTICATED")
+
+
+def test_unprovisioned_is_503_not_401_and_does_not_read_the_body() -> None:
+    request = _request_whose_body_must_not_be_read("Bearer " + new_service_token())
+    failure = check_callback_token(request, None)
+    assert failure is not None
+    assert (failure.status_code, failure.code) == (503, "DEPENDENCY_UNAVAILABLE")
 
 
 def test_matrix_helper_declares_the_expected_case_ids() -> None:
