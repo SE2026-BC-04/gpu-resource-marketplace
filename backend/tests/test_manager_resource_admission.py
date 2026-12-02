@@ -342,11 +342,15 @@ def test_admission_enforces_mapped_executor_capacity_before_submit() -> None:
             return "done"
 
         try:
-            for _ in range(3):
+            for lane in (
+                ManagerResourceLane.SCHEDULER,
+                ManagerResourceLane.SCHEDULER,
+                ManagerResourceLane.OUTBOX,
+            ):
                 handles.append(
                     _submit(
                         admission,
-                        ManagerResourceLane.SCHEDULER,
+                        lane,
                         _vector(),
                         blocked,
                     )
@@ -355,7 +359,7 @@ def test_admission_enforces_mapped_executor_capacity_before_submit() -> None:
             with pytest.raises(ManagerResourceCapacityError) as full:
                 _submit(
                     admission,
-                    ManagerResourceLane.SCHEDULER,
+                    ManagerResourceLane.OUTBOX,
                     _vector(),
                     blocked,
                 )
@@ -367,6 +371,8 @@ def test_admission_enforces_mapped_executor_capacity_before_submit() -> None:
             snapshot = admission.snapshot()
             assert len(snapshot.unresolved_operations) == 3
             assert snapshot.used == _vector(3, 3, 3)
+            assert snapshot.by_lane[ManagerResourceLane.SCHEDULER] == _vector(2, 2, 2)
+            assert snapshot.by_lane[ManagerResourceLane.OUTBOX] == _vector()
             assert executor.snapshot().in_flight == 3
 
             release.set()
