@@ -175,7 +175,8 @@ def validate_effective_compose(config: dict, *, backend_ref: str, frontend_ref: 
     if services["api"].get("image") != services["manager"].get("image"):
         raise ValueError("API and Manager must use the same Backend digest")
     for name in ("api", "manager", "postgres"):
-        if services[name].get("environment"):
+        environment = services[name].get("environment") or {}
+        if environment not in ({}, {"GPM_DEPLOY_ENV_SCOPE": "protected-file"}):
             raise ValueError(f"{name} must use only its protected environment file")
     if services["postgres"].get("ports"):
         raise ValueError("PostgreSQL must not publish a host port in deployment Compose")

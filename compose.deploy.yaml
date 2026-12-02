@@ -43,7 +43,7 @@ services:
     build: !reset null
     env_file: !override
       - ${GPM_DEPLOY_API_ENV_FILE:?Protected API environment file is required}
-    environment: !override []
+    environment: !override [GPM_DEPLOY_ENV_SCOPE=protected-file]
     ports: !override
       - "127.0.0.1:${GPM_DEPLOY_API_PORT:?Loopback API port is required}:8000"
     deploy:
@@ -57,7 +57,7 @@ services:
     build: !reset null
     env_file: !override
       - ${GPM_DEPLOY_MANAGER_ENV_FILE:?Protected Manager environment file is required}
-    environment: !override []
+    environment: !override [GPM_DEPLOY_ENV_SCOPE=protected-file]
     deploy:
       resources:
         limits: *manager-limits
@@ -75,7 +75,7 @@ services:
   postgres:
     env_file: !override
       - ${GPM_DEPLOY_POSTGRES_ENV_FILE:?Protected PostgreSQL environment file is required}
-    environment: !override []
+    environment: !override [GPM_DEPLOY_ENV_SCOPE=protected-file]
     ports: !override []
     networks: !override [database]
     deploy:

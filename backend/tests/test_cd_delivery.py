@@ -152,6 +152,21 @@ def test_effective_compose_rejects_protected_environment_bypass(
         )
 
 
+def test_effective_compose_accepts_protected_environment_scope_marker() -> None:
+    config = _compose_config()
+    for service in ("api", "manager", "postgres"):
+        config["services"][service]["environment"] = {
+            "GPM_DEPLOY_ENV_SCOPE": "protected-file",
+        }
+
+    validate_effective_compose(
+        config, backend_ref="ghcr.io/org/backend@sha256:" + "b" * 64,
+        frontend_ref="ghcr.io/org/frontend@sha256:" + "a" * 64,
+        simulator_ref="ghcr.io/org/simulator@sha256:" + "c" * 64,
+        volume_name="stable-data", public_api_origin="https://market.example",
+    )
+
+
 def test_deployment_compose_validation_preserves_scoped_env_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
