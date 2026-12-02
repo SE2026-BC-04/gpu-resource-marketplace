@@ -120,6 +120,29 @@ class SupervisorExecutorLifecycle:
         primary_traceback = None
         owner_drain_error: BaseException | None = None
 
+        async def await_owned(
+            awaitable: Awaitable[object], phase: str
+        ) -> object:
+            """Finish one owned cleanup barrier despite caller cancellation."""
+            nonlocal primary_error, primary_traceback
+            owned = asyncio.ensure_future(awaitable)
+            while True:
+                try:
+                    return await asyncio.shield(owned)
+                except asyncio.CancelledError as cancellation:
+                    # A child that cancelled itself is a cleanup outcome. A
+                    # cancellation delivered to this lifecycle task is only
+                    # an observation request; keep awaiting the owned child.
+                    if owned.cancelled():
+                        raise
+                    if primary_error is None:
+                        primary_error = cancellation
+                        primary_traceback = cancellation.__traceback__
+                    else:
+                        primary_error.add_note(
+                            f"Additional caller cancellation arrived during {phase}."
+                        )
+
         try:
             await self._supervisor.run()
         except BaseException as error:
@@ -142,7 +165,10 @@ class SupervisorExecutorLifecycle:
                 # open. Their synchronous callbacks may enqueue late typed
                 # outcomes, so the consumer queue cannot be considered
                 # drained before this barrier.
-                await self._resource_admission.wait_for_idle()
+                await await_owned(
+                    self._resource_admission.wait_for_idle(),
+                    "initial shared resource idle barrier",
+                )
 
             if self._outcome_owner_drain is not None:
                 # Reconciliation UoWs submitted by the owner may themselves
@@ -156,11 +182,16 @@ class SupervisorExecutorLifecycle:
                         self._resource_admission.snapshot().accepted_operations
                     )
                     try:
-                        await self._outcome_owner_drain()
+                        await await_owned(
+                            self._outcome_owner_drain(), "outcome owner drain"
+                        )
                     except BaseException as error:
                         owner_drain_error = error
                         break
-                    await self._resource_admission.wait_for_idle()
+                    await await_owned(
+                        self._resource_admission.wait_for_idle(),
+                        "reconciliation shared resource idle barrier",
+                    )
                     accepted_after = (
                         self._resource_admission.snapshot().accepted_operations
                     )

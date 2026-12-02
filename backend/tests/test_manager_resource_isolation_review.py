@@ -789,11 +789,8 @@ def test_outcome_owner_drain_waits_for_late_worker_and_reconciliation_outcomes()
 
         idle_barrier_entered = asyncio.Event()
         actual_wait_for_idle = admission.wait_for_idle
-        idle_calls = 0
 
         async def observed_wait_for_idle() -> None:
-            nonlocal idle_calls
-            idle_calls += 1
             idle_barrier_entered.set()
             await actual_wait_for_idle()
 
@@ -965,7 +962,10 @@ def test_repeated_cancellation_cannot_interrupt_owned_lifecycle_cleanup(
                     snapshot.lifecycle,
                     snapshot.used,
                     snapshot.unresolved_operations,
-                    tuple(executor.snapshot().lifecycle for executor in admission.executors),
+                    tuple(
+                        executor.snapshot().lifecycle
+                        for executor in admission.executors
+                    ),
                     original_cleanup_finished.is_set(),
                     reconciliation_cleanup_finished.is_set(),
                 )
