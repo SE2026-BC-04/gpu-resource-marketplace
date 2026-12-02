@@ -42,9 +42,10 @@ read, the adapter must raise and must not call this function (section 7.9 R1).
 
 Exception messages are fixed strings; input, keys and signatures are never echoed.
 
-Public-key validity (PROPOSED policy, TV2/TV5 ACK pending; TV1/TV5 review of #72)
----------------------------------------------------------------------------------
-On the pinned ``cryptography`` 46.0.7 (OpenSSL backend) ``Ed25519PublicKey.from_public_bytes``
+Public-key validity (TV1/TV2/TV5 ACK at fb58642; review of #72)
+---------------------------------------------------------------
+First reproduced on ``cryptography`` 46.0.7 and re-checked on the pinned 50.0.2 (OpenSSL
+backend), where ``Ed25519PublicKey.from_public_bytes``
 accepts any 32 bytes and never decodes the point. The signature R=identity, S=0 is then
 accepted for every message when the key is the identity point, and for a fraction of
 messages when it is another small-order point or a non-canonical encoding of one (see the

@@ -674,9 +674,11 @@ def test_importing_the_verifier_pulls_in_no_database_http_or_logging_module() ->
 
 
 # ==================================================================================
-# P1 (TV1/TV5 review of #72): Ed25519 public-key validity.      POLICY: PROPOSED
+# P1 (TV1/TV5 review of #72): Ed25519 public-key validity.
+# POLICY: ACKED (TV1/TV2/TV5 at fb58642)
 #
-# Findings reproduced on the repository-pinned cryptography 46.0.7 (OpenSSL backend):
+# Findings first reproduced on cryptography 46.0.7 and still reproduced on the pinned
+# 50.0.2 (OpenSSL backend):
 # ``Ed25519PublicKey.from_public_bytes`` accepts any 32 bytes (it never decodes the
 # point), and ``verify`` accepts the signature R=identity, S=0 for *every* message
 # when the public key is the identity point (and for a fraction of messages when it is
