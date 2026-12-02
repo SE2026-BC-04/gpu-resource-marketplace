@@ -451,8 +451,17 @@ def test_cancelled_waiters_keep_typed_outcomes_owned_until_delivery_drains() -> 
             for event in started:
                 await _wait_for_thread_event(event)
 
-            waiters = [asyncio.create_task(handle.wait()) for handle in handles]
-            await asyncio.sleep(0)
+            waiter_entered = [asyncio.Event() for _ in handles]
+
+            async def wait_with_signal(handle, entered: asyncio.Event):
+                entered.set()
+                return await handle.wait()
+
+            waiters = [
+                asyncio.create_task(wait_with_signal(handle, entered))
+                for handle, entered in zip(handles, waiter_entered, strict=True)
+            ]
+            await asyncio.gather(*(entered.wait() for entered in waiter_entered))
             for waiter in waiters:
                 waiter.cancel()
                 with pytest.raises(asyncio.CancelledError):
@@ -463,8 +472,16 @@ def test_cancelled_waiters_keep_typed_outcomes_owned_until_delivery_drains() -> 
             handles.clear()
             waiters.clear()
             assert admission.snapshot().used == ManagerResourceVector(2, 2, 2)
+            actual_drain = admission.drain
+            drain_entered = asyncio.Event()
+
+            async def observed_drain() -> None:
+                drain_entered.set()
+                await actual_drain()
+
+            admission.drain = observed_drain
             drain = asyncio.create_task(admission.drain())
-            await asyncio.sleep(0)
+            await drain_entered.wait()
             assert not drain.done(), "drain must retain the worker and its owner"
             release_workers.set()
             await drain
@@ -770,10 +787,21 @@ def test_outcome_owner_drain_waits_for_late_worker_and_reconciliation_outcomes()
         )
         assert await asyncio.to_thread(worker_started.wait, 3)
 
+        idle_barrier_entered = asyncio.Event()
+        actual_wait_for_idle = admission.wait_for_idle
+        idle_calls = 0
+
+        async def observed_wait_for_idle() -> None:
+            nonlocal idle_calls
+            idle_calls += 1
+            idle_barrier_entered.set()
+            await actual_wait_for_idle()
+
+        admission.wait_for_idle = observed_wait_for_idle
         task = asyncio.create_task(lifecycle.run())
         try:
             lifecycle.request_stop()
-            await asyncio.sleep(0)
+            await idle_barrier_entered.wait()
             assert not task.done()
             assert owner_calls == 0
             assert admission.snapshot().lifecycle is ManagerResourceAdmissionState.ACCEPTING
@@ -798,6 +826,239 @@ def test_outcome_owner_drain_waits_for_late_worker_and_reconciliation_outcomes()
             if not task.done():
                 try:
                     await task
+                except BaseException:
+                    pass
+            snapshot = admission.snapshot()
+            if snapshot.lifecycle is ManagerResourceAdmissionState.ACCEPTING:
+                admission.close_admission()
+            if admission.snapshot().lifecycle in {
+                ManagerResourceAdmissionState.ACCEPTING,
+                ManagerResourceAdmissionState.CLOSING,
+            }:
+                await admission.drain()
+            await _shutdown_executors(general, deadline)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "cancel_phase", ["initial_idle", "outcome_owner", "reconciliation_idle"]
+)
+@pytest.mark.parametrize("primary_is_cancellation", [False, True])
+def test_repeated_cancellation_cannot_interrupt_owned_lifecycle_cleanup(
+    cancel_phase: str, primary_is_cancellation: bool
+) -> None:
+    async def scenario() -> None:
+        general = BoundedExecutor(max_workers=3, max_pending=0)
+        deadline = BoundedExecutor(max_workers=1, max_pending=0)
+        admission = ManagerResourceAdmission(
+            _budget(executor_slots=5),
+            lane_executors=_lane_executors(general, deadline),
+        )
+        original_started = threading.Event()
+        release_original = threading.Event()
+        original_cleanup_finished = threading.Event()
+        reconciliation_started = threading.Event()
+        release_reconciliation = threading.Event()
+        reconciliation_cleanup_finished = threading.Event()
+        completion_received = asyncio.Event()
+        owner_entered = asyncio.Event()
+        release_owner = asyncio.Event()
+        reconciliation_submitted = asyncio.Event()
+        reconciliation_idle_entered = asyncio.Event()
+        owner_calls = 0
+        delivered: list[ManagerResourceCompletion] = []
+
+        class CommitOutcomeUnknown(RuntimeError):
+            pass
+
+        late_error = CommitOutcomeUnknown("commit acknowledgement was lost")
+        primary_error: BaseException
+        if primary_is_cancellation:
+            primary_error = asyncio.CancelledError("supervisor caller cancellation")
+        else:
+            primary_error = RuntimeError("primary supervisor failure")
+
+        def original_uow() -> None:
+            original_started.set()
+            assert release_original.wait(timeout=5)
+            original_cleanup_finished.set()
+            raise late_error
+
+        def reconciliation_uow() -> str:
+            reconciliation_started.set()
+            assert release_reconciliation.wait(timeout=5)
+            reconciliation_cleanup_finished.set()
+            return "reconciled"
+
+        def observe(completion: ManagerResourceCompletion) -> None:
+            delivered.append(completion)
+            if completion.operation.owner_identity == ("job-late", "attempt-8"):
+                completion_received.set()
+
+        class FailedSupervisor:
+            stop_event = asyncio.Event()
+            active_task_count = 0
+
+            async def run(self) -> None:
+                raise primary_error
+
+        async def drain_owner() -> None:
+            nonlocal owner_calls
+            owner_calls += 1
+            if owner_calls == 1:
+                owner_entered.set()
+                if cancel_phase == "outcome_owner":
+                    await release_owner.wait()
+                assert completion_received.is_set()
+                assert len(delivered) == 1
+                assert delivered[0].outcome.error is late_error
+                admission.submit(
+                    ManagerResourceLane.SCHEDULER,
+                    _unit(),
+                    reconciliation_uow,
+                    on_outcome=observe,
+                )
+                reconciliation_submitted.set()
+
+        supervisor = FailedSupervisor()
+        lifecycle = SupervisorExecutorLifecycle(
+            supervisor,  # type: ignore[arg-type]
+            resource_admission=admission,
+            outcome_owner_drain=drain_owner,
+        )
+        original_handle = admission.submit(
+            ManagerResourceLane.FINALIZATION_DEADLINE,
+            _unit(),
+            original_uow,
+            on_outcome=observe,
+            owner_identity=("job-late", "attempt-8"),
+        )
+        await _wait_for_thread_event(original_started)
+
+        initial_idle_entered = asyncio.Event()
+        actual_wait_for_idle = admission.wait_for_idle
+        wait_for_idle_calls = 0
+
+        async def observed_wait_for_idle() -> None:
+            nonlocal wait_for_idle_calls
+            wait_for_idle_calls += 1
+            if wait_for_idle_calls == 1:
+                initial_idle_entered.set()
+            else:
+                reconciliation_idle_entered.set()
+                await reconciliation_submitted.wait()
+            await actual_wait_for_idle()
+
+        admission.wait_for_idle = observed_wait_for_idle
+        engine_disposed = False
+        engine_disposal_state = None
+
+        async def lifecycle_then_dispose_engine() -> None:
+            nonlocal engine_disposed, engine_disposal_state
+            try:
+                await lifecycle.run()
+            finally:
+                snapshot = admission.snapshot()
+                engine_disposal_state = (
+                    lifecycle.cleanup_complete,
+                    snapshot.lifecycle,
+                    snapshot.used,
+                    snapshot.unresolved_operations,
+                    tuple(executor.snapshot().lifecycle for executor in admission.executors),
+                    original_cleanup_finished.is_set(),
+                    reconciliation_cleanup_finished.is_set(),
+                )
+                engine_disposed = True
+
+        manager_task = asyncio.create_task(lifecycle_then_dispose_engine())
+
+        async def cancel_repeatedly_at_barrier() -> None:
+            loop = asyncio.get_running_loop()
+            for _ in range(3):
+                manager_task.cancel()
+                cancellation_dispatched = asyncio.Event()
+                # Task cancellation is queued before this callback. Waiting
+                # for this loop turn proves the lifecycle handled each cancel.
+                loop.call_soon(cancellation_dispatched.set)
+                await cancellation_dispatched.wait()
+                assert not manager_task.done()
+
+        try:
+            await initial_idle_entered.wait()
+            if cancel_phase == "initial_idle":
+                await cancel_repeatedly_at_barrier()
+                assert not engine_disposed
+                assert admission.snapshot().used == _unit()
+                assert len(admission.snapshot().unresolved_operations) == 1
+                release_original.set()
+            else:
+                release_original.set()
+                await completion_received.wait()
+                await owner_entered.wait()
+                if cancel_phase == "outcome_owner":
+                    await cancel_repeatedly_at_barrier()
+                    assert not engine_disposed
+                    assert owner_calls == 1
+                    assert not reconciliation_submitted.is_set()
+                    release_owner.set()
+                else:
+                    await reconciliation_idle_entered.wait()
+                    assert reconciliation_submitted.is_set()
+                    await _wait_for_thread_event(reconciliation_started)
+                    await cancel_repeatedly_at_barrier()
+                    assert not engine_disposed
+
+            await completion_received.wait()
+            await reconciliation_submitted.wait()
+            await _wait_for_thread_event(reconciliation_started)
+            assert not manager_task.done()
+            assert not engine_disposed
+            assert admission.snapshot().used == _unit()
+            assert len(admission.snapshot().unresolved_operations) == 1
+            assert not reconciliation_cleanup_finished.is_set()
+
+            if cancel_phase != "reconciliation_idle":
+                await reconciliation_idle_entered.wait()
+            release_reconciliation.set()
+            try:
+                await manager_task
+            except BaseException as error:
+                assert error is primary_error
+            else:
+                pytest.fail("the primary supervisor failure must remain caller-visible")
+
+            assert engine_disposed
+            assert engine_disposal_state is not None
+            assert engine_disposal_state[0] is True
+            assert engine_disposal_state[1] is ManagerResourceAdmissionState.DRAINED
+            assert engine_disposal_state[2] == ManagerResourceVector(0, 0, 0)
+            assert engine_disposal_state[3] == ()
+            assert all(
+                state is ExecutorLifecycle.CLOSED
+                for state in engine_disposal_state[4]
+            )
+            assert engine_disposal_state[5:] == (True, True)
+            assert lifecycle.cleanup_complete
+            assert len(delivered) == 2
+            late_completion = next(
+                completion
+                for completion in delivered
+                if completion.operation.owner_identity == ("job-late", "attempt-8")
+            )
+            assert late_completion.outcome.error is late_error
+            assert sum(
+                completion.outcome.error is late_error for completion in delivered
+            ) == 1
+            assert admission.snapshot().outcome_deliveries == 2
+            assert original_handle.outcome() == late_completion.outcome
+        finally:
+            release_original.set()
+            release_owner.set()
+            release_reconciliation.set()
+            if not manager_task.done():
+                try:
+                    await asyncio.wait_for(manager_task, timeout=5)
                 except BaseException:
                     pass
             snapshot = admission.snapshot()

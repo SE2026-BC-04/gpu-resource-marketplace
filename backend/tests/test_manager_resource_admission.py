@@ -194,6 +194,84 @@ def test_scheduler_saturation_preserves_outbox_and_finalization_progress() -> No
     asyncio.run(scenario())
 
 
+def test_scheduler_cannot_consume_outbox_reserved_shared_worker_capacity() -> None:
+    async def scenario() -> None:
+        general = BoundedExecutor(max_workers=2, max_pending=0)
+        candidate = BoundedExecutor(max_workers=2, max_pending=1)
+        deadline = BoundedExecutor(max_workers=1, max_pending=0)
+        admission = ManagerResourceAdmission(
+            _budget(capacity=_vector(5, 5, 5)),
+            lane_executors={
+                ManagerResourceLane.SCHEDULER: general,
+                ManagerResourceLane.OUTBOX: general,
+                ManagerResourceLane.FINALIZATION_CANDIDATE: candidate,
+                ManagerResourceLane.FINALIZATION_DEADLINE: deadline,
+            },
+        )
+        scheduler_started = threading.Event()
+        outbox_started = threading.Event()
+        release_scheduler = threading.Event()
+        release_outbox = threading.Event()
+
+        def scheduler_uow() -> str:
+            scheduler_started.set()
+            assert release_scheduler.wait(3)
+            return "scheduler-finished"
+
+        def outbox_uow() -> str:
+            outbox_started.set()
+            assert release_outbox.wait(3)
+            return "outbox-finished"
+
+        try:
+            scheduler = _submit(
+                admission,
+                ManagerResourceLane.SCHEDULER,
+                _vector(),
+                scheduler_uow,
+            )
+            await _wait_for_thread_event(scheduler_started)
+
+            # Logical executor budget still has spare units, but Scheduler
+            # cannot consume Outbox's unused share on the shared pool.
+            with pytest.raises(ManagerResourceCapacityError) as scheduler_rejected:
+                _submit(
+                    admission,
+                    ManagerResourceLane.SCHEDULER,
+                    _vector(),
+                    lambda: "must-not-run",
+                )
+            assert (
+                scheduler_rejected.value.reason
+                is ManagerResourceRejectionReason.PROTECTED_RESERVATION
+            )
+            assert admission.snapshot().used == _vector()
+            assert admission.snapshot().accepted_operations == 1
+
+            outbox = _submit(
+                admission,
+                ManagerResourceLane.OUTBOX,
+                _vector(),
+                outbox_uow,
+            )
+            await _wait_for_thread_event(outbox_started)
+            assert general.snapshot().active == 2
+            assert not release_scheduler.is_set()
+
+            release_outbox.set()
+            assert await outbox.wait() == "outbox-finished"
+            release_scheduler.set()
+            assert await scheduler.wait() == "scheduler-finished"
+            await admission.drain()
+            assert admission.snapshot().used == _vector(0, 0, 0)
+        finally:
+            release_scheduler.set()
+            release_outbox.set()
+            await _close(admission, general, candidate, deadline)
+
+    asyncio.run(scenario())
+
+
 def test_candidate_share_cannot_borrow_deadline_resources() -> None:
     async def scenario() -> None:
         # Spare executor and DB capacity remains after the four explicit shares.
@@ -331,8 +409,14 @@ def test_repeated_waiter_cancellation_holds_permit_until_worker_completion() -> 
             await _wait_for_thread_event(started)
 
             for _ in range(2):
-                waiter = asyncio.create_task(handle.wait())
-                await asyncio.sleep(0)
+                waiter_entered = asyncio.Event()
+
+                async def wait_with_signal() -> str:
+                    waiter_entered.set()
+                    return await handle.wait()
+
+                waiter = asyncio.create_task(wait_with_signal())
+                await waiter_entered.wait()
                 waiter.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await waiter
@@ -445,13 +529,21 @@ def test_lifecycle_reports_stalled_operation_and_waits_before_executor_cleanup(
             await actual_shutdown()
 
         monkeypatch.setattr(executor, "shutdown", checked_executor_shutdown)
+        original_wait_for_idle = admission.wait_for_idle
+        idle_barrier_entered = asyncio.Event()
+
+        async def observed_wait_for_idle() -> None:
+            idle_barrier_entered.set()
+            await original_wait_for_idle()
+
+        monkeypatch.setattr(admission, "wait_for_idle", observed_wait_for_idle)
         manager_task = asyncio.create_task(lifecycle.run())
         try:
             await worker_started.wait()
             lifecycle.request_stop()
             await runner_finished.wait()
 
-            await asyncio.sleep(0)
+            await idle_barrier_entered.wait()
             # The provider keeps admission open until accepted outcomes have
             # reached the consumer owner; then it closes and drains lanes.
             assert admission.snapshot().lifecycle is ManagerResourceAdmissionState.ACCEPTING
