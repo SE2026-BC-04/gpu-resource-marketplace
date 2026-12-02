@@ -860,6 +860,7 @@ def test_repeated_cancellation_cannot_interrupt_owned_lifecycle_cleanup(
         reconciliation_cleanup_finished = threading.Event()
         completion_received = asyncio.Event()
         owner_entered = asyncio.Event()
+        owner_cancelled = asyncio.Event()
         release_owner = asyncio.Event()
         reconciliation_submitted = asyncio.Event()
         reconciliation_idle_entered = asyncio.Event()
@@ -906,7 +907,11 @@ def test_repeated_cancellation_cannot_interrupt_owned_lifecycle_cleanup(
             if owner_calls == 1:
                 owner_entered.set()
                 if cancel_phase == "outcome_owner":
-                    await release_owner.wait()
+                    try:
+                        await release_owner.wait()
+                    except asyncio.CancelledError:
+                        owner_cancelled.set()
+                        raise
                 assert completion_received.is_set()
                 assert len(delivered) == 1
                 assert delivered[0].outcome.error is late_error
@@ -1000,6 +1005,9 @@ def test_repeated_cancellation_cannot_interrupt_owned_lifecycle_cleanup(
                     await cancel_repeatedly_at_barrier()
                     assert not engine_disposed
                     assert owner_calls == 1
+                    assert not owner_cancelled.is_set(), (
+                        "caller cancellation must not cancel the owned outcome drain"
+                    )
                     assert not reconciliation_submitted.is_set()
                     release_owner.set()
                 else:
