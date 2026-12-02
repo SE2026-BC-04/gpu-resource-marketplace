@@ -47,9 +47,12 @@ def validate_deployment_env_file_scope(path: Path) -> None:
         raise ValueError("deployment Compose env-file scope cannot be parsed") from None
     services = config.get("services") if isinstance(config, dict) else None
     if not isinstance(services, dict):
-        raise ValueError("deployment Compose env-file scope is missing")
+        raise TypeError("deployment Compose env-file scope is missing")
     for service, variable in _SCOPED_ENV_FILES.items():
-        env_files = (services.get(service) or {}).get("env_file")
+        service_config = services.get(service)
+        if not isinstance(service_config, dict):
+            raise ValueError(f"{service} service configuration is missing")
+        env_files = service_config.get("env_file")
         expected_prefix = f"${{{variable}:?"
         if (not isinstance(env_files, list) or len(env_files) != 1
                 or not isinstance(env_files[0], str)

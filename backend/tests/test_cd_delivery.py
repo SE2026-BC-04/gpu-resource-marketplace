@@ -12,8 +12,8 @@ from typing import Self
 import pytest
 
 from tools.cd.compose_contract import (
-    validate_effective_compose,
     validate_deployment_env_file_scope,
+    validate_effective_compose,
     validate_public_api_origin,
 )
 from tools.cd.deploy_controller import (

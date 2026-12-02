@@ -26,8 +26,8 @@ except ImportError:  # pragma: no cover - deployment is Linux-only, test helpers
     import msvcrt
 
 from tools.cd.compose_contract import (
-    validate_effective_compose,
     validate_deployment_env_file_scope,
+    validate_effective_compose,
     validate_public_api_origin,
 )
 
@@ -753,7 +753,7 @@ class DockerComposeOperations:
         _verify_release_order(self.inputs.compose_root, previous, release)
         try:
             validate_deployment_env_file_scope(self.inputs.compose_root / "compose.deploy.yaml")
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             raise DeploymentBlocked(str(exc)) from None
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{2,62}", self.inputs.project_name):
             raise DeploymentBlocked("Compose project identity is invalid")

@@ -10,8 +10,8 @@ import tempfile
 from pathlib import Path
 
 from tools.cd.compose_contract import (
-    validate_effective_compose,
     validate_deployment_env_file_scope,
+    validate_effective_compose,
     validate_public_api_origin,
 )
 
@@ -30,7 +30,7 @@ def validate_with_compose(root: Path, docker: str = "docker") -> None:
     origin = "https://market.example"
     try:
         validate_deployment_env_file_scope(root / "compose.deploy.yaml")
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         raise _ComposeContractMismatch(str(exc)) from None
     refs = {
         "frontend": "ghcr.io/se2026-bc-04/gpu-resource-marketplace-frontend@sha256:" + "a" * 64,
