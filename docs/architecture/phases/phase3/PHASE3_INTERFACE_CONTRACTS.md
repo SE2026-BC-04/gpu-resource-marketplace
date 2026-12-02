@@ -165,12 +165,24 @@ Preserve existing error envelope {"error":{"code","message","request_id"}} and s
 | 201 | newly committed resource, with Location where contract requires |
 | 202 | accepted durable asynchronous intent/action, not created Job or confirmed transfer |
 | 400 | malformed framing/JSON/depth/unknown fields per accepted endpoint contract |
-| 422 | typed validation per accepted endpoint contract |
+| 422 | typed validation per accepted endpoint contract; approved internal dispatch oversized-stream exception: VALIDATION_ERROR |
 | 401/403/404 | authentication/role/visibility per existing contract, no resource existence leak |
 | 409 | incompatible reuse, state/version conflict, invalid eligibility per reviewed mapping |
-| 413 | PAYLOAD_TOO_LARGE for exceeded accepted endpoint-specific raw-body/stream limit; preserve auth-before-body and existing precedence |
+| 413 | PAYLOAD_TOO_LARGE only where the accepted endpoint contract specifies it (e.g. Login and Listings POST/PATCH). Internal dispatch oversized body is explicitly 422 VALIDATION_ERROR; Logout nonempty body is 400. See endpoint precedence below. |
 | 429 | bounded rate limit/faucet policy when approved |
 | 503 | unsafe/unavailable dependency, no false success or unspecified commit claim |
+
+### Existing endpoint exceptions (FPR-D01 A; preservation, not a new API contract)
+The common error table is subordinate to the accepted endpoint-specific contract. [API Contract at reviewed main](https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/1558f9f968e54d39b43ef064dbece1f0bdc66466/docs/design/api-contract.md) §§13.1, 14.5, 14.6; [TV1 dispatch exception decision, 2026-11-27](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/58#issuecomment-7220270229).
+
+| Existing endpoint | Required precedence and oversized/nonempty-body oracle |
+|---|---|
+| Public login | Accepted JSON/framing/stream rules; raw body above 16,384 bytes -> 413 PAYLOAD_TOO_LARGE before account read; malformed JSON/framing/depth -> 400; typed validation -> 422 per existing rules. |
+| Listings POST/PATCH | Auth -> WORKER role -> body checks -> Listing UoW/SQL/mutation. Invalid token 401 / wrong role 403 even for malformed/oversized body; declared or actual raw body above 16,384 bytes -> 413 PAYLOAD_TOO_LARGE for authorized Worker. |
+| POST /internal/v1/executions | MANAGER_DISPATCH_TOKEN authentication before body read; configured streaming limit exceeded -> 422 VALIDATION_ERROR (not 413), before attempt admission, no raw-body echo. Preserve existing bounded stream/framing/auth validation. Do not retry the same immutable oversized Outbox payload unchanged after this 422; preserve existing non-retry/error/recovery and deadline contract, never silently modify payload or allocate again. |
+| Logout | Any nonempty body or nonzero declared Content-Length -> 400 INVALID_JSON before authentication/account read per existing Auth contract; empty-body handling unchanged. |
+
+No universal authentication-before-body rule or universal 413 rule is introduced. Preserve the exact current per-endpoint precedence, limit inclusivity, safe envelope, zero forbidden side effects and existing internal callback contract. New v2 mappings remain specialist review items.
 
 Scope idempotency by authenticated principal + operation + request key; compare normalized payload fingerprint (not part of uniqueness allowing changed-payload reuse); same key/same payload returns durable outcome, changed conflicts. Distinguish request correlation, intent/escrow ID, action ID, lease generation, nonce and tx hash/log event; tx hash can change under replacement, never business identity. Legacy baseline retains submit key while Job retained only; funded escrow/action consumption and minimum mapping must prevent reused escrow or financial command after detail purge; contract uniqueness/terminal guards and D15 reviewed policy, no indefinite generic request tombstones inferred. Auth on every replay. For purged history return safe retained/expired outcome per future API, never create new Job from consumed escrow. DB and chain transport at-least-once delivery handled by idempotent effect, no exactly-once delivery guarantee.
 
@@ -251,8 +263,11 @@ TV1 explicitly accepted Acceptance Criteria v0.2 and AC-ADD-01 controlled task g
 IF12 exact runtime config/role/health/digest/manifest with six shared-backend processes, explicit G4/G5/G6 and no unsafe activation; IF03/05/11 chain deployment identity/roles/canonical nonce reconciliation; IF09 private actual browser transfer and restore consistency; IF01/02/04/06/07/08/10 exact accepted contracts and D15 required. No new interface IDs or actual ACKs. Versioned environment-specific approved target manifest separate from RC artifact; no placeholder live preflight.
 
 ## FPC-P1-02/07 — preserve endpoint-specific contract
-Internal V1 callback separate service auth before body processing per accepted contract. Simulator replays original bytes/ID; API restricted D-01 Option C probe compares SHA-256 and trusted Job/Attempt binding; 202 STORED/DUPLICATE and 409 RESULT_ID_COLLISION unchanged. No raw-evidence/oracle read expansion. Common 413 mapping does not impose universal limit; preserve endpoint-specific raw/stream limits and 400/422/401/403 precedence. Exact v2 enums/DTOs and endpoint precedence remain specialist contracts.
+Internal V1 callback separate service auth before body processing per accepted contract. Simulator replays original bytes/ID; API restricted D-01 Option C probe compares SHA-256 and trusted Job/Attempt binding; 202 STORED/DUPLICATE and 409 RESULT_ID_COLLISION unchanged. No raw-evidence/oracle read expansion. Common mapping does not impose a universal limit, 413, or auth-before-body order; preserve the explicit endpoint table in §6, including dispatch 422 and Logout 400 before auth. Exact v2 enums/DTOs and endpoint precedence remain specialist contracts.
 
 ## Current package review status
 TV1 explicitly accepted Release Readiness v0.2 at PR #95 @ `90bfee86459ffe28bec76dad821c59800074e448` and selected FPC-D01..06 Option A on 2026-12-02 (Asia/Bangkok), without additional requirements. This authorizes proposal-only remediation and an 80-delivery-PR planning reference, not acceptance of the resulting exact diff, stakeholder acceptance, independent review, actual source/consumer ACK, code, runtime, registry/deployment activation or merge. All 15 original pinned document reviews are recorded; subsequent alignment diff remains subject to TV1 re-review. Current package: DESIGN_REVIEW_ONLY / CODE_HOLD / DO_NOT_MERGE.
 Canonical current ledger: [File15](PHASE3_RELEASE_READINESS.md).
+
+## FPR contract clarification record
+TV1 explicitly selected FPR-D01..04 Option A at PR #95 @ `ce2d292ce2745e6ad4228d9cf95b060c68fda7ab` on 2026-12-02 (Asia/Bangkok), without additional requirements: preserve endpoint-specific existing contracts; record exact publication provenance and complete inter-phase ACK template/PR description; record the separate main dependency security blocker and proposed remediation scope only; preserve publication governance and the 86-task canonical DAG/80-PR planning reference. This authorizes this bounded docs-only revision and PR description update, not acceptance of the resulting exact diff, independent stakeholder/owner acceptance, human review, actual ACK, code, merge, runtime, registry or deployment activation.

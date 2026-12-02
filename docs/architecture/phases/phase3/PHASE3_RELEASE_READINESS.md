@@ -289,13 +289,13 @@ Read-only observation 2026-12-02: PR #95 author thangSy221105, branch docs/phase
 
 | Check | Evidence/closure | State at preparation |
 |---|---|---|
-| PUB-01 | 15 original pinned accepted texts incl File15 v0.2 at 90bfee86; FPC-D01..06 A recorded; review resulting alignment diff | 15/15 HISTORICAL; CURRENT DIFF PENDING |
-| PUB-02 | final consistency review all 15 paths, decisions/historical exact acceptance, 30/37/12/18/86/300 counts, grouping/gates, phase boundaries, link/lock/retention contradictions and current scope | FPC REMEDIATION; exact-revision re-review PENDING |
-| PUB-03 | verify current actual main/head/base/tree, approved merge/trial strategy, no unrelated code/normative diff; reconcile behind without unauthorized rebase/merge | main delta reviewed at 8bb64a23; trial merge/CI proof PENDING |
+| PUB-01 | 15 original pinned accepted texts incl File15 v0.2 at 90bfee86; FPC-D01..06 and FPR-D01..04 A recorded; review resulting exact diff | 15/15 HISTORICAL; CURRENT FPR DIFF PENDING |
+| PUB-02 | final consistency review all 15 paths, decisions/historical exact acceptance, 30/37/12/18/86/300 counts, grouping/gates, phase boundaries, links and contradictions | FPR remediation recorded; exact-revision verification/TV1 re-review PENDING |
+| PUB-03 | verify actual main/head/event base/trial merge parents/tree, approved merge strategy, no unrelated code/normative diff | historical technical PASS at ce2d292c + 8bb64a23; main moved to 1558f9f9 (#66); new revision/trial and affected-owner compatibility evidence PENDING |
 | PUB-04 | active contribution/change-control/ruleset and L3 classification, actual independent stakeholder/owner acceptance for publication scope | PENDING; branch-protection API inaccessible (403), policy header ambiguous |
 | PUB-05 | applicable source/actual affected consumer ACKs for proposal publication with exact revision/actions; no invented final ABI/DDL/SQL ACK | PENDING |
 | PUB-06 | two eligible independent L3 human reviews on current diff, findings resolved, no self/coauthor approval; prefer formal GitHub Approve | PENDING |
-| PUB-07 | applicable required technical CI for exact reviewed current HEAD and compatible current-main merge tree; no stale or skipped mandatory proof | PENDING FPC revision; historical 90bfee86 run not reusable |
+| PUB-07 | required technical CI on exact reviewed HEAD and compatible current-main trial merge tree; no stale or skipped mandatory proof | BLOCKED: ws advisory, ce2d292c CI and observed main CI failed; new revision evidence required |
 | PUB-08 | only after review preparation separately authorized, readiness status/ruleset verified and explicit TV1 merge decision | HOLD |
 | PUB-09 | eligible non-author maintainer executes permitted merge and verifies exact main merge SHA/tree + post-merge CI, not normative activation | HOLD |
 Do not merge #95 merely because TV1 reviewed File15. Draft docs initial review is not L3 stakeholder acceptance or independent review. If active policy requires stakeholder/ACK for proposal publication, obtain them before merge; RR-D12 selects actual publication-scope L3 acceptance and applicable ACKs, not final specialist implementation contracts. Verify active rules (v1.1 headers proposed on inspected governance sources) and branch protection; no self-approve/self-merge. If policy requires final contract acceptance before publication, HOLD and resolve policy/ordering explicitly rather than bypass by labeling docs L0. No member stacked design branch before publication. After separately approved publication, merge commits only accepted proposal, not normative sync/code or registry/runtime permission. G1 final specialist/stakeholder contract and G2 actual final ACK/human review still required. Current PUB HOLD.
@@ -421,7 +421,7 @@ DESIGN_RESPONSE records proposal remediation, not implementation closure or inde
 | FPC-P1-04 | File10/13 D04A isolated only, A04B recovery/fence before actual readiness; DAG unchanged | TV1/4/2 contract G3/G4 |
 | FPC-P1-05 | File08/10 scoped Listing SKIP LOCKED normative delta; strict FIFO/no bypass | TV2/4 exact SQL/global lock graph G3 |
 | FPC-P1-06 | File04/08/14 detected_at +1h warning/+24h critical if unresolved | TV2/1 actual clock/oracle |
-| FPC-P1-07 | File06 endpoint-specific 413 and preserved error/auth precedence | TV2/3/5 exact mappings/limits |
+| FPC-P1-07 | File06/11/14 preserve endpoint-specific 413, internal dispatch oversized 422, Logout 400 and exact auth/body precedence (FPR-D01) | TV2/3/5 actual regression and v2 specialist mappings |
 | FPC-P1-08 | File07/15 exact RC promotion/retry after originating workflow, no rebuild/new source commit | TV1 A07B mechanism/permissions/tests |
 | FPC-P1-09 | File07/13/14/15 A07B tested mechanisms, A07C rehearsal, A07D assemble only | TV1 exact artifacts/reruns |
 | FPC-P1-10 | File04/10/14 separate Listing creation/display, usable quote, BOUND admission, allocation | TV4/5/2 actual guards |
@@ -430,7 +430,7 @@ DESIGN_RESPONSE records proposal remediation, not implementation closure or inde
 | FPC-P2-02 | Remove duplicated default/grouping prose | current diff review |
 | FPC-P2-03 | Historical/current ledger separation | no new approval inferred |
 | FPC-P2-04 | PERF-736-FUNDED-V1 candidate name | TV1/all approved ADR amendment |
-| FPC-P2-05 | Exact revision publication ACK template below | actual owner/consumer ACK |
+| FPC-P2-05 | Expanded exact-revision dual ACK template below (FPR-D02) | actual named and dated source/each consumer ACK with evidence |
 | FPC-P2-06 | Protected main observed; header ambiguous; formal independent reviews pending policy/ruleset verification | eligible maintainer before PUB-04/08 |
 
 ### Current-main reconciliation (read-only)
@@ -448,7 +448,7 @@ Pinned proposal baseline remains ebf5b472e08d8c03705083f97d6c8254d813d95c / ef04
 | ADR-004/005 | preserve V1/transport/deadline/retry; extensions not raw callback privilege expansion | TV3/5/1 |
 | Phase 2A P2A-DEC-04 | EVM integration timing Phase4 -> Phase3, preserve execution | TV1 |
 | Database Design | scoped D-01 probe/oracle; schema/grants/locks; strict FIFO Listing/head SKIP LOCKED restriction, retain permitted Outbox; migration/retention | TV2/4 |
-| API Contract | v2 Intent, wallet, 413/auth/error precedence, storage/dispute/cutover | TV2–TV5 |
+| API Contract | v2 Intent, wallet, storage/dispute/cutover; preserve accepted endpoint-specific body/auth/error order (Login/Listings 413, internal dispatch 422 VALIDATION_ERROR, Logout 400 before auth); existing exceptions are preservation, not a new normative delta | TV2–TV5 |
 | Module Design | ports, ownership/capabilities and independent lifecycle | TV1/all |
 | Test Design | 67 requirements, 86 task IDs, exact oracles and mandatory acceptance | TV1/all |
 | DEVOPS-05 | 11/10 topology, three app images, exact RC promotion/retry after workflow; A07B mechanisms, A07C rehearsal, A07D assemble | TV1 |
@@ -475,25 +475,88 @@ A07B defines and tests a separately authorized promotion/retry entrypoint bindin
 
 ### Publication ACK template (blank, not actual approval)
 ```text
-ACK_TYPE: PROPOSAL_PUBLICATION / ACK_COMPATIBLE or BLOCKED
+ACK_TYPE: PROPOSAL_PUBLICATION
 PR: #95
+IMPACT_RECORD_ID: <XPH-task-sequence>
+SOURCE_PHASE / SOURCE_OWNER: <phase, human login>
+CONSUMER_PHASE / CONSUMER_OWNER: <one per actual affected consumer>
 REVIEWED_HEAD: <full SHA>
-REVIEWED_MAIN: <full SHA/tree>
-SOURCES / CONSUMER_PATHS: <exact paths and contract versions>
-OWNER / REVIEWER: <eligible human login>
-SCOPE: proposal only, no code/runtime/normative activation/deployment
-OPEN_ACTIONS / GATES: <owner, evidence, checkpoint>
-FINDINGS: <resolved or blocking with rationale>
+REVIEWED_MAIN_SHA / TREE: <full SHA/tree>
+REVIEWED_TRIAL_MERGE_SHA / TREE: <full SHA/tree if applicable>
+CHANGED_PATHS / SOURCE_CONTRACT_VERSION: <old -> new; exact paths/revisions>
+CHANGED_CONTRACT_OR_ASSUMPTION: <before -> after>
+IMPACT_CLASS: NO_IMPACT | POTENTIAL_IMPACT | CONFIRMED_IMPACT
+AFFECTED_PHASES / CONTRACTS / REQUIREMENTS / ADR / API / DB / TEST_IDS: <list>
+IMPACT_RATIONALE: <compatibility, migration, schema/API/permissions/UI/test/CI/timeline>
+VERIFICATION: <command, test IDs, PASS/FAIL/BLOCKED/NOT_RUN, evidence link>
+SOURCE_ACKNOWLEDGEMENT: <human login, decision, date UTC, evidence link>
+CONSUMER_ACKNOWLEDGEMENT: <human login, ACK_COMPATIBLE |
+  ACK_WITH_ACTIONS | REJECTED/BLOCKED, date UTC, evidence link>
+OPEN_ACTIONS: <action, responsible human, due date/checkpoint, closure evidence>
+CLOSURE_GATE: <publication or later specialist gate; verified transition if accepted>
+LEADER_COORDINATION: <human login, date, linked decision>
+LINKED_CHANGE_CONTROL: <L3 CR, PR, decision>
+GATE_STATUS: AWAITING_CROSS_PHASE_ACK | BLOCKED_INTERPHASE | CLOSED
+REVIEWED_AT_UTC: <timestamp>
+EVIDENCE_LINK: <actual PR comment/review/record>
+SCOPE: proposal publication only; no code/runtime/normative activation/deployment
 ```
-Actual affected consumer/source ACKs and independent L3 stakeholder acceptance required; no fabricated ACK. Two eligible independent formal human L3 reviews of current exact diff under conservative publication plan until active policy confirmed; no self/coauthor approval. Protected main observed, exact enforcement and v1.1 policy header ambiguity require eligible maintainer verification. No governance source changes.
+Actual source and every affected consumer owner must separately acknowledge the exact diff with named human, date and evidence link under [Inter-phase Change Control](../../../development/interphase-change-control.md) §3–4. ACK_WITH_ACTIONS does not clear a publication-blocking action unless closed or a verified transition is separately accepted; REJECTED/BLOCKED retains HOLD. Later specialist obligations must have owner and closure gate. Independent L3 stakeholder acceptance required; no fabricated ACK. Two eligible independent formal human L3 reviews of current exact diff under conservative publication plan until active policy confirmed; no self/coauthor approval. Protected main observed, exact enforcement and v1.1 policy header ambiguity require eligible maintainer verification. No governance source changes.
 
 ### Current gates
-PUB-01: 15/15 original pinned texts accepted; current FPC diff TV1 review pending.
-PUB-02: 17 design responses recorded; current revision verification/re-review pending.
-PUB-03: main delta reviewed, actual current main/head/base/trial merge tree and CI evidence pending.
+PUB-01: 15/15 original pinned texts accepted; TV1 FPR-D01..04 A at ce2d292c; resulting exact FPR diff acceptance pending.
+PUB-02: 17 design responses re-reviewed (14 PASS, 2 PARTIAL, 1 PENDING governance at ce2d292c); bounded FPR remediation recorded; exact resulting revision review pending.
+PUB-03: historical technical compatibility verified for ce2d292c + 8bb64a23. New main 1558f9f9 and resulting FPR HEAD require refreshed trial and source/consumer compatibility checks; active merge strategy pending.
 PUB-04: active policy/ruleset and independent stakeholder L3 acceptance pending.
 PUB-05: affected source/consumer publication ACKs pending.
 PUB-06: two eligible independent human L3 reviews pending.
-PUB-07: exact new revision required technical CI and compatible merge-tree proof pending.
+PUB-07: BLOCKED by observed ws vulnerability and failed required gate; new revision exact CI/trial evidence pending; no stale PASS or gate bypass.
 PUB-08/09 HOLD: separate TV1 merge decision and eligible independent merge/main verification only after gates.
 G1/G2/G3/G4/G5/G6 and registry/deployment activation remain HOLD as applicable. All new Phase3 application/acceptance tests NOT_RUN. No code, merge, runtime, registry or deployment permission.
+
+## Final Package Re-review remediation and publication evidence (FPR)
+TV1 explicitly selected FPR-D01..04 Option A at PR #95 @ `ce2d292ce2745e6ad4228d9cf95b060c68fda7ab` on 2026-12-02 (Asia/Bangkok), without additional requirements: preserve endpoint-specific existing contracts; record exact publication provenance and complete inter-phase ACK template/PR description; record the separate main dependency security blocker and proposed remediation scope only; preserve publication governance and the 86-task canonical DAG/80-PR planning reference. This authorizes this bounded docs-only revision and PR description update, not acceptance of the resulting exact diff, independent stakeholder/owner acceptance, human review, actual ACK, code, merge, runtime, registry or deployment activation.
+
+At ce2d292c the independent automated structural re-check confirmed 15 proposal paths, 30 FR/37 NFR, 18 P3 decisions, 12 interfaces, 30 packages, 86 logical task rows, 225 canonical edges/17 layers, 300 acceptance links, 24 system and 30 specialist acceptance groups, no unknown/cyclic dependencies, and 288 relative link targets in the tested trial tree. The 80-PR reference contracted to 80 nodes/216 edges/15 layers, no cycles. These were design-structure checks, not application tests or independent human approvals.
+
+| Re-review finding | Authorized FPR design response | Closure |
+|---|---|---|
+| FPR-P1-01 / FPC-P1-07 | File06/11/14 explicit endpoint precedence and preserved dispatch 422; normative delta notes existing contract | resulting diff review; actual tests NOT_RUN |
+| FPR-P1-02 | Distinguish event-base metadata, baseline and actual trial parents/tree below | revalidate exact current revision and main; workflow changes require separate authorization |
+| FPR-P2-01 / FPC-P2-05 | Complete blank dual ACK template, owner/date/evidence and actions | actual ACKs pending |
+| FPR-P2-02 | Current PR description and task terminology, preserve historical decisions | metadata updated separately after commit; resulting exact diff pending |
+| FPC-P2-06 | Active governance/ruleset still unverified; conservative independent formal review plan | eligible maintainer verification before PUB-04/08 |
+
+### Pinned historical trial-merge provenance (not reusable current evidence)
+| Identity | Verified value |
+|---|---|
+| Original design baseline / merge base | ebf5b472e08d8c03705083f97d6c8254d813d95c |
+| PR event base metadata from historical CI | ebf5b472e08d8c03705083f97d6c8254d813d95c |
+| Reviewed source HEAD / tree | ce2d292ce2745e6ad4228d9cf95b060c68fda7ab / a3bba63b8c9d61bda82c0f3a040c869dc9092de7 |
+| Actual main / first parent | 8bb64a23a8cbc5a9dd26d3d4c75d9c28a7e64db5 |
+| Actual main tree | 5b6b2da9e5eadff54c8402c43293abf5e970e00c |
+| Trial merge second parent | ce2d292ce2745e6ad4228d9cf95b060c68fda7ab |
+| Tested merge commit / tree | 4cb38ffec3ee5f837afa185ed557a6938066b5b2 / 6d2c77941e2fd532d548a721044cfb5bfc64ec91 |
+| Exact CI source verification | [run 46792868066, validate job](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/46792868066/job/143159459905) logs checkout/tested_commit/tree matched above |
+| Blob comparison | 330 current-main file entries -> 345 trial entries; exact 15 proposal blobs; zero unrelated changes |
+
+PR event metadata base differed from actual merge first parent. The actual tested tree was correct for that historical pair. Do not interpret the metadata field as proof of current main, nor claim current technical PASS from historical verification. Re-read actual merge parents/tree and exact CI provenance after every HEAD/base change. No workflow change, rebase or merge is authorized here.
+
+### Main moved after re-review
+Observed main `1558f9f968e54d39b43ef064dbece1f0bdc66466` / tree `336a3680fc3ae67e24b99231019c93727fe7dc04`. [PR #66](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/66) landed Phase2B D-20 / B-IF-07A design addendum after the previous snapshot, with six changed paths under tv2-p2b-precode (OPEN_DECISION_REGISTER, P2B_TEST_MATRIX, P2B_UOW_INTERFACES, PHASE2_ROLE_GRANTS, PHASE2_SCHEMA_MATRIX, RUNTIME_BUDGET). No application code/DDL/grant change in that delta. [Pinned interface source](https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/1558f9f968e54d39b43ef064dbece1f0bdc66466/docs/development/handoffs/phase2/tv2-p2b-precode/P2B_UOW_INTERFACES.md) includes bounded cross-Job discovery, independent deadline pass and supervised outstanding-operation ownership, typed CommitOutcomeUnknown for reject/finalize/fallback, kind-specific read-only coherent reconciliation and fresh-evidence re-drive, no ordinary re-drive of SettlementUnknown, process-local identity fence distinct from resource release, and signed-carrier/restart implementation gates. D-20 remains subject to scoped owner ACKs, actual implementation/parameter/test closure. TV1/TV2/TV3/TV4/TV5 to reconcile exact accepted Phase2 dependencies in applicable specialist design and before G3/G4; preserve no broad oracle access, independent finalization and locked durable guards; no new grants, schema, task edges or presumed implementation closure. Record this as source reconciliation, not a new Phase3 architecture decision. No proposal path overlap observed in main delta. New trial-tree proof pending after FPR commit.
+
+### PUB-07 security blocker (separate main PR proposal only)
+Observed failed runs [PR #95 at ce2d292c, 46792868066](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/46792868066) and [main 1558f9f9, 46793979740](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/46793979740), both completed FAILURE. Each had six success jobs, Frontend and Required technical quality gate FAILURE, main archive retention SKIPPED. Frontend npm audit --package-lock-only reports HIGH [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr), affected ws 8.0.0–8.22.2 per actual audit log. [Pinned main lockfile](https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/1558f9f968e54d39b43ef064dbece1f0bdc66466/frontend/package-lock.json): node_modules/ws 8.22.0, dev:true, pulled by jsdom 27.4.0 (range ^8.18.3); unchanged by proposal. Frontend audit exits 1; tests/typecheck/build do not run, required frontend-vitest.xml absent, upload failure is downstream symptom. Do not mark test PASS or treat a rerun as a fix. No claim of production exploitability from dev dependency evidence.
+
+Proposed separate bounded security maintenance PR from then-current main, coordinated by TV1 and affected Frontend owner(s); not created or authorized in FPR-D03. Scope: reproduce audit, confirm upstream advisory/fixed compatible version and dependency provenance, apply smallest reviewed lockfile update (package manifest only if demonstrably necessary and approved), review all transitive changes, preserve runtime/API behavior. No npm audit fix --force, unrelated upgrades, forced overrides without review, audit suppression, workflow bypass or relaxed artifact requirement. Use the actual frontend CI commands: npm ci; npm audit --package-lock-only; npm test -- --reporter=junit --outputFile=artifacts/frontend-vitest.xml (create artifacts directory); npm run typecheck; npm run build; verify real JUnit, full required technical quality gate and applicable regression tests on exact security PR/main tree. Classify actual diff under existing rules and independently review; separate TV1 authorization and non-author merge required. Then refresh PR #95 trial merge and exact current CI against fixed accepted main. No dependency or workflow changed here; no security PR opened, no code authorization. PUB-07 stays BLOCKED until verified evidence, not merely a dependency version proposal.
+
+### Current authoritative FPR gate status
+PUB-01: 15/15 pinned original approvals; FPR directions approved at ce2d292c, resulting exact revision acceptance pending.
+PUB-02: FPR design responses recorded; current diff/structural review pending; no independent human acceptance implied.
+PUB-03: historical technical PASS, refresh main/HEAD/trial parents/tree and exact source compatibility incl #66; active merge strategy still pending.
+PUB-04: active policy/ruleset details previously inaccessible (403); independent L3 stakeholder acceptance pending.
+PUB-05: actual dual source/consumer publication ACKs pending; blank template not approval.
+PUB-06: two eligible independent formal human reviews of current diff pending; no self/coauthor review.
+PUB-07: BLOCKED by ws advisory on both historical proposal and observed main; exact current revision CI required.
+PUB-08/09: HOLD, explicit separate merge decision and eligible non-author merge only after all applicable gates.
+G1/G2/G3/G4/G5/G6 and registry/deployment remain HOLD as applicable. All new Phase3 application tests NOT_RUN. No code, merge, registry, runtime or deployment activation.
