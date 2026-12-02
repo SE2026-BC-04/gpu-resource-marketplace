@@ -117,9 +117,6 @@ def validate_with_compose(root: Path, docker: str = "docker") -> None:
             for service in ("frontend", "api", "manager", "simulator", "postgres"):
                 if not config["services"][service].get("deploy", {}).get("resources", {}).get("limits"):
                     raise ValueError(f"{service} has no explicitly configured measured resource limits")
-            api_env = config["services"]["api"].get("environment") or {}
-            if any("SECRET" in key or "DATABASE_URL" in key for key in api_env):
-                raise ValueError("API secrets or DSN bypass the scoped environment file")
             if config["services"]["postgres"].get("ports"):
                 raise ValueError("PostgreSQL host port is present in the effective configuration")
         except ValueError as exc:

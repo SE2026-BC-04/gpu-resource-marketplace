@@ -129,6 +129,29 @@ def test_effective_compose_rejects_semantically_different_resource_limits() -> N
         )
 
 
+@pytest.mark.parametrize(
+    ("service", "environment"),
+    [
+        ("api", {"GPU_MARKETPLACE_JWT_SECRET": "must-come-from-protected-file"}),
+        ("manager", {"GPU_MARKETPLACE_DATABASE_URL": "must-come-from-protected-file"}),
+        ("postgres", {"POSTGRES_PASSWORD": "must-come-from-protected-file"}),
+    ],
+)
+def test_effective_compose_rejects_protected_environment_bypass(
+    service: str, environment: dict[str, str],
+) -> None:
+    config = _compose_config()
+    config["services"][service]["environment"] = environment
+
+    with pytest.raises(ValueError, match=f"{service} must use only its protected environment file"):
+        validate_effective_compose(
+            config, backend_ref="ghcr.io/org/backend@sha256:" + "b" * 64,
+            frontend_ref="ghcr.io/org/frontend@sha256:" + "a" * 64,
+            simulator_ref="ghcr.io/org/simulator@sha256:" + "c" * 64,
+            volume_name="stable-data", public_api_origin="https://market.example",
+        )
+
+
 def test_deployment_compose_validation_preserves_scoped_env_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

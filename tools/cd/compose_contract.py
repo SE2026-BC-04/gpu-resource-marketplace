@@ -174,6 +174,9 @@ def validate_effective_compose(config: dict, *, backend_ref: str, frontend_ref: 
             raise ValueError(f"{name} log settings do not match the approved host policy")
     if services["api"].get("image") != services["manager"].get("image"):
         raise ValueError("API and Manager must use the same Backend digest")
+    for name in ("api", "manager", "postgres"):
+        if services[name].get("environment"):
+            raise ValueError(f"{name} must use only its protected environment file")
     if services["postgres"].get("ports"):
         raise ValueError("PostgreSQL must not publish a host port in deployment Compose")
     networks = services["simulator"].get("networks") or {}
