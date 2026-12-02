@@ -349,6 +349,29 @@ not GitHub Actions or owner acceptance. The changes remain Stage A/test-injected
 only. PR #73 must remain OPEN/Draft/HOLD pending exact-HEAD TV1/TV3/TV4 review,
 fresh CI-only authorization and applicable independent L2 approvals.
 
+## PR #60 accepted-main reconciliation — 2026-12-03
+
+`DEC-P2E-POST60-CODE-01` authorizes an ordinary merge of accepted main into
+this existing Stage A branch. Main contains the accepted #59/#60 callback,
+receipt-parser, Attempt Cache, and dispatch implementations. Shared files are
+resolved from accepted main; this branch must not reintroduce those components.
+The exact merge SHA, tree, final test results, and CI links are to be recorded
+after the reconciliation commit and exact-HEAD workflow complete.
+
+### Cross-review finding disposition
+
+| Finding | Disposition | Evidence / boundary |
+|---|---|---|
+| P2-02 — producer Future succeeds without a retained receipt | `REMEDIATED — LOCAL TEST EVIDENCE PENDING FULL SUITE` | Stage A now checks the exact FINISHED receipt before callback scheduling. Its registration retains a receipt-confirmation event so a later TTL eviction cannot erase completion evidence. A successful Future without that evidence logs an invariant error and retains the Attempt owner and capacity; it does not fabricate a receipt, retry, or rerun. The focused regression is `test_option_a_success_without_retained_receipt_keeps_owner_and_capacity`. |
+| P3-01 — diagnostic identity maps retain completed entries | `CLASSIFIED — TEST-ONLY INSTANCE LIFETIME; PRODUCTION REUSE BLOCKED` | `_attempt_done`, `_lifecycles`, `_admissions`, and `_callback_results` belong to the explicitly injected `TestOnlyRuntimeComposition` instance. This task does not add lifecycle eviction or claim a bounded production retention policy. Any production reuse requires a separately reviewed bounded-retention/identity-lifetime design that preserves active Future ownership and same-ID fencing. |
+| P3-02 — non-finite shutdown timeout | `REMEDIATED — FOCUSED REGRESSION PASS` | Constructor now rejects NaN and either infinity as well as non-positive values; `test_shutdown_timeout_must_be_finite` covers all three values. |
+
+The deterministic focused run on the reconciled working tree reported **4
+passed, 33 deselected** for the P2-02 and P3-02 tests. Full Stage A, Simulator,
+race, lock, and exact-HEAD CI results remain pending until their recorded runs;
+historical counts above describe only the prior source/tree and are not evidence
+for the reconciled revision.
+
 ## Callback registration handle — authorized follow-up (supersedes prior proposal)
 
 **Status:** `DRAFT — LOCAL IMPLEMENTATION; NOT OWNER ACCEPTED`. This section

@@ -11,6 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
+import math
 from threading import BoundedSemaphore, Event, RLock, current_thread
 import time
 from typing import Callable, Protocol
@@ -39,7 +40,7 @@ from gpu_marketplace_simulator.callback_client import (
 )
 from gpu_marketplace_simulator.config import Settings
 from gpu_marketplace_simulator.deterministic import SimulationInput, simulate
-from gpu_marketplace_simulator.dispatch import DispatchRequest
+from gpu_marketplace_simulator.dispatch import AttemptAdmissionOutcome, DispatchRequest
 from gpu_marketplace_simulator.signed_v1 import (
     SignedResultV1Payload,
     SignerProvider,
@@ -56,6 +57,7 @@ class _ExecutionRegistration:
     attempt_id: str
     future: Future[object]
     lifecycle: ProducerLifecycle
+    receipt_retained: Event = field(default_factory=Event)
     done: Event = field(default_factory=Event)
     wake_worker: Event = field(default_factory=Event)
     execution_allowed: Event = field(default_factory=Event)
@@ -136,8 +138,12 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
             raise ValueError("worker_count must be a positive integer")
         if type(max_in_flight) is not int or max_in_flight < worker_count:
             raise ValueError("max_in_flight must be at least worker_count")
-        if type(shutdown_timeout_seconds) not in (int, float) or shutdown_timeout_seconds <= 0:
-            raise ValueError("shutdown_timeout_seconds must be positive")
+        if (
+            type(shutdown_timeout_seconds) not in (int, float)
+            or not math.isfinite(shutdown_timeout_seconds)
+            or shutdown_timeout_seconds <= 0
+        ):
+            raise ValueError("shutdown_timeout_seconds must be finite and positive")
 
         self._dispatch_token = dispatch_token
         self._callback_token = callback_token
@@ -397,6 +403,7 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
         wake_worker = Event()
         execution_allowed = Event()
         callback_wait_wake = Event()
+        receipt_retained = Event()
         with self._guard:
             # Linearize submit-and-track with _begin_shutdown: every accepted
             # producer is either in the shutdown snapshot or is rejected.
@@ -406,6 +413,7 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
                 future = self._executor.submit(
                     self._execute, dispatch, _admission, lifecycle,
                     wake_worker, execution_allowed, callback_wait_wake,
+                    receipt_retained,
                 )
             except BaseException as error:
                 self._capacity.release()
@@ -416,6 +424,7 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
                 attempt_id=dispatch.attempt_id,
                 future=future,
                 lifecycle=lifecycle,
+                receipt_retained=receipt_retained,
                 wake_worker=wake_worker,
                 execution_allowed=execution_allowed,
                 callback_wait_wake=callback_wait_wake,
@@ -472,6 +481,7 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
         wake_worker: Event,
         execution_allowed: Event,
         callback_wait_wake: Event,
+        receipt_retained: Event,
     ) -> object:
         if self._on_worker_waiting_gate is not None:
             self._on_worker_waiting_gate(dispatch)
@@ -516,7 +526,20 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
         parsed = envelope_from_json(raw_envelope)
         if parsed.envelope.payload != signed.payload:
             raise ValueError("canonical envelope payload differs from the signed payload")
-        lifecycle.complete(Receipt(result_id=result_id, raw_envelope=raw_envelope))
+        receipt = Receipt(result_id=result_id, raw_envelope=raw_envelope)
+        completion = lifecycle.complete(receipt)
+        if (
+            not isinstance(completion, AttemptAdmissionOutcome)
+            or completion.attempt_id != dispatch.attempt_id
+            or completion.state != "FINISHED"
+            or completion.producer_registered is not True
+            or completion.receipt != receipt
+        ):
+            # Never publish callback bytes unless this Attempt's cache owner
+            # confirms the exact receipt was retained as FINISHED.
+            logger.error("stage_a_receipt_completion_not_retained")
+            return None
+        receipt_retained.set()
 
         if self._before_callback_schedule is not None:
             self._before_callback_schedule(dispatch)
@@ -673,6 +696,35 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
         registration: _ExecutionRegistration,
         future: Future[object],
     ) -> None:
+        cancelled = future.cancelled()
+        failure: BaseException | None = None
+        if not cancelled:
+            try:
+                failure = future.exception()
+            except BaseException as error:
+                failure = error
+        successful_without_receipt = (
+            registration.accepted
+            and not cancelled
+            and failure is None
+            and not registration.receipt_retained.is_set()
+        )
+        if successful_without_receipt:
+            try:
+                registration.lifecycle.fail_after_start()
+            except Exception:
+                # A successful Future without receipt is an invariant breach;
+                # the adapter logs it, and this runtime keeps the owner fenced.
+                logger.debug("stage_a_failure_evidence_not_applicable")
+
+        if successful_without_receipt:
+            logger.error("stage_a_producer_succeeded_without_retained_receipt")
+            # Option A remains fail-closed: retain the bounded capacity permit
+            # and producer identity. Do not evict, retry, or fabricate a receipt.
+            with self._guard:
+                registration.done.set()
+            return
+
         with self._guard:
             if registration.future is future and not registration.capacity_released:
                 registration.capacity_released = True
@@ -681,7 +733,7 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
                 self._capacity.release()
             if self._futures.get(registration.attempt_id) is future:
                 self._futures.pop(registration.attempt_id, None)
-        if registration.accepted and (future.cancelled() or future.exception() is not None):
+        if registration.accepted and (cancelled or failure is not None):
             try:
                 registration.lifecycle.fail_after_start()
             except Exception:

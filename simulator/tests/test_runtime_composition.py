@@ -7,6 +7,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import math
 from threading import Event, Lock, Thread
 from typing import Iterator
 from uuid import UUID
@@ -314,6 +315,7 @@ def runtime_context(
     producer_concurrency_limit: int = 8,
     worker_count: int = 2,
     max_in_flight: int = 8,
+    shutdown_timeout_seconds: float = 0.2,
     callback_policy: CallbackRetryPolicy | None = None,
     before_callback_schedule=None,
     clock: datetime = START,
@@ -363,7 +365,7 @@ def runtime_context(
         producer_concurrency_limit=producer_concurrency_limit,
         worker_count=worker_count,
         max_in_flight=max_in_flight,
-        shutdown_timeout_seconds=0.2,
+        shutdown_timeout_seconds=shutdown_timeout_seconds,
     )
     client_type = ThreadedASGIClient if threaded_client else LocalASGIClient
     with client_type(composition.create_app(), composition) as client:
@@ -1664,3 +1666,52 @@ def test_20_canonical_signed_v1_bytes_verify_across_producer_cache_and_callback(
         )
         assert parsed.envelope.payload.key_id == str(KEY_ID)
         assert parsed.envelope.payload.attempt_id == ATTEMPT_ID
+
+
+def test_option_a_success_without_retained_receipt_keeps_owner_and_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gpu_marketplace_simulator.attempt_cache_adapter import ProducerLifecycle
+    from gpu_marketplace_simulator import runtime_composition as runtime_module
+
+    invariant_events: list[str] = []
+    original_error = runtime_module.logger.error
+
+    def capture_error(event: str, *args: object, **kwargs: object) -> None:
+        invariant_events.append(event)
+        original_error(event, *args, **kwargs)
+
+    monkeypatch.setattr(runtime_module.logger, "error", capture_error)
+    monkeypatch.setattr(ProducerLifecycle, "complete", lambda self, receipt: None)
+    with runtime_context(worker_count=1, max_in_flight=1) as (runtime, client, requests, signer):
+        dispatch = DispatchRequest.model_validate(valid_dispatch(), strict=True)
+        first = client.app.state.admission_port.admit(dispatch)
+        assert first.producer_registered is True
+        assert runtime.wait_for_attempt(ATTEMPT_ID, timeout=2)
+
+        cache = client.app.state.attempt_cache
+        retained = cache.snapshot(UUID(ATTEMPT_ID))
+        assert retained is not None
+        assert retained.state is AttemptState.IN_FLIGHT
+        assert retained.receipt is None
+        assert runtime.registration_count == 1
+        assert runtime.available_execution_capacity == 0
+        assert runtime.active_execution_count == 1
+        assert len(signer.calls) == 1
+        assert requests == []
+        assert "stage_a_producer_succeeded_without_retained_receipt" in invariant_events
+
+        # A duplicate may observe the retained registration but must not launch
+        # a replacement producer or fabricate/forward a receipt.
+        duplicate = client.app.state.admission_port.admit(dispatch)
+        assert duplicate.producer_registered is True
+        assert runtime.registration_count == 1
+        assert len(signer.calls) == 1
+        assert requests == []
+
+
+@pytest.mark.parametrize("timeout", [math.nan, math.inf, -math.inf])
+def test_shutdown_timeout_must_be_finite(timeout: float) -> None:
+    with pytest.raises(ValueError):
+        with runtime_context(shutdown_timeout_seconds=timeout):
+            pytest.fail("invalid timeout unexpectedly constructed a runtime")
