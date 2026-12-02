@@ -240,7 +240,7 @@ For each release:
 2. Verify a recent, readable, encrypted, off-host backup and that restore prerequisites are available. If backup evidence is missing or stale by the eventual approved numeric policy, stop before mutation. Encrypted off-host backups and a tested restore are approved policy; the numeric values are still pending.
 3. Check the new Alembic revision graph has one head; run migration compatibility tests against a restored copy and verify the current database revision/roles.
 4. Apply an expand/contract migration compatible with the currently running application first. Run Alembic once using the separate migration/owner identity, never as API/Manager and never automatically at API startup.
-5. Verify the migrated revision and runtime role access before changing application containers. Then update services with the manifest's digests and wait for the declared health/readiness checks.
+5. Verify the migrated revision and the approved DB host/port/database identity using separate API, Manager, and Migration identities before changing application containers. Then update services with the manifest's digests and wait for the declared health/readiness checks.
 6. While still holding the host lock, durably record before/after revision, release manifest, image digests, workflow/deployment run, health outcomes, activation state, and any recovery/rollback action without recording secrets or customer data. Release the lock only after this write is confirmed durable.
 
 Do not deploy a migration whose compatibility with the old or new application is unknown. Do not auto-run Alembic downgrade. Do not drop or recreate the persistent volume.
@@ -250,6 +250,8 @@ Do not deploy a migration whose compatibility with the old or new application is
 The database design's 23-day business-history retention and backup retention are distinct. Although the NFR records backups as outside the original MVP, TV1 has approved encrypted off-host backups and tested restoration as a deployment prerequisite. The decision does not set numeric backup retention/expiry, RPO/RTO, cadence, key custody, or restore-test interval; those remain deployment blockers until decided. Historical data in backups also needs an approved expiry policy.
 
 Before enabling deployment, implement the approved encrypted off-host backup policy with integrity checks, a restore runbook, and a successful restore drill to an isolated target. `pg_dump`/`pg_restore` can provide logical archive/restore, but they do not by themselves establish point-in-time recovery. Decide whether the required recovery objective needs WAL archiving/base backups or an approved managed PostgreSQL service. Set numeric RPO, RTO, cadence, expiry/retention, encryption-key custody/access, and restore-test frequency before deployment; this document invents no values.
+
+The deployment gate requires measured evidence tied to the approved database identity and exact backup: a finite RPO value, measurement timestamp and verifier, matching backup ID, and measurement freshness within the approved cadence. Restore evidence must bind that backup's SHA-256 and ID to an explicitly disposable target, use the approved restore verifier, include start/completion timestamps, report measured RTO equal to the rounded-up elapsed duration, and meet the approved RTO and restore-test age. The controller validates these assertions but does not fetch backup bytes or perform the restore itself.
 
 Never treat a named Docker volume snapshot as a tested backup without PostgreSQL-consistent capture and a restore test. Never let CI/cleanup remove production volumes or backups.
 
@@ -261,6 +263,8 @@ Never treat a named Docker volume snapshot as a tested backup without PostgreSQL
 - If schema compatibility is uncertain or data integrity is at risk: stop traffic/mutations as the approved runbook requires, preserve the volume and evidence, and require operator-led recovery. Do not automatically downgrade or restore over the live database.
 - Restore a backup only into an explicitly selected target after confirming the target identity and obtaining the approved incident authorization. Recovery may lose post-backup writes; that risk must be accepted against the approved RPO before restore.
 - Keep the current and previous known-good manifests/digests until the approved rollback window closes. Do not prune them while any environment points to them.
+
+The application rollback operation must target only `frontend`, `api`, `manager`, and `simulator` with Compose `--no-deps`; PostgreSQL is not a rollback target. Capture PostgreSQL container/image identity and stable volume identity immediately before and after the operation, and stop with `RECOVERY_REQUIRED` if any identity changes. Do not claim recovery until exact application image IDs, service health, current database revision, effective configuration identity, and applicable ingress checks pass. `ALREADY_CURRENT` must run the same live image, health, database-revision, and configuration checks; any drift blocks success.
 
 ## 7. Workflow job graph and permissions
 
@@ -362,6 +366,7 @@ The findings are resolved at the design level. Their implementation behaviors re
 14. Registry publication readiness is independent of host/deployment readiness. Pending provider/domain/authentication details, numeric backup objectives, maintenance policy, and measured host sizing do not block infrastructure-independent implementation and disposable tests, but do block live deployment.
 15. Record source/base/tested commit and tree, archive provenance/checksum, registry digest set, expected migration head, exact CI evidence, and failure/recovery outcomes. `NOT_RUN` is never `PASS`.
 16. Set `GPU_MARKETPLACE_PUBLIC_API_URL` to the HTTPS origin only (for example, `https://market.example`), with no `/api/v1` or other path. Existing Frontend clients append `/api/v1`; the HTTPS ingress routes `/api/` to API and forwards the complete path unchanged. Reject invalid deployment URL forms and preserve local Vite development configuration.
+17. Compose operations use an explicit operation-kind budget (`compose_read`, `compose_mutation`, or `recovery`); the subprocess environment cannot override release image digests or approved Compose interpolation. After update, recovery, and duplicate-release checks, inspect exact running container image IDs, service health, actual Alembic revision, effective deployment configuration identity, and API/Manager/Migration database identity without exposing credentials. PostgreSQL's container and named volume remain untouched by application recovery.
 
 ## 10. TV1 decision register and unresolved deployment inputs
 

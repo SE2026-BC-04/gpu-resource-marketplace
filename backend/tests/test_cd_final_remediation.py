@@ -162,8 +162,9 @@ def test_compose_operation_budget_is_selected_by_operation_kind(tmp_path: Path, 
     monkeypatch.setattr(operations, "_run_command", run)
     operations._compose("ps")
     operations.update({})
+    operations._compose("up", "--detach", "--no-deps", "frontend", operation="recovery")
 
-    assert calls == [("compose_read", 3), ("compose_mutation", 7)]
+    assert calls == [("compose_read", 3), ("compose_mutation", 7), ("recovery", 11)]
 
 
 def test_readiness_rejects_running_container_image_id_drift(
@@ -172,6 +173,9 @@ def test_readiness_rejects_running_container_image_id_drift(
     inputs = _deployment_inputs(tmp_path)
     operations = DockerComposeOperations(inputs)
     operations.operation_budgets = {"docker": 5, "compose_read": 5}
+    operations.release = {"images": [], "expected_alembic_head": "0006_phase2b_schema"}
+    operations.database_probe_release = operations.release
+    operations.postgres_identity = {"container_id": "postgres-container"}
     operations.runtime_image_ids = {
         "frontend": "sha256:" + "a" * 64,
         "api": "sha256:" + "b" * 64,
@@ -199,7 +203,80 @@ def test_readiness_rejects_running_container_image_id_drift(
         operations.readiness()
 
 
+def test_runtime_readiness_verifies_images_database_revision_and_config_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inputs = _deployment_inputs(tmp_path)
+    operations = DockerComposeOperations(inputs)
+    operations.release = {
+        "tested_commit_sha": "1" * 40,
+        "expected_alembic_head": "0006_phase2b_schema",
+        "deployment_config_identity": "sha256:" + "a" * 64,
+    }
+    operations.database_probe_release = operations.release
+    operations.database_target = {
+        "host": "postgres", "port": 5432,
+        "database_name": "gpu_marketplace", "migration_role": "gpm_db_migrator",
+    }
+    operations.postgres_identity = {"container_id": "postgres-container"}
+    operations.current_database_revision = "0006_phase2b_schema"
+    services = [
+        {"Service": name, "State": "running", "Health": "healthy", "ID": f"container-{name}"}
+        for name in ("frontend", "api", "manager", "simulator", "postgres")
+    ]
+    monkeypatch.setattr(
+        operations, "_compose",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            list(args), 0, "\n".join(json.dumps(item) for item in services), ""),
+    )
+    verified: list[str] = []
+    monkeypatch.setattr(operations, "_verify_running_image_ids", lambda *_: verified.append("images"))
+    monkeypatch.setattr(operations, "_probe_database_sessions", lambda *_args, **_kwargs: verified.append("database"))
+    monkeypatch.setattr(operations, "_read_current_database_revision", lambda *_args, **_kwargs: "0006_phase2b_schema")
+    monkeypatch.setattr(operations, "_verify_effective_configuration", lambda *_: verified.append("configuration"))
+
+    assert operations._verify_runtime_state(deadline=9999999999, check_ingress=False)
+    assert verified == ["images", "database", "configuration"]
+    assert operations.current_database_revision == "0006_phase2b_schema"
+
+    monkeypatch.setattr(operations, "_read_current_database_revision", lambda *_args, **_kwargs: "0005_phase2a_schema")
+    with pytest.raises(DeploymentBlocked, match="database revision"):
+        operations._verify_runtime_state(deadline=9999999999, check_ingress=False)
+
+
+def test_runtime_readiness_rejects_effective_configuration_identity_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inputs = _deployment_inputs(tmp_path)
+    operations = DockerComposeOperations(inputs)
+    operations.release = {
+        "tested_commit_sha": "1" * 40,
+        "expected_alembic_head": "0006_phase2b_schema",
+        "deployment_config_identity": "sha256:" + "a" * 64,
+        "images": [
+            {"service": "frontend", "digest_reference": "frontend@sha256:" + "a" * 64},
+            {"service": "backend", "digest_reference": "backend@sha256:" + "b" * 64},
+            {"service": "simulator", "digest_reference": "simulator@sha256:" + "c" * 64},
+        ],
+    }
+    operations.policy = {"deployment_config_revision": "approved-config-1"}
+    operations.postgres_identity = {"configured_image": "postgres@sha256:" + "d" * 64}
+    operations.compose_env = {"GPM_DEPLOY_COMPOSE_PROJECT": "gpm-test"}
+    operations.effective_resource_limits = {}
+    operations.effective_logging_policy = {}
+    config = {"services": {"postgres": {"image": operations.postgres_identity["configured_image"]}}}
+    monkeypatch.setattr(operations, "_effective_compose", lambda *_: config)
+    monkeypatch.setattr("tools.cd.deploy_controller.validate_effective_compose", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("tools.cd.deploy_controller._deployment_config_identity", lambda *_: "sha256:" + "e" * 64)
+
+    with pytest.raises(DeploymentBlocked, match="configuration identity"):
+        operations._verify_effective_configuration()
+
+
 def _deployment_inputs(tmp_path: Path) -> DeploymentInputs:
+    (tmp_path / "compose.deploy.yaml").write_text(
+        "services:\n  api:\n    image: ${GPM_DEPLOY_BACKEND_IMAGE}\n", encoding="utf-8",
+    )
     return DeploymentInputs(
         enabled="false", phase2_enabled="false", repository="repo",
         public_api_origin="https://market.example", release_manifest=tmp_path / "release.json",
@@ -244,7 +321,10 @@ def _release_for_preflight(tmp_path: Path) -> Path:
     return path
 
 
-@pytest.mark.parametrize("mismatch", ["manager-host", "migration-database", "migration-role", "postgres-database"])
+@pytest.mark.parametrize("mismatch", [
+    "manager-host", "migration-database", "migration-role", "migration-reuses-api",
+    "postgres-database", "postgres-reuses-api",
+])
 def test_preflight_rejects_database_target_or_identity_drift(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch: str,
 ) -> None:
@@ -270,15 +350,19 @@ def test_preflight_rejects_database_target_or_identity_drift(
         ),
     }
     migration_db = "other_database" if mismatch == "migration-database" else "gpu_marketplace"
-    migration_role = "unapproved_migrator" if mismatch == "migration-role" else "gpm_db_migrator"
+    migration_role = (
+        "unapproved_migrator" if mismatch == "migration-role" else
+        "gpm_api_app" if mismatch == "migration-reuses-api" else "gpm_db_migrator"
+    )
     migration_env = {
         "GPU_MARKETPLACE_DATABASE_URL": (
             f"postgresql+psycopg://{migration_role}:migration-secret@postgres:5432/{migration_db}"
         ),
     }
     postgres_db = "other_database" if mismatch == "postgres-database" else "gpu_marketplace"
+    postgres_user = "gpm_api_app" if mismatch == "postgres-reuses-api" else "gpm_owner"
     postgres_env = {
-        "POSTGRES_DB": postgres_db, "POSTGRES_USER": "gpm_owner", "POSTGRES_PASSWORD": "owner-secret",
+        "POSTGRES_DB": postgres_db, "POSTGRES_USER": postgres_user, "POSTGRES_PASSWORD": "owner-secret",
     }
     for path, values in (
         (inputs.api_env_file, api_env), (inputs.manager_env_file, manager_env),
@@ -338,8 +422,57 @@ def test_preflight_rejects_database_target_or_identity_drift(
     release_path = _release_for_preflight(tmp_path)
     assert release_path == inputs.release_manifest
     release = json.loads(inputs.release_manifest.read_text(encoding="utf-8"))
-    with pytest.raises(DeploymentBlocked, match="same approved database target"):
+    expected_message = {
+        "manager-host": "same approved database target",
+        "migration-database": "same approved database target",
+        "migration-role": "identities must remain separate",
+        "migration-reuses-api": "identities must remain separate",
+        "postgres-database": "PostgreSQL service database differs",
+        "postgres-reuses-api": "identities must remain separate",
+    }[mismatch]
+    with pytest.raises(DeploymentBlocked, match=expected_message):
         operations.preflight(release, None)
+
+
+def test_database_session_probes_bind_api_manager_and_migration_to_one_approved_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inputs = _deployment_inputs(tmp_path)
+    operations = DockerComposeOperations(inputs)
+    release = {"images": [{"service": "backend", "digest_reference": "backend@sha256:" + "a" * 64}]}
+    target = {"host": "postgres", "port": 5432, "database_name": "gpu_marketplace",
+              "migration_role": "gpm_db_migrator"}
+    env_files = {name: tmp_path / f"{name}.env" for name in ("API", "Manager", "Migration")}
+    observed_commands: list[list[str]] = []
+
+    def probe(command: list[str], *_: object, **__: object) -> subprocess.CompletedProcess[str]:
+        observed_commands.append(command)
+        user = {"api.env": "gpm_api_app", "manager.env": "gpm_manager_app",
+                "migration.env": "gpm_db_migrator"}[Path(command[command.index("--env-file") + 1]).name]
+        return subprocess.CompletedProcess(command, 0, json.dumps({
+            "database": "gpu_marketplace", "port": 5432, "user": user, "server": "172.20.0.2",
+        }), "")
+
+    monkeypatch.setattr(operations, "_run_command", probe)
+    operations._probe_database_sessions(release, target, env_files)
+
+    assert len(observed_commands) == 3
+    assert all(command[command.index("--network") + 1] == "gpm-test_database" for command in observed_commands)
+    assert all(command[-6] == release["images"][0]["digest_reference"] for command in observed_commands)
+    assert all(command[-2:] == ["postgres", "5432"] for command in observed_commands)
+
+    def different_server(command: list[str], *_: object, **__: object) -> subprocess.CompletedProcess[str]:
+        user = {"api.env": "gpm_api_app", "manager.env": "gpm_manager_app",
+                "migration.env": "gpm_db_migrator"}[Path(command[command.index("--env-file") + 1]).name]
+        server = "172.20.0.3" if user == "gpm_manager_app" else "172.20.0.2"
+        return subprocess.CompletedProcess(command, 0, json.dumps({
+            "database": "gpu_marketplace", "port": 5432, "user": user, "server": server,
+        }), "")
+
+    monkeypatch.setattr(operations, "_run_command", different_server)
+    with pytest.raises(DeploymentBlocked, match="different database servers") as error:
+        operations._probe_database_sessions(release, target, env_files)
+    assert "secret" not in str(error.value).lower()
 
 
 def test_controller_rejects_unapproved_or_pending_runner_references() -> None:

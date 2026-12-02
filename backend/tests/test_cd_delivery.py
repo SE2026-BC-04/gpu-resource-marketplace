@@ -625,6 +625,11 @@ def test_application_recovery_is_reported_only_after_readiness_checks(
     operations.release = current
     operations.policy = policy
     operations.current_database_revision = current["expected_alembic_head"]
+    operations.database_probe_release = current
+    operations.database_target = {
+        "host": "postgres", "port": 5432,
+        "database_name": "gpu_marketplace", "migration_role": "gpm_db_migrator",
+    }
     operations.compose_env = {"GPM_DEPLOY_COMPOSE_PROJECT": "gpm-production"}
     _prepare_protected_state_directory(deploy_inputs.state_directory)
     observed_commands: list[tuple[tuple[str, ...], str]] = []
@@ -634,7 +639,13 @@ def test_application_recovery_is_reported_only_after_readiness_checks(
         "volume_name": deploy_inputs.postgres_volume,
         "volume_created_at": "2026-12-01T00:00:00Z",
         "volume_driver": "local",
+        "volume_scope": "local",
+        "configured_image": "postgres@sha256:" + "e" * 64,
     }
+    operations.postgres_identity = database_identity.copy()
+    operations.runtime_image_ids = operations._runtime_ids_from_release(
+        current, database_identity["image_id"],
+    )
     snapshot_calls: list[dict] = []
 
     def fake_compose(*args: str, env_file: Path | None = None, check: bool = True,
@@ -647,7 +658,7 @@ def test_application_recovery_is_reported_only_after_readiness_checks(
             assert previous["images"][1]["digest_reference"] in env_contents
             return subprocess.CompletedProcess(list(args), 0, "", "")
         services = [
-            {"Service": name, "State": "running", "Health": "healthy"}
+            {"Service": name, "State": "running", "Health": "healthy", "ID": f"container-{name}"}
             for name in ("frontend", "api", "manager", "simulator", "postgres")
         ]
         return subprocess.CompletedProcess(list(args), 0,
@@ -680,6 +691,11 @@ def test_application_recovery_is_reported_only_after_readiness_checks(
         lambda: snapshot_calls.append(database_identity.copy()) or database_identity.copy(),
         raising=False,
     )
+    monkeypatch.setattr(operations, "_verify_running_image_ids", lambda *_: None)
+    monkeypatch.setattr(operations, "_probe_database_sessions", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(operations, "_read_current_database_revision",
+                        lambda *_args, **_kwargs: current["expected_alembic_head"])
+    monkeypatch.setattr(operations, "_verify_effective_configuration", lambda *_: None)
     monkeypatch.setattr("tools.cd.deploy_controller._read_protected_json", lambda _: policy)
     monkeypatch.setattr(
         "tools.cd.deploy_controller.urlopen",
@@ -767,6 +783,9 @@ def test_compose_image_digests_are_taken_from_the_verified_release_manifest(tmp_
 @pytest.fixture
 def deploy_inputs(tmp_path: Path) -> DeploymentInputs:
     release = _release(tmp_path)
+    (tmp_path / "compose.deploy.yaml").write_text(
+        "services:\n  api:\n    image: ${GPM_DEPLOY_BACKEND_IMAGE}\n", encoding="utf-8",
+    )
     return DeploymentInputs(
         enabled="true", phase2_enabled="false", repository="se2026-bc-04/gpu-resource-marketplace",
         public_api_origin="https://market.example", release_manifest=release,
@@ -812,6 +831,9 @@ class _FakeOperations:
 
     def readiness(self) -> None:
         self._call("readiness")
+
+    def verify_current_state(self, release: dict) -> None:
+        self._call("verify_current_state")
 
     def recover(self, previous: dict) -> None:
         self._call("recover")
@@ -867,7 +889,7 @@ def test_duplicate_release_is_durably_recorded_without_redeploying(
     result = DeploymentController(deploy_inputs, operations).run()
 
     assert result["status"] == "ALREADY_CURRENT"
-    assert operations.calls == ["preflight"]
+    assert operations.calls == ["preflight", "verify_current_state"]
     stored = json.loads(state_path.read_text(encoding="utf-8"))
     assert stored["last_duplicate_release_request"]["workflow_run_id"] == "12345"
 
@@ -1084,9 +1106,12 @@ def test_backup_policy_accepts_matching_current_evidence_and_rejects_stale_resto
     policy = {
         "policy_id": "owner-policy-1", "host_id": "host-1",
         "database_identity": "marketplace-primary",
+        "database_target": {"host": "postgres", "port": 5432,
+                             "database_name": "gpu_marketplace", "migration_role": "gpm_db_migrator"},
         "maintenance_authorization_ref": "decision-1",
         "migration_compatibility_decision_ref": "decision-2",
         "backup_verification_ref": "backup-verifier-1",
+        "restore_verification_ref": "restore-verifier-1",
         "restore_authority_ref": "restore-authority-1",
         "backup_retention_days": 30, "backup_cadence_hours": 24,
         "backup_rpo_seconds": 3600, "backup_rto_seconds": 7200,
@@ -1101,7 +1126,8 @@ def test_backup_policy_accepts_matching_current_evidence_and_rejects_stale_resto
         "resource_limits": {"api": "measured"}, "logging_policy": {"max_size": "measured"},
     }
     backup_policy = {key: policy[key] for key in (
-        "database_identity", "restore_authority_ref",
+        "database_identity", "database_target", "backup_verification_ref",
+        "restore_authority_ref", "restore_verification_ref",
         "backup_retention_days", "backup_cadence_hours", "backup_rpo_seconds",
         "backup_rto_seconds", "backup_key_custody_ref", "restore_test_interval_days",
         "host_sizing_evidence_ref", "resource_limits_evidence_ref",
@@ -1110,17 +1136,21 @@ def test_backup_policy_accepts_matching_current_evidence_and_rejects_stale_resto
         "verified": True, "integrity_verified": True, "encrypted": True, "off_host": True,
         "backup_id": "backup-1", "storage_location": "external-target",
         "target_database_identity": policy["database_identity"],
+        "target_database": policy["database_target"],
         "verification_ref": policy["backup_verification_ref"],
         "restore_authority_ref": policy["restore_authority_ref"],
         "sha256": "a" * 64, "policy": backup_policy,
         "measured_rpo_seconds": 1800,
         "measured_at": now.isoformat(),
         "measurement_ref": policy["backup_verification_ref"],
+        "measured_backup_id": "backup-1",
+        "measurement_target_database_identity": policy["database_identity"],
         "created_at": now.isoformat(),
         "restore_test": {
             "status": "passed", "backup_id": "backup-1",
             "target_database_identity": "disposable-restore-target",
-            "verification_ref": "restore-check-1",
+            "target_is_disposable": True, "backup_sha256": "a" * 64,
+            "verification_ref": policy["restore_verification_ref"],
             "started_at": (now - timedelta(seconds=5400)).isoformat(),
             "completed_at": now.isoformat(),
             "measured_rto_seconds": 5400,
@@ -1139,6 +1169,8 @@ def test_backup_policy_accepts_matching_current_evidence_and_rejects_stale_resto
         ("measured_rpo_seconds", 3601, "measured RPO exceeds"),
         ("measured_at", (datetime.now(UTC) - timedelta(days=2)).isoformat(), "RPO measurement is stale"),
         ("measurement_ref", "unapproved-verifier", "approved verifier"),
+        ("measured_backup_id", "different-backup", "not bound to this backup"),
+        ("measurement_target_database_identity", "different-database", "not bound to this backup"),
     ],
 )
 def test_backup_gate_requires_fresh_measured_rpo_within_approved_policy(
@@ -1178,13 +1210,31 @@ def test_backup_gate_binds_measured_rto_to_recent_restore_duration(
         validate_policy(policy, evidence)
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("target_is_disposable", False), ("backup_sha256", "b" * 64),
+     ("verification_ref", "unapproved-restore-verifier")],
+)
+def test_backup_restore_evidence_is_bound_to_the_approved_backup_and_verifier(
+    field: str, value: object,
+) -> None:
+    policy, evidence = _measured_backup_test_material(datetime.now(UTC))
+    evidence["restore_test"][field] = value
+
+    with pytest.raises(DeploymentBlocked, match="verified restore-test result"):
+        validate_policy(policy, evidence)
+
+
 def _measured_backup_test_material(now: datetime) -> tuple[dict, dict]:
     policy = {
         "policy_id": "owner-policy-1", "host_id": "host-1",
         "database_identity": "marketplace-primary",
+        "database_target": {"host": "postgres", "port": 5432,
+                             "database_name": "gpu_marketplace", "migration_role": "gpm_db_migrator"},
         "maintenance_authorization_ref": "decision-1",
         "migration_compatibility_decision_ref": "decision-2",
         "backup_verification_ref": "backup-verifier-1",
+        "restore_verification_ref": "restore-verifier-1",
         "restore_authority_ref": "restore-authority-1",
         "backup_retention_days": 30, "backup_cadence_hours": 24,
         "backup_rpo_seconds": 3600, "backup_rto_seconds": 7200,
@@ -1199,7 +1249,9 @@ def _measured_backup_test_material(now: datetime) -> tuple[dict, dict]:
         "resource_limits": {"api": "measured"}, "logging_policy": {"max_size": "measured"},
     }
     backup_policy = {key: policy[key] for key in (
-        "database_identity", "restore_authority_ref", "backup_retention_days",
+        "database_identity", "database_target", "backup_verification_ref",
+        "restore_authority_ref", "restore_verification_ref",
+        "backup_retention_days",
         "backup_cadence_hours", "backup_rpo_seconds", "backup_rto_seconds",
         "backup_key_custody_ref", "restore_test_interval_days",
         "host_sizing_evidence_ref", "resource_limits_evidence_ref",
@@ -1208,15 +1260,19 @@ def _measured_backup_test_material(now: datetime) -> tuple[dict, dict]:
         "verified": True, "integrity_verified": True, "encrypted": True, "off_host": True,
         "backup_id": "backup-1", "storage_location": "external-target",
         "target_database_identity": policy["database_identity"],
+        "target_database": policy["database_target"],
         "verification_ref": policy["backup_verification_ref"],
         "restore_authority_ref": policy["restore_authority_ref"],
         "sha256": "a" * 64, "policy": backup_policy, "created_at": now.isoformat(),
         "measured_rpo_seconds": 1800, "measured_at": now.isoformat(),
         "measurement_ref": policy["backup_verification_ref"],
+        "measured_backup_id": "backup-1",
+        "measurement_target_database_identity": policy["database_identity"],
         "restore_test": {
             "status": "passed", "backup_id": "backup-1",
             "target_database_identity": "disposable-restore-target",
-            "verification_ref": "restore-check-1",
+            "target_is_disposable": True, "backup_sha256": "a" * 64,
+            "verification_ref": policy["restore_verification_ref"],
             "started_at": (now - timedelta(seconds=5400)).isoformat(),
             "completed_at": now.isoformat(), "measured_rto_seconds": 5400,
         },

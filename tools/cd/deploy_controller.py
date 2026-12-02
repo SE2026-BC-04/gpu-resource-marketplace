@@ -169,6 +169,73 @@ def validate_operation_budgets(policy: dict) -> dict[str, float]:
     return result
 
 
+def _database_target_policy(policy: dict) -> dict[str, object]:
+    identity = policy.get("database_identity")
+    target = policy.get("database_target")
+    if not isinstance(identity, str) or not identity.strip() or identity.strip().upper() == "PENDING":
+        raise DeploymentBlocked("an approved database identity is required")
+    if not isinstance(target, dict):
+        raise DeploymentBlocked("an approved database target is required")
+    host = target.get("host")
+    port = target.get("port")
+    database_name = target.get("database_name")
+    migration_role = target.get("migration_role")
+    if (not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host)
+            or isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535
+            or not isinstance(database_name, str)
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]{0,62}", database_name)
+            or not isinstance(migration_role, str)
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]{0,62}", migration_role)):
+        raise DeploymentBlocked("approved database target host, port, database, or migration role is invalid")
+    return {
+        "identity": identity.strip(), "host": host.casefold(), "port": port,
+        "database_name": database_name, "migration_role": migration_role,
+    }
+
+
+def _parse_database_url(value: str) -> dict[str, object]:
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError as exc:
+        raise DeploymentBlocked("database connection configuration is invalid") from exc
+    host = parsed.hostname
+    database_name = unquote(parsed.path.lstrip("/"))
+    username = unquote(parsed.username or "")
+    password = unquote(parsed.password or "")
+    if (parsed.scheme != "postgresql+psycopg" or not host or port is None
+            or not database_name or not username or not password):
+        raise DeploymentBlocked("database connection configuration is incomplete")
+    return {
+        "host": host.casefold(), "port": port, "database_name": database_name,
+        "username": username,
+    }
+
+
+def validate_database_configuration(policy: dict, api_env: dict[str, str],
+                                    manager_env: dict[str, str], migration_env: dict[str, str],
+                                    postgres_env: dict[str, str]) -> None:
+    target = _database_target_policy(policy)
+    parsed = {
+        "API": _parse_database_url(api_env.get("GPU_MARKETPLACE_DATABASE_URL", "")),
+        "Manager": _parse_database_url(manager_env.get("GPU_MARKETPLACE_DATABASE_URL", "")),
+        "Migration": _parse_database_url(migration_env.get("GPU_MARKETPLACE_DATABASE_URL", "")),
+    }
+    expected = {key: target[key] for key in ("host", "port", "database_name")}
+    for identity in parsed.values():
+        observed = {key: identity[key] for key in ("host", "port", "database_name")}
+        if observed != expected:
+            raise DeploymentBlocked("API, Manager, and Migration must use the same approved database target")
+    if postgres_env.get("POSTGRES_DB") != target["database_name"]:
+        raise DeploymentBlocked("PostgreSQL service database differs from the approved database target")
+    users = {name: value["username"] for name, value in parsed.items()}
+    if (users["API"] != "gpm_api_app" or users["Manager"] != "gpm_manager_app"
+            or users["Migration"] != target["migration_role"]
+            or len(set(users.values())) != 3
+            or postgres_env.get("POSTGRES_USER") in set(users.values())):
+        raise DeploymentBlocked("API, Manager, Migration, and PostgreSQL owner identities must remain separate")
+
+
 def validate_runner_trust(env: dict[str, str]) -> str:
     refs = (
         "GPM_DEPLOY_RUNNER_IDENTITY_REF", "GPM_DEPLOY_RUNNER_ISOLATION_POLICY_REF",
@@ -181,10 +248,11 @@ def validate_runner_trust(env: dict[str, str]) -> str:
 
 
 def _run_bounded(command: list[str], *, timeout: float, operation: str,
-                 mutating: bool = False, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+                 mutating: bool = False, cwd: Path | None = None,
+                 env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(command, cwd=cwd, capture_output=True, text=True,
-                              check=False, timeout=timeout)
+                              check=False, timeout=timeout, env=env)
     except subprocess.TimeoutExpired as exc:
         if mutating:
             raise CommandOutcomeUnknown(f"{operation} timed out; outcome is unknown") from exc
@@ -380,6 +448,8 @@ def _deployment_config_identity(root: Path, policy: dict, effective_compose: dic
         "revision": revision,
         "source_hashes": source_hashes,
         "effective_compose": config,
+        "database_identity": policy.get("database_identity"),
+        "database_target": policy.get("database_target"),
         "public_api_origin": compose_env.get("GPU_MARKETPLACE_PUBLIC_API_URL"),
         "host_config": {key: value for key, value in compose_env.items()
                         if key.startswith("GPM_DEPLOY_") and key not in image_keys},
@@ -393,7 +463,8 @@ def validate_policy(policy: dict, evidence: dict) -> None:
         "policy_id", "host_id", "database_identity", "maintenance_authorization_ref",
         "migration_compatibility_decision_ref", "backup_retention_days",
         "backup_cadence_hours", "backup_rpo_seconds", "backup_rto_seconds",
-        "backup_key_custody_ref", "backup_verification_ref", "restore_authority_ref",
+        "database_target", "backup_key_custody_ref", "backup_verification_ref",
+        "restore_verification_ref", "restore_authority_ref",
         "restore_test_interval_days",
         "host_sizing_evidence_ref", "resource_limits_evidence_ref",
         "log_retention_policy_ref", "readiness_timeout_seconds", "deployment_config_revision",
@@ -404,13 +475,14 @@ def validate_policy(policy: dict, evidence: dict) -> None:
         raise DeploymentBlocked("deployment policy is incomplete: " + ", ".join(missing))
     if any(policy.get(key) == "PENDING" for key in required):
         raise DeploymentBlocked("deployment policy still contains unresolved owner inputs")
+    _database_target_policy(policy)
     validate_operation_budgets(policy)
     if (not isinstance(policy["deployment_config_revision"], str)
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", policy["deployment_config_revision"])):
         raise DeploymentBlocked("deployment configuration revision must be an explicit nonsecret owner identifier")
     for key in ("backup_retention_days", "backup_cadence_hours", "backup_rpo_seconds",
                 "backup_rto_seconds", "restore_test_interval_days", "readiness_timeout_seconds"):
-        if not isinstance(policy[key], int) or policy[key] <= 0:
+        if isinstance(policy[key], bool) or not isinstance(policy[key], int) or policy[key] <= 0:
             raise DeploymentBlocked(f"{key} must be an explicit positive policy input")
     if (evidence.get("verified") is not True or evidence.get("integrity_verified") is not True
             or evidence.get("encrypted") is not True or evidence.get("off_host") is not True):
@@ -418,6 +490,7 @@ def validate_policy(policy: dict, evidence: dict) -> None:
     if not evidence.get("backup_id") or not evidence.get("storage_location"):
         raise DeploymentBlocked("backup identity and off-host location are required")
     if (evidence.get("target_database_identity") != policy["database_identity"]
+            or evidence.get("target_database") != policy["database_target"]
             or evidence.get("verification_ref") != policy["backup_verification_ref"]
             or evidence.get("restore_authority_ref") != policy["restore_authority_ref"]):
         raise DeploymentBlocked("backup evidence does not identify the approved database and verifier")
@@ -427,16 +500,22 @@ def validate_policy(policy: dict, evidence: dict) -> None:
     if (not isinstance(restore, dict) or restore.get("status") != "passed"
             or restore.get("backup_id") != evidence.get("backup_id")
             or restore.get("target_database_identity") in (None, "", policy["database_identity"])
-            or not restore.get("verification_ref")):
+            or restore.get("target_is_disposable") is not True
+            or restore.get("backup_sha256") != evidence.get("sha256")
+            or restore.get("verification_ref") != policy["restore_verification_ref"]):
         raise DeploymentBlocked("a verified restore-test result is required")
+    evidence_policy = evidence.get("policy")
+    if not isinstance(evidence_policy, dict):
+        raise DeploymentBlocked("backup evidence must identify the active deployment policy")
     backup_policy_keys = (
-        "database_identity", "restore_authority_ref",
+        "database_identity", "database_target", "backup_verification_ref",
+        "restore_authority_ref", "restore_verification_ref",
         "backup_retention_days", "backup_cadence_hours", "backup_rpo_seconds",
         "backup_rto_seconds", "backup_key_custody_ref", "restore_test_interval_days",
         "host_sizing_evidence_ref", "resource_limits_evidence_ref",
     )
     for key in backup_policy_keys:
-        if evidence.get("policy", {}).get(key) != policy.get(key):
+        if evidence_policy.get(key) != policy.get(key):
             raise DeploymentBlocked("backup evidence does not match the active deployment policy")
     created = evidence.get("created_at")
     try:
@@ -447,14 +526,44 @@ def validate_policy(policy: dict, evidence: dict) -> None:
         raise DeploymentBlocked("backup evidence timestamp must be timezone-aware and not in the future")
     if datetime.now(UTC) - parsed > timedelta(hours=policy["backup_cadence_hours"]):
         raise DeploymentBlocked("latest verified backup is older than the approved backup cadence")
+    measured_rpo = evidence.get("measured_rpo_seconds")
+    if (isinstance(measured_rpo, bool) or not isinstance(measured_rpo, (int, float))
+            or not math.isfinite(measured_rpo) or measured_rpo < 0):
+        raise DeploymentBlocked("measured RPO evidence is required and must be finite and nonnegative")
+    if measured_rpo > policy["backup_rpo_seconds"]:
+        raise DeploymentBlocked("measured RPO exceeds the approved recovery point objective")
+    if evidence.get("measurement_ref") != policy["backup_verification_ref"]:
+        raise DeploymentBlocked("RPO evidence must come from the approved verifier")
+    if (evidence.get("measured_backup_id") != evidence.get("backup_id")
+            or evidence.get("measurement_target_database_identity") != policy["database_identity"]):
+        raise DeploymentBlocked("measured RPO evidence is not bound to this backup and approved database")
     try:
+        measured_at = datetime.fromisoformat(str(evidence.get("measured_at", "")))
+    except ValueError as exc:
+        raise DeploymentBlocked("RPO measurement timestamp is invalid") from exc
+    measured_now = datetime.now(UTC)
+    if (measured_at.tzinfo is None or measured_at > measured_now or measured_at < parsed
+            or measured_now - measured_at > timedelta(hours=policy["backup_cadence_hours"])):
+        raise DeploymentBlocked("RPO measurement is stale or outside the verified backup interval")
+    try:
+        restore_started_at = datetime.fromisoformat(str(restore.get("started_at", "")))
         restore_at = datetime.fromisoformat(str(restore.get("completed_at", "")))
     except ValueError as exc:
         raise DeploymentBlocked("backup restore-test timestamp is invalid") from exc
-    if restore_at.tzinfo is None or restore_at > datetime.now(UTC):
+    if (restore_started_at.tzinfo is None or restore_at.tzinfo is None
+            or restore_started_at > restore_at or restore_at > measured_now):
         raise DeploymentBlocked("restore-test timestamp must be timezone-aware and not in the future")
-    if datetime.now(UTC) - restore_at > timedelta(days=policy["restore_test_interval_days"]):
+    if measured_now - restore_at > timedelta(days=policy["restore_test_interval_days"]):
         raise DeploymentBlocked("restore-test evidence is older than the approved interval")
+    measured_rto = restore.get("measured_rto_seconds")
+    if (isinstance(measured_rto, bool) or not isinstance(measured_rto, (int, float))
+            or not math.isfinite(measured_rto) or measured_rto <= 0):
+        raise DeploymentBlocked("measured RTO evidence is required and must be finite and positive")
+    actual_restore_seconds = math.ceil((restore_at - restore_started_at).total_seconds())
+    if measured_rto != actual_restore_seconds:
+        raise DeploymentBlocked("recorded measured RTO does not match the verified restore duration")
+    if measured_rto > policy["backup_rto_seconds"]:
+        raise DeploymentBlocked("measured RTO exceeds the approved recovery time objective")
 
 
 def validate_migration_compatibility(policy: dict, current_revision: str,
@@ -546,6 +655,9 @@ class Operations(Protocol):
         ...
 
     def readiness(self) -> None:
+        ...
+
+    def verify_current_state(self, release: dict) -> None:
         ...
 
     def recover(self, previous: dict) -> None:
@@ -686,6 +798,7 @@ class DeploymentController:
                             or not release.get("deployment_config_identity")
                             or previous.get("deployment_config_identity") != release["deployment_config_identity"]):
                         raise DeploymentBlocked("duplicate release does not match the current schema and deployment configuration")
+                    self.operations.verify_current_state(release)
                     prior["last_duplicate_release_request"] = {
                         "workflow_run_id": self.inputs.expected_workflow_run_id,
                         "workflow_run_attempt": self.inputs.expected_workflow_attempt,
@@ -762,12 +875,19 @@ class DockerComposeOperations:
         self.policy: dict | None = None
         self.previous: dict | None = None
         self.current_database_revision: str | None = None
+        self.database_probe_release: dict | None = None
         self.compose_env: dict[str, str] = {}
         self.operation_budgets: dict[str, float] = {}
+        self.runtime_image_ids: dict[str, str] = {}
+        self.database_target: dict[str, object] | None = None
+        self.effective_resource_limits: dict[str, dict[str, str]] = {}
+        self.effective_logging_policy: dict[str, str] = {}
+        self.postgres_identity: dict[str, str] | None = None
 
     def _run_command(self, command: list[str], budget: str, operation: str,
                      *, mutating: bool = False, cwd: Path | None = None,
-                     deadline: float | None = None) -> subprocess.CompletedProcess[str]:
+                     deadline: float | None = None,
+                     env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         if budget not in self.operation_budgets:
             raise DeploymentBlocked("approved host command budgets were not loaded")
         timeout = self.operation_budgets[budget]
@@ -776,7 +896,22 @@ class DockerComposeOperations:
         if timeout <= 0:
             raise DeploymentBlocked(f"{operation} has no remaining approved budget; command was not started")
         return _run_bounded(command, timeout=timeout, operation=operation,
-                            mutating=mutating, cwd=cwd)
+                            mutating=mutating, cwd=cwd, env=env)
+
+    def _compose_process_environment(self) -> dict[str, str]:
+        env = dict(os.environ)
+        source = self.inputs.compose_root / "compose.deploy.yaml"
+        try:
+            interpolation_names = set(re.findall(
+                r"\$\{\s*([A-Za-z_][A-Za-z0-9_]*)", source.read_text(encoding="utf-8"),
+            ))
+        except OSError as exc:
+            raise DeploymentBlocked("standalone deployment Compose source is unavailable") from exc
+        protected_names = interpolation_names | set(self.compose_env)
+        for name in tuple(env):
+            if name.startswith("COMPOSE_") or name in protected_names:
+                env.pop(name, None)
+        return env
 
     def _verify_compose_version(self) -> None:
         result = self._run_command([self.docker, "compose", "version", "--short"],
@@ -805,6 +940,32 @@ class DockerComposeOperations:
                     or labels.get("org.opencontainers.image.revision") != release["tested_commit_sha"]):
                 raise DeploymentBlocked("pulled release image differs from the tested identity or host platform")
 
+    @staticmethod
+    def _runtime_ids_from_release(release: dict, postgres_image_id: str) -> dict[str, str]:
+        images = {item["service"]: item["image_id"] for item in release["images"]}
+        return {
+            "frontend": images["frontend"], "api": images["backend"],
+            "manager": images["backend"], "simulator": images["simulator"],
+            "postgres": postgres_image_id,
+        }
+
+    def _verify_running_image_ids(self, services: list[dict], deadline: float | None) -> None:
+        if set(self.runtime_image_ids) != _DEPLOY_SERVICES:
+            raise DeploymentBlocked("expected runtime image identities were not initialized")
+        by_service = {item.get("Service"): item for item in services}
+        if set(by_service) != _DEPLOY_SERVICES:
+            raise DeploymentBlocked("running Compose services differ from the five-service deployment")
+        for service in sorted(_DEPLOY_SERVICES):
+            container_id = by_service[service].get("ID") or by_service[service].get("Id")
+            if not isinstance(container_id, str) or not container_id:
+                raise DeploymentBlocked("running container identity could not be verified")
+            result = self._run_command(
+                [self.docker, "inspect", "--format", "{{.Image}}", container_id],
+                "docker", "running container image identity inspection", deadline=deadline,
+            )
+            if result.returncode or result.stdout.strip() != self.runtime_image_ids[service]:
+                raise DeploymentBlocked("running container image identity differs from the verified release")
+
     def _verify_volume_identity(self) -> None:
         volume_result = self._run_command([self.docker, "volume", "inspect", self.inputs.postgres_volume],
                                           "docker", "persistent volume inspection")
@@ -815,7 +976,8 @@ class DockerComposeOperations:
         if (volume_result.returncode or len(volumes) != 1
                 or volumes[0].get("Name") != self.inputs.postgres_volume):
             raise DeploymentBlocked("stable PostgreSQL volume must exist under its exact configured identity")
-        containers = self._compose("ps", "--all", "--quiet", "postgres", check=False)
+        containers = self._compose("ps", "--all", "--quiet", "postgres",
+                                   check=False, operation="compose_read")
         if containers.returncode:
             raise DeploymentBlocked("existing PostgreSQL container identity could not be checked")
         ids = [value for value in containers.stdout.splitlines() if value.strip()]
@@ -835,7 +997,57 @@ class DockerComposeOperations:
             if inspected.returncode or not mounted:
                 raise DeploymentBlocked("existing PostgreSQL container is not using the approved persistent volume")
 
-    def _read_current_database_revision(self, release: dict) -> str:
+    def _snapshot_postgres_identity(self) -> dict[str, str]:
+        volume_result = self._run_command(
+            [self.docker, "volume", "inspect", self.inputs.postgres_volume],
+            "docker", "PostgreSQL volume identity inspection",
+        )
+        try:
+            volume = json.loads(volume_result.stdout)[0]
+        except (json.JSONDecodeError, IndexError, TypeError) as exc:
+            raise DeploymentBlocked("PostgreSQL volume identity could not be verified for rollback") from exc
+        if (volume_result.returncode or volume.get("Name") != self.inputs.postgres_volume
+                or not volume.get("CreatedAt") or not volume.get("Driver")):
+            raise DeploymentBlocked("PostgreSQL volume identity could not be verified for rollback")
+        containers = self._compose("ps", "--all", "--quiet", "postgres",
+                                   check=False, operation="compose_read")
+        ids = [value.strip() for value in containers.stdout.splitlines() if value.strip()]
+        if containers.returncode or len(ids) != 1:
+            raise DeploymentBlocked("PostgreSQL container identity could not be verified for rollback")
+        inspected = self._run_command([self.docker, "inspect", ids[0]],
+                                      "docker", "PostgreSQL container identity inspection")
+        try:
+            container = json.loads(inspected.stdout)[0]
+        except (json.JSONDecodeError, IndexError, TypeError) as exc:
+            raise DeploymentBlocked("PostgreSQL container identity could not be verified for rollback") from exc
+        mounts = container.get("Mounts", [])
+        if not isinstance(mounts, list):
+            raise DeploymentBlocked("PostgreSQL volume mount identity could not be verified for rollback")
+        mounted = any(
+            mount.get("Type") == "volume" and mount.get("Name") == self.inputs.postgres_volume
+            and mount.get("Destination") == "/var/lib/postgresql/data"
+            for mount in mounts if isinstance(mount, dict)
+        )
+        container_id = container.get("Id")
+        image_id = container.get("Image")
+        configured_image = (container.get("Config") or {}).get("Image")
+        if (inspected.returncode or container_id != ids[0]
+                or not _HEX_DIGEST.fullmatch(str(image_id or "")) or not mounted):
+            raise DeploymentBlocked("PostgreSQL container is not attached to the approved persistent volume")
+        if not isinstance(configured_image, str) or not re.fullmatch(
+                r"[^\s@]+@sha256:[0-9a-f]{64}", configured_image):
+            raise DeploymentBlocked("PostgreSQL container image reference is not pinned to a digest")
+        return {
+            "container_id": container_id,
+            "image_id": image_id,
+            "configured_image": configured_image,
+            "volume_name": volume["Name"],
+            "volume_created_at": volume["CreatedAt"],
+            "volume_driver": volume["Driver"],
+            "volume_scope": str(volume.get("Scope", "")),
+        }
+
+    def _read_current_database_revision(self, release: dict, *, deadline: float | None = None) -> str:
         backend = next(image["digest_reference"] for image in release["images"]
                        if image["service"] == "backend")
         code = (
@@ -853,14 +1065,82 @@ class DockerComposeOperations:
             [self.docker, "run", "--rm", "--network", f"{self.inputs.project_name}_database",
              "--env-file", str(self.inputs.migration_env_file), backend, "python", "-c", code],
             "docker", "current database revision probe", cwd=self.inputs.compose_root,
+            deadline=deadline,
         )
         revision = result.stdout.strip()
         if result.returncode or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", revision):
             raise DeploymentBlocked("current database revision is absent, unknown, or not a single Alembic head")
         return revision
 
+    def _probe_database_sessions(self, release: dict, target: dict[str, object],
+                                 env_files: dict[str, Path],
+                                 running_services: list[dict] | None = None) -> None:
+        backend = next(item["digest_reference"] for item in release["images"]
+                       if item["service"] == "backend")
+        network = f"{self.inputs.project_name}_database"
+        probe_code = (
+            "import json, socket, sys; from sqlalchemy import create_engine, text; "
+            "from gpu_marketplace.common.config import Settings; "
+            "expected_host=sys.argv[1]; expected_port=int(sys.argv[2]); "
+            "resolved={item[4][0] for item in socket.getaddrinfo(expected_host, expected_port, type=socket.SOCK_STREAM)}; "
+            "engine=create_engine(Settings().database_url, hide_parameters=True); "
+            "connection=engine.connect(); "
+            "row=connection.execute(text(\"SELECT current_database(), inet_server_port(), "
+            "current_user, host(inet_server_addr())\")).one(); "
+            "connection.close(); engine.dispose(); "
+            "sys.exit(4) if row[3] not in resolved else None; "
+            "print(json.dumps({'database': row[0], 'port': row[1], 'user': row[2], 'server': row[3]}))"
+        )
+        expected_users = {
+            "api": "gpm_api_app", "manager": "gpm_manager_app",
+            "migration": str(target["migration_role"]),
+        }
+        running_ids = {
+            item.get("Service"): item.get("ID") or item.get("Id")
+            for item in running_services or []
+        }
+        server_addresses: set[str] = set()
+        for service, env_file in env_files.items():
+            runtime_service = service.casefold()
+            if running_services is not None and runtime_service in {"api", "manager"}:
+                container_id = running_ids.get(runtime_service)
+                if not isinstance(container_id, str) or not container_id:
+                    raise DeploymentBlocked("running API or Manager container identity is unavailable")
+                command = [self.docker, "exec", container_id, "python", "-c", probe_code,
+                           str(target["host"]), str(target["port"])]
+            else:
+                command = [self.docker, "run", "--rm", "--network", network,
+                           "--env-file", str(env_file), backend, "python", "-c", probe_code,
+                           str(target["host"]), str(target["port"])]
+            result = self._run_command(command, "docker", f"{service} database identity probe",
+                                       cwd=self.inputs.compose_root)
+            if result.returncode:
+                raise DeploymentBlocked("API, Manager, and Migration could not verify database connectivity")
+            try:
+                observed = json.loads(result.stdout)
+            except json.JSONDecodeError as exc:
+                raise DeploymentBlocked("service database identity could not be verified") from exc
+            if (not isinstance(observed, dict) or observed.get("database") != target["database_name"]
+                    or observed.get("port") != target["port"]
+                    or observed.get("user") != expected_users[runtime_service]
+                    or not isinstance(observed.get("server"), str) or not observed["server"]):
+                raise DeploymentBlocked("API, Manager, and Migration did not connect to the approved database target")
+            server_addresses.add(observed["server"])
+        if len(server_addresses) != 1:
+            raise DeploymentBlocked("API, Manager, and Migration reached different database servers")
+
     def _compose(self, *args: str, env_file: Path | None = None,
-                 check: bool = True, deadline: float | None = None) -> subprocess.CompletedProcess[str]:
+                 check: bool = True, deadline: float | None = None,
+                 operation: str | None = None) -> subprocess.CompletedProcess[str]:
+        is_up = bool(args and args[0] == "up")
+        if operation is None:
+            if is_up:
+                raise DeploymentBlocked("Compose update and recovery commands require an explicit operation kind")
+            operation = "compose_read"
+        if operation not in {"compose_read", "compose_mutation", "recovery"}:
+            raise DeploymentBlocked("Compose operation kind is invalid")
+        if is_up != (operation in {"compose_mutation", "recovery"}):
+            raise DeploymentBlocked("Compose operation kind does not match the requested command")
         temporary_env: Path | None = None
         if env_file is None:
             if not self.compose_env:
@@ -882,13 +1162,15 @@ class DockerComposeOperations:
                    "--env-file", str(env_file), "-f",
                    str(self.inputs.compose_root / "compose.deploy.yaml"), *args]
         try:
-            mutating = bool(args and args[0] == "up")
-            budget = "recovery" if mutating and env_file is not None else (
-                "compose_mutation" if mutating else "compose_read"
+            mutating = operation != "compose_read"
+            result = self._run_command(
+                command, operation,
+                "Compose recovery" if operation == "recovery" else (
+                    "Compose mutation" if mutating else "Compose read operation"
+                ),
+                mutating=mutating, cwd=self.inputs.compose_root, deadline=deadline,
+                env=self._compose_process_environment(),
             )
-            result = self._run_command(command, budget,
-                                       "Compose mutation" if mutating else "Compose read operation",
-                                       mutating=mutating, cwd=self.inputs.compose_root, deadline=deadline)
         except OSError as exc:
             raise DeploymentBlocked("Docker Compose is unavailable on the deployment host") from exc
         finally:
@@ -900,6 +1182,7 @@ class DockerComposeOperations:
 
     def preflight(self, release: dict, previous: dict | None) -> None:
         self.release = release
+        self.database_probe_release = release
         self.previous = previous
         if not self.inputs.compose_root.is_dir():
             raise DeploymentBlocked("deployment repository root is unavailable")
@@ -943,22 +1226,8 @@ class DockerComposeOperations:
                 raise DeploymentBlocked("API signing and cursor secrets must contain at least 256 bits")
         if set(migration) != {"GPU_MARKETPLACE_DATABASE_URL"}:
             raise DeploymentBlocked("migration environment must contain only the migration database identity")
-        def database_user(values: dict[str, str]) -> str:
-            try:
-                parsed = urlsplit(values.get("GPU_MARKETPLACE_DATABASE_URL", ""))
-            except ValueError:
-                return ""
-            if (parsed.scheme != "postgresql+psycopg" or not parsed.hostname
-                    or not parsed.username or not parsed.password or not parsed.path.strip("/")):
-                return ""
-            return unquote(parsed.username)
-        api_user = database_user(api_env)
-        manager_user = database_user(manager_env)
-        migration_user = database_user(migration)
-        if api_user != "gpm_api_app" or manager_user != "gpm_manager_app":
-            raise DeploymentBlocked("API and Manager must use their separately provisioned runtime roles")
-        if not migration_user or migration_user in {api_user, manager_user}:
-            raise DeploymentBlocked("migration identity must be separate from both runtime identities")
+        self.database_target = _database_target_policy(policy)
+        validate_database_configuration(policy, api_env, manager_env, migration, postgres_env)
         cors = api_env.get("GPU_MARKETPLACE_CORS_ORIGINS", "")
         try:
             configured_origins = json.loads(cors)
@@ -1002,6 +1271,8 @@ class DockerComposeOperations:
             "max-size": self.compose_env["GPM_DEPLOY_LOG_MAX_SIZE"],
             "max-file": self.compose_env["GPM_DEPLOY_LOG_MAX_FILES"],
         }
+        self.effective_resource_limits = effective_limits
+        self.effective_logging_policy = effective_logging
         if policy.get("host_id") != self.inputs.expected_host_id:
             raise DeploymentBlocked("deployment host does not match the approved host policy")
         if platform.node() != self.inputs.expected_host_id:
@@ -1037,6 +1308,19 @@ class DockerComposeOperations:
         if any(f"{item['os']}/{item['architecture']}" != host_platform for item in release["images"]):
             raise DeploymentBlocked("verified release image platform does not match the deployment host")
         self._pull_release_images(release, host_platform)
+        configured_postgres_image = config["services"]["postgres"].get("image")
+        if not isinstance(configured_postgres_image, str) or not re.fullmatch(
+                r"[^\s@]+@sha256:[0-9a-f]{64}", configured_postgres_image):
+            raise DeploymentBlocked("PostgreSQL image must be pinned to its approved digest")
+        self.postgres_identity = self._snapshot_postgres_identity()
+        if self.postgres_identity["configured_image"] != configured_postgres_image:
+            raise DeploymentBlocked("running PostgreSQL image differs from the approved Compose image")
+        self.runtime_image_ids = self._runtime_ids_from_release(release, self.postgres_identity["image_id"])
+        self._probe_database_sessions(
+            release, self.database_target,
+            {"API": self.inputs.api_env_file, "Manager": self.inputs.manager_env_file,
+             "Migration": self.inputs.migration_env_file},
+        )
         self._verify_volume_identity()
         release["deployment_config_identity"] = _deployment_config_identity(
             self.inputs.compose_root, policy, config, self.compose_env,
@@ -1084,25 +1368,100 @@ class DockerComposeOperations:
             raise DeploymentBlocked("database migration head does not match the verified release manifest")
         self.current_database_revision = release["expected_alembic_head"]
 
-    def update(self, release: dict) -> None:
-        self._compose("up", "--detach", "--pull", "always", "--no-build")
+    def _effective_compose(self, deadline: float | None = None) -> dict:
+        result = self._compose("config", "--no-env-resolution", "--format", "json",
+                               check=False, deadline=deadline, operation="compose_read")
+        if result.returncode:
+            raise DeploymentBlocked("effective deployment Compose configuration could not be verified")
+        try:
+            config = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise DeploymentBlocked("effective deployment Compose configuration is not valid JSON") from exc
+        if not isinstance(config, dict):
+            raise DeploymentBlocked("effective deployment Compose configuration is not an object")
+        return config
 
-    def readiness(self) -> None:
+    def _verify_effective_configuration(self, deadline: float | None = None) -> None:
+        release = self.release
+        policy = self.policy
+        if release is None or policy is None or self.postgres_identity is None:
+            raise DeploymentBlocked("approved release and database configuration are not loaded")
+        config = self._effective_compose(deadline)
+        refs = {item["service"]: item["digest_reference"] for item in release["images"]}
+        try:
+            postgres_image = config["services"]["postgres"]["image"]
+        except (KeyError, TypeError) as exc:
+            raise DeploymentBlocked("effective Compose PostgreSQL image is unavailable") from exc
+        if postgres_image != self.postgres_identity["configured_image"]:
+            raise DeploymentBlocked("effective Compose PostgreSQL image differs from the approved database identity")
+        validate_effective_compose(
+            config, backend_ref=refs["backend"], frontend_ref=refs["frontend"],
+            simulator_ref=refs["simulator"], volume_name=self.inputs.postgres_volume,
+            public_api_origin=self.inputs.public_api_origin,
+            resource_limits=self.effective_resource_limits,
+            logging_policy=self.effective_logging_policy,
+        )
+        identity = _deployment_config_identity(
+            self.inputs.compose_root, policy, config, self.compose_env,
+        )
+        if identity != release.get("deployment_config_identity"):
+            raise DeploymentBlocked("effective deployment configuration identity differs from the verified release")
+
+    def _verify_runtime_state(self, *, deadline: float, check_ingress: bool) -> bool:
+        release = self.release
+        if release is None or self.postgres_identity is None:
+            raise DeploymentBlocked("verified release runtime identity is unavailable")
+        result = self._compose("ps", "--format", "json", check=False,
+                               deadline=deadline, operation="compose_read")
+        if result.returncode:
+            return False
+        try:
+            services = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        except json.JSONDecodeError:
+            return False
+        if not _services_healthy(services):
+            return False
+        self._verify_running_image_ids(services, deadline)
+        probe_release = self.database_probe_release or release
+        if self.database_target is None:
+            raise DeploymentBlocked("approved database target is unavailable")
+        self._probe_database_sessions(
+            probe_release, self.database_target,
+            {"API": self.inputs.api_env_file, "Manager": self.inputs.manager_env_file,
+             "Migration": self.inputs.migration_env_file},
+            running_services=services,
+        )
+        database_revision = self._read_current_database_revision(probe_release, deadline=deadline)
+        expected_database_revision = self.current_database_revision or release["expected_alembic_head"]
+        if database_revision != expected_database_revision:
+            raise DeploymentBlocked("running database revision differs from the verified deployment state")
+        self.current_database_revision = database_revision
+        self._verify_effective_configuration(deadline)
+        if check_ingress:
+            self._verify_public_ingress(deadline)
+        return True
+
+    def _wait_for_runtime_state(self, *, check_ingress: bool) -> None:
         policy = _read_protected_json(self.inputs.deployment_policy_file)
-        limit = policy["readiness_timeout_seconds"]
-        deadline = time.monotonic() + limit
+        deadline = time.monotonic() + policy["readiness_timeout_seconds"]
         while time.monotonic() < deadline:
-            result = self._compose("ps", "--format", "json", check=False, deadline=deadline)
-            if result.returncode == 0:
-                try:
-                    services = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-                except json.JSONDecodeError:
-                    services = []
-                if _services_healthy(services):
-                    self._verify_public_ingress(deadline)
-                    return
+            if self._verify_runtime_state(deadline=deadline, check_ingress=check_ingress):
+                return
             time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
         raise DeploymentBlocked("five-service readiness did not complete within the explicit policy budget")
+
+    def update(self, release: dict) -> None:
+        self._compose("up", "--detach", "--pull", "always", "--no-build",
+                      operation="compose_mutation")
+
+    def readiness(self) -> None:
+        self._wait_for_runtime_state(check_ingress=True)
+
+    def verify_current_state(self, release: dict) -> None:
+        if (self.release is None or release.get("tested_commit_sha") != self.release.get("tested_commit_sha")
+                or release.get("deployment_config_identity") != self.release.get("deployment_config_identity")):
+            raise DeploymentBlocked("stored release does not match the verified deployment configuration")
+        self._wait_for_runtime_state(check_ingress=False)
 
     def _verify_public_ingress(self, deadline: float) -> None:
         origin = validate_public_api_origin(self.inputs.public_api_origin)
@@ -1145,6 +1504,9 @@ class DockerComposeOperations:
         _validate_rollback_compatibility(self.policy, previous, self.release,
                                          self.current_database_revision)
         previous_images = _validated_release_image_references(previous)
+        before_postgres = self._snapshot_postgres_identity()
+        if self.postgres_identity is None or before_postgres != self.postgres_identity:
+            raise DeploymentBlocked("PostgreSQL identity drifted before application rollback")
         values = dict(self.compose_env)
         values.update({
             "GPM_DEPLOY_FRONTEND_IMAGE": previous_images["frontend"],
@@ -1160,11 +1522,17 @@ class DockerComposeOperations:
                     if "\n" in value or "\r" in value:
                         raise DeploymentBlocked("deployment environment contains invalid line breaks")
                     handle.write(f"{key}={value}\n")
-            self._compose("up", "--detach", "--pull", "always", "--no-build",
-                          env_file=Path(name))
+            self._compose("up", "--detach", "--pull", "always", "--no-build", "--no-deps",
+                          "frontend", "api", "manager", "simulator",
+                          env_file=Path(name), operation="recovery")
             self.compose_env = values
         finally:
             Path(name).unlink(missing_ok=True)
+        after_postgres = self._snapshot_postgres_identity()
+        if after_postgres != before_postgres:
+            raise DeploymentBlocked("application rollback changed the PostgreSQL container or volume identity")
+        self.release = previous
+        self.runtime_image_ids = self._runtime_ids_from_release(previous, before_postgres["image_id"])
         self.readiness()
 
 
