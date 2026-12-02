@@ -759,7 +759,7 @@ def test_rollback_fails_closed_if_postgres_container_or_volume_identity_changes(
     )
     monkeypatch.setattr(operations, "readiness", lambda: pytest.fail("readiness must not report success"))
 
-    with pytest.raises(DeploymentBlocked, match="PostgreSQL identity changed"):
+    with pytest.raises(DeploymentBlocked, match="PostgreSQL identity drifted"):
         operations.recover(previous)
 
     assert sum(command[0] == "up" for command in commands) == 1

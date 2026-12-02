@@ -469,7 +469,9 @@ def test_database_session_probes_bind_api_manager_and_migration_to_one_approved_
 
     def different_server(command: list[str], *_: object, **__: object) -> subprocess.CompletedProcess[str]:
         user = {"api.env": "gpm_api_app", "manager.env": "gpm_manager_app",
-                "migration.env": "gpm_db_migrator"}[Path(command[command.index("--env-file") + 1]).name]
+            "migration.env": "gpm_db_migrator"}[
+                Path(command[command.index("--env-file") + 1]).name.lower()
+            ]
         server = "172.20.0.3" if user == "gpm_manager_app" else "172.20.0.2"
         return subprocess.CompletedProcess(command, 0, json.dumps({
             "database": "gpu_marketplace", "port": 5432, "user": user, "server": server,
