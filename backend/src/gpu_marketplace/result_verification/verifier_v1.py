@@ -355,7 +355,9 @@ def _parse_checked(
     try:
         return parse_signed_envelope_v1(original_envelope_raw, max_bytes=max_bytes, max_depth=max_depth)
     except SignedV1WireError as error:
-        raise ParserDriftError(f"ENVELOPE_NOT_STRICT_V1_{error.code.value}") from None
+        code = error.code.value
+    # Faults are raised outside ``except`` so no translated exception is kept as context.
+    raise ParserDriftError(f"ENVELOPE_NOT_STRICT_V1_{code}")
 
 
 def _unsafe_public_key_reason(public_key_raw: bytes) -> str | None:
@@ -397,7 +399,8 @@ def read_signed_key_id_v1(
     except SignedV1VerificationFault:
         raise
     except Exception:
-        raise VerifierInternalError("UNEXPECTED_FAILURE") from None
+        pass
+    raise VerifierInternalError("UNEXPECTED_FAILURE")
 
 
 def _verify(
@@ -408,12 +411,15 @@ def _verify(
     max_depth: int,
 ) -> VerifiedV1Receipt | RejectedV1Receipt:
     parsed = _parse_checked(original_envelope_raw, binding.envelope_sha256, max_bytes, max_depth)
+    drift_code = None
     try:
         payload_jcs_raw, signature_raw = extract_signed_parts_v1(
             original_envelope_raw, max_bytes=max_bytes, max_depth=max_depth
         )
     except SignedV1WireError as error:
-        raise ParserDriftError(f"ENVELOPE_NOT_STRICT_V1_{error.code.value}") from None
+        drift_code = error.code.value
+    if drift_code is not None:
+        raise ParserDriftError(f"ENVELOPE_NOT_STRICT_V1_{drift_code}")
     payload = parsed.envelope.payload
 
     if payload.result_id != str(binding.result_id):
@@ -445,7 +451,9 @@ def _verify(
     except ValueError:
         # Only a loader ValueError proves unusable key material. Anything else is an
         # unexpected backend failure and becomes a retryable VerifierInternalError.
-        raise TrustedKeyError("PUBLIC_KEY_NOT_LOADABLE") from None
+        public_key = None
+    if public_key is None:
+        raise TrustedKeyError("PUBLIC_KEY_NOT_LOADABLE")
 
     try:
         public_key.verify(signature_raw, SIGNED_RESULT_V1_PREFIX + payload_jcs_raw)
@@ -496,4 +504,5 @@ def verify_signed_result_v1(
         raise
     except Exception:
         # Anything unexpected is a fault, never a verdict on the receipt.
-        raise VerifierInternalError("UNEXPECTED_FAILURE") from None
+        pass
+    raise VerifierInternalError("UNEXPECTED_FAILURE")
