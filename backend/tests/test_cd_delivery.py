@@ -31,6 +31,7 @@ from tools.cd.deploy_controller import (
     validate_policy,
 )
 from tools.cd.publisher import VerifiedImagePublisher, verify_archive
+from tools.cd.validate_compose import validate_with_compose
 from tools.cd.workflow_policy import validate_workflows
 
 
@@ -125,6 +126,42 @@ def test_effective_compose_rejects_semantically_different_resource_limits() -> N
             volume_name="stable-data", public_api_origin="https://market.example",
             resource_limits=expected,
         )
+
+
+def test_deployment_compose_validation_preserves_scoped_env_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _compose_config()
+    refs = {
+        "frontend": "ghcr.io/se2026-bc-04/gpu-resource-marketplace-frontend@sha256:" + "a" * 64,
+        "api": "ghcr.io/se2026-bc-04/gpu-resource-marketplace-backend@sha256:" + "b" * 64,
+        "manager": "ghcr.io/se2026-bc-04/gpu-resource-marketplace-backend@sha256:" + "b" * 64,
+        "simulator": "ghcr.io/se2026-bc-04/gpu-resource-marketplace-simulator@sha256:" + "c" * 64,
+    }
+    for name, reference in refs.items():
+        config["services"][name]["image"] = reference
+    config["services"]["api"]["env_file"] = ["/host/api.env"]
+    config["services"]["manager"]["env_file"] = ["/host/manager.env"]
+    config["services"]["postgres"]["env_file"] = ["/host/postgres.env"]
+    config["volumes"]["postgres-data"]["name"] = "gpm-production-postgres-data"
+    for name, cpus, memory in (
+        ("frontend", "0.5", "512M"), ("api", "1", "1G"),
+        ("manager", "0.5", "512M"), ("simulator", "0.5", "512M"),
+        ("postgres", "1", "1G"),
+    ):
+        config["services"][name]["deploy"]["resources"]["limits"] = {
+            "cpus": cpus, "memory": memory,
+        }
+    observed_command: list[str] = []
+
+    def fake_compose(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        observed_command.extend(command)
+        return subprocess.CompletedProcess(command, 0, json.dumps(config), "")
+
+    monkeypatch.setattr("tools.cd.validate_compose.subprocess.run", fake_compose)
+    validate_with_compose(tmp_path, docker="docker-test")
+
+    assert "--no-env-resolution" in observed_command
 
 
 @pytest.mark.parametrize("mutation", ["extra", "build", "port", "network", "volume", "api-url", "backend"])

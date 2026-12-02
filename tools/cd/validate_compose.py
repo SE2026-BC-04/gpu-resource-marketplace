@@ -81,8 +81,10 @@ def validate_with_compose(root: Path, docker: str = "docker") -> None:
             "GPM_DEPLOY_LOG_MAX_FILES": "3",
         }
         _write(env_file, "".join(f"{key}={value}\n" for key, value in values.items()))
-        command = [docker, "compose", "--env-file", str(env_file), "-f", str(root / "compose.yaml"),
-                   "-f", str(root / "compose.deploy.yaml"), "config", "--format", "json"]
+        command = [
+            docker, "compose", "--env-file", str(env_file), "-f", str(root / "compose.yaml"),
+            "-f", str(root / "compose.deploy.yaml"), "config", "--no-env-resolution", "--format", "json",
+        ]
         result = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
         if result.returncode:
             # Compose output may include resolved environment values; intentionally do not echo it.

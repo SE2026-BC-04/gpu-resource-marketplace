@@ -860,7 +860,7 @@ class DockerComposeOperations:
         )
         refs = {item["service"]: item["digest_reference"] for item in release["images"]}
         self._verify_compose_version()
-        result = self._compose("config", "--format", "json", check=False)
+        result = self._compose("config", "--no-env-resolution", "--format", "json", check=False)
         if result.returncode:
             raise DeploymentBlocked("effective deployment Compose configuration is invalid")
         try:
