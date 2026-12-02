@@ -101,6 +101,8 @@ tests/test_compose_topology.py
 .github/workflows/foundation.yml
 ```
 
+**Ghi chú trạng thái hiện tại:** cây trên ghi lại phạm vi Foundation ban đầu. Workflow CI đang hoạt động hiện nay là `.github/workflows/ci-cd.yml`; kiểm thử concurrency được chạy riêng qua `.github/workflows/test-concurrency.yml`. Workflow `foundation.yml` đã được retire sau khi quality gate mới được cấu hình bắt buộc trên `main`.
+
 **Luồng phụ thuộc áp dụng cho module sau:** HTTP entrypoint → use case/domain → repository/transaction → PostgreSQL. Domain không phụ thuộc FastAPI hay React; Simulator không import backend persistence. Nhóm trưởng tích hợp shared routers và cấu hình, không để các thành viên đồng thời sửa `api/app.py`.
 
 **Phân công ownership:**

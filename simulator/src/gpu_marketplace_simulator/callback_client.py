@@ -3,21 +3,24 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import math
 import re
 import time
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, final
 from uuid import UUID
 
 import httpx
 from pydantic import SecretStr
 
+from gpu_marketplace_simulator.signed_v1 import EnvelopeValidationError, envelope_from_json
+
 
 CALLBACK_PATH = "/internal/v1/results/callback"
-_SIGNATURE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{86}$")
+_SERVICE_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]{43}$")
 _RECEIPT_STATUSES = frozenset({"STORED", "DUPLICATE"})
 
 
@@ -99,26 +102,11 @@ class FrozenCallbackReceipt:
         if not isinstance(self.raw_envelope, bytes) or not self.raw_envelope:
             raise InvalidFrozenReceipt("Receipt envelope must be non-empty immutable bytes.")
         try:
-            envelope = json.loads(
-                self.raw_envelope.decode("utf-8", errors="strict"),
-                object_pairs_hook=_reject_duplicate_keys,
-                parse_constant=_reject_json_constant,
-            )
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as error:
-            raise InvalidFrozenReceipt("Receipt envelope is not strict UTF-8 JSON.") from error
-
-        if not isinstance(envelope, dict) or set(envelope) != {
-            "payload", "signature", "signature_encoding"
-        }:
-            raise InvalidFrozenReceipt("Receipt envelope has an invalid outer shape.")
-        payload = envelope.get("payload")
-        if not isinstance(payload, dict) or payload.get("result_id") != self.result_id:
+            parsed = envelope_from_json(self.raw_envelope)
+        except EnvelopeValidationError as error:
+            raise InvalidFrozenReceipt("Receipt envelope is not valid Signed Result V1.") from error
+        if parsed.envelope.payload.result_id != self.result_id:
             raise InvalidFrozenReceipt("Receipt result_id does not match the envelope payload.")
-        if envelope.get("signature_encoding") != "base64url-no-padding":
-            raise InvalidFrozenReceipt("Receipt signature encoding is unsupported.")
-        signature = envelope.get("signature")
-        if not isinstance(signature, str) or not _is_canonical_signature(signature):
-            raise InvalidFrozenReceipt("Receipt signature has an invalid V1 representation.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,11 +163,95 @@ class CallbackAccepted:
     attempts: int
 
 
-@dataclass(frozen=True, slots=True)
+CallbackDeliveryOutcome = CallbackAccepted | Exception
+
+
+@dataclass(slots=True, eq=False)
 class _InFlightDelivery:
     raw_envelope: bytes
     deadline: datetime
     task: asyncio.Task[CallbackAccepted]
+    loop: asyncio.AbstractEventLoop
+    cancel_requested: bool = False
+
+    def request_cancel(self) -> None:
+        if asyncio.get_running_loop() is not self.loop:
+            raise RuntimeError("Callback delivery operation must run on its owning event loop.")
+        if self.cancel_requested or self.task.done():
+            return
+        self.cancel_requested = True
+        self.task.cancel()
+
+
+@final
+class CallbackDeliveryHandle:
+    """Immutable, loop-bound view of one shared callback delivery owner.
+
+    Joined handles share cancellation because matching registrations require an
+    identical receipt and hard deadline. The handle deliberately exposes no
+    Task, receipt bytes, registry, client or credential.
+    """
+
+    __slots__ = ("_result_id", "_delivery", "_loop")
+
+    def __init__(self, result_id: str, delivery: _InFlightDelivery) -> None:
+        object.__setattr__(self, "_result_id", result_id)
+        object.__setattr__(self, "_delivery", delivery)
+        object.__setattr__(self, "_loop", delivery.loop)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("CallbackDeliveryHandle is immutable.")
+
+    @property
+    def result_id(self) -> str:
+        return self._result_id
+
+    def done(self) -> bool:
+        self._assert_loop()
+        return self._delivery.task.done()
+
+    def observe(self, callback: Callable[[CallbackDeliveryOutcome], None]) -> None:
+        self._assert_loop()
+        if not callable(callback):
+            raise TypeError("callback must be callable")
+
+        def notify(task: asyncio.Task[CallbackAccepted]) -> None:
+            try:
+                outcome: CallbackDeliveryOutcome = task.result()
+            except asyncio.CancelledError:
+                outcome = CallbackDeadlineExceeded(
+                    attempts=0,
+                    last_failure="cancelled",
+                    delivery_uncertain=True,
+                )
+            except Exception as error:
+                outcome = error
+            except BaseException:
+                outcome = CallbackClientError("Callback delivery terminated unexpectedly.")
+            callback(outcome)
+
+        self._delivery.task.add_done_callback(notify)
+
+    def request_cancel(self) -> None:
+        self._assert_loop()
+        self._delivery.request_cancel()
+
+    def _assert_loop(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError as error:
+            raise RuntimeError(
+                "CallbackDeliveryHandle operations require its owning event loop."
+            ) from error
+        if loop is not self._loop:
+            raise RuntimeError(
+                "CallbackDeliveryHandle operations require its owning event loop."
+            )
+
+    def __repr__(self) -> str:
+        return f"CallbackDeliveryHandle(result_id={self._result_id!r})"
+
+    __str__ = __repr__
 
 
 def _is_canonical_uuid4(value: str) -> bool:
@@ -190,14 +262,17 @@ def _is_canonical_uuid4(value: str) -> bool:
     return parsed.version == 4 and str(parsed) == value
 
 
-def _is_canonical_signature(value: str) -> bool:
-    if _SIGNATURE_PATTERN.fullmatch(value) is None:
+def _is_canonical_service_token(value: str) -> bool:
+    if _SERVICE_TOKEN_PATTERN.fullmatch(value) is None:
         return False
     try:
-        decoded = base64.urlsafe_b64decode(value + "==")
-    except (ValueError, base64.binascii.Error):
+        decoded = base64.b64decode(value + "=", altchars=b"-_", validate=True)
+    except (binascii.Error, ValueError, UnicodeEncodeError):
         return False
-    return len(decoded) == 64 and base64.urlsafe_b64encode(decoded).rstrip(b"=").decode("ascii") == value
+    return (
+        len(decoded) == 32
+        and base64.urlsafe_b64encode(decoded).rstrip(b"=").decode("ascii") == value
+    )
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -257,8 +332,8 @@ class SimulatorCallbackClient:
     ) -> None:
         if not isinstance(callback_token, SecretStr) or not callback_token.get_secret_value():
             raise InvalidCallbackConfiguration("Simulator callback token is required.")
-        if len(callback_token.get_secret_value().encode("utf-8")) < 32:
-            raise InvalidCallbackConfiguration("Simulator callback token must contain 32 bytes.")
+        if not _is_canonical_service_token(callback_token.get_secret_value()):
+            raise InvalidCallbackConfiguration("Simulator callback token is not canonical 32-byte base64url.")
         if not isinstance(policy, CallbackRetryPolicy):
             raise InvalidCallbackConfiguration("A callback retry policy is required.")
         self._callback_url = _validate_callback_url(callback_url)
@@ -286,6 +361,16 @@ class SimulatorCallbackClient:
         hard_deadline_at: datetime,
     ) -> CallbackAccepted:
         """Deliver/replay exact receipt bytes only while the supplied deadline allows."""
+        handle = await self._register_delivery(receipt, hard_deadline_at=hard_deadline_at)
+        return await self._await_delivery(handle)
+
+    async def _register_delivery(
+        self,
+        receipt: FrozenCallbackReceipt,
+        *,
+        hard_deadline_at: datetime,
+    ) -> CallbackDeliveryHandle:
+        """Atomically register or join a delivery and return its actual owner."""
         if self._closed:
             raise InvalidCallbackConfiguration("Callback client is closed.")
         if not isinstance(receipt, FrozenCallbackReceipt):
@@ -295,6 +380,7 @@ class SimulatorCallbackClient:
         deadline = _utc(hard_deadline_at, "hard_deadline_at")
         now = _utc(self._clock(), "clock value")
         deadline_mono = self._monotonic() + max(0.0, (deadline - now).total_seconds())
+        loop = asyncio.get_running_loop()
 
         async with self._guard:
             if self._closed:
@@ -305,18 +391,26 @@ class SimulatorCallbackClient:
                     raise InvalidFrozenReceipt(
                         "Concurrent delivery reused a result_id with different receipt context."
                     )
-                task = current.task
+                delivery = current
             else:
                 task = asyncio.create_task(self._deliver_owned(receipt, deadline, deadline_mono))
-                self._in_flight[receipt.result_id] = _InFlightDelivery(
-                    receipt.raw_envelope, deadline, task
-                )
+                delivery = _InFlightDelivery(receipt.raw_envelope, deadline, task, loop)
+                self._in_flight[receipt.result_id] = delivery
                 task.add_done_callback(
                     lambda completed, result_id=receipt.result_id: self._discard_finished(
                         result_id, completed
                     )
                 )
-        return await asyncio.shield(task)
+            return CallbackDeliveryHandle(receipt.result_id, delivery)
+
+    async def _await_delivery(self, handle: CallbackDeliveryHandle) -> CallbackAccepted:
+        """Await the same registered task used by both the public and owner APIs."""
+        if not isinstance(handle, CallbackDeliveryHandle):
+            raise TypeError("handle must be a CallbackDeliveryHandle")
+        handle._assert_loop()
+        if handle._delivery.loop is not asyncio.get_running_loop():
+            raise RuntimeError("Callback delivery handle belongs to another client loop.")
+        return await asyncio.shield(handle._delivery.task)
 
     async def aclose(self) -> None:
         """Stop new work and cancel in-flight transport; cancellation is never success."""
@@ -325,8 +419,8 @@ class SimulatorCallbackClient:
                 return
             self._closed = True
             tasks = [entry.task for entry in self._in_flight.values()]
-            for task in tasks:
-                task.cancel()
+            for entry in self._in_flight.values():
+                entry.request_cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self._client.aclose()
@@ -401,7 +495,7 @@ class SimulatorCallbackClient:
                     )
                 if status in (401, 403):
                     last_failure = f"http_{status}"
-                    delivery_uncertain = False
+                    # A later auth failure cannot disprove an earlier committed callback.
                     delay = self._policy.auth_retry_seconds
                 elif status in (408, 429) or 500 <= status <= 599:
                     last_failure = f"http_{status}"
@@ -464,7 +558,8 @@ class SimulatorCallbackClient:
         if (
             not isinstance(acknowledgement, dict)
             or set(acknowledgement) != {"receipt_status", "result_id"}
-            or acknowledgement.get("receipt_status") not in _RECEIPT_STATUSES
+            or type(acknowledgement.get("receipt_status")) is not str
+            or acknowledgement["receipt_status"] not in _RECEIPT_STATUSES
             or acknowledgement.get("result_id") != receipt.result_id
         ):
             raise CallbackProtocolError("HTTP 202 acknowledgement does not match this receipt.")
