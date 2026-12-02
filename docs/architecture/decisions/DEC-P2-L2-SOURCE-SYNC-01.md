@@ -25,7 +25,7 @@
 
 ## Gate boundaries and testing
 
-- **Docs-gate:** exact-HEAD source/consumer `ACK_COMPATIBLE`, two independent human L2 approvals, zero unresolved blocking normative contradiction, and passing applicable foundation CI. This decision record itself does **not** authorize merging any PR or changing Draft status.
+- **Docs-gate:** exact-HEAD source/consumer `ACK_COMPATIBLE`, two independent human L2 approvals, zero unresolved blocking normative contradiction, and a passing exact-HEAD `Required technical quality gate` from `.github/workflows/ci-cd.yml`. This decision record itself does **not** authorize merging any PR or changing Draft status.
 - **Coding-gate:** explicit separate lead authorization; PostgreSQL role/grant/CHECK/lock migration, API handler G1, duplicate races, retry and repair implementation must be tested in isolated PostgreSQL with controlled clock/commit-order barriers. All Phase 2 PostgreSQL/native-role/Ed25519/concurrency/end-to-end/runtime tests are **`NOT_RUN`** at this design stage.
 - **D-19 implementation** specifically remains blocked pending approved repair UoW, lease schema/grants, race oracle and full owner ACK. **Phase 3 oracle access** remains blocked pending a separate least-privilege authorization design.
 - A new commit to either affected PR requires renewed exact-HEAD review; author/self-review and Codex-assisted comments cannot count toward independent human L2 reviewer minimum.

@@ -430,7 +430,7 @@ RETURN OLD
 | Chủ đề | Đề xuất | Owner quyết định |
 |---|---|---|
 | Chạy migration ở Compose | Chạy tạm một container `api` bằng `docker compose run --rm` với lệnh `alembic upgrade head`, nhận owner DSN qua biến **riêng** `GPU_MARKETPLACE_MIGRATION_DATABASE_URL` theo mục 9.1 — **không** truyền giá trị DSN trên dòng lệnh. **Không** thêm service `migrate`: `tests/test_compose_topology.py` khóa đúng 5 services. **Không** tự migrate khi API khởi động (role API không có DDL; nhiều instance có thể race) | Nhóm trưởng (D9) |
-| PostgreSQL cho CI | Thêm `services: postgres` vào job `python` của `foundation.yml`, pin cùng image digest với `compose.yaml` (`postgres:16.15-bookworm@sha256:0ea6...`). Không thêm dependency mới (testcontainers…) | Nhóm trưởng (D8) |
+| PostgreSQL cho CI | Job `backend-postgres` trong `.github/workflows/ci-cd.yml` khởi chạy PostgreSQL qua `compose.test.yaml` với image đã pin trong `compose.yaml`; mỗi run dùng Compose project riêng, credentials/marker riêng và cổng loopback động. Không thêm dependency mới (testcontainers…). | Nhóm trưởng (D8) |
 | An toàn DB test | Integration test chỉ đọc `GPU_MARKETPLACE_TEST_DATABASE_URL` và phải qua **toàn bộ** hàng rào cấp cluster ở mục 9.3 rồi hàng rào cấp database ở mục 9.2 trước mọi bootstrap role, `DROP`/`CREATE`/`TRUNCATE`. Test **không bao giờ** chạy trên service `postgres` của Compose dev. Fixture session chạy bootstrap role → tạo DB test → `alembic upgrade head`; dọn dữ liệu giữa test bằng `TRUNCATE` (owner) vì test race cần commit thật trên nhiều connection. Thiếu biến → test được skip và báo `NOT_RUN`, không PASS | TV2, review nhóm trưởng (D11) |
 | Round-trip | `upgrade head` → kiểm tra catalog → `downgrade base` → `upgrade head` chỉ trên DB test (P1B-AC-08). Downgrade xóa trigger, function, bảng theo thứ tự ngược, `REVOKE`; **không** `DROP ROLE` | TV2 |
 | Drift ORM ↔ DB | (a) `alembic.autogenerate.compare_metadata` phải rỗng; (b) vì autogenerate không so CHECK/partial predicate đầy đủ, thêm test truy vấn `pg_constraint`/`pg_indexes`/`information_schema` so với danh sách tên ở mục 2 | TV2 |
@@ -448,7 +448,7 @@ Revision 1 hướng dẫn `-e GPU_MARKETPLACE_DATABASE_URL=<owner DSN>` trên d�
 | Tách credential | Owner DSN ≠ DSN runtime ≠ mật khẩu login role ≠ secret JWT/service token. `.env.example` chỉ chứa giá trị dev giả, có ghi chú phải thay |
 | CI | Postgres service của CI dùng mật khẩu tạm của job, nạp từ secret hoặc sinh trong job; không log `env` |
 
-Phạm vi file: `migrations/env.py` thuộc TV2; `compose.yaml`, `.env.example`, `.github/workflows/foundation.yml` là shared infra (D1, D8, D9).
+Phạm vi file: `migrations/env.py` thuộc TV2; `compose.yaml`, `compose.test.yaml`, `.env.example`, `.github/workflows/ci-cd.yml` là shared infra (D1, D8, D9).
 
 ### 9.2. Hàng rào bảo vệ DB test trước `DROP`/`CREATE` (sửa theo review P1-2)
 
@@ -476,7 +476,7 @@ Kiểm chứng bằng unit test **không cần PostgreSQL**: từng hàng rào G
 
 | Môi trường | Cách cấp cluster test | Ghi chú |
 |---|---|---|
-| CI | `services: postgres` của job `python` trong `foundation.yml` (D8): mỗi job một container mới, không volume, mật khẩu tạm của job, publish ra **cổng host khác `5432`** để thỏa C1 giống môi trường local. Một bước workflow đặt marker cluster (C3) ngay sau khi service sẵn sàng | Không đụng `compose.yaml`, không thêm service sản phẩm |
+| CI | Job `backend-postgres` trong `.github/workflows/ci-cd.yml` chạy PostgreSQL bằng `compose.test.yaml` trong Compose project dùng một lần; project được đặt tên theo run, dùng credentials và marker tạm, publish qua **cổng loopback động khác `5432`**, rồi chỉ dọn resources của project đó. Một bước workflow đặt marker cluster (C3) ngay sau khi service sẵn sàng. | Không đụng service topology của `compose.yaml`, không thêm service sản phẩm |
 | Local | Container tạm chạy riêng ngoài Compose project sản phẩm: cùng image digest với `compose.yaml`, dữ liệu trên `tmpfs`, `--rm`, bind `127.0.0.1` với **cổng khác** cổng dev; một script helper khởi động container và đặt marker. Lệnh cụ thể ghi ở runbook GPU-002-E | Không phải service thứ 6 trong topology; `tests/test_compose_topology.py` giữ nguyên. Cách cấp này cần nhóm trưởng duyệt (D12) |
 
 **Hàng rào cấp cluster** — kiểm **trước** mọi câu lệnh bootstrap/DDL; vi phạm thì abort cả test session, không chạy câu SQL ghi nào:
@@ -533,11 +533,11 @@ Ghi chú bằng chứng: `ISO-03..06` tự tạo tình huống "giống cluster 
 | D5 | Constraint trigger `DEFERRABLE INITIALLY DEFERRED` bắt buộc mỗi Job có đúng một reference khi commit? | **Không ở Phase 1B**; để TV5 + nhóm trưởng quyết định cùng spec `DEC-P1-04` | L2 nếu thêm |
 | D6 | Default thời gian `clock_timestamp()` thay vì `now()`? | `clock_timestamp()` — nhất quán với quy ước trusted clock §9.1 | L1 |
 | D7 | `updated_at` do trigger đặt thay vì caller truyền? | **Trigger** — caller không backdate được, grants không cần cột này | L1 |
-| D8 | PostgreSQL service trong CI `foundation.yml`? | **Có**, cùng image digest | L1 (shared infra) |
+| D8 | PostgreSQL test cluster riêng trong CI, dùng cùng image digest với Compose? | **Có** — `ci-cd.yml` job `backend-postgres` dùng `compose.test.yaml`, project riêng cho mỗi run, credentials/markers tạm và loopback port động. | L1 (shared infra) |
 | D9 | Cách chạy migration trong Compose? | `docker compose run --rm` container `api` chạy `alembic upgrade head`; owner DSN qua biến riêng `GPU_MARKETPLACE_MIGRATION_DATABASE_URL`, chỉ truyền tên biến, không fallback, không gắn vào service thường trực (mục 9.1) | L1 (shared infra) |
 | D10 | Mã lỗi trigger: SQLSTATE 23000 + `CONSTRAINT` name? | **Có** | L1 |
 | D11 | Chính sách bảo vệ DB test trước `DROP`/`CREATE`/`TRUNCATE`? | Hàng rào G1–G9: opt-in tường minh, tên khớp toàn bộ mẫu, chỉ loopback, khác DSN dev/migration, marker comment do test tạo, kiểm connection khác, abort session khi vi phạm (mục 9.2) | L1 (an toàn dữ liệu; nhóm trưởng xác nhận) |
-| D12 | Cluster PostgreSQL riêng cho test có bootstrap role/DDL? | **Bắt buộc**: CI dùng `services: postgres` mới mỗi job; local dùng container tạm (`tmpfs`, `--rm`, cổng khác, ngoài Compose project sản phẩm) do script helper khởi động và đặt marker token; hàng rào C1–C5; bootstrap create-only, đổi mật khẩu chỉ qua cờ tường minh; test cô lập `ISO-01..07` (mục 9.3) | L1 (an toàn dữ liệu + shared CI; nhóm trưởng xác nhận) |
+| D12 | Cluster PostgreSQL riêng cho test có bootstrap role/DDL? | **Bắt buộc**: CI dùng Compose test project mới theo từng run, marker riêng, cổng loopback động và cleanup chỉ trong project đó; local dùng container tạm (`tmpfs`, `--rm`, cổng khác, ngoài Compose project sản phẩm) do script helper khởi động và đặt marker token; hàng rào C1–C5; bootstrap create-only, đổi mật khẩu chỉ qua cờ tường minh; test cô lập `ISO-01..07` (mục 9.3) | L1 (an toàn dữ liệu + shared CI; nhóm trưởng xác nhận) |
 
 ### 11.1. Quyết định đã ghi nhận (cập nhật 03/11/2026)
 
