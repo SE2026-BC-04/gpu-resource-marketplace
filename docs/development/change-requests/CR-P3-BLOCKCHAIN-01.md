@@ -1,6 +1,7 @@
 # CR-P3-BLOCKCHAIN-01 — Phase 3 scope expansion and Phase 4 boundary
 
 **Version:** v0.2 / 2026-12-01  
+**Package revision:** FPC-D01..06 A remediation (2026-12-02); resulting exact revision pending TV1 re-review. Historical approval labels apply only to pinned texts.
 **Requester / review owner:** TV1 (team lead, `@thangSy221105`); independent stakeholder/owner acceptance pending  
 **Classification:** L3 — scope/architecture expansion  
 **Status:** DRAFT / TV1_SCOPE_APPROVED / TV1_CR_V0.2_APPROVED / STAKEHOLDER_PENDING / CODE_HOLD / DO_NOT_MERGE  
@@ -88,3 +89,10 @@ TV1 scope decision: APPROVED, 2026-12-01 at reviewed HEAD `80020aa821abd28b06537
 
 ## Subsequent technical selection record
 TV1 accepted Requirements Matrix v0.3 and chose P3-D01..18 A at PR #95 @ fa751de84a965b93e633969e0039fa174b854225 (2026-12-01); [Decision Register v0.6](../../architecture/phases/phase3/PHASE3_DECISION_REGISTER.md). Foxism naming applies to product, not repository/service identifiers. CR v0.2 scope approval remains historical; this alignment is not normative synchronization. Stakeholder, specialist contracts, ACKs and human review pending; all gates HOLD.
+
+## Final consistency and normative boundary
+FPC-D05 A authorizes recording affected-source delta matrix in File15 only. Stakeholder L3 acceptance, exact consumer/owner ACKs, independent review and separate publication authorization pending. Future deltas include FR-DP-03 early unique timely dispute resolution, strict FIFO scoped Listing SKIP LOCKED restriction, preserved Phase 2 D-01/D-16, detected_at exception clock, quote/admission vs Listing creation, PERF-736-FUNDED-V1 and DEVOPS-05 topology/exact RC promotion. No automatic supersession or new requirement/task IDs. [File15](../../architecture/phases/phase3/PHASE3_RELEASE_READINESS.md).
+
+## Current package review status
+TV1 explicitly accepted Release Readiness v0.2 at PR #95 @ `90bfee86459ffe28bec76dad821c59800074e448` and selected FPC-D01..06 Option A on 2026-12-02 (Asia/Bangkok), without additional requirements. This authorizes proposal-only remediation and an 80-delivery-PR planning reference, not acceptance of the resulting exact diff, stakeholder acceptance, independent review, actual source/consumer ACK, code, runtime, registry/deployment activation or merge. All 15 original pinned document reviews are recorded; subsequent alignment diff remains subject to TV1 re-review. Current package: DESIGN_REVIEW_ONLY / CODE_HOLD / DO_NOT_MERGE.
+Canonical current ledger: [File15](../../architecture/phases/phase3/PHASE3_RELEASE_READINESS.md).

@@ -1,16 +1,17 @@
 # Phase 3 Release Readiness / Phase 4 deployment-only
 
 **Version:** v0.2 / 2026-12-02
+**Package revision:** FPC-D01..06 A remediation (2026-12-02); resulting exact revision pending TV1 re-review. Historical approval labels apply only to pinned texts.
 **Owner:** TV1 — team lead
-**Status:** DRAFT / TV1_RELEASE_DIRECTIONS_APPROVED / REVISED_RELEASE_REVIEW_PENDING / CODE_HOLD / DO_NOT_MERGE
+**Status:** DRAFT / TV1_RELEASE_V0.2_APPROVED_AT_90bfee86 / FPC_REMEDIATION_REVIEW_PENDING / CODE_HOLD / DO_NOT_MERGE
 **Evidence:** design only; all new Phase3 implementation, release, runtime, security, performance, restore and deployment tests NOT_RUN.
 **Accepted proposal baseline:** main@ebf5b472e08d8c03705083f97d6c8254d813d95c (tree ef047766a4b103a51f8e2b21cebe7230a87a6659), unchanged.
 **Reviewed proposal:** PR #95 @ `d55db49d7f3ed1c920fdf20ac4dd73c4c4c5af8d`.
-TV1 explicitly accepted Acceptance Criteria v0.2 and AC-ADD-01 controlled task grouping and selected RR-D01..12 option A, with no additional requirements, on 2026-12-02 (Asia/Bangkok) at PR #95 @ `d55db49d7f3ed1c920fdf20ac4dd73c4c4c5af8d`. This records approval of the pinned File14 text and grouping policy, and release-design directions only. Revised Release Readiness v0.2, final package consistency review, independent stakeholder/human approval, source/consumer ACKs, actual evidence, publication, code, runtime, registry/deployment activation and merge remain unapproved.
+TV1 explicitly accepted Acceptance Criteria v0.2 and AC-ADD-01 controlled task grouping and selected RR-D01..12 option A, with no additional requirements, on 2026-12-02 (Asia/Bangkok) at PR #95 @ `d55db49d7f3ed1c920fdf20ac4dd73c4c4c5af8d`. This records approval of the pinned File14 text and grouping policy, and release-design directions only. Historical record at d55db49d: the revised File15 text and final package had not yet been accepted; see the current FPC ledger in File15.
 
 ## 1. Purpose and authority
 
-Phase3 completes Foxism's actual integrated simulation/test-credit application, including implementation, acceptance, CI/CD mechanisms, configuration schema, rehearsal and reproducible immutable release artifacts. Phase4 provisions the approved target and deploys the exact accepted RC, not a feature-development phase. No real GPU compute, real-value asset/payment, mainnet, own consensus, or unapproved external deployment. Preserve accepted Phase1/2 behavior and approved L3 change boundary. [CR-P3-BLOCKCHAIN-01](../../../development/change-requests/CR-P3-BLOCKCHAIN-01.md), [README](README.md), [Acceptance Criteria](PHASE3_ACCEPTANCE_CRITERIA.md), [Task Assignment](PHASE3_TASK_ASSIGNMENT.md), [Interfaces](PHASE3_INTERFACE_CONTRACTS.md), [DEVOPS-05](../../../devops/COMPOSE_CD_DESIGN.md) and current normative sources govern. No supersession of normative or DEVOPS-05 sources in this proposal; synchronize approved deltas separately before implementation.
+Phase3 completes Foxism's actual integrated simulation/test-credit application, including implementation, acceptance, CI/CD mechanisms, configuration schema, rehearsal and reproducible immutable release artifacts. Phase4 provisions the approved target and deploys the exact accepted RC, not a feature-development phase. No real GPU compute, real-value asset/payment, mainnet, own consensus, or unapproved external deployment. Preserve accepted Phase1/2 behavior and approved L3 change boundary. [CR-P3-BLOCKCHAIN-01](../../../development/change-requests/CR-P3-BLOCKCHAIN-01.md), [README](README.md), [Acceptance Criteria](PHASE3_ACCEPTANCE_CRITERIA.md), [Task Assignment](PHASE3_TASK_ASSIGNMENT.md), [Interfaces](PHASE3_INTERFACE_CONTRACTS.md), [DEVOPS-05](https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/8bb64a23a8cbc5a9dd26d3d4c75d9c28a7e64db5/docs/devops/COMPOSE_CD_DESIGN.md) and current normative sources govern. No supersession of normative or DEVOPS-05 sources in this proposal; synchronize approved deltas separately before implementation.
 Distinct artifacts and decisions: PR #95 proposal publication (PUB), registry publication, G4 environment-scoped verification/activation, G5 exact RC acceptance, G6 target-specific deployment authorization. One never implies another.
 
 | ID | Selected A | Remaining proof/decision |
@@ -92,7 +93,7 @@ Include actual local and approved Sepolia rehearsal address/bytecode/roles evide
 ## 4. Existing DEVOPS-05 baseline and required delta
 
 Observed main@8bb64a23a8cbc5a9dd26d3d4c75d9c28a7e64db5 (tree 5b6b2da9e5eadff54c8402c43293abf5e970e00c), #97 merged DEVOPS-05 design only, #96 retired foundation.yml. Actual current compose.yaml five services (frontend/api/manager/simulator/postgres), three application images, existing CI build/test/archive/round-trip and main-only 30-day archive; no current GHCR publishing/deploy step. Existing health probes and smoke do not prove Phase2/3 execution or release. Preserve primary .github/workflows/ci-cd.yml and specialized .github/workflows/test-concurrency.yml (path-filtered PR plus exact-SHA manual verification); no duplicate foundation/primary workflow. Existing DEVOPS-05 16 future implementation acceptance criteria and CD-F01..05 retained; update five-service validation and exact accepted RC eligibility through separately approved design/normative delta, not an implicit supersession. Keep main-only retention independent of publication flag.
-DEVOPS-05 consolidated implementation and A07B must not duplicate publisher/controller work. If accepted CD implementation exists at execution time, reuse it and extend; otherwise record scope ownership and proposed sequence/grouping under AC-ADD-01, separately review/authorize; no added task IDs or task grouping approved now. A07B owns integration/CD delta, A07D assembles candidate/manifest/evidence. Preserve per-slice test-first and contract gates.
+DEVOPS-05 consolidated implementation and A07B must not duplicate publisher/controller work. If accepted CD implementation exists at execution time, reuse it and extend; otherwise record scope ownership and proposed sequence/grouping under AC-ADD-01, separately review/authorize; no added task IDs or task grouping approved now. A07B owns integration/CD delta and tested deployment/rollback/promotion mechanisms; A07C rehearses those exact mechanisms and performs integrated acceptance; A07D assembles candidate/manifest/evidence, never first introduces executable changes. Changed executable/config/artifact requires affected acceptance rerun and renewed exact RC approval. Preserve per-slice test-first and contract gates.
 
 ## 5. Docker images, registry and promotion
 
@@ -115,10 +116,12 @@ flowchart TD
  F -->|Yes| G[Serialized publisher without rebuild]
  G --> V[Pull back exact registry digests]
  V --> C[Complete published candidate]
- C --> S[G5 exact RC sign-off]
- S --> D{G6 approved target and deployment activation}
- D -->|No| W[Published only]
- D -->|Yes| J[Host controller preflight and deploy]
+ C --> S[Workflow completes - candidate retained]
+ S --> D{Later G5 RC and G6 target approval plus activation}
+ D -->|No| W[Published only - HOLD]
+ D -->|Yes| P2[Authorized exact RC promotion or retry]
+ P2 --> RE[Revalidate existing immutable manifest and digests]
+ RE --> J[Host controller preflight and deploy]
 ```
 This describes authorization/technical stages, not a requirement to wait for publication inside a PR. Candidate-only authorized integration uses exact verified images; registry publication/deployment remain off until separately authorized.
 
@@ -286,13 +289,13 @@ Read-only observation 2026-12-02: PR #95 author thangSy221105, branch docs/phase
 
 | Check | Evidence/closure | State at preparation |
 |---|---|---|
-| PUB-01 | 14 pinned accepted texts, RR-D01..12 directions selected; TV1 accepts resulting File15 v0.2 and current alignment | PENDING File15 confirmation |
-| PUB-02 | final consistency review all 15 paths, decisions/historical exact acceptance, 30/37/12/18/86/300 counts, grouping/gates, phase boundaries, link/lock/retention contradictions and current scope | PENDING |
-| PUB-03 | verify current actual main/head/base/tree, approved merge/trial strategy, no unrelated code/normative diff; reconcile behind without unauthorized rebase/merge | PENDING |
-| PUB-04 | active contribution/change-control/ruleset and L3 classification, actual independent stakeholder/owner acceptance for publication scope | PENDING |
+| PUB-01 | 15 original pinned accepted texts incl File15 v0.2 at 90bfee86; FPC-D01..06 A recorded; review resulting alignment diff | 15/15 HISTORICAL; CURRENT DIFF PENDING |
+| PUB-02 | final consistency review all 15 paths, decisions/historical exact acceptance, 30/37/12/18/86/300 counts, grouping/gates, phase boundaries, link/lock/retention contradictions and current scope | FPC REMEDIATION; exact-revision re-review PENDING |
+| PUB-03 | verify current actual main/head/base/tree, approved merge/trial strategy, no unrelated code/normative diff; reconcile behind without unauthorized rebase/merge | main delta reviewed at 8bb64a23; trial merge/CI proof PENDING |
+| PUB-04 | active contribution/change-control/ruleset and L3 classification, actual independent stakeholder/owner acceptance for publication scope | PENDING; branch-protection API inaccessible (403), policy header ambiguous |
 | PUB-05 | applicable source/actual affected consumer ACKs for proposal publication with exact revision/actions; no invented final ABI/DDL/SQL ACK | PENDING |
 | PUB-06 | two eligible independent L3 human reviews on current diff, findings resolved, no self/coauthor approval; prefer formal GitHub Approve | PENDING |
-| PUB-07 | applicable required technical CI for exact reviewed current HEAD and compatible current-main merge tree; no stale or skipped mandatory proof | PENDING new revision |
+| PUB-07 | applicable required technical CI for exact reviewed current HEAD and compatible current-main merge tree; no stale or skipped mandatory proof | PENDING FPC revision; historical 90bfee86 run not reusable |
 | PUB-08 | only after review preparation separately authorized, readiness status/ruleset verified and explicit TV1 merge decision | HOLD |
 | PUB-09 | eligible non-author maintainer executes permitted merge and verifies exact main merge SHA/tree + post-merge CI, not normative activation | HOLD |
 Do not merge #95 merely because TV1 reviewed File15. Draft docs initial review is not L3 stakeholder acceptance or independent review. If active policy requires stakeholder/ACK for proposal publication, obtain them before merge; RR-D12 selects actual publication-scope L3 acceptance and applicable ACKs, not final specialist implementation contracts. Verify active rules (v1.1 headers proposed on inspected governance sources) and branch protection; no self-approve/self-merge. If policy requires final contract acceptance before publication, HOLD and resolve policy/ordering explicitly rather than bypass by labeling docs L0. No member stacked design branch before publication. After separately approved publication, merge commits only accepted proposal, not normative sync/code or registry/runtime permission. G1 final specialist/stakeholder contract and G2 actual final ACK/human review still required. Current PUB HOLD.
@@ -308,7 +311,7 @@ After publication by independent maintainer and verified new main, each owner br
 | TV4 | 3D | pricing/versions/Listing/Registry/readiness/FIFO/quote ports, Marketplace/Provider/network and UI |
 | TV5 | 3E | accepted P2 closure, funded Intent/Job/cancel/V1/evidence/attachment/dispute/report/Client UI |
 Each specialist reviews actual upstream/downstream interfaces, lists CONFIRMED/POTENTIAL/NO_IMPACT, affected normative/test paths, exact contract versions, remaining decisions/risks, test plan, effort/scope grouping proposal and source/consumer ACK actions. Cross-review by actual owners and eligible independent reviewers; no permission to implement in a docs branch. Record exact SHA/version and disposition; merge only approved docs via governance. Then final stakeholder acceptance/approved normative sync through separate reviewed PRs per CR-D04, G1/G2 closure, explicit task/group-specific G3 after actual accepted relevant dependencies. Unrelated Phase2 work continues; no full funded runtime before accepted Phase2 closure. 
-AC-ADD-01 accepted at d55db49d: 86 logical task IDs /30 packages and baseline225 edges/17 layers retained, default one task/branch/PR or explicitly reviewed coherent grouping. No task group currently selected; actual delivery count may decrease only after separate group review/authorization, contracted DAG proof and preserved every external accepted dependency/internal test-first sequence/all IDs/300 links/maximum review class/ACK/gates/rollback. Cannot group away B05A compatibility, independent migrations/role/contract approvals, runtime activation or release sign-off. TV2 one migration lane; one primary implementation PR per member, no mega branch or stacking; reserve review/handoff capacity. No new task IDs for DEVOPS overlap; A07B reconcile and A07D manifest as above. All implementation and runtime gates remain HOLD.
+AC-ADD-01 accepted at d55db49d: 86 logical task IDs /30 packages and baseline225 edges/17 layers retained, default one task/branch/PR or explicitly reviewed coherent grouping. Five candidate groups selected as reference only; none authorized; actual delivery count may decrease only after separate group review/authorization, contracted DAG proof and preserved every external accepted dependency/internal test-first sequence/all IDs/300 links/maximum review class/ACK/gates/rollback. Cannot group away B05A compatibility, independent migrations/role/contract approvals, runtime activation or release sign-off. TV2 one migration lane; one primary implementation PR per member, no mega branch or stacking; reserve review/handoff capacity. No new task IDs for DEVOPS overlap; A07B reconcile and A07D manifest as above. All implementation and runtime gates remain HOLD.
 
 ```mermaid
 flowchart TD
@@ -320,9 +323,14 @@ flowchart TD
  N --> A[G1 and G2 actual closure]
  A --> G[Task or group specific G3]
  G --> I[Authorized implementation and accepted dependencies]
- I --> V[G4 scoped verification and separate activation]
- V --> R[Domain acceptance and A07C then A07D]
- R --> S[G5 exact RC]
+ I --> V[Authorized G4 verification / A05D isolated composition]
+ V --> E[Domain E2E and applicable safety evidence in authorized scope]
+ E --> K{Applicable activation requirements satisfied?}
+ K -->|No| HOLD[HOLD]
+ K -->|Yes| ACT[Separate G4 activation decision]
+ ACT --> L[A07C integrated acceptance]
+ L --> R[A07D exact RC candidate]
+ R --> S[G5 exact RC sign-off]
  S --> H[G6 approved deployment target]
 ```
 
@@ -344,7 +352,7 @@ flowchart TD
 | RR-P2-02 | actual component heartbeat/metrics, bounded logs and alert policy | A07A sizing/toolchain and tests |
 | RR-P2-03 | durable RC evidence retention, SBOM/license/security disposition/hard stops | reviewed retention and actual proof |
 | RR-P2-04 | five specialist handoffs, A07B/DEVOPS-05 overlap and AC-ADD-01 preserved | owner scope/effort/group decisions and ACK |
-All 14 findings addressed in design or assigned explicit open evidence/action; no implementation finding technically closed, no runtime or release evidence claimed. 14/15 texts accepted at pinned revisions, 15th directions selected, resulting v0.2 pending. No normative source, DEVOPS-05, CR, code, CI settings, registry/deployment or runtime change. PUB/G3/G4/G5/G6, registry publication and MERGE HOLD. Next step: TV1 confirms Release Readiness v0.2 and current alignment diff, then separate final package consistency and PUB review of PR #95. No code or merge authorization.
+All 14 findings addressed in design or assigned explicit open evidence/action; no implementation finding technically closed, no runtime or release evidence claimed. Historical RR review: 14/15 texts accepted; File15 v0.2 subsequently accepted at 90bfee86. No normative source, DEVOPS-05, CR, code, CI settings, registry/deployment or runtime change. PUB/G3/G4/G5/G6, registry publication and MERGE HOLD. Next step: TV1 exact-revision re-review of this remediation, then separate publication checklist. No code or merge authorization.
 
 ## 18. Historical alignment record
 
@@ -392,9 +400,100 @@ Canonical graph30 packages/86 tasks, 225 edges/17 layers, no cycles structurally
 
 ## Acceptance Criteria alignment
 TV1 accepted Task Assignment v0.3 and selected AC-D01..12 option A on 2026-12-02 (Asia/Bangkok) at PR #95 @ `37a3af5632bb6dd8f35d538e809d6c5c1a02c105`, with additional direction permitting task grouping to optimize time. See [Acceptance Criteria v0.2](PHASE3_ACCEPTANCE_CRITERIA.md). This records TV1 direction and exact previous-text acceptance, not acceptance of revised text, actual test results, specialist/independent/stakeholder approval, ACK, code, runtime, merge or deployment permission.
-24 system acceptance groups/30 specialist groups, 67 requirement IDs, 86 logical task IDs/300 task-to-group links, original 225-edge/17-layer graph unchanged. Default one task/branch/PR or separately approved coherent grouping under AC-ADD-01; preserve all member IDs, external dependency order, highest risk/review, tests, owner/ACK, gate/rollback boundaries. Actual delivery PR count not frozen; no group selected or authorized. Structural checks only; all new tests NOT_RUN.
+24 system acceptance groups/30 specialist groups, 67 requirement IDs, 86 logical task IDs/300 task-to-group links, original 225-edge/17-layer graph unchanged. Default one task/branch/PR or separately approved coherent grouping under AC-ADD-01; preserve all member IDs, external dependency order, highest risk/review, tests, owner/ACK, gate/rollback boundaries. 80 delivery PR is a selected planning reference only; no concrete group authorized and actual delivery count not frozen. Structural checks only; all new tests NOT_RUN.
 G-RC1..8 require complete mandatory exact-RC evidence, no mandatory FAIL/NOT_RUN/BLOCKED/ERROR, no unresolved flaky safety. A05D authorized verification -> domain E2E -> A07C -> A07D candidate -> G5 final sign-off. 6 baseline +6 canonical funded benchmark runs planned, separate full funding timings and public rehearsal, no mainnet/202 success. Encrypted coordinated DB+object backup 24h cadence/7d rolling/RPO24h/RTO4h candidates, restore quarantine/canonical/hold reconciliation and no destructive rollback. Actual environment, exact manifests, security/license/SBOM, profile/restore evidence pending File15.
 
 ## Latest release review ledger
-TV1 explicitly accepted Acceptance Criteria v0.2 and AC-ADD-01 controlled task grouping and selected RR-D01..12 option A, with no additional requirements, on 2026-12-02 (Asia/Bangkok) at PR #95 @ `d55db49d7f3ed1c920fdf20ac4dd73c4c4c5af8d`. This records approval of the pinned File14 text and grouping policy, and release-design directions only. Revised Release Readiness v0.2, final package consistency review, independent stakeholder/human approval, source/consumer ACKs, actual evidence, publication, code, runtime, registry/deployment activation and merge remain unapproved.
-Next step: TV1 confirms Release Readiness v0.2 and current alignment diff, then separate final package consistency and PUB review of PR #95. No code or merge authorization.
+TV1 explicitly accepted Acceptance Criteria v0.2 and AC-ADD-01 controlled task grouping and selected RR-D01..12 option A, with no additional requirements, on 2026-12-02 (Asia/Bangkok) at PR #95 @ `d55db49d7f3ed1c920fdf20ac4dd73c4c4c5af8d`. This records approval of the pinned File14 text and grouping policy, and release-design directions only. Historical record at d55db49d: the revised File15 text and final package had not yet been accepted; see the current FPC ledger in File15.
+Next step: TV1 exact-revision re-review of this remediation, then separate publication checklist. No code or merge authorization.
+
+## Current Final Package Consistency remediation and publication ledger
+TV1 explicitly accepted Release Readiness v0.2 at PR #95 @ `90bfee86459ffe28bec76dad821c59800074e448` and selected FPC-D01..06 Option A on 2026-12-02 (Asia/Bangkok), without additional requirements. This authorizes proposal-only remediation and an 80-delivery-PR planning reference, not acceptance of the resulting exact diff, stakeholder acceptance, independent review, actual source/consumer ACK, code, runtime, registry/deployment activation or merge. All 15 original pinned document reviews are recorded; subsequent alignment diff remains subject to TV1 re-review. Current package: DESIGN_REVIEW_ONLY / CODE_HOLD / DO_NOT_MERGE.
+
+### Finding dispositions (11 P1 + 6 P2)
+DESIGN_RESPONSE records proposal remediation, not implementation closure or independent approval. Exact revision TV1 review and PUB-02 remain pending.
+
+| Finding | Design response | Pending verification / owner |
+|---|---|---|
+| FPC-P1-01 | File01 canonical independent Gateway/Admission/Adjudicator/Maintenance; shared Backend image, separate identity/lifecycle | TV1/2 grants/process config G3/G4 |
+| FPC-P1-02 | File06/08/11/14 restricted Phase 2 D-01 Option C SHA-256 + trusted binding; Simulator original bytes replay; no API raw evidence read | TV2/3/5 actual duplicate/race oracle |
+| FPC-P1-03 | File05/09/11/14 distinguish Phase 2 D-16 B, PR #60 FAILED_NO_RECEIPT A, P3-D16 | TV1/3/5 Phase 2 closure |
+| FPC-P1-04 | File10/13 D04A isolated only, A04B recovery/fence before actual readiness; DAG unchanged | TV1/4/2 contract G3/G4 |
+| FPC-P1-05 | File08/10 scoped Listing SKIP LOCKED normative delta; strict FIFO/no bypass | TV2/4 exact SQL/global lock graph G3 |
+| FPC-P1-06 | File04/08/14 detected_at +1h warning/+24h critical if unresolved | TV2/1 actual clock/oracle |
+| FPC-P1-07 | File06 endpoint-specific 413 and preserved error/auth precedence | TV2/3/5 exact mappings/limits |
+| FPC-P1-08 | File07/15 exact RC promotion/retry after originating workflow, no rebuild/new source commit | TV1 A07B mechanism/permissions/tests |
+| FPC-P1-09 | File07/13/14/15 A07B tested mechanisms, A07C rehearsal, A07D assemble only | TV1 exact artifacts/reruns |
+| FPC-P1-10 | File04/10/14 separate Listing creation/display, usable quote, BOUND admission, allocation | TV4/5/2 actual guards |
+| FPC-P1-11 | File13/15 G4 verification/A05D, domain E2E, separate activation, A07C/A07D/G5 | TV1/all explicit scope/activation |
+| FPC-P2-01 | File03/15 15/15 original pinned reviews, File15 at 90bfee86 | current FPC diff review |
+| FPC-P2-02 | Remove duplicated default/grouping prose | current diff review |
+| FPC-P2-03 | Historical/current ledger separation | no new approval inferred |
+| FPC-P2-04 | PERF-736-FUNDED-V1 candidate name | TV1/all approved ADR amendment |
+| FPC-P2-05 | Exact revision publication ACK template below | actual owner/consumer ACK |
+| FPC-P2-06 | Protected main observed; header ambiguous; formal independent reviews pending policy/ruleset verification | eligible maintainer before PUB-04/08 |
+
+### Current-main reconciliation (read-only)
+Pinned proposal baseline remains ebf5b472e08d8c03705083f97d6c8254d813d95c / ef047766a4b103a51f8e2b21cebe7230a87a6659. Reviewed proposal 90bfee86459ffe28bec76dad821c59800074e448 / d0ef639ea55e5d21c1df2a3b63d702fcceaf241a; main 8bb64a23a8cbc5a9dd26d3d4c75d9c28a7e64db5 / 5b6b2da9e5eadff54c8402c43293abf5e970e00c. Six intervening commits, eight changed paths. Actual patches reviewed: retire foundation.yml; DEC-P2-L2-SOURCE-SYNC-01 replaces old foundation CI with exact required quality gate; Phase1 foundation and Phase2A handoff update workflow names; Phase1B schema matrix and Phase2B DB_TEST_ISOLATION use disposable compose.test.yaml per-run project/credentials/marker/dynamic loopback port, preserve destructive-test fences, never product DB. COMPOSE_CI_CD_DESIGN confirms sole primary ci-cd.yml, specialized test-concurrency.yml, PR proposed merge tree and exact PR head/base recording. #97 [DEVOPS-05](https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/8bb64a23a8cbc5a9dd26d3d4c75d9c28a7e64db5/docs/devops/COMPOSE_CD_DESIGN.md) design only, not implementation/activation; absent on proposal ancestry, pinned source reference. Preserve separate main-only publisher and target deployment. No direct file overlap with 15 proposal paths, but actual current-main trial merge tree and new exact-revision CI still required. No rebase/merge/base update. Historical run 46706519285: 8 success jobs incl Required technical quality gate, main-only retention skipped; not evidence for new commit or Phase3 features. Branch protection API 403 and rules endpoint unavailable; do not infer active policy.
+
+### Normative delta matrix (future approved PRs only)
+| Source | Explicit delta before affected code | Owner |
+|---|---|---|
+| Project Vision & Scope / SRS | testnet hybrid, valueless credits, dual storage, Phase3 release-ready/Phase4 deploy-only | TV1 |
+| Functional Requirements | wallet, quote/fund/bind/admit, evidence/settlement/UI; Listing creation independent of readiness; FR-DP-03 early resolution of unique timely dispute and eligibility after resolution | TV1–TV5 |
+| Non-functional Requirements | separate funded workload, financial safety, privacy, detected_at alert clock | TV1–TV3 |
+| System Architecture | 11 local/10 Sepolia services, four independent processes, trust boundaries | TV1 |
+| ADR-008 | scoped blockchain exclusion supersession only after CR acceptance | TV1/3 |
+| ADR-007 | PERF-736-V1 preserved; PERF-736-FUNDED-V1 versioned action mix/timing/fixtures; 6+6 runs planned | TV1/all |
+| ADR-004/005 | preserve V1/transport/deadline/retry; extensions not raw callback privilege expansion | TV3/5/1 |
+| Phase 2A P2A-DEC-04 | EVM integration timing Phase4 -> Phase3, preserve execution | TV1 |
+| Database Design | scoped D-01 probe/oracle; schema/grants/locks; strict FIFO Listing/head SKIP LOCKED restriction, retain permitted Outbox; migration/retention | TV2/4 |
+| API Contract | v2 Intent, wallet, 413/auth/error precedence, storage/dispute/cutover | TV2–TV5 |
+| Module Design | ports, ownership/capabilities and independent lifecycle | TV1/all |
+| Test Design | 67 requirements, 86 task IDs, exact oracles and mandatory acceptance | TV1/all |
+| DEVOPS-05 | 11/10 topology, three app images, exact RC promotion/retry after workflow; A07B mechanisms, A07C rehearsal, A07D assemble | TV1 |
+| Affected Phase2 docs | actual contract deltas only; preserve accepted D-01/D-16/G1/V-OUT/D-18 and closure prerequisites | affected owners |
+No normative source changed; CR is proposal not scope activation.
+
+### Specialist obligations (not automatic publication blockers)
+| Obligation | Owner | Due before |
+|---|---|---|
+| Exact ABI, Solidity roles, golden vectors | TV3 | affected G3 |
+| SQL lock graph incl implicit locks, actual grants | TV2/4 | affected G3 |
+| D15 field-level privacy/retention, durable prepared anchor material, backup/purge | TV2/3/1/5 | affected G3 |
+| SeaweedFS pinned version/license/compatibility | TV2/5 | B05A then dependent integration |
+| Funded fixture/timing, valid workload | TV1/all | A07C |
+| Inferix reference capture/asset rights, exact route/DTO | TV1/4/5 | affected UI G3 |
+| Host sizing/pool/storage limits | TV1/2 | RC acceptance |
+| Actual Phase2 execution closure | TV1–TV5 | full funded runtime/G4 activation |
+| Individual grouping authorization | affected owners + TV1 + independent review | group branch/code |
+| Provider/domain/target secrets | TV1 | G6 |
+Specialist docs after proposal publication under separate docs authorization, not blocked by their own G3. Code requires applicable accepted contracts/G1/G2/G3. D04A isolated only before A04B/recovery. A05D G4 verification permits authorized domain E2E proof; separate G4 activation after applicable evidence, then A07C/A07D/G5. Public deployment separately authorized G6.
+
+### Exact RC promotion after originating main workflow
+A07B defines and tests a separately authorized promotion/retry entrypoint binding exact existing source/tree, verified immutable manifest, digests, target and current approval/activation; revalidate eligibility and stale-release rules, call serialized host controller. No rebuild, new main commit solely to trigger deployment or PR privileged path. Unknown outcomes reconcile durable identity and controller lock before retry; reject changed/stale/partial manifest, disabled approval, wrong target and missing proof. Exact trigger and permissions require specialist review. A07C rehearses those exact controller/migration/smoke/rollback artifacts and integrated acceptance; A07D packages and prepares G5 sign-off only. Any executable/artifact change requires affected rerun and renewed exact RC approval.
+
+### Publication ACK template (blank, not actual approval)
+```text
+ACK_TYPE: PROPOSAL_PUBLICATION / ACK_COMPATIBLE or BLOCKED
+PR: #95
+REVIEWED_HEAD: <full SHA>
+REVIEWED_MAIN: <full SHA/tree>
+SOURCES / CONSUMER_PATHS: <exact paths and contract versions>
+OWNER / REVIEWER: <eligible human login>
+SCOPE: proposal only, no code/runtime/normative activation/deployment
+OPEN_ACTIONS / GATES: <owner, evidence, checkpoint>
+FINDINGS: <resolved or blocking with rationale>
+```
+Actual affected consumer/source ACKs and independent L3 stakeholder acceptance required; no fabricated ACK. Two eligible independent formal human L3 reviews of current exact diff under conservative publication plan until active policy confirmed; no self/coauthor approval. Protected main observed, exact enforcement and v1.1 policy header ambiguity require eligible maintainer verification. No governance source changes.
+
+### Current gates
+PUB-01: 15/15 original pinned texts accepted; current FPC diff TV1 review pending.
+PUB-02: 17 design responses recorded; current revision verification/re-review pending.
+PUB-03: main delta reviewed, actual current main/head/base/trial merge tree and CI evidence pending.
+PUB-04: active policy/ruleset and independent stakeholder L3 acceptance pending.
+PUB-05: affected source/consumer publication ACKs pending.
+PUB-06: two eligible independent human L3 reviews pending.
+PUB-07: exact new revision required technical CI and compatible merge-tree proof pending.
+PUB-08/09 HOLD: separate TV1 merge decision and eligible independent merge/main verification only after gates.
+G1/G2/G3/G4/G5/G6 and registry/deployment activation remain HOLD as applicable. All new Phase3 application/acceptance tests NOT_RUN. No code, merge, runtime, registry or deployment permission.

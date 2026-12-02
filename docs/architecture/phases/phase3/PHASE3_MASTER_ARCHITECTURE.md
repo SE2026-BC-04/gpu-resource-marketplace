@@ -1,6 +1,7 @@
 # Phase 3 Master Architecture — Foxism Hybrid Blockchain GPU Marketplace
 
 **Version:** v0.2 / 2026-12-01  
+**Package revision:** FPC-D01..06 A remediation (2026-12-02); resulting exact revision pending TV1 re-review. Historical approval labels apply only to pinned texts.
 **Owner proposed:** TV1  
 **Status:** DRAFT / TV1_MASTER_V0.2_APPROVED / STAKEHOLDER_PENDING / CODE_HOLD  
 **Evidence:** design only; all new tests NOT_RUN.  
@@ -32,21 +33,23 @@ Inferix references reviewed 2026-12-01: [docs repository](https://github.com/inf
 ## 3. Logical architecture
 ```mermaid
 flowchart TD
-  U[Client / Worker / Admin] --> WEB[React app]
+  U[Client / Worker / Admin] --> WEB[Foxism React app]
   WEB --> API[FastAPI JWT / RBAC]
   WEB --> W[User wallet]
-  API --> DB[(PostgreSQL)]
-  API --> OBJ[(Private object storage)]
-  DB <--> M[Manager supervisor]
+  API <--> DB[(PostgreSQL)]
+  API --> OBJ[(Private SeaweedFS S3 - conditional B05A)]
+  M[Manager - Phase 2 supervisor] <--> DB
   M --> SCH[Scheduler / TX-ALLOCATE]
   M --> SIM[Worker Simulator]
   SIM --> API
   M --> V[Pure verifier + finalizer]
-  M --> D[Dispute adjudicator / cleanup]
   V --> DB
-  D --> DB
-  DB <--> B[Chain gateway / relayer / indexer]
-  B <--> CH[EVM escrow / test token / commitments]
+  ADM[Admission Worker - separate process] <--> DB
+  ADJ[Adjudicator - scoped oracle] <--> DB
+  MAINT[Maintenance Worker - separate process] <--> DB
+  MAINT --> OBJ
+  GW[Chain Gateway - relayer / indexer] <--> DB
+  GW <--> CH[Anvil or Sepolia - four contracts]
   W --> CH
 ```
 Backend modular monolith remains; existing API, Manager and Simulator process boundaries retained. P3A-D01 selects four separate new backend processes (Gateway, Admission Worker, Adjudicator, Maintenance), shared image/codebase; detailed capability grants and process configuration pending. RPC and object I/O outside DB locks/UoW. Three Phase 2 manager loops remain independently supervised; extra work cannot consume scheduler/finalizer budgets unchecked.
@@ -98,13 +101,15 @@ One listing/job; FIFO per listing; never exceed capacity; pause blocks new submi
 | Retention vs permanent chain history | Do not publish full receipts, private data or internal Job IDs. Use opaque identifier and proposed salted versioned commitment. Public wallet/address/amount/timing may remain linkable forever; no anonymity or erasure guarantee. Separate minimal financial obligation/projection state from detailed evidence; D15 exception and cleanup boundaries require stakeholder approval. Do not keep all Job detail indefinitely for unresolved chain actions. Preserve OPEN dispute hold and lifetime counters. |
 | Storage outage or partial deletion | Durable object-manifest/cleanup saga and owner ACL; coordinate DB/object lifecycle and evidence hold; no false deletion or false success. Exact failure and backup policy pending. |
 
-## 8. Runtime and deployment boundaries (logical proposal, not approved container topology)
+## 8. Runtime and deployment boundaries (selected logical topology; implementation and activation pending)
 - Browser React: untrusted input, no service/signing secrets; wallet signs user transactions directly against allowlisted chain/contract.
 - API FastAPI: JWT/RBAC and request validation; existing API DB privileges; no arbitrary oracle read or contract settlement role.
 - Manager: centralized Phase 2 supervisor and bounded execution; Scheduler/Verifier/Finalizer remain existing logical modules; no RPC or object I/O inside a DB transaction.
 - Worker Simulator: isolated process and Ed25519 signer, no protected oracle access and no wallet/relayer secret.
-- Adjudicator: narrowly authorized protected evidence path; separate capability/credential boundary, exact placement and SQL/grants require L2 review.
-- Chain gateway/relayer/indexer: bounded isolated logical workers, dedicated minimal service credentials, durable DB outbox/projection; exact process/container placement, budgets and trust model require L3 review.
+- Admission Worker: independent process for durable admission through reviewed TV2 transactions.
+- Adjudicator: independent process, scoped protected evidence; exact SQL/grants require specialist and applicable L2/L3 review.
+- Maintenance Worker: independent bounded settlement/anchor/report preparation and cleanup; no Manager-owned lifecycle or broad oracle access.
+- Chain Gateway: separate backend process with bounded relayer/indexer workers, dedicated minimal service credentials and durable DB outbox/projection; specialist review of budgets/grants/trust model pending. All four new processes share the Backend image, not identities or lifecycle ownership.
 - PostgreSQL: transaction authority; private object storage: authorized bytes and manifests; EVM: test-credit/escrow/commitment state. Wallet and authorized gateway reach EVM directly; database does not call RPC. Runtime readiness is subsystem-specific; no external RPC liveness dependency for running-job finalization.
 
 ## 9. Implementation approach and dependency gates
@@ -171,10 +176,14 @@ TV1 accepted UI Design v0.2 and selected TA-D01..12 option A on 2026-12-02 (Asia
 
 ## Acceptance Criteria alignment
 TV1 accepted Task Assignment v0.3 and selected AC-D01..12 option A on 2026-12-02 (Asia/Bangkok) at PR #95 @ `37a3af5632bb6dd8f35d538e809d6c5c1a02c105`, with additional direction permitting task grouping to optimize time. See [Acceptance Criteria v0.2](PHASE3_ACCEPTANCE_CRITERIA.md). This records TV1 direction and exact previous-text acceptance, not acceptance of revised text, actual test results, specialist/independent/stakeholder approval, ACK, code, runtime, merge or deployment permission.
-24 system acceptance groups/30 specialist groups, 67 requirement IDs, 86 logical task IDs/300 task-to-group links, original 225-edge/17-layer graph unchanged. Default one task/branch/PR or separately approved coherent grouping under AC-ADD-01; preserve all member IDs, external dependency order, highest risk/review, tests, owner/ACK, gate/rollback boundaries. Actual delivery PR count not frozen; no group selected or authorized. Structural checks only; all new tests NOT_RUN.
+24 system acceptance groups/30 specialist groups, 67 requirement IDs, 86 logical task IDs/300 task-to-group links, original 225-edge/17-layer graph unchanged. Default one task/branch/PR or separately approved coherent grouping under AC-ADD-01; preserve all member IDs, external dependency order, highest risk/review, tests, owner/ACK, gate/rollback boundaries. 80 delivery PR is a selected planning reference only; no concrete group authorized and actual delivery count not frozen. Structural checks only; all new tests NOT_RUN.
 Retain mandatory real role/chain/storage, deterministic race/crypto and recovery proof, independent anchor/settlement and D15, full Foxism UI. ADR007 regression and separate canonical funded benchmark 6+6 planned runs, no old-writer bypass or 202 success. G-RC1..8/G5 HOLD; no changed architecture IDs or normative scope.
 
 ## Release Readiness alignment
-TV1 explicitly accepted Acceptance Criteria v0.2 and AC-ADD-01 controlled task grouping and selected RR-D01..12 option A, with no additional requirements, on 2026-12-02 (Asia/Bangkok) at PR #95 @ `d55db49d7f3ed1c920fdf20ac4dd73c4c4c5af8d`. This records approval of the pinned File14 text and grouping policy, and release-design directions only. Revised Release Readiness v0.2, final package consistency review, independent stakeholder/human approval, source/consumer ACKs, actual evidence, publication, code, runtime, registry/deployment activation and merge remain unapproved.
-[Release Readiness v0.2](PHASE3_RELEASE_READINESS.md) defines G-RC1..8/G5 exact accepted RC and G6 target-specific authorization. Phase3 feature-complete and release-ready; Phase4 deploy-only. Preserve 30 FR/37 NFR, 24 system acceptance groups/30 specialist groups, 86 logical task IDs/300 task-to-group links, 30 packages, 225-edge/17-layer DAG, 12 interfaces and 18 architecture decisions. AC-ADD-01 policy accepted; no concrete task group selected or authorized. All new tests NOT_RUN. PUB/G3/G4/G5/G6, registry publication, deployment and MERGE HOLD.
+TV1 explicitly accepted Acceptance Criteria v0.2 and AC-ADD-01 controlled task grouping and selected RR-D01..12 option A, with no additional requirements, on 2026-12-02 (Asia/Bangkok) at PR #95 @ `d55db49d7f3ed1c920fdf20ac4dd73c4c4c5af8d`. This records approval of the pinned File14 text and grouping policy, and release-design directions only. Historical record at d55db49d: the revised File15 text and final package had not yet been accepted; see the current FPC ledger in File15.
+[Release Readiness v0.2](PHASE3_RELEASE_READINESS.md) defines G-RC1..8/G5 exact accepted RC and G6 target-specific authorization. Phase3 feature-complete and release-ready; Phase4 deploy-only. Preserve 30 FR/37 NFR, 24 system acceptance groups/30 specialist groups, 86 logical task IDs/300 task-to-group links, 30 packages, 225-edge/17-layer DAG, 12 interfaces and 18 architecture decisions. AC-ADD-01 policy accepted; 80-PR scenario selected for planning only, no concrete group authorized. All new tests NOT_RUN. PUB/G3/G4/G5/G6, registry publication, deployment and MERGE HOLD.
 Single-host 11 local/10 Sepolia, 3 app images and 6 shared-backend processes; 8vCPU/16GiB reference SUT, 8vCPU/32GiB pilot calibration, actual target measured. Four non-upgradeable contracts, exact RC and deployment manifests, private SeaweedFS, coordinated encrypted offhost restore, safe exits and compatible digest rollback. Registry/deploy activation independent, automatic deploy only accepted RC and approved target. No architecture or normative source change.
+
+## Current package review status
+TV1 explicitly accepted Release Readiness v0.2 at PR #95 @ `90bfee86459ffe28bec76dad821c59800074e448` and selected FPC-D01..06 Option A on 2026-12-02 (Asia/Bangkok), without additional requirements. This authorizes proposal-only remediation and an 80-delivery-PR planning reference, not acceptance of the resulting exact diff, stakeholder acceptance, independent review, actual source/consumer ACK, code, runtime, registry/deployment activation or merge. All 15 original pinned document reviews are recorded; subsequent alignment diff remains subject to TV1 re-review. Current package: DESIGN_REVIEW_ONLY / CODE_HOLD / DO_NOT_MERGE.
+Canonical current ledger: [File15](PHASE3_RELEASE_READINESS.md).

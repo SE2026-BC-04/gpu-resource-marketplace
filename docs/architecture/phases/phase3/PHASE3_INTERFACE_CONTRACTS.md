@@ -1,6 +1,7 @@
 # Foxism Phase 3 — Cross-owner Interface Contracts
 
 **Version:** v0.2 / 2026-12-01  
+**Package revision:** FPC-D01..06 A remediation (2026-12-02); resulting exact revision pending TV1 re-review. Historical approval labels apply only to pinned texts.
 **Owner:** TV1 coordinates TV2–TV5  
 **Status:** DRAFT / TV1_INTERFACE_V0.2_APPROVED / CODE_HOLD / DO_NOT_MERGE  
 **Evidence:** documentation review only; all new contract, compatibility, race, migration and runtime tests NOT_RUN.  
@@ -163,9 +164,11 @@ Preserve existing error envelope {"error":{"code","message","request_id"}} and s
 | 200 | authorized read or identical retained successful retry |
 | 201 | newly committed resource, with Location where contract requires |
 | 202 | accepted durable asynchronous intent/action, not created Job or confirmed transfer |
-| 400/422 | malformed/unknown fields or typed validation per existing API |
+| 400 | malformed framing/JSON/depth/unknown fields per accepted endpoint contract |
+| 422 | typed validation per accepted endpoint contract |
 | 401/403/404 | authentication/role/visibility per existing contract, no resource existence leak |
 | 409 | incompatible reuse, state/version conflict, invalid eligibility per reviewed mapping |
+| 413 | PAYLOAD_TOO_LARGE for exceeded accepted endpoint-specific raw-body/stream limit; preserve auth-before-body and existing precedence |
 | 429 | bounded rate limit/faucet policy when approved |
 | 503 | unsafe/unavailable dependency, no false success or unspecified commit claim |
 
@@ -207,7 +210,7 @@ CONFIRMED_IMPACT to Phase1 auth/listings/submit/API, Phase2 DB lock/finalization
 | IF-P2-02 | role-scoped independent states/freshness | exact read DTOs and UI tests |
 | IF-P2-03 | per-interface candidate acceptance | test IDs, actual evidence |
 
-TV1 nine directions approved; v0.2 accepted by TV1 at 319af509e. Phase3A v0.2 accepted at 5f4ac462; Phase3B v0.2 accepted at 5661791f; Phase3C v0.2 accepted at 5f975860; Phase3D v0.2 accepted at 27d0d218; Phase3E v0.2 accepted at a9bb4a47; UI Design v0.2 accepted at 4620145c; Task Assignment v0.3 accepted at 37a3af56; Acceptance Criteria v0.2 and AC-ADD-01 accepted at d55db49d; RR-D01..12 selected; revised Release Readiness v0.2 pending. No stakeholder/independent human approval, technical ACK, test run, normative change, runtime or merge authorization. Next step: TV1 confirms Release Readiness v0.2 and current alignment diff, then separate final package consistency and PUB review of PR #95. No code or merge authorization.
+TV1 nine directions approved; v0.2 accepted by TV1 at 319af509e. Phase3A v0.2 accepted at 5f4ac462; Phase3B v0.2 accepted at 5661791f; Phase3C v0.2 accepted at 5f975860; Phase3D v0.2 accepted at 27d0d218; Phase3E v0.2 accepted at a9bb4a47; UI Design v0.2 accepted at 4620145c; Task Assignment v0.3 accepted at 37a3af56; Acceptance Criteria v0.2 and AC-ADD-01 accepted at d55db49d; RR-D01..12 selected; revised Release Readiness v0.2 pending. No stakeholder/independent human approval, technical ACK, test run, normative change, runtime or merge authorization. Next step: TV1 exact-revision re-review of this remediation, then separate publication checklist. No code or merge authorization.
 
 ## Phase 3A alignment
 TV1 accepted Interface Contracts v0.2 and selected P3A-D01..08 option A on 2026-12-01 at PR #95 @ `319af509e091e655a1e1dcc4710d65fe5c22fe5d`. See [Phase 3A v0.2](PHASE3A_SYSTEM_INTEGRATION.md). These are topology/architecture and calibration-plan decisions, not acceptance of revised text, final production parameters, independent stakeholder/human approval, cross-owner ACK, code, runtime activation or merge.
@@ -239,10 +242,17 @@ IF01..12 source and actual affected consumer ACK matrix in File13; exact revisio
 
 ## Acceptance Criteria alignment
 TV1 accepted Task Assignment v0.3 and selected AC-D01..12 option A on 2026-12-02 (Asia/Bangkok) at PR #95 @ `37a3af5632bb6dd8f35d538e809d6c5c1a02c105`, with additional direction permitting task grouping to optimize time. See [Acceptance Criteria v0.2](PHASE3_ACCEPTANCE_CRITERIA.md). This records TV1 direction and exact previous-text acceptance, not acceptance of revised text, actual test results, specialist/independent/stakeholder approval, ACK, code, runtime, merge or deployment permission.
-24 system acceptance groups/30 specialist groups, 67 requirement IDs, 86 logical task IDs/300 task-to-group links, original 225-edge/17-layer graph unchanged. Default one task/branch/PR or separately approved coherent grouping under AC-ADD-01; preserve all member IDs, external dependency order, highest risk/review, tests, owner/ACK, gate/rollback boundaries. Actual delivery PR count not frozen; no group selected or authorized. Structural checks only; all new tests NOT_RUN.
+24 system acceptance groups/30 specialist groups, 67 requirement IDs, 86 logical task IDs/300 task-to-group links, original 225-edge/17-layer graph unchanged. Default one task/branch/PR or separately approved coherent grouping under AC-ADD-01; preserve all member IDs, external dependency order, highest risk/review, tests, owner/ACK, gate/rollback boundaries. 80 delivery PR is a selected planning reference only; no concrete group authorized and actual delivery count not frozen. Structural checks only; all new tests NOT_RUN.
 IF01..12 mapped to actual contract/DB/chain/store proofs in File14; exact accepted ABI/DTO/SQL/roles, both-order races, unknown outcome and scoped privacy, independent anchor/settlement, no fake funded fixture. Grouped PR requires union of all actual source/consumer ACKs and preserves independently required contract/gate acceptance; no change to interface IDs or ACK status.
 
 ## Release Readiness interface alignment
-TV1 explicitly accepted Acceptance Criteria v0.2 and AC-ADD-01 controlled task grouping and selected RR-D01..12 option A, with no additional requirements, on 2026-12-02 (Asia/Bangkok) at PR #95 @ `d55db49d7f3ed1c920fdf20ac4dd73c4c4c5af8d`. This records approval of the pinned File14 text and grouping policy, and release-design directions only. Revised Release Readiness v0.2, final package consistency review, independent stakeholder/human approval, source/consumer ACKs, actual evidence, publication, code, runtime, registry/deployment activation and merge remain unapproved.
-[Release Readiness v0.2](PHASE3_RELEASE_READINESS.md) defines G-RC1..8/G5 exact accepted RC and G6 target-specific authorization. Phase3 feature-complete and release-ready; Phase4 deploy-only. Preserve 30 FR/37 NFR, 24 system acceptance groups/30 specialist groups, 86 logical task IDs/300 task-to-group links, 30 packages, 225-edge/17-layer DAG, 12 interfaces and 18 architecture decisions. AC-ADD-01 policy accepted; no concrete task group selected or authorized. All new tests NOT_RUN. PUB/G3/G4/G5/G6, registry publication, deployment and MERGE HOLD.
+TV1 explicitly accepted Acceptance Criteria v0.2 and AC-ADD-01 controlled task grouping and selected RR-D01..12 option A, with no additional requirements, on 2026-12-02 (Asia/Bangkok) at PR #95 @ `d55db49d7f3ed1c920fdf20ac4dd73c4c4c5af8d`. This records approval of the pinned File14 text and grouping policy, and release-design directions only. Historical record at d55db49d: the revised File15 text and final package had not yet been accepted; see the current FPC ledger in File15.
+[Release Readiness v0.2](PHASE3_RELEASE_READINESS.md) defines G-RC1..8/G5 exact accepted RC and G6 target-specific authorization. Phase3 feature-complete and release-ready; Phase4 deploy-only. Preserve 30 FR/37 NFR, 24 system acceptance groups/30 specialist groups, 86 logical task IDs/300 task-to-group links, 30 packages, 225-edge/17-layer DAG, 12 interfaces and 18 architecture decisions. AC-ADD-01 policy accepted; 80-PR scenario selected for planning only, no concrete group authorized. All new tests NOT_RUN. PUB/G3/G4/G5/G6, registry publication, deployment and MERGE HOLD.
 IF12 exact runtime config/role/health/digest/manifest with six shared-backend processes, explicit G4/G5/G6 and no unsafe activation; IF03/05/11 chain deployment identity/roles/canonical nonce reconciliation; IF09 private actual browser transfer and restore consistency; IF01/02/04/06/07/08/10 exact accepted contracts and D15 required. No new interface IDs or actual ACKs. Versioned environment-specific approved target manifest separate from RC artifact; no placeholder live preflight.
+
+## FPC-P1-02/07 — preserve endpoint-specific contract
+Internal V1 callback separate service auth before body processing per accepted contract. Simulator replays original bytes/ID; API restricted D-01 Option C probe compares SHA-256 and trusted Job/Attempt binding; 202 STORED/DUPLICATE and 409 RESULT_ID_COLLISION unchanged. No raw-evidence/oracle read expansion. Common 413 mapping does not impose universal limit; preserve endpoint-specific raw/stream limits and 400/422/401/403 precedence. Exact v2 enums/DTOs and endpoint precedence remain specialist contracts.
+
+## Current package review status
+TV1 explicitly accepted Release Readiness v0.2 at PR #95 @ `90bfee86459ffe28bec76dad821c59800074e448` and selected FPC-D01..06 Option A on 2026-12-02 (Asia/Bangkok), without additional requirements. This authorizes proposal-only remediation and an 80-delivery-PR planning reference, not acceptance of the resulting exact diff, stakeholder acceptance, independent review, actual source/consumer ACK, code, runtime, registry/deployment activation or merge. All 15 original pinned document reviews are recorded; subsequent alignment diff remains subject to TV1 re-review. Current package: DESIGN_REVIEW_ONLY / CODE_HOLD / DO_NOT_MERGE.
+Canonical current ledger: [File15](PHASE3_RELEASE_READINESS.md).
