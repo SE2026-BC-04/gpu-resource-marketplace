@@ -43,7 +43,13 @@ services:
     build: !reset null
     env_file: !override
       - ${GPM_DEPLOY_API_ENV_FILE:?Protected API environment file is required}
-    environment: !reset null
+    environment:
+      GPU_MARKETPLACE_DATABASE_URL: !reset null
+      GPU_MARKETPLACE_JWT_SECRET: !reset null
+      GPU_MARKETPLACE_LISTING_CURSOR_SECRET: !reset null
+      GPU_MARKETPLACE_JOBS_CURSOR_SECRET: !reset null
+      GPU_MARKETPLACE_CORS_ORIGINS: !reset null
+      GPU_MARKETPLACE_LOG_LEVEL: !reset null
     ports: !override
       - "127.0.0.1:${GPM_DEPLOY_API_PORT:?Loopback API port is required}:8000"
     deploy:
@@ -57,7 +63,9 @@ services:
     build: !reset null
     env_file: !override
       - ${GPM_DEPLOY_MANAGER_ENV_FILE:?Protected Manager environment file is required}
-    environment: !reset null
+    environment:
+      GPU_MARKETPLACE_DATABASE_URL: !reset null
+      GPU_MARKETPLACE_LOG_LEVEL: !reset null
     deploy:
       resources:
         limits: *manager-limits
@@ -75,7 +83,10 @@ services:
   postgres:
     env_file: !override
       - ${GPM_DEPLOY_POSTGRES_ENV_FILE:?Protected PostgreSQL environment file is required}
-    environment: !reset null
+    environment:
+      POSTGRES_DB: !reset null
+      POSTGRES_USER: !reset null
+      POSTGRES_PASSWORD: !reset null
     ports: !override []
     networks: !override [database]
     deploy:
