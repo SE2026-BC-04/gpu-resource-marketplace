@@ -572,12 +572,36 @@ def test_ex_p2_02_awaited_failure_propagates_original_exception_and_logs_once(
         await executor.shutdown()
         assert executor.snapshot().completed == 1
         assert executor.snapshot().failed == 1
+        assert executor.snapshot().unobserved_failures == 0
         records = _failure_records(caplog)
         assert len(records) == 1
         assert records[0].exception_type == "LookupError"
 
     with caplog.at_level(logging.ERROR, logger="gpu_marketplace.manager.bounded_executor"):
         asyncio.run(scenario())
+
+
+def test_ex_p1_multiple_waiters_observe_one_failure_without_duplicate_accounting() -> None:
+    async def scenario() -> None:
+        executor = BoundedExecutor(max_workers=1, max_pending=0)
+        failure = RuntimeError("shared operation failure")
+
+        def fail() -> None:
+            raise failure
+
+        handle = executor.submit(fail)
+        first = asyncio.create_task(handle.wait())
+        second = asyncio.create_task(handle.wait())
+        outcomes = await asyncio.gather(first, second, return_exceptions=True)
+        await executor.shutdown()
+
+        assert outcomes == [failure, failure]
+        assert outcomes[0] is failure
+        assert outcomes[1] is failure
+        assert executor.snapshot().failed == 1
+        assert executor.snapshot().unobserved_failures == 0
+
+    asyncio.run(scenario())
 
 
 def test_ex_p2_03_cancelled_caller_retains_worker_and_failure_is_diagnosed(
@@ -606,6 +630,7 @@ def test_ex_p2_03_cancelled_caller_retains_worker_and_failure_is_diagnosed(
             release.set()
             await executor.shutdown()
             assert executor.snapshot().failed == 1
+            assert executor.snapshot().unobserved_failures == 1
             records = _failure_records(caplog)
             assert len(records) == 1
             assert records[0].exception_type == "RuntimeError"
