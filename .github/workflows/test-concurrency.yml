@@ -1,0 +1,261 @@
+name: PostgreSQL and manager concurrency
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/test-concurrency.yml
+      - .github/workflows/ci-cd.yml
+      - compose.yaml
+      - compose.test.yaml
+      - backend/src/gpu_marketplace/manager/**
+      - backend/tests/test_listing_submit_concurrency_postgres.py
+      - backend/tests/test_jobs_cancel_adapter_postgres.py
+      - backend/tests/test_manager_bounded_executor.py
+      - backend/tests/test_manager_supervisor.py
+      - backend/tests/test_manager_outbox.py
+      - simulator/tests/test_attempt_cache.py
+      - simulator/tests/test_dispatch.py
+      - tools/verify_junit_evidence.py
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: Exact 40-character commit SHA to test
+        type: string
+        required: true
+      repeat_count:
+        description: Number of repeated runs (1 to 20)
+        type: number
+        required: true
+        default: 3
+
+permissions:
+  contents: read
+
+concurrency:
+  group: concurrency-${{ inputs.commit_sha || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  repeated-races:
+    name: Repeat supported DB, Manager, and Simulator race suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate exact commit and bounded repeat count
+        id: input
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REQUESTED_SHA: ${{ inputs.commit_sha || github.sha }}
+          REPEAT_COUNT: ${{ inputs.repeat_count || 1 }}
+          SOURCE_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_COMMIT_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          EVENT_SHA: ${{ github.sha }}
+          PR_REPEAT_COUNT: "3"
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "commit_sha must be a lowercase 40-character SHA" >&2; exit 2; }
+          [[ "$REPEAT_COUNT" =~ ^[0-9]+$ ]] || { echo "repeat_count must be an integer" >&2; exit 2; }
+          (( REPEAT_COUNT >= 1 && REPEAT_COUNT <= 20 )) || { echo "repeat_count must be between 1 and 20" >&2; exit 2; }
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+            echo "::add-mask::${auth}"
+            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${auth}" \
+              fetch --no-tags origin "$REQUESTED_SHA"
+            git checkout --detach FETCH_HEAD
+          else
+            [[ "$REQUESTED_SHA" == "$EVENT_SHA" ]]
+          fi
+          actual="$(git rev-parse HEAD)"
+          [[ "$actual" == "$REQUESTED_SHA" ]]
+          tested_tree="$(git rev-parse 'HEAD^{tree}')"
+          echo "sha=$actual" >> "$GITHUB_OUTPUT"
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            REPEAT_COUNT="$PR_REPEAT_COUNT"
+          fi
+          echo "repeat_count=$REPEAT_COUNT" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Exact concurrency test target"
+            echo "- Source commit SHA: $SOURCE_COMMIT_SHA"
+            echo "- Base commit SHA: ${BASE_COMMIT_SHA:-not-applicable}"
+            if [[ "$EVENT_NAME" == "pull_request" ]]; then
+              echo "- Tested merge commit SHA: $actual"
+            else
+              echo "- Tested merge commit SHA: not-applicable (manual exact commit)"
+            fi
+            echo "- Tested commit SHA: $actual"
+            echo "- Tested tree SHA: $tested_tree"
+            echo "- Repeat count: \`$REPEAT_COUNT\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
+        with:
+          version: v2.39.4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.12.15
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: 0.13.4
+          enable-cache: true
+      - name: Install exact-commit test dependencies
+        run: uv sync --project backend --locked --group dev
+      - name: Install exact-commit Simulator dependencies
+        run: uv sync --project simulator --locked --group dev
+      - name: Create a unique disposable Compose database identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          password="$(openssl rand -hex 32)"
+          token="$(openssl rand -hex 16)"
+          project="gpm-race-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          api_password="$(openssl rand -hex 32)"
+          manager_password="$(openssl rand -hex 32)"
+          for value in "$password" "$token" "$api_password" "$manager_password"; do
+            echo "::add-mask::$value"
+          done
+          jwt_secret="$(openssl rand -hex 32)"
+          listing_secret="$(openssl rand -hex 32)"
+          jobs_secret="$(openssl rand -hex 32)"
+          for value in "$jwt_secret" "$listing_secret" "$jobs_secret"; do
+            echo "::add-mask::$value"
+          done
+          {
+            echo "POSTGRES_USER=postgres"
+            echo "POSTGRES_DB=postgres"
+            echo "POSTGRES_PASSWORD=$password"
+            echo "POSTGRES_HOST_PORT=5432"
+            echo "GPU_MARKETPLACE_API_DATABASE_URL=postgresql+psycopg://postgres:${password}@127.0.0.1:5432/gpu_marketplace"
+            echo "GPU_MARKETPLACE_MANAGER_DATABASE_URL=postgresql+psycopg://postgres:${password}@127.0.0.1:5432/gpu_marketplace"
+            echo "GPU_MARKETPLACE_JWT_SECRET=$jwt_secret"
+            echo "GPU_MARKETPLACE_LISTING_CURSOR_SECRET=$listing_secret"
+            echo "GPU_MARKETPLACE_JOBS_CURSOR_SECRET=$jobs_secret"
+            echo "GPM_RACE_PROJECT=$project"
+            echo "GPM_RACE_CLUSTER_TOKEN=$token"
+            echo "GPM_RACE_API_DB_PASSWORD=$api_password"
+            echo "GPM_RACE_MANAGER_DB_PASSWORD=$manager_password"
+          } >> "$GITHUB_ENV"
+      - name: Start marked disposable PostgreSQL through Compose
+        shell: bash
+        run: |
+          set -euo pipefail
+          compose=(docker compose -p "$GPM_RACE_PROJECT" -f compose.yaml -f compose.test.yaml)
+          "${compose[@]}" up --detach --wait --wait-timeout 120 postgres
+          binding="$("${compose[@]}" port postgres 5432)"
+          port="${binding##*:}"
+          [[ "$port" =~ ^[0-9]+$ && "$port" != "5432" ]]
+          "${compose[@]}" exec --no-TTY postgres psql -v ON_ERROR_STOP=1 -U postgres -q \
+            -c "CREATE DATABASE gpm_disposable_test_cluster" \
+            -c "COMMENT ON DATABASE gpm_disposable_test_cluster IS '${GPM_RACE_CLUSTER_TOKEN}'" \
+            -c "CREATE DATABASE gpu_marketplace_test" \
+            -c "COMMENT ON DATABASE gpu_marketplace_test IS 'gpu-marketplace-disposable-test-db'"
+          test_url="postgresql+psycopg://postgres:${POSTGRES_PASSWORD}@127.0.0.1:${port}/gpu_marketplace_test"
+          echo "GPU_MARKETPLACE_TEST_DATABASE_URL=$test_url" >> "$GITHUB_ENV"
+          echo "GPU_MARKETPLACE_TEST_CLUSTER_TOKEN=$GPM_RACE_CLUSTER_TOKEN" >> "$GITHUB_ENV"
+      - name: Provision native runtime roles and migrate the disposable database
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GPU_MARKETPLACE_MIGRATION_DATABASE_URL="$GPU_MARKETPLACE_TEST_DATABASE_URL"
+          export GPU_MARKETPLACE_API_DB_PASSWORD="$GPM_RACE_API_DB_PASSWORD"
+          export GPU_MARKETPLACE_MANAGER_DB_PASSWORD="$GPM_RACE_MANAGER_DB_PASSWORD"
+          uv run --project backend --locked python -m gpu_marketplace.common.db_roles
+          export GPU_MARKETPLACE_DATABASE_URL="$GPU_MARKETPLACE_TEST_DATABASE_URL"
+          uv run --project backend --locked alembic -c backend/alembic.ini upgrade head
+          uv run --project backend --locked python tools/verify_alembic_head.py
+      - name: Repeat PostgreSQL, Manager, and Simulator concurrency tests
+        shell: bash
+        env:
+          GPU_MARKETPLACE_ALLOW_DESTRUCTIVE_DB_TESTS: "1"
+          TARGET_SHA: ${{ steps.input.outputs.sha }}
+          REPEAT_COUNT: ${{ steps.input.outputs.repeat_count }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          mkdir -p artifacts
+          backend_tests=(
+            backend/tests/test_listing_submit_concurrency_postgres.py
+            backend/tests/test_jobs_cancel_adapter_postgres.py
+            backend/tests/test_manager_bounded_executor.py
+            backend/tests/test_manager_supervisor.py
+            backend/tests/test_manager_outbox.py
+          )
+          simulator_tests=(
+            simulator/tests/test_attempt_cache.py
+            simulator/tests/test_dispatch.py
+          )
+          for test_file in "${backend_tests[@]}" "${simulator_tests[@]}"; do
+            [[ -f "$test_file" ]] || { echo "Required race-test file is missing: $test_file" >&2; exit 1; }
+          done
+          {
+            echo ""
+            echo "### Concurrency race suite results"
+            echo "| Round | Test suite | Passed | Skipped | Failed | Errors |"
+            echo "|---:|---|---:|---:|---:|---:|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for ((run=1; run<=REPEAT_COUNT; run++)); do
+            echo "=== exact SHA $TARGET_SHA concurrency repetition $run/$REPEAT_COUNT ==="
+            for test_file in "${backend_tests[@]}"; do
+              report="artifacts/r${run}-backend-$(basename "$test_file" .py).xml"
+              uv run --project backend --locked --group dev pytest -rs "$test_file" --junitxml="$report"
+              CONCURRENCY_ROUND="$run" python tools/verify_junit_evidence.py "$report" "$test_file"
+            done
+            for test_file in "${simulator_tests[@]}"; do
+              report="artifacts/r${run}-simulator-$(basename "$test_file" .py).xml"
+              uv run --project simulator --locked --group dev pytest -rs "$test_file" --junitxml="$report"
+              CONCURRENCY_ROUND="$run" python tools/verify_junit_evidence.py "$report" "$test_file"
+            done
+          done
+      - name: Sanitize concurrency reports before artifact upload
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          values = sorted(
+              {
+                  value for name, value in os.environ.items()
+                  if len(value) >= 8 and any(
+                      marker in name.upper()
+                      for marker in ("PASSWORD", "SECRET", "TOKEN", "DATABASE_URL", "PRIVATE_KEY")
+                  )
+              },
+              key=len,
+              reverse=True,
+          )
+          report_dir = Path("artifacts")
+          if report_dir.exists():
+              for report in report_dir.glob("*.xml"):
+                  content = report.read_text(encoding="utf-8")
+                  for value in values:
+                      content = content.replace(value, "[REDACTED]")
+                  report.write_text(content, encoding="utf-8")
+          PY
+      - name: Show sanitized database diagnostics on failure
+        if: failure()
+        shell: bash
+        run: |
+          if [[ -n "${GPM_RACE_PROJECT:-}" ]]; then
+            docker compose -p "$GPM_RACE_PROJECT" -f compose.yaml -f compose.test.yaml ps --all || true
+            docker compose -p "$GPM_RACE_PROJECT" -f compose.yaml -f compose.test.yaml logs --no-color --tail=120 postgres \
+              | sed -E "s/${POSTGRES_PASSWORD:-}/[REDACTED]/g; s/${GPM_RACE_CLUSTER_TOKEN:-}/[REDACTED]/g" || true
+          fi
+      - name: Remove only this disposable Compose database
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${GPM_RACE_PROJECT:-}" ]]; then
+            docker compose -p "$GPM_RACE_PROJECT" -f compose.yaml -f compose.test.yaml down --volumes --remove-orphans
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: concurrency-junit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/*.xml
+          if-no-files-found: ignore
+          retention-days: 7

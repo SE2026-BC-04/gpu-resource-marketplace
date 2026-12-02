@@ -1,9 +1,11 @@
 """G2-A / TV5-P2E-08: process-local admission, replay, concurrency and D-16 B."""
 from __future__ import annotations
 
+import base64
 from dataclasses import FrozenInstanceError
 from concurrent.futures import Future, ThreadPoolExecutor
 import copy
+import json
 from threading import Barrier, Event, Thread
 from types import MappingProxyType
 from uuid import UUID
@@ -38,8 +40,109 @@ def dispatch(attempt_id: str = ATTEMPT) -> dict[str, object]:
     }
 
 
-def receipt() -> Receipt:
-    return Receipt(RESULT, b'{"signed_result":"frozen-original"}')
+def _payload(
+    attempt_id: str = ATTEMPT,
+    result_id: UUID = RESULT,
+    *,
+    payload_attempt_id: str | None = None,
+    payload_result_id: str | None = None,
+) -> dict[str, object]:
+    return {
+        "schema_version": "1",
+        "result_id": payload_result_id or str(result_id),
+        "job_id": "33333333-3333-4333-8333-333333333333",
+        "attempt_id": payload_attempt_id or attempt_id,
+        "worker_id": "11111111-1111-4111-8111-111111111111",
+        "listing_id": "22222222-2222-4222-8222-222222222222",
+        "outcome": "SUCCESS",
+        "failure_reason": None,
+        "result_digest": "sha256:" + "0" * 64,
+        "finished_at": "2026-10-18T08:02:00.000000Z",
+        "key_id": "99999999-9999-4999-8999-999999999999",
+    }
+
+
+def _raw_envelope(payload: dict[str, object]) -> bytes:
+    """Build a structurally valid envelope; the synthetic signature is not verified."""
+    envelope = {
+        "payload": payload,
+        "signature": base64.urlsafe_b64encode(b"\x11" * 64).decode("ascii").rstrip("="),
+        "signature_encoding": "base64url-no-padding",
+    }
+    return json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def receipt(
+    attempt_id: str = ATTEMPT,
+    result_id: UUID = RESULT,
+    *,
+    payload_attempt_id: str | None = None,
+    payload_result_id: str | None = None,
+) -> Receipt:
+    return Receipt(
+        result_id,
+        _raw_envelope(_payload(
+            attempt_id,
+            result_id,
+            payload_attempt_id=payload_attempt_id,
+            payload_result_id=payload_result_id,
+        )),
+    )
+
+
+def _structural_failure_cases() -> list[tuple[str, bytes]]:
+    payload = _payload()
+    valid_payload = json.dumps(payload, separators=(",", ":"))
+    valid_signature = base64.urlsafe_b64encode(b"\x11" * 64).decode("ascii").rstrip("=")
+    cases: list[tuple[str, bytes]] = [
+        ("malformed-json", b'{"payload":'),
+        ("invalid-utf8", b"\xff"),
+        ("non-v1", _raw_envelope({**payload, "schema_version": "2"})),
+        (
+            "duplicate-outer-key",
+            b'{"payload":' + valid_payload.encode() + b',"payload":'
+            + valid_payload.encode() + b',"signature":"' + valid_signature.encode()
+            + b'","signature_encoding":"base64url-no-padding"}',
+        ),
+        (
+            "duplicate-payload-key",
+            b'{"payload":' + valid_payload[:-1].encode()
+            + b',"result_id":"' + str(RESULT).encode() + b'"},"signature":"'
+            + valid_signature.encode() + b'","signature_encoding":"base64url-no-padding"}',
+        ),
+        ("missing-envelope-field", json.dumps({"payload": payload}).encode()),
+        (
+            "extra-envelope-field",
+            json.dumps({
+                "payload": payload,
+                "signature": valid_signature,
+                "signature_encoding": "base64url-no-padding",
+                "unexpected": "private-input",
+            }).encode(),
+        ),
+        ("missing-payload-field", _raw_envelope({key: value for key, value in payload.items() if key != "job_id"})),
+        ("extra-payload-field", _raw_envelope({**payload, "unexpected": "private-input"})),
+        ("invalid-field-type", _raw_envelope({**payload, "outcome": 1})),
+        (
+            "noncanonical-signature",
+            json.dumps({
+                "payload": payload,
+                "signature": "A" * 85 + "B",
+                "signature_encoding": "base64url-no-padding",
+            }).encode(),
+        ),
+        ("deeply-nested-json", b"[" * 1200 + b"0" + b"]" * 1200),
+    ]
+    huge_integer_payload = valid_payload.replace(
+        '"finished_at":"2026-10-18T08:02:00.000000Z"',
+        '"finished_at":' + "9" * 5000,
+    ).encode()
+    cases.append((
+        "oversized-integer",
+        b'{"payload":' + huge_integer_payload + b',"signature":"'
+        + valid_signature.encode() + b'","signature_encoding":"base64url-no-padding"}',
+    ))
+    return cases
 
 
 def terminal_failure_evidence() -> ProducerFailureEvidence:
@@ -66,7 +169,7 @@ def test_admission_duplicate_inflight_and_finished_replay() -> None:
     assert repeated.receipt.result_id == RESULT
     assert repeated.receipt.raw_envelope == receipt().raw_envelope
     with pytest.raises(InvalidTransition):
-        cache.finish(first, Receipt(UUID("88888888-8888-4888-8888-888888888888"), b"changed"))
+        cache.finish(first, receipt(result_id=UUID("88888888-8888-4888-8888-888888888888")))
     assert cache.snapshot(UUID(ATTEMPT)).receipt == completed.receipt
     with pytest.raises(InvalidTransition):
         cache.finish(duplicate, receipt())
@@ -206,9 +309,9 @@ def test_concurrent_completions_allow_exactly_one_receipt() -> None:
 
     def complete(index: int):
         gate.wait(timeout=5)
-        item = Receipt(
-            UUID(f"88888888-8888-4888-8888-{index:012d}"),
-            f"receipt-{index}".encode(),
+        item = receipt(
+            attempt_id=ATTEMPT,
+            result_id=UUID(f"88888888-8888-4888-8888-{index:012d}"),
         )
         try:
             return cache.finish(first, item)
@@ -299,7 +402,7 @@ def test_stale_producer_cannot_finish_same_attempt_after_ttl_re_admission() -> N
     with pytest.raises(InvalidTransition):
         cache.finish(
             old_producer,
-            Receipt(UUID("88888888-8888-4888-8888-888888888888"), b"stale"),
+            receipt(result_id=UUID("88888888-8888-4888-8888-888888888888")),
         )
     current = cache.snapshot(UUID(ATTEMPT))
     assert current.state is AttemptState.IN_FLIGHT
@@ -315,7 +418,7 @@ def test_stale_producer_from_replaced_cache_cannot_finish_new_cache_entry() -> N
     with pytest.raises(InvalidTransition):
         replacement_cache.finish(
             old_producer,
-            Receipt(UUID("88888888-8888-4888-8888-888888888888"), b"stale"),
+            receipt(result_id=UUID("88888888-8888-4888-8888-888888888888")),
         )
     assert replacement_cache.snapshot(UUID(ATTEMPT)).state is AttemptState.IN_FLIGHT
     replacement_cache.finish(new_producer, receipt())
@@ -327,7 +430,7 @@ def test_oldest_finished_entry_is_evicted_fifo_with_insertion_order_tie_break() 
     first = cache.admit(dispatch())
     cache.finish(first, receipt())
     second = cache.admit(dispatch(ANOTHER))
-    cache.finish(second, receipt())
+    cache.finish(second, receipt(ANOTHER))
 
     replacement = cache.admit(dispatch(THIRD))
     assert replacement.newly_admitted
@@ -585,6 +688,107 @@ def test_receipt_is_exact_bytes_and_strict_uuid() -> None:
         Receipt(UUID("11111111-1111-1111-8111-111111111111"), b"data")
 
 
+@pytest.mark.parametrize(
+    ("case", "raw"),
+    _structural_failure_cases(),
+    ids=[case for case, _raw in _structural_failure_cases()],
+)
+def test_receipt_rejects_malformed_or_non_v1_envelope_safely(
+    case: str, raw: bytes
+) -> None:
+    with pytest.raises(ValueError, match="receipt is not a valid Signed Result V1 envelope") as caught:
+        Receipt(RESULT, raw)
+    assert raw not in str(caught.value).encode("utf-8")
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__
+
+
+def test_receipt_rejects_result_identity_mismatch_at_construction() -> None:
+    with pytest.raises(ValueError, match="receipt result_id does not match envelope"):
+        receipt(payload_result_id="88888888-8888-4888-8888-888888888888")
+
+
+def test_receipt_retains_only_private_immutable_attempt_identity() -> None:
+    original = receipt()
+    equivalent = receipt()
+    assert original == equivalent
+    assert original._attempt_id == UUID(ATTEMPT)
+    assert "_attempt_id" not in repr(original)
+    with pytest.raises(FrozenInstanceError):
+        original._attempt_id = UUID(ANOTHER)
+
+
+def test_finish_rejects_attempt_mismatch_without_mutation_or_clock_commit() -> None:
+    clock_calls = 0
+
+    def clock() -> float:
+        nonlocal clock_calls
+        clock_calls += 1
+        return float(clock_calls)
+
+    cache = AttemptCache(max_entries=1, ttl_seconds=30, clock=clock)
+    producer = cache.admit(dispatch())
+    wrong_attempt_receipt = receipt(payload_attempt_id=ANOTHER)
+
+    with pytest.raises(InvalidTransition, match="receipt attempt does not match admission"):
+        cache.finish(producer, wrong_attempt_receipt)
+
+    assert clock_calls == 1
+    pending = cache.snapshot(UUID(ATTEMPT))
+    assert pending is not None
+    assert pending.state is AttemptState.IN_FLIGHT
+    assert pending.receipt is None
+    assert not cache.drain(0)
+
+    completed = cache.finish(producer, receipt())
+    assert completed.state is AttemptState.FINISHED
+    assert completed.receipt is not None
+    assert completed.receipt._attempt_id == UUID(ATTEMPT)
+
+
+def test_finish_rejects_both_identity_mismatches_and_preserves_original_owner() -> None:
+    cache = AttemptCache(max_entries=1, ttl_seconds=30)
+    producer = cache.admit(dispatch())
+    with pytest.raises(ValueError, match="receipt result_id does not match envelope"):
+        receipt(
+            result_id=UUID("88888888-8888-4888-8888-888888888888"),
+            payload_result_id="77777777-7777-4777-8777-777777777777",
+            payload_attempt_id=ANOTHER,
+        )
+
+    current = cache.snapshot(UUID(ATTEMPT))
+    assert current is not None
+    assert current.state is AttemptState.IN_FLIGHT
+    assert current.receipt is None
+    assert cache.finish(producer, receipt()).state is AttemptState.FINISHED
+
+
+def test_concurrent_valid_and_mismatched_finish_has_one_valid_terminal_winner() -> None:
+    cache = AttemptCache(max_entries=1, ttl_seconds=30)
+    producer = cache.admit(dispatch())
+    valid = receipt()
+    mismatched = receipt(payload_attempt_id=ANOTHER)
+    gate = Barrier(2)
+
+    def complete(candidate: Receipt) -> Admission | None:
+        gate.wait(timeout=5)
+        try:
+            return cache.finish(producer, candidate)
+        except InvalidTransition:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(complete, (valid, mismatched)))
+
+    winners = [item for item in outcomes if item is not None]
+    assert len(winners) == 1
+    assert winners[0].receipt is valid
+    snapshot = cache.snapshot(UUID(ATTEMPT))
+    assert snapshot is not None
+    assert snapshot.state is AttemptState.FINISHED
+    assert snapshot.receipt is valid
+
+
 def test_fingerprint_is_key_order_independent_but_full_request_bound() -> None:
     item = dispatch()
     assert dispatch_fingerprint(item) == dispatch_fingerprint(
@@ -623,7 +827,7 @@ def test_receipt_value_and_raw_bytes_are_immutable_after_cache_binding() -> None
     cache.finish(producer, original)
     replay = cache.admit(dispatch())
     assert replay.receipt is original
-    assert replay.receipt.raw_envelope == b'{"signed_result":"frozen-original"}'
+    assert replay.receipt.raw_envelope == original.raw_envelope
     with pytest.raises(FrozenInstanceError):
         original.result_id = UUID("88888888-8888-4888-8888-888888888888")
     with pytest.raises(TypeError):
