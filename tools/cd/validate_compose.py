@@ -11,6 +11,7 @@ from pathlib import Path
 
 from tools.cd.compose_contract import (
     validate_effective_compose,
+    validate_deployment_env_file_scope,
     validate_public_api_origin,
 )
 
@@ -27,6 +28,10 @@ def _write(path: Path, body: str, *, secret: bool = False) -> None:
 
 def validate_with_compose(root: Path, docker: str = "docker") -> None:
     origin = "https://market.example"
+    try:
+        validate_deployment_env_file_scope(root / "compose.deploy.yaml")
+    except ValueError as exc:
+        raise _ComposeContractMismatch(str(exc)) from None
     refs = {
         "frontend": "ghcr.io/se2026-bc-04/gpu-resource-marketplace-frontend@sha256:" + "a" * 64,
         "backend": "ghcr.io/se2026-bc-04/gpu-resource-marketplace-backend@sha256:" + "b" * 64,
@@ -112,9 +117,6 @@ def validate_with_compose(root: Path, docker: str = "docker") -> None:
             for service in ("frontend", "api", "manager", "simulator", "postgres"):
                 if not config["services"][service].get("deploy", {}).get("resources", {}).get("limits"):
                     raise ValueError(f"{service} has no explicitly configured measured resource limits")
-            for service in ("api", "manager", "postgres"):
-                if config["services"][service].get("env_file") is None:
-                    raise ValueError(f"{service} does not use its scoped host environment file")
             api_env = config["services"]["api"].get("environment") or {}
             if any("SECRET" in key or "DATABASE_URL" in key for key in api_env):
                 raise ValueError("API secrets or DSN bypass the scoped environment file")

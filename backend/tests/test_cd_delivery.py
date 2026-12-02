@@ -13,6 +13,7 @@ import pytest
 
 from tools.cd.compose_contract import (
     validate_effective_compose,
+    validate_deployment_env_file_scope,
     validate_public_api_origin,
 )
 from tools.cd.deploy_controller import (
@@ -140,9 +141,6 @@ def test_deployment_compose_validation_preserves_scoped_env_files(
     }
     for name, reference in refs.items():
         config["services"][name]["image"] = reference
-    config["services"]["api"]["env_file"] = ["/host/api.env"]
-    config["services"]["manager"]["env_file"] = ["/host/manager.env"]
-    config["services"]["postgres"]["env_file"] = ["/host/postgres.env"]
     config["volumes"]["postgres-data"]["name"] = "gpm-production-postgres-data"
     for name, cpus, memory in (
         ("frontend", "0.5", "512M"), ("api", "1", "1G"),
@@ -158,10 +156,39 @@ def test_deployment_compose_validation_preserves_scoped_env_files(
         observed_command.extend(command)
         return subprocess.CompletedProcess(command, 0, json.dumps(config), "")
 
+    (tmp_path / "compose.deploy.yaml").write_text(
+        """services:
+  api:
+    env_file: !override
+      - ${GPM_DEPLOY_API_ENV_FILE:?Protected API environment file is required}
+  manager:
+    env_file: !override
+      - ${GPM_DEPLOY_MANAGER_ENV_FILE:?Protected Manager environment file is required}
+  postgres:
+    env_file: !override
+      - ${GPM_DEPLOY_POSTGRES_ENV_FILE:?Protected PostgreSQL environment file is required}
+""",
+        encoding="utf-8",
+    )
     monkeypatch.setattr("tools.cd.validate_compose.subprocess.run", fake_compose)
     validate_with_compose(tmp_path, docker="docker-test")
 
     assert "--no-env-resolution" in observed_command
+
+
+def test_deployment_env_file_scope_rejects_cross_service_reference(tmp_path: Path) -> None:
+    override = tmp_path / "compose.deploy.yaml"
+    override.write_text(
+        """services:
+  api:
+    env_file:
+      - ${GPM_DEPLOY_MANAGER_ENV_FILE:?Protected Manager environment file is required}
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="api must use its dedicated protected host environment file"):
+        validate_deployment_env_file_scope(override)
 
 
 @pytest.mark.parametrize("mutation", ["extra", "build", "port", "network", "volume", "api-url", "backend"])

@@ -27,6 +27,7 @@ except ImportError:  # pragma: no cover - deployment is Linux-only, test helpers
 
 from tools.cd.compose_contract import (
     validate_effective_compose,
+    validate_deployment_env_file_scope,
     validate_public_api_origin,
 )
 
@@ -750,6 +751,10 @@ class DockerComposeOperations:
         if not self.inputs.compose_root.is_dir():
             raise DeploymentBlocked("deployment repository root is unavailable")
         _verify_release_order(self.inputs.compose_root, previous, release)
+        try:
+            validate_deployment_env_file_scope(self.inputs.compose_root / "compose.deploy.yaml")
+        except ValueError as exc:
+            raise DeploymentBlocked(str(exc)) from None
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{2,62}", self.inputs.project_name):
             raise DeploymentBlocked("Compose project identity is invalid")
         for path in (self.inputs.api_env_file, self.inputs.manager_env_file,

@@ -4,12 +4,58 @@ from __future__ import annotations
 
 import re
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from urllib.parse import urlsplit
+
+import yaml
+from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 
 SERVICES = ("frontend", "api", "manager", "simulator", "postgres")
 IMAGE_SERVICES = ("frontend", "backend", "simulator")
 _DIGEST_REF = re.compile(r"^.+@sha256:[0-9a-f]{64}$")
 _MEMORY_LIMIT = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([bBkKmMgGtTpPeE]?)$")
+_SCOPED_ENV_FILES = {
+    "api": "GPM_DEPLOY_API_ENV_FILE",
+    "manager": "GPM_DEPLOY_MANAGER_ENV_FILE",
+    "postgres": "GPM_DEPLOY_POSTGRES_ENV_FILE",
+}
+
+
+class _ComposeOverrideLoader(yaml.SafeLoader):
+    """Safely read Compose override tags for source-level scope validation."""
+
+
+def _construct_compose_tag(loader: _ComposeOverrideLoader, node: object) -> object:
+    if isinstance(node, ScalarNode):
+        return loader.construct_scalar(node)
+    if isinstance(node, SequenceNode):
+        return loader.construct_sequence(node, deep=True)
+    if isinstance(node, MappingNode):
+        return loader.construct_mapping(node, deep=True)
+    raise ValueError("unsupported Compose override tag node")
+
+
+_ComposeOverrideLoader.add_constructor("!override", _construct_compose_tag)
+_ComposeOverrideLoader.add_constructor("!reset", _construct_compose_tag)
+
+
+def validate_deployment_env_file_scope(path: Path) -> None:
+    """Ensure the override assigns each protected host env file only to its service."""
+    try:
+        config = yaml.load(path.read_text(encoding="utf-8"), Loader=_ComposeOverrideLoader)
+    except (OSError, yaml.YAMLError):
+        raise ValueError("deployment Compose env-file scope cannot be parsed") from None
+    services = config.get("services") if isinstance(config, dict) else None
+    if not isinstance(services, dict):
+        raise ValueError("deployment Compose env-file scope is missing")
+    for service, variable in _SCOPED_ENV_FILES.items():
+        env_files = (services.get(service) or {}).get("env_file")
+        expected_prefix = f"${{{variable}:?"
+        if (not isinstance(env_files, list) or len(env_files) != 1
+                or not isinstance(env_files[0], str)
+                or not env_files[0].startswith(expected_prefix)
+                or not env_files[0].endswith("}")):
+            raise ValueError(f"{service} must use its dedicated protected host environment file")
 
 
 def _cpu_limit_cores(value: object) -> Decimal | None:
