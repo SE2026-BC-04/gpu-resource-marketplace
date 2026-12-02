@@ -17,6 +17,13 @@ statements on a :class:`Transaction` and maps what comes back into its own typed
   ``40001``/``40P01`` (whole-UoW retry with its own finite budget) or a named constraint.
 * Programming errors raised by the body propagate unchanged after rollback and close.
 
+Cleanup is reported separately from the outcome, as :class:`Cleanup`: on every returned
+result as ``cleanup`` and on every exception leaving the unit of work as ``uow_cleanup``.
+A cleanup fault never changes what is known about the COMMIT, and a result that carries
+anything but ``CLEAN`` must not be counted as a successful release by whoever owns the
+call. After a failed step the connection still held by this unit of work is invalidated;
+a connection already returned to the pool is never touched.
+
 No driver text, SQL, parameter or carried value appears in messages, logs or reprs.
 Adapters must not perform network I/O or wait on other work inside the body.
 """
@@ -26,6 +33,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, Generic, TypeVar
 
 from sqlalchemy import text
@@ -47,6 +55,14 @@ _SET_LOCAL_SQL = text("SELECT set_config(:name, :value, true)")
 _READ_ONLY_SQL = text("SELECT set_config('transaction_read_only', 'on', true)")
 
 
+class Cleanup(StrEnum):
+    """What is known about the Session and connection once the call has ended."""
+
+    CLEAN = "CLEAN"  # rollback (where needed) and close succeeded
+    INVALIDATED = "INVALIDATED"  # a step failed; the driver connection is observed closed
+    UNRESOLVED = "UNRESOLVED"  # a step failed and release cannot be shown
+
+
 class DependencyUnavailable(Exception):
     """The database could not complete the unit of work; nothing was committed."""
 
@@ -54,6 +70,7 @@ class DependencyUnavailable(Exception):
         super().__init__("database dependency unavailable")
         self.sqlstate = sqlstate
         self.constraint = constraint
+        self.uow_cleanup = Cleanup.CLEAN
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,11 +96,16 @@ class Abandon(Generic[T]):
 
 @dataclass(frozen=True, slots=True)
 class Committed(Generic[T]):
+    """The COMMIT is durable, whatever ``cleanup`` says."""
+
     value: T = field(repr=False)
+    cleanup: Cleanup = Cleanup.CLEAN
 
 
 @dataclass(frozen=True, slots=True)
 class Abandoned(Generic[T]):
+    """Rolled back and closed without a fault; a cleanup fault raises instead."""
+
     value: T = field(repr=False)
 
 
@@ -93,6 +115,7 @@ class CommitRolledBack(Generic[T]):
 
     sqlstate: str
     intended: T = field(repr=False)
+    cleanup: Cleanup = Cleanup.CLEAN
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +124,7 @@ class CommitUnknown(Generic[T]):
 
     sqlstate: str | None
     intended: T = field(repr=False)
+    cleanup: Cleanup = Cleanup.CLEAN
 
 
 WriteResult = Committed[T] | Abandoned[T] | CommitRolledBack[T] | CommitUnknown[T]
@@ -162,66 +186,66 @@ class PostgresUnitOfWork:
         )
 
     def read(self, work: Callable[[Transaction], T]) -> T:
-        """Run ``work`` read-only and return its value after the Session is closed."""
-        session, value = self._run(work, read_only=True)
+        """Run ``work`` read-only and return its value after a clean release."""
+        session, held, value = self._run(work, read_only=True)
         if isinstance(value, Abandon):
-            _release(session, rollback=True)
-            raise TypeError("a read has nothing to abandon")
-        _raise_cleanup(_release(session, rollback=True))
+            error = TypeError("a read has nothing to abandon")
+            _attach(error, _release(session, held, rollback=True)[0])
+            raise error
+        _raise_cleanup(*_release(session, held, rollback=True))
         return value
 
     def write(self, work: Callable[[Transaction], T | Abandon[T]]) -> WriteResult[T]:
         """Run ``work``, then COMMIT once unless it returned :class:`Abandon`."""
-        session, value = self._run(work, read_only=False)
+        session, held, value = self._run(work, read_only=False)
         if isinstance(value, Abandon):
-            _raise_cleanup(_release(session, rollback=True))
+            _raise_cleanup(*_release(session, held, rollback=True))
             return Abandoned(value.value)
         try:
             session.commit()
         except SQLAlchemyError as error:
             sqlstate = _sqlstate(error)
-            result: WriteResult[T]
-            if is_definite_commit_rollback(sqlstate):
-                _log("uow_commit_aborted", error)
-                result = CommitRolledBack(sqlstate, value)  # type: ignore[arg-type]
-            else:
-                _log("uow_commit_unknown", error)
-                result = CommitUnknown(sqlstate, value)
-            _release(session, rollback=True)
-            return result
-        except BaseException:
-            _release(session, rollback=True)
+            definite = is_definite_commit_rollback(sqlstate)
+            _log("uow_commit_aborted" if definite else "uow_commit_unknown", error)
+            cleanup, _failures = _release(session, held, rollback=True)
+            if definite:
+                return CommitRolledBack(sqlstate, value, cleanup)  # type: ignore[arg-type]
+            return CommitUnknown(sqlstate, value, cleanup)
+        except BaseException as error:
+            _attach(error, _release(session, held, rollback=True)[0])
             raise
-        # The COMMIT is durable: a close fault is logged and must not hide that.
-        _release(session, rollback=False)
-        return Committed(value)
+        # The COMMIT is durable: a close fault is reported beside it and never hides it.
+        return Committed(value, _release(session, held, rollback=False)[0])
 
-    def _run(self, work: Callable[[Transaction], Any], *, read_only: bool) -> tuple[Session, Any]:
+    def _run(
+        self, work: Callable[[Transaction], Any], *, read_only: bool
+    ) -> tuple[Session, _Held, Any]:
         """Begin, verify and run ``work``. On any failure the Session is already released."""
         session: Session | None = None
+        held: _Held | None = None
         transaction: Transaction | None = None
         try:
             session = self._sessions()
-            self._begin(session, read_only=read_only)
+            held = _check_out(session)
+            self._verify(session, read_only=read_only)
             transaction = Transaction(session)
             value = work(transaction)
             transaction._raise_if_failed()
         except SQLAlchemyError as error:
+            failure = _unavailable("uow_failed", error)
             if session is not None:
-                _release(session, rollback=True)
-            raise _unavailable("uow_failed", error) from None
-        except BaseException:
+                failure.uow_cleanup = _release(session, held, rollback=True)[0]
+            raise failure from None
+        except BaseException as error:
             if session is not None:
-                _release(session, rollback=True)
+                _attach(error, _release(session, held, rollback=True)[0])
             raise
         finally:
             if transaction is not None:
                 transaction._end()
-        return session, value
+        return session, held, value
 
-    def _begin(self, session: Session, *, read_only: bool) -> None:
-        session.autoflush = False
-        session.connection(execution_options={"isolation_level": "READ COMMITTED"})
+    def _verify(self, session: Session, *, read_only: bool) -> None:
         role, login, isolation = session.execute(_IDENTITY_SQL).one()
         if (
             role not in self._identity.roles
@@ -236,7 +260,23 @@ class PostgresUnitOfWork:
             session.execute(_READ_ONLY_SQL)
 
 
-def _release(session: Session, *, rollback: bool) -> list[Exception]:
+@dataclass(frozen=True, slots=True)
+class _Held:
+    """The connection checked out for one unit of work, and the driver connection under it."""
+
+    connection: Any
+    driver: Any
+
+
+def _check_out(session: Session) -> _Held:
+    session.autoflush = False
+    connection = session.connection(execution_options={"isolation_level": "READ COMMITTED"})
+    return _Held(connection, connection.connection.dbapi_connection)
+
+
+def _release(
+    session: Session, held: _Held | None, *, rollback: bool
+) -> tuple[Cleanup, list[Exception]]:
     """Roll back if asked, then close. Both are always attempted; failures are returned."""
     steps = (session.rollback, session.close) if rollback else (session.close,)
     failures: list[Exception] = []
@@ -246,16 +286,41 @@ def _release(session: Session, *, rollback: bool) -> list[Exception]:
         except Exception as error:  # noqa: BLE001 - callers decide which error wins
             _log("uow_cleanup_failed", error)
             failures.append(error)
-    return failures
+            _invalidate(held)
+    if not failures:
+        return Cleanup.CLEAN, failures
+    if held is not None and getattr(held.driver, "closed", False):
+        return Cleanup.INVALIDATED, failures
+    logger.error("uow_cleanup_unresolved")
+    return Cleanup.UNRESOLVED, failures
 
 
-def _raise_cleanup(failures: list[Exception]) -> None:
+def _invalidate(held: _Held | None) -> None:
+    """Discard the connection, only while this unit of work still holds it."""
+    if held is None:
+        return
+    try:
+        if not held.connection.closed and not held.connection.invalidated:
+            held.connection.invalidate()
+    except Exception as error:  # noqa: BLE001 - reported as UNRESOLVED by the caller
+        _log("uow_invalidate_failed", error)
+
+
+def _attach(error: BaseException, cleanup: Cleanup) -> None:
+    error.uow_cleanup = cleanup  # type: ignore[attr-defined]
+
+
+def _raise_cleanup(cleanup: Cleanup, failures: list[Exception]) -> None:
     """For a path with no error in flight and no COMMIT attempted."""
+    if not failures:
+        return
     for error in failures:
         if not isinstance(error, SQLAlchemyError):
+            _attach(error, cleanup)
             raise error
-    if failures:
-        raise DependencyUnavailable() from None
+    unavailable = DependencyUnavailable()
+    unavailable.uow_cleanup = cleanup
+    raise unavailable from None
 
 
 def _sqlstate(error: BaseException) -> str | None:

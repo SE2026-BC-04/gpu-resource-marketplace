@@ -14,6 +14,7 @@ from gpu_marketplace.repositories.unit_of_work import (
     MANAGER_IDENTITY,
     Abandon,
     Abandoned,
+    Cleanup,
     Committed,
     CommitRolledBack,
     CommitUnknown,
@@ -46,6 +47,28 @@ class _Result:
         return self._row
 
 
+class _FakeDriver:
+    def __init__(self) -> None:
+        self.closed = False
+
+
+class _FakeConnection:
+    """The Connection checked out for one unit of work; ``closed`` once returned to the pool."""
+
+    def __init__(self, session: _FakeSession) -> None:
+        self._session = session
+        self.closed = False
+        self.invalidated = False
+        self.connection = type("Proxied", (), {})()
+        self.connection.dbapi_connection = _FakeDriver()
+
+    def invalidate(self) -> None:
+        assert not self.closed, "a connection already returned to the pool must not be touched"
+        self._session._step("invalidate")
+        self.invalidated = True
+        self.connection.dbapi_connection.closed = True
+
+
 class _FakeSession:
     def __init__(
         self,
@@ -61,15 +84,17 @@ class _FakeSession:
         self.statements: list[tuple[str, Any]] = []
         self.isolation_requested: str | None = None
         self.autoflush = True
+        self.held = _FakeConnection(self)
 
     def _step(self, name: str) -> None:
         self.calls.append(name)
         if name in self.errors:
             raise self.errors[name]
 
-    def connection(self, *, execution_options: dict[str, str]) -> None:
+    def connection(self, *, execution_options: dict[str, str]) -> _FakeConnection:
         self.isolation_requested = execution_options["isolation_level"]
         self._step("connection")
+        return self.held
 
     def execute(self, statement: Any, params: Any = None) -> _Result:
         sql = str(statement)
@@ -82,12 +107,15 @@ class _FakeSession:
 
     def commit(self) -> None:
         self._step("commit")
+        self.held.closed = True
 
     def rollback(self) -> None:
         self._step("rollback")
+        self.held.closed = True
 
     def close(self) -> None:
         self._step("close")
+        self.held.closed = True
 
 
 def _unit(session: _FakeSession, identity: RuntimeIdentity = MANAGER_IDENTITY) -> PostgresUnitOfWork:
@@ -102,6 +130,10 @@ def _unit(session: _FakeSession, identity: RuntimeIdentity = MANAGER_IDENTITY) -
 def _body(transaction: Any) -> str:
     transaction.execute("BODY")
     return "outcome"
+
+
+def _lifecycle(session: _FakeSession) -> list[str]:
+    return [call for call in session.calls if call != "invalidate"]
 
 
 def _assert_secret_free(error: BaseException) -> None:
@@ -278,7 +310,7 @@ def test_cleanup_never_replaces_the_exception_already_in_flight(
         _unit(session).write(broken)
 
     assert caught.value is boom
-    assert session.calls[-2:] == ["rollback", "close"]
+    assert _lifecycle(session)[-2:] == ["rollback", "close"]
 
 
 @pytest.mark.parametrize("step", ["rollback", "close"])
@@ -288,7 +320,7 @@ def test_a_storage_fault_while_abandoning_is_reported_as_unavailable(step: str) 
     with pytest.raises(DependencyUnavailable) as caught:
         _unit(session).write(lambda _transaction: Abandon("noop"))
 
-    assert session.calls[-2:] == ["rollback", "close"]
+    assert _lifecycle(session)[-2:] == ["rollback", "close"]
     _assert_secret_free(caught.value)
 
 
@@ -342,15 +374,23 @@ def test_cleanup_never_loses_the_evidence_of_a_commit_attempt(
 ) -> None:
     unknown = _FakeSession(errors={"commit": _db_error("40003"), step: cleanup_error})
 
-    assert _unit(unknown).write(_body) == CommitUnknown("40003", "outcome")
-    assert unknown.calls[-2:] == ["rollback", "close"]
+    result = _unit(unknown).write(_body)
+
+    assert isinstance(result, CommitUnknown)
+    assert (result.sqlstate, result.intended) == ("40003", "outcome")
+    assert result.cleanup is not Cleanup.CLEAN
+    assert _lifecycle(unknown)[-2:] == ["rollback", "close"]
 
 
 @pytest.mark.parametrize("cleanup_error", [_db_error("08006"), OSError("cleanup")])
 def test_a_close_fault_after_a_durable_commit_stays_committed(cleanup_error: Exception) -> None:
     session = _FakeSession(errors={"close": cleanup_error})
 
-    assert _unit(session).write(_body) == Committed("outcome")
+    result = _unit(session).write(_body)
+
+    # Durable, but the release cannot be shown: never presented as a clean cleanup.
+    assert result == Committed("outcome", Cleanup.UNRESOLVED)
+    assert "invalidate" not in session.calls
 
 
 def test_an_interrupted_commit_propagates_after_cleanup() -> None:
@@ -360,6 +400,93 @@ def test_an_interrupted_commit_propagates_after_cleanup() -> None:
         _unit(session).write(_body)
 
     assert session.calls[-2:] == ["rollback", "close"]
+
+
+# -- cleanup is reported separately from the outcome ----------------------------------
+
+
+@pytest.mark.parametrize(
+    ("sqlstate", "kind"), [("40001", CommitRolledBack), ("40003", CommitUnknown)]
+)
+def test_a_failed_rollback_after_a_failed_commit_invalidates_the_held_connection(
+    sqlstate: str, kind: type
+) -> None:
+    session = _FakeSession(errors={"commit": _db_error(sqlstate), "rollback": _db_error("08006")})
+
+    result = _unit(session).write(_body)
+
+    assert result == kind(sqlstate, "outcome", Cleanup.INVALIDATED)
+    assert session.calls == ["connection", "body", "commit", "rollback", "invalidate", "close"]
+
+
+def test_a_failed_invalidation_leaves_the_cleanup_unresolved() -> None:
+    session = _FakeSession(
+        errors={
+            "commit": _db_error("40003"),
+            "rollback": _db_error("08006"),
+            "invalidate": OSError("invalidate"),
+            "close": _db_error("08006"),
+        }
+    )
+
+    assert _unit(session).write(_body) == CommitUnknown("40003", "outcome", Cleanup.UNRESOLVED)
+
+
+@pytest.mark.parametrize(
+    ("errors", "expected"),
+    [
+        ({}, Cleanup.CLEAN),
+        ({"rollback": _db_error("08006")}, Cleanup.INVALIDATED),
+        ({"rollback": _db_error("08006"), "invalidate": OSError("x")}, Cleanup.UNRESOLVED),
+    ],
+    ids=["clean", "invalidated", "unresolved"],
+)
+def test_a_statement_failure_reports_its_cleanup(
+    errors: dict[str, BaseException], expected: Cleanup
+) -> None:
+    session = _FakeSession(errors={"body": _db_error("23505"), **errors})
+
+    with pytest.raises(DependencyUnavailable) as caught:
+        _unit(session).write(_body)
+
+    assert caught.value.sqlstate == "23505"
+    assert caught.value.uow_cleanup is expected
+
+
+@pytest.mark.parametrize("run", ["abandon", "read"])
+def test_a_cleanup_fault_without_a_commit_is_raised_with_its_status(run: str) -> None:
+    session = _FakeSession(errors={"rollback": _db_error("08006")})
+    unit = _unit(session)
+
+    with pytest.raises(DependencyUnavailable) as caught:
+        if run == "read":
+            unit.read(_body)
+        else:
+            unit.write(lambda _transaction: Abandon("noop"))
+
+    assert caught.value.uow_cleanup is Cleanup.INVALIDATED
+
+
+@pytest.mark.parametrize("path", ["body", "commit"])
+@pytest.mark.parametrize("boom", [KeyError("caller bug"), KeyboardInterrupt()], ids=["bug", "interrupt"])
+def test_a_propagating_error_carries_the_cleanup_status(path: str, boom: BaseException) -> None:
+    session = _FakeSession(errors={path: boom, "rollback": _db_error("08006")})
+
+    with pytest.raises(type(boom)) as caught:
+        _unit(session).write(_body)
+
+    assert caught.value is boom
+    assert caught.value.uow_cleanup is Cleanup.INVALIDATED  # type: ignore[attr-defined]
+
+
+def test_a_cleanup_fault_before_any_connection_was_held_is_unresolved() -> None:
+    session = _FakeSession(errors={"connection": _db_error("08006"), "close": _db_error("08006")})
+
+    with pytest.raises(DependencyUnavailable) as caught:
+        _unit(session).write(_body)
+
+    assert caught.value.uow_cleanup is Cleanup.UNRESOLVED
+    assert "invalidate" not in session.calls
 
 
 @pytest.mark.parametrize(

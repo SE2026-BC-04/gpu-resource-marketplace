@@ -16,6 +16,7 @@ from gpu_marketplace.repositories.unit_of_work import (
     MANAGER_IDENTITY,
     Abandon,
     Abandoned,
+    Cleanup,
     Committed,
     CommitRolledBack,
     CommitUnknown,
@@ -25,7 +26,7 @@ from gpu_marketplace.repositories.unit_of_work import (
     Transaction,
 )
 from role_credentials import RUNTIME_LOGIN_ROLES, restored_login_role_credentials
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -178,6 +179,7 @@ def test_a_connection_lost_before_commit_acknowledgement_is_unknown(
 
     assert isinstance(result, CommitUnknown)
     assert result.intended == "intended"
+    assert native["gpm_manager_app"].kw["bind"].pool.checkedout() == 0
 
 
 def test_lock_wait_timeout_surfaces_its_sqlstate(
@@ -193,3 +195,64 @@ def test_lock_wait_timeout_surfaces_its_sqlstate(
 
     assert caught.value.sqlstate == "55P03"
     assert isinstance(unit.write(lambda tx: tx.execute(lock, {"key": _ADVISORY_KEY}) and None), Committed)
+
+
+def _watch_checkouts(sessions: sessionmaker[Session]) -> list[Any]:
+    """The real psycopg connections handed out by this engine's pool."""
+    seen: list[Any] = []
+    event.listen(sessions.kw["bind"], "checkout", lambda driver, _record, _proxy: seen.append(driver))
+    return seen
+
+
+def _fail(*_args: object, **_kwargs: object) -> None:
+    raise RuntimeError("injected driver fault")
+
+
+def test_a_rollback_fault_on_a_real_connection_discards_it(
+    native: dict[str, Any], probe_database: Engine
+) -> None:
+    sessions = native["gpm_manager_app"]
+    seen = _watch_checkouts(sessions)
+    unit = _unit(sessions)
+
+    def break_rollback(tx: Transaction) -> Abandon[str]:
+        tx.execute(_INSERT, {"id": 7})
+        seen[-1].rollback = _fail
+        return Abandon("noop")
+
+    with pytest.raises((DependencyUnavailable, RuntimeError)) as caught:
+        unit.write(break_rollback)
+
+    broken = seen[-1]
+    assert caught.value.uow_cleanup is Cleanup.INVALIDATED  # type: ignore[union-attr]
+    assert broken.closed
+    assert sessions.kw["bind"].pool.checkedout() == 0
+    assert _rows(probe_database) == []
+    assert unit.read(lambda tx: tx.execute(text("SELECT 1")).scalar_one()) == 1
+    assert seen[-1] is not broken
+
+
+def test_a_connection_that_cannot_be_closed_is_reported_unresolved(
+    native: dict[str, Any], probe_database: Engine
+) -> None:
+    sessions = native["gpm_manager_app"]
+    seen = _watch_checkouts(sessions)
+    originals: list[Any] = []
+
+    def break_rollback_and_close(tx: Transaction) -> Abandon[str]:
+        tx.execute(_INSERT, {"id": 8})
+        originals.append(seen[-1].close)
+        seen[-1].rollback = _fail
+        seen[-1].close = _fail
+        return Abandon("noop")
+
+    try:
+        with pytest.raises((DependencyUnavailable, RuntimeError)) as caught:
+            _unit(sessions).write(break_rollback_and_close)
+
+        assert caught.value.uow_cleanup is Cleanup.UNRESOLVED  # type: ignore[union-attr]
+        assert not seen[-1].closed
+    finally:
+        for close in originals:
+            close()
+    assert _rows(probe_database) == []
