@@ -30,12 +30,12 @@ def test_rollback_compatibility_rejects_changed_effective_configuration() -> Non
     previous = {
         "tested_commit_sha": "0" * 40,
         "expected_alembic_head": "old_schema",
-        "deployment_config_identity": "sha256:old-config",
+        "deployment_config_identity": "sha256:" + "a" * 64,
     }
     release = {
         "tested_commit_sha": "1" * 40,
         "expected_alembic_head": "new_schema",
-        "deployment_config_identity": "sha256:new-config",
+        "deployment_config_identity": "sha256:" + "b" * 64,
     }
     policy = {
         "migration_compatibility_decision_ref": "migration-decision",
@@ -54,8 +54,8 @@ def test_rollback_compatibility_rejects_changed_effective_configuration() -> Non
             "target_release_sha": "1" * 40,
             "previous_schema_head": "old_schema",
             "target_schema_head": "new_schema",
-            "previous_deployment_config_identity": "sha256:old-config",
-            "target_deployment_config_identity": "sha256:new-config",
+            "previous_deployment_config_identity": "sha256:" + "a" * 64,
+            "target_deployment_config_identity": "sha256:" + "b" * 64,
             "current_database_revision": "new_schema",
         },
     }

@@ -24,11 +24,13 @@ from tools.cd.deploy_controller import (
     _lock_is_held,
     _release_compose_environment,
     _services_healthy,
+    _deployment_config_identity,
     _validate_preflight_response,
     _validate_public_root_response,
     _verify_release_order,
     load_release,
     validate_migration_compatibility,
+    validate_operation_budgets,
     validate_policy,
 )
 from tools.cd.publisher import VerifiedImagePublisher, verify_archive
@@ -496,27 +498,56 @@ def test_release_order_requires_exact_checkout_and_previous_release_ancestry(
         calls.append(command)
         if command[-2:] == ["rev-parse", "HEAD"]:
             return subprocess.CompletedProcess(command, 0, release["tested_commit_sha"], "")
+        if command[-2:] == ["rev-parse", "HEAD^{tree}"]:
+            return subprocess.CompletedProcess(command, 0, release["tested_tree_sha"], "")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr("tools.cd.deploy_controller.subprocess.run", git_success)
-    _verify_release_order(tmp_path, previous, release)
-    assert len(calls) == 2
+    monkeypatch.setattr("tools.cd.deploy_controller._run_bounded", git_success)
+    _verify_release_order(tmp_path, previous, release, timeout=5)
+    assert len(calls) == 7
 
     def stale_checkout(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(command, 0, "f" * 40, "")
 
-    monkeypatch.setattr("tools.cd.deploy_controller.subprocess.run", stale_checkout)
+    monkeypatch.setattr("tools.cd.deploy_controller._run_bounded", stale_checkout)
     with pytest.raises(DeploymentBlocked, match="exact tested release commit"):
-        _verify_release_order(tmp_path, None, release)
+        _verify_release_order(tmp_path, None, release, timeout=5)
 
     def divergent_history(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
         if command[-2:] == ["rev-parse", "HEAD"]:
             return subprocess.CompletedProcess(command, 0, release["tested_commit_sha"], "")
-        return subprocess.CompletedProcess(command, 1, "", "")
+        if command[-2:] == ["rev-parse", "HEAD^{tree}"]:
+            return subprocess.CompletedProcess(command, 0, release["tested_tree_sha"], "")
+        if command[-2:] == ["merge-base", "--is-ancestor", previous["tested_commit_sha"], release["tested_commit_sha"]]:
+            return subprocess.CompletedProcess(command, 1, "", "")
+        return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr("tools.cd.deploy_controller.subprocess.run", divergent_history)
+    monkeypatch.setattr("tools.cd.deploy_controller._run_bounded", divergent_history)
     with pytest.raises(DeploymentBlocked, match="verified descendant"):
-        _verify_release_order(tmp_path, previous, release)
+        _verify_release_order(tmp_path, previous, release, timeout=5)
+
+
+@pytest.mark.parametrize("mismatch", ["tree", "dirty"])
+def test_release_order_rejects_tree_mismatch_and_untrusted_checkout_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch: str,
+) -> None:
+    release = json.loads(_release(tmp_path).read_text(encoding="utf-8"))
+
+    def git_result(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if command[-2:] == ["rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(command, 0, release["tested_commit_sha"], "")
+        if command[-2:] == ["rev-parse", "HEAD^{tree}"]:
+            tree = "f" * 40 if mismatch == "tree" else release["tested_tree_sha"]
+            return subprocess.CompletedProcess(command, 0, tree, "")
+        if command[-1:] == ["--ignored"]:
+            status = "?? compose.override.yaml\n" if mismatch == "dirty" else ""
+            return subprocess.CompletedProcess(command, 0, status, "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("tools.cd.deploy_controller._run_bounded", git_result)
+    expected = "checkout tree" if mismatch == "tree" else "untracked source/configuration"
+    with pytest.raises(DeploymentBlocked, match=expected):
+        _verify_release_order(tmp_path, None, release, timeout=5)
 
 
 def test_migration_and_app_rollback_compatibility_are_bound_to_exact_revisions() -> None:
@@ -545,8 +576,13 @@ def test_migration_and_app_rollback_compatibility_are_bound_to_exact_revisions()
             "target_release_sha": "1" * 40,
             "previous_schema_head": "0005_phase2a_schema",
             "target_schema_head": "0006_phase2b_schema",
+            "previous_deployment_config_identity": "sha256:" + "a" * 64,
+            "target_deployment_config_identity": "sha256:" + "a" * 64,
+            "current_database_revision": "0006_phase2b_schema",
         },
     }
+    previous["deployment_config_identity"] = "sha256:" + "a" * 64
+    release["deployment_config_identity"] = "sha256:" + "a" * 64
     validate_migration_compatibility(policy, "0005_phase2a_schema", release, previous)
 
     with pytest.raises(DeploymentBlocked, match="actual database and release"):
@@ -554,6 +590,156 @@ def test_migration_and_app_rollback_compatibility_are_bound_to_exact_revisions()
     policy["rollback_compatibility"]["target_release_sha"] = "2" * 40
     with pytest.raises(DeploymentBlocked, match="rollback compatibility evidence"):
         validate_migration_compatibility(policy, "0005_phase2a_schema", release, previous)
+
+
+def test_rollback_compatibility_rejects_missing_or_changed_config_identity() -> None:
+    from tools.cd.deploy_controller import _validate_rollback_compatibility
+
+    previous = {"tested_commit_sha": "0" * 40, "expected_alembic_head": "old",
+                "deployment_config_identity": "sha256:" + "a" * 64}
+    release = {"tested_commit_sha": "1" * 40, "expected_alembic_head": "new",
+               "deployment_config_identity": "sha256:" + "b" * 64}
+    policy = {"rollback_compatibility_decision_ref": "decision", "rollback_compatibility": {
+        "compatible": True, "decision_ref": "decision", "previous_release_sha": "0" * 40,
+        "target_release_sha": "1" * 40, "previous_schema_head": "old", "target_schema_head": "new",
+        "previous_deployment_config_identity": "sha256:" + "a" * 64,
+        "target_deployment_config_identity": "sha256:" + "c" * 64,
+        "current_database_revision": "new",
+    }}
+    with pytest.raises(DeploymentBlocked, match="rollback compatibility"):
+        _validate_rollback_compatibility(policy, previous, release, "new")
+
+
+def test_rollback_requires_same_effective_config_and_verified_current_database_head() -> None:
+    from tools.cd.deploy_controller import _validate_rollback_compatibility
+
+    previous = {"tested_commit_sha": "0" * 40, "expected_alembic_head": "old",
+                "deployment_config_identity": "sha256:" + "a" * 64}
+    release = {"tested_commit_sha": "1" * 40, "expected_alembic_head": "new",
+               "deployment_config_identity": "sha256:" + "b" * 64}
+    rollback = {
+        "compatible": True, "decision_ref": "decision", "previous_release_sha": "0" * 40,
+        "target_release_sha": "1" * 40, "previous_schema_head": "old", "target_schema_head": "new",
+        "previous_deployment_config_identity": "sha256:" + "a" * 64,
+        "target_deployment_config_identity": "sha256:" + "b" * 64, "current_database_revision": "new",
+    }
+    policy = {"rollback_compatibility_decision_ref": "decision", "rollback_compatibility": rollback}
+    with pytest.raises(DeploymentBlocked, match="rollback compatibility"):
+        _validate_rollback_compatibility(policy, previous, release, "new")
+    previous["deployment_config_identity"] = "sha256:" + "b" * 64
+    rollback["previous_deployment_config_identity"] = "sha256:" + "b" * 64
+    with pytest.raises(DeploymentBlocked, match="rollback compatibility"):
+        _validate_rollback_compatibility(policy, previous, release, "unverified")
+
+
+def test_deployment_operation_budgets_are_explicit_and_positive() -> None:
+    from tools.cd.deploy_controller import validate_operation_budgets
+
+    with pytest.raises(DeploymentBlocked, match="operation budgets"):
+        validate_operation_budgets({})
+    with pytest.raises(DeploymentBlocked, match="positive finite"):
+        validate_operation_budgets({"operation_budgets_seconds": {
+            "source_verification": 1, "docker": 1, "compose_read": 0,
+            "compose_mutation": 1, "migration": 1, "recovery": 1,
+        }})
+    budgets = {"source_verification": 3, "docker": 4, "compose_read": 5,
+               "compose_mutation": 6, "migration": 7, "recovery": 2}
+    assert validate_operation_budgets({"operation_budgets_seconds": budgets}) == budgets
+
+
+@pytest.mark.parametrize("invalid", [0, -1, float("nan"), float("inf"), True])
+def test_deployment_operation_budget_rejects_nonpositive_or_nonfinite_values(invalid: float) -> None:
+    valid = {"source_verification": 1, "docker": 1, "compose_read": 1,
+             "compose_mutation": 1, "migration": 1, "recovery": 1}
+    valid["docker"] = invalid
+    with pytest.raises(DeploymentBlocked, match="positive finite"):
+        validate_operation_budgets({"operation_budgets_seconds": valid})
+
+
+def test_deployment_config_identity_tracks_revision_without_exposing_secret_values(tmp_path: Path) -> None:
+    for relative in ("compose.deploy.yaml", "tools/cd/deploy_controller.py", "tools/cd/compose_contract.py"):
+        source = tmp_path / relative
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(relative, encoding="utf-8")
+    config = {"services": {"api": {"image": "backend@sha256:abc",
+                                     "environment": {"DATABASE_URL": "secret-value"}}}}
+    env = {"GPM_DEPLOY_API_ENV_FILE": "/protected/api.env", "GPU_MARKETPLACE_PUBLIC_API_URL": "https://market.example"}
+    first = _deployment_config_identity(tmp_path, {"deployment_config_revision": "host-config-7"}, config, env)
+    changed_release = {"services": {"api": {"image": "backend@sha256:def",
+                                              "environment": {"DATABASE_URL": "different-secret"}}}}
+    same_revision = _deployment_config_identity(
+        tmp_path, {"deployment_config_revision": "host-config-7"}, changed_release, env,
+    )
+    next_revision = _deployment_config_identity(
+        tmp_path, {"deployment_config_revision": "host-config-8"}, config, env,
+    )
+    changed_effective_config = {"services": {"api": {"image": "backend@sha256:abc",
+                                                       "ports": ["127.0.0.1:28001:8000"]}}}
+    changed_config_identity = _deployment_config_identity(
+        tmp_path, {"deployment_config_revision": "host-config-7"}, changed_effective_config, env,
+    )
+    assert first == same_revision
+    assert first != next_revision
+    assert first != changed_config_identity
+    assert "secret-value" not in first and "different-secret" not in same_revision
+
+
+def test_deployment_runner_requires_explicit_identity_and_isolation_decisions() -> None:
+    from tools.cd.deploy_controller import validate_runner_trust
+
+    pending = {"GPM_DEPLOY_RUNNER_TRUST_APPROVED": "false"}
+    with pytest.raises(DeploymentBlocked, match="runner identity and isolation"):
+        validate_runner_trust(pending)
+    approved = {
+        "GPM_DEPLOY_RUNNER_TRUST_APPROVED": "true",
+        "GPM_DEPLOY_RUNNER_IDENTITY_REF": "decision/runner-identity",
+        "GPM_DEPLOY_RUNNER_ISOLATION_POLICY_REF": "decision/runner-isolation",
+        "GPM_DEPLOY_DOCKER_ACCESS_POLICY_REF": "decision/docker-access",
+    }
+    assert validate_runner_trust(approved) == "decision/runner-identity"
+
+
+def test_host_command_timeout_is_unknown_and_does_not_report_completion(
+    deploy_inputs: DeploymentInputs, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.cd.deploy_controller import CommandOutcomeUnknown
+
+    operations = DockerComposeOperations(deploy_inputs)
+    operations.operation_budgets = {"source_verification": 1, "docker": 1, "compose_read": 1,
+                                    "compose_mutation": 6, "migration": 1, "recovery": 1}
+    seen: dict[str, object] = {}
+
+    def timed_out(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.update(kwargs)
+        raise subprocess.TimeoutExpired(command, kwargs.get("timeout", 0))
+
+    monkeypatch.setattr("tools.cd.deploy_controller.subprocess.run", timed_out)
+    with pytest.raises(CommandOutcomeUnknown, match="outcome is unknown"):
+        operations._run_command(["docker", "compose", "up"], "compose_mutation",
+                                "Compose mutation", mutating=True)
+    assert seen["timeout"] == 6
+
+
+def test_readiness_command_budget_is_capped_by_remaining_deadline(
+    deploy_inputs: DeploymentInputs, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    operations = DockerComposeOperations(deploy_inputs)
+    operations.operation_budgets = {"source_verification": 10, "docker": 20, "compose_read": 30,
+                                    "compose_mutation": 40, "migration": 50, "recovery": 60}
+    seen: dict[str, object] = {}
+
+    def completes(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(command, 0, "ok", "")
+
+    monkeypatch.setattr("tools.cd.deploy_controller.subprocess.run", completes)
+    deadline = time.monotonic() + 1
+    operations._run_command(["docker", "compose", "ps"], "compose_read", "readiness probe",
+                            deadline=deadline)
+    assert 0 < seen["timeout"] <= 1
+    with pytest.raises(DeploymentBlocked, match="no remaining approved budget"):
+        operations._run_command(["docker", "compose", "ps"], "compose_read", "readiness probe",
+                                deadline=time.monotonic() - 1)
 
 
 def test_public_ingress_probes_require_same_https_origin_and_api_cors_contract() -> None:
@@ -752,6 +938,7 @@ class _FakeOperations:
 
     def preflight(self, release: dict, previous: dict | None) -> None:
         self._call("preflight")
+        release["deployment_config_identity"] = "sha256:" + "a" * 64
 
     def verify_backup(self) -> None:
         self._call("backup")
@@ -810,6 +997,8 @@ def test_duplicate_release_is_durably_recorded_without_redeploying(
         "host_id": deploy_inputs.expected_host_id,
         "last_successful_release": release_record,
     }
+    release_record["deployment_config_identity"] = "sha256:" + "a" * 64
+    state["last_successful_release"] = release_record
     state_path = deploy_inputs.state_directory / "deployment-state.json"
     state_path.write_text(json.dumps(state), encoding="utf-8")
     operations = _FakeOperations()
@@ -817,7 +1006,7 @@ def test_duplicate_release_is_durably_recorded_without_redeploying(
     result = DeploymentController(deploy_inputs, operations).run()
 
     assert result["status"] == "ALREADY_CURRENT"
-    assert operations.calls == []
+    assert operations.calls == ["preflight"]
     stored = json.loads(state_path.read_text(encoding="utf-8"))
     assert stored["last_duplicate_release_request"]["workflow_run_id"] == "12345"
 
@@ -855,11 +1044,134 @@ def test_migration_failure_is_recorded_without_database_downgrade_or_app_rollbac
     with pytest.raises(DeploymentBlocked, match="outcome recorded"):
         DeploymentController(deploy_inputs, ops).run()
     stored = json.loads((deploy_inputs.state_directory / "deployment-state.json").read_text())
-    assert stored["status"] == "FAILED"
+    assert stored["status"] == "RECOVERY_REQUIRED"
     assert stored["recovery"] == "DATABASE_STATE_REQUIRES_OPERATOR_RECONCILIATION"
     assert "recover" not in ops.calls
     assert "RuntimeError" == stored["failure_type"]
     assert "secret connection string" not in json.dumps(stored)
+
+
+def test_unknown_host_mutation_is_recorded_and_blocks_future_mutations(
+    deploy_inputs: DeploymentInputs, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.cd.deploy_controller import CommandOutcomeUnknown
+
+    monkeypatch.setattr("tools.cd.deploy_controller.platform.system", lambda: "Linux")
+
+    class _UnknownUpdate(_LockCheckingOperations):
+        def update(self, release: dict) -> None:
+            assert _lock_is_held(self.lock_path)
+            self.calls.append("update")
+            raise CommandOutcomeUnknown("secret daemon detail")
+
+    operations = _UnknownUpdate(deploy_inputs.lock_file)
+    with pytest.raises(DeploymentBlocked, match="unknown outcome"):
+        DeploymentController(deploy_inputs, operations).run()
+    state_path = deploy_inputs.state_directory / "deployment-state.json"
+    record = json.loads(state_path.read_text(encoding="utf-8"))
+    assert record["status"] == "RECOVERY_REQUIRED"
+    assert record["recovery"] == "OPERATION_OUTCOME_UNKNOWN"
+    assert record["deployment_config_identity"] == "sha256:" + "a" * 64
+    assert "secret daemon detail" not in json.dumps(record)
+
+    next_operations = _FakeOperations()
+    with pytest.raises(DeploymentBlocked, match="operator reconciliation"):
+        DeploymentController(deploy_inputs, next_operations).run()
+    assert next_operations.calls == []
+
+
+def test_failed_compose_update_requires_reconciliation_before_another_attempt(
+    deploy_inputs: DeploymentInputs, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("tools.cd.deploy_controller.platform.system", lambda: "Linux")
+
+    class _PartiallyFailedUpdate(_FakeOperations):
+        def update(self, release: dict) -> None:
+            self.calls.append("update")
+            raise DeploymentBlocked("Compose returned failure after a partial service update")
+
+    operations = _PartiallyFailedUpdate()
+    with pytest.raises(DeploymentBlocked, match="outcome recorded"):
+        DeploymentController(deploy_inputs, operations).run()
+
+    state_path = deploy_inputs.state_directory / "deployment-state.json"
+    record = json.loads(state_path.read_text(encoding="utf-8"))
+    assert record["status"] == "RECOVERY_REQUIRED"
+    assert record["stage"] == "SERVICE_UPDATE_IN_PROGRESS"
+    assert record["recovery"] == "SERVICE_UPDATE_OUTCOME_REQUIRES_OPERATOR_RECONCILIATION"
+    assert "recover" not in operations.calls
+
+    next_operations = _FakeOperations()
+    with pytest.raises(DeploymentBlocked, match="operator reconciliation"):
+        DeploymentController(deploy_inputs, next_operations).run()
+    assert next_operations.calls == []
+
+
+def test_failed_application_rollback_keeps_recovery_gate_closed(
+    deploy_inputs: DeploymentInputs, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("tools.cd.deploy_controller.platform.system", lambda: "Linux")
+    _prepare_protected_state_directory(deploy_inputs.state_directory)
+    previous = json.loads(_release(deploy_inputs.state_directory).read_text())
+    previous["tested_commit_sha"] = "0" * 40
+    previous["deployment_config_identity"] = "sha256:" + "a" * 64
+    for image in previous["images"]:
+        image["revision"] = "0" * 40
+    state_path = deploy_inputs.state_directory / "deployment-state.json"
+    state_path.write_text(json.dumps({
+        "status": "SUCCEEDED", "host_id": deploy_inputs.expected_host_id,
+        "last_successful_release": previous,
+    }))
+    operations = _FakeOperations(fail="readiness")
+
+    def recovery_fails(previous_release: dict) -> None:
+        operations.calls.append("recover")
+        raise RuntimeError("private rollback outcome")
+
+    operations.recover = recovery_fails  # type: ignore[method-assign]
+    with pytest.raises(DeploymentBlocked, match="outcome recorded"):
+        DeploymentController(deploy_inputs, operations).run()
+    record = json.loads(state_path.read_text(encoding="utf-8"))
+    assert record["status"] == "RECOVERY_REQUIRED"
+    assert record["recovery"] == "RECOVERY_REQUIRED"
+    assert "private rollback outcome" not in json.dumps(record)
+
+    next_operations = _FakeOperations()
+    with pytest.raises(DeploymentBlocked, match="operator reconciliation"):
+        DeploymentController(deploy_inputs, next_operations).run()
+    assert next_operations.calls == []
+
+
+def test_timed_out_application_recovery_is_recorded_as_unknown(
+    deploy_inputs: DeploymentInputs, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.cd.deploy_controller import CommandOutcomeUnknown
+
+    monkeypatch.setattr("tools.cd.deploy_controller.platform.system", lambda: "Linux")
+    _prepare_protected_state_directory(deploy_inputs.state_directory)
+    previous = json.loads(_release(deploy_inputs.state_directory).read_text())
+    previous["tested_commit_sha"] = "0" * 40
+    previous["deployment_config_identity"] = "sha256:" + "a" * 64
+    for image in previous["images"]:
+        image["revision"] = "0" * 40
+    (deploy_inputs.state_directory / "deployment-state.json").write_text(json.dumps({
+        "status": "SUCCEEDED", "host_id": deploy_inputs.expected_host_id,
+        "last_successful_release": previous,
+    }))
+    operations = _FakeOperations(fail="readiness")
+
+    def recovery_times_out(previous_release: dict) -> None:
+        operations.calls.append("recover")
+        raise CommandOutcomeUnknown("private recovery output")
+
+    operations.recover = recovery_times_out  # type: ignore[method-assign]
+    with pytest.raises(DeploymentBlocked, match="outcome recorded"):
+        DeploymentController(deploy_inputs, operations).run()
+    record = json.loads((deploy_inputs.state_directory / "deployment-state.json").read_text())
+    assert record["status"] == "RECOVERY_REQUIRED"
+    assert record["recovery"] == "OPERATION_OUTCOME_UNKNOWN"
+    assert record["failure_type"] == "CommandOutcomeUnknown"
+    assert "private recovery output" not in json.dumps(record)
 
 
 def test_readiness_failure_restores_only_previous_application_digests(
@@ -923,6 +1235,10 @@ def test_backup_policy_accepts_matching_current_evidence_and_rejects_stale_resto
         "host_sizing_evidence_ref": "measurement-1",
         "resource_limits_evidence_ref": "measurement-2",
         "log_retention_policy_ref": "decision-3", "readiness_timeout_seconds": 600,
+        "deployment_config_revision": "host-config-v1",
+        "operation_budgets_seconds": {"source_verification": 10, "docker": 20,
+                                       "compose_read": 30, "compose_mutation": 60,
+                                       "migration": 90, "recovery": 60},
         "resource_limits": {"api": "measured"}, "logging_policy": {"max_size": "measured"},
     }
     backup_policy = {key: policy[key] for key in (
@@ -989,6 +1305,21 @@ def test_compose_failure_is_redacted_and_temporary_interpolation_is_removed(
 
 def test_ci_contains_only_two_workflows_and_fail_closed_cd_jobs() -> None:
     validate_workflows()
+
+
+def test_workflow_policy_rejects_runner_gate_without_identity_and_isolation_decisions(tmp_path: Path) -> None:
+    source = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+    target = tmp_path / ".github" / "workflows"
+    target.mkdir(parents=True)
+    for name in ("ci-cd.yml", "test-concurrency.yml"):
+        content = (source / name).read_text(encoding="utf-8")
+        if name == "ci-cd.yml":
+            content = content.replace(
+                "      vars.GPM_DEPLOY_RUNNER_TRUST_APPROVED == 'true' &&\n", "", 1,
+            )
+        (target / name).write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="explicit runner trust decisions"):
+        validate_workflows(tmp_path)
 
 
 def test_workflow_policy_rejects_replacing_the_publisher_fifo_queue(tmp_path: Path) -> None:
