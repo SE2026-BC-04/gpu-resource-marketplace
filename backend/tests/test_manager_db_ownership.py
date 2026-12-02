@@ -198,6 +198,13 @@ def test_unresolved_report_closes_db_admission_across_every_lane():
                         lambda report_cleanup: report_cleanup(CLEAN),
                         on_outcome=lambda completion: None,
                     )
+            with pytest.raises(ManagerResourceAdmissionClosedError):
+                admission.submit(
+                    ManagerResourceLane.OUTBOX,
+                    VECTOR,
+                    lambda: None,
+                    on_outcome=lambda completion: None,
+                )
         finally:
             await _shutdown(admission, executors)
 
