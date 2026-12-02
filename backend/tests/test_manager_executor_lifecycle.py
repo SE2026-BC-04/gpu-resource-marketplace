@@ -573,7 +573,23 @@ def test_repeated_cancellation_during_executor_cleanup_keeps_worker_owned() -> N
 
 def test_primary_runner_error_survives_repeated_cleanup_cancellation() -> None:
     async def scenario() -> None:
-        executor = BoundedExecutor(max_workers=1, max_pending=0)
+        second_shutdown_entered = asyncio.Event()
+        third_shutdown_entered = asyncio.Event()
+
+        class SignalingBoundedExecutor(BoundedExecutor):
+            def __init__(self) -> None:
+                super().__init__(max_workers=1, max_pending=0)
+                self.shutdown_calls = 0
+
+            async def shutdown(self) -> None:
+                self.shutdown_calls += 1
+                if self.shutdown_calls == 2:
+                    second_shutdown_entered.set()
+                elif self.shutdown_calls == 3:
+                    third_shutdown_entered.set()
+                await super().shutdown()
+
+        executor = SignalingBoundedExecutor()
         loop = asyncio.get_running_loop()
         worker_started = asyncio.Event()
         runner_started = asyncio.Event()
@@ -597,14 +613,14 @@ def test_primary_runner_error_survives_repeated_cleanup_cancellation() -> None:
             await runner_started.wait()
             lifecycle.request_stop()
             await _wait_until(lambda: lifecycle.executor_cleanup_started)
-            await asyncio.sleep(0)
             manager_task.cancel()
-            await asyncio.sleep(0)
+            await second_shutdown_entered.wait()
             assert not manager_task.done()
             assert executor.snapshot().in_flight == 1
             manager_task.cancel()
-            await asyncio.sleep(0)
+            await third_shutdown_entered.wait()
             assert not manager_task.done()
+            assert executor.snapshot().in_flight == 1
             release_worker.set()
         finally:
             release_worker.set()
