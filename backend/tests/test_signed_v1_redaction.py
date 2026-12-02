@@ -218,3 +218,43 @@ def test_wrong_signature_is_still_a_definitive_rejection() -> None:
     receipt = _verify_vector(raw)
     assert type(receipt) is RejectedV1Receipt
     assert receipt.rejection_code is RejectionCodeV1.INVALID_SIGNATURE
+
+
+# --- targeted verification (DEC-P2C-SF1-01) ------------------------------------------
+
+
+@pytest.mark.parametrize("entry", list(ENTRY_POINTS))
+def test_real_parser_drift_keeps_no_context(entry: str) -> None:
+    with pytest.raises(ParserDriftError) as caught:
+        ENTRY_POINTS[entry](b'{"' + MARK.encode() + b'":')
+    _assert_no_chain(caught.value)
+
+
+@pytest.mark.parametrize("error", [RecursionError(MARK), TypeError(MARK)], ids=["recursion", "type"])
+def test_other_json_decoder_errors_keep_no_context(error, monkeypatch) -> None:
+    monkeypatch.setattr(wire_v1.json, "loads", _raising(error))
+    with pytest.raises(SignedV1WireError) as caught:
+        parse_signed_envelope_v1(make_envelope(), **LIMITS)
+    assert caught.value.code is WireErrorCode.MALFORMED_JSON
+    _assert_no_chain(caught.value)
+
+
+def test_parts_extraction_internal_fault_keeps_no_context(monkeypatch) -> None:
+    monkeypatch.setattr(verifier_v1, "extract_signed_parts_v1", _raising(RuntimeError(MARK)))
+    with pytest.raises(VerifierInternalError) as caught:
+        _verify_vector(make_envelope())
+    _assert_no_chain(caught.value)
+
+
+def test_evidence_fault_keeps_no_context() -> None:
+    raw = make_envelope()
+    with pytest.raises(verifier_v1.EvidenceIntegrityError) as caught:
+        verify(raw + b" ", binding_for(raw), key_for())
+    _assert_no_chain(caught.value)
+
+
+def test_nested_receipts_hide_signature_and_keep_typed_ids() -> None:
+    receipt = _verify_vector(make_envelope())
+    text = repr(_Holder([receipt]))
+    assert VECTOR_SIGNATURE not in text and "signature_raw" not in text
+    assert "payload_jcs_raw" not in text and VECTOR_PAYLOAD["result_id"] in text
