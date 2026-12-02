@@ -5,11 +5,11 @@ authorization: ``AUTHORIZE_PHASE2B_CODE - TV2-P2B-08 / G1-R2 (grants and guards 
 7341337690). No table, column or Phase 1 grant is changed; no role is created; nothing is granted to PUBLIC or to a
 login role, and no runtime role gets DELETE, TRUNCATE, REFERENCES, TRIGGER or DDL.
 
-Held until the scoped TV3/TV5 acknowledgements that decision requires, and therefore NOT in this revision yet:
-
-* the API privileges on ``result_inbox`` (D-01 option C: insert columns, ``SELECT(id, received_at)`` and the
-  restricted duplicate probe);
-* ``INSERT(attempt_id)`` on ``execution_attempts`` and ``INSERT(event_id)`` on ``execution_outbox`` (D-05/D-13 P1).
+The API privileges on ``result_inbox`` (D-01 option C: seven insert columns, ``SELECT(id, received_at)`` and the
+restricted duplicate probe; never ``SELECT(original_envelope_raw)``) and ``INSERT(attempt_id)`` on
+``execution_attempts`` / ``INSERT(event_id)`` on ``execution_outbox`` (D-05/D-13 P1, caller-generated identifiers)
+rest on ``DEC-P2B-R2-SCOPED-ACK-01`` (TV1, PR #112 comment 7349305070): a delegated, scoped owner acceptance for
+TV3/TV4/TV5, not their signatures and not an independent human review.
 
 Also not here: D-19 repair columns, the optional D-09 index, Manager audit grants (D-04), any
 ``worker_public_keys`` provisioning writer (D-03/S-10) and the optional ``signed_results`` trigger (D-15, omitted by
@@ -19,10 +19,12 @@ Applying this revision does not activate Phase 2: the readiness probe (P2B-MIG-0
 separate, separately authorized work.
 
 Fail closed: before any grant the revision requires exactly R1 as the current revision, one head, schema ``public``,
-the approved role definitions and memberships, effective runtime privileges equal to the Phase 1 matrix and no ACL
-entry for PUBLIC, a runtime login or with the grant option. After the last grant it re-reads the effective privileges
-of the four runtime roles and requires them to equal the full matrix exactly; anything more (however it was obtained)
-rolls the whole revision back.
+the approved role definitions and memberships, effective runtime privileges equal to the Phase 1 matrix, no relation
+or column ACL entry for PUBLIC, a runtime login or with the grant option, and the database and schema baseline of
+revision 0002: all four runtime roles can CONNECT to this database and use schema ``public``; each group holds exactly
+that, explicitly and without the grant option; PUBLIC holds nothing on the database and the logins nothing directly
+(the default PUBLIC USAGE on schema ``public`` is left alone). After the last grant it re-reads all of it and requires
+the full matrix exactly; anything else (however it was obtained) rolls the whole revision back. Nothing is repaired.
 
 Downgrade revokes only what this revision granted and drops its two triggers and functions. It removes no data.
 
@@ -58,6 +60,27 @@ ALL = None  # every column: granted at table level
 # What this revision adds: (group, privilege, table, columns).
 R2_GRANTS: tuple[tuple[str, str, str, tuple[str, ...] | None], ...] = (
     (API_GROUP, "SELECT", "execution_attempts", ("job_id", "attempt_id", "hard_deadline_at")),
+    (
+        API_GROUP,
+        "INSERT",
+        "result_inbox",
+        (
+            "result_id",
+            "claimed_job_id",
+            "claimed_attempt_id",
+            "bound_job_id",
+            "bound_attempt_id",
+            "original_envelope_raw",
+            "envelope_sha256",
+        ),
+    ),
+    # RETURNING (id, received_at) and the duplicate probe on the digest and trusted binding; never the envelope.
+    (
+        API_GROUP,
+        "SELECT",
+        "result_inbox",
+        ("id", "received_at", "result_id", "bound_job_id", "bound_attempt_id", "envelope_sha256"),
+    ),
     (MANAGER_GROUP, "SELECT", "gpu_listings", ("id", "worker_id", "status", "total_gpu_count", "allocated_gpu_count")),
     (MANAGER_GROUP, "UPDATE", "gpu_listings", ("allocated_gpu_count",)),
     (
@@ -94,12 +117,22 @@ R2_GRANTS: tuple[tuple[str, str, str, tuple[str, ...] | None], ...] = (
     ),
     (MANAGER_GROUP, "UPDATE", "worker_reputation_aggregates", ("successful_jobs", "worker_fault_jobs", "updated_at")),
     (MANAGER_GROUP, "SELECT", "execution_attempts", ALL),
-    (MANAGER_GROUP, "INSERT", "execution_attempts", ("job_id", "started_at", "finish_due_at", "hard_deadline_at")),
+    (
+        MANAGER_GROUP,
+        "INSERT",
+        "execution_attempts",
+        ("attempt_id", "job_id", "started_at", "finish_due_at", "hard_deadline_at"),
+    ),
     (MANAGER_GROUP, "SELECT", "allocations", ALL),
     (MANAGER_GROUP, "INSERT", "allocations", ("job_id", "listing_id", "gpu_count", "allocated_at")),
     (MANAGER_GROUP, "UPDATE", "allocations", ("state", "released_at")),
     (MANAGER_GROUP, "SELECT", "execution_outbox", ALL),
-    (MANAGER_GROUP, "INSERT", "execution_outbox", ("attempt_id", "event_type", "dispatch_payload", "next_retry_at")),
+    (
+        MANAGER_GROUP,
+        "INSERT",
+        "execution_outbox",
+        ("event_id", "attempt_id", "event_type", "dispatch_payload", "next_retry_at"),
+    ),
     (
         MANAGER_GROUP,
         "UPDATE",
@@ -238,6 +271,58 @@ def explicit_acl_problems(bind: sa.engine.Connection) -> list[str]:
     ]
 
 
+def database_and_schema_problems(bind: sa.engine.Connection) -> list[str]:
+    """Differences from the database and schema privileges of revision 0002. Read-only; nothing is repaired."""
+    findings: list[str] = []
+    for role in RUNTIME_ROLES:
+        connect, usage = bind.execute(
+            sa.text(
+                "SELECT has_database_privilege(CAST(:role AS name), current_database(), 'CONNECT'), "
+                "has_schema_privilege(CAST(:role AS name), 'public', 'USAGE')"
+            ),
+            {"role": role},
+        ).one()
+        if not connect:
+            findings.append(f"{role} lacks CONNECT on this database")
+        if not usage:
+            findings.append(f"{role} lacks USAGE on schema public")
+
+    # A NULL ACL means the built-in default, which for a database includes PUBLIC CONNECT and TEMPORARY.
+    explicit = {
+        tuple(row)
+        for row in bind.execute(
+            sa.text(
+                "SELECT e.scope, coalesce(r.rolname, 'PUBLIC'), a.privilege_type, a.is_grantable FROM ("
+                " SELECT 'this database' AS scope, coalesce(d.datacl, acldefault('d', d.datdba)) AS acl"
+                " FROM pg_database d WHERE d.datname = current_database()"
+                " UNION ALL"
+                " SELECT 'schema public', coalesce(n.nspacl, acldefault('n', n.nspowner))"
+                " FROM pg_namespace n WHERE n.nspname = 'public') AS e "
+                "CROSS JOIN LATERAL aclexplode(e.acl) AS a LEFT JOIN pg_roles r ON r.oid = a.grantee "
+                "WHERE a.grantee = 0 OR r.rolname = ANY(CAST(:roles AS text[]))"
+            ),
+            {"roles": list(RUNTIME_ROLES)},
+        )
+    }
+    baseline = {
+        (scope, group, privilege, False)
+        for group in GROUPS
+        for scope, privilege in (("this database", "CONNECT"), ("schema public", "USAGE"))
+    }
+    tolerated = baseline | {("schema public", "PUBLIC", "USAGE", False)}
+    findings.extend(
+        f"explicit {privilege}{' with grant option' if grantable else ''} to {grantee} on {scope}"
+        for scope, grantee, privilege, grantable in sorted(explicit - tolerated)
+    )
+    held = {entry[:3] for entry in explicit}
+    findings.extend(
+        f"{grantee} has no explicit {privilege} on {scope}"
+        for scope, grantee, privilege, _ in sorted(baseline)
+        if (scope, grantee, privilege) not in held
+    )
+    return findings
+
+
 def report(problems: Sequence[str]) -> str:
     shown = "; ".join(problems[:MAX_REPORTED_FINDINGS])
     more = len(problems) - MAX_REPORTED_FINDINGS
@@ -295,7 +380,7 @@ def run_privilege_check(
     bind: sa.engine.Connection,
     grants: Sequence[tuple[str, str, str, tuple[str, ...] | None]] = PHASE1_API_GRANTS + R2_GRANTS,
 ) -> None:
-    """The effective privileges of the four runtime roles must equal ``grants`` exactly. Read-only."""
+    """Effective privileges must equal ``grants`` exactly, on top of the 0002 database/schema baseline. Read-only."""
     matrix = allowed(grants)
     group_of = {API_GROUP: API_GROUP, API_LOGIN: API_GROUP, MANAGER_GROUP: MANAGER_GROUP, MANAGER_LOGIN: MANAGER_GROUP}
     columns: dict[str, set[str]] = {}
@@ -367,6 +452,7 @@ def run_privilege_check(
                 findings.append(f"{role} has {scope}")
 
     findings.extend(explicit_acl_problems(bind))
+    findings.extend(database_and_schema_problems(bind))
     if findings:
         raise refuse("effective privileges do not equal the approved matrix: " + report(findings))
 

@@ -5,18 +5,20 @@ P2B-GUARD-01/02/03/09 and the fail-closed, rollback and round-trip rules of the 
 statements do not exist yet, so the positive cases use representative SQL; an adapter that later needs another
 privilege goes back to review.
 
-Held until the scoped TV3/TV5 acknowledgements (TV1 decision, PR #66 comment 7341337690): the API privileges on
-``result_inbox`` (D-01 option C) and the P1 columns ``INSERT(attempt_id)`` / ``INSERT(event_id)`` (D-05/D-13).
-``PENDING_ACK`` below pins that they are absent. Only the disposable cluster that passes ``db_safety.py`` is used;
-otherwise these tests are NOT_RUN.
+The API privileges on ``result_inbox`` (D-01 option C) and the P1 columns ``INSERT(attempt_id)`` /
+``INSERT(event_id)`` (D-05/D-13) rest on the TV1 delegated, scoped owner acceptance
+``DEC-P2B-R2-SCOPED-ACK-01`` (PR #112), which is not a signature or review by TV3, TV4 or TV5. Only the disposable
+cluster that passes ``db_safety.py`` is used; otherwise these tests are NOT_RUN.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import secrets
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -29,6 +31,7 @@ from sqlalchemy.exc import DBAPIError
 
 from db_safety import TestDatabase
 from phase2_pg_support import (
+    ENVELOPE,
     PHASE2_TABLE_ORDER,
     dispatch_payload,
     insert_attempt,
@@ -57,7 +60,23 @@ INBOX_GUARD = "ck_result_inbox_transition"
 GUARD_FUNCTIONS = ("fn_allocations_guard_update", "fn_result_inbox_guard_update")
 
 # The checked-in expected inventory (PHASE2_ROLE_GRANTS.md sections 1-3). Phase 1 API entries come from test_grants.
-API_PHASE2 = {"SELECT": {"execution_attempts": {"job_id", "attempt_id", "hard_deadline_at"}}}
+API_INBOX_INSERT = (
+    "result_id",
+    "claimed_job_id",
+    "claimed_attempt_id",
+    "bound_job_id",
+    "bound_attempt_id",
+    "original_envelope_raw",
+    "envelope_sha256",
+)
+API_PHASE2 = {
+    "SELECT": {
+        "execution_attempts": {"job_id", "attempt_id", "hard_deadline_at"},
+        # RETURNING (id, received_at) and the restricted duplicate probe; never the stored envelope.
+        "result_inbox": {"id", "received_at", "result_id", "bound_job_id", "bound_attempt_id", "envelope_sha256"},
+    },
+    "INSERT": {"result_inbox": set(API_INBOX_INSERT)},
+}
 MANAGER_MATRIX: dict[str, dict[str, object]] = {
     "SELECT": {
         "gpu_listings": {"id", "worker_id", "status", "total_gpu_count", "allocated_gpu_count"},
@@ -80,9 +99,9 @@ MANAGER_MATRIX: dict[str, dict[str, object]] = {
     },
     "INSERT": {
         "worker_reputation_aggregates": {"worker_id", "successful_jobs", "worker_fault_jobs", "updated_at"},
-        "execution_attempts": {"job_id", "started_at", "finish_due_at", "hard_deadline_at"},
+        "execution_attempts": {"attempt_id", "job_id", "started_at", "finish_due_at", "hard_deadline_at"},
         "allocations": {"job_id", "listing_id", "gpu_count", "allocated_at"},
-        "execution_outbox": {"attempt_id", "event_type", "dispatch_payload", "next_retry_at"},
+        "execution_outbox": {"event_id", "attempt_id", "event_type", "dispatch_payload", "next_retry_at"},
         "signed_results": {
             "result_id",
             "job_id",
@@ -128,16 +147,6 @@ MANAGER_MATRIX: dict[str, dict[str, object]] = {
         "result_inbox": {"state", "rejection_code", "processed_at"},
     },
 }
-# (role, privilege, table, column) that must stay absent until the TV3/TV5 scoped acknowledgements are recorded.
-PENDING_ACK = (
-    (MANAGER_GROUP, "INSERT", "execution_attempts", "attempt_id"),
-    (MANAGER_GROUP, "INSERT", "execution_outbox", "event_id"),
-    (API_GROUP, "INSERT", "result_inbox", "original_envelope_raw"),
-    (API_GROUP, "SELECT", "result_inbox", "id"),
-    (API_GROUP, "SELECT", "result_inbox", "envelope_sha256"),
-)
-
-
 AGGREGATE_UPSERT = (
     "INSERT INTO worker_reputation_aggregates (worker_id, successful_jobs, worker_fault_jobs, updated_at) "
     "VALUES (:w, 1, 0, :t) ON CONFLICT (worker_id) DO UPDATE SET "
@@ -276,17 +285,6 @@ def test_grants_go_to_the_two_groups_only(r2: Connection) -> None:
     entries = acl_entries(r2)
     assert {grantee for _, _, grantee, _, _ in entries} == {API_GROUP, MANAGER_GROUP}
     assert not [entry for entry in entries if entry[4]], "no grant option"
-
-
-@pytest.mark.parametrize(("role", "privilege", "table", "column"), PENDING_ACK)
-def test_grants_pending_the_tv3_tv5_acknowledgement_are_absent(
-    r2: Connection, role: str, privilege: str, table: str, column: str
-) -> None:
-    granted = r2.execute(
-        text("SELECT has_column_privilege(CAST(:r AS name), :t, :c, :p)"),
-        {"r": role, "t": f"public.{table}", "c": column, "p": privilege},
-    ).scalar_one()
-    assert granted is False
 
 
 # -- representative positive statements under the native logins ------------------------------------
@@ -479,8 +477,8 @@ def test_native_manager_login_runs_the_outbox_and_settlement_statements(
 
 
 def test_the_upsert_must_not_read_excluded_updated_at(r2: Connection) -> None:
-    """``B-IF-07`` writes ``updated_at = EXCLUDED.updated_at``, which reads a column the matrix does not let the
-    Manager select. The grant is not widened: the finalization adapter binds the same instant a second time."""
+    """Why erratum DB-R02 changed ``B-IF-07``: ``updated_at = EXCLUDED.updated_at`` reads a column the matrix does
+    not let the Manager select. The grant is not widened; the statement binds the same instant a second time."""
     seed = seed_phase1(r2)
     as_role(r2, MANAGER_LOGIN)
     literal = AGGREGATE_UPSERT.replace("updated_at = :t", "updated_at = EXCLUDED.updated_at")
@@ -505,6 +503,84 @@ def test_native_api_login_reads_only_the_attempt_deadline_columns(
         assert caught.value.orig.sqlstate == DENIED  # type: ignore[attr-defined]
 
 
+# -- DB-R01: Inbox ingress (D-01 option C) and the P1 identifiers (D-05/D-13) ----------------------
+
+INGRESS_INSERT = (
+    f"INSERT INTO result_inbox ({', '.join(API_INBOX_INSERT)}) "
+    "VALUES (:result, :job, :attempt, :job, :attempt, :raw, :sha) ON CONFLICT DO NOTHING RETURNING id, received_at"
+)
+DUPLICATE_PROBE = "SELECT bound_job_id, bound_attempt_id, envelope_sha256 FROM result_inbox WHERE result_id = :result"
+
+
+def ingress_params(job_id: str, attempt_id: str, result_id: str, raw: bytes = ENVELOPE) -> dict[str, object]:
+    return {"result": result_id, "job": job_id, "attempt": attempt_id, "raw": raw, "sha": hashlib.sha256(raw).digest()}
+
+
+def test_native_api_login_runs_the_bound_ingress_and_duplicate_probe_statements(
+    r2_database: Engine, native_engines: dict[str, Engine]
+) -> None:
+    """Representative SQL only: the ingress provider, its locks and its deadline rule are a later slice."""
+    with r2_database.begin() as owner:
+        seed = seed_phase1(owner)
+        attempt = insert_attempt(owner, seed.job_id)
+    result = new_id()
+    first = ingress_params(seed.job_id, attempt, result)
+    changed = ingress_params(seed.job_id, attempt, result, ENVELOPE + b" ")
+    with native_engines[API_LOGIN].begin() as api:
+        assert tuple(api.execute(text("SELECT current_user, session_user")).one()) == (API_LOGIN, API_LOGIN)
+        assert api.execute(text(DUPLICATE_PROBE), {"result": result}).one_or_none() is None
+        admitted = api.execute(text(INGRESS_INSERT), first).one()
+    for repeat in (first, changed):
+        with native_engines[API_LOGIN].begin() as api:
+            assert api.execute(text(INGRESS_INSERT), repeat).one_or_none() is None
+            stored = api.execute(text(DUPLICATE_PROBE), {"result": result}).one()
+            assert (str(stored.bound_job_id), str(stored.bound_attempt_id)) == (seed.job_id, attempt)
+            assert bytes(stored.envelope_sha256) == first["sha"]
+    with r2_database.connect() as owner:
+        row = owner.execute(text("SELECT id, received_at, state, original_envelope_raw FROM result_inbox")).one()
+    assert (row.id, row.received_at, row.state) == (admitted.id, admitted.received_at, "PENDING")
+    assert bytes(row.original_envelope_raw) == ENVELOPE
+
+
+def test_the_database_rejects_an_ingress_digest_that_does_not_match_the_bytes(r2: Connection) -> None:
+    seed = seed_phase1(r2)
+    attempt = insert_attempt(r2, seed.job_id)
+    as_role(r2, API_LOGIN)
+    params = dict(ingress_params(seed.job_id, attempt, new_id()), sha=bytes(32))
+    assert violated(r2, INGRESS_INSERT, **params).startswith("ck_result_inbox")
+
+
+def test_native_manager_login_inserts_the_caller_generated_identifiers(
+    r2_database: Engine, native_engines: dict[str, Engine]
+) -> None:
+    with r2_database.begin() as owner:
+        seed = seed_phase1(owner)
+    attempt, event = new_id(), new_id()
+    payload = dispatch_payload(
+        event_id=event, attempt_id=attempt, job_id=seed.job_id, worker_id=seed.worker_id, listing_id=seed.listing_id
+    )
+    with native_engines[MANAGER_LOGIN].begin() as manager:
+        manager.execute(
+            text(
+                "INSERT INTO execution_attempts (attempt_id, job_id, started_at, finish_due_at, hard_deadline_at) "
+                "SELECT :a, :j, t, t + interval '60 seconds', t + interval '180 seconds' "
+                "FROM (SELECT clock_timestamp() AS t) AS now RETURNING attempt_id"
+            ),
+            {"a": attempt, "j": seed.job_id},
+        ).one()
+        manager.execute(
+            text(
+                "INSERT INTO execution_outbox (event_id, attempt_id, event_type, dispatch_payload, next_retry_at) "
+                "VALUES (:e, :a, 'EXECUTE_JOB', CAST(:p AS jsonb), clock_timestamp()) RETURNING event_id"
+            ),
+            {"e": event, "a": attempt, "p": json.dumps(payload)},
+        ).one()
+    with r2_database.connect() as owner:
+        stored = owner.execute(text("SELECT event_id, attempt_id, dispatch_payload FROM execution_outbox")).one()
+    assert (str(stored.event_id), str(stored.attempt_id)) == (event, attempt)
+    assert stored.dispatch_payload == payload and len(stored.dispatch_payload) == 10
+
+
 # -- G-02 / G-03 / P2B-GUARD-01 / P2B-GUARD-02 negatives -------------------------------------------
 
 API_REFUSED = (
@@ -514,6 +590,18 @@ API_REFUSED = (
     "UPDATE job_reputation_contributions SET effective_category = 'NONE'",
     "UPDATE worker_reputation_aggregates SET successful_jobs = 9",
     "SELECT original_envelope_raw FROM result_inbox",
+    "SELECT * FROM result_inbox",
+    "SELECT state FROM result_inbox",
+    "SELECT claimed_job_id FROM result_inbox",
+    "SELECT claimed_attempt_id FROM result_inbox",
+    "SELECT processed_at FROM result_inbox",
+    "SELECT id FROM result_inbox FOR UPDATE",
+    "INSERT INTO result_inbox (id) VALUES (gen_random_uuid())",
+    "INSERT INTO result_inbox (received_at) VALUES (clock_timestamp())",
+    "INSERT INTO result_inbox (state) VALUES ('ACCEPTED')",
+    "UPDATE result_inbox SET state = 'ACCEPTED'",
+    "UPDATE result_inbox SET result_id = result_id",
+    "DELETE FROM result_inbox",
     "SELECT * FROM execution_attempts",
     "SELECT started_at FROM execution_attempts",
     "SELECT * FROM allocations",
@@ -531,6 +619,7 @@ MANAGER_REFUSED = (
     "UPDATE result_inbox SET envelope_sha256 = envelope_sha256",
     "UPDATE result_inbox SET received_at = received_at",
     "UPDATE result_inbox SET bound_job_id = bound_job_id",
+    "UPDATE execution_attempts SET attempt_id = attempt_id",
     "UPDATE execution_attempts SET started_at = started_at",
     "UPDATE execution_attempts SET hard_deadline_at = hard_deadline_at",
     "UPDATE signed_results SET payload_jcs_raw = payload_jcs_raw",
@@ -539,6 +628,7 @@ MANAGER_REFUSED = (
     "UPDATE allocations SET gpu_count = 2",
     "UPDATE execution_outbox SET dispatch_payload = dispatch_payload",
     "UPDATE execution_outbox SET event_id = event_id",
+    "UPDATE execution_outbox SET attempt_id = attempt_id",
     "UPDATE jobs SET requested_gpu_count = 2",
     "UPDATE gpu_listings SET status = 'PAUSED'",
     "UPDATE gpu_listings SET total_gpu_count = 9",
@@ -577,36 +667,6 @@ def test_statements_outside_the_matrix_are_refused(r2: Connection, role: str, st
     seed_graph(r2)
     as_role(r2, role)
     assert violated(r2, statement) == DENIED
-
-
-def test_p1_columns_cannot_be_written_while_the_acknowledgement_is_pending(r2: Connection) -> None:
-    seed = seed_phase1(r2)
-    attempt, event = new_id(), new_id()
-    payload = json.dumps(
-        dispatch_payload(
-            event_id=event,
-            attempt_id=attempt,
-            job_id=seed.job_id,
-            worker_id=seed.worker_id,
-            listing_id=seed.listing_id,
-        )
-    )
-    as_role(r2, MANAGER_LOGIN)
-    assert violated(
-        r2,
-        "INSERT INTO execution_attempts (attempt_id, job_id, started_at, finish_due_at, hard_deadline_at) "
-        "VALUES (:a, :j, now(), now() + interval '1 second', now() + interval '121 seconds')",
-        a=attempt,
-        j=seed.job_id,
-    ) == DENIED
-    assert violated(
-        r2,
-        "INSERT INTO execution_outbox (event_id, attempt_id, event_type, dispatch_payload, next_retry_at) "
-        "VALUES (:e, :a, 'EXECUTE_JOB', CAST(:p AS jsonb), now())",
-        e=event,
-        a=attempt,
-        p=payload,
-    ) == DENIED
 
 
 # -- the two guard triggers (P2B-GUARD-03 and -09) -------------------------------------------------
@@ -744,6 +804,112 @@ def test_r2_refuses_and_rolls_back_when_a_privilege_exceeds_the_matrix(
     with r1_database.connect() as connection:
         assert acl_entries(connection) == before, "a refused upgrade must not grant anything"
         assert guard_objects(connection) == (set(), set())
+
+
+# -- DB-R03: database and schema privileges of the Phase 1 baseline --------------------------------
+
+
+def namespace_acls(connection: Connection) -> tuple[str, str]:
+    return tuple(  # type: ignore[return-value]
+        connection.execute(
+            text(
+                "SELECT (SELECT coalesce(datacl::text, '') FROM pg_database WHERE datname = current_database()), "
+                "(SELECT coalesce(nspacl::text, '') FROM pg_namespace WHERE nspname = 'public')"
+            )
+        ).one()
+    )
+
+
+@contextmanager
+def altered_acl(engine: Engine, statements: tuple[str, ...], undo: tuple[str, ...]) -> Iterator[None]:
+    """Database ACLs survive the schema reset between tests, so every change made here is undone."""
+    database = engine.url.database
+
+    def run(batch: tuple[str, ...]) -> None:
+        with engine.begin() as connection:
+            for statement in batch:
+                connection.execute(text(statement.format(db=f'"{database}"')))
+
+    run(statements)
+    try:
+        yield
+    finally:
+        run(undo)
+
+
+@pytest.mark.parametrize(
+    ("statements", "undo"),
+    [
+        pytest.param(
+            ("GRANT CONNECT ON DATABASE {db} TO PUBLIC",),
+            ("REVOKE CONNECT ON DATABASE {db} FROM PUBLIC",),
+            id="public-connect",
+        ),
+        pytest.param(
+            ("GRANT TEMPORARY ON DATABASE {db} TO PUBLIC",),
+            ("REVOKE TEMPORARY ON DATABASE {db} FROM PUBLIC",),
+            id="public-temporary",
+        ),
+        pytest.param(
+            ("GRANT CONNECT ON DATABASE {db} TO gpm_api_app",),
+            ("REVOKE CONNECT ON DATABASE {db} FROM gpm_api_app",),
+            id="direct-login-connect",
+        ),
+        pytest.param(
+            ("GRANT CONNECT ON DATABASE {db} TO gpm_manager_rw WITH GRANT OPTION",),
+            ("REVOKE GRANT OPTION FOR CONNECT ON DATABASE {db} FROM gpm_manager_rw",),
+            id="connect-grant-option",
+        ),
+        pytest.param(
+            ("GRANT USAGE ON SCHEMA public TO gpm_manager_app",),
+            ("REVOKE USAGE ON SCHEMA public FROM gpm_manager_app",),
+            id="direct-login-usage",
+        ),
+        pytest.param(
+            ("GRANT USAGE ON SCHEMA public TO gpm_api_rw WITH GRANT OPTION",),
+            ("REVOKE GRANT OPTION FOR USAGE ON SCHEMA public FROM gpm_api_rw",),
+            id="usage-grant-option",
+        ),
+        pytest.param(
+            ("REVOKE CONNECT ON DATABASE {db} FROM gpm_manager_rw",),
+            ("GRANT CONNECT ON DATABASE {db} TO gpm_manager_rw",),
+            id="missing-connect",
+        ),
+        pytest.param(
+            ("REVOKE USAGE ON SCHEMA public FROM gpm_api_rw",),
+            ("GRANT USAGE ON SCHEMA public TO gpm_api_rw",),
+            id="missing-usage",
+        ),
+        pytest.param(
+            ("REVOKE USAGE ON SCHEMA public FROM gpm_manager_rw", "GRANT USAGE ON SCHEMA public TO PUBLIC"),
+            ("REVOKE USAGE ON SCHEMA public FROM PUBLIC", "GRANT USAGE ON SCHEMA public TO gpm_manager_rw"),
+            id="group-usage-only-through-public",
+        ),
+    ],
+)
+def test_r2_refuses_database_or_schema_privilege_drift(
+    r1_database: Engine, alembic_config: Config, statements: tuple[str, ...], undo: tuple[str, ...]
+) -> None:
+    with altered_acl(r1_database, statements, undo):
+        with r1_database.connect() as connection:
+            before = (acl_entries(connection), namespace_acls(connection))
+        with pytest.raises(RuntimeError, match="Phase 2B R2 refused"):
+            command.upgrade(alembic_config, R2_REVISION)
+        assert alembic_version(r1_database) == [R1_REVISION]
+        with r1_database.connect() as connection:
+            assert (acl_entries(connection), namespace_acls(connection)) == before, "no grant and no repair"
+            assert guard_objects(connection) == (set(), set())
+
+
+def test_r2_keeps_the_default_public_usage_on_schema_public(r1_database: Engine, alembic_config: Config) -> None:
+    with altered_acl(
+        r1_database, ("GRANT USAGE ON SCHEMA public TO PUBLIC",), ("REVOKE USAGE ON SCHEMA public FROM PUBLIC",)
+    ):
+        with r1_database.connect() as connection:
+            before = namespace_acls(connection)
+        command.upgrade(alembic_config, R2_REVISION)
+        with r1_database.connect() as connection:
+            assert namespace_acls(connection) == before
 
 
 def test_r2_preflight_refuses_role_membership_drift(r1_database: Engine, alembic_config: Config) -> None:
