@@ -366,11 +366,26 @@ after the reconciliation commit and exact-HEAD workflow complete.
 | P3-01 — diagnostic identity maps retain completed entries | `CLASSIFIED — TEST-ONLY INSTANCE LIFETIME; PRODUCTION REUSE BLOCKED` | `_attempt_done`, `_lifecycles`, `_admissions`, and `_callback_results` belong to the explicitly injected `TestOnlyRuntimeComposition` instance. This task does not add lifecycle eviction or claim a bounded production retention policy. Any production reuse requires a separately reviewed bounded-retention/identity-lifetime design that preserves active Future ownership and same-ID fencing. |
 | P3-02 — non-finite shutdown timeout | `REMEDIATED — FOCUSED REGRESSION PASS` | Constructor now rejects NaN and either infinity as well as non-positive values; `test_shutdown_timeout_must_be_finite` covers all three values. |
 
-The deterministic focused run on the reconciled working tree reported **4
-passed, 33 deselected** for the P2-02 and P3-02 tests. Full Stage A, Simulator,
-race, lock, and exact-HEAD CI results remain pending until their recorded runs;
-historical counts above describe only the prior source/tree and are not evidence
-for the reconciled revision.
+**Test-first evidence:** at baseline `cbe12f1ab441d9c8240bc7eb2d604e543e14a5c7`,
+the new P2-02 regression failed: after `ProducerLifecycle.complete()` was
+controlled to return without retaining a receipt, the producer did not reach
+terminal completion; the old path still emitted the callback. The isolated
+baseline run was **1 failed, 3 passed**. On the reconciled candidate, the same
+focused command is **4 passed, 33 deselected**; the callback list stays empty,
+the Attempt stays IN_FLIGHT, the owner/capacity remains held, and no second
+producer is registered.
+
+Additional current-tree evidence: Attempt Cache suite **87 passed**; callback
+P2-04/P2-05 subset **12 passed**; deterministic V1–V4/Signed Result checks
+**2 passed**; cache concurrency/TTL subset **10 independent runs × 6 passed**.
+The full Simulator run did not complete in this sandbox: it stopped making
+progress at approximately 15% and was terminated by the 120-second bound.
+The full callback suite similarly timed out at the worker-thread handle test
+(that node passes alone); the full dispatch suite timed out at the duplicate
+HTTP admission case. These are recorded as `BLOCKED/TIMEOUT`, without PASS
+counts. Ruff is unavailable. Compileall, offline lock check and diff checks
+passed. Exact-head GitHub Actions and fresh agent-assisted reviews remain
+pending; earlier evidence in this document belongs to older source trees.
 
 ## Callback registration handle — authorized follow-up (supersedes prior proposal)
 
