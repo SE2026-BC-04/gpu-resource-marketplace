@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 11094)
-Total output lines: 1107
-
 """Shared, non-blocking resource admission for Manager database operations.
 
 This model accounts for a complete synchronous UoW before it is submitted to
@@ -247,11 +244,7 @@ class ManagerResourceOutcomeDeliveryError(ManagerResourceAdmissionError):
 
 
 class ManagerResourceOwnershipError(ManagerResourceAdmissionError):
-    """Raised when workers ended but authoritative DB ownership did not.
-
-    Its redacted records are terminal fail-closed barriers. This provider has
-    no API that releases retained DB reservations or reopens the admission pool.
-    """
+    """Raised when workers ended but authoritative DB ownership did not."""
 
     def __init__(
         self,
@@ -502,7 +495,110 @@ class ManagerResourceAdmission:
                 "Manager resource admission is not accepting work"
             )
         if not isinstance(lane, ManagerResourceLane):
-            raise TypeError("lan…1094 tokens truncated…BaseException:
+            raise TypeError("lane must be a ManagerResourceLane")
+        if not isinstance(resources, ManagerResourceVector):
+            raise TypeError("resources must be a ManagerResourceVector")
+        if not callable(on_outcome):
+            raise TypeError("on_outcome must be callable")
+        _validate_owner_identity(lane, owner_identity)
+        if (
+            resources.executor_slots != 1
+            or resources.database_connections != 1
+            or resources.outstanding_operations != 1
+        ):
+            raise ValueError(
+                "one Manager UoW must reserve exactly one executor slot, "
+                "database connection, and outstanding-operation entry"
+            )
+
+        operation_id = self._reserve(lane, resources, owner_identity)
+        try:
+            executor = self._lane_executors[lane]
+            handle = executor._submit_for_admission(
+                self, operation, *args, **kwargs
+            )
+        except BaseException:
+            self._release(operation_id, completed=False)
+            raise
+
+        self._accepted_operations += 1
+        try:
+            handle.add_done_callback(
+                lambda completed_handle, current_id=operation_id, observer=on_outcome: self._observe_completion(
+                    current_id, completed_handle, observer
+                )
+            )
+        except BaseException:
+            # An accepted worker without a completion observer must remain
+            # accounted and must prevent clean shutdown.
+            self.close_admission()
+            raise
+        return handle
+
+    def submit_db(
+        self,
+        lane: ManagerResourceLane,
+        resources: ManagerResourceVector,
+        operation: Callable[..., T],
+        /,
+        *args: Any,
+        on_outcome: Callable[[ManagerResourceCompletion], Any],
+        owner_identity: str | tuple[str, str] | None = None,
+        **kwargs: Any,
+    ) -> OperationHandle[T]:
+        """Submit a DB UoW with a one-operation trusted cleanup capability.
+
+        The first positional argument supplied to ``operation`` is an opaque
+        sink bound to this admission owner and monotonic operation ID. The
+        trusted UoW boundary calls it before port translation. Callers cannot
+        choose an ID or free resources directly. An absent, conflicting, or
+        unresolved report closes every DB admission through this owner and
+        retains the DB reservation plus one bounded ownership record.
+        """
+
+        self._bind_loop()
+        if self._db_admissions_closed:
+            raise ManagerResourceAdmissionClosedError(
+                "Manager DB admissions sharing this owner are closed"
+            )
+        if self._state is not ManagerResourceAdmissionState.ACCEPTING:
+            raise ManagerResourceAdmissionClosedError(
+                "Manager resource admission is not accepting work"
+            )
+        if not isinstance(lane, ManagerResourceLane):
+            raise TypeError("lane must be a ManagerResourceLane")
+        if not isinstance(resources, ManagerResourceVector):
+            raise TypeError("resources must be a ManagerResourceVector")
+        if not callable(operation):
+            raise TypeError("operation must be callable")
+        if not callable(on_outcome):
+            raise TypeError("on_outcome must be callable")
+        _validate_owner_identity(lane, owner_identity)
+        if (
+            resources.executor_slots != 1
+            or resources.database_connections != 1
+            or resources.outstanding_operations != 1
+        ):
+            raise ValueError(
+                "one Manager UoW must reserve exactly one executor slot, "
+                "database connection, and outstanding-operation entry"
+            )
+
+        operation_id = self._reserve(lane, resources, owner_identity)
+        operation_record = self._outstanding[operation_id]
+        capability = _CleanupReportCapability(self, operation_id)
+        self._db_ownership[operation_id] = _DbOwnershipRecord(
+            operation_record, capability
+        )
+
+        def invoke() -> T:
+            return operation(capability, *args, **kwargs)
+
+        try:
+            handle = self._lane_executors[lane]._submit_for_admission(
+                self, invoke
+            )
+        except BaseException:
             capability._consume()
             self._db_ownership.pop(operation_id, None)
             self._release(operation_id, completed=False)
@@ -1008,4 +1104,3 @@ def _exceeded_fields(
         for field in _RESOURCE_FIELDS
         if getattr(requested, field) > getattr(capacity, field)
     )
-
