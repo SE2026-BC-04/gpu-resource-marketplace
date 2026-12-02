@@ -1,0 +1,120 @@
+# Standalone production model. Do not merge this with local-development compose.yaml.
+name: ${GPM_DEPLOY_COMPOSE_PROJECT:?Set the stable deployment Compose project}
+
+x-limits:
+  frontend: &frontend-limits
+    cpus: ${GPM_DEPLOY_FRONTEND_CPU_LIMIT:?Measured Frontend CPU limit is required}
+    memory: ${GPM_DEPLOY_FRONTEND_MEMORY_LIMIT:?Measured Frontend memory limit is required}
+  api: &api-limits
+    cpus: ${GPM_DEPLOY_API_CPU_LIMIT:?Measured API CPU limit is required}
+    memory: ${GPM_DEPLOY_API_MEMORY_LIMIT:?Measured API memory limit is required}
+  manager: &manager-limits
+    cpus: ${GPM_DEPLOY_MANAGER_CPU_LIMIT:?Measured Manager CPU limit is required}
+    memory: ${GPM_DEPLOY_MANAGER_MEMORY_LIMIT:?Measured Manager memory limit is required}
+  simulator: &simulator-limits
+    cpus: ${GPM_DEPLOY_SIMULATOR_CPU_LIMIT:?Measured Simulator CPU limit is required}
+    memory: ${GPM_DEPLOY_SIMULATOR_MEMORY_LIMIT:?Measured Simulator memory limit is required}
+  postgres: &postgres-limits
+    cpus: ${GPM_DEPLOY_POSTGRES_CPU_LIMIT:?Measured PostgreSQL CPU limit is required}
+    memory: ${GPM_DEPLOY_POSTGRES_MEMORY_LIMIT:?Measured PostgreSQL memory limit is required}
+
+x-logging: &bounded-logging
+  driver: local
+  options:
+    max-size: ${GPM_DEPLOY_LOG_MAX_SIZE:?Measured log size policy is required}
+    max-file: ${GPM_DEPLOY_LOG_MAX_FILES:?Measured log retention policy is required}
+
+services:
+  frontend:
+    image: ${GPM_DEPLOY_FRONTEND_IMAGE:?Verified Frontend digest is required}
+    pull_policy: always
+    ports:
+      - "127.0.0.1:${GPM_DEPLOY_FRONTEND_PORT:?Loopback Frontend port is required}:5173"
+    environment:
+      GPU_MARKETPLACE_PUBLIC_API_URL: ${GPU_MARKETPLACE_PUBLIC_API_URL:?HTTPS public API origin is required}
+    networks: [frontend]
+    deploy:
+      resources:
+        limits: *frontend-limits
+    logging: *bounded-logging
+
+  api:
+    image: ${GPM_DEPLOY_BACKEND_IMAGE:?Verified shared Backend digest is required}
+    pull_policy: always
+    env_file:
+      - ${GPM_DEPLOY_API_ENV_FILE:?Protected API environment file is required}
+    ports:
+      - "127.0.0.1:${GPM_DEPLOY_API_PORT:?Loopback API port is required}:8000"
+    networks: [app, database, api-host]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits: *api-limits
+    logging: *bounded-logging
+
+  manager:
+    image: ${GPM_DEPLOY_BACKEND_IMAGE:?Verified shared Backend digest is required}
+    pull_policy: always
+    command: ["python", "-m", "gpu_marketplace.manager"]
+    env_file:
+      - ${GPM_DEPLOY_MANAGER_ENV_FILE:?Protected Manager environment file is required}
+    networks: [app, database]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "gpu_marketplace.manager.healthcheck"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits: *manager-limits
+    logging: *bounded-logging
+
+  simulator:
+    image: ${GPM_DEPLOY_SIMULATOR_IMAGE:?Verified Simulator digest is required}
+    pull_policy: always
+    environment:
+      SIMULATOR_LOG_LEVEL: ${SIMULATOR_LOG_LEVEL:-INFO}
+    networks: [app]
+    deploy:
+      resources:
+        limits: *simulator-limits
+    logging: *bounded-logging
+
+  postgres:
+    image: postgres:16.15-bookworm@sha256:0ea6700a3b4f0ae6ce746519073558aed4d88a79d8d07622a9a644946c7319c4
+    env_file:
+      - ${GPM_DEPLOY_POSTGRES_ENV_FILE:?Protected PostgreSQL environment file is required}
+    ports: []
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [database]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    deploy:
+      resources:
+        limits: *postgres-limits
+    logging: *bounded-logging
+
+networks:
+  frontend:
+    driver: bridge
+  app:
+    internal: true
+  api-host:
+    driver: bridge
+  database:
+    internal: true
+
+volumes:
+  postgres-data:
+    name: ${GPM_DEPLOY_POSTGRES_VOLUME:?Stable PostgreSQL volume name is required}
