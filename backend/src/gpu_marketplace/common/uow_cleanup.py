@@ -6,6 +6,7 @@ contains no Session, driver, diagnostic text, or business outcome.
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import Protocol
 
 
 class CleanupDisposition(str, Enum):
@@ -42,5 +43,14 @@ class UowCleanupReport:
         }
         if not required[self.disposition].issubset(self.evidence):
             raise ValueError("insufficient cleanup evidence")
-        if self.disposition is not CleanupDisposition.NO_OWNERSHIP_ACQUIRED and CleanupEvidence.NO_ACQUISITION in self.evidence:
+        if self.disposition is CleanupDisposition.UNRESOLVED:
+            if CleanupEvidence.NO_ACQUISITION in self.evidence:
+                raise ValueError("contradictory cleanup evidence")
+        elif self.evidence != required[self.disposition]:
             raise ValueError("contradictory cleanup evidence")
+
+
+class UowCleanupReportSink(Protocol):
+    """Owner-bound report capability passed only to the trusted UoW."""
+
+    def __call__(self, report: UowCleanupReport, /) -> None: ...
