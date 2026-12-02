@@ -9,13 +9,11 @@ import pytest
 
 from gpu_marketplace.manager.bounded_executor import (
     BoundedExecutor,
-    ExecutorCapacityError,
     ExecutorLifecycle,
 )
 from gpu_marketplace.manager.executor_lifecycle import SupervisorExecutorLifecycle
 from gpu_marketplace.manager.resource_admission import (
     ManagerResourceAdmission,
-    ManagerResourceAdmissionClosedError,
     ManagerResourceAdmissionState,
     ManagerResourceBudget,
     ManagerResourceCapacityError,
@@ -59,11 +57,58 @@ async def _wait_for_thread_event(event: threading.Event) -> None:
 
 
 async def _close(
-    admission: ManagerResourceAdmission, executor: BoundedExecutor
+    admission: ManagerResourceAdmission, *executors: BoundedExecutor
 ) -> None:
     admission.close_admission()
     await admission.drain()
-    await executor.shutdown()
+    for executor in executors:
+        await executor.shutdown()
+
+
+def _admission(
+    budget: ManagerResourceBudget,
+    general_executor: BoundedExecutor,
+    deadline_executor: BoundedExecutor,
+) -> ManagerResourceAdmission:
+    return ManagerResourceAdmission(
+        budget,
+        lane_executors={
+            ManagerResourceLane.SCHEDULER: general_executor,
+            ManagerResourceLane.OUTBOX: general_executor,
+            ManagerResourceLane.FINALIZATION_CANDIDATE: general_executor,
+            ManagerResourceLane.FINALIZATION_DEADLINE: deadline_executor,
+        },
+    )
+
+
+def _submit(
+    admission: ManagerResourceAdmission,
+    lane: ManagerResourceLane,
+    resources: ManagerResourceVector,
+    operation,
+    /,
+    *args,
+    **kwargs,
+):
+    owner_identity = kwargs.pop("owner_identity", None)
+    if (
+        lane
+        in {
+            ManagerResourceLane.FINALIZATION_CANDIDATE,
+            ManagerResourceLane.FINALIZATION_DEADLINE,
+        }
+        and owner_identity is None
+    ):
+        owner_identity = f"test:{lane.value}:{admission.snapshot().accepted_operations + 1}"
+    return admission.submit(
+        lane,
+        resources,
+        operation,
+        *args,
+        on_outcome=lambda _outcome: None,
+        owner_identity=owner_identity,
+        **kwargs,
+    )
 
 
 def test_resource_budget_rejects_invalid_and_incomplete_reservations() -> None:
@@ -85,14 +130,15 @@ def test_resource_budget_rejects_invalid_and_incomplete_reservations() -> None:
 def test_scheduler_saturation_preserves_outbox_and_finalization_progress() -> None:
     async def scenario() -> None:
         executor = BoundedExecutor(max_workers=5, max_pending=0)
-        admission = ManagerResourceAdmission(_budget())
+        deadline_executor = BoundedExecutor(max_workers=1, max_pending=0)
+        admission = _admission(_budget(), executor, deadline_executor)
         handles = []
         try:
             # Scheduler can use its reservation and the one unreserved slot,
             # but cannot consume the other groups' protected shares.
             handles.extend(
-                admission.submit(
-                    executor,
+                _submit(
+                    admission,
                     ManagerResourceLane.SCHEDULER,
                     _vector(),
                     lambda: "scheduler",
@@ -100,8 +146,8 @@ def test_scheduler_saturation_preserves_outbox_and_finalization_progress() -> No
                 for _ in range(2)
             )
             with pytest.raises(ManagerResourceCapacityError) as scheduler_full:
-                admission.submit(
-                    executor,
+                _submit(
+                    admission,
                     ManagerResourceLane.SCHEDULER,
                     _vector(),
                     lambda: "must-not-run",
@@ -117,8 +163,8 @@ def test_scheduler_saturation_preserves_outbox_and_finalization_progress() -> No
                 ManagerResourceLane.FINALIZATION_DEADLINE,
             ):
                 handles.append(
-                    admission.submit(
-                        executor,
+                    _submit(
+                        admission,
                         lane,
                         _vector(),
                         lambda current_lane=lane: current_lane.value,
@@ -140,7 +186,7 @@ def test_scheduler_saturation_preserves_outbox_and_finalization_progress() -> No
                 "finalization_deadline",
             ]
         finally:
-            await _close(admission, executor)
+            await _close(admission, executor, deadline_executor)
 
     asyncio.run(scenario())
 
@@ -150,22 +196,23 @@ def test_candidate_share_cannot_borrow_deadline_resources() -> None:
         # Spare executor and DB capacity remains after the four explicit shares.
         # Candidate work is still capped at its own share, including registry
         # entries; the deadline lane retains its independent admission.
-        budget = _budget(capacity=_vector(6, 6, 4))
+        budget = _budget(capacity=_vector(5, 6, 4))
         executor = BoundedExecutor(max_workers=4, max_pending=0)
-        admission = ManagerResourceAdmission(budget)
+        deadline_executor = BoundedExecutor(max_workers=1, max_pending=0)
+        admission = _admission(budget, executor, deadline_executor)
         handles = []
         try:
             handles.append(
-                admission.submit(
-                    executor,
+                _submit(
+                    admission,
                     ManagerResourceLane.FINALIZATION_CANDIDATE,
                     _vector(),
                     lambda: "candidate",
                 )
             )
             with pytest.raises(ManagerResourceCapacityError) as candidate_full:
-                admission.submit(
-                    executor,
+                _submit(
+                    admission,
                     ManagerResourceLane.FINALIZATION_CANDIDATE,
                     _vector(),
                     lambda: "candidate-overflow",
@@ -176,8 +223,8 @@ def test_candidate_share_cannot_borrow_deadline_resources() -> None:
             )
 
             handles.append(
-                admission.submit(
-                    executor,
+                _submit(
+                    admission,
                     ManagerResourceLane.FINALIZATION_DEADLINE,
                     _vector(),
                     lambda: "deadline",
@@ -192,20 +239,21 @@ def test_candidate_share_cannot_borrow_deadline_resources() -> None:
                 "deadline",
             ]
         finally:
-            await _close(admission, executor)
+            await _close(admission, executor, deadline_executor)
 
     asyncio.run(scenario())
 
 
-def test_bounded_executor_rejection_releases_shared_reservation() -> None:
+def test_admission_enforces_mapped_executor_capacity_before_submit() -> None:
     async def scenario() -> None:
-        executor = BoundedExecutor(max_workers=1, max_pending=0)
-        admission = ManagerResourceAdmission(
-            _budget(capacity=_vector(4, 4, 4))
+        executor = BoundedExecutor(max_workers=1, max_pending=2)
+        deadline_executor = BoundedExecutor(max_workers=1, max_pending=4)
+        admission = _admission(
+            _budget(capacity=_vector(8, 8, 8)), executor, deadline_executor
         )
         started = threading.Event()
         release = threading.Event()
-        outbox_started = threading.Event()
+        handles = []
 
         def blocked() -> str:
             started.set()
@@ -213,41 +261,52 @@ def test_bounded_executor_rejection_releases_shared_reservation() -> None:
             return "done"
 
         try:
-            first = admission.submit(
-                executor,
-                ManagerResourceLane.SCHEDULER,
-                _vector(),
-                blocked,
-            )
-            await _wait_for_thread_event(started)
-            with pytest.raises(ExecutorCapacityError):
-                admission.submit(
-                    executor,
-                    ManagerResourceLane.OUTBOX,
-                    _vector(),
-                    lambda: outbox_started.set(),
+            for _ in range(3):
+                handles.append(
+                    _submit(
+                        admission,
+                        ManagerResourceLane.SCHEDULER,
+                        _vector(),
+                        blocked,
+                    )
                 )
+            await _wait_for_thread_event(started)
+            with pytest.raises(ManagerResourceCapacityError) as full:
+                _submit(
+                    admission,
+                    ManagerResourceLane.SCHEDULER,
+                    _vector(),
+                    blocked,
+                )
+            assert (
+                full.value.reason
+                is ManagerResourceRejectionReason.EXECUTOR_CAPACITY_EXHAUSTED
+            )
 
             snapshot = admission.snapshot()
-            assert len(snapshot.unresolved_operations) == 1
-            assert snapshot.by_lane[ManagerResourceLane.SCHEDULER] == _vector()
-            assert snapshot.by_lane[ManagerResourceLane.OUTBOX] == _vector(0, 0, 0)
-            assert not outbox_started.is_set()
+            assert len(snapshot.unresolved_operations) == 3
+            assert snapshot.used == _vector(3, 3, 3)
+            assert executor.snapshot().in_flight == 3
 
             release.set()
-            assert await first.wait() == "done"
+            assert await asyncio.gather(*(handle.wait() for handle in handles)) == [
+                "done",
+                "done",
+                "done",
+            ]
         finally:
             release.set()
-            await _close(admission, executor)
+            await _close(admission, executor, deadline_executor)
 
     asyncio.run(scenario())
 
 
 def test_repeated_waiter_cancellation_holds_permit_until_worker_completion() -> None:
     async def scenario() -> None:
-        executor = BoundedExecutor(max_workers=1, max_pending=0)
-        admission = ManagerResourceAdmission(
-            _budget(capacity=_vector(4, 4, 4))
+        executor = BoundedExecutor(max_workers=3, max_pending=0)
+        deadline_executor = BoundedExecutor(max_workers=1, max_pending=0)
+        admission = _admission(
+            _budget(capacity=_vector(4, 4, 4)), executor, deadline_executor
         )
         started = threading.Event()
         release = threading.Event()
@@ -260,8 +319,8 @@ def test_repeated_waiter_cancellation_holds_permit_until_worker_completion() -> 
             return "committed-and-closed"
 
         try:
-            handle = admission.submit(
-                executor,
+            handle = _submit(
+                admission,
                 ManagerResourceLane.FINALIZATION_CANDIDATE,
                 _vector(),
                 blocked_uow,
@@ -291,16 +350,17 @@ def test_repeated_waiter_cancellation_holds_permit_until_worker_completion() -> 
             assert admission.snapshot().completed_operations == 1
         finally:
             release.set()
-            await _close(admission, executor)
+            await _close(admission, executor, deadline_executor)
 
     asyncio.run(scenario())
 
 
 def test_failed_submission_does_not_leak_resource_accounting(monkeypatch) -> None:
     async def scenario() -> None:
-        executor = BoundedExecutor(max_workers=1, max_pending=0)
-        admission = ManagerResourceAdmission(
-            _budget(capacity=_vector(4, 4, 4))
+        executor = BoundedExecutor(max_workers=3, max_pending=0)
+        deadline_executor = BoundedExecutor(max_workers=1, max_pending=0)
+        admission = _admission(
+            _budget(capacity=_vector(4, 4, 4)), executor, deadline_executor
         )
 
         def fail_before_acceptance(*_args, **_kwargs):
@@ -309,8 +369,8 @@ def test_failed_submission_does_not_leak_resource_accounting(monkeypatch) -> Non
         monkeypatch.setattr(executor._thread_pool, "submit", fail_before_acceptance)
         try:
             with pytest.raises(RuntimeError, match="simulated submit failure"):
-                admission.submit(
-                    executor,
+                _submit(
+                    admission,
                     ManagerResourceLane.OUTBOX,
                     _vector(),
                     lambda: None,
@@ -320,7 +380,7 @@ def test_failed_submission_does_not_leak_resource_accounting(monkeypatch) -> Non
             assert snapshot.unresolved_operations == ()
             assert snapshot.completed_operations == 0
         finally:
-            await _close(admission, executor)
+            await _close(admission, executor, deadline_executor)
 
     asyncio.run(scenario())
 
@@ -329,9 +389,10 @@ def test_lifecycle_reports_stalled_operation_and_waits_before_executor_cleanup(
     monkeypatch,
 ) -> None:
     async def scenario() -> None:
-        executor = BoundedExecutor(max_workers=1, max_pending=0)
-        admission = ManagerResourceAdmission(
-            _budget(capacity=_vector(4, 4, 4))
+        executor = BoundedExecutor(max_workers=3, max_pending=0)
+        deadline_executor = BoundedExecutor(max_workers=1, max_pending=0)
+        admission = _admission(
+            _budget(capacity=_vector(4, 4, 4)), executor, deadline_executor
         )
         loop = asyncio.get_running_loop()
         worker_started = asyncio.Event()
@@ -347,8 +408,8 @@ def test_lifecycle_reports_stalled_operation_and_waits_before_executor_cleanup(
             return "done"
 
         async def scheduler(context: ManagerGroupContext) -> None:
-            admission.submit(
-                executor,
+            _submit(
+                admission,
                 ManagerResourceLane.SCHEDULER,
                 _vector(),
                 stalled_uow,
@@ -368,7 +429,6 @@ def test_lifecycle_reports_stalled_operation_and_waits_before_executor_cleanup(
         )
         lifecycle = SupervisorExecutorLifecycle(
             supervisor,
-            executor,
             resource_admission=admission,
         )
         actual_shutdown = executor.shutdown
@@ -388,23 +448,14 @@ def test_lifecycle_reports_stalled_operation_and_waits_before_executor_cleanup(
             lifecycle.request_stop()
             await runner_finished.wait()
 
-            async def resource_drain_started() -> None:
-                while admission.snapshot().lifecycle is ManagerResourceAdmissionState.ACCEPTING:
-                    await asyncio.sleep(0)
-
-            await asyncio.wait_for(resource_drain_started(), timeout=3)
-            assert admission.snapshot().lifecycle is ManagerResourceAdmissionState.CLOSING
+            await asyncio.sleep(0)
+            # The provider keeps admission open until accepted outcomes have
+            # reached the consumer owner; then it closes and drains lanes.
+            assert admission.snapshot().lifecycle is ManagerResourceAdmissionState.ACCEPTING
             assert len(admission.snapshot().unresolved_operations) == 1
-            assert executor.snapshot().lifecycle is ExecutorLifecycle.CLOSING
+            assert executor.snapshot().lifecycle is ExecutorLifecycle.ACCEPTING
             assert not manager_task.done()
             assert not lifecycle.cleanup_complete
-            with pytest.raises(ManagerResourceAdmissionClosedError):
-                admission.submit(
-                    executor,
-                    ManagerResourceLane.OUTBOX,
-                    _vector(),
-                    lambda: "closed",
-                )
 
             release_worker.set()
             await manager_task

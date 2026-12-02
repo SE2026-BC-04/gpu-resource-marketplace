@@ -21,6 +21,7 @@ SQLAlchemy Session, configure a pool, or dispose shared resources.
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -30,6 +31,7 @@ from typing import Any, TypeVar
 from gpu_marketplace.manager.bounded_executor import (
     BoundedExecutor,
     OperationHandle,
+    OperationOutcome,
 )
 
 T = TypeVar("T")
@@ -53,11 +55,13 @@ class ManagerResourceAdmissionState(str, Enum):
     ACCEPTING = "accepting"
     CLOSING = "closing"
     DRAINED = "drained"
+    DRAINED_WITH_UNRESOLVED_OUTCOMES = "drained_with_unresolved_outcomes"
 
 
 class ManagerResourceRejectionReason(str, Enum):
     LANE_SHARE_EXHAUSTED = "lane_share_exhausted"
     PROTECTED_RESERVATION = "protected_reservation"
+    EXECUTOR_CAPACITY_EXHAUSTED = "executor_capacity_exhausted"
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,11 +148,79 @@ class ManagerResourceCapacityError(ManagerResourceAdmissionError):
 
 @dataclass(frozen=True, slots=True)
 class OutstandingManagerOperation:
-    """Redacted accounting record; contains no operation arguments or UoW data."""
+    """Redacted operation identity and accounting; contains no UoW payload."""
 
     operation_id: int
     lane: ManagerResourceLane
     resources: ManagerResourceVector
+    owner_identity: str | tuple[str, str] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ManagerResourceCompletion:
+    """One operation identity plus its exact completed result or exception.
+
+    The caller's handle also resolves this outcome. Consumers must choose one
+    canonical business-outcome path or deduplicate by operation_id.
+    """
+
+    operation: OutstandingManagerOperation
+    outcome: OperationOutcome[Any]
+
+
+class ManagerResourceOutcomeDeliveryError(ManagerResourceAdmissionError):
+    """Raised after worker cleanup when a typed outcome remains unresolved."""
+
+    def __init__(
+        self,
+        unresolved_operations: tuple[OutstandingManagerOperation, ...] = (),
+        *,
+        unresolved_completions: tuple[ManagerResourceCompletion, ...] = (),
+        unresolved_owner_identities: tuple[str | tuple[str, str], ...] = (),
+        owner_drain_error: BaseException | None = None,
+        primary_error: BaseException | None = None,
+    ) -> None:
+        completions_by_id = {
+            completion.operation.operation_id: completion
+            for completion in unresolved_completions
+        }
+        operations_by_id = {
+            operation.operation_id: operation for operation in unresolved_operations
+        }
+        operations_by_id.update(
+            {
+                completion.operation.operation_id: completion.operation
+                for completion in completions_by_id.values()
+            }
+        )
+        self.unresolved_operations = tuple(
+            operations_by_id[key] for key in sorted(operations_by_id)
+        )
+        self.unresolved_completions = tuple(
+            completions_by_id[key] for key in sorted(completions_by_id)
+        )
+        self.unresolved_operation_ids = tuple(sorted(operations_by_id))
+        operation_identities = tuple(
+            operation.owner_identity for operation in self.unresolved_operations
+            if operation.owner_identity is not None
+        )
+        self.unresolved_owner_identities = tuple(
+            dict.fromkeys(operation_identities + unresolved_owner_identities)
+        )
+        self.owner_drain_error_type = (
+            type(owner_drain_error).__name__ if owner_drain_error is not None else None
+        )
+        self.owner_drain_error = owner_drain_error
+        self.primary_error = primary_error
+        self.primary_error_type = (
+            type(primary_error).__name__ if primary_error is not None else None
+        )
+        self.failed_deliveries = max(
+            len(operations_by_id), 1 if owner_drain_error is not None else 0
+        )
+        super().__init__(
+            f"{self.failed_deliveries} Manager operation outcome delivery(s) unresolved"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,8 +230,11 @@ class ManagerResourceAdmissionSnapshot:
     used: ManagerResourceVector
     by_lane: Mapping[ManagerResourceLane, ManagerResourceVector]
     unresolved_operations: tuple[OutstandingManagerOperation, ...]
+    unresolved_outcome_deliveries: tuple[OutstandingManagerOperation, ...]
     accepted_operations: int
     completed_operations: int
+    outcome_deliveries: int
+    outcome_delivery_failures: int
 
 
 class ManagerResourceAdmission:
@@ -171,36 +246,109 @@ class ManagerResourceAdmission:
     connection, and one outstanding-operation registry entry.
     """
 
-    def __init__(self, budget: ManagerResourceBudget) -> None:
+    def __init__(
+        self,
+        budget: ManagerResourceBudget,
+        *,
+        lane_executors: Mapping[ManagerResourceLane, BoundedExecutor],
+    ) -> None:
         if not isinstance(budget, ManagerResourceBudget):
             raise TypeError("budget must be a ManagerResourceBudget")
+        if not isinstance(lane_executors, Mapping):
+            raise TypeError("lane_executors must map every resource lane")
+        mapped_executors = dict(lane_executors)
+        if set(mapped_executors) != set(ManagerResourceLane):
+            raise ValueError("lane_executors must include every resource lane exactly once")
+        if any(not isinstance(executor, BoundedExecutor) for executor in mapped_executors.values()):
+            raise TypeError("every lane must map to a BoundedExecutor")
+
+        deadline_executor = mapped_executors[ManagerResourceLane.FINALIZATION_DEADLINE]
+        if any(
+            mapped_executors[lane] is deadline_executor
+            for lane in ManagerResourceLane
+            if lane is not ManagerResourceLane.FINALIZATION_DEADLINE
+        ):
+            raise ValueError(
+                "the finalization deadline lane requires a distinct bounded executor"
+            )
+
+        unique_executors: dict[int, BoundedExecutor] = {}
+        reserved_by_executor: dict[int, int] = {}
+        for lane, executor in mapped_executors.items():
+            reservation_slots = budget.reservations[lane].executor_slots
+            if reservation_slots > executor.max_workers:
+                raise ValueError(
+                    f"{lane.value} reservation exceeds its executor worker capacity"
+                )
+            key = id(executor)
+            unique_executors[key] = executor
+            reserved_by_executor[key] = reserved_by_executor.get(key, 0) + reservation_slots
+
+        for key, reserved_slots in reserved_by_executor.items():
+            executor = unique_executors[key]
+            if reserved_slots > executor.capacity:
+                raise ValueError(
+                    "resource lane executor reservations exceed mapped executor capacity"
+                )
+
+        self._executors = tuple(unique_executors.values())
+        physical_executor_capacity = sum(executor.capacity for executor in self._executors)
+        if budget.capacity.executor_slots > physical_executor_capacity:
+            raise ValueError(
+                "logical executor budget exceeds aggregate unique mapped executor capacity"
+            )
+
         self._budget = budget
+        self._lane_executors = MappingProxyType(mapped_executors)
         self._state = ManagerResourceAdmissionState.ACCEPTING
         self._loop: asyncio.AbstractEventLoop | None = None
         self._used_by_lane = {lane: _ZERO_RESOURCES for lane in ManagerResourceLane}
         self._outstanding: dict[int, OutstandingManagerOperation] = {}
+        self._unresolved_outcome_deliveries: dict[int, ManagerResourceCompletion] = {}
         self._next_operation_id = 0
         self._accepted_operations = 0
         self._completed_operations = 0
+        self._outcome_deliveries = 0
+        self._outcome_delivery_failures = 0
         self._drained = asyncio.Event()
         self._drained.set()
 
+        bound_executors: list[BoundedExecutor] = []
+        try:
+            for executor in self._executors:
+                executor._bind_resource_admission(self)
+                bound_executors.append(executor)
+        except BaseException:
+            for executor in reversed(bound_executors):
+                executor._unbind_resource_admission(self)
+            raise
+
+    @property
+    def executors(self) -> tuple[BoundedExecutor, ...]:
+        """Unique executors owned and drained by this admission provider."""
+
+        return self._executors
+
     def submit(
         self,
-        executor: BoundedExecutor,
         lane: ManagerResourceLane,
         resources: ManagerResourceVector,
         operation: Callable[..., T],
         /,
         *args: Any,
+        on_outcome: Callable[[ManagerResourceCompletion], Any],
+        owner_identity: str | tuple[str, str] | None = None,
         **kwargs: Any,
     ) -> OperationHandle[T]:
         """Reserve resources and submit one UoW, rejecting without waiting.
 
-        If the existing executor rejects submission, the reservation is
-        returned immediately. After acceptance, only actual worker completion
-        releases the shared accounting entry, including after caller
-        cancellation.
+        The mapped executor is selected by lane. Every accepted operation has
+        a retained synchronous outcome observer; its exact value or exception
+        is delivered after worker completion even if every caller cancels its
+        wait. Resource accounting is released only after the callable and
+        observer return, and drain waits for that delivery before completing.
+        The handle also resolves the same result/error for its waiter; callers
+        must not perform the same business reconciliation through both paths.
         """
 
         self._bind_loop()
@@ -212,6 +360,9 @@ class ManagerResourceAdmission:
             raise TypeError("lane must be a ManagerResourceLane")
         if not isinstance(resources, ManagerResourceVector):
             raise TypeError("resources must be a ManagerResourceVector")
+        if not callable(on_outcome):
+            raise TypeError("on_outcome must be callable")
+        _validate_owner_identity(lane, owner_identity)
         if (
             resources.executor_slots != 1
             or resources.database_connections != 1
@@ -222,9 +373,12 @@ class ManagerResourceAdmission:
                 "database connection, and outstanding-operation entry"
             )
 
-        operation_id = self._reserve(lane, resources)
+        operation_id = self._reserve(lane, resources, owner_identity)
         try:
-            handle = executor.submit(operation, *args, **kwargs)
+            executor = self._lane_executors[lane]
+            handle = executor._submit_for_admission(
+                self, operation, *args, **kwargs
+            )
         except BaseException:
             self._release(operation_id, completed=False)
             raise
@@ -232,8 +386,8 @@ class ManagerResourceAdmission:
         self._accepted_operations += 1
         try:
             handle.add_done_callback(
-                lambda _handle, current_id=operation_id: self._release(
-                    current_id, completed=True
+                lambda completed_handle, current_id=operation_id, observer=on_outcome: self._observe_completion(
+                    current_id, completed_handle, observer
                 )
             )
         except BaseException:
@@ -261,11 +415,28 @@ class ManagerResourceAdmission:
 
         self.close_admission()
         await self._drained.wait()
-        self._state = ManagerResourceAdmissionState.DRAINED
+        self._state = (
+            ManagerResourceAdmissionState.DRAINED_WITH_UNRESOLVED_OUTCOMES
+            if self._unresolved_outcome_deliveries
+            else ManagerResourceAdmissionState.DRAINED
+        )
+        return self.snapshot()
+
+    async def wait_for_idle(self) -> ManagerResourceAdmissionSnapshot:
+        """Wait for accepted workers and synchronous outcome callbacks to finish.
+
+        Unlike drain(), this leaves admission open. Lifecycle owners use it
+        after stopping producers and before draining a consumer outcome queue
+        that may submit reconciliation UoWs through this same owner. Callers
+        must ensure no unrelated producer can race this quiescence barrier.
+        """
+
+        self._bind_loop()
+        await self._drained.wait()
         return self.snapshot()
 
     def snapshot(self) -> ManagerResourceAdmissionSnapshot:
-        """Return bounded, redacted accounting for all current lanes."""
+        """Return bounded resource accounting and redacted unresolved identities."""
 
         self._bind_loop()
         used = _sum_vectors(self._used_by_lane.values())
@@ -278,14 +449,66 @@ class ManagerResourceAdmission:
                 self._outstanding[operation_id]
                 for operation_id in sorted(self._outstanding)
             ),
+            unresolved_outcome_deliveries=tuple(
+                self._unresolved_outcome_deliveries[operation_id].operation
+                for operation_id in sorted(self._unresolved_outcome_deliveries)
+            ),
             accepted_operations=self._accepted_operations,
             completed_operations=self._completed_operations,
+            outcome_deliveries=self._outcome_deliveries,
+            outcome_delivery_failures=self._outcome_delivery_failures,
         )
+
+    def unresolved_outcome_completions(
+        self,
+    ) -> tuple[ManagerResourceCompletion, ...]:
+        """Return exact failed deliveries for a safe lifecycle error.
+
+        The public resource snapshot stays redacted. Exact value/error objects
+        remain bounded in the owner until lifecycle cleanup reports them.
+        """
+
+        self._bind_loop()
+        return tuple(
+            self._unresolved_outcome_deliveries[operation_id]
+            for operation_id in sorted(self._unresolved_outcome_deliveries)
+        )
+
+    def _observe_completion(
+        self,
+        operation_id: int,
+        handle: OperationHandle[Any],
+        observer: Callable[[ManagerResourceCompletion], Any],
+    ) -> None:
+        """Deliver one exact worker outcome and keep it owned through delivery."""
+
+        outcome = handle.outcome()
+        operation = self._outstanding[operation_id]
+        completion = ManagerResourceCompletion(operation, outcome)
+        try:
+            delivery = observer(completion)
+            if inspect.isawaitable(delivery):
+                if isinstance(delivery, asyncio.Future):
+                    delivery.cancel()
+                close = getattr(delivery, "close", None)
+                if callable(close):
+                    close()
+                raise TypeError("Manager operation outcome observers must be synchronous")
+        except BaseException:
+            self._outcome_delivery_failures += 1
+            self._unresolved_outcome_deliveries[operation_id] = completion
+            # Stop further UoWs immediately. The lifecycle still drains every
+            # already accepted worker before it shuts down owned executors.
+            self.close_admission()
+        else:
+            self._outcome_deliveries += 1
+        self._release(operation_id, completed=True)
 
     def _reserve(
         self,
         lane: ManagerResourceLane,
         resources: ManagerResourceVector,
+        owner_identity: str | tuple[str, str] | None,
     ) -> int:
         reason, blocked = self._rejection(lane, resources)
         if reason is not None:
@@ -293,7 +516,9 @@ class ManagerResourceAdmission:
 
         self._next_operation_id += 1
         operation_id = self._next_operation_id
-        record = OutstandingManagerOperation(operation_id, lane, resources)
+        record = OutstandingManagerOperation(
+            operation_id, lane, resources, owner_identity
+        )
         self._outstanding[operation_id] = record
         self._used_by_lane[lane] = self._used_by_lane[lane] + resources
         self._drained.clear()
@@ -313,6 +538,18 @@ class ManagerResourceAdmission:
             return (
                 ManagerResourceRejectionReason.LANE_SHARE_EXHAUSTED,
                 _exceeded_fields(lane_after, lane_share),
+            )
+
+        executor = self._lane_executors[lane]
+        executor_used = sum(
+            self._used_by_lane[other].executor_slots
+            for other in ManagerResourceLane
+            if self._lane_executors[other] is executor
+        )
+        if executor_used + resources.executor_slots > executor.capacity:
+            return (
+                ManagerResourceRejectionReason.EXECUTOR_CAPACITY_EXHAUSTED,
+                ("executor_slots",),
             )
 
         protected = _sum_vectors(
@@ -340,8 +577,13 @@ class ManagerResourceAdmission:
         )
         if completed:
             self._completed_operations += 1
+        self._update_drained()
+
+    def _update_drained(self) -> None:
         if not self._outstanding:
             self._drained.set()
+        else:
+            self._drained.clear()
 
     def _bind_loop(self) -> asyncio.AbstractEventLoop:
         try:
@@ -362,6 +604,30 @@ def _sum_vectors(vectors: Iterable[ManagerResourceVector]) -> ManagerResourceVec
     for vector in vectors:
         total = total + vector
     return total
+
+
+def _validate_owner_identity(
+    lane: ManagerResourceLane,
+    owner_identity: str | tuple[str, str] | None,
+) -> None:
+    if owner_identity is None:
+        if lane in {
+            ManagerResourceLane.FINALIZATION_CANDIDATE,
+            ManagerResourceLane.FINALIZATION_DEADLINE,
+        }:
+            raise ValueError("finalization operations require an owner_identity")
+        return
+    if isinstance(owner_identity, str):
+        if not owner_identity:
+            raise ValueError("owner_identity must not be empty")
+        return
+    if (
+        isinstance(owner_identity, tuple)
+        and len(owner_identity) == 2
+        and all(isinstance(part, str) and part for part in owner_identity)
+    ):
+        return
+    raise TypeError("owner_identity must be a non-empty string or a pair of strings")
 
 
 def _fits(
