@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 
 class ExecutorWorkerFailuresError(RuntimeError):
-    """Raised when late executor worker failures would otherwise look clean."""
+    """Raised when executor worker failures remain unobserved at shutdown."""
 
     def __init__(self, failed_operations: int) -> None:
         self.failed_operations = failed_operations
@@ -64,7 +64,7 @@ class SupervisorExecutorLifecycle:
 
     @property
     def worker_failures(self) -> int:
-        """Count of executor failures that occurred after runner drain."""
+        """Count of failures no operation waiter acknowledged before shutdown."""
         return self._worker_failures
 
     def request_stop(self) -> None:
@@ -103,10 +103,6 @@ class SupervisorExecutorLifecycle:
                     "executor admission remains open"
                 )
 
-            # Failures already visible when all runners have stopped belong to
-            # their normal awaited/recovery path. Only a worker that fails
-            # after runner drain is a late outcome that no runner can report.
-            failed_at_runner_drain = self._executor.snapshot().failed
             self._executor.close_admission()
             self._executor_cleanup_started = True
 
@@ -124,9 +120,7 @@ class SupervisorExecutorLifecycle:
                         )
 
             snapshot = self._executor.snapshot()
-            self._worker_failures = max(
-                0, snapshot.failed - failed_at_runner_drain
-            )
+            self._worker_failures = snapshot.unobserved_failures
             if self._worker_failures:
                 logger.error(
                     "manager_executor_lifecycle_worker_failures",
