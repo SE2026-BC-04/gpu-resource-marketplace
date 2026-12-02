@@ -13,6 +13,7 @@ from typing import Any
 
 import psycopg
 import pytest
+from gpu_marketplace.common.database import create_engine as create_runtime_engine
 from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEvidence, UowCleanupReport
 from gpu_marketplace.repositories.unit_of_work import (
     Abandon,
@@ -554,3 +555,25 @@ def test_a_leaked_record_leaves_the_next_checkout_its_own_evidence(
     assert second == [CLEAN]
     assert seen[-1] is not seen[0]
     assert _pool(manager).checkedout() == 1
+
+
+def test_a_connection_replaced_by_the_runtime_pool_pre_ping_is_attested_from_the_new_checkout(
+    manager: sessionmaker[Session], probe_database: Engine
+) -> None:
+    """The runtime engine pings on checkout, so a record can change its driver between calls."""
+    engine = create_runtime_engine(manager.kw["bind"].url.render_as_string(hide_password=False))
+    sessions = sessionmaker(engine)
+    seen = _watch_checkouts(sessions)
+    reports: list[UowCleanupReport] = []
+    unit = _unit(sessions)
+    try:
+        pid = unit.read(lambda tx: tx.execute(_PID).scalar_one(), report=reports.append)
+        _terminate(probe_database, pid)
+        replaced = unit.read(lambda tx: tx.execute(_PID).scalar_one(), report=reports.append)
+
+        assert replaced != pid
+        assert reports == [CLEAN, CLEAN]
+        assert seen[0].closed and not seen[-1].closed
+        assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
