@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 
 from gpu_marketplace.common.config import Settings
 from gpu_marketplace.manager.composition import (
+    AdmissionManagerComposition,
     ManagerCompositionError,
     ManagerRuntimeComposition,
 )
@@ -33,7 +34,7 @@ async def run_manager(
     settings: Settings | None = None,
     database_probe: Callable[[], bool],
     stop_event: asyncio.Event | None = None,
-    composition: ManagerRuntimeComposition | None = None,
+    composition: ManagerRuntimeComposition | AdmissionManagerComposition | None = None,
 ) -> None:
     """Validate injected Phase 2 dependencies, probe, then start owned groups.
 
@@ -210,7 +211,14 @@ async def _cleanup_before_start(lifecycle: object, primary_error: BaseException)
     if not callable(cleanup):
         return
     try:
-        await cleanup()
+        cleanup_task = asyncio.ensure_future(cleanup())
+        while not cleanup_task.done():
+            try:
+                await asyncio.shield(cleanup_task)
+            except asyncio.CancelledError:
+                # Caller cancellation must not abandon owned resource cleanup.
+                continue
+        await cleanup_task
     except BaseException as cleanup_error:
         logger.error(
             "manager_startup_resource_cleanup_failed",

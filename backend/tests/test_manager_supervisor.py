@@ -42,6 +42,10 @@ def _with_required_groups(
 
 
 class _TestRuntimeLifecycle:
+    def engine_disposal_is_safe(self) -> bool:
+        # Isolated fixture: no managed DB UoWs are submitted by these runners.
+        return True
+
     async def run(self, supervisor: ManagerSupervisor) -> None:
         await supervisor.run()
 
@@ -540,6 +544,13 @@ def test_manager_engine_is_disposed_only_after_supervised_tasks_finish(
         runner_finished = asyncio.Event()
         executor = BoundedExecutor(max_workers=1, max_pending=0)
 
+        class TestLifecycle(SharedExecutorManagerLifecycle):
+            def engine_disposal_is_safe(self) -> bool:
+                # This fixture's runner does not use a database session.
+                return runner_finished.is_set() and (
+                    executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED
+                )
+
         class Engine:
             def dispose(self) -> None:
                 assert runner_finished.is_set()
@@ -593,7 +604,7 @@ def test_manager_engine_is_disposed_only_after_supervised_tasks_finish(
         await manager_main.run(
             composition=_manager_composition(
                 {ManagerGroup.SCHEDULING_ALLOCATION: runner},
-                SharedExecutorManagerLifecycle(executor),
+                TestLifecycle(executor),
             )
         )
         assert runner_finished.is_set()

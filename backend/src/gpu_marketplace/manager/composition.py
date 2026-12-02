@@ -8,12 +8,13 @@ probe can exercise startup ordering but is not evidence that Phase 2 is ready.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor
 from gpu_marketplace.manager.executor_lifecycle import SupervisorExecutorLifecycle
+from gpu_marketplace.manager.resource_admission import ManagerResourceAdmission
 from gpu_marketplace.manager.supervisor import (
     GroupRunner,
     ManagerGroup,
@@ -159,3 +160,93 @@ class SharedExecutorManagerLifecycle:
         stop_event.set()
         supervisor = ManagerSupervisor(runners={}, stop_event=stop_event)
         await SupervisorExecutorLifecycle(supervisor, self._executor).run()
+
+
+class AdmissionManagerLifecycle:
+    """Own the existing admission provider and its outcome-owner drain.
+
+    Worker drain is not DB-cleanup evidence. This adapter intentionally does
+    not authorize Engine disposal until the shared ownership contract lands.
+    """
+
+    def __init__(
+        self,
+        admission: ManagerResourceAdmission,
+        outcome_owner_drain: Callable[[], Awaitable[None]],
+    ) -> None:
+        if not isinstance(admission, ManagerResourceAdmission):
+            raise TypeError("admission must be a ManagerResourceAdmission")
+        if not callable(outcome_owner_drain):
+            raise TypeError("outcome owner drain is required")
+        self.admission = admission
+        self._outcome_owner_drain = outcome_owner_drain
+        self._used = False
+
+    def engine_disposal_is_safe(self) -> bool:
+        # #116 has no authoritative DB ownership completion barrier.
+        return False
+
+    async def run(self, supervisor: ManagerSupervisor) -> None:
+        if self._used:
+            raise RuntimeError("Manager resource lifecycle is one-shot")
+        self._used = True
+        await SupervisorExecutorLifecycle(
+            supervisor,
+            resource_admission=self.admission,
+            outcome_owner_drain=self._outcome_owner_drain,
+        ).run()
+
+    async def cleanup_before_start(self) -> None:
+        stop_event = asyncio.Event()
+        stop_event.set()
+        await self.run(ManagerSupervisor(runners={}, stop_event=stop_event))
+
+
+class AdmissionManagerComposition:
+    """Construct each group with the same owner used by lifecycle cleanup.
+
+    Factories must use the supplied owner for every managed DB operation;
+    arbitrary closures cannot be inspected to prove that contract. There is no
+    native readiness or DB-cleanup evidence in this isolated composition.
+    """
+
+    def __init__(
+        self,
+        *,
+        admission: ManagerResourceAdmission,
+        runner_factories: Mapping[
+            ManagerGroup, Callable[[ManagerResourceAdmission], GroupRunner]
+        ],
+        phase2_readiness_probe: ManagerPhase2ReadinessProbe,
+        outcome_owner_drain: Callable[[], Awaitable[None]],
+    ) -> None:
+        self.resource_lifecycle = AdmissionManagerLifecycle(
+            admission, outcome_owner_drain
+        )
+        self._runner_factories = runner_factories
+        self.phase2_readiness_probe = phase2_readiness_probe
+
+    def build_supervisor(self, *, stop_event: asyncio.Event) -> ManagerSupervisor:
+        if not isinstance(self._runner_factories, Mapping):
+            raise ManagerCompositionError(
+                missing_dependencies=tuple(group.value for group in ManagerGroup)
+            )
+        missing = tuple(
+            group.value for group in ManagerGroup
+            if not callable(self._runner_factories.get(group))
+        )
+        if missing:
+            raise ManagerCompositionError(missing_dependencies=missing)
+        if set(self._runner_factories) != set(ManagerGroup):
+            raise ManagerCompositionError(invalid_dependencies=("runner_factories",))
+        if not callable(self.phase2_readiness_probe):
+            raise ManagerCompositionError(missing_dependencies=("phase2_readiness_probe",))
+        runners = {
+            group: self._runner_factories[group](self.resource_lifecycle.admission)
+            for group in ManagerGroup
+        }
+        return ManagerRuntimeComposition(
+            group_runners=runners,
+            phase2_readiness_probe=self.phase2_readiness_probe,
+            resource_lifecycle=self.resource_lifecycle,
+        ).build_supervisor(stop_event=stop_event)
