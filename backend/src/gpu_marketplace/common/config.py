@@ -4,7 +4,7 @@ import re
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
@@ -57,6 +57,22 @@ class Settings(BaseSettings):
         if value is not None and len(value.get_secret_value().encode("utf-8")) < 32:
             raise ValueError("Jobs cursor secret must contain at least 256 bits (32 UTF-8 bytes)")
         return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def mask_simulator_callback_token(cls, data: object) -> object:
+        """Mask the raw callback token before field validation so no error can carry it.
+
+        ``hide_input_in_errors`` only covers the rendered text; ``ValidationError.errors()``
+        and ``.json()`` still report a field's input. A non-text value becomes an empty
+        secret, which the canonical check below refuses. No other setting is touched.
+        """
+        if isinstance(data, dict):
+            value = data.get("simulator_callback_token")
+            if value is not None and not isinstance(value, SecretStr):
+                masked = SecretStr(value if isinstance(value, str) else "")
+                return {**data, "simulator_callback_token": masked}
+        return data
 
     @field_validator("simulator_callback_token")
     @classmethod
