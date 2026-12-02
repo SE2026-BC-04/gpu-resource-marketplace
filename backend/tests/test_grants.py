@@ -14,6 +14,7 @@ from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 
+from db_safety import TestDatabase
 from test_schema_constraints import add_job, add_listing, add_user, add_worker, new_id, violated
 
 API_GROUP = "gpm_api_rw"
@@ -23,6 +24,10 @@ MANAGER_LOGIN = "gpm_manager_app"
 DENIED = "42501"
 VERSIONS = Path(__file__).resolve().parents[1] / "migrations" / "versions"
 
+# This module pins the Phase 1B matrix of revision 0002, so it runs below R2 (0007). The matrix at ``head``,
+# including the unchanged API entries below, is checked by ``test_phase2_role_grants_postgres.py``.
+PHASE1_GRANT_STATE = "0006_phase2b_schema"
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
 ALL_COLUMNS = "*"
 API_SELECT = {
     "roles": ALL_COLUMNS,
@@ -70,6 +75,14 @@ API_UPDATE = {
     "gpu_listings": {"gpu_model", "vram_gb", "total_gpu_count", "status", "mock_price_per_hour"},
     "jobs": {"status", "terminal_at"},
 }
+
+
+@pytest.fixture(scope="module")
+def baseline_database(baseline_database: Engine, test_database: TestDatabase) -> Engine:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("GPU_MARKETPLACE_DATABASE_URL", test_database.url)
+        command.downgrade(Config(str(BACKEND_ROOT / "alembic.ini")), PHASE1_GRANT_STATE)
+    return baseline_database
 
 
 def grants_module():
@@ -282,12 +295,12 @@ def test_downgrade_removes_grants_never_drops_roles_and_never_widens_public(
             ).scalar_one()
             assert roles == 4
     finally:
-        command.upgrade(alembic_config, "head")
+        command.upgrade(alembic_config, PHASE1_GRANT_STATE)
 
 
 def test_upgrade_after_a_restricted_downgrade_is_repeatable(baseline_database: Engine, alembic_config: Config) -> None:
     command.downgrade(alembic_config, "0001_phase1b_baseline")
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, PHASE1_GRANT_STATE)
     with baseline_database.connect() as connection:
         assert column_privileges(connection, API_GROUP, "SELECT") != {}
         assert "=Tc/" not in public_database_acl(connection)
@@ -379,7 +392,7 @@ def test_p1_upgrade_fails_closed_when_existing_acls_exceed_the_matrix(
             names = object_names(connection)
             connection.execute(text(grant.format(**names)))
         with pytest.raises(RuntimeError, match="unexpected privilege"):
-            command.upgrade(alembic_config, "head")
+            command.upgrade(alembic_config, PHASE1_GRANT_STATE)
         with baseline_database.connect() as connection:
             version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
             assert version == BASELINE, "a refused upgrade must leave the revision unchanged"
@@ -388,7 +401,7 @@ def test_p1_upgrade_fails_closed_when_existing_acls_exceed_the_matrix(
     finally:
         with baseline_database.begin() as connection:
             connection.execute(text(revoke.format(**object_names(connection))))
-        command.upgrade(alembic_config, "head")
+        command.upgrade(alembic_config, PHASE1_GRANT_STATE)
 
 
 def test_p1_clean_matrix_state_passes_the_effective_privilege_check(conn: Connection) -> None:
@@ -537,7 +550,7 @@ def test_upgrade_fails_closed_when_a_runtime_role_drifted_from_its_definition(
             for statement in setup.split("; "):
                 connection.execute(text(statement))
         with pytest.raises(RuntimeError, match="runtime roles differ from the approved definition") as failure:
-            command.upgrade(alembic_config, "head")
+            command.upgrade(alembic_config, PHASE1_GRANT_STATE)
         assert reason in str(failure.value)
         assert "no role or ACL was changed" in str(failure.value)
         with baseline_database.connect() as connection:
@@ -551,7 +564,7 @@ def test_upgrade_fails_closed_when_a_runtime_role_drifted_from_its_definition(
         with baseline_database.begin() as connection:
             for statement in cleanup.split("; "):
                 connection.execute(text(statement))
-        command.upgrade(alembic_config, "head")
+        command.upgrade(alembic_config, PHASE1_GRANT_STATE)
 
 
 def test_bootstrapped_roles_pass_the_role_definition_preflight(conn: Connection) -> None:

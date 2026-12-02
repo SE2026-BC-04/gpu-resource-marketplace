@@ -453,10 +453,11 @@ def test_migration_round_trip_preserves_rows_d1_acls_and_rejects_missing_d7(
         assert uow.listings.get(data.listing) == before
 
 
-def test_manager_gets_no_new_privileges(baseline_database, data):
+def test_manager_may_update_only_the_listing_counter(baseline_database, data):
+    # R2 grants the Manager U(allocated_gpu_count); updated_at stays owned by the D7 trigger.
     with baseline_database.connect() as owner:
         for role in ("gpm_manager_rw", "gpm_manager_app"):
-            for column in ("allocated_gpu_count", "updated_at"):
+            for column, expected in (("allocated_gpu_count", True), ("updated_at", False)):
                 assert (
                     owner.execute(
                         text(
@@ -464,7 +465,7 @@ def test_manager_gets_no_new_privileges(baseline_database, data):
                         ),
                         {"role": role, "column": column},
                     ).scalar_one()
-                    is False
+                    is expected
                 )
 
 
