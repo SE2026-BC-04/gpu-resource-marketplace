@@ -2,6 +2,8 @@
 
 **Updated at main `05f342f15a6e919ee664bb2dea74336548a5b9f6`, 2026-12-02.** Docs only. SHAs, CI results and reviews were read from the GitHub API; test counts come from runs on this SHA. This report is not an approval, an owner ACK, a coding authorization or a runtime activation. Dates are UTC.
 
+**Closeout, 2026-12-02:** updated after the [TV1 review of #117](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/117#issuecomment-7349701593) (AI-assisted lead record, not an independent human review). Evidence stays as of main `05f342f`. This report can land incrementally; it does **not** claim final TV3-P2C-17 acceptance.
+
 **Levels:** `ISOLATED_PASS` = pure unit/contract tests ran in CI. `NATIVE NOT_RUN` = never run against real PostgreSQL, HTTP between services or Compose. `BLOCKED` = a port, owner decision or gate is missing. **No TV3 slice has native evidence.**
 
 ## [TV3 Phase2C delivery]
@@ -16,7 +18,7 @@
 | Parser / Ed25519 verdicts | Section 2 |
 | PostgreSQL races / COMMIT recovery / cold restart | `NOT_RUN` for every TV3 scenario (22 `C16-*` rows, all `BLOCKED`) |
 | Oracle / secret / SQL credential leakage | Source scan in section 2. Native role and oracle isolation: `NOT_RUN` |
-| CI, human reviewer, consumer ACK, merge disposition | Section 1. All ten merged through @thangSy221105's merges; only #68 has a GitHub approval on its merged head |
+| CI, human reviewer, consumer ACK, merge disposition | Section 1. All ten merged by @thangSy221105; only #68 has a GitHub approval on its merged head. Nine: `LEAD_LANDING_RECORDED / EXACT_HEAD_REVIEW_EVIDENCE_GAP` |
 | Outstanding blockers, next owner | Sections 4 and 7 |
 
 ## 1. Slices P2C-07..16
@@ -69,7 +71,11 @@ Common authorization: [`DEC-PHASE2-BATCH-CODE-01 / TV3`](https://github.com/SE20
 
 Automated review-bot summaries on some PRs are advisory and are not counted.
 
-**Evidence gap:** for nine of ten PRs there is no GitHub approval on the merged head, and no comment recording a completed human L2 review or a review exception for that head was found on those PRs. Branch protection requires the quality-gate check and 0 approving reviews. A decision made outside GitHub is `UNKNOWN`. TV1 to record it or request post-merge reviews.
+**Landing record ([TV1, section 1](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/117#issuecomment-7349701593)):** #72, #102, #103, #104, #105, #106, #107, #109 and #114 are `LEAD_LANDING_RECORDED / EXACT_HEAD_REVIEW_EVIDENCE_GAP`. The landing actions are attributable to @thangSy221105 and responsibility for the landing decision rests with TV1, not TV3. Only #68 has an approval on its merged head; the one-time exception to its second reviewer applies to #68 only. The #72 approval is stale (`fb58642`, merged head `57cd0ad`). No pre-merge human approval, completed L2 review, historical waiver or other exception is recorded or implied. The review policy is unchanged.
+
+**Still required:** an independent, targeted post-merge human review of the landed security-sensitive source, scheduled by TV1, before integrated acceptance or activation.
+
+Platform setting, read from the GitHub branch-protection API for `main` on 2026-12-02: required check `Required technical quality gate`, required approving review count 0. Platform enforcement is not the team review policy.
 
 **Other merge note:** #107 shows `draft=true` and `MERGED`; its merge commit `95d8b07` is a branch merge into the #109 branch, and it reached main through #109.
 
@@ -121,7 +127,20 @@ Git history and CI logs were not scanned.
 | `read_signed_key_id_v1` | requested by TV2; TV5 AI-assisted interface ACK ([`fb58642`](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/72#pullrequestreview-6103388118)); TV2 re-review ([`fb58642`](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/72#pullrequestreview-6103588808)) | ACKED, scoped, at `fb58642` |
 | `ingest_signed_result` and result types | [`DEC-P2C-INGRESS-01`](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/109#issuecomment-7346989818) | TV1_ARCHITECTURE_ACCEPTED + PROVIDER_CONFORMANCE_PENDING |
 | `read_verification_snapshot` and DTOs | [`DEC-P2C-TRUSTED-READ-01`](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/104#issuecomment-7347005821) | TV1_ARCHITECTURE_ACCEPTED + PROVIDER_CONFORMANCE_PENDING |
-| Callback token guard | [TV1 feedback](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/106#issuecomment-7346702013); no TV5 ACK found | PENDING. The #106 body says TV1 confirmed the 503/401 split on 02/12; no GitHub comment recording it was found (TV3 [asked for one](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/72#issuecomment-7344213454)) |
+| Callback token guard | [`DEC-P2C-CALLBACK-AUTH-01`](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/117#issuecomment-7349701593) records the #106 contract at `f67884c`; [TV1 feedback](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/106#issuecomment-7346702013); no TV5 ACK found | TV1 decision recorded 2026-12-02; TV5 ACK PENDING. The record does not prove an earlier exchange outside GitHub |
+
+**[`DEC-P2C-CALLBACK-AUTH-01`](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/117#issuecomment-7349701593)** (recorded 2026-12-02):
+
+- No configured server token (`None`): `503 DEPENDENCY_UNAVAILABLE`, redacted diagnostic, body not read.
+- Valid token configured, credential missing, malformed, duplicated, wrong or of the wrong direction (with distinct provisioning): uniform `401 UNAUTHENTICATED` with `WWW-Authenticate: Bearer`, body not read.
+- Matching credential: proceed to bounded body handling.
+- Empty or non-canonical configured value: `Settings` validation fails at startup; neither a working server nor 401.
+- Constant-time comparison and no token or header leakage stay. Distinct values, entropy, provisioning, Compose verification and route mounting stay separately gated.
+
+**Subsequent lead decisions** (after the main SHA above; no provider, landed grant or native evidence follows from them, all remain PENDING):
+
+- [`DEC-P2B-R2-SCOPED-ACK-01`](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/112#issuecomment-7349305070): scoped R2 grants and a narrow `B-IF-07` SQL erratum for #112; TV1-delegated acceptance, not TV3/TV4/TV5 signatures; #112 held.
+- [`DEC-P2B-UOW-OWNERSHIP-01`](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/113#issuecomment-7349326148): shared unit-of-work contract accepted with actions for #113; #113 held.
 
 ## 4. Open dependencies and gates
 
@@ -132,7 +151,7 @@ Git history and CI logs were not scanned.
 | G1 key admission: reject off-curve, non-canonical and small-order keys before activation; the proof endpoint needs an L2 change request | TV2 + TV5 + TV1 + TV3 | HOLD; not implemented |
 | Limits 16,384 bytes / depth 4, TTL, timeouts, budgets | TV1 (+TV3/TV5) | `PENDING_PARAMS` |
 | Providers: ingest, trusted read, key read; R2 grants (#112) and shared UoW (#113) | TV2 | not on main |
-| Mount route, composition (#111 Draft), Compose/env `GPU_MARKETPLACE_SIMULATOR_CALLBACK_TOKEN` | TV1 + TV5 | no compose file sets it. Unset gives 503 at request time; an empty value fails settings validation at startup |
+| Mount route, composition (#111 Draft), Compose/env `GPU_MARKETPLACE_SIMULATOR_CALLBACK_TOKEN` | TV1 + TV5 | no compose file sets it. Behaviour is fixed by [`DEC-P2C-CALLBACK-AUTH-01`](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/117#issuecomment-7349701593) (section 3): unset gives 503 per request, empty or non-canonical fails startup. Provisioning and mount stay open |
 | [#65 F1/F2](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/65#issuecomment-7346460544) (head `05f673e`, Draft): a per-row verifier fault is not contained to its Job; the fault category is lost. The #56 condition is **not met** | TV1 | open |
 | Poison `PENDING` row with an unusable key: recovery rule | TV2 + lead | open, `NEEDS_OWNER_DECISION` |
 | `D-03/S-10` provisioning identity, `D-19` repair, `C-IF-09` | TV2 / TV1 / lead | open |
@@ -149,9 +168,21 @@ Severity is TV3's proposal unless a review already gave one.
 | SF-4 | An off-curve 32-byte key gives a permanent `INVALID_SIGNATURE` for a genuine receipt; only G1 admission can stop it | activation gate | [#72](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/72#issuecomment-7257636525) | TV2 + TV5 + TV1 | admission refuses it, with native evidence |
 | SF-5 | #65 F1: one bad row can stop the supervisor groups | P2 (P1 if wired as documented) | [#65](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/65#issuecomment-7346460544) | TV1 | contained per Job, with a second-Job test |
 | SF-6 | #65 F2: the report loses the fault category | P2 | same | TV1 | closed non-secret category reported |
-| SF-7 | Poison `PENDING` row (`TrustedKeyError`) has no recovery rule | P3 | [#66 review](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/66#pullrequestreview-6109093102) | TV2 + lead | recorded decision and test |
+| SF-7 | Poison `PENDING` row (`TrustedKeyError`) has no recovery rule | P3 | [#66 review](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/66#pullrequestreview-6109093102) | TV1 + TV2 | recorded decision and test |
 
 Integration assertions: [TV3_P2C17_INTEGRATION_SECURITY_ASSERTIONS.md](TV3_P2C17_INTEGRATION_SECURITY_ASSERTIONS.md).
+
+### Follow-up ownership ([TV1, section 4](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/117#issuecomment-7349701593))
+
+| Finding | Next step |
+|---|---|
+| SF-2 (first), SF-1 | TV3 proposes two separate L2 hardening PRs and waits for TV1 coding authorization; no production code in #117 |
+| SF-3 | TV5: bound conformance once approved bounds exist |
+| SF-4 | gated by G1 admission |
+| SF-5, SF-6 | TV1: #65 containment and category |
+| SF-7 | TV1/TV2: poison-row recovery decision |
+
+No real secret exposure is inferred from the synthetic reproductions.
 
 ## 6. Handoff section 9 checklist
 
@@ -170,13 +201,15 @@ Integration assertions: [TV3_P2C17_INTEGRATION_SECURITY_ASSERTIONS.md](TV3_P2C17
 
 | Next step | Owner |
 |---|---|
-| Record the review disposition of the nine PRs merged without an approval on head | TV1 (@thangSy221105) |
+| Schedule the targeted post-merge human review of the landed security-sensitive source | TV1 (@thangSy221105) |
 | R2 grants, shared UoW, ingest and trusted-read providers, conformance ACK | TV2 (@TranVu2005) |
 | Fix #65 F1/F2; composition, mount, limits; Gate B (with TV2/TV5) | TV1 |
 | Gate A decision and tests | TV3 with TV5 (@NguyenDucThang-tb) |
 | Compose token provisioning, signer/sender composition, size bound | TV5 |
 | Readiness and rotation against allocation | TV4 (@VietNguyen865) with TV1/TV2 |
 | G1 admission, `D-03/S-10`, `C-IF-09` | lead with TV2/TV3/TV5 |
-| SF-1, SF-2 | TV3 after TV1 approves the code scope |
+| SF-2 then SF-1 proposals; code only after authorization | TV3, then TV1 |
 
-Final Phase 2C acceptance is **not** claimed.
+[`DEC-P2C-CALLBACK-AUTH-01`](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/117#issuecomment-7349701593) governs the callback token behaviour in any later composition.
+
+The checklist stays `PARTIAL`, the 22 `C16-*` scenarios `BLOCKED` and the 26 `SA-*` rows `NOT_RUN`. Neither final TV3-P2C-17 acceptance nor Phase 2C acceptance is claimed.

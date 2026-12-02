@@ -1,6 +1,6 @@
 # TV3-P2C-16: cross-owner concurrency and crash matrix (preparation only)
 
-**Updated at main 05f342f15a6e919ee664bb2dea74336548a5b9f6 for TV3-P2C-17.** Port status and links only; scenarios and expected answers are unchanged.
+**Updated at main 05f342f15a6e919ee664bb2dea74336548a5b9f6 for TV3-P2C-17.** Port status and links only; scenarios and expected answers are unchanged. Subsequent lead decisions on [R2 grants](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/112#issuecomment-7349305070) and the [shared unit of work](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/113#issuecomment-7349326148) do not change any port or scenario status: provider, landed grants and native evidence are pending and all 22 scenarios stay `BLOCKED`.
 
 **Task:** TV3-P2C-16 under DEC-PHASE2-BATCH-CODE-01 / TV3. TV1 allows preparing fixtures and this matrix only. **Native acceptance is BLOCKED until the actual TV2/TV1/TV5 ports land on `main`. No scenario below has been executed; every one is `NOT_RUN`.**
 
