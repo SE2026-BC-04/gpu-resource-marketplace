@@ -1,5 +1,7 @@
 # TV4 — Phase 2D implementation intake
 
+> **TV1 retirement decision — 2026-12-02: SUPERSEDED / DO NOT MERGE.** This branch and PR #45 are historical prototype evidence only. The approved design landed via #48; authorized task-specific work proceeds through #64, #76, #77 and #82 (not asserted merged). Do not merge or cherry-pick this prototype into main. Any missing useful prototype test scenarios must be assessed in the applicable authorized task PR; complete test parity has not been established. The original intake below is retained as historical context, not current coding authority or acceptance evidence. Retirement does not close Phase 2D, PG/runtime, interface ACK or activation gates.
+
 **Owner:** Nguyễn Ngọc Việt (`@VietNguyen865`) · **Date:** 2026-11-08
 
 **Branch:** `codex/phase2d-fifo-allocation` · **Status:** independent policy implemented; integration pending ACK. This is the ongoing TV4 work package, not a completed Phase 2D handoff.
