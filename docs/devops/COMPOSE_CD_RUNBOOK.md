@@ -99,7 +99,16 @@ Application rollback is issued as a single targeted Compose command for `fronten
 | Host/runner terminates while record is `IN_PROGRESS` or `RECOVERY_REQUIRED` | Keep the host state and lock record intact. Inspect running services, PostgreSQL migration head and host logs; document a reconciliation decision before clearing/replacing state. |
 | Deployment state write fails | Treat outcome as unknown. Inspect the host and database before any rerun; the controller cannot claim success without durable state. |
 
-## 9. Activation checklist
+## 9. PR #98 final remediation evidence
+
+PR #98 remains Draft; no publication or deployment was performed. The final remediation source commit 0412bf1e1676887661b0fbe943e6f6d6f2a81a83, based on 3c379f6fcb9b50276c0e9fd1026ad2f7b3ede80f, was tested as merge commit 4a5e3dee522ffbba8c397022675f60eeecc98ad9 with Git tree 14b41e51c20514a85f45fe793bebdabc5a58bb29.
+
+- [Compose CI/CD run #130](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/46858831788): 2,280 backend/PostgreSQL tests passed; source/action/Compose, Simulator, Frontend test/typecheck/build, PowerShell, five-service smoke/image build, archive restore verification, and the Required technical quality gate passed.
+- [Concurrency run #57](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/46858831723): three repetitions of seven suites passed (317 per round; 951 total; no skips, failures, or errors).
+- Local Python test execution: **NOT_RUN** (uv unavailable; py -3.11 -m pytest returned Access Denied).
+- Effective repository/organization activation flags: **NOT_VERIFIED**. Publication, main-only archive retention, and deployment jobs skipped because the tested event was a pull request. That event-level skip is not evidence that the flags are disabled; verify them before considering activation.
+
+## 10. Activation checklist
 
 - [ ] Independent L1 review and PR merge under existing repository policy.
 - [ ] Exact-HEAD CI passes, including Compose contract render, Python tests, disposable local-registry round-trip, actionlint, Ruff, dependency audits, and all preserved mandatory jobs.

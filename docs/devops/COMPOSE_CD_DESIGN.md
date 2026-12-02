@@ -397,7 +397,24 @@ The findings are resolved at the design level. Their implementation behaviors re
 
 These pending infrastructure inputs do not block implementation and testing of infrastructure-independent components. The publisher consumes CI-verified images; deployment validation/controller code must refuse to contact or mutate a host until every required input and evidence item is supplied. Final disposition for this document is `CD_DESIGN_FINALIZED / OWNER_POLICIES_APPROVED / READY_FOR_LANDING`; production deployment and registry activation remain unauthorized.
 
-## 11. Sources and project references
+## 11. PR #98 final remediation verification record
+
+This record documents technical verification only. PR #98 remains Draft. No GHCR publication, deployment, production database mutation, repository setting change, or Phase 2 activation was performed.
+
+| Identity | Verified value |
+|---|---|
+| Source commit | 0412bf1e1676887661b0fbe943e6f6d6f2a81a83 |
+| Base commit | 3c379f6fcb9b50276c0e9fd1026ad2f7b3ede80f |
+| Tested merge commit | 4a5e3dee522ffbba8c397022675f60eeecc98ad9 |
+| Tested Git tree | 14b41e51c20514a85f45fe793bebdabc5a58bb29 |
+
+- **RED evidence:** [pre-remediation CI run #120](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/46830638245) ran the new behavioral regressions against the old controller and failed (17 failed, 2,253 passed). The failures exposed the requested unsafe/missing behavior; later test-only fixes corrected test setup/assertions to match the implemented contracts.
+- **GREEN evidence:** [Compose CI/CD run #130](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/46858831788) tested the source/base/merge/tree identities above. Backend and disposable PostgreSQL tests reported 2,280 passed, 330 warnings, and no failed or skipped tests. Source/action/Compose validation, Simulator, Frontend tests/typecheck/build, PowerShell regression, five-service Compose smoke/image build, image archive restore verification, and Required technical quality gate all passed.
+- **Concurrency evidence:** [concurrency run #57](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/46858831723) ran three repetitions against the same tested merge commit. Each repetition passed all seven required suites (317 test executions per repetition; 951 across three repetitions), with 0 skipped, failed, or errored tests.
+- On the local Windows host, uv is unavailable and py -3.11 -m pytest returned Access Denied. Local Python test execution is **NOT_RUN**; the passing evidence above is from GitHub-hosted CI.
+- Effective repository/organization values for GPM_REGISTRY_PUBLISH_ENABLED and GPM_DEPLOY_ENABLED could not be inspected with available permissions: **NOT_VERIFIED**. The publication, main-only archive-retention, and deployment jobs were skipped because this was a pull-request event; those skips do not prove the effective activation flags are disabled. Keep publication/deployment activation pending owner verification.
+
+## 12. Sources and project references
 
 ### Repository sources
 
