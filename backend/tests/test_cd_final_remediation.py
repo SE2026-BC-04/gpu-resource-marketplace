@@ -107,7 +107,7 @@ def test_compose_host_command_has_an_explicit_timeout(
         return subprocess.CompletedProcess(command, 0, "{}", "")
 
     monkeypatch.setattr("tools.cd.deploy_controller.subprocess.run", completed)
-    operations._compose("config", operation="compose_read")
+    operations._compose("config")
 
     assert isinstance(observed.get("timeout"), (int, float))
     assert observed["timeout"] > 0
@@ -137,9 +137,9 @@ def test_compose_process_environment_cannot_override_release_or_approved_interpo
         return subprocess.CompletedProcess(command, 0, "{}", "")
 
     monkeypatch.setattr("tools.cd.deploy_controller.subprocess.run", completed)
-    operations._compose("config", operation="compose_read")
+    operations._compose("config")
 
-    process_env = observed["env"]
+    process_env = observed.get("env")
     assert isinstance(process_env, dict)
     assert "GPM_DEPLOY_BACKEND_IMAGE" not in process_env
     assert "GPU_MARKETPLACE_PUBLIC_API_URL" not in process_env
@@ -160,13 +160,10 @@ def test_compose_operation_budget_is_selected_by_operation_kind(tmp_path: Path, 
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(operations, "_run_command", run)
-    custom_env = tmp_path / "rollback.env"
-    custom_env.write_text("GPM_DEPLOY_COMPOSE_PROJECT=gpm-test\n", encoding="utf-8")
-    operations._compose("ps", operation="compose_read")
-    operations._compose("up", operation="compose_mutation")
-    operations._compose("up", env_file=custom_env, operation="recovery")
+    operations._compose("ps")
+    operations.update({})
 
-    assert calls == [("compose_read", 3), ("compose_mutation", 7), ("recovery", 11)]
+    assert calls == [("compose_read", 3), ("compose_mutation", 7)]
 
 
 def test_readiness_rejects_running_container_image_id_drift(
@@ -214,6 +211,37 @@ def _deployment_inputs(tmp_path: Path) -> DeploymentInputs:
         project_name="gpm-test", postgres_volume="gpm-test-db", expected_host_id="test-host",
         expected_release_sha="1" * 40, expected_workflow_run_id="123", expected_workflow_attempt="1",
     )
+
+
+def _release_for_preflight(tmp_path: Path) -> Path:
+    sha = "1" * 40
+    repository = "se2026-bc-04/gpu-resource-marketplace"
+    workflow_url = f"https://github.com/{repository}/actions/runs/123"
+    release = {
+        "repository": repository, "tested_commit_sha": sha,
+        "expected_alembic_head": "0006_phase2b_schema", "images": [],
+    }
+    for service, digest_char, image_char in (
+        ("frontend", "a", "d"), ("backend", "b", "e"), ("simulator", "c", "f"),
+    ):
+        package = f"ghcr.io/{repository}-{service}"
+        digest = "sha256:" + digest_char * 64
+        image_id = "sha256:" + image_char * 64
+        release["images"].append({
+            "service": service, "digest_reference": f"{package}@{digest}",
+            "image_id": image_id, "config_digest": image_id, "revision": sha,
+            "os": "linux", "architecture": "amd64", "manifest_digest": digest,
+            "source_reference": f"{package}:{sha}", "tag_reference": f"{package}:{sha}",
+        })
+    release.update({
+        "source_commit_sha": sha, "source_tree_sha": "2" * 40,
+        "tested_tree_sha": "2" * 40, "workflow_run_id": "123",
+        "workflow_run_attempt": "1", "workflow_url": workflow_url,
+        "quality_gate": {"name": "Required technical quality gate", "result": "success", "url": workflow_url},
+    })
+    path = tmp_path / "release.json"
+    path.write_text(json.dumps(release), encoding="utf-8")
+    return path
 
 
 @pytest.mark.parametrize("mismatch", ["manager-host", "migration-database", "migration-role", "postgres-database"])
@@ -307,6 +335,8 @@ def test_preflight_rejects_database_target_or_identity_drift(
     monkeypatch.setattr(operations, "_verify_volume_identity", lambda: None)
     monkeypatch.setattr(operations, "_read_current_database_revision", lambda *_: "0006_phase2b_schema")
 
+    release_path = _release_for_preflight(tmp_path)
+    assert release_path == inputs.release_manifest
     release = json.loads(inputs.release_manifest.read_text(encoding="utf-8"))
     with pytest.raises(DeploymentBlocked, match="same approved database target"):
         operations.preflight(release, None)

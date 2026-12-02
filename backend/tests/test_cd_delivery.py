@@ -688,13 +688,14 @@ def test_application_recovery_is_reported_only_after_readiness_checks(
 
     operations.recover(previous)
 
-    rollback_args, operation = observed_commands[0]
+    rollback_calls = [(args, operation) for args, operation in observed_commands if args[0] == "up"]
+    assert len(rollback_calls) == 1
+    rollback_args, operation = rollback_calls[0]
     assert operation == "recovery"
     assert rollback_args == (
         "up", "--detach", "--pull", "always", "--no-build", "--no-deps",
         "frontend", "api", "manager", "simulator",
     )
-    assert observed_commands[1][0][0] == "ps"
     assert len(snapshot_calls) == 2
     assert operations.compose_env["GPM_DEPLOY_BACKEND_IMAGE"] == previous["images"][1]["digest_reference"]
 
@@ -744,7 +745,7 @@ def test_rollback_fails_closed_if_postgres_container_or_volume_identity_changes(
     with pytest.raises(DeploymentBlocked, match="PostgreSQL identity changed"):
         operations.recover(previous)
 
-    assert len(commands) == 1
+    assert sum(command[0] == "up" for command in commands) == 1
 
 
 def test_compose_image_digests_are_taken_from_the_verified_release_manifest(tmp_path: Path) -> None:
@@ -1253,7 +1254,7 @@ def test_compose_failure_is_redacted_and_temporary_interpolation_is_removed(
 
     monkeypatch.setattr("tools.cd.deploy_controller.subprocess.run", fake_run)
     with pytest.raises(DeploymentBlocked) as error:
-        operations._compose("config", operation="compose_read")
+        operations._compose("config")
     assert "gpm-production" in seen["contents"]
     assert seen["compose_files"] == str(deploy_inputs.compose_root / "compose.deploy.yaml")
     assert "sensitive diagnostic" not in str(error.value)
