@@ -9,6 +9,51 @@ from gpu_marketplace.manager.finalization import (
     InboxFinalizationCoordinator,
     InboxFinalizationPoller,
 )
+from gpu_marketplace.result_verification.verifier_v1 import (
+    EvidenceIntegrityError, ParserDriftError, TrustedKeyError, VerifierInternalError,
+)
+
+
+@pytest.mark.parametrize("fault_type", [
+    EvidenceIntegrityError, ParserDriftError, TrustedKeyError, VerifierInternalError,
+])
+def test_candidate_verification_fault_isolated_and_next_candidate_progresses(fault_type):
+    async def scenario():
+        candidates = iter(["blocked", "next"])
+        reports = []
+        finalized = []
+        deadlines = []
+
+        async def locate():
+            return next(candidates)
+
+        async def verify(evidence):
+            if evidence == "blocked":
+                raise fault_type("SYNTHETIC")
+            return "verified"
+
+        async def finalize(candidate, evidence, verdict):
+            finalized.append((candidate, evidence, verdict))
+            return "settled-by-port"
+
+        async def deadline():
+            deadlines.append("checked")
+
+        coordinator = _coordinator(
+            locate_candidate=locate,
+            load_evidence=lambda candidate: _async_value(candidate),
+            verify=verify, finalize=finalize, evaluate_deadlines=deadline,
+            report_transient_dependency_failure=lambda candidate, code: reports.append((candidate, code)),
+        )
+        first = await coordinator.run_once()
+        second = await coordinator.run_once()
+        assert first.finalization_outcome is None
+        assert second.finalization_outcome == "settled-by-port"
+        assert reports == [("blocked", fault_type.category)]
+        assert finalized == [("next", "next", "verified")]
+        assert deadlines == ["checked", "checked"]
+
+    asyncio.run(scenario())
 
 
 @dataclass(frozen=True)
