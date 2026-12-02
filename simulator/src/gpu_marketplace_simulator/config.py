@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     manager_dispatch_token: SecretStr | None = Field(default=None, repr=False)
     dispatch_max_body_bytes: int | None = Field(default=None, gt=0)
+    callback_url: str | None = None
+    callback_token: SecretStr | None = Field(default=None, repr=False)
 
     @field_validator("manager_dispatch_token")
     @classmethod
@@ -44,6 +46,28 @@ class Settings(BaseSettings):
             or base64.urlsafe_b64encode(decoded).rstrip(b"=").decode("ascii") != token
         ):
             raise ValueError("manager dispatch token must be canonical 32-byte base64url")
+        return value
+
+    @field_validator("callback_token")
+    @classmethod
+    def require_canonical_callback_token(
+        cls, value: SecretStr | None
+    ) -> SecretStr | None:
+        """Validate canonical 32-byte base64url encoding, not provisioning entropy."""
+        if value is None:
+            return None
+        token = value.get_secret_value()
+        if _CANONICAL_SERVICE_TOKEN.fullmatch(token) is None:
+            raise ValueError("callback token must be canonical 32-byte base64url")
+        try:
+            decoded = base64.b64decode(token + "=", altchars=b"-_", validate=True)
+        except (binascii.Error, ValueError, UnicodeEncodeError):
+            raise ValueError("callback token must be canonical 32-byte base64url") from None
+        if (
+            len(decoded) != 32
+            or base64.urlsafe_b64encode(decoded).rstrip(b"=").decode("ascii") != token
+        ):
+            raise ValueError("callback token must be canonical 32-byte base64url")
         return value
 
     @field_validator("dispatch_max_body_bytes", mode="before")

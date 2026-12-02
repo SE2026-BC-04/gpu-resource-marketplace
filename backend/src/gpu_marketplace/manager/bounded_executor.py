@@ -57,6 +57,7 @@ class ExecutorSnapshot:
     pending: int
     completed: int
     failed: int
+    unobserved_failures: int
     cancelled_callers: int
     accepted: int
     in_flight: int
@@ -66,8 +67,15 @@ class ExecutorSnapshot:
 
 
 @dataclass(slots=True)
+class _FailureObservation:
+    failure_observed: bool = False
+    unobserved_failure_counted: bool = False
+
+
+@dataclass(slots=True)
 class _OwnedOperation:
     future: concurrent.futures.Future[Any]
+    failure_observation: _FailureObservation
 
 
 class OperationHandle(Generic[T]):
@@ -75,18 +83,28 @@ class OperationHandle(Generic[T]):
 
     Cancelling ``wait()`` cancels only that caller's wait. The wrapped worker
     future remains shielded and owned by ``BoundedExecutor`` until completion.
-    The same handle may be awaited again to observe its eventual outcome.
+    The same handle may be awaited again to observe its eventual outcome. A
+    failed outcome is acknowledged once when ``wait()`` raises it to a caller;
+    internal Future exception retrieval and caller cancellation do not count.
     """
 
-    __slots__ = ("_future", "_on_caller_cancelled")
+    __slots__ = (
+        "_future",
+        "_on_caller_cancelled",
+        "_on_failure_observed",
+        "_failure_observed",
+    )
 
     def __init__(
         self,
         future: asyncio.Future[T],
         on_caller_cancelled: Callable[[], None],
+        on_failure_observed: Callable[[], None],
     ) -> None:
         self._future = future
         self._on_caller_cancelled = on_caller_cancelled
+        self._on_failure_observed = on_failure_observed
+        self._failure_observed = False
 
     async def wait(self) -> T:
         if asyncio.get_running_loop() is not self._future.get_loop():
@@ -97,7 +115,17 @@ class OperationHandle(Generic[T]):
             current = asyncio.current_task()
             if current is not None and current.cancelling():
                 self._on_caller_cancelled()
+            else:
+                self._acknowledge_failure()
             raise
+        except BaseException:
+            self._acknowledge_failure()
+            raise
+
+    def _acknowledge_failure(self) -> None:
+        if not self._failure_observed:
+            self._failure_observed = True
+            self._on_failure_observed()
 
     def __await__(self):
         return self.wait().__await__()
@@ -148,6 +176,7 @@ class BoundedExecutor:
         self._accepted = 0
         self._completed = 0
         self._failed = 0
+        self._unobserved_failures = 0
         self._cancelled_callers = 0
         self._drained = asyncio.Event()
         self._drained.set()
@@ -196,9 +225,12 @@ class BoundedExecutor:
                 self._drained.set()
             raise
 
-        self._records[operation_id] = _OwnedOperation(
+        failure_observation = _FailureObservation()
+        record = _OwnedOperation(
             future=worker_future,
+            failure_observation=failure_observation,
         )
+        self._records[operation_id] = record
         self._accepted += 1
         self._drained.clear()
         worker_future.add_done_callback(
@@ -212,6 +244,9 @@ class BoundedExecutor:
         return OperationHandle(
             future=wrapped_future,
             on_caller_cancelled=self._record_caller_cancellation,
+            on_failure_observed=lambda current=failure_observation: self._record_failure_observed(
+                current
+            ),
         )
 
     def close_admission(self) -> None:
@@ -266,6 +301,15 @@ class BoundedExecutor:
             pending=pending,
             completed=self._completed + completed_owned,
             failed=self._failed + failed_owned,
+            unobserved_failures=self._unobserved_failures + sum(
+                1
+                for record in self._records.values()
+                if (
+                    not record.failure_observation.failure_observed
+                    and _future_failed(record.future)
+                    and not record.failure_observation.unobserved_failure_counted
+                )
+            ),
             cancelled_callers=self._cancelled_callers,
             accepted=self._accepted,
             in_flight=len(self._records),
@@ -305,12 +349,16 @@ class BoundedExecutor:
         operation_id: int,
         future: concurrent.futures.Future[Any],
     ) -> None:
-        if self._records.pop(operation_id, None) is None:
+        record = self._records.pop(operation_id, None)
+        if record is None:
             return
         self._completed += 1
         error = _future_exception(future)
         if error is not None:
             self._failed += 1
+            if not record.failure_observation.failure_observed:
+                record.failure_observation.unobserved_failure_counted = True
+                self._unobserved_failures += 1
             # Emit a fixed, redacted event for every worker failure. Keeping
             # reporting here avoids the race between completion and whether a
             # caller has observed its wrapped future. This is an at-least-once
@@ -325,6 +373,12 @@ class BoundedExecutor:
             )
         if not self._records:
             self._drained.set()
+
+    def _record_failure_observed(self, observation: _FailureObservation) -> None:
+        observation.failure_observed = True
+        if observation.unobserved_failure_counted:
+            observation.unobserved_failure_counted = False
+            self._unobserved_failures -= 1
 
     def _record_caller_cancellation(self) -> None:
         self._cancelled_callers += 1
