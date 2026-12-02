@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+import sqlalchemy
 from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEvidence, UowCleanupReport
 from gpu_marketplace.repositories.unit_of_work import (
     Abandon,
@@ -19,7 +20,15 @@ from gpu_marketplace.repositories.unit_of_work import (
     DependencyUnavailable,
     TransactionOwnershipLost,
 )
-from test_unit_of_work import _body, _commit_error, _db_error, _FakeConnection, _FakeSession, _unit
+from test_unit_of_work import (
+    _body,
+    _commit_error,
+    _db_error,
+    _FakeConnection,
+    _FakeProxy,
+    _FakeSession,
+    _unit,
+)
 
 _ENDED = frozenset({CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED})
 CLEAN = UowCleanupReport(CleanupDisposition.CLEAN, _ENDED)
@@ -329,3 +338,100 @@ def test_a_process_control_exception_in_flight_wins_over_one_from_publication() 
         unit.write(_body, report=_sink(KeyboardInterrupt(), []))
 
     assert caught.value is primary
+
+
+# -- the check-in observation relies on pool internals (CR-05) ------------------------
+
+
+def test_the_check_in_observation_is_verified_for_the_locked_sqlalchemy_only() -> None:
+    """After an upgrade of SQLAlchemy, its pool or dialect, re-run the native report tests."""
+    assert sqlalchemy.__version__ == "2.1.5"
+
+
+def test_a_later_check_in_of_the_record_never_proves_an_earlier_failed_return() -> None:
+    class ReusedSession(_PooledSession):
+        def rollback(self) -> None:
+            record = self.held.connection._connection_record  # type: ignore[attr-defined]
+            record.in_use, record.fault = True, None
+            record.checkin()  # a later checkout of the record, returned normally
+            super().rollback()
+
+    session = ReusedSession()
+    session.held.connection._connection_record.fault = _db_error("08006")  # type: ignore[attr-defined]
+    reports: list[UowCleanupReport] = []
+
+    assert isinstance(_run(session, "write", reports), CommitUnknown)
+    assert reports[0].disposition is CleanupDisposition.UNRESOLVED
+    assert CleanupEvidence.CHECKOUT_ENDED not in reports[0].evidence
+
+
+class _ClosedToWrappers:
+    __slots__ = ("dbapi_connection", "in_use")
+
+    def __init__(self, driver: Any) -> None:
+        self.dbapi_connection = driver
+        self.in_use = True
+
+    def checkin(self) -> None:
+        self.in_use = False
+
+
+class _WithoutUseFlag(_Record):
+    def __init__(self, driver: Any) -> None:
+        self.dbapi_connection = driver
+
+    def checkin(self) -> None:
+        pass
+
+
+class _WithoutConnection(_Record):
+    def __init__(self, driver: Any) -> None:
+        self.in_use = True
+        self.fault = None
+
+
+class _OddRecordSession(_PooledSession):
+    """A pooled session whose record has a shape the observation does not know."""
+
+    def __init__(self, shape: type) -> None:
+        super().__init__()
+        proxy = self.held.connection
+        proxy._connection_record = shape(proxy.dbapi_connection)  # type: ignore[attr-defined]
+
+    def commit(self) -> None:
+        self._step("commit")
+        self.held.closed = True
+        self.held.connection._connection_record.checkin()  # type: ignore[attr-defined]
+        self.held.connection._connection_record = None  # type: ignore[attr-defined]
+
+    def close(self) -> None:
+        self._step("close")
+        self.held.closed = True
+
+
+@pytest.mark.parametrize("shape", [_ClosedToWrappers, _WithoutUseFlag, _WithoutConnection])
+def test_unknown_pool_internals_are_unresolved_and_leave_the_outcome_alone(shape: type) -> None:
+    reports: list[UowCleanupReport] = []
+
+    assert _run(_OddRecordSession(shape), "write", reports) == Committed("outcome")
+    assert [report.disposition for report in reports] == [CleanupDisposition.UNRESOLVED]
+
+
+class _HostileProxy(_FakeProxy):
+    @property
+    def _connection_record(self) -> Any:
+        raise RuntimeError("internals changed")
+
+
+def _hostile_session() -> _FakeSession:
+    session = _FakeSession()
+    session.held.connection.__class__ = _HostileProxy
+    return session
+
+
+def test_pool_internals_that_raise_never_change_a_call_managed_or_not() -> None:
+    reports: list[UowCleanupReport] = []
+
+    assert _unit(_hostile_session()).write(_body) == Committed("outcome")
+    assert _run(_hostile_session(), "write", reports) == Committed("outcome")
+    assert [report.disposition for report in reports] == [CleanupDisposition.UNRESOLVED]

@@ -8,7 +8,7 @@ accounting.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import psycopg
@@ -437,3 +437,120 @@ def test_an_acquisition_without_a_held_checkout_is_unresolved(
 
     assert [report.disposition for report in reports] == [CleanupDisposition.UNRESOLVED]
     assert CleanupEvidence.NO_ACQUISITION not in reports[0].evidence
+
+
+# -- record reuse and interleaved checkouts (CR-05) -----------------------------------
+
+
+@pytest.fixture
+def single(manager: sessionmaker[Session]) -> Iterator[sessionmaker[Session]]:
+    """A pool of exactly one record, so every checkout reuses it."""
+    url = manager.kw["bind"].url.render_as_string(hide_password=False)
+    engine = create_engine(url, pool_size=1, max_overflow=0, pool_timeout=2)
+    try:
+        yield sessionmaker(engine)
+    finally:
+        engine.dispose()
+
+
+def _select_one(tx: Transaction) -> int:
+    return tx.execute(_ONE).scalar_one()
+
+
+def test_every_checkout_of_a_reused_record_is_attested_from_its_own_return(
+    single: sessionmaker[Session],
+) -> None:
+    seen = _watch_checkouts(single)
+    reports: list[UowCleanupReport] = []
+    unit = _unit(single)
+
+    for _round in range(3):
+        unit.read(_select_one, report=reports.append)
+        unit.read(_select_one)
+        with single.kw["bind"].connect() as connection:
+            connection.execute(_ONE)
+
+    assert reports == [CLEAN] * 3
+    assert len({id(driver) for driver in seen}) == 1
+    assert _pool(single).checkedout() == 0
+
+
+@pytest.mark.parametrize("inner_is_managed", [False, True])
+def test_interleaved_checkouts_do_not_share_evidence(
+    manager: sessionmaker[Session], inner_is_managed: bool
+) -> None:
+    outer: list[UowCleanupReport] = []
+    inner: list[UowCleanupReport] = []
+    unit = _unit(manager)
+
+    def around_another(tx: Transaction) -> int:
+        unit.read(_select_one, report=inner.append if inner_is_managed else None)
+        return _select_one(tx)
+
+    assert unit.read(around_another, report=outer.append) == 1
+    assert outer == [CLEAN]
+    assert inner == ([CLEAN] if inner_is_managed else [])
+
+
+@pytest.mark.parametrize("path", ["write", "abandon", "read"])
+@pytest.mark.parametrize("later_is_managed", [False, True])
+def test_a_later_checkout_never_proves_an_earlier_failed_return(
+    single: sessionmaker[Session], probe_database: Engine, later_is_managed: bool, path: str
+) -> None:
+    """The pool takes the record back and then fails; the record is reused before the report."""
+    seen = _watch_checkouts(single)
+    pool = _pool(single)
+    give_back = pool._do_return_conn
+    earlier: list[UowCleanupReport] = []
+    later: list[UowCleanupReport] = []
+    failed: list[int] = []
+
+    def fail_after_the_next_checkout(record: Any) -> None:
+        give_back(record)
+        if failed:
+            return
+        failed.append(1)
+        _unit(single).read(_select_one, report=later.append if later_is_managed else None)
+        raise RuntimeError("injected pool fault")
+
+    unit = _unit(single)
+    pool._do_return_conn = fail_after_the_next_checkout
+    try:
+        if path == "write":
+            assert isinstance(unit.write(_insert(48), report=earlier.append), CommitUnknown)
+        else:
+            with pytest.raises((DependencyUnavailable, RuntimeError)):
+                if path == "read":
+                    unit.read(_select_one, report=earlier.append)
+                else:
+                    unit.write(lambda _tx: Abandon("noop"), report=earlier.append)
+    finally:
+        del pool._do_return_conn
+
+    assert _rows(probe_database) == ([48] if path == "write" else [])
+    assert len(seen) == 2 and seen[0] is seen[1]
+    assert CleanupEvidence.CHECKOUT_ENDED not in _unresolved(earlier)
+    assert later == ([CLEAN] if later_is_managed else [])
+
+
+def test_a_leaked_record_leaves_the_next_checkout_its_own_evidence(
+    manager: sessionmaker[Session],
+) -> None:
+    seen = _watch_checkouts(manager)
+    first: list[UowCleanupReport] = []
+    second: list[UowCleanupReport] = []
+    engine = manager.kw["bind"]
+    unit = _unit(manager)
+    event.listen(engine, "checkin", _fail)
+    try:
+        with pytest.raises((DependencyUnavailable, RuntimeError)):
+            unit.read(_select_one, report=first.append)
+    finally:
+        event.remove(engine, "checkin", _fail)
+
+    unit.read(_select_one, report=second.append)
+
+    assert CleanupEvidence.CHECKOUT_ENDED not in _unresolved(first)
+    assert second == [CLEAN]
+    assert seen[-1] is not seen[0]
+    assert _pool(manager).checkedout() == 1

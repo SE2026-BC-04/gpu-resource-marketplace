@@ -52,13 +52,16 @@ or exception leaves this module, with a :class:`UowCleanupReport` built only fro
 of work observed about its own checkout, never from exception attributes or pool counts. CLEAN
 and INVALIDATED need the Session closed and that checkout ended; CLEAN also needs its pool
 record to have kept the open driver connection, INVALIDATED the driver connection closed.
-A checkout has ended only when the pool's own check-in of its record returned normally: a
-proxy that merely forgot its record does not show that.
+A checkout has ended only when the pool's own check-in of its record returned normally, on
+the first check-in of that record after this checkout: a proxy that merely forgot its record
+does not show that, and neither does a later checkout's return.
 NO_OWNERSHIP_ACQUIRED means the Session factory was never entered. Everything else, including
 a failed factory or checkout and a refused Session, is UNRESOLVED. Observing the check-in
 relies on SQLAlchemy internals (the proxy's private ``_connection_record``, and a per-checkout
-wrapper on that record's ``checkin``); where they are missing the report is UNRESOLVED. The
-factory is assumed to give a Session with a single bind. A sink that raises
+wrapper on that record's ``checkin``), verified natively for SQLAlchemy 2.1.5 only: an upgrade
+of SQLAlchemy, its pool or dialect needs the native report tests run again. Where the internals
+are missing or fail, the report is UNRESOLVED and the call is otherwise unaffected. The factory
+is trusted to give a Session with a single bind. A sink that raises
 leaves the outcome as it was and the owner without a report; a process-control exception from
 the sink propagates like one raised during cleanup, unless one is already in flight.
 
@@ -368,7 +371,7 @@ class _Held:
     connection: Any
     checkout: Any
     driver: Any
-    record: Any  # the pool record behind the checkout, when the proxy shows one
+    record: Any = None  # the pool record behind the checkout, once its return is observed
     release: Cleanup | None = None  # set once every release step has been attempted
     session_closed: bool = False
     returned: list[bool] = field(default_factory=list)  # filled when the pool's check-in returns
@@ -399,29 +402,35 @@ def _check_out(session: Session) -> _Held:
     session.autoflush = False
     connection = session.connection()
     checkout = connection.connection
-    record = getattr(checkout, "_connection_record", None)
-    return _Held(connection, checkout, checkout.dbapi_connection, record)
+    return _Held(connection, checkout, checkout.dbapi_connection)
 
 
 def _observe_return(held: _Held) -> None:
     """Note when the pool finishes taking this checkout back.
 
-    The record is this unit of work's alone until its check-in. The class method is wrapped,
-    so wrappers never chain across the checkouts of a reused record, and the wrapper left on
-    the record holds no reference to the checkout.
+    The record is this unit of work's alone until its check-in, so only the first call after
+    this can be this checkout's own. The class method is wrapped, so wrappers never chain
+    across the checkouts of a reused record, and the wrapper left on the record holds no
+    reference to the checkout. Unknown pool internals leave the return unobserved.
     """
-    record, returned = held.record, held.returned
-    take_back = getattr(type(record), "checkin", None)
-    if record is None or take_back is None:
+    try:
+        record = held.checkout._connection_record
+        take_back = type(record).checkin
+        returned = held.returned
+        unused = [True]
+
+        def checkin(*args: Any, **kwargs: Any) -> None:
+            own = bool(unused) and getattr(record, "in_use", False) is True
+            unused.clear()  # before the pool can hand the record to anyone else
+            take_back(record, *args, **kwargs)
+            if own:
+                returned.append(True)
+
+        record.checkin = checkin
+    except Exception as error:  # noqa: BLE001 - reported as UNRESOLVED, never an outcome
+        _log("uow_return_unobservable", error)
         return
-
-    def checkin(*args: Any, **kwargs: Any) -> None:
-        outstanding = record.in_use
-        take_back(record, *args, **kwargs)
-        if outstanding:
-            returned.append(True)
-
-    record.checkin = checkin
+    held.record = record
 
 
 def _is_data_statement(statement: Any) -> bool:
@@ -615,7 +624,7 @@ def _attest(owned: _Ownership) -> UowCleanupReport:
     if held.session_closed and ended and held.release not in (None, Cleanup.UNRESOLVED):
         if discarded:
             disposition = CleanupDisposition.INVALIDATED
-        elif held.release is Cleanup.CLEAN and held.record.dbapi_connection is held.driver:
+        elif held.release is Cleanup.CLEAN and getattr(held.record, "dbapi_connection", None) is held.driver:
             disposition = CleanupDisposition.CLEAN
     return UowCleanupReport(disposition, frozenset(evidence))
 
