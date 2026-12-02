@@ -600,8 +600,10 @@ def test_application_recovery_is_reported_only_after_readiness_checks(
     (tmp_path / "previous").mkdir()
     current = json.loads(_release(tmp_path / "target").read_text(encoding="utf-8"))
     previous = json.loads(_release(tmp_path / "previous").read_text(encoding="utf-8"))
+    current["deployment_config_identity"] = "sha256:" + "a" * 64
     previous["tested_commit_sha"] = "0" * 40
     previous["expected_alembic_head"] = "0005_phase2a_schema"
+    previous["deployment_config_identity"] = current["deployment_config_identity"]
     for image in previous["images"]:
         image["revision"] = "0" * 40
     policy = {
@@ -613,18 +615,22 @@ def test_application_recovery_is_reported_only_after_readiness_checks(
             "target_release_sha": "1" * 40,
             "previous_schema_head": "0005_phase2a_schema",
             "target_schema_head": "0006_phase2b_schema",
+            "previous_deployment_config_identity": current["deployment_config_identity"],
+            "target_deployment_config_identity": current["deployment_config_identity"],
+            "current_database_revision": current["expected_alembic_head"],
         },
         "readiness_timeout_seconds": 5,
     }
     operations = DockerComposeOperations(deploy_inputs)
     operations.release = current
     operations.policy = policy
+    operations.current_database_revision = current["expected_alembic_head"]
     operations.compose_env = {"GPM_DEPLOY_COMPOSE_PROJECT": "gpm-production"}
     _prepare_protected_state_directory(deploy_inputs.state_directory)
     observed_commands: list[str] = []
 
-    def fake_compose(*args: str, env_file: Path | None = None,
-                     check: bool = True) -> subprocess.CompletedProcess[str]:
+    def fake_compose(*args: str, env_file: Path | None = None, check: bool = True,
+                     deadline: float | None = None) -> subprocess.CompletedProcess[str]:
         observed_commands.append(args[0])
         if args[0] == "up":
             assert env_file is not None
@@ -1035,6 +1041,7 @@ def test_compose_failure_is_redacted_and_temporary_interpolation_is_removed(
     _prepare_protected_state_directory(deploy_inputs.state_directory)
     operations = DockerComposeOperations(deploy_inputs)
     operations.compose_env = {"GPM_DEPLOY_COMPOSE_PROJECT": "gpm-production"}
+    operations.operation_budgets = {"compose_read": 30}
     seen: dict[str, str] = {}
 
     def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
