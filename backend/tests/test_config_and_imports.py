@@ -16,6 +16,7 @@ from gpu_marketplace.common.config import Settings
         "gpu_marketplace.identity",
         "gpu_marketplace.listings",
         "gpu_marketplace.jobs",
+        "gpu_marketplace.internal_auth",
     ],
 )
 def test_backend_modules_import(module_name: str) -> None:
