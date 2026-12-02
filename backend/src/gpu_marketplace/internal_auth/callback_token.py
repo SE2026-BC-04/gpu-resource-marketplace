@@ -1,10 +1,11 @@
 """FastAPI dependency that authenticates the Simulator -> API callback (TV3-P2C-09).
 
-Only ``Authorization: Bearer <SIMULATOR_CALLBACK_TOKEN>`` is accepted. The opposite
-direction token (Manager dispatch), every end-user access token and any malformed or
-missing credential are refused with the same ``401`` and a Bearer challenge, so a
-caller learns nothing about why. A missing server-side configuration fails closed the
-same way and writes one redacted log record.
+Only ``Authorization: Bearer <callback token>`` is accepted. When a token is
+configured, the opposite direction token (Manager dispatch), every end-user access
+token and any malformed, repeated or missing credential are refused with the same
+``401 UNAUTHENTICATED`` and a Bearer challenge, so a caller learns nothing about why.
+An unprovisioned server-side token fails closed with ``503 DEPENDENCY_UNAVAILABLE``
+(as the dispatch endpoint does) and writes one redacted log record.
 
 This module reads no database, no request body and no clock, and it never logs a token
 or a header. It deliberately does not import the user-JWT code of ``identity``: the
@@ -17,12 +18,12 @@ from __future__ import annotations
 import hmac
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from fastapi import HTTPException, Request
 from pydantic import SecretStr
 
 _LOGGER = logging.getLogger("gpu_marketplace.internal_auth.callback_token")
-_CHALLENGE = {"WWW-Authenticate": "Bearer"}
 # A canonical token is 43 characters; anything far above that is refused unread.
 _MAX_AUTHORIZATION_LENGTH = len("Bearer ") + 128
 
@@ -42,17 +43,50 @@ def _supplied_token(values: list[str]) -> bytes | None:
     return token.encode("ascii")
 
 
-def create_callback_token_dependency(token: SecretStr | None) -> Callable[[Request], None]:
-    """Build the guard for one configured callback token (or ``None`` = fail closed)."""
+@dataclass(frozen=True, slots=True)
+class CallbackAuthFailure:
+    """A refused request, described without any part of the token or header."""
+
+    status_code: int
+    code: str
+    message: str
+    headers: dict[str, str]
+
+
+def check_callback_token(request: Request, token: SecretStr | None) -> CallbackAuthFailure | None:
+    """Return None for the configured callback Bearer token, else why it is refused.
+
+    Reads the ``Authorization`` header only, never the body. A route that renders its own
+    error envelope calls this before it touches the body.
+    """
     expected = token.get_secret_value().encode("utf-8") if token is not None else b""
+    if not expected:
+        # Redacted: the record names the condition only.
+        _LOGGER.error("callback_token_not_configured")
+        return CallbackAuthFailure(
+            503, "DEPENDENCY_UNAVAILABLE", "Service temporarily unavailable.", {}
+        )
+    supplied = _supplied_token(request.headers.getlist("authorization"))
+    if supplied is None or not hmac.compare_digest(supplied, expected):
+        return CallbackAuthFailure(
+            401,
+            "UNAUTHENTICATED",
+            "Simulator authentication is required.",
+            {"WWW-Authenticate": "Bearer"},
+        )
+    return None
+
+
+def create_callback_token_dependency(token: SecretStr | None) -> Callable[[Request], None]:
+    """Build a FastAPI guard around ``check_callback_token`` for one configured token."""
 
     def require_simulator_callback_token(request: Request) -> None:
-        if not expected:
-            # Redacted: the record names the condition only.
-            _LOGGER.error("callback_token_not_configured")
-            raise HTTPException(status_code=401, headers=_CHALLENGE)
-        supplied = _supplied_token(request.headers.getlist("authorization"))
-        if supplied is None or not hmac.compare_digest(supplied, expected):
-            raise HTTPException(status_code=401, headers=_CHALLENGE)
+        failure = check_callback_token(request, token)
+        if failure is not None:
+            raise HTTPException(
+                status_code=failure.status_code,
+                detail={"code": failure.code, "message": failure.message},
+                headers=failure.headers or None,
+            )
 
     return require_simulator_callback_token

@@ -17,6 +17,7 @@ from pydantic import SecretStr, ValidationError
 
 from gpu_marketplace.common.config import Settings
 from gpu_marketplace.internal_auth.callback_token import (
+    check_callback_token,
     create_callback_token_dependency,
 )
 from service_token_fixtures import AuthCase, new_service_token, service_token_cases
@@ -157,27 +158,49 @@ def test_duplicate_authorization_headers_are_rejected() -> None:
 
 
 @pytest.mark.parametrize("unset", [None, SecretStr("")], ids=["none", "empty"])
-def test_unset_token_fails_closed_for_every_request(unset, caplog) -> None:
+def test_unprovisioned_token_is_503_for_every_request(unset, caplog) -> None:
     app, reached = build_app(unset)
     client = TestClient(app)
     supplied = new_service_token()
     with caplog.at_level(logging.DEBUG):
         for headers in ({}, {"Authorization": f"Bearer {supplied}"}, {"Authorization": "Bearer "}):
             response = client.post("/probe", headers=headers)
-            assert response.status_code == 401
-            assert response.headers["www-authenticate"] == "Bearer"
+            assert response.status_code == 503
+            assert response.json()["detail"]["code"] == "DEPENDENCY_UNAVAILABLE"
+            assert "www-authenticate" not in response.headers
     assert reached == []
     assert supplied not in caplog.text
     assert "callback_token_not_configured" in caplog.text
 
 
-def test_unset_and_wrong_token_responses_are_indistinguishable() -> None:
-    wrong_app, _ = build_app(SecretStr(new_service_token()))
-    unset_app, _ = build_app(None)
-    headers = {"Authorization": f"Bearer {new_service_token()}"}
-    wrong = TestClient(wrong_app).post("/probe", headers=headers)
-    unset = TestClient(unset_app).post("/probe", headers=headers)
-    assert (wrong.status_code, wrong.content) == (unset.status_code, unset.content)
+def test_wrong_credential_is_401_unauthenticated_when_configured() -> None:
+    app, reached = build_app(SecretStr(new_service_token()))
+    response = TestClient(app).post(
+        "/probe", headers={"Authorization": f"Bearer {new_service_token()}"}
+    )
+    assert response.status_code == 401 and reached == []
+    assert response.json()["detail"]["code"] == "UNAUTHENTICATED"
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_check_function_reports_the_same_outcomes_without_raising() -> None:
+    token = new_service_token()
+
+    def request_with(*values: str) -> Request:
+        headers = [(b"authorization", value.encode("ascii")) for value in values]
+        return Request({"type": "http", "headers": headers})
+
+    assert check_callback_token(request_with(f"Bearer {token}"), SecretStr(token)) is None
+    for bad in (request_with(), request_with(f"Bearer {new_service_token()}")):
+        failure = check_callback_token(bad, SecretStr(token))
+        assert failure is not None
+        assert (failure.status_code, failure.code) == (401, "UNAUTHENTICATED")
+        assert failure.headers == {"WWW-Authenticate": "Bearer"}
+        assert token not in repr(failure)
+    unset = check_callback_token(request_with(f"Bearer {token}"), None)
+    assert unset is not None
+    assert (unset.status_code, unset.code, unset.headers) == (503, "DEPENDENCY_UNAVAILABLE", {})
+    assert token not in repr(unset)
 
 
 def test_logs_never_contain_token_or_header(caplog) -> None:
