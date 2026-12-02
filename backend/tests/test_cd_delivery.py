@@ -605,6 +605,11 @@ def test_application_recovery_is_reported_only_after_readiness_checks(
     previous["tested_commit_sha"] = "0" * 40
     previous["expected_alembic_head"] = "0005_phase2a_schema"
     previous["deployment_config_identity"] = current["deployment_config_identity"]
+    previous["runtime_config_identity"] = {
+        "schema_version": 1,
+        "service_hashes": {service: "sha256:" + "f" * 64
+                           for service in ("frontend", "api", "manager", "simulator", "postgres")},
+    }
     for image in previous["images"]:
         image["revision"] = "0" * 40
     policy = {
@@ -694,6 +699,7 @@ def test_application_recovery_is_reported_only_after_readiness_checks(
     )
     monkeypatch.setattr(operations, "_verify_running_image_ids", lambda *_: None)
     monkeypatch.setattr(operations, "_probe_database_sessions", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(operations, "_verify_running_configuration", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(operations, "_read_current_database_revision",
                         lambda *_args, **_kwargs: current["expected_alembic_head"])
     monkeypatch.setattr(operations, "_verify_effective_configuration", lambda *_: None)
@@ -715,6 +721,8 @@ def test_application_recovery_is_reported_only_after_readiness_checks(
     )
     assert len(snapshot_calls) == 2
     assert operations.compose_env["GPM_DEPLOY_BACKEND_IMAGE"] == previous["images"][1]["digest_reference"]
+    assert operations.expected_database_revision == current["expected_alembic_head"]
+    assert operations.current_database_revision == current["expected_alembic_head"]
 
 
 def test_rollback_fails_closed_if_postgres_container_or_volume_identity_changes(
@@ -726,6 +734,11 @@ def test_rollback_fails_closed_if_postgres_container_or_volume_identity_changes(
     previous["tested_commit_sha"] = "0" * 40
     previous["expected_alembic_head"] = "0005_phase2a_schema"
     previous["deployment_config_identity"] = current["deployment_config_identity"]
+    previous["runtime_config_identity"] = {
+        "schema_version": 1,
+        "service_hashes": {service: "sha256:" + "f" * 64
+                           for service in ("frontend", "api", "manager", "simulator", "postgres")},
+    }
     for image in previous["images"]:
         image["revision"] = "0" * 40
     operations = DockerComposeOperations(deploy_inputs)
@@ -1342,6 +1355,7 @@ def test_backup_gate_accepts_verifier_approved_pitr_recovery_point() -> None:
         "recovery_point_at": recovery_point_at.isoformat(),
         "measured_at": measured_at.isoformat(), "measured_rpo_seconds": 300,
         "wal_continuity_verified": True,
+        "wal_verification_ref": policy["backup_verification_ref"],
     }
 
     validate_policy(policy, evidence)

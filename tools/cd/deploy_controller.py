@@ -157,6 +157,17 @@ _OPERATION_BUDGET_KEYS = frozenset({
 })
 
 
+def _valid_runtime_config_identity(value: object) -> bool:
+    if not isinstance(value, dict) or value.get("schema_version") != 1:
+        return False
+    service_hashes = value.get("service_hashes")
+    return (
+        isinstance(service_hashes, dict)
+        and set(service_hashes) == _DEPLOY_SERVICES
+        and all(_HEX_DIGEST.fullmatch(str(digest)) for digest in service_hashes.values())
+    )
+
+
 def validate_operation_budgets(policy: dict) -> dict[str, float]:
     budgets = policy.get("operation_budgets_seconds") if isinstance(policy, dict) else None
     if not isinstance(budgets, dict) or set(budgets) != _OPERATION_BUDGET_KEYS:
@@ -545,6 +556,44 @@ def validate_policy(policy: dict, evidence: dict) -> None:
     if (measured_at.tzinfo is None or measured_at > measured_now or measured_at < parsed
             or measured_now - measured_at > timedelta(hours=policy["backup_cadence_hours"])):
         raise DeploymentBlocked("RPO measurement is stale or outside the verified backup interval")
+    recovery_point = evidence.get("recovery_point")
+    if not isinstance(recovery_point, dict):
+        raise DeploymentBlocked("verifier-approved recovery-point evidence is required")
+    recovery_point_id = recovery_point.get("recovery_point_id")
+    recovery_point_kind = recovery_point.get("kind")
+    if (recovery_point.get("verified") is not True
+            or not isinstance(recovery_point_id, str) or not recovery_point_id.strip()
+            or recovery_point.get("database_identity") != policy["database_identity"]
+            or recovery_point.get("backup_id") != evidence.get("backup_id")
+            or recovery_point.get("backup_sha256") != evidence.get("sha256")
+            or recovery_point.get("verification_ref") != policy["backup_verification_ref"]):
+        raise DeploymentBlocked("recovery-point evidence is not bound to the approved verifier, backup, and database")
+    try:
+        recovery_point_at = datetime.fromisoformat(str(recovery_point.get("recovery_point_at", "")))
+        recovery_measured_at = datetime.fromisoformat(str(recovery_point.get("measured_at", "")))
+    except ValueError as exc:
+        raise DeploymentBlocked("recovery-point timestamp is invalid") from exc
+    recovery_rpo = recovery_point.get("measured_rpo_seconds")
+    if (recovery_point_at.tzinfo is None or recovery_measured_at.tzinfo is None
+            or recovery_point_at > recovery_measured_at or recovery_measured_at > measured_now
+            or recovery_measured_at != measured_at
+            or isinstance(recovery_rpo, bool) or not isinstance(recovery_rpo, (int, float))
+            or not math.isfinite(recovery_rpo) or recovery_rpo != measured_rpo):
+        raise DeploymentBlocked("recovery-point measurement is invalid or differs from the approved RPO measurement")
+    if recovery_point_kind == "backup":
+        if recovery_point_at != parsed:
+            raise DeploymentBlocked("backup recovery point does not match the verified backup timestamp")
+    elif recovery_point_kind == "pitr":
+        if (parsed > recovery_point_at or recovery_point.get("wal_continuity_verified") is not True
+                or recovery_point.get("wal_verification_ref") != policy["backup_verification_ref"]):
+            raise DeploymentBlocked("PITR WAL continuity must be verified by the approved recovery-point verifier")
+    else:
+        raise DeploymentBlocked("recovery-point kind must be backup or pitr")
+    measured_recovery_rpo = math.ceil((recovery_measured_at - recovery_point_at).total_seconds())
+    if measured_recovery_rpo != measured_rpo:
+        raise DeploymentBlocked("measured RPO does not match the verifier-approved recovery-point age")
+    if measured_now - recovery_point_at > timedelta(seconds=policy["backup_rpo_seconds"]):
+        raise DeploymentBlocked("recovery point is stale at deployment time")
     try:
         restore_started_at = datetime.fromisoformat(str(restore.get("started_at", "")))
         restore_at = datetime.fromisoformat(str(restore.get("completed_at", "")))
@@ -875,6 +924,8 @@ class DockerComposeOperations:
         self.policy: dict | None = None
         self.previous: dict | None = None
         self.current_database_revision: str | None = None
+        self.expected_database_revision: str | None = None
+        self.expected_runtime_config_identity: dict | None = None
         self.database_probe_release: dict | None = None
         self.compose_env: dict[str, str] = {}
         self.operation_budgets: dict[str, float] = {}
@@ -965,6 +1016,87 @@ class DockerComposeOperations:
             )
             if result.returncode or result.stdout.strip() != self.runtime_image_ids[service]:
                 raise DeploymentBlocked("running container image identity differs from the verified release")
+
+    def _verify_running_configuration(self, services: list[dict], deadline: float | None) -> None:
+        release = self.release
+        if release is None:
+            raise DeploymentBlocked("verified release runtime identity is unavailable")
+        by_service = {item.get("Service"): item for item in services}
+        if set(by_service) != _DEPLOY_SERVICES:
+            raise DeploymentBlocked("running Compose services differ from the five-service deployment")
+        release_refs = {item["service"]: item["digest_reference"] for item in release["images"]}
+        image_refs = {
+            "frontend": release_refs["frontend"], "api": release_refs["backend"],
+            "manager": release_refs["backend"], "simulator": release_refs["simulator"],
+            "postgres": (self.postgres_identity or {}).get("configured_image"),
+        }
+        hashes: dict[str, str] = {}
+        config_fields = (
+            "Image", "Env", "Entrypoint", "Cmd", "User", "WorkingDir", "Labels",
+            "ExposedPorts", "Healthcheck", "StopSignal", "Shell", "Tty", "OpenStdin",
+        )
+        host_fields = (
+            "Binds", "PortBindings", "NetworkMode", "RestartPolicy", "ReadonlyRootfs",
+            "CapAdd", "CapDrop", "SecurityOpt", "Memory", "NanoCpus", "CpuQuota",
+            "CpuPeriod", "CpusetCpus", "PidsLimit", "LogConfig", "Privileged", "Init",
+            "Tmpfs", "DNS", "ExtraHosts", "Devices", "DeviceRequests", "Ulimits",
+            "GroupAdd", "UsernsMode",
+        )
+        mount_fields = ("Type", "Name", "Source", "Destination", "Driver", "Mode", "RW", "Propagation")
+        for service in sorted(_DEPLOY_SERVICES):
+            item = by_service[service]
+            container_id = item.get("ID") or item.get("Id")
+            if not isinstance(container_id, str) or not container_id:
+                raise DeploymentBlocked("running container configuration identity is unavailable")
+            inspected = self._run_command(
+                [self.docker, "inspect", "--format", "{{json .}}", container_id],
+                "docker", "running container configuration inspection", deadline=deadline,
+            )
+            try:
+                container = json.loads(inspected.stdout)
+                config = container["Config"]
+                host_config = container["HostConfig"]
+                mounts = container["Mounts"]
+                networks = container["NetworkSettings"]["Networks"]
+            except (json.JSONDecodeError, KeyError, TypeError) as exc:
+                raise DeploymentBlocked("running container configuration identity could not be verified") from exc
+            if (inspected.returncode or not isinstance(config, dict) or not isinstance(host_config, dict)
+                    or not isinstance(mounts, list) or not isinstance(networks, dict)):
+                raise DeploymentBlocked("running container configuration identity could not be verified")
+            labels = config.get("Labels") or {}
+            if (not isinstance(labels, dict)
+                    or labels.get("com.docker.compose.project") != self.inputs.project_name
+                    or labels.get("com.docker.compose.service") != service
+                    or config.get("Image") != image_refs.get(service)):
+                raise DeploymentBlocked("running container configuration differs from the approved release")
+            network_projection = {
+                name: {
+                    "Aliases": sorted(value.get("Aliases") or []),
+                    "Links": sorted(value.get("Links") or []),
+                }
+                for name, value in networks.items() if isinstance(name, str) and isinstance(value, dict)
+            }
+            projection = {
+                "config": {key: config.get(key) for key in config_fields},
+                "host_config": {key: host_config.get(key) for key in host_fields},
+                "mounts": sorted(
+                    ({key: mount.get(key) for key in mount_fields} for mount in mounts if isinstance(mount, dict)),
+                    key=lambda mount: str(mount.get("Destination", "")),
+                ),
+                "networks": network_projection,
+            }
+            canonical = json.dumps(projection, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            hashes[service] = "sha256:" + hashlib.sha256(canonical).hexdigest()
+        actual = {"schema_version": 1, "service_hashes": hashes}
+        expected = self.expected_runtime_config_identity
+        if expected is None:
+            self.expected_runtime_config_identity = actual
+            release["runtime_config_identity"] = actual
+            return
+        if not _valid_runtime_config_identity(expected):
+            raise DeploymentBlocked("stored runtime configuration identity is unavailable or invalid")
+        if actual != expected:
+            raise DeploymentBlocked("running container configuration drifted from the verified deployment")
 
     def _verify_volume_identity(self) -> None:
         volume_result = self._run_command([self.docker, "volume", "inspect", self.inputs.postgres_volume],
@@ -1074,7 +1206,8 @@ class DockerComposeOperations:
 
     def _probe_database_sessions(self, release: dict, target: dict[str, object],
                                  env_files: dict[str, Path],
-                                 running_services: list[dict] | None = None) -> None:
+                                 running_services: list[dict] | None = None,
+                                 deadline: float | None = None) -> None:
         backend = next(item["digest_reference"] for item in release["images"]
                        if item["service"] == "backend")
         network = f"{self.inputs.project_name}_database"
@@ -1113,7 +1246,7 @@ class DockerComposeOperations:
                            "--env-file", str(env_file), backend, "python", "-c", probe_code,
                            str(target["host"]), str(target["port"])]
             result = self._run_command(command, "docker", f"{service} database identity probe",
-                                       cwd=self.inputs.compose_root)
+                                       cwd=self.inputs.compose_root, deadline=deadline)
             if result.returncode:
                 raise DeploymentBlocked("API, Manager, and Migration could not verify database connectivity")
             try:
@@ -1184,6 +1317,8 @@ class DockerComposeOperations:
         self.release = release
         self.database_probe_release = release
         self.previous = previous
+        self.expected_database_revision = release.get("expected_alembic_head")
+        self.expected_runtime_config_identity = None
         if not self.inputs.compose_root.is_dir():
             raise DeploymentBlocked("deployment repository root is unavailable")
         policy = _read_protected_json(self.inputs.deployment_policy_file)
@@ -1325,6 +1460,10 @@ class DockerComposeOperations:
         release["deployment_config_identity"] = _deployment_config_identity(
             self.inputs.compose_root, policy, config, self.compose_env,
         )
+        if (previous is not None
+                and previous.get("tested_commit_sha") == release.get("tested_commit_sha")
+                and previous.get("deployment_config_identity") == release.get("deployment_config_identity")):
+            self.expected_runtime_config_identity = previous.get("runtime_config_identity")
         self.current_database_revision = self._read_current_database_revision(release)
         validate_migration_compatibility(policy, self.current_database_revision, release, previous)
 
@@ -1430,9 +1569,11 @@ class DockerComposeOperations:
             {"API": self.inputs.api_env_file, "Manager": self.inputs.manager_env_file,
              "Migration": self.inputs.migration_env_file},
             running_services=services,
+            deadline=deadline,
         )
+        self._verify_running_configuration(services, deadline)
         database_revision = self._read_current_database_revision(probe_release, deadline=deadline)
-        expected_database_revision = self.current_database_revision or release["expected_alembic_head"]
+        expected_database_revision = self.expected_database_revision or release["expected_alembic_head"]
         if database_revision != expected_database_revision:
             raise DeploymentBlocked("running database revision differs from the verified deployment state")
         self.current_database_revision = database_revision
@@ -1461,6 +1602,8 @@ class DockerComposeOperations:
         if (self.release is None or release.get("tested_commit_sha") != self.release.get("tested_commit_sha")
                 or release.get("deployment_config_identity") != self.release.get("deployment_config_identity")):
             raise DeploymentBlocked("stored release does not match the verified deployment configuration")
+        if not _valid_runtime_config_identity(self.expected_runtime_config_identity):
+            raise DeploymentBlocked("stored release has no verified runtime configuration identity")
         self._wait_for_runtime_state(check_ingress=False)
 
     def _verify_public_ingress(self, deadline: float) -> None:
@@ -1501,8 +1644,15 @@ class DockerComposeOperations:
             raise DeploymentBlocked("rollback requires an approved target release and policy")
         if self.current_database_revision != self.release["expected_alembic_head"]:
             raise DeploymentBlocked("rollback database schema has not been verified against its compatibility decision")
+        target_database_revision = self.release["expected_alembic_head"]
+        if self.expected_database_revision not in (None, target_database_revision):
+            raise DeploymentBlocked("rollback target schema differs from the verified migration target")
+        self.expected_database_revision = target_database_revision
         _validate_rollback_compatibility(self.policy, previous, self.release,
                                          self.current_database_revision)
+        self.expected_runtime_config_identity = previous.get("runtime_config_identity")
+        if not _valid_runtime_config_identity(self.expected_runtime_config_identity):
+            raise DeploymentBlocked("previous release has no verified runtime configuration identity")
         previous_images = _validated_release_image_references(previous)
         before_postgres = self._snapshot_postgres_identity()
         if self.postgres_identity is None or before_postgres != self.postgres_identity:

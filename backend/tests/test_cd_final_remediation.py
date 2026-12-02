@@ -256,6 +256,54 @@ def test_runtime_readiness_verifies_images_database_revision_and_config_identity
         operations._verify_runtime_state(deadline=readiness_deadline, check_ingress=False)
 
 
+def test_first_verified_readiness_persists_only_hashed_running_configuration_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inputs = _deployment_inputs(tmp_path)
+    operations = DockerComposeOperations(inputs)
+    images = [
+        {"service": "frontend", "digest_reference": "frontend@sha256:" + "a" * 64},
+        {"service": "backend", "digest_reference": "backend@sha256:" + "b" * 64},
+        {"service": "simulator", "digest_reference": "simulator@sha256:" + "c" * 64},
+    ]
+    release = {"images": images}
+    operations.release = release
+    operations.postgres_identity = {"configured_image": "postgres@sha256:" + "d" * 64}
+    operations.operation_budgets = {"docker": 20}
+    services = [
+        {"Service": name, "State": "running", "Health": "healthy", "ID": f"container-{name}"}
+        for name in ("frontend", "api", "manager", "simulator", "postgres")
+    ]
+    image_refs = {
+        "frontend": images[0]["digest_reference"], "api": images[1]["digest_reference"],
+        "manager": images[1]["digest_reference"], "simulator": images[2]["digest_reference"],
+        "postgres": operations.postgres_identity["configured_image"],
+    }
+
+    def inspect_container(command: list[str], *_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        service = command[-1].removeprefix("container-")
+        inspected = {
+            "Config": {
+                "Image": image_refs[service], "Env": ["MODE=production", "TOKEN=synthetic-secret"],
+                "Labels": {
+                    "com.docker.compose.project": inputs.project_name,
+                    "com.docker.compose.service": service,
+                },
+            },
+            "HostConfig": {}, "Mounts": [], "NetworkSettings": {"Networks": {}},
+        }
+        return subprocess.CompletedProcess(command, 0, json.dumps(inspected), "")
+
+    monkeypatch.setattr(operations, "_run_command", inspect_container)
+    operations._verify_running_configuration(services, deadline=9999999999)
+
+    identity = release["runtime_config_identity"]
+    assert identity["schema_version"] == 1
+    assert set(identity["service_hashes"]) == {item["Service"] for item in services}
+    assert all(value.startswith("sha256:") for value in identity["service_hashes"].values())
+    assert "synthetic-secret" not in json.dumps(identity)
+
+
 def test_runtime_readiness_rejects_drift_in_actual_running_container_configuration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
