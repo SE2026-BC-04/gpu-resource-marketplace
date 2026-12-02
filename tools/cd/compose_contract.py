@@ -51,7 +51,7 @@ def validate_deployment_env_file_scope(path: Path) -> None:
     for service, variable in _SCOPED_ENV_FILES.items():
         service_config = services.get(service)
         if not isinstance(service_config, dict):
-            raise ValueError(f"{service} service configuration is missing")
+            raise TypeError(f"{service} service configuration is missing")
         env_files = service_config.get("env_file")
         expected_prefix = f"${{{variable}:?"
         if (not isinstance(env_files, list) or len(env_files) != 1
