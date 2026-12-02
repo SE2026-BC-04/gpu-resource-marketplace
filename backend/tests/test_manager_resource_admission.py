@@ -61,8 +61,10 @@ async def _close(
 ) -> None:
     admission.close_admission()
     await admission.drain()
-    for executor in executors:
-        await executor.shutdown()
+    owned = tuple(dict.fromkeys((*admission.executors, *executors)))
+    for executor in owned:
+        if executor.snapshot().lifecycle is not ExecutorLifecycle.CLOSED:
+            await executor.shutdown()
 
 
 def _admission(
@@ -70,12 +72,13 @@ def _admission(
     general_executor: BoundedExecutor,
     deadline_executor: BoundedExecutor,
 ) -> ManagerResourceAdmission:
+    candidate_executor = BoundedExecutor(max_workers=1, max_pending=0)
     return ManagerResourceAdmission(
         budget,
         lane_executors={
             ManagerResourceLane.SCHEDULER: general_executor,
             ManagerResourceLane.OUTBOX: general_executor,
-            ManagerResourceLane.FINALIZATION_CANDIDATE: general_executor,
+            ManagerResourceLane.FINALIZATION_CANDIDATE: candidate_executor,
             ManagerResourceLane.FINALIZATION_DEADLINE: deadline_executor,
         },
     )

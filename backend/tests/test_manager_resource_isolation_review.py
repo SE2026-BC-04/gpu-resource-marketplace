@@ -41,10 +41,16 @@ def _budget(
     *,
     executor_slots: int,
     deadline_slots: int = 1,
+    scheduler_slots: int = 1,
+    outbox_slots: int = 1,
 ) -> ManagerResourceBudget:
     reservations = {
-        ManagerResourceLane.SCHEDULER: _unit(),
-        ManagerResourceLane.OUTBOX: _unit(),
+        ManagerResourceLane.SCHEDULER: ManagerResourceVector(
+            scheduler_slots, scheduler_slots, scheduler_slots
+        ),
+        ManagerResourceLane.OUTBOX: ManagerResourceVector(
+            outbox_slots, outbox_slots, outbox_slots
+        ),
         ManagerResourceLane.FINALIZATION_CANDIDATE: ManagerResourceVector(2, 2, 2),
         ManagerResourceLane.FINALIZATION_DEADLINE: ManagerResourceVector(
             deadline_slots, deadline_slots, deadline_slots
@@ -59,13 +65,35 @@ def _budget(
 def _lane_executors(
     general: BoundedExecutor,
     deadline: BoundedExecutor,
+    candidate: BoundedExecutor | None = None,
 ) -> dict[ManagerResourceLane, BoundedExecutor]:
+    if candidate is None:
+        candidate = getattr(general, "_review_candidate_executor", None)
+    if candidate is None:
+        candidate = BoundedExecutor(max_workers=2, max_pending=0)
+        setattr(general, "_review_candidate_executor", candidate)
     return {
         ManagerResourceLane.SCHEDULER: general,
         ManagerResourceLane.OUTBOX: general,
-        ManagerResourceLane.FINALIZATION_CANDIDATE: general,
+        ManagerResourceLane.FINALIZATION_CANDIDATE: candidate,
         ManagerResourceLane.FINALIZATION_DEADLINE: deadline,
     }
+
+
+async def _shutdown_executors(
+    general: BoundedExecutor, deadline: BoundedExecutor
+) -> None:
+    candidate = getattr(general, "_review_candidate_executor", None)
+    executors = tuple(
+        dict.fromkeys(
+            executor
+            for executor in (general, candidate, deadline)
+            if executor is not None
+        )
+    )
+    for executor in executors:
+        if executor.snapshot().lifecycle is not ExecutorLifecycle.CLOSED:
+            await executor.shutdown()
 
 
 async def _wait_for_thread_event(event: threading.Event) -> None:
@@ -76,14 +104,15 @@ def test_deadline_worker_starts_while_candidate_and_general_queue_are_blocked() 
     async def scenario() -> None:
         general = BoundedExecutor(max_workers=2, max_pending=2)
         deadline = BoundedExecutor(max_workers=1, max_pending=0)
+        lane_executors = _lane_executors(general, deadline)
         admission = ManagerResourceAdmission(
-            _budget(executor_slots=5),
-            lane_executors=_lane_executors(general, deadline),
+            _budget(executor_slots=7, scheduler_slots=2, outbox_slots=2),
+            lane_executors=lane_executors,
         )
         candidate_started = [threading.Event(), threading.Event()]
         candidate_release = threading.Event()
-        scheduler_started = threading.Event()
-        outbox_started = threading.Event()
+        scheduler_started = [threading.Event(), threading.Event()]
+        outbox_started = [threading.Event(), threading.Event()]
         general_release = threading.Event()
         deadline_started = threading.Event()
         session_cleanup_finished = threading.Event()
@@ -120,27 +149,32 @@ def test_deadline_worker_starts_while_candidate_and_general_queue_are_blocked() 
                 )
             for started in candidate_started:
                 await _wait_for_thread_event(started)
+            assert lane_executors[
+                ManagerResourceLane.FINALIZATION_CANDIDATE
+            ].snapshot().active == 2
 
-            handles.append(
-                admission.submit(
-                    ManagerResourceLane.SCHEDULER,
-                    _unit(),
-                    blocked,
-                    scheduler_started,
-                    general_release,
-                    on_outcome=on_outcome,
+            for started in scheduler_started:
+                handles.append(
+                    admission.submit(
+                        ManagerResourceLane.SCHEDULER,
+                        _unit(),
+                        blocked,
+                        started,
+                        general_release,
+                        on_outcome=on_outcome,
+                    )
                 )
-            )
-            handles.append(
-                admission.submit(
-                    ManagerResourceLane.OUTBOX,
-                    _unit(),
-                    blocked,
-                    outbox_started,
-                    general_release,
-                    on_outcome=on_outcome,
+            for started in outbox_started:
+                handles.append(
+                    admission.submit(
+                        ManagerResourceLane.OUTBOX,
+                        _unit(),
+                        blocked,
+                        started,
+                        general_release,
+                        on_outcome=on_outcome,
+                    )
                 )
-            )
 
             assert (general.snapshot().active, general.snapshot().pending) == (2, 2)
             handles.append(
@@ -156,7 +190,7 @@ def test_deadline_worker_starts_while_candidate_and_general_queue_are_blocked() 
             # All three stages are visible independently: the provider's ledger
             # accepts it, its lane-owned executor accepts it, and the real
             # deadline worker starts and completes while candidates stay live.
-            assert admission.snapshot().accepted_operations == 5
+            assert admission.snapshot().accepted_operations == 7
             assert deadline.snapshot().accepted == 1
             assert (general.snapshot().active, general.snapshot().pending) == (2, 2)
             await _wait_for_thread_event(deadline_started)
@@ -167,14 +201,11 @@ def test_deadline_worker_starts_while_candidate_and_general_queue_are_blocked() 
             assert general.snapshot().pending == 2
 
             candidate_release.set()
-            await _wait_for_thread_event(scheduler_started)
-            await _wait_for_thread_event(outbox_started)
+            await _wait_for_thread_event(scheduler_started[0])
+            await _wait_for_thread_event(outbox_started[0])
             general_release.set()
             assert await asyncio.gather(*(handle.wait() for handle in handles)) == [
-                "finished",
-                "finished",
-                "finished",
-                "finished",
+                *(["finished"] * 6),
                 "deadline-progressed",
             ]
         finally:
@@ -184,8 +215,7 @@ def test_deadline_worker_starts_while_candidate_and_general_queue_are_blocked() 
                 await asyncio.gather(*(handle.wait() for handle in handles), return_exceptions=True)
             admission.close_admission()
             await admission.drain()
-            await general.shutdown()
-            await deadline.shutdown()
+            await _shutdown_executors(general, deadline)
 
     asyncio.run(scenario())
 
@@ -195,15 +225,36 @@ def test_capacity_budget_must_fit_unique_mapped_executor_instances() -> None:
         general = BoundedExecutor(max_workers=2, max_pending=2)
         deadline = BoundedExecutor(max_workers=1, max_pending=0)
         try:
-            assert general.snapshot().capacity + deadline.snapshot().capacity == 5
+            lane_executors = _lane_executors(general, deadline)
+            assert sum(executor.capacity for executor in set(lane_executors.values())) == 7
             with pytest.raises(ValueError, match="executor|capacity"):
                 ManagerResourceAdmission(
-                    _budget(executor_slots=6),
-                    lane_executors=_lane_executors(general, deadline),
+                    _budget(executor_slots=8),
+                    lane_executors=lane_executors,
                 )
         finally:
-            await general.shutdown()
-            await deadline.shutdown()
+            await _shutdown_executors(general, deadline)
+
+    asyncio.run(scenario())
+
+
+def test_candidate_lane_requires_its_own_worker_executor() -> None:
+    async def scenario() -> None:
+        general = BoundedExecutor(max_workers=4, max_pending=0)
+        deadline = BoundedExecutor(max_workers=1, max_pending=0)
+        try:
+            with pytest.raises(ValueError, match="candidate lane requires a distinct"):
+                ManagerResourceAdmission(
+                    _budget(executor_slots=5),
+                    lane_executors={
+                        ManagerResourceLane.SCHEDULER: general,
+                        ManagerResourceLane.OUTBOX: general,
+                        ManagerResourceLane.FINALIZATION_CANDIDATE: general,
+                        ManagerResourceLane.FINALIZATION_DEADLINE: deadline,
+                    },
+                )
+        finally:
+            await _shutdown_executors(general, deadline)
 
     asyncio.run(scenario())
 
@@ -211,17 +262,19 @@ def test_capacity_budget_must_fit_unique_mapped_executor_instances() -> None:
 def test_lane_reservation_must_fit_mapped_worker_capacity() -> None:
     async def scenario() -> None:
         # The general pool can hold four admitted submissions, but only one
-        # worker. The candidate reservation needs two actual workers.
+        # candidate worker is injected, but the candidate lane reserves two.
         general = BoundedExecutor(max_workers=1, max_pending=3)
+        candidate = BoundedExecutor(max_workers=1, max_pending=4)
         deadline = BoundedExecutor(max_workers=1, max_pending=0)
         try:
             with pytest.raises(ValueError, match="worker capacity"):
                 ManagerResourceAdmission(
                     _budget(executor_slots=5),
-                    lane_executors=_lane_executors(general, deadline),
+                    lane_executors=_lane_executors(general, deadline, candidate),
                 )
         finally:
             await general.shutdown()
+            await candidate.shutdown()
             await deadline.shutdown()
 
     asyncio.run(scenario())
@@ -245,8 +298,7 @@ def test_logical_executor_budget_may_be_stricter_than_physical_capacity() -> Non
         finally:
             admission.close_admission()
             await admission.drain()
-            await general.shutdown()
-            await deadline.shutdown()
+            await _shutdown_executors(general, deadline)
 
     asyncio.run(scenario())
 
@@ -291,8 +343,7 @@ def test_owned_executors_reject_direct_submit_and_second_admission_owner() -> No
             release.set()
             admission.close_admission()
             await admission.drain()
-            await general.shutdown()
-            await deadline.shutdown()
+            await _shutdown_executors(general, deadline)
 
     asyncio.run(scenario())
 
@@ -335,8 +386,7 @@ def test_outbox_adapter_uses_managed_lane_and_never_falls_back_to_raw_submit() -
         finally:
             admission.close_admission()
             await admission.drain()
-            await general.shutdown()
-            await deadline.shutdown()
+            await _shutdown_executors(general, deadline)
 
     asyncio.run(scenario())
 
@@ -440,8 +490,7 @@ def test_cancelled_waiters_keep_typed_outcomes_owned_until_delivery_drains() -> 
             release_workers.set()
             admission.close_admission()
             await admission.drain()
-            await general.shutdown()
-            await deadline.shutdown()
+            await _shutdown_executors(general, deadline)
 
     asyncio.run(scenario())
 
@@ -570,6 +619,7 @@ def test_shutdown_observation_timeout_keeps_worker_and_engine_owned_until_drain(
             assert general.snapshot().in_flight == 0
             assert admission.snapshot().unresolved_operations == ()
             assert general.snapshot().lifecycle is ExecutorLifecycle.CLOSED
+            assert admission.executors[1].snapshot().lifecycle is ExecutorLifecycle.CLOSED
             assert deadline.snapshot().lifecycle is ExecutorLifecycle.CLOSED
             assert shutdown_order == ["general", "deadline"]
             assert worker_cleanup_finished.is_set()
@@ -758,10 +808,7 @@ def test_outcome_owner_drain_waits_for_late_worker_and_reconciliation_outcomes()
                 ManagerResourceAdmissionState.CLOSING,
             }:
                 await admission.drain()
-            if general.snapshot().lifecycle is not ExecutorLifecycle.CLOSED:
-                await general.shutdown()
-            if deadline.snapshot().lifecycle is not ExecutorLifecycle.CLOSED:
-                await deadline.shutdown()
+            await _shutdown_executors(general, deadline)
 
     asyncio.run(scenario())
 
@@ -899,10 +946,7 @@ def test_failed_consumer_owner_drain_keeps_admission_and_executors_owned() -> No
                 ManagerResourceAdmissionState.CLOSING,
             }:
                 await admission.drain()
-            if general.snapshot().lifecycle is not ExecutorLifecycle.CLOSED:
-                await general.shutdown()
-            if deadline.snapshot().lifecycle is not ExecutorLifecycle.CLOSED:
-                await deadline.shutdown()
+            await _shutdown_executors(general, deadline)
 
     asyncio.run(scenario())
 
@@ -962,9 +1006,6 @@ def test_delivery_error_keeps_prior_supervisor_exception_inspectable() -> None:
             }:
                 admission.close_admission()
                 await admission.drain()
-            if general.snapshot().lifecycle is not ExecutorLifecycle.CLOSED:
-                await general.shutdown()
-            if deadline.snapshot().lifecycle is not ExecutorLifecycle.CLOSED:
-                await deadline.shutdown()
+            await _shutdown_executors(general, deadline)
 
     asyncio.run(scenario())
