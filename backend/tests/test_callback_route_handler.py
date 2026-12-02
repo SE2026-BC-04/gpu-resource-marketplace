@@ -449,7 +449,8 @@ def test_unexpected_port_exception_is_503_and_only_its_type_is_logged(token, cap
     assert response.status_code == 503 and error_code(response) == "DEPENDENCY_UNAVAILABLE"
     assert MARKER not in response.text and MARKER not in caplog.text
     assert "postgres://" not in caplog.text
-    assert "RuntimeError" in caplog.text
+    assert "RuntimeError" not in caplog.text  # a fixed code, never the class name
+    assert "outcome=PORT_FAULT request_id=" in caplog.text
     assert all(record.exc_info is None for record in caplog.records)
 
 
@@ -638,3 +639,175 @@ def test_failures_never_expose_what_was_sent(token, caplog, monkeypatch, scenari
     request_id = response.headers["x-request-id"]
     if scenario not in ("unprovisioned",):
         assert request_id in caplog.text
+
+
+# ------------------------------------------- bounded reader and framing (TV1 P2C-10)
+
+
+def drive(
+    token: str,
+    chunks: list[bytes],
+    *,
+    extra_headers: tuple[tuple[str, str], ...] = (),
+    content_types: tuple[str, ...] = ("application/json",),
+    unfinished: bool = False,
+):
+    """Raw ASGI call: repeated headers, any declared length and a client that goes away."""
+    app = FastAPI()
+    port = FakePort()
+    app.include_router(
+        make_callback_router(
+            port, callback_token=SecretStr(token), max_bytes=MAX_BYTES, max_depth=MAX_DEPTH
+        )
+    )
+    reads: list[int] = []
+    sent: list[dict] = []
+
+    async def receive():
+        index = len(reads)
+        reads.append(index)
+        if index >= len(chunks):
+            return {"type": "http.disconnect"}
+        more = unfinished or index + 1 < len(chunks)
+        return {"type": "http.request", "body": chunks[index], "more_body": more}
+
+    async def send(message):
+        sent.append(message)
+
+    headers = [("authorization", f"Bearer {token}")]
+    headers += [("content-type", value) for value in content_types]
+    headers += list(extra_headers)
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": CALLBACK_PATH,
+        "raw_path": CALLBACK_PATH.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(name.encode("latin-1"), value.encode("latin-1")) for name, value in headers],
+        "client": ("127.0.0.1", 1),
+        "server": ("testserver", 80),
+    }
+    asyncio.run(app(scope, receive, send))
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    return status, json.loads(body), len(reads), port
+
+
+def assert_refused(result) -> None:
+    status, body, _, port = result
+    assert status == 422 and body["error"]["code"] == "INVALID_SIGNED_ENVELOPE"
+    assert port.calls == []
+
+
+def length(value: object) -> tuple[tuple[str, str], ...]:
+    return (("content-length", str(value)),)
+
+
+@pytest.mark.parametrize("second", ["same", "different"])
+def test_repeated_content_length_is_refused_without_reading(token, second) -> None:
+    size = len(envelope_bytes())
+    headers = length(size) + length(size if second == "same" else size + 1)
+    result = drive(token, [envelope_bytes()], extra_headers=headers)
+    assert_refused(result)
+    assert result[2] == 0
+
+
+@pytest.mark.parametrize("delta", [-1, 1, 10])
+def test_declared_length_that_is_not_the_body_length_is_refused(token, delta) -> None:
+    raw = envelope_bytes()
+    assert_refused(drive(token, [raw], extra_headers=length(len(raw) + delta)))
+
+
+@pytest.mark.parametrize("value", ["", "-1", "+5", "5 5", "0x10", "5,5", "\u00b2"])
+def test_malformed_content_length_is_refused_without_reading(token, value) -> None:
+    result = drive(token, [envelope_bytes()], extra_headers=length(value))
+    assert_refused(result)
+    assert result[2] == 0
+
+
+@pytest.mark.parametrize("zeros", [3, 5000])
+def test_exact_declared_length_with_leading_zeros_is_accepted(token, zeros) -> None:
+    raw = envelope_bytes()
+    status, _, _, port = drive(token, [raw], extra_headers=length("0" * zeros + str(len(raw))))
+    assert status == 202 and port.calls[0][0] == raw
+
+
+def test_client_that_disconnects_mid_body_is_refused_not_raised(token, caplog) -> None:
+    with caplog.at_level(logging.DEBUG):
+        assert_refused(drive(token, [envelope_bytes()], unfinished=True))
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "content_types",
+    [("application/json", "text/plain"), ("text/plain", "application/json"), ("application/json",) * 2],
+    ids=["json-first", "json-last", "same-twice"],
+)
+def test_repeated_content_type_is_refused_without_reading(token, content_types) -> None:
+    result = drive(token, [envelope_bytes()], content_types=content_types)
+    assert_refused(result)
+    assert result[2] == 0
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "",
+        "TEXT/PLAIN",
+        "text/plain; charset=utf-8",
+        "application/json2; x=y",
+        "multipart/form-data; boundary=x",
+        "application/json; CHARSET=Latin-1",
+        "application/json; charset=utf-8; charset=latin-1",
+        "application/json; charset=",
+    ],
+)
+def test_other_media_types_are_refused_without_reading(token, content_type) -> None:
+    result = drive(token, [envelope_bytes()], content_types=(content_type,))
+    assert_refused(result)
+    assert result[2] == 0
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    ["APPLICATION/JSON", 'Application/Json; Charset="UTF-8"', "application/json; profile=x"],
+)
+def test_media_type_is_case_insensitive_and_other_parameters_are_ignored(token, content_type) -> None:
+    # Pins the existing handling shared with the public Auth bodies.
+    status, _, _, port = drive(token, [envelope_bytes()], content_types=(content_type,))
+    assert status == 202 and len(port.calls) == 1
+
+
+# ------------------------------------------------- malformed port answers, fixed codes
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        pytest.param(Ineligible("late"), id="reason-is-text"),  # type: ignore[arg-type]
+        pytest.param(Ineligible(None), id="reason-is-none"),  # type: ignore[arg-type]
+        pytest.param("STORED", id="text"),
+        pytest.param(Stored, id="class-not-instance"),
+        pytest.param({"receipt_status": "STORED"}, id="mapping"),
+    ],
+)
+def test_malformed_port_answer_fails_closed(token, outcome) -> None:
+    response = post(build(FakePort(outcome), token), token, envelope_bytes())
+    assert response.status_code == 503 and error_code(response) == "DEPENDENCY_UNAVAILABLE"
+    assert "receipt_status" not in response.text
+
+
+def test_port_fault_log_names_no_exception_class(token, caplog) -> None:
+    class Zq7SecretNamedError(Exception):
+        pass
+
+    port = FakePort()
+    port.error = Zq7SecretNamedError(MARKER)
+    with caplog.at_level(logging.DEBUG):
+        response = post(build(port, token), token, envelope_bytes())
+    assert response.status_code == 503
+    assert "Zq7SecretNamedError" not in caplog.text and MARKER not in caplog.text

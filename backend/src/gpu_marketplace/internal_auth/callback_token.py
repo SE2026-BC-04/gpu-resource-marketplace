@@ -11,6 +11,16 @@ This module reads no database, no request body and no clock, and it never logs a
 or a header. It deliberately does not import the user-JWT code of ``identity``: the
 service tokens, the user token signing secret and the Worker signing keys are three
 separate secret purposes (api-contract.md section 13.3).
+
+Contract of the isolated guard. The ``token`` argument is the validated
+``Settings.simulator_callback_token`` (canonical 32-byte unpadded base64url) or None.
+The guard does not re-validate it: it compares the presented credential with that one
+value in constant time. It therefore refuses the other direction's token only when the
+two directions are provisioned with different values.
+
+ACTIVATION GATE (not provided or checked here): distinct values per service and
+direction, entropy and provisioning of those values, and verification of the composed
+runtime configuration. Separate environment variable names alone prove none of these.
 """
 
 from __future__ import annotations
