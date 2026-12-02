@@ -13,6 +13,7 @@ on:
       - backend/tests/test_manager_bounded_executor.py
       - backend/tests/test_manager_resource_admission.py
       - backend/tests/test_manager_resource_isolation_review.py
+      - backend/tests/test_manager_db_ownership.py
       - backend/tests/test_manager_supervisor.py
       - backend/tests/test_manager_outbox.py
       - simulator/tests/test_attempt_cache.py
@@ -184,6 +185,7 @@ jobs:
             backend/tests/test_manager_bounded_executor.py
             backend/tests/test_manager_resource_admission.py
             backend/tests/test_manager_resource_isolation_review.py
+            backend/tests/test_manager_db_ownership.py
             backend/tests/test_manager_supervisor.py
             backend/tests/test_manager_outbox.py
           )

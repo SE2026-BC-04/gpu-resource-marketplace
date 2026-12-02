@@ -20,6 +20,7 @@ from gpu_marketplace.manager.resource_admission import (
     ManagerResourceAdmission,
     ManagerResourceAdmissionState,
     ManagerResourceOutcomeDeliveryError,
+    ManagerResourceOwnershipError,
 )
 from gpu_marketplace.manager.supervisor import ManagerSupervisor
 
@@ -46,8 +47,9 @@ class SupervisorExecutorLifecycle:
     its runners have completed their required work. When shared resource
     admission is injected, an optional late-outcome owner drain runs while
     that admission can still accept reconciliation UoWs. Admission then closes
-    and drains before every owned executor shuts down; callers must await this
-    lifecycle before disposing the database engine. An outcome owner must
+    and drains before every owned executor shuts down. Callers must also check
+    the final typed DB-ownership and outcome-delivery barriers before disposing
+    the database engine. An outcome owner must
     await or cancel and join every child task before returning or raising; it
     must not leave detached work that can touch the engine after this lifecycle
     returns. A failing owner should raise ManagerResourceOutcomeDeliveryError
@@ -87,7 +89,11 @@ class SupervisorExecutorLifecycle:
 
     @property
     def cleanup_complete(self) -> bool:
-        """True only after no runner or accepted executor worker remains."""
+        """True after accepted workers and authoritative DB ownership end.
+
+        Outcome delivery remains a separate admission-snapshot status; this
+        property alone does not authorize engine disposal.
+        """
         return self._cleanup_complete
 
     @property
@@ -169,6 +175,18 @@ class SupervisorExecutorLifecycle:
                     self._resource_admission.wait_for_idle(),
                     "initial shared resource idle barrier",
                 )
+                await await_owned(
+                    self._resource_admission.wait_for_db_ownership_resolution(),
+                    "initial DB ownership barrier",
+                )
+                await await_owned(
+                    self._resource_admission.wait_for_outcome_delivery(),
+                    "initial outcome delivery barrier",
+                )
+                await await_owned(
+                    self._resource_admission.wait_for_registry_settlement(),
+                    "initial operation registry barrier",
+                )
 
             if self._outcome_owner_drain is not None:
                 # Reconciliation UoWs submitted by the owner may themselves
@@ -191,6 +209,18 @@ class SupervisorExecutorLifecycle:
                     await await_owned(
                         self._resource_admission.wait_for_idle(),
                         "reconciliation shared resource idle barrier",
+                    )
+                    await await_owned(
+                        self._resource_admission.wait_for_db_ownership_resolution(),
+                        "reconciliation DB ownership barrier",
+                    )
+                    await await_owned(
+                        self._resource_admission.wait_for_outcome_delivery(),
+                        "reconciliation outcome delivery barrier",
+                    )
+                    await await_owned(
+                        self._resource_admission.wait_for_registry_settlement(),
+                        "reconciliation operation registry barrier",
                     )
                     accepted_after = (
                         self._resource_admission.snapshot().accepted_operations
@@ -265,20 +295,35 @@ class SupervisorExecutorLifecycle:
                     not in {
                         ManagerResourceAdmissionState.DRAINED,
                         ManagerResourceAdmissionState.DRAINED_WITH_UNRESOLVED_OUTCOMES,
+                        ManagerResourceAdmissionState.DRAINED_WITH_UNRESOLVED_OWNERSHIP,
                     }
-                    or resource_snapshot.unresolved_operations
+                    or not resource_snapshot.worker_idle
                 ):
                     raise RuntimeError(
-                        "Lifecycle cleanup returned before shared resource ownership ended"
+                        "Lifecycle cleanup returned before accepted workers ended"
                     )
             else:
                 resource_snapshot = None
+
+            if resource_snapshot is not None and not resource_snapshot.db_ownership_complete:
+                ownership_error = ManagerResourceOwnershipError(
+                    resource_snapshot.unresolved_db_ownership
+                )
+                if primary_error is None:
+                    primary_error = ownership_error
+                    primary_traceback = ownership_error.__traceback__
+                else:
+                    setattr(primary_error, "resource_ownership_error", ownership_error)
+                    primary_error.add_note(
+                        "DB ownership remains unresolved after worker cleanup; "
+                        "inspect resource_ownership_error before any engine disposal."
+                    )
 
             if (
                 owner_drain_error is not None
                 or (
                     resource_snapshot is not None
-                    and resource_snapshot.unresolved_outcome_deliveries
+                    and not resource_snapshot.outcome_delivery_complete
                 )
             ):
                 unresolved_completions = (
@@ -337,7 +382,13 @@ class SupervisorExecutorLifecycle:
                         "Late outcome delivery also failed after worker cleanup; "
                         "inspect outcome_delivery_error for unresolved identities."
                     )
-            self._cleanup_complete = True
+            self._cleanup_complete = (
+                resource_snapshot is None
+                or (
+                    resource_snapshot.worker_idle
+                    and resource_snapshot.db_ownership_complete
+                )
+            )
         except BaseException as cleanup_error:
             if primary_error is None:
                 primary_error = cleanup_error
