@@ -279,7 +279,6 @@ def test_lifecycle_waits_for_late_completion_owner_before_closing_pools() -> Non
         worker_started = threading.Event()
         release_worker = threading.Event()
         owner_drain_calls = 0
-        engine_disposed = False
         cleanup_task: asyncio.Task[None] | None = None
 
         def observe(completion: ManagerResourceCompletion) -> None:
@@ -337,11 +336,9 @@ def test_lifecycle_waits_for_late_completion_owner_before_closing_pools() -> Non
                 executor.snapshot().lifecycle is ExecutorLifecycle.ACCEPTING
                 for executor in executors.values()
             )
-            assert not engine_disposed
 
             release_worker.set()
             await asyncio.wait_for(cleanup_task, timeout=1)
-            engine_disposed = True
             assert lifecycle.cleanup_complete
             assert owner_drain_calls >= 1
             assert len(drained) == 1
@@ -354,7 +351,6 @@ def test_lifecycle_waits_for_late_completion_owner_before_closing_pools() -> Non
                 executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED
                 for executor in executors.values()
             )
-            assert engine_disposed
         finally:
             release_worker.set()
             if cleanup_task is not None and not cleanup_task.done():

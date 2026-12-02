@@ -141,14 +141,17 @@ class FinalizationResourceAdapter:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> FinalizationResourceObservation:
-        asyncio.get_running_loop()
+        loop = asyncio.get_running_loop()
         completion_accepted = asyncio.Event()
 
         def enqueue_completion(completion: ManagerResourceCompletion) -> Any:
             delivery = self._on_completion(completion)
             if inspect.isawaitable(delivery):
                 return delivery
-            completion_accepted.set()
+            # The provider invokes this callback from the worker thread. Wake
+            # the observing coroutine through the owning loop's thread-safe
+            # scheduling API.
+            loop.call_soon_threadsafe(completion_accepted.set)
             return None
 
         try:
