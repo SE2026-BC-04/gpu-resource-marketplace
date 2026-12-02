@@ -15,8 +15,8 @@ verifier port. The finalizer must re-read and validate the stored original
 evidence under Listing -> Job -> Allocation -> Inbox -> Contribution ->
 Aggregate locks before any durable effect, with no Worker advisory lock. A
 typed verified or definitively rejected verdict is passed through unchanged;
-only an explicitly classified transient evidence/verifier dependency failure
-is contained locally, leaving the Inbox PENDING and allowing the deadline port
+typed verification faults and explicitly classified transient dependency failures
+are contained locally, leaving the Inbox PENDING and allowing the deadline port
 to inspect durable state. Unexpected errors and cancellation propagate. A
 rejection can mark only its matching Inbox item REJECTED; it cannot itself
 terminalize the Job, release a GPU, or change reputation.
@@ -47,6 +47,7 @@ import asyncio
 import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Generic, TypeVar
+from gpu_marketplace.result_verification.verifier_v1 import SignedV1VerificationFault
 
 
 INBOX_POLL_INTERVAL_SECONDS = 2.0
@@ -84,8 +85,8 @@ class InboxFinalizationCoordinator(
     All port outcomes are opaque and passed through unchanged. A normally
     completed cycle always invokes the deadline port, whether or not it found a
     candidate. An exception from verification/evidence loading is contained
-    only when the injected classifier explicitly marks it transient; the
-    reporter receives a fixed redacted code, never the exception. Other
+    for TV3's typed verifier faults or when the injected classifier marks it
+    transient; the reporter receives a fixed category, never the exception. Other
     exceptions, cancellation, and unknown COMMIT outcomes propagate. No
     operation is blindly retried or locally authorized as SYSTEM_FAULT.
     """
@@ -141,9 +142,14 @@ class InboxFinalizationCoordinator(
             candidate_processed = candidate is not None
             finalization_outcome: FinalizationOutcomeT | None = None
             if candidate is not None:
+                verification_fault = False
                 try:
                     evidence = await self._load_evidence(candidate)
-                    verdict = await self._verify(evidence)
+                    try:
+                        verdict = await self._verify(evidence)
+                    except SignedV1VerificationFault as fault:
+                        self._report_transient_dependency_failure(candidate, fault.category)
+                        verification_fault = True
                 except Exception as error:
                     if not self._is_transient_dependency_failure(error):
                         raise
@@ -155,6 +161,13 @@ class InboxFinalizationCoordinator(
                         _TRANSIENT_VERIFICATION_DIAGNOSTIC,
                     )
                 else:
+                    if verification_fault:
+                        deadline_outcome = await self._evaluate_deadlines()
+                        return FinalizationCycleObservation(
+                            candidate_processed=True,
+                            finalization_outcome=None,
+                            deadline_outcome=deadline_outcome,
+                        )
                     finalization_outcome = await self._finalize(
                         candidate,
                         evidence,
