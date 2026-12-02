@@ -1,28 +1,42 @@
 """Immutable trusted snapshot contract for V-OUT context and key reads (TV3-P2C-12).
 
-PROPOSED_FOR_ACK: no type, Protocol or method name below is frozen. The documents name
-the layer "trusted key-read adapter" (Phase 2C section 7.2.1) and give no Python
-interface (P2B_UOW_INTERFACES B-IF-07 / B-IF-08), so every Python name here is
-**pending TV2**.
+Status: TV1_ARCHITECTURE_ACCEPTED (DEC-P2C-TRUSTED-READ-01); PROVIDER_CONFORMANCE_PENDING
+(TV2). TV1 accepted the frozen ``InboxCandidateSnapshotV1``, ``TrustedContextSnapshotV1``,
+``VerificationSnapshotV1`` and the synchronous
+``read_verification_snapshot(inbox_id: UUID) -> VerificationSnapshotV1``. TV3 owns these
+consumer types; TV2 owns the provider and the shared unit of work. That acceptance is not
+a TV2 attestation: no provider exists or has been shown to conform.
 
-Boundary (Phase 2C section 7.2.1): TV2's adapter reads, in one short read-only
-transaction, the committed Inbox row, the trusted context and the key row the signed
-payload names (active or retired, section 6.6.3). It commits or rolls back and closes
-its Session **before** the snapshot leaves it, and only then is the verifier called.
 This module is pure: no database, Session, HTTP, clock, file or logging, and it
 writes nothing.
 
-Obligations of the adapter:
+Provider contract (TV2; not demonstrated here):
 
+- Configured with the approved parser limits, equal to the ``max_bytes`` / ``max_depth``
+  the consumer verifies with, both passed explicitly. No default and no invented value
+  for a ``PENDING_PARAMS`` limit. This module cannot check that the two sides agree.
+- One short read-only unit of work gives a coherent view of the Inbox row, the context
+  and the key row. Several statements under ``READ COMMITTED`` are not by themselves one
+  snapshot: use a coherent query or an owner-reviewed consistency strategy, and fail
+  closed on drift. The key is selected from the retained evidence.
+- No lock, no network call, and no ORM object, cursor, Session or lazy value crossing
+  the boundary. Transaction and Session cleanup completes before the verifier runs.
 - The signed ``key_id`` is not a column of ``result_inbox``; obtain it with
   ``verifier_v1.read_signed_key_id_v1`` and let its ``SignedV1VerificationFault``
   propagate unchanged.
-- Look the key up by ``key_id`` (its primary key), **not** filtered by Worker, so that
-  a row of another Worker is answered ``KEY_WORKER_MISMATCH`` by the verifier.
-- ``KEY_ABSENT`` only for a definitive "no row" answer. A database error, timeout,
-  permission error, unreadable row, or an Inbox row or context that cannot be read
-  raises ``TrustedReadUnavailableV1``; the row stays ``PENDING`` (section 7.9 R1).
-- Hand over plain values only: no ORM object, cursor, Session or lazy handle.
+- Look the key up by ``key_id`` (its primary key), **not** filtered by Worker. Only a
+  definitive "no row" answer is ``KEY_ABSENT`` (verdict ``UNKNOWN_KEY``); a row of
+  another Worker is handed over and answered ``KEY_WORKER_MISMATCH`` by the verifier.
+- A candidate that is missing, unreadable or no longer ``PENDING`` gives no snapshot:
+  raise ``TrustedReadUnavailableV1``. It is not a rejection. An already settled row is a
+  stale, non-actionable candidate: the caller refreshes the authoritative state, writes
+  nothing and does not retry blindly. A distinct stale/no-op outcome needed by the
+  runtime requires a scoped interface change before wiring.
+- A dependency failure of the shared unit of work (``DependencyUnavailable``), a timeout,
+  a permission error or an unreadable row is mapped explicitly to
+  ``TrustedReadUnavailableV1``, raised ``from None``. No second transaction framework or
+  error taxonomy.
+- Verifier faults and evidence mismatches stay faults, never verdicts.
 
 The snapshot may be stale when it is used. TV2's under-lock recheck is authoritative
 (B-IF-07); nothing here replaces it.
@@ -125,12 +139,13 @@ class VerificationSnapshotV1:
 
 
 class TrustedVerificationReadPortV1(Protocol):
-    """TV2's trusted read adapter (PROPOSED_FOR_ACK; names pending TV2)."""
+    """TV2's trusted read provider (status and obligations: module docstring)."""
 
     def read_verification_snapshot(self, inbox_id: UUID) -> VerificationSnapshotV1:
         """Return the snapshot, with every transaction and Session already closed.
 
-        Raises ``TrustedReadUnavailableV1`` when the rows cannot be read, or the
+        Raises ``TrustedReadUnavailableV1`` when the candidate is missing, unreadable or
+        no longer ``PENDING``, or when any trusted row cannot be read; or the
         ``SignedV1VerificationFault`` of ``read_signed_key_id_v1``.
         """
         ...
@@ -171,15 +186,16 @@ def read_and_verify_v1(
 ) -> VerifiedV1Receipt | RejectedV1Receipt:
     """Read one snapshot through the port, then verify it. Writes nothing.
 
-    Any failure of the read other than a verifier fault becomes
-    ``TrustedReadUnavailableV1`` and the verifier is not called.
+    Any failure of the read other than a verifier fault becomes a fresh
+    ``TrustedReadUnavailableV1`` without a cause, and the verifier is not called.
     """
     _require_type(inbox_id, UUID, "inbox_id")
     try:
         snapshot = port.read_verification_snapshot(inbox_id)
-    except (SignedV1VerificationFault, TrustedReadUnavailableV1):
+    except SignedV1VerificationFault:
         raise
     except Exception:
+        # Includes TrustedReadUnavailableV1: re-raised fresh so no provider cause leaks.
         raise TrustedReadUnavailableV1() from None
     _require_type(snapshot, VerificationSnapshotV1, "snapshot")
     if snapshot.inbox.inbox_id != inbox_id:

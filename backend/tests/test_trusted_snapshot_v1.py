@@ -9,9 +9,11 @@ from __future__ import annotations
 import base64
 import dataclasses
 import hashlib
+import inspect
 import json
 import subprocess
 import sys
+import traceback
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -38,6 +40,7 @@ from gpu_marketplace.result_verification.verifier_v1 import (
     TrustedKeyError,
     TrustedWorkerKeyV1,
     VerifiedV1Receipt,
+    VerifierInternalError,
     read_signed_key_id_v1,
 )
 from gpu_marketplace.result_verification.wire_v1 import (
@@ -310,6 +313,97 @@ def test_limits_are_required_and_checked_by_the_verifier(limits) -> None:
 def test_verify_snapshot_refuses_anything_but_a_snapshot() -> None:
     with pytest.raises(TypeError):
         verify_snapshot_v1(object(), **LIMITS)  # type: ignore[arg-type]
+
+
+# --- DEC-P2C-TRUSTED-READ-01 --------------------------------------------------------
+
+
+def test_candidate_that_is_no_longer_pending_is_unavailable_and_never_rejected(verifier_calls) -> None:
+    """A settled row is stale/non-actionable: the provider returns no snapshot and raises."""
+    port = PortDouble(error=TrustedReadUnavailableV1())
+    with pytest.raises(TrustedReadUnavailableV1):
+        run(port)
+    assert port.reads == [INBOX_ID]  # no blind retry
+    assert verifier_calls == [] and port.writes == []
+
+
+class DependencyUnavailableDouble(Exception):
+    """Shaped like the shared UoW failure of #113, which is not on this branch."""
+
+    def __init__(self) -> None:
+        super().__init__("database dependency unavailable")
+        self.sqlstate = "55P03"
+        self.constraint = "secret-marker"
+
+
+def chained(error: BaseException, cause: BaseException) -> BaseException:
+    error.__cause__ = cause
+    return error
+
+
+SENSITIVE = f"secret-marker {INBOX_ID} {JOB_ID} envelope-bytes"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        DependencyUnavailableDouble(),
+        RuntimeError(SENSITIVE),
+        chained(TrustedReadUnavailableV1(), RuntimeError(SENSITIVE)),
+    ],
+    ids=["shared-uow-dependency", "unexpected", "typed-with-cause"],
+)
+def test_unavailable_error_is_sanitized(error, verifier_calls) -> None:
+    with pytest.raises(TrustedReadUnavailableV1) as caught:
+        run(PortDouble(error=error))
+    raised = caught.value
+    assert type(raised) is TrustedReadUnavailableV1
+    assert raised.args == ("TRUSTED_READ_UNAVAILABLE",)
+    assert raised.__cause__ is None and raised.__suppress_context__ is True
+    rendered = str(raised) + repr(raised) + "".join(traceback.format_exception(raised))
+    # The traceback quotes this file's source lines, so look for the values, not their names.
+    for leaked in ("secret-marker " + str(INBOX_ID), str(JOB_ID), "55P03"):
+        assert leaked not in rendered
+    assert verifier_calls == []
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [EvidenceIntegrityError("X"), ParserDriftError("X"), TrustedKeyError("X"), VerifierInternalError("X")],
+    ids=["integrity", "parser-drift", "trusted-key", "internal"],
+)
+def test_every_verifier_fault_from_the_read_stays_a_fault_without_a_verdict(fault, verifier_calls) -> None:
+    port = PortDouble(error=fault)
+    with pytest.raises(type(fault)) as caught:
+        run(port)
+    assert caught.value is fault
+    assert verifier_calls == [] and port.writes == []
+
+
+@pytest.mark.parametrize(
+    "function",
+    [read_and_verify_v1, verify_snapshot_v1, read_signed_key_id_v1],
+    ids=["read-and-verify", "verify-snapshot", "provider-key-id-read"],
+)
+def test_parser_limits_have_no_default_anywhere_in_the_api(function) -> None:
+    parameters = inspect.signature(function).parameters
+    for name in ("max_bytes", "max_depth"):
+        assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+        assert parameters[name].default is inspect.Parameter.empty
+
+
+def test_consumer_passes_its_explicit_limits_to_the_verifier_unchanged(verifier_calls) -> None:
+    limits = {"max_bytes": PROPOSED_MAX_ENVELOPE_BYTES - 1, "max_depth": PROPOSED_MAX_NESTING_DEPTH + 1}
+    read_and_verify_v1(PortDouble(snapshot()), INBOX_ID, **limits)
+    passed = verifier_calls[0][1]
+    assert (passed["max_bytes"], passed["max_depth"]) == (limits["max_bytes"], limits["max_depth"])
+
+
+def test_envelope_that_does_not_parse_under_the_limits_is_a_fault_not_a_verdict() -> None:
+    port = PortDouble(snapshot())
+    with pytest.raises(ParserDriftError):
+        read_and_verify_v1(port, INBOX_ID, max_bytes=8, max_depth=PROPOSED_MAX_NESTING_DEPTH)
+    assert port.writes == []
 
 
 # --- immutability and retained bytes ------------------------------------------------
