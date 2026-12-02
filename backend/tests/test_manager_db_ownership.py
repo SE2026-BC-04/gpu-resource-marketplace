@@ -114,6 +114,46 @@ def test_missing_cleanup_report_retains_db_after_worker_completion():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("proof_source", ["callable_return", "exception_attribute"])
+def test_untrusted_return_or_exception_attribute_is_not_cleanup_evidence(proof_source):
+    async def run():
+        admission, executors = _admission()
+        outcome_deliveries = []
+        claimed_exception = RuntimeError("translation claims a clean cleanup")
+        claimed_exception.cleanup_report = CLEAN
+
+        def operation(report_cleanup):
+            if proof_source == "callable_return":
+                return CLEAN
+            raise claimed_exception
+
+        try:
+            handle = admission.submit_db(
+                ManagerResourceLane.SCHEDULER,
+                VECTOR,
+                operation,
+                on_outcome=outcome_deliveries.append,
+            )
+            if proof_source == "callable_return":
+                assert await handle.wait() is CLEAN
+            else:
+                with pytest.raises(RuntimeError) as raised:
+                    await handle.wait()
+                assert raised.value is claimed_exception
+
+            snapshot = await admission.wait_for_workers_idle()
+            assert not snapshot.db_ownership_complete
+            assert snapshot.db_admissions_closed
+            assert snapshot.unresolved_db_ownership[0].disposition is None
+            assert len(outcome_deliveries) == 1
+            if proof_source == "exception_attribute":
+                assert outcome_deliveries[0].outcome.error is claimed_exception
+        finally:
+            await _shutdown(admission, executors)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("report", [CLEAN, INVALIDATED, NO_OWNERSHIP])
 def test_authoritative_clean_or_invalidated_report_releases_db_ownership(report):
     async def run():
