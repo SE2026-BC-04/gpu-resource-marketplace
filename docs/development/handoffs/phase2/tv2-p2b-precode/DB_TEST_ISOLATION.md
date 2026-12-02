@@ -6,7 +6,7 @@
 
 Only a disposable PostgreSQL cluster that passes `backend/tests/db_safety.py`: variables `GPU_MARKETPLACE_TEST_DATABASE_URL`, `GPU_MARKETPLACE_ALLOW_DESTRUCTIVE_DB_TESTS=1`, `GPU_MARKETPLACE_TEST_CLUSTER_TOKEN`; database name `gpu_marketplace_test[_x]`; port not 5432 and not the Compose port; marker database `gpm_disposable_test_cluster` whose comment is the token. Fixtures drop and recreate schema `public`. A development or shared database is never a target. Without all three variables the tests report `NOT_RUN`, and a report must say so.
 - **Local:** container `gpm-pg-test` (`postgres:16.15-bookworm`, `127.0.0.1:55432`, `-c timezone=Asia/Bangkok`). Docker Desktop is started by the user; if `docker info` fails the work stops and asks (project rule). Credentials are read from the container/DB, never written to files or chat.
-- **CI:** disposable PostgreSQL service in UTC (`.github/workflows/foundation.yml`, runs only for PRs into `main` and pushes to `main`; a PR whose base is another branch gets no CI, so Phase 2B stays a PR into `main`).
+- **CI:** disposable PostgreSQL cluster in UTC from `compose.test.yaml`, started by the `backend-postgres` job in `.github/workflows/ci-cd.yml`. It runs for all pull requests (including stacked PRs) and pushes to `main`; each run owns a unique Compose project, generated credentials/markers and a dynamic loopback port, with project-scoped cleanup. Phase 2B PRs may target a branch other than `main` and still receive CI.
 
 ## 2. State that schema reset does not undo (the #42 lesson)
 
