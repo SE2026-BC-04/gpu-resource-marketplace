@@ -317,10 +317,10 @@ class _CleanupReportCapability:
         self._conflicting = False
         self._retired = False
 
-    def __call__(self, report: UowCleanupReport, /) -> bool:
+    def __call__(self, report: UowCleanupReport, /) -> None:
         """Publish evidence from the worker without touching the event loop."""
 
-        return self._owner._publish_cleanup_report_for_operation(
+        self._owner._publish_cleanup_report_for_operation(
             self._operation_id, self, report
         )
 
