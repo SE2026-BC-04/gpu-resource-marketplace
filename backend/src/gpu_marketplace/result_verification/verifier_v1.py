@@ -133,7 +133,8 @@ _UNSAFE_PUBLIC_KEY_ENCODINGS = frozenset(
     )
 )
 
-# Module-private capability: only this module can build a receipt.
+# Internal marker against accidental construction of receipts. Not a security
+# boundary: in-process code can import it or use dataclasses.replace (see module docstring).
 _ISSUER = object()
 
 
