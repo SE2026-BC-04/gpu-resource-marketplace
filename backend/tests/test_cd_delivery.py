@@ -862,6 +862,35 @@ def test_failed_compose_update_requires_reconciliation_before_another_attempt(
     assert next_operations.calls == []
 
 
+def test_timed_out_mutating_command_is_recorded_unknown_and_blocks_next_attempt(
+    deploy_inputs: DeploymentInputs, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.cd.deploy_controller import CommandOutcomeUnknown
+
+    monkeypatch.setattr("tools.cd.deploy_controller.platform.system", lambda: "Linux")
+
+    class _UnknownUpdate(_FakeOperations):
+        def update(self, release: dict) -> None:
+            self.calls.append("update")
+            raise CommandOutcomeUnknown("private daemon output")
+
+    operations = _UnknownUpdate()
+    with pytest.raises(DeploymentBlocked, match="unknown outcome"):
+        DeploymentController(deploy_inputs, operations).run()
+
+    state_path = deploy_inputs.state_directory / "deployment-state.json"
+    record = json.loads(state_path.read_text(encoding="utf-8"))
+    assert record["status"] == "RECOVERY_REQUIRED"
+    assert record["recovery"] == "OPERATION_OUTCOME_UNKNOWN"
+    assert record["failure_type"] == "CommandOutcomeUnknown"
+    assert "private daemon output" not in json.dumps(record)
+
+    next_operations = _FakeOperations()
+    with pytest.raises(DeploymentBlocked, match="operator reconciliation"):
+        DeploymentController(deploy_inputs, next_operations).run()
+    assert next_operations.calls == []
+
+
 def test_failed_application_rollback_keeps_recovery_gate_closed(
     deploy_inputs: DeploymentInputs, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

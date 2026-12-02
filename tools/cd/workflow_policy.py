@@ -47,6 +47,8 @@ def validate_workflows(root: Path = ROOT) -> None:
     missing = REQUIRED_CI - set(jobs)
     if missing:
         raise ValueError("existing mandatory CI jobs are missing: " + ", ".join(sorted(missing)))
+    if set(jobs) - REQUIRED_CI != {"publish-verified-images", "deploy-and-record"}:
+        raise ValueError("CI/CD must retain exactly the two separately gated CD jobs")
     gate = jobs["quality-gate"]
     if gate.get("name") != "Required technical quality gate" or gate.get("if") != "always()":
         raise ValueError("the protected Required technical quality gate must remain unconditional")
@@ -89,8 +91,36 @@ def validate_workflows(root: Path = ROOT) -> None:
     if set(deploy.get("needs") or []) != {"publish-verified-images"}:
         raise ValueError("deployment must consume a complete verified publication")
     deploy_condition = str(deploy.get("if", ""))
-    if "GPM_DEPLOY_ENABLED" not in deploy_condition or "refs/heads/main" not in deploy_condition:
-        raise ValueError("deployment activation must be separate and restricted to accepted main")
+    required_deploy_gates = (
+        "github.event_name", "refs/heads/main", "github.repository",
+        "vars.GPM_DEPLOY_ENABLED == 'true'",
+        "vars.GPM_DEPLOY_RUNNER_TRUST_APPROVED == 'true'",
+        "vars.GPM_DEPLOY_RUNNER_IDENTITY_REF != ''",
+        "vars.GPM_DEPLOY_RUNNER_IDENTITY_REF != 'PENDING'",
+        "vars.GPM_DEPLOY_RUNNER_ISOLATION_POLICY_REF != ''",
+        "vars.GPM_DEPLOY_RUNNER_ISOLATION_POLICY_REF != 'PENDING'",
+        "vars.GPM_DEPLOY_DOCKER_ACCESS_POLICY_REF != ''",
+        "vars.GPM_DEPLOY_DOCKER_ACCESS_POLICY_REF != 'PENDING'",
+    )
+    if any(fragment not in deploy_condition for fragment in required_deploy_gates):
+        raise ValueError("deployment must be main-only and fail closed on explicit runner trust decisions")
+    workflow_text = "\n".join(all_docs.values())
+    if "runner.environment" in workflow_text or "GPM_DEPLOY_RUNNER_KIND" in workflow_text:
+        raise ValueError("runner labels/environment metadata must not be treated as deployment isolation evidence")
+    deploy_steps = deploy.get("steps") or []
+    download_steps = [step for step in deploy_steps if step.get("uses", "").startswith("actions/download-artifact@")]
+    if len(download_steps) != 1 or "runner.temp" not in str(download_steps[0].get("with", {}).get("path", "")):
+        raise ValueError("deployment release artifact must stay outside the trusted source checkout")
+    command_steps = [step for step in deploy_steps if "Verify manifest checksum" in str(step.get("name", ""))]
+    if len(command_steps) != 1:
+        raise ValueError("deployment must verify source identity before loading the controller")
+    command_script = str(command_steps[0].get("run", ""))
+    for fragment in (
+        "tested_tree_sha", "git rev-parse HEAD", "git rev-parse 'HEAD^{tree}'",
+        "git status --porcelain --untracked-files=all --ignored", "PYTHONDONTWRITEBYTECODE",
+    ):
+        if fragment not in command_script + "\n" + str(command_steps[0].get("env", {})):
+            raise ValueError("deployment must verify exact source identity and reject untrusted checkout files")
     if "deployments: write" in "\n".join(all_docs.values()):
         raise ValueError("deployment permissions must not be granted to CI")
 

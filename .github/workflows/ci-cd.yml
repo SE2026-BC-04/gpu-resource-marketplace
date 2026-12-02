@@ -942,7 +942,15 @@ jobs:
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       github.repository == 'SE2026-BC-04/gpu-resource-marketplace' &&
-      vars.GPM_DEPLOY_ENABLED == 'true'
+      vars.GPM_DEPLOY_ENABLED == 'true' &&
+      vars.GPM_DEPLOY_RUNNER_TRUST_APPROVED == 'true' &&
+      vars.GPM_DEPLOY_RUNNER_LABEL != '' &&
+      vars.GPM_DEPLOY_RUNNER_IDENTITY_REF != '' &&
+      vars.GPM_DEPLOY_RUNNER_IDENTITY_REF != 'PENDING' &&
+      vars.GPM_DEPLOY_RUNNER_ISOLATION_POLICY_REF != '' &&
+      vars.GPM_DEPLOY_RUNNER_ISOLATION_POLICY_REF != 'PENDING' &&
+      vars.GPM_DEPLOY_DOCKER_ACCESS_POLICY_REF != '' &&
+      vars.GPM_DEPLOY_DOCKER_ACCESS_POLICY_REF != 'PENDING'
     needs: [publish-verified-images]
     runs-on: ${{ vars.GPM_DEPLOY_RUNNER_LABEL || 'ubuntu-24.04' }}
     timeout-minutes: 90
@@ -950,13 +958,22 @@ jobs:
       - name: Fail closed unless publication and the configured host runner are ready
         env:
           PUBLISH_RESULT: ${{ needs.publish-verified-images.result }}
-          GPM_DEPLOY_RUNNER_KIND: ${{ runner.environment }}
           GPM_DEPLOY_ENABLED: ${{ vars.GPM_DEPLOY_ENABLED }}
+          GPM_DEPLOY_RUNNER_TRUST_APPROVED: ${{ vars.GPM_DEPLOY_RUNNER_TRUST_APPROVED }}
+          GPM_DEPLOY_RUNNER_IDENTITY_REF: ${{ vars.GPM_DEPLOY_RUNNER_IDENTITY_REF }}
+          GPM_DEPLOY_RUNNER_ISOLATION_POLICY_REF: ${{ vars.GPM_DEPLOY_RUNNER_ISOLATION_POLICY_REF }}
+          GPM_DEPLOY_DOCKER_ACCESS_POLICY_REF: ${{ vars.GPM_DEPLOY_DOCKER_ACCESS_POLICY_REF }}
         run: |
           set -euo pipefail
           test "$GPM_DEPLOY_ENABLED" = "true"
           test "$PUBLISH_RESULT" = "success" || { echo "Deployment requires a complete verified publication" >&2; exit 1; }
-          test "$GPM_DEPLOY_RUNNER_KIND" = "self-hosted" || { echo "Deployment requires the separately configured self-hosted host runner" >&2; exit 1; }
+          test "$GPM_DEPLOY_RUNNER_TRUST_APPROVED" = "true"
+          test -n "$GPM_DEPLOY_RUNNER_IDENTITY_REF"
+          test "$GPM_DEPLOY_RUNNER_IDENTITY_REF" != "PENDING"
+          test -n "$GPM_DEPLOY_RUNNER_ISOLATION_POLICY_REF"
+          test "$GPM_DEPLOY_RUNNER_ISOLATION_POLICY_REF" != "PENDING"
+          test -n "$GPM_DEPLOY_DOCKER_ACCESS_POLICY_REF"
+          test "$GPM_DEPLOY_DOCKER_ACCESS_POLICY_REF" != "PENDING"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -964,18 +981,35 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: verified-release-manifest-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: artifacts
+          path: ${{ runner.temp }}/gpm-release-artifact
       - name: Verify manifest checksum and invoke the host-locked controller
         env:
-          GPM_DEPLOY_RUNNER_KIND: ${{ runner.environment }}
           GPM_DEPLOY_ENABLED: ${{ vars.GPM_DEPLOY_ENABLED }}
+          GPM_DEPLOY_RUNNER_TRUST_APPROVED: ${{ vars.GPM_DEPLOY_RUNNER_TRUST_APPROVED }}
+          GPM_DEPLOY_RUNNER_IDENTITY_REF: ${{ vars.GPM_DEPLOY_RUNNER_IDENTITY_REF }}
+          GPM_DEPLOY_RUNNER_ISOLATION_POLICY_REF: ${{ vars.GPM_DEPLOY_RUNNER_ISOLATION_POLICY_REF }}
+          GPM_DEPLOY_DOCKER_ACCESS_POLICY_REF: ${{ vars.GPM_DEPLOY_DOCKER_ACCESS_POLICY_REF }}
           GPM_DEPLOY_REPOSITORY: ${{ github.repository }}
           GPM_DEPLOY_COMPOSE_ROOT: ${{ github.workspace }}
           GPM_EXPECTED_RELEASE_SHA: ${{ github.sha }}
           GPM_EXPECTED_WORKFLOW_RUN_ID: ${{ github.run_id }}
           GPM_EXPECTED_WORKFLOW_ATTEMPT: ${{ github.run_attempt }}
-          GPM_RELEASE_MANIFEST: artifacts/release-manifest.json
+          GPM_RELEASE_MANIFEST: ${{ runner.temp }}/gpm-release-artifact/release-manifest.json
+          PYTHONDONTWRITEBYTECODE: "1"
         run: |
           set -euo pipefail
-          sha256sum --check artifacts/release-manifest.json.sha256
+          cd "$RUNNER_TEMP/gpm-release-artifact"
+          sha256sum --check release-manifest.json.sha256
+          cd "$GITHUB_WORKSPACE"
+          expected_tree="$(python3 - "$GPM_RELEASE_MANIFEST" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as source:
+              print(json.load(source)["tested_tree_sha"])
+          PY
+          )"
+          test "$(git rev-parse HEAD)" = "$GPM_EXPECTED_RELEASE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$expected_tree"
+          checkout_status="$(git status --porcelain --untracked-files=all --ignored)"
+          test -z "$checkout_status" || { echo "Deployment checkout is not clean and trusted" >&2; exit 1; }
           python3 -m tools.cd.deploy_controller

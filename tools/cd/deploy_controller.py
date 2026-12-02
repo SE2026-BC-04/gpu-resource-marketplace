@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -34,6 +35,7 @@ from tools.cd.compose_contract import (
 _DIGEST = re.compile(r"^ghcr\.io/[^\s@]+@sha256:[0-9a-f]{64}$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _HEX_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+_CONFIG_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
 _DEPLOY_SERVICES = frozenset({"frontend", "api", "manager", "simulator", "postgres"})
 _MIN_COMPOSE_VERSION = (2, 39, 4)
 
@@ -74,22 +76,42 @@ def _services_healthy(services: list[dict]) -> bool:
     return set(observed) == _DEPLOY_SERVICES and all(observed.values())
 
 
-def _verify_release_order(repository_root: Path, previous: dict | None, release: dict) -> None:
+def _verify_release_order(repository_root: Path, previous: dict | None, release: dict,
+                          timeout: float) -> None:
     tested_sha = release["tested_commit_sha"]
-    checkout = subprocess.run(
+    checkout = _run_bounded(
         ["git", "-C", str(repository_root), "rev-parse", "HEAD"],
-        capture_output=True, text=True, check=False,
+        timeout=timeout, operation="deployment source verification",
     )
     if checkout.returncode or checkout.stdout.strip() != tested_sha:
         raise DeploymentBlocked("deployment checkout does not match the exact tested release commit")
+    tree = _run_bounded(["git", "-C", str(repository_root), "rev-parse", "HEAD^{tree}"],
+                        timeout=timeout, operation="deployment source verification")
+    if tree.returncode or tree.stdout.strip() != release.get("tested_tree_sha"):
+        raise DeploymentBlocked("deployment checkout tree does not match the trusted release manifest")
+    paths = ["compose.deploy.yaml", "tools/cd/deploy_controller.py", "tools/cd/compose_contract.py"]
+    tracked = _run_bounded(["git", "-C", str(repository_root), "ls-files", "--error-unmatch", *paths],
+                           timeout=timeout, operation="deployment source verification")
+    modified = _run_bounded(["git", "-C", str(repository_root), "diff", "--quiet", "HEAD", "--", *paths],
+                            timeout=timeout, operation="deployment source verification")
+    staged = _run_bounded(["git", "-C", str(repository_root), "diff", "--cached", "--quiet", "HEAD", "--", *paths],
+                          timeout=timeout, operation="deployment source verification")
+    untrusted = _run_bounded(["git", "-C", str(repository_root), "status", "--porcelain",
+                              "--untracked-files=all", "--ignored"],
+                             timeout=timeout, operation="deployment source verification")
+    if (tracked.returncode or modified.returncode or staged.returncode
+            or untrusted.returncode or untrusted.stdout.strip()):
+        raise DeploymentBlocked("deployment checkout contains modified, ignored, or untracked source/configuration")
     if previous is None:
         return
     previous_sha = str(previous.get("tested_commit_sha", ""))
-    if not _SHA.fullmatch(previous_sha) or previous_sha == tested_sha:
-        raise DeploymentBlocked("previous release identity is invalid or was not handled as a duplicate")
-    ancestry = subprocess.run(
+    if not _SHA.fullmatch(previous_sha):
+        raise DeploymentBlocked("previous release identity is invalid")
+    if previous_sha == tested_sha:
+        return
+    ancestry = _run_bounded(
         ["git", "-C", str(repository_root), "merge-base", "--is-ancestor", previous_sha, tested_sha],
-        capture_output=True, text=True, check=False,
+        timeout=timeout, operation="deployment source verification",
     )
     if ancestry.returncode:
         raise DeploymentBlocked("release is not a verified descendant of the last successful deployment")
@@ -124,6 +146,49 @@ def _validate_public_root_response(status: int, response_url: str, public_origin
 
 class DeploymentBlocked(RuntimeError):
     """Deployment inputs did not satisfy the owner-approved fail-closed gate."""
+
+
+class CommandOutcomeUnknown(DeploymentBlocked):
+    """A timed-out local CLI was stopped/reaped, but the external mutation result is unknown."""
+
+
+_OPERATION_BUDGET_KEYS = frozenset({
+    "source_verification", "docker", "compose_read", "compose_mutation", "migration", "recovery",
+})
+
+
+def validate_operation_budgets(policy: dict) -> dict[str, float]:
+    budgets = policy.get("operation_budgets_seconds") if isinstance(policy, dict) else None
+    if not isinstance(budgets, dict) or set(budgets) != _OPERATION_BUDGET_KEYS:
+        raise DeploymentBlocked("deployment operation budgets must be explicitly supplied for every host command")
+    result: dict[str, float] = {}
+    for name, value in budgets.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0 or not math.isfinite(value):
+            raise DeploymentBlocked("deployment operation budgets must be positive finite values")
+        result[name] = float(value)
+    return result
+
+
+def validate_runner_trust(env: dict[str, str]) -> str:
+    refs = (
+        "GPM_DEPLOY_RUNNER_IDENTITY_REF", "GPM_DEPLOY_RUNNER_ISOLATION_POLICY_REF",
+        "GPM_DEPLOY_DOCKER_ACCESS_POLICY_REF",
+    )
+    if (env.get("GPM_DEPLOY_RUNNER_TRUST_APPROVED") != "true"
+            or any(not env.get(key, "").strip() or env[key].strip().upper() == "PENDING" for key in refs)):
+        raise DeploymentBlocked("approved runner identity and isolation policy are required")
+    return env[refs[0]]
+
+
+def _run_bounded(command: list[str], *, timeout: float, operation: str,
+                 mutating: bool = False, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(command, cwd=cwd, capture_output=True, text=True,
+                              check=False, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        if mutating:
+            raise CommandOutcomeUnknown(f"{operation} timed out; outcome is unknown") from exc
+        raise DeploymentBlocked(f"{operation} exceeded its approved operation budget") from None
 
 
 @dataclass(frozen=True)
@@ -290,6 +355,39 @@ def _release_compose_environment(base: dict[str, str], release: dict,
     return values
 
 
+def _deployment_config_identity(root: Path, policy: dict, effective_compose: dict,
+                                compose_env: dict[str, str]) -> str:
+    revision = policy.get("deployment_config_revision")
+    if not isinstance(revision, str) or not revision or revision == "PENDING":
+        raise DeploymentBlocked("an approved nonsecret deployment configuration revision is required")
+    source_files = ("compose.deploy.yaml", "tools/cd/deploy_controller.py", "tools/cd/compose_contract.py")
+    source_hashes: dict[str, str] = {}
+    for name in source_files:
+        path = root / name
+        if not path.is_file() or path.is_symlink():
+            raise DeploymentBlocked("deployment configuration source is absent or unsafe")
+        source_hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    config = json.loads(json.dumps(effective_compose))
+    for service_name, service in config.get("services", {}).items():
+        if isinstance(service, dict):
+            service.pop("environment", None)
+            if service_name in {"frontend", "api", "manager", "simulator"}:
+                service["image"] = "<release-image-digest>"
+    image_keys = {
+        "GPM_DEPLOY_FRONTEND_IMAGE", "GPM_DEPLOY_BACKEND_IMAGE", "GPM_DEPLOY_SIMULATOR_IMAGE",
+    }
+    payload = {
+        "revision": revision,
+        "source_hashes": source_hashes,
+        "effective_compose": config,
+        "public_api_origin": compose_env.get("GPU_MARKETPLACE_PUBLIC_API_URL"),
+        "host_config": {key: value for key, value in compose_env.items()
+                        if key.startswith("GPM_DEPLOY_") and key not in image_keys},
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
 def validate_policy(policy: dict, evidence: dict) -> None:
     required = (
         "policy_id", "host_id", "database_identity", "maintenance_authorization_ref",
@@ -298,14 +396,18 @@ def validate_policy(policy: dict, evidence: dict) -> None:
         "backup_key_custody_ref", "backup_verification_ref", "restore_authority_ref",
         "restore_test_interval_days",
         "host_sizing_evidence_ref", "resource_limits_evidence_ref",
-        "log_retention_policy_ref", "readiness_timeout_seconds",
-        "resource_limits", "logging_policy",
+        "log_retention_policy_ref", "readiness_timeout_seconds", "deployment_config_revision",
+        "resource_limits", "logging_policy", "operation_budgets_seconds",
     )
     missing = [key for key in required if policy.get(key) in (None, "")]
     if missing:
         raise DeploymentBlocked("deployment policy is incomplete: " + ", ".join(missing))
     if any(policy.get(key) == "PENDING" for key in required):
         raise DeploymentBlocked("deployment policy still contains unresolved owner inputs")
+    validate_operation_budgets(policy)
+    if (not isinstance(policy["deployment_config_revision"], str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", policy["deployment_config_revision"])):
+        raise DeploymentBlocked("deployment configuration revision must be an explicit nonsecret owner identifier")
     for key in ("backup_retention_days", "backup_cadence_hours", "backup_rpo_seconds",
                 "backup_rto_seconds", "restore_test_interval_days", "readiness_timeout_seconds"):
         if not isinstance(policy[key], int) or policy[key] <= 0:
@@ -371,10 +473,12 @@ def validate_migration_compatibility(policy: dict, current_revision: str,
         raise DeploymentBlocked("migration compatibility evidence does not match the actual database and release")
     if previous is None:
         return
-    _validate_rollback_compatibility(policy, previous, release)
+    _validate_rollback_compatibility(policy, previous, release,
+                                     release["expected_alembic_head"])
 
 
-def _validate_rollback_compatibility(policy: dict, previous: dict, release: dict) -> None:
+def _validate_rollback_compatibility(policy: dict, previous: dict, release: dict,
+                                     current_database_revision: str) -> None:
     rollback = policy.get("rollback_compatibility")
     if not isinstance(rollback, dict):
         raise DeploymentBlocked("application rollback compatibility evidence is required before migration")
@@ -385,8 +489,16 @@ def _validate_rollback_compatibility(policy: dict, previous: dict, release: dict
         "target_release_sha": release["tested_commit_sha"],
         "previous_schema_head": previous["expected_alembic_head"],
         "target_schema_head": release["expected_alembic_head"],
+        "previous_deployment_config_identity": previous.get("deployment_config_identity"),
+        "target_deployment_config_identity": release.get("deployment_config_identity"),
+        "current_database_revision": current_database_revision,
     }
     if (not expected_rollback["decision_ref"] or expected_rollback["decision_ref"] == "PENDING"
+            or not _CONFIG_ID.fullmatch(str(expected_rollback["previous_deployment_config_identity"] or ""))
+            or not _CONFIG_ID.fullmatch(str(expected_rollback["target_deployment_config_identity"] or ""))
+            or expected_rollback["previous_deployment_config_identity"]
+            != expected_rollback["target_deployment_config_identity"]
+            or current_database_revision != release["expected_alembic_head"]
             or any(rollback.get(key) != value for key, value in expected_rollback.items())):
         raise DeploymentBlocked("rollback compatibility evidence does not match the previous and target releases")
 
@@ -537,7 +649,7 @@ class DeploymentController:
                     raise DeploymentBlocked("deployment state is unreadable and requires operator reconciliation") from exc
                 if not isinstance(prior, dict):
                     raise DeploymentBlocked("deployment state must be a JSON object")
-                if prior.get("status") == "IN_PROGRESS":
+                if prior.get("status") in {"IN_PROGRESS", "RECOVERY_REQUIRED"}:
                     raise DeploymentBlocked("a previous deployment is incomplete and requires operator reconciliation")
                 if prior.get("status") not in {"SUCCEEDED", "FAILED"}:
                     raise DeploymentBlocked("deployment state status is invalid and requires operator reconciliation")
@@ -545,20 +657,7 @@ class DeploymentController:
                     raise DeploymentBlocked("deployment state belongs to a different host identity")
                 previous = prior.get("last_successful_release")
             if previous is not None:
-                previous_refs_by_service = _validated_release_image_references(previous)
-                if previous["tested_commit_sha"] == release["tested_commit_sha"]:
-                    release_refs = [item["digest_reference"] for item in release["images"]]
-                    previous_refs = [previous_refs_by_service[name] for name in ("frontend", "backend", "simulator")]
-                    if (previous_refs != release_refs
-                            or previous.get("expected_alembic_head") != release["expected_alembic_head"]):
-                        raise DeploymentBlocked("duplicate commit has conflicting image or schema identity")
-                    prior["last_duplicate_release_request"] = {
-                        "workflow_run_id": self.inputs.expected_workflow_run_id,
-                        "workflow_run_attempt": self.inputs.expected_workflow_attempt,
-                        "recorded_at": datetime.now(UTC).isoformat(),
-                    }
-                    _durable_write(self.state_path, prior)
-                    return {"status": "ALREADY_CURRENT", "last_successful_release": previous}
+                _validated_release_image_references(previous)
             record = {
                 "schema_version": 1,
                 "status": "IN_PROGRESS",
@@ -577,7 +676,23 @@ class DeploymentController:
                     raise DeploymentBlocked("preflight did not verify the current database revision")
                 record["database_revision_before"] = database_revision_before
                 record["database_revision_target"] = release["expected_alembic_head"]
+                record["deployment_config_identity"] = release.get("deployment_config_identity")
                 _durable_write(self.state_path, record)
+                if previous is not None and previous["tested_commit_sha"] == release["tested_commit_sha"]:
+                    previous_refs = _validated_release_image_references(previous)
+                    release_refs = [item["digest_reference"] for item in release["images"]]
+                    if (list(previous_refs.values()) != release_refs
+                            or previous.get("expected_alembic_head") != release["expected_alembic_head"]
+                            or not release.get("deployment_config_identity")
+                            or previous.get("deployment_config_identity") != release["deployment_config_identity"]):
+                        raise DeploymentBlocked("duplicate release does not match the current schema and deployment configuration")
+                    prior["last_duplicate_release_request"] = {
+                        "workflow_run_id": self.inputs.expected_workflow_run_id,
+                        "workflow_run_attempt": self.inputs.expected_workflow_attempt,
+                        "recorded_at": datetime.now(UTC).isoformat(),
+                    }
+                    _durable_write(self.state_path, prior)
+                    return {"status": "ALREADY_CURRENT", "last_successful_release": previous}
                 self.operations.verify_backup()
                 stage = "MIGRATION_IN_PROGRESS"
                 record["stage"] = stage
@@ -597,19 +712,39 @@ class DeploymentController:
                               stage="COMPLETE", completed_at=datetime.now(UTC).isoformat())
                 _durable_write(self.state_path, record)
                 return record
+            except CommandOutcomeUnknown as exc:
+                record.update(status="RECOVERY_REQUIRED", stage=stage,
+                              failure_type=type(exc).__name__,
+                              recovery="OPERATION_OUTCOME_UNKNOWN",
+                              last_successful_release=previous,
+                              failed_at=datetime.now(UTC).isoformat())
+                _durable_write(self.state_path, record)
+                raise DeploymentBlocked("timed-out host mutation has unknown outcome; reconciliation is required") from None
             except Exception as exc:  # noqa: BLE001 - persist every failure stage and sanitize its details.
                 recovery = "NOT_REQUIRED"
+                status = "FAILED"
+                failure_type = type(exc).__name__
                 if stage == "MIGRATION_IN_PROGRESS":
                     recovery = "DATABASE_STATE_REQUIRES_OPERATOR_RECONCILIATION"
+                    status = "RECOVERY_REQUIRED"
+                elif stage == "SERVICE_UPDATE_IN_PROGRESS":
+                    recovery = "SERVICE_UPDATE_OUTCOME_REQUIRES_OPERATOR_RECONCILIATION"
+                    status = "RECOVERY_REQUIRED"
                 elif mutation_started and previous:
                     try:
                         self.operations.recover(previous)
                         recovery = "PREVIOUS_APPLICATION_RELEASE_RESTORED"
+                    except CommandOutcomeUnknown as recovery_exc:
+                        recovery = "OPERATION_OUTCOME_UNKNOWN"
+                        status = "RECOVERY_REQUIRED"
+                        failure_type = type(recovery_exc).__name__
                     except Exception:  # noqa: BLE001 - a failed rollback must be recorded without leaking diagnostics.
                         recovery = "RECOVERY_REQUIRED"
+                        status = "RECOVERY_REQUIRED"
                 elif mutation_started:
                     recovery = "NO_PREVIOUS_RELEASE_OPERATOR_ACTION_REQUIRED"
-                record.update(status="FAILED", stage=stage, failure_type=type(exc).__name__,
+                    status = "RECOVERY_REQUIRED"
+                record.update(status=status, stage=stage, failure_type=failure_type,
                               recovery=recovery,
                               last_successful_release=previous,
                               failed_at=datetime.now(UTC).isoformat())
@@ -628,10 +763,24 @@ class DockerComposeOperations:
         self.previous: dict | None = None
         self.current_database_revision: str | None = None
         self.compose_env: dict[str, str] = {}
+        self.operation_budgets: dict[str, float] = {}
+
+    def _run_command(self, command: list[str], budget: str, operation: str,
+                     *, mutating: bool = False, cwd: Path | None = None,
+                     deadline: float | None = None) -> subprocess.CompletedProcess[str]:
+        if budget not in self.operation_budgets:
+            raise DeploymentBlocked("approved host command budgets were not loaded")
+        timeout = self.operation_budgets[budget]
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise DeploymentBlocked(f"{operation} has no remaining approved budget; command was not started")
+        return _run_bounded(command, timeout=timeout, operation=operation,
+                            mutating=mutating, cwd=cwd)
 
     def _verify_compose_version(self) -> None:
-        result = subprocess.run([self.docker, "compose", "version", "--short"],
-                                capture_output=True, text=True, check=False)
+        result = self._run_command([self.docker, "compose", "version", "--short"],
+                                   "docker", "Docker Compose version check")
         match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?", result.stdout.strip())
         if result.returncode or not match or tuple(map(int, match.groups())) < _MIN_COMPOSE_VERSION:
             raise DeploymentBlocked("deployment host Compose version does not support the required deployment contract")
@@ -639,12 +788,11 @@ class DockerComposeOperations:
     def _pull_release_images(self, release: dict, host_platform: str) -> None:
         for image in release["images"]:
             reference = image["digest_reference"]
-            pulled = subprocess.run([self.docker, "pull", reference],
-                                    capture_output=True, text=True, check=False)
+            pulled = self._run_command([self.docker, "pull", reference], "docker", "digest image pull")
             if pulled.returncode:
                 raise DeploymentBlocked("verified release image could not be pulled by digest")
-            inspected = subprocess.run([self.docker, "image", "inspect", reference],
-                                       capture_output=True, text=True, check=False)
+            inspected = self._run_command([self.docker, "image", "inspect", reference],
+                                          "docker", "image identity inspection")
             try:
                 identity = json.loads(inspected.stdout)[0]
                 labels = identity["Config"].get("Labels") or {}
@@ -658,8 +806,8 @@ class DockerComposeOperations:
                 raise DeploymentBlocked("pulled release image differs from the tested identity or host platform")
 
     def _verify_volume_identity(self) -> None:
-        volume_result = subprocess.run([self.docker, "volume", "inspect", self.inputs.postgres_volume],
-                                       capture_output=True, text=True, check=False)
+        volume_result = self._run_command([self.docker, "volume", "inspect", self.inputs.postgres_volume],
+                                          "docker", "persistent volume inspection")
         try:
             volumes = json.loads(volume_result.stdout)
         except json.JSONDecodeError as exc:
@@ -674,8 +822,8 @@ class DockerComposeOperations:
         if len(ids) > 1:
             raise DeploymentBlocked("deployment project has more than one PostgreSQL container")
         if ids:
-            inspected = subprocess.run([self.docker, "inspect", ids[0]],
-                                        capture_output=True, text=True, check=False)
+            inspected = self._run_command([self.docker, "inspect", ids[0]],
+                                          "docker", "database volume mount inspection")
             try:
                 mounts = json.loads(inspected.stdout)[0].get("Mounts", [])
             except (json.JSONDecodeError, IndexError, KeyError, TypeError) as exc:
@@ -701,10 +849,10 @@ class DockerComposeOperations:
             "connection.close(); engine.dispose(); "
             "sys.exit(2) if len(heads)!=1 or len(rows)!=1 or rows[0] not in known else print(rows[0])"
         )
-        result = subprocess.run(
+        result = self._run_command(
             [self.docker, "run", "--rm", "--network", f"{self.inputs.project_name}_database",
              "--env-file", str(self.inputs.migration_env_file), backend, "python", "-c", code],
-            cwd=self.inputs.compose_root, capture_output=True, text=True, check=False,
+            "docker", "current database revision probe", cwd=self.inputs.compose_root,
         )
         revision = result.stdout.strip()
         if result.returncode or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", revision):
@@ -712,7 +860,7 @@ class DockerComposeOperations:
         return revision
 
     def _compose(self, *args: str, env_file: Path | None = None,
-                 check: bool = True) -> subprocess.CompletedProcess[str]:
+                 check: bool = True, deadline: float | None = None) -> subprocess.CompletedProcess[str]:
         temporary_env: Path | None = None
         if env_file is None:
             if not self.compose_env:
@@ -734,8 +882,13 @@ class DockerComposeOperations:
                    "--env-file", str(env_file), "-f",
                    str(self.inputs.compose_root / "compose.deploy.yaml"), *args]
         try:
-            result = subprocess.run(command, cwd=self.inputs.compose_root, text=True,
-                                    capture_output=True, check=False)
+            mutating = bool(args and args[0] == "up")
+            budget = "recovery" if mutating and env_file is not None else (
+                "compose_mutation" if mutating else "compose_read"
+            )
+            result = self._run_command(command, budget,
+                                       "Compose mutation" if mutating else "Compose read operation",
+                                       mutating=mutating, cwd=self.inputs.compose_root, deadline=deadline)
         except OSError as exc:
             raise DeploymentBlocked("Docker Compose is unavailable on the deployment host") from exc
         finally:
@@ -750,7 +903,13 @@ class DockerComposeOperations:
         self.previous = previous
         if not self.inputs.compose_root.is_dir():
             raise DeploymentBlocked("deployment repository root is unavailable")
-        _verify_release_order(self.inputs.compose_root, previous, release)
+        policy = _read_protected_json(self.inputs.deployment_policy_file)
+        evidence = _read_protected_json(self.inputs.backup_evidence_file)
+        validate_policy(policy, evidence)
+        self.policy = policy
+        self.operation_budgets = validate_operation_budgets(policy)
+        _verify_release_order(self.inputs.compose_root, previous, release,
+                              self.operation_budgets["source_verification"])
         try:
             validate_deployment_env_file_scope(self.inputs.compose_root / "compose.deploy.yaml")
         except (TypeError, ValueError) as exc:
@@ -820,10 +979,6 @@ class DockerComposeOperations:
         for name, path in scoped_paths.items():
             if Path(self.compose_env.get(name, "")) != path:
                 raise DeploymentBlocked("effective deployment Compose env-file scope does not match host policy")
-        policy = _read_protected_json(self.inputs.deployment_policy_file)
-        evidence = _read_protected_json(self.inputs.backup_evidence_file)
-        validate_policy(policy, evidence)
-        self.policy = policy
         resource_env = {
             "frontend": ("GPM_DEPLOY_FRONTEND_CPU_LIMIT", "GPM_DEPLOY_FRONTEND_MEMORY_LIMIT"),
             "api": ("GPM_DEPLOY_API_CPU_LIMIT", "GPM_DEPLOY_API_MEMORY_LIMIT"),
@@ -872,9 +1027,9 @@ class DockerComposeOperations:
             public_api_origin=self.inputs.public_api_origin,
             resource_limits=effective_limits, logging_policy=effective_logging,
         )
-        platform_result = subprocess.run(
+        platform_result = self._run_command(
             [self.docker, "info", "--format", "{{.OSType}}/{{.Architecture}}"],
-            capture_output=True, text=True, check=False,
+            "docker", "deployment host platform probe",
         )
         host_platform = platform_result.stdout.strip().replace("x86_64", "amd64").replace("aarch64", "arm64")
         if platform_result.returncode or not host_platform.startswith("linux/"):
@@ -883,6 +1038,9 @@ class DockerComposeOperations:
             raise DeploymentBlocked("verified release image platform does not match the deployment host")
         self._pull_release_images(release, host_platform)
         self._verify_volume_identity()
+        release["deployment_config_identity"] = _deployment_config_identity(
+            self.inputs.compose_root, policy, config, self.compose_env,
+        )
         self.current_database_revision = self._read_current_database_revision(release)
         validate_migration_compatibility(policy, self.current_database_revision, release, previous)
 
@@ -900,8 +1058,8 @@ class DockerComposeOperations:
         migration_args = [self.docker, "run", "--rm", "--network", network,
                           "--env-file", str(self.inputs.migration_env_file), backend,
                           "python", "-m", "alembic", "upgrade", "head"]
-        result = subprocess.run(migration_args, cwd=self.inputs.compose_root,
-                                capture_output=True, text=True, check=False)
+        result = self._run_command(migration_args, "migration", "Alembic migration",
+                                   mutating=True, cwd=self.inputs.compose_root)
         if result.returncode:
             raise DeploymentBlocked("compatible Alembic migration failed; database was not downgraded")
         verify_code = (
@@ -920,10 +1078,11 @@ class DockerComposeOperations:
                        "--env-file", str(self.inputs.migration_env_file),
                        "--env", f"GPM_EXPECTED_ALEMBIC_HEAD={release['expected_alembic_head']}",
                        backend, "python", "-c", verify_code]
-        verified = subprocess.run(verify_args, cwd=self.inputs.compose_root,
-                                  capture_output=True, text=True, check=False)
+        verified = self._run_command(verify_args, "docker", "migration head verification",
+                                     cwd=self.inputs.compose_root)
         if verified.returncode:
             raise DeploymentBlocked("database migration head does not match the verified release manifest")
+        self.current_database_revision = release["expected_alembic_head"]
 
     def update(self, release: dict) -> None:
         self._compose("up", "--detach", "--pull", "always", "--no-build")
@@ -933,7 +1092,7 @@ class DockerComposeOperations:
         limit = policy["readiness_timeout_seconds"]
         deadline = time.monotonic() + limit
         while time.monotonic() < deadline:
-            result = self._compose("ps", "--format", "json", check=False)
+            result = self._compose("ps", "--format", "json", check=False, deadline=deadline)
             if result.returncode == 0:
                 try:
                     services = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
@@ -981,7 +1140,10 @@ class DockerComposeOperations:
         # Recovery is application-image rollback only. It never downgrades PostgreSQL or removes volumes.
         if self.release is None or self.policy is None:
             raise DeploymentBlocked("rollback requires an approved target release and policy")
-        _validate_rollback_compatibility(self.policy, previous, self.release)
+        if self.current_database_revision != self.release["expected_alembic_head"]:
+            raise DeploymentBlocked("rollback database schema has not been verified against its compatibility decision")
+        _validate_rollback_compatibility(self.policy, previous, self.release,
+                                         self.current_database_revision)
         previous_images = _validated_release_image_references(previous)
         values = dict(self.compose_env)
         values.update({
@@ -1008,8 +1170,7 @@ class DockerComposeOperations:
 
 def main() -> int:
     try:
-        if os.environ.get("GPM_DEPLOY_RUNNER_KIND") != "self-hosted":
-            raise DeploymentBlocked("deployment must execute on the configured self-hosted host runner")
+        validate_runner_trust(dict(os.environ))
         inputs = DeploymentInputs.from_environment()
         state = DeploymentController(inputs, DockerComposeOperations(inputs)).run()
         print(f"PASS: deployment outcome recorded as {state['status']} for the tested release")
