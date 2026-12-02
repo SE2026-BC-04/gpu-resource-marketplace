@@ -24,6 +24,8 @@ def build_allocation_dispatch_payload(
     identifiers = (event_id, job_id, attempt_id, worker_id, listing_id)
     if any(not isinstance(identifier, UUID) for identifier in identifiers):
         raise ValueError("allocation payload identifiers must be UUIDs")
+    if event_id.version != 4 or attempt_id.version != 4:
+        raise ValueError("caller-generated event_id and attempt_id must be UUIDv4")
     if type(gpu_count) is not int or gpu_count < 1:
         raise ValueError("gpu_count must be a positive integer")
     if type(duration_seconds) is not int or duration_seconds < 1:

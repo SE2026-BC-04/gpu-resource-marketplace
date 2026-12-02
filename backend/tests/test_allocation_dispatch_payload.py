@@ -1,7 +1,7 @@
 """P2D-19 independent ten-key payload contract, before TX-ALLOCATE wiring."""
 
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -80,3 +80,19 @@ def test_naive_or_wrong_hard_deadline_is_rejected() -> None:
     ):
         with pytest.raises(ValueError):
             build_allocation_dispatch_payload(**(args | changed))
+
+
+@pytest.mark.parametrize("field", ["event_id", "attempt_id"])
+def test_caller_generated_ids_must_be_uuid_v4(field: str) -> None:
+    ids = [uuid4() for _ in range(5)]
+    finish = datetime(2026, 12, 3, tzinfo=timezone.utc)
+    args = dict(zip(("event_id", "job_id", "attempt_id", "worker_id", "listing_id"), ids))
+    args.update(
+        gpu_count=1,
+        duration_seconds=30,
+        finish_due_at=finish,
+        hard_deadline_at=finish + timedelta(seconds=120),
+    )
+    args[field] = UUID("00000000-0000-1000-8000-000000000000")
+    with pytest.raises(ValueError, match="UUIDv4"):
+        build_allocation_dispatch_payload(**args)
