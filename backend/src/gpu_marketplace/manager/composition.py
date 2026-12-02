@@ -14,7 +14,11 @@ from typing import Protocol
 
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor
 from gpu_marketplace.manager.executor_lifecycle import SupervisorExecutorLifecycle
-from gpu_marketplace.manager.resource_admission import ManagerResourceAdmission
+from gpu_marketplace.manager.finalization_resource_adapter import FinalizationResourceAdapter
+from gpu_marketplace.manager.outbox_executor import OutboxExecutorAdapter
+from gpu_marketplace.manager.resource_admission import (
+    ManagerResourceAdmission, ManagerResourceLane, ManagerResourceVector,
+)
 from gpu_marketplace.manager.supervisor import (
     GroupRunner,
     ManagerGroup,
@@ -81,6 +85,7 @@ class ManagerRuntimeComposition:
     group_runners: Mapping[ManagerGroup, GroupRunner] | None = None
     phase2_readiness_probe: ManagerPhase2ReadinessProbe | None = None
     resource_lifecycle: ManagerRuntimeLifecycle | None = None
+    isolated_test_only: bool = False
 
     def build_supervisor(
         self,
@@ -125,6 +130,9 @@ class ManagerRuntimeComposition:
                 missing_dependencies=tuple(sorted(set(missing))),
                 invalid_dependencies=tuple(sorted(set(invalid))),
             )
+
+        if self.isolated_test_only is not True:
+            raise ManagerCompositionError(invalid_dependencies=("prebuilt_runners_test_only",))
 
         return ManagerSupervisor(runners=normalized, stop_event=stop_event)
 
@@ -215,16 +223,23 @@ class AdmissionManagerComposition:
         *,
         admission: ManagerResourceAdmission,
         runner_factories: Mapping[
-            ManagerGroup, Callable[[ManagerResourceAdmission], GroupRunner]
+            ManagerGroup, Callable[[ManagerOwnedResources], GroupRunner]
         ],
         phase2_readiness_probe: ManagerPhase2ReadinessProbe,
         outcome_owner_drain: Callable[[], Awaitable[None]],
+        on_outcome: Callable,
+        candidate_observation_seconds: float,
+        deadline_observation_seconds: float,
     ) -> None:
         self.resource_lifecycle = AdmissionManagerLifecycle(
             admission, outcome_owner_drain
         )
         self._runner_factories = runner_factories
         self.phase2_readiness_probe = phase2_readiness_probe
+        self.resources = ManagerOwnedResources(
+            admission, on_outcome, candidate_observation_seconds,
+            deadline_observation_seconds,
+        )
 
     def build_supervisor(self, *, stop_event: asyncio.Event) -> ManagerSupervisor:
         if not isinstance(self._runner_factories, Mapping):
@@ -242,11 +257,38 @@ class AdmissionManagerComposition:
         if not callable(self.phase2_readiness_probe):
             raise ManagerCompositionError(missing_dependencies=("phase2_readiness_probe",))
         runners = {
-            group: self._runner_factories[group](self.resource_lifecycle.admission)
+            group: self._runner_factories[group](self.resources)
             for group in ManagerGroup
         }
         return ManagerRuntimeComposition(
             group_runners=runners,
             phase2_readiness_probe=self.phase2_readiness_probe,
             resource_lifecycle=self.resource_lifecycle,
+            isolated_test_only=True,
         ).build_supervisor(stop_event=stop_event)
+
+
+class ManagerOwnedResources:
+    """Adapters constructed together against one owner; factories are trusted code.
+
+    This is an isolated legacy provider seam, not native cleanup attestation.
+    Factory code can ignore its inputs; Python cannot prove otherwise.
+    """
+
+    def __init__(self, admission, on_outcome, candidate_seconds, deadline_seconds):
+        self._admission = admission
+        self._on_outcome = on_outcome
+        self.outbox = OutboxExecutorAdapter(
+            resource_admission=admission, on_outcome=on_outcome,
+        )
+        self.finalization = FinalizationResourceAdapter(
+            admission=admission, on_completion=on_outcome,
+            candidate_observation_seconds=candidate_seconds,
+            deadline_observation_seconds=deadline_seconds,
+        )
+
+    def submit_scheduler(self, operation, /, *args, **kwargs):
+        return self._admission.submit(
+            ManagerResourceLane.SCHEDULER, ManagerResourceVector(1, 1, 1),
+            operation, *args, on_outcome=self._on_outcome, **kwargs,
+        )

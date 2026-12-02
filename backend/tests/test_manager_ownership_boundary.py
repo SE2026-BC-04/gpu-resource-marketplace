@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -6,9 +7,12 @@ import pytest
 from gpu_marketplace.manager import __main__ as manager_main
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor, ExecutorLifecycle
 from gpu_marketplace.manager.composition import AdmissionManagerComposition
+from gpu_marketplace.manager.composition import ManagerCompositionError, ManagerRuntimeComposition
+from gpu_marketplace.manager.executor_lifecycle import SupervisorExecutorLifecycle
+from gpu_marketplace.manager.resource_admission import ManagerResourceLane
 from gpu_marketplace.manager.service import _cleanup_before_start
 from gpu_marketplace.manager.service import run_manager
-from gpu_marketplace.manager.supervisor import ManagerGroup
+from gpu_marketplace.manager.supervisor import ManagerGroup, ManagerSupervisor
 from test_manager_resource_admission import _admission, _budget
 
 
@@ -71,13 +75,16 @@ def test_factories_and_lifecycle_share_one_admission_owner() -> None:
             runner_factories={group: factory for group in ManagerGroup},
             phase2_readiness_probe=readiness,
             outcome_owner_drain=drain,
+            on_outcome=lambda _: None,
+            candidate_observation_seconds=1,
+            deadline_observation_seconds=1,
         )
         with pytest.raises(RuntimeError, match="owning resource admission"):
             general.submit(lambda: None)
         stop = asyncio.Event()
         stop.set()
         await run_manager(database_probe=lambda: True, stop_event=stop, composition=composition)
-        assert seen == [owner, owner, owner]
+        assert seen == [composition.resources] * 3
         assert drained == [owner]
         assert all(executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED for executor in owner.executors)
         assert composition.resource_lifecycle.engine_disposal_is_safe() is False
@@ -107,6 +114,9 @@ def test_factory_failure_drains_injected_owner_before_return() -> None:
             runner_factories={group: broken for group in ManagerGroup},
             phase2_readiness_probe=readiness,
             outcome_owner_drain=drain,
+            on_outcome=lambda _: None,
+            candidate_observation_seconds=1,
+            deadline_observation_seconds=1,
         )
         with pytest.raises(RuntimeError, match="factory failure"):
             await run_manager(database_probe=lambda: True, composition=composition)
@@ -139,5 +149,157 @@ def test_repeated_cancellation_does_not_abandon_startup_cleanup() -> None:
         release.set()
         await task
         assert finished.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_legacy_prebuilt_runners_require_explicit_isolated_test_mode() -> None:
+    async def runner(context):
+        await context.stop_event.wait()
+
+    async def readiness():
+        return None
+
+    class Lifecycle:
+        async def run(self, supervisor):
+            await supervisor.run()
+
+        async def cleanup_before_start(self):
+            pass
+
+    composition = ManagerRuntimeComposition(
+        group_runners={group: runner for group in ManagerGroup},
+        phase2_readiness_probe=readiness, resource_lifecycle=Lifecycle(),
+    )
+    with pytest.raises(ManagerCompositionError, match="prebuilt_runners_test_only"):
+        composition.build_supervisor(stop_event=asyncio.Event())
+
+
+def test_concrete_adapters_submit_and_deadline_runs_during_candidate_block() -> None:
+    async def scenario() -> None:
+        owner = _admission(
+            _budget(), BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        completions = []
+        candidate_started = threading.Event()
+        release_candidate = threading.Event()
+
+        def candidate():
+            candidate_started.set()
+            assert release_candidate.wait(3)
+            return "candidate"
+
+        async def drain():
+            return None
+
+        async def ready():
+            return None
+
+        def factory(_resources):
+            async def runner(context):
+                await context.stop_event.wait()
+            return runner
+
+        composition = AdmissionManagerComposition(
+            admission=owner, runner_factories={group: factory for group in ManagerGroup},
+            phase2_readiness_probe=ready, outcome_owner_drain=drain,
+            on_outcome=completions.append, candidate_observation_seconds=2,
+            deadline_observation_seconds=2,
+        )
+        resources = composition.resources
+        try:
+            scheduler = resources.submit_scheduler(lambda: "scheduler")
+            assert await scheduler.wait() == "scheduler"
+            claim = resources.outbox.wrap_claim(lambda: "outbox")
+            assert await claim() == "outbox"
+            pending = asyncio.create_task(resources.finalization.candidate_uow("candidate", candidate))
+            assert await asyncio.to_thread(candidate_started.wait, 2)
+            result = await resources.finalization.deadline_uow("deadline", lambda: "deadline")
+            assert result.state.value == "observed"
+            assert not pending.done()
+            release_candidate.set()
+            assert (await pending).state.value == "observed"
+            assert {item.operation.lane for item in completions} == set(ManagerResourceLane)
+        finally:
+            release_candidate.set()
+            await composition.resource_lifecycle.cleanup_before_start()
+
+    asyncio.run(scenario())
+
+
+def test_lifecycle_rejects_executor_owned_by_another_admission() -> None:
+    async def scenario() -> None:
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1),
+                           BoundedExecutor(max_workers=1, max_pending=0))
+        other = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1),
+                           BoundedExecutor(max_workers=1, max_pending=0))
+        try:
+            with pytest.raises(ValueError, match="owned by"):
+                SupervisorExecutorLifecycle(
+                    ManagerSupervisor(), other.executors[0], resource_admission=owner,
+                )
+            with pytest.raises(RuntimeError, match="owning resource admission"):
+                owner.executors[0].submit(lambda: None)
+        finally:
+            for admission in (owner, other):
+                admission.close_admission()
+                await admission.drain()
+                for executor in admission.executors:
+                    await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_repeated_cancellation_joins_runner_and_outcome_owner() -> None:
+    async def scenario() -> None:
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1),
+                           BoundedExecutor(max_workers=1, max_pending=0))
+        started = asyncio.Event()
+        drain_started = asyncio.Event()
+        release_drain = asyncio.Event()
+        child_finished = asyncio.Event()
+        task_holder = []
+
+        def factory(resources):
+            async def runner(context):
+                started.set()
+                await context.stop_event.wait()
+            return runner
+
+        async def ready():
+            return None
+
+        async def drain():
+            async def child():
+                drain_started.set()
+                await release_drain.wait()
+                child_finished.set()
+            child_task = asyncio.create_task(child())
+            task_holder.append(child_task)
+            await child_task
+
+        composition = AdmissionManagerComposition(
+            admission=owner, runner_factories={group: factory for group in ManagerGroup},
+            phase2_readiness_probe=ready, outcome_owner_drain=drain,
+            on_outcome=lambda _: None, candidate_observation_seconds=1,
+            deadline_observation_seconds=1,
+        )
+        task = asyncio.create_task(run_manager(database_probe=lambda: True, composition=composition))
+        try:
+            await started.wait()
+            task.cancel()
+            await drain_started.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            release_drain.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert child_finished.is_set() and all(item.done() for item in task_holder)
+            assert all(executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED for executor in owner.executors)
+            assert composition.resource_lifecycle.engine_disposal_is_safe() is False
+        finally:
+            release_drain.set()
 
     asyncio.run(scenario())

@@ -45,6 +45,7 @@ def _composition(
     lifecycle=None,
 ) -> ManagerRuntimeComposition:
     return ManagerRuntimeComposition(
+        isolated_test_only=True,
         group_runners=_runner_map() if group_runners is None else group_runners,
         phase2_readiness_probe=readiness_probe,
         resource_lifecycle=lifecycle or RecordingLifecycle(events),
@@ -260,6 +261,7 @@ def test_incomplete_composition_cleans_shared_executor_before_raising() -> None:
     executor = BoundedExecutor(max_workers=1, max_pending=0)
     runners = _runner_map()
     composition = ManagerRuntimeComposition(
+        isolated_test_only=True,
         group_runners={
             group: runner
             for group, runner in runners.items()

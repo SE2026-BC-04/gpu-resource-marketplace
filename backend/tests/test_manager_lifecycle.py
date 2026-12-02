@@ -24,6 +24,7 @@ def _composition() -> ManagerRuntimeComposition:
         return None
 
     return ManagerRuntimeComposition(
+        isolated_test_only=True,
         group_runners={group: runner for group in ManagerGroup},
         phase2_readiness_probe=readiness_probe,
         resource_lifecycle=_TestLifecycle(),
