@@ -634,7 +634,8 @@ def test_inbox_rejection_code_is_present_iff_the_row_is_rejected(conn: Connectio
 def test_inbox_settling_a_pending_row_is_checked_on_update(conn: Connection, seed: Phase1Seed, attempt: str) -> None:
     inbox_id = insert_inbox(conn, seed.job_id, attempt)
     reject_without_code = "UPDATE result_inbox SET state = 'REJECTED', processed_at = :at WHERE id = :id"
-    assert violated(conn, reject_without_code, id=inbox_id, at=FINISH_DUE_AT) == "ck_result_inbox_rejection_code"
+    # From R2 the BEFORE UPDATE guard answers first; the CHECK itself is exercised on INSERT above.
+    assert violated(conn, reject_without_code, id=inbox_id, at=FINISH_DUE_AT) == "ck_result_inbox_transition"
     conn.execute(
         text("UPDATE result_inbox SET state = 'REJECTED', rejection_code = 'NOT_SELECTED', processed_at = :at WHERE id = :id"),
         {"id": inbox_id, "at": FINISH_DUE_AT},
