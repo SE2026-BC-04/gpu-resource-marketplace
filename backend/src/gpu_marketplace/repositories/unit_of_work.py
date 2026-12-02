@@ -23,13 +23,24 @@ connection in driver autocommit. :meth:`Transaction.execute` accepts SQLAlchemy 
 ``insert``, ``update`` and ``delete`` constructs and textual SQL that is a single statement
 (no ``;``) starting with ``SELECT``, ``INSERT``, ``UPDATE``, ``DELETE`` or ``WITH``;
 anything else raises :class:`StatementRefused` without being sent and poisons the unit of
-work. This is a boundary for trusted adapters, not an SQL sandbox. Raw fragments inside a
-construct, functions with session side effects (``set_config``) and Session or engine
-hooks that run their own transactions remain trusted-code assumptions. As a backstop a
-transaction-local marker is read back when the body returns: if the transaction was ended
-or replaced, :class:`TransactionOwnershipLost` is raised, nothing is reported as committed
-and what the body made durable is unknown. A body that raises is not checked, so these
-assumptions also bound what its error means.
+work. As a backstop a transaction-local marker is read back when the body returns: if the
+transaction was ended or replaced, :class:`TransactionOwnershipLost` is raised, nothing is
+reported as committed and what the body made durable is unknown.
+
+Consumer review checklist. This is a boundary for trusted internal adapters, not an SQL
+sandbox (``DEC-P2B-PARALLEL-DELIVERY-01``). A production adapter is acceptable only if its
+review confirms that it:
+
+* sends reviewed, parameterized data statements;
+* embeds no transaction-control fragment, including inside a construct, and calls no
+  function that changes the session or the transaction (such as ``set_config``);
+* installs no Session or engine hook that acquires a connection of its own, commits, rolls
+  back or otherwise changes who owns the transaction.
+
+Known residual. The statement boundary does not enforce that list. The marker is read after
+the body has returned, so it can detect but cannot undo an unauthorized commit made inside
+the body, and a body that raises is not checked, so the list also bounds what its error
+means. Do not try to close this gap with a general SQL parser.
 
 COMMIT outcome. Only an error PostgreSQL returned for the COMMIT itself can give
 ``CommitRolledBack``. Any other failure during the COMMIT, including one carrying a
@@ -40,11 +51,20 @@ result as ``uow_commit``.
 Cleanup is reported separately, as :class:`Cleanup`: on every returned result as
 ``cleanup`` and on every exception leaving an owned Session as ``uow_cleanup``. A cleanup
 fault never changes what is known about the COMMIT. A result that carries anything but
-``CLEAN`` must not be counted as a successful release by whoever owns the call;
-``INVALIDATED`` means the driver connection is observed closed, the Session closed and the
-pool checkout ended, and everything short of that evidence is ``UNRESOLVED``. If cleanup
-itself is interrupted, the remaining steps still run and the interrupt propagates with the
-result (``uow_commit``) or the error already in flight (``uow_primary``).
+``CLEAN`` must not be counted as a successful release by whoever owns the call.
+``INVALIDATED`` is reported when a step failed and afterwards the driver connection is
+observed closed, the Session closed and the pool proxy no longer valid; everything short of
+that is ``UNRESOLVED``. If cleanup itself is interrupted, the remaining steps still run and
+the interrupt propagates with the result (``uow_commit``) or the error already in flight
+(``uow_primary``).
+
+What cleanup values do not prove. ``Cleanup``, ``cleanup``, ``uow_cleanup`` and
+``uow_commit`` are not authoritative proof that a database reservation may be released. A
+failed pool check-in can leave the slot checked out while this module reports
+``INVALIDATED``, so that value does not mean the pool slot returned, and an error raised
+before any checkout reads ``CLEAN`` by default. Managed production database integration
+waits for the authoritative per-operation evidence of ``DEC-P2A-DB-OWNERSHIP-01``, which
+extends this unit of work: there is no second unit of work or ledger.
 
 No driver text, SQL, parameter or carried value appears in messages, logs or reprs.
 Adapters must not perform network I/O or wait on other work inside the body.
@@ -87,10 +107,13 @@ _DATA_STATEMENT = re.compile(r"\s*(select|insert|update|delete|with)\b", re.IGNO
 
 
 class Cleanup(StrEnum):
-    """What is known about the Session and connection once the call has ended."""
+    """What is known about the Session and connection once the call has ended.
+
+    Not proof of release: see the module docstring.
+    """
 
     CLEAN = "CLEAN"  # rollback (where needed) and close succeeded
-    INVALIDATED = "INVALIDATED"  # a step failed; driver closed, Session closed, checkout ended
+    INVALIDATED = "INVALIDATED"  # a step failed; driver closed, Session closed, proxy invalid
     UNRESOLVED = "UNRESOLVED"  # a step failed and release cannot be shown
 
 
