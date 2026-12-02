@@ -3,11 +3,41 @@
 from __future__ import annotations
 
 import re
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
 SERVICES = ("frontend", "api", "manager", "simulator", "postgres")
 IMAGE_SERVICES = ("frontend", "backend", "simulator")
 _DIGEST_REF = re.compile(r"^.+@sha256:[0-9a-f]{64}$")
+_MEMORY_LIMIT = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([bBkKmMgGtTpPeE]?)$")
+
+
+def _cpu_limit_cores(value: object) -> Decimal | None:
+    try:
+        parsed = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return parsed if parsed.is_finite() and parsed > 0 else None
+
+
+def _memory_limit_bytes(value: object) -> Decimal | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return Decimal(value) if value > 0 else None
+    match = _MEMORY_LIMIT.fullmatch(str(value))
+    if match is None:
+        return None
+    try:
+        quantity = Decimal(match.group(1))
+    except InvalidOperation:
+        return None
+    unit = match.group(2).lower()
+    multiplier = Decimal(1024) ** ("bkmgtpe".index(unit) if unit else 0)
+    result = quantity * multiplier
+    if not result.is_finite() or result <= 0 or result != result.to_integral_value():
+        return None
+    return result
 
 
 def validate_public_api_origin(value: str) -> str:
@@ -68,13 +98,24 @@ def validate_effective_compose(config: dict, *, backend_ref: str, frontend_ref: 
         limits = (service.get("deploy") or {}).get("resources", {}).get("limits") or {}
         if not limits.get("cpus") or not limits.get("memory"):
             raise ValueError(f"{name} must have measured CPU and memory limits")
-        if resource_limits is not None and limits != resource_limits[name]:
-            mismatched_fields = sorted(
-                key for key in ("cpus", "memory")
-                if limits.get(key) != resource_limits[name].get(key)
-            )
-            fields = ", ".join(mismatched_fields) or "resource shape"
-            raise ValueError(f"{name} resource limit fields do not match the expected Compose contract: {fields}")
+        if resource_limits is not None:
+            expected = resource_limits[name]
+            mismatched_fields = []
+            if set(limits) != set(expected):
+                mismatched_fields.append("shape")
+            actual_cpu = _cpu_limit_cores(limits.get("cpus"))
+            expected_cpu = _cpu_limit_cores(expected.get("cpus"))
+            if actual_cpu is None or expected_cpu is None or actual_cpu != expected_cpu:
+                mismatched_fields.append("cpus")
+            actual_memory = _memory_limit_bytes(limits.get("memory"))
+            expected_memory = _memory_limit_bytes(expected.get("memory"))
+            if actual_memory is None or expected_memory is None or actual_memory != expected_memory:
+                mismatched_fields.append("memory")
+            if mismatched_fields:
+                fields = ", ".join(sorted(mismatched_fields))
+                raise ValueError(
+                    f"{name} resource limit fields do not match the expected Compose contract: {fields}"
+                )
         logging = service.get("logging") or {}
         options = logging.get("options") or {}
         if (logging.get("driver") != "local" or not options.get("max-size")
