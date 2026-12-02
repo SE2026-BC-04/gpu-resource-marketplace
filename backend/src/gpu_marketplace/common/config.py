@@ -1,6 +1,7 @@
 import base64
 import binascii
 import re
+from collections.abc import Mapping
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -49,10 +50,13 @@ def _database_url_problem(value: object) -> str | None:
 def _require_256_bits(value: SecretStr | None, label: str) -> SecretStr | None:
     if value is None:
         return None
-    try:
-        length = len(value.get_secret_value().encode("utf-8"))
-    except UnicodeEncodeError:
-        length = None
+    text = value.get_secret_value()
+    length = None
+    if isinstance(text, str):
+        try:
+            length = len(text.encode("utf-8"))
+        except UnicodeEncodeError:
+            pass
     # Raised outside ``except``: the codec error holds the whole secret.
     if length is None:
         raise ValueError(f"{label} must be UTF-8 text")
@@ -110,11 +114,12 @@ class Settings(BaseSettings):
         unchanged. A non-text callback token becomes an empty secret, which its canonical
         check refuses.
         """
-        if not isinstance(data, dict):
+        if not isinstance(data, Mapping):
             return data
         masked = dict(data)
 
-        value = data.get("simulator_callback_token")
+        # The callback token keeps its #106 rule: only plain ``dict`` input is masked.
+        value = data.get("simulator_callback_token") if isinstance(data, dict) else None
         if value is not None and not isinstance(value, SecretStr):
             masked["simulator_callback_token"] = SecretStr(value if isinstance(value, str) else "")
 
@@ -157,6 +162,15 @@ class Settings(BaseSettings):
             or base64.urlsafe_b64encode(decoded).rstrip(b"=").decode("ascii") != token
         ):
             raise ValueError(message)
+        return value
+
+    @field_validator("database_url")
+    @classmethod
+    def validate_database_url(cls, value: str) -> str:
+        # Also covers input the masking step does not see, such as ``from_attributes``.
+        problem = _database_url_problem(value)
+        if problem is not None:
+            raise ValueError(problem)
         return value
 
     @field_validator("cors_origins")

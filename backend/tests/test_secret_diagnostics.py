@@ -9,16 +9,20 @@ All values are synthetic markers.
 
 from __future__ import annotations
 
+import collections
 import os
 import subprocess
 import sys
 import traceback
+import types
 from pathlib import Path
 
 import pytest
 from pydantic import SecretStr, ValidationError
+from sqlalchemy.engine import make_url
 
 from gpu_marketplace.common.config import Settings
+from gpu_marketplace.common.database import create_engine
 
 MARK = "SYNTHSF2MARK"
 SECRET_FIELDS = ("jwt_secret", "listing_cursor_secret", "jobs_cursor_secret")
@@ -195,3 +199,101 @@ def test_startup_output_holds_no_refused_value(field: str, module: str, tmp_path
     assert run.returncode != 0
     assert "ValidationError" in run.stderr and field in run.stderr
     assert MARK not in run.stdout + run.stderr
+
+
+# --- targeted verification (DEC-P2C-SF2-01) ------------------------------------------
+
+NON_DICT_MAPPINGS = {
+    "mappingproxy": types.MappingProxyType,
+    "userdict": collections.UserDict,
+}
+
+
+@pytest.mark.parametrize("wrap", list(NON_DICT_MAPPINGS))
+@pytest.mark.parametrize("field", (*SECRET_FIELDS, "database_url"))
+def test_non_dict_mapping_is_validated_and_masked(field: str, wrap: str) -> None:
+    value = BAD_DSNS["wrong-driver"] if field == "database_url" else BAD_SECRETS["short"]
+    with pytest.raises(ValidationError) as caught:
+        Settings.model_validate(NON_DICT_MAPPINGS[wrap]({field: value}))
+    assert caught.value.errors()[0]["loc"] == (field,)
+    _assert_clean(caught.value)
+
+
+def test_attribute_input_still_validates_the_database_url() -> None:
+    source = types.SimpleNamespace(database_url=BAD_DSNS["wrong-driver"])
+    with pytest.raises(ValidationError, match="approved postgresql"):
+        Settings.model_validate(source, from_attributes=True)
+
+
+@pytest.mark.parametrize("inner", [[MARK], MARK.encode() * 4, 5], ids=["list", "bytes", "int"])
+@pytest.mark.parametrize("field", SECRET_FIELDS)
+def test_secret_carrier_with_non_text_content_fails_closed_on_its_field(field, inner) -> None:
+    error = _refused(**{field: SecretStr(inner)})
+    assert error.errors()[0]["loc"] == (field,)
+    _assert_clean(error)
+
+
+@pytest.mark.parametrize("text", [f"{MARK}", f"{MARK}\ud800" + "x" * 40], ids=["short", "surrogate"])
+@pytest.mark.parametrize("field", SECRET_FIELDS)
+def test_refused_secret_carrier_is_absent_from_every_view(field: str, text: str) -> None:
+    _assert_clean(_refused(**{field: SecretStr(text)}))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, 5, True, {MARK: 1}, bytearray(MARK.encode() + b"\xff"), bytearray(MARK.encode())],
+    ids=["none", "int", "bool", "dict", "bad-bytearray", "short-bytearray"],
+)
+def test_more_non_text_database_urls_are_refused_cleanly(value) -> None:
+    error = _refused(database_url=value)
+    assert error.errors()[0]["loc"] == ("database_url",)
+    _assert_clean(error)
+
+
+@pytest.mark.parametrize("wrap", [str, str.encode, lambda t: bytearray(t.encode()), SecretStr],
+                         ids=["str", "bytes", "bytearray", "SecretStr"])
+@pytest.mark.parametrize("field", SECRET_FIELDS)
+def test_minimum_length_is_counted_in_utf8_bytes(field: str, wrap) -> None:
+    for refused in ("v" * 31, "é" * 15 + "v"):
+        assert "at least 256 bits" in _refused(**{field: wrap(refused)}).errors()[0]["msg"]
+    for accepted in ("v" * 32, "€" * 11):
+        Settings(_env_file=None, **{field: wrap(accepted)})
+
+
+@pytest.mark.parametrize("value", [MARK.encode(), [MARK], 5], ids=["bytes", "list", "int"])
+def test_callback_token_still_refuses_non_text(value) -> None:
+    error = _refused(simulator_callback_token=value)
+    assert error.errors()[0]["loc"] == ("simulator_callback_token",)
+    assert "canonical" in error.errors()[0]["msg"]
+    _assert_clean(error)
+
+
+@pytest.mark.parametrize("field", (*SECRET_FIELDS, "database_url"))
+def test_refused_value_from_an_env_file_is_absent_from_every_view(field, tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv(f"GPU_MARKETPLACE_{field.upper()}", raising=False)
+    value = BAD_DSNS["wrong-driver"] if field == "database_url" else f"{MARK}-x"
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"GPU_MARKETPLACE_{field.upper()}={value}\n", encoding="utf-8")
+    with pytest.raises(ValidationError) as caught:
+        Settings(_env_file=env_file)
+    assert caught.value.errors()[0]["loc"] == (field,)
+    _assert_clean(caught.value)
+
+
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        "postgresql+psycopg://api_role:p%40ss%2Fword@db.invalid:6543/app?sslmode=require",
+        "postgresql+psycopg://manager_role:s%3Acret@[2001:db8::1]:5432/app?sslmode=verify-full",
+    ],
+    ids=["percent-encoded", "ipv6"],
+)
+def test_engine_receives_the_configured_url_and_role(dsn: str) -> None:
+    configured = Settings(_env_file=None, database_url=dsn).database_url
+    engine = create_engine(configured)
+    try:
+        assert configured == dsn
+        assert engine.url == make_url(dsn)
+        assert engine.url.username in ("api_role", "manager_role")
+    finally:
+        engine.dispose()
