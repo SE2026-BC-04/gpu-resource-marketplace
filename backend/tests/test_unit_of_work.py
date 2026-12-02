@@ -21,11 +21,17 @@ from gpu_marketplace.repositories.unit_of_work import (
     DependencyUnavailable,
     PostgresUnitOfWork,
     RuntimeIdentity,
+    StatementRefused,
+    TransactionOwnershipLost,
 )
-from sqlalchemy.exc import OperationalError
+from sqlalchemy import DDL, column, delete, insert, literal, select, table, text, union, update
+from sqlalchemy.engine import Connection
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 SECRET = "hunter2-bound-parameter"
 MANAGER_APP = "gpm_manager_app"
+BODY = text("SELECT BODY")
+PROBE = table("probe", column("id"))
 
 
 class _PgError(Exception):
@@ -39,6 +45,11 @@ def _db_error(sqlstate: str | None, constraint: str | None = None) -> Operationa
     return OperationalError(f"SELECT '{SECRET}'", {"p": SECRET}, _PgError(sqlstate, constraint))
 
 
+def _commit_error(sqlstate: str | None) -> OperationalError:
+    """What SQLAlchemy raises when the driver's COMMIT itself fails: no statement attached."""
+    return OperationalError(None, None, _PgError(sqlstate))
+
+
 class _Result:
     def __init__(self, row: Any) -> None:
         self._row = row
@@ -46,10 +57,27 @@ class _Result:
     def one(self) -> Any:
         return self._row
 
+    def scalar_one(self) -> Any:
+        return self._row
+
 
 class _FakeDriver:
     def __init__(self) -> None:
         self.closed = False
+        self.autocommit = False
+
+
+class _FakeProxy:
+    """The pool checkout; ``is_valid`` until it is returned or discarded."""
+
+    def __init__(self, owner: _FakeConnection) -> None:
+        self._owner = owner
+        self.dbapi_connection = _FakeDriver()
+        self.leaks = False
+
+    @property
+    def is_valid(self) -> bool:
+        return self.leaks or not (self._owner.closed or self._owner.invalidated)
 
 
 class _FakeConnection:
@@ -59,8 +87,7 @@ class _FakeConnection:
         self._session = session
         self.closed = False
         self.invalidated = False
-        self.connection = type("Proxied", (), {})()
-        self.connection.dbapi_connection = _FakeDriver()
+        self.connection = _FakeProxy(self)
 
     def invalidate(self) -> None:
         assert not self.closed, "a connection already returned to the pool must not be touched"
@@ -82,17 +109,25 @@ class _FakeSession:
         self.errors = errors or {}
         self.calls: list[str] = []
         self.statements: list[tuple[str, Any]] = []
-        self.isolation_requested: str | None = None
         self.autoflush = True
         self.held = _FakeConnection(self)
+        self.bind: Any = None
+        self.new: tuple[Any, ...] = ()
+        self.identity_map: dict[Any, Any] = {}
+        self.active = False
+        self.ownership_lost = False
+        self._marker: str | None = None
 
     def _step(self, name: str) -> None:
-        self.calls.append(name)
+        if name != "ownership" or name in self.errors:
+            self.calls.append(name)
         if name in self.errors:
             raise self.errors[name]
 
-    def connection(self, *, execution_options: dict[str, str]) -> _FakeConnection:
-        self.isolation_requested = execution_options["isolation_level"]
+    def in_transaction(self) -> bool:
+        return self.active
+
+    def connection(self) -> _FakeConnection:
         self._step("connection")
         return self.held
 
@@ -101,6 +136,11 @@ class _FakeSession:
         self.statements.append((sql, params))
         if "current_setting('transaction_isolation')" in sql:
             return _Result(self.identity_row)
+        if "set_config('gpm.uow_marker'" in sql:
+            self._marker = params["marker"]
+        if "current_setting('gpm.uow_marker'" in sql:
+            self._step("ownership")
+            return _Result("" if self.ownership_lost else self._marker)
         if "BODY" in sql:
             self._step("body")
         return _Result(None)
@@ -128,7 +168,7 @@ def _unit(session: _FakeSession, identity: RuntimeIdentity = MANAGER_IDENTITY) -
 
 
 def _body(transaction: Any) -> str:
-    transaction.execute("BODY")
+    transaction.execute(BODY)
     return "outcome"
 
 
@@ -152,7 +192,7 @@ def test_write_owns_one_read_committed_session_and_commits_once() -> None:
     result = _unit(session).write(_body)
 
     assert result == Committed("outcome")
-    assert session.isolation_requested == "READ COMMITTED"
+    assert session.statements[0][0] == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
     assert session.autoflush is False
     assert session.calls == ["connection", "body", "commit", "close"]
 
@@ -167,7 +207,8 @@ def test_the_timeouts_are_set_locally_before_the_body_runs() -> None:
         {"name": "lock_timeout", "value": "1000ms"},
         {"name": "statement_timeout", "value": "2000ms"},
     ]
-    assert session.statements[-1][0] == "BODY"
+    sent = [sql for sql, _params in session.statements]
+    assert sent.index("SELECT BODY") > max(i for i, sql in enumerate(sent) if "set_config(:name" in sql)
 
 
 @pytest.mark.parametrize(
@@ -256,7 +297,7 @@ def test_a_swallowed_statement_failure_can_never_be_committed() -> None:
 
     def swallow(transaction: Any) -> str:
         with pytest.raises(DependencyUnavailable):
-            transaction.execute("BODY")
+            transaction.execute(BODY)
         return "pretend success"
 
     with pytest.raises(DependencyUnavailable) as caught:
@@ -273,7 +314,7 @@ def test_no_statement_reaches_the_database_after_a_failure() -> None:
     def retry_inside(transaction: Any) -> None:
         for _attempt in range(2):
             with pytest.raises(DependencyUnavailable):
-                transaction.execute("BODY")
+                transaction.execute(BODY)
 
     with pytest.raises(DependencyUnavailable):
         _unit(session).write(retry_inside)
@@ -338,7 +379,7 @@ def test_the_transaction_handle_is_dead_once_the_unit_of_work_ended() -> None:
     _unit(session).write(leaked.append)
 
     with pytest.raises(RuntimeError, match="not active"):
-        leaked[0].execute("BODY")
+        leaked[0].execute(BODY)
     assert "body" not in session.calls
 
 
@@ -347,7 +388,7 @@ def test_the_transaction_handle_is_dead_once_the_unit_of_work_ended() -> None:
 
 @pytest.mark.parametrize("sqlstate", ["23505", "23514", "40000", "40001", "40002", "40P01"])
 def test_a_definite_commit_abort_is_a_typed_rolled_back_result(sqlstate: str) -> None:
-    session = _FakeSession(errors={"commit": _db_error(sqlstate)})
+    session = _FakeSession(errors={"commit": _commit_error(sqlstate)})
 
     result = _unit(session).write(_body)
 
@@ -357,7 +398,7 @@ def test_a_definite_commit_abort_is_a_typed_rolled_back_result(sqlstate: str) ->
 
 @pytest.mark.parametrize("sqlstate", ["40003", "08006", "57P01", "XX000", None])
 def test_any_other_commit_failure_is_unknown_and_never_retried(sqlstate: str | None) -> None:
-    session = _FakeSession(errors={"commit": _db_error(sqlstate)})
+    session = _FakeSession(errors={"commit": _commit_error(sqlstate)})
 
     result = _unit(session).write(_body)
 
@@ -372,7 +413,7 @@ def test_any_other_commit_failure_is_unknown_and_never_retried(sqlstate: str | N
 def test_cleanup_never_loses_the_evidence_of_a_commit_attempt(
     step: str, cleanup_error: Exception
 ) -> None:
-    unknown = _FakeSession(errors={"commit": _db_error("40003"), step: cleanup_error})
+    unknown = _FakeSession(errors={"commit": _commit_error("40003"), step: cleanup_error})
 
     result = _unit(unknown).write(_body)
 
@@ -411,7 +452,7 @@ def test_an_interrupted_commit_propagates_after_cleanup() -> None:
 def test_a_failed_rollback_after_a_failed_commit_invalidates_the_held_connection(
     sqlstate: str, kind: type
 ) -> None:
-    session = _FakeSession(errors={"commit": _db_error(sqlstate), "rollback": _db_error("08006")})
+    session = _FakeSession(errors={"commit": _commit_error(sqlstate), "rollback": _db_error("08006")})
 
     result = _unit(session).write(_body)
 
@@ -422,7 +463,7 @@ def test_a_failed_rollback_after_a_failed_commit_invalidates_the_held_connection
 def test_a_failed_invalidation_leaves_the_cleanup_unresolved() -> None:
     session = _FakeSession(
         errors={
-            "commit": _db_error("40003"),
+            "commit": _commit_error("40003"),
             "rollback": _db_error("08006"),
             "invalidate": OSError("invalidate"),
             "close": _db_error("08006"),
@@ -467,8 +508,11 @@ def test_a_cleanup_fault_without_a_commit_is_raised_with_its_status(run: str) ->
     assert caught.value.uow_cleanup is Cleanup.INVALIDATED
 
 
-@pytest.mark.parametrize("path", ["body", "commit"])
-@pytest.mark.parametrize("boom", [KeyError("caller bug"), KeyboardInterrupt()], ids=["bug", "interrupt"])
+@pytest.mark.parametrize(
+    ("path", "boom"),
+    [("body", KeyError("caller bug")), ("body", KeyboardInterrupt()), ("commit", KeyboardInterrupt())],
+    ids=["body-bug", "body-interrupt", "commit-interrupt"],
+)
 def test_a_propagating_error_carries_the_cleanup_status(path: str, boom: BaseException) -> None:
     session = _FakeSession(errors={path: boom, "rollback": _db_error("08006")})
 
@@ -548,3 +592,256 @@ def test_a_read_cannot_ask_to_abandon() -> None:
         _unit(session).read(lambda _transaction: Abandon("nothing to abandon"))
 
     assert session.calls[-2:] == ["rollback", "close"]
+
+
+# -- transaction ownership (DB-R04) ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        text("ROLLBACK"),
+        text("  commit"),
+        text("END"),
+        text("ABORT"),
+        text("BEGIN"),
+        text("START TRANSACTION"),
+        text("SAVEPOINT s"),
+        text("RELEASE SAVEPOINT s"),
+        text("ROLLBACK TO SAVEPOINT s"),
+        text("PREPARE TRANSACTION 'x'"),
+        text("COMMIT PREPARED 'x'"),
+        text("SET TRANSACTION READ WRITE"),
+        text("SET ROLE postgres"),
+        text("DO $$ BEGIN COMMIT; END $$"),
+        text("CALL commits()"),
+        text("SELECT 1; COMMIT"),
+        text("SELECTCOMMIT"),
+        text("/* SELECT */ COMMIT"),
+        text("COMMIT").columns(column("x")),
+        DDL("COMMIT"),
+        "SELECT 1",
+    ],
+    ids=str,
+)
+def test_a_statement_outside_the_boundary_is_never_sent_nor_committed(statement: Any) -> None:
+    session = _FakeSession()
+    sent_before: list[int] = []
+
+    def swallow(transaction: Any) -> str:
+        sent_before.append(len(session.statements))
+        with pytest.raises(StatementRefused):
+            transaction.execute(statement)
+        with pytest.raises(StatementRefused):
+            transaction.execute(BODY)
+        sent_before.append(len(session.statements))
+        return "pretend success"
+
+    with pytest.raises(StatementRefused) as caught:
+        _unit(session).write(swallow)
+
+    assert sent_before[0] == sent_before[1]
+    assert "commit" not in session.calls
+    assert session.calls[-2:] == ["rollback", "close"]
+    assert caught.value.uow_cleanup is Cleanup.CLEAN
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        text("SELECT :id"),
+        text("\n  insert INTO probe (id) VALUES (:id)"),
+        text("UPDATE probe SET id = :id"),
+        text("DELETE FROM probe WHERE id = :id"),
+        text("WITH x AS (SELECT :id AS id) SELECT id FROM x"),
+        text("SELECT :id AS id").columns(column("id")),
+        select(literal(1)),
+        union(select(literal(1)), select(literal(2))),
+        insert(PROBE).values(id=1),
+        update(PROBE).values(id=2),
+        delete(PROBE),
+    ],
+    ids=str,
+)
+def test_data_statements_and_ctes_are_accepted(statement: Any) -> None:
+    session = _FakeSession()
+
+    assert isinstance(_unit(session).write(lambda tx: tx.execute(statement) and None), Committed)
+
+
+@pytest.mark.parametrize("path", ["write", "abandon", "read"])
+def test_a_transaction_that_was_ended_under_the_unit_of_work_is_never_committed(path: str) -> None:
+    session = _FakeSession()
+
+    def escape(_transaction: Any) -> Any:
+        session.ownership_lost = True
+        return Abandon(SECRET) if path == "abandon" else SECRET
+
+    unit = _unit(session)
+    with pytest.raises(TransactionOwnershipLost) as caught:
+        unit.read(escape) if path == "read" else unit.write(escape)
+
+    assert "commit" not in session.calls
+    assert session.calls[-2:] == ["rollback", "close"]
+    assert caught.value.intended == SECRET
+    assert SECRET not in repr(caught.value) + str(caught.value)
+    assert caught.value.uow_cleanup is Cleanup.CLEAN
+
+
+def test_ownership_that_cannot_be_checked_means_no_commit_was_attempted() -> None:
+    session = _FakeSession(errors={"ownership": _db_error("08006")})
+
+    with pytest.raises(DependencyUnavailable):
+        _unit(session).write(_body)
+
+    assert "commit" not in session.calls
+
+
+@pytest.mark.parametrize("problem", ["active", "pending", "loaded", "external-connection"])
+def test_a_session_that_is_not_fresh_is_refused_and_left_alone(problem: str) -> None:
+    session = _FakeSession()
+    if problem == "active":
+        session.active = True
+    elif problem == "pending":
+        session.new = (object(),)
+    elif problem == "loaded":
+        session.identity_map = {"key": object()}
+    else:
+        session.bind = Connection.__new__(Connection)
+
+    with pytest.raises(DependencyUnavailable):
+        _unit(session).write(_body)
+
+    assert session.calls == []
+    assert session.statements == []
+
+
+def test_an_autocommit_connection_is_refused_before_any_statement() -> None:
+    session = _FakeSession()
+    session.held.connection.dbapi_connection.autocommit = True
+
+    with pytest.raises(DependencyUnavailable):
+        _unit(session).write(_body)
+
+    assert session.statements == []
+    assert session.calls == ["connection", "rollback", "close"]
+
+
+# -- abnormal COMMIT failures (DB-R05) ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError(SECRET),
+        OSError(SECRET),
+        _db_error("23505"),
+        IntegrityError("SELECT 1", {}, _PgError("23505")),
+    ],
+    ids=["hook", "driver", "statement-in-commit", "hook-integrity"],
+)
+def test_a_failure_not_raised_by_the_commit_itself_never_proves_a_rollback(error: Exception) -> None:
+    session = _FakeSession(errors={"commit": error})
+
+    result = _unit(session).write(_body)
+
+    assert result == CommitUnknown(None, "outcome")
+    assert session.calls == ["connection", "body", "commit", "rollback", "close"]
+
+
+@pytest.mark.parametrize("boom", [KeyboardInterrupt(), SystemExit(3)], ids=["interrupt", "exit"])
+def test_process_control_during_commit_propagates_with_the_unknown_outcome(boom: BaseException) -> None:
+    session = _FakeSession(errors={"commit": boom})
+
+    with pytest.raises(type(boom)) as caught:
+        _unit(session).write(_body)
+
+    assert caught.value is boom
+    assert caught.value.uow_commit == CommitUnknown(None, "outcome")  # type: ignore[attr-defined]
+    assert session.calls.count("commit") == 1
+
+
+@pytest.mark.parametrize(
+    ("commit_error", "step", "outcome"),
+    [
+        (None, "close", Committed("outcome", Cleanup.UNRESOLVED)),
+        (_commit_error("40003"), "close", CommitUnknown("40003", "outcome", Cleanup.UNRESOLVED)),
+        (_commit_error("40001"), "rollback", CommitRolledBack("40001", "outcome", Cleanup.UNRESOLVED)),
+    ],
+    ids=["committed", "unknown", "rolled-back"],
+)
+def test_an_interrupted_cleanup_keeps_the_commit_outcome(
+    commit_error: Exception | None, step: str, outcome: Any
+) -> None:
+    errors: dict[str, BaseException] = {step: KeyboardInterrupt()}
+    if commit_error is not None:
+        errors["commit"] = commit_error
+    if step == "rollback":
+        errors["close"] = _db_error("08006")
+    session = _FakeSession(errors=errors)
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        _unit(session).write(_body)
+
+    assert caught.value.uow_commit == outcome  # type: ignore[attr-defined]
+    assert caught.value.uow_cleanup is Cleanup.UNRESOLVED  # type: ignore[attr-defined]
+    assert _lifecycle(session)[-1] == "close"
+
+
+@pytest.mark.parametrize("path", ["body", "abandon"])
+def test_an_interrupted_rollback_still_closes_and_keeps_the_primary_error(path: str) -> None:
+    errors: dict[str, BaseException] = {"rollback": KeyboardInterrupt()}
+    boom = KeyError("caller bug")
+    session = _FakeSession(errors=errors)
+
+    def run(_transaction: Any) -> Any:
+        if path == "body":
+            raise boom
+        return Abandon("noop")
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        _unit(session).write(run)
+
+    assert _lifecycle(session)[-1] == "close"
+    assert caught.value.uow_cleanup is Cleanup.INVALIDATED  # type: ignore[attr-defined]
+    assert getattr(caught.value, "uow_primary", None) is (boom if path == "body" else None)
+
+
+# -- approved identities only (DB-R06) ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        RuntimeIdentity("postgres", frozenset({"postgres"})),
+        RuntimeIdentity("gpm_manager_app", frozenset({"gpm_manager_app", "postgres"})),
+        RuntimeIdentity("gpm_manager_app", API_IDENTITY.roles),
+    ],
+    ids=["owner", "widened", "mismatched"],
+)
+def test_a_caller_made_identity_is_rejected(identity: RuntimeIdentity) -> None:
+    with pytest.raises(ValueError, match="approved runtime identity"):
+        _unit(_FakeSession(), identity)
+
+
+# -- release evidence (DB-R07) --------------------------------------------------------
+
+
+def test_a_discarded_driver_is_not_enough_when_the_session_did_not_close() -> None:
+    session = _FakeSession(errors={"body": _db_error("23505"), "rollback": _db_error("08006"), "close": _db_error("08006")})
+
+    with pytest.raises(DependencyUnavailable) as caught:
+        _unit(session).write(_body)
+
+    assert session.held.connection.dbapi_connection.closed
+    assert caught.value.uow_cleanup is Cleanup.UNRESOLVED
+
+
+def test_a_discarded_driver_is_not_enough_while_the_pool_checkout_is_still_valid() -> None:
+    session = _FakeSession(errors={"body": _db_error("23505"), "rollback": _db_error("08006")})
+    session.held.connection.leaks = True
+
+    with pytest.raises(DependencyUnavailable) as caught:
+        _unit(session).write(_body)
+
+    assert caught.value.uow_cleanup is Cleanup.UNRESOLVED
