@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import get_args
 from uuid import UUID, uuid4
 
 import pytest
@@ -25,6 +27,7 @@ from gpu_marketplace.result_ingress.ports import (
     ExactDuplicate,
     Ineligible,
     IneligibleReason,
+    IngestOutcome,
     ResultIngressPort,
     Stored,
     UntrustedContext,
@@ -36,6 +39,7 @@ from test_callback_route_handler import (
     LISTING_ID,
     RESULT_ID,
     WORKER_ID,
+    FakePort,
     build,
     envelope_bytes,
     post,
@@ -70,10 +74,90 @@ def test_every_port_result_has_one_http_answer(result, status, code, receipt_sta
     assert (mapped.message is None) == (status == 202)
 
 
-def test_log_codes_never_carry_exception_text() -> None:
-    mapped = map_ingest_result(RuntimeError("SECRET-MARKER postgres://u:p@h/db"))
-    assert mapped.log_code == "PORT_FAULT:RuntimeError"
+@pytest.mark.parametrize(
+    ("result", "log_code"),
+    [
+        (Stored(uuid4(), NOW), "STORED"),
+        (ExactDuplicate(), "DUPLICATE"),
+        (Collision(), "COLLISION"),
+        (Ineligible(IneligibleReason.UNBOUND), "INELIGIBLE_UNBOUND"),
+        (Ineligible(IneligibleReason.NOT_RUNNING), "INELIGIBLE_NOT_RUNNING"),
+        (Ineligible(IneligibleReason.LATE), "INELIGIBLE_LATE"),
+        # DEC-P2C-INGRESS-01: faults are raised; a RETURNED fault object is out of contract.
+        (DependencyUnavailable(), "UNEXPECTED_PORT_RESULT"),
+        (CommitOutcomeUnknown(), "UNEXPECTED_PORT_RESULT"),
+        (RuntimeError("x"), "UNEXPECTED_PORT_RESULT"),
+        # Unknown values and reasons.
+        (Ineligible("unbound"), "UNEXPECTED_PORT_RESULT"),  # type: ignore[arg-type]
+        (Ineligible(None), "UNEXPECTED_PORT_RESULT"),  # type: ignore[arg-type]
+        (Stored, "UNEXPECTED_PORT_RESULT"),
+        (True, "UNEXPECTED_PORT_RESULT"),
+    ],
+)
+def test_returned_values_have_fixed_log_codes(result, log_code) -> None:
+    assert map_ingest_result(result).log_code == log_code
+
+
+@pytest.mark.parametrize(
+    ("fault", "log_code"),
+    [
+        (DependencyUnavailable(), "DEPENDENCY_UNAVAILABLE"),
+        (CommitOutcomeUnknown(), "COMMIT_OUTCOME_UNKNOWN"),
+        (RuntimeError("SECRET-MARKER postgres://u:p@h/db"), "PORT_FAULT"),
+        (KeyError("SECRET-MARKER"), "PORT_FAULT"),
+    ],
+)
+def test_raised_faults_are_503_with_a_fixed_log_code(fault, log_code) -> None:
+    mapped = mapping_module.map_ingest_fault(fault)
+    assert (mapped.status_code, mapped.code, mapped.receipt_status) == (
+        503,
+        "DEPENDENCY_UNAVAILABLE",
+        None,
+    )
+    assert mapped.log_code == log_code
     assert "SECRET-MARKER" not in repr(mapped)
+
+
+class Zq7DriverError(Exception):
+    pass
+
+
+class ReturningPort:
+    """Returns the value as it is, even an exception object (``FakePort`` raises those)."""
+
+    def __init__(self, value: object) -> None:
+        self.value = value
+        self.calls = 0
+
+    def ingest_signed_result(self, raw: bytes, ctx: UntrustedContext, listing_hint: UUID) -> object:
+        self.calls += 1
+        return self.value
+
+
+@pytest.mark.parametrize("how", ["raised", "returned"])
+@pytest.mark.parametrize(
+    "fault_type", [DependencyUnavailable, CommitOutcomeUnknown, Zq7DriverError]
+)
+def test_no_port_fault_is_202_or_leaves_its_text_in_logs(token, caplog, how, fault_type) -> None:
+    fault = fault_type("SECRET-MARKER SELECT 1")
+    port: object = ReturningPort(fault)
+    if how == "raised":
+        port = FakePort()
+        port.error = fault
+    with caplog.at_level(logging.DEBUG):
+        response = post(build(port, token), token, envelope_bytes())
+    assert response.status_code == 503 and "receipt_status" not in response.text
+    logged = "".join(record.getMessage() for record in caplog.records)
+    assert "SECRET-MARKER" not in logged and "SECRET-MARKER" not in response.text
+    assert "Zq7DriverError" not in logged
+    assert fault_type.__name__ not in logged
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+def test_a_returned_fault_object_is_logged_as_outside_the_contract(token, caplog) -> None:
+    with caplog.at_level(logging.DEBUG):
+        post(build(ReturningPort(DependencyUnavailable()), token), token, envelope_bytes())
+    assert "outcome=UNEXPECTED_PORT_RESULT " in caplog.text
 
 
 def test_mapping_module_is_pure() -> None:
@@ -87,6 +171,10 @@ def test_port_signature_matches_b_if_02() -> None:
     assert list(parameters) == ["self", "raw", "ctx", "listing_hint"]
     assert issubclass(DependencyUnavailable, Exception)
     assert issubclass(CommitOutcomeUnknown, Exception)
+    annotation = inspect.signature(ResultIngressPort.ingest_signed_result).return_annotation
+    assert annotation == "IngestOutcome"
+    assert set(get_args(IngestOutcome)) == {Stored, ExactDuplicate, Collision, Ineligible}
+    assert not inspect.iscoroutinefunction(ResultIngressPort.ingest_signed_result)
 
 
 # ------------------------------------------------------- contract double over HTTP

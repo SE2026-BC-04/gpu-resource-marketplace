@@ -1,9 +1,11 @@
 """The one table from an Inbox port answer to the callback HTTP answer (TV3-P2C-11).
 
 Status and code names come from API Contract section 13.2, Phase 2C section 6.2 and the
-``B-IF-02`` table. The function is pure. Only ``Stored`` and ``ExactDuplicate``, which the
-port returns after a confirmed commit, become ``202``; everything unrecognised fails closed
-as ``503``. A log code names a fixed outcome or an exception TYPE, never exception text.
+``B-IF-02`` table, as accepted by ``DEC-P2C-INGRESS-01``. Both functions are pure. Only
+``Stored`` and ``ExactDuplicate``, which the port returns after a confirmed durable outcome,
+become ``202``. A returned value outside ``IngestOutcome`` (a fault object included), an
+unknown reason and every raised exception fail closed as ``503``. A log code is one of a
+fixed set: never exception text, a class name, bytes or a traceback.
 """
 
 from __future__ import annotations
@@ -41,7 +43,7 @@ def _not_acceptable(log_code: str) -> CallbackHttpResult:
 
 
 def map_ingest_result(result: object) -> CallbackHttpResult:
-    """Map a returned outcome, or the exception the port raised, to the HTTP answer."""
+    """Map a value the port RETURNED to the HTTP answer."""
     if isinstance(result, Stored):
         return CallbackHttpResult(202, "STORED", receipt_status="STORED")
     if isinstance(result, ExactDuplicate):
@@ -59,11 +61,13 @@ def map_ingest_result(result: object) -> CallbackHttpResult:
             return _not_acceptable("INELIGIBLE_NOT_RUNNING")
         if result.reason is IneligibleReason.LATE:
             return _not_acceptable("INELIGIBLE_LATE")
-        return _unavailable("UNEXPECTED_PORT_RESULT")
-    if isinstance(result, DependencyUnavailable):
-        return _unavailable("DEPENDENCY_UNAVAILABLE")
-    if isinstance(result, CommitOutcomeUnknown):
-        return _unavailable("COMMIT_OUTCOME_UNKNOWN")
-    if isinstance(result, BaseException):
-        return _unavailable(f"PORT_FAULT:{type(result).__name__}")
     return _unavailable("UNEXPECTED_PORT_RESULT")
+
+
+def map_ingest_fault(fault: Exception) -> CallbackHttpResult:
+    """Map an exception the port RAISED. Nothing of the exception is kept."""
+    if isinstance(fault, CommitOutcomeUnknown):
+        return _unavailable("COMMIT_OUTCOME_UNKNOWN")
+    if isinstance(fault, DependencyUnavailable):
+        return _unavailable("DEPENDENCY_UNAVAILABLE")
+    return _unavailable("PORT_FAULT")

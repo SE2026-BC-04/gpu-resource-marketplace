@@ -9,7 +9,8 @@ what the port says was durably stored.
 
 A wrong media type, an oversize body, a wrong ``Content-Length`` (malformed or different
 from the received body), a repeated ``Content-Type`` or ``Content-Length``, a client that
-goes away mid-body and every parse failure are ``422 INVALID_SIGNED_ENVELOPE`` (API Contract section 13.2, Phase 2C section 6.2, B-IF-02).
+goes away mid-body and every parse failure are ``422 INVALID_SIGNED_ENVELOPE``
+(API Contract section 13.2, Phase 2C section 6.2, B-IF-02).
 The size and depth limits are required arguments: the ``PROPOSED_*`` values of the parser
 are ``PENDING_PARAMS`` and are not a default here. The route is hidden from the public
 OpenAPI schema.
@@ -39,7 +40,7 @@ from gpu_marketplace.identity.request_body import (
     require_json_media_type,
 )
 from gpu_marketplace.internal_auth.callback_token import check_callback_token
-from gpu_marketplace.result_ingress.http_mapping import map_ingest_result
+from gpu_marketplace.result_ingress.http_mapping import map_ingest_fault, map_ingest_result
 from gpu_marketplace.result_ingress.ports import ResultIngressPort, UntrustedContext
 from gpu_marketplace.result_verification.wire_v1 import (
     SignedV1WireError,
@@ -143,8 +144,8 @@ def make_callback_router(
                     port.ingest_signed_result, parsed.raw_envelope, context, UUID(payload.listing_id)
                 )
             )
-        except Exception as error:  # noqa: BLE001 - mapped to 503; only its type is logged
-            mapped = map_ingest_result(error)
+        except Exception as fault:  # noqa: BLE001 - any raised fault is a 503
+            mapped = map_ingest_fault(fault)
 
         _log(mapped.log_code, request_id)
         if mapped.receipt_status is not None:
