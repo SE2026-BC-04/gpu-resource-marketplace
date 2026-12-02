@@ -11,6 +11,8 @@ on:
       - backend/tests/test_listing_submit_concurrency_postgres.py
       - backend/tests/test_jobs_cancel_adapter_postgres.py
       - backend/tests/test_manager_bounded_executor.py
+      - backend/tests/test_manager_resource_admission.py
+      - backend/tests/test_manager_resource_isolation_review.py
       - backend/tests/test_manager_supervisor.py
       - backend/tests/test_manager_outbox.py
       - simulator/tests/test_attempt_cache.py
@@ -180,6 +182,8 @@ jobs:
             backend/tests/test_listing_submit_concurrency_postgres.py
             backend/tests/test_jobs_cancel_adapter_postgres.py
             backend/tests/test_manager_bounded_executor.py
+            backend/tests/test_manager_resource_admission.py
+            backend/tests/test_manager_resource_isolation_review.py
             backend/tests/test_manager_supervisor.py
             backend/tests/test_manager_outbox.py
           )
