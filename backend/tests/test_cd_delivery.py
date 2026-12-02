@@ -129,29 +129,6 @@ def test_effective_compose_rejects_semantically_different_resource_limits() -> N
         )
 
 
-@pytest.mark.parametrize(
-    ("service", "environment"),
-    [
-        ("api", {"GPU_MARKETPLACE_JWT_SECRET": "must-come-from-protected-file"}),
-        ("manager", {"GPU_MARKETPLACE_DATABASE_URL": "must-come-from-protected-file"}),
-        ("postgres", {"POSTGRES_PASSWORD": "must-come-from-protected-file"}),
-    ],
-)
-def test_effective_compose_rejects_protected_environment_bypass(
-    service: str, environment: dict[str, str],
-) -> None:
-    config = _compose_config()
-    config["services"][service]["environment"] = environment
-
-    with pytest.raises(ValueError, match=f"{service} must use only its protected environment file"):
-        validate_effective_compose(
-            config, backend_ref="ghcr.io/org/backend@sha256:" + "b" * 64,
-            frontend_ref="ghcr.io/org/frontend@sha256:" + "a" * 64,
-            simulator_ref="ghcr.io/org/simulator@sha256:" + "c" * 64,
-            volume_name="stable-data", public_api_origin="https://market.example",
-        )
-
-
 def test_deployment_compose_validation_preserves_scoped_env_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -213,6 +190,38 @@ def test_deployment_env_file_scope_rejects_cross_service_reference(tmp_path: Pat
     )
 
     with pytest.raises(ValueError, match="api must use its dedicated protected host environment file"):
+        validate_deployment_env_file_scope(override)
+
+
+@pytest.mark.parametrize(
+    ("service", "variable"),
+    [
+        ("api", "GPU_MARKETPLACE_JWT_SECRET"),
+        ("manager", "GPU_MARKETPLACE_DATABASE_URL"),
+        ("postgres", "POSTGRES_PASSWORD"),
+    ],
+)
+def test_deployment_env_file_scope_rejects_inline_environment(
+    tmp_path: Path, service: str, variable: str,
+) -> None:
+    override = tmp_path / "compose.deploy.yaml"
+    env_files = {
+        "api": "GPM_DEPLOY_API_ENV_FILE",
+        "manager": "GPM_DEPLOY_MANAGER_ENV_FILE",
+        "postgres": "GPM_DEPLOY_POSTGRES_ENV_FILE",
+    }
+    lines = ["services:"]
+    for name, env_variable in env_files.items():
+        lines.extend([
+            f"  {name}:",
+            "    env_file:",
+            f"      - ${{{env_variable}:?Protected environment file is required}}",
+        ])
+        if name == service:
+            lines.extend(["    environment:", f"      {variable}: inline-secret"])
+    override.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match=f"{service} must not define protected variables inline"):
         validate_deployment_env_file_scope(override)
 
 

@@ -33,6 +33,8 @@ def validate_deployment_env_file_scope(path: Path) -> None:
         service_config = services.get(service)
         if not isinstance(service_config, dict):
             raise TypeError(f"{service} service configuration is missing")
+        if service_config.get("environment"):
+            raise ValueError(f"{service} must not define protected variables inline")
         env_files = service_config.get("env_file")
         expected_prefix = f"${{{variable}:?"
         if (not isinstance(env_files, list) or len(env_files) != 1
@@ -155,18 +157,6 @@ def validate_effective_compose(config: dict, *, backend_ref: str, frontend_ref: 
             raise ValueError(f"{name} log settings do not match the approved host policy")
     if services["api"].get("image") != services["manager"].get("image"):
         raise ValueError("API and Manager must use the same Backend digest")
-    for name in ("api", "manager", "postgres"):
-        environment = services[name].get("environment")
-        if environment:
-            if isinstance(environment, dict):
-                keys = sorted(str(key) for key in environment)
-            elif isinstance(environment, list):
-                keys = sorted(str(item).split("=", maxsplit=1)[0] for item in environment)
-            else:
-                keys = [f"<unexpected-{type(environment).__name__}>"]
-            raise ValueError(
-                f"{name} must use only its protected environment file (keys: {', '.join(keys)})"
-            )
     if services["postgres"].get("ports"):
         raise ValueError("PostgreSQL must not publish a host port in deployment Compose")
     networks = services["simulator"].get("networks") or {}
