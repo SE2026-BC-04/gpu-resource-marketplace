@@ -943,12 +943,13 @@ def test_delivery_error_keeps_prior_supervisor_exception_inspectable() -> None:
         assert await handle.wait() == "typed-result"
 
         try:
-            with pytest.raises(ManagerResourceOutcomeDeliveryError) as raised:
+            with pytest.raises(asyncio.CancelledError) as raised:
                 await lifecycle.run()
 
-            assert raised.value.primary_error is primary
-            assert raised.value.primary_error_type == "CancelledError"
-            assert raised.value.unresolved_completions == (delivered[0],)
+            assert raised.value is primary
+            delivery_error = raised.value.outcome_delivery_error
+            assert isinstance(delivery_error, ManagerResourceOutcomeDeliveryError)
+            assert delivery_error.unresolved_completions == (delivered[0],)
             assert admission.snapshot().lifecycle is ManagerResourceAdmissionState.DRAINED
             assert lifecycle.cleanup_complete
             assert general.snapshot().lifecycle is ExecutorLifecycle.CLOSED

@@ -178,7 +178,6 @@ class ManagerResourceOutcomeDeliveryError(ManagerResourceAdmissionError):
         unresolved_completions: tuple[ManagerResourceCompletion, ...] = (),
         unresolved_owner_identities: tuple[str | tuple[str, str], ...] = (),
         owner_drain_error: BaseException | None = None,
-        primary_error: BaseException | None = None,
     ) -> None:
         completions_by_id = {
             completion.operation.operation_id: completion
@@ -209,11 +208,6 @@ class ManagerResourceOutcomeDeliveryError(ManagerResourceAdmissionError):
         )
         self.owner_drain_error_type = (
             type(owner_drain_error).__name__ if owner_drain_error is not None else None
-        )
-        self.owner_drain_error = owner_drain_error
-        self.primary_error = primary_error
-        self.primary_error_type = (
-            type(primary_error).__name__ if primary_error is not None else None
         )
         self.failed_deliveries = max(
             len(operations_by_id), 1 if owner_drain_error is not None else 0

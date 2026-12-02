@@ -47,10 +47,12 @@ class SupervisorExecutorLifecycle:
     admission is injected, an optional late-outcome owner drain runs while
     that admission can still accept reconciliation UoWs. Admission then closes
     and drains before every owned executor shuts down; callers must await this
-    lifecycle before disposing the database engine. A failing outcome owner
-    must raise ManagerResourceOutcomeDeliveryError with its unresolved records;
-    this lifecycle still waits for accepted workers and closes all owned pools
-    before surfacing that error.
+    lifecycle before disposing the database engine. An outcome owner must
+    await or cancel and join every child task before returning or raising; it
+    must not leave detached work that can touch the engine after this lifecycle
+    returns. A failing owner should raise ManagerResourceOutcomeDeliveryError
+    with its unresolved records; this lifecycle still waits for accepted
+    workers and closes all owned pools before surfacing that error.
     """
 
     def __init__(
@@ -292,10 +294,18 @@ class SupervisorExecutorLifecycle:
                     ),
                     unresolved_owner_identities=tuple(owner_identities),
                     owner_drain_error=owner_drain_error,
-                    primary_error=primary_error,
                 )
-                primary_error = error
-                primary_traceback = error.__traceback__
+                if primary_error is None:
+                    primary_error = error
+                    primary_traceback = error.__traceback__
+                else:
+                    # Preserve an earlier supervisor failure or caller
+                    # cancellation while attaching structured delivery evidence.
+                    setattr(primary_error, "outcome_delivery_error", error)
+                    primary_error.add_note(
+                        "Late outcome delivery also failed after worker cleanup; "
+                        "inspect outcome_delivery_error for unresolved identities."
+                    )
             self._cleanup_complete = True
         except BaseException as cleanup_error:
             if primary_error is None:
