@@ -21,8 +21,11 @@ def test_deployment_runner_requires_explicit_isolation_decisions() -> None:
 
     assert "vars.GPM_DEPLOY_RUNNER_TRUST_APPROVED == 'true'" in workflow
     assert "vars.GPM_DEPLOY_RUNNER_IDENTITY_REF != ''" in workflow
+    assert "vars.GPM_DEPLOY_RUNNER_IDENTITY_REF != 'PENDING'" in workflow
     assert "vars.GPM_DEPLOY_RUNNER_ISOLATION_POLICY_REF != ''" in workflow
+    assert "vars.GPM_DEPLOY_RUNNER_ISOLATION_POLICY_REF != 'PENDING'" in workflow
     assert "vars.GPM_DEPLOY_DOCKER_ACCESS_POLICY_REF != ''" in workflow
+    assert "vars.GPM_DEPLOY_DOCKER_ACCESS_POLICY_REF != 'PENDING'" in workflow
     assert "runner.environment" not in workflow
 
 
