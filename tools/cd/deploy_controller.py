@@ -634,7 +634,7 @@ class DockerComposeOperations:
                                 capture_output=True, text=True, check=False)
         match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?", result.stdout.strip())
         if result.returncode or not match or tuple(map(int, match.groups())) < _MIN_COMPOSE_VERSION:
-            raise DeploymentBlocked("deployment host Compose version does not support the validated override semantics")
+            raise DeploymentBlocked("deployment host Compose version does not support the required deployment contract")
 
     def _pull_release_images(self, release: dict, host_platform: str) -> None:
         for image in release["images"]:
@@ -731,8 +731,8 @@ class DockerComposeOperations:
                 temporary_env.unlink(missing_ok=True)
                 raise
         command = [self.docker, "compose", "--project-name", self.inputs.project_name,
-                   "--env-file", str(env_file), "-f", str(self.inputs.compose_root / "compose.yaml"),
-                   "-f", str(self.inputs.compose_root / "compose.deploy.yaml"), *args]
+                   "--env-file", str(env_file), "-f",
+                   str(self.inputs.compose_root / "compose.deploy.yaml"), *args]
         try:
             result = subprocess.run(command, cwd=self.inputs.compose_root, text=True,
                                     capture_output=True, check=False)
@@ -820,13 +820,6 @@ class DockerComposeOperations:
         for name, path in scoped_paths.items():
             if Path(self.compose_env.get(name, "")) != path:
                 raise DeploymentBlocked("effective deployment Compose env-file scope does not match host policy")
-        sentinels = (
-            "GPU_MARKETPLACE_API_DATABASE_URL", "GPU_MARKETPLACE_MANAGER_DATABASE_URL",
-            "GPU_MARKETPLACE_JWT_SECRET", "GPU_MARKETPLACE_LISTING_CURSOR_SECRET",
-            "GPU_MARKETPLACE_JOBS_CURSOR_SECRET", "POSTGRES_PASSWORD", "POSTGRES_USER", "POSTGRES_DB",
-        )
-        if any(self.compose_env.get(name) != "removed-by-deployment-override" for name in sentinels):
-            raise DeploymentBlocked("base Compose secret interpolation must use inert override sentinels")
         policy = _read_protected_json(self.inputs.deployment_policy_file)
         evidence = _read_protected_json(self.inputs.backup_evidence_file)
         validate_policy(policy, evidence)

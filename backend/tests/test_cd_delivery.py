@@ -152,21 +152,6 @@ def test_effective_compose_rejects_protected_environment_bypass(
         )
 
 
-def test_effective_compose_accepts_protected_environment_scope_marker() -> None:
-    config = _compose_config()
-    for service in ("api", "manager", "postgres"):
-        config["services"][service]["environment"] = {
-            "GPM_DEPLOY_ENV_SCOPE": "protected-file",
-        }
-
-    validate_effective_compose(
-        config, backend_ref="ghcr.io/org/backend@sha256:" + "b" * 64,
-        frontend_ref="ghcr.io/org/frontend@sha256:" + "a" * 64,
-        simulator_ref="ghcr.io/org/simulator@sha256:" + "c" * 64,
-        volume_name="stable-data", public_api_origin="https://market.example",
-    )
-
-
 def test_deployment_compose_validation_preserves_scoped_env_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -197,13 +182,13 @@ def test_deployment_compose_validation_preserves_scoped_env_files(
     (tmp_path / "compose.deploy.yaml").write_text(
         """services:
   api:
-    env_file: !override
+    env_file:
       - ${GPM_DEPLOY_API_ENV_FILE:?Protected API environment file is required}
   manager:
-    env_file: !override
+    env_file:
       - ${GPM_DEPLOY_MANAGER_ENV_FILE:?Protected Manager environment file is required}
   postgres:
-    env_file: !override
+    env_file:
       - ${GPM_DEPLOY_POSTGRES_ENV_FILE:?Protected PostgreSQL environment file is required}
 """,
         encoding="utf-8",
@@ -212,6 +197,8 @@ def test_deployment_compose_validation_preserves_scoped_env_files(
     validate_with_compose(tmp_path, docker="docker-test")
 
     assert "--no-env-resolution" in observed_command
+    assert observed_command.count("-f") == 1
+    assert observed_command[observed_command.index("-f") + 1] == str(tmp_path / "compose.deploy.yaml")
 
 
 def test_deployment_env_file_scope_rejects_cross_service_reference(tmp_path: Path) -> None:
@@ -977,12 +964,16 @@ def test_compose_failure_is_redacted_and_temporary_interpolation_is_removed(
         env_path = Path(command[command.index("--env-file") + 1])
         seen["contents"] = env_path.read_text(encoding="utf-8")
         seen["path"] = str(env_path)
+        compose_files = [Path(command[index + 1]) for index, value in enumerate(command[:-1])
+                         if value == "-f"]
+        seen["compose_files"] = ",".join(str(path) for path in compose_files)
         return subprocess.CompletedProcess(command, 1, "", "sensitive diagnostic")
 
     monkeypatch.setattr("tools.cd.deploy_controller.subprocess.run", fake_run)
     with pytest.raises(DeploymentBlocked) as error:
         operations._compose("config")
     assert "gpm-production" in seen["contents"]
+    assert seen["compose_files"] == str(deploy_inputs.compose_root / "compose.deploy.yaml")
     assert "sensitive diagnostic" not in str(error.value)
     assert not Path(seen["path"]).exists()
 

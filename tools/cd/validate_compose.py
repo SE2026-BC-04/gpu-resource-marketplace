@@ -48,19 +48,6 @@ def validate_with_compose(root: Path, docker: str = "docker") -> None:
         _write(migration_file, "GPU_MARKETPLACE_DATABASE_URL=postgresql+psycopg://migration:fake@db/app\n", secret=True)
         env_file = temp / "compose.env"
         values = {
-            # Base Compose has required interpolation markers; these inert sentinels are removed
-            # by the production override and are never assigned to a container.
-            "GPU_MARKETPLACE_API_DATABASE_URL": "removed-by-deployment-override",
-            "GPU_MARKETPLACE_MANAGER_DATABASE_URL": "removed-by-deployment-override",
-            "GPU_MARKETPLACE_JWT_SECRET": "removed-by-deployment-override",
-            "GPU_MARKETPLACE_LISTING_CURSOR_SECRET": "removed-by-deployment-override",
-            "GPU_MARKETPLACE_JOBS_CURSOR_SECRET": "removed-by-deployment-override",
-            "POSTGRES_PASSWORD": "removed-by-deployment-override",
-            "POSTGRES_DB": "removed-by-deployment-override",
-            "POSTGRES_USER": "removed-by-deployment-override",
-            "GPM_IMAGE_NAMESPACE": "gpu-resource-marketplace",
-            "GPM_IMAGE_TAG": "local",
-            "GPM_PULL_POLICY": "build",
             "GPU_MARKETPLACE_PUBLIC_API_URL": origin,
             "GPM_DEPLOY_COMPOSE_PROJECT": "gpm-production",
             "GPM_DEPLOY_POSTGRES_VOLUME": "gpm-production-postgres-data",
@@ -87,8 +74,8 @@ def validate_with_compose(root: Path, docker: str = "docker") -> None:
         }
         _write(env_file, "".join(f"{key}={value}\n" for key, value in values.items()))
         command = [
-            docker, "compose", "--env-file", str(env_file), "-f", str(root / "compose.yaml"),
-            "-f", str(root / "compose.deploy.yaml"), "config", "--no-env-resolution", "--format", "json",
+            docker, "compose", "--env-file", str(env_file), "-f", str(root / "compose.deploy.yaml"),
+            "config", "--no-env-resolution", "--format", "json",
         ]
         result = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
         if result.returncode:

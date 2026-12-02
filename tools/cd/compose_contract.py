@@ -8,7 +8,6 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import yaml
-from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 
 SERVICES = ("frontend", "api", "manager", "simulator", "postgres")
 IMAGE_SERVICES = ("frontend", "backend", "simulator")
@@ -21,28 +20,10 @@ _SCOPED_ENV_FILES = {
 }
 
 
-class _ComposeOverrideLoader(yaml.SafeLoader):
-    """Safely read Compose override tags for source-level scope validation."""
-
-
-def _construct_compose_tag(loader: _ComposeOverrideLoader, node: object) -> object:
-    if isinstance(node, ScalarNode):
-        return loader.construct_scalar(node)
-    if isinstance(node, SequenceNode):
-        return loader.construct_sequence(node, deep=True)
-    if isinstance(node, MappingNode):
-        return loader.construct_mapping(node, deep=True)
-    raise ValueError("unsupported Compose override tag node")
-
-
-_ComposeOverrideLoader.add_constructor("!override", _construct_compose_tag)
-_ComposeOverrideLoader.add_constructor("!reset", _construct_compose_tag)
-
-
 def validate_deployment_env_file_scope(path: Path) -> None:
     """Ensure the override assigns each protected host env file only to its service."""
     try:
-        config = yaml.load(path.read_text(encoding="utf-8"), Loader=_ComposeOverrideLoader)
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError):
         raise ValueError("deployment Compose env-file scope cannot be parsed") from None
     services = config.get("services") if isinstance(config, dict) else None
@@ -175,8 +156,7 @@ def validate_effective_compose(config: dict, *, backend_ref: str, frontend_ref: 
     if services["api"].get("image") != services["manager"].get("image"):
         raise ValueError("API and Manager must use the same Backend digest")
     for name in ("api", "manager", "postgres"):
-        environment = services[name].get("environment") or {}
-        if environment not in ({}, {"GPM_DEPLOY_ENV_SCOPE": "protected-file"}):
+        if services[name].get("environment"):
             raise ValueError(f"{name} must use only its protected environment file")
     if services["postgres"].get("ports"):
         raise ValueError("PostgreSQL must not publish a host port in deployment Compose")

@@ -1,4 +1,4 @@
-# Production-only override. Every release input is mandatory; this file has no build fallback.
+# Standalone production model. Do not merge this with local-development compose.yaml.
 name: ${GPM_DEPLOY_COMPOSE_PROJECT:?Set the stable deployment Compose project}
 
 x-limits:
@@ -17,6 +17,7 @@ x-limits:
   postgres: &postgres-limits
     cpus: ${GPM_DEPLOY_POSTGRES_CPU_LIMIT:?Measured PostgreSQL CPU limit is required}
     memory: ${GPM_DEPLOY_POSTGRES_MEMORY_LIMIT:?Measured PostgreSQL memory limit is required}
+
 x-logging: &bounded-logging
   driver: local
   options:
@@ -27,11 +28,11 @@ services:
   frontend:
     image: ${GPM_DEPLOY_FRONTEND_IMAGE:?Verified Frontend digest is required}
     pull_policy: always
-    build: !reset null
-    ports: !override
+    ports:
       - "127.0.0.1:${GPM_DEPLOY_FRONTEND_PORT:?Loopback Frontend port is required}:5173"
-    environment: !override
+    environment:
       GPU_MARKETPLACE_PUBLIC_API_URL: ${GPU_MARKETPLACE_PUBLIC_API_URL:?HTTPS public API origin is required}
+    networks: [frontend]
     deploy:
       resources:
         limits: *frontend-limits
@@ -40,12 +41,14 @@ services:
   api:
     image: ${GPM_DEPLOY_BACKEND_IMAGE:?Verified shared Backend digest is required}
     pull_policy: always
-    build: !reset null
-    env_file: !override
+    env_file:
       - ${GPM_DEPLOY_API_ENV_FILE:?Protected API environment file is required}
-    environment: !override [GPM_DEPLOY_ENV_SCOPE=protected-file]
-    ports: !override
+    ports:
       - "127.0.0.1:${GPM_DEPLOY_API_PORT:?Loopback API port is required}:8000"
+    networks: [app, database, api-host]
+    depends_on:
+      postgres:
+        condition: service_healthy
     deploy:
       resources:
         limits: *api-limits
@@ -54,10 +57,19 @@ services:
   manager:
     image: ${GPM_DEPLOY_BACKEND_IMAGE:?Verified shared Backend digest is required}
     pull_policy: always
-    build: !reset null
-    env_file: !override
+    command: ["python", "-m", "gpu_marketplace.manager"]
+    env_file:
       - ${GPM_DEPLOY_MANAGER_ENV_FILE:?Protected Manager environment file is required}
-    environment: !override [GPM_DEPLOY_ENV_SCOPE=protected-file]
+    networks: [app, database]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "gpu_marketplace.manager.healthcheck"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
     deploy:
       resources:
         limits: *manager-limits
@@ -66,22 +78,42 @@ services:
   simulator:
     image: ${GPM_DEPLOY_SIMULATOR_IMAGE:?Verified Simulator digest is required}
     pull_policy: always
-    build: !reset null
+    environment:
+      SIMULATOR_LOG_LEVEL: ${SIMULATOR_LOG_LEVEL:-INFO}
+    networks: [app]
     deploy:
       resources:
         limits: *simulator-limits
     logging: *bounded-logging
 
   postgres:
-    env_file: !override
+    image: postgres:16.15-bookworm@sha256:0ea6700a3b4f0ae6ce746519073558aed4d88a79d8d07622a9a644946c7319c4
+    env_file:
       - ${GPM_DEPLOY_POSTGRES_ENV_FILE:?Protected PostgreSQL environment file is required}
-    environment: !override [GPM_DEPLOY_ENV_SCOPE=protected-file]
-    ports: !override []
-    networks: !override [database]
+    ports: []
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [database]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
     deploy:
       resources:
         limits: *postgres-limits
     logging: *bounded-logging
+
+networks:
+  frontend:
+    driver: bridge
+  app:
+    internal: true
+  api-host:
+    driver: bridge
+  database:
+    internal: true
 
 volumes:
   postgres-data:
