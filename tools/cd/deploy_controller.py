@@ -38,6 +38,10 @@ _HEX_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _CONFIG_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
 _DEPLOY_SERVICES = frozenset({"frontend", "api", "manager", "simulator", "postgres"})
 _MIN_COMPOSE_VERSION = (2, 39, 4)
+_SECRET_ENV_MARKERS = (
+    "PASSWORD", "SECRET", "TOKEN", "DATABASE_URL", "DSN", "PRIVATE_KEY",
+    "API_KEY", "CREDENTIAL", "ACCESS_KEY", "SIGNING_KEY",
+)
 
 
 def _validated_release_image_references(release: dict) -> dict[str, str]:
@@ -926,6 +930,7 @@ class DockerComposeOperations:
         self.current_database_revision: str | None = None
         self.expected_database_revision: str | None = None
         self.expected_runtime_config_identity: dict | None = None
+        self.approved_service_environment: dict[str, dict[str, str]] = {}
         self.database_probe_release: dict | None = None
         self.compose_env: dict[str, str] = {}
         self.operation_budgets: dict[str, float] = {}
@@ -1076,8 +1081,28 @@ class DockerComposeOperations:
                 }
                 for name, value in networks.items() if isinstance(name, str) and isinstance(value, dict)
             }
+            environment = config.get("Env") or []
+            if not isinstance(environment, list):
+                raise DeploymentBlocked("running container environment could not be verified")
+            actual_environment: dict[str, str] = {}
+            for entry in environment:
+                if not isinstance(entry, str) or "=" not in entry:
+                    raise DeploymentBlocked("running container environment could not be verified")
+                name, value = entry.split("=", 1)
+                if name in actual_environment:
+                    raise DeploymentBlocked("running container environment contains duplicate keys")
+                actual_environment[name] = value
+            approved_environment = self.approved_service_environment.get(service, {})
+            if any(actual_environment.get(name) != value for name, value in approved_environment.items()):
+                raise DeploymentBlocked("running container environment differs from the protected host configuration")
+            # Compare protected values in memory, but keep them out of the durable fingerprint.
+            safe_environment = [
+                f"{name}={'[PROTECTED]' if any(marker in name.upper() for marker in _SECRET_ENV_MARKERS) else value}"
+                for name, value in sorted(actual_environment.items())
+            ]
             projection = {
-                "config": {key: config.get(key) for key in config_fields},
+                "config": {key: config.get(key) for key in config_fields if key != "Env"}
+                | {"Env": safe_environment},
                 "host_config": {key: host_config.get(key) for key in host_fields},
                 "mounts": sorted(
                     ({key: mount.get(key) for key in mount_fields} for mount in mounts if isinstance(mount, dict)),
@@ -1319,6 +1344,7 @@ class DockerComposeOperations:
         self.previous = previous
         self.expected_database_revision = release.get("expected_alembic_head")
         self.expected_runtime_config_identity = None
+        self.approved_service_environment = {}
         if not self.inputs.compose_root.is_dir():
             raise DeploymentBlocked("deployment repository root is unavailable")
         policy = _read_protected_json(self.inputs.deployment_policy_file)
@@ -1341,6 +1367,9 @@ class DockerComposeOperations:
         manager_env = _read_env_file(self.inputs.manager_env_file, secret=True)
         postgres_env = _read_env_file(self.inputs.postgres_env_file, secret=True)
         migration = _read_env_file(self.inputs.migration_env_file, secret=True)
+        self.approved_service_environment = {
+            "api": api_env, "manager": manager_env, "postgres": postgres_env,
+        }
         postgres_required = {"POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD"}
         if not postgres_required.issubset(postgres_env) or any(not postgres_env[key] for key in postgres_required):
             raise DeploymentBlocked("PostgreSQL owner environment is incomplete")

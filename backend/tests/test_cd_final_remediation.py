@@ -270,6 +270,8 @@ def test_first_verified_readiness_persists_only_hashed_running_configuration_ide
     operations.release = release
     operations.postgres_identity = {"configured_image": "postgres@sha256:" + "d" * 64}
     operations.operation_budgets = {"docker": 20}
+    secret_value = "synthetic-secret"
+    operations.approved_service_environment = {"api": {"TOKEN": secret_value}}
     services = [
         {"Service": name, "State": "running", "Health": "healthy", "ID": f"container-{name}"}
         for name in ("frontend", "api", "manager", "simulator", "postgres")
@@ -284,7 +286,7 @@ def test_first_verified_readiness_persists_only_hashed_running_configuration_ide
         service = command[-1].removeprefix("container-")
         inspected = {
             "Config": {
-                "Image": image_refs[service], "Env": ["MODE=production", "TOKEN=synthetic-secret"],
+                "Image": image_refs[service], "Env": ["MODE=production", f"TOKEN={secret_value}"],
                 "Labels": {
                     "com.docker.compose.project": inputs.project_name,
                     "com.docker.compose.service": service,
@@ -302,6 +304,15 @@ def test_first_verified_readiness_persists_only_hashed_running_configuration_ide
     assert set(identity["service_hashes"]) == {item["Service"] for item in services}
     assert all(value.startswith("sha256:") for value in identity["service_hashes"].values())
     assert "synthetic-secret" not in json.dumps(identity)
+
+    operations.expected_runtime_config_identity = identity
+    secret_value = "rotated-synthetic-secret"
+    operations.approved_service_environment["api"]["TOKEN"] = secret_value
+    operations._verify_running_configuration(services, deadline=9999999999)
+    assert release["runtime_config_identity"] == identity
+    operations.approved_service_environment["api"]["TOKEN"] = "unapproved-synthetic-secret"
+    with pytest.raises(DeploymentBlocked, match="protected host configuration"):
+        operations._verify_running_configuration(services, deadline=9999999999)
 
 
 def test_runtime_readiness_rejects_drift_in_actual_running_container_configuration(
