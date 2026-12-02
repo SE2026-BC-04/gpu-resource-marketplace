@@ -11,19 +11,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 _CANONICAL_SERVICE_TOKEN = re.compile(r"^[A-Za-z0-9_-]{43}$")
 
 
-def _is_canonical_service_token(token: str) -> bool:
-    if _CANONICAL_SERVICE_TOKEN.fullmatch(token) is None:
-        return False
-    try:
-        decoded = base64.b64decode(token + "=", altchars=b"-_", validate=True)
-    except (binascii.Error, ValueError, UnicodeEncodeError):
-        return False
-    return (
-        len(decoded) == 32
-        and base64.urlsafe_b64encode(decoded).rstrip(b"=").decode("ascii") == token
-    )
-
-
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="SIMULATOR_", extra="ignore")
 
@@ -51,7 +38,20 @@ class Settings(BaseSettings):
             # An unprovisioned development app remains fail-closed at the route.
             return None
         token = value.get_secret_value()
-        if not _is_canonical_service_token(token):
+        if _CANONICAL_SERVICE_TOKEN.fullmatch(token) is None:
+            raise ValueError("manager dispatch token must be canonical 32-byte base64url")
+        try:
+            decoded = base64.b64decode(
+                token + "=", altchars=b"-_", validate=True
+            )
+        except (binascii.Error, ValueError, UnicodeEncodeError):
+            raise ValueError(
+                "manager dispatch token must be canonical 32-byte base64url"
+            ) from None
+        if (
+            len(decoded) != 32
+            or base64.urlsafe_b64encode(decoded).rstrip(b"=").decode("ascii") != token
+        ):
             raise ValueError("manager dispatch token must be canonical 32-byte base64url")
         return value
 
@@ -60,8 +60,20 @@ class Settings(BaseSettings):
     def require_canonical_callback_token(
         cls, value: SecretStr | None
     ) -> SecretStr | None:
-        """Validate encoding only; token entropy is a provisioner responsibility."""
-        if value is not None and not _is_canonical_service_token(value.get_secret_value()):
+        """Validate canonical 32-byte base64url encoding, not provisioning entropy."""
+        if value is None:
+            return None
+        token = value.get_secret_value()
+        if _CANONICAL_SERVICE_TOKEN.fullmatch(token) is None:
+            raise ValueError("callback token must be canonical 32-byte base64url")
+        try:
+            decoded = base64.b64decode(token + "=", altchars=b"-_", validate=True)
+        except (binascii.Error, ValueError, UnicodeEncodeError):
+            raise ValueError("callback token must be canonical 32-byte base64url") from None
+        if (
+            len(decoded) != 32
+            or base64.urlsafe_b64encode(decoded).rstrip(b"=").decode("ascii") != token
+        ):
             raise ValueError("callback token must be canonical 32-byte base64url")
         return value
 

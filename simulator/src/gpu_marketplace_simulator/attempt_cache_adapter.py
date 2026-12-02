@@ -225,11 +225,11 @@ class AttemptCacheAdmissionAdapter:
             try:
                 retained = self._cache.snapshot(attempt_id)
                 if retained is not None:
-                    existing = self._cache.admit(request)
-                    return self._retained_outcome(existing)
-                if len(self._producer_slots) >= self._max_concurrent:
+                    admission = self._cache.admit(request)
+                elif len(self._producer_slots) >= self._max_concurrent:
                     raise AttemptAdmissionUnavailable("producer concurrency is full")
-                admission = self._cache.admit(request)
+                else:
+                    admission = self._cache.admit(request)
             except ExecutionConflict as error:
                 raise AttemptAdmissionConflict from error
             except (CacheFull, CacheClosed) as error:

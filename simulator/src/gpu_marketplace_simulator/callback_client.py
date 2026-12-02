@@ -495,7 +495,7 @@ class SimulatorCallbackClient:
                     )
                 if status in (401, 403):
                     last_failure = f"http_{status}"
-                    delivery_uncertain = False
+                    # A later auth failure cannot disprove an earlier committed callback.
                     delay = self._policy.auth_retry_seconds
                 elif status in (408, 429) or 500 <= status <= 599:
                     last_failure = f"http_{status}"
@@ -558,7 +558,8 @@ class SimulatorCallbackClient:
         if (
             not isinstance(acknowledgement, dict)
             or set(acknowledgement) != {"receipt_status", "result_id"}
-            or acknowledgement.get("receipt_status") not in _RECEIPT_STATUSES
+            or type(acknowledgement.get("receipt_status")) is not str
+            or acknowledgement["receipt_status"] not in _RECEIPT_STATUSES
             or acknowledgement.get("result_id") != receipt.result_id
         ):
             raise CallbackProtocolError("HTTP 202 acknowledgement does not match this receipt.")

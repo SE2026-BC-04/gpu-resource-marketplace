@@ -1086,3 +1086,84 @@ def test_registration_validation_error_types_and_redaction_are_unchanged(caplog)
     run(cancellation_scenario())
     assert token not in caplog.text
     assert raw.decode() not in caplog.text
+
+# --- P2-04/P2-05: typed ACK and preserved delivery uncertainty -----------------------
+
+@pytest.mark.parametrize("bad_status", [[], {}, None, True, 1, 1.5])
+def test_p2_04_non_string_ack_receipt_status_is_typed_protocol_error(bad_status: object) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            202,
+            headers={"Content-Type": "application/json"},
+            json={"receipt_status": bad_status, "result_id": RESULT_ID},
+            request=request,
+        )
+
+    async def scenario() -> None:
+        client = make_client(handler)
+        try:
+            with pytest.raises(CallbackProtocolError, match="acknowledgement does not match"):
+                await client.deliver(receipt(), hard_deadline_at=START + timedelta(minutes=1))
+        finally:
+            await client.aclose()
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("auth_status", [401, 403])
+@pytest.mark.parametrize("terminal", ["attempt_budget", "hard_deadline"])
+def test_p2_05_prior_transport_uncertainty_survives_auth_failure(
+    auth_status: int, terminal: str
+) -> None:
+    calls = 0
+    fake_time = FakeTime()
+    original = envelope_bytes(whitespace=True)
+    observed: list[bytes] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        observed.append(request.content)
+        if calls == 1:
+            raise httpx.ReadTimeout("injected ambiguous callback", request=request)
+        return httpx.Response(auth_status, request=request)
+
+    async def scenario() -> None:
+        client = make_client(
+            handler, fake_time=fake_time,
+            retry_policy=policy(max_attempts=2 if terminal == "attempt_budget" else None),
+        )
+        try:
+            error_type = CallbackRetryExhausted if terminal == "attempt_budget" else CallbackDeadlineExceeded
+            with pytest.raises(error_type) as failure:
+                await client.deliver(
+                    receipt(original),
+                    hard_deadline_at=START + timedelta(seconds=100 if terminal == "attempt_budget" else 32),
+                )
+            assert failure.value.attempts == 2
+            assert failure.value.delivery_uncertain is True
+            assert failure.value.last_failure == f"http_{auth_status}"
+        finally:
+            await client.aclose()
+
+    run(scenario())
+    assert observed == [original, original]
+    assert fake_time.sleeps == [2.0]
+
+
+@pytest.mark.parametrize("auth_status", [401, 403])
+def test_p2_05_auth_only_attempt_budget_has_no_delivery_uncertainty(auth_status: int) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(auth_status, request=request)
+
+    async def scenario() -> None:
+        client = make_client(handler, retry_policy=policy(max_attempts=1))
+        try:
+            with pytest.raises(CallbackRetryExhausted) as failure:
+                await client.deliver(receipt(), hard_deadline_at=START + timedelta(minutes=2))
+            assert failure.value.delivery_uncertain is False
+            assert failure.value.attempts == 1
+        finally:
+            await client.aclose()
+
+    run(scenario())

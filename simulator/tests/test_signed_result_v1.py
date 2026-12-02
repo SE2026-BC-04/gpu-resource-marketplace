@@ -61,6 +61,24 @@ def test_v1_exact_fields_and_attempt_result_binding() -> None:
     )
 
 
+def test_binding_uses_canonical_parser_and_original_bytes(monkeypatch) -> None:
+    from gpu_marketplace_simulator import signed_result_v1, signed_v1
+
+    seen = []
+    original = signed_v1.envelope_from_json
+
+    def capture(raw):
+        seen.append(raw)
+        return original(raw)
+
+    monkeypatch.setattr(signed_result_v1, "envelope_from_json", capture, raising=False)
+    raw = envelope_bytes()
+    validate_receipt_binding_v1(raw, outer_result_id=RESULT_ID,
+                                expected_attempt_id=ATTEMPT_ID, **expected_identity())
+    assert seen == [raw]
+    assert seen[0] is raw
+
+
 def test_v1_rejects_wrong_attempt_and_wrong_outer_result_id() -> None:
     with pytest.raises(InvalidSignedResultV1, match="attempt_id"):
         validate_receipt_binding_v1(
