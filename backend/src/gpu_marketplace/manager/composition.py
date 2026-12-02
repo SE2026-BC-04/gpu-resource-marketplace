@@ -17,7 +17,10 @@ from gpu_marketplace.manager.executor_lifecycle import SupervisorExecutorLifecyc
 from gpu_marketplace.manager.finalization_resource_adapter import FinalizationResourceAdapter
 from gpu_marketplace.manager.outbox_executor import OutboxExecutorAdapter
 from gpu_marketplace.manager.resource_admission import (
-    ManagerResourceAdmission, ManagerResourceLane, ManagerResourceVector,
+    ManagerResourceAdmission,
+    ManagerResourceAdmissionState,
+    ManagerResourceLane,
+    ManagerResourceVector,
 )
 from gpu_marketplace.manager.supervisor import (
     GroupRunner,
@@ -189,20 +192,40 @@ class AdmissionManagerLifecycle:
         self.admission = admission
         self._outcome_owner_drain = outcome_owner_drain
         self._used = False
+        self._lifecycle: SupervisorExecutorLifecycle | None = None
+        self._outcome_owner_terminated = False
 
     def engine_disposal_is_safe(self) -> bool:
-        # #116 has no authoritative DB ownership completion barrier.
+        # The shared UoW cleanup reporter is not in #116; worker-idle is not
+        # proof that DB ownership has been released.
         return False
+
+    def shutdown_status(self) -> Mapping[str, bool]:
+        """Report independent barriers from existing owners, without a new ledger."""
+        snapshot = self.admission.snapshot()
+        return {
+            "workers_idle": bool(self._lifecycle and self._lifecycle.cleanup_complete),
+            "db_ownership_complete": False,
+            "outcome_delivery_complete": not snapshot.unresolved_outcome_deliveries,
+            "admission_closed": snapshot.lifecycle is not ManagerResourceAdmissionState.ACCEPTING,
+            "outcome_owner_terminated": self._outcome_owner_terminated,
+        }
 
     async def run(self, supervisor: ManagerSupervisor) -> None:
         if self._used:
             raise RuntimeError("Manager resource lifecycle is one-shot")
         self._used = True
-        await SupervisorExecutorLifecycle(
+        async def drain_owner() -> None:
+            await self._outcome_owner_drain()
+            # The injected owner contract requires it to join all child work.
+            self._outcome_owner_terminated = True
+
+        self._lifecycle = SupervisorExecutorLifecycle(
             supervisor,
             resource_admission=self.admission,
-            outcome_owner_drain=self._outcome_owner_drain,
-        ).run()
+            outcome_owner_drain=drain_owner,
+        )
+        await self._lifecycle.run()
 
     async def cleanup_before_start(self) -> None:
         stop_event = asyncio.Event()
@@ -260,12 +283,14 @@ class AdmissionManagerComposition:
             group: self._runner_factories[group](self.resources)
             for group in ManagerGroup
         }
-        return ManagerRuntimeComposition(
-            group_runners=runners,
-            phase2_readiness_probe=self.phase2_readiness_probe,
-            resource_lifecycle=self.resource_lifecycle,
-            isolated_test_only=True,
-        ).build_supervisor(stop_event=stop_event)
+        invalid_runners = tuple(
+            group.value for group, runner in runners.items() if not callable(runner)
+        )
+        if invalid_runners:
+            raise ManagerCompositionError(invalid_dependencies=invalid_runners)
+        # This is the trusted-factory production seam. Do not route it through
+        # ManagerRuntimeComposition's explicitly test-only prebuilt-runner path.
+        return ManagerSupervisor(runners=runners, stop_event=stop_event)
 
 
 class ManagerOwnedResources:
@@ -278,6 +303,7 @@ class ManagerOwnedResources:
     def __init__(self, admission, on_outcome, candidate_seconds, deadline_seconds):
         self._admission = admission
         self._on_outcome = on_outcome
+        self.scheduler = SchedulerResourceAdapter(admission, on_outcome)
         self.outbox = OutboxExecutorAdapter(
             resource_admission=admission, on_outcome=on_outcome,
         )
@@ -287,8 +313,25 @@ class ManagerOwnedResources:
             deadline_observation_seconds=deadline_seconds,
         )
 
-    def submit_scheduler(self, operation, /, *args, **kwargs):
+
+
+class SchedulerResourceAdapter:
+    """Scheduler UoW submit port bound to the composition's admission owner."""
+
+    def __init__(self, admission: ManagerResourceAdmission, on_outcome: Callable) -> None:
+        if not isinstance(admission, ManagerResourceAdmission):
+            raise TypeError("admission must be a ManagerResourceAdmission")
+        if not callable(on_outcome):
+            raise TypeError("on_outcome must be callable")
+        self._admission = admission
+        self._on_outcome = on_outcome
+
+    def submit(self, operation, /, *args, **kwargs):
         return self._admission.submit(
-            ManagerResourceLane.SCHEDULER, ManagerResourceVector(1, 1, 1),
-            operation, *args, on_outcome=self._on_outcome, **kwargs,
+            ManagerResourceLane.SCHEDULER,
+            ManagerResourceVector(1, 1, 1),
+            operation,
+            *args,
+            on_outcome=self._on_outcome,
+            **kwargs,
         )

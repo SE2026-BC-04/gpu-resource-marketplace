@@ -6,6 +6,7 @@ from gpu_marketplace.common.config import Settings
 from gpu_marketplace.common.database import create_engine, database_is_ready
 from gpu_marketplace.common.logging import configure_logging
 from gpu_marketplace.manager.composition import (
+    AdmissionManagerLifecycle,
     AdmissionManagerComposition,
     ManagerRuntimeComposition,
 )
@@ -21,6 +22,7 @@ async def run(
     settings = Settings()
     configure_logging(settings.log_level)
     engine = create_engine(settings.database_url)
+    primary_error: BaseException | None = None
     try:
         stop_event = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -41,22 +43,37 @@ async def run(
             stop_event=stop_event,
             composition=composition,
         )
+    except BaseException as error:
+        primary_error = error
+        raise
     finally:
         # An executor becoming idle does not prove that its DB Session closed.
-        # The native DB-ownership barrier is not available yet. An injected
-        # lifecycle may expose its separately established disposal evidence;
-        # absence, failure, and non-boolean values all leave the Engine owned.
+        # The native DB-ownership barrier is not available yet. Only the
+        # canonical admission lifecycle may eventually provide that proof;
+        # absence, failure, and arbitrary truthy callables leave the Engine owned.
         lifecycle = composition.resource_lifecycle if composition is not None else None
         if composition is None:
             safe_to_dispose = True  # no injected owner and no probe was started
-        else:
+        elif type(lifecycle) is AdmissionManagerLifecycle:
             check = getattr(lifecycle, "engine_disposal_is_safe", None)
             try:
                 safe_to_dispose = callable(check) and check() is True
             except Exception:
                 safe_to_dispose = False
+        else:
+            # An arbitrary injected callable or legacy test lifecycle cannot
+            # attest DB ownership resolution by returning a truthy value.
+            safe_to_dispose = False
         if safe_to_dispose:
-            engine.dispose()
+            try:
+                engine.dispose()
+            except BaseException as disposal_error:
+                if primary_error is None:
+                    raise
+                primary_error.add_note(
+                    "Engine disposal also failed "
+                    f"({type(disposal_error).__name__}); the primary Manager error is preserved."
+                )
         else:
             logger.error("manager_engine_disposal_blocked_unresolved_ownership")
 

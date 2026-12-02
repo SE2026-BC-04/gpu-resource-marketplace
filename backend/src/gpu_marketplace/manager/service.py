@@ -1,16 +1,18 @@
 import asyncio
 import inspect
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 
 from gpu_marketplace.common.config import Settings
 from gpu_marketplace.manager.composition import (
+    AdmissionManagerLifecycle,
     AdmissionManagerComposition,
     ManagerCompositionError,
     ManagerRuntimeComposition,
 )
 from gpu_marketplace.manager.supervisor import (
     ManagerGroup,
+    ManagerSupervisor,
     ManagerSupervisorError,
     RequiredGroupsMissingError,
 )
@@ -82,8 +84,12 @@ async def run_manager(
         logger.info("manager_process_started")
         lifecycle_started = True
         assert lifecycle is not None
-        await lifecycle.run(supervisor)
-        logger.info("manager_stopped")
+        try:
+            await lifecycle.run(supervisor)
+        except BaseException:
+            _report_shutdown_status(supervisor, lifecycle)
+            raise
+        _report_shutdown_status(supervisor, lifecycle)
     except BaseException as error:
         if not lifecycle_started and lifecycle is not None:
             await _cleanup_before_start(lifecycle, error)
@@ -122,6 +128,49 @@ async def run_manager(
                 },
             )
         raise
+
+
+def _report_shutdown_status(
+    supervisor: ManagerSupervisor, lifecycle: object
+) -> None:
+    """Separate runner termination from proof that all shared ownership ended."""
+    runners_stopped = (
+        supervisor.cleanup_complete and supervisor.active_task_count == 0
+    )
+    if runners_stopped:
+        logger.info("manager_runners_stopped")
+    else:
+        logger.error("manager_runner_termination_unconfirmed")
+
+    status_fn = getattr(lifecycle, "shutdown_status", None)
+    try:
+        status = status_fn() if callable(status_fn) else {}
+    except Exception:
+        status = {}
+    if not isinstance(status, Mapping):
+        status = {}
+    safe_to_dispose = getattr(lifecycle, "engine_disposal_is_safe", None)
+    try:
+        clean_shutdown = (
+            type(lifecycle) is AdmissionManagerLifecycle
+            and callable(safe_to_dispose)
+            and safe_to_dispose() is True
+        )
+    except Exception:
+        clean_shutdown = False
+    if clean_shutdown:
+        logger.info("manager_stopped")
+    else:
+        logger.warning(
+            "manager_shutdown_incomplete",
+            extra={
+                "workers_idle": status.get("workers_idle") is True,
+                "db_ownership_complete": status.get("db_ownership_complete") is True,
+                "outcome_delivery_complete": status.get("outcome_delivery_complete") is True,
+                "admission_closed": status.get("admission_closed") is True,
+                "outcome_owner_terminated": status.get("outcome_owner_terminated") is True,
+            },
+        )
 
 
 async def _run_sync_startup_probe(

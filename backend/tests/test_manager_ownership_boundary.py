@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import threading
 from types import SimpleNamespace
 
@@ -16,9 +17,9 @@ from gpu_marketplace.manager.supervisor import ManagerGroup, ManagerSupervisor
 from test_manager_resource_admission import _admission, _budget
 
 
-@pytest.mark.parametrize("evidence,expected", [(False, False), (True, True), (None, False)])
-def test_engine_disposal_requires_separate_cleanup_evidence(
-    monkeypatch: pytest.MonkeyPatch, evidence, expected: bool
+@pytest.mark.parametrize("evidence", [False, True, None])
+def test_arbitrary_lifecycle_cannot_attest_engine_disposal(
+    monkeypatch: pytest.MonkeyPatch, evidence
 ) -> None:
     class Engine:
         disposed = False
@@ -43,12 +44,110 @@ def test_engine_disposal_requires_separate_cleanup_evidence(
 
         monkeypatch.setattr(manager_main, "run_manager", manager)
         await manager_main.run(composition=SimpleNamespace(resource_lifecycle=Lifecycle()))
-        assert engine.disposed is expected
+        assert engine.disposed is False
 
     asyncio.run(scenario())
 
 
-def test_factories_and_lifecycle_share_one_admission_owner() -> None:
+def test_engine_disposal_failure_does_not_replace_primary_manager_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Engine:
+        def dispose(self) -> None:
+            raise ValueError("disposal failure")
+
+    async def manager(**_kwargs) -> None:
+        raise RuntimeError("primary manager failure")
+
+    monkeypatch.setattr(manager_main, "Settings", lambda: SimpleNamespace(log_level="INFO", database_url="unused"))
+    monkeypatch.setattr(manager_main, "configure_logging", lambda _: None)
+    monkeypatch.setattr(manager_main, "create_engine", lambda _: Engine())
+    monkeypatch.setattr(manager_main, "signal", SimpleNamespace(SIGINT=None, SIGTERM=None))
+    monkeypatch.setattr(manager_main, "run_manager", manager)
+
+    with pytest.raises(RuntimeError, match="primary manager failure") as raised:
+        asyncio.run(manager_main.run())
+    assert any("Engine disposal also failed" in note for note in raised.value.__notes__)
+
+
+def test_injected_admission_composition_keeps_engine_without_db_cleanup_proof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Engine:
+        disposed = False
+
+        def dispose(self) -> None:
+            self.disposed = True
+
+    class SignalStub:
+        SIGINT = 2
+        SIGTERM = 15
+
+        @staticmethod
+        def add_signal_handler(_signum, callback) -> None:
+            callback()
+
+        @staticmethod
+        def signal(_signum, handler) -> None:
+            handler()
+
+    async def scenario() -> None:
+        engine = Engine()
+        owner = _admission(
+            _budget(), BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+
+        def factory(_resources):
+            async def runner(context):
+                await context.stop_event.wait()
+            return runner
+
+        async def ready() -> None:
+            return None
+
+        async def outcome_owner_drain() -> None:
+            return None
+
+        composition = AdmissionManagerComposition(
+            admission=owner,
+            runner_factories={group: factory for group in ManagerGroup},
+            phase2_readiness_probe=ready,
+            outcome_owner_drain=outcome_owner_drain,
+            on_outcome=lambda _: None,
+            candidate_observation_seconds=1,
+            deadline_observation_seconds=1,
+        )
+        monkeypatch.setattr(manager_main, "Settings", lambda: SimpleNamespace(log_level="INFO", database_url="unused"))
+        monkeypatch.setattr(manager_main, "configure_logging", lambda _: None)
+        monkeypatch.setattr(manager_main, "create_engine", lambda _: engine)
+        monkeypatch.setattr(manager_main, "database_is_ready", lambda _engine: True)
+        monkeypatch.setattr(manager_main, "signal", SignalStub())
+
+        try:
+            await manager_main.run(composition=composition)
+            assert engine.disposed is False
+            assert composition.resource_lifecycle.shutdown_status() == {
+                "workers_idle": True,
+                "db_ownership_complete": False,
+                "outcome_delivery_complete": True,
+                "admission_closed": True,
+                "outcome_owner_terminated": True,
+            }
+        finally:
+            if any(executor.snapshot().lifecycle is not ExecutorLifecycle.CLOSED for executor in owner.executors):
+                owner.close_admission()
+                await owner.drain()
+                for executor in owner.executors:
+                    await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_factories_and_lifecycle_share_one_admission_owner(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="gpu_marketplace.manager.service")
     async def scenario() -> None:
         general = BoundedExecutor(max_workers=2, max_pending=1)
         deadline = BoundedExecutor(max_workers=1, max_pending=0)
@@ -88,6 +187,21 @@ def test_factories_and_lifecycle_share_one_admission_owner() -> None:
         assert drained == [owner]
         assert all(executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED for executor in owner.executors)
         assert composition.resource_lifecycle.engine_disposal_is_safe() is False
+        assert composition.resource_lifecycle.shutdown_status() == {
+            "workers_idle": True,
+            "db_ownership_complete": False,
+            "outcome_delivery_complete": True,
+            "admission_closed": True,
+            "outcome_owner_terminated": True,
+        }
+        assert "manager_runners_stopped" in caplog.text
+        assert "manager_shutdown_incomplete" in caplog.text
+        assert "manager_stopped" not in caplog.text
+        assert any(
+            record.getMessage() == "manager_shutdown_incomplete"
+            and record.db_ownership_complete is False
+            for record in caplog.records
+        )
 
     asyncio.run(scenario())
 
@@ -209,7 +323,7 @@ def test_concrete_adapters_submit_and_deadline_runs_during_candidate_block() -> 
         )
         resources = composition.resources
         try:
-            scheduler = resources.submit_scheduler(lambda: "scheduler")
+            scheduler = resources.scheduler.submit(lambda: "scheduler")
             assert await scheduler.wait() == "scheduler"
             claim = resources.outbox.wrap_claim(lambda: "outbox")
             assert await claim() == "outbox"
