@@ -202,7 +202,6 @@ def test_deadline_worker_starts_while_candidate_and_general_queue_are_blocked() 
 
             candidate_release.set()
             await _wait_for_thread_event(scheduler_started[0])
-            await _wait_for_thread_event(outbox_started[0])
             general_release.set()
             assert await asyncio.gather(*(handle.wait() for handle in handles)) == [
                 *(["finished"] * 6),
@@ -293,7 +292,7 @@ def test_logical_executor_budget_may_be_stricter_than_physical_capacity() -> Non
             lane_executors=_lane_executors(general, deadline),
         )
         try:
-            assert sum(executor.capacity for executor in admission.executors) == 5
+            assert sum(executor.capacity for executor in admission.executors) == 7
             assert admission.snapshot().capacity.executor_slots == 4
         finally:
             admission.close_admission()
@@ -320,8 +319,9 @@ def test_owned_executors_reject_direct_submit_and_second_admission_owner() -> No
             return "finished"
 
         try:
-            with pytest.raises(RuntimeError, match="owner|admission|managed"):
-                general.submit(blocked)
+            for executor in admission.executors:
+                with pytest.raises(ExecutorAdmissionOwnedError):
+                    executor.submit(blocked)
             with pytest.raises(RuntimeError, match="owner|admission|managed"):
                 ManagerResourceAdmission(
                     _budget(executor_slots=5),

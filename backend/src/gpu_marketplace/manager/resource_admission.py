@@ -11,6 +11,13 @@ separate, non-borrowable shares; Scheduler and Outbox may use unreserved
 capacity while preserving every other lane's unused reservation. Admission is
 immediate and rejects when unavailable; it creates no pending-task queue.
 
+Candidate and deadline finalization lanes each own a distinct bounded
+executor, separate from Scheduler and Outbox pools. Their reservations are
+validated against actual worker counts, so pending queue capacity cannot stand
+in for the worker needed to begin those operations. Scheduler and Outbox may
+share a pool; their aggregate admission reservations are validated against
+that pool's bounded capacity.
+
 The accounting entry is released by the operation handle's worker-completion
 callback. A cancelled caller does not release the executor slot, connection
 reservation, or outstanding-operation entry. The callable must own one whole
@@ -264,6 +271,17 @@ class ManagerResourceAdmission:
         ):
             raise ValueError(
                 "the finalization deadline lane requires a distinct bounded executor"
+            )
+
+        candidate_executor = mapped_executors[
+            ManagerResourceLane.FINALIZATION_CANDIDATE
+        ]
+        if any(
+            mapped_executors[lane] is candidate_executor
+            for lane in (ManagerResourceLane.SCHEDULER, ManagerResourceLane.OUTBOX)
+        ):
+            raise ValueError(
+                "the finalization candidate lane requires a distinct bounded executor"
             )
 
         unique_executors: dict[int, BoundedExecutor] = {}
