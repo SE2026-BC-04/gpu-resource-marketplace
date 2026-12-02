@@ -1,0 +1,148 @@
+name: TV1 P2A12B exact-target verification
+
+on:
+  push:
+    branches:
+      - codex/p2a12b-exact-6988c6b
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p2a12b-exact-target
+  cancel-in-progress: false
+
+jobs:
+  manager-isolated-tests:
+    name: Python 3.12.15 isolated Manager suites (three repeats)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TARGET_SHA: 6988c6b46b08f8e4e53ca1856f3169719ac006f1
+      TARGET_TREE_SHA: cd682bee9fea9d8fa88c156d1585b213909143a7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          persist-credentials: false
+      - name: Verify exact target commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TARGET_TREE_SHA"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.12.15
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: 0.13.4
+          enable-cache: true
+      - name: Install locked Manager test dependencies
+        run: uv sync --project backend --locked --group dev
+      - name: Run each requested suite in three independent processes
+        shell: bash
+        run: |
+          set -uo pipefail
+          failed=0
+          files=(
+            backend/tests/test_manager_composition.py
+            backend/tests/test_manager_ownership_boundary.py
+            backend/tests/test_manager_finalization_resource_adapter.py
+          )
+          for repeat in 1 2 3; do
+            for test_file in "${files[@]}"; do
+              echo "=== repeat ${repeat}: ${test_file} ==="
+              if uv run --project backend --locked --group dev pytest -q -rs "$test_file"; then
+                :
+              else
+                failed=1
+              fi
+            done
+          done
+          exit "$failed"
+
+  compose-smoke:
+    name: Original Compose health and isolation smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TARGET_SHA: 6988c6b46b08f8e4e53ca1856f3169719ac006f1
+      TARGET_TREE_SHA: cd682bee9fea9d8fa88c156d1585b213909143a7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          persist-credentials: false
+      - name: Verify exact target commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TARGET_TREE_SHA"
+          repository="${GITHUB_REPOSITORY,,}"
+          {
+            echo "GPM_IMAGE_NAMESPACE=ghcr.io/${repository}"
+            echo "GPM_IMAGE_TAG=${TARGET_SHA}"
+            echo "GPM_PULL_POLICY=build"
+            echo "GPM_SOURCE_SHA=${TARGET_SHA}"
+            echo "GPM_TESTED_TREE_SHA=${TARGET_TREE_SHA}"
+            echo "GPM_CI_ARTIFACT_DIR=${RUNNER_TEMP}/compose-evidence"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/compose-evidence"
+      - uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
+        with:
+          version: v2.39.4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.12.15
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: 0.13.4
+          enable-cache: true
+      - name: Generate temporary API secrets for the pre-existing local stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          jwt_secret="$(openssl rand -hex 32)"
+          listing_secret="$(openssl rand -hex 32)"
+          jobs_secret="$(openssl rand -hex 32)"
+          for value in "$jwt_secret" "$listing_secret" "$jobs_secret"; do
+            echo "::add-mask::$value"
+          done
+          {
+            echo "GPU_MARKETPLACE_JWT_SECRET=$jwt_secret"
+            echo "GPU_MARKETPLACE_LISTING_CURSOR_SECRET=$listing_secret"
+            echo "GPU_MARKETPLACE_JOBS_CURSOR_SECRET=$jobs_secret"
+          } >> "$GITHUB_ENV"
+      - run: uv sync --project backend --locked
+      - name: Start a pre-existing local stack to verify smoke cleanup isolation
+        env:
+          FRONTEND_HOST_PORT: "25173"
+          API_HOST_PORT: "28000"
+          POSTGRES_HOST_PORT: "25432"
+          GPM_IMAGE_NAMESPACE: gpu-resource-marketplace
+          GPM_IMAGE_TAG: local
+          GPM_PULL_POLICY: build
+          GPM_SOURCE_SHA: 6988c6b46b08f8e4e53ca1856f3169719ac006f1
+        run: docker compose --env-file .env.example -p gpu-resource-marketplace up --build --detach
+      - name: Run Compose health, HTTP, PostgreSQL-role, isolation, and cleanup smoke
+        run: uv run --project backend --locked python tools/compose_smoke.py
+      - name: Stop the pre-existing local stack without deleting its volume
+        if: always()
+        env:
+          FRONTEND_HOST_PORT: "25173"
+          API_HOST_PORT: "28000"
+          POSTGRES_HOST_PORT: "25432"
+          GPM_IMAGE_NAMESPACE: gpu-resource-marketplace
+          GPM_IMAGE_TAG: local
+          GPM_PULL_POLICY: build
+          GPM_SOURCE_SHA: 6988c6b46b08f8e4e53ca1856f3169719ac006f1
+        run: docker compose --env-file .env.example -p gpu-resource-marketplace down
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: p2a12b-compose-smoke-${{ github.run_id }}
+          path: ${{ runner.temp }}/compose-evidence/compose-smoke.log
+          if-no-files-found: ignore
+          retention-days: 7
