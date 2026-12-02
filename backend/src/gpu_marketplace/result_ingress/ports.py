@@ -1,10 +1,19 @@
-"""PROPOSED Inbox port of the callback handler (B-IF-02), as a typing Protocol.
+"""PROPOSED Inbox port of the callback handler (B-IF-02/03/04), as a typing Protocol.
 
-``ingest_signed_result`` is implemented later by the TV2 Inbox adapter (P2C-11). This module
-contains types only: no database, SQL, clock or signature code. Every result type is
-an immutable dataclass; the names follow ``P2B_UOW_INTERFACES.md`` B-IF-02 and are
-``PROPOSED_FOR_ACK``. ``DependencyUnavailable`` is the port's own answer for an outage; a
-``CommitOutcomeUnknown`` that the port could not reconcile is reported the same way to HTTP.
+The TV2 Inbox adapter implements it later. This module contains types only: no database,
+query, clock or signature code. Names follow ``P2B_UOW_INTERFACES.md``:
+
+* ``B-IF-02``: ``ingest_signed_result(raw, ctx, listing_hint)`` and the outcomes ``Stored``,
+  ``ExactDuplicate``, ``Collision`` and ``Ineligible(reason)``. Section 1 item 6 of the same
+  document makes ``DependencyUnavailable`` and ``CommitOutcomeUnknown`` exceptions.
+* ``B-IF-03``: the stored-receipt comparison (``ABSENT``, ``SAME``, ``DIFFERENT``) stays inside
+  the adapter; no stored bytes cross this port. ``SAME`` is ``ExactDuplicate`` and
+  ``DIFFERENT`` is ``Collision``.
+* ``B-IF-04``: ``received_at`` is the database instant of the insert, returned in ``Stored``
+  and never rewritten by a replay; worker and listing identity come from the locked Job row,
+  never from the body.
+
+Everything here is ``PROPOSED_FOR_ACK`` until TV2 confirms the Python interface.
 """
 
 from __future__ import annotations
@@ -57,24 +66,34 @@ class Ineligible:
     reason: IneligibleReason
 
 
-@dataclass(frozen=True, slots=True)
-class DependencyUnavailable:
-    pass
+class DependencyUnavailable(Exception):
+    """The database or another dependency could not serve the call; nothing is claimed.
+
+    Raised ``from None`` with no detail: no DSN, SQL, bytes, token or key.
+    """
 
 
-@dataclass(frozen=True, slots=True)
-class CommitOutcomeUnknown:
-    pass
+class CommitOutcomeUnknown(Exception):
+    """The commit could not be confirmed and the probe could not reconcile it.
+
+    Raised ``from None`` with no detail. Never reported as durable success.
+    """
 
 
-IngestOutcome = (
-    Stored | ExactDuplicate | Collision | Ineligible | DependencyUnavailable | CommitOutcomeUnknown
-)
+IngestOutcome = Stored | ExactDuplicate | Collision | Ineligible
 
 
 class ResultIngressPort(Protocol):
-    """``PROPOSED_FOR_ACK`` (TV2, TV5, TV1). Synchronous: the adapter uses synchronous transactions."""
+    """``PROPOSED_FOR_ACK`` (TV2, TV5, TV1). Synchronous: the adapter uses synchronous transactions.
+
+    ``raw`` is the exact body received. An outcome is RETURNED only after the unit of work has
+    committed or rolled back and closed; ``Stored`` and ``ExactDuplicate`` therefore mean the
+    receipt is durable. A commit that was unknown but reconciled as the same receipt is
+    ``Stored``. Failures are raised as ``DependencyUnavailable`` or ``CommitOutcomeUnknown``.
+    """
 
     def ingest_signed_result(
         self, raw: bytes, ctx: UntrustedContext, listing_hint: UUID
-    ) -> IngestOutcome: ...
+    ) -> IngestOutcome:
+        """Store one candidate receipt, or say why it was not stored."""
+        ...

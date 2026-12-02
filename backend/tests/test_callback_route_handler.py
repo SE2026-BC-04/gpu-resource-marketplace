@@ -98,6 +98,8 @@ class FakePort:
         self.calls.append((raw, ctx, listing_hint))
         if self.error is not None:
             raise self.error
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
         return self.outcome
 
 
@@ -506,8 +508,6 @@ def test_result_types_are_frozen_dataclasses() -> None:
         ExactDuplicate(),
         Collision(),
         Ineligible(IneligibleReason.LATE),
-        DependencyUnavailable(),
-        CommitOutcomeUnknown(),
         UntrustedContext(uuid4(), uuid4(), uuid4(), uuid4()),
     ):
         assert dataclasses.is_dataclass(value)
@@ -517,7 +517,7 @@ def test_result_types_are_frozen_dataclasses() -> None:
 
 def test_modules_have_no_database_clock_or_signature_code() -> None:
     package = Path(router_module.__file__).parent
-    for name in ("callback_router.py", "ports.py"):
+    for name in ("callback_router.py", "ports.py", "http_mapping.py"):
         text = (package / name).read_text(encoding="utf-8")
         for forbidden in (
             "sqlalchemy",

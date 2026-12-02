@@ -3,7 +3,7 @@
 The handler authenticates the Simulator service token first, then reads the body with a hard
 size bound while it streams, requires JSON, strictly parses the V1 envelope (#68) and hands
 the ORIGINAL bytes and the CLAIMED identifiers to the Inbox port. It maps the port's typed
-answer to the HTTP contract of API Contract section 13.2 and B-IF-02. It does not verify the
+answer through ``http_mapping`` (API Contract section 13.2 and B-IF-02). It does not verify the
 signature, change any Job state, read a clock or touch a database: a ``202`` only reports
 what the port says was durably stored.
 
@@ -36,17 +36,8 @@ from gpu_marketplace.identity.request_body import (
     require_json_media_type,
 )
 from gpu_marketplace.internal_auth.callback_token import check_callback_token
-from gpu_marketplace.result_ingress.ports import (
-    Collision,
-    CommitOutcomeUnknown,
-    DependencyUnavailable,
-    ExactDuplicate,
-    Ineligible,
-    IneligibleReason,
-    ResultIngressPort,
-    Stored,
-    UntrustedContext,
-)
+from gpu_marketplace.result_ingress.http_mapping import map_ingest_result
+from gpu_marketplace.result_ingress.ports import ResultIngressPort, UntrustedContext
 from gpu_marketplace.result_verification.wire_v1 import (
     SignedV1WireError,
     parse_signed_envelope_v1,
@@ -131,33 +122,17 @@ def make_callback_router(
             worker_id=UUID(payload.worker_id),
         )
         try:
-            outcome = await run_in_threadpool(
-                port.ingest_signed_result, parsed.raw_envelope, context, UUID(payload.listing_id)
+            mapped = map_ingest_result(
+                await run_in_threadpool(
+                    port.ingest_signed_result, parsed.raw_envelope, context, UUID(payload.listing_id)
+                )
             )
-        except Exception as error:  # noqa: BLE001 - any port fault is a 503; only its type is logged
-            _log(f"PORT_FAULT:{type(error).__name__}", request_id)
-            return _error(request_id, 503, "DEPENDENCY_UNAVAILABLE", "Service temporarily unavailable.")
+        except Exception as error:  # noqa: BLE001 - mapped to 503; only its type is logged
+            mapped = map_ingest_result(error)
 
-        if isinstance(outcome, Stored):
-            _log("STORED", request_id)
-            return _accepted(request_id, "STORED", result_id)
-        if isinstance(outcome, ExactDuplicate):
-            _log("DUPLICATE", request_id)
-            return _accepted(request_id, "DUPLICATE", result_id)
-        if isinstance(outcome, Collision):
-            _log("COLLISION", request_id)
-            return _error(request_id, 409, "RESULT_ID_COLLISION", "Result identifier conflict.")
-        if isinstance(outcome, Ineligible):
-            if outcome.reason is IneligibleReason.UNBOUND:
-                _log("INELIGIBLE_UNBOUND", request_id)
-                return _error(request_id, 404, "RESULT_CONTEXT_NOT_FOUND", "Result context not found.")
-            _log(f"INELIGIBLE_{outcome.reason.name}", request_id)
-            return _error(request_id, 409, "RESULT_NOT_ACCEPTABLE", "Result not acceptable.")
-        if isinstance(outcome, (DependencyUnavailable, CommitOutcomeUnknown)):
-            _log(type(outcome).__name__.upper(), request_id)
-            return _error(request_id, 503, "DEPENDENCY_UNAVAILABLE", "Service temporarily unavailable.")
-        # An answer outside the port contract is never reported as durable success.
-        _log("UNEXPECTED_PORT_RESULT", request_id)
-        return _error(request_id, 503, "DEPENDENCY_UNAVAILABLE", "Service temporarily unavailable.")
+        _log(mapped.log_code, request_id)
+        if mapped.receipt_status is not None:
+            return _accepted(request_id, mapped.receipt_status, result_id)
+        return _error(request_id, mapped.status_code, mapped.code, mapped.message)
 
     return router
