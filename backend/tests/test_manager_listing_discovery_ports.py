@@ -7,6 +7,7 @@ from gpu_marketplace.manager.listing_discovery_ports import (
     ListingDiscoveryBatch,
     ListingLocator,
 )
+from gpu_marketplace.manager.listing_scan_policy import plan_listing_scan
 
 
 def test_detached_batch_advances_only_over_the_inspected_prefix() -> None:
@@ -44,3 +45,29 @@ def test_locators_and_batch_cannot_be_modified_after_read() -> None:
         locator.worker_id = UUID(int=3)  # type: ignore[misc]
     with pytest.raises(FrozenInstanceError):
         batch.starting_cursor = UUID(int=4)  # type: ignore[misc]
+
+
+@pytest.mark.parametrize("size", range(5))
+@pytest.mark.parametrize("cursor", [None, UUID(int=0), UUID(int=2), UUID(int=99)])
+def test_cursor_after_matches_the_existing_scan_policy(
+    size: int, cursor: UUID | None
+) -> None:
+    ordered_ids = tuple(UUID(int=value) for value in range(1, size + 1))
+    policy_batch = plan_listing_scan(ordered_ids, cursor=cursor, max_listings=3)
+    discovery_batch = ListingDiscoveryBatch(
+        tuple(
+            ListingLocator(listing_id, UUID(int=100 + index))
+            for index, listing_id in enumerate(policy_batch.listing_ids)
+        ),
+        starting_cursor=cursor,
+    )
+
+    for inspected_count in range(len(policy_batch.listing_ids) + 1):
+        assert discovery_batch.cursor_after(inspected_count) == policy_batch.cursor_after(
+            inspected_count
+        )
+    for invalid in (-1, len(policy_batch.listing_ids) + 1, True, 0.5, None, "1"):
+        with pytest.raises(ValueError):
+            policy_batch.cursor_after(invalid)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            discovery_batch.cursor_after(invalid)  # type: ignore[arg-type]
