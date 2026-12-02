@@ -32,10 +32,9 @@ candidate was found. The adapter receives no page, cursor, or exhaustion
 assertion and must independently recheck committed on-time candidates and
 pending/unavailable-verification evidence under durable state and locks. An
 empty locator result is never proof that SYSTEM_FAULT fallback is safe. The
-progress classifiers are TV1-local scheduling adapters; they do not freeze
-TV2/TV3/TV5 outcomes. Candidate discovery remains one opaque candidate per
-call: D-20 pagination, deferred-candidate revisit policy, and durable unknown-
-COMMIT reconciliation remain blocked until owner ACKs and measured budgets.
+candidate discovery remains one opaque candidate per call: D-20 pagination,
+deferred-candidate revisit policy, and durable unknown-COMMIT reconciliation
+remain blocked until owner ACKs and measured budgets.
 
 The poller is a lifecycle helper, not a readiness signal. It serializes cycles,
 uses the approved 2-second cadence, records only local monotonic progress, and
@@ -64,12 +63,11 @@ DeadlineOutcomeT = TypeVar("DeadlineOutcomeT")
 class FinalizationCycleObservation(
     Generic[FinalizationOutcomeT, DeadlineOutcomeT]
 ):
-    """TV1-local observation of bounded work and its continuation signal."""
+    """TV1-local observation of bounded work in one cycle."""
 
     candidate_processed: bool
     finalization_outcome: FinalizationOutcomeT | None
     deadline_outcome: DeadlineOutcomeT | None
-    continue_immediately: bool = False
 
 
 class InboxFinalizationCoordinator(
@@ -83,12 +81,11 @@ class InboxFinalizationCoordinator(
 ):
     """Run one candidate handoff and an authoritative deadline check.
 
-    All port outcomes are opaque and passed through unchanged. Both progress
-    classifiers are TV1-local scheduling adapters, not shared business enums.
-    A normally completed cycle always invokes the deadline port, whether or not
-    it found a candidate. An exception from verification/evidence loading is
-    contained only when the injected classifier explicitly marks it transient;
-    the reporter receives a fixed redacted code, never the exception. Other
+    All port outcomes are opaque and passed through unchanged. A normally
+    completed cycle always invokes the deadline port, whether or not it found a
+    candidate. An exception from verification/evidence loading is contained
+    only when the injected classifier explicitly marks it transient; the
+    reporter receives a fixed redacted code, never the exception. Other
     exceptions, cancellation, and unknown COMMIT outcomes propagate. No
     operation is blindly retried or locally authorized as SYSTEM_FAULT.
     """
@@ -105,11 +102,6 @@ class InboxFinalizationCoordinator(
         ]
         | None,
         evaluate_deadlines: Callable[[], Awaitable[DeadlineOutcomeT]] | None,
-        candidate_made_progress: Callable[
-            [CandidateT, FinalizationOutcomeT], bool
-        ]
-        | None,
-        deadline_made_progress: Callable[[DeadlineOutcomeT], bool] | None,
         is_transient_dependency_failure: Callable[[Exception], bool] | None,
         report_transient_dependency_failure: Callable[[CandidateT, str], None]
         | None,
@@ -120,8 +112,6 @@ class InboxFinalizationCoordinator(
             "verify": verify,
             "finalize": finalize,
             "evaluate_deadlines": evaluate_deadlines,
-            "candidate_made_progress": candidate_made_progress,
-            "deadline_made_progress": deadline_made_progress,
             "is_transient_dependency_failure": is_transient_dependency_failure,
             "report_transient_dependency_failure": report_transient_dependency_failure,
         }
@@ -134,8 +124,6 @@ class InboxFinalizationCoordinator(
         self._verify = verify
         self._finalize = finalize
         self._evaluate_deadlines = evaluate_deadlines
-        self._candidate_made_progress = candidate_made_progress
-        self._deadline_made_progress = deadline_made_progress
         self._is_transient_dependency_failure = is_transient_dependency_failure
         self._report_transient_dependency_failure = report_transient_dependency_failure
         self._running = False
@@ -152,7 +140,6 @@ class InboxFinalizationCoordinator(
             candidate = await self._locate_candidate()
             candidate_processed = candidate is not None
             finalization_outcome: FinalizationOutcomeT | None = None
-            candidate_made_progress = False
             if candidate is not None:
                 try:
                     evidence = await self._load_evidence(candidate)
@@ -173,31 +160,14 @@ class InboxFinalizationCoordinator(
                         evidence,
                         verdict,
                     )
-                    candidate_made_progress = bool(
-                        self._candidate_made_progress(
-                            candidate,
-                            finalization_outcome,
-                        )
-                    )
 
             # This port is an opportunity for authoritative durable evaluation,
             # not proof of cursor exhaustion or permission to terminalize a Job.
             deadline_outcome = await self._evaluate_deadlines()
-            deadline_made_progress = bool(
-                self._deadline_made_progress(deadline_outcome)
-            )
             return FinalizationCycleObservation(
                 candidate_processed=candidate_processed,
                 finalization_outcome=finalization_outcome,
                 deadline_outcome=deadline_outcome,
-                # If a candidate is present, its adapter classification controls
-                # continuation so a no-change outcome cannot busy-spin. With an
-                # empty discovery result, productive deadline work can continue.
-                continue_immediately=(
-                    candidate_made_progress
-                    if candidate is not None
-                    else deadline_made_progress
-                ),
             )
         finally:
             self._running = False
@@ -286,18 +256,13 @@ class InboxFinalizationPoller:
 
                 # Graceful stop does not cancel this await. Forced task
                 # cancellation propagates and bypasses completion bookkeeping.
-                cycle_observation = await self._cycle()
+                await self._cycle()
                 self._last_completed_at = float(self._monotonic_clock())
                 if self._on_cycle_completed is not None:
                     self._on_cycle_completed()
 
                 if self._stop_event.is_set():
                     return
-                if getattr(cycle_observation, "continue_immediately", False) is True:
-                    # Yield so other event-loop work can run; the loop top
-                    # rechecks stop and admission before starting another cycle.
-                    await asyncio.sleep(0)
-                    continue
                 if await self._wait_for_interval(
                     self._stop_event,
                     INBOX_POLL_INTERVAL_SECONDS,

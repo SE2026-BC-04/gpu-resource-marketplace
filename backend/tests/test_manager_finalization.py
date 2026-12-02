@@ -36,11 +36,6 @@ class _PortOutcome:
     kind: str
 
 
-@dataclass(frozen=True)
-class _CycleSignal:
-    continue_immediately: bool
-
-
 def _coordinator(
     *,
     locate_candidate,
@@ -48,8 +43,6 @@ def _coordinator(
     verify,
     finalize,
     evaluate_deadlines,
-    candidate_made_progress=None,
-    deadline_made_progress=None,
     is_transient_dependency_failure=None,
     report_transient_dependency_failure=None,
 ):
@@ -59,8 +52,6 @@ def _coordinator(
         verify=verify,
         finalize=finalize,
         evaluate_deadlines=evaluate_deadlines,
-        candidate_made_progress=candidate_made_progress or (lambda _candidate, _outcome: True),
-        deadline_made_progress=deadline_made_progress or (lambda _outcome: False),
         is_transient_dependency_failure=is_transient_dependency_failure or (lambda _error: False),
         report_transient_dependency_failure=report_transient_dependency_failure or (lambda _candidate, _code: None),
     )
@@ -345,7 +336,6 @@ def test_fin_09_transient_verifier_unavailable_allows_deadline_step() -> None:
     assert observation.candidate_processed is True
     assert observation.finalization_outcome is None
     assert observation.deadline_outcome.kind == "deadline"
-    assert observation.continue_immediately is False
 
 
 def test_fin_10_invalid_then_later_valid_candidate_and_deadline_each_get_a_step() -> None:
@@ -674,8 +664,6 @@ def test_fin_20_poller_missing_required_port_fails_closed(missing: str) -> None:
         "verify",
         "finalize",
         "evaluate_deadlines",
-        "candidate_made_progress",
-        "deadline_made_progress",
         "is_transient_dependency_failure",
         "report_transient_dependency_failure",
     ],
@@ -687,8 +675,6 @@ def test_fin_20_coordinator_missing_required_port_fails_closed(missing: str) -> 
         "verify": lambda _evidence: _async_value(None),
         "finalize": lambda _candidate, _evidence, _verdict: _async_value(None),
         "evaluate_deadlines": lambda: _async_value(None),
-        "candidate_made_progress": lambda _candidate, _outcome: True,
-        "deadline_made_progress": lambda _outcome: False,
         "is_transient_dependency_failure": lambda _error: False,
         "report_transient_dependency_failure": lambda _candidate, _code: None,
     }
@@ -831,23 +817,58 @@ def test_fin_r01_candidate_cycle_also_requests_authoritative_deadline_step() -> 
     assert observation.deadline_outcome.kind == "checked"
 
 
-def test_fin_r02_productive_cycles_continue_without_fixed_poll_interval() -> None:
+def test_fin_r02_productive_cycles_wait_for_fixed_poll_interval() -> None:
     async def scenario() -> None:
         stop_event = asyncio.Event()
         calls: list[str] = []
-        cycle_results = iter(
-            (_CycleSignal(True), _CycleSignal(True), _CycleSignal(False))
+        candidates = [
+            _Candidate("r02-1", "result-1", datetime.now(UTC), datetime.now(UTC)),
+            _Candidate("r02-2", "result-2", datetime.now(UTC), datetime.now(UTC)),
+        ]
+        candidate_index = 0
+        interval_waits = 0
+
+        async def locate_candidate():
+            nonlocal candidate_index
+            if candidate_index == len(candidates):
+                calls.append("locate:none")
+                return None
+            candidate = candidates[candidate_index]
+            candidate_index += 1
+            calls.append(f"locate:{candidate.inbox_id}")
+            return candidate
+
+        async def finalize(candidate, _evidence, _verdict):
+            calls.append(f"finalize:{candidate.inbox_id}")
+            return _PortOutcome("finalized")
+
+        async def evaluate_deadlines():
+            calls.append("deadline")
+            return _PortOutcome("checked")
+
+        coordinator = _coordinator(
+            locate_candidate=locate_candidate,
+            load_evidence=lambda candidate: _async_value(
+                _Evidence(candidate, f"sha256:{candidate.inbox_id}")
+            ),
+            verify=lambda _evidence: _async_value(_Verdict("verified")),
+            finalize=finalize,
+            evaluate_deadlines=evaluate_deadlines,
         )
 
-        async def cycle() -> _CycleSignal:
+        async def cycle():
             calls.append("cycle")
-            return next(cycle_results)
+            return await coordinator.run_once()
 
         async def wait_for_interval(_event: asyncio.Event, interval: float) -> bool:
+            nonlocal interval_waits
             assert interval == INBOX_POLL_INTERVAL_SECONDS
             calls.append("wait")
-            stop_event.set()
-            return True
+            interval_waits += 1
+            if interval_waits == 2:
+                stop_event.set()
+                return True
+            return False
 
         poller = InboxFinalizationPoller(
             cycle=cycle,
@@ -856,12 +877,23 @@ def test_fin_r02_productive_cycles_continue_without_fixed_poll_interval() -> Non
             wait_for_interval=wait_for_interval,
         )
         await poller.run()
-        assert calls == ["cycle", "cycle", "cycle", "wait"]
+        assert calls == [
+            "cycle",
+            "locate:r02-1",
+            "finalize:r02-1",
+            "deadline",
+            "wait",
+            "cycle",
+            "locate:r02-2",
+            "finalize:r02-2",
+            "deadline",
+            "wait",
+        ]
 
     asyncio.run(scenario())
 
 
-def test_fin_r04_nonprogress_candidate_waits_instead_of_busy_spinning() -> None:
+def test_fin_r04_no_change_candidate_and_deadline_outcomes_are_preserved() -> None:
     candidate = _Candidate("inbox-r04", "result-r04", datetime.now(UTC), datetime.now(UTC))
     observation = asyncio.run(
         _coordinator(
@@ -870,14 +902,10 @@ def test_fin_r04_nonprogress_candidate_waits_instead_of_busy_spinning() -> None:
             verify=lambda _evidence: _async_value(_Verdict("verified")),
             finalize=lambda *_args: _async_value(_PortOutcome("no-change")),
             evaluate_deadlines=lambda: _async_value(_PortOutcome("checked")),
-            candidate_made_progress=lambda _candidate, _outcome: False,
-            # Even a due Job progressing does not force an immediate loop over
-            # the same candidate whose adapter reported no progress.
-            deadline_made_progress=lambda _outcome: True,
         ).run_once()
     )
 
-    assert observation.continue_immediately is False
+    assert observation.finalization_outcome.kind == "no-change"
     assert observation.deadline_outcome.kind == "checked"
 
 
@@ -900,21 +928,18 @@ def test_fin_r08_preceding_pending_is_no_progress_and_still_checks_deadlines() -
             verify=lambda _evidence: _async_value(_Verdict("verified")),
             finalize=finalize,
             evaluate_deadlines=evaluate_deadlines,
-            candidate_made_progress=lambda _candidate, outcome: outcome.kind
-            != "preceding-pending",
         ).run_once()
     )
 
     assert calls == ["preceding-pending", "authoritative-deadline"]
     assert observation.finalization_outcome.kind == "preceding-pending"
-    assert observation.continue_immediately is False
 
 
-def test_fin_r13_binding_mismatch_can_be_escalated_by_local_classifier() -> None:
+def test_fin_r13_finalizer_invariant_error_propagates_before_deadline() -> None:
     candidate = _Candidate("inbox-mismatch", "result-mismatch", datetime.now(UTC), datetime.now(UTC))
     deadline_calls: list[str] = []
 
-    def classify_outcome(_candidate, _outcome):
+    async def finalize_with_invariant_error(*_args):
         raise RuntimeError("binding mismatch requires invariant escalation")
 
     async def evaluate_deadlines():
@@ -927,9 +952,8 @@ def test_fin_r13_binding_mismatch_can_be_escalated_by_local_classifier() -> None
                 locate_candidate=lambda: _async_value(candidate),
                 load_evidence=lambda found: _async_value(_Evidence(found, "sha256:mismatch")),
                 verify=lambda _evidence: _async_value(_Verdict("verified")),
-                finalize=lambda *_args: _async_value(_PortOutcome("binding-mismatch")),
+                finalize=finalize_with_invariant_error,
                 evaluate_deadlines=evaluate_deadlines,
-                candidate_made_progress=classify_outcome,
             ).run_once()
         )
 
@@ -1091,10 +1115,16 @@ def test_fin_r24_sustained_candidates_still_run_deadline_each_cycle() -> None:
             evaluate_deadlines=evaluate_deadlines,
         )
 
+        interval_waits = 0
+
         async def wait_for_interval(_event: asyncio.Event, interval: float) -> bool:
+            nonlocal interval_waits
             assert interval == INBOX_POLL_INTERVAL_SECONDS
-            stop_event.set()
-            return True
+            interval_waits += 1
+            if interval_waits == 3:
+                stop_event.set()
+                return True
+            return False
 
         poller = InboxFinalizationPoller(
             cycle=coordinator.run_once,
@@ -1106,29 +1136,35 @@ def test_fin_r24_sustained_candidates_still_run_deadline_each_cycle() -> None:
 
         assert finalizations == ["r24-a", "r24-b"]
         assert deadline_calls == ["authoritative-pass"] * 3
+        assert interval_waits == 3
 
     asyncio.run(scenario())
 
 
-def test_fin_r21_admission_gate_is_rechecked_before_productive_continuation() -> None:
+def test_fin_r21_admission_gate_is_rechecked_after_fixed_interval() -> None:
     async def scenario() -> None:
         stop_event = asyncio.Event()
         claim_checks = 0
         cycle_calls = 0
 
-        async def cycle() -> _CycleSignal:
+        async def cycle() -> None:
             nonlocal cycle_calls
             cycle_calls += 1
-            return _CycleSignal(True)
 
         def claim_allowed() -> bool:
             nonlocal claim_checks
             claim_checks += 1
             return claim_checks == 1
 
+        interval_waits = 0
+
         async def wait_for_interval(_event: asyncio.Event, _interval: float) -> bool:
-            stop_event.set()
-            return True
+            nonlocal interval_waits
+            interval_waits += 1
+            if interval_waits == 2:
+                stop_event.set()
+                return True
+            return False
 
         poller = InboxFinalizationPoller(
             cycle=cycle,
@@ -1140,6 +1176,7 @@ def test_fin_r21_admission_gate_is_rechecked_before_productive_continuation() ->
 
         assert cycle_calls == 1
         assert claim_checks == 2
+        assert interval_waits == 2
 
     asyncio.run(scenario())
 
