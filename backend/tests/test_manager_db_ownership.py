@@ -12,6 +12,7 @@ from gpu_marketplace.common.uow_cleanup import (
     CleanupEvidence,
     UowCleanupReport,
 )
+from gpu_marketplace.jobs.cancel_ports import CommitOutcomeUnknown
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor
 from gpu_marketplace.manager.executor_lifecycle import (
     SupervisorExecutorLifecycle,
@@ -75,11 +76,16 @@ async def _shutdown(admission, executors):
 def test_missing_cleanup_report_retains_db_after_worker_completion():
     async def run():
         admission, executors = _admission()
+        capabilities = []
         try:
+            def operation(report_cleanup):
+                capabilities.append(report_cleanup)
+                return "done"
+
             handle = admission.submit_db(
                 ManagerResourceLane.SCHEDULER,
                 VECTOR,
-                lambda report: "done",
+                operation,
                 on_outcome=lambda completion: None,
             )
             assert await handle.wait() == "done"
@@ -90,6 +96,10 @@ def test_missing_cleanup_report_retains_db_after_worker_completion():
             assert snapshot.used.outstanding_operations == 1
             assert not snapshot.db_ownership_complete
             assert snapshot.db_admissions_closed
+            assert snapshot.unresolved_db_ownership[0].disposition is None
+            assert await admission.wait_for_registry_settlement() is False
+            assert not capabilities[0](CLEAN)  # retired slots reject late writes
+            assert admission.snapshot().used.database_connections == 1
             assert await admission.wait_for_db_ownership_resolution() is False
             with pytest.raises(ManagerResourceAdmissionClosedError):
                 admission.submit_db(
@@ -125,8 +135,39 @@ def test_authoritative_clean_or_invalidated_report_releases_db_ownership(report)
             assert snapshot.db_ownership_complete
             assert snapshot.registry_complete
             assert snapshot.outcome_delivery_complete
+            assert await admission.wait_for_registry_settlement() is True
             assert snapshot.used == ManagerResourceVector(0, 0, 0)
             assert not snapshot.db_admissions_closed
+        finally:
+            await _shutdown(admission, executors)
+
+    asyncio.run(run())
+
+
+def test_operation_ids_increase_without_completed_record_tombstones():
+    async def run():
+        admission, executors = _admission()
+        completions = []
+        try:
+            for _ in range(4):
+                handle = admission.submit_db(
+                    ManagerResourceLane.OUTBOX,
+                    VECTOR,
+                    lambda report_cleanup: (report_cleanup(CLEAN), "done")[1],
+                    on_outcome=completions.append,
+                )
+                assert await handle.wait() == "done"
+                await admission.wait_for_workers_idle()
+                assert admission.snapshot().registry_complete
+                assert admission._db_ownership == {}
+
+            ids = [completion.operation.operation_id for completion in completions]
+            assert ids == sorted(set(ids))
+            assert len(ids) == 4
+            snapshot = admission.snapshot()
+            assert snapshot.accepted_operations == 4
+            assert snapshot.completed_operations == 4
+            assert snapshot.unresolved_operations == ()
         finally:
             await _shutdown(admission, executors)
 
@@ -148,6 +189,7 @@ def test_unresolved_report_closes_db_admission_across_every_lane():
             assert snapshot.used == ManagerResourceVector(0, 1, 1)
             assert snapshot.db_admissions_closed
             assert not snapshot.db_ownership_complete
+            assert snapshot.unresolved_db_ownership[0].disposition is CleanupDisposition.UNRESOLVED
             for lane in ManagerResourceLane:
                 with pytest.raises(ManagerResourceAdmissionClosedError):
                     admission.submit_db(
@@ -206,6 +248,93 @@ def test_late_translated_exception_preserves_outcome_and_clean_report():
     asyncio.run(run())
 
 
+def test_repeated_caller_cancellation_keeps_db_worker_owned_until_report():
+    async def run():
+        admission, executors = _admission()
+        worker_started = threading.Event()
+        release_worker = threading.Event()
+        cleanup_finished = threading.Event()
+        idle_barrier_entered = asyncio.Event()
+
+        def operation(report_cleanup):
+            worker_started.set()
+            assert release_worker.wait(timeout=5)
+            report_cleanup(CLEAN)
+            cleanup_finished.set()
+            return "committed-and-closed"
+
+        async def scheduler(context: ManagerGroupContext):
+            admission.submit_db(
+                ManagerResourceLane.SCHEDULER,
+                VECTOR,
+                operation,
+                on_outcome=lambda completion: None,
+            )
+            await context.stop_event.wait()
+
+        async def passive(context: ManagerGroupContext):
+            await context.stop_event.wait()
+
+        supervisor = ManagerSupervisor(
+            runners={
+                group: scheduler if group is ManagerGroup.SCHEDULING_ALLOCATION else passive
+                for group in ManagerGroup
+            }
+        )
+        lifecycle = SupervisorExecutorLifecycle(
+            supervisor, resource_admission=admission
+        )
+        original_wait_for_idle = admission.wait_for_idle
+
+        async def observed_wait_for_idle():
+            idle_barrier_entered.set()
+            return await original_wait_for_idle()
+
+        admission.wait_for_idle = observed_wait_for_idle
+        manager_task = asyncio.create_task(lifecycle.run())
+        try:
+            assert await asyncio.wait_for(asyncio.to_thread(worker_started.wait, 5), timeout=5)
+            lifecycle.request_stop()
+            await idle_barrier_entered.wait()
+            assert admission.snapshot().used == VECTOR
+            assert not cleanup_finished.is_set()
+
+            cancellations_sent = asyncio.Event()
+
+            def cancel_twice():
+                manager_task.cancel()
+                manager_task.cancel()
+                cancellations_sent.set()
+
+            asyncio.get_running_loop().call_soon(cancel_twice)
+            await cancellations_sent.wait()
+            assert not manager_task.done()
+            assert admission.snapshot().used == VECTOR
+
+            release_worker.set()
+            with pytest.raises(asyncio.CancelledError):
+                await manager_task
+            snapshot = admission.snapshot()
+            assert cleanup_finished.is_set()
+            assert snapshot.worker_idle
+            assert snapshot.db_ownership_complete
+            assert snapshot.registry_complete
+            assert snapshot.used == ManagerResourceVector(0, 0, 0)
+            assert lifecycle.cleanup_complete
+        finally:
+            release_worker.set()
+            if not manager_task.done():
+                try:
+                    await manager_task
+                except BaseException:
+                    pass
+            for executor in executors.values():
+                if executor.snapshot().lifecycle.value != "closed":
+                    await executor.shutdown()
+
+    asyncio.run(run())
+
+
 def test_conflicting_duplicate_report_fails_closed_without_changing_outcome():
     async def run():
         admission, executors = _admission()
@@ -225,6 +354,7 @@ def test_conflicting_duplicate_report_fails_closed_without_changing_outcome():
             assert not snapshot.db_ownership_complete
             assert snapshot.db_admissions_closed
             assert snapshot.used == ManagerResourceVector(0, 1, 1)
+            assert snapshot.unresolved_db_ownership[0].conflicting_reports
         finally:
             await _shutdown(admission, executors)
 
@@ -333,27 +463,35 @@ def test_failed_outcome_callback_retains_completion_without_falsely_retaining_cl
     async def run():
         admission, executors = _admission()
         failure = RuntimeError("handoff failed")
+        typed_outcome = CommitOutcomeUnknown()
 
         def reject(completion):
             raise failure
+
+        def operation(report_cleanup):
+            report_cleanup(CLEAN)
+            raise typed_outcome
 
         try:
             handle = admission.submit_db(
                 ManagerResourceLane.SCHEDULER,
                 VECTOR,
-                lambda report_cleanup: (report_cleanup(CLEAN), "value")[1],
+                operation,
                 on_outcome=reject,
             )
-            assert await handle.wait() == "value"
+            with pytest.raises(CommitOutcomeUnknown) as raised:
+                await handle.wait()
+            assert raised.value is typed_outcome
             snapshot = await admission.wait_for_workers_idle()
             assert snapshot.db_ownership_complete
             assert snapshot.worker_idle
             assert not snapshot.registry_complete
+            assert await admission.wait_for_registry_settlement() is False
             assert not snapshot.outcome_delivery_complete
             assert snapshot.used == ManagerResourceVector(0, 0, 1)
             completions = admission.unresolved_outcome_completions()
             assert len(completions) == 1
-            assert completions[0].outcome.value == "value"
+            assert completions[0].outcome.error is typed_outcome
             assert snapshot.unresolved_outcome_deliveries[0].operation_id == completions[0].operation.operation_id
         finally:
             await _shutdown(admission, executors)
@@ -396,6 +534,7 @@ def test_owner_reconciliation_refusal_fails_closed_after_worker_and_executor_cle
             with pytest.raises(ManagerResourceOwnershipError) as raised:
                 await manager_task
             assert raised.value.unresolved_operation_ids
+            assert raised.value.unresolved_ownership[0].disposition is CleanupDisposition.UNRESOLVED
             snapshot = admission.snapshot()
             assert snapshot.worker_idle
             assert not snapshot.db_ownership_complete
