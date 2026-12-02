@@ -362,9 +362,55 @@ def test_late_worker_failure_prevents_successful_lifecycle_return(caplog) -> Non
 
         assert caught.value.failed_operations == 1
         assert lifecycle.worker_failures == 1
+        assert executor.snapshot().unobserved_failures == 1
         assert lifecycle.cleanup_complete
         assert "bounded_executor_operation_failed" in caplog.text
         assert secret_detail not in caplog.text
+        _assert_no_pending_manager_tasks()
+
+    asyncio.run(scenario())
+
+
+def test_unobserved_failure_before_runner_drain_is_not_hidden_by_baseline(caplog) -> None:
+    async def scenario() -> None:
+        executor = BoundedExecutor(max_workers=1, max_pending=0)
+        loop = asyncio.get_running_loop()
+        worker_started = asyncio.Event()
+        release_worker = threading.Event()
+        failure_completed = asyncio.Event()
+
+        def failing_worker() -> None:
+            loop.call_soon_threadsafe(worker_started.set)
+            assert release_worker.wait(timeout=5)
+            raise RuntimeError("unobserved-before-runner-drain")
+
+        async def runner(context: ManagerGroupContext) -> None:
+            executor.submit(failing_worker)
+            await worker_started.wait()
+            release_worker.set()
+            await _wait_until(lambda: executor.snapshot().in_flight == 0)
+            failure_completed.set()
+            await context.stop_event.wait()
+
+        supervisor = ManagerSupervisor(runners=_runners(runner))
+        lifecycle = SupervisorExecutorLifecycle(supervisor, executor)
+        manager_task = asyncio.create_task(lifecycle.run(), name="test:lifecycle")
+        try:
+            await failure_completed.wait()
+            assert executor.snapshot().failed == 1
+            lifecycle.request_stop()
+            with caplog.at_level(
+                logging.ERROR, logger="gpu_marketplace.manager.bounded_executor"
+            ):
+                with pytest.raises(ExecutorWorkerFailuresError) as caught:
+                    await manager_task
+        finally:
+            release_worker.set()
+
+        assert caught.value.failed_operations == 1
+        assert lifecycle.worker_failures == 1
+        assert executor.snapshot().unobserved_failures == 1
+        assert lifecycle.cleanup_complete
         _assert_no_pending_manager_tasks()
 
     asyncio.run(scenario())
@@ -396,7 +442,53 @@ def test_runner_handled_worker_failure_is_not_reclassified_as_late_failure() -> 
         await manager_task
 
         assert executor.snapshot().failed == 1
+        assert executor.snapshot().unobserved_failures == 0
         assert lifecycle.worker_failures == 0
+        assert lifecycle.cleanup_complete
+        _assert_no_pending_manager_tasks()
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_waiter_followed_by_worker_failure_is_unobserved() -> None:
+    async def scenario() -> None:
+        executor = BoundedExecutor(max_workers=1, max_pending=0)
+        loop = asyncio.get_running_loop()
+        worker_started = asyncio.Event()
+        waiter_cancelled = asyncio.Event()
+        release_worker = threading.Event()
+
+        def failing_worker() -> None:
+            loop.call_soon_threadsafe(worker_started.set)
+            assert release_worker.wait(timeout=5)
+            raise RuntimeError("failure-after-cancelled-waiter")
+
+        async def runner(context: ManagerGroupContext) -> None:
+            handle = executor.submit(failing_worker)
+            waiter = asyncio.create_task(handle.wait())
+            await worker_started.wait()
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            waiter_cancelled.set()
+            await context.stop_event.wait()
+
+        supervisor = ManagerSupervisor(runners=_runners(runner))
+        lifecycle = SupervisorExecutorLifecycle(supervisor, executor)
+        manager_task = asyncio.create_task(lifecycle.run(), name="test:lifecycle")
+        try:
+            await waiter_cancelled.wait()
+            release_worker.set()
+            await _wait_until(lambda: executor.snapshot().in_flight == 0)
+            lifecycle.request_stop()
+            with pytest.raises(ExecutorWorkerFailuresError) as caught:
+                await manager_task
+        finally:
+            release_worker.set()
+
+        assert caught.value.failed_operations == 1
+        assert lifecycle.worker_failures == 1
+        assert executor.snapshot().unobserved_failures == 1
         assert lifecycle.cleanup_complete
         _assert_no_pending_manager_tasks()
 
@@ -471,6 +563,56 @@ def test_repeated_cancellation_during_executor_cleanup_keeps_worker_owned() -> N
 
         with pytest.raises(asyncio.CancelledError):
             await manager_task
+        assert lifecycle.cleanup_complete
+        assert executor.snapshot().in_flight == 0
+        assert executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED
+        _assert_no_pending_manager_tasks()
+
+    asyncio.run(scenario())
+
+
+def test_primary_runner_error_survives_repeated_cleanup_cancellation() -> None:
+    async def scenario() -> None:
+        executor = BoundedExecutor(max_workers=1, max_pending=0)
+        loop = asyncio.get_running_loop()
+        worker_started = asyncio.Event()
+        runner_started = asyncio.Event()
+        release_worker = threading.Event()
+
+        def blocked_worker() -> None:
+            loop.call_soon_threadsafe(worker_started.set)
+            assert release_worker.wait(timeout=5)
+
+        async def runner(context: ManagerGroupContext) -> None:
+            executor.submit(blocked_worker)
+            await worker_started.wait()
+            runner_started.set()
+            await context.stop_event.wait()
+            raise ValueError("primary-runner-error")
+
+        supervisor = ManagerSupervisor(runners=_runners(runner))
+        lifecycle = SupervisorExecutorLifecycle(supervisor, executor)
+        manager_task = asyncio.create_task(lifecycle.run(), name="test:lifecycle")
+        try:
+            await runner_started.wait()
+            lifecycle.request_stop()
+            await _wait_until(lambda: lifecycle.executor_cleanup_started)
+            await asyncio.sleep(0)
+            manager_task.cancel()
+            await asyncio.sleep(0)
+            assert not manager_task.done()
+            assert executor.snapshot().in_flight == 1
+            manager_task.cancel()
+            await asyncio.sleep(0)
+            assert not manager_task.done()
+            release_worker.set()
+        finally:
+            release_worker.set()
+
+        with pytest.raises(ManagerSupervisorError) as caught:
+            await manager_task
+        assert caught.value.cause_type == "ValueError"
+        assert len(caught.value.__notes__) >= 2
         assert lifecycle.cleanup_complete
         assert executor.snapshot().in_flight == 0
         assert executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED
