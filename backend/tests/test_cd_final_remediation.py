@@ -91,6 +91,7 @@ def test_compose_host_command_has_an_explicit_timeout(
         expected_release_sha="1" * 40, expected_workflow_run_id="123", expected_workflow_attempt="1",
     )
     operations = DockerComposeOperations(inputs)
+    inputs.state_directory.mkdir(mode=0o700)
     operations.compose_env = {"GPM_DEPLOY_COMPOSE_PROJECT": "gpm-test"}
     operations.operation_budgets = {"compose_read": 4}
     observed: dict[str, object] = {}
