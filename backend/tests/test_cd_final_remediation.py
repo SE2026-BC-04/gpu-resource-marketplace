@@ -95,6 +95,10 @@ def test_compose_host_command_has_an_explicit_timeout(
         expected_release_sha="1" * 40, expected_workflow_run_id="123", expected_workflow_attempt="1",
     )
     operations = DockerComposeOperations(inputs)
+    (tmp_path / "compose.deploy.yaml").write_text(
+        "services:\n  api:\n    image: ${GPM_DEPLOY_BACKEND_IMAGE}\n",
+        encoding="utf-8",
+    )
     inputs.state_directory.mkdir(mode=0o700)
     operations.compose_env = {"GPM_DEPLOY_COMPOSE_PROJECT": "gpm-test"}
     operations.operation_budgets = {
@@ -448,7 +452,9 @@ def test_database_session_probes_bind_api_manager_and_migration_to_one_approved_
     def probe(command: list[str], *_: object, **__: object) -> subprocess.CompletedProcess[str]:
         observed_commands.append(command)
         user = {"api.env": "gpm_api_app", "manager.env": "gpm_manager_app",
-                "migration.env": "gpm_db_migrator"}[Path(command[command.index("--env-file") + 1]).name]
+                "migration.env": "gpm_db_migrator"}[
+                    Path(command[command.index("--env-file") + 1]).name.lower()
+                ]
         return subprocess.CompletedProcess(command, 0, json.dumps({
             "database": "gpu_marketplace", "port": 5432, "user": user, "server": "172.20.0.2",
         }), "")

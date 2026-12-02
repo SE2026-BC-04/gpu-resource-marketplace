@@ -459,6 +459,7 @@ def _release(tmp_path: Path) -> Path:
             "revision": sha, "os": "linux", "architecture": "amd64",
         })
     path = tmp_path / "release.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
     raw = json.dumps(record)
     path.write_text(raw, encoding="utf-8")
     path.with_suffix(path.suffix + ".sha256").write_text(
@@ -1157,6 +1158,7 @@ def test_backup_policy_accepts_matching_current_evidence_and_rejects_stale_resto
         },
     }
     validate_policy(policy, evidence)
+    evidence["restore_test"]["started_at"] = (now - timedelta(days=31, seconds=5400)).isoformat()
     evidence["restore_test"]["completed_at"] = (now - timedelta(days=31)).isoformat()
     with pytest.raises(DeploymentBlocked, match="restore-test evidence is older"):
         validate_policy(policy, evidence)
@@ -1191,7 +1193,7 @@ def test_backup_gate_requires_fresh_measured_rpo_within_approved_policy(
     ("duration", "recorded", "message"),
     [
         (7201, 7201, "measured RTO exceeds"),
-        (5400, 5399, "restore duration does not match"),
+        (5400, 5399, "recorded measured RTO does not match"),
         (5400, None, "measured RTO"),
     ],
 )
