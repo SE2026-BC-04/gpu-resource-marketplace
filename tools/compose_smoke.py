@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -38,6 +39,8 @@ def compose(
     # applied last (for example the disposable owner DSN used only by Alembic).
     for name in read_env_values(env_file):
         child_env.pop(name, None)
+    child_env.setdefault("GPM_IMAGE_NAMESPACE", f"gpu-marketplace-smoke/{project}")
+    child_env.setdefault("GPM_IMAGE_TAG", "local")
     if process_env:
         child_env.update(process_env)
     return subprocess.run(
@@ -67,6 +70,145 @@ def docker_resource_ids(project: str) -> tuple[tuple[str, ...], tuple[str, ...],
             raise RuntimeError(f"Could not inspect Docker {resource} for project {project}: {result.stderr.strip()}")
         resources.append(tuple(sorted(line.strip() for line in result.stdout.splitlines() if line.strip())))
     return resources[0], resources[1], resources[2]
+
+
+def docker_image_refs() -> set[str]:
+    result = subprocess.run(
+        ["docker", "image", "ls", "--format", "{{.ID}} {{.Repository}}:{{.Tag}}"],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode:
+        raise RuntimeError("Could not inspect local Docker image references")
+    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+
+
+def verify_standalone_manager(used_ports: set[int]) -> None:
+    """Build the shared Backend image once, then start only Manager and its DB."""
+    project = f"gpu-manager-smoke-{uuid.uuid4().hex}"
+    image_namespace = f"gpu-marketplace-manager-smoke/{uuid.uuid4().hex}"
+    image_tag = "local"
+    backend_image = f"{image_namespace}/backend:{image_tag}"
+    database_name = "gpu_marketplace_manager_smoke"
+    owner_password = secrets.token_hex(24)
+    database_url = (
+        f"postgresql+psycopg://gpu_marketplace:{owner_password}@postgres:5432/{database_name}"
+    )
+    manager_port = available_port(used_ports)
+    manager_env = make_smoke_env_file(
+        {
+            "FRONTEND_HOST_PORT": available_port(used_ports),
+            "API_HOST_PORT": available_port(used_ports),
+            "POSTGRES_HOST_PORT": manager_port,
+            "POSTGRES_DB": database_name,
+            "POSTGRES_USER": "gpu_marketplace",
+            "POSTGRES_PASSWORD": owner_password,
+            "GPU_MARKETPLACE_API_DATABASE_URL": database_url,
+            "GPU_MARKETPLACE_MANAGER_DATABASE_URL": database_url,
+            "GPU_MARKETPLACE_JWT_SECRET": secrets.token_hex(32),
+            "GPU_MARKETPLACE_LISTING_CURSOR_SECRET": secrets.token_hex(32),
+            "GPU_MARKETPLACE_JOBS_CURSOR_SECRET": secrets.token_hex(32),
+            "GPU_MARKETPLACE_PUBLIC_API_URL": "",
+            "GPU_MARKETPLACE_CORS_ORIGINS": "[]",
+        }
+    )
+    manager_values = read_env_values(manager_env)
+    manager_process_env = {
+        "GPM_IMAGE_NAMESPACE": image_namespace,
+        "GPM_IMAGE_TAG": image_tag,
+        "GPM_PULL_POLICY": "build",
+    }
+    existing_images = docker_image_refs()
+    if any(row.endswith(f" {backend_image}") for row in existing_images):
+        manager_env.unlink(missing_ok=True)
+        raise RuntimeError("Standalone Manager test image tag unexpectedly exists before build")
+
+    try:
+        require_compose_success(
+            compose(manager_env, project, "build", "api", process_env=manager_process_env),
+            "standalone Manager prerequisite Backend image build",
+        )
+        require_compose_success(
+            compose(
+                manager_env,
+                project,
+                "up",
+                "--no-build",
+                "--detach",
+                "--wait",
+                "--wait-timeout",
+                "240",
+                "manager",
+                process_env=manager_process_env,
+            ),
+            "standalone Manager startup with its PostgreSQL dependency",
+        )
+        state_result = compose(
+            manager_env, project, "ps", "--format", "json", process_env=manager_process_env
+        )
+        if state_result.returncode:
+            raise RuntimeError("Could not inspect standalone Manager services")
+        state = parse_services(state_result.stdout)
+        observed = {
+            str(service.get("Service") or str(service.get("Name", "")).removeprefix(f"{project}-"))
+            for service in state
+        }
+        if observed != {"manager", "postgres"} or any(
+            service.get("State") != "running" or service.get("Health") != "healthy"
+            for service in state
+        ):
+            raise RuntimeError("Standalone Manager startup did not produce only healthy Manager and PostgreSQL services")
+        require_compose_success(
+            compose(
+                manager_env,
+                project,
+                "exec",
+                "--no-TTY",
+                "manager",
+                "python",
+                "-m",
+                "gpu_marketplace.manager.healthcheck",
+                process_env=manager_process_env,
+            ),
+            "standalone Manager database healthcheck",
+        )
+        print(
+            "PASS: clean-namespace standalone Manager startup built the shared Backend image once "
+            "and started only Manager plus PostgreSQL"
+        )
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        detail = sanitize_diagnostics(str(exc), manager_values)
+        raise RuntimeError(f"Standalone Manager startup verification failed: {detail}") from exc
+    finally:
+        cleanup = compose(
+            manager_env,
+            project,
+            "down",
+            "--volumes",
+            "--remove-orphans",
+            process_env=manager_process_env,
+        )
+        if cleanup.returncode:
+            raise RuntimeError("Standalone Manager Compose project cleanup failed")
+        if any(docker_resource_ids(project)):
+            raise RuntimeError("Standalone Manager Compose project left resources behind")
+        if any(row.endswith(f" {backend_image}") for row in docker_image_refs()):
+            image_remove = subprocess.run(
+                ["docker", "image", "rm", backend_image],
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if image_remove.returncode:
+                raise RuntimeError("Standalone Manager test image cleanup failed")
+        if any(row.endswith(f" {backend_image}") for row in docker_image_refs()):
+            raise RuntimeError("Standalone Manager test image reference remains after cleanup")
+        if not existing_images.issubset(docker_image_refs()):
+            raise RuntimeError("Standalone Manager cleanup removed a pre-existing Docker image reference")
+        manager_env.unlink(missing_ok=True)
 
 
 def parse_services(raw: str) -> list[dict[str, object]]:
@@ -113,6 +255,50 @@ def read_env_values(env_file: Path) -> dict[str, str]:
             name, value = line.split("=", 1)
             values[name] = value
     return values
+
+
+def sanitize_diagnostics(output: str, values: dict[str, str]) -> str:
+    """Redact credential and connection-string values before logging or archiving output."""
+    sensitive_names = ("PASSWORD", "SECRET", "TOKEN", "DATABASE_URL", "PRIVATE_KEY")
+    candidates = list(values.items())
+    candidates.extend(
+        (name, value)
+        for name, value in os.environ.items()
+        if any(marker in name.upper() for marker in sensitive_names)
+    )
+    hidden = sorted(
+        {
+            value
+            for name, value in candidates
+            if len(value) >= 8 and any(marker in name.upper() for marker in sensitive_names)
+        },
+        key=len,
+        reverse=True,
+    )
+    for value in hidden:
+        output = output.replace(value, "[REDACTED]")
+    return output
+
+
+def smoke_cleanup_args(environment: Mapping[str, str]) -> tuple[str, ...]:
+    """Remove isolated local tags; preserve explicit CI/custom image references."""
+    args = ["down", "--volumes", "--remove-orphans"]
+    if not environment.get("GPM_CI_ARTIFACT_DIR") and not environment.get("GPM_IMAGE_NAMESPACE"):
+        args.extend(("--rmi", "all"))
+    return tuple(args)
+
+
+def collect_failure_diagnostics(env_file: Path, project: str) -> str:
+    """Collect bounded Compose logs and persist only their sanitized form."""
+    result = compose(env_file, project, "logs", "--no-color", "--tail", "200")
+    raw = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    sanitized = sanitize_diagnostics(raw, read_env_values(env_file))
+    artifact_directory = os.environ.get("GPM_CI_ARTIFACT_DIR")
+    if artifact_directory:
+        target_directory = Path(artifact_directory)
+        target_directory.mkdir(parents=True, exist_ok=True)
+        (target_directory / "compose-smoke.log").write_text(sanitized, encoding="utf-8")
+    return sanitized
 
 
 def check_http(url: str) -> bytes:
@@ -345,6 +531,7 @@ def main() -> int:
     inspect_env: Path | None = None
     smoke_project_created = False
     local_resources_before: tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None = None
+    local_images_before: set[str] | None = None
     exit_code = 1
     try:
         # Inspect the normal local project first. It is never started, stopped, or cleaned here.
@@ -362,6 +549,7 @@ def main() -> int:
             raise RuntimeError(f"Could not inspect the existing local Compose stack: {local.stderr.strip()}")
         local_services = parse_services(local.stdout)
         local_resources_before = docker_resource_ids(LOCAL_PROJECT)
+        local_images_before = docker_image_refs()
         running_local = [
             str(service.get("Service") or service.get("Name"))
             for service in local_services
@@ -392,6 +580,7 @@ def main() -> int:
         manager_database_url = (
             f"postgresql+psycopg://gpm_manager_app:{manager_password}@postgres:5432/{database_name}"
         )
+        runtime_api_url = f"http://127.0.0.1:{ports['API_HOST_PORT']}"
         smoke_env = make_smoke_env_file(
             {
                 **ports,
@@ -404,6 +593,7 @@ def main() -> int:
                 "GPU_MARKETPLACE_LISTING_CURSOR_SECRET": secrets.token_hex(32),
                 "GPU_MARKETPLACE_JOBS_CURSOR_SECRET": secrets.token_hex(32),
                 "GPU_MARKETPLACE_CORS_ORIGINS": f'["http://localhost:{ports["FRONTEND_HOST_PORT"]}"]',
+                "GPU_MARKETPLACE_PUBLIC_API_URL": runtime_api_url,
             }
         )
 
@@ -417,6 +607,11 @@ def main() -> int:
             raise RuntimeError(
                 f"Frontend build-time API URL {configured_api_url!r} does not match API host port {expected_api_url!r}"
             )
+        configured_runtime_api_url = rendered_config["services"]["frontend"]["environment"][
+            "GPU_MARKETPLACE_PUBLIC_API_URL"
+        ]
+        if configured_runtime_api_url != runtime_api_url or runtime_api_url == expected_api_url:
+            raise RuntimeError("Frontend runtime API URL override is missing or does not differ from its build-time URL")
         expected_origins = f'["http://localhost:{ports["FRONTEND_HOST_PORT"]}"]'
         configured_origins = rendered_config["services"]["api"]["environment"]["GPU_MARKETPLACE_CORS_ORIGINS"]
         if configured_origins != expected_origins:
@@ -553,8 +748,18 @@ def main() -> int:
             compose(
                 smoke_env,
                 PROJECT,
+                "build",
+                "frontend",
+                "simulator",
+            ),
+            "remaining application image builds",
+        )
+        require_compose_success(
+            compose(
+                smoke_env,
+                PROJECT,
                 "up",
-                "--build",
+                "--no-build",
                 "--detach",
                 "--wait",
                 "--wait-timeout",
@@ -595,16 +800,26 @@ def main() -> int:
         html = check_http(f"{frontend_url}/").decode("utf-8")
         if '<div id="root"></div>' not in html:
             raise RuntimeError("Frontend root did not serve the generated production index.html")
+        runtime_headers, runtime_body = expect_http_status(
+            f"{frontend_url}/runtime-config.js", 200
+        )
+        expected_runtime_body = (
+            "window.__GPU_MARKETPLACE_CONFIG__ = Object.freeze({ apiBaseUrl: "
+            + json.dumps(runtime_api_url)
+            + " });\n"
+        ).encode("utf-8")
+        if runtime_body != expected_runtime_body or runtime_headers.get("cache-control") != "no-store":
+            raise RuntimeError("Frontend runtime config did not return the configured no-store API URL")
 
         # A client-side path must return the same built shell; fetch the referenced
         # bundle too so this cannot pass with a Vite error page or empty placeholder.
         spa_html = check_http(f"{frontend_url}/smoke/spa-route").decode("utf-8")
         if spa_html != html:
             raise RuntimeError("Frontend SPA route did not fall back to the production index.html")
-        script = re.search(r'<script[^>]+src="([^"]+\.js)"', html)
-        if not script:
+        scripts = re.findall(r'<script[^>]+src="([^"]+\.js)"', html)
+        bundle_path = next((path for path in scripts if path != "/runtime-config.js"), None)
+        if bundle_path is None:
             raise RuntimeError("Production index.html does not reference a built JavaScript asset")
-        bundle_path = script.group(1)
         if bundle_path.startswith("/"):
             bundle_url = f"{frontend_url}{bundle_path}"
         else:
@@ -668,7 +883,7 @@ def main() -> int:
                 smoke_env,
                 PROJECT,
                 "up",
-                "--build",
+                "--no-build",
                 "--detach",
                 "--wait",
                 "--wait-timeout",
@@ -697,10 +912,14 @@ def main() -> int:
         if json.loads(check_http(f"{api_url}/health/live")) != {"status": "ok"}:
             raise RuntimeError("Backend API was not available after Compose recreation")
 
+        verify_standalone_manager(set(ports.values()))
+
         print("PASS: exactly five Compose services are running and healthy")
         print("PASS: host can fetch the production frontend index and built JavaScript bundle")
         print("PASS: frontend SPA route falls back to the production index")
         print(f"PASS: frontend image build received API host URL {expected_api_url}")
+        print(f"PASS: frontend runtime config overrides the build URL with {runtime_api_url} and disables caching")
+        print("PASS: standalone Manager builds the shared Backend image once and starts with PostgreSQL only")
         print(f"PASS: host TCP and PostgreSQL SELECT 1 via loopback port {postgres_port}")
         print("PASS: API /health/ready and Manager healthcheck can query PostgreSQL")
         print("PASS: fresh Compose API remains unready and Auth fails closed before schema provisioning")
@@ -713,11 +932,29 @@ def main() -> int:
         print("PASS: committed Client data survives Compose down/up with its PostgreSQL volume")
         exit_code = 0
     except (OSError, subprocess.SubprocessError, RuntimeError, json.JSONDecodeError) as exc:
-        print(f"FAIL: {exc}", file=sys.stderr)
+        detail = str(exc)
+        diagnostic_env = smoke_env or inspect_env
+        if diagnostic_env is not None:
+            try:
+                detail = sanitize_diagnostics(detail, read_env_values(diagnostic_env))
+            except OSError:
+                detail = type(exc).__name__
+        print(f"FAIL: {detail}", file=sys.stderr)
+        if smoke_project_created and smoke_env is not None:
+            try:
+                print("Sanitized Compose diagnostics (last 200 lines per service):", file=sys.stderr)
+                print(collect_failure_diagnostics(smoke_env, PROJECT), file=sys.stderr)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as diagnostic_error:
+                print(
+                    f"Could not collect Compose diagnostics ({type(diagnostic_error).__name__})",
+                    file=sys.stderr,
+                )
     finally:
         if smoke_project_created and smoke_env is not None:
             try:
-                cleanup = compose(smoke_env, PROJECT, "down", "--volumes", "--remove-orphans")
+                # Local smoke images use a unique project-scoped namespace. Remove only
+                # those tags locally; CI keeps the exact tested images for its archive.
+                cleanup = compose(smoke_env, PROJECT, *smoke_cleanup_args(os.environ))
                 if cleanup.returncode:
                     print(f"Smoke-project cleanup failed: {cleanup.stderr.strip()}", file=sys.stderr)
                     exit_code = 1
@@ -726,6 +963,17 @@ def main() -> int:
                 else:
                     print("FAIL: smoke-project Docker resources remain after cleanup", file=sys.stderr)
                     exit_code = 1
+                if "--rmi" in smoke_cleanup_args(os.environ):
+                    smoke_image_prefix = f"gpu-marketplace-smoke/{PROJECT}/"
+                    if any(
+                        row.split(" ", 1)[1].startswith(smoke_image_prefix)
+                        for row in docker_image_refs()
+                        if " " in row
+                    ):
+                        print("FAIL: project-scoped smoke images remain after cleanup", file=sys.stderr)
+                        exit_code = 1
+                    else:
+                        print("PASS: cleanup removed only this smoke project's image tags")
             except OSError as exc:
                 print(f"Smoke-project cleanup unavailable: {exc}", file=sys.stderr)
                 exit_code = 1
@@ -742,6 +990,17 @@ def main() -> int:
                         print("PASS: local-stack containers, networks and volumes are unchanged")
                 except (OSError, RuntimeError) as exc:
                     print(f"Local-stack cleanup verification failed: {exc}", file=sys.stderr)
+                    exit_code = 1
+            if local_images_before is not None:
+                try:
+                    local_images_after = docker_image_refs()
+                    if not local_images_before.issubset(local_images_after):
+                        print("FAIL: smoke cleanup removed a pre-existing Docker image reference", file=sys.stderr)
+                        exit_code = 1
+                    else:
+                        print("PASS: smoke cleanup preserved every pre-existing Docker image reference")
+                except (OSError, RuntimeError) as exc:
+                    print(f"Docker image cleanup verification failed: {exc}", file=sys.stderr)
                     exit_code = 1
         if smoke_env is not None:
             try:
