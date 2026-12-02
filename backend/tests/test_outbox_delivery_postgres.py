@@ -29,10 +29,14 @@ from gpu_marketplace.repositories.outbox_delivery import (
     Exhausted,
     FencedClaim,
     FencedUpdated,
+    FixedTestClock,
+    IntendedWrite,
     OutboxDelivery,
     RetryAfter,
     SettlementDecision,
+    SettlementRequest,
     StaleClaimNoop,
+    settlement_operation,
 )
 from gpu_marketplace.repositories.unit_of_work import (
     API_IDENTITY,
@@ -101,8 +105,19 @@ def sessions(native: Callable[..., sessionmaker[Session]]) -> sessionmaker[Sessi
     return native()
 
 
-def _clock(instant: datetime) -> str:
-    return f"'{instant.isoformat()}'::timestamptz"
+def _updated(result: Any) -> str:
+    """The state a committed settlement left; anything else fails the test."""
+    assert isinstance(result, FencedUpdated), result
+    return result.state
+
+
+def _stale(result: Any) -> bool:
+    return isinstance(result, StaleClaimNoop)
+
+
+def _wire_bytes(claim: FencedClaim) -> bytes:
+    """The B-IF-06 serialization rule, restated here: the production function is TV1's."""
+    return json.dumps(claim.payload(), sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 def _delivery(
@@ -117,7 +132,7 @@ def _delivery(
     unit = PostgresUnitOfWork(
         sessions, identity=identity, lock_timeout_ms=lock_timeout_ms, statement_timeout_ms=10_000
     )
-    options: dict[str, Any] = {} if at is None else {"clock_sql": _clock(at)}
+    options: dict[str, Any] = {} if at is None else {"test_clock": FixedTestClock(at)}
     return OutboxDelivery(unit, owner=owner, lease=LEASE, scan_limit=scan_limit, **options)
 
 
@@ -232,6 +247,8 @@ def test_a_due_pending_row_is_claimed_with_a_fenced_lease(
     assert (str(claim.event_id), str(claim.attempt_id)) == (seeded.event_id, seeded.attempt_id)
     assert (claim.owner, claim.lease_version, claim.delivery_attempts) == ("manager-a", 1, 0)
     assert claim.lease_until == T10 + LEASE
+    assert (claim.claimed_at, claim.hard_deadline_at) == (T10, HARD_DEADLINE_AT)
+    assert claim.hard_deadline_at.utcoffset() is not None
     assert claim.payload() == json.loads(before["payload"])
     assert claim.payload_json == before["payload"]
     assert after == before | {
@@ -327,7 +344,7 @@ def test_a_claim_takes_no_listing_job_or_attempt_lock(
         claim = _claim(sessions, T10, lock_timeout_ms=200)
         settled = _delivery(sessions, T11, lock_timeout_ms=200).settle(claim, Acknowledged())
 
-    assert settled == FencedUpdated("ACKED")
+    assert _updated(settled) == "ACKED"
 
 
 def test_two_dispatchers_cannot_claim_the_same_row(
@@ -421,7 +438,7 @@ def test_an_ack_records_delivery_and_terminalizes_nothing(
     claimed = _row(owner_engine, seeded.event_id)
     execution = _execution(owner_engine, seeded)
 
-    assert _delivery(sessions, T11).settle(claim, Acknowledged()) == FencedUpdated("ACKED")
+    assert _updated(_delivery(sessions, T11).settle(claim, Acknowledged())) == "ACKED"
 
     assert _row(owner_engine, seeded.event_id) == claimed | {
         "state": "ACKED",
@@ -443,7 +460,7 @@ def test_an_expired_lease_nobody_took_over_can_still_ack(
 
     late = _delivery(sessions, T10 + LEASE + timedelta(seconds=5)).settle(claim, Acknowledged())
 
-    assert late == FencedUpdated("ACKED")
+    assert _updated(late) == "ACKED"
 
 
 _DECISIONS: list[SettlementDecision] = [Acknowledged(), RetryAfter(timedelta(seconds=2)), Exhausted()]
@@ -466,7 +483,7 @@ def test_a_stale_settlement_updates_nothing(
 
     result = _delivery(sessions, T10 + LEASE + timedelta(seconds=1)).settle(token, decision)
 
-    assert result == StaleClaimNoop()
+    assert _stale(result)
     assert _row(owner_engine, seeded.event_id) == replacement
 
 
@@ -476,11 +493,11 @@ def test_a_second_settlement_of_the_same_claim_is_inert(
 ) -> None:
     seeded = _seed(owner_engine)
     claim = _claim(sessions, T10)
-    assert isinstance(_delivery(sessions, T11).settle(claim, decision), FencedUpdated)
+    assert _updated(_delivery(sessions, T11).settle(claim, decision))
     settled = _row(owner_engine, seeded.event_id)
 
     for repeat in _DECISIONS:
-        assert _delivery(sessions, T11 + timedelta(seconds=1)).settle(claim, repeat) == StaleClaimNoop()
+        assert _stale(_delivery(sessions, T11 + timedelta(seconds=1)).settle(claim, repeat))
 
     assert _row(owner_engine, seeded.event_id) == settled
 
@@ -494,7 +511,7 @@ def test_a_retry_reschedules_the_same_event_and_attempt(
     execution = _execution(owner_engine, seeded)
     delay = timedelta(seconds=2)
 
-    assert _delivery(sessions, T11).settle(claim, RetryAfter(delay)) == FencedUpdated("PENDING")
+    assert _updated(_delivery(sessions, T11).settle(claim, RetryAfter(delay))) == "PENDING"
 
     assert _row(owner_engine, seeded.event_id) == claimed | {
         "state": "PENDING",
@@ -530,7 +547,7 @@ def test_no_retry_is_scheduled_at_or_beyond_the_hard_deadline(
     result = _delivery(sessions, T11).settle(claim, RetryAfter(next_retry - T11))
 
     row = _row(owner_engine, seeded.event_id)
-    assert result == FencedUpdated(state)
+    assert _updated(result) == state
     assert (row["state"], row["delivery_attempts"], row["lease_owner"]) == (state, 1, None)
     assert row["next_retry_at"] == (next_retry if state == "PENDING" else STARTED_AT)
 
@@ -548,7 +565,7 @@ def test_a_retry_for_a_job_that_became_terminal_is_exhausted(
 
     result = _delivery(sessions, T11).settle(claim, RetryAfter(timedelta(seconds=2)))
 
-    assert result == FencedUpdated("EXHAUSTED")
+    assert _updated(result) == "EXHAUSTED"
 
 
 def test_an_exhausted_settlement_clears_the_lease(
@@ -558,7 +575,7 @@ def test_an_exhausted_settlement_clears_the_lease(
     claim = _claim(sessions, T10)
     claimed = _row(owner_engine, seeded.event_id)
 
-    assert _delivery(sessions, T11).settle(claim, Exhausted()) == FencedUpdated("EXHAUSTED")
+    assert _updated(_delivery(sessions, T11).settle(claim, Exhausted())) == "EXHAUSTED"
 
     assert _row(owner_engine, seeded.event_id) == claimed | {
         "state": "EXHAUSTED",
@@ -581,7 +598,7 @@ def test_a_paused_listing_retries_the_running_attempt_without_a_new_reservation(
     execution = _execution(owner_engine, seeded)
     delivery = _delivery(sessions, T11)
 
-    assert delivery.settle(first, RetryAfter(timedelta(seconds=2))) == FencedUpdated("PENDING")
+    assert _updated(delivery.settle(first, RetryAfter(timedelta(seconds=2)))) == "PENDING"
     retried = _claim(sessions, T11 + timedelta(seconds=2))
 
     assert (retried.event_id, retried.attempt_id) == (first.event_id, first.attempt_id)
@@ -589,6 +606,42 @@ def test_a_paused_listing_retries_the_running_attempt_without_a_new_reservation(
     assert _execution(owner_engine, seeded) == execution
     assert execution["listing"][0].status == "PAUSED"
     assert len(execution["attempts"]) == len(execution["allocations"]) == len(execution["events"]) == 1
+
+
+def test_a_late_ack_after_the_deadline_records_delivery_and_nothing_else(
+    owner_engine: Engine, sessions: sessionmaker[Session]
+) -> None:
+    seeded = _seed(owner_engine)
+    claim = _claim(sessions, HARD_DEADLINE_AT - MICROSECOND)
+    execution = _execution(owner_engine, seeded)
+    late = _delivery(sessions, HARD_DEADLINE_AT + timedelta(seconds=5))
+
+    assert _updated(late.settle(claim, Acknowledged())) == "ACKED"
+    assert _stale(late.settle(claim, Acknowledged()))
+    assert late.claim_one() is None
+    assert _row(owner_engine, seeded.event_id)["delivery_attempts"] == 0
+    assert _execution(owner_engine, seeded) == execution
+
+
+def test_every_resend_reproduces_the_same_ten_key_request_bytes(
+    owner_engine: Engine, native: Callable[..., sessionmaker[Session]]
+) -> None:
+    _seed(owner_engine)
+    first_process, second_process = native(), native()
+    first = _claim(first_process, T10)
+    takeover = _claim(first_process, T10 + LEASE, owner="manager-b")
+    at = T10 + LEASE + timedelta(seconds=1)
+    delivery = _delivery(first_process, at, owner="manager-b")
+    assert _updated(delivery.settle(takeover, RetryAfter(timedelta(seconds=2)))) == "PENDING"
+    restarted = _claim(second_process, at + timedelta(seconds=2), owner="manager-c")
+
+    claims = (first, takeover, restarted)
+
+    assert len({_wire_bytes(claim) for claim in claims}) == 1
+    assert len(first.payload()) == 10
+    assert {(c.event_id, c.attempt_id, c.payload()["attempt_id"]) for c in claims} == {
+        (first.event_id, first.attempt_id, str(first.attempt_id))
+    }
 
 
 # -- races, clocks, locks and roles ------------------------------------------------------
@@ -610,7 +663,7 @@ def test_ack_committing_first_leaves_nothing_to_take_over(
             during = _delivery(b, expired, owner="manager-b", lock_timeout_ms=200).claim_one()
         finally:
             pause.release.set()
-        assert acking.result(BARRIER_SECONDS) == FencedUpdated("ACKED")
+        assert _updated(acking.result(BARRIER_SECONDS)) == "ACKED"
 
     assert during is None
     assert _delivery(b, expired, owner="manager-b").claim_one() is None
@@ -637,7 +690,7 @@ def test_a_takeover_committing_first_turns_the_waiting_ack_stale(
         finally:
             pause.release.set()
         replacement = taking.result(BARRIER_SECONDS)
-        assert acking.result(BARRIER_SECONDS) == StaleClaimNoop()
+        assert _stale(acking.result(BARRIER_SECONDS))
 
     row = _row(owner_engine, seeded.event_id)
     assert replacement is not None
@@ -659,7 +712,8 @@ def test_the_settlement_time_is_read_after_the_row_lock(
     delivery = _delivery(sessions, None, lock_timeout_ms=15_000)
     claim = delivery.claim_one()
     assert claim is not None
-    assert claim.lease_until == _row(owner_engine, seeded.event_id)["updated_at"] + LEASE
+    assert claim.claimed_at == _row(owner_engine, seeded.event_id)["updated_at"]
+    assert claim.lease_until == claim.claimed_at + LEASE
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         with owner_engine.connect() as holder, holder.begin():
@@ -670,7 +724,7 @@ def test_the_settlement_time_is_read_after_the_row_lock(
             acking = pool.submit(delivery.settle, claim, Acknowledged())
             _wait_until_blocked(owner_engine)
             released_after = holder.execute(text("SELECT clock_timestamp()")).scalar_one()
-        assert acking.result(BARRIER_SECONDS) == FencedUpdated("ACKED")
+        assert _updated(acking.result(BARRIER_SECONDS)) == "ACKED"
 
     assert _row(owner_engine, seeded.event_id)["acked_at"] > released_after
 
@@ -774,7 +828,10 @@ def test_an_unknown_settlement_is_reported_and_not_repeated(
         restore()
 
     assert isinstance(result, CommitOutcomeUnknown)
-    assert result.event_id == claim.event_id
+    assert result.request == SettlementRequest(
+        claim.event_id, claim.attempt_id, "manager-a", 1, Acknowledged()
+    )
+    assert result.intended == IntendedWrite("ACKED", T11, None)
     assert _row(owner_engine, seeded.event_id)["state"] == ("ACKED" if durable else "CLAIMED")
 
 
@@ -797,9 +854,10 @@ def test_the_coordinator_dispatches_with_no_open_transaction_or_row_lock(
         observed.append((sessions.kw["bind"].pool.checkedout(), state))
         return 202
 
-    def settle(claim: FencedClaim, status: int) -> None:
-        assert status == 202
-        assert delivery.settle(claim, Acknowledged()) == FencedUpdated("ACKED")
+    consumed: list[Any] = []
+    settle = settlement_operation(
+        delivery, decide=lambda _claim, _status: Acknowledged(), consume=consumed.append
+    )
 
     async def run() -> None:
         executor = BoundedExecutor(max_workers=1, max_pending=0)
@@ -818,4 +876,5 @@ def test_the_coordinator_dispatches_with_no_open_transaction_or_row_lock(
     asyncio.run(run())
 
     assert observed == [(0, "CLAIMED")]
+    assert [_updated(outcome) for outcome in consumed] == ["ACKED"]
     assert _row(owner_engine, seeded.event_id)["state"] == "ACKED"

@@ -18,21 +18,32 @@ so an owner nobody took over from may still record what happened. A retry that w
 beyond the hard deadline, or whose Job is no longer ``RUNNING``, is recorded ``EXHAUSTED``.
 Choosing the decision and the backoff delay from a transport observation belongs to the caller.
 
+The accepted settlement port returns ``None``. :func:`settlement_operation` is the owner adapter:
+it hands every typed outcome, with the identity of the request, to one required consumer inside
+the worker operation, so a cancelled waiter cannot lose it.
+
+The deadline and Job facts are checked at claim time. A claim carries ``claimed_at`` and
+``hard_deadline_at`` so that the caller can check again before sending; a Job may still
+terminalize, or the deadline pass, between that check and the send. Delivery is at least once
+(ADR-003) and a repeated event has no second business effect.
+
 Only ``execution_outbox`` is locked or written: a ``202`` acknowledgement terminalizes nothing, a
 retry creates no Attempt or Allocation and Listing status is not consulted. The missing-receipt
 repair of an ``ACKED`` row (``B-IF-06R``, D-19) is not implemented.
 
-Owner, lease length and scan bound have no defaults. ``clock_sql`` is the T-D1 test seam
-(``P2B_TEST_MATRIX.md``): a trusted SQL expression, ``clock_timestamp()`` everywhere but tests.
+Owner, lease length and scan bound have no defaults. Time is PostgreSQL's timezone-aware
+``clock_timestamp()``. ``test_clock`` is the T-D1 test seam (``P2B_TEST_MATRIX.md``): only a
+:class:`FixedTestClock` built in code replaces it, never text from input or configuration.
 """
 
 from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, TypeVar
 
 from sqlalchemy import text
 
@@ -48,6 +59,8 @@ from gpu_marketplace.repositories.unit_of_work import (
 )
 
 _OWNER_MAX_LENGTH = 128  # execution_outbox.lease_owner
+
+_Observation = TypeVar("_Observation")
 
 _FENCE = (
     "event_id = :event_id AND state = 'CLAIMED' "
@@ -98,9 +111,36 @@ class ClaimCommitUnknown(Exception):
         self.uow_cleanup = cleanup
 
 
+class ClaimCleanupFault(Exception):
+    """A claim call that hands out nothing committed, but its release was not clean.
+
+    There is no handle to carry the evidence, so it is raised for the owner of the call.
+    """
+
+    def __init__(self, *, cleanup: Cleanup) -> None:
+        super().__init__("outbox claim cleanup is not clean")
+        self.uow_cleanup = cleanup
+
+
+@dataclass(frozen=True, slots=True)
+class FixedTestClock:
+    """T-D1: a fixed, timezone-aware instant that stands in for the database clock in tests."""
+
+    instant: datetime
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.instant, datetime) or self.instant.utcoffset() is None:
+            raise ValueError("instant must be a timezone-aware datetime")
+
+
 @dataclass(frozen=True, slots=True)
 class FencedClaim:
-    """A committed lease, detached from any Session. ``lease_version`` is the fencing token."""
+    """A committed lease, detached from any Session. ``lease_version`` is the fencing token.
+
+    ``claimed_at`` and ``lease_until`` come from the database clock. ``payload_json`` is only the
+    stored representation: producing the canonical request bytes is the sender's job.
+    ``cleanup`` is diagnostic and is not proof that the connection was released.
+    """
 
     event_id: uuid.UUID
     attempt_id: uuid.UUID
@@ -108,6 +148,8 @@ class FencedClaim:
     lease_version: int
     delivery_attempts: int
     lease_until: datetime
+    claimed_at: datetime
+    hard_deadline_at: datetime
     payload_json: str = field(repr=False)
     cleanup: Cleanup = Cleanup.CLEAN
 
@@ -141,23 +183,47 @@ SettlementDecision = Acknowledged | RetryAfter | Exhausted
 
 
 @dataclass(frozen=True, slots=True)
+class SettlementRequest:
+    """Which lease was being settled, and with what decision (retry delay included)."""
+
+    event_id: uuid.UUID
+    attempt_id: uuid.UUID
+    owner: str
+    lease_version: int
+    decision: SettlementDecision
+
+
+@dataclass(frozen=True, slots=True)
+class IntendedWrite:
+    """The row change the transaction issued. ``next_retry_at`` is set only for ``PENDING``."""
+
+    state: str
+    recorded_at: datetime
+    next_retry_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
 class FencedUpdated:
     """The settlement committed and left the row in ``state``."""
 
+    request: SettlementRequest
     state: str
     cleanup: Cleanup = Cleanup.CLEAN
 
 
 @dataclass(frozen=True, slots=True)
 class StaleClaimNoop:
-    """The claim no longer holds the row. Nothing was written."""
+    """The claim no longer holds the row. Nothing was written; this is expected."""
+
+    request: SettlementRequest
 
 
 @dataclass(frozen=True, slots=True)
 class SettlementRolledBack:
     """PostgreSQL proved the COMMIT failed: the row is still as the claim left it."""
 
-    event_id: uuid.UUID
+    request: SettlementRequest
+    intended: IntendedWrite
     sqlstate: str
     cleanup: Cleanup
 
@@ -166,7 +232,8 @@ class SettlementRolledBack:
 class CommitOutcomeUnknown:
     """The settlement may or may not be durable. Never resend it; the lease decides."""
 
-    event_id: uuid.UUID
+    request: SettlementRequest
+    intended: IntendedWrite
     sqlstate: str | None
     cleanup: Cleanup
 
@@ -189,7 +256,7 @@ class OutboxDelivery:
         owner: str,
         lease: timedelta,
         scan_limit: int,
-        clock_sql: str = "clock_timestamp()",
+        test_clock: FixedTestClock | None = None,
     ) -> None:
         if not isinstance(owner, str) or not owner.strip() or len(owner) > _OWNER_MAX_LENGTH:
             raise ValueError(f"owner must be 1 to {_OWNER_MAX_LENGTH} characters")
@@ -197,6 +264,13 @@ class OutboxDelivery:
             raise ValueError("lease must be a positive timedelta")
         if type(scan_limit) is not int or scan_limit < 1:
             raise ValueError("scan_limit must be a positive integer")
+        if test_clock is not None and type(test_clock) is not FixedTestClock:
+            raise ValueError("test_clock must be a FixedTestClock")
+        clock_sql = (
+            "clock_timestamp()"
+            if test_clock is None
+            else f"'{test_clock.instant.isoformat()}'::timestamptz"
+        )
         self._unit = unit_of_work
         self._owner = owner
         self._lease = lease
@@ -218,8 +292,9 @@ class OutboxDelivery:
     def claim_one(self) -> FencedClaim | None:
         """Lease the next dispatchable row and return it once the lease is committed.
 
-        ``None`` means this call has nothing to send. Raises :class:`ClaimCommitUnknown` or
-        ``DependencyUnavailable``; either way no row may be dispatched from this call.
+        ``None`` means this call has nothing to send. Raises :class:`ClaimCommitUnknown`,
+        :class:`ClaimCleanupFault` or ``DependencyUnavailable``; either way no row may be
+        dispatched from this call.
         """
         result = self._unit.write(self._claim_body)
         if isinstance(result, CommitUnknown):
@@ -228,7 +303,11 @@ class OutboxDelivery:
             error = DependencyUnavailable(sqlstate=result.sqlstate)
             error.uow_cleanup = result.cleanup
             raise error
-        if isinstance(result, Abandoned) or result.value is None:
+        if isinstance(result, Abandoned):
+            return None
+        if result.value is None:
+            if result.cleanup is not Cleanup.CLEAN:
+                raise ClaimCleanupFault(cleanup=result.cleanup)
             return None
         return replace(result.value, cleanup=result.cleanup)
 
@@ -236,9 +315,12 @@ class OutboxDelivery:
         """Record ``decision`` for ``claim`` if it still holds the row. Never retried here."""
         if not isinstance(decision, SettlementDecision):
             raise TypeError("decision must be Acknowledged, RetryAfter or Exhausted")
+        request = SettlementRequest(
+            claim.event_id, claim.attempt_id, claim.owner, claim.lease_version, decision
+        )
         fence = {"event_id": claim.event_id, "owner": claim.owner, "version": claim.lease_version}
 
-        def body(tx: Transaction) -> str | Abandon[None]:
+        def body(tx: Transaction) -> IntendedWrite | Abandon[None]:
             held = tx.execute(_LOCK_FENCED, fence).one_or_none()
             if held is None:
                 return Abandon(None)
@@ -250,16 +332,17 @@ class OutboxDelivery:
                 if _may_dispatch(facts.job_status, next_retry_at, facts.hard_deadline_at):
                     statement = _RETRY
                     parameters["next_retry_at"] = next_retry_at
-            return tx.execute(statement, parameters).scalar_one()
+            state = tx.execute(statement, parameters).scalar_one()
+            return IntendedWrite(state, facts.now, parameters.get("next_retry_at"))
 
         result = self._unit.write(body)
         if isinstance(result, Abandoned):
-            return StaleClaimNoop()
+            return StaleClaimNoop(request)
         if isinstance(result, CommitRolledBack):
-            return SettlementRolledBack(claim.event_id, result.sqlstate, result.cleanup)
+            return SettlementRolledBack(request, result.intended, result.sqlstate, result.cleanup)
         if isinstance(result, CommitUnknown):
-            return CommitOutcomeUnknown(claim.event_id, result.sqlstate, result.cleanup)
-        return FencedUpdated(result.value, result.cleanup)
+            return CommitOutcomeUnknown(request, result.intended, result.sqlstate, result.cleanup)
+        return FencedUpdated(request, result.value.state, result.cleanup)
 
     def _claim_body(self, tx: Transaction) -> FencedClaim | Abandon[None] | None:
         suppressed = False
@@ -288,10 +371,38 @@ class OutboxDelivery:
                 lease_version=row.lease_version,
                 delivery_attempts=row.delivery_attempts,
                 lease_until=row.lease_until,
+                claimed_at=facts.now,
+                hard_deadline_at=facts.hard_deadline_at,
                 payload_json=row.payload_json,
             )
         # Suppressions must commit; a scan that wrote nothing has nothing to commit.
         return None if suppressed else Abandon(None)
+
+
+def settlement_operation(
+    delivery: OutboxDelivery,
+    *,
+    decide: Callable[[FencedClaim, _Observation], SettlementDecision],
+    consume: Callable[[SettlementResult], None],
+) -> Callable[[FencedClaim, _Observation], None]:
+    """The blocking operation behind the accepted ``Settle`` port, which returns ``None``.
+
+    ``decide`` maps a transport observation to a decision. ``consume`` receives the typed outcome
+    exactly once, on the worker, whether or not anything still awaits the call. If it raises, the
+    exception carries ``outbox_outcome`` and nothing is settled again. Both belong to the caller.
+    """
+    if not callable(decide) or not callable(consume):
+        raise TypeError("decide and consume must be callable")
+
+    def operation(claim: FencedClaim, observation: _Observation) -> None:
+        outcome = delivery.settle(claim, decide(claim, observation))
+        try:
+            consume(outcome)
+        except BaseException as error:
+            error.outbox_outcome = outcome  # type: ignore[attr-defined]
+            raise
+
+    return operation
 
 
 def _may_dispatch(job_status: str, at: datetime, hard_deadline_at: datetime) -> bool:

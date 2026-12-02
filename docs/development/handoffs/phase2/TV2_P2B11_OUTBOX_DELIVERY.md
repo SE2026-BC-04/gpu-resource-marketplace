@@ -1,44 +1,53 @@
 # TV2-P2B-11: normal Outbox delivery transactions
 
-**Owner:** TV2. **Status:** isolated adapter, not wired into any runtime. Not approved, not merged.
+**Owner:** TV2. **Status:** isolated adapter, not wired into any runtime. Draft, not merged.
 **Authorization:** `DEC-P2B-PARALLEL-DELIVERY-01` (TV1, PR #113 comment 7354827429): implement normal Outbox
 claim / ACK / retry / exhausted with fencing against the accepted port, explicit test parameters, no D-19 repair.
+**Review:** `DEC-P2B-OUTBOX-NORMAL-01` (TV1, PR #126 comment 7356630681): interface decisions accepted, changes
+required before landing. Section 5 records the response; TV1 has not yet reviewed it.
 
 ## 1. Pins
 
-| Dependency | Commit | Tree |
+| Revision | Commit | Tree |
 |---|---|---|
-| Branch base: #113 shared unit of work | `88bb7f51f5902a31f28de9cac7661d4e5c6e75a9` | `0e5b5455576f643f59acdefa681a0ae1a513d364` |
-| `origin/main` (merged) | `7abbfe37e8a02f1971c562a60b6260667ad7a1ac` | `aca77ba54677de8b026dccecab049ccc5c8a9e68` |
-| #112 R2 grants (merged) | `63738c4cf7532ec209084106ad2cb8ac2b4303f7` | `d6e4360b31cbdef9f4603bcd989d6692ad79fd57` |
+| `origin/main` now merged (contains #112, #113, #121) | `c6191147602eeb6dbfb1a6b5f32499f7196c0fc7` | `3748e11344f2090500821d3d4bbbb73432924ac4` |
+| Merge of that `main` into this branch | `743716cfe68ab6ac756fbb8a73035abe52e4c823` | `e5ebbfecc8db15edbcc53c4a69a03f8133e92b51` |
+| First reviewed head | `60113903121e9649f8512fdc11f3d32a3e02f21f` | `796daec4` |
 
-Merged tree of the three, before this task's files: `158f69011aa6445d1d6970bbf1db03cf6d939258`.
-`unit_of_work.py` is unchanged from #113 (blob `c83de87`). No migration, grant, schema, role or runtime file is
-changed by this task. None of the pins is treated as landed; reconcile with the landed revisions before merge.
+`unit_of_work.py`, `outbox.py`, `outbox_executor.py`, migrations, grants, roles and runtime files are not changed by
+this task. #123 (UoW cleanup reporter) is not merged and is not integrated.
 
 ## 2. Files
 
 | File | Blob | Content |
 |---|---|---|
-| `backend/src/gpu_marketplace/repositories/outbox_delivery.py` | `d9efbd6` | adapter |
-| `backend/tests/test_outbox_delivery.py` | `f798ec6` | database-free contract tests |
-| `backend/tests/test_outbox_delivery_postgres.py` | `99a6e33` | native Manager-login PostgreSQL tests |
+| `backend/src/gpu_marketplace/repositories/outbox_delivery.py` | `cf6aed4` | adapter |
+| `backend/tests/test_outbox_delivery.py` | `56ce4b2` | database-free contract tests |
+| `backend/tests/test_outbox_delivery_postgres.py` | `a1c9cf1` | native Manager-login PostgreSQL tests |
+| `docs/development/handoffs/phase2/tv2-p2b-precode/P2B_UOW_INTERFACES.md` | | B-IF-06 erratum |
 | this note | | |
 
 ## 3. Interface
 
-`OutboxDelivery(unit_of_work, *, owner, lease, scan_limit, clock_sql="clock_timestamp()")`. `owner`, `lease` and
-`scan_limit` have no default. `clock_sql` is the T-D1 test seam.
+`OutboxDelivery(unit_of_work, *, owner, lease, scan_limit, test_clock=None)`. `owner` (1 to 128 characters),
+`lease` (positive) and `scan_limit` (positive integer) are validated and have no default. `test_clock` accepts only
+a `FixedTestClock` holding a timezone-aware instant; otherwise time is PostgreSQL's `clock_timestamp()`.
 
 | Call | Returns | Raises |
 |---|---|---|
-| `claim_one()` | committed `FencedClaim`, or `None` | `ClaimCommitUnknown`, `DependencyUnavailable` |
-| `settle(claim, Acknowledged() \| RetryAfter(delay) \| Exhausted())` | `FencedUpdated(state)`, `StaleClaimNoop`, `SettlementRolledBack`, `CommitOutcomeUnknown` | `DependencyUnavailable` (including `55P03`) |
+| `claim_one()` | committed `FencedClaim`, or `None` | `ClaimCommitUnknown`, `ClaimCleanupFault`, `DependencyUnavailable` |
+| `settle(claim, Acknowledged() \| RetryAfter(delay) \| Exhausted())` | `FencedUpdated`, `StaleClaimNoop`, `SettlementRolledBack`, `CommitOutcomeUnknown` | `DependencyUnavailable` (including `55P03`) |
+| `settlement_operation(delivery, decide=, consume=)` | the `(claim, observation) -> None` operation for `wrap_settlement` | `TypeError` without both owners |
 
-`FencedClaim`: `event_id`, `attempt_id`, `owner`, `lease_version`, `delivery_attempts`, `lease_until`,
-`payload_json` (not printed), `cleanup`; `payload()` returns a fresh copy of the stored body.
+`FencedClaim`: `event_id`, `attempt_id`, `owner`, `lease_version`, `delivery_attempts`, `claimed_at`,
+`lease_until`, `hard_deadline_at`, `payload_json` (not printed), `cleanup`; `payload()` returns a fresh copy of the
+stored body.
 
-Both calls are complete blocking transactions for `OutboxExecutorAdapter.wrap_claim` / `wrap_settlement`.
+Every settlement outcome carries `request` (`event_id`, `attempt_id`, `owner`, `lease_version`, `decision`).
+`SettlementRolledBack` and `CommitOutcomeUnknown` also carry `intended` (`state`, `recorded_at`, `next_retry_at`).
+
+`claim_one()` and the settlement operation are complete blocking calls for `OutboxExecutorAdapter.wrap_claim` /
+`wrap_settlement`.
 
 ## 4. Behaviour
 
@@ -49,42 +58,33 @@ Both calls are complete blocking transactions for `OutboxExecutorAdapter.wrap_cl
 - Only `execution_outbox` is locked or written. Job and attempt are read without a lock; Listing is not read.
 - No transaction is open when the claim is returned, so nothing is held across HTTP.
 
-## 5. Interpretations for TV1 to confirm
+## 5. Response to `DEC-P2B-OUTBOX-NORMAL-01`
 
-1. **Claim-time suppression.** A due row whose Job is not `RUNNING`, or whose `hard_deadline_at` has been reached,
-   is written `EXHAUSTED` with the lease cleared, and is not returned. `delivery_attempts` and `lease_version` are
-   unchanged because nothing was sent. Sources: `database-design.md` section 11.1 (nonlocking Job lookup, separate
-   Outbox-only suppression write) and ADR-005 sections 2.1 and 3.1 (no new dispatch at or after the deadline);
-   `P2D-TX-12`. The B-IF-06 due predicate is unchanged; this is a decision taken after the row is locked.
-2. **Retry beyond the window.** `RetryAfter` whose instant would be at or after `hard_deadline_at`, or whose Job is
-   not `RUNNING`, is recorded `EXHAUSTED` (`delivery_attempts + 1`, `next_retry_at` unchanged). The caller sees
-   `FencedUpdated("EXHAUSTED")`.
-3. **One claim per call.** The accepted port claims one row. B-IF-06 still writes
-   `claim_due_outbox(batch_limit, owner) -> list`; no batch variant was built. `scan_limit` bounds the rows one
-   call examines while suppressing.
-4. **Claim fields.** `delivery_attempts` (needed to compute the ADR-005 backoff step), `lease_until` and `cleanup`
-   are additions to the B-IF-06 `FencedClaim`. The payload is carried as PostgreSQL's JSON text so the value is
-   immutable; `canonical_dispatch_body` remains TV1's.
-5. **Port result of settlement.** The accepted `Settle` port returns `None` and
-   `OutboxExecutorAdapter.wrap_settlement` discards the operation's result. The composition that binds `settle`
-   must record `CommitOutcomeUnknown` and `SettlementRolledBack` instead of dropping them. The adapter returns a
-   typed `StaleClaimNoop`; whether the port exposes it (`P2D-DRT-15`) is still TV1 / TV2 / TV5's decision.
-6. **Not decided here.** Mapping a transport observation to a decision, the `2, 4, 8, 16, 30` delays, the
-   30-second `401` / `403` rate and the production values of owner, lease, `scan_limit` and UoW timeouts.
+| Item | Response |
+|---|---|
+| Decisions 1, 2 (suppression, retry outside the window, late `202`) | Behaviour unchanged; late ACK past the deadline now has its own test |
+| Decision 3 (one claim per call) | Unchanged; B-IF-06 reconciled by erratum |
+| Decision 4 (detached claim, storage-only JSON) | Test shows identical ten-key bytes across claim, takeover, retry and a second engine. The serialization rule is restated in the test; the production function is TV1's |
+| Decision 5, OB-R01 (outcomes behind `Settle -> None`) | `settlement_operation` consumes each outcome once on the worker; tested for unknown and rolled back, awaited and with the waiter cancelled. No duplicate observer path |
+| OB-R02 (deadline before send) | Claim carries `claimed_at` and `hard_deadline_at`. The pre-send check is TV1's and is not built |
+| OB-R03 (cleanup ownership) | A suppression-only claim with a non-clean release raises `ClaimCleanupFault` with `uow_cleanup`. `StaleClaimNoop` comes from an abandon, where the UoW raises on a cleanup fault. Report-sink forwarding is **BLOCKED**: the merged UoW accepts no sink (#123 open). `submit_db` is not called |
+| OB-R04 (clock) | SQL text parameter removed; only `FixedTestClock` replaces the database clock |
+
+If `consume` raises, the exception carries `outbox_outcome` and nothing is settled again; keeping that record is the
+consumer owner's duty. Mapping a transport observation to a decision, the `2, 4, 8, 16, 30` delays, the 30-second
+`401` / `403` rate and the production values of owner, lease, `scan_limit` and UoW timeouts are not decided here.
 
 ## 6. Limits
 
 - The deadline and Job check is made at claim time. HTTP starts after COMMIT, so a send can begin just after the
-  deadline or after a concurrent terminalization. ADR-003 delivery is at least once; no second business effect
-  follows from it.
+  deadline or after a concurrent terminalization, even with TV1's pre-send check. ADR-003 delivery is at least
+  once; no second business effect follows from it.
 - A `CLAIMED` row whose lease has expired on a terminal Job or past the deadline is suppressed even if its owner
   had received a `202`; that late ACK is then `StaleClaimNoop`.
 - A `PENDING` row of a terminal Job that is not yet due stays `PENDING` until it falls due.
-- Cleanup: `cleanup` is carried on `FencedClaim` and on settlement results. A claim call that only suppressed rows
-  returns `None`, and a non-clean release is then visible only in the unit of work's log. These carriers are not
-  authoritative proof of release (DB-R07); #123 / #121 are not integrated.
-- The #113 DB-R04 residual applies: this adapter uses only parameterized data statements; `clock_sql` is spliced
-  into SQL text and is trusted composition input only.
+- Cleanup: `cleanup` on claims and outcomes is diagnostic, not authoritative proof of release (DB-R07).
+- The #113 DB-R04 residual applies: this adapter uses only parameterized data statements. The one literal spliced
+  into SQL text is the ISO form of a `FixedTestClock` instant, in tests.
 
 ## 7. Evidence
 
@@ -93,16 +93,20 @@ guards. Python 3.12.13, SQLAlchemy 2.1.5, psycopg 3.3.6, pytest 9.1.1 from `uv.l
 
 | Step | Result |
 |---|---|
-| RED, module absent | 2 collection errors, `ModuleNotFoundError` |
-| RED, names only (methods raise `NotImplementedError`) | 68 failed, 2 passed (signature and 128-character owner) |
-| GREEN, both new files | 70 passed |
-| Race, lock, unknown-COMMIT and port subset, 5 repeats | 10 passed each time |
-| Full suite `backend/tests tests` | **FAIL**: 3,394 passed, 18 failed, 0 skipped, 0 errors (section 7.1) |
+| First head: RED against a names-only stub, then GREEN | 68 failed, 2 passed; then 70 passed |
+| First head: CI as reported by TV1 (run 46949877465, trial `2e63f53a`, tree `796daec4`, base `7abbfe37`) | 8/8 applicable jobs passed |
+| Merged tree `743716c`, tests of the first head | 70 passed |
+| Review changes: RED, new tests on the old source | 2 collection errors, `ImportError` |
+| Review changes: RED against names-only stubs | 66 failed, 18 passed |
+| Review changes: GREEN, both files | 84 passed |
+| Both files, 5 further repeats | 84 passed each time |
+| Full suite `backend/tests tests`, final source and tests | **FAIL**: 3,671 passed, 18 failed, 5 xfailed (section 7.1) |
 
 ### 7.1 Full-suite failures
 
-None of the failing tests imports a file of this task; the CD tests, `tools/` and the two browser E2E tests are
-identical to the pinned `origin/main`. They were not rerun on a pristine checkout of that revision.
+The 18 names are those of the CD and browser E2E groups below. None of them imports a file of this task, and this
+task changes none of them relative to `origin/main@c619114`. They were not rerun on a pristine checkout of that
+revision. The failure messages in the table were recorded on the first head's full run.
 
 | Tests | Count | Failure |
 |---|---|---|
@@ -122,7 +126,10 @@ unknown-COMMIT part only).
 
 | Item | State |
 |---|---|
-| CI on this branch | NOT_RUN when this note was written; the pull request checks are the record |
+| CI on the review changes | NOT_RUN when this note was written; the pull request checks are the record |
+| Cleanup report-sink forwarding through the unit of work (OB-R03) | BLOCKED on #123 |
+| TV1's pre-send deadline check (OB-R02), production `canonical_dispatch_body`, executor / composition wiring | NOT_RUN |
+| Ruff / format check of these files | NOT_RUN |
 | Runtime wiring, Manager composition, readiness probe (P2B-MIG-05) | NOT_RUN, out of scope |
 | Real HTTP dispatch, `RT-03` lost `202`, wire bytes of `P2B-DRT-18`, `canonical_dispatch_body` | NOT_RUN, TV1 / TV5 |
 | Missing-receipt repair of `ACKED` rows (`B-IF-06R`, D-19, `P2B-DRT-30..36`, `P2D-TX-10`) | BLOCKED, not approved |
