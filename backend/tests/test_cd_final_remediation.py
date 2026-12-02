@@ -224,6 +224,7 @@ def test_runtime_readiness_verifies_images_database_revision_and_config_identity
     }
     operations.postgres_identity = {"container_id": "postgres-container"}
     operations.current_database_revision = "0006_phase2b_schema"
+    readiness_deadline = 9999999999
     services = [
         {"Service": name, "State": "running", "Health": "healthy", "ID": f"container-{name}"}
         for name in ("frontend", "api", "manager", "simulator", "postgres")
@@ -234,18 +235,142 @@ def test_runtime_readiness_verifies_images_database_revision_and_config_identity
             list(args), 0, "\n".join(json.dumps(item) for item in services), ""),
     )
     verified: list[str] = []
+    database_deadlines: list[float | None] = []
     monkeypatch.setattr(operations, "_verify_running_image_ids", lambda *_: verified.append("images"))
-    monkeypatch.setattr(operations, "_probe_database_sessions", lambda *_args, **_kwargs: verified.append("database"))
+    def record_database_probe(*_args: object, **kwargs: object) -> None:
+        verified.append("database")
+        database_deadlines.append(kwargs.get("deadline"))
+    monkeypatch.setattr(operations, "_probe_database_sessions", record_database_probe)
+    monkeypatch.setattr(operations, "_verify_running_configuration", lambda *_args, **_kwargs: None, raising=False)
     monkeypatch.setattr(operations, "_read_current_database_revision", lambda *_args, **_kwargs: "0006_phase2b_schema")
     monkeypatch.setattr(operations, "_verify_effective_configuration", lambda *_: verified.append("configuration"))
 
-    assert operations._verify_runtime_state(deadline=9999999999, check_ingress=False)
+    assert operations._verify_runtime_state(deadline=readiness_deadline, check_ingress=False)
     assert verified == ["images", "database", "configuration"]
+    assert database_deadlines == [readiness_deadline]
     assert operations.current_database_revision == "0006_phase2b_schema"
 
     monkeypatch.setattr(operations, "_read_current_database_revision", lambda *_args, **_kwargs: "0005_phase2a_schema")
+    operations.current_database_revision = "0005_phase2a_schema"
     with pytest.raises(DeploymentBlocked, match="database revision"):
+        operations._verify_runtime_state(deadline=readiness_deadline, check_ingress=False)
+
+
+def test_runtime_readiness_rejects_drift_in_actual_running_container_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inputs = _deployment_inputs(tmp_path)
+    operations = DockerComposeOperations(inputs)
+    services = [
+        {"Service": name, "State": "running", "Health": "healthy", "ID": f"container-{name}"}
+        for name in ("frontend", "api", "manager", "simulator", "postgres")
+    ]
+    postgres_image = "postgres@sha256:" + "d" * 64
+    release = {
+        "tested_commit_sha": "1" * 40,
+        "expected_alembic_head": "0006_phase2b_schema",
+        "deployment_config_identity": "sha256:" + "a" * 64,
+        "images": [
+            {"service": "frontend", "digest_reference": "frontend@sha256:" + "a" * 64},
+            {"service": "backend", "digest_reference": "backend@sha256:" + "b" * 64},
+            {"service": "simulator", "digest_reference": "simulator@sha256:" + "c" * 64},
+        ],
+        "runtime_config_identity": {
+            "schema_version": 1,
+            "service_hashes": {name: "sha256:" + "f" * 64
+                               for name in ("frontend", "api", "manager", "simulator", "postgres")},
+        },
+    }
+    operations.release = release
+    operations.expected_runtime_config_identity = release["runtime_config_identity"]
+    operations.database_probe_release = release
+    operations.database_target = {
+        "host": "postgres", "port": 5432,
+        "database_name": "gpu_marketplace", "migration_role": "gpm_db_migrator",
+    }
+    operations.postgres_identity = {"container_id": "postgres-container", "configured_image": postgres_image}
+    operations.current_database_revision = "0006_phase2b_schema"
+    operations.operation_budgets = {"docker": 20}
+    expected_images = {
+        "frontend": release["images"][0]["digest_reference"],
+        "api": release["images"][1]["digest_reference"],
+        "manager": release["images"][1]["digest_reference"],
+        "simulator": release["images"][2]["digest_reference"],
+        "postgres": postgres_image,
+    }
+
+    monkeypatch.setattr(
+        operations, "_compose",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            list(args), 0, "\n".join(json.dumps(item) for item in services), ""),
+    )
+    monkeypatch.setattr(operations, "_verify_running_image_ids", lambda *_: None)
+    monkeypatch.setattr(operations, "_probe_database_sessions", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(operations, "_read_current_database_revision", lambda *_args, **_kwargs: "0006_phase2b_schema")
+    monkeypatch.setattr(operations, "_verify_effective_configuration", lambda *_: None)
+
+    def inspect_container(command: list[str], *_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        container_id = command[-1]
+        service = container_id.removeprefix("container-")
+        config = {
+            "Image": expected_images[service],
+            "Env": ["APP_MODE=production", "TOKEN=synthetic-secret"],
+            "Labels": {
+                "com.docker.compose.project": inputs.project_name,
+                "com.docker.compose.service": service,
+                "com.docker.compose.config-hash": "a" * 64,
+            },
+        }
+        if service == "api":
+            config["Env"] = ["APP_MODE=drifted", "TOKEN=synthetic-secret"]
+        inspected = {
+            "Config": config, "HostConfig": {}, "Mounts": [],
+            "NetworkSettings": {"Networks": {}},
+        }
+        return subprocess.CompletedProcess(command, 0, json.dumps(inspected), "")
+
+    monkeypatch.setattr(operations, "_run_command", inspect_container)
+    with pytest.raises(DeploymentBlocked, match="running container configuration drifted") as error:
         operations._verify_runtime_state(deadline=9999999999, check_ingress=False)
+    assert "synthetic-secret" not in str(error.value)
+
+
+def test_database_probes_do_not_start_after_shared_readiness_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    operations = DockerComposeOperations(_deployment_inputs(tmp_path))
+    release = {"images": [{"service": "backend", "digest_reference": "backend@sha256:" + "a" * 64}]}
+    operations.release = release
+    operations.database_probe_release = release
+    operations.database_target = {
+        "host": "postgres", "port": 5432,
+        "database_name": "gpu_marketplace", "migration_role": "gpm_db_migrator",
+    }
+    operations.postgres_identity = {"container_id": "postgres-container"}
+    operations.current_database_revision = "0006_phase2b_schema"
+    operations.operation_budgets = {"docker": 20}
+    services = [
+        {"Service": name, "State": "running", "Health": "healthy", "ID": f"container-{name}"}
+        for name in ("frontend", "api", "manager", "simulator", "postgres")
+    ]
+    started: list[list[str]] = []
+    monkeypatch.setattr("tools.cd.deploy_controller.time.monotonic", lambda: 10.0)
+    monkeypatch.setattr(
+        operations, "_compose",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            list(args), 0, "\n".join(json.dumps(item) for item in services), ""),
+    )
+    monkeypatch.setattr(operations, "_verify_running_image_ids", lambda *_: None)
+    monkeypatch.setattr(operations, "_read_current_database_revision", lambda *_args, **_kwargs: "0006_phase2b_schema")
+    monkeypatch.setattr(operations, "_verify_effective_configuration", lambda *_: None)
+    monkeypatch.setattr(
+        "tools.cd.deploy_controller.subprocess.run",
+        lambda command, **kwargs: started.append(command) or subprocess.CompletedProcess(command, 0, "", ""),
+    )
+
+    with pytest.raises(DeploymentBlocked, match="no remaining approved budget"):
+        operations._verify_runtime_state(deadline=9.0, check_ingress=False)
+    assert started == []
 
 
 def test_runtime_readiness_rejects_effective_configuration_identity_drift(

@@ -1155,7 +1155,14 @@ def test_backup_policy_accepts_matching_current_evidence_and_rejects_stale_resto
         "measurement_ref": policy["backup_verification_ref"],
         "measured_backup_id": "backup-1",
         "measurement_target_database_identity": policy["database_identity"],
-        "created_at": now.isoformat(),
+        "created_at": (now - timedelta(seconds=1800)).isoformat(),
+        "recovery_point": {
+            "kind": "backup", "verified": True, "recovery_point_id": "backup-1-point",
+            "database_identity": policy["database_identity"], "backup_id": "backup-1",
+            "backup_sha256": "a" * 64, "verification_ref": policy["backup_verification_ref"],
+            "recovery_point_at": (now - timedelta(seconds=1800)).isoformat(),
+            "measured_at": now.isoformat(), "measured_rpo_seconds": 1800,
+        },
         "restore_test": {
             "status": "passed", "backup_id": "backup-1",
             "target_database_identity": "disposable-restore-target",
@@ -1193,6 +1200,8 @@ def test_backup_gate_requires_fresh_measured_rpo_within_approved_policy(
         evidence.pop(field)
     else:
         evidence[field] = value
+        if field == "measured_at":
+            evidence["recovery_point"]["measured_at"] = value
 
     with pytest.raises(DeploymentBlocked, match=message):
         validate_policy(policy, evidence)
@@ -1274,11 +1283,19 @@ def _measured_backup_test_material(now: datetime) -> tuple[dict, dict]:
         "target_database": policy["database_target"],
         "verification_ref": policy["backup_verification_ref"],
         "restore_authority_ref": policy["restore_authority_ref"],
-        "sha256": "a" * 64, "policy": backup_policy, "created_at": now.isoformat(),
+        "sha256": "a" * 64, "policy": backup_policy,
+        "created_at": (now - timedelta(seconds=1800)).isoformat(),
         "measured_rpo_seconds": 1800, "measured_at": now.isoformat(),
         "measurement_ref": policy["backup_verification_ref"],
         "measured_backup_id": "backup-1",
         "measurement_target_database_identity": policy["database_identity"],
+        "recovery_point": {
+            "kind": "backup", "verified": True, "recovery_point_id": "backup-1-point",
+            "database_identity": policy["database_identity"], "backup_id": "backup-1",
+            "backup_sha256": "a" * 64, "verification_ref": policy["backup_verification_ref"],
+            "recovery_point_at": (now - timedelta(seconds=1800)).isoformat(),
+            "measured_at": now.isoformat(), "measured_rpo_seconds": 1800,
+        },
         "restore_test": {
             "status": "passed", "backup_id": "backup-1",
             "target_database_identity": "disposable-restore-target",
@@ -1289,6 +1306,56 @@ def _measured_backup_test_material(now: datetime) -> tuple[dict, dict]:
         },
     }
     return policy, evidence
+
+
+def test_backup_rpo_is_fresh_at_deployment_time_not_only_at_measurement() -> None:
+    now = datetime.now(UTC)
+    policy, evidence = _measured_backup_test_material(now)
+    recovery_point_at = now - timedelta(hours=3)
+    measured_at = now - timedelta(hours=2)
+    evidence["created_at"] = recovery_point_at.isoformat()
+    evidence["measured_at"] = measured_at.isoformat()
+    evidence["measured_rpo_seconds"] = 3600
+    evidence["recovery_point"].update(
+        recovery_point_at=recovery_point_at.isoformat(),
+        measured_at=measured_at.isoformat(),
+        measured_rpo_seconds=3600,
+    )
+
+    with pytest.raises(DeploymentBlocked, match="recovery point is stale at deployment time"):
+        validate_policy(policy, evidence)
+
+
+def test_backup_gate_accepts_verifier_approved_pitr_recovery_point() -> None:
+    now = datetime.now(UTC)
+    policy, evidence = _measured_backup_test_material(now)
+    backup_at = now - timedelta(hours=12)
+    recovery_point_at = now - timedelta(minutes=10)
+    measured_at = now - timedelta(minutes=5)
+    evidence["created_at"] = backup_at.isoformat()
+    evidence["measured_at"] = measured_at.isoformat()
+    evidence["measured_rpo_seconds"] = 300
+    evidence["recovery_point"] = {
+        "kind": "pitr", "verified": True, "recovery_point_id": "pitr-2026-01",
+        "database_identity": policy["database_identity"], "backup_id": "backup-1",
+        "backup_sha256": "a" * 64, "verification_ref": policy["backup_verification_ref"],
+        "recovery_point_at": recovery_point_at.isoformat(),
+        "measured_at": measured_at.isoformat(), "measured_rpo_seconds": 300,
+        "wal_continuity_verified": True,
+    }
+
+    validate_policy(policy, evidence)
+
+
+def test_backup_gate_rejects_pitr_without_verified_wal_continuity() -> None:
+    policy, evidence = _measured_backup_test_material(datetime.now(UTC))
+    evidence["recovery_point"].update(
+        kind="pitr", wal_continuity_verified=False,
+        wal_verification_ref=policy["backup_verification_ref"],
+    )
+
+    with pytest.raises(DeploymentBlocked, match="PITR WAL continuity"):
+        validate_policy(policy, evidence)
 
 
 def test_deployment_readiness_requires_all_five_running_and_healthy_services() -> None:
