@@ -7,6 +7,7 @@ is involved, and the router is never mounted into ``create_app`` (that is TV1's 
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import logging
@@ -33,6 +34,10 @@ from gpu_marketplace.result_ingress.ports import (
     IneligibleReason,
     Stored,
     UntrustedContext,
+)
+from gpu_marketplace.result_verification.wire_v1 import (
+    PROPOSED_MAX_ENVELOPE_BYTES,
+    PROPOSED_MAX_NESTING_DEPTH,
 )
 from service_token_fixtures import new_service_token
 
@@ -207,10 +212,91 @@ def test_bad_credentials_are_401_and_never_reach_the_port(token, variant) -> Non
     assert response.headers["www-authenticate"] == "Bearer"
 
 
-def test_unset_token_fails_closed(token) -> None:
+def test_unprovisioned_token_is_503_in_the_error_envelope(token) -> None:
     port = FakePort()
     response = post(build(port, None), token, envelope_bytes())
-    assert response.status_code == 401 and port.calls == []
+    assert response.status_code == 503 and port.calls == []
+    assert error_code(response) == "DEPENDENCY_UNAVAILABLE"
+    assert set(response.json()["error"]) == {"code", "message", "request_id"}
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["error"]["request_id"] == response.headers["x-request-id"]
+    assert "www-authenticate" not in response.headers
+
+
+def test_401_uses_the_error_envelope(token) -> None:
+    response = build(FakePort(), token).post(CALLBACK_PATH, content=envelope_bytes())
+    assert response.status_code == 401 and error_code(response) == "UNAUTHENTICATED"
+    assert set(response.json()["error"]) == {"code", "message", "request_id"}
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["error"]["request_id"] == response.headers["x-request-id"]
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+def call_asgi(secret: str | None, authorization: str, chunks: list[bytes], *, max_bytes: int = MAX_BYTES):
+    """Drive the ASGI app directly and count how many body messages it asked for."""
+    app = FastAPI()
+    port = FakePort()
+    configured = SecretStr(secret) if secret is not None else None
+    app.include_router(
+        make_callback_router(port, callback_token=configured, max_bytes=max_bytes, max_depth=MAX_DEPTH)
+    )
+    reads: list[int] = []
+    sent: list[dict] = []
+
+    async def receive():
+        index = len(reads)
+        reads.append(index)
+        if index >= len(chunks):
+            return {"type": "http.disconnect"}
+        return {"type": "http.request", "body": chunks[index], "more_body": index + 1 < len(chunks)}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": CALLBACK_PATH,
+        "raw_path": CALLBACK_PATH.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [
+            (b"authorization", authorization.encode("ascii")),
+            (b"content-type", b"application/json"),
+        ],
+        "client": ("127.0.0.1", 1),
+        "server": ("testserver", 80),
+    }
+    asyncio.run(app(scope, receive, send))
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    return status, len(reads), port
+
+
+@pytest.mark.parametrize(("configured", "expected"), [(True, 401), (False, 503)])
+def test_no_body_message_is_read_before_authentication_succeeds(token, configured, expected) -> None:
+    status, reads, port = call_asgi(
+        token if configured else None, f"Bearer {new_service_token()}", [b"x" * 10] * 5
+    )
+    assert (status, reads, port.calls) == (expected, 0, [])
+
+
+def test_reading_stops_at_the_first_chunk_over_the_limit(token) -> None:
+    status, reads, port = call_asgi(token, f"Bearer {token}", [b" " * 60] * 50, max_bytes=100)
+    assert (status, reads, port.calls) == (422, 2, [])
+
+
+def test_proposed_limits_boundary(token) -> None:
+    port = FakePort()
+    client = build(
+        port, token, max_bytes=PROPOSED_MAX_ENVELOPE_BYTES, max_depth=PROPOSED_MAX_NESTING_DEPTH
+    )
+    assert post(client, token, pad_to(envelope_bytes(), 16_384)).status_code == 202
+    port.calls.clear()
+    assert post(client, token, pad_to(envelope_bytes(), 16_385)).status_code == 422
+    assert port.calls == []
 
 
 def test_authentication_precedes_every_body_check(token) -> None:
@@ -371,9 +457,8 @@ def test_logs_contain_no_token_body_or_signature(token, caplog) -> None:
         post(build(FakePort(), token), token, raw)
         post(build(FakePort(Collision()), token), token, raw)
         post(build(FakePort(), token), token, raw, headers={"Authorization": f"Bearer {new_service_token()}"})
-    for secret in (token, raw.decode(), SIGNATURE, f"Bearer {token}"):
+    for secret in (token, raw.decode(), SIGNATURE, RESULT_ID, f"Bearer {token}"):
         assert secret not in caplog.text
-    assert RESULT_ID in caplog.text
 
 
 def test_every_response_has_a_server_generated_request_id(token) -> None:
@@ -458,3 +543,98 @@ def test_app_factory_does_not_mount_the_callback_route() -> None:
     text = Path(app_module.__file__).read_text(encoding="utf-8")
     for name in ("result_ingress", "callback_router", "make_callback_router", "internal/v1"):
         assert name not in text, name
+
+
+# ------------------------------------------------- #105 F1/F2: nothing sent in leaks out
+
+LEAK_SIGNATURE = "Q" * 85 + "A"
+LEAK_DIGEST = "sha256:" + "ab" * 32
+
+
+def leak_envelope() -> dict[str, object]:
+    envelope = envelope_dict()
+    envelope["signature"] = LEAK_SIGNATURE
+    envelope["payload"]["result_digest"] = LEAK_DIGEST
+    return envelope
+
+
+def leak_bytes() -> bytes:
+    return json.dumps(leak_envelope(), separators=(",", ":")).encode()
+
+
+def leak_markers(token: str, supplied: str, body: bytes) -> list[str]:
+    payload_values = [v for v in payload_dict().values() if isinstance(v, str) and len(v) > 8]
+    return [token, supplied, LEAK_SIGNATURE, LEAK_DIGEST, MARKER, body.decode("latin-1")[:64], *payload_values]
+
+
+def assert_nothing_leaks(response, caplog, markers: list[str]) -> None:
+    logged = caplog.text + "".join(
+        f"{record.msg!r}{record.args!r}{record.__dict__!r}" for record in caplog.records
+    )
+    shown = response.text + repr(dict(response.headers))
+    for marker in markers:
+        assert marker not in shown, marker
+        assert marker not in logged, marker
+    assert all(record.exc_info is None and record.stack_info is None for record in caplog.records)
+
+
+def broken_body() -> bytes:
+    # Valid secrets inside an envelope that the strict parser refuses.
+    envelope = leak_envelope()
+    envelope["payload"]["job_id"] = MARKER
+    return json.dumps(envelope).encode()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "status"),
+    [
+        ("unauthenticated", 401),
+        ("broken", 422),
+        ("duplicate-member", 422),
+        ("oversize", 422),
+        ("wrong-media-type", 422),
+        ("unprovisioned", 503),
+        ("port-raises", 503),
+        ("port-unavailable", 503),
+        ("commit-unknown", 503),
+        ("parser-raises", 503),
+    ],
+)
+def test_failures_never_expose_what_was_sent(token, caplog, monkeypatch, scenario, status) -> None:
+    port = FakePort()
+    body = leak_bytes()
+    supplied = token
+    headers: dict[str, str] = {}
+    configured: str | None = token
+    if scenario == "unauthenticated":
+        supplied = new_service_token()
+    elif scenario == "broken":
+        body = broken_body()
+    elif scenario == "duplicate-member":
+        body = body.replace(b'"signature":', b'"signature":"%s","signature":' % MARKER.encode(), 1)
+    elif scenario == "oversize":
+        body = pad_to(body, MAX_BYTES + 1)
+    elif scenario == "wrong-media-type":
+        headers["Content-Type"] = "text/plain"
+    elif scenario == "unprovisioned":
+        configured = None
+    elif scenario == "port-raises":
+        port.error = RuntimeError(f"{MARKER} {body!r} {token}")
+    elif scenario == "port-unavailable":
+        port.outcome = DependencyUnavailable()
+    elif scenario == "commit-unknown":
+        port.outcome = CommitOutcomeUnknown()
+    elif scenario == "parser-raises":
+
+        def explode(raw: bytes, **_: object) -> object:
+            raise RuntimeError(f"{MARKER} {raw!r}")
+
+        monkeypatch.setattr(router_module, "parse_signed_envelope_v1", explode)
+
+    with caplog.at_level(logging.DEBUG):
+        response = post(build(port, configured), supplied, body, headers=headers)
+    assert response.status_code == status
+    assert_nothing_leaks(response, caplog, leak_markers(token, supplied, body))
+    request_id = response.headers["x-request-id"]
+    if scenario not in ("unprovisioned",):
+        assert request_id in caplog.text
