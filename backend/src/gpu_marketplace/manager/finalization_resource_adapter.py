@@ -5,12 +5,14 @@ This adapter submits only whole synchronous UoWs to an injected
 business decision. The injected ``on_completion`` callback is the canonical
 business-outcome path: it must be short and synchronous (normally a bounded
 queue ``put_nowait``), and it receives the exact returned value or exception
-after the UoW callable has returned and closed its Session.
+after the UoW callable has returned. Database cleanup requires separate proof
+under DEC-P2B-UOW-OWNERSHIP-01.
 
 An observation deadline or caller cancellation ends only the caller's wait.
 The provider retains the worker, resource reservation, and exact late outcome
 until the UoW and callback finish. ``OBSERVED`` means the callback accepted the
 completion; it does not mean the business outcome is durably reconciled.
+OUTSTANDING does not authorize resubmission or blind reconciliation.
 """
 
 from __future__ import annotations
@@ -141,17 +143,15 @@ class FinalizationResourceAdapter:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> FinalizationResourceObservation:
-        loop = asyncio.get_running_loop()
+        asyncio.get_running_loop()
         completion_accepted = asyncio.Event()
 
         def enqueue_completion(completion: ManagerResourceCompletion) -> Any:
             delivery = self._on_completion(completion)
             if inspect.isawaitable(delivery):
                 return delivery
-            # The provider invokes this callback from the worker thread. Wake
-            # the observing coroutine through the owning loop's thread-safe
-            # scheduling API.
-            loop.call_soon_threadsafe(completion_accepted.set)
+            # OperationHandle dispatches the observer on the owning event loop.
+            completion_accepted.set()
             return None
 
         try:

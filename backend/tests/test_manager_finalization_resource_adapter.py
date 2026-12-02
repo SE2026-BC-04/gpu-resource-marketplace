@@ -15,10 +15,12 @@ from gpu_marketplace.manager.finalization_resource_adapter import (
 )
 from gpu_marketplace.manager.resource_admission import (
     ManagerResourceAdmission,
+    ManagerResourceAdmissionClosedError,
     ManagerResourceAdmissionState,
     ManagerResourceBudget,
     ManagerResourceCompletion,
     ManagerResourceLane,
+    ManagerResourceOutcomeDeliveryError,
     ManagerResourceRejectionReason,
     ManagerResourceVector,
 )
@@ -154,6 +156,80 @@ def test_candidate_saturation_keeps_deadline_worker_progress_independent() -> No
             assert admission.snapshot().used == _vector(0)
         finally:
             candidate_release.set()
+            await _close(admission, executors)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure_kind", ["queue_full", "callback_error"])
+def test_owner_failure_preserves_typed_outcome_and_closes_admission(
+    failure_kind: str,
+) -> None:
+    class CommitOutcomeUnknown(RuntimeError):
+        pass
+
+    async def scenario() -> None:
+        admission, executors = _admission()
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+        worker_threads: list[int] = []
+        seen: list[ManagerResourceCompletion] = []
+        queue: asyncio.Queue[object] = asyncio.Queue(maxsize=1)
+        queue.put_nowait(object())
+        expected = CommitOutcomeUnknown("unknown")
+        called = 0
+
+        def operation() -> None:
+            nonlocal called
+            called += 1
+            worker_threads.append(threading.get_ident())
+            raise expected
+
+        def owner(completion: ManagerResourceCompletion) -> None:
+            assert asyncio.get_running_loop() is loop
+            assert threading.get_ident() == loop_thread
+            seen.append(completion)
+            if failure_kind == "queue_full":
+                queue.put_nowait(completion)
+            else:
+                raise RuntimeError("owner failed")
+
+        adapter = FinalizationResourceAdapter(
+            admission=admission, on_completion=owner,
+            candidate_observation_seconds=0.05, deadline_observation_seconds=1,
+        )
+
+        async def passive(context: ManagerGroupContext) -> None:
+            await context.stop_event.wait()
+
+        async def drain_owner() -> None:
+            pass
+
+        lifecycle = SupervisorExecutorLifecycle(
+            ManagerSupervisor(runners={group: passive for group in ManagerGroup}),
+            resource_admission=admission, outcome_owner_drain=drain_owner,
+        )
+        try:
+            observation = await adapter.candidate_uow("inbox-failed", operation)
+            assert observation.state is FinalizationResourceState.OUTSTANDING
+            await admission.wait_for_idle()
+            assert worker_threads and worker_threads[0] != loop_thread
+            assert called == 1
+            assert len(seen) == 1
+            assert seen[0].outcome.error is expected
+            assert admission.snapshot().lifecycle is ManagerResourceAdmissionState.CLOSING
+            with pytest.raises(ManagerResourceAdmissionClosedError):
+                await adapter.candidate_uow("inbox-failed", operation)
+            task = asyncio.create_task(lifecycle.run())
+            lifecycle.request_stop()
+            with pytest.raises(ManagerResourceOutcomeDeliveryError) as raised:
+                await task
+            assert raised.value.unresolved_completions == (seen[0],)
+            assert raised.value.unresolved_completions[0].outcome.error is expected
+            assert raised.value.unresolved_owner_identities == ("inbox-failed",)
+            assert admission.snapshot().lifecycle is ManagerResourceAdmissionState.DRAINED_WITH_UNRESOLVED_OUTCOMES
+            assert called == 1
+        finally:
             await _close(admission, executors)
 
     asyncio.run(scenario())
