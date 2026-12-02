@@ -4,6 +4,12 @@ The claim and settlement callables each run as one bounded-executor
 operation. The asynchronous transport port remains outside this adapter and
 must never run in a database worker. This adapter does not provide persistence,
 retry, outcome reconciliation, or production executor sizing.
+
+Claim and transport-outcome values crossing the thread boundary must be
+immutable and detached data, never a live Session or attached ORM object. If a
+claim caller is cancelled and its worker commits later, the abandoned wait is
+not resumed and that late claim is deliberately not dispatched; recovery stays
+with the existing lease expiry and fenced re-claim path.
 """
 
 from __future__ import annotations
@@ -37,7 +43,7 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
         self,
         operation: Callable[[], ClaimT | None],
     ) -> ClaimOneCommitted[ClaimT]:
-        """Adapt one complete synchronous claim/commit/close operation."""
+        """Return one committed claim as detached immutable data."""
 
         async def claim_one_committed() -> ClaimT | None:
             handle = self._executor.submit(operation)
@@ -49,7 +55,7 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
         self,
         operation: Callable[[ClaimT, TransportOutcomeT], None],
     ) -> Settle[ClaimT, TransportOutcomeT]:
-        """Adapt one complete synchronous settlement/commit/close operation."""
+        """Adapt one complete settlement using detached immutable values."""
 
         async def settle(claim: ClaimT, outcome: TransportOutcomeT) -> None:
             handle = self._executor.submit(operation, claim, outcome)

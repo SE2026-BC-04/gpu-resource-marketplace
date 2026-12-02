@@ -343,6 +343,57 @@ def test_late_success_after_cancellation_is_accounted_without_resubmission() -> 
     asyncio.run(scenario())
 
 
+def test_cancelled_claim_that_commits_late_is_not_dispatched() -> None:
+    async def scenario() -> None:
+        executor = _executor()
+        adapter = OutboxExecutorAdapter(executor)
+        loop = asyncio.get_running_loop()
+        claim_started = asyncio.Event()
+        release_claim = threading.Event()
+        committed_claims: list[_Claim] = []
+        calls: list[str] = []
+        claim = _Claim("late-committed-claim")
+
+        def slow_committed_claim() -> _Claim:
+            calls.append("claim")
+            loop.call_soon_threadsafe(claim_started.set)
+            assert release_claim.wait(timeout=5)
+            committed_claims.append(claim)
+            return claim
+
+        async def dispatch(received_claim: _Claim) -> _Outcome:
+            calls.append("dispatch")
+            assert received_claim is claim
+            return _Outcome(True)
+
+        async def settle(_claim: _Claim, _outcome: _Outcome) -> None:
+            calls.append("settle")
+
+        coordinator = OutboxDispatchCoordinator(
+            claim_one_committed=adapter.wrap_claim(slow_committed_claim),
+            dispatch=dispatch,
+            settle=settle,
+        )
+        task = asyncio.create_task(coordinator.run_once())
+        try:
+            await asyncio.wait_for(claim_started.wait(), timeout=2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert executor.snapshot().in_flight == 1
+        finally:
+            release_claim.set()
+            await executor.shutdown()
+
+        assert committed_claims == [claim]
+        assert calls == ["claim"]
+        assert executor.snapshot().accepted == 1
+        assert executor.snapshot().completed == 1
+        _assert_no_pending_executor_tasks()
+
+    asyncio.run(scenario())
+
+
 def test_late_worker_failure_after_cancellation_is_redacted_and_accounted(caplog) -> None:
     async def scenario() -> None:
         executor = _executor()
