@@ -127,6 +127,31 @@ class OperationHandle(Generic[T]):
             self._failure_observed = True
             self._on_failure_observed()
 
+    def add_done_callback(
+        self,
+        callback: Callable[[OperationHandle[T]], None],
+    ) -> None:
+        """Call ``callback`` on the owning loop after the worker has finished.
+
+        The callback observes completion of the shielded worker future, not a
+        caller's wait. Cancelling or abandoning a waiter therefore cannot run
+        a resource-release callback early. Callbacks should be short and
+        synchronous; they must not perform database or blocking work.
+        """
+
+        if not callable(callback):
+            raise TypeError("callback must be callable")
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            raise RuntimeError(
+                "operation callback registration requires a running event loop"
+            ) from None
+        if loop is not self._future.get_loop():
+            raise RuntimeError("operation handle belongs to a different event loop")
+
+        self._future.add_done_callback(lambda _future: callback(self))
+
     def __await__(self):
         return self.wait().__await__()
 

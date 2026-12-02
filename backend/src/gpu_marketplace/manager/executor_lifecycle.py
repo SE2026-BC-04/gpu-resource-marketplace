@@ -15,6 +15,10 @@ from gpu_marketplace.manager.bounded_executor import (
     BoundedExecutor,
     ExecutorLifecycle,
 )
+from gpu_marketplace.manager.resource_admission import (
+    ManagerResourceAdmission,
+    ManagerResourceAdmissionState,
+)
 from gpu_marketplace.manager.supervisor import ManagerSupervisor
 
 logger = logging.getLogger(__name__)
@@ -37,16 +41,21 @@ class SupervisorExecutorLifecycle:
     its observation outcome. The executor remains responsible for ownership
     of accepted synchronous workers. This class closes executor admission
     only after ``ManagerSupervisor.run()`` has returned or raised, which means
-    its runners have completed their required work.
+    its runners have completed their required work. When shared resource
+    admission is injected, it is closed and drained before executor shutdown;
+    callers must await this lifecycle before disposing the database engine.
     """
 
     def __init__(
         self,
         supervisor: ManagerSupervisor,
         executor: BoundedExecutor,
+        *,
+        resource_admission: ManagerResourceAdmission | None = None,
     ) -> None:
         self._supervisor = supervisor
         self._executor = executor
+        self._resource_admission = resource_admission
         self._run_started = False
         self._executor_cleanup_started = False
         self._cleanup_complete = False
@@ -103,8 +112,25 @@ class SupervisorExecutorLifecycle:
                     "executor admission remains open"
                 )
 
+            if self._resource_admission is not None:
+                self._resource_admission.close_admission()
             self._executor.close_admission()
             self._executor_cleanup_started = True
+
+            if self._resource_admission is not None:
+                while True:
+                    try:
+                        await self._resource_admission.drain()
+                        break
+                    except asyncio.CancelledError as cancellation:
+                        if primary_error is None:
+                            primary_error = cancellation
+                            primary_traceback = cancellation.__traceback__
+                        else:
+                            primary_error.add_note(
+                                "Additional caller cancellation arrived during "
+                                "shared resource admission drain."
+                            )
 
             while True:
                 try:
@@ -142,6 +168,16 @@ class SupervisorExecutorLifecycle:
                 raise RuntimeError(
                     "Lifecycle cleanup returned before runner and worker ownership ended"
                 )
+            if self._resource_admission is not None:
+                resource_snapshot = self._resource_admission.snapshot()
+                if (
+                    resource_snapshot.lifecycle
+                    is not ManagerResourceAdmissionState.DRAINED
+                    or resource_snapshot.unresolved_operations
+                ):
+                    raise RuntimeError(
+                        "Lifecycle cleanup returned before shared resource ownership ended"
+                    )
             self._cleanup_complete = True
         except BaseException as cleanup_error:
             if primary_error is None:
