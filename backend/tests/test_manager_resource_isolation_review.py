@@ -629,7 +629,8 @@ def test_outcome_owner_drain_runs_before_admission_closes() -> None:
         actual_deadline_shutdown = deadline.shutdown
 
         def checked_close_admission() -> None:
-            order.append("admission-close")
+            if admission.snapshot().lifecycle is ManagerResourceAdmissionState.ACCEPTING:
+                order.append("admission-close")
             actual_close_admission()
 
         async def checked_general_shutdown() -> None:
