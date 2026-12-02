@@ -122,6 +122,101 @@ def terminate_producer(lifecycle: ProducerLifecycle) -> None:
     lifecycle.bind_execution_future(execution)
 
 
+def test_expiry_between_snapshot_and_admit_registers_new_owner(monkeypatch) -> None:
+    now = [0.0]
+    cache = AttemptCache(max_entries=2, ttl_seconds=1, clock=lambda: now[0])
+    producer = FakeProducerRegistrar()
+    adapter = AttemptCacheAdmissionAdapter(cache=cache, producer=producer,
+                                           max_concurrent_producers=1)
+    request = DispatchRequest.model_validate(dispatch())
+    adapter.admit(request)
+    producer.tickets[ATTEMPT][2].complete(make_receipt())
+    snapshot = cache.snapshot
+
+    def expire_after_snapshot(attempt_id):
+        result = snapshot(attempt_id)
+        now[0] = 2.0
+        return result
+
+    monkeypatch.setattr(cache, "snapshot", expire_after_snapshot)
+    result = adapter.admit(request)
+    assert result.newly_admitted and result.producer_registered
+    assert producer.calls == 2
+
+
+def test_expired_admission_rolls_back_when_producer_capacity_is_full(monkeypatch) -> None:
+    now = [0.0]
+    cache = AttemptCache(max_entries=2, ttl_seconds=1, clock=lambda: now[0])
+    producer = FakeProducerRegistrar()
+    adapter = AttemptCacheAdmissionAdapter(cache=cache, producer=producer,
+                                           max_concurrent_producers=1)
+    request = DispatchRequest.model_validate(dispatch())
+    adapter.admit(request)
+    producer.tickets[ATTEMPT][2].complete(make_receipt())
+    other = "55555555-5555-4555-8555-555555555555"
+    adapter.admit(DispatchRequest.model_validate(dispatch(other)))
+    snapshot = cache.snapshot
+
+    def expire_after_snapshot(attempt_id):
+        result = snapshot(attempt_id)
+        if attempt_id == UUID(ATTEMPT):
+            now[0] = 2.0
+        return result
+
+    monkeypatch.setattr(cache, "snapshot", expire_after_snapshot)
+    with pytest.raises(AttemptAdmissionUnavailable):
+        adapter.admit(request)
+    assert snapshot(UUID(ATTEMPT)) is None
+    assert producer.calls == 2
+
+
+def test_repeated_shutdown_has_one_cleanup_owner() -> None:
+    async def scenario():
+        executor = BoundedAdmissionExecutor(workers=1, max_outstanding=1)
+        started, release = Event(), Event()
+        calls = []
+
+        def cleanup():
+            calls.append(1)
+            started.set()
+            release.wait(2)
+            return True
+
+        first = await executor.shutdown(cleanup, timeout_seconds=0.01)
+        assert first is None and started.is_set()
+        second = await executor.shutdown(cleanup, timeout_seconds=0.01)
+        assert second is None
+        release.set()
+        await asyncio.sleep(0.05)
+        assert calls == [1]
+        assert await executor.shutdown(cleanup, timeout_seconds=1) is True
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_shutdown_shares_cleanup_and_observation_budget() -> None:
+    async def scenario():
+        executor = BoundedAdmissionExecutor(workers=1, max_outstanding=1)
+        release = Event()
+        calls = []
+
+        def cleanup():
+            calls.append(1)
+            release.wait(2)
+            return True
+
+        results = await asyncio.gather(*(
+            executor.shutdown(cleanup, timeout_seconds=0.02) for _ in range(8)
+        ))
+        assert results == [None] * 8
+        assert calls == [1]
+        release.set()
+        await asyncio.sleep(0.05)
+        assert await executor.shutdown(cleanup, timeout_seconds=1) is True
+
+    asyncio.run(scenario())
+
+
 class FakeProducerRegistrar:
     """Test handoff boundary; stores tickets but performs no execution."""
 
@@ -693,17 +788,11 @@ def test_invalid_or_mismatched_receipt_is_rejected_without_cache_mutation() -> N
     )
     with pytest.raises(AttemptAdmissionUnavailable, match="receipt is not bound"):
         adapter.complete(admission, wrong_attempt)
-    wrong_outer = Receipt(
-        UUID("99999999-9999-4999-8999-999999999999"),
-        signed_result_envelope(result_id=RESULT),
-    )
-    with pytest.raises(AttemptAdmissionUnavailable, match="receipt is not bound"):
-        adapter.complete(admission, wrong_outer)
-    wrong_payload_result = make_receipt(
-        payload_overrides={"result_id": "99999999-9999-4999-8999-999999999999"}
-    )
-    with pytest.raises(AttemptAdmissionUnavailable, match="receipt is not bound"):
-        adapter.complete(admission, wrong_payload_result)
+    with pytest.raises(ValueError, match="result_id"):
+        Receipt(UUID("99999999-9999-4999-8999-999999999999"),
+                signed_result_envelope(result_id=RESULT))
+    with pytest.raises(ValueError, match="result_id"):
+        make_receipt(payload_overrides={"result_id": "99999999-9999-4999-8999-999999999999"})
     mismatched_identities = {
         "job_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         "worker_id": "99999999-9999-4999-8999-999999999999",

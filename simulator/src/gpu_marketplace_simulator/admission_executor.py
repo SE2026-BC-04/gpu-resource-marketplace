@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import BoundedSemaphore, RLock
 from typing import Callable, TypeVar
@@ -27,6 +29,8 @@ class BoundedAdmissionExecutor:
         self._lock = RLock()
         self._closed = False
         self._futures: set[Future[object]] = set()
+        self._cleanup_future: Future[object] | None = None
+        self._shutdown_deadline: float | None = None
 
     async def run(self, operation: Callable[..., T], *args: object) -> T:
         loop = asyncio.get_running_loop()
@@ -66,41 +70,38 @@ class BoundedAdmissionExecutor:
         self, cleanup: Callable[[], T] | None, *, timeout_seconds: float
     ) -> T | None:
         """Stop intake and bound cleanup waiting without blocking the ASGI loop."""
+        if (type(timeout_seconds) not in (int, float)
+                or not math.isfinite(timeout_seconds) or timeout_seconds < 0):
+            raise ValueError("shutdown timeout must be finite and nonnegative")
         with self._lock:
-            self._closed = True
-            future: Future[T] | None = None
-            if cleanup is not None:
+            if not self._closed:
+                self._closed = True
+                self._shutdown_deadline = time.monotonic() + timeout_seconds
                 pending = tuple(self._futures)
 
-                def cleanup_after_admissions() -> T:
+                def cleanup_after_admissions() -> T | None:
                     for admission_future in pending:
                         try:
                             admission_future.result()
                         except Exception:
-                            # Cleanup still runs after a failed admission.
                             pass
-                    return cleanup()
+                    return cleanup() if cleanup is not None else None
 
-                try:
-                    # At most one reserved cleanup submission beyond the
-                    # semaphore-bounded request queue.
-                    future = self._executor.submit(cleanup_after_admissions)
-                except RuntimeError:
-                    future = None
+                self._cleanup_future = self._executor.submit(cleanup_after_admissions)
+                self._executor.shutdown(wait=False, cancel_futures=False)
+            future = self._cleanup_future
+            deadline = self._shutdown_deadline
 
         if future is None:
-            self._executor.shutdown(wait=False, cancel_futures=False)
             return None
+        if future.done():
+            return future.result()  # type: ignore[return-value]
+        remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else 0.0
 
         wrapped = asyncio.wrap_future(future)
         try:
             return await asyncio.wait_for(
-                asyncio.shield(wrapped), timeout=max(0.0, timeout_seconds)
+                asyncio.shield(wrapped), timeout=remaining
             )
         except asyncio.TimeoutError:
             return None
-        finally:
-            # Running synchronous work is deliberately not cancelled. Python's
-            # thread pool is nonblocking here; process-level hard stop remains
-            # the only way to terminate a permanently hung worker.
-            self._executor.shutdown(wait=False, cancel_futures=False)
