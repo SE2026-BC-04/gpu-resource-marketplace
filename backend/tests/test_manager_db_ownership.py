@@ -98,7 +98,7 @@ def test_missing_cleanup_report_retains_db_after_worker_completion():
             assert snapshot.db_admissions_closed
             assert snapshot.unresolved_db_ownership[0].disposition is None
             assert await admission.wait_for_registry_settlement() is False
-            assert not capabilities[0](CLEAN)  # retired slots reject late writes
+            assert capabilities[0](CLEAN) is None  # sink contract exposes no admission result
             assert admission.snapshot().used.database_connections == 1
             assert await admission.wait_for_db_ownership_resolution() is False
             with pytest.raises(ManagerResourceAdmissionClosedError):
@@ -158,10 +158,13 @@ def test_untrusted_return_or_exception_attribute_is_not_cleanup_evidence(proof_s
 def test_authoritative_clean_or_invalidated_report_releases_db_ownership(report):
     async def run():
         admission, executors = _admission()
+        publication_results = []
         try:
             def operation(report_cleanup):
-                report_cleanup(report)
-                report_cleanup(report)  # identical duplicate before consumption
+                publication_results.append(report_cleanup(report))
+                publication_results.append(
+                    report_cleanup(report)
+                )  # identical duplicate before consumption
                 return "detached"
 
             handle = admission.submit_db(
@@ -171,6 +174,7 @@ def test_authoritative_clean_or_invalidated_report_releases_db_ownership(report)
                 on_outcome=lambda completion: None,
             )
             assert await handle.wait() == "detached"
+            assert publication_results == [None, None]
             snapshot = await admission.wait_for_workers_idle()
             assert snapshot.db_ownership_complete
             assert snapshot.registry_complete
