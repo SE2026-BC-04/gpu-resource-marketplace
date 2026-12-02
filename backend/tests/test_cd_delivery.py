@@ -745,6 +745,11 @@ def test_rollback_fails_closed_if_postgres_container_or_volume_identity_changes(
     operations.current_database_revision = current["expected_alembic_head"]
     operations.compose_env = {"GPM_DEPLOY_COMPOSE_PROJECT": "gpm-production"}
     _prepare_protected_state_directory(deploy_inputs.state_directory)
+    operations.postgres_identity = {
+        "container_id": "before", "image_id": "sha256:" + "d" * 64,
+        "volume_name": deploy_inputs.postgres_volume, "volume_created_at": "before",
+        "volume_driver": "local",
+    }
     identities = iter((
         {"container_id": "before", "image_id": "sha256:" + "d" * 64,
          "volume_name": deploy_inputs.postgres_volume, "volume_created_at": "before", "volume_driver": "local"},
@@ -759,10 +764,14 @@ def test_rollback_fails_closed_if_postgres_container_or_volume_identity_changes(
     )
     monkeypatch.setattr(operations, "readiness", lambda: pytest.fail("readiness must not report success"))
 
-    with pytest.raises(DeploymentBlocked, match="PostgreSQL identity drifted"):
+    with pytest.raises(DeploymentBlocked, match="application rollback changed the PostgreSQL"):
         operations.recover(previous)
 
-    assert sum(command[0] == "up" for command in commands) == 1
+    up_commands = [command for command in commands if command[0] == "up"]
+    assert len(up_commands) == 1
+    assert "--no-deps" in up_commands[0]
+    assert up_commands[0][-4:] == ("frontend", "api", "manager", "simulator")
+    assert "postgres" not in up_commands[0]
 
 
 def test_compose_image_digests_are_taken_from_the_verified_release_manifest(tmp_path: Path) -> None:
