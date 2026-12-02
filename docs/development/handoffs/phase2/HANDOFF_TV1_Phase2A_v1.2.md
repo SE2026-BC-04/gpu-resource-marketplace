@@ -69,7 +69,7 @@ Các vị trí TV1 bắt buộc đọc trên **HEAD được chốt khi vào cod
 | `backend/src/gpu_marketplace/api/app.py` | Một FastAPI app, Auth principal; callback nội bộ tương lai nằm trên API chứ không nằm ở Manager |
 | `backend/src/gpu_marketplace/repositories/{jobs,job_submit,commit_outcome}.py` | Tái sử dụng mẫu isolated Session, idempotency/COMMIT-unknown; không sao chép business adapter |
 | `backend/src/gpu_marketplace/jobs/reference.py` | `demo-v1-public1` là generator reference Phase 1; **không** phải Simulator signer hoặc signed-result runtime Phase 2 |
-| `compose.yaml`, `.github/workflows/foundation.yml` | 5 service, native `gpm_api_app` và `gpm_manager_app` runtime DSN; Phase 2 secret/token/key injection và health semantics cần review |
+| `compose.yaml`, `.github/workflows/ci-cd.yml`, `.github/workflows/test-concurrency.yml` | 5 service, native `gpm_api_app` và `gpm_manager_app` runtime DSN; Phase 2 secret/token/key injection và health semantics cần review |
 | `backend/tests/test_phase1_runtime_http_postgres_e2e.py`, `backend/tests/test_auth_session_browser_e2e.py`, `backend/tests/role_credentials.py` | Phase 1 E2E/Auth & role-password test isolation; không gán PASS Phase 2 từ chúng |
 | `tools/{compose_smoke,verify_runtime_roles,verify_alembic_head}.py`, `frontend/e2e/phase1-runtime.spec.ts` | Reuse guarded CI/Compose/PostgreSQL/browser harness; kiểm tra quyền test cluster an toàn |
 
