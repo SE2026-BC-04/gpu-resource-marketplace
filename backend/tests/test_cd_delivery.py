@@ -627,11 +627,20 @@ def test_application_recovery_is_reported_only_after_readiness_checks(
     operations.current_database_revision = current["expected_alembic_head"]
     operations.compose_env = {"GPM_DEPLOY_COMPOSE_PROJECT": "gpm-production"}
     _prepare_protected_state_directory(deploy_inputs.state_directory)
-    observed_commands: list[str] = []
+    observed_commands: list[tuple[tuple[str, ...], str]] = []
+    database_identity = {
+        "container_id": "container-before",
+        "image_id": "sha256:" + "d" * 64,
+        "volume_name": deploy_inputs.postgres_volume,
+        "volume_created_at": "2026-12-01T00:00:00Z",
+        "volume_driver": "local",
+    }
+    snapshot_calls: list[dict] = []
 
     def fake_compose(*args: str, env_file: Path | None = None, check: bool = True,
-                     deadline: float | None = None) -> subprocess.CompletedProcess[str]:
-        observed_commands.append(args[0])
+                     deadline: float | None = None,
+                     operation: str = "compose_mutation") -> subprocess.CompletedProcess[str]:
+        observed_commands.append((args, operation))
         if args[0] == "up":
             assert env_file is not None
             env_contents = env_file.read_text(encoding="utf-8")
@@ -665,6 +674,12 @@ def test_application_recovery_is_reported_only_after_readiness_checks(
             return self.url
 
     monkeypatch.setattr(operations, "_compose", fake_compose)
+    monkeypatch.setattr(
+        operations,
+        "_snapshot_postgres_identity",
+        lambda: snapshot_calls.append(database_identity.copy()) or database_identity.copy(),
+        raising=False,
+    )
     monkeypatch.setattr("tools.cd.deploy_controller._read_protected_json", lambda _: policy)
     monkeypatch.setattr(
         "tools.cd.deploy_controller.urlopen",
@@ -673,8 +688,63 @@ def test_application_recovery_is_reported_only_after_readiness_checks(
 
     operations.recover(previous)
 
-    assert observed_commands == ["up", "ps"]
+    rollback_args, operation = observed_commands[0]
+    assert operation == "recovery"
+    assert rollback_args == (
+        "up", "--detach", "--pull", "always", "--no-build", "--no-deps",
+        "frontend", "api", "manager", "simulator",
+    )
+    assert observed_commands[1][0][0] == "ps"
+    assert len(snapshot_calls) == 2
     assert operations.compose_env["GPM_DEPLOY_BACKEND_IMAGE"] == previous["images"][1]["digest_reference"]
+
+
+def test_rollback_fails_closed_if_postgres_container_or_volume_identity_changes(
+    deploy_inputs: DeploymentInputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current = json.loads(_release(tmp_path / "target").read_text())
+    previous = json.loads(_release(tmp_path / "previous").read_text())
+    current["deployment_config_identity"] = "sha256:" + "a" * 64
+    previous["tested_commit_sha"] = "0" * 40
+    previous["expected_alembic_head"] = "0005_phase2a_schema"
+    previous["deployment_config_identity"] = current["deployment_config_identity"]
+    for image in previous["images"]:
+        image["revision"] = "0" * 40
+    operations = DockerComposeOperations(deploy_inputs)
+    operations.release = current
+    operations.policy = {
+        "rollback_compatibility_decision_ref": "rollback-owner-decision",
+        "rollback_compatibility": {
+            "compatible": True, "decision_ref": "rollback-owner-decision",
+            "previous_release_sha": "0" * 40, "target_release_sha": "1" * 40,
+            "previous_schema_head": "0005_phase2a_schema",
+            "target_schema_head": "0006_phase2b_schema",
+            "previous_deployment_config_identity": current["deployment_config_identity"],
+            "target_deployment_config_identity": current["deployment_config_identity"],
+            "current_database_revision": current["expected_alembic_head"],
+        },
+    }
+    operations.current_database_revision = current["expected_alembic_head"]
+    operations.compose_env = {"GPM_DEPLOY_COMPOSE_PROJECT": "gpm-production"}
+    _prepare_protected_state_directory(deploy_inputs.state_directory)
+    identities = iter((
+        {"container_id": "before", "image_id": "sha256:" + "d" * 64,
+         "volume_name": deploy_inputs.postgres_volume, "volume_created_at": "before", "volume_driver": "local"},
+        {"container_id": "replaced", "image_id": "sha256:" + "d" * 64,
+         "volume_name": deploy_inputs.postgres_volume, "volume_created_at": "before", "volume_driver": "local"},
+    ))
+    monkeypatch.setattr(operations, "_snapshot_postgres_identity", lambda: next(identities), raising=False)
+    commands: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        operations, "_compose",
+        lambda *args, **kwargs: commands.append(args) or subprocess.CompletedProcess(list(args), 0, "", ""),
+    )
+    monkeypatch.setattr(operations, "readiness", lambda: pytest.fail("readiness must not report success"))
+
+    with pytest.raises(DeploymentBlocked, match="PostgreSQL identity changed"):
+        operations.recover(previous)
+
+    assert len(commands) == 1
 
 
 def test_compose_image_digests_are_taken_from_the_verified_release_manifest(tmp_path: Path) -> None:
@@ -799,6 +869,36 @@ def test_duplicate_release_is_durably_recorded_without_redeploying(
     assert operations.calls == ["preflight"]
     stored = json.loads(state_path.read_text(encoding="utf-8"))
     assert stored["last_duplicate_release_request"]["workflow_run_id"] == "12345"
+
+
+def test_duplicate_release_does_not_report_current_when_runtime_state_has_drifted(
+    deploy_inputs: DeploymentInputs, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("tools.cd.deploy_controller.platform.system", lambda: "Linux")
+    _prepare_protected_state_directory(deploy_inputs.state_directory)
+    release_record = json.loads(_release(deploy_inputs.state_directory).read_text(encoding="utf-8"))
+    release_record["deployment_config_identity"] = "sha256:" + "a" * 64
+    state_path = deploy_inputs.state_directory / "deployment-state.json"
+    state_path.write_text(json.dumps({
+        "status": "SUCCEEDED", "host_id": deploy_inputs.expected_host_id,
+        "last_successful_release": release_record,
+    }), encoding="utf-8")
+    operations = _FakeOperations()
+    verification_calls: list[str] = []
+
+    def reject_runtime_drift(release: dict) -> None:
+        verification_calls.append(release["tested_commit_sha"])
+        raise DeploymentBlocked("running release state does not match the stored release")
+
+    operations.verify_current_state = reject_runtime_drift  # type: ignore[attr-defined]
+
+    with pytest.raises(DeploymentBlocked, match="outcome recorded"):
+        DeploymentController(deploy_inputs, operations).run()
+
+    assert verification_calls == [deploy_inputs.expected_release_sha]
+    stored = json.loads(state_path.read_text(encoding="utf-8"))
+    assert stored["status"] == "FAILED"
+    assert stored["last_successful_release"] == release_record
 
 
 def test_duplicate_release_rejects_malformed_previous_image_list(
@@ -1012,17 +1112,115 @@ def test_backup_policy_accepts_matching_current_evidence_and_rejects_stale_resto
         "verification_ref": policy["backup_verification_ref"],
         "restore_authority_ref": policy["restore_authority_ref"],
         "sha256": "a" * 64, "policy": backup_policy,
+        "measured_rpo_seconds": 1800,
+        "measured_at": now.isoformat(),
+        "measurement_ref": policy["backup_verification_ref"],
         "created_at": now.isoformat(),
         "restore_test": {
             "status": "passed", "backup_id": "backup-1",
             "target_database_identity": "disposable-restore-target",
-            "verification_ref": "restore-check-1", "completed_at": now.isoformat(),
+            "verification_ref": "restore-check-1",
+            "started_at": (now - timedelta(seconds=5400)).isoformat(),
+            "completed_at": now.isoformat(),
+            "measured_rto_seconds": 5400,
         },
     }
     validate_policy(policy, evidence)
     evidence["restore_test"]["completed_at"] = (now - timedelta(days=31)).isoformat()
     with pytest.raises(DeploymentBlocked, match="restore-test evidence is older"):
         validate_policy(policy, evidence)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("measured_rpo_seconds", None, "measured RPO"),
+        ("measured_rpo_seconds", 3601, "measured RPO exceeds"),
+        ("measured_at", (datetime.now(UTC) - timedelta(days=2)).isoformat(), "RPO measurement is stale"),
+        ("measurement_ref", "unapproved-verifier", "approved verifier"),
+    ],
+)
+def test_backup_gate_requires_fresh_measured_rpo_within_approved_policy(
+    field: str, value: object, message: str,
+) -> None:
+    now = datetime.now(UTC)
+    policy, evidence = _measured_backup_test_material(now)
+    if value is None:
+        evidence.pop(field)
+    else:
+        evidence[field] = value
+
+    with pytest.raises(DeploymentBlocked, match=message):
+        validate_policy(policy, evidence)
+
+
+@pytest.mark.parametrize(
+    ("duration", "recorded", "message"),
+    [
+        (7201, 7201, "measured RTO exceeds"),
+        (5400, 5399, "restore duration does not match"),
+        (5400, None, "measured RTO"),
+    ],
+)
+def test_backup_gate_binds_measured_rto_to_recent_restore_duration(
+    duration: int, recorded: int | None, message: str,
+) -> None:
+    now = datetime.now(UTC)
+    policy, evidence = _measured_backup_test_material(now)
+    evidence["restore_test"]["started_at"] = (now - timedelta(seconds=duration)).isoformat()
+    if recorded is None:
+        evidence["restore_test"].pop("measured_rto_seconds")
+    else:
+        evidence["restore_test"]["measured_rto_seconds"] = recorded
+
+    with pytest.raises(DeploymentBlocked, match=message):
+        validate_policy(policy, evidence)
+
+
+def _measured_backup_test_material(now: datetime) -> tuple[dict, dict]:
+    policy = {
+        "policy_id": "owner-policy-1", "host_id": "host-1",
+        "database_identity": "marketplace-primary",
+        "maintenance_authorization_ref": "decision-1",
+        "migration_compatibility_decision_ref": "decision-2",
+        "backup_verification_ref": "backup-verifier-1",
+        "restore_authority_ref": "restore-authority-1",
+        "backup_retention_days": 30, "backup_cadence_hours": 24,
+        "backup_rpo_seconds": 3600, "backup_rto_seconds": 7200,
+        "backup_key_custody_ref": "key-owner-1", "restore_test_interval_days": 30,
+        "host_sizing_evidence_ref": "measurement-1",
+        "resource_limits_evidence_ref": "measurement-2",
+        "log_retention_policy_ref": "decision-3", "readiness_timeout_seconds": 600,
+        "deployment_config_revision": "host-config-v1",
+        "operation_budgets_seconds": {"source_verification": 10, "docker": 20,
+                                       "compose_read": 30, "compose_mutation": 60,
+                                       "migration": 90, "recovery": 60},
+        "resource_limits": {"api": "measured"}, "logging_policy": {"max_size": "measured"},
+    }
+    backup_policy = {key: policy[key] for key in (
+        "database_identity", "restore_authority_ref", "backup_retention_days",
+        "backup_cadence_hours", "backup_rpo_seconds", "backup_rto_seconds",
+        "backup_key_custody_ref", "restore_test_interval_days",
+        "host_sizing_evidence_ref", "resource_limits_evidence_ref",
+    )}
+    evidence = {
+        "verified": True, "integrity_verified": True, "encrypted": True, "off_host": True,
+        "backup_id": "backup-1", "storage_location": "external-target",
+        "target_database_identity": policy["database_identity"],
+        "verification_ref": policy["backup_verification_ref"],
+        "restore_authority_ref": policy["restore_authority_ref"],
+        "sha256": "a" * 64, "policy": backup_policy, "created_at": now.isoformat(),
+        "measured_rpo_seconds": 1800, "measured_at": now.isoformat(),
+        "measurement_ref": policy["backup_verification_ref"],
+        "restore_test": {
+            "status": "passed", "backup_id": "backup-1",
+            "target_database_identity": "disposable-restore-target",
+            "verification_ref": "restore-check-1",
+            "started_at": (now - timedelta(seconds=5400)).isoformat(),
+            "completed_at": now.isoformat(), "measured_rto_seconds": 5400,
+        },
+    }
+    return policy, evidence
 
 
 def test_deployment_readiness_requires_all_five_running_and_healthy_services() -> None:
@@ -1055,7 +1253,7 @@ def test_compose_failure_is_redacted_and_temporary_interpolation_is_removed(
 
     monkeypatch.setattr("tools.cd.deploy_controller.subprocess.run", fake_run)
     with pytest.raises(DeploymentBlocked) as error:
-        operations._compose("config")
+        operations._compose("config", operation="compose_read")
     assert "gpm-production" in seen["contents"]
     assert seen["compose_files"] == str(deploy_inputs.compose_root / "compose.deploy.yaml")
     assert "sensitive diagnostic" not in str(error.value)

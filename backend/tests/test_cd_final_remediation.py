@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -96,7 +97,9 @@ def test_compose_host_command_has_an_explicit_timeout(
     operations = DockerComposeOperations(inputs)
     inputs.state_directory.mkdir(mode=0o700)
     operations.compose_env = {"GPM_DEPLOY_COMPOSE_PROJECT": "gpm-test"}
-    operations.operation_budgets = {"compose_read": 4}
+    operations.operation_budgets = {
+        "compose_read": 4, "compose_mutation": 5, "recovery": 6,
+    }
     observed: dict[str, object] = {}
 
     def completed(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -104,10 +107,209 @@ def test_compose_host_command_has_an_explicit_timeout(
         return subprocess.CompletedProcess(command, 0, "{}", "")
 
     monkeypatch.setattr("tools.cd.deploy_controller.subprocess.run", completed)
-    operations._compose("config")
+    operations._compose("config", operation="compose_read")
 
     assert isinstance(observed.get("timeout"), (int, float))
     assert observed["timeout"] > 0
+
+
+def test_compose_process_environment_cannot_override_release_or_approved_interpolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inputs = _deployment_inputs(tmp_path)
+    inputs.state_directory.mkdir(mode=0o700)
+    operations = DockerComposeOperations(inputs)
+    trusted_backend = "ghcr.io/example/backend@sha256:" + "a" * 64
+    operations.compose_env = {
+        "GPM_DEPLOY_COMPOSE_PROJECT": "gpm-test",
+        "GPM_DEPLOY_BACKEND_IMAGE": trusted_backend,
+        "GPU_MARKETPLACE_PUBLIC_API_URL": "https://market.example",
+    }
+    operations.operation_budgets = {"compose_read": 5}
+    monkeypatch.setenv("GPM_DEPLOY_BACKEND_IMAGE", "ghcr.io/attacker/backend:latest")
+    monkeypatch.setenv("GPU_MARKETPLACE_PUBLIC_API_URL", "http://attacker.invalid")
+    observed: dict[str, object] = {}
+
+    def completed(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        observed.update(kwargs)
+        env_file = Path(command[command.index("--env-file") + 1])
+        observed["env_file_contents"] = env_file.read_text(encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "{}", "")
+
+    monkeypatch.setattr("tools.cd.deploy_controller.subprocess.run", completed)
+    operations._compose("config", operation="compose_read")
+
+    process_env = observed["env"]
+    assert isinstance(process_env, dict)
+    assert "GPM_DEPLOY_BACKEND_IMAGE" not in process_env
+    assert "GPU_MARKETPLACE_PUBLIC_API_URL" not in process_env
+    assert trusted_backend in str(observed["env_file_contents"])
+    assert "https://market.example" in str(observed["env_file_contents"])
+
+
+def test_compose_operation_budget_is_selected_by_operation_kind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    inputs = _deployment_inputs(tmp_path)
+    inputs.state_directory.mkdir(mode=0o700)
+    operations = DockerComposeOperations(inputs)
+    operations.compose_env = {"GPM_DEPLOY_COMPOSE_PROJECT": "gpm-test"}
+    operations.operation_budgets = {"compose_read": 3, "compose_mutation": 7, "recovery": 11}
+    calls: list[tuple[str, float]] = []
+
+    def run(command: list[str], budget: str, operation: str, **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append((budget, operations.operation_budgets[budget]))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(operations, "_run_command", run)
+    custom_env = tmp_path / "rollback.env"
+    custom_env.write_text("GPM_DEPLOY_COMPOSE_PROJECT=gpm-test\n", encoding="utf-8")
+    operations._compose("ps", operation="compose_read")
+    operations._compose("up", operation="compose_mutation")
+    operations._compose("up", env_file=custom_env, operation="recovery")
+
+    assert calls == [("compose_read", 3), ("compose_mutation", 7), ("recovery", 11)]
+
+
+def test_readiness_rejects_running_container_image_id_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inputs = _deployment_inputs(tmp_path)
+    operations = DockerComposeOperations(inputs)
+    operations.operation_budgets = {"docker": 5, "compose_read": 5}
+    operations.runtime_image_ids = {
+        "frontend": "sha256:" + "a" * 64,
+        "api": "sha256:" + "b" * 64,
+        "manager": "sha256:" + "b" * 64,
+        "simulator": "sha256:" + "c" * 64,
+        "postgres": "sha256:" + "d" * 64,
+    }
+    services = [
+        {"Service": name, "State": "running", "Health": "healthy", "ID": f"container-{name}"}
+        for name in ("frontend", "api", "manager", "simulator", "postgres")
+    ]
+    monkeypatch.setattr("tools.cd.deploy_controller._read_protected_json", lambda _: {"readiness_timeout_seconds": 5})
+    monkeypatch.setattr(
+        operations, "_compose",
+        lambda *args, **kwargs: subprocess.CompletedProcess(list(args), 0,
+            "\n".join(json.dumps(item) for item in services), ""),
+    )
+    monkeypatch.setattr(
+        operations, "_run_command",
+        lambda command, *args, **kwargs: subprocess.CompletedProcess(command, 0, "sha256:" + "f" * 64, ""),
+    )
+    monkeypatch.setattr(operations, "_verify_public_ingress", lambda deadline: None)
+
+    with pytest.raises(DeploymentBlocked, match="running container image identity"):
+        operations.readiness()
+
+
+def _deployment_inputs(tmp_path: Path) -> DeploymentInputs:
+    return DeploymentInputs(
+        enabled="false", phase2_enabled="false", repository="repo",
+        public_api_origin="https://market.example", release_manifest=tmp_path / "release.json",
+        deploy_env_file=tmp_path / "deploy.env", api_env_file=tmp_path / "api.env",
+        manager_env_file=tmp_path / "manager.env", postgres_env_file=tmp_path / "postgres.env",
+        migration_env_file=tmp_path / "migration.env", backup_evidence_file=tmp_path / "backup.json",
+        deployment_policy_file=tmp_path / "policy.json", compose_root=tmp_path,
+        state_directory=tmp_path / "state", lock_file=tmp_path / "lock",
+        project_name="gpm-test", postgres_volume="gpm-test-db", expected_host_id="test-host",
+        expected_release_sha="1" * 40, expected_workflow_run_id="123", expected_workflow_attempt="1",
+    )
+
+
+@pytest.mark.parametrize("mismatch", ["manager-host", "migration-database", "migration-role", "postgres-database"])
+def test_preflight_rejects_database_target_or_identity_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch: str,
+) -> None:
+    inputs = _deployment_inputs(tmp_path)
+    inputs.state_directory.mkdir(mode=0o700)
+    target = {
+        "host": "postgres", "port": 5432, "database_name": "gpu_marketplace",
+        "migration_role": "gpm_db_migrator",
+    }
+    api_env = {
+        "GPU_MARKETPLACE_DATABASE_URL": (
+            "postgresql+psycopg://gpm_api_app:api-secret@postgres:5432/gpu_marketplace"
+        ),
+        "GPU_MARKETPLACE_JWT_SECRET": "j" * 32,
+        "GPU_MARKETPLACE_LISTING_CURSOR_SECRET": "l" * 32,
+        "GPU_MARKETPLACE_JOBS_CURSOR_SECRET": "c" * 32,
+        "GPU_MARKETPLACE_CORS_ORIGINS": '["https://market.example"]',
+    }
+    manager_host = "other-db" if mismatch == "manager-host" else "postgres"
+    manager_env = {
+        "GPU_MARKETPLACE_DATABASE_URL": (
+            f"postgresql+psycopg://gpm_manager_app:manager-secret@{manager_host}:5432/gpu_marketplace"
+        ),
+    }
+    migration_db = "other_database" if mismatch == "migration-database" else "gpu_marketplace"
+    migration_role = "unapproved_migrator" if mismatch == "migration-role" else "gpm_db_migrator"
+    migration_env = {
+        "GPU_MARKETPLACE_DATABASE_URL": (
+            f"postgresql+psycopg://{migration_role}:migration-secret@postgres:5432/{migration_db}"
+        ),
+    }
+    postgres_db = "other_database" if mismatch == "postgres-database" else "gpu_marketplace"
+    postgres_env = {
+        "POSTGRES_DB": postgres_db, "POSTGRES_USER": "gpm_owner", "POSTGRES_PASSWORD": "owner-secret",
+    }
+    for path, values in (
+        (inputs.api_env_file, api_env), (inputs.manager_env_file, manager_env),
+        (inputs.migration_env_file, migration_env), (inputs.postgres_env_file, postgres_env),
+    ):
+        path.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
+        path.chmod(0o600)
+    resource_limits = {
+        f"GPM_DEPLOY_{service.upper()}_{dimension}": value
+        for service in ("frontend", "api", "manager", "simulator", "postgres")
+        for dimension, value in (("CPU_LIMIT", "1"), ("MEMORY_LIMIT", "1g"))
+    }
+    logging_policy = {"max_size": "10m", "max_files": "3"}
+    policy = {
+        "database_identity": "approved-marketplace-db", "database_target": target,
+        "resource_limits": resource_limits, "logging_policy": logging_policy, "host_id": "test-host",
+        "operation_budgets_seconds": {"source_verification": 1, "docker": 1,
+            "compose_read": 1, "compose_mutation": 1, "migration": 1, "recovery": 1},
+        "maintenance_authorization_ref": "decision-maintenance",
+        "migration_compatibility_decision_ref": "decision-migration",
+    }
+    compose_env = {
+        "GPM_DEPLOY_COMPOSE_PROJECT": inputs.project_name,
+        "GPM_DEPLOY_POSTGRES_VOLUME": inputs.postgres_volume,
+        "GPM_DEPLOY_API_ENV_FILE": str(inputs.api_env_file),
+        "GPM_DEPLOY_MANAGER_ENV_FILE": str(inputs.manager_env_file),
+        "GPM_DEPLOY_POSTGRES_ENV_FILE": str(inputs.postgres_env_file),
+        **resource_limits,
+        "GPM_DEPLOY_LOG_MAX_SIZE": logging_policy["max_size"],
+        "GPM_DEPLOY_LOG_MAX_FILES": logging_policy["max_files"],
+    }
+    env_files = {
+        inputs.api_env_file: api_env, inputs.manager_env_file: manager_env,
+        inputs.migration_env_file: migration_env, inputs.postgres_env_file: postgres_env,
+        inputs.deploy_env_file: compose_env,
+    }
+    evidence: dict = {}
+    operations = DockerComposeOperations(inputs)
+    monkeypatch.setattr("tools.cd.deploy_controller.validate_policy", lambda *_: None)
+    monkeypatch.setattr("tools.cd.deploy_controller._verify_release_order", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("tools.cd.deploy_controller.validate_deployment_env_file_scope", lambda *_: None)
+    monkeypatch.setattr("tools.cd.deploy_controller.platform.node", lambda: "test-host")
+    monkeypatch.setattr("tools.cd.deploy_controller.validate_effective_compose", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("tools.cd.deploy_controller._deployment_config_identity", lambda *_args: "sha256:" + "a" * 64)
+    monkeypatch.setattr("tools.cd.deploy_controller.validate_migration_compatibility", lambda *_args: None)
+    monkeypatch.setattr("tools.cd.deploy_controller._read_protected_json", lambda path: policy if path == inputs.deployment_policy_file else evidence)
+    monkeypatch.setattr("tools.cd.deploy_controller._read_env_file", lambda path, **_: env_files[path])
+    monkeypatch.setattr(operations, "_verify_compose_version", lambda: None)
+    monkeypatch.setattr(operations, "_compose", lambda *args, **kwargs: subprocess.CompletedProcess(
+        list(args), 0, json.dumps({"services": {}}), ""))
+    monkeypatch.setattr(operations, "_run_command", lambda command, *args, **kwargs: subprocess.CompletedProcess(
+        command, 0, "linux/amd64", ""))
+    monkeypatch.setattr(operations, "_pull_release_images", lambda *_: None)
+    monkeypatch.setattr(operations, "_verify_volume_identity", lambda: None)
+    monkeypatch.setattr(operations, "_read_current_database_revision", lambda *_: "0006_phase2b_schema")
+
+    release = json.loads(inputs.release_manifest.read_text(encoding="utf-8"))
+    with pytest.raises(DeploymentBlocked, match="same approved database target"):
+        operations.preflight(release, None)
 
 
 def test_controller_rejects_unapproved_or_pending_runner_references() -> None:
