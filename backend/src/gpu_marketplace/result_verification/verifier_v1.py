@@ -42,8 +42,8 @@ read, the adapter must raise and must not call this function (section 7.9 R1).
 
 Exception messages are fixed strings; input, keys and signatures are never echoed.
 
-Public-key validity (TV1/TV2/TV5 ACK at fb58642; review of #72)
----------------------------------------------------------------
+Public-key validity (TV1 conditional ACK, TV2/TV5 scoped ACK at fb58642)
+------------------------------------------------------------------------
 First reproduced on ``cryptography`` 46.0.7 and re-checked on the pinned 50.0.2 (OpenSSL
 backend), where ``Ed25519PublicKey.from_public_bytes``
 accepts any 32 bytes and never decodes the point. The signature R=identity, S=0 is then
@@ -63,8 +63,8 @@ need curve arithmetic). It cannot forge a signature, but a genuine receipt check
 such a row is answered ``INVALID_SIGNATURE``. Registration (G1, proof of possession) must
 refuse it before the key can be active; that is outside this module.
 
-Trust and provenance (PROPOSED, TV1/TV2/TV5 ACK pending)
---------------------------------------------------------
+Trust and provenance (TV1 ACK, TV2/TV5 scoped ACK at fb58642)
+-------------------------------------------------------------
 ``_ISSUER`` and the frozen dataclasses only prevent accidental construction of a receipt.
 They are not a security boundary: any code in the same process can import ``_ISSUER``, and
 ``dataclasses.replace`` keeps the issuer while changing any field. The receipts are typed
@@ -79,8 +79,8 @@ locked row; a receipt whose ids differ from the locked Inbox row or Job; a recei
 that is no longer ``PENDING``; and a ``RejectedV1Receipt`` whose code the locked recheck does
 not reproduce.
 
-Key lookup boundary (PROPOSED, owner ACK pending)
--------------------------------------------------
+Key lookup boundary (TV1 ACK, TV2/TV5 interface ACK at fb58642)
+---------------------------------------------------------------
 ``result_inbox`` does not store ``key_id``; it exists only inside the signed payload. The
 caller reads it with ``read_signed_key_id_v1`` (the same hash check and strict parse as the
 verifier, same error mapping), looks the key up by ``key_id`` (its primary key), and passes
@@ -374,7 +374,7 @@ def read_signed_key_id_v1(
     max_bytes: int,
     max_depth: int,
 ) -> UUID:
-    """Return the ``key_id`` signed in a retained envelope, for the trusted key lookup. PROPOSED.
+    """Return the ``key_id`` signed in a retained envelope, for the trusted key lookup.
 
     Pure and I/O free. Applies the same hash check and strict parse as
     ``verify_signed_result_v1`` (one shared code path) and the same error mapping: a hash that

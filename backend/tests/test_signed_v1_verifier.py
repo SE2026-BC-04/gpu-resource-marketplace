@@ -675,7 +675,7 @@ def test_importing_the_verifier_pulls_in_no_database_http_or_logging_module() ->
 
 # ==================================================================================
 # P1 (TV1/TV5 review of #72): Ed25519 public-key validity.
-# POLICY: ACKED (TV1/TV2/TV5 at fb58642)
+# POLICY: TV1 conditional ACK, TV2/TV5 scoped ACK at fb58642; G1 gate still open
 #
 # Findings first reproduced on cryptography 46.0.7 and still reproduced on the pinned
 # 50.0.2 (OpenSSL backend):
@@ -834,7 +834,7 @@ def test_p1_a_retired_unsafe_key_is_still_refused_and_a_retired_valid_key_still_
 
 
 def test_p1_known_limitation_an_off_curve_key_cannot_be_told_from_a_bad_signature_by_the_backend() -> None:
-    """KNOWN LIMITATION (PROPOSED policy, needs TV2/TV5 + G1 decision).
+    """KNOWN LIMITATION (accepted for the pure verifier; refusing off-curve keys is a G1 gate).
 
     The backend never decodes the point when loading, and a point that does not decode
     only makes ``verify`` fail. Detecting it would need curve arithmetic, which this
@@ -894,7 +894,7 @@ def test_p3_the_two_key_branches_are_distinct_fault_classes_and_neither_is_a_ver
     assert not issubclass(VerifierInternalError, RejectedV1Receipt)
 
 
-# --- P2: pure key_id helper shared with the verifier (PROPOSED, owner ACK pending) --
+# --- P2: pure key_id helper shared with the verifier (TV1 ACK, TV2/TV5 interface ACK at fb58642) --
 
 
 def test_p2_read_signed_key_id_returns_the_signed_key_id_as_a_uuid() -> None:
