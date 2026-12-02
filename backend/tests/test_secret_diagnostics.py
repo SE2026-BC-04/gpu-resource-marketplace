@@ -297,3 +297,38 @@ def test_engine_receives_the_configured_url_and_role(dsn: str) -> None:
         assert engine.url.username in ("api_role", "manager_role")
     finally:
         engine.dispose()
+
+
+# --- SF2-R02: attribute input (``from_attributes=True``) --------------------------------
+#
+# Outside the supported ``Settings`` input boundary: the model does not enable
+# ``from_attributes`` and no caller in the repository passes an object. The values
+# are still refused on their field, but the raw input is not masked.
+
+ATTRIBUTE_INPUTS = {
+    "database_url": BAD_DSNS["wrong-driver"],
+    **{field: BAD_SECRETS["short"] for field in SECRET_FIELDS},
+    "simulator_callback_token": f"{MARK}-x",
+}
+
+
+def _refused_from_attributes(field: str) -> ValidationError:
+    source = types.SimpleNamespace(**{field: ATTRIBUTE_INPUTS[field]})
+    with pytest.raises(ValidationError) as caught:
+        Settings.model_validate(source, from_attributes=True)
+    return caught.value
+
+
+def test_settings_does_not_enable_attribute_input() -> None:
+    assert not Settings.model_config.get("from_attributes")
+
+
+@pytest.mark.parametrize("field", list(ATTRIBUTE_INPUTS))
+def test_attribute_input_is_still_refused_on_its_field(field: str) -> None:
+    assert _refused_from_attributes(field).errors()[0]["loc"] == (field,)
+
+
+@pytest.mark.xfail(strict=True, reason="SF2-R02 limitation: attribute input is not masked")
+@pytest.mark.parametrize("field", list(ATTRIBUTE_INPUTS))
+def test_attribute_input_is_absent_from_every_view(field: str) -> None:
+    _assert_clean(_refused_from_attributes(field))
