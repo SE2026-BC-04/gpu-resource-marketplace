@@ -7,8 +7,9 @@ answer to the HTTP contract of API Contract section 13.2 and B-IF-02. It does no
 signature, change any Job state, read a clock or touch a database: a ``202`` only reports
 what the port says was durably stored.
 
-A wrong media type, an oversize body, a wrong ``Content-Length`` and every parse failure are
-``422 INVALID_SIGNED_ENVELOPE`` (API Contract section 13.2, Phase 2C section 6.2, B-IF-02).
+A wrong media type, an oversize body, a wrong ``Content-Length`` (malformed or different
+from the received body), a repeated ``Content-Type`` or ``Content-Length``, a client that
+goes away mid-body and every parse failure are ``422 INVALID_SIGNED_ENVELOPE`` (API Contract section 13.2, Phase 2C section 6.2, B-IF-02).
 The size and depth limits are required arguments: the ``PROPOSED_*`` values of the parser
 are ``PENDING_PARAMS`` and are not a default here. The route is hidden from the public
 OpenAPI schema.
@@ -16,7 +17,8 @@ OpenAPI schema.
 Redaction (findings F1/F2 of PR #105): ``repr()`` of a parsed envelope carries the raw bytes
 and the signature, and a parser exception keeps the input in its ``__context__``. This module
 therefore never logs, returns or re-raises the body, a parsed object or an exception object.
-A log record holds a fixed outcome code and the server request id only.
+A log record holds a fixed outcome code and the server request id only: no exception class
+name, text or traceback.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import SecretStr
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from gpu_marketplace.identity.request_body import (
     BodyTooLarge,
@@ -60,6 +63,20 @@ def _positive_int(value: object, name: str) -> int:
     if type(value) is not int or value <= 0:
         raise ValueError(f"{name} must be a positive integer")
     return value
+
+
+async def _read_envelope_bytes(request: Request, limit: int) -> bytes:
+    """Read the bounded JSON body, refusing ambiguous or untruthful framing."""
+    content_types = request.headers.getlist("content-type")
+    lengths = request.headers.getlist("content-length")
+    if len(content_types) > 1 or len(lengths) > 1:
+        raise InvalidBody()
+    require_json_media_type(content_types[0] if content_types else None)
+    raw = await read_bounded_body(request, limit)
+    # ``read_bounded_body`` has checked the syntax and the bound of a declared length.
+    if lengths and int(lengths[0].lstrip("0") or "0") != len(raw):
+        raise InvalidBody()
+    return raw
 
 
 def _error(request_id: str, status: int, code: str, message: str) -> JSONResponse:
@@ -108,9 +125,8 @@ def make_callback_router(
         invalid = _error(request_id, 422, "INVALID_SIGNED_ENVELOPE", "Invalid signed result envelope.")
 
         try:
-            require_json_media_type(request.headers.get("content-type"))
-            raw = await read_bounded_body(request, body_limit)
-        except (InvalidBody, BodyTooLarge):
+            raw = await _read_envelope_bytes(request, body_limit)
+        except (InvalidBody, BodyTooLarge, ClientDisconnect):
             _log("INVALID_REQUEST", request_id)
             return invalid
         try:
@@ -134,8 +150,8 @@ def make_callback_router(
             outcome = await run_in_threadpool(
                 port.ingest_signed_result, parsed.raw_envelope, context, UUID(payload.listing_id)
             )
-        except Exception as error:  # noqa: BLE001 - any port fault is a 503; only its type is logged
-            _log(f"PORT_FAULT:{type(error).__name__}", request_id)
+        except Exception:  # noqa: BLE001 - any port fault is a 503; nothing of it is logged
+            _log("PORT_FAULT", request_id)
             return _error(request_id, 503, "DEPENDENCY_UNAVAILABLE", "Service temporarily unavailable.")
 
         if isinstance(outcome, Stored):
@@ -147,7 +163,7 @@ def make_callback_router(
         if isinstance(outcome, Collision):
             _log("COLLISION", request_id)
             return _error(request_id, 409, "RESULT_ID_COLLISION", "Result identifier conflict.")
-        if isinstance(outcome, Ineligible):
+        if isinstance(outcome, Ineligible) and isinstance(outcome.reason, IneligibleReason):
             if outcome.reason is IneligibleReason.UNBOUND:
                 _log("INELIGIBLE_UNBOUND", request_id)
                 return _error(request_id, 404, "RESULT_CONTEXT_NOT_FOUND", "Result context not found.")
