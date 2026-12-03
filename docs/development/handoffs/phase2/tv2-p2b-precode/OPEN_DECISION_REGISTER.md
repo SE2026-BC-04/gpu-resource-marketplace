@@ -33,6 +33,8 @@ TV2 records what is blocked and who decides. TV2 does **not** close any item tha
 
 TV2 has not edited any of these files in this branch; each needs its owner's change-controlled PR or errata.
 
+**Update 2026-12-02, items 3 and 6** (TV1 `DEC-P2B-R2-SCOPED-ACK-01` ([PR #112 comment 7349305070](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/112#issuecomment-7349305070)), DB-R01): `docs/design/api-contract.md` §13 and `docs/design/database-design.md` already carry option C and the ten-key body, `Phase_2A_v0.9.md` already states both, and `Phase_2C_v0.9.md` / `Phase_2E_v1.8.md` already state option C. `Phase_2B_v1.3.md` still required byte-identical comparison and is reconciled by a dated erratum in the `0007` pull request. Its `V-OUT` wording and items 1, 2, 4 and 5 are unchanged by that decision.
+
 ### 0.3 Normative documents outside TV2's edit scope: file, section, owner, needed change (revision request item P2-07)
 
 TV2 edited only `docs/development/handoffs/phase2/tv2-p2b-precode/`. Rows come from reading the cited HEADs on 2026-11-19 (#47 @ `001619d`, #48 @ `b8be725`, #49 @ `62bded70`, #50 @ `edb247f8`; #49 re-read at `65798a4` for TV3's rows); line numbers are approximate; no ACK is recorded for any owner.
