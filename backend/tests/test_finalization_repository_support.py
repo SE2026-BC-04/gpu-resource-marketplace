@@ -1,18 +1,15 @@
-"""Shared fixtures for the TV2-P2B-14 (TX-FINALIZE) preparation tests. Holds no test of its own.
+"""Shared fixtures for the TV2-P2B-14 (TX-FINALIZE) tests. Holds no test of its own.
 
 Signed envelopes are really signed (Ed25519 key generated in memory, never written) and the receipts come from
 TV3's pure verifier. Rows are seeded by the disposable-cluster owner. ``max_bytes`` / ``max_depth`` are the
-PROPOSED_* values (``PENDING_PARAMS``) and the UoW timeouts are test values, not a runtime budget.
-
-The adapter seam (module, class and method names) is **proposed, not frozen**: ``B-IF-07`` gives illustrative
-signatures only. It lives in :func:`build_port` so an owner decision changes one place.
+PROPOSED_* values (``PENDING_PARAMS``), the UoW timeouts are test values, and :func:`fixture_policy` is a test
+stand-in for TV5's pure policy function (``DEC-P2B-GATE-A-SCOPED-01`` GA-7, GA-10).
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
-import importlib
 import json
 import secrets
 import uuid
@@ -29,6 +26,8 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
+from gpu_marketplace.repositories.finalization import FinalizationRepository
+from gpu_marketplace.repositories.finalization_contract import FinalizationDecision
 from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
 from gpu_marketplace.result_verification.verifier_v1 import (
     SIGNED_RESULT_V1_PREFIX,
@@ -46,7 +45,6 @@ from phase2_pg_support import insert_allocation, insert_attempt, wire_time
 from role_credentials import restored_login_role_credentials
 from test_schema_constraints import add_job, add_listing, add_user, add_worker
 
-PORT_MODULE = "gpu_marketplace.repositories.finalization"
 LIMITS = {"max_bytes": PROPOSED_MAX_ENVELOPE_BYTES, "max_depth": PROPOSED_MAX_NESTING_DEPTH}
 MANAGER_LOGIN = "gpm_manager_app"
 DIGEST = "sha256:" + hashlib.sha256(b"p2b14 fixture result").hexdigest()
@@ -279,6 +277,17 @@ def manager_uow(engine: Engine, *, session_class: type[Session] = Session, lock_
     )
 
 
-def build_port(uow: Any) -> Any:
-    """PROPOSED seam: ``FinalizationRepository(uow, max_bytes=, max_depth=)``. Fails while the module is absent."""
-    return importlib.import_module(PORT_MODULE).FinalizationRepository(uow, **LIMITS)
+def fixture_policy(outcome: str, failure_reason: str | None) -> FinalizationDecision:
+    """The mapping GA-7 fixes, as an injected test fixture. The production classifier is TV5's."""
+    return FinalizationDecision(
+        *{
+            ("SUCCESS", None): ("COMPLETED", None, "SUCCESS"),
+            ("FAILED", "WORKER_FAULT"): ("FAILED", "WORKER_FAULT", "WORKER_FAULT"),
+            ("FAILED", "JOB_FAULT"): ("FAILED", "JOB_FAULT", "NONE"),
+        }[(outcome, failure_reason)]
+    )
+
+
+def build_port(uow: Any, *, policy: Any = fixture_policy) -> FinalizationRepository:
+    """The ``IF-1`` seam: ``FinalizationRepository(uow, max_bytes=, max_depth=, policy=)``."""
+    return FinalizationRepository(uow, policy=policy, **LIMITS)

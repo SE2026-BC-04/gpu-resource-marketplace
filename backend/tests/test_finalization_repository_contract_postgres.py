@@ -1,27 +1,24 @@
-"""TV2-P2B-14 RED contract tests for ``finalize_one`` and ``reject_candidate`` (``B-IF-05``, ``B-IF-07``).
+"""TV2-P2B-14 contract tests for ``finalize_one`` (``B-IF-05``, ``B-IF-07``, ``DEC-P2B-GATE-A-SCOPED-01``).
 
-**BLOCKED.** ``finalize_one`` may not be coded before the lead records Gate A (signed-content provenance of every
-persisted or scored carrier value), so ``gpu_marketplace.repositories.finalization`` does not exist. While it is
-absent the whole module is skipped as BLOCKED; a skip is never a PASS. Set ``GPU_MARKETPLACE_P2B14_RED=1`` to run
-it anyway and observe the RED result.
+Every case runs against real PostgreSQL with the R2 grants under the native ``gpm_manager_app`` login. The
+scoring policy and the limits are test fixtures (see the support module).
 
-Every case runs against real PostgreSQL with the R2 grants under the native ``gpm_manager_app`` login. Module,
-class and method names are proposed (see ``build_port``). Outcome types are matched by the names ``B-IF-07`` uses.
-Where the contract does not fix an outcome, the case asserts only zero effect and says so.
+**GA-6 is open:** ``reject_candidate`` has no production implementation. Its acceptance cases still execute and
+are strict expected failures on ``RejectionProvenanceBlocked``. An xfail there means BLOCKED, never PASS.
 
 Not here: ``deadline_fallback`` and ``reconcile_settlement`` (TV2-P2B-15), discovery and trusted reads
-(TV2-P2B-13), ingress (TV2-P2B-12).
+(TV2-P2B-13), ingress (TV2-P2B-12), post-terminal housekeeping.
 """
 
 from __future__ import annotations
 
 import dataclasses
-import importlib.util
-import os
+import hashlib
 import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -29,17 +26,25 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from gpu_marketplace.repositories.finalization import FinalizationRepository
+from gpu_marketplace.repositories.finalization_contract import (
+    CommitOutcomeUnknown,
+    FinalizeExpectation,
+    FinalizeRolledBack,
+    RejectionProvenanceBlocked,
+    SettlementInvariantBroken,
+)
 from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
 from gpu_marketplace.result_verification.verifier_v1 import RejectionCodeV1
 from gpu_marketplace.result_verification.wire_v1 import extract_signed_parts_v1
 from test_finalization_repository_support import (
     LIMITS,
     OTHER_DIGEST,
-    PORT_MODULE,
     Candidate,
     RunningJob,
     add_candidate,
     build_port,
+    fixture_policy,
     inbox_row,
     manager_engine,  # noqa: F401 - pytest fixture
     manager_uow,
@@ -48,11 +53,10 @@ from test_finalization_repository_support import (
     snapshot,
 )
 
-RED_FLAG = "GPU_MARKETPLACE_P2B14_RED"
-
-pytestmark = pytest.mark.skipif(
-    importlib.util.find_spec(PORT_MODULE) is None and os.environ.get(RED_FLAG) != "1",
-    reason=f"BLOCKED: TV2-P2B-14 Gate A is open and {PORT_MODULE} does not exist. This is not a PASS.",
+BLOCKED_GA6 = pytest.mark.xfail(
+    strict=True,
+    raises=RejectionProvenanceBlocked,
+    reason="BLOCKED: GA-6 rejection provenance is undecided; reject_candidate is not implemented. Not a PASS.",
 )
 
 
@@ -63,8 +67,8 @@ class World:
         self.owner = owner
         self.manager = manager
 
-    def port(self, **uow: Any) -> Any:
-        return build_port(manager_uow(self.manager, **uow))
+    def port(self, *, policy: Any = fixture_policy, **uow: Any) -> Any:
+        return build_port(manager_uow(self.manager, **uow), policy=policy)
 
     def seed(self, *, candidate: dict[str, Any] | None = None, **job: Any) -> tuple[RunningJob, Candidate]:
         with self.owner.begin() as connection:
@@ -132,6 +136,21 @@ def assert_finalized(
     assert (contribution["initial_category"], contribution["effective_category"]) == (category, category)
     assert (contribution["correction_version"], contribution["corrected_by_dispute_id"]) == (0, None)
     return state
+
+
+def assert_mismatch(result: Any) -> None:
+    assert name(result) == "RejectedCandidate"
+    assert str(result.reason) == "BINDING_MISMATCH"
+
+
+def assert_invariant_fault(world: World, job: RunningJob, receipt: Any, reason: str) -> None:
+    untouched = world.state(job)
+
+    with pytest.raises(SettlementInvariantBroken) as caught:
+        finalize(world, job, receipt)
+
+    assert (str(caught.value.job_id), caught.value.reason) == (job.job_id, reason)
+    assert world.state(job) == untouched
 
 
 def counters(state: dict[str, Any]) -> list[tuple[int, int]]:
@@ -204,7 +223,7 @@ def test_a_row_stored_at_or_after_the_deadline_is_never_finalized(world: World, 
 
     result = finalize(world, job, candidate.receipt())
 
-    assert name(result) != "Finalized"  # outcome type not fixed for a late row (open question)
+    assert_mismatch(result)  # IF-4
     assert world.state(job) == untouched
 
 
@@ -235,20 +254,33 @@ def test_a_replay_is_a_noop(world: World) -> None:
     assert world.state(job) == after
 
 
+_FAIL_BY_FALLBACK = (
+    "UPDATE jobs SET status = 'FAILED', failure_reason = 'SYSTEM_FAULT', terminal_at = clock_timestamp() "
+    "WHERE id = :j"
+)
+_RELEASE = "UPDATE allocations SET state = 'RELEASED', released_at = clock_timestamp() WHERE job_id = :j"
+
+
 def test_a_job_already_failed_by_fallback_is_left_alone(world: World) -> None:
     job, candidate = world.seed()
-    world.run(
-        "UPDATE jobs SET status = 'FAILED', failure_reason = 'SYSTEM_FAULT', terminal_at = clock_timestamp() "
-        "WHERE id = :j",
-        j=job.job_id,
-    )
+    world.run(_FAIL_BY_FALLBACK, j=job.job_id)
+    world.run(_RELEASE, j=job.job_id)
+    world.run("UPDATE gpu_listings SET allocated_gpu_count = 0 WHERE id = :l", l=job.listing_id)
     untouched = world.state(job)
 
     assert name(finalize(world, job, candidate.receipt())) == "AlreadyTerminalNoop"
     assert world.state(job) == untouched
 
 
-def test_an_existing_contribution_blocks_a_second_effect(world: World) -> None:
+def test_a_terminal_job_that_still_holds_its_allocation_is_a_fault(world: World) -> None:
+    job, candidate = world.seed()
+    world.run(_FAIL_BY_FALLBACK, j=job.job_id)
+
+    assert_invariant_fault(world, job, candidate.receipt(), "TERMINAL_GRAPH_INVALID")
+
+
+def test_a_running_job_with_a_contribution_is_a_fault(world: World) -> None:
+    """IF-6: a contradictory graph, never a silent no-op."""
     job, candidate = world.seed()
     world.run(
         "INSERT INTO job_reputation_contributions (job_id, worker_id, initial_category, effective_category, "
@@ -256,23 +288,39 @@ def test_an_existing_contribution_blocks_a_second_effect(world: World) -> None:
         j=job.job_id,
         w=job.worker_id,
     )
-    untouched = world.state(job)
 
-    assert name(finalize(world, job, candidate.receipt())) == "AlreadyTerminalNoop"
-    assert world.state(job) == untouched
+    assert_invariant_fault(world, job, candidate.receipt(), "RUNNING_GRAPH_INVALID")
 
 
-def test_a_row_already_settled_on_a_running_job_is_a_noop(world: World) -> None:
+@pytest.mark.parametrize(
+    "damage", [_RELEASE, "DELETE FROM allocations WHERE job_id = :j"], ids=["released", "missing"]
+)
+def test_a_running_job_without_an_active_allocation_is_a_fault(world: World, damage: str) -> None:
+    job, candidate = world.seed()
+    world.run(damage, j=job.job_id)
+
+    assert_invariant_fault(world, job, candidate.receipt(), "RUNNING_GRAPH_INVALID")
+
+
+def test_a_rejected_row_on_a_running_job_is_already_decided(world: World) -> None:
     job, candidate = world.seed()
     receipt = candidate.receipt()
     with world.owner.begin() as owner:
         settle_rejected(owner, candidate.inbox_id)
     untouched = world.state(job)
 
-    result = finalize(world, job, receipt)
-
-    assert name(result) in {"AlreadyTerminalNoop", "AlreadyDecidedNoop"}  # B-IF-07 names both (open question)
+    assert name(finalize(world, job, receipt)) == "AlreadyDecidedNoop"  # IF-3
     assert world.state(job) == untouched
+
+
+@pytest.mark.parametrize("code", ["NOT_SELECTED", "ALREADY_TERMINAL"])
+def test_a_housekeeping_row_on_a_running_job_is_a_fault(world: World, code: str) -> None:
+    job, candidate = world.seed()
+    receipt = candidate.receipt()
+    with world.owner.begin() as owner:
+        settle_rejected(owner, candidate.inbox_id, code)
+
+    assert_invariant_fault(world, job, receipt, "SETTLED_ROW_INVALID")
 
 
 def test_two_concurrent_finalizers_commit_one_effect(world: World) -> None:
@@ -352,7 +400,7 @@ def _wait_for_blocked(owner: Engine, expected: int) -> None:
 
 
 def test_an_earlier_pending_row_must_be_settled_first(world: World) -> None:
-    """P2B-DRT-20 with one invalid and one valid candidate."""
+    """P2B-DRT-20 with one invalid and one valid candidate; the owner settles the invalid one (GA-6)."""
     job, invalid = world.seed(candidate={"valid_signature": False, "before_deadline": timedelta(seconds=40)})
     valid = world.add(job, before_deadline=timedelta(seconds=20))
     untouched = world.state(job)
@@ -360,10 +408,11 @@ def test_an_earlier_pending_row_must_be_settled_first(world: World) -> None:
     blocked = finalize(world, job, valid.receipt())
 
     assert name(blocked) == "PrecedingPending"
-    received_at, inbox_id = blocked.first_pending_cursor  # the B-IF-05 cursor tuple (open question)
+    received_at, inbox_id = blocked.first_pending_cursor
     assert (received_at, str(inbox_id)) == (invalid.received_at, invalid.inbox_id)
     assert world.state(job) == untouched
-    assert name(reject(world, job, invalid.receipt())) == "Rejected"
+    with world.owner.begin() as owner:
+        settle_rejected(owner, invalid.inbox_id)
     assert name(finalize(world, job, valid.receipt())) == "Finalized"
     state = world.state(job)
     assert inbox_row(state, invalid.inbox_id)["state"] == "REJECTED"
@@ -371,6 +420,22 @@ def test_an_earlier_pending_row_must_be_settled_first(world: World) -> None:
     assert len(state["signed"]) == len(state["contribution"]) == 1
 
 
+@pytest.mark.parametrize("swap", [None, RejectionCodeV1.UNKNOWN_KEY], ids=["honest", "swapped-code"])
+def test_while_ga6_is_open_no_rejection_is_written(world: World, swap: RejectionCodeV1 | None) -> None:
+    """A carrier-supplied code is never accepted: the port refuses and writes nothing."""
+    job, candidate = world.seed(candidate={"valid_signature": False})
+    receipt = candidate.receipt()
+    if swap is not None:
+        receipt = dataclasses.replace(receipt, rejection_code=swap)
+    untouched = world.state(job)
+
+    with pytest.raises(RejectionProvenanceBlocked):
+        reject(world, job, receipt)
+
+    assert world.state(job) == untouched
+
+
+@BLOCKED_GA6
 def test_a_definitive_rejection_settles_only_its_row(world: World) -> None:
     job, candidate = world.seed(candidate={"valid_signature": False})
     untouched = world.state(job)
@@ -386,6 +451,7 @@ def test_a_definitive_rejection_settles_only_its_row(world: World) -> None:
     assert world.state(job) == state
 
 
+@BLOCKED_GA6
 def test_a_rejection_is_allowed_on_a_terminal_job(world: World) -> None:
     job, winner = world.seed(candidate={"before_deadline": timedelta(seconds=40)})
     late_invalid = world.add(job, valid_signature=False, before_deadline=timedelta(seconds=20))
@@ -395,6 +461,7 @@ def test_a_rejection_is_allowed_on_a_terminal_job(world: World) -> None:
     assert len(world.state(job)["signed"]) == 1
 
 
+@BLOCKED_GA6
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -416,8 +483,9 @@ def test_a_mismatched_rejection_carrier_changes_nothing(world: World, field: str
     assert world.state(job) == untouched
 
 
+@BLOCKED_GA6
 def test_a_swapped_definitive_code_is_not_written(world: World) -> None:
-    """P2B-DRT-57 (5). How the port reproduces the code is a Gate A question; only zero effect is fixed."""
+    """P2B-DRT-57 (5)."""
     job, candidate = world.seed(candidate={"valid_signature": False})
     untouched = world.state(job)
 
@@ -456,8 +524,7 @@ def test_a_carrier_that_differs_from_the_locked_rows_changes_nothing(
 
     result = finalize(world, job, dataclasses.replace(candidate.receipt(), **{field: value}))
 
-    assert name(result) == "RejectedCandidate"
-    assert str(result.reason) == "BINDING_MISMATCH"
+    assert_mismatch(result)
     assert world.state(job) == untouched
 
 
@@ -476,30 +543,97 @@ def test_a_carrier_that_differs_from_the_locked_rows_changes_nothing(
 def test_gate_a_a_modified_signed_value_has_zero_business_effect(
     world: World, signed: tuple[str, str | None], changes: dict[str, object]
 ) -> None:
-    """Gate A / P2B-DRT-57 (5). Check-and-refuse or re-derive is undecided, so no outcome type is asserted."""
+    """GA-1/2, P2B-DRT-57 (5): refused, and the policy is never asked about a carrier value."""
     job, candidate = world.seed(candidate={"outcome": signed[0], "failure_reason": signed[1]})
     untouched = world.state(job)
+    asked: list[tuple[str, str | None]] = []
 
-    result = finalize(world, job, dataclasses.replace(candidate.receipt(), **changes))
+    def recording(outcome: str, reason: str | None) -> Any:
+        asked.append((outcome, reason))
+        return fixture_policy(outcome, reason)
 
-    assert name(result) != "Finalized"
+    port = world.port(policy=recording)
+
+    result = port.finalize_one(uuid.UUID(job.job_id), dataclasses.replace(candidate.receipt(), **changes))
+
+    assert_mismatch(result)
+    assert asked == []
     assert world.state(job) == untouched
-    assert name(finalize(world, job, candidate.receipt())) == "Finalized"  # the honest receipt is still usable
+    assert name(port.finalize_one(uuid.UUID(job.job_id), candidate.receipt())) == "Finalized"
+    assert asked == [signed]
 
 
 def test_a_pending_row_without_result_id_is_never_settled(world: World) -> None:
-    """P2B-DRT-55: an invariant break. Returned or raised is not fixed; the row must stay PENDING."""
+    """P2B-DRT-55, IF-5: an invariant break; the row stays PENDING."""
     job, candidate = world.seed(candidate={"null_result_id": True})
-    port = world.port()
+
+    assert_invariant_fault(world, job, candidate.receipt(), "PENDING_ROW_WITHOUT_RESULT_ID")
+
+
+def test_stored_bytes_that_no_longer_parse_are_a_fault_with_their_category(world: World) -> None:
+    """GA-4: never a verdict; the row stays PENDING and keeps blocking fallback."""
+    job, candidate = world.seed()
+    drifted, digest = b"{}", hashlib.sha256(b"{}").digest()
+    inbox_id, result_id = uuid.uuid4(), uuid.uuid4()
+    world.run(
+        "INSERT INTO result_inbox (id, result_id, claimed_job_id, claimed_attempt_id, bound_job_id, "
+        "bound_attempt_id, original_envelope_raw, envelope_sha256, received_at) "
+        "VALUES (:i, :r, :j, :a, :j, :a, :raw, :sha, :t)",
+        i=inbox_id,
+        r=result_id,
+        j=job.job_id,
+        a=job.attempt_id,
+        raw=drifted,
+        sha=digest,
+        t=candidate.received_at,
+    )
+    receipt = dataclasses.replace(candidate.receipt(), inbox_id=inbox_id, result_id=result_id, envelope_sha256=digest)
+
+    assert_invariant_fault(world, job, receipt, "SIGNED_EVIDENCE_ENVELOPE_SHAPE")
+
+
+@pytest.mark.parametrize("kind", ["lookalike", "rejected"])
+def test_only_the_verifier_receipt_type_is_accepted(world: World, kind: str) -> None:
+    """GA-5 boundary: a lookalike or a rejection carrier is refused."""
+    job, candidate = world.seed(candidate={"valid_signature": kind == "lookalike"})
+    receipt = candidate.receipt()
+    if kind == "lookalike":
+        receipt = SimpleNamespace(**{f.name: getattr(receipt, f.name) for f in dataclasses.fields(receipt)})
     untouched = world.state(job)
 
-    try:
-        result: object = port.finalize_one(uuid.UUID(job.job_id), candidate.receipt())
-    except Exception as fault:  # an alerting fault is as acceptable as a typed no-op
-        result = fault
+    with pytest.raises(TypeError):
+        finalize(world, job, receipt)
 
-    assert name(result) != "Finalized"
     assert world.state(job) == untouched
+
+
+@pytest.mark.parametrize("missing", ["max_bytes", "max_depth", "policy"])
+def test_limits_and_policy_have_no_default(missing: str) -> None:
+    arguments: dict[str, Any] = {"max_bytes": 1, "max_depth": 1, "policy": fixture_policy}
+    del arguments[missing]
+
+    with pytest.raises(TypeError):
+        FinalizationRepository(object(), **arguments)  # type: ignore[arg-type]
+
+
+def test_every_timestamp_of_the_commit_is_one_database_instant(world: World) -> None:
+    """GA-8/9."""
+    job, candidate = world.seed()
+
+    assert name(finalize(world, job, candidate.receipt())) == "Finalized"
+
+    state = world.state(job)
+    instant = state["signed"][0]["accepted_at"]
+    assert [
+        state["signed"][0]["verified_at"],
+        state["job"][0]["terminal_at"],
+        state["allocation"][0]["released_at"],
+        inbox_row(state, candidate.inbox_id)["processed_at"],
+        state["contribution"][0]["applied_at"],
+        state["contribution"][0]["updated_at"],
+        state["aggregate"][0]["updated_at"],
+    ] == [instant] * 7
+    assert candidate.received_at < instant
 
 
 # --- atomicity and COMMIT -------------------------------------------------------------
@@ -529,6 +663,25 @@ def test_a_failure_at_any_write_leaves_nothing_behind(world: World, table: str) 
     assert world.state(job) == untouched
 
 
+def test_a_commit_postgresql_refuses_is_reported_rolled_back(world: World) -> None:
+    job, candidate = world.seed()
+    world.run(
+        "CREATE FUNCTION public.fn_p2b14_defer() RETURNS trigger LANGUAGE plpgsql "
+        "AS $$ BEGIN RAISE EXCEPTION 'injected' USING ERRCODE = '23514'; END $$"
+    )
+    world.run(
+        "CREATE CONSTRAINT TRIGGER trg_p2b14_defer AFTER INSERT ON public.signed_results "
+        "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.fn_p2b14_defer()"
+    )
+    untouched = world.state(job)
+
+    result = finalize(world, job, candidate.receipt())
+
+    assert type(result) is FinalizeRolledBack
+    assert (result.sqlstate, str(result.expected.inbox_id)) == ("23514", candidate.inbox_id)
+    assert world.state(job) == untouched
+
+
 class _LostCommitAck(Session):
     def commit(self) -> None:
         super().commit()
@@ -541,10 +694,10 @@ def test_a_lost_commit_acknowledgement_raises_and_is_not_resent(world: World) ->
     port = world.port(session_class=_LostCommitAck)
     receipt = candidate.receipt()
 
-    with pytest.raises(Exception) as caught:
+    with pytest.raises(CommitOutcomeUnknown) as caught:
         port.finalize_one(uuid.UUID(job.job_id), receipt)
 
-    assert name(caught.value) == "CommitOutcomeUnknown"
+    assert type(caught.value.expected) is FinalizeExpectation
     assert caught.value.__suppress_context__
     expected = caught.value.expected  # B-IF-07A section 4: the FINALIZE identity to reconcile
     assert [str(v) for v in (expected.job_id, expected.attempt_id, expected.inbox_id, expected.result_id)] == [

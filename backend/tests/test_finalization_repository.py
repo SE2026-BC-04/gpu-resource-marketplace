@@ -1,8 +1,8 @@
-"""TV2-P2B-14 preparation: pins on the pinned dependencies that the Gate A decision rests on.
+"""TV2-P2B-14: pins on the dependencies that ``DEC-P2B-GATE-A-SCOPED-01`` rests on.
 
-These tests pass today and prove **nothing about** ``finalize_one``, which does not exist. They show what a
-verified receipt and the Inbox schema do and do not guarantee, and that the fixtures of the contract tests are
-valid. The contract tests are in ``test_finalization_repository_contract_postgres.py``.
+They prove nothing about ``finalize_one``. They show what a verified receipt and the Inbox schema do and do not
+guarantee, and that the fixtures of the contract tests are valid. The contract tests are in
+``test_finalization_repository_contract_postgres.py``.
 """
 
 from __future__ import annotations
