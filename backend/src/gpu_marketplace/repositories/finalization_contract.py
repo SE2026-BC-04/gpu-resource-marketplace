@@ -1,4 +1,4 @@
-"""Neutral typed contract for finalization (``B-IF-05``, ``B-IF-07``).
+"""Neutral typed contract for finalization, deadline settlement and discovery (``B-IF-05``, ``B-IF-07``, ``B-IF-07A``).
 
 Owned by TV2 (``DEC-P2B-GATE-A-SCOPED-01`` IF-2). It contains no statements or Session use and re-exports TV5's
 canonical ``FinalizationDecision`` so consumers share the exact class without a duplicate definition.
@@ -76,6 +76,41 @@ class HousekeepingExpectation:
 SettlementExpectation = FallbackExpectation | FinalizeExpectation | RejectExpectation | HousekeepingExpectation
 
 
+# --- reconciliation answers (``B-IF-07A`` section 4) -----------------------------------
+
+
+class GraphClass(StrEnum):
+    INVALID = "G-INVALID"
+    FINALIZED = "G-FINALIZED"
+    FALLBACK = "G-FALLBACK"
+    RUNNING = "G-RUNNING"
+
+
+@dataclass(frozen=True, slots=True)
+class Settled:
+    graph: GraphClass
+
+
+@dataclass(frozen=True, slots=True)
+class SettledOther:
+    graph: GraphClass
+
+
+@dataclass(frozen=True, slots=True)
+class NotSettled:
+    """A classification only. It does not prove the lost COMMIT rolled back and authorizes no write."""
+
+    graph: GraphClass
+
+
+@dataclass(frozen=True, slots=True)
+class SettlementUnknown:
+    graph: GraphClass
+
+
+Reconciliation = Settled | SettledOther | NotSettled | SettlementUnknown
+
+
 # --- faults --------------------------------------------------------------------------
 
 
@@ -126,11 +161,6 @@ class FinalizeRolledBack:
 
 
 @dataclass(frozen=True, slots=True)
-class AlreadyTerminalNoop:
-    job_id: uuid.UUID
-
-
-@dataclass(frozen=True, slots=True)
 class AlreadyDecidedNoop:
     job_id: uuid.UUID
     inbox_id: uuid.UUID
@@ -140,6 +170,52 @@ class AlreadyDecidedNoop:
 class PrecedingPending:
     job_id: uuid.UUID
     first_pending_cursor: PendingCursor
+
+
+@dataclass(frozen=True, slots=True)
+class AlreadyTerminalNoop:
+    job_id: uuid.UUID
+
+
+# --- deadline fallback outcomes (``B-IF-07``) ------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class SystemFaultFinalized:
+    job_id: uuid.UUID
+    attempt_id: uuid.UUID
+    terminal_at: datetime
+    # Diagnostic only, it authorizes nothing. True: on-time receipts existed and all were definitively rejected.
+    had_rejected_receipt: bool
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class ContinueCandidateScan:
+    """A hint that an on-time ``PENDING`` receipt exists. Rescan the Job from ``None``: candidate reads return
+    rows strictly after their cursor, so starting at ``first_pending_cursor`` would skip that row."""
+
+    job_id: uuid.UUID
+    first_pending_cursor: PendingCursor
+
+
+@dataclass(frozen=True, slots=True)
+class NotYetDue:
+    job_id: uuid.UUID
+    hard_deadline_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class FallbackRolledBack:
+    """PostgreSQL proved the COMMIT failed. Nothing is durable; this port does not retry."""
+
+    job_id: uuid.UUID
+    attempt_id: uuid.UUID
+    sqlstate: str
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+FallbackOutcome = SystemFaultFinalized | ContinueCandidateScan | NotYetDue | AlreadyTerminalNoop | FallbackRolledBack
 
 
 class RejectionReason(StrEnum):
