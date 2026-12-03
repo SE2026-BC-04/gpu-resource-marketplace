@@ -104,3 +104,20 @@ Expected vs observed:
 Command + output tail / CI URL:
 Verdict: PASS | FAIL | BLOCKED | ERROR | NOT_RUN
 ```
+
+## 6. Gate B fence acceptance groups (`NOT_RUN`)
+
+Accepted grouping: `DEC-P2B-GATE-B-MVP-ACCEPT-04` (PR #139 comment 7368885983). Failure oracles and the mapping to the earlier `GBL` cases are in `../TV2_GATE_B_FENCE_LEDGER_V03_DELTA.md` section 7.
+
+| Group | Subject | Existing ids |
+|---|---|---|
+| `GBA-1` | roles and guards | `P2B-DRT-55` |
+| `GBA-2` | durable intent and atomic closure | `P2B-DRT-44`, `-50` |
+| `GBA-3` | identity and concurrency | `P2B-DRT-53`, `-57` |
+| `GBA-4` | held stays held | `P2B-DRT-21`, `-54`, `-57` |
+| `GBA-5` | crash and unknown `COMMIT` | `P2B-DRT-37`, `-44` |
+| `GBA-6` | liveness of unrelated Jobs | `P2B-DRT-45`, `-48`, `-53` |
+| `GBA-7` | recovery authorization | `QA-SEC-01` |
+| `GBA-8` | retention and housekeeping | `DBP-09`, `DBTX-16`, `-17` |
+| `GBA-9` | startup, readiness, migration, restore | `P2B-MIG-05` |
+| `GBA-10` | ownership reports and leakage | `DEC-P2A-DB-OWNERSHIP-01` |
