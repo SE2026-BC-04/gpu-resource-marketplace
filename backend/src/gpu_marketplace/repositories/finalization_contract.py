@@ -1,24 +1,24 @@
-"""Neutral typed contract of finalization, deadline settlement and discovery (``B-IF-05``, ``B-IF-07``, ``B-IF-07A``).
+"""Neutral typed contract for finalization, deadline settlement and discovery (``B-IF-05``, ``B-IF-07``, ``B-IF-07A``).
 
-Owned by TV2 (``DEC-P2B-GATE-A-SCOPED-01`` IF-2). Types only: no statement, no Session, no classifier. It imports
-nothing but the shared unit of work's cleanup value, so every adapter can import it without a cycle and none keeps
-a second copy.
+Owned by TV2 (``DEC-P2B-GATE-A-SCOPED-01`` IF-2). It contains no statements or Session use and re-exports TV5's
+canonical ``FinalizationDecision`` so consumers share the exact class without a duplicate definition.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from typing import NamedTuple
 
+from gpu_marketplace.jobs.reputation_policy import FinalizationDecision
 from gpu_marketplace.repositories.unit_of_work import Cleanup
 
 DEFINITIVE_REJECTION_CODES = frozenset(
     {"UNKNOWN_KEY", "KEY_WORKER_MISMATCH", "CONTEXT_MISMATCH", "INVALID_SIGNATURE"}
 )
+HOUSEKEEPING_CODES = frozenset({"NOT_SELECTED", "ALREADY_TERMINAL"})
 
 
 class PendingCursor(NamedTuple):
@@ -58,7 +58,22 @@ class RejectExpectation:
             raise ValueError("rejection_code must be a definitive verifier code")
 
 
-SettlementExpectation = FallbackExpectation | FinalizeExpectation | RejectExpectation
+@dataclass(frozen=True, slots=True)
+class HousekeepingExpectation:
+    """One post-terminal batch: exactly these rows were to become ``REJECTED`` with this code."""
+
+    job_id: uuid.UUID
+    inbox_ids: tuple[uuid.UUID, ...]
+    rejection_code: str
+
+    def __post_init__(self) -> None:
+        if self.rejection_code not in HOUSEKEEPING_CODES:
+            raise ValueError("rejection_code must be a housekeeping code")
+        if not self.inbox_ids:
+            raise ValueError("a batch names at least one row")
+
+
+SettlementExpectation = FallbackExpectation | FinalizeExpectation | RejectExpectation | HousekeepingExpectation
 
 
 # --- reconciliation answers (``B-IF-07A`` section 4) -----------------------------------
@@ -125,27 +140,6 @@ class RejectionProvenanceBlocked(Exception):
 
     def __init__(self) -> None:
         super().__init__("rejection provenance is not decided (GA-6); no rejection is written")
-
-
-# --- scoring policy (TV5 owns the function; TV2 consumes it) -------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class FinalizationDecision:
-    """What one verified ``(outcome, failure_reason)`` does. The counter delta follows from the category (D-11)."""
-
-    job_status: str
-    job_failure_reason: str | None
-    contribution_category: str
-
-    def __post_init__(self) -> None:
-        if self.job_status not in ("COMPLETED", "FAILED"):
-            raise ValueError("a verified result ends the Job COMPLETED or FAILED")
-        if self.contribution_category not in ("SUCCESS", "WORKER_FAULT", "NONE"):
-            raise ValueError("unknown contribution category")
-
-
-FinalizationPolicy = Callable[[str, str | None], FinalizationDecision]
 
 
 # --- outcomes ------------------------------------------------------------------------
@@ -239,3 +233,43 @@ class RejectedCandidate:
 FinalizeOutcome = (
     Finalized | FinalizeRolledBack | AlreadyTerminalNoop | AlreadyDecidedNoop | PrecedingPending | RejectedCandidate
 )
+
+
+# --- post-terminal housekeeping (IF-7) -----------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class HousekeepingSettled:
+    """``count`` pending rows of a terminal Job were settled; ``has_more`` rows are still pending."""
+
+    job_id: uuid.UUID
+    count: int
+    rejection_code: str
+    has_more: bool
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class HousekeepingRolledBack:
+    """PostgreSQL proved the COMMIT failed. Nothing is durable; this port does not retry."""
+
+    expected: HousekeepingExpectation
+    sqlstate: str
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class HousekeepingNoWork:
+    """The Job is terminal and consistent, and has no pending row."""
+
+    job_id: uuid.UUID
+
+
+@dataclass(frozen=True, slots=True)
+class HousekeepingNotTerminal:
+    """The Job is still ``QUEUED`` or ``RUNNING``. Nothing was touched."""
+
+    job_id: uuid.UUID
+
+
+HousekeepingOutcome = HousekeepingSettled | HousekeepingRolledBack | HousekeepingNoWork | HousekeepingNotTerminal

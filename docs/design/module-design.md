@@ -151,7 +151,7 @@ flowchart TB
 | Manager scheduler | `TX-ALLOCATE` | Listing then **true FIFO-head** Job, atomic RUNNING+allocation+attempt+outbox |
 | Manager dispatcher | `TX-OUTBOX-CLAIM/ACK/RETRY` | **Outbox-only** short fenced lease transaction; HTTP outside DB transaction |
 | Simulator callback | `TX-INBOX-INGRESS` | Service auth then Listing -> Job; DB `received_at < hard_deadline_at`; 202 after commit |
-| Manager verifier/finalizer | `TX-FINALIZE` or `TX-DEADLINE-FALLBACK` | Listing -> Job -> Allocation -> Inbox -> Contribution -> Aggregate, one terminal effect |
+| Manager verifier/finalizer | `TX-FINALIZE` or `TX-DEADLINE-FALLBACK` | Listing -> Job -> Attempt -> Allocation -> Inbox -> Contribution -> Aggregate (attempt lock from the Gate B fence migration, database-design 11.1.2), one terminal effect |
 | Client dispute filing | `TX-OPEN-DISPUTE` | Listing -> Job, DB trusted half-open 7d filing window |
 | Manager dispute resolver | `TX-RESOLVE-DISPUTE` | Listing -> Job -> Dispute -> Contribution -> Aggregate -> Exception |
 | Manager retention | `TX-RETENTION-MONITOR/CLEANUP`, `TX-AUDIT-PURGE`, `TX-UNBOUND-INBOX-PURGE` | Eligible Job expires at 23d; open Dispute holds; audit on own TTL |
