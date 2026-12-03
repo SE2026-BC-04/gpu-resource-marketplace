@@ -1,19 +1,18 @@
-"""Neutral typed contract of finalization, deadline settlement and discovery (``B-IF-05``, ``B-IF-07``).
+"""Neutral typed contract for finalization (``B-IF-05``, ``B-IF-07``).
 
-Owned by TV2 (``DEC-P2B-GATE-A-SCOPED-01`` IF-2). Types only: no statement, no Session, no classifier. It imports
-nothing but the shared unit of work's cleanup value, so every adapter can import it without a cycle and none keeps
-a second copy.
+Owned by TV2 (``DEC-P2B-GATE-A-SCOPED-01`` IF-2). It contains no statements or Session use and re-exports TV5's
+canonical ``FinalizationDecision`` so consumers share the exact class without a duplicate definition.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from typing import NamedTuple
 
+from gpu_marketplace.jobs.reputation_policy import FinalizationDecision
 from gpu_marketplace.repositories.unit_of_work import Cleanup
 
 DEFINITIVE_REJECTION_CODES = frozenset(
@@ -106,27 +105,6 @@ class RejectionProvenanceBlocked(Exception):
 
     def __init__(self) -> None:
         super().__init__("rejection provenance is not decided (GA-6); no rejection is written")
-
-
-# --- scoring policy (TV5 owns the function; TV2 consumes it) -------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class FinalizationDecision:
-    """What one verified ``(outcome, failure_reason)`` does. The counter delta follows from the category (D-11)."""
-
-    job_status: str
-    job_failure_reason: str | None
-    contribution_category: str
-
-    def __post_init__(self) -> None:
-        if self.job_status not in ("COMPLETED", "FAILED"):
-            raise ValueError("a verified result ends the Job COMPLETED or FAILED")
-        if self.contribution_category not in ("SUCCESS", "WORKER_FAULT", "NONE"):
-            raise ValueError("unknown contribution category")
-
-
-FinalizationPolicy = Callable[[str, str | None], FinalizationDecision]
 
 
 # --- outcomes ------------------------------------------------------------------------

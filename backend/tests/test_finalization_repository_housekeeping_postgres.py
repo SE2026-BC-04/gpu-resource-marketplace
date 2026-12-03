@@ -1,6 +1,6 @@
 """TV2-P2B-14: post-terminal housekeeping (``IF-7``, ``DEC-P2B-BATCH-CLOSEOUT-02`` A1/A2).
 
-Real PostgreSQL, native ``gpm_manager_app`` login, test-fixture policy and limits; every bound is a test value.
+Real PostgreSQL and native ``gpm_manager_app`` login; parser limits and transaction bounds are test values.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from sqlalchemy import text
 
+from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEvidence
 from gpu_marketplace.repositories.finalization_contract import (
     CommitOutcomeUnknown,
     HousekeepingExpectation,
@@ -78,6 +79,24 @@ def test_the_nonwinners_of_a_verified_result_are_not_selected(world: World) -> N
     assert instants.pop() > state["job"][0]["terminal_at"]
     assert business(state) == business(before)
     assert inbox_row(state, winner.inbox_id) == inbox_row(before, winner.inbox_id)
+
+
+def test_native_terminal_housekeeping_forwards_checkout_cleanup_report(world: World) -> None:  # noqa: F811
+    job, _ = world.seed()
+    with world.owner.begin() as owner:
+        end_by_fallback(owner, job)
+    reports = []
+
+    result = world.port().settle_terminal_pending(
+        uuid.UUID(job.job_id), limit=10, report=reports.append
+    )
+
+    assert name(result) == "HousekeepingSettled"
+    assert len(reports) == 1
+    assert reports[0].disposition is CleanupDisposition.CLEAN
+    assert reports[0].evidence == frozenset(
+        {CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED}
+    )
 
 
 def test_a_fallback_leaves_its_rows_already_terminal(world: World) -> None:  # noqa: F811
