@@ -13,6 +13,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: e294a14d424f61131f3e56e66105389dd2478509
+          fetch-depth: 2
           persist-credentials: false
       - name: Verify frozen source and actual trial merge tree
         shell: bash
