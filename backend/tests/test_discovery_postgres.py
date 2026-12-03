@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from conftest import BACKEND_ROOT
 from gpu_marketplace.repositories.candidate_discovery import PostgresCandidateDiscovery
+from gpu_marketplace.repositories.finalization_contract import PendingCursor
 from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
 from phase2_pg_support import inbox_params, insert_attempt, new_id, row_counts, seed_phase1
 from role_credentials import RUNTIME_LOGIN_ROLES, restored_login_role_credentials
@@ -392,11 +393,10 @@ def test_the_api_grants_refuse_both_candidate_statements(
 def test_the_api_grants_alone_do_not_refuse_the_due_job_statement(
     owner: Engine, native: dict[str, sessionmaker[Session]]
 ) -> None:
-    """Divergence from P2B-DRT-40, recorded and not resolved here.
+    """P2B-DRT-40, due-Job read (B1 of DEC-P2B-BATCH-CLOSEOUT-02): the refusal is the identity check.
 
-    The matrix expects ``42501`` for the discovery reads as the API login. The due-Job
-    statement uses only ``jobs`` and ``execution_attempts`` columns that the R2 matrix
-    also gives the API, so only the identity check of the port refuses it.
+    The statement uses only ``jobs`` and ``execution_attempts`` columns that the R2 matrix
+    also gives the API, so PostgreSQL does not answer ``42501``. The grants are not narrowed.
     """
     job = _job(owner, _now(owner) - timedelta(minutes=1))
     statement, params = _sent_by_the_manager(native["gpm_manager_app"], job.job_id)[2]
@@ -405,3 +405,98 @@ def test_the_api_grants_alone_do_not_refuse_the_due_job_statement(
     with native["gpm_api_app"]() as session:
         rows = session.connection().exec_driver_sql(statement, params).all()
     assert [row.job_id for row in rows] == [job.job_id]
+
+
+def test_the_shared_pending_cursor_round_trips_through_the_candidate_reads(
+    port: PostgresCandidateDiscovery, interleaved: Interleaved
+) -> None:
+    """The cursor handed out, and the same value rebuilt as the shared type, continue in strict key order."""
+    first = port.list_pending_candidates(None, 3)
+    assert type(first.next_after) is PendingCursor
+
+    rest = port.list_pending_candidates(PendingCursor(*first.next_after), 50)
+    of_job = port.iter_eligible_inbox(interleaved.first.job_id, None, 1)
+    after_head = port.iter_eligible_inbox(interleaved.first.job_id, PendingCursor(*of_job.scanned_through), 50)
+
+    assert _ids(first.candidates) + _ids(rest.candidates) == interleaved.expected
+    assert _ids(of_job.candidates) + _ids(after_head.candidates) == interleaved.of_first
+    keys = [(c.received_at, c.inbox_id) for c in first.candidates + rest.candidates]
+    assert keys == sorted(set(keys))
+
+
+@dataclass(frozen=True)
+class Leftover:
+    """PENDING rows left behind on terminal Jobs, in global key order."""
+
+    expected: list[uuid.UUID]
+    completed: Job
+
+
+@pytest.fixture
+def leftover(owner: Engine) -> Leftover:
+    deadline = _now(owner) + timedelta(hours=1)
+    completed = _job(owner, deadline, status="COMPLETED")
+    failed = _job(owner, deadline, status="FAILED")
+    running = _job(owner, deadline)
+    base = deadline - timedelta(seconds=100)
+    tied = sorted([str(uuid.uuid4()), str(uuid.uuid4())])
+    a = _inbox(owner, completed, base)
+    c = _inbox(owner, completed, base + timedelta(seconds=2), id=tied[1])
+    b = _inbox(owner, failed, base + timedelta(seconds=2), id=tied[0])
+    late = _inbox(owner, failed, deadline + timedelta(seconds=1))
+    _inbox(owner, running, base)
+    _inbox(owner, completed, base + timedelta(seconds=3), **_rejected(base + timedelta(seconds=3)))
+    _inbox(owner, failed, base + timedelta(seconds=4), state="ACCEPTED", processed=base + timedelta(seconds=4))
+    return Leftover([a, b, c, late], completed)
+
+
+@pytest.mark.parametrize("bound", [1, 2, 3, 4, 5])
+def test_terminal_job_rows_left_pending_are_found_in_order_whatever_their_receive_time(
+    port: PostgresCandidateDiscovery, leftover: Leftover, bound: int
+) -> None:
+    """A3 of DEC-P2B-BATCH-CLOSEOUT-02: PENDING rows of terminal Jobs, on time or late."""
+    assert _ids(tuple(_pages(port.list_terminal_pending_rows, bound))) == leftover.expected
+
+
+def test_a_pending_row_on_a_cancelled_job_is_surfaced_and_a_running_one_is_not(
+    owner: Engine, port: PostgresCandidateDiscovery
+) -> None:
+    """A CANCELLED Job with an attempt contradicts the consistent graph (C2); the write port judges it, not this read."""
+    deadline = _now(owner) + timedelta(hours=1)
+    _inbox(owner, _job(owner, deadline), deadline - timedelta(seconds=5))
+    queued = _job(owner, deadline, status="QUEUED")
+    with owner.begin() as connection:
+        connection.execute(
+            text("UPDATE jobs SET status = 'CANCELLED', terminal_at = clock_timestamp() WHERE id = :id"),
+            {"id": queued.job_id},
+        )
+    left = _inbox(owner, queued, deadline - timedelta(seconds=5))
+
+    assert _ids(port.list_terminal_pending_rows(None, 5).candidates) == [left]
+
+
+def test_the_terminal_read_writes_nothing_waits_for_no_lock_and_is_refused_to_the_api(
+    owner: Engine, native: dict[str, sessionmaker[Session]], leftover: Leftover
+) -> None:
+    sessions = native["gpm_manager_app"]
+    sent: list[tuple[str, Any]] = []
+    event.listen(
+        sessions.kw["bind"], "before_cursor_execute", lambda _c, _k, statement, params, *_a: sent.append((statement, params))
+    )
+    with owner.connect() as connection:
+        before = row_counts(connection)
+    with owner.connect() as writer, writer.begin():
+        for table in ("jobs", "result_inbox"):
+            writer.execute(text(f"SELECT 1 FROM {table} FOR UPDATE")).all()
+        found = PostgresCandidateDiscovery(sessions, **TIMEOUTS).list_terminal_pending_rows(None, 50)
+
+    assert _ids(found.candidates) == leftover.expected
+    with owner.connect() as connection:
+        assert row_counts(connection) == before
+    with pytest.raises(DependencyUnavailable):
+        PostgresCandidateDiscovery(native["gpm_api_app"], **TIMEOUTS).list_terminal_pending_rows(None, 5)
+    ((statement, params),) = [(s, p) for s, p in sent if "result_inbox" in s]
+    assert "original_envelope_raw" not in statement
+    with native["gpm_api_app"]() as session, pytest.raises(DBAPIError) as refused:
+        session.connection().exec_driver_sql(statement, params)
+    assert getattr(refused.value.orig, "sqlstate", None) == "42501"

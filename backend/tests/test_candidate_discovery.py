@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from gpu_marketplace.repositories import candidate_discovery, finalization_contract
 from gpu_marketplace.repositories.candidate_discovery import (
     Batch,
     CandidateBatch,
@@ -26,6 +27,7 @@ from gpu_marketplace.repositories.candidate_discovery import (
     DueJob,
     PostgresCandidateDiscovery,
 )
+from gpu_marketplace.repositories.finalization_contract import PendingCursor
 from gpu_marketplace.repositories.unit_of_work import Cleanup, DependencyUnavailable, TransactionOwnershipLost
 from test_unit_of_work import _db_error, _FakeSession
 
@@ -66,7 +68,7 @@ class ScriptedSession(_FakeSession):
 
     def execute(self, statement: Any, params: Any = None) -> Any:
         sql = str(statement)
-        if "execution_attempts" not in sql:
+        if "execution_attempts" not in sql and "result_inbox" not in sql:
             return super().execute(statement, params)
         self.statements.append((sql, params))
         self.data.append((sql, params))
@@ -84,6 +86,7 @@ CALLS: dict[str, tuple[Call, Callable[[int], SimpleNamespace]]] = {
     "iter_eligible_inbox": (lambda port, after, bound: port.iter_eligible_inbox(JOB_ID, after, bound), inbox_row),
     "list_pending_candidates": (lambda port, after, bound: port.list_pending_candidates(after, bound), inbox_row),
     "list_due_running_jobs": (lambda port, after, bound: port.list_due_running_jobs(after, bound), due_row),
+    "list_terminal_pending_rows": (lambda port, after, bound: port.list_terminal_pending_rows(after, bound), inbox_row),
 }
 
 
@@ -214,7 +217,7 @@ def test_a_page_with_more_rows_ends_at_the_last_returned_item(name: str) -> None
     assert expected[0] == at(2)
 
 
-@pytest.mark.parametrize("name", ["list_pending_candidates", "list_due_running_jobs"])
+@pytest.mark.parametrize("name", ["list_pending_candidates", "list_due_running_jobs", "list_terminal_pending_rows"])
 def test_a_final_cross_job_page_has_no_next_cursor(name: str) -> None:
     call, row = CALLS[name]
 
@@ -283,3 +286,53 @@ def test_a_locator_carries_no_signed_bytes() -> None:
         "received_at",
     ]
     assert [field.name for field in dataclasses.fields(DueJob)] == ["job_id", "hard_deadline_at"]
+
+
+# --- the shared cursor of finalization_contract.py (#128) --------------------------------
+
+CANDIDATE_READS = ["iter_eligible_inbox", "list_pending_candidates", "list_terminal_pending_rows"]
+
+
+@pytest.mark.parametrize("read", CANDIDATE_READS)
+def test_a_candidate_read_accepts_the_shared_pending_cursor(read: str) -> None:
+    session = ScriptedSession()
+
+    CALLS[read][0](discovery(session), PendingCursor(at(7), uuid.UUID(int=7)), 3)
+
+    ((_, params),) = session.data
+    assert (params["after_at"], params["after_id"]) == (at(7), uuid.UUID(int=7))
+
+
+@pytest.mark.parametrize("read", CANDIDATE_READS)
+def test_a_candidate_read_hands_out_the_shared_pending_cursor(read: str) -> None:
+    batch = CALLS[read][0](discovery(ScriptedSession([inbox_row(1), inbox_row(2)])), None, 1)
+
+    assert type(page_end(batch)) is PendingCursor
+    assert page_end(batch) == PendingCursor(at(1), uuid.UUID(int=1))
+
+
+@pytest.mark.parametrize("read", CANDIDATE_READS)
+@pytest.mark.parametrize(
+    ("cursor", "error"),
+    [
+        (PendingCursor(BASE.replace(tzinfo=None), uuid.UUID(int=1)), ValueError),
+        (PendingCursor(BASE, str(uuid.UUID(int=1))), TypeError),  # type: ignore[arg-type]
+        (PendingCursor(str(BASE), uuid.UUID(int=1)), TypeError),  # type: ignore[arg-type]
+    ],
+)
+def test_the_fields_of_a_pending_cursor_are_validated(read: str, cursor: Any, error: type) -> None:
+    session = ScriptedSession()
+    with pytest.raises(error):
+        CALLS[read][0](discovery(session), cursor, 5)
+    assert session.calls == []
+
+
+def test_the_due_job_read_refuses_a_candidate_cursor() -> None:
+    session = ScriptedSession()
+    with pytest.raises(TypeError):
+        discovery(session).list_due_running_jobs(PendingCursor(BASE, uuid.UUID(int=1)), 5)  # type: ignore[arg-type]
+    assert session.calls == []
+
+
+def test_the_module_keeps_no_second_cursor_type() -> None:
+    assert candidate_discovery.PendingCursor is finalization_contract.PendingCursor

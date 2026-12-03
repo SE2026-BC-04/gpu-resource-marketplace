@@ -6,19 +6,23 @@
 
 - Slice and prerequisites: `DEC-PHASE2-BATCH-CODE-01 / TV2` (#66 comment 7341337690): P2B-13 is the candidate locator/state and D-20 discovery reads, with scoped bounded pagination and rechecks; settlement mutations stay subject to their own prerequisites.
 - Parallel development on pinned revisions: `DEC-P2B-PARALLEL-DELIVERY-01` (#113 comment 7354827429): bounded detached reads, no invented grant or lock order, D-20 activation conditions preserved.
+- Contract closure: `DEC-P2B-BATCH-CLOSEOUT-02` (#113 comment 7367742382) and #136 comment 7367780243: terminal-Job pending read (A3), `DRT-40` wording (B1), `scanned_through` (B2), key lookup (B3), shared `PendingCursor`, landing after #128 or an explicit shared-type dependency.
 - Trusted read: TV1 handoff, #113 comment 7347114987; `DEC-P2C-TRUSTED-READ-01`, #104 comment 7347005821. Consumer types and port: `result_verification/trusted_snapshot_v1.py` (TV3).
 
-`HANDOFF_TV2_Phase2B_v1.1.md` also lists non-winner housekeeping under P2B-13. #66 places locked rejection and settlement work under P2B-14, so **this slice holds reads only** and writes nothing.
+`HANDOFF_TV2_Phase2B_v1.1.md` also lists non-winner housekeeping under P2B-13. #66 and A1 of the closure decision place the write under P2B-14 (#128), so **this slice holds reads only** and writes nothing.
 
 ## 1. Dependencies
 
-All landed on `main` `c6191147602eeb6dbfb1a6b5f32499f7196c0fc7` (merges of #112, #113 and #121; the #113 head `88bb7f5` and the #112 head `63738c4` are ancestors of it).
+Landed on `main` `c6191147602eeb6dbfb1a6b5f32499f7196c0fc7`: merges of #112, #113 and #121 (the #113 head `88bb7f5` and the #112 head `63738c4` are ancestors of it).
+
+**Not landed:** #128. Its head `34af4ee99928361dd28511632a7b52a9e5eb0c53` is merged into this branch as an explicit dependency for `finalization_contract.py`, so the diff against `main` also shows the #128 files until it lands. **This slice lands after #128.**
 
 | Needs | From |
 |---|---|
 | Shared unit of work, with the consumer review checklist of `DB-R04` / `DB-R07` in its module docstring | PR #113 |
 | Manager column grants, revision `0007_phase2b_r2_grants` | PR #112 |
 | TV3 consumer types of the trusted read | PR #104 |
+| `PendingCursor` of `finalization_contract.py` | PR #128 (open) |
 
 The runtime integration hold on the unit of work stays. No grant, migration, table, index, role, configuration value or runtime wiring is added.
 
@@ -32,10 +36,14 @@ Every value without a default is a required argument. Both classes build the sha
 
 | Method | Rows | Order | Page cursor |
 |---|---|---|---|
-| `iter_eligible_inbox(job_id, cursor, bound) -> Batch(candidates, has_more, scanned_through)` (`B-IF-05`) | `PENDING`, `received_at < hard_deadline_at` of the bound attempt, this Job; the Job status is not filtered | `(received_at, id)` | `scanned_through` is the key of the last returned candidate; `None` for an empty page |
+| `iter_eligible_inbox(job_id, cursor, bound) -> Batch(candidates, has_more, scanned_through)` (`B-IF-05`) | `PENDING`, `received_at < hard_deadline_at` of the bound attempt, this Job; the Job status is not filtered | `(received_at, id)` | `scanned_through` is the key of the last returned candidate; `None` for an empty page (B2) |
 | `list_pending_candidates(after, bound) -> CandidateBatch(candidates, has_more, next_after)` (`B-IF-07A` §1) | the same, across Jobs, bound Job `RUNNING` | `(received_at, id)` | `next_after` only when `has_more` |
+| `list_terminal_pending_rows(after, bound) -> CandidateBatch(candidates, has_more, next_after)` (A3) | `PENDING` rows whose bound Job is `COMPLETED`, `FAILED` or `CANCELLED`, whatever the receive time | `(received_at, id)` | `next_after` only when `has_more` |
 | `list_due_running_jobs(after, bound) -> DueBatch(jobs, has_more, next_after)` (`B-IF-07A` §2) | Job `RUNNING` with `clock_timestamp() >= hard_deadline_at` | `(hard_deadline_at, job_id)` | `next_after` only when `has_more` |
 
+- The candidate cursor is the shared `PendingCursor` of `finalization_contract.py`; a plain pair of the same values is also accepted, as the contract says it compares equal. Its time zone and UUID are validated before any Session. The due-Job cursor is `(hard_deadline_at, job_id)` and refuses a `PendingCursor`.
+- `ContinueCandidateScan(first_pending_cursor)` is a hint: the caller rescans from `None` and never uses it as an exclusive start, which would skip the blocking row (B2).
+- The terminal-Job read returns one locator per leftover row, so one Job can appear several times. It keeps no durable cursor, picks no rejection code and does not judge whether the terminal graph is consistent.
 - A candidate is `(inbox_id, job_id, attempt_id, received_at)`; a due Job is `(job_id, hard_deadline_at)`. No signed bytes and no hash are selected.
 - `bound` is a positive integer chosen by the caller; one extra row is read to answer `has_more`. No maximum is invented (`PENDING_PARAMS`).
 - `DependencyUnavailable` and `TransactionOwnershipLost` of the unit of work propagate unchanged. No batch is returned beside them and nothing is retried.
@@ -72,7 +80,7 @@ That a single statement sees one snapshot is PostgreSQL behaviour relied on here
 
 | Restriction (#113 comment 7354827429; unit of work module docstring) | This slice |
 |---|---|
-| Reviewed parameterized data statements only | Five constant textual `SELECT` statements with bound parameters |
+| Reviewed parameterized data statements only | Six constant textual `SELECT` statements with bound parameters |
 | No transaction-control fragment, no session- or transaction-changing function | None; `clock_timestamp()` in the due-Job statement reads only |
 | No hook that acquires a connection or changes transaction ownership | The adapters install none; only tests add cursor events |
 | `Cleanup` / `uow_cleanup` is not authoritative proof of reservation release | The adapters only pass it on and take no admission decision. Managed production integration still needs the evidence of #123 / #121 |
@@ -88,10 +96,14 @@ The accepted `DB-R04` residual stays: a marker read after the body cannot undo a
 | `P2B-DRT-06` | later rows are reached by paging (`DN`) | rejection, finalization, absence of `SYSTEM_FAULT` (P2B-14/15) |
 | `P2B-DRT-37` | a new instance rescans from `None`; a settled row is not returned (`DN`) | killed finalizer process (P2B-14) |
 | `P2B-DRT-39` | filters, global order, ties, cursor, empty page (`DN`) | `PrecedingPending` from `finalize_one` (P2B-14) |
-| `P2B-DRT-40` | native Manager with existing grants, explicit columns, no write; API login refused by the port; both candidate statements `42501` for the API (`DN`) | `reconcile_settlement` (P2B-15). **The due-Job statement is not refused by the API grants**, see §4 |
+| `P2B-DRT-40` | native Manager with existing grants, explicit columns, no write; API login refused by the port; the candidate statements, the terminal-Job one included, are `42501` for the API; the due-Job statement is refused by the identity check, not by SQL (B1, grants unchanged) (`DN`) | `reconcile_settlement` (P2B-15) |
 | `P2B-DRT-41` | filter, order, ties, PAUSED Listing, both cursor fields (`DN`) | hint versus recheck and the finalize/fallback race (P2B-15) |
 | `P2B-DRT-51`, `-52` | continuation from an examined item; a later commit is found from `None` (`DN`) | the cycle's progress cursor, budgets and wrap (TV1) |
 | `P2B-DRT-53`, `-54`, `-57` | none | cycle and write ports |
+
+Closure decision items: shared cursor accepted and handed out (`D`: `test_a_candidate_read_accepts_the_shared_pending_cursor`, `test_a_candidate_read_hands_out_the_shared_pending_cursor`, `test_the_fields_of_a_pending_cursor_are_validated`; `DN`: `test_the_shared_pending_cursor_round_trips_through_the_candidate_reads`); terminal-Job read (`DN`: `test_terminal_job_rows_left_pending_are_found_in_order_whatever_their_receive_time`, `test_a_cancelled_job_is_terminal_and_a_queued_or_running_one_is_not`, `test_the_terminal_read_writes_nothing_waits_for_no_lock_and_is_refused_to_the_api`).
+
+**Key lookup erratum (B3):** the trusted read looks the key up by `key_id` alone, so a key of another Worker is `KEY_WORKER_MISMATCH` and not an absent key; an unavailable read is never absence. `(worker_id, key_id)` wording in `Phase_2C_v0.9.md` (lines 109, 164, 294, 454, 465, 468, 646) and `B-IF-05` is superseded; those files belong to their owners and are not edited here.
 
 Trusted read obligations:
 
@@ -116,18 +128,13 @@ Drift of the retained bytes or hash between the two statements is covered only w
 
 | Item | Detail |
 |---|---|
-| Non-winner housekeeping is not implemented | IF-7 of `DEC-P2B-GATE-A-SCOPED-01` (#128 comment 7356684808) gives the separate post-terminal call to P2B-14: `NOT_SELECTED` for a non-winner of an accepted result, `ALREADY_TERMINAL` for an otherwise terminal Job, with discovery to be coordinated in P2B-13. Still open: the call's signature and outcomes, its code authorization, and the read that finds a terminal Job whose `PENDING` rows were left behind by a crash (`B-IF-07A` names none) |
-| Shared discovery types | IF-2 of the same decision asks for one neutral typed contract module for finalization, deadline and discovery, owned by TV2, with a canonical `PendingCursor(received_at, inbox_id)` and no second copies. It is not on `main`; this slice defines `CandidateLocator`, `DueJob` and its batches locally and takes the cursor as a `(received_at, inbox_id)` tuple. **Known incompatibility:** #128 (`34af4ee`) defines that module as `finalization_contract.py` with `PendingCursor` as a `NamedTuple`, and `_page_parameters` here accepts only an exact `tuple` (`type(after) is not tuple`), so passing a `PendingCursor` raises `TypeError`. Follow-up for whichever of P2B-13 and P2B-14 lands second: move to the shared types, take `PendingCursor` in the discovery reads and cover it with a test |
-| `reject_candidate` is not in this slice | #66 places locked rejection work under P2B-14 |
-| `P2B-DRT-40` versus the R2 matrix | The matrix expects `42501` for the discovery reads as `gpm_api_app`. The due-Job statement uses only `jobs` and `execution_attempts` columns the API also holds, so only the port's identity check refuses it. Either the test wording or the matrix has to change; neither is changed here |
-| `scanned_through` is under-specified | `B-IF-05` does not define it for an empty or final page. Implemented: key of the last returned candidate, `None` when empty (a caller that resumes from `None` only rescans) |
-| Cross-Job read cost | `ix_result_inbox_pending` leads with `bound_job_id`, and the due-Job filter calls `clock_timestamp()`. No plan or latency was measured; whether an index is needed stays a measurement item |
+| Non-winner housekeeping is not in this slice | A1/A2 of the closure decision authorize it as a separate commit on #128 (P2B-14). This slice supplies the discovery read only |
+| Cross-Job read cost | `ix_result_inbox_pending` leads with `bound_job_id`, the due-Job filter calls `clock_timestamp()`, and the terminal-Job read filters on the Job status. No plan or latency was measured; whether an index is needed stays a measurement item |
 | Cycle adapter | The merged coordinator (#65) asks for one candidate and one deadline evaluation per call; mapping pages and cursors onto those ports is TV1's |
-| Stale key lookup wording | `Phase_2C_v0.9.md` (lines 109, 164, 294, 454, 465, 468, 646) and `B-IF-05` describe the key lookup as `(worker_id, key_id)`; `DEC-P2C-TRUSTED-READ-01` and `KEY_WORKER_MISMATCH` need the `key_id` primary key without a Worker filter, which is implemented |
 | NULL `result_id` has no outcome of its own | The trusted read reports an invariant break and an outage as the same exception; only the log record differs |
 | Cleanup status stops at the bridge | `read_and_verify_v1` re-raises a fresh `TrustedReadUnavailableV1`, so the status the provider sets is lost there |
 | Parser limits and timeouts | Values stay `PENDING_PARAMS`; nothing checks that provider and consumer received the same limits |
-| Activation | D-20 runtime and recovery conditions, G1, wiring and two independent human L2 reviews remain open |
+| Activation | D-20 runtime and recovery conditions, G1, wiring, independent technical review of the affected source and branch protection remain open |
 
 ## 5. Verification (2026-12-03, local)
 

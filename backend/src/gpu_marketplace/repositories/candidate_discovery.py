@@ -1,11 +1,14 @@
 """Candidate locator and discovery reads for finalization (TV2-P2B-13).
 
-Implements ``iter_eligible_inbox`` (``P2B_UOW_INTERFACES.md`` B-IF-05) and
+Implements ``iter_eligible_inbox`` (``P2B_UOW_INTERFACES.md`` B-IF-05),
 ``list_pending_candidates`` / ``list_due_running_jobs`` (B-IF-07A sections 1 and 2, D-20)
-over the shared unit of work, as the native Manager login. Nothing mounts or calls this
-yet: B-IF-07A is ``PROPOSED_FOR_ACK`` and D-20 runtime activation stays held.
+and ``list_terminal_pending_rows`` (``DEC-P2B-BATCH-CLOSEOUT-02`` A3) over the shared unit of
+work, as the native Manager login. Nothing mounts or calls this yet: B-IF-07A is
+``PROPOSED_FOR_ACK`` and D-20 runtime activation stays held.
 
-All three are unlocked, bounded, read-only **hints**:
+The candidate cursor is the shared ``PendingCursor`` of ``finalization_contract.py``.
+
+All four are unlocked, bounded, read-only **hints**:
 
 * No row lock is taken. A returned item may be stale, and every decision is re-made by a
   write port under the Listing, Job, Allocation, Inbox lock order.
@@ -30,10 +33,11 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import TextClause
 
+from gpu_marketplace.repositories.finalization_contract import PendingCursor
 from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
 
-Cursor = tuple[datetime, UUID]
-"""``(received_at, inbox_id)`` for candidates, ``(hard_deadline_at, job_id)`` for due Jobs."""
+DueCursor = tuple[datetime, UUID]
+"""``(hard_deadline_at, job_id)``. Not a ``PendingCursor``, whose key names an Inbox row."""
 
 _LOCATOR_COLUMNS = "i.id AS inbox_id, i.bound_job_id AS job_id, i.bound_attempt_id AS attempt_id, i.received_at"
 _ON_TIME_INBOX = (
@@ -60,6 +64,13 @@ _PENDING_CANDIDATES_SQL = text(
     "WHERE j.status = 'RUNNING' AND i.state = 'PENDING' AND i.received_at < a.hard_deadline_at "
     f"{_AFTER_CANDIDATE}"
 )
+# DEC-P2B-BATCH-CLOSEOUT-02 A3: rows left PENDING on a terminal Job, on time or late.
+_TERMINAL_PENDING_SQL = text(
+    f"SELECT {_LOCATOR_COLUMNS} FROM result_inbox AS i "
+    "JOIN jobs AS j ON j.id = i.bound_job_id "
+    "WHERE j.status IN ('COMPLETED', 'FAILED', 'CANCELLED') AND i.state = 'PENDING' "
+    f"{_AFTER_CANDIDATE}"
+)
 # B-IF-07A section 2: the database clock, not the caller's, says what is due.
 _DUE_JOBS_SQL = text(
     "SELECT a.job_id, a.hard_deadline_at "
@@ -71,9 +82,14 @@ _DUE_JOBS_SQL = text(
 )
 
 
+# A plain pair compares equal to a PendingCursor, so both are taken for candidate keys.
+_CANDIDATE_CURSORS = (tuple, PendingCursor)
+_DUE_CURSORS = (tuple,)
+
+
 @dataclass(frozen=True, slots=True)
 class CandidateLocator:
-    """One ``PENDING`` on-time Inbox row, without its bytes."""
+    """One ``PENDING`` Inbox row, without its bytes."""
 
     inbox_id: UUID
     job_id: UUID
@@ -91,7 +107,7 @@ class Batch:
 
     candidates: tuple[CandidateLocator, ...]
     has_more: bool
-    scanned_through: Cursor | None
+    scanned_through: PendingCursor | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +116,7 @@ class CandidateBatch:
 
     candidates: tuple[CandidateLocator, ...]
     has_more: bool
-    next_after: Cursor | None
+    next_after: PendingCursor | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,7 +131,7 @@ class DueBatch:
 
     jobs: tuple[DueJob, ...]
     has_more: bool
-    next_after: Cursor | None
+    next_after: DueCursor | None
 
 
 class PostgresCandidateDiscovery:
@@ -139,26 +155,37 @@ class PostgresCandidateDiscovery:
             statement_timeout_ms=statement_timeout_ms,
         )
 
-    def iter_eligible_inbox(self, job_id: UUID, cursor: Cursor | None, bound: int) -> Batch:
+    def iter_eligible_inbox(self, job_id: UUID, cursor: PendingCursor | None, bound: int) -> Batch:
         """The Job's ``PENDING`` on-time rows after ``cursor``, in ``(received_at, id)`` order."""
         if type(job_id) is not UUID:
             raise TypeError("job_id must be a uuid.UUID")
-        parameters = {"job_id": job_id, **_page_parameters(cursor, bound)}
+        parameters = {"job_id": job_id, **_page_parameters(cursor, bound, _CANDIDATE_CURSORS)}
         rows, has_more = self._page(_JOB_CANDIDATES_SQL, parameters, bound)
         candidates = tuple(map(_locator, rows))
         return Batch(candidates, has_more, _candidate_key(candidates[-1]) if candidates else None)
 
-    def list_pending_candidates(self, after: Cursor | None, bound: int) -> CandidateBatch:
+    def list_pending_candidates(self, after: PendingCursor | None, bound: int) -> CandidateBatch:
         """``PENDING`` on-time rows of ``RUNNING`` Jobs after ``after``, across all Jobs."""
-        rows, has_more = self._page(_PENDING_CANDIDATES_SQL, _page_parameters(after, bound), bound)
-        candidates = tuple(map(_locator, rows))
-        return CandidateBatch(candidates, has_more, _candidate_key(candidates[-1]) if has_more else None)
+        return self._candidates(_PENDING_CANDIDATES_SQL, after, bound)
 
-    def list_due_running_jobs(self, after: Cursor | None, bound: int) -> DueBatch:
+    def list_terminal_pending_rows(self, after: PendingCursor | None, bound: int) -> CandidateBatch:
+        """Rows still ``PENDING`` on a terminal Job after ``after``, for post-terminal housekeeping.
+
+        The receive time is not filtered. Whether the terminal graph is consistent, and which
+        code a row gets, is decided under locks by the write port, not here.
+        """
+        return self._candidates(_TERMINAL_PENDING_SQL, after, bound)
+
+    def list_due_running_jobs(self, after: DueCursor | None, bound: int) -> DueBatch:
         """``RUNNING`` Jobs at or past their hard deadline after ``after``."""
-        rows, has_more = self._page(_DUE_JOBS_SQL, _page_parameters(after, bound), bound)
+        rows, has_more = self._page(_DUE_JOBS_SQL, _page_parameters(after, bound, _DUE_CURSORS), bound)
         jobs = tuple(DueJob(row.job_id, row.hard_deadline_at) for row in rows)
         return DueBatch(jobs, has_more, (jobs[-1].hard_deadline_at, jobs[-1].job_id) if has_more else None)
+
+    def _candidates(self, statement: TextClause, after: PendingCursor | None, bound: int) -> CandidateBatch:
+        rows, has_more = self._page(statement, _page_parameters(after, bound, _CANDIDATE_CURSORS), bound)
+        candidates = tuple(map(_locator, rows))
+        return CandidateBatch(candidates, has_more, _candidate_key(candidates[-1]) if has_more else None)
 
     def _page(
         self, statement: TextClause, parameters: Mapping[str, Any], bound: int
@@ -168,14 +195,14 @@ class PostgresCandidateDiscovery:
         return list(rows[:bound]), len(rows) > bound
 
 
-def _page_parameters(after: Cursor | None, bound: int) -> dict[str, Any]:
+def _page_parameters(after: tuple[datetime, UUID] | None, bound: int, kinds: tuple[type, ...]) -> dict[str, Any]:
     if type(bound) is not int:
         raise TypeError("bound must be an int")
     if bound < 1:
         raise ValueError("bound must be positive")
     if after is None:
         return {"after_at": None, "after_id": None, "limit": bound + 1}
-    if type(after) is not tuple or len(after) != 2 or not isinstance(after[0], datetime) or type(after[1]) is not UUID:
+    if type(after) not in kinds or len(after) != 2 or not isinstance(after[0], datetime) or type(after[1]) is not UUID:
         raise TypeError("a cursor must be a (datetime, uuid.UUID) pair")
     if after[0].utcoffset() is None:
         raise ValueError("a cursor timestamp must carry a time zone")
@@ -186,5 +213,5 @@ def _locator(row: Any) -> CandidateLocator:
     return CandidateLocator(row.inbox_id, row.job_id, row.attempt_id, row.received_at)
 
 
-def _candidate_key(candidate: CandidateLocator) -> Cursor:
-    return (candidate.received_at, candidate.inbox_id)
+def _candidate_key(candidate: CandidateLocator) -> PendingCursor:
+    return PendingCursor(candidate.received_at, candidate.inbox_id)
