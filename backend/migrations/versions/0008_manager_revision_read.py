@@ -6,9 +6,12 @@ or migration credentials. Nothing is granted to the API roles, to PUBLIC or to a
 written. Applying this file to any database is not authorized by that decision.
 
 The approved matrix stays one lineage: revision 0007 is not edited, ``METADATA_GRANTS`` is the whole delta, and its
-read-only ``run_privilege_check`` is reused over the 0007 matrix plus that delta. Fail closed: the revision needs
-exactly 0007 as the current revision, one head, schema ``public``, the approved runtime roles and effective
-privileges equal to the 0007 matrix before it grants, and equal to the extended matrix before it can commit.
+read-only ``run_privilege_check`` is reused over the 0007 matrix plus that delta. That check compares effective
+privileges column by column, so ``table_level_problems`` adds the case it cannot see: a whole-table privilege where
+the matrix names columns only. Fail closed: the revision needs exactly 0007 as the current revision, an approved
+head (``APPROVED_HEADS``), schema ``public``, the approved runtime roles and effective privileges equal to the 0007
+matrix before it grants, and equal to the extended matrix before it can commit. A later revision that descends from
+this one extends ``APPROVED_HEADS`` in its own reviewed change; any other head is refused.
 
 Downgrade revokes only this grant.
 
@@ -32,6 +35,8 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 PARENT = "0007_phase2b_r2_grants"
+# The graphs this revision may run in, named by their single head.
+APPROVED_HEADS = (revision,)
 # The delta to the 0007 matrix, in its shape: (group, privilege, table, columns).
 METADATA_GRANTS: tuple[tuple[str, str, str, tuple[str, ...] | None], ...] = (
     ("gpm_manager_rw", "SELECT", "alembic_version", ("version_num",)),
@@ -42,6 +47,46 @@ def refuse(message: str) -> RuntimeError:
     return RuntimeError(
         f"Manager revision read refused: {message}. The revision is rolled back as a whole; nothing was changed"
     )
+
+
+def table_level_problems(
+    bind: sa.engine.Connection, r2: ModuleType, grants: Sequence[tuple[str, str, str, tuple[str, ...] | None]]
+) -> list[str]:
+    """Runtime roles that hold, on the whole table, a privilege ``grants`` allows on named columns only. Read-only.
+
+    The effective privilege is asked, so a grant to PUBLIC or one that is inherited counts too. While the named
+    columns are all the table has, only this question tells the two apart; a later column would be covered silently.
+    """
+    members = {r2.API_GROUP: (r2.API_GROUP, r2.API_LOGIN), r2.MANAGER_GROUP: (r2.MANAGER_GROUP, r2.MANAGER_LOGIN)}
+    entries = [
+        (role, privilege, table)
+        for (group, privilege, table), columns in sorted(r2.allowed(grants).items())
+        if columns is not None
+        for role in members[group]
+    ]
+    if not entries:
+        return []
+    roles, privileges, tables = (list(values) for values in zip(*entries))
+    rows = bind.execute(
+        sa.text(
+            "SELECT e.role, e.privilege, e.name "
+            "FROM unnest(CAST(:roles AS text[]), CAST(:privileges AS text[]), CAST(:tables AS text[])) "
+            "AS e(role, privilege, name) "
+            "WHERE has_table_privilege(CAST(e.role AS name), 'public.' || e.name, e.privilege) ORDER BY 1, 3, 2"
+        ),
+        {"roles": roles, "privileges": privileges, "tables": tables},
+    )
+    return [f"{role} holds {privilege} on the whole table {table}" for role, privilege, table in rows]
+
+
+def check_privileges(
+    bind: sa.engine.Connection, r2: ModuleType, grants: Sequence[tuple[str, str, str, tuple[str, ...] | None]]
+) -> None:
+    """Effective privileges equal ``grants``, column by column and never wider than the columns. Read-only."""
+    r2.run_privilege_check(bind, grants)
+    widened = table_level_problems(bind, r2, grants)
+    if widened:
+        raise refuse("column privileges are held on whole tables: " + r2.report(widened))
 
 
 def run_preflight(bind: sa.engine.Connection, heads: Sequence[str], r2: ModuleType) -> None:
@@ -57,12 +102,15 @@ def run_preflight(bind: sa.engine.Connection, heads: Sequence[str], r2: ModuleTy
     versions = list(bind.execute(sa.text("SELECT version_num FROM public.alembic_version")).scalars())
     if versions != [PARENT]:
         raise refuse(f"public.alembic_version must hold exactly [{PARENT!r}], found {versions!r}")
-    if len(heads) != 1:
-        raise refuse(f"the migration graph must have exactly one head, found {len(heads)} ({', '.join(sorted(heads))})")
+    if len(heads) != 1 or heads[0] not in APPROVED_HEADS:
+        raise refuse(
+            f"the migration graph must have exactly one approved head {list(APPROVED_HEADS)!r}, "
+            f"found {sorted(heads)!r}"
+        )
     drift = role_definition_problems(bind)
     if drift:
         raise refuse("runtime roles differ from the approved definition: " + r2.report(drift))
-    r2.run_privilege_check(bind, r2.PHASE1_API_GRANTS + r2.R2_GRANTS)
+    check_privileges(bind, r2, r2.PHASE1_API_GRANTS + r2.R2_GRANTS)
 
 
 def upgrade() -> None:
@@ -77,7 +125,7 @@ def upgrade() -> None:
         op.execute(f"GRANT {privilege} ({', '.join(columns)}) ON public.{table} TO {group}")
 
     # Last statement before the revision can commit.
-    r2.run_privilege_check(bind, r2.PHASE1_API_GRANTS + r2.R2_GRANTS + METADATA_GRANTS)
+    check_privileges(bind, r2, r2.PHASE1_API_GRANTS + r2.R2_GRANTS + METADATA_GRANTS)
 
 
 def downgrade() -> None:

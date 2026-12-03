@@ -14,7 +14,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import DBAPIError
 
@@ -189,6 +189,8 @@ def test_a_drifted_r2_database_is_refused_and_left_alone(
         ("UPDATE public.alembic_version SET version_num = '0006_phase2b_schema'", [REVISION]),
         ("INSERT INTO public.alembic_version VALUES ('9999_second')", [REVISION]),
         (None, [REVISION, "9999_second"]),
+        (None, ["9999_unrelated"]),
+        (None, []),
     ),
 )
 def test_preflight_refuses_another_revision_record_or_a_second_head(
@@ -199,6 +201,103 @@ def test_preflight_refuses_another_revision_record_or_a_second_head(
     module = script.get_revision(REVISION).module
     with at_r2.connect() as connection, pytest.raises(RuntimeError, match="refused"):
         module.run_preflight(connection, heads, script.get_revision(R2_REVISION).module)
+
+
+def test_preflight_accepts_the_approved_graph(at_r2: Engine, script: ScriptDirectory) -> None:
+    module = script.get_revision(REVISION).module
+    assert module.APPROVED_HEADS == (REVISION,)
+    with at_r2.connect() as connection:
+        module.run_preflight(connection, [REVISION], script.get_revision(R2_REVISION).module)
+
+
+def column_only_entries(script: ScriptDirectory) -> list[tuple[str, str, str]]:
+    """(group, privilege, table) of every entry of the extended matrix that is granted on named columns."""
+    r2, matrix = approved(script)
+    return sorted(key for key, columns in r2.allowed(matrix).items() if columns is not None)
+
+
+def covering_every_column(connection, script: ScriptDirectory) -> list[tuple[str, str, str]]:
+    """The entries whose columns are all the columns of their table: a table-level grant looks the same per column."""
+    r2, matrix = approved(script)
+    found = []
+    for key, columns in sorted((k, v) for k, v in r2.allowed(matrix).items() if v is not None):
+        present = connection.execute(
+            text(
+                "SELECT a.attname FROM pg_attribute a WHERE a.attrelid = CAST(:table AS regclass) "
+                "AND a.attnum > 0 AND NOT a.attisdropped"
+            ),
+            {"table": f"public.{key[2]}"},
+        ).scalars()
+        if set(present) == columns:
+            found.append(key)
+    return found
+
+
+def test_every_column_only_entry_refuses_the_whole_table(upgraded: Engine, script: ScriptDirectory) -> None:
+    r2, matrix = approved(script)
+    module = script.get_revision(REVISION).module
+    with upgraded.connect() as connection:
+        assert module.table_level_problems(connection, r2, matrix) == []
+        connection.rollback()
+        for group, privilege, table in column_only_entries(script):
+            login = API_LOGIN if group == API_GROUP else MANAGER_LOGIN
+            for grantee in (group, login, "PUBLIC"):
+                connection.exec_driver_sql(f"GRANT {privilege} ON public.{table} TO {grantee}")
+                problems = module.table_level_problems(connection, r2, matrix)
+                # The login inherits what its group holds.
+                assert f"{login} holds {privilege} on the whole table {table}" in problems, (grantee, problems)
+                connection.rollback()
+
+
+def test_the_blind_spot_exists_in_the_approved_matrix(upgraded: Engine, script: ScriptDirectory) -> None:
+    r2, matrix = approved(script)
+    with upgraded.connect() as connection:
+        covering = covering_every_column(connection, script)
+        assert (MANAGER_GROUP, "SELECT", "alembic_version") in covering
+        for group, privilege, table in covering:
+            connection.exec_driver_sql(f"GRANT {privilege} ON public.{table} TO {group}")
+            r2.run_privilege_check(connection, matrix)  # the per-column comparison cannot see it
+            assert script.get_revision(REVISION).module.table_level_problems(connection, r2, matrix)
+            connection.rollback()
+
+
+def test_preflight_refuses_a_widened_column_entry_of_the_r2_matrix(at_r2: Engine, alembic_config: Config, script: ScriptDirectory) -> None:
+    with at_r2.connect() as connection:
+        covering = covering_every_column(connection, script)
+    group, privilege, table = next(key for key in covering if key[2] != "alembic_version")
+    run(at_r2, f"GRANT {privilege} ON public.{table} TO {group}")
+    before = acl_snapshot(at_r2)
+
+    with pytest.raises(RuntimeError, match=f"on the whole table {table}"):
+        command.upgrade(alembic_config, REVISION)
+
+    assert versions(at_r2) == [R2_REVISION]
+    assert acl_snapshot(at_r2) == before
+
+
+@pytest.mark.parametrize("grantee", (MANAGER_GROUP, MANAGER_LOGIN, API_GROUP, "PUBLIC"))
+def test_drift_that_appears_during_the_upgrade_rolls_it_back(
+    at_r2: Engine, alembic_config: Config, grantee: str
+) -> None:
+    """The final check runs after the grant: widen it inside the same transaction and nothing may remain."""
+    before = acl_snapshot(at_r2)
+    injected: list[bool] = []
+
+    def widen(connection, cursor, statement, parameters, context, executemany) -> None:  # type: ignore[no-untyped-def]
+        if statement.startswith("GRANT SELECT (version_num)"):
+            injected.append(True)
+            cursor.execute(f"GRANT SELECT ON public.alembic_version TO {grantee}")
+
+    event.listen(Engine, "after_cursor_execute", widen)
+    try:
+        with pytest.raises(RuntimeError, match="refused"):
+            command.upgrade(alembic_config, REVISION)
+    finally:
+        event.remove(Engine, "after_cursor_execute", widen)
+
+    assert injected
+    assert versions(at_r2) == [R2_REVISION]
+    assert acl_snapshot(at_r2) == before
 
 
 def test_downgrade_removes_only_the_added_grant(at_r2: Engine, alembic_config: Config) -> None:
