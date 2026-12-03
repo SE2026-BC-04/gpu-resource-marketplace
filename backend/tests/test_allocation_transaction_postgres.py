@@ -13,12 +13,12 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 
 from gpu_marketplace.manager.allocation_ports import Allocated, Blocked, Noop, SignerReadiness
-from gpu_marketplace.repositories.allocation import PostgresAllocationTransaction
 from gpu_marketplace.repositories.allocation_reconciliation import (
     AllocationCommitted,
     AllocationUnknown,
     PostgresAllocationReconciliation,
 )
+from gpu_marketplace.repositories.allocation import PostgresAllocationTransaction
 from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
 from test_phase2_role_grants_postgres import native_engines, r1_database, r2_database  # noqa: F401
 from phase2_pg_support import seed_phase1
@@ -27,6 +27,17 @@ from test_schema_constraints import add_job
 
 def adapter(engine: Engine) -> PostgresAllocationTransaction:
     return PostgresAllocationTransaction(
+        PostgresUnitOfWork(
+            sessionmaker(engine),
+            identity=MANAGER_IDENTITY,
+            lock_timeout_ms=1_500,
+            statement_timeout_ms=7_000,
+        )
+    )
+
+
+def reconciliation_adapter(engine: Engine) -> PostgresAllocationReconciliation:
+    return PostgresAllocationReconciliation(
         PostgresUnitOfWork(
             sessionmaker(engine),
             identity=MANAGER_IDENTITY,
@@ -112,7 +123,7 @@ def test_native_allocate_writes_one_complete_graph_and_fixed_payload(
     assert native_engines["gpm_manager_app"].pool.checkedout() == 0
 
 
-def test_native_allocated_ids_reconcile_against_the_committed_graph(
+def test_native_allocate_ids_reconcile_and_cannot_create_a_second_graph(
     r2_database: Engine, native_engines: dict[str, Engine]
 ) -> None:
     with r2_database.begin() as owner:
@@ -120,27 +131,55 @@ def test_native_allocated_ids_reconcile_against_the_committed_graph(
         proof = signer(owner, seed)
 
     manager = native_engines["gpm_manager_app"]
-    outcome = adapter(manager).allocate_one_listing(UUID(seed.listing_id), proof)
-    assert isinstance(outcome, Allocated)
-    expected = (UUID(seed.listing_id), outcome.job_id, outcome.attempt_id, outcome.event_id)
-    reconciliation = PostgresAllocationReconciliation(
-        PostgresUnitOfWork(
-            sessionmaker(manager),
-            identity=MANAGER_IDENTITY,
-            lock_timeout_ms=1_500,
-            statement_timeout_ms=7_000,
-        )
+    allocated = adapter(manager).allocate_one_listing(UUID(seed.listing_id), proof)
+    assert isinstance(allocated, Allocated)
+    assert allocated.job_id == UUID(seed.job_id)
+
+    expected = (
+        UUID(seed.listing_id),
+        allocated.job_id,
+        allocated.attempt_id,
+        allocated.event_id,
     )
-    assert reconciliation.reconcile_allocation(expected=expected) == AllocationCommitted(
-        outcome.job_id, outcome.attempt_id, outcome.event_id, "RUNNING", "ACTIVE"
+    reconcile = reconciliation_adapter(manager)
+    assert reconcile.reconcile_allocation(expected=expected) == AllocationCommitted(
+        allocated.job_id,
+        allocated.attempt_id,
+        allocated.event_id,
+        "RUNNING",
+        "ACTIVE",
     )
-    assert reconciliation.reconcile_allocation(
-        expected=(*expected[:3], uuid4())
-    ) == AllocationUnknown()
+
+    for index in range(4):
+        wrong_identity = list(expected)
+        wrong_identity[index] = uuid4()
+        assert reconcile.reconcile_allocation(
+            expected=tuple(wrong_identity)  # type: ignore[arg-type]
+        ) == AllocationUnknown()
+
+    assert adapter(manager).allocate_one_listing(UUID(seed.listing_id), proof) == Noop(
+        "NO_QUEUED_HEAD"
+    )
     with r2_database.connect() as owner:
-        assert owner.execute(text("SELECT count(*) FROM allocations")).scalar_one() == 1
-        assert owner.execute(text("SELECT count(*) FROM execution_attempts")).scalar_one() == 1
-        assert owner.execute(text("SELECT count(*) FROM execution_outbox")).scalar_one() == 1
+        graph_counts = owner.execute(
+            text(
+                "SELECT "
+                "(SELECT count(*) FROM allocations WHERE job_id = :job_id), "
+                "(SELECT count(*) FROM execution_attempts WHERE job_id = :job_id), "
+                "(SELECT count(*) FROM execution_outbox WHERE attempt_id = :attempt_id "
+                "AND event_id = :event_id)"
+            ),
+            {
+                "job_id": allocated.job_id,
+                "attempt_id": allocated.attempt_id,
+                "event_id": allocated.event_id,
+            },
+        ).one()
+        assert tuple(graph_counts) == (1, 1, 1)
+        assert owner.execute(
+            text("SELECT allocated_gpu_count FROM gpu_listings WHERE id = :id"),
+            {"id": seed.listing_id},
+        ).scalar_one() == 1
     assert manager.pool.checkedout() == 0
 
 
