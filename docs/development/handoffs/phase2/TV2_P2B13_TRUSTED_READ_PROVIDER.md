@@ -15,7 +15,7 @@
 
 Landed on `main` `c6191147602eeb6dbfb1a6b5f32499f7196c0fc7`: merges of #112, #113 and #121 (the #113 head `88bb7f5` and the #112 head `63738c4` are ancestors of it).
 
-**Not landed:** #128. Its head `34af4ee99928361dd28511632a7b52a9e5eb0c53` is merged into this branch as an explicit dependency for `finalization_contract.py`, so the diff against `main` also shows the #128 files until it lands. **This slice lands after #128.**
+**Not landed:** #128. Its head `276a2fd11f857b5b2e5d841db3ed02722e16c93e` is merged into this branch as an explicit dependency for `finalization_contract.py`, so the diff against `main` also shows the #128 files until it lands. **This slice lands after #128.**
 
 | Needs | From |
 |---|---|
@@ -128,7 +128,7 @@ Drift of the retained bytes or hash between the two statements is covered only w
 
 | Item | Detail |
 |---|---|
-| Non-winner housekeeping is not in this slice | A1/A2 of the closure decision authorize it as a separate commit on #128 (P2B-14). This slice supplies the discovery read only |
+| Non-winner housekeeping is not in this slice | A1/A2 of the closure decision place the write on #128 (P2B-14), whose merged head carries it. This slice supplies the discovery read only; calling one from the other is runtime wiring and stays held |
 | Cross-Job read cost | `ix_result_inbox_pending` leads with `bound_job_id`, the due-Job filter calls `clock_timestamp()`, and the terminal-Job read filters on the Job status. No plan or latency was measured; whether an index is needed stays a measurement item |
 | Cycle adapter | The merged coordinator (#65) asks for one candidate and one deadline evaluation per call; mapping pages and cursors onto those ports is TV1's |
 | NULL `result_id` has no outcome of its own | The trusted read reports an invariant break and an outage as the same exception; only the log record differs |
@@ -149,6 +149,10 @@ Windows host; own disposable PostgreSQL 16.15 cluster on loopback port 55446 (ti
 | `D` and `DN` before the module existed | before the landing | collection error `ModuleNotFoundError` (RED) |
 | `DN` and `N` with `PGTZ=UTC` | `main` `7abbfe3` + #112 overlay, before the landing | 44 passed |
 | 12 mutations of the discovery statements and page logic | same overlay | all killed. The inclusive-cursor mutation first hung an unbounded test loop; the run was stopped, the loop bounded and the mutation rerun |
+| The four P2B-13 test files (`D`, `DN`, `F`, `N`) after the closure changes | `ebfa9a3` (with #128 `276a2fd`) | 219 passed, none skipped |
+| `DN` and `N` with `PGTZ=UTC` | `ebfa9a3` | 52 passed |
+| `pytest backend/tests tests` | `ebfa9a3` | 3909 passed, 13 xfailed, **18 failed** (same failure list as at `74fab96`) |
+| Closure tests before the change | `75adb9a` + #128 `34af4ee` | `D`: 34 failed, 78 passed (RED) |
 | CI of this slice | | not run when this note was written; see the pull request checks |
 
 The 18 failures are 16 in `test_cd_delivery.py` and `test_cd_final_remediation.py` (Windows host, for example `os.fchmod` is missing) and 2 browser end-to-end tests (frontend dependencies not installed in these trees). They are not reported as passed.
