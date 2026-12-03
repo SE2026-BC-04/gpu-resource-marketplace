@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { PROFILE, ACTIONS, deterministicUnit, selectAction, scenarioOptions, validateAccountsManifest } from "../profile.mjs";
+import { PROFILE, ACTIONS, deterministicUnit, selectAction, selectFixtureItem, scenarioOptions, validateAccountsManifest } from "../profile.mjs";
 import { buildFixturePlan, compareBaselinePreserved } from "../fixture-plan.mjs";
 import { buildAccountsManifest } from "../accounts.mjs";
 import { evaluateOracleReport, REQUIRED_CHECKS, compareSnapshotCounts } from "../correctness-oracle.mjs";
 import { REQUIRED_TELEMETRY, validateTelemetryContract, validateTelemetrySamples } from "../telemetry.mjs";
-import { ACCEPTANCE_SUITES, planAcceptance } from "../acceptance.mjs";
+import { ACCEPTANCE_SUITES, planAcceptance, summarizeJUnitXml } from "../acceptance.mjs";
 import { analyzeRun, GENERATOR_LIMITS } from "../analyze-run.mjs";
 
 test("PERF-736-V1 profile is fixed to the approved cohort and schedule", () => {
@@ -32,6 +32,14 @@ test("workload choices are deterministic and reproduce the approved weighted mix
       assert.ok(Math.abs(rate - action.weight / 100) < 0.015, `${role}.${action.id} observed ${rate}`);
     }
   }
+});
+
+test("fixture selection uses k6's zero-based iteration ordinal", () => {
+  const rows = ["first", "middle", "last"];
+  assert.equal(selectFixtureItem(rows, 0), "first");
+  assert.equal(selectFixtureItem(rows, 2), "last");
+  assert.equal(selectFixtureItem(rows, 3), "first");
+  assert.throws(() => selectFixtureItem([], 0), /non-empty/);
 });
 
 test("fixture plan matches exact dataset row counts and preserves SCA-1X prefix in SCA-5X", () => {
@@ -101,23 +109,47 @@ test("telemetry contract requires all A6 observations and rejects gaps/out-of-wi
   assert.throws(() => validateTelemetrySamples(missingLeadingWindow, { startMs: 0, endMs: 3000 }), /window|insufficient|gap/);
 });
 
-test("run analysis uses inclusive nearest-rank targets and ADR generator headroom checks", () => {
+test("client-only run analysis is diagnostic and cannot claim PERF acceptance", () => {
   const telemetrySamples = REQUIRED_TELEMETRY.flatMap((metric) => [0, 1000, 2000].map((timestamp_ms) => ({
     metric,
     timestamp_ms,
     value: metric === "load_host_cpu_percent" ? 80 : metric === "load_host_rss_bytes" ? GENERATOR_LIMITS.memory_peak_bytes : 1,
   })));
   const k6Points = [];
-  for (let i = 0; i < 1000; i += 1) k6Points.push({ metric: "perf736_read_latency_ms", value: 2000, tags: { phase: "plateau" } });
-  for (let i = 0; i < 500; i += 1) k6Points.push({ metric: "perf736_submit_latency_ms", value: 3000, tags: { phase: "plateau" } });
-  for (let i = 0; i < 1100; i += 1) k6Points.push({ metric: "perf736_all_responses", value: 1, tags: { phase: "plateau" } });
-  const pass = analyzeRun({ k6Points, telemetrySamples, startMs: 0, endMs: 3000 });
-  assert.equal(pass.verdict, "PASS");
-  assert.equal(pass.observations.read_p95_nearest_rank_ms, 2000);
-  assert.equal(pass.observations.submit_p95_nearest_rank_ms, 3000);
-  const fail = analyzeRun({ k6Points: [...k6Points, { metric: "perf736_dropped_actions", value: 1, tags: { phase: "plateau" } }], telemetrySamples, startMs: 0, endMs: 3000 });
-  assert.equal(fail.criteria.no_dropped_actions, false);
-  assert.equal(fail.verdict, "FAIL");
+  for (let i = 0; i < 1000; i += 1) k6Points.push({ metric: "perf736_read_latency_ms", value: 2000, timestamp_ms: i, tags: { phase: "plateau" } });
+  for (let i = 0; i < 500; i += 1) k6Points.push({ metric: "perf736_submit_latency_ms", value: 3000, timestamp_ms: i, tags: { phase: "plateau" } });
+  for (let i = 0; i < 1500; i += 1) k6Points.push({ metric: "perf736_all_responses", value: 1, timestamp_ms: i, tags: { phase: "plateau" } });
+  k6Points.push({ metric: "perf736_unexpected_5xx", value: 4, timestamp_ms: 1501, tags: { phase: "plateau" } });
+  k6Points.push({ metric: "perf736_unexpected_4xx", value: 7, timestamp_ms: 1502, tags: { phase: "plateau" } });
+  k6Points.push({ metric: "perf736_transport_failures", value: 3, timestamp_ms: 1503, tags: { phase: "plateau" } });
+  const diagnostic = analyzeRun({ k6Points, telemetrySamples, startMs: 0, endMs: 3000 });
+  assert.equal(diagnostic.verdict, "BLOCKED");
+  assert.equal(diagnostic.observations.read_p95_nearest_rank_ms, 2000);
+  assert.equal(diagnostic.observations.submit_p95_nearest_rank_ms, 3000);
+  assert.equal(diagnostic.criteria.read_p95, true);
+  assert.equal(diagnostic.criteria.submit_p95, true);
+  assert.equal(diagnostic.observations.unexpected_5xx_count, 4);
+  assert.equal(diagnostic.observations.unexpected_4xx_count, 7);
+  assert.equal(diagnostic.observations.transport_failure_count, 3);
+  assert.ok(diagnostic.blocking_reasons.includes("exact 600-second window required"));
+  assert.ok(diagnostic.blocking_reasons.includes("server-linked timing evidence is missing"));
+  assert.ok(diagnostic.blocking_reasons.includes("per-second role cohort evidence is missing"));
+  assert.throws(() => analyzeRun({ k6Points: [...k6Points, { metric: "perf736_read_latency_ms", value: 1, timestamp_ms: 3000, tags: { phase: "plateau" } }], telemetrySamples, startMs: 0, endMs: 3000 }), /outside plateau window/);
+  assert.throws(() => analyzeRun({ k6Points: [...k6Points, { metric: "perf736_read_latency_ms", value: 1, timestamp_ms: 1, tags: { phase: "plateau" } }], telemetrySamples, startMs: 0, endMs: 3000 }), /inconsistent request counts/);
+  const missingPointTimes = analyzeRun({ k6Points: k6Points.map(({ timestamp_ms, ...point }) => point), telemetrySamples, startMs: 0, endMs: 3000 });
+  assert.equal(missingPointTimes.verdict, "BLOCKED");
+  assert.ok(missingPointTimes.blocking_reasons.includes("timestamped plateau samples are missing"));
+  const fakeEvidence = analyzeRun({
+    k6Points,
+    telemetrySamples,
+    startMs: 0,
+    endMs: 3000,
+    serverEvidence: { schema: "perf736.server-timing.v1", start_ms: 0, end_ms: 3000, samples: [] },
+    cohortEvidence: { schema: "perf736.role-cohort.v1", start_ms: 0, end_ms: 3000, samples: [] },
+  });
+  assert.equal(fakeEvidence.verdict, "BLOCKED");
+  assert.ok(fakeEvidence.blocking_reasons.includes("server timing evidence is not exact-window and request-linked"));
+  assert.ok(fakeEvidence.blocking_reasons.includes("per-second role cohort evidence does not cover the exact approved cohort/window"));
 });
 
 test("acceptance plan reuses existing paths and blocks full runtime by default", () => {
@@ -128,4 +160,24 @@ test("acceptance plan reuses existing paths and blocks full runtime by default",
   assert.equal(components[0].status, "READY_COMPONENT");
   const missing = planAcceptance(["TV1-T04"], () => false, {});
   assert.equal(missing[0].status, "BLOCKED");
+  for (const id of ["TV1-T16", "D-19", "GATE-B"]) {
+    const result = planAcceptance([id], () => true, { PHASE2_INTEGRATED_CANDIDATE: "1", PHASE2_GATE_ACCEPTANCE: "1" })[0];
+    assert.equal(result.status, "READY_COMPONENT");
+    assert.equal(result.phase2_acceptance, "BLOCKED");
+    assert.match(result.phase2_reason, /component evidence only/);
+  }
+});
+
+test("acceptance JUnit summary fails closed on skips, xfails, and empty test reports", () => {
+  assert.deepEqual(summarizeJUnitXml('<testsuite tests="3" failures="0" errors="0" skipped="0"/>'), {
+    tests: 3, failures: 0, errors: 0, skipped: 0, component_status: "PASS", phase2_acceptance: "BLOCKED",
+  });
+  const skipped = summarizeJUnitXml('<testsuite tests="3" failures="0" errors="0" skipped="1"/>');
+  assert.equal(skipped.component_status, "BLOCKED");
+  assert.equal(skipped.skipped, 1);
+  const xfailed = summarizeJUnitXml('<testsuite tests="3" failures="0" errors="0"><testcase name="x"><skipped message="xfail"/></testcase></testsuite>');
+  assert.equal(xfailed.component_status, "BLOCKED");
+  assert.equal(xfailed.skipped, 1);
+  assert.equal(summarizeJUnitXml('<testsuite tests="0" failures="0" errors="0"/>').component_status, "BLOCKED");
+  assert.equal(summarizeJUnitXml('<testsuite tests="2" failures="1" errors="0" skipped="0"/>').component_status, "FAIL");
 });

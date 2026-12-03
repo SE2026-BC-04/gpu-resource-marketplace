@@ -61,7 +61,7 @@ Repeat exactly for the three repetitions at both dataset sizes. The command refu
 
 The telemetry contract (`perf736.telemetry-contract.v1`) pins the source revision and supplies the exact Prometheus range query for load-host and SUT CPU/RSS, PostgreSQL pool wait/checked-out connections, Manager queue depth/oldest due age, and deadline progress. Query strings and credentials are supplied by the disposable integrated environment, not guessed by this tool. Collection requires one-second samples covering the requested plateau window and writes JSONL evidence. `PERF736_PROMETHEUS_BEARER` is read from the protected environment and never printed.
 
-Score one completed run against the accepted nearest-rank latency/sample/error targets and generator headroom limits with `node benchmarks/perf736/analyze-run.mjs --k6-raw=<k6-raw.json> --telemetry=<telemetry.jsonl> --plateau-start-ms=<epoch-ms> --plateau-end-ms=<epoch-ms> --output=<new-report.json>`. The analyzer fails closed for missing samples, dropped actions, insufficient counts, exceeded p95/error limits, or load-generator CPU/RAM over ADR-007 limits. Keep all per-run decisions separate; campaign comparisons do not average runs into a pass.
+Score one completed run with `node benchmarks/perf736/analyze-run.mjs --k6-raw=<k6-raw.json> --telemetry=<telemetry.jsonl> --plateau-start-ms=<epoch-ms> --plateau-end-ms=<epoch-ms> --output=<new-report.json>`. Client response timings are diagnostic only. PERF-736 acceptance is `BLOCKED` unless the window is exactly 600 seconds and request-linked SUT server timing plus all 600 per-second role-cohort records are supplied and match the k6 response IDs. The current k6 runner does not emit request correlation IDs or collect those server/cohort records, so its client-only report cannot claim PASS. Out-of-window samples and inconsistent request counts are rejected. Preserve each run separately; campaign comparisons do not average runs into a pass.
 
 Run the existing native PostgreSQL snapshot helper as a read-only observer, with a disposable read-only observer URL supplied out-of-band:
 
@@ -91,7 +91,7 @@ Run selected existing tests only when their dependencies are ready:
 node benchmarks/perf736/acceptance-runner.mjs TV1-T04,TV1-T09 --run
 ```
 
-Missing suite files, unapproved Gate A/B selection, or absent exact integrated candidate fail closed. `READY_COMPONENT` describes existing tests that can be invoked; it is not an integrated acceptance PASS. Full runtime execution remains B9 and is deferred until TV1 declares the exact integrated candidate ready.
+Missing suite files, unapproved Gate A/B selection, or absent exact integrated candidate fail closed. `READY_COMPONENT` describes existing tests that can be invoked; each report also says `phase2_acceptance: BLOCKED` until integrated scenarios and owner evidence exist. `--run` emits JUnit counts and exits nonzero on failures, errors, skipped/xfail tests, or an empty report; a zero exit means only that the selected component tests completed cleanly. TV1-T16 maps to a Phase 1 E2E test, D-19 to an Outbox report suite, and Gate B to role/revision checks; none establishes integrated Phase 2 acceptance. Full runtime execution remains B9 and is deferred until TV1 declares the exact integrated candidate ready.
 
 ## Local verification boundary
 

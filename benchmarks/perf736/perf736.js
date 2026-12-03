@@ -9,18 +9,19 @@ const plateauSubmitMs = new Trend("perf736_submit_latency_ms", true);
 const acceptedReads = new Counter("perf736_successful_reads");
 const acceptedSubmits = new Counter("perf736_accepted_submits");
 const unexpected5xx = new Rate("perf736_unexpected_5xx");
+const unexpected4xx = new Counter("perf736_unexpected_4xx");
+const transportFailures = new Counter("perf736_transport_failures");
+const failedChecks = new Counter("perf736_failed_checks");
 const allResponses = new Counter("perf736_all_responses");
-const droppedActions = new Counter("perf736_dropped_actions");
 
 export const options = {
   scenarios: scenarioOptions(),
   thresholds: {
-    perf736_read_latency_ms: [`p(95)<${PROFILE.targets.readP95Ms}`],
-    perf736_submit_latency_ms: [`p(95)<${PROFILE.targets.submitP95Ms}`],
+    perf736_read_latency_ms: [`p(95)<=${PROFILE.targets.readP95Ms}`],
+    perf736_submit_latency_ms: [`p(95)<=${PROFILE.targets.submitP95Ms}`],
     perf736_successful_reads: ["count>=1000"],
     perf736_accepted_submits: ["count>=500"],
     perf736_unexpected_5xx: [`rate<${PROFILE.targets.unexpected5xxRate}`],
-    perf736_dropped_actions: ["count==0"],
   },
   summaryTrendStats: ["avg", "min", "med", "max", "p(90)", "p(95)", "p(99)"],
 };
@@ -73,6 +74,8 @@ function request(account, action, method, path, body = undefined, expected = (st
   const response = http.request(method, `${baseUrl}${path}`, body === undefined ? null : JSON.stringify(body), params);
   allResponses.add(1, tags);
   unexpected5xx.add(response.status >= 500 && response.status <= 599, tags);
+  if (response.status >= 400 && response.status <= 499) unexpected4xx.add(1, tags);
+  if (response.status === 0) transportFailures.add(1, tags);
   if (plateau && action.kind === "read" && response.status >= 200 && response.status < 300) {
     plateauReadMs.add(response.timings.duration, tags);
     acceptedReads.add(1, tags);
@@ -82,7 +85,7 @@ function request(account, action, method, path, body = undefined, expected = (st
     acceptedSubmits.add(1, tags);
   }
   const ok = check(response, { [`${action.id} accepted`]: expected });
-  if (!ok) droppedActions.add(1, tags);
+  if (!ok) failedChecks.add(1, tags);
   sleep(sleepSeconds);
   return response;
 }
@@ -93,7 +96,7 @@ function choose(role, account) {
 
 function requireItem(items, label) {
   if (!Array.isArray(items) || items.length === 0) fail(`fixture has no ${label}`);
-  return items[(exec.vu.iterationInScenario - 1) % items.length];
+  return selectFixtureItem(items, exec.vu.iterationInScenario);
 }
 
 export function runClient() {

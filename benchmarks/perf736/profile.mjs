@@ -76,6 +76,12 @@ export function weightedChoice(values, weights, seed, profileId, role, vuIndex, 
   throw new Error("weighted choice failed to select a value");
 }
 
+export function selectFixtureItem(items, iterationIndex) {
+  if (!Array.isArray(items) || items.length === 0) throw new TypeError("fixture item collection must be non-empty");
+  if (!Number.isInteger(iterationIndex) || iterationIndex < 0) throw new TypeError("k6 iteration index must be a non-negative integer");
+  return items[iterationIndex % items.length];
+}
+
 export function scenarioOptions() {
   const stages = [
     { duration: `${PROFILE.rampSeconds}s`, target: null },

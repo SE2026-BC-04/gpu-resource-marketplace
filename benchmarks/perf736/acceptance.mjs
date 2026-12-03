@@ -29,14 +29,33 @@ export function planAcceptance(ids, exists, env = {}) {
     if (!paths) throw new TypeError(`unknown acceptance suite: ${id}`);
     const absent = paths.filter((path) => !exists(path));
     if (absent.length) {
-      planned.push({ id, status: "BLOCKED", reason: "mapped existing suite path is absent", paths: absent });
+      planned.push({ id, status: "BLOCKED", phase2_acceptance: "BLOCKED", phase2_reason: "component evidence only; integrated Phase 2 runtime scenarios are not present", reason: "mapped existing suite path is absent", paths: absent });
     } else if (id === "TV1-T16" && env.PHASE2_INTEGRATED_CANDIDATE !== "1") {
-      planned.push({ id, status: "BLOCKED", reason: "exact integrated candidate is not explicitly enabled", paths });
+      planned.push({ id, status: "BLOCKED", phase2_acceptance: "BLOCKED", phase2_reason: "component evidence only; integrated Phase 2 runtime scenarios are not present", reason: "exact integrated candidate is not explicitly enabled", paths });
     } else if ((id === "GATE-A" || id === "GATE-B") && env.PHASE2_GATE_ACCEPTANCE !== "1") {
-      planned.push({ id, status: "BLOCKED", reason: "Gate A/B execution is not enabled by this runner", paths });
+      planned.push({ id, status: "BLOCKED", phase2_acceptance: "BLOCKED", phase2_reason: "component evidence only; integrated Phase 2 runtime scenarios are not present", reason: "Gate A/B execution is not enabled by this runner", paths });
     } else {
-      planned.push({ id, status: "READY_COMPONENT", reason: "reuses existing tests; integrated acceptance still needs owner evidence", paths });
+      planned.push({ id, status: "READY_COMPONENT", phase2_acceptance: "BLOCKED", phase2_reason: "component evidence only; integrated Phase 2 runtime scenarios are not present", reason: "reuses existing tests; integrated acceptance still needs owner evidence", paths });
     }
   }
   return planned;
+}
+
+export function summarizeJUnitXml(xml) {
+  if (typeof xml !== "string" || !xml.trim()) throw new TypeError("JUnit XML report is required");
+  const suites = [...xml.matchAll(/<testsuite\b([^>]*)>/g)].map((match) => match[1]);
+  if (!suites.length) throw new TypeError("JUnit XML contains no testsuite records");
+  const attribute = (attrs, name) => {
+    const match = attrs.match(new RegExp(`\\b${name}="(\\d+)"`));
+    return match ? Number(match[1]) : null;
+  };
+  const sum = (name) => suites.reduce((total, attrs) => total + (attribute(attrs, name) ?? 0), 0);
+  const tests = sum("tests");
+  const failures = sum("failures");
+  const errors = sum("errors");
+  const suiteSkipped = suites.reduce((total, attrs) => total + (attribute(attrs, "skipped") ?? 0), 0);
+  const testcaseSkipped = [...xml.matchAll(/<testcase\b[^>]*>[\s\S]*?<skipped\b/g)].length;
+  const skipped = suiteSkipped || testcaseSkipped;
+  const component_status = failures || errors ? "FAIL" : tests > 0 && skipped === 0 ? "PASS" : "BLOCKED";
+  return Object.freeze({ tests, failures, errors, skipped, component_status, phase2_acceptance: "BLOCKED" });
 }

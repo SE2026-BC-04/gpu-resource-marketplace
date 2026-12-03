@@ -1,4 +1,5 @@
 import { readFile, writeFile } from "node:fs/promises";
+import { PROFILE } from "./profile.mjs";
 import { validateTelemetrySamples } from "./telemetry.mjs";
 
 export const GENERATOR_LIMITS = Object.freeze({
@@ -25,20 +26,70 @@ function readK6Points(lines) {
     if (record.type !== "Point" || !record.metric || !record.data) continue;
     const time = Date.parse(record.data.time);
     const value = Number(record.data.value);
-    if (!Number.isFinite(time) || !Number.isFinite(value)) continue;
+    if (!Number.isFinite(time) || !Number.isFinite(value)) throw new TypeError("k6 point has an invalid timestamp or value");
     points.push({ metric: record.metric, timestamp_ms: time, value, tags: record.data.tags || {} });
   }
   return points;
 }
 
-export function analyzeRun({ k6Points, telemetrySamples, startMs, endMs }) {
+function sumMetric(points, name) {
+  return points.filter((point) => point.metric === name).reduce((sum, point) => sum + point.value, 0);
+}
+
+function validateTimestampedPlateau(points, startMs, endMs) {
+  const plateau = points.filter((point) => point.tags?.phase === "plateau");
+  if (plateau.some((point) => !Number.isFinite(point.timestamp_ms))) return { valid: false, reason: "timestamped plateau samples are missing" };
+  if (plateau.some((point) => point.timestamp_ms < startMs || point.timestamp_ms >= endMs)) throw new TypeError("k6 sample is outside plateau window");
+  return { valid: true };
+}
+
+function validateAcceptanceEvidence({ plateau, startMs, endMs, serverEvidence, cohortEvidence }) {
+  const reasons = [];
+  if (endMs - startMs !== 600000) reasons.push("exact 600-second window required");
+  const responsePoints = plateau.filter((point) => point.metric === "perf736_all_responses");
+  const requestIds = responsePoints.map((point) => point.tags?.request_id);
+  if (!requestIds.length || requestIds.some((id) => typeof id !== "string" || !id) || new Set(requestIds).size !== requestIds.length) {
+    reasons.push("request-linked k6 correlation IDs are missing or non-unique");
+  }
+  if (!serverEvidence || serverEvidence.schema !== "perf736.server-timing.v1") {
+    reasons.push("server-linked timing evidence is missing");
+  } else {
+    const rows = serverEvidence.samples;
+    const validWindow = serverEvidence.start_ms === startMs && serverEvidence.end_ms === endMs;
+    const validRows = Array.isArray(rows) && rows.length > 0 && rows.every((row) =>
+      typeof row.request_id === "string" && row.request_id && Number.isFinite(row.timestamp_ms) &&
+      row.timestamp_ms >= startMs && row.timestamp_ms < endMs && Number.isFinite(row.duration_ms) &&
+      ["read", "submit", "write"].includes(row.operation));
+    const rowIds = validRows ? rows.map((row) => row.request_id) : [];
+    const linked = requestIds.length > 0 && rowIds.length === requestIds.length &&
+      new Set(rowIds).size === rowIds.length && requestIds.every((id) => rowIds.includes(id));
+    if (!validWindow || !validRows || !linked) reasons.push("server timing evidence is not exact-window and request-linked");
+  }
+  if (!cohortEvidence || cohortEvidence.schema !== "perf736.role-cohort.v1") {
+    reasons.push("per-second role cohort evidence is missing");
+  } else {
+    const rows = cohortEvidence.samples;
+    const valid = cohortEvidence.start_ms === startMs && cohortEvidence.end_ms === endMs && Array.isArray(rows) &&
+      rows.length === 600 && rows.every((row, index) => row.timestamp_ms === startMs + index * 1000 &&
+        row.CLIENT === PROFILE.roles.CLIENT && row.WORKER === PROFILE.roles.WORKER && row.ADMIN === PROFILE.roles.ADMIN);
+    if (!valid) reasons.push("per-second role cohort evidence does not cover the exact approved cohort/window");
+  }
+  return reasons;
+}
+
+export function analyzeRun({ k6Points, telemetrySamples, startMs, endMs, serverEvidence = null, cohortEvidence = null }) {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) throw new TypeError("valid plateau window is required");
   validateTelemetrySamples(telemetrySamples, { startMs, endMs, expectedStepMs: 1000 });
+  const timestampValidation = validateTimestampedPlateau(k6Points, startMs, endMs);
   const plateau = k6Points.filter((point) => point.tags?.phase === "plateau");
   const readSamples = plateau.filter((point) => point.metric === "perf736_read_latency_ms").map((point) => point.value);
   const submitSamples = plateau.filter((point) => point.metric === "perf736_submit_latency_ms").map((point) => point.value);
-  const responses = plateau.filter((point) => point.metric === "perf736_all_responses").length;
-  const errors5xx = plateau.filter((point) => point.metric === "perf736_unexpected_5xx" && point.value > 0).length;
-  const dropped = plateau.filter((point) => point.metric === "perf736_dropped_actions" && point.value > 0).length;
+  const responses = sumMetric(plateau, "perf736_all_responses");
+  const errors5xx = sumMetric(plateau, "perf736_unexpected_5xx");
+  const errors4xx = sumMetric(plateau, "perf736_unexpected_4xx");
+  const transportFailures = sumMetric(plateau, "perf736_transport_failures");
+  const failedChecks = sumMetric(plateau, "perf736_failed_checks");
+  if (readSamples.length + submitSamples.length > responses) throw new TypeError("inconsistent request counts: read and submit samples exceed all responses");
   const loadCpu = telemetrySamples.filter((sample) => sample.metric === "load_host_cpu_percent").map((sample) => sample.value);
   const loadRss = telemetrySamples.filter((sample) => sample.metric === "load_host_rss_bytes").map((sample) => sample.value);
   const readP95 = nearestRank95(readSamples);
@@ -52,13 +103,17 @@ export function analyzeRun({ k6Points, telemetrySamples, startMs, endMs }) {
     submit_sample_count: submitSamples.length >= GENERATOR_LIMITS.minimum_accepted_submits,
     submit_p95: submitP95 !== null && submitP95 <= GENERATOR_LIMITS.submit_p95_ms,
     unexpected_5xx: errorFraction !== null && errorFraction < GENERATOR_LIMITS.maximum_unexpected_5xx_fraction,
-    no_dropped_actions: dropped === 0,
     generator_cpu_headroom: cpuP95 !== null && cpuP95 <= GENERATOR_LIMITS.cpu_p95_percent,
     generator_memory_headroom: memoryPeak !== null && memoryPeak <= GENERATOR_LIMITS.memory_peak_bytes,
   };
+  const blockingReasons = validateAcceptanceEvidence({ plateau, startMs, endMs, serverEvidence, cohortEvidence });
+  if (!timestampValidation.valid) blockingReasons.push(timestampValidation.reason);
+  const completeEvidence = blockingReasons.length === 0;
   return Object.freeze({
     schema: "perf736.run-analysis.v1",
-    verdict: Object.values(criteria).every(Boolean) ? "PASS" : "FAIL",
+    verdict: !completeEvidence ? "BLOCKED" : Object.values(criteria).every(Boolean) ? "PASS" : "FAIL",
+    analysis_scope: "client metrics are diagnostic; PERF-736 acceptance requires exact-window server-linked timings and per-second role cohort evidence",
+    blocking_reasons: Object.freeze(blockingReasons),
     plateau: Object.freeze({ start_ms: startMs, end_ms: endMs, duration_seconds: (endMs - startMs) / 1000 }),
     observations: Object.freeze({
       successful_read_samples: readSamples.length,
@@ -69,7 +124,9 @@ export function analyzeRun({ k6Points, telemetrySamples, startMs, endMs }) {
       throughput_responses_per_second: responses / ((endMs - startMs) / 1000),
       unexpected_5xx_count: errors5xx,
       unexpected_5xx_fraction: errorFraction,
-      dropped_actions: dropped,
+      unexpected_4xx_count: errors4xx,
+      transport_failure_count: transportFailures,
+      failed_check_count: failedChecks,
       load_host_cpu_p95_percent: cpuP95,
       load_host_rss_peak_bytes: memoryPeak,
     }),
@@ -96,5 +153,6 @@ if (process.argv[1]?.endsWith("analyze-run.mjs")) {
   const analysis = analyzeRun({ k6Points: readK6Points(raw.split(/\r?\n/)), telemetrySamples: telemetry.split(/\r?\n/).filter(Boolean).map(JSON.parse), startMs, endMs });
   await writeFile(outputPath, `${JSON.stringify(analysis, null, 2)}\n`, { flag: "wx", mode: 0o600 });
   process.stdout.write(`${JSON.stringify({ schema: analysis.schema, verdict: analysis.verdict, observations: analysis.observations, output: outputPath })}\n`);
-  if (analysis.verdict !== "PASS") process.exitCode = 1;
+  if (analysis.verdict === "FAIL") process.exitCode = 1;
+  else if (analysis.verdict === "BLOCKED") process.exitCode = 2;
 }
