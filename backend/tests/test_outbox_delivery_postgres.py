@@ -11,10 +11,11 @@ import asyncio
 import json
 import secrets
 import threading
+import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -25,6 +26,7 @@ from gpu_marketplace.manager.outbox_executor import OutboxExecutorAdapter
 from gpu_marketplace.repositories.outbox_delivery import (
     Acknowledged,
     ClaimCommitUnknown,
+    ClaimIdentityMismatch,
     CommitOutcomeUnknown,
     Exhausted,
     FencedClaim,
@@ -194,7 +196,9 @@ def _execution(owner: Engine, seeded: Seeded) -> dict[str, Any]:
     }
     parameters = {"job": seeded.job_id, "listing": seeded.listing_id, "attempt": seeded.attempt_id}
     with owner.connect() as connection:
-        return {name: connection.execute(text(sql), parameters).all() for name, sql in queries.items()}
+        return {
+            name: connection.execute(text(sql), parameters).all() for name, sql in queries.items()
+        }
 
 
 def _claim(sessions: Any, at: datetime, **options: Any) -> FencedClaim:
@@ -261,7 +265,9 @@ def test_a_due_pending_row_is_claimed_with_a_fenced_lease(
     assert _execution(owner_engine, seeded) == execution
 
 
-def test_the_due_instant_is_inclusive(owner_engine: Engine, sessions: sessionmaker[Session]) -> None:
+def test_the_due_instant_is_inclusive(
+    owner_engine: Engine, sessions: sessionmaker[Session]
+) -> None:
     seeded = _seed(owner_engine, next_retry=T10)
     before = _row(owner_engine, seeded.event_id)
 
@@ -302,7 +308,9 @@ def test_acked_and_exhausted_rows_are_never_claimed_or_changed(
     assert _row(owner_engine, seeded.event_id) == before
 
 
-def test_rows_are_claimed_in_due_order(owner_engine: Engine, sessions: sessionmaker[Session]) -> None:
+def test_rows_are_claimed_in_due_order(
+    owner_engine: Engine, sessions: sessionmaker[Session]
+) -> None:
     later = _seed(owner_engine, next_retry=STARTED_AT + timedelta(seconds=5))
     earlier = _seed(owner_engine, next_retry=STARTED_AT + timedelta(seconds=1))
 
@@ -382,7 +390,12 @@ def test_work_that_may_no_longer_be_dispatched_is_exhausted_not_sent(
     owner_engine: Engine, sessions: sessionmaker[Session], state: str, job_status: str, at: datetime
 ) -> None:
     lease = (
-        {"state": "CLAIMED", "lease_owner": "manager-z", "lease_until": STARTED_AT, "lease_version": 4}
+        {
+            "state": "CLAIMED",
+            "lease_owner": "manager-z",
+            "lease_until": STARTED_AT,
+            "lease_version": 4,
+        }
         if state == "CLAIMED"
         else {}
     )
@@ -412,13 +425,17 @@ def test_the_last_instant_before_the_hard_deadline_is_still_dispatched(
 def test_suppressed_rows_are_bounded_by_the_scan_limit(
     owner_engine: Engine, sessions: sessionmaker[Session]
 ) -> None:
-    dead = [_seed(owner_engine, job_status="COMPLETED", next_retry=STARTED_AT + timedelta(seconds=n))
-            for n in range(2)]
+    dead = [
+        _seed(owner_engine, job_status="COMPLETED", next_retry=STARTED_AT + timedelta(seconds=n))
+        for n in range(2)
+    ]
     live = _seed(owner_engine, next_retry=STARTED_AT + timedelta(seconds=5))
 
     assert _delivery(sessions, T10, scan_limit=1).claim_one() is None
     assert [_row(owner_engine, item.event_id)["state"] for item in (*dead, live)] == [
-        "EXHAUSTED", "PENDING", "PENDING",
+        "EXHAUSTED",
+        "PENDING",
+        "PENDING",
     ]
 
     claim = _claim(sessions, T10, scan_limit=2)
@@ -463,7 +480,11 @@ def test_an_expired_lease_nobody_took_over_can_still_ack(
     assert _updated(late) == "ACKED"
 
 
-_DECISIONS: list[SettlementDecision] = [Acknowledged(), RetryAfter(timedelta(seconds=2)), Exhausted()]
+_DECISIONS: list[SettlementDecision] = [
+    Acknowledged(),
+    RetryAfter(timedelta(seconds=2)),
+    Exhausted(),
+]
 
 
 @pytest.mark.parametrize("decision", _DECISIONS, ids=["ack", "retry", "exhausted"])
@@ -559,7 +580,9 @@ def test_a_retry_for_a_job_that_became_terminal_is_exhausted(
     claim = _claim(sessions, T10)
     with owner_engine.begin() as connection:
         connection.execute(
-            text("UPDATE jobs SET status = 'COMPLETED', terminal_at = clock_timestamp() WHERE id = :id"),
+            text(
+                "UPDATE jobs SET status = 'COMPLETED', terminal_at = clock_timestamp() WHERE id = :id"
+            ),
             {"id": seeded.job_id},
         )
 
@@ -593,7 +616,8 @@ def test_a_paused_listing_retries_the_running_attempt_without_a_new_reservation(
     first = _claim(sessions, T10)
     with owner_engine.begin() as connection:
         connection.execute(
-            text("UPDATE gpu_listings SET status = 'PAUSED' WHERE id = :id"), {"id": seeded.listing_id}
+            text("UPDATE gpu_listings SET status = 'PAUSED' WHERE id = :id"),
+            {"id": seeded.listing_id},
         )
     execution = _execution(owner_engine, seeded)
     delivery = _delivery(sessions, T11)
@@ -605,7 +629,9 @@ def test_a_paused_listing_retries_the_running_attempt_without_a_new_reservation(
     assert retried.payload_json == first.payload_json
     assert _execution(owner_engine, seeded) == execution
     assert execution["listing"][0].status == "PAUSED"
-    assert len(execution["attempts"]) == len(execution["allocations"]) == len(execution["events"]) == 1
+    assert (
+        len(execution["attempts"]) == len(execution["allocations"]) == len(execution["events"]) == 1
+    )
 
 
 def test_a_late_ack_after_the_deadline_records_delivery_and_nothing_else(
@@ -642,6 +668,57 @@ def test_every_resend_reproduces_the_same_ten_key_request_bytes(
     assert {(c.event_id, c.attempt_id, c.payload()["attempt_id"]) for c in claims} == {
         (first.event_id, first.attempt_id, str(first.attempt_id))
     }
+
+
+@pytest.mark.parametrize(
+    "decision",
+    [Acknowledged(), RetryAfter(timedelta(seconds=2)), Exhausted()],
+    ids=["ack", "retry", "exhausted"],
+)
+def test_a_claim_naming_another_attempt_writes_nothing_and_yields_no_outcome(
+    owner_engine: Engine, sessions: sessionmaker[Session], decision: SettlementDecision
+) -> None:
+    seeded = _seed(owner_engine)
+    claim = _claim(sessions, T10)
+    forged = replace(claim, attempt_id=uuid.uuid4())
+    before = _row(owner_engine, seeded.event_id)
+    delivery = _delivery(sessions, T11)
+    consumed: list[Any] = []
+    operation = settlement_operation(
+        delivery, decide=lambda _claim, _status: decision, consume=consumed.append
+    )
+
+    with pytest.raises(ClaimIdentityMismatch) as caught:
+        operation(forged, 202)
+
+    assert (caught.value.event_id, caught.value.claimed_attempt_id) == (
+        claim.event_id,
+        forged.attempt_id,
+    )
+    assert caught.value.held_attempt_id == claim.attempt_id
+    assert consumed == []
+    assert _row(owner_engine, seeded.event_id) == before
+    assert isinstance(delivery.settle(claim, decision), FencedUpdated)
+
+
+def test_the_test_clock_travels_as_a_bound_parameter(
+    owner_engine: Engine, sessions: sessionmaker[Session]
+) -> None:
+    _seed(owner_engine)
+    statements: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        statements.append(statement)
+
+    event.listen(sessions.kw["bind"], "before_cursor_execute", record)
+    try:
+        claim = _claim(sessions, T10)
+        assert _updated(_delivery(sessions, T11).settle(claim, Acknowledged())) == "ACKED"
+    finally:
+        event.remove(sessions.kw["bind"], "before_cursor_execute", record)
+
+    assert any("execution_outbox" in statement for statement in statements)
+    assert not [s for s in statements if str(T10.year) in s or "clock_timestamp" in s]
 
 
 # -- races, clocks, locks and roles ------------------------------------------------------
@@ -702,7 +779,7 @@ def test_the_settlement_time_is_read_after_the_row_lock(
     owner_engine: Engine, sessions: sessionmaker[Session]
 ) -> None:
     with owner_engine.connect() as connection:
-        now = connection.execute(text("SELECT clock_timestamp()")).scalar_one().astimezone(timezone.utc)
+        now = connection.execute(text("SELECT clock_timestamp()")).scalar_one().astimezone(UTC)
     live = {
         "started": now,
         "finish": now + timedelta(seconds=600),

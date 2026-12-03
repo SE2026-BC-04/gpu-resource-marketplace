@@ -122,6 +122,21 @@ class ClaimCleanupFault(Exception):
         self.uow_cleanup = cleanup
 
 
+class ClaimIdentityMismatch(Exception):
+    """The claim names an attempt that its Outbox row does not carry.
+
+    Raised before any write and instead of an outcome, so nothing is attributed to either attempt.
+    """
+
+    def __init__(
+        self, *, event_id: uuid.UUID, claimed_attempt_id: uuid.UUID, held_attempt_id: uuid.UUID
+    ) -> None:
+        super().__init__("outbox claim does not match the attempt of its row")
+        self.event_id = event_id
+        self.claimed_attempt_id = claimed_attempt_id
+        self.held_attempt_id = held_attempt_id
+
+
 @dataclass(frozen=True, slots=True)
 class FixedTestClock:
     """T-D1: a fixed, timezone-aware instant that stands in for the database clock in tests."""
@@ -266,11 +281,8 @@ class OutboxDelivery:
             raise ValueError("scan_limit must be a positive integer")
         if test_clock is not None and type(test_clock) is not FixedTestClock:
             raise ValueError("test_clock must be a FixedTestClock")
-        clock_sql = (
-            "clock_timestamp()"
-            if test_clock is None
-            else f"'{test_clock.instant.isoformat()}'::timestamptz"
-        )
+        clock_sql = "clock_timestamp()" if test_clock is None else "CAST(:test_now AS timestamptz)"
+        clock_values = {} if test_clock is None else {"test_now": test_clock.instant}
         self._unit = unit_of_work
         self._owner = owner
         self._lease = lease
@@ -280,14 +292,14 @@ class OutboxDelivery:
             f"WHERE (state = 'PENDING' AND next_retry_at <= (SELECT {clock_sql})) "
             f"OR (state = 'CLAIMED' AND lease_until <= (SELECT {clock_sql})) "
             "ORDER BY next_retry_at, event_id LIMIT 1 FOR UPDATE SKIP LOCKED"
-        )
+        ).bindparams(**clock_values)
         # Run after the Outbox row is locked, so the instant and the Job state are current.
         # The Job and the attempt are read, never locked.
         self._dispatch_facts = text(
             f"SELECT {clock_sql} AS now, j.status AS job_status, a.hard_deadline_at "
             "FROM execution_attempts AS a JOIN jobs AS j ON j.id = a.job_id "
             "WHERE a.attempt_id = :attempt_id"
-        )
+        ).bindparams(**clock_values)
 
     def claim_one(self) -> FencedClaim | None:
         """Lease the next dispatchable row and return it once the lease is committed.
@@ -312,7 +324,10 @@ class OutboxDelivery:
         return replace(result.value, cleanup=result.cleanup)
 
     def settle(self, claim: FencedClaim, decision: SettlementDecision) -> SettlementResult:
-        """Record ``decision`` for ``claim`` if it still holds the row. Never retried here."""
+        """Record ``decision`` for ``claim`` if it still holds the row. Never retried here.
+
+        Raises :class:`ClaimIdentityMismatch` when the held row carries another attempt.
+        """
         if not isinstance(decision, SettlementDecision):
             raise TypeError("decision must be Acknowledged, RetryAfter or Exhausted")
         request = SettlementRequest(
@@ -324,6 +339,12 @@ class OutboxDelivery:
             held = tx.execute(_LOCK_FENCED, fence).one_or_none()
             if held is None:
                 return Abandon(None)
+            if held.attempt_id != claim.attempt_id:
+                raise ClaimIdentityMismatch(
+                    event_id=claim.event_id,
+                    claimed_attempt_id=claim.attempt_id,
+                    held_attempt_id=held.attempt_id,
+                )
             facts = tx.execute(self._dispatch_facts, {"attempt_id": held.attempt_id}).one()
             parameters: dict[str, Any] = {**fence, "now": facts.now}
             statement = _ACK if isinstance(decision, Acknowledged) else _EXHAUST

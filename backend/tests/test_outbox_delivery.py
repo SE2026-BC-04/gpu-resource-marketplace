@@ -30,8 +30,8 @@ from gpu_marketplace.repositories.outbox_delivery import (
 )
 from gpu_marketplace.repositories.unit_of_work import (
     Cleanup,
-    Committed,
     CommitRolledBack,
+    Committed,
     CommitUnknown,
     DependencyUnavailable,
 )
@@ -62,7 +62,11 @@ class _Unit:
 
 
 def _delivery(unit: Any, **overrides: Any) -> OutboxDelivery:
-    options: dict[str, Any] = {"owner": "manager-a", "lease": timedelta(seconds=30), "scan_limit": 3}
+    options: dict[str, Any] = {
+        "owner": "manager-a",
+        "lease": timedelta(seconds=30),
+        "scan_limit": 3,
+    }
     options.update(overrides)
     return OutboxDelivery(unit, **options)
 
