@@ -30,7 +30,9 @@ reconciliation read and is called only when that read is about to run, after the
 was published, so an owner never holds a capability that nothing will report to. The two are
 given together or not at all: a managed write must not be followed by an unmanaged read. If no
 second sink is issued, nothing is read and the COMMIT stays unknown. The unit of work alone
-builds and publishes both reports; they never change an outcome. Only the port's two exceptions cross the boundary, raised outside the
+builds and publishes both reports; they never change an outcome.
+
+Only the port's two exceptions cross the boundary, raised outside the
 handler so that no driver error, statement or envelope stays attached to them. Log records
 are fixed codes.
 """
