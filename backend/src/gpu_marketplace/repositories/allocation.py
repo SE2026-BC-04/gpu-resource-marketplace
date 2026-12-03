@@ -184,7 +184,8 @@ class PostgresAllocationTransaction:
         except TransactionOwnershipLost as error:
             if isinstance(error.intended, Allocated):
                 return CommitOutcomeUnknown(
-                    listing_id, error.intended.job_id, attempt_id, event_id
+                    listing_id, error.intended.job_id,
+                    error.intended.attempt_id, error.intended.event_id,
                 )
             raise
 
@@ -194,7 +195,9 @@ class PostgresAllocationTransaction:
             return result.value
         intended = result.value if isinstance(result, Committed) else result.intended
         if isinstance(intended, Allocated) and isinstance(result, (Committed, CommitUnknown)):
-            return CommitOutcomeUnknown(listing_id, intended.job_id, attempt_id, event_id)
+            return CommitOutcomeUnknown(
+                listing_id, intended.job_id, intended.attempt_id, intended.event_id
+            )
         if isinstance(result, CommitRolledBack) or isinstance(result, CommitUnknown):
             raise DependencyUnavailable(sqlstate=result.sqlstate)
         raise DependencyUnavailable()
