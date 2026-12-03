@@ -88,6 +88,12 @@ If `consume` raises, the exception carries `outbox_outcome` and nothing is settl
 consumer owner's duty. Mapping a transport observation to a decision, the `2, 4, 8, 16, 30` delays, the 30-second
 `401` / `403` rate and the production values of owner, lease, `scan_limit` and UoW timeouts are not decided here.
 
+`DEC-P2B-OUTBOX-CLOSEOUT-03` (TV1, comment 7368841062) closed the review items of `6f161a9` with a conditional
+landing for the unwired adapter, asked for a trial merge and CI on the latest `main` with no overlapping source
+change, and preferred completing report forwarding in this pull request if small and testable (section 5.1).
+`main@6077fba` changed only `unit_of_work.py` and its three report test files since `c619114`; none of them is a file
+of this task.
+
 ### 5.1 Cleanup report sink (OB-R03, after #123)
 
 `claim_one(report)` and `settle(..., report=)` hand the sink to `PostgresUnitOfWork.write` and never call it.
@@ -177,7 +183,7 @@ unknown-COMMIT part only).
 
 | Item | State |
 |---|---|
-| CI on the report-sink changes | NOT_RUN: uncommitted local work when this note was written |
+| CI on the report-sink changes | NOT_RUN when this note was written; the pull request checks are the record |
 | Local full suite after the second review and report-sink changes | NOT_RUN |
 | `OutboxExecutorAdapter` use of `submit_db` (TV1 file) | NOT_RUN, not changed |
 | TV1's pre-send deadline check (OB-R02), production `canonical_dispatch_body`, executor / composition wiring | NOT_RUN |
