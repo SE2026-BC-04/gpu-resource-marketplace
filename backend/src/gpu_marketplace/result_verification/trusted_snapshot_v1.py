@@ -194,8 +194,9 @@ class KeyFactsV1:
 class RejectionAssessmentV1:
     """A definitive rejection as the actual verifier answered it, for the write boundary.
 
-    Issued only by ``assess_rejection_v1`` from a trusted snapshot. The identities are the
-    snapshot's, never the payload's; ``envelope_raw`` is the exact assessed bytes, so a locked row
+    The write boundary must obtain this value internally from ``assess_rejection_v1``.
+    Construction and field checks do not prove provenance or code/key consistency.
+    Identities and received_at come from the trusted snapshot, never the payload; ``envelope_raw`` is the exact assessed bytes, so a locked row
     can be compared byte for byte, and it never appears in ``repr``.
     """
 
@@ -208,6 +209,7 @@ class RejectionAssessmentV1:
     worker_id: UUID
     listing_id: UUID
     signed_key_id: UUID
+    received_at: datetime
     key: KeyFactsV1
     code: RejectionCodeV1
 
@@ -220,6 +222,9 @@ class RejectionAssessmentV1:
             raise ValueError("envelope_sha256 must be exactly 32 bytes")
         if hashlib.sha256(self.envelope_raw).digest() != self.envelope_sha256:
             raise ValueError("envelope_sha256 is not the hash of envelope_raw")
+        _require_type(self.received_at, datetime, "received_at")
+        if self.received_at.utcoffset() is None:
+            raise ValueError("received_at must be timezone-aware")
         _require_type(self.key, KeyFactsV1, "key")
         if type(self.code) is not RejectionCodeV1:
             raise TypeError("code must be a RejectionCodeV1")
@@ -351,6 +356,7 @@ def assess_rejection_v1(
         worker_id=context.worker_id,
         listing_id=context.listing_id,
         signed_key_id=signed_key_id,
+        received_at=inbox.received_at,
         key=facts,
         code=result.rejection_code,
     )
