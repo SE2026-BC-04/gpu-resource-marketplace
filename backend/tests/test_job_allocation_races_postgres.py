@@ -15,13 +15,18 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from gpu_marketplace.jobs.cancel import JobCancelService
-from gpu_marketplace.jobs.errors import JobNotCancellable
+from gpu_marketplace.jobs.errors import (
+    IdempotencyKeyReused, JobNotCancellable, ListingPaused,
+)
+from gpu_marketplace.jobs.models import SubmitJobRequest
+from gpu_marketplace.jobs.submit import JobSubmitService
 from gpu_marketplace.manager.allocation_ports import Allocated, CommitOutcomeUnknown, Noop, SignerReadiness
 from gpu_marketplace.repositories.allocation import PostgresAllocationTransaction
 from gpu_marketplace.repositories.allocation_reconciliation import (
     AllocationCommitted, PostgresAllocationReconciliation,
 )
 from gpu_marketplace.repositories.jobs import PostgresJobCancelUnitOfWork, PostgresJobLocatorReader
+from gpu_marketplace.repositories.job_submit import PostgresJobSubmissionStore
 from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
 
 from phase2_pg_support import Phase1Seed, seed_phase1
@@ -384,3 +389,92 @@ def test_lost_commit_ack_reconciles_exact_four_ids_without_retry(
         _snapshot(r2_database, seed, (head_id,)),
         head_id=head_id, head_status="RUNNING", requested_gpu_count=1,
     )
+
+
+def test_submit_replay_after_pause_keeps_one_job_and_no_allocation_graph(
+    r2_database: Engine, native_engines: dict[str, Engine]
+) -> None:
+    """P2D-RACE-08: retained key replays before the PAUSED admission guard."""
+    with r2_database.begin() as owner:
+        client_id = add_user(owner, "CLIENT")
+        _, worker_id = add_worker(owner)
+        listing_id = add_listing(owner, worker_id)
+    api = native_engines["gpm_api_app"]
+    service = JobSubmitService(store=PostgresJobSubmissionStore(sessionmaker(api)))
+    principal = ClientPrincipal(UUID(client_id))
+    request = SubmitJobRequest(
+        listing_id=UUID(listing_id), gpu_count=1, duration_seconds=60
+    )
+    first = service.submit(
+        principal=principal, idempotency_key="p2d22-retained-key",
+        request=request, correlation_id=uuid4(),
+    )
+    assert first.replayed is False
+
+    with api.begin() as api_writer:
+        assert tuple(api_writer.execute(text("SELECT current_user, session_user")).one()) == (
+            "gpm_api_app", "gpm_api_app"
+        )
+        api_writer.execute(
+            text("UPDATE gpu_listings SET status = 'PAUSED' WHERE id = :id"),
+            {"id": listing_id},
+        )
+    replay = service.submit(
+        principal=principal, idempotency_key="p2d22-retained-key",
+        request=request, correlation_id=uuid4(),
+    )
+    assert replay.replayed is True and replay.job.id == first.job.id
+    with pytest.raises(ListingPaused):
+        service.submit(
+            principal=principal, idempotency_key="p2d22-new-key",
+            request=request, correlation_id=uuid4(),
+        )
+    with pytest.raises(IdempotencyKeyReused):
+        service.submit(
+            principal=principal, idempotency_key="p2d22-retained-key",
+            request=SubmitJobRequest(
+                listing_id=UUID(listing_id), gpu_count=2, duration_seconds=60
+            ),
+            correlation_id=uuid4(),
+        )
+
+    with r2_database.connect() as observer:
+        assert observer.execute(text("SELECT count(*) FROM jobs")).scalar_one() == 1
+        assert observer.execute(text("SELECT count(*) FROM simulation_references")).scalar_one() == 1
+        for table in ("allocations", "execution_attempts", "execution_outbox"):
+            assert observer.execute(text(f"SELECT count(*) FROM {table}")).scalar_one() == 0
+
+
+@pytest.mark.parametrize("first_writer", ["pause", "cancel"])
+def test_cancel_remains_legal_when_listing_is_paused(
+    r2_database: Engine, native_engines: dict[str, Engine], first_writer: str,
+) -> None:
+    """P2D-TX-09: two committed orders preserve QUEUED cancellation."""
+    with r2_database.begin() as owner:
+        seed = seed_phase1(owner, status="QUEUED")
+    head_id = UUID(seed.job_id)
+    api = native_engines["gpm_api_app"]
+    cancel = _cancel_service(api)
+
+    def pause() -> None:
+        with api.begin() as api_writer:
+            api_writer.execute(
+                text("UPDATE gpu_listings SET status = 'PAUSED' WHERE id = :id"),
+                {"id": seed.listing_id},
+            )
+
+    if first_writer == "pause":
+        pause()
+    result = cancel.cancel(principal=ClientPrincipal(UUID(seed.client_id)), job_id=head_id)
+    assert result.status.value == "CANCELLED"
+    if first_writer == "cancel":
+        pause()
+    assert_head_race_snapshot(
+        _snapshot(r2_database, seed, (head_id,)),
+        head_id=head_id, head_status="CANCELLED", requested_gpu_count=1,
+    )
+    with r2_database.connect() as observer:
+        assert observer.execute(
+            text("SELECT status FROM gpu_listings WHERE id = :id"),
+            {"id": seed.listing_id},
+        ).scalar_one() == "PAUSED"
