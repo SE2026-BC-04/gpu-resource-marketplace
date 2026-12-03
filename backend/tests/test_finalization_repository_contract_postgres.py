@@ -7,7 +7,7 @@ scoring policy and the limits are test fixtures (see the support module).
 are strict expected failures on ``RejectionProvenanceBlocked``. An xfail there means BLOCKED, never PASS.
 
 Not here: ``deadline_fallback`` and ``reconcile_settlement`` (TV2-P2B-15), discovery and trusted reads
-(TV2-P2B-13), ingress (TV2-P2B-12), post-terminal housekeeping.
+(TV2-P2B-13), ingress (TV2-P2B-12). Terminal graphs and housekeeping have their own modules.
 """
 
 from __future__ import annotations
