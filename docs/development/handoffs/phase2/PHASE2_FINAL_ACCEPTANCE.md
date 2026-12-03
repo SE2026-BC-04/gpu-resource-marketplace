@@ -8,6 +8,10 @@
 
 **Disposition:** Phase 2 acceptance is **not complete**. Gate A, Gate B, native integration, and activation remain on HOLD.
 
+### Official D01–D05 closeout
+
+TV1 accepted D01–D05=A in [PR #143 comment #7372707971](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/143#issuecomment-7372707971), recorded against `PHASE2_REMAINING_DECISIONS.md` at `d51ec16686d1286bff2dc4ff5496334dcb8170ae` after checking main `3235775ffd314bac066f9f484d2e90b3fd0396b3`. This accepts the scoped designs and authorizes the specified test-first implementation work. It does not establish implementation or acceptance evidence, approve production parameters, close Gate A/B, authorize production wiring, or activate runtime. Preserve all existing PENDING_PARAMS and activation HOLDs.
+
 This document consolidates the accepted Phase 2 architecture/handoffs, current mainline history, exact PR evidence, and the latest TV1 decisions. It does not re-review accepted implementation source. A merged PR is recorded as provenance, never as proof that its requirement passed.
 
 ## Evidence rules and current baseline
@@ -57,7 +61,7 @@ All TV1-T01–T16 are the Phase 2A runtime acceptance oracle. Component tests ab
 | TV1-T05 Pause/Cancel/Resize races | Both commit orders with persisted Job/Allocation/Listing invariants | Existing policy/race fixtures are support only; required integrated run NOT_RUN — BLOCKED | TX-ALLOCATE #132 and resize path/DB UoW; TV4/TV2. |
 | TV1-T06 unknown allocation COMMIT | Kill around TX-ALLOCATE commit and prove reconciliation without duplicate reservation | #131 reconciliation adapter is merged and has isolated native cases; full allocate/reconcile run NOT_RUN — BLOCKED | #132 composition with #131 and TV2 UoW; TV4/TV2/TV1. |
 | TV1-T07 Outbox delivery races | Two dispatchers, lease takeover/stale ACK, lost 202, stable Event/Attempt | #126 Outbox adapter is merged with isolated tests; required runtime race NOT_RUN — BLOCKED | #111 dispatch composition and TV5 callback path; TV1/TV2/TV5. |
-| TV1-T08 PAUSED same-attempt repair | Lost receipt and redispatch without new Allocation/Attempt | NOT_RUN — BLOCKED | D-19 repair contract remains unapproved; TV1/TV2/TV5 must resolve before implementation/acceptance. |
+| TV1-T08 PAUSED same-attempt repair | Lost receipt and redispatch without new Allocation/Attempt | NOT_RUN — BLOCKED | D-19 port is accepted under D01; TV2 port/schema/guard/native `P2B-DRT-30..36`, TV4 `D-IF-05`, and TV5 compatibility evidence remain outstanding before acceptance. |
 | TV1-T09 callback ingress | Duplicate/collision, committed received_at, HTTP 202/409 against native DB | Parser/auth and test-double coverage exist; mounted native-provider acceptance NOT_RUN — BLOCKED | #130 ingress provider and route composition are open; TV2/TV3/TV1. |
 | TV1-T10 cold Simulator restart | Option B stable logical identity with distinct receipt IDs and single durable result | D-16 Option B is an accepted design decision; cold-restart integrated acceptance NOT_RUN — BLOCKED | #73 Stage A remains Draft/HOLD; finalization/ingress composition still open. TV5/TV2/TV1. |
 | TV1-T11 candidate batching/restart | Invalid first candidate, later valid candidate, bounded batches and restart after deadline | #65 coordinator unit regressions pass; native provider/fallback cycle NOT_RUN — BLOCKED | #128/#136/#137 and Gate A/B; TV2/TV3/TV5/TV1. |
@@ -163,12 +167,14 @@ All TV1-T01–T16 are the Phase 2A runtime acceptance oracle. Component tests ab
 6. **GA-6 durable rejection — TV2/TV3/TV1.** Pure issuance passed; durable rejection remains on hold until the exact assessment is operation-bound and all key registry writers serialize on the accepted key_id lock protocol, with native role and no-write evidence.
 7. **Gate B implementation/recovery — TV2/TV1.** Design is accepted and steps 1–3 have scoped test-first code authorization; GBA-1..10 have not run and no durable fence/recovery is accepted.
 8. **Simulator callback/runtime release — TV5/TV3/TV2.** #73 remains Draft/HOLD; real callback delivery, key custody/rotation, cold restart and five-service behavior remain unaccepted.
-9. **D-19 repair — TV1/TV2/TV5.** Same-attempt PAUSED redispatch after lost receipt still has no approved repair contract; TV1-T08 cannot pass until resolved.
+9. **D-19 repair implementation/evidence — TV2/TV4/TV5.** The `B-IF-06R` contract is accepted under D01; port/schema/guard/native `P2B-DRT-30..36`, `D-IF-05` compatibility, and same-attempt/callback evidence remain outstanding. TV1-T08 stays BLOCKED until those checks pass.
 10. **Measured operational bounds — TV1 with affected owners.** Runtime budgets, retry/escalation, candidate/deadline/pool reservations, ingress size/depth, cache and Gate B audit limits remain PENDING_PARAMS where the handoffs say so.
 
 ### Decisions already settled — do not request again
 
 - **D-16 / P2E-CACHE-GAP-01:** Option B was selected; it does not promise historical conflict detection after a cold Simulator restart. The decision is closed; tests/runtime still remain.
+- **D-19 / DEC-P2-D19-PORT-01:** D01 accepted `B-IF-06R` as the concrete ADR-005 repair port, with same Attempt/Event/payload/deadlines, separate fencing, ordered locks and no send on unknown claim COMMIT. Implementation, tests and production activation are still separate gates.
+- **D02–D05:** TV1 accepted the G1 endpoint update, dedicated least-privilege provisioning identity, fail-closed key-incident MVP, and no Manager audit INSERT for MVP in comment #7372707971. Their implementation/evidence and production authorization remain scoped as recorded in the companion closeout.
 - **DEC-P2B-BATCH-CLOSEOUT-02:** accepted shared contracts, bounded housekeeping, lock order, result types, canonical PendingCursor dependency and landing order are recorded at [#113](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/113#issuecomment-7367742382).
 - **Gate A scoped direction:** verified path and locked-evidence contract are accepted; this did not close Gate A or authorize durable rejection.
 - **GA-6 direction:** fresh operation-bound trusted assessment and global key_id serialization are the accepted seam direction; durable writes remain HOLD until provider/native proof.
@@ -176,10 +182,9 @@ All TV1-T01–T16 are the Phase 2A runtime acceptance oracle. Component tests ab
 - **DEC-P2B-UOW-OWNERSHIP-01:** TV1 already chose retained ownership before production wiring. The open item is implementation and evidence, not a new decision request.
 - **Review policy:** DEC-PHASE2-REVIEW-POLICY-02 removed the team's extra routine manual L2 review requirement; preserve independent technical evidence and actual external branch protection. Do not ask for duplicate routine reviews.
 
-### Decisions still genuinely needed
+### Remaining parameter approvals
 
-- **D-19 same-attempt repair policy:** TV1 with TV2/TV5 must explicitly approve or reject a safe repair contract. Do not infer retry permission from a lost receipt, deadline, timeout, or OUTSTANDING.
-- **Measured PENDING_PARAMS:** owners must supply and TV1 must record positive values for each affected budget before runtime acceptance: pool/executor shares and drain limits, scan/batch and retry/escalation limits, verifier body/depth limits, cache capacity/TTL/concurrency, G1 proof/nonce/time limits, and Gate B audit entry/byte/reference bounds. Gather measurements; do not fill values speculatively.
+- **Measured PENDING_PARAMS:** owners must supply and TV1 must record positive values for each affected budget before runtime acceptance: pool/executor shares and drain limits, scan/batch and retry/escalation limits, verifier body/depth limits, cache capacity/TTL/concurrency, G1 proof/nonce/time limits, D-19 repair lease/backoff/count, and Gate B audit entry/byte/reference bounds. Gather measurements; do not fill values speculatively. D01–D05 are closed and must not be requested again.
 
 The current durable-rejection HOLD and Gate A/B implementation/activation HOLD are already explicit decisions. They need technical evidence and the approved implementation sequence; they are not requests for a new blanket architecture decision.
 
