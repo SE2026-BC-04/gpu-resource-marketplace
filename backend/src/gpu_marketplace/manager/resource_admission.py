@@ -29,11 +29,18 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, TypeVar
+
+from gpu_marketplace.common.uow_cleanup import (
+    CleanupDisposition,
+    CleanupEvidence,
+    UowCleanupReport,
+)
 
 from gpu_marketplace.manager.bounded_executor import (
     BoundedExecutor,
@@ -60,9 +67,11 @@ class ManagerResourceLane(str, Enum):
 
 class ManagerResourceAdmissionState(str, Enum):
     ACCEPTING = "accepting"
+    DB_ADMISSIONS_CLOSED = "db_admissions_closed"
     CLOSING = "closing"
     DRAINED = "drained"
     DRAINED_WITH_UNRESOLVED_OUTCOMES = "drained_with_unresolved_outcomes"
+    DRAINED_WITH_UNRESOLVED_OWNERSHIP = "drained_with_unresolved_ownership"
 
 
 class ManagerResourceRejectionReason(str, Enum):
@@ -164,6 +173,16 @@ class OutstandingManagerOperation:
 
 
 @dataclass(frozen=True, slots=True)
+class ManagerResourceDbOwnershipSnapshot:
+    """Redacted typed evidence retained for one unresolved DB reservation."""
+
+    operation: OutstandingManagerOperation
+    disposition: CleanupDisposition | None
+    evidence: frozenset[CleanupEvidence]
+    conflicting_reports: bool
+
+
+@dataclass(frozen=True, slots=True)
 class ManagerResourceCompletion:
     """One operation identity plus its exact completed result or exception.
 
@@ -224,6 +243,30 @@ class ManagerResourceOutcomeDeliveryError(ManagerResourceAdmissionError):
         )
 
 
+class ManagerResourceOwnershipError(ManagerResourceAdmissionError):
+    """Raised when workers ended but authoritative DB ownership did not."""
+
+    def __init__(
+        self,
+        unresolved_ownership: tuple[ManagerResourceDbOwnershipSnapshot, ...],
+    ) -> None:
+        self.unresolved_ownership = unresolved_ownership
+        self.unresolved_operations = tuple(
+            item.operation for item in unresolved_ownership
+        )
+        self.unresolved_operation_ids = tuple(
+            operation.operation_id for operation in self.unresolved_operations
+        )
+        self.unresolved_owner_identities = tuple(
+            operation.owner_identity
+            for operation in self.unresolved_operations
+            if operation.owner_identity is not None
+        )
+        super().__init__(
+            f"{len(unresolved_ownership)} Manager DB ownership record(s) unresolved"
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class ManagerResourceAdmissionSnapshot:
     lifecycle: ManagerResourceAdmissionState
@@ -236,6 +279,70 @@ class ManagerResourceAdmissionSnapshot:
     completed_operations: int
     outcome_deliveries: int
     outcome_delivery_failures: int
+    worker_idle: bool
+    db_ownership_complete: bool
+    registry_complete: bool
+    outcome_delivery_complete: bool
+    db_admissions_closed: bool
+    unresolved_db_ownership: tuple[ManagerResourceDbOwnershipSnapshot, ...]
+
+
+@dataclass(slots=True)
+class _DbOwnershipRecord:
+    operation: OutstandingManagerOperation
+    report_capability: _CleanupReportCapability
+    db_resolved: bool = False
+    outcome_delivered: bool = False
+    cleanup_report: UowCleanupReport | None = None
+    conflicting_reports: bool = False
+
+
+class _CleanupReportCapability:
+    """One-shot thread-safe report slot bound to one owner operation."""
+
+    __slots__ = (
+        "_owner",
+        "_operation_id",
+        "_lock",
+        "_report",
+        "_conflicting",
+        "_retired",
+    )
+
+    def __init__(self, owner: ManagerResourceAdmission, operation_id: int) -> None:
+        self._owner = owner
+        self._operation_id = operation_id
+        self._lock = threading.Lock()
+        self._report: UowCleanupReport | None = None
+        self._conflicting = False
+        self._retired = False
+
+    def __call__(self, report: UowCleanupReport, /) -> None:
+        """Publish evidence from the worker without touching the event loop."""
+
+        self._owner._publish_cleanup_report_for_operation(
+            self._operation_id, self, report
+        )
+
+    def _publish(self, report: object) -> bool:
+        with self._lock:
+            if self._retired:
+                return False
+            if not isinstance(report, UowCleanupReport):
+                self._conflicting = True
+                return False
+            if self._report is None:
+                self._report = report
+                return True
+            if self._report != report:
+                self._conflicting = True
+                return False
+            return True
+
+    def _consume(self) -> tuple[UowCleanupReport | None, bool]:
+        with self._lock:
+            self._retired = True
+            return self._report, self._conflicting
 
 
 class ManagerResourceAdmission:
@@ -243,8 +350,10 @@ class ManagerResourceAdmission:
 
     Public methods are bound to one asyncio event loop, like
     ``BoundedExecutor``. Every accepted call represents one complete database
-    UoW and therefore accounts for one executor admission slot, one database
-    connection, and one outstanding-operation registry entry.
+    UoW and therefore accounts independently for one executor admission slot,
+    one database connection, and one bounded ownership-registry entry. Managed
+    ``submit_db`` calls release those dimensions only from worker completion
+    and the operation-scoped trusted cleanup report.
     """
 
     def __init__(
@@ -316,14 +425,27 @@ class ManagerResourceAdmission:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._used_by_lane = {lane: _ZERO_RESOURCES for lane in ManagerResourceLane}
         self._outstanding: dict[int, OutstandingManagerOperation] = {}
+        self._db_ownership: dict[int, _DbOwnershipRecord] = {}
+        self._ownership_lock = threading.RLock()
         self._unresolved_outcome_deliveries: dict[int, ManagerResourceCompletion] = {}
         self._next_operation_id = 0
         self._accepted_operations = 0
         self._completed_operations = 0
         self._outcome_deliveries = 0
         self._outcome_delivery_failures = 0
+        self._workers_in_flight = 0
+        self._pending_outcome_deliveries = 0
+        self._db_admissions_closed = False
         self._drained = asyncio.Event()
         self._drained.set()
+        self._workers_idle = asyncio.Event()
+        self._workers_idle.set()
+        self._registry_settled = asyncio.Event()
+        self._registry_settled.set()
+        self._db_ownership_settled = asyncio.Event()
+        self._db_ownership_settled.set()
+        self._outcome_delivery_settled = asyncio.Event()
+        self._outcome_delivery_settled.set()
 
         bound_executors: list[BoundedExecutor] = []
         try:
@@ -364,6 +486,10 @@ class ManagerResourceAdmission:
         """
 
         self._bind_loop()
+        if self._db_admissions_closed:
+            raise ManagerResourceAdmissionClosedError(
+                "Manager DB admissions sharing this owner are closed"
+            )
         if self._state is not ManagerResourceAdmissionState.ACCEPTING:
             raise ManagerResourceAdmissionClosedError(
                 "Manager resource admission is not accepting work"
@@ -409,12 +535,106 @@ class ManagerResourceAdmission:
             raise
         return handle
 
+    def submit_db(
+        self,
+        lane: ManagerResourceLane,
+        resources: ManagerResourceVector,
+        operation: Callable[..., T],
+        /,
+        *args: Any,
+        on_outcome: Callable[[ManagerResourceCompletion], Any],
+        owner_identity: str | tuple[str, str] | None = None,
+        **kwargs: Any,
+    ) -> OperationHandle[T]:
+        """Submit a DB UoW with a one-operation trusted cleanup capability.
+
+        The first positional argument supplied to ``operation`` is an opaque
+        sink bound to this admission owner and monotonic operation ID. The
+        trusted UoW boundary calls it before port translation. Callers cannot
+        choose an ID or free resources directly. An absent, conflicting, or
+        unresolved report closes every DB admission through this owner and
+        retains the DB reservation plus one bounded ownership record.
+        """
+
+        self._bind_loop()
+        if self._db_admissions_closed:
+            raise ManagerResourceAdmissionClosedError(
+                "Manager DB admissions sharing this owner are closed"
+            )
+        if self._state is not ManagerResourceAdmissionState.ACCEPTING:
+            raise ManagerResourceAdmissionClosedError(
+                "Manager resource admission is not accepting work"
+            )
+        if not isinstance(lane, ManagerResourceLane):
+            raise TypeError("lane must be a ManagerResourceLane")
+        if not isinstance(resources, ManagerResourceVector):
+            raise TypeError("resources must be a ManagerResourceVector")
+        if not callable(operation):
+            raise TypeError("operation must be callable")
+        if not callable(on_outcome):
+            raise TypeError("on_outcome must be callable")
+        _validate_owner_identity(lane, owner_identity)
+        if (
+            resources.executor_slots != 1
+            or resources.database_connections != 1
+            or resources.outstanding_operations != 1
+        ):
+            raise ValueError(
+                "one Manager UoW must reserve exactly one executor slot, "
+                "database connection, and outstanding-operation entry"
+            )
+
+        operation_id = self._reserve(lane, resources, owner_identity)
+        operation_record = self._outstanding[operation_id]
+        capability = _CleanupReportCapability(self, operation_id)
+        self._db_ownership[operation_id] = _DbOwnershipRecord(
+            operation_record, capability
+        )
+
+        def invoke() -> T:
+            return operation(capability, *args, **kwargs)
+
+        try:
+            handle = self._lane_executors[lane]._submit_for_admission(
+                self, invoke
+            )
+        except BaseException:
+            capability._consume()
+            self._db_ownership.pop(operation_id, None)
+            self._release(operation_id, completed=False)
+            raise
+
+        self._accepted_operations += 1
+        try:
+            handle.add_done_callback(
+                lambda completed_handle, current_id=operation_id, observer=on_outcome: self._observe_db_completion(
+                    current_id, completed_handle, observer
+                )
+            )
+        except BaseException:
+            self.close_admission()
+            raise
+        return handle
+
     def close_admission(self) -> None:
         """Reject future work while retaining ownership of accepted UoWs."""
 
         self._bind_loop()
-        if self._state is ManagerResourceAdmissionState.ACCEPTING:
+        self.close_db_admissions()
+        if self._state in {
+            ManagerResourceAdmissionState.ACCEPTING,
+            ManagerResourceAdmissionState.DB_ADMISSIONS_CLOSED,
+        }:
             self._state = ManagerResourceAdmissionState.CLOSING
+
+    def close_db_admissions(self) -> None:
+        """Fail closed for every DB lane mapped to this shared owner."""
+
+        self._bind_loop()
+        self._db_admissions_closed = True
+        if self._state is ManagerResourceAdmissionState.ACCEPTING:
+            self._state = ManagerResourceAdmissionState.DB_ADMISSIONS_CLOSED
+        self._update_barriers()
 
     async def drain(self) -> ManagerResourceAdmissionSnapshot:
         """Wait for actual worker completion and report any unresolved owners.
@@ -426,12 +646,13 @@ class ManagerResourceAdmission:
         """
 
         self.close_admission()
-        await self._drained.wait()
-        self._state = (
-            ManagerResourceAdmissionState.DRAINED_WITH_UNRESOLVED_OUTCOMES
-            if self._unresolved_outcome_deliveries
-            else ManagerResourceAdmissionState.DRAINED
-        )
+        await self._workers_idle.wait()
+        if not self._db_ownership_complete():
+            self._state = ManagerResourceAdmissionState.DRAINED_WITH_UNRESOLVED_OWNERSHIP
+        elif not self._outcome_delivery_complete():
+            self._state = ManagerResourceAdmissionState.DRAINED_WITH_UNRESOLVED_OUTCOMES
+        else:
+            self._state = ManagerResourceAdmissionState.DRAINED
         return self.snapshot()
 
     async def wait_for_idle(self) -> ManagerResourceAdmissionSnapshot:
@@ -444,8 +665,40 @@ class ManagerResourceAdmission:
         """
 
         self._bind_loop()
-        await self._drained.wait()
+        return await self.wait_for_workers_idle()
+
+    async def wait_for_workers_idle(self) -> ManagerResourceAdmissionSnapshot:
+        """Wait only for accepted callables and synchronous callbacks to finish."""
+
+        self._bind_loop()
+        await self._workers_idle.wait()
         return self.snapshot()
+
+    async def wait_for_db_ownership_resolution(self) -> bool:
+        """Return true only with zero DB reservations; fail-closed is false.
+
+        The barrier settles either when every accepted DB ownership report is
+        authoritative or when the pool is closed with retained unresolved
+        reservations. It never treats worker completion as cleanup evidence.
+        """
+
+        self._bind_loop()
+        await self._db_ownership_settled.wait()
+        return self._db_ownership_complete()
+
+    async def wait_for_registry_settlement(self) -> bool:
+        """Settle the bounded live-operation registry or fail closed."""
+
+        self._bind_loop()
+        await self._registry_settled.wait()
+        return not self._outstanding
+
+    async def wait_for_outcome_delivery(self) -> bool:
+        """Wait for accepted outcome callbacks to settle and report success."""
+
+        self._bind_loop()
+        await self._outcome_delivery_settled.wait()
+        return self._outcome_delivery_complete()
 
     def snapshot(self) -> ManagerResourceAdmissionSnapshot:
         """Return bounded resource accounting and redacted unresolved identities."""
@@ -469,6 +722,31 @@ class ManagerResourceAdmission:
             completed_operations=self._completed_operations,
             outcome_deliveries=self._outcome_deliveries,
             outcome_delivery_failures=self._outcome_delivery_failures,
+            worker_idle=self._workers_in_flight == 0,
+            db_ownership_complete=self._db_ownership_complete(),
+            registry_complete=not self._outstanding,
+            outcome_delivery_complete=self._outcome_delivery_complete(),
+            db_admissions_closed=self._db_admissions_closed,
+            unresolved_db_ownership=tuple(
+                ManagerResourceDbOwnershipSnapshot(
+                    operation=self._db_ownership[operation_id].operation,
+                    disposition=(
+                        self._db_ownership[operation_id].cleanup_report.disposition
+                        if self._db_ownership[operation_id].cleanup_report is not None
+                        else None
+                    ),
+                    evidence=(
+                        self._db_ownership[operation_id].cleanup_report.evidence
+                        if self._db_ownership[operation_id].cleanup_report is not None
+                        else frozenset()
+                    ),
+                    conflicting_reports=(
+                        self._db_ownership[operation_id].conflicting_reports
+                    ),
+                )
+                for operation_id in sorted(self._db_ownership)
+                if not self._db_ownership[operation_id].db_resolved
+            ),
         )
 
     def unresolved_outcome_completions(
@@ -516,6 +794,99 @@ class ManagerResourceAdmission:
             self._outcome_deliveries += 1
         self._release(operation_id, completed=True)
 
+    def _observe_db_completion(
+        self,
+        operation_id: int,
+        handle: OperationHandle[Any],
+        observer: Callable[[ManagerResourceCompletion], Any],
+    ) -> None:
+        """Consume cleanup evidence, outcome delivery, and worker release separately."""
+
+        record = self._db_ownership[operation_id]
+        outcome = handle.outcome()
+        completion = ManagerResourceCompletion(record.operation, outcome)
+
+        with self._ownership_lock:
+            report, conflicting = record.report_capability._consume()
+            record.cleanup_report = report
+            record.conflicting_reports = conflicting
+            if (
+                not conflicting
+                and report is not None
+                and report.disposition
+                in {
+                    CleanupDisposition.CLEAN,
+                    CleanupDisposition.INVALIDATED,
+                    CleanupDisposition.NO_OWNERSHIP_ACQUIRED,
+                }
+            ):
+                record.db_resolved = True
+                self._used_by_lane[record.operation.lane] = (
+                    self._used_by_lane[record.operation.lane]
+                    - ManagerResourceVector(0, 1, 0)
+                )
+            else:
+                # Missing, conflicting and UNRESOLVED reports all fail closed
+                # for the complete DB pool shared by this admission owner.
+                self.close_db_admissions()
+
+        self._used_by_lane[record.operation.lane] = (
+            self._used_by_lane[record.operation.lane]
+            - ManagerResourceVector(1, 0, 0)
+        )
+        self._workers_in_flight -= 1
+        self._completed_operations += 1
+
+        try:
+            delivery = observer(completion)
+            if inspect.isawaitable(delivery):
+                if isinstance(delivery, asyncio.Future):
+                    delivery.cancel()
+                close = getattr(delivery, "close", None)
+                if callable(close):
+                    close()
+                raise TypeError("Manager operation outcome observers must be synchronous")
+        except BaseException:
+            self._outcome_delivery_failures += 1
+            self._unresolved_outcome_deliveries[operation_id] = completion
+            self.close_admission()
+        else:
+            self._outcome_deliveries += 1
+            record.outcome_delivered = True
+
+        self._pending_outcome_deliveries -= 1
+        if record.db_resolved and record.outcome_delivered:
+            with self._ownership_lock:
+                self._db_ownership.pop(operation_id, None)
+            self._outstanding.pop(operation_id, None)
+            self._used_by_lane[record.operation.lane] = (
+                self._used_by_lane[record.operation.lane]
+                - ManagerResourceVector(0, 0, 1)
+            )
+        self._update_drained()
+
+    def _publish_cleanup_report_for_operation(
+        self,
+        operation_id: int,
+        capability: object,
+        report: object,
+    ) -> bool:
+        """Validate and write an owner-scoped report slot from a worker thread.
+
+        This is intentionally private: trusted UoWs receive only their bound
+        callable and cannot select or substitute an operation ID.
+        """
+
+        if not isinstance(capability, _CleanupReportCapability):
+            return False
+        if capability._owner is not self or capability._operation_id != operation_id:
+            return False
+        with self._ownership_lock:
+            record = self._db_ownership.get(operation_id)
+            if record is None or record.report_capability is not capability:
+                return False
+            return capability._publish(report)
+
     def _reserve(
         self,
         lane: ManagerResourceLane,
@@ -533,7 +904,13 @@ class ManagerResourceAdmission:
         )
         self._outstanding[operation_id] = record
         self._used_by_lane[lane] = self._used_by_lane[lane] + resources
+        self._workers_in_flight += 1
+        self._pending_outcome_deliveries += 1
         self._drained.clear()
+        self._workers_idle.clear()
+        self._registry_settled.clear()
+        self._outcome_delivery_settled.clear()
+        self._update_barriers()
         return operation_id
 
     def _rejection(
@@ -608,6 +985,8 @@ class ManagerResourceAdmission:
         self._used_by_lane[record.lane] = (
             self._used_by_lane[record.lane] - record.resources
         )
+        self._workers_in_flight -= 1
+        self._pending_outcome_deliveries -= 1
         if completed:
             self._completed_operations += 1
         self._update_drained()
@@ -617,6 +996,37 @@ class ManagerResourceAdmission:
             self._drained.set()
         else:
             self._drained.clear()
+        self._update_barriers()
+
+    def _update_barriers(self) -> None:
+        if self._workers_in_flight == 0:
+            self._workers_idle.set()
+        else:
+            self._workers_idle.clear()
+        if not self._outstanding or self._db_admissions_closed:
+            self._registry_settled.set()
+        else:
+            self._registry_settled.clear()
+        if self._db_ownership_complete() or self._db_admissions_closed:
+            self._db_ownership_settled.set()
+        else:
+            self._db_ownership_settled.clear()
+        if self._pending_outcome_deliveries == 0:
+            self._outcome_delivery_settled.set()
+        else:
+            self._outcome_delivery_settled.clear()
+
+    def _db_ownership_complete(self) -> bool:
+        return all(
+            resources.database_connections == 0
+            for resources in self._used_by_lane.values()
+        )
+
+    def _outcome_delivery_complete(self) -> bool:
+        return (
+            self._pending_outcome_deliveries == 0
+            and not self._unresolved_outcome_deliveries
+        )
 
     def _bind_loop(self) -> asyncio.AbstractEventLoop:
         try:
