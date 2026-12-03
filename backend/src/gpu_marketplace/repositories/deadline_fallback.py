@@ -30,6 +30,7 @@ from enum import StrEnum
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
 from gpu_marketplace.repositories.finalization_contract import (
     DEFINITIVE_REJECTION_CODES,
     AlreadyTerminalNoop,
@@ -314,13 +315,15 @@ class PostgresDeadlineSettlement:
         )
         self._clock = text(f"SELECT {clock_sql}")
 
-    def deadline_fallback(self, job_id: uuid.UUID) -> FallbackOutcome:
+    def deadline_fallback(
+        self, job_id: uuid.UUID, *, report: UowCleanupReportSink | None = None
+    ) -> FallbackOutcome:
         """Run one ``TX-DEADLINE-FALLBACK``. Never retried here.
 
         Raises :class:`CommitOutcomeUnknown` after the Session is closed, :class:`SettlementInvariantBroken`
         after rollback, and the unit of work's ``DependencyUnavailable`` (``55P03`` for a busy lock).
         """
-        result = self._unit.write(lambda tx: self._fall_back(tx, job_id))
+        result = self._unit.write(lambda tx: self._fall_back(tx, job_id), report=report)
         if isinstance(result, Abandoned):
             return result.value
         if isinstance(result, CommitRolledBack):
@@ -331,10 +334,12 @@ class PostgresDeadlineSettlement:
             raise error from None
         return replace(result.value, cleanup=result.cleanup)
 
-    def reconcile_settlement(self, expected: SettlementExpectation) -> Reconciliation:
+    def reconcile_settlement(
+        self, expected: SettlementExpectation, *, report: UowCleanupReportSink | None = None
+    ) -> Reconciliation:
         """Classify the durable graph of ``expected``. A read failure raises; it is never ``NotSettled``."""
         inbox_id = None if isinstance(expected, FallbackExpectation) else expected.inbox_id
-        snapshot = self._unit.read(lambda tx: _read_snapshot(tx, expected.job_id, inbox_id))
+        snapshot = self._unit.read(lambda tx: _read_snapshot(tx, expected.job_id, inbox_id), report=report)
         return reconcile_snapshot(snapshot, expected)
 
     def _fall_back(self, tx: Transaction, job_id: uuid.UUID) -> SystemFaultFinalized | Abandon[FallbackOutcome]:
