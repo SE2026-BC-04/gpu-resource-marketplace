@@ -12,7 +12,8 @@
 - `DEC-P2B-BATCH-CLOSEOUT-02` C2 and GA-7 (PR #113 comment 7367742382) and the TV1 parallel closeout (PR #137 comment 7371336222).
 - Reconciled with PR #128 head `276a2fd11fbfd0e7b3f1a3279ef4f8d3a3e5f13c` and `main` `787401cd25efcdcee6e00f95502282cf920b4899` (#123 and #134 landed), both merged without conflict.
 - Then merged the #128 branch head `8eb03342c7eee97a04c3676965663bc217d5a4c2` (one conflict, the module docstring of `finalization_contract.py`) and, after #128 landed, `main` `fd719a358caf0f79bd3bcc00b28f985b13778275` (clean). Suite HEAD `2c3b7d4554e3a105eac00fb1e5d7914199ee0f25`; against that `main` the diff is the five files of section 2 plus nothing else.
-- Branch `feat/tv2-p2b-15-deadline-fallback`, stacked on PR #128 head `34af4ee99928361dd28511632a7b52a9e5eb0c53`, which contains `main` `c6191147602eeb6dbfb1a6b5f32499f7196c0fc7` (#112, #113, #121). This branch edits neither `unit_of_work.py` nor the classifier.
+- History: the slice was first stacked on #128 and landed through #137 at `11404ebb8d611ef47cfa1d9ee2d09dd32a930434` (`main` `f382936bf1cd1279803128794ea49fc5091ac025`). That head did not contain the C2, mapping and housekeeping changes below.
+- Follow-up branch `feat/tv2-p2b-15-closeout-fixes`, cut from `main` `f382936`; code commit `229ce429107029c2ed0aac93b83058297bb0b4df`. Neither `unit_of_work.py` nor the classifier is edited.
 - Change class: L2 proposed (concurrency, capacity release, Job terminal state).
 - Contract read: `P2B_UOW_INTERFACES.md` common contract, `B-IF-05`, `B-IF-07`, `B-IF-07A` section 4. These sections are still `PENDING_ACK` / `PROPOSED_FOR_ACK` in the checked-in text; this slice relies on the TV1 batch decision above, which is not a signature of TV3 or TV5.
 
@@ -84,7 +85,11 @@ Local, Windows host, own disposable PostgreSQL 16.15 container `gpm-pg-test-p2b1
 | Reconciled base: `pytest backend/tests tests` | `FAIL`: 4287 passed, 13 xfailed, 18 failed (the same four files as above, outside this slice) |
 | After merging the #128 branch head `8eb0334`: both new files, `test_finalization_repository*.py`, `test_unit_of_work*.py` | `PASS`: 554 passed, 8 xfailed |
 | `main` `fd719a3` merged (HEAD `2c3b7d4`): `pytest backend/tests tests` | `FAIL`: 4320 passed, 13 xfailed, 18 failed (13 `test_cd_delivery.py`, 3 `test_cd_final_remediation.py`, 2 browser E2E without frontend dependencies) |
-| CI for the unpushed local head | `NOT_RUN` |
+| Follow-up: the two `CANCELLED` execution-graph cases with the adapter of `main` `f382936` | `FAIL` as expected: 2 failed |
+| Follow-up: reconciling a `HousekeepingExpectation` with the source of `main` `f382936` | `AttributeError` on `inbox_id` (probe script) |
+| Follow-up `229ce42`: both deadline files, `test_finalization_repository*.py`, `test_unit_of_work*.py` | `PASS`: 556 passed, 8 xfailed |
+| Follow-up `229ce42`: `pytest backend/tests tests` | `FAIL`: 4684 passed, 13 xfailed, 18 failed (13 `test_cd_delivery.py`, 3 `test_cd_final_remediation.py`, 2 browser E2E without frontend dependencies) |
+| CI for the follow-up | `NOT_RUN` |
 | `git diff --check` | clean |
 
 The 18 failures are outside this slice: 13 in `test_cd_delivery.py` and 3 in `test_cd_final_remediation.py` (Windows host), plus `test_auth_session_browser_e2e.py` and `test_phase1_runtime_http_postgres_e2e.py` (this worktree has no `frontend/node_modules`). The P2B-13 session reports the same 18 on a pristine export of `main` `c619114`; that export was not rerun here.
@@ -111,7 +116,7 @@ The 18 failures are outside this slice: 13 in `test_cd_delivery.py` and 3 in `te
 | real ingress and finalization races | P2B-12, P2B-14 (Gate A) |
 | timeouts, retry, re-drive and escalation budgets; authorized-recovery authority and audit | `PENDING_PARAMS` |
 | use of the cleanup report by a managed owner (this port only forwards the sink; `cleanup` is the legacy carrier, not proof of pool release) | runtime wiring |
-| landing | #128 is on `main`; this PR still needs retargeting to `main`, exact-head CI and the required reviews |
+| landing of the follow-up | exact-head CI on current `main` and the required reviews |
 
 ## 6. Gate B direction (`DEC-P2B-GATE-B-DIRECTION-01`)
 
@@ -147,34 +152,8 @@ Follow-ups on the reconciled base:
 - `clock_sql` is the T-D1 test clock: a trusted SQL fragment that only test composition passes.
 - The `DB-R04` boundary applies: statements are fixed, parameterized data statements with no transaction control.
 
-## 9. Draft PR text
+## 9. Follow-up pull request
 
-**Title:** `feat(db): deadline fallback and settlement reconciliation port (TV2-P2B-15)`
+**Title:** `fix(db): fail closed on contradictory terminal graphs and housekeeping reconciliation (TV2-P2B-15)`
 
-**State:** Draft / hold. **Base:** `claude/p2b-14-finalize-prep-a2eb06` (PR #128).
-
-> ## 1. Task and purpose
-> - **Task:** TV2-P2B-15 under `DEC-PHASE2-BATCH-CODE-01 / TV2` and `DEC-P2B-PARALLEL-DELIVERY-01` (#113 comment 7354827429). Stacked on #128 at `34af4ee`.
-> - **Author / module:** TV2, database and persistence.
-> - **Change class:** L2.
-> - **Goal:** `TX-DEADLINE-FALLBACK` and read-only `reconcile_settlement` on isolated paths.
-> - **Out of scope:** runtime wiring, restart and recovery (Gate B), discovery, ingress, finalization, housekeeping, schema, grants, migrations, numeric budgets.
->
-> ## 2. Traceability and approval
-> - **Design:** `P2B_UOW_INTERFACES.md` `B-IF-05`, `B-IF-07`, `B-IF-07A` section 4; ADR-005 deadline rule; `DEC-P2B-GATE-A-SCOPED-01` (#128 comment 7356684808); `DEC-P2E-VERDICT-POLICY-03` section 3 (#73 comment 7365144133).
-> - **Test design:** `P2B-DRT-21`, `-50`, `-55` (partial, see the handoff note).
-> - **New table, service, role, dependency or grant:** No.
->
-> ## 3. Changes and risks
-> - Adapter, two test files, one handoff note. Nothing imports the adapter at runtime. Shared types are imported from #128's `finalization_contract.py`.
-> - A due Job with no on-time pending receipt becomes `FAILED/SYSTEM_FAULT` with one release; no signed result, contribution or aggregate change. Contradictory graphs fail closed, terminal ones included.
-> - **Migration:** none. **Rollback:** revert; the module is unwired.
->
-> ## 4. Actual verification
-> See section 4 of `docs/development/handoffs/phase2/TV2_P2B15_DEADLINE_FALLBACK.md`. CI: `NOT_RUN` until pushed.
->
-> ## 5. Blockers and questions for the lead
-> Gate B direction and interface decisions are recorded in sections 6 and 7 of that note. The cursor conflict with P2B-13 `74fab96` remains. Landing also needs #128, then #123 before runtime integration. `NotSettled` permits no re-drive until Gate B is closed.
->
-> ## 6. Reviewer and merge gate
-> - [ ] Two independent human L2 reviews. No self-approval, no merge.
+Base `main`, head `feat/tv2-p2b-15-closeout-fixes`. It covers the two review comments of #137 on `HousekeepingExpectation` and on `CANCELLED` with allocation history. The body follows the repository template and records section 4 of this note.
