@@ -136,3 +136,7 @@ Phase 3 replaces this CHECK and adds the composite FK `(job_id, corrected_by_dis
 ## 10. Evidence chain
 
 The join keys, hashes, trusted time sources and retention of the six tables as one chain are in `EVIDENCE_TRACEABILITY_MATRIX.md` (no schema change).
+
+## 11. `execution_attempts` settlement fence (accepted design direction; not migrated)
+
+Source: `DEC-P2B-GATE-B-MVP-ACCEPT-04` (PR #139 comment 7368885983). Columns (prefix `settlement_`): `state` (`IDLE`, `OPEN`, `CLOSED`, `UNRESOLVED`), `version`, `operation_id`, `kind`, `inbox_id`, `result_id`, `rejection_code`, `opened_at`, `owner_instance`, `unresolved_reason`, `closed_as`, `closed_xid`, `recovery_log`. Types, edges and constraints: `../TV2_GATE_B_FENCE_LEDGER_V03_DELTA.md` sections 2 and 3 and v0.2 section 3.1. No new table or index.
