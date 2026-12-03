@@ -12,10 +12,12 @@ import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from gpu_marketplace.jobs import reputation_policy
 from gpu_marketplace.repositories import deadline_fallback, finalization_contract
+from gpu_marketplace.repositories.unit_of_work import Abandoned
 from gpu_marketplace.repositories.deadline_fallback import (
     DEFINITIVE_REJECTION_CODES,
     CommitOutcomeUnknown,
@@ -372,3 +374,32 @@ def test_the_adapter_has_no_default_budget(missing: str) -> None:
 
     with pytest.raises(TypeError):
         PostgresDeadlineSettlement(lambda: None, owner_instance=OPERATION, **budgets)  # type: ignore[arg-type,return-value]
+
+
+def test_deadline_fallback_forwards_the_operation_cleanup_sink() -> None:
+    report = object()
+    unit = Mock()
+    unit.write.return_value = Abandoned("fallback-result")
+    port = PostgresDeadlineSettlement(lambda: None, lock_timeout_ms=1, statement_timeout_ms=1, owner_instance=OPERATION)
+    port._unit = unit
+    intent = finalization_contract.FenceIntent(
+        JOB, ATTEMPT, OPERATION, finalization_contract.SettlementKind.FALLBACK, None, None, None, 1
+    )
+
+    result = port.deadline_fallback(JOB, intent, report=report)
+
+    assert result == "fallback-result"
+    assert unit.write.call_args.kwargs["report"] is report
+
+
+def test_settlement_reconciliation_forwards_the_operation_cleanup_sink() -> None:
+    report = object()
+    unit = Mock()
+    unit.read.return_value = running()
+    port = PostgresDeadlineSettlement(lambda: None, lock_timeout_ms=1, statement_timeout_ms=1, owner_instance=OPERATION)
+    port._unit = unit
+
+    result = port.reconcile_settlement(FALLBACK, report=report)
+
+    assert type(result.answer) is NotSettled
+    assert unit.read.call_args.kwargs["report"] is report

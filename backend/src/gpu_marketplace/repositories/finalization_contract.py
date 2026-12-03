@@ -1,4 +1,4 @@
-"""Neutral typed contract for finalization (``B-IF-05``, ``B-IF-07``).
+"""Neutral typed contract for finalization, deadline settlement and discovery (``B-IF-05``, ``B-IF-07``, ``B-IF-07A``).
 
 Owned by TV2 (``DEC-P2B-GATE-A-SCOPED-01`` IF-2). It contains no statements or Session use and re-exports TV5's
 canonical ``FinalizationDecision`` so consumers share the exact class without a duplicate definition.

@@ -26,6 +26,7 @@ from gpu_marketplace.common import rollout_readiness as readiness
 from gpu_marketplace.common.db_roles import bootstrap_roles
 from gpu_marketplace.common.rollout_readiness import (
     PHASE2_ROLLOUT_REVISION,
+    WIDENED_CHECK_REVISION,
     ProbeBudgets,
     Problem,
     ProblemCode,
@@ -374,6 +375,41 @@ def test_losing_the_metadata_grant_blocks(rolled_out: Engine, logins: Logins, sc
     blocked_with(report, ProblemCode.PRIVILEGE_MATRIX)
 
 
+def test_every_column_entry_covering_its_table_blocks_when_held_on_the_whole_table(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory
+) -> None:
+    """Where an entry names every column of its table, a per-column comparison cannot tell the two grants apart."""
+    r2 = script.get_revision(R2_REVISION).module
+    delta = script.get_revision(PHASE2_ROLLOUT_REVISION).module.METADATA_GRANTS
+    matrix = r2.allowed(r2.PHASE1_API_GRANTS + r2.R2_GRANTS + delta)
+    covering = []
+    with rolled_out.connect() as connection:
+        for (group, privilege, table), columns in sorted((k, v) for k, v in matrix.items() if v is not None):
+            present = connection.execute(
+                text(
+                    "SELECT a.attname FROM pg_attribute a WHERE a.attrelid = CAST(:table AS regclass) "
+                    "AND a.attnum > 0 AND NOT a.attisdropped"
+                ),
+                {"table": f"public.{table}"},
+            ).scalars()
+            if set(present) == columns:
+                covering.append((group, privilege, table, ", ".join(sorted(columns))))
+
+    assert (MANAGER_GROUP, "SELECT", "alembic_version", "version_num") in covering
+    assert len(covering) > 1, covering
+    for group, privilege, table, columns in covering:
+        run(rolled_out, f"GRANT {privilege} ON public.{table} TO {group}")
+        report = probe(logins, script)
+        assert report.problems == (Problem(ProblemCode.PRIVILEGE_MATRIX),), (group, privilege, table)
+        # Revoking the table privilege also removes the column grants, so they are granted again.
+        run(
+            rolled_out,
+            f"REVOKE {privilege} ON public.{table} FROM {group}",
+            f"GRANT {privilege} ({columns}) ON public.{table} TO {group}",
+        )
+        assert probe(logins, script).problems == (), (group, privilege, table)
+
+
 @pytest.mark.parametrize(
     ("apply", "restore"),
     (
@@ -637,8 +673,14 @@ def test_the_database_refuses_a_write_from_inside_the_probe(
         "    bind.execute(sa.text('CREATE TABLE public.t_probe_write (id integer)'))\n",
         encoding="utf-8",
     )
+    (versions / "widened.py").write_text(
+        f"revision = {WIDENED_CHECK_REVISION!r}\ndown_revision = {R2_REVISION!r}\n"
+        "def table_level_problems(bind, r2, grants):\n"
+        "    return []\n",
+        encoding="utf-8",
+    )
     (versions / "head.py").write_text(
-        f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {R2_REVISION!r}\nMETADATA_GRANTS = ()\n",
+        f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {WIDENED_CHECK_REVISION!r}\nMETADATA_GRANTS = ()\n",
         encoding="utf-8",
     )
     engine = create_engine(test_database.url, isolation_level=isolation)

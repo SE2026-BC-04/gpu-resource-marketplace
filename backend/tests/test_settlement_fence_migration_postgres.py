@@ -506,6 +506,21 @@ def test_upgrade_refuses_a_database_with_history_and_no_attestation(at_parent: E
     assert version(at_parent) == PARENT
 
 
+def test_upgrade_refuses_a_column_grant_widened_to_the_whole_table(
+    at_parent: Engine, alembic_config: Config
+) -> None:
+    """The per-column comparison cannot see this one; 0009 reuses the 0008 check that can."""
+    with at_parent.begin() as c:
+        c.execute(text("GRANT SELECT ON public.alembic_version TO gpm_manager_rw"))
+    try:
+        with pytest.raises(RuntimeError, match="whole tables"):
+            command.upgrade(alembic_config, REVISION)
+        assert version(at_parent) == PARENT
+    finally:
+        with at_parent.begin() as c:
+            c.execute(text("REVOKE SELECT ON public.alembic_version FROM gpm_manager_rw"))
+
+
 def test_upgrade_refuses_an_incoherent_running_graph(
     at_parent: Engine, alembic_config: Config, monkeypatch: pytest.MonkeyPatch
 ) -> None:

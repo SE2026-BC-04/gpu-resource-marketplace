@@ -1,17 +1,17 @@
 # TV2 P2B-MIG-05 — rollout readiness probe
 
 **Owner:** TV2 · **Coordination:** TV1 · **Date:** 2026-12-03
-**Authorization:** `AUTHORIZE_TV2_PARALLEL_CODE`, P2B-MIG-05 row (TV1, PR #113 comment 7354827429); design and scoped remediation: TV1 `DEC-P2B-MIG05-01` (PR #127 comment 7356637252).
+**Authorization:** `AUTHORIZE_TV2_PARALLEL_CODE`, P2B-MIG-05 row (TV1, PR #113 comment 7354827429); design and scoped remediation: TV1 `DEC-P2B-MIG05-01` (PR #127 comment 7356637252); follow-up: TV1 `DEC-P2B-READINESS-CLOSEOUT-03` (PR #127) and `DEC-P2B-MIG05-CLOSEOUT-03` (PR #135).
 **Status:** probe and metadata grant implemented and tested locally. `P2B-MIG-05` as a whole stays **HOLD** until native evidence on the landed revisions and the TV1 composition verification. Nothing calls the probe and no production activation is authorized.
 
 ## 1. Slices
 
 | Change | Content |
 |---|---|
-| PR #135, revision `0008_manager_revision_read` | `SELECT (version_num)` on `public.alembic_version` to `gpm_manager_rw`, nothing else |
-| PR #127, this slice, stacked on #135 | `backend/src/gpu_marketplace/common/rollout_readiness.py`, `backend/tests/test_rollout_readiness.py`, `backend/tests/test_rollout_readiness_postgres.py`, this note |
+| PR #135, landed as `3235775`: revision `0008_manager_revision_read` | `SELECT (version_num)` on `public.alembic_version` to `gpm_manager_rw`; whole-table and approved-head checks around that grant |
+| PR #127, this slice | `backend/src/gpu_marketplace/common/rollout_readiness.py`, `backend/tests/test_rollout_readiness.py`, `backend/tests/test_rollout_readiness_postgres.py`, this note |
 
-Land #135 first; #127 then holds only its own files. `main` `c619114` (#112, #113, #121) is the base of both.
+`main` `3235775` is merged into this branch, so #127 holds only its own four files and uses the landed check of `0008`.
 
 ## 2. Interface for the Manager preflight (composition is TV1's)
 
@@ -34,7 +34,7 @@ Decided by `DEC-P2B-MIG05-01` Q2 and left to TV1: run it once before any Phase 2
 | Identity | `session_user` and `current_user` are `gpm_manager_app` | `IDENTITY` |
 | Applied revision | readable through the column privilege and exactly `['0008_manager_revision_read']`; missing, extra, earlier or later rows fail | `REVISION_*` |
 | Tables, roles | every table of the matrix; four runtime roles as approved | `TABLE_MISSING`, `ROLE_MISSING`, `ROLE_DEFINITION` |
-| Privileges | `run_privilege_check` of `0007` over its matrix plus `METADATA_GRANTS` of `0008`; the metadata grant must not be widened to the whole table | `PRIVILEGE_MATRIX`, `PRIVILEGES_NOT_EVALUATED` |
+| Privileges | `run_privilege_check` of `0007` and `table_level_problems` of `0008`, both over the `0007` matrix plus `METADATA_GRANTS`: no entry that names columns may be held on the whole table | `PRIVILEGE_MATRIX`, `PRIVILEGES_NOT_EVALUATED` |
 | Trigger bypass | session `session_replication_role` is `origin`; no stored role or database setting for the runtime roles sets another value; no runtime role may `SET` it | `SESSION_REPLICATION_ROLE`, `REPLICATION_OVERRIDE` |
 | Five guards | present; enabled (`O`/`A`); expected timing, event and level; no `WHEN`, column list, argument, constraint, deferral, transition table or parent; expected function | `GUARD_MISSING`, `GUARD_DISABLED`, `GUARD_SHAPE`, `GUARD_FUNCTION` |
 | Guard functions | `plpgsql`, volatile, parallel unsafe, not strict, not leakproof, `SECURITY INVOKER`, configuration exactly `search_path=pg_catalog`, not executable by `PUBLIC`, body fingerprint | `GUARD_FUNCTION_ATTRIBUTES`, `GUARD_FUNCTION_CONFIG`, `GUARD_FUNCTION_PUBLIC`, `GUARD_FUNCTION_BODY` |
@@ -46,7 +46,7 @@ Decided by `DEC-P2B-MIG05-01` Q2 and left to TV1: run it once before any Phase 2
 
 **Output:** closed codes; a subject is only a table, role or trigger name taken from reviewed constants. No exception, SQL or driver text, and no name found only in the database. At most 20 problems are listed and the rest are counted in `omitted`.
 
-## 4. Not covered (recorded separately, not a readiness claim)
+## 4. Not covered (a ready report is not a schema certification)
 
 - Constraints, indexes, column types, rewrite rules, event triggers, object ownership.
 - A server that stops answering after the connection is open: the time limits are enforced by the server, there is no client-side read timeout.
@@ -57,7 +57,7 @@ Decided by `DEC-P2B-MIG05-01` Q2 and left to TV1: run it once before any Phase 2
 ## 5. For TV1
 
 - Production time limits are not decided (`PENDING_PARAMS`). No `Settings` field was added; `config.py` and the Manager composition are TV1's files.
-- `run_privilege_check` of `0007` compares effective column privileges, so a table-level `SELECT`, `INSERT` or `UPDATE` where the matrix lists every current column of a table is not seen by it. The probe closes this for the `0008` delta only. Extending the rule to the whole matrix would change what counts as drift and is not decided.
+- `run_privilege_check` of `0007` alone still cannot see a table-level grant where the matrix names every column of a table. `0007` is unchanged; revision `0008` and the probe add the check for every column-only entry.
 - `run_privilege_check` reports free text worded for a migration run; the probe reduces it to `PRIVILEGE_MATRIX`. A structured result would need a change in a shared module.
 
 ## 6. Evidence
@@ -73,6 +73,15 @@ Local, Windows 11, disposable PostgreSQL `16.15` (`postgres:16.15-bookworm`, `12
 | Probe: first GREEN run of the PostgreSQL file | 85 passed, 1 failed (table-level metadata grant reported ready; fixed) |
 | Stacked probe branch, full backend suite | 3704 passed, 20 failed, 5 xfailed; the same 20 test names as on the `0008` branch |
 
+Follow-up for the closeout decisions:
+
+| Run | Result |
+|---|---|
+| `0008` follow-up: RED / GREEN | 6 failed, 22 passed / 28 passed |
+| `0008` branch with `main` `787401c`, full backend suite | 4001 passed, 20 failed, 5 xfailed; the same 20 test names |
+| Probe follow-up: RED (whole-table `INSERT` on `signed_results` reported ready) | 1 failed |
+| Stacked probe branch, full backend suite | 4121 passed, 20 failed, 5 xfailed; the same 20 test names |
+
 The 20 failures also occur without either change: 1 auth browser end-to-end test and 1 runtime HTTP browser end-to-end test (frontend dependencies not installed); 2 workflow-policy tests that fail only because pytest ran from `backend/`; 16 deployment-controller tests in `test_cd_delivery.py` and `test_cd_final_remediation.py` on a Windows host (not confirmed on Linux).
 
-**NOT_RUN:** a Linux run; simulator and frontend suites; browser end-to-end tests; any deployed Compose stack; the Manager runtime with Phase 2 loops; composition wiring.
+**NOT_RUN:** a Linux run; simulator and frontend suites; browser end-to-end tests; any deployed Compose stack; the Manager runtime with Phase 2 loops; composition wiring; a native upgrade and probe run against a deployment.

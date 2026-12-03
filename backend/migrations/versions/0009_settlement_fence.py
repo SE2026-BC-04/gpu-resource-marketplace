@@ -390,7 +390,7 @@ def run_preflight(bind: sa.engine.Connection, heads: Sequence[str], matrix: Modu
     drift = role_definition_problems(bind)
     if drift:
         raise refuse("runtime roles differ from the approved definition: " + matrix.report(drift))
-    matrix.run_privilege_check(bind, matrix.PHASE1_API_GRANTS + matrix.R2_GRANTS + parent.METADATA_GRANTS)
+    parent.check_privileges(bind, matrix, matrix.PHASE1_API_GRANTS + matrix.R2_GRANTS + parent.METADATA_GRANTS)
     connected = bind.execute(
         sa.text(
             "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename = 'gpm_manager_app'"
@@ -466,7 +466,7 @@ def upgrade() -> None:
         op.execute(f"GRANT {privilege} ({', '.join(columns)}) ON public.{table} TO {group}")
 
     # Last statement before the revision can commit.
-    matrix.run_privilege_check(bind, matrix.PHASE1_API_GRANTS + matrix.R2_GRANTS + METADATA_GRANTS)
+    parent.check_privileges(bind, matrix, matrix.PHASE1_API_GRANTS + matrix.R2_GRANTS + METADATA_GRANTS)
 
 
 def downgrade() -> None:

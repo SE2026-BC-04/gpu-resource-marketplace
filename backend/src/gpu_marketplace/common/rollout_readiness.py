@@ -4,8 +4,9 @@
 Phase 2 task. It reports why the database does not carry the complete rollout: the exact single Alembic head, the
 tables and effective privileges of the approved matrix, the runtime role definitions, the session identity and
 ``session_replication_role``, and the five guard triggers including a pinned fingerprint of each function body. It
-reuses the checks the migrations own (``run_privilege_check`` of revision 0007 over its matrix plus the 0008 delta,
-``role_definition_problems``), so there is one privilege matrix.
+reuses the checks the migrations own (``run_privilege_check`` of revision 0007 and ``table_level_problems`` of
+revision 0008, both over the 0007 matrix plus the 0008 delta, and ``role_definition_problems``), so there is one
+privilege matrix.
 
 It runs in one ``READ ONLY`` transaction with transaction-local timeouts, always rolls back and closes, repairs
 nothing and never retries. A report holds only closed codes and object names taken from reviewed constants; no
@@ -19,7 +20,7 @@ not an audit of constraints, indexes, column types or rewrite rules. It does not
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields
 from enum import StrEnum
 from types import ModuleType
@@ -35,6 +36,7 @@ from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 # Both pins change only through review, together with the migration that moves the head.
 PHASE2_ROLLOUT_REVISION = "0009_settlement_fence"
 MATRIX_REVISION = "0007_phase2b_r2_grants"
+WIDENED_CHECK_REVISION = "0008_manager_revision_read"  # owns table_level_problems
 PROBE_IDENTITY = RoleNames().manager_login
 SUPPORTED_SERVER_MAJOR = 16
 MAX_PROBLEMS = 20
@@ -198,7 +200,8 @@ def probe_phase2_rollout(engine: Engine, script: ScriptDirectory, budgets: Probe
         if script.get_heads() != [PHASE2_ROLLOUT_REVISION]:
             return RolloutReadiness((Problem(ProblemCode.MIGRATION_GRAPH),))
         matrix = script.get_revision(MATRIX_REVISION).module
-        delta = script.get_revision(PHASE2_ROLLOUT_REVISION).module.METADATA_GRANTS
+        head = script.get_revision(PHASE2_ROLLOUT_REVISION).module
+        delta, widened = head.METADATA_GRANTS, script.get_revision(WIDENED_CHECK_REVISION).module.table_level_problems
     except Exception:
         return RolloutReadiness((Problem(ProblemCode.MIGRATION_GRAPH),))
 
@@ -211,7 +214,7 @@ def probe_phase2_rollout(engine: Engine, script: ScriptDirectory, budgets: Probe
 
     found: list[Problem] = []
     try:
-        _inspect(connection, matrix, delta, budgets, found)
+        _inspect(connection, matrix, delta, widened, budgets, found)
     except DBAPIError as error:
         timed_out = getattr(error.orig, "sqlstate", None) in _TIMEOUT_STATES
         found.append(Problem(ProblemCode.DATABASE_TIMEOUT if timed_out else ProblemCode.DATABASE_ERROR))
@@ -242,7 +245,12 @@ def _release(connection: Connection) -> bool:
 
 
 def _inspect(
-    connection: Connection, matrix: ModuleType, delta: tuple, budgets: ProbeBudgets, found: list[Problem]
+    connection: Connection,
+    matrix: ModuleType,
+    delta: tuple,
+    widened: Callable[..., list[str]],
+    budgets: ProbeBudgets,
+    found: list[Problem],
 ) -> None:
     # An explicit isolation level also overrides an AUTOCOMMIT engine, where READ ONLY would not hold.
     connection.execution_options(isolation_level="REPEATABLE READ")
@@ -256,7 +264,7 @@ def _inspect(
     )
     _session_checks(connection, found)
     _revision_checks(connection, found)
-    _matrix_checks(connection, matrix, delta, found)
+    _matrix_checks(connection, matrix, delta, widened, found)
     _guard_checks(connection, found)
 
 
@@ -292,7 +300,9 @@ def _revision_checks(connection: Connection, found: list[Problem]) -> None:
         found.append(Problem(ProblemCode.REVISION_MISMATCH))
 
 
-def _matrix_checks(connection: Connection, matrix: ModuleType, delta: tuple, found: list[Problem]) -> None:
+def _matrix_checks(
+    connection: Connection, matrix: ModuleType, delta: tuple, widened: Callable[..., list[str]], found: list[Problem]
+) -> None:
     grants = matrix.PHASE1_API_GRANTS + matrix.R2_GRANTS + delta
     present = set(
         connection.execute(
@@ -322,20 +332,9 @@ def _matrix_checks(connection: Connection, matrix: ModuleType, delta: tuple, fou
         # The findings are free text worded for a migration run, so only the fact is reported.
         found.append(Problem(ProblemCode.PRIVILEGE_MATRIX))
     else:
-        if _widened_to_table(connection, delta):
+        # The per-column comparison cannot see a whole-table grant where an entry names every column.
+        if widened(connection, matrix, grants):
             found.append(Problem(ProblemCode.PRIVILEGE_MATRIX))
-
-
-def _widened_to_table(connection: Connection, delta: tuple) -> bool:
-    """A column grant of the delta held on the whole table: invisible per column while the table has no other one."""
-    return any(
-        connection.execute(
-            text("SELECT pg_catalog.has_table_privilege(CAST(:role AS name), CAST(:table AS text), CAST(:kind AS text))"),
-            {"role": group, "table": f"public.{table}", "kind": privilege},
-        ).scalar_one()
-        for group, privilege, table, columns in delta
-        if columns is not None
-    )
 
 
 def _replication_override(connection: Connection, runtime_roles: list[str]) -> bool:
