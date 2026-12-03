@@ -7,14 +7,12 @@ never authorizes allocation; the later allocation UoW rechecks locked state.
 from uuid import UUID
 
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
 
 from gpu_marketplace.manager.listing_discovery_ports import (
     ListingDiscoveryBatch,
     ListingLocator,
 )
 from gpu_marketplace.repositories.unit_of_work import (
-    DependencyUnavailable,
     PostgresUnitOfWork,
     Transaction,
 )
@@ -34,7 +32,12 @@ _WRAP = text(
 
 
 class PostgresListingDiscovery:
-    """Use a native Manager, READ COMMITTED shared UoW supplied by the caller."""
+    """Use the caller's shared UoW configured for the native Manager identity.
+
+    Production composition must inject ``MANAGER_IDENTITY`` with the
+    ``gpm_manager_app`` login. This adapter does not create a second UoW or
+    infer the caller's identity from the Listing read grant.
+    """
 
     def __init__(self, unit_of_work: PostgresUnitOfWork) -> None:
         self._unit_of_work = unit_of_work
@@ -66,9 +69,4 @@ class PostgresListingDiscovery:
                 starting_cursor=cursor,
             )
 
-        try:
-            return self._unit_of_work.read(scan)
-        except SQLAlchemyError as error:
-            unavailable = DependencyUnavailable()
-            unavailable.uow_cleanup = getattr(error, "uow_cleanup", unavailable.uow_cleanup)
-            raise unavailable from None
+        return self._unit_of_work.read(scan)

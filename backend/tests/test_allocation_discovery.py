@@ -16,7 +16,12 @@ class ReadUnit:
 
     def read(self, work):  # type: ignore[no-untyped-def]
         self.reads += 1
-        return work(self)
+        try:
+            return work(self)
+        except SQLAlchemyError:
+            # The real shared UoW sanitizes statement faults before the adapter
+            # sees them; the fake must model the same boundary.
+            raise DependencyUnavailable() from None
 
     def execute(self, statement, parameters):  # type: ignore[no-untyped-def]
         sql = str(statement)

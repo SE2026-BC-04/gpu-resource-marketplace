@@ -51,6 +51,10 @@ class ListingDiscovery(Protocol):
         Worker ID. The caller owns inspected-prefix progress and later
         revisits. Hints do not authorize allocation.
 
+        Production composition supplies TV2's shared PostgresUnitOfWork with
+        MANAGER_IDENTITY and the native gpm_manager_app login. API_IDENTITY
+        is not the Manager discovery identity.
+
         On database or cleanup failure, raise sanitized
         DependencyUnavailable after cleanup, without returning a partial
         batch or retrying. The caller retains its previous cursor.
