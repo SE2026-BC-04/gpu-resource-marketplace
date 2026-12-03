@@ -2,13 +2,16 @@
 
 from uuid import UUID, uuid4
 
+import pytest
 from gpu_marketplace.repositories.allocation_reconciliation import (
     AllocationCommitted,
     AllocationNotCommitted,
     AllocationUnknown,
     PostgresAllocationReconciliation,
 )
-from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
+from gpu_marketplace.repositories.unit_of_work import (
+    MANAGER_IDENTITY, DependencyUnavailable, PostgresUnitOfWork,
+)
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
@@ -51,6 +54,8 @@ def test_native_manager_reads_complete_and_released_graph_without_writes(
     )
     wrong_event = (*expected[:3], uuid4())
     assert adapter.reconcile_allocation(expected=wrong_event) == AllocationUnknown()
+    assert adapter.reconcile_allocation(expected=(uuid4(), *expected[1:])) == AllocationUnknown()
+    assert adapter.reconcile_allocation(expected=(*expected[:2], uuid4(), expected[3])) == AllocationUnknown()
 
     with r2_database.begin() as owner:
         owner.execute(
@@ -79,6 +84,7 @@ def test_native_queued_absent_and_partial_graph_fail_closed(
         queued = seed_phase1(owner, status="QUEUED")
         partial = seed_phase1(owner)
         partial_attempt = insert_attempt(owner, partial.job_id)
+        insert_allocation(owner, partial.job_id, partial.listing_id)
     adapter = reader(native_engines["gpm_manager_app"])
     queued_expected = (UUID(queued.listing_id), UUID(queued.job_id), uuid4(), uuid4())
     partial_expected = (UUID(partial.listing_id), UUID(partial.job_id), UUID(partial_attempt), uuid4())
@@ -86,3 +92,18 @@ def test_native_queued_absent_and_partial_graph_fail_closed(
     assert adapter.reconcile_allocation(expected=queued_expected) == AllocationNotCommitted()
     assert adapter.reconcile_allocation(expected=partial_expected) == AllocationUnknown()
     assert native_engines["gpm_manager_app"].pool.checkedout() == 0
+
+
+def test_native_read_fault_is_sanitized_and_does_not_return_a_classification(
+    r2_database: Engine, native_engines: dict[str, Engine]
+) -> None:
+    with r2_database.begin() as owner:
+        queued = seed_phase1(owner, status="QUEUED")
+    expected = (UUID(queued.listing_id), UUID(queued.job_id), uuid4(), uuid4())
+    manager = native_engines["gpm_manager_app"]
+    with r2_database.connect() as blocker, blocker.begin():
+        blocker.execute(text("LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE"))
+        with pytest.raises(DependencyUnavailable) as caught:
+            reader(manager).reconcile_allocation(expected=expected)
+        assert caught.value.sqlstate == "55P03"
+    assert manager.pool.checkedout() == 0

@@ -8,10 +8,8 @@ from dataclasses import dataclass
 from uuid import UUID
 
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
 
 from gpu_marketplace.repositories.unit_of_work import (
-    DependencyUnavailable,
     PostgresUnitOfWork,
     Transaction,
 )
@@ -55,7 +53,11 @@ _GRAPH = text(
 
 
 class PostgresAllocationReconciliation:
-    """Resolve the four original IDs without mutation, locks or a retry loop."""
+    """Resolve four original IDs using a native Manager shared read UoW.
+
+    TV1's production composition supplies MANAGER_IDENTITY/gpm_manager_app;
+    this adapter neither constructs a second UoW nor authorizes re-drive.
+    """
 
     def __init__(self, unit_of_work: PostgresUnitOfWork) -> None:
         self._unit_of_work = unit_of_work
@@ -106,9 +108,4 @@ class PostgresAllocationReconciliation:
                 job_id, attempt_id, event_id, row.job_status, row.allocation_state
             )
 
-        try:
-            return self._unit_of_work.read(inspect)
-        except SQLAlchemyError as error:
-            unavailable = DependencyUnavailable()
-            unavailable.uow_cleanup = getattr(error, "uow_cleanup", unavailable.uow_cleanup)
-            raise unavailable from None
+        return self._unit_of_work.read(inspect)
