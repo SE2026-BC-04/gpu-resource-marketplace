@@ -21,6 +21,7 @@ from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, Postgres
 
 from phase2_pg_support import Phase1Seed, seed_phase1
 from test_phase2_role_grants_postgres import native_engines, r1_database, r2_database  # noqa: F401
+from test_listing_allocation_races_postgres import _seed_two_job_listing
 from test_schema_constraints import add_job
 
 
@@ -65,12 +66,8 @@ def test_bounded_actual_ports_revisit_blocked_head_and_progress_other_listing(
 ) -> None:
     """P2D-DRT-03/09, P2D-SCHED-03/05: hints never bypass a FIFO head."""
     with r2_database.begin() as owner:
-        blocked = seed_phase1(owner, status="QUEUED")
-        later_job = add_job(owner, blocked.client_id, blocked.listing_id, blocked.worker_id)
-        owner.execute(
-            text("UPDATE jobs SET requested_gpu_count = 100 WHERE id = :id"),
-            {"id": blocked.job_id},
-        )
+        blocked, later_job = _seed_two_job_listing(owner)
+        tail_job = add_job(owner, blocked.client_id, blocked.listing_id, blocked.worker_id)
         ready = seed_phase1(owner, status="QUEUED")
         paused = seed_phase1(owner, status="QUEUED")
         owner.execute(
@@ -82,6 +79,17 @@ def test_bounded_actual_ports_revisit_blocked_head_and_progress_other_listing(
 
     manager = native_engines["gpm_manager_app"]
     discovery, allocation = _ports(manager)
+    first = allocation.allocate_one_listing(
+        UUID(blocked.listing_id), proofs[UUID(blocked.worker_id)]
+    )
+    assert isinstance(first, Allocated) and first.job_id == UUID(blocked.job_id)
+    # Capacity can shrink to the queued maximum after the first 3-GPU reservation.
+    # The 4-GPU FIFO head then cannot fit in the one remaining GPU.
+    with r2_database.begin() as owner:
+        owner.execute(
+            text("UPDATE gpu_listings SET total_gpu_count = 4 WHERE id = :id"),
+            {"id": blocked.listing_id},
+        )
     outcomes: dict[UUID, list[object]] = {UUID(seed.listing_id): [] for seed in seeds}
     cursor = None
     for _ in range(2):
@@ -125,24 +133,26 @@ def test_bounded_actual_ports_revisit_blocked_head_and_progress_other_listing(
     with r2_database.connect() as observer:
         statuses = {
             row.id: row.status for row in observer.execute(
-                text("SELECT id, status FROM jobs WHERE id IN (:blocked, :later, :ready, :paused)"),
+                text("SELECT id, status FROM jobs WHERE id IN (:blocked, :later, :tail, :ready, :paused)"),
                 {"blocked": blocked.job_id, "later": later_job,
-                 "ready": ready.job_id, "paused": paused.job_id},
+                 "tail": tail_job, "ready": ready.job_id,
+                 "paused": paused.job_id},
             )
         }
         assert statuses == {
-            UUID(blocked.job_id): "QUEUED", UUID(later_job): "QUEUED",
+            UUID(blocked.job_id): "RUNNING", UUID(later_job): "QUEUED",
+            UUID(tail_job): "QUEUED",
             UUID(ready.job_id): "RUNNING", UUID(paused.job_id): "QUEUED",
         }
         for table in ("allocations", "execution_attempts", "execution_outbox"):
-            assert observer.execute(text(f"SELECT count(*) FROM {table}")).scalar_one() == 1
+            assert observer.execute(text(f"SELECT count(*) FROM {table}")).scalar_one() == 2
         counters = {
             row.id: row.allocated_gpu_count for row in observer.execute(
                 text("SELECT id, allocated_gpu_count FROM gpu_listings")
             )
         }
         assert counters == {
-            UUID(blocked.listing_id): 0, UUID(ready.listing_id): 1,
+            UUID(blocked.listing_id): 3, UUID(ready.listing_id): 1,
             UUID(paused.listing_id): 0,
         }
     assert manager.pool.checkedout() == 0
