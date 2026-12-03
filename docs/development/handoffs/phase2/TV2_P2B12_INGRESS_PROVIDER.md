@@ -4,7 +4,7 @@
 
 ## 1. Pinned dependencies
 
-Base: `main` at `c6191147602eeb6dbfb1a6b5f32499f7196c0fc7`, tree `3748e11344f2090500821d3d4bbbb73432924ac4`. It carries the landed R2 grants (#112), shared unit of work (#113), shared cleanup contract (#121) and the accepted `ResultIngressPort` (#109).
+Base: `main` at `fd719a358caf0f79bd3bcc00b28f985b13778275`, tree `7208636be3666b2b4707e73ad2334ebff6091832`. This includes the landed R2 grants (#112), shared unit of work (#113), shared cleanup contract (#121), accepted `ResultIngressPort` (#109), and later accepted main changes. The PR branch was refreshed by an ordinary merge from this base.
 
 First developed on an uncommitted merge of #113 `88bb7f5`, `main` `7abbfe3` and #112 `63738c4`, then moved unchanged onto the base above.
 
@@ -27,7 +27,7 @@ No change to the unit of work, port, router, migrations, grants, schema, workflo
 
 ## 4. Behaviour
 
-One `READ COMMITTED` unit of work: unlocked `job_id -> listing_id` locator, lock Listing, lock Job, read the attempt, probe the retained `result_id`, then insert a new candidate with a targetless `ON CONFLICT DO NOTHING RETURNING id, received_at`.
+One `READ COMMITTED` unit of work: unlocked `job_id -> listing_id` locator, lock Listing, lock Job, read the attempt, probe the retained `result_id`, then insert a new candidate with a targetless `ON CONFLICT DO NOTHING RETURNING id, received_at`. Under TV1's accepted D-02 decision (#113 comment 7367742382; provider handoff 7347114987), a suppressed insert is followed by a fresh conflict probe in this same UoW and then rollback; no second UoW or retry is used for that path.
 
 | Situation | Port answer | Durable effect |
 |---|---|---|
@@ -56,7 +56,7 @@ Nothing is inserted a second time in any path. Port errors are raised outside th
 1. `B-IF-02` says the deadline is read from the attempt row "locked in this UoW". The API role has no `UPDATE` on `execution_attempts`, so `FOR UPDATE` on it is impossible under R2. The row is read under the Job lock; no runtime role holds `UPDATE` on it. No grant change is requested.
 2. A claimed attempt that is not the Job's attempt (including a Job that never had one) is `Ineligible(unbound)` (404). Phase 2C section 6.2 also lists "stale attempt" under 409; `uq_execution_attempts_job_id` allows one attempt per Job, so no stored state represents a stale attempt. TV3's contract double answers the same way as this adapter.
 3. A retained `result_id` presented with a claim that does not bind (unknown Job, wrong Worker, Listing or attempt) is `Collision` (409), not 404.
-4. A suppressed conflict is explained by a fresh probe statement in the same unit of work, which then rolls back (`B-IF-02`, `DEC-P2C-INGRESS-01`). Database Design 11.3 and Phase 2B DR-B2 still word it as "rollback, then re-probe".
+4. **D-02 is resolved:** TV1 accepted the targetless conflict insert and same-UoW fresh probe followed by rollback (#113 comment 7367742382; provider handoff 7347114987). Database Design 11.3 is synchronized in this PR; no second UoW or retry is allowed for a suppressed insert.
 
 ## 6. Residuals and limits
 
