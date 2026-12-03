@@ -19,6 +19,7 @@ from gpu_marketplace.manager.bounded_executor import BoundedExecutor
 from gpu_marketplace.manager.resource_admission import (
     ManagerResourceAdmission,
     ManagerResourceAdmissionClosedError,
+    ManagerResourceAdmissionState,
     ManagerResourceBudget,
     ManagerResourceLane,
     ManagerResourceVector,
@@ -35,7 +36,7 @@ from gpu_marketplace.repositories.unit_of_work import (
 )
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine, make_url
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 from test_unit_of_work_postgres import (
     _INSERT,
     _fail,
@@ -79,6 +80,7 @@ def _start(
     call: Callable[[Callable[[UowCleanupReport], None]], Any],
     reports: list[UowCleanupReport],
     lane: ManagerResourceLane = _LANE,
+    on_outcome: Callable[[Any], None] = lambda completion: None,
 ) -> Any:
     """Admit one unit of work; what it publishes is copied, then given to the capability."""
 
@@ -89,7 +91,7 @@ def _start(
 
         return call(publish)
 
-    return admission.submit_db(lane, _VECTOR, operation, on_outcome=lambda completion: None)
+    return admission.submit_db(lane, _VECTOR, operation, on_outcome=on_outcome)
 
 
 async def _finish(admission: ManagerResourceAdmission, handle: Any) -> tuple[Any, Any]:
@@ -295,3 +297,127 @@ def test_a_refused_connection_keeps_its_error_and_is_retained(native: dict[str, 
     finally:
         engine.dispose()
     assert _dispositions(reports) == [CleanupDisposition.UNRESOLVED]
+
+
+async def _interrupted(admission: ManagerResourceAdmission, handle: Any) -> BaseException:
+    try:
+        await handle.wait()
+    except (KeyboardInterrupt, SystemExit) as interrupt:
+        await admission.wait_for_workers_idle()
+        return interrupt
+    raise AssertionError("the interrupt did not propagate")
+
+
+@pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit])
+def test_a_process_control_exception_in_the_body_propagates_and_releases(
+    native: dict[str, Any], probe_database: Engine, kind: type[BaseException]
+) -> None:
+    unit = _unit(native["gpm_manager_app"])
+    raised = kind()
+    reports: list[UowCleanupReport] = []
+
+    def interrupt(tx: Transaction) -> None:
+        tx.execute(_INSERT, {"id": 63})
+        raise raised
+
+    async def scenario(admission: ManagerResourceAdmission) -> None:
+        handle = _start(admission, lambda publish: unit.write(interrupt, report=publish), reports)
+        assert await _interrupted(admission, handle) is raised
+        _assert_released(admission)
+
+    _drive(scenario)
+    assert _dispositions(reports) == [CleanupDisposition.CLEAN]
+    assert _rows(probe_database) == []
+
+
+def test_an_interrupted_check_in_after_a_durable_commit_is_retained(
+    native: dict[str, Any], probe_database: Engine
+) -> None:
+    sessions = native["gpm_manager_app"]
+    unit = _unit(sessions)
+    engine = sessions.kw["bind"]
+    raised = KeyboardInterrupt()
+    reports: list[UowCleanupReport] = []
+
+    def commit(tx: Transaction) -> str:
+        tx.execute(_INSERT, {"id": 64})
+        return "ok"
+
+    def interrupt(*_args: object) -> None:
+        raise raised
+
+    async def scenario(admission: ManagerResourceAdmission) -> None:
+        event.listen(engine, "checkin", interrupt)
+        try:
+            handle = _start(admission, lambda publish: unit.write(commit, report=publish), reports)
+            caught = await _interrupted(admission, handle)
+        finally:
+            event.remove(engine, "checkin", interrupt)
+        assert caught is raised
+        assert isinstance(caught.uow_commit, CommitUnknown | Committed)  # type: ignore[attr-defined]
+        _assert_retained(admission)
+
+    _drive(scenario)
+    assert _dispositions(reports) == [CleanupDisposition.UNRESOLVED]
+    assert _rows(probe_database) == [64]
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
+@pytest.mark.parametrize("check_in_fails", [False, True])
+def test_a_failed_outcome_delivery_keeps_the_outcome_and_only_the_report_frees_the_connection(
+    native: dict[str, Any],
+    probe_database: Engine,
+    failure: type[BaseException],
+    check_in_fails: bool,
+) -> None:
+    sessions: sessionmaker[Session] = native["gpm_manager_app"]
+    unit = _unit(sessions)
+    engine = sessions.kw["bind"]
+    reports: list[UowCleanupReport] = []
+    delivered: list[Any] = []
+
+    def commit(tx: Transaction) -> str:
+        tx.execute(_INSERT, {"id": 65})
+        return "ok"
+
+    def reject(completion: Any) -> None:
+        delivered.append(completion)
+        raise failure()
+
+    async def scenario(admission: ManagerResourceAdmission) -> None:
+        if check_in_fails:
+            event.listen(engine, "checkin", _fail)
+        try:
+            handle = _start(
+                admission,
+                lambda publish: unit.write(commit, report=publish),
+                reports,
+                on_outcome=reject,
+            )
+            value, error = await _finish(admission, handle)
+        finally:
+            if check_in_fails:
+                event.remove(engine, "checkin", _fail)
+        assert error is None
+        assert isinstance(value, CommitUnknown if check_in_fails else Committed)
+        [completion] = admission.unresolved_outcome_completions()
+        assert completion.outcome.value is value and delivered == [completion]
+        snapshot = admission.snapshot()
+        assert snapshot.outcome_delivery_failures == 1
+        assert not snapshot.outcome_delivery_complete
+        assert snapshot.used.database_connections == int(check_in_fails)
+        assert snapshot.db_ownership_complete is not check_in_fails
+        with pytest.raises(ManagerResourceAdmissionClosedError):
+            _start(admission, lambda publish: None, [], _OTHER_LANE)
+        drained = await admission.drain()
+        assert drained.lifecycle is (
+            ManagerResourceAdmissionState.DRAINED_WITH_UNRESOLVED_OWNERSHIP
+            if check_in_fails
+            else ManagerResourceAdmissionState.DRAINED_WITH_UNRESOLVED_OUTCOMES
+        )
+
+    _drive(scenario)
+    assert _dispositions(reports) == [
+        CleanupDisposition.UNRESOLVED if check_in_fails else CleanupDisposition.CLEAN
+    ]
+    assert _rows(probe_database) == [65]
