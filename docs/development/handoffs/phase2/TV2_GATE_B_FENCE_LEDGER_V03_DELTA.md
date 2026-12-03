@@ -1,6 +1,6 @@
 # TV2 Gate B fence ledger: v0.3 MVP scope delta
 
-**Status:** `PROPOSED`, for focused TV1 acceptance. Design only; no code, migration, grant, role or numeric value. All tests `NOT_RUN`. Gate B open; `GA-6`, runtime and activation on hold.
+**Status:** `MVP_DESIGN_DIRECTION_ACCEPTED` (`DEC-P2B-GATE-B-MVP-ACCEPT-04`, PR #139 comment 7368885983, reviewed at `6483166`); conditions and the implementation plan are in sections 10 and 11. Design only; no code, migration, grant, role or numeric value. All tests `NOT_RUN`. Gate B open; `GA-6`, runtime and activation on hold.
 **Basis:** `DEC-P2B-GATE-B-MVP-SCOPE-03` (PR #139 comment 7368449030), applied to [v0.2](TV2_GATE_B_FENCE_LEDGER_DESIGN.md) at `cf98ccc251efd6680a226babca5f763a3c1071c2`; `main` `6077fbac86e19caf81095d05e5923b28aad0e454`.
 **Precedence:** where this delta and v0.2 differ, this delta wins. Anything not named here stands as in v0.2. Safety rules `F1..F8` are unchanged.
 
@@ -43,7 +43,7 @@ Dropped from v0.2: `unresolved_at`, `reported_operation_id`, `sqlstate` (the ret
 | `IDLE` | `OPEN` | Manager, `T1`: Job `RUNNING`, coherent graph. **`T1` opens only from `IDLE`** |
 | `OPEN` | `CLOSED` `COMMITTED` or `NO_EFFECT` | owner, in `T2` |
 | `OPEN` | `CLOSED` `ROLLED_BACK` | owner, positive proof only (v0.2 §5.4) |
-| `CLOSED` | `IDLE` | owner only, **acknowledgement**: a separate transaction after it knows the outcome; under the locks it rechecks the identity, `version` and the effect predicates of `closed_as` |
+| `CLOSED` | `IDLE` | owner only, **acknowledgement**: a separate transaction after it positively knows that exact `T2` closure; under the locks it rechecks the identity, `version` and the effect predicates of `closed_as` |
 | `OPEN`, `CLOSED` | `UNRESOLVED` | Manager, tightening only |
 | `OPEN`, `CLOSED`, `UNRESOLVED` | `IDLE` `LIFTED` | recovery, §5 |
 
@@ -64,7 +64,7 @@ The slot's `operation_id` changes only after its owner acknowledged it, or after
 | `T2` | `CLOSED` with this id | the closure is durable: check effect predicates, then acknowledge (or finish, if terminal) |
 | `T2` | `OPEN` | not proof of rollback: tighten `COMMIT_UNKNOWN`. A fresh verdict that differs tightens `VERDICT_CHANGED`: no rejection, fallback or new intent |
 | acknowledgement | `CLOSED` with this id | repeat the same compare-and-set; it has no business effect |
-| acknowledgement | `IDLE`, or a later id | acknowledged |
+| acknowledgement | `IDLE`, or a later id | acknowledged, only for that exact issued acknowledgement and after checking that no recovery record covers the id |
 | any | `UNRESOLVED`, or a recovery record for this id | write nothing |
 | any | read fault | `DependencyUnavailable`; write nothing |
 
@@ -131,7 +131,7 @@ The 23-day rule and the OPEN-Dispute hold are unchanged. The only addition: a te
 
 `GBL-27` tested the removed quarantine; its safety case is now the overwrite oracle of `GBA-3`.
 
-## 8. Remaining blocking decisions
+## 8. Blocking decisions (answered, section 10)
 
 | # | Decision for TV1 | TV2 proposal |
 |---|---|---|
@@ -144,3 +144,28 @@ v0.2 §18: item 1 replaced by §3.2; items 2 and 3 closed by §5 and §4; item 4
 ## 9. Effect on open work packages
 
 No new task, PR, table or contract family. #128 / #137: attempt-row lock, `T1` / `T2` / acknowledgement, `NoEffectClosed`, housekeeping check; the types `UnknownObsolete` and quarantine are not added, an `Acknowledged` outcome is. #127: guard pins and shapes for the new guards, recovery-role privilege checks. #135 and #136: unchanged. Nothing is changed in those PRs by this document.
+
+## 10. Accepted conditions and GA-6 reconciliation
+
+From `DEC-P2B-GATE-B-MVP-ACCEPT-04` and `DEC-P2B-GA6-SEAM-ACCEPT-03` (PR #140 comment 7368891546; GA-6 design reviewed at `78e9aa8`).
+
+- `B1` accepted, with the acknowledgement conditions of section 3. Operation ids are never reused. Process identity is **not** enforced by the shared database login.
+- `B2` accepted. Each column privilege of the function owner is justified by a native test. `KEEP` never lifts; only `RELEASE` and `CONFIRM_SETTLED` resume processing.
+- `B3`: no guessed production limit. Explicit positive entry, byte and reference bounds are validated before lift is enabled; missing or full bounds fail closed. It is an activation parameter.
+- Guards are proven in both directions, including `NO_EFFECT`, `ROLLED_BACK` and the exact rejection identity.
+- One order everywhere: attempt before allocation. No port locks them the other way.
+- GA-6 amends v0.2 section 8 ("No advisory or Outbox lock") for `REJECT` only: `Worker advisory (where required) -> key_id advisory (try, shared) -> Listing -> Job -> attempt -> allocation -> Inbox -> contribution -> aggregate`. When the try fails, the same `T2` continues in that order and commits only the `NO_EFFECT` closure (`KEY_BUSY`); `KEY_FACTS_CHANGED` likewise. An unknown outcome stays fenced. A terminal Job takes no rejection. No parser, cryptography or network under locks; the locked raw bytes are compared with the assessed bytes. Registry writer coverage starts as a writer contract (option A, TV3 policy, TV2 persistence); `UNKNOWN_KEY` and, until their evidence exists, present-key codes stay non-durable.
+
+## 11. Smallest implementation plan (for final code authorization; nothing here is authorized)
+
+Existing packages only. The isolated slices (#135, #127, #128, #136, #137) can land on their own gates **without** waiting for this plan; they stay unwired.
+
+| Step | Package | Content | Needs | Tests |
+|---|---|---|---|---|
+| `1` | TV2 migration with `P2B-MIG-05` | one revision after the accepted head: fence columns and checks, slot guard, deferred guards, Job delete guard, Manager column `UPDATE`; rollout probe pins and shapes in the same change | #135, #127 and #128 landed; migration authorization | `GBA-1`, `-9` |
+| `2` | `P2B-14` | shared types in `finalization_contract.py`; `T1` / `T2` / acknowledgement helper; `finalize_one`; housekeeping check; #123 report forwarding | step 1 | `GBA-2`, `-3`, `-5`, `-10` |
+| `3` | `P2B-15` | `deadline_fallback` and `reconcile_settlement` on the same helper; startup read | step 2 | `GBA-4`, `-5`, `-6`, `-8` |
+| `4` | TV2 migration, recovery | recovery groups, owner, two functions, bounds validation (disabled without bounds), short runbook | step 1; its own grant and role authorization | `GBA-1`, `-7` |
+| `5` | TV1 orchestration and activation | wiring, configured parameters, named approver, restore rule | steps 1 to 4 and activation gates | `P2B-DRT-45`, `-48` |
+
+`reject_candidate` uses the step 2 helper only after the GA-6 holds are lifted, in `P2B-14` (#140). Guarded purge does not exist yet; its fence check belongs to the package that builds it, and the delete guard of step 1 refuses a held Job meanwhile. Until step 4, a held fence simply stays held, which is safe and blocks activation.
