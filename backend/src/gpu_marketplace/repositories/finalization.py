@@ -24,10 +24,6 @@ process for a stored row whose signature is invalid cannot be told apart from an
 ``verify_signed_result_v1`` may reach this port in production; the exact-type check stops accidents, not a
 hostile in-process caller.
 
-**Cleanup reporting** (``DEC-P2A-DB-OWNERSHIP-01``). ``report`` is the owner's one-shot sink; it is only handed to
-the unit of work, which alone attests the release. A call refused before the unit of work publishes nothing, so the
-admission owner fails closed.
-
 **GA-6 is open.** ``reject_candidate`` writes nothing: no approved design proves a definitive rejection code.
 **Gate B is not accepted:** a raised ``CommitOutcomeUnknown`` is reconciled elsewhere; nothing here retries or
 re-drives.
@@ -43,6 +39,7 @@ from typing import Any, NoReturn
 from sqlalchemy import text
 
 from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
+from gpu_marketplace.jobs.reputation_policy import FinalizationDecision, classify_verified_values
 from gpu_marketplace.repositories.finalization_contract import (
     DEFINITIVE_REJECTION_CODES,
     AlreadyDecidedNoop,
@@ -54,8 +51,6 @@ from gpu_marketplace.repositories.finalization_contract import (
     FenceLost,
     FenceState,
     FenceWriteRolledBack,
-    FinalizationDecision,
-    FinalizationPolicy,
     FinalizeExpectation,
     FinalizeOutcome,
     Finalized,
@@ -219,30 +214,21 @@ class _Batch:
 
 
 class FinalizationRepository(SettlementFenceMixin):
-    """Manager-role adapter. The limits and the scoring policy are required; none has a default.
+    """Manager-role adapter. Parser limits are required and have no production defaults.
 
-    ``max_bytes`` / ``max_depth`` must be the values ingress admits with (GA-10). ``policy`` is TV5's pure typed
-    function ``classify_verified_values`` (GA-7); it is called with the signed claim only: re-derived from the locked bytes when scoring, read
-    from the immutable signed result when checking a terminal Job.
+    ``max_bytes`` / ``max_depth`` must be the values ingress admits with (GA-10). The canonical TV5 value-based
+    policy is called only with claims re-derived from locked bytes or an immutable signed result (GA-7).
+    ``owner_instance`` is the UUID this process owns its settlement intents with.
     """
 
     def __init__(
-        self,
-        unit: PostgresUnitOfWork,
-        *,
-        max_bytes: int,
-        max_depth: int,
-        policy: FinalizationPolicy,
-        owner_instance: uuid.UUID,
+        self, unit: PostgresUnitOfWork, *, max_bytes: int, max_depth: int, owner_instance: uuid.UUID
     ) -> None:
         for value in (max_bytes, max_depth):
             if type(value) is not int or value < 1:
                 raise ValueError("limits must be positive integers")
-        if not callable(policy):
-            raise TypeError("policy must be callable")
         self._unit = unit
         self._limits = {"max_bytes": max_bytes, "max_depth": max_depth}
-        self._policy = policy
         self._init_fence(owner_instance)
 
     def finalize_one(
@@ -485,9 +471,9 @@ class FinalizationRepository(SettlementFenceMixin):
         return _Batch(HousekeepingExpectation(job_id, tuple(ids), code), len(rows) > limit)
 
     def _decide(self, outcome: str, failure_reason: str | None) -> FinalizationDecision:
-        decision = self._policy(outcome, failure_reason)
+        decision = classify_verified_values(outcome, failure_reason)
         if type(decision) is not FinalizationDecision:
-            raise TypeError("policy must return a FinalizationDecision")
+            raise TypeError("canonical classifier must return a FinalizationDecision")
         return decision
 
     def _terminal_graph_is_consistent(self, job: Any, allocation: Any, graph: Any) -> bool:

@@ -1,14 +1,12 @@
-"""Neutral typed contract of finalization, deadline settlement and discovery (``B-IF-05``, ``B-IF-07``).
+"""Neutral typed contract for finalization (``B-IF-05``, ``B-IF-07``).
 
-Owned by TV2 (``DEC-P2B-GATE-A-SCOPED-01`` IF-2). Types only: no statement, no Session, no classifier. It imports
-only the shared unit of work's cleanup value and TV5's pure decision type, so every adapter can import it without a
-cycle and none keeps a second copy.
+Owned by TV2 (``DEC-P2B-GATE-A-SCOPED-01`` IF-2). It contains no statements or Session use and re-exports TV5's
+canonical ``FinalizationDecision`` so consumers share the exact class without a duplicate definition.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -145,13 +143,6 @@ class RejectionProvenanceBlocked(Exception):
 
     def __init__(self) -> None:
         super().__init__("rejection provenance is not decided (GA-6); no rejection is written")
-
-
-# --- scoring policy (TV5 owns the type and the function; TV2 consumes them) ----------
-
-# ``FinalizationDecision`` is re-exported from its one definition (``DEC-P2E-GA7-CANONICAL-TYPE-03``). The counter
-# delta follows from its category (D-11).
-FinalizationPolicy = Callable[[str, str | None], FinalizationDecision]
 
 
 # --- outcomes ------------------------------------------------------------------------

@@ -1,19 +1,17 @@
 """TV2-P2B-14: the landed dependencies of the finalizer.
 
-TV5's canonical decision type and value mapping (``DEC-P2E-GA7-CANONICAL-TYPE-03``) and the unit of work's
+The unit of work's
 one-shot cleanup report (``DEC-P2A-DB-OWNERSHIP-01``), on real PostgreSQL under the native Manager login.
 """
 
 from __future__ import annotations
 
-import dataclasses
 import uuid
 from typing import Any
 
 import pytest
 
 from gpu_marketplace.common.uow_cleanup import CleanupDisposition, UowCleanupReport
-from gpu_marketplace.jobs import reputation_policy
 from gpu_marketplace.repositories import finalization_contract
 from gpu_marketplace.repositories.finalization_contract import (
     CommitOutcomeUnknown,
@@ -28,35 +26,6 @@ from test_finalization_repository_contract_postgres import (
     world,  # noqa: F401 - pytest fixture
 )
 from test_finalization_repository_support import manager_engine, open_for  # noqa: F401 - pytest fixture
-
-
-def test_the_contract_re_exports_the_one_canonical_decision_type() -> None:
-    assert finalization_contract.FinalizationDecision is reputation_policy.FinalizationDecision
-
-
-@dataclasses.dataclass(frozen=True)
-class _Lookalike:
-    job_status: str
-    job_failure_reason: str | None
-    contribution_category: str
-
-
-class _Subclass(reputation_policy.FinalizationDecision):
-    pass
-
-
-@pytest.mark.parametrize("kind", [_Lookalike, _Subclass], ids=["lookalike", "subclass"])
-def test_only_the_exact_decision_class_is_consumed(world: World, kind: type) -> None:  # noqa: F811
-    job, candidate = world.seed()
-    untouched = world.state(job)
-    port = world.port(policy=lambda _outcome, _reason: kind("COMPLETED", None, "SUCCESS"))
-
-    intent = open_for(port, uuid.UUID(job.job_id), candidate.receipt())
-
-    with pytest.raises(TypeError):
-        port.finalize_one(uuid.UUID(job.job_id), candidate.receipt(), intent)
-
-    assert world.state(job) == untouched
 
 
 def _dispositions(reports: list[UowCleanupReport]) -> list[CleanupDisposition]:

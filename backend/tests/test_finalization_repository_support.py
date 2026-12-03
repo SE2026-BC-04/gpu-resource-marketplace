@@ -2,8 +2,7 @@
 
 Signed envelopes are really signed (Ed25519 key generated in memory, never written) and the receipts come from
 TV3's pure verifier. Rows are seeded by the disposable-cluster owner. ``max_bytes`` / ``max_depth`` are the
-PROPOSED_* values (``PENDING_PARAMS``) and the UoW timeouts are test values. The policy is TV5's canonical
-``classify_verified_values`` (``DEC-P2E-GA7-CANONICAL-TYPE-03``).
+PROPOSED_* values (``PENDING_PARAMS``); the canonical TV5 value policy is used. UoW timeouts are test values.
 """
 
 from __future__ import annotations
@@ -33,7 +32,6 @@ from gpu_marketplace.repositories.finalization_contract import (
     NoEffectClosed,
     SettlementKind,
 )
-from gpu_marketplace.jobs.reputation_policy import classify_verified_values
 from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
 from gpu_marketplace.result_verification.verifier_v1 import (
     SIGNED_RESULT_V1_PREFIX,
@@ -283,11 +281,9 @@ def manager_uow(engine: Engine, *, session_class: type[Session] = Session, lock_
     )
 
 
-def build_port(
-    uow: Any, *, policy: Any = classify_verified_values, owner_instance: uuid.UUID | None = None
-) -> FinalizationRepository:
-    """The ``IF-1`` seam: ``FinalizationRepository(uow, max_bytes=, max_depth=, policy=, owner_instance=)``."""
-    return FinalizationRepository(uow, policy=policy, owner_instance=owner_instance or uuid.uuid4(), **LIMITS)
+def build_port(uow: Any, *, owner_instance: uuid.UUID | None = None) -> FinalizationRepository:
+    """The canonical GA-7 classifier, explicit parser limits and a fresh owner instance unless one is given."""
+    return FinalizationRepository(uow, owner_instance=owner_instance or uuid.uuid4(), **LIMITS)
 
 
 def open_for(port: FinalizationRepository, job_id: uuid.UUID, verified: Any) -> Any:
