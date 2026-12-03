@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from conftest import BACKEND_ROOT
 from gpu_marketplace.repositories.candidate_discovery import PostgresCandidateDiscovery
+from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEvidence
 from gpu_marketplace.repositories.finalization_contract import PendingCursor
 from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
 from phase2_pg_support import inbox_params, insert_attempt, new_id, row_counts, seed_phase1
@@ -500,3 +501,22 @@ def test_the_terminal_read_writes_nothing_waits_for_no_lock_and_is_refused_to_th
     with native["gpm_api_app"]() as session, pytest.raises(DBAPIError) as refused:
         session.connection().exec_driver_sql(statement, params)
     assert getattr(refused.value.orig, "sqlstate", None) == "42501"
+
+
+def test_every_native_read_attests_its_own_checkout(
+    native: dict[str, sessionmaker[Session]], interleaved: Interleaved
+) -> None:
+    """#123 forwarding: one report per call, from the real pool check-in; a refused login reports too."""
+    published: list[Any] = []
+    port = PostgresCandidateDiscovery(native["gpm_manager_app"], **TIMEOUTS)
+
+    port.iter_eligible_inbox(interleaved.first.job_id, None, 5, report=published.append)
+    port.list_pending_candidates(None, 5, report=published.append)
+    port.list_terminal_pending_rows(None, 5, report=published.append)
+    port.list_due_running_jobs(None, 5, report=published.append)
+    with pytest.raises(DependencyUnavailable):
+        PostgresCandidateDiscovery(native["gpm_api_app"], **TIMEOUTS).list_pending_candidates(None, 5, report=published.append)
+
+    assert [report.disposition for report in published] == [CleanupDisposition.CLEAN] * 5
+    assert all(CleanupEvidence.CHECKOUT_ENDED in report.evidence for report in published)
+    assert native["gpm_manager_app"].kw["bind"].pool.checkedout() == 0

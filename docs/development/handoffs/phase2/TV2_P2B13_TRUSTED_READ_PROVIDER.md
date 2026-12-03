@@ -7,6 +7,7 @@
 - Slice and prerequisites: `DEC-PHASE2-BATCH-CODE-01 / TV2` (#66 comment 7341337690): P2B-13 is the candidate locator/state and D-20 discovery reads, with scoped bounded pagination and rechecks; settlement mutations stay subject to their own prerequisites.
 - Parallel development on pinned revisions: `DEC-P2B-PARALLEL-DELIVERY-01` (#113 comment 7354827429): bounded detached reads, no invented grant or lock order, D-20 activation conditions preserved.
 - Contract closure: `DEC-P2B-BATCH-CLOSEOUT-02` (#113 comment 7367742382) and #136 comment 7367780243: terminal-Job pending read (A3), `DRT-40` wording (B1), `scanned_through` (B2), key lookup (B3), shared `PendingCursor`, landing after #128 or an explicit shared-type dependency.
+- Cursor and discovery closeout, report forwarding: `DEC-P2B-DISCOVERY-CLOSEOUT-03` (#136, TV1).
 - Trusted read: TV1 handoff, #113 comment 7347114987; `DEC-P2C-TRUSTED-READ-01`, #104 comment 7347005821. Consumer types and port: `result_verification/trusted_snapshot_v1.py` (TV3).
 
 `HANDOFF_TV2_Phase2B_v1.1.md` also lists non-winner housekeeping under P2B-13. #66 and A1 of the closure decision place the write under P2B-14 (#128), so **this slice holds reads only** and writes nothing.
@@ -23,12 +24,15 @@ Landed on `main` `c6191147602eeb6dbfb1a6b5f32499f7196c0fc7`: merges of #112, #11
 | Manager column grants, revision `0007_phase2b_r2_grants` | PR #112 |
 | TV3 consumer types of the trusted read | PR #104 |
 | `PendingCursor` of `finalization_contract.py` | PR #128 (open) |
+| Cleanup report sink of the unit of work (`DEC-P2A-DB-OWNERSHIP-01`) | PR #123, on `main` `6077fba` |
 
 The runtime integration hold on the unit of work stays. No grant, migration, table, index, role, configuration value or runtime wiring is added.
 
 ## 2. Contract as implemented
 
 Every value without a default is a required argument. Both classes build the shared `PostgresUnitOfWork` themselves with `MANAGER_IDENTITY`, so a caller cannot hand them another identity. Every call is one read-only `READ COMMITTED` unit of work with no row lock, and returns detached immutable values after the Session is released.
+
+**Cleanup report seam.** All four discovery reads and `read_verification_snapshot` take the optional keyword `report: UowCleanupReportSink | None = None` and hand it to the unit of work, the shape `claim_one` / `settle` of P2B-11 use. The unit of work calls it once, after cleanup and before the result or failure leaves. An argument refused before the unit of work publishes nothing. TV3's port and `read_and_verify_v1` are unchanged and do not pass it: a managed caller, GA-6 included, binds the sink around the provider method. This shape is TV2's proposal for the seam to coordinate with TV3 and GA-6.
 
 ### 2.1 Discovery reads
 
@@ -83,7 +87,7 @@ That a single statement sees one snapshot is PostgreSQL behaviour relied on here
 | Reviewed parameterized data statements only | Six constant textual `SELECT` statements with bound parameters |
 | No transaction-control fragment, no session- or transaction-changing function | None; `clock_timestamp()` in the due-Job statement reads only |
 | No hook that acquires a connection or changes transaction ownership | The adapters install none; only tests add cursor events |
-| `Cleanup` / `uow_cleanup` is not authoritative proof of reservation release | The adapters only pass it on and take no admission decision. Managed production integration still needs the evidence of #123 / #121 |
+| `Cleanup` / `uow_cleanup` is not authoritative proof of reservation release | The adapters only pass it on and take no admission decision. Authoritative evidence is the #123 report, forwarded as above; admission through #121 is not wired |
 
 The accepted `DB-R04` residual stays: a marker read after the body cannot undo an earlier unauthorized commit, and a body that raises is not rechecked.
 

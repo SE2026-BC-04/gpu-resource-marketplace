@@ -17,6 +17,10 @@ All four are unlocked, bounded, read-only **hints**:
 * ``bound`` and the cursor are arguments of one scan. Nothing is persisted, and neither an
   empty page nor ``has_more = False`` proves that no work is left.
 
+``report`` is the optional one-shot cleanup sink of one operation (``DEC-P2A-DB-OWNERSHIP-01``).
+It is only handed to the unit of work, which alone attests the release. An argument refused
+before the unit of work publishes nothing, so the admission owner fails closed.
+
 ``DependencyUnavailable`` and ``TransactionOwnershipLost`` of the unit of work propagate
 unchanged; no batch is returned beside them and nothing is retried here.
 """
@@ -33,6 +37,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import TextClause
 
+from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
 from gpu_marketplace.repositories.finalization_contract import PendingCursor
 from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
 
@@ -155,42 +160,52 @@ class PostgresCandidateDiscovery:
             statement_timeout_ms=statement_timeout_ms,
         )
 
-    def iter_eligible_inbox(self, job_id: UUID, cursor: PendingCursor | None, bound: int) -> Batch:
+    def iter_eligible_inbox(
+        self, job_id: UUID, cursor: PendingCursor | None, bound: int, *, report: UowCleanupReportSink | None = None
+    ) -> Batch:
         """The Job's ``PENDING`` on-time rows after ``cursor``, in ``(received_at, id)`` order."""
         if type(job_id) is not UUID:
             raise TypeError("job_id must be a uuid.UUID")
         parameters = {"job_id": job_id, **_page_parameters(cursor, bound, _CANDIDATE_CURSORS)}
-        rows, has_more = self._page(_JOB_CANDIDATES_SQL, parameters, bound)
+        rows, has_more = self._page(_JOB_CANDIDATES_SQL, parameters, bound, report)
         candidates = tuple(map(_locator, rows))
         return Batch(candidates, has_more, _candidate_key(candidates[-1]) if candidates else None)
 
-    def list_pending_candidates(self, after: PendingCursor | None, bound: int) -> CandidateBatch:
+    def list_pending_candidates(
+        self, after: PendingCursor | None, bound: int, *, report: UowCleanupReportSink | None = None
+    ) -> CandidateBatch:
         """``PENDING`` on-time rows of ``RUNNING`` Jobs after ``after``, across all Jobs."""
-        return self._candidates(_PENDING_CANDIDATES_SQL, after, bound)
+        return self._candidates(_PENDING_CANDIDATES_SQL, after, bound, report)
 
-    def list_terminal_pending_rows(self, after: PendingCursor | None, bound: int) -> CandidateBatch:
+    def list_terminal_pending_rows(
+        self, after: PendingCursor | None, bound: int, *, report: UowCleanupReportSink | None = None
+    ) -> CandidateBatch:
         """Rows still ``PENDING`` on a terminal Job after ``after``, for post-terminal housekeeping.
 
         The receive time is not filtered. Whether the terminal graph is consistent, and which
         code a row gets, is decided under locks by the write port, not here.
         """
-        return self._candidates(_TERMINAL_PENDING_SQL, after, bound)
+        return self._candidates(_TERMINAL_PENDING_SQL, after, bound, report)
 
-    def list_due_running_jobs(self, after: DueCursor | None, bound: int) -> DueBatch:
+    def list_due_running_jobs(
+        self, after: DueCursor | None, bound: int, *, report: UowCleanupReportSink | None = None
+    ) -> DueBatch:
         """``RUNNING`` Jobs at or past their hard deadline after ``after``."""
-        rows, has_more = self._page(_DUE_JOBS_SQL, _page_parameters(after, bound, _DUE_CURSORS), bound)
+        rows, has_more = self._page(_DUE_JOBS_SQL, _page_parameters(after, bound, _DUE_CURSORS), bound, report)
         jobs = tuple(DueJob(row.job_id, row.hard_deadline_at) for row in rows)
         return DueBatch(jobs, has_more, (jobs[-1].hard_deadline_at, jobs[-1].job_id) if has_more else None)
 
-    def _candidates(self, statement: TextClause, after: PendingCursor | None, bound: int) -> CandidateBatch:
-        rows, has_more = self._page(statement, _page_parameters(after, bound, _CANDIDATE_CURSORS), bound)
+    def _candidates(
+        self, statement: TextClause, after: PendingCursor | None, bound: int, report: UowCleanupReportSink | None
+    ) -> CandidateBatch:
+        rows, has_more = self._page(statement, _page_parameters(after, bound, _CANDIDATE_CURSORS), bound, report)
         candidates = tuple(map(_locator, rows))
         return CandidateBatch(candidates, has_more, _candidate_key(candidates[-1]) if has_more else None)
 
     def _page(
-        self, statement: TextClause, parameters: Mapping[str, Any], bound: int
+        self, statement: TextClause, parameters: Mapping[str, Any], bound: int, report: UowCleanupReportSink | None
     ) -> tuple[list[Any], bool]:
-        rows = self._unit.read(lambda transaction: transaction.execute(statement, parameters).all())
+        rows = self._unit.read(lambda transaction: transaction.execute(statement, parameters).all(), report=report)
         # One row beyond the bound was asked for; it only says that the page is not the end.
         return list(rows[:bound]), len(rows) > bound
 

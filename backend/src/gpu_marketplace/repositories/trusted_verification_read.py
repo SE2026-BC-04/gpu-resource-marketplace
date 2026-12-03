@@ -33,6 +33,7 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
 from gpu_marketplace.repositories.unit_of_work import (
     MANAGER_IDENTITY,
     DependencyUnavailable,
@@ -107,8 +108,14 @@ class PostgresTrustedVerificationReadV1:
         self._max_bytes = max_bytes
         self._max_depth = max_depth
 
-    def read_verification_snapshot(self, inbox_id: UUID) -> VerificationSnapshotV1:
+    def read_verification_snapshot(
+        self, inbox_id: UUID, *, report: UowCleanupReportSink | None = None
+    ) -> VerificationSnapshotV1:
         """Return a detached snapshot after the Session is released.
+
+        ``report`` is the optional one-shot cleanup sink of this operation, handed to the unit
+        of work only; a refused ``inbox_id`` publishes nothing. ``read_and_verify_v1`` does not
+        pass it, so a managed caller binds it around this method.
 
         Raises ``TrustedReadUnavailableV1`` (candidate missing, not ``PENDING``, drifted or
         unreadable, a dependency or cleanup failure, or lost transaction ownership) or the
@@ -118,7 +125,7 @@ class PostgresTrustedVerificationReadV1:
         if type(inbox_id) is not UUID:
             raise TypeError("inbox_id must be a uuid.UUID")
         try:
-            return self._unit.read(lambda transaction: self._read(transaction, inbox_id))
+            return self._unit.read(lambda transaction: self._read(transaction, inbox_id), report=report)
         except (DependencyUnavailable, TransactionOwnershipLost) as error:
             cleanup = error.uow_cleanup
         # Raised outside the handler: ``TransactionOwnershipLost`` holds the value that was

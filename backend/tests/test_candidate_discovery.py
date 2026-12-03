@@ -30,6 +30,7 @@ from gpu_marketplace.repositories.candidate_discovery import (
 from gpu_marketplace.repositories.finalization_contract import PendingCursor
 from gpu_marketplace.repositories.unit_of_work import Cleanup, DependencyUnavailable, TransactionOwnershipLost
 from test_unit_of_work import _db_error, _FakeSession
+from test_unit_of_work_report import CLEAN, _PooledSession
 
 TIMEOUTS = {"lock_timeout_ms": 1_000, "statement_timeout_ms": 2_000}
 BASE = datetime(2026, 12, 3, 8, 0, 0, 123456, tzinfo=timezone.utc)
@@ -115,7 +116,7 @@ def test_every_timeout_is_a_required_keyword_without_default(parameter: str) -> 
 
 def test_no_read_has_a_default_cursor_or_bound(name: str) -> None:
     parameters = inspect.signature(getattr(PostgresCandidateDiscovery, name)).parameters
-    assert all(parameter.default is inspect.Parameter.empty for parameter in parameters.values())
+    assert all(found.default is inspect.Parameter.empty for key, found in parameters.items() if key != "report")
 
 
 @pytest.mark.parametrize(("bound", "error"), [(0, ValueError), (-1, ValueError), (True, TypeError), (None, TypeError), ("1", TypeError)])
@@ -336,3 +337,42 @@ def test_the_due_job_read_refuses_a_candidate_cursor() -> None:
 
 def test_the_module_keeps_no_second_cursor_type() -> None:
     assert candidate_discovery.PendingCursor is finalization_contract.PendingCursor
+
+
+# --- cleanup report forwarding (DEC-P2A-DB-OWNERSHIP-01) ---------------------------------
+
+
+class ReportingSession(ScriptedSession, _PooledSession):
+    """Scripted rows over a fake pool checkout, so the unit of work can attest the release."""
+
+
+def reported(name: str, port: PostgresCandidateDiscovery, sink: Any, bound: Any = 2) -> Any:
+    first = (JOB_ID, None) if name == "iter_eligible_inbox" else (None,)
+    return getattr(port, name)(*first, bound, report=sink)
+
+
+def test_the_report_is_an_optional_keyword(name: str) -> None:
+    found = inspect.signature(getattr(PostgresCandidateDiscovery, name)).parameters["report"]
+    assert (found.kind, found.default) == (inspect.Parameter.KEYWORD_ONLY, None)
+
+
+def test_a_read_publishes_its_cleanup_report_once(name: str) -> None:
+    published: list[Any] = []
+
+    batch = reported(name, discovery(ReportingSession([CALLS[name][1](1)])), published.append)
+
+    assert (len(items(batch)), published) == (1, [CLEAN])
+
+
+def test_a_failed_read_publishes_its_report_before_the_failure_leaves(name: str) -> None:
+    published: list[Any] = []
+    with pytest.raises(DependencyUnavailable):
+        reported(name, discovery(ReportingSession(errors={"select": _db_error("57014")})), published.append)
+    assert published == [CLEAN]
+
+
+def test_an_argument_refused_before_the_unit_of_work_publishes_nothing(name: str) -> None:
+    published: list[Any] = []
+    with pytest.raises(ValueError):
+        reported(name, discovery(ReportingSession()), published.append, bound=0)
+    assert published == []

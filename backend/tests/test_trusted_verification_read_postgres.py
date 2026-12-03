@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from conftest import BACKEND_ROOT
 from gpu_marketplace.repositories.trusted_verification_read import PostgresTrustedVerificationReadV1
+from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEvidence
 from gpu_marketplace.repositories.unit_of_work import Cleanup
 from gpu_marketplace.result_verification.trusted_snapshot_v1 import (
     TrustedReadUnavailableV1,
@@ -449,3 +450,19 @@ def test_a_rollback_fault_on_a_real_connection_gives_no_snapshot(
     assert caught.value.uow_cleanup is Cleanup.INVALIDATED  # type: ignore[union-attr]
     assert broken[0].closed
     assert sessions.kw["bind"].pool.checkedout() == 0
+
+
+def test_a_native_read_attests_its_own_checkout(
+    owner: Engine, native: dict[str, sessionmaker[Session]], provider: PostgresTrustedVerificationReadV1
+) -> None:
+    """#123 forwarding: one report per call, from the real pool check-in, with or without a snapshot."""
+    stored = _candidate(owner)
+    published: list[Any] = []
+
+    provider.read_verification_snapshot(stored.inbox_id, report=published.append)
+    with pytest.raises(TrustedReadUnavailableV1):
+        provider.read_verification_snapshot(uuid.uuid4(), report=published.append)
+
+    assert [report.disposition for report in published] == [CleanupDisposition.CLEAN] * 2
+    assert all(CleanupEvidence.CHECKOUT_ENDED in report.evidence for report in published)
+    assert native["gpm_manager_app"].kw["bind"].pool.checkedout() == 0

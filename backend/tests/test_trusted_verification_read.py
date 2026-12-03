@@ -50,6 +50,7 @@ from test_trusted_snapshot_v1 import (
     signed_envelope,
 )
 from test_unit_of_work import SECRET, _db_error, _FakeSession
+from test_unit_of_work_report import CLEAN, _PooledSession
 
 RAW = signed_envelope()
 TIMEOUTS = {"lock_timeout_ms": 1_000, "statement_timeout_ms": 2_000}
@@ -391,3 +392,40 @@ def test_a_cleanup_failure_gives_no_snapshot_and_reports_the_cleanup(
     error = assert_unavailable(session)
     assert error.uow_cleanup is cleanup  # type: ignore[attr-defined]
     assert "close" in session.calls
+
+
+# --- cleanup report forwarding (DEC-P2A-DB-OWNERSHIP-01) ---------------------------------
+
+
+class ReportingSession(ScriptedSession, _PooledSession):
+    """Scripted rows over a fake pool checkout, so the unit of work can attest the release."""
+
+
+def test_the_report_is_an_optional_keyword() -> None:
+    found = inspect.signature(PostgresTrustedVerificationReadV1.read_verification_snapshot).parameters["report"]
+    assert (found.kind, found.default) == (inspect.Parameter.KEYWORD_ONLY, None)
+
+
+def test_a_read_publishes_its_cleanup_report_once() -> None:
+    published: list[Any] = []
+
+    snapshot = provider(ReportingSession(candidate_row(), snapshot_row())).read_verification_snapshot(
+        INBOX_ID, report=published.append
+    )
+
+    assert (type(snapshot), published) == (VerificationSnapshotV1, [CLEAN])
+
+
+@pytest.mark.parametrize(
+    ("session", "raised"),
+    [
+        (lambda: ReportingSession(errors={"select1": _db_error("57014")}), TrustedReadUnavailableV1),
+        (lambda: ReportingSession(None), TrustedReadUnavailableV1),
+        (lambda: ReportingSession(candidate_row(envelope_sha256=bytes(32))), EvidenceIntegrityError),
+    ],
+)
+def test_a_read_without_a_snapshot_still_publishes_one_report(session: Any, raised: type) -> None:
+    published: list[Any] = []
+    with pytest.raises(raised):
+        provider(session()).read_verification_snapshot(INBOX_ID, report=published.append)
+    assert published == [CLEAN]
