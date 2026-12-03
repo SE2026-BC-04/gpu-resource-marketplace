@@ -256,6 +256,26 @@ def test_config_accepts_canonical_32_byte_service_token_encoding() -> None:
     assert settings.manager_dispatch_token.get_secret_value() == MANAGER_TOKEN
 
 
+def test_config_rejects_reusing_dispatch_token_for_callback() -> None:
+    with pytest.raises(ValidationError) as caught:
+        Settings(
+            manager_dispatch_token=SecretStr(MANAGER_TOKEN),
+            callback_token=SecretStr(MANAGER_TOKEN),
+        )
+
+    assert MANAGER_TOKEN not in str(caught.value)
+
+
+def test_config_accepts_distinct_direction_tokens() -> None:
+    settings = Settings(
+        manager_dispatch_token=SecretStr(MANAGER_TOKEN),
+        callback_token=SecretStr(CALLBACK_TOKEN),
+    )
+
+    assert settings.manager_dispatch_token.get_secret_value() == MANAGER_TOKEN
+    assert settings.callback_token.get_secret_value() == CALLBACK_TOKEN
+
+
 @pytest.mark.parametrize(
     "token",
     [
