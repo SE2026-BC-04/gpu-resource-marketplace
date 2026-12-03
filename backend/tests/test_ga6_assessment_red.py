@@ -1,23 +1,18 @@
-"""TV3 GA-6: RED tests for the trusted rejection assessment (``DEC-P2C-GA6-SEAM-DIRECTION-01``).
+"""TV3 GA-6: tests for the rejection assessment issued from a trusted snapshot.
 
-Three groups, test-first, with no production change:
+Authority: ``DEC-P2B-GA6-SEAM-ACCEPT-03`` (#140, comment 7368891546) and TV3's issuance contract
+(#140, comment 7370362764). Scope is the pure verifier side only: ``KeyFactsV1``,
+``RejectionAssessmentV1``, ``assess_rejection_v1`` and the optional ``report`` keyword of the trusted
+read port, all in ``result_verification/trusted_snapshot_v1.py``.
 
-1. PIN (runs, green today). Behaviour of the existing verifier that any seam must keep: the four
-   definitive codes in their fixed order, the typed faults that are never verdicts, a retired key
-   still verifying, and the CURRENT provenance gap of ``RejectedV1Receipt`` that the seam closes.
-2. SEAM (strict ``xfail``). Written against the API PROPOSED in ``ga6_seam_proposal_DRAFT.md``
-   (module ``gpu_marketplace.result_verification.trusted_assessment_v1``). That module does not
-   exist and is not created here, so each test fails with ``ModuleNotFoundError`` and is reported
-   ``xfailed`` = BLOCKED, never PASS. ``raises=ModuleNotFoundError`` means that once the module
-   exists a wrong API fails loudly instead of staying hidden, and a pass fails the strict marker
-   so the marker has to be removed on purpose.
-3. NATIVE / DURABLE. Real PostgreSQL, two connections, native roles. The ports do not exist, so each
-   case is a plan with a body that raises ``BlockedNative``; it is ``xfailed`` where a disposable
-   cluster is configured and ``NOT_RUN`` (skipped by ``test_database``) everywhere else. Nothing
-   here mocks the database.
+1. PIN. Behaviour of the existing verifier that the assessment must keep: the four definitive codes in
+   their fixed order, the typed faults that are never verdicts, a retired key still verifying, and the
+   CURRENT provenance gap of ``RejectedV1Receipt``. These tests do not use the new API.
+2. ASSESSMENT. The new API, called directly through port doubles defined here. No ``xfail``.
 
-No test here is evidence for durable rejection: ``DURABLE_REJECTION_HOLD`` stays. All limits are the
-``PROPOSED_*`` values of ``key_fixtures_v1.LIMITS`` (``PENDING_PARAMS``), passed explicitly.
+Nothing here touches a database, a lock or a write: durable rejection stays on HOLD
+(``DURABLE_REJECTION_HOLD``). All limits are the ``PROPOSED_*`` values of ``key_fixtures_v1.LIMITS``
+(``PENDING_PARAMS``), passed explicitly.
 """
 
 from __future__ import annotations
@@ -25,13 +20,11 @@ from __future__ import annotations
 import ast
 import dataclasses
 import hashlib
-import importlib
 import inspect
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -59,13 +52,6 @@ from gpu_marketplace.result_verification.verifier_v1 import (
     verify_signed_result_v1,
 )
 from key_fixtures_v1 import LIMITS, Signer, binding_for, lookup_then_verify, new_signer, signed_envelope
-
-SEAM_MODULE = "gpu_marketplace.result_verification.trusted_assessment_v1"
-BLOCKED_GA6 = pytest.mark.xfail(
-    strict=True,
-    raises=ModuleNotFoundError,
-    reason="BLOCKED: GA-6 seam not approved (DEC-P2C-GA6-SEAM-DIRECTION-01)",
-)
 
 WORKER_A = UUID("44444444-4444-4444-8444-444444444444")
 WORKER_B = UUID("bbbbbbbb-4444-4444-8444-444444444444")
@@ -385,394 +371,332 @@ def test_pin_the_snapshot_bridge_gives_the_same_verdict_as_the_direct_call() -> 
         bridged = verify_snapshot_v1(case.snapshot(), **LIMITS)
         assert bridged == case.verify()
 
+# ======================================================================= group 2: ASSESSMENT
 
-# =========================================================================== group 2: SEAM
-#
-# API PROPOSED in ga6_seam_proposal_DRAFT.md, section 2. Nothing below exists in production.
-
-
-def seam():
-    """The proposed module. ``ModuleNotFoundError`` today is the whole point of the xfail."""
-    return importlib.import_module(SEAM_MODULE)
+snap = trusted_snapshot_v1
 
 
-def key_facts(mod, case: Case, **over):
-    key = case.key
-    if isinstance(key, TrustedWorkerKeyV1):
-        facts = {
-            "present": True,
-            "owner_worker_id": key.worker_id,
-            "public_key_sha256": hashlib.sha256(key.public_key_raw).digest(),
-            "retired_at": key.retired_at,
-        }
-    else:
-        facts = {"present": False, "owner_worker_id": None, "public_key_sha256": None, "retired_at": None}
-    facts.update(over)
-    return mod.KeyFactsV1(**facts)
+class SnapshotPort:
+    """A trusted read port with the ORIGINAL signature: no ``report`` keyword."""
+
+    def __init__(self, snapshot: VerificationSnapshotV1 | None = None, error: BaseException | None = None) -> None:
+        self.snapshot, self.error, self.calls = snapshot, error, []
+
+    def read_verification_snapshot(self, inbox_id: UUID) -> VerificationSnapshotV1:
+        self.calls.append(inbox_id)
+        if self.error is not None:
+            raise self.error
+        assert self.snapshot is not None
+        return self.snapshot
 
 
-def locked_for(mod, case: Case, *, key_over: dict | None = None, **over):
-    """What the Manager adapter re-reads under its locks for ``case``."""
-    values = {
-        "inbox_id": INBOX_ID,
-        "original_envelope_raw": case.raw,
-        "envelope_sha256": hashlib.sha256(case.raw).digest(),
-        "job_id": case.job_id,
-        "attempt_id": case.attempt_id,
-        "worker_id": case.worker_id,
-        "listing_id": case.listing_id,
-        "signed_key_id": K1_ID,
-        "key": key_facts(mod, case, **(key_over or {})),
-        "state": "PENDING",
-    }
-    values.update(over)
-    return mod.LockedEvidenceV1(**values)
+class ReportPort:
+    """A port that accepts the optional keyword and records exactly which keywords it was given."""
+
+    def __init__(self, snapshot: VerificationSnapshotV1) -> None:
+        self.snapshot, self.calls = snapshot, []
+
+    def read_verification_snapshot(self, inbox_id: UUID, **keywords) -> VerificationSnapshotV1:
+        self.calls.append((inbox_id, keywords))
+        return self.snapshot
 
 
-def authority(mod):
-    return mod.TrustedAssessmentAuthority(**LIMITS)
+class CountingSink:
+    """A cleanup report sink. The bridge must never call it."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self, report, /) -> None:
+        self.calls += 1
 
 
-def issue(mod, auth, code: RejectionCodeV1, case: Case | None = None):
+def assess(port, **over):
+    return snap.assess_rejection_v1(port, INBOX_ID, **{**LIMITS, **over})
+
+
+def assessment_for(code: RejectionCodeV1 = RejectionCodeV1.INVALID_SIGNATURE, case: Case | None = None):
     case = case or case_for(code)
-    assessment = auth.assess(case.snapshot())
-    assert type(assessment) is mod.RejectionAssessmentV1
-    assert assessment.code is code
-    return case, assessment
+    return case, assess(SnapshotPort(case.snapshot()))
 
 
-def refusal(mod, auth, assessment, locked, *, expected_inbox_id: UUID = INBOX_ID):
-    with pytest.raises(mod.AssessmentRefused) as caught:
-        auth.confirm(assessment, expected_inbox_id=expected_inbox_id, locked=locked)
-    return caught.value.reason
-
-
-@BLOCKED_GA6
 @pytest.mark.parametrize("code", FOUR_CODES)
-def test_seam_an_honest_assessment_confirms_with_its_own_code_and_identity(code) -> None:
-    mod = seam()
-    auth = authority(mod)
-    case, assessment = issue(mod, auth, code)
-    confirmed = auth.confirm(assessment, expected_inbox_id=INBOX_ID, locked=locked_for(mod, case))
-    assert type(confirmed) is mod.ConfirmedRejectionV1
-    assert confirmed.code is code
-    assert (confirmed.inbox_id, confirmed.job_id, confirmed.attempt_id) == (
-        INBOX_ID,
+def test_assessment_carries_the_verifiers_own_code_and_identity(code) -> None:
+    case = case_for(code)
+    snapshot = case.snapshot()
+    expected = verify_snapshot_v1(snapshot, **LIMITS)
+    port = SnapshotPort(snapshot)
+    assessment = assess(port)
+    assert type(assessment) is snap.RejectionAssessmentV1
+    assert assessment.code is expected.rejection_code is code
+    assert (assessment.inbox_id, assessment.result_id) == (expected.inbox_id, expected.result_id)
+    assert port.calls == [INBOX_ID]  # exactly one port read
+
+
+@pytest.mark.parametrize("code", FOUR_CODES)
+def test_assessment_holds_the_exact_assessed_bytes_and_their_hash(code) -> None:
+    case, assessment = assessment_for(code)
+    assert type(assessment.envelope_raw) is bytes and assessment.envelope_raw == case.raw
+    assert len(assessment.envelope_sha256) == 32
+    assert assessment.envelope_sha256 == hashlib.sha256(assessment.envelope_raw).digest()
+
+
+def test_trusted_identities_come_from_the_snapshot_never_from_the_payload() -> None:
+    case, assessment = assessment_for(RejectionCodeV1.CONTEXT_MISMATCH)
+    payload = json.loads(case.raw)["payload"]
+    assert str(assessment.listing_id) != payload["listing_id"]  # the payload names another Listing
+    assert assessment.listing_id == OTHER_ID == case.listing_id
+    assert (assessment.job_id, assessment.attempt_id, assessment.worker_id) == (
         case.job_id,
         case.attempt_id,
+        case.worker_id,
     )
 
 
-@BLOCKED_GA6
-def test_seam_a_verified_result_is_returned_unchanged_and_is_not_an_assessment() -> None:
-    mod = seam()
-    case = case_for(None)
-    result = authority(mod).assess(case.snapshot())
-    assert type(result) is VerifiedV1Receipt
+@pytest.mark.parametrize("code", FOUR_CODES)
+def test_signed_key_id_is_the_key_id_that_was_signed(code) -> None:
+    case, assessment = assessment_for(code)
+    assert assessment.signed_key_id == K1_ID == UUID(json.loads(case.raw)["payload"]["key_id"])
 
 
-@BLOCKED_GA6
-@pytest.mark.parametrize(
-    ("honest", "swapped"),
-    [(a, b) for a in FOUR_CODES for b in FOUR_CODES if a is not b],
-    ids=lambda code: code.name,
-)
-def test_seam_a_swapped_code_is_refused(honest, swapped) -> None:
-    mod = seam()
-    auth = authority(mod)
-    case, assessment = issue(mod, auth, honest)
-    forged = dataclasses.replace(assessment, code=swapped)
-    assert refusal(mod, auth, forged, locked_for(mod, case)) is mod.RefusalReason.NOT_ISSUED
+def test_an_absent_key_is_present_false_with_no_other_fact() -> None:
+    _, assessment = assessment_for(RejectionCodeV1.UNKNOWN_KEY)
+    assert assessment.key == snap.KeyFactsV1(present=False, owner_worker_id=None, public_key_sha256=None)
 
 
-@BLOCKED_GA6
-def test_seam_a_carrier_the_verifier_did_not_issue_is_refused() -> None:
-    mod = seam()
-    auth = authority(mod)
-    case, assessment = issue(mod, auth, RejectionCodeV1.INVALID_SIGNATURE)
-    locked = locked_for(mod, case)
-    look_alike = SimpleNamespace(**{f.name: getattr(assessment, f.name) for f in dataclasses.fields(assessment)})
-    old_carrier = case.verify()  # today's RejectedV1Receipt
-    other_assessment = issue(mod, authority(mod), RejectionCodeV1.INVALID_SIGNATURE, case)[1]
-    for carrier in (look_alike, old_carrier, None, other_assessment):
-        assert refusal(mod, auth, carrier, locked) is mod.RefusalReason.NOT_ISSUED
+@pytest.mark.parametrize("code", [RejectionCodeV1.INVALID_SIGNATURE, RejectionCodeV1.CONTEXT_MISMATCH])
+def test_a_present_key_records_its_owner_and_the_fingerprint_of_the_registered_bytes(code) -> None:
+    case, assessment = assessment_for(code)
+    assert assessment.key.present is True
+    assert assessment.key.owner_worker_id == case.key.worker_id
+    assert assessment.key.public_key_sha256 == hashlib.sha256(case.key.public_key_raw).digest()
 
 
-@BLOCKED_GA6
-def test_seam_any_edited_field_of_an_issued_assessment_is_refused() -> None:
-    mod = seam()
-    auth = authority(mod)
-    case, assessment = issue(mod, auth, RejectionCodeV1.INVALID_SIGNATURE)
-    locked = locked_for(mod, case)
-    edits = {
-        "operation_id": OTHER_ID,
-        "envelope_sha256": hashlib.sha256(b"x").digest(),
-        "signed_key_id": K2_ID,
-        "key": key_facts(mod, case, public_key_sha256=hashlib.sha256(b"y").digest()),
-        "worker_id": WORKER_B,
+def test_a_key_of_another_worker_shows_an_owner_that_is_not_the_workers() -> None:
+    case, assessment = assessment_for(RejectionCodeV1.KEY_WORKER_MISMATCH)
+    assert assessment.key.present is True
+    assert assessment.key.owner_worker_id == WORKER_B != assessment.worker_id == WORKER_A
+
+
+def test_key_facts_have_no_retired_at() -> None:
+    assert {f.name for f in dataclasses.fields(snap.KeyFactsV1)} == {
+        "present",
+        "owner_worker_id",
+        "public_key_sha256",
     }
-    for name, value in edits.items():
-        edited = dataclasses.replace(assessment, **{name: value})
-        assert refusal(mod, auth, edited, locked) is mod.RefusalReason.NOT_ISSUED, name
 
 
-@BLOCKED_GA6
-def test_seam_an_assessment_is_single_use() -> None:
-    mod = seam()
-    auth = authority(mod)
-    case, assessment = issue(mod, auth, RejectionCodeV1.UNKNOWN_KEY)
-    locked = locked_for(mod, case)
-    auth.confirm(assessment, expected_inbox_id=INBOX_ID, locked=locked)
-    assert refusal(mod, auth, assessment, locked) is mod.RefusalReason.REPLAYED
+def test_a_retired_key_still_verifies_and_yields_no_assessment() -> None:
+    signer = signer_k1()
+    case = dataclasses.replace(case_for(None, signer), key=signer.row(retired_at=RETIRED_AT))
+    result = assess(SnapshotPort(case.snapshot()))
+    assert type(result) is VerifiedV1Receipt and result.key_id == K1_ID
 
 
-@BLOCKED_GA6
-def test_seam_a_refused_assessment_is_spent_and_a_fresh_one_needs_a_fresh_verification() -> None:
-    mod = seam()
-    auth = authority(mod)
-    case, assessment = issue(mod, auth, RejectionCodeV1.UNKNOWN_KEY)
-    stale = locked_for(mod, case, key_over={"present": True})
-    assert refusal(mod, auth, assessment, stale) is mod.RefusalReason.KEY_FACTS_CHANGED
-    assert refusal(mod, auth, assessment, locked_for(mod, case)) is mod.RefusalReason.REPLAYED
-
-
-@BLOCKED_GA6
-def test_seam_it_is_bound_to_the_operation_it_was_issued_for() -> None:
-    mod = seam()
-    auth = authority(mod)
-    case, assessment = issue(mod, auth, RejectionCodeV1.INVALID_SIGNATURE)
-    assert refusal(mod, auth, assessment, locked_for(mod, case), expected_inbox_id=OTHER_ID) is (
-        mod.RefusalReason.WRONG_OPERATION
+def test_a_retired_key_with_another_public_key_gives_the_same_shape_of_facts() -> None:
+    case = dataclasses.replace(
+        case_for(RejectionCodeV1.INVALID_SIGNATURE), key=new_signer(K1_ID, WORKER_A).row(retired_at=RETIRED_AT)
     )
-    _, second = issue(mod, auth, RejectionCodeV1.INVALID_SIGNATURE, case)
-    assert refusal(mod, auth, second, locked_for(mod, case, inbox_id=OTHER_ID)) is mod.RefusalReason.WRONG_OPERATION
+    _, assessment = assessment_for(case=case)
+    assert assessment.code is RejectionCodeV1.INVALID_SIGNATURE and assessment.key.present is True
 
 
-@BLOCKED_GA6
-def test_seam_stale_stored_bytes_are_refused() -> None:
-    mod = seam()
-    auth = authority(mod)
-    case, assessment = issue(mod, auth, RejectionCodeV1.INVALID_SIGNATURE)
-    other_bytes = case.raw + b"\n"  # same JSON, other exact bytes, with its own consistent hash
-    changed = locked_for(
-        mod, case, original_envelope_raw=other_bytes, envelope_sha256=hashlib.sha256(other_bytes).digest()
-    )
-    assert refusal(mod, auth, assessment, changed) is mod.RefusalReason.STALE_BYTES
-    _, again = issue(mod, auth, RejectionCodeV1.INVALID_SIGNATURE, case)
-    inconsistent = locked_for(mod, case, envelope_sha256=hashlib.sha256(b"not these bytes").digest())
-    assert refusal(mod, auth, again, inconsistent) is mod.RefusalReason.STALE_BYTES
+def test_a_verified_result_is_returned_exactly_as_the_snapshot_bridge_returns_it() -> None:
+    snapshot = case_for(None).snapshot()
+    result = assess(SnapshotPort(snapshot))
+    assert type(result) is VerifiedV1Receipt
+    assert result == verify_snapshot_v1(snapshot, **LIMITS)
 
 
-@BLOCKED_GA6
-@pytest.mark.parametrize("name", ["job_id", "attempt_id", "worker_id", "listing_id"])
-def test_seam_a_locked_row_with_another_trusted_identity_is_refused(name) -> None:
-    mod = seam()
-    auth = authority(mod)
-    case, assessment = issue(mod, auth, RejectionCodeV1.INVALID_SIGNATURE)
-    assert refusal(mod, auth, assessment, locked_for(mod, case, **{name: OTHER_ID})) is (
-        mod.RefusalReason.BINDING_MISMATCH
-    )
-
-
-@BLOCKED_GA6
-@pytest.mark.parametrize(
-    ("code", "key_over"),
-    [
-        pytest.param(RejectionCodeV1.UNKNOWN_KEY, {"present": True}, id="registered-after-verification"),
-        pytest.param(
-            RejectionCodeV1.KEY_WORKER_MISMATCH, {"owner_worker_id": WORKER_A}, id="owner-now-matches"
-        ),
-        pytest.param(
-            RejectionCodeV1.INVALID_SIGNATURE,
-            {"public_key_sha256": hashlib.sha256(b"another key").digest()},
-            id="other-public-key",
-        ),
-        pytest.param(
-            RejectionCodeV1.INVALID_SIGNATURE,
-            {"present": False, "owner_worker_id": None, "public_key_sha256": None},
-            id="key-gone",
-        ),
-        pytest.param(RejectionCodeV1.INVALID_SIGNATURE, {"owner_worker_id": WORKER_B}, id="other-owner"),
-    ],
-)
-def test_seam_key_facts_that_changed_between_verification_and_write_are_refused(code, key_over) -> None:
-    mod = seam()
-    auth = authority(mod)
-    case, assessment = issue(mod, auth, code)
-    assert refusal(mod, auth, assessment, locked_for(mod, case, key_over=key_over)) is (
-        mod.RefusalReason.KEY_FACTS_CHANGED
-    )
-
-
-@BLOCKED_GA6
-def test_seam_a_key_retired_after_verification_does_not_change_a_signature_rejection() -> None:
-    mod = seam()
-    auth = authority(mod)
-    case, assessment = issue(mod, auth, RejectionCodeV1.INVALID_SIGNATURE)
-    confirmed = auth.confirm(
-        assessment, expected_inbox_id=INBOX_ID, locked=locked_for(mod, case, key_over={"retired_at": RETIRED_AT})
-    )
-    assert confirmed.code is RejectionCodeV1.INVALID_SIGNATURE
-
-
-@BLOCKED_GA6
-def test_seam_a_context_mismatch_depends_on_no_key_fact() -> None:
-    mod = seam()
-    auth = authority(mod)
-    case, assessment = issue(mod, auth, RejectionCodeV1.CONTEXT_MISMATCH)
-    unrelated = {"present": False, "owner_worker_id": None, "public_key_sha256": None}
-    confirmed = auth.confirm(assessment, expected_inbox_id=INBOX_ID, locked=locked_for(mod, case, key_over=unrelated))
-    assert confirmed.code is RejectionCodeV1.CONTEXT_MISMATCH
-
-
-@BLOCKED_GA6
-@pytest.mark.parametrize("state", ["ACCEPTED", "REJECTED", "PROCESSED"])
-def test_seam_a_row_that_is_no_longer_pending_is_refused(state) -> None:
-    mod = seam()
-    auth = authority(mod)
-    case, assessment = issue(mod, auth, RejectionCodeV1.UNKNOWN_KEY)
-    assert refusal(mod, auth, assessment, locked_for(mod, case, state=state)) is mod.RefusalReason.NOT_PENDING
-
-
-@BLOCKED_GA6
 @pytest.mark.parametrize("kind", FAULTS)
-def test_seam_a_non_verdict_fault_yields_no_assessment(kind, monkeypatch) -> None:
-    mod = seam()
+def test_a_verifier_fault_propagates_and_yields_no_assessment(kind, monkeypatch) -> None:
     raw, binding, key = _fault_inputs(kind, monkeypatch)
-    case = dataclasses.replace(case_for(None), key=key)
-    snapshot = case.snapshot(raw=raw, sha256=binding.envelope_sha256)
+    snapshot = dataclasses.replace(case_for(None), key=key).snapshot(raw=raw, sha256=binding.envelope_sha256)
+    result = None
     with pytest.raises(FAULTS[kind]):
-        authority(mod).assess(snapshot)
+        result = assess(SnapshotPort(snapshot))
+    assert result is None
 
 
-@BLOCKED_GA6
-def test_seam_an_assessment_and_its_confirmation_never_show_the_stored_bytes_or_signature() -> None:
-    mod = seam()
-    auth = authority(mod)
-    case, assessment = issue(mod, auth, RejectionCodeV1.INVALID_SIGNATURE)
-    confirmed = auth.confirm(assessment, expected_inbox_id=INBOX_ID, locked=locked_for(mod, case))
-    signature = json_signature(case.raw)
-    for value in (assessment, confirmed):
-        shown = repr(value) + str(value)
-        assert signature not in shown and case.raw.decode() not in shown
-        assert not any(type(getattr(value, f.name)) is bytes and len(getattr(value, f.name)) > 32 for f in dataclasses.fields(value))
+def test_a_fault_raised_by_the_port_propagates_unchanged() -> None:
+    fault = EvidenceIntegrityError("ENVELOPE_HASH_MISMATCH")
+    with pytest.raises(EvidenceIntegrityError) as caught:
+        assess(SnapshotPort(error=fault))
+    assert caught.value is fault
 
 
-def json_signature(raw: bytes) -> str:
-    return json.loads(raw)["signature"]
+@pytest.mark.parametrize("error", [OSError("unreachable"), TrustedReadUnavailableV1(), RuntimeError("boom")])
+def test_an_unreadable_trusted_row_is_the_typed_read_failure_without_its_cause(error) -> None:
+    with pytest.raises(TrustedReadUnavailableV1) as caught:
+        assess(SnapshotPort(error=error))
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
 
 
-@BLOCKED_GA6
-def test_seam_the_limits_are_required_and_there_is_no_default() -> None:
-    mod = seam()
+def test_a_snapshot_for_another_inbox_row_is_an_integrity_fault() -> None:
+    snapshot = case_for(RejectionCodeV1.INVALID_SIGNATURE).snapshot()
+    with pytest.raises(EvidenceIntegrityError):
+        snap.assess_rejection_v1(SnapshotPort(snapshot), OTHER_ID, **LIMITS)
+
+
+def test_no_parameter_lets_a_caller_supply_the_code() -> None:
+    parameters = inspect.signature(snap.assess_rejection_v1).parameters
+    assert list(parameters) == ["port", "inbox_id", "max_bytes", "max_depth", "report"]
+    for name in ("max_bytes", "max_depth"):
+        assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+        assert parameters[name].default is inspect.Parameter.empty  # required, no default
+    assert parameters["report"].default is None
+
+
+def test_the_limits_are_required_and_checked() -> None:
+    port = SnapshotPort(case_for(None).snapshot())
     with pytest.raises(TypeError):
-        mod.TrustedAssessmentAuthority()
+        snap.assess_rejection_v1(port, INBOX_ID)  # type: ignore[call-arg]
     with pytest.raises(ValueError):
-        mod.TrustedAssessmentAuthority(max_bytes=0, max_depth=4)
+        assess(port, max_bytes=0)
+    with pytest.raises(TypeError):
+        snap.assess_rejection_v1(port, "not-a-uuid", **LIMITS)  # type: ignore[arg-type]
 
 
-@BLOCKED_GA6
-def test_seam_the_module_imports_no_repository_manager_or_database_code() -> None:
-    mod = seam()
-    tree = ast.parse(Path(mod.__file__ or "").read_text(encoding="utf-8"))
-    imported = [
-        name
-        for node in ast.walk(tree)
-        for name in (
-            [alias.name for alias in node.names]
-            if isinstance(node, ast.Import)
-            else [node.module or ""]
-            if isinstance(node, ast.ImportFrom)
-            else []
-        )
-    ]
-    forbidden = ("gpu_marketplace.repositories", "gpu_marketplace.manager", "sqlalchemy", "psycopg", "fastapi")
-    assert not [name for name in imported if name.startswith(forbidden)]
+def test_the_assessment_never_shows_the_bytes_or_the_signature_in_its_text() -> None:
+    case, assessment = assessment_for()
+    signature = json.loads(case.raw)["signature"]
+    for shown in (repr(assessment), str(assessment), repr(assessment.key)):
+        assert signature not in shown and case.raw.decode() not in shown
 
 
-# ================================================================ group 3: NATIVE / DURABLE
+def test_an_assessment_is_a_frozen_value() -> None:
+    _, assessment = assessment_for()
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        assessment.code = RejectionCodeV1.UNKNOWN_KEY  # type: ignore[misc]
 
 
-class BlockedNative(Exception):
-    """The real port, role or lock does not exist yet: the case cannot run, so it is never a pass."""
+# ----- a hand-built value must be self-consistent
 
 
-BLOCKED_NATIVE = pytest.mark.xfail(
-    strict=True,
-    raises=BlockedNative,
-    reason="BLOCKED: native GA-6 case needs the approved seam, key lock and writer ports (DEC-P2C-GA6-SEAM-DIRECTION-01)",
+def test_a_hand_built_assessment_with_a_hash_that_is_not_the_bytes_is_refused() -> None:
+    _, assessment = assessment_for()
+    with pytest.raises(ValueError):
+        dataclasses.replace(assessment, envelope_sha256=hashlib.sha256(b"other").digest())
+    with pytest.raises(ValueError):
+        dataclasses.replace(assessment, envelope_raw=assessment.envelope_raw + b" ")
+
+
+@pytest.mark.parametrize("code", ["UNKNOWN_KEY", None, 7, "INVALID_SIGNATURE"])
+def test_a_hand_built_assessment_needs_a_real_rejection_code(code) -> None:
+    _, assessment = assessment_for()
+    with pytest.raises((TypeError, ValueError)):
+        dataclasses.replace(assessment, code=code)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"present": False, "owner_worker_id": WORKER_A, "public_key_sha256": None},
+        {"present": False, "owner_worker_id": None, "public_key_sha256": bytes(32)},
+        {"present": True, "owner_worker_id": None, "public_key_sha256": bytes(32)},
+        {"present": True, "owner_worker_id": WORKER_A, "public_key_sha256": None},
+        {"present": True, "owner_worker_id": WORKER_A, "public_key_sha256": bytes(31)},
+    ],
+    ids=["absent-with-owner", "absent-with-fingerprint", "present-without-owner", "present-without-hash", "short-hash"],
 )
+def test_inconsistent_key_facts_are_refused(bad) -> None:
+    with pytest.raises(ValueError):
+        snap.KeyFactsV1(**bad)
 
 
-def blocked(plan: str) -> None:
-    raise BlockedNative(plan)
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"present": 1, "owner_worker_id": None, "public_key_sha256": None},
+        {"present": True, "owner_worker_id": str(WORKER_A), "public_key_sha256": bytes(32)},
+        {"present": True, "owner_worker_id": WORKER_A, "public_key_sha256": bytearray(32)},
+    ],
+    ids=["present-not-bool", "owner-is-text", "hash-is-bytearray"],
+)
+def test_key_facts_of_the_wrong_type_are_refused(bad) -> None:
+    with pytest.raises(TypeError):
+        snap.KeyFactsV1(**bad)
 
 
-@BLOCKED_NATIVE
-def test_native_registration_commits_before_the_rejection_so_unknown_key_is_not_written(test_database) -> None:
-    """Order A. Connection 1 (provisioning identity): BEGIN, exclusive key_id lock, INSERT the key row, hold.
-    Connection 2 (native gpm_manager_app): assess UNKNOWN_KEY outside locks, then reject_candidate waits on the
-    shared key_id lock. Connection 1 COMMITs. Expected: connection 2 rereads under the lock, finds the key, writes
-    nothing, the Inbox row stays PENDING and no SYSTEM_FAULT exists. Needs: key lock, reject_candidate, writer."""
-    blocked("order A")
+def test_an_assessment_field_of_the_wrong_type_is_refused() -> None:
+    _, assessment = assessment_for()
+    for name, value in (("job_id", str(assessment.job_id)), ("envelope_raw", bytearray(assessment.envelope_raw)), ("key", None)):
+        with pytest.raises(TypeError):
+            dataclasses.replace(assessment, **{name: value})
 
 
-@BLOCKED_NATIVE
-def test_native_rejection_commits_before_the_registration_and_stays_a_correct_historical_verdict(test_database) -> None:
-    """Order B. Connection 2 takes the shared key_id lock and writes REJECTED/UNKNOWN_KEY; connection 1's exclusive
-    registration waits (lock_timeout bounded) and then commits. Expected: the row stays REJECTED, the key row exists,
-    no row is resurrected, and a later receipt for the same key verifies normally."""
-    blocked("order B")
+# ----- the optional ``report`` keyword
 
 
-@BLOCKED_NATIVE
-def test_native_two_rejections_of_the_same_key_id_do_not_block_each_other(test_database) -> None:
-    """Two connections hold the shared key_id lock at once for two Inbox rows of different Jobs. Expected: neither
-    waits for the other (pg_locks shows two granted shared advisory locks on one key)."""
-    blocked("shared mode")
+BRIDGES = {
+    "read_and_verify_v1": lambda port, **over: snap.read_and_verify_v1(port, INBOX_ID, **{**LIMITS, **over}),
+    "assess_rejection_v1": lambda port, **over: assess(port, **over),
+}
 
 
-@BLOCKED_NATIVE
-def test_native_k1_retirement_during_a_rejection_keeps_a_retired_key_valid(test_database) -> None:
-    """Rotation step 4 (exclusive Worker lock, then exclusive key lock of K1) races a signature rejection of a K1
-    receipt. Expected: retirement waits or follows; the verdict depends on the fingerprint, never on retired_at; a
-    genuine K1 receipt is finalized, not rejected."""
-    blocked("rotation race")
+@pytest.mark.parametrize("bridge", BRIDGES)
+def test_a_sink_is_handed_to_the_port_exactly_once_and_never_called(bridge) -> None:
+    sink = CountingSink()
+    port = ReportPort(case_for(RejectionCodeV1.INVALID_SIGNATURE).snapshot())
+    BRIDGES[bridge](port, report=sink)
+    assert port.calls == [(INBOX_ID, {"report": sink})]
+    assert sink.calls == 0
 
 
-@BLOCKED_NATIVE
-def test_native_all_path_pairs_never_deadlock_under_the_total_order(test_database) -> None:
-    """Concurrent pairs from {allocate (Worker shared), reject (key shared), finalize (key shared), register K2 (Worker
-    exclusive, key exclusive), retire K1 (Worker exclusive, key exclusive), retention (key exclusive)} with hash
-    collisions forced between two key_ids. Expected: no 40P01 in any pair; 55P03 only as a bounded lock_timeout."""
-    blocked("deadlock matrix")
+@pytest.mark.parametrize("bridge", BRIDGES)
+def test_without_a_sink_the_port_gets_no_report_keyword(bridge) -> None:
+    port = ReportPort(case_for(RejectionCodeV1.INVALID_SIGNATURE).snapshot())
+    BRIDGES[bridge](port)
+    assert port.calls == [(INBOX_ID, {})]
 
 
-@BLOCKED_NATIVE
-def test_native_the_native_manager_login_can_take_the_key_lock_and_the_api_login_cannot_write_keys(test_database) -> None:
-    """As gpm_manager_app: EXECUTE of pg_advisory_xact_lock_shared(int, int) works. As gpm_api_app and as
-    gpm_manager_app: INSERT/UPDATE/DELETE on worker_public_keys is denied (42501). Expected: the set of roles able to
-    write the table equals the provisioning identity only."""
-    blocked("roles")
+@pytest.mark.parametrize("bridge", BRIDGES)
+def test_an_older_port_without_the_keyword_keeps_working(bridge) -> None:
+    port = SnapshotPort(case_for(RejectionCodeV1.INVALID_SIGNATURE).snapshot())
+    BRIDGES[bridge](port)
+    assert port.calls == [INBOX_ID]
 
 
-@BLOCKED_NATIVE
-def test_native_a_writer_that_skips_the_key_lock_is_detected_by_the_coverage_audit(test_database) -> None:
-    """Writer coverage proof. Enumerate every role and SECURITY DEFINER function with a write privilege on
-    worker_public_keys (pg_class.relacl, column ACL, ownership). Expected: only the provisioning writer, and that
-    writer takes the lock. Until this holds UNKNOWN_KEY must not be durable."""
-    blocked("writer coverage")
+@pytest.mark.parametrize("bridge", BRIDGES)
+def test_a_sink_given_to_a_port_that_cannot_take_it_fails_closed_before_any_verdict(bridge) -> None:
+    sink = CountingSink()
+    port = SnapshotPort(case_for(RejectionCodeV1.INVALID_SIGNATURE).snapshot())
+    verdict = None
+    with pytest.raises(TrustedReadUnavailableV1):
+        verdict = BRIDGES[bridge](port, report=sink)
+    assert verdict is None and sink.calls == 0 and port.calls == []
 
 
-@BLOCKED_NATIVE
-def test_native_a_registry_outage_or_lock_timeout_under_the_lock_writes_nothing(test_database) -> None:
-    """Hold the key_id lock exclusively past lock_timeout, then kill the registry read. Expected: DependencyUnavailable
-    (55P03 or connection), zero rows changed, Inbox row PENDING, no SYSTEM_FAULT, nothing retried blindly."""
-    blocked("outage")
+def test_the_port_protocol_declares_an_optional_keyword_only_report() -> None:
+    parameter = inspect.signature(trusted_snapshot_v1.TrustedVerificationReadPortV1.read_verification_snapshot).parameters["report"]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY and parameter.default is None
 
 
-@BLOCKED_NATIVE
-def test_native_reject_and_finalize_of_the_same_row_leave_exactly_one_outcome(test_database) -> None:
-    """Two connections on one PENDING row: finalize_one with a verified receipt and reject_candidate with a stale
-    assessment. Expected: one durable outcome, the other is a no-write refusal; the Job graph stays consistent."""
-    blocked("reject vs finalize")
+def test_the_bridges_take_report_as_an_optional_keyword() -> None:
+    for function in (snap.read_and_verify_v1, snap.assess_rejection_v1):
+        parameter = inspect.signature(function).parameters["report"]
+        assert parameter.kind is inspect.Parameter.KEYWORD_ONLY and parameter.default is None
+
+
+# ----- import hygiene
+
+
+def test_the_snapshot_module_imports_no_repository_manager_database_or_web_code() -> None:
+    source = Path(trusted_snapshot_v1.__file__ or "").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    def modules(nodes) -> list[str]:
+        found: list[str] = []
+        for node in ast.walk(ast.Module(body=list(nodes), type_ignores=[])):
+            if isinstance(node, ast.Import):
+                found += [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                found.append(node.module or "")
+        return found
+
+    forbidden = ("gpu_marketplace.repositories", "gpu_marketplace.manager", "sqlalchemy", "psycopg", "fastapi")
+    assert not [name for name in modules(tree.body) if name.startswith(forbidden)]
+    guarded = [node for node in tree.body if isinstance(node, ast.If) and "TYPE_CHECKING" in ast.unparse(node.test)]
+    top_level = [node for node in tree.body if not isinstance(node, ast.If)]
+    assert "gpu_marketplace.common.uow_cleanup" in modules(guarded)  # imported for typing only
+    assert "gpu_marketplace.common.uow_cleanup" not in modules(top_level)
