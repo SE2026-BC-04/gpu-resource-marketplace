@@ -1,0 +1,419 @@
+import asyncio
+import logging
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from gpu_marketplace.manager import __main__ as manager_main
+from gpu_marketplace.manager.bounded_executor import BoundedExecutor, ExecutorLifecycle
+from gpu_marketplace.manager.composition import AdmissionManagerComposition
+from gpu_marketplace.manager.composition import ManagerCompositionError, ManagerRuntimeComposition
+from gpu_marketplace.manager.executor_lifecycle import SupervisorExecutorLifecycle
+from gpu_marketplace.manager.resource_admission import ManagerResourceLane
+from gpu_marketplace.manager.service import _cleanup_before_start
+from gpu_marketplace.manager.service import run_manager
+from gpu_marketplace.manager.supervisor import ManagerGroup, ManagerSupervisor
+from test_manager_resource_admission import _admission, _budget
+
+
+@pytest.mark.parametrize("evidence", [False, True, None])
+def test_arbitrary_lifecycle_cannot_attest_engine_disposal(
+    monkeypatch: pytest.MonkeyPatch, evidence
+) -> None:
+    class Engine:
+        disposed = False
+
+        def dispose(self) -> None:
+            self.disposed = True
+
+    class Lifecycle:
+        def engine_disposal_is_safe(self):
+            # A test double only; worker idle alone never establishes this.
+            return evidence
+
+    async def scenario() -> None:
+        engine = Engine()
+        monkeypatch.setattr(manager_main, "Settings", lambda: SimpleNamespace(log_level="INFO", database_url="unused"))
+        monkeypatch.setattr(manager_main, "configure_logging", lambda _: None)
+        monkeypatch.setattr(manager_main, "create_engine", lambda _: engine)
+        monkeypatch.setattr(manager_main, "signal", SimpleNamespace(SIGINT=None, SIGTERM=None))
+
+        async def manager(**_kwargs) -> None:
+            return None
+
+        monkeypatch.setattr(manager_main, "run_manager", manager)
+        await manager_main.run(composition=SimpleNamespace(resource_lifecycle=Lifecycle()))
+        assert engine.disposed is False
+
+    asyncio.run(scenario())
+
+
+def test_engine_disposal_failure_does_not_replace_primary_manager_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Engine:
+        def dispose(self) -> None:
+            raise ValueError("disposal failure")
+
+    async def manager(**_kwargs) -> None:
+        raise RuntimeError("primary manager failure")
+
+    monkeypatch.setattr(manager_main, "Settings", lambda: SimpleNamespace(log_level="INFO", database_url="unused"))
+    monkeypatch.setattr(manager_main, "configure_logging", lambda _: None)
+    monkeypatch.setattr(manager_main, "create_engine", lambda _: Engine())
+    monkeypatch.setattr(manager_main, "signal", SimpleNamespace(SIGINT=None, SIGTERM=None))
+    monkeypatch.setattr(manager_main, "run_manager", manager)
+
+    with pytest.raises(RuntimeError, match="primary manager failure") as raised:
+        asyncio.run(manager_main.run())
+    assert any("Engine disposal also failed" in note for note in raised.value.__notes__)
+
+
+def test_injected_admission_composition_keeps_engine_without_db_cleanup_proof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Engine:
+        disposed = False
+
+        def dispose(self) -> None:
+            self.disposed = True
+
+    class SignalStub:
+        SIGINT = 2
+        SIGTERM = 15
+
+        @staticmethod
+        def add_signal_handler(_signum, callback) -> None:
+            callback()
+
+        @staticmethod
+        def signal(_signum, handler) -> None:
+            handler()
+
+    async def scenario() -> None:
+        engine = Engine()
+        owner = _admission(
+            _budget(), BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+
+        def factory(_resources):
+            async def runner(context):
+                await context.stop_event.wait()
+            return runner
+
+        async def ready() -> None:
+            return None
+
+        async def outcome_owner_drain() -> None:
+            return None
+
+        composition = AdmissionManagerComposition(
+            admission=owner,
+            runner_factories={group: factory for group in ManagerGroup},
+            phase2_readiness_probe=ready,
+            outcome_owner_drain=outcome_owner_drain,
+            on_outcome=lambda _: None,
+            candidate_observation_seconds=1,
+            deadline_observation_seconds=1,
+        )
+        monkeypatch.setattr(manager_main, "Settings", lambda: SimpleNamespace(log_level="INFO", database_url="unused"))
+        monkeypatch.setattr(manager_main, "configure_logging", lambda _: None)
+        monkeypatch.setattr(manager_main, "create_engine", lambda _: engine)
+        monkeypatch.setattr(manager_main, "database_is_ready", lambda _engine: True)
+        monkeypatch.setattr(manager_main, "signal", SignalStub())
+
+        try:
+            await manager_main.run(composition=composition)
+            assert engine.disposed is False
+            assert composition.resource_lifecycle.shutdown_status() == {
+                "workers_idle": True,
+                "db_ownership_complete": False,
+                "outcome_delivery_complete": True,
+                "admission_closed": True,
+                "outcome_owner_terminated": True,
+            }
+        finally:
+            if any(executor.snapshot().lifecycle is not ExecutorLifecycle.CLOSED for executor in owner.executors):
+                owner.close_admission()
+                await owner.drain()
+                for executor in owner.executors:
+                    await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_factories_and_lifecycle_share_one_admission_owner(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="gpu_marketplace.manager.service")
+    async def scenario() -> None:
+        general = BoundedExecutor(max_workers=2, max_pending=1)
+        deadline = BoundedExecutor(max_workers=1, max_pending=0)
+        owner = _admission(_budget(), general, deadline)
+        seen = []
+        drained = []
+
+        def factory(received):
+            seen.append(received)
+
+            async def runner(context) -> None:
+                await context.stop_event.wait()
+
+            return runner
+
+        async def readiness() -> None:
+            return None
+
+        async def drain() -> None:
+            drained.append(owner)
+
+        composition = AdmissionManagerComposition(
+            admission=owner,
+            runner_factories={group: factory for group in ManagerGroup},
+            phase2_readiness_probe=readiness,
+            outcome_owner_drain=drain,
+            on_outcome=lambda _: None,
+            candidate_observation_seconds=1,
+            deadline_observation_seconds=1,
+        )
+        with pytest.raises(RuntimeError, match="owning resource admission"):
+            general.submit(lambda: None)
+        stop = asyncio.Event()
+        stop.set()
+        await run_manager(database_probe=lambda: True, stop_event=stop, composition=composition)
+        assert seen == [composition.resources] * 3
+        assert drained == [owner]
+        assert all(executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED for executor in owner.executors)
+        assert composition.resource_lifecycle.engine_disposal_is_safe() is False
+        assert composition.resource_lifecycle.shutdown_status() == {
+            "workers_idle": True,
+            "db_ownership_complete": False,
+            "outcome_delivery_complete": True,
+            "admission_closed": True,
+            "outcome_owner_terminated": True,
+        }
+        assert "manager_runners_stopped" in caplog.text
+        assert "manager_shutdown_incomplete" in caplog.text
+        assert "manager_stopped" not in caplog.text
+        assert any(
+            record.getMessage() == "manager_shutdown_incomplete"
+            and record.db_ownership_complete is False
+            for record in caplog.records
+        )
+
+    asyncio.run(scenario())
+
+
+def test_factory_failure_drains_injected_owner_before_return() -> None:
+    async def scenario() -> None:
+        owner = _admission(
+            _budget(), BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        events = []
+
+        def broken(_owner):
+            raise RuntimeError("factory failure")
+
+        async def readiness() -> None:
+            return None
+
+        async def drain() -> None:
+            events.append("drained")
+
+        composition = AdmissionManagerComposition(
+            admission=owner,
+            runner_factories={group: broken for group in ManagerGroup},
+            phase2_readiness_probe=readiness,
+            outcome_owner_drain=drain,
+            on_outcome=lambda _: None,
+            candidate_observation_seconds=1,
+            deadline_observation_seconds=1,
+        )
+        with pytest.raises(RuntimeError, match="factory failure"):
+            await run_manager(database_probe=lambda: True, composition=composition)
+        assert events == ["drained"]
+        assert all(executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED for executor in owner.executors)
+
+    asyncio.run(scenario())
+
+
+def test_repeated_cancellation_does_not_abandon_startup_cleanup() -> None:
+    async def scenario() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        finished = asyncio.Event()
+
+        class Lifecycle:
+            async def cleanup_before_start(self) -> None:
+                started.set()
+                await release.wait()
+                finished.set()
+
+        primary = RuntimeError("preflight failed")
+        task = asyncio.create_task(_cleanup_before_start(Lifecycle(), primary))
+        await started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        await task
+        assert finished.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_legacy_prebuilt_runners_require_explicit_isolated_test_mode() -> None:
+    async def runner(context):
+        await context.stop_event.wait()
+
+    async def readiness():
+        return None
+
+    class Lifecycle:
+        async def run(self, supervisor):
+            await supervisor.run()
+
+        async def cleanup_before_start(self):
+            pass
+
+    composition = ManagerRuntimeComposition(
+        group_runners={group: runner for group in ManagerGroup},
+        phase2_readiness_probe=readiness, resource_lifecycle=Lifecycle(),
+    )
+    with pytest.raises(ManagerCompositionError, match="prebuilt_runners_test_only"):
+        composition.build_supervisor(stop_event=asyncio.Event())
+
+
+def test_concrete_adapters_submit_and_deadline_runs_during_candidate_block() -> None:
+    async def scenario() -> None:
+        owner = _admission(
+            _budget(), BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        completions = []
+        candidate_started = threading.Event()
+        release_candidate = threading.Event()
+
+        def candidate():
+            candidate_started.set()
+            assert release_candidate.wait(3)
+            return "candidate"
+
+        async def drain():
+            return None
+
+        async def ready():
+            return None
+
+        def factory(_resources):
+            async def runner(context):
+                await context.stop_event.wait()
+            return runner
+
+        composition = AdmissionManagerComposition(
+            admission=owner, runner_factories={group: factory for group in ManagerGroup},
+            phase2_readiness_probe=ready, outcome_owner_drain=drain,
+            on_outcome=completions.append, candidate_observation_seconds=2,
+            deadline_observation_seconds=2,
+        )
+        resources = composition.resources
+        try:
+            scheduler = resources.scheduler.submit(lambda: "scheduler")
+            assert await scheduler.wait() == "scheduler"
+            claim = resources.outbox.wrap_claim(lambda: "outbox")
+            assert await claim() == "outbox"
+            pending = asyncio.create_task(resources.finalization.candidate_uow("candidate", candidate))
+            assert await asyncio.to_thread(candidate_started.wait, 2)
+            result = await resources.finalization.deadline_uow("deadline", lambda: "deadline")
+            assert result.state.value == "observed"
+            assert not pending.done()
+            release_candidate.set()
+            assert (await pending).state.value == "observed"
+            assert {item.operation.lane for item in completions} == set(ManagerResourceLane)
+        finally:
+            release_candidate.set()
+            await composition.resource_lifecycle.cleanup_before_start()
+
+    asyncio.run(scenario())
+
+
+def test_lifecycle_rejects_executor_owned_by_another_admission() -> None:
+    async def scenario() -> None:
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1),
+                           BoundedExecutor(max_workers=1, max_pending=0))
+        other = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1),
+                           BoundedExecutor(max_workers=1, max_pending=0))
+        try:
+            with pytest.raises(ValueError, match="owned by"):
+                SupervisorExecutorLifecycle(
+                    ManagerSupervisor(), other.executors[0], resource_admission=owner,
+                )
+            with pytest.raises(RuntimeError, match="owning resource admission"):
+                owner.executors[0].submit(lambda: None)
+        finally:
+            for admission in (owner, other):
+                admission.close_admission()
+                await admission.drain()
+                for executor in admission.executors:
+                    await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_repeated_cancellation_joins_runner_and_outcome_owner() -> None:
+    async def scenario() -> None:
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1),
+                           BoundedExecutor(max_workers=1, max_pending=0))
+        started = asyncio.Event()
+        drain_started = asyncio.Event()
+        release_drain = asyncio.Event()
+        child_finished = asyncio.Event()
+        task_holder = []
+
+        def factory(resources):
+            async def runner(context):
+                started.set()
+                await context.stop_event.wait()
+            return runner
+
+        async def ready():
+            return None
+
+        async def drain():
+            async def child():
+                drain_started.set()
+                await release_drain.wait()
+                child_finished.set()
+            child_task = asyncio.create_task(child())
+            task_holder.append(child_task)
+            await child_task
+
+        composition = AdmissionManagerComposition(
+            admission=owner, runner_factories={group: factory for group in ManagerGroup},
+            phase2_readiness_probe=ready, outcome_owner_drain=drain,
+            on_outcome=lambda _: None, candidate_observation_seconds=1,
+            deadline_observation_seconds=1,
+        )
+        task = asyncio.create_task(run_manager(database_probe=lambda: True, composition=composition))
+        try:
+            await started.wait()
+            task.cancel()
+            await drain_started.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            release_drain.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert child_finished.is_set() and all(item.done() for item in task_holder)
+            assert all(executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED for executor in owner.executors)
+            assert composition.resource_lifecycle.engine_disposal_is_safe() is False
+        finally:
+            release_drain.set()
+
+    asyncio.run(scenario())
