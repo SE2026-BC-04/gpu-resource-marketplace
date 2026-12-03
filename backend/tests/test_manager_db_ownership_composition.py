@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -22,6 +23,7 @@ from gpu_marketplace.manager.bounded_executor import BoundedExecutor, ExecutorLi
 from gpu_marketplace.manager.composition import (
     AdmissionManagerComposition,
     AdmissionManagerLifecycle,
+    ManagerOwnedResources,
 )
 from gpu_marketplace.manager.resource_admission import (
     ManagerResourceAdmissionClosedError,
@@ -458,6 +460,118 @@ def test_cancellation_and_admission_close_do_not_abandon_accepted_worker() -> No
             release.set()
             await _close_owner(owner)
 
+
+
+def test_listing_discovery_runs_through_submit_db_and_forwards_operation_sink() -> None:
+    async def scenario() -> None:
+        owner = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        listing_id, worker_id = uuid4(), uuid4()
+        reports = []
+
+        class Rows:
+            def all(self):
+                return [SimpleNamespace(listing_id=listing_id, worker_id=worker_id)]
+
+        class Transaction:
+            def execute(self, statement, _parameters):
+                assert "FROM gpu_listings" in str(statement)
+                return Rows()
+
+        class UnitOfWork:
+            def read(self, operation, *, report=None):
+                reports.append(report)
+                try:
+                    return operation(Transaction())
+                finally:
+                    _clean_report(report)
+
+        resources = ManagerOwnedResources(
+            owner, lambda _completion: None, 1, 1, _readiness_operation
+        )
+        try:
+            handle = resources.scheduler.submit_listing_discovery(
+                UnitOfWork(), cursor=None, max_listings=4
+            )
+            batch = await handle.wait()
+            snapshot = await owner.drain()
+
+            assert len(batch.locators) == 1
+            assert batch.locators[0].listing_id == listing_id
+            assert batch.locators[0].worker_id == worker_id
+            assert len(reports) == 1 and callable(reports[0])
+            assert snapshot.worker_idle is True
+            assert snapshot.db_ownership_complete is True
+            assert snapshot.registry_complete is True
+        finally:
+            await _close_owner(owner)
+
+    asyncio.run(scenario())
+
+
+def test_allocation_reconciliation_runs_through_submit_db_and_forwards_operation_sink() -> None:
+    async def scenario() -> None:
+        owner = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        listing_id, job_id, attempt_id, event_id = (uuid4() for _ in range(4))
+        reports = []
+        row = SimpleNamespace(
+            job_id=job_id,
+            job_listing_id=listing_id,
+            job_status="RUNNING",
+            attempt_id=attempt_id,
+            attempt_job_id=job_id,
+            allocation_job_id=job_id,
+            allocation_listing_id=listing_id,
+            allocation_state="ACTIVE",
+            event_id=event_id,
+            event_attempt_id=attempt_id,
+        )
+
+        class Rows:
+            def one_or_none(self):
+                return row
+
+        class Transaction:
+            def execute(self, statement, _parameters):
+                assert "execution_attempts" in str(statement)
+                return Rows()
+
+        class UnitOfWork:
+            def read(self, operation, *, report=None):
+                reports.append(report)
+                try:
+                    return operation(Transaction())
+                finally:
+                    _clean_report(report)
+
+        resources = ManagerOwnedResources(
+            owner, lambda _completion: None, 1, 1, _readiness_operation
+        )
+        try:
+            handle = resources.scheduler.submit_allocation_reconciliation(
+                UnitOfWork(), expected=(listing_id, job_id, attempt_id, event_id)
+            )
+            result = await handle.wait()
+            snapshot = await owner.drain()
+
+            assert result.job_id == job_id
+            assert result.attempt_id == attempt_id
+            assert result.event_id == event_id
+            assert len(reports) == 1 and callable(reports[0])
+            assert snapshot.worker_idle is True
+            assert snapshot.db_ownership_complete is True
+            assert snapshot.registry_complete is True
+        finally:
+            await _close_owner(owner)
+
+    asyncio.run(scenario())
 
 
 async def _noop() -> None:

@@ -13,11 +13,13 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol, TypeVar
+from uuid import UUID
 
 from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
-from gpu_marketplace.manager.bounded_executor import BoundedExecutor
+from gpu_marketplace.manager.bounded_executor import BoundedExecutor, OperationHandle
 from gpu_marketplace.manager.executor_lifecycle import SupervisorExecutorLifecycle
 from gpu_marketplace.manager.finalization_resource_adapter import FinalizationResourceAdapter
+from gpu_marketplace.manager.listing_discovery_ports import ListingDiscoveryBatch
 from gpu_marketplace.manager.outbox import Dispatch, WaitForInterval
 from gpu_marketplace.manager.outbox_executor import OutboxExecutorAdapter
 from gpu_marketplace.manager.outbox_runtime import (
@@ -38,6 +40,12 @@ from gpu_marketplace.repositories.outbox_delivery import (
     SettlementDecision,
     SettlementResult,
 )
+from gpu_marketplace.repositories.allocation_discovery import PostgresListingDiscovery
+from gpu_marketplace.repositories.allocation_reconciliation import (
+    AllocationReconciliation,
+    PostgresAllocationReconciliation,
+)
+from gpu_marketplace.repositories.unit_of_work import PostgresUnitOfWork
 from gpu_marketplace.manager.supervisor import (
     GroupRunner,
     ManagerGroup,
@@ -462,3 +470,56 @@ class SchedulerResourceAdapter:
             on_outcome=self._on_outcome,
             **kwargs,
         )
+
+    def submit_listing_discovery(
+        self,
+        unit_of_work: PostgresUnitOfWork,
+        *,
+        cursor: UUID | None,
+        max_listings: int,
+    ) -> OperationHandle[ListingDiscoveryBatch]:
+        """Run the landed Listing discovery adapter with this operation's sink."""
+
+        def discover(report_sink: UowCleanupReportSink) -> ListingDiscoveryBatch:
+            read_uow = _OperationBoundReadUnitOfWork(unit_of_work, report_sink)
+            return PostgresListingDiscovery(read_uow).discover_listings(
+                cursor=cursor,
+                max_listings=max_listings,
+            )
+
+        return self.submit(discover)
+
+    def submit_allocation_reconciliation(
+        self,
+        unit_of_work: PostgresUnitOfWork,
+        *,
+        expected: tuple[UUID, UUID, UUID, UUID],
+    ) -> OperationHandle[AllocationReconciliation]:
+        """Run the landed read-only allocation graph adapter with its sink."""
+
+        def reconcile(
+            report_sink: UowCleanupReportSink,
+        ) -> AllocationReconciliation:
+            read_uow = _OperationBoundReadUnitOfWork(unit_of_work, report_sink)
+            return PostgresAllocationReconciliation(read_uow).reconcile_allocation(
+                expected=expected,
+            )
+
+        return self.submit(reconcile)
+
+
+class _OperationBoundReadUnitOfWork:
+    """Forward the admission owner's one-operation sink into shared UoW reads."""
+
+    def __init__(
+        self,
+        unit_of_work: PostgresUnitOfWork,
+        report_sink: UowCleanupReportSink,
+    ) -> None:
+        self._unit_of_work = unit_of_work
+        self._report_sink = report_sink
+
+    def read(self, operation, *, report=None):
+        if report is not None:
+            raise ValueError("the operation-bound cleanup report cannot be replaced")
+        return self._unit_of_work.read(operation, report=self._report_sink)
