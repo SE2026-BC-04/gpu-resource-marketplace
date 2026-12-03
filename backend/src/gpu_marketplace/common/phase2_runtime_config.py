@@ -3,9 +3,8 @@
 This is a preparation gate, not a runtime loader. It reads no environment,
 opens no services, and is not imported by Manager, API, PostgreSQL, or
 Simulator composition. Every supplied value must be explicit. In particular,
-an ``APPROVED_PRODUCTION`` manifest is refused until it covers the complete
-catalog and carries source, measurement, TV1 approval, and owner-ack evidence
-for every parameter.
+an ``APPROVED_PRODUCTION`` manifest is refused because this metadata-only
+validator cannot authenticate approval evidence or project runtime settings.
 
 Credentials, DSNs, and process-specific service settings are deliberately not
 part of this cross-process capacity manifest.
@@ -55,7 +54,7 @@ class RuntimeParameterErrorCode(StrEnum):
     INVALID_PARAMETERS = "invalid_parameters"
     UNKNOWN_PARAMETER = "unknown_parameter"
     MISSING_PRODUCTION_PARAMETERS = "missing_production_parameters"
-    UNRESOLVED_PRODUCTION_UNITS = "unresolved_production_units"
+    PRODUCTION_APPROVAL_UNVERIFIED = "production_approval_unverified"
     MISSING_PARAMETER_FIELDS = "missing_parameter_fields"
     UNKNOWN_PARAMETER_FIELDS = "unknown_parameter_fields"
     UNSUPPORTED_STATUS = "unsupported_status"
@@ -91,7 +90,6 @@ class ParameterSpec:
     source_ids: tuple[str, ...]
     value_kind: str
     minimum: int | float | None
-    production_unit_resolved: bool = True
 
 
 # This registry contains metadata only: no values or production defaults.
@@ -510,20 +508,18 @@ PARAMETER_CATALOG: Mapping[str, ParameterSpec] = MappingProxyType({
         1,
     ),
     "gate_b.recovery_log.evidence_ref_max_length": ParameterSpec(
-        "characters-or-bytes-pending",
+        "UTF-8 bytes",
         "TV1+TV2+TV5",
         ("Gate B B3", "DEC-P2B-GATE-B-MVP-ACCEPT-04"),
         "int",
         1,
-        False,
     ),
     "gate_b.recovery.sla_duration": ParameterSpec(
-        "hours-or-days-pending",
+        "hours",
         "TV1+TV2+TV5",
         ("Gate B B3", "DEC-P2B-GATE-B-MVP-ACCEPT-04"),
         "number",
         0,
-        False,
     ),
 })
 
@@ -629,9 +625,9 @@ def validate_phase2_runtime_config(values: RuntimeManifestInput) -> Phase2Runtim
     """Validate an explicit manifest; this never creates process settings.
 
     TEST_PROFILE and BENCHMARK_CANDIDATE may be partial. Production requires
-    complete values plus evidence; it remains refused while normative units
-    are unresolved. No profile can be consumed as runtime configuration by
-    this module.
+    complete values plus evidence but remains refused because this validator
+    cannot authenticate those references or project runtime settings.
+    No profile can be consumed as runtime configuration by this module.
     """
 
     if not isinstance(values, Mapping) or set(values) != _ROOT_KEYS:
@@ -745,13 +741,11 @@ def validate_phase2_runtime_config(values: RuntimeManifestInput) -> Phase2Runtim
             owner_ack_ref=evidence_values["owner_ack_ref"],
         )
 
-    if profile is RuntimeProfile.APPROVED_PRODUCTION and any(
-        not spec.production_unit_resolved for spec in PARAMETER_CATALOG.values()
-    ):
+    if profile is RuntimeProfile.APPROVED_PRODUCTION:
         raise RuntimeParameterValidationError(
-            RuntimeParameterErrorCode.UNRESOLVED_PRODUCTION_UNITS,
-            "production parameter units still need owner resolution",
-            path="$.parameters",
+            RuntimeParameterErrorCode.PRODUCTION_APPROVAL_UNVERIFIED,
+            "production approval evidence is not authenticated by this validator",
+            path="$.profile",
         )
 
     _validate_cross_parameter_rules(parameters)

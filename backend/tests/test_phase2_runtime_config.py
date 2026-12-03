@@ -195,22 +195,14 @@ def test_catalog_matches_the_normative_61_parameter_crosswalk() -> None:
     assert frozenset(PARAMETER_CATALOG) == EXPECTED_PARAMETER_IDS
     assert all(spec.unit and spec.owner and spec.source_ids for spec in PARAMETER_CATALOG.values())
     assert all(len(spec.source_ids) == len(set(spec.source_ids)) for spec in PARAMETER_CATALOG.values())
-    unresolved = {
-        parameter_id
-        for parameter_id, spec in PARAMETER_CATALOG.items()
-        if not spec.production_unit_resolved
-    }
-    assert unresolved == {
-        "gate_b.recovery_log.evidence_ref_max_length",
-        "gate_b.recovery.sla_duration",
-    }
+    assert PARAMETER_CATALOG["gate_b.recovery_log.evidence_ref_max_length"].unit == "UTF-8 bytes"
+    assert PARAMETER_CATALOG["gate_b.recovery.sla_duration"].unit == "hours"
     assert {field.name for field in fields(next(iter(PARAMETER_CATALOG.values())))} == {
         "unit",
         "owner",
         "source_ids",
         "value_kind",
         "minimum",
-        "production_unit_resolved",
     }
 
 
@@ -517,15 +509,15 @@ def test_production_requires_each_kind_of_approval_evidence(evidence_field: str)
     assert "test-fixture" not in str(error)
 
 
-def test_complete_production_manifest_stays_blocked_by_unresolved_gate_b_units() -> None:
+def test_complete_production_manifest_stays_blocked_without_authenticated_approval() -> None:
     parameters = {
         parameter_id: _parameter(parameter_id, profile=RuntimeProfile.APPROVED_PRODUCTION)
         for parameter_id in PARAMETER_CATALOG
     }
     _expect_error(
         _manifest(parameters, profile=RuntimeProfile.APPROVED_PRODUCTION),
-        RuntimeParameterErrorCode.UNRESOLVED_PRODUCTION_UNITS,
-        "$.parameters",
+        RuntimeParameterErrorCode.PRODUCTION_APPROVAL_UNVERIFIED,
+        "$.profile",
     )
 
 
