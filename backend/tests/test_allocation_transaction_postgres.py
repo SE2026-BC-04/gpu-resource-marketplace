@@ -105,18 +105,25 @@ def test_native_blocked_head_does_not_allocate_smaller_later_job(
 ) -> None:
     with r2_database.begin() as owner:
         seed = seed_phase1(owner, status="QUEUED")
+        owner.execute(
+            text("UPDATE jobs SET status = 'CANCELLED', terminal_at = clock_timestamp() WHERE id = :id"),
+            {"id": seed.job_id},
+        )
+        large = add_job(
+            owner, seed.client_id, seed.listing_id, seed.worker_id,
+            {"requested_gpu_count": 100},
+        )
         later = add_job(owner, seed.client_id, seed.listing_id, seed.worker_id)
-        owner.execute(text("UPDATE jobs SET requested_gpu_count = 100 WHERE id = :id"), {"id": seed.job_id})
         proof = signer(owner, seed)
     result = adapter(native_engines["gpm_manager_app"]).allocate_one_listing(UUID(seed.listing_id), proof)
     assert result == Blocked("HEAD_DOES_NOT_FIT")
     with r2_database.connect() as owner:
         statuses = owner.execute(
             text("SELECT id, status FROM jobs WHERE id IN (:first, :later)"),
-            {"first": seed.job_id, "later": later},
+            {"first": large, "later": later},
         ).all()
         assert {row.id: row.status for row in statuses} == {
-            UUID(seed.job_id): "QUEUED", UUID(later): "QUEUED",
+            UUID(large): "QUEUED", UUID(later): "QUEUED",
         }
         assert owner.execute(text("SELECT count(*) FROM allocations")).scalar_one() == 0
 
@@ -202,7 +209,14 @@ def test_native_precedence_keeps_queued_job_and_no_graph(
                 {"id": seed.job_id},
             )
         elif setup == "too_large":
-            owner.execute(text("UPDATE jobs SET requested_gpu_count = 100 WHERE id = :id"), {"id": seed.job_id})
+            owner.execute(
+                text("UPDATE jobs SET status = 'CANCELLED', terminal_at = clock_timestamp() WHERE id = :id"),
+                {"id": seed.job_id},
+            )
+            large = add_job(
+                owner, seed.client_id, seed.listing_id, seed.worker_id,
+                {"requested_gpu_count": 100},
+            )
         elif setup == "two_keys":
             owner.execute(
                 text("INSERT INTO worker_public_keys (key_id, worker_id, public_key_raw) "
@@ -223,5 +237,9 @@ def test_native_precedence_keeps_queued_job_and_no_graph(
         for table in ("allocations", "execution_attempts", "execution_outbox"):
             assert owner.execute(text(f"SELECT count(*) FROM {table}")).scalar_one() == 0
         status = owner.execute(text("SELECT status FROM jobs WHERE id = :id"), {"id": seed.job_id}).scalar_one()
-        assert status == ("CANCELLED" if setup == "empty" else "QUEUED")
+        assert status == ("CANCELLED" if setup in {"empty", "too_large"} else "QUEUED")
+        if setup == "too_large":
+            assert owner.execute(
+                text("SELECT status FROM jobs WHERE id = :id"), {"id": large}
+            ).scalar_one() == "QUEUED"
     assert native_engines["gpm_manager_app"].pool.checkedout() == 0
