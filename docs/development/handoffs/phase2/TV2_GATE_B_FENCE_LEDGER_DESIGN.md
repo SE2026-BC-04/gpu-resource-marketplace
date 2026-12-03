@@ -1,5 +1,7 @@
 # TV2 Gate B: durable settlement intent and fence ledger (L2 design, v0.2)
 
+> **Read with the [v0.3 MVP scope delta](TV2_GATE_B_FENCE_LEDGER_V03_DELTA.md).** Where the two differ, the delta wins.
+
 **Owner:** TV2 (database and persistence). **Acceptance:** TV1.
 **Status:** `PROPOSED`, revised for focused TV1 acceptance. Design only. No code, migration, grant, role, trigger, configuration or numeric value is authorized or added. Every test in section 14 is `NOT_RUN`. Gate B is **not** accepted; settlement runtime, `GA-6`, activation and deployment stay on hold.
 
