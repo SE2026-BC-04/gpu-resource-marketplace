@@ -16,6 +16,8 @@ on:
       - backend/tests/test_manager_db_ownership.py
       - backend/tests/test_allocation_transaction_postgres.py
       - backend/tests/test_allocation_reconciliation_postgres.py
+      - backend/tests/test_result_ingress_provider.py
+      - backend/tests/test_result_ingress_provider_postgres.py
       - backend/tests/test_manager_supervisor.py
       - backend/tests/test_manager_outbox.py
       - simulator/tests/test_attempt_cache.py
@@ -190,6 +192,8 @@ jobs:
             backend/tests/test_manager_db_ownership.py
             backend/tests/test_allocation_transaction_postgres.py
             backend/tests/test_allocation_reconciliation_postgres.py
+            backend/tests/test_result_ingress_provider.py
+            backend/tests/test_result_ingress_provider_postgres.py
             backend/tests/test_manager_supervisor.py
             backend/tests/test_manager_outbox.py
           )
