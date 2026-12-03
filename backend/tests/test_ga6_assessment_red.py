@@ -23,13 +23,16 @@ import hashlib
 import inspect
 import json
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
 import pytest
-
-from gpu_marketplace.result_verification import trusted_snapshot_v1, verifier_v1, wire_v1
+from gpu_marketplace.result_verification import (
+    trusted_snapshot_v1,
+    verifier_v1,
+    wire_v1,
+)
 from gpu_marketplace.result_verification.trusted_snapshot_v1 import (
     InboxCandidateSnapshotV1,
     TrustedContextSnapshotV1,
@@ -51,7 +54,14 @@ from gpu_marketplace.result_verification.verifier_v1 import (
     VerifierInternalError,
     verify_signed_result_v1,
 )
-from key_fixtures_v1 import LIMITS, Signer, binding_for, lookup_then_verify, new_signer, signed_envelope
+from key_fixtures_v1 import (
+    LIMITS,
+    Signer,
+    binding_for,
+    lookup_then_verify,
+    new_signer,
+    signed_envelope,
+)
 
 WORKER_A = UUID("44444444-4444-4444-8444-444444444444")
 WORKER_B = UUID("bbbbbbbb-4444-4444-8444-444444444444")
@@ -59,8 +69,8 @@ K1_ID = UUID("66666666-6666-4666-8666-666666666666")
 K2_ID = UUID("cccccccc-6666-4666-8666-666666666666")
 INBOX_ID = UUID("77777777-7777-4777-8777-777777777777")  # the id ``key_fixtures_v1.binding_for`` uses
 OTHER_ID = UUID("99999999-9999-4999-8999-999999999999")
-RECEIVED_AT = datetime(2026, 12, 3, 8, 0, 0, tzinfo=timezone.utc)
-RETIRED_AT = datetime(2026, 12, 1, tzinfo=timezone.utc)
+RECEIVED_AT = datetime(2026, 12, 3, 8, 0, 0, tzinfo=UTC)
+RETIRED_AT = datetime(2026, 12, 1, tzinfo=UTC)
 FOUR_CODES = list(RejectionCodeV1)
 
 
@@ -473,7 +483,7 @@ def test_a_present_key_records_its_owner_and_the_fingerprint_of_the_registered_b
 
 
 def test_a_key_of_another_worker_shows_an_owner_that_is_not_the_workers() -> None:
-    case, assessment = assessment_for(RejectionCodeV1.KEY_WORKER_MISMATCH)
+    _case, assessment = assessment_for(RejectionCodeV1.KEY_WORKER_MISMATCH)
     assert assessment.key.present is True
     assert assessment.key.owner_worker_id == WORKER_B != assessment.worker_id == WORKER_A
 
