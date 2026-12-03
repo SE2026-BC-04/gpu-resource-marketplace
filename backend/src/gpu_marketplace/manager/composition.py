@@ -1,10 +1,10 @@
 """Fail-closed dependency composition for the Manager Phase 2 runtime.
 
-This module defines injection boundaries only. It does not instantiate the
-production ``PostgresUnitOfWork``, readiness query, or Scheduler/Finalization
-business ports. The merged UoW reporter and admission provider supply
-operation-bound cleanup evidence; trusted factories must pass actual
-report-aware ports into these adapters. A test probe is not Phase 2 readiness.
+This module defines the fail-closed composition boundary and concrete Scheduler
+and Outbox runner wiring. Runtime sizes, signer proof, readiness operations,
+Finalization outcome ownership, and process activation remain injected. The
+merged UoW reporter and admission provider supply operation-bound cleanup
+evidence; test probes are not Phase 2 readiness.
 """
 
 from __future__ import annotations
@@ -12,16 +12,35 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Protocol, TypeVar
 from uuid import UUID
 
 from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
+from gpu_marketplace.manager.allocation_ports import (
+    Allocated,
+    AllocationOutcome,
+    Blocked,
+    CommitOutcomeUnknown,
+    Noop,
+    SignerReadiness,
+)
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor, OperationHandle
+from gpu_marketplace.manager.config import ManagerPhase2Config
 from gpu_marketplace.manager.executor_lifecycle import SupervisorExecutorLifecycle
 from gpu_marketplace.manager.finalization_resource_adapter import FinalizationResourceAdapter
-from gpu_marketplace.manager.listing_discovery_ports import ListingDiscoveryBatch
-from gpu_marketplace.manager.outbox import Dispatch, WaitForInterval
+from gpu_marketplace.manager.listing_discovery_ports import (
+    ListingDiscoveryBatch,
+    ListingLocator,
+)
+from gpu_marketplace.manager.outbox import Dispatch
 from gpu_marketplace.manager.outbox_executor import OutboxExecutorAdapter
+from gpu_marketplace.manager.outbox_http import (
+    SimulatorDispatchHttpAdapter,
+    decide_dispatch_observation,
+)
+from gpu_marketplace.manager.scheduler import WaitForInterval
+from gpu_marketplace.manager.scheduler_runtime import create_scheduler_group_runner
 from gpu_marketplace.manager.outbox_runtime import (
     DispatchDeadlineElapsed,
     create_outbox_group_runner,
@@ -40,8 +59,12 @@ from gpu_marketplace.repositories.outbox_delivery import (
     SettlementDecision,
     SettlementResult,
 )
+from gpu_marketplace.repositories.allocation import PostgresAllocationTransaction
 from gpu_marketplace.repositories.allocation_discovery import PostgresListingDiscovery
 from gpu_marketplace.repositories.allocation_reconciliation import (
+    AllocationCommitted,
+    AllocationNotCommitted,
+    AllocationUnknown,
     AllocationReconciliation,
     PostgresAllocationReconciliation,
 )
@@ -423,6 +446,149 @@ class ManagerOwnedResources:
             monotonic_clock=monotonic_clock,
         )
 
+    def create_simulator_outbox_runner(
+        self,
+        *,
+        unit_of_work: PostgresUnitOfWork,
+        owner: str,
+        lease: timedelta,
+        scan_limit: int,
+        base_url: str,
+        config: ManagerPhase2Config,
+        max_request_bytes: int,
+        max_response_bytes: int,
+        consume: Callable[[SettlementResult], None],
+        wait_for_interval: WaitForInterval | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+    ) -> GroupRunner:
+        """Compose TV2's real Outbox provider with the authenticated HTTP port.
+
+        Byte limits are explicit runtime inputs. The operation owner must
+        consume settlement results and preserve CommitOutcomeUnknown; this
+        composition does not manufacture a settlement decision from a missing
+        claim result. ``consume`` is the settlement business-outcome path; the
+        composition-wide observer also receives the typed completion and must
+        not repeat settlement work (or must deduplicate by operation_id).
+        """
+
+        delivery = OutboxDelivery(
+            unit_of_work,
+            owner=owner,
+            lease=lease,
+            scan_limit=scan_limit,
+        )
+        dispatch = SimulatorDispatchHttpAdapter(
+            base_url=base_url,
+            config=config,
+            max_request_bytes=max_request_bytes,
+            max_response_bytes=max_response_bytes,
+        )
+        return self.create_outbox_runner(
+            delivery=delivery,
+            dispatch=dispatch,
+            decide=decide_dispatch_observation,
+            consume=consume,
+            wait_for_interval=wait_for_interval,
+            monotonic_clock=monotonic_clock,
+        )
+
+    def create_postgres_scheduler_runner(
+        self,
+        *,
+        unit_of_work: PostgresUnitOfWork,
+        signer_for_worker: Callable[[UUID], SignerReadiness | None],
+        max_listings: int,
+        initial_scan_immediately: bool,
+        scan_interval_seconds: float,
+        is_transient_failure: Callable[[Exception], bool],
+        wait_for_interval: WaitForInterval | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+    ) -> GroupRunner:
+        """Build the production Scheduler runner from the landed PostgreSQL ports.
+
+        Runtime bounds, startup timing, transient classification and signer proof
+        are explicit dependencies. A missing or mismatched proof stops the group;
+        this factory never fabricates G1 readiness. TX-ALLOCATE's unknown COMMIT
+        is reconciled with its original four identities before the cursor advances.
+        The runner consumes its handle result; the composition-wide completion
+        observer must not repeat allocation reconciliation (or must deduplicate
+        by operation_id).
+        """
+        if type(max_listings) is not int or max_listings < 1:
+            raise ValueError("max_listings must be a positive integer")
+        if not callable(signer_for_worker):
+            raise TypeError("a trusted signer-readiness provider is required")
+        cursor: UUID | None = None
+
+        async def cycle() -> None:
+            nonlocal cursor
+            batch = await self.scheduler.submit_listing_discovery(
+                unit_of_work,
+                cursor=cursor,
+                max_listings=max_listings,
+            ).wait()
+            if type(batch) is not ListingDiscoveryBatch:
+                raise TypeError("Listing discovery returned an invalid batch")
+            if batch.starting_cursor != cursor:
+                raise ValueError("Listing discovery returned a mismatched cursor")
+            if len(batch.locators) > max_listings:
+                raise ValueError("Listing discovery exceeded its injected bound")
+
+            inspected = 0
+            for locator in batch.locators:
+                if type(locator) is not ListingLocator:
+                    raise TypeError("Listing discovery returned an invalid locator")
+                signer = signer_for_worker(locator.worker_id)
+                if type(signer) is not SignerReadiness or signer.worker_id != locator.worker_id:
+                    raise RuntimeError("trusted signer readiness is unavailable for Listing")
+                outcome = await self.scheduler.submit_allocation_transaction(
+                    unit_of_work,
+                    listing_id=locator.listing_id,
+                    signer=signer,
+                ).wait()
+                if type(outcome) is CommitOutcomeUnknown:
+                    resolved = await self.scheduler.submit_allocation_reconciliation(
+                        unit_of_work,
+                        expected=(
+                            outcome.listing_id,
+                            outcome.job_id,
+                            outcome.attempt_id,
+                            outcome.event_id,
+                        ),
+                    ).wait()
+                    if type(resolved) is AllocationUnknown:
+                        raise RuntimeError(
+                            "TX-ALLOCATE durable state remains unresolved; Scheduler stopped"
+                        )
+                    if type(resolved) not in {AllocationCommitted, AllocationNotCommitted}:
+                        raise TypeError("allocation reconciliation returned an invalid result")
+                    if type(resolved) is AllocationCommitted and (
+                        resolved.job_id,
+                        resolved.attempt_id,
+                        resolved.event_id,
+                    ) != (
+                        outcome.job_id,
+                        outcome.attempt_id,
+                        outcome.event_id,
+                    ):
+                        raise RuntimeError(
+                            "TX-ALLOCATE reconciliation returned a different operation"
+                        )
+                elif type(outcome) not in {Allocated, Blocked, Noop}:
+                    raise TypeError("TX-ALLOCATE returned an invalid outcome")
+
+                inspected += 1
+                cursor = batch.cursor_after(inspected)
+
+        return create_scheduler_group_runner(
+            cycle=cycle,
+            initial_scan_immediately=initial_scan_immediately,
+            scan_interval_seconds=scan_interval_seconds,
+            is_transient_failure=is_transient_failure,
+            wait_for_interval=wait_for_interval,
+            monotonic_clock=monotonic_clock,
+        )
+
 
 
 class ManagerReadinessResourceAdapter:
@@ -489,6 +655,30 @@ class SchedulerResourceAdapter:
 
         return self.submit(discover)
 
+    def submit_allocation_transaction(
+        self,
+        unit_of_work: PostgresUnitOfWork,
+        *,
+        listing_id: UUID,
+        signer: SignerReadiness,
+    ) -> OperationHandle[AllocationOutcome]:
+        """Run the real TX-ALLOCATE provider with this operation's report sink.
+
+        The provider's current API does not expose a report keyword. The
+        operation-bound UoW wrapper forwards the admission owner's sink to its
+        write call without changing TV2's transaction contract.
+        """
+
+        def allocate(report_sink: UowCleanupReportSink) -> AllocationOutcome:
+            operation_uow = _OperationBoundReadUnitOfWork(
+                unit_of_work, report_sink
+            )
+            return PostgresAllocationTransaction(
+                operation_uow
+            ).allocate_one_listing(listing_id, signer)
+
+        return self.submit(allocate)
+
     def submit_allocation_reconciliation(
         self,
         unit_of_work: PostgresUnitOfWork,
@@ -509,7 +699,7 @@ class SchedulerResourceAdapter:
 
 
 class _OperationBoundReadUnitOfWork:
-    """Forward the admission owner's one-operation sink into shared UoW reads."""
+    """Forward one operation-bound sink into the shared UoW read or write."""
 
     def __init__(
         self,
@@ -523,3 +713,8 @@ class _OperationBoundReadUnitOfWork:
         if report is not None:
             raise ValueError("the operation-bound cleanup report cannot be replaced")
         return self._unit_of_work.read(operation, report=self._report_sink)
+
+    def write(self, operation, *, report=None):
+        if report is not None:
+            raise ValueError("the operation-bound cleanup report cannot be replaced")
+        return self._unit_of_work.write(operation, report=self._report_sink)

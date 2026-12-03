@@ -1,7 +1,9 @@
 import asyncio
 import logging
 import threading
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -12,13 +14,20 @@ from gpu_marketplace.common.uow_cleanup import (
 )
 from gpu_marketplace.manager import __main__ as manager_main
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor, ExecutorLifecycle
+from gpu_marketplace.manager import composition as manager_composition
+from gpu_marketplace.manager.allocation_ports import Allocated, CommitOutcomeUnknown, SignerReadiness
 from gpu_marketplace.manager.composition import AdmissionManagerComposition
+from gpu_marketplace.manager.composition import ManagerOwnedResources
+from gpu_marketplace.manager.config import ManagerPhase2Config
 from gpu_marketplace.manager.composition import ManagerCompositionError, ManagerRuntimeComposition
 from gpu_marketplace.manager.executor_lifecycle import SupervisorExecutorLifecycle
 from gpu_marketplace.manager.resource_admission import ManagerResourceLane
 from gpu_marketplace.manager.service import _cleanup_before_start
 from gpu_marketplace.manager.service import run_manager
 from gpu_marketplace.manager.supervisor import ManagerGroup, ManagerSupervisor
+from gpu_marketplace.manager.listing_discovery_ports import ListingLocator
+from gpu_marketplace.repositories.allocation_reconciliation import AllocationCommitted
+from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
 from test_manager_resource_admission import _admission, _budget
 
 def _report_clean(report_sink) -> None:
@@ -441,5 +450,202 @@ def test_repeated_cancellation_joins_runner_and_outcome_owner() -> None:
             assert composition.resource_lifecycle.engine_disposal_is_safe() is True
         finally:
             release_drain.set()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("unknown_commit", [False, True])
+def test_postgres_scheduler_runner_uses_operation_bound_cleanup_and_reconciles_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+    unknown_commit: bool,
+) -> None:
+    listing_id, worker_id = uuid4(), uuid4()
+    job_id, attempt_id, event_id = uuid4(), uuid4(), uuid4()
+    listing = ListingLocator(listing_id, worker_id)
+    allocation_outcome = (
+        CommitOutcomeUnknown(listing_id, job_id, attempt_id, event_id)
+        if unknown_commit
+        else Allocated(job_id, attempt_id, event_id)
+    )
+
+    class FakeResult:
+        def __init__(self, *, rows=(), row=None):
+            self._rows = rows
+            self._row = row
+
+        def all(self):
+            return list(self._rows)
+
+        def one_or_none(self):
+            return self._row
+
+    class FakeTransaction:
+        def execute(self, statement, _parameters=None):
+            sql = str(statement)
+            if "FROM gpu_listings ORDER BY id ASC" in sql:
+                return FakeResult(rows=[
+                    SimpleNamespace(listing_id=listing_id, worker_id=worker_id)
+                ])
+            if "LEFT JOIN execution_outbox" in sql:
+                return FakeResult(row=SimpleNamespace(
+                    job_id=job_id,
+                    job_listing_id=listing_id,
+                    job_status="RUNNING",
+                    attempt_id=attempt_id,
+                    attempt_job_id=job_id,
+                    allocation_job_id=job_id,
+                    allocation_listing_id=listing_id,
+                    allocation_state="ACTIVE",
+                    event_id=event_id,
+                    event_attempt_id=attempt_id,
+                ))
+            raise AssertionError("unexpected test statement")
+
+    class FakeUnitOfWork:
+        def read(self, operation, *, report):
+            try:
+                return operation(FakeTransaction())
+            finally:
+                _report_clean(report)
+
+        def write(self, operation, *, report):
+            try:
+                return operation(FakeTransaction())
+            finally:
+                _report_clean(report)
+
+    class FakeAllocationTransaction:
+        def __init__(self, unit):
+            self._unit = unit
+
+        def allocate_one_listing(self, _listing_id, _signer):
+            return self._unit.write(lambda _transaction: allocation_outcome)
+
+    monkeypatch.setattr(
+        manager_composition,
+        "PostgresAllocationTransaction",
+        FakeAllocationTransaction,
+    )
+
+    async def scenario() -> None:
+        owner = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        completions = []
+        resources = ManagerOwnedResources(
+            owner,
+            completions.append,
+            1,
+            1,
+            lambda _report: None,
+        )
+        unit = FakeUnitOfWork()
+        signer = SignerReadiness(
+            worker_id,
+            uuid4(),
+            "a" * 64,
+            datetime.now(timezone.utc) + timedelta(minutes=1),
+        )
+        runner = resources.create_postgres_scheduler_runner(
+            unit_of_work=unit,
+            signer_for_worker=lambda requested_worker: (
+                signer if requested_worker == worker_id else None
+            ),
+            max_listings=4,
+            initial_scan_immediately=True,
+            scan_interval_seconds=2,
+            is_transient_failure=lambda _error: False,
+        )
+        stop = asyncio.Event()
+        heartbeats = []
+
+        def heartbeat() -> None:
+            heartbeats.append(True)
+            stop.set()
+
+        context = SimpleNamespace(
+            group=ManagerGroup.SCHEDULING_ALLOCATION,
+            stop_event=stop,
+            claims_allowed=True,
+            heartbeat=heartbeat,
+        )
+        try:
+            await runner(context)
+            await asyncio.sleep(0)
+            assert heartbeats == [True]
+            assert len(completions) == (3 if unknown_commit else 2)
+            assert all(
+                completion.operation.lane is ManagerResourceLane.SCHEDULER
+                for completion in completions
+            )
+            assert all(
+                completion.outcome.succeeded for completion in completions
+            )
+            if unknown_commit:
+                assert type(completions[-1].outcome.value) is AllocationCommitted
+        finally:
+            owner.close_admission()
+            await owner.drain()
+            for executor in owner.executors:
+                await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_simulator_outbox_factory_builds_real_provider_and_transport_on_shared_owner() -> None:
+    async def scenario() -> None:
+        owner = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        resources = ManagerOwnedResources(
+            owner,
+            lambda _completion: None,
+            1,
+            1,
+            lambda _report: None,
+        )
+        unit = PostgresUnitOfWork(
+            lambda: pytest.fail("the stopped test runner must not open a Session"),
+            identity=MANAGER_IDENTITY,
+            lock_timeout_ms=100,
+            statement_timeout_ms=100,
+        )
+        config = ManagerPhase2Config(
+            dispatch_token="A" * 43,
+            database_url=(
+                "postgresql+psycopg://gpm_manager_app:test@localhost/marketplace"
+            ),
+        )
+        runner = resources.create_simulator_outbox_runner(
+            unit_of_work=unit,
+            owner="manager-test-owner",
+            lease=timedelta(seconds=30),
+            scan_limit=1,
+            base_url="http://simulator:8080",
+            config=config,
+            max_request_bytes=4096,
+            max_response_bytes=256,
+            consume=lambda _result: None,
+        )
+        stop = asyncio.Event()
+        stop.set()
+        context = SimpleNamespace(
+            group=ManagerGroup.OUTBOX_DISPATCH_RETRY,
+            stop_event=stop,
+            claims_allowed=False,
+            heartbeat=lambda: None,
+        )
+        try:
+            await runner(context)
+            assert resources._admission is owner
+        finally:
+            owner.close_admission()
+            await owner.drain()
+            for executor in owner.executors:
+                await executor.shutdown()
 
     asyncio.run(scenario())
