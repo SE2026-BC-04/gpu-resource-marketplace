@@ -1,8 +1,9 @@
 """Pure Phase 2 reputation classification for a verified Signed Result V1.
 
-The value-based policy is the canonical GA-7 mapping used by the TV2 finalizer.
-The receipt adapter remains for existing callers. Neither function verifies
-provenance or performs persistence, resource release, or aggregate updates.
+The value-based policy is the canonical GA-7 mapping intended for the TV2
+finalizer after it imports this shared type. The receipt adapter remains for
+existing callers. Neither function verifies provenance or performs persistence,
+resource release, or aggregate updates.
 """
 
 from dataclasses import dataclass
