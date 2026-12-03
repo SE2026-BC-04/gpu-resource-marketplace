@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import re
 from pathlib import Path
 
 import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, event
+from sqlalchemy import event
 
+from gpu_marketplace.common import rollout_readiness as readiness
 from gpu_marketplace.common.config import Settings
 from gpu_marketplace.common.rollout_readiness import (
     PHASE2_ROLLOUT_REVISION,
+    ProbeBudgets,
+    Problem,
+    ProblemCode,
     RolloutReadiness,
+    create_probe_engine,
     probe_phase2_rollout,
 )
 from gpu_marketplace.manager.service import run_manager
@@ -22,60 +29,115 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 FAKE_SECRET = "not-a-real-password"
 # Port 1 on loopback: nothing listens there.
 UNREACHABLE_URL = f"postgresql+psycopg://probe_user:{FAKE_SECRET}@127.0.0.1:1/probe_database"
+# Explicit test values; production budgets are not decided (PENDING_PARAMS).
+BUDGETS = ProbeBudgets(
+    connect_timeout_seconds=2, pool_timeout_seconds=2, statement_timeout_ms=5_000, lock_timeout_ms=2_000
+)
+FUNCTION_BODY = re.compile(r"CREATE FUNCTION (?:public\.)?(fn_\w+)\(\).*?AS \$(\w+)\$(.*?)\$\2\$", re.DOTALL)
 
 
 def repository_script() -> ScriptDirectory:
     return ScriptDirectory.from_config(Config(str(BACKEND_ROOT / "alembic.ini")))
 
 
-def unreachable_engine():
-    return create_engine(UNREACHABLE_URL, connect_args={"connect_timeout": 2})
+def reviewed_function_bodies() -> dict[str, str]:
+    """Function bodies as the reviewed migration files define them, never as a database reports them."""
+    bodies: dict[str, str] = {}
+    for path in sorted((BACKEND_ROOT / "migrations" / "versions").glob("*.py")):
+        for name, _, body in FUNCTION_BODY.findall(path.read_text(encoding="utf-8")):
+            assert name not in bodies, f"{name} is defined twice; the pinned fingerprint needs a review"
+            assert "\\" not in body, f"{name} holds a backslash; source text and installed body may differ"
+            bodies[name] = body
+    return bodies
 
 
-def test_the_probe_is_pinned_to_the_r2_revision() -> None:
-    assert PHASE2_ROLLOUT_REVISION == "0007_phase2b_r2_grants"
-    assert repository_script().get_revision(PHASE2_ROLLOUT_REVISION).down_revision == "0006_phase2b_schema"
+def test_the_probe_expects_the_single_head_of_the_repository_graph() -> None:
+    assert PHASE2_ROLLOUT_REVISION == "0008_manager_revision_read"
+    assert repository_script().get_heads() == [PHASE2_ROLLOUT_REVISION]
+
+
+def test_every_pinned_fingerprint_matches_the_reviewed_migration_definition() -> None:
+    bodies = reviewed_function_bodies()
+
+    assert set(readiness.GUARD_FINGERPRINTS) == {guard[2] for guard in readiness.GUARDS}
+    assert len(readiness.GUARDS) == 5
+    for function, fingerprint in readiness.GUARD_FINGERPRINTS.items():
+        assert fingerprint == hashlib.sha256(bodies[function].encode("utf-8")).hexdigest(), function
+
+
+@pytest.mark.parametrize("field", ("connect_timeout_seconds", "pool_timeout_seconds", "statement_timeout_ms", "lock_timeout_ms"))
+@pytest.mark.parametrize("value", (0, -1, None, 1.5, True, 10**9))
+def test_every_budget_must_be_an_explicit_bounded_integer(field: str, value: object) -> None:
+    values = {
+        "connect_timeout_seconds": 2,
+        "pool_timeout_seconds": 2,
+        "statement_timeout_ms": 5_000,
+        "lock_timeout_ms": 2_000,
+        field: value,
+    }
+
+    with pytest.raises(ValueError, match=field):
+        ProbeBudgets(**values)
+
+
+def test_budgets_have_no_default_values() -> None:
+    with pytest.raises(TypeError):
+        ProbeBudgets()  # type: ignore[call-arg]
 
 
 def test_only_a_report_without_problems_is_ready() -> None:
     assert RolloutReadiness(()).ready
-    assert not RolloutReadiness(("schema: something is missing",)).ready
+    assert not RolloutReadiness((Problem(ProblemCode.TABLE_MISSING, "jobs"),)).ready
+    assert not RolloutReadiness((), omitted=1).ready
+
+
+def test_a_long_list_of_problems_is_truncated_explicitly() -> None:
+    found = [Problem(ProblemCode.TABLE_MISSING, f"t{number}") for number in range(readiness.MAX_PROBLEMS + 7)]
+
+    report = RolloutReadiness.of(found)
+
+    assert report.problems == tuple(found[: readiness.MAX_PROBLEMS])
+    assert report.omitted == 7
+    assert report.describe()[-1] == "and 7 more"
 
 
 def test_an_unreachable_database_blocks_without_leaking_the_connection_string() -> None:
-    engine = unreachable_engine()
+    engine = create_probe_engine(UNREACHABLE_URL, BUDGETS)
     try:
-        report = probe_phase2_rollout(engine, repository_script())
+        report = probe_phase2_rollout(engine, repository_script(), BUDGETS)
     finally:
         engine.dispose()
 
-    assert not report.ready
-    (problem,) = report.problems
-    assert problem.startswith("database: ")
-    assert FAKE_SECRET not in problem
-    assert "probe_user" not in problem
-    assert "127.0.0.1" not in problem
+    assert report.problems == (Problem(ProblemCode.CONNECT_FAILED),)
+    rendered = " ".join(report.describe()) + repr(report)
+    for secret in (FAKE_SECRET, "probe_user", "probe_database", "127.0.0.1"):
+        assert secret not in rendered
 
 
-def test_a_script_directory_without_the_pinned_revision_blocks_before_connecting(tmp_path: Path) -> None:
+@pytest.mark.parametrize("versions", ((), ("0007_phase2b_r2_grants",)), ids=("empty", "older-head"))
+def test_a_script_directory_without_the_expected_head_blocks_before_connecting(
+    tmp_path: Path, versions: tuple[str, ...]
+) -> None:
     (tmp_path / "versions").mkdir()
-    engine = unreachable_engine()
+    for revision in versions:
+        (tmp_path / "versions" / f"{revision}.py").write_text(
+            f"revision = {revision!r}\ndown_revision = None\n", encoding="utf-8"
+        )
+    engine = create_probe_engine(UNREACHABLE_URL, BUDGETS)
     connects: list[bool] = []
     event.listen(engine, "do_connect", lambda *_: connects.append(True))
     try:
-        report = probe_phase2_rollout(engine, ScriptDirectory(str(tmp_path)))
+        report = probe_phase2_rollout(engine, ScriptDirectory(str(tmp_path)), BUDGETS)
     finally:
         engine.dispose()
 
-    assert not report.ready
-    (problem,) = report.problems
-    assert problem.startswith(f"revision: {PHASE2_ROLLOUT_REVISION} is not available")
+    assert report.problems == (Problem(ProblemCode.MIGRATION_GRAPH),)
     assert connects == []
 
 
 def test_a_blocked_report_keeps_the_manager_from_starting() -> None:
-    """Composition over the existing ``database_probe`` seam; nothing wires this in production yet."""
-    engine = unreachable_engine()
+    """Composition over the existing ``database_probe`` seam; the production wiring belongs to TV1."""
+    engine = create_probe_engine(UNREACHABLE_URL, BUDGETS)
 
     async def scenario() -> None:
         with pytest.raises(RuntimeError, match="PostgreSQL readiness"):
@@ -83,7 +145,7 @@ def test_a_blocked_report_keeps_the_manager_from_starting() -> None:
             await asyncio.wait_for(
                 run_manager(
                     settings=Settings(_env_file=None),
-                    database_probe=lambda: probe_phase2_rollout(engine, repository_script()).ready,
+                    database_probe=lambda: probe_phase2_rollout(engine, repository_script(), BUDGETS).ready,
                 ),
                 timeout=15,
             )
