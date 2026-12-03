@@ -697,6 +697,130 @@ def test_13_callback_retry_exhaustion_keeps_finished_receipt_and_no_rerun() -> N
         assert deadline_client.app.state.attempt_cache.snapshot(UUID(ATTEMPT_ID)).state is AttemptState.FINISHED
 
 
+def test_d19_identical_redispatch_replays_retained_receipt_after_callback_exhaustion() -> None:
+    delivered = Event()
+    accept = Event()
+    bodies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content)
+        if not accept.is_set():
+            return httpx.Response(503, request=request)
+        delivered.set()
+        return httpx.Response(202, json={'receipt_status': 'STORED',
+                                         'result_id': json.loads(request.content)['payload']['result_id']}, request=request)
+
+    with runtime_context(callback_handler=handler, callback_policy=retry_policy(max_attempts=2), threaded_client=True) as (runtime, client, _, signer):
+        assert post(client).status_code == 202
+        assert client.wait_for_attempt(ATTEMPT_ID)
+        assert len(bodies) == 2
+        accept.set()
+        assert post(client).status_code == 202
+        assert delivered.wait(2), 'redispatch did not schedule retained callback'
+        assert len(set(bodies)) == 1
+        assert runtime.registration_count == 1 and len(signer.calls) == 1
+
+
+def test_d19_concurrent_replays_share_owner_and_conflict_is_fenced() -> None:
+    started, release = Event(), Event()
+    accepting = Event()
+    bodies = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content)
+        if not accepting.is_set():
+            return httpx.Response(503, request=request)
+        started.set()
+        assert await asyncio.to_thread(release.wait, 3)
+        return httpx.Response(202, json={'receipt_status': 'DUPLICATE',
+                                         'result_id': json.loads(request.content)['payload']['result_id']}, request=request)
+
+    try:
+        with runtime_context(callback_handler=handler, callback_policy=retry_policy(max_attempts=1), threaded_client=True) as (runtime, client, _, signer):
+            assert post(client).status_code == 202
+            assert client.wait_for_attempt(ATTEMPT_ID)
+            assert len(bodies) == 1
+            accepting.set()
+            assert post(client).status_code == 202
+            assert started.wait(2)
+            assert post(client).status_code == 202
+            changed = valid_dispatch()
+            changed['duration_seconds'] = 61
+            assert post(client, changed).status_code == 409
+            assert len(bodies) == 2
+            assert bodies[0] == bodies[1]
+            assert runtime.registration_count == 1 and len(signer.calls) == 1
+            release.set()
+    finally:
+        release.set()
+
+
+def test_d19_retained_replay_after_hard_deadline_fails_closed() -> None:
+    with runtime_context(clock=START + timedelta(minutes=3), threaded_client=True) as (runtime, client, requests, signer):
+        assert post(client).status_code == 202
+        assert client.wait_for_attempt(ATTEMPT_ID)
+        assert requests == []
+        assert post(client).status_code == 503
+        assert requests == [] and runtime.registration_count == 1 and len(signer.calls) == 1
+
+
+def test_d19_shutdown_cancels_owned_replay_without_reporting_success() -> None:
+    accepting, started, cancelled = Event(), Event(), Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if not accepting.is_set():
+            return httpx.Response(503, request=request)
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        raise AssertionError('unreachable')
+
+    with runtime_context(callback_handler=handler, callback_policy=retry_policy(max_attempts=1), threaded_client=True) as (runtime, client, _, _):
+        assert post(client).status_code == 202
+        assert client.wait_for_attempt(ATTEMPT_ID)
+        accepting.set()
+        assert post(client).status_code == 202
+        assert started.wait(2)
+        client.begin_shutdown()
+        client.wait_shutdown()
+        assert cancelled.wait(2)
+        assert runtime.registration_count == 1
+
+
+def test_d19_replay_capacity_fails_closed_without_new_producer() -> None:
+    replaying, entered, release = Event(), Event(), Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if not replaying.is_set():
+            return httpx.Response(503, request=request)
+        entered.set()
+        assert await asyncio.to_thread(release.wait, 3)
+        return httpx.Response(202, json={'receipt_status': 'DUPLICATE',
+                                         'result_id': json.loads(request.content)['payload']['result_id']}, request=request)
+
+    other_attempt = '88888888-8888-4888-8888-888888888888'
+    other_result = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    try:
+        with runtime_context(callback_handler=handler, callback_policy=retry_policy(max_attempts=1),
+                             result_ids=(RESULT_ID, other_result), threaded_client=True,
+                             worker_count=1, max_in_flight=1) as (runtime, client, requests, _):
+            assert post(client).status_code == 202
+            assert client.wait_for_attempt(ATTEMPT_ID)
+            assert post(client, valid_dispatch(other_attempt)).status_code == 202
+            assert client.wait_for_attempt(other_attempt)
+            replaying.set()
+            assert post(client).status_code == 202
+            assert entered.wait(2)
+            assert post(client, valid_dispatch(other_attempt)).status_code == 503
+            assert runtime.registration_count == 2 and len(requests) == 3
+            release.set()
+    finally:
+        release.set()
+
+
 def test_14_concurrent_identical_dispatches_and_completion_race_register_once() -> None:
     with runtime_context(
         result_ids=(RESULT_ID, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")

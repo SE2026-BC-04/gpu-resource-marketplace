@@ -12,7 +12,7 @@ from gpu_marketplace_simulator.attempt_cache_adapter import (
     ProducerRegistrationPort,
 )
 from gpu_marketplace_simulator.config import Settings
-from gpu_marketplace_simulator.dispatch import AttemptAdmissionPort, create_dispatch_router
+from gpu_marketplace_simulator.dispatch import AttemptAdmissionPort, RetainedReplayPort, create_dispatch_router
 from gpu_marketplace_simulator.logging import configure_logging
 
 
@@ -28,6 +28,7 @@ def create_app(settings: Settings | None = None, *,
                admission_port: AttemptAdmissionPort | None = None,
                producer_registrar: ProducerRegistrationPort | None = None,
                runtime_lifecycle: RuntimeLifecycle | None = None,
+               retained_replay: RetainedReplayPort | None = None,
                attempt_cache_clock: Callable[[], float] | None = None) -> FastAPI:
     resolved_settings = settings or Settings()
     configure_logging(resolved_settings.log_level)
@@ -110,6 +111,7 @@ def create_app(settings: Settings | None = None, *,
         admission=admission_port,
         max_request_body_bytes=resolved_settings.dispatch_max_body_bytes,
         admission_executor=admission_executor,
+        retained_replay=retained_replay,
     ))
     app.state.attempt_cache = attempt_cache
     app.state.admission_port = admission_port

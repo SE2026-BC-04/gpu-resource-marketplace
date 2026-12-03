@@ -144,6 +144,12 @@ class AdmissionExecutionPort(Protocol):
         """Execute one synchronous operation without blocking the event loop."""
 
 
+class RetainedReplayPort(Protocol):
+    """Register a bounded replay for an authenticated, retained duplicate."""
+
+    def __call__(self, dispatch: DispatchRequest, receipt: object) -> bool: ...
+
+
 def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result: dict[str, object] = {}
     for key, value in pairs:
@@ -201,6 +207,7 @@ def create_dispatch_router(
     admission: AttemptAdmissionPort | None,
     max_request_body_bytes: int | None,
     admission_executor: AdmissionExecutionPort | None = None,
+    retained_replay: RetainedReplayPort | None = None,
 ) -> APIRouter:
     if (max_request_body_bytes is not None
             and (type(max_request_body_bytes) is not int or max_request_body_bytes <= 0)):
@@ -305,6 +312,14 @@ def create_dispatch_router(
                 request_id, 503, "DEPENDENCY_UNAVAILABLE",
                 "Service temporarily unavailable.",
             )
+
+        if outcome.state == 'FINISHED' and retained_replay is not None:
+            try:
+                registered = retained_replay(dispatch, outcome.receipt)
+            except Exception:
+                registered = False
+            if registered is not True:
+                return _error(request_id, 503, 'DEPENDENCY_UNAVAILABLE', 'Service temporarily unavailable.')
 
         accepted = DispatchAccepted(attempt_id=dispatch.attempt_id)
         return JSONResponse(
