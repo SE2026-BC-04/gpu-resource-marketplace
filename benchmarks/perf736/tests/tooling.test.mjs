@@ -131,6 +131,9 @@ test("client-only run analysis is diagnostic and cannot claim PERF acceptance", 
   assert.equal(diagnostic.observations.unexpected_5xx_count, 4);
   assert.equal(diagnostic.observations.unexpected_4xx_count, 7);
   assert.equal(diagnostic.observations.transport_failure_count, 3);
+  assert.equal(diagnostic.criteria.unexpected_5xx, true);
+  assert.equal(diagnostic.criteria.no_unexpected_4xx, false);
+  assert.equal(diagnostic.criteria.no_transport_failures, false);
   assert.ok(diagnostic.blocking_reasons.includes("exact 600-second window required"));
   assert.ok(diagnostic.blocking_reasons.includes("server-linked timing evidence is missing"));
   assert.ok(diagnostic.blocking_reasons.includes("per-second role cohort evidence is missing"));

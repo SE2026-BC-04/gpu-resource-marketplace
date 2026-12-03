@@ -103,6 +103,8 @@ export function analyzeRun({ k6Points, telemetrySamples, startMs, endMs, serverE
     submit_sample_count: submitSamples.length >= GENERATOR_LIMITS.minimum_accepted_submits,
     submit_p95: submitP95 !== null && submitP95 <= GENERATOR_LIMITS.submit_p95_ms,
     unexpected_5xx: errorFraction !== null && errorFraction < GENERATOR_LIMITS.maximum_unexpected_5xx_fraction,
+    no_unexpected_4xx: errors4xx === 0,
+    no_transport_failures: transportFailures === 0,
     generator_cpu_headroom: cpuP95 !== null && cpuP95 <= GENERATOR_LIMITS.cpu_p95_percent,
     generator_memory_headroom: memoryPeak !== null && memoryPeak <= GENERATOR_LIMITS.memory_peak_bytes,
   };
