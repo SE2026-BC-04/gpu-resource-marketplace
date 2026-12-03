@@ -1,0 +1,102 @@
+name: CI_ONLY DO_NOT_MERGE Stage A 18x10 on frozen trial
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  stagea-races:
+    if: ${{ github.head_ref == 'ci-only/p2e73-stagea-496f437-d01d03' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: e294a14d424f61131f3e56e66105389dd2478509
+          persist-credentials: false
+      - name: Verify frozen source and actual trial merge tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "e294a14d424f61131f3e56e66105389dd2478509"
+          test "$(git rev-parse HEAD^{tree})" = "86b29b9d554e59d01bbe5eaaeab4bb122ae79030"
+          test "$(git rev-parse HEAD^1)" = "496f4373004cfa4885588ad675211b64537f42f9"
+          test "$(git rev-parse HEAD^2)" = "3072202103220d49fbad16fb16187e0ae1222980"
+          mkdir -p artifacts
+          printf '%s\n' 'trial_commit=e294a14d424f61131f3e56e66105389dd2478509' 'trial_tree=86b29b9d554e59d01bbe5eaaeab4bb122ae79030' 'main_parent=496f4373004cfa4885588ad675211b64537f42f9' 'source_parent=3072202103220d49fbad16fb16187e0ae1222980' > artifacts/manifest.txt
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.12.15
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: 0.13.4
+      - name: Install locked Simulator dev dependencies
+        run: uv sync --project simulator --locked --group dev
+      - name: Run exact 18 Stage A tests in ten separate pytest processes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python --version | tee -a artifacts/manifest.txt
+          uv --version | tee -a artifacts/manifest.txt
+          nodes=(
+            simulator/tests/test_runtime_composition.py::test_14_concurrent_identical_dispatches_and_completion_race_register_once
+            simulator/tests/test_runtime_composition.py::test_15_shutdown_drains_active_producer_without_releasing_inflight_early
+            simulator/tests/test_runtime_composition.py::test_16_d16_conflicts_only_while_fingerprint_retained_and_cold_start_is_new_cache
+            simulator/tests/test_runtime_composition.py::test_19_stale_lifecycle_cannot_complete_or_release_a_replacement_owner
+            simulator/tests/test_runtime_composition.py::test_21_expired_same_attempt_old_callback_cannot_signal_new_registration
+            simulator/tests/test_runtime_composition.py::test_22_queued_future_bind_failure_cancels_before_execution_and_releases_once
+            simulator/tests/test_runtime_composition.py::test_23_running_future_bind_failure_keeps_capacity_until_gated_worker_terminates
+            simulator/tests/test_runtime_composition.py::test_24_shutdown_timeout_cancels_callback_and_preserves_finished_receipt
+            simulator/tests/test_runtime_composition.py::test_25_shutdown_cancels_one_owned_same_receipt_retry
+            simulator/tests/test_runtime_composition.py::test_26_cancellation_resistant_transport_keeps_close_owner_until_released
+            simulator/tests/test_runtime_composition.py::test_27_shutdown_cancels_queued_future_but_retains_running_capacity
+            simulator/tests/test_runtime_composition.py::test_28_callback_scheduled_after_close_is_rejected_without_unowned_task
+            simulator/tests/test_runtime_composition.py::test_29_repeated_concurrent_shutdown_uses_one_cleanup_owner
+            simulator/tests/test_runtime_composition.py::test_30_shutdown_during_registration_rejects_without_untracked_execution
+            simulator/tests/test_runtime_composition.py::test_31_hard_deadline_keeps_actual_owner_and_isolates_other_delivery
+            simulator/tests/test_runtime_composition.py::test_32_resistant_deliveries_remain_within_admission_capacity
+            simulator/tests/test_runtime_composition.py::test_33_registration_waits_for_authoritative_callback_task_under_guard_contention
+            simulator/tests/test_runtime_composition.py::test_option_a_success_without_retained_receipt_keeps_owner_and_capacity
+          )
+          test "${#nodes[@]}" -eq 18
+          set +e
+          uv run --project simulator --locked --group dev pytest --collect-only -q "${nodes[@]}" > artifacts/collection.log 2>&1
+          collect_rc=$?
+          set -e
+          cat artifacts/collection.log
+          test "$collect_rc" -eq 0
+          python - <<'PY'
+          from pathlib import Path
+          import re
+          s = Path("artifacts/collection.log").read_text()
+          m = re.search(r"(\d+) tests? collected", s)
+          if not m or int(m.group(1)) != 18:
+              raise SystemExit("expected 18 collected Stage A cases, got: " + str(m.group(1) if m else "unknown"))
+          PY
+          for index in $(seq 1 10); do
+            round="$(printf '%02d' "$index")"
+            echo "BEGIN round-$round" | tee -a artifacts/manifest.txt
+            timeout 600s uv run --project simulator --locked --group dev pytest -q "${nodes[@]}" --junitxml="artifacts/round-$round.xml" > "artifacts/round-$round.log" 2>&1
+            cat "artifacts/round-$round.log"
+            python - "$round" <<'PY'
+          from pathlib import Path
+          import sys
+          import xml.etree.ElementTree as ET
+          r = sys.argv[1]
+          root = ET.parse(Path(f"artifacts/round-{r}.xml")).getroot()
+          suite = root if root.tag == "testsuite" else root.find("testsuite")
+          if suite is None: raise SystemExit("missing junit testsuite")
+          actual = {k:int(suite.attrib.get(k, "0")) for k in ("tests","failures","errors","skipped")}
+          if actual != {"tests":18,"failures":0,"errors":0,"skipped":0}:
+              raise SystemExit(f"round {r}: unexpected counts {actual}")
+          PY
+            echo "PASS round-$round 18/18" | tee -a artifacts/manifest.txt
+          done
+          echo "PASS all 180/180" | tee -a artifacts/manifest.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: p2e73-stagea-d01-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7
