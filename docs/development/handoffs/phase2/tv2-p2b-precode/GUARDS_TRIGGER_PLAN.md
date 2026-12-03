@@ -43,3 +43,7 @@ Allow exactly `OLD.state='PENDING' AND NEW.state IN ('ACCEPTED','REJECTED')`, `N
 ## 4. Not in scope
 
 Cross-row conservation (`allocated_gpu_count = SUM(active allocations)`), replay fencing and once-only reputation are enforced by locked transactions and tested, not by triggers (a trigger cannot know which Job an aggregate delta belongs to).
+
+## 5. Gate B fence guards (accepted design direction; not implemented)
+
+Source: `DEC-P2B-GATE-B-MVP-ACCEPT-04` (PR #139 comment 7368885983); `../TV2_GATE_B_FENCE_LEDGER_V03_DELTA.md` section 4 and v0.2 section 9. A `BEFORE UPDATE` slot guard on `execution_attempts`; deferred guards in both directions (each effect needs the exact `COMMITTED` closure of the same transaction; `COMMITTED` needs its effect set; `NO_EFFECT` and `ROLLED_BACK` allow no effect), including the exact rejection identity; the Job delete guard checks the fence. Both directions are proven natively (`GBA-1`, `GBA-2`). The rollout probe's guard list, shapes and fingerprints change with the same revision.
