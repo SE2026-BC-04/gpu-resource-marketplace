@@ -66,6 +66,25 @@ before any checkout reads ``CLEAN`` by default. Managed production database inte
 waits for the authoritative per-operation evidence of ``DEC-P2A-DB-OWNERSHIP-01``, which
 extends this unit of work: there is no second unit of work or ledger.
 
+Managed reporting (``DEC-P2A-DB-OWNERSHIP-01``) is optional. ``report`` is the owner-issued
+one-shot sink of one operation; it is called exactly once, after cleanup and before the result
+or exception leaves this module, with a :class:`UowCleanupReport` built only from what this unit
+of work observed about its own checkout, never from exception attributes or pool counts. CLEAN
+and INVALIDATED need the Session closed and that checkout ended; CLEAN also needs its pool
+record to have kept the open driver connection, INVALIDATED the driver connection closed.
+A checkout has ended only when the pool's own check-in of its record returned normally, on
+the first check-in of that record after this checkout: a proxy that merely forgot its record
+does not show that, and neither does a later checkout's return.
+NO_OWNERSHIP_ACQUIRED means the Session factory was never entered. Everything else, including
+a failed factory or checkout and a refused Session, is UNRESOLVED. Observing the check-in
+relies on SQLAlchemy internals (the proxy's private ``_connection_record``, and a per-checkout
+wrapper on that record's ``checkin``), verified natively for SQLAlchemy 2.1.5 only: an upgrade
+of SQLAlchemy, its pool or dialect needs the native report tests run again. Where the internals
+are missing or fail, the report is UNRESOLVED and the call is otherwise unaffected. The factory
+is trusted to give a Session with a single bind. A sink that raises
+leaves the outcome as it was and the owner without a report; a process-control exception from
+the sink propagates like one raised during cleanup, unless one is already in flight.
+
 No driver text, SQL, parameter or carried value appears in messages, logs or reprs.
 Adapters must not perform network I/O or wait on other work inside the body.
 """
@@ -85,6 +104,12 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from gpu_marketplace.common.uow_cleanup import (
+    CleanupDisposition,
+    CleanupEvidence,
+    UowCleanupReport,
+    UowCleanupReportSink,
+)
 from gpu_marketplace.repositories.commit_outcome import is_definite_commit_rollback
 
 logger = logging.getLogger(__name__)
@@ -270,17 +295,31 @@ class PostgresUnitOfWork:
             ("statement_timeout", f"{statement_timeout_ms}ms"),
         )
 
-    def read(self, work: Callable[[Transaction], T]) -> T:
+    def read(self, work: Callable[[Transaction], T], *, report: UowCleanupReportSink | None = None) -> T:
         """Run ``work`` read-only and return its value after a clean release."""
-        session, held, value = self._run(work, read_only=True)
+        if report is None:
+            return self._read(work, _Ownership())
+        return _reported(report, work, lambda owned: self._read(work, owned))
+
+    def write(
+        self, work: Callable[[Transaction], T | Abandon[T]], *, report: UowCleanupReportSink | None = None
+    ) -> WriteResult[T]:
+        """Run ``work``, then COMMIT once unless it returned :class:`Abandon`."""
+        if report is None:
+            return self._write(work, _Ownership())
+        return _reported(report, work, lambda owned: self._write(work, owned))
+
+    def _read(self, work: Callable[[Transaction], T], owned: _Ownership) -> T:
+        session, held, value = self._run(work, owned, read_only=True)
         if isinstance(value, Abandon):
             raise _release_after(session, held, TypeError("a read has nothing to abandon"))
         _discard(session, held)
         return value
 
-    def write(self, work: Callable[[Transaction], T | Abandon[T]]) -> WriteResult[T]:
-        """Run ``work``, then COMMIT once unless it returned :class:`Abandon`."""
-        session, held, value = self._run(work, read_only=False)
+    def _write(
+        self, work: Callable[[Transaction], T | Abandon[T]], owned: _Ownership
+    ) -> WriteResult[T]:
+        session, held, value = self._run(work, owned, read_only=False)
         if isinstance(value, Abandon):
             _discard(session, held)
             return Abandoned(value.value)
@@ -293,9 +332,10 @@ class PostgresUnitOfWork:
         return _settled(Committed(value, cleanup), failures)
 
     def _run(
-        self, work: Callable[[Transaction], Any], *, read_only: bool
+        self, work: Callable[[Transaction], Any], owned: _Ownership, *, read_only: bool
     ) -> tuple[Session, _Held, Any]:
         """Begin, verify and run ``work``. On any failure the Session is already released."""
+        owned.factory_entered = True
         try:
             session = self._sessions()
         except SQLAlchemyError as error:
@@ -304,7 +344,9 @@ class PostgresUnitOfWork:
         held: _Held | None = None
         transaction: Transaction | None = None
         try:
-            held = _check_out(session)
+            held = owned.held = _check_out(session)
+            if owned.reported:
+                _observe_return(held)
             marker = self._begin(session, held, read_only=read_only)
             transaction = Transaction(session)
             value = work(transaction)
@@ -345,13 +387,26 @@ class PostgresUnitOfWork:
         return marker
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _Held:
     """The connection of one unit of work, its pool checkout and the driver connection."""
 
     connection: Any
     checkout: Any
     driver: Any
+    record: Any = None  # the pool record behind the checkout, once its return is observed
+    release: Cleanup | None = None  # set once every release step has been attempted
+    session_closed: bool = False
+    returned: list[bool] = field(default_factory=list)  # filled when the pool's check-in returns
+
+
+@dataclass(slots=True)
+class _Ownership:
+    """What one invocation has acquired; the only source of its cleanup report."""
+
+    reported: bool = False
+    factory_entered: bool = False
+    held: _Held | None = None
 
 
 def _require_fresh(session: Session) -> None:
@@ -371,6 +426,34 @@ def _check_out(session: Session) -> _Held:
     connection = session.connection()
     checkout = connection.connection
     return _Held(connection, checkout, checkout.dbapi_connection)
+
+
+def _observe_return(held: _Held) -> None:
+    """Note when the pool finishes taking this checkout back.
+
+    The record is this unit of work's alone until its check-in, so only the first call after
+    this can be this checkout's own. The class method is wrapped, so wrappers never chain
+    across the checkouts of a reused record, and the wrapper left on the record holds no
+    reference to the checkout. Unknown pool internals leave the return unobserved.
+    """
+    try:
+        record = held.checkout._connection_record
+        take_back = type(record).checkin
+        returned = held.returned
+        unused = [True]
+
+        def checkin(*args: Any, **kwargs: Any) -> None:
+            own = bool(unused) and getattr(record, "in_use", False) is True
+            unused.clear()  # before the pool can hand the record to anyone else
+            take_back(record, *args, **kwargs)
+            if own:
+                returned.append(True)
+
+        record.checkin = checkin
+    except Exception as error:  # noqa: BLE001 - reported as UNRESOLVED, never an outcome
+        _log("uow_return_unobservable", error)
+        return
+    held.record = record
 
 
 def _is_data_statement(statement: Any) -> bool:
@@ -440,16 +523,21 @@ def _release(
         else:
             session_closed = step == session.close
     if not failures:
-        return Cleanup.CLEAN, failures
-    if (
+        cleanup = Cleanup.CLEAN
+    elif (
         session_closed
         and held is not None
         and getattr(held.driver, "closed", False)
         and not held.checkout.is_valid
     ):
-        return Cleanup.INVALIDATED, failures
-    logger.error("uow_cleanup_unresolved")
-    return Cleanup.UNRESOLVED, failures
+        cleanup = Cleanup.INVALIDATED
+    else:
+        logger.error("uow_cleanup_unresolved")
+        cleanup = Cleanup.UNRESOLVED
+    if held is not None:
+        held.session_closed = session_closed
+        held.release = cleanup
+    return cleanup, failures
 
 
 def _invalidate(held: _Held | None) -> list[BaseException]:
@@ -494,6 +582,74 @@ def _discard(session: Session, held: _Held) -> None:
         error = DependencyUnavailable()
     _attach(error, cleanup)
     raise error from None
+
+
+def _reported(
+    sink: UowCleanupReportSink, work: Callable[..., Any], operation: Callable[[_Ownership], R]
+) -> R:
+    """Run one invocation and publish its single cleanup report before anything leaves."""
+    owned = _Ownership(reported=True)
+    try:
+        if not callable(work):
+            raise TypeError("work must be callable")
+        result = operation(owned)
+    except BaseException as primary:
+        interrupt = _publish(sink, owned)
+        if interrupt is None or not isinstance(primary, Exception):
+            raise
+        interrupt.uow_primary = primary  # type: ignore[attr-defined]
+        cleanup = getattr(primary, "uow_cleanup", None)
+        if cleanup is not None:
+            _attach(interrupt, cleanup)
+        raise interrupt from None
+    interrupt = _publish(sink, owned)
+    if interrupt is None:
+        return result
+    if isinstance(result, (Committed, Abandoned, CommitRolledBack, CommitUnknown)):
+        interrupt.uow_commit = result  # type: ignore[attr-defined]
+    if owned.held is not None and owned.held.release is not None:
+        _attach(interrupt, owned.held.release)
+    raise interrupt from None
+
+
+def _publish(sink: UowCleanupReportSink, owned: _Ownership) -> BaseException | None:
+    """Call the sink once. Only a process-control exception is handed back."""
+    try:
+        sink(_attest(owned))
+    except BaseException as error:  # noqa: BLE001 - publication never replaces an outcome
+        _log("uow_report_publish_failed", error)
+        if not isinstance(error, Exception):
+            return error
+    return None
+
+
+def _attest(owned: _Ownership) -> UowCleanupReport:
+    """Build the report from observed facts; anything not shown leaves it UNRESOLVED."""
+    if not owned.factory_entered:
+        return UowCleanupReport(
+            CleanupDisposition.NO_OWNERSHIP_ACQUIRED, frozenset({CleanupEvidence.NO_ACQUISITION})
+        )
+    held = owned.held
+    if held is None:
+        return UowCleanupReport(CleanupDisposition.UNRESOLVED, frozenset())
+    ended = bool(held.returned) and not held.checkout.is_valid
+    discarded = getattr(held.driver, "closed", False) is True
+    evidence = {
+        item
+        for item, shown in (
+            (CleanupEvidence.SESSION_CLOSED, held.session_closed),
+            (CleanupEvidence.CHECKOUT_ENDED, ended),
+            (CleanupEvidence.PHYSICAL_DISCARD, discarded),
+        )
+        if shown
+    }
+    disposition = CleanupDisposition.UNRESOLVED
+    if held.session_closed and ended and held.release not in (None, Cleanup.UNRESOLVED):
+        if discarded:
+            disposition = CleanupDisposition.INVALIDATED
+        elif held.release is Cleanup.CLEAN and getattr(held.record, "dbapi_connection", None) is held.driver:
+            disposition = CleanupDisposition.CLEAN
+    return UowCleanupReport(disposition, frozenset(evidence))
 
 
 def _interrupt(failures: list[BaseException]) -> BaseException | None:
