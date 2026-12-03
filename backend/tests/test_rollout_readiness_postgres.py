@@ -54,6 +54,18 @@ GUARDS = (
     ("gpu_listings", "trg_gpu_listings_guard_update", "fn_gpu_listings_guard_update", "UPDATE"),
     ("allocations", "trg_allocations_guard_update", "fn_allocations_guard_update", "UPDATE"),
     ("result_inbox", "trg_result_inbox_guard_update", "fn_result_inbox_guard_update", "UPDATE"),
+    ("execution_attempts", "trg_execution_attempts_guard_update", "fn_execution_attempts_guard_update", "UPDATE"),
+    ("execution_attempts", "trg_execution_attempts_settlement_closure", "fn_settlement_closure_guard", "UPDATE"),
+    ("jobs", "trg_jobs_settlement_effect", "fn_settlement_effect_guard", "UPDATE"),
+    ("allocations", "trg_allocations_settlement_effect", "fn_settlement_effect_guard", "UPDATE"),
+    ("result_inbox", "trg_result_inbox_settlement_effect", "fn_settlement_effect_guard", "UPDATE"),
+    ("signed_results", "trg_signed_results_settlement_effect", "fn_settlement_effect_guard", "INSERT"),
+    (
+        "job_reputation_contributions",
+        "trg_job_reputation_contributions_settlement_effect",
+        "fn_settlement_effect_guard",
+        "INSERT",
+    ),
 )
 
 
@@ -214,6 +226,7 @@ def test_downgrading_blocks_and_upgrading_again_is_ready(
     command.downgrade(alembic_config, R2_REVISION)
     assert not probe(logins, script).ready
 
+    logins.dispose()  # the fence revision refuses while a Manager writer is connected
     command.upgrade(alembic_config, PHASE2_ROLLOUT_REVISION)
     assert probe(logins, script).problems == ()
 
@@ -453,7 +466,25 @@ def test_every_mandatory_guard_must_exist_be_enabled_and_unchanged(
 
     report = probe(logins, script)
 
-    assert report.problems == (Problem(code, trigger),)
+    # A shared function body is reported once for every trigger that calls it.
+    subjects = [g[1] for g in GUARDS if g[2] == function] if change == "tamper" else [trigger]
+    assert report.problems == tuple(Problem(code, subject) for subject in subjects)
+
+
+@pytest.mark.parametrize("timing", ("NOT DEFERRABLE", "DEFERRABLE INITIALLY IMMEDIATE"))
+def test_a_settlement_guard_that_is_not_checked_at_commit_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, timing: str
+) -> None:
+    run(
+        rolled_out,
+        "DROP TRIGGER trg_jobs_settlement_effect ON public.jobs",
+        f"CREATE CONSTRAINT TRIGGER trg_jobs_settlement_effect AFTER UPDATE ON public.jobs {timing} "
+        "FOR EACH ROW EXECUTE FUNCTION public.fn_settlement_effect_guard()",
+    )
+
+    report = probe(logins, script)
+
+    assert report.problems == (Problem(ProblemCode.GUARD_SHAPE, "trg_jobs_settlement_effect"),)
 
 
 def test_one_extra_character_in_a_guard_body_blocks(

@@ -1,7 +1,7 @@
 """TV2-P2B-14 contract tests for ``finalize_one`` (``B-IF-05``, ``B-IF-07``, ``DEC-P2B-GATE-A-SCOPED-01``).
 
 Every case runs against real PostgreSQL with the R2 grants under the native ``gpm_manager_app`` login. The
-scoring policy and the limits are test fixtures (see the support module).
+scoring policy is TV5's canonical classifier; the limits are test fixtures (see the support module).
 
 **GA-6 is open:** ``reject_candidate`` has no production implementation. Its acceptance cases still execute and
 are strict expected failures on ``RejectionProvenanceBlocked``. An xfail there means BLOCKED, never PASS.
@@ -26,6 +26,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from gpu_marketplace.jobs.reputation_policy import classify_verified_values
 from gpu_marketplace.repositories.finalization import FinalizationRepository
 from gpu_marketplace.repositories.finalization_contract import (
     CommitOutcomeUnknown,
@@ -33,6 +34,7 @@ from gpu_marketplace.repositories.finalization_contract import (
     FinalizeRolledBack,
     RejectionProvenanceBlocked,
     SettlementInvariantBroken,
+    SettlementKind,
 )
 from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
 from gpu_marketplace.result_verification.verifier_v1 import RejectionCodeV1
@@ -44,11 +46,12 @@ from test_finalization_repository_support import (
     RunningJob,
     add_candidate,
     build_port,
-    fixture_policy,
     inbox_row,
     manager_engine,  # noqa: F401 - pytest fixture
     manager_uow,
+    open_for,
     seed_running_job,
+    settle,
     settle_rejected,
     snapshot,
 )
@@ -67,8 +70,10 @@ class World:
         self.owner = owner
         self.manager = manager
 
-    def port(self, *, policy: Any = fixture_policy, **uow: Any) -> Any:
-        return build_port(manager_uow(self.manager, **uow), policy=policy)
+    def port(
+        self, *, policy: Any = classify_verified_values, owner_instance: uuid.UUID | None = None, **uow: Any
+    ) -> Any:
+        return build_port(manager_uow(self.manager, **uow), policy=policy, owner_instance=owner_instance)
 
     def seed(self, *, candidate: dict[str, Any] | None = None, **job: Any) -> tuple[RunningJob, Candidate]:
         with self.owner.begin() as connection:
@@ -97,7 +102,7 @@ def name(outcome: object) -> str:
 
 
 def finalize(world: World, job: RunningJob, receipt: Any) -> Any:
-    return world.port().finalize_one(uuid.UUID(job.job_id), receipt)
+    return settle(world.port(), uuid.UUID(job.job_id), receipt)
 
 
 def reject(world: World, job: RunningJob, receipt: Any) -> Any:
@@ -329,8 +334,10 @@ def test_two_concurrent_finalizers_commit_one_effect(world: World) -> None:
     second = world.add(job, before_deadline=timedelta(seconds=20))
     results = _race(world, job.listing_id, [(job, first), (job, second)])
 
-    assert sorted(results).count("Finalized") == 1
-    assert set(results) <= {"Finalized", "AlreadyTerminalNoop", "PrecedingPending"}
+    assert set(results) <= {"Finalized", "AlreadyTerminalNoop", "PrecedingPending", "FenceHeld"}
+    # The fence refuses a caller that meets another's open intent; that caller comes back later.
+    results.append(name(finalize(world, job, first.receipt())))
+    assert results.count("Finalized") == 1
     state = world.state(job)
     assert len(state["signed"]) == len(state["contribution"]) == 1
     assert state["listing"][0]["allocated_gpu_count"] == 0
@@ -360,7 +367,7 @@ def _race(world: World, listing_id: str, calls: list[tuple[RunningJob, Candidate
 
     def call(index: int) -> None:
         try:
-            results[index] = name(port.finalize_one(*receipts[index]))
+            results[index] = name(settle(port, *receipts[index]))
         except Exception as error:  # reported through the result list
             results[index] = f"raised {name(error)}"
 
@@ -550,16 +557,20 @@ def test_gate_a_a_modified_signed_value_has_zero_business_effect(
 
     def recording(outcome: str, reason: str | None) -> Any:
         asked.append((outcome, reason))
-        return fixture_policy(outcome, reason)
+        return classify_verified_values(outcome, reason)
 
     port = world.port(policy=recording)
 
-    result = port.finalize_one(uuid.UUID(job.job_id), dataclasses.replace(candidate.receipt(), **changes))
+    result = settle(port, uuid.UUID(job.job_id), dataclasses.replace(candidate.receipt(), **changes))
 
     assert_mismatch(result)
     assert asked == []
     assert world.state(job) == untouched
-    assert name(port.finalize_one(uuid.UUID(job.job_id), candidate.receipt())) == "Finalized"
+    # A contradiction after the intent holds the slot: the honest receipt does not clear it.
+    assert name(settle(port, uuid.UUID(job.job_id), candidate.receipt())) == "FenceHeld"
+    assert world.state(job) == untouched
+    other, honest = world.seed(candidate={"outcome": signed[0], "failure_reason": signed[1]})
+    assert name(settle(port, uuid.UUID(other.job_id), honest.receipt())) == "Finalized"
     assert asked == [signed]
 
 
@@ -597,19 +608,32 @@ def test_only_the_verifier_receipt_type_is_accepted(world: World, kind: str) -> 
     """GA-5 boundary: a lookalike or a rejection carrier is refused."""
     job, candidate = world.seed(candidate={"valid_signature": kind == "lookalike"})
     receipt = candidate.receipt()
+    port = world.port()
+    opened = port.open_intent(
+        uuid.UUID(job.job_id),
+        SettlementKind.FINALIZE,
+        uuid.uuid4(),
+        inbox_id=uuid.UUID(candidate.inbox_id),
+        result_id=uuid.UUID(candidate.payload["result_id"]),
+    )
     if kind == "lookalike":
         receipt = SimpleNamespace(**{f.name: getattr(receipt, f.name) for f in dataclasses.fields(receipt)})
     untouched = world.state(job)
 
     with pytest.raises(TypeError):
-        finalize(world, job, receipt)
+        port.finalize_one(uuid.UUID(job.job_id), receipt, opened.intent)
 
     assert world.state(job) == untouched
 
 
-@pytest.mark.parametrize("missing", ["max_bytes", "max_depth", "policy"])
+@pytest.mark.parametrize("missing", ["max_bytes", "max_depth", "policy", "owner_instance"])
 def test_limits_and_policy_have_no_default(missing: str) -> None:
-    arguments: dict[str, Any] = {"max_bytes": 1, "max_depth": 1, "policy": fixture_policy}
+    arguments: dict[str, Any] = {
+        "max_bytes": 1,
+        "max_depth": 1,
+        "policy": classify_verified_values,
+        "owner_instance": uuid.uuid4(),
+    }
     del arguments[missing]
 
     with pytest.raises(TypeError):
@@ -655,9 +679,10 @@ def test_a_failure_at_any_write_leaves_nothing_behind(world: World, table: str) 
     untouched = world.state(job)
     port = world.port()
     receipt = candidate.receipt()
+    intent = open_for(port, uuid.UUID(job.job_id), receipt)
 
     with pytest.raises(DependencyUnavailable) as caught:
-        port.finalize_one(uuid.UUID(job.job_id), receipt)
+        port.finalize_one(uuid.UUID(job.job_id), receipt, intent)
 
     assert caught.value.sqlstate == "P0001"
     assert world.state(job) == untouched
@@ -691,11 +716,13 @@ class _LostCommitAck(Session):
 def test_a_lost_commit_acknowledgement_raises_and_is_not_resent(world: World) -> None:
     """D-20: ``CommitOutcomeUnknown`` is raised after the Session closed; reconciliation is TV2-P2B-15."""
     job, candidate = world.seed()
-    port = world.port(session_class=_LostCommitAck)
+    instance = uuid.uuid4()
+    port = world.port(session_class=_LostCommitAck, owner_instance=instance)
     receipt = candidate.receipt()
+    intent = open_for(world.port(owner_instance=instance), uuid.UUID(job.job_id), receipt)
 
     with pytest.raises(CommitOutcomeUnknown) as caught:
-        port.finalize_one(uuid.UUID(job.job_id), receipt)
+        port.finalize_one(uuid.UUID(job.job_id), receipt, intent)
 
     assert type(caught.value.expected) is FinalizeExpectation
     assert caught.value.__suppress_context__

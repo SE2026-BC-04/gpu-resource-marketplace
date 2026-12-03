@@ -1,6 +1,6 @@
 """TV2-P2B-14: post-terminal housekeeping (``IF-7``, ``DEC-P2B-BATCH-CLOSEOUT-02`` A1/A2).
 
-Real PostgreSQL, native ``gpm_manager_app`` login, test-fixture policy and limits; every bound is a test value.
+Real PostgreSQL, native ``gpm_manager_app`` login, TV5's canonical policy and limits; every bound is a test value.
 """
 
 from __future__ import annotations

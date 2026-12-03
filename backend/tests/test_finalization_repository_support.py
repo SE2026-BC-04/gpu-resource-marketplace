@@ -2,8 +2,8 @@
 
 Signed envelopes are really signed (Ed25519 key generated in memory, never written) and the receipts come from
 TV3's pure verifier. Rows are seeded by the disposable-cluster owner. ``max_bytes`` / ``max_depth`` are the
-PROPOSED_* values (``PENDING_PARAMS``), the UoW timeouts are test values, and :func:`fixture_policy` is a test
-stand-in for TV5's pure policy function (``DEC-P2B-GATE-A-SCOPED-01`` GA-7, GA-10).
+PROPOSED_* values (``PENDING_PARAMS``) and the UoW timeouts are test values. The policy is TV5's canonical
+``classify_verified_values`` (``DEC-P2E-GA7-CANONICAL-TYPE-03``).
 """
 
 from __future__ import annotations
@@ -27,7 +27,13 @@ from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from gpu_marketplace.repositories.finalization import FinalizationRepository
-from gpu_marketplace.repositories.finalization_contract import FinalizationDecision
+from gpu_marketplace.repositories.finalization_contract import (
+    FenceAcknowledged,
+    IntentOpened,
+    NoEffectClosed,
+    SettlementKind,
+)
+from gpu_marketplace.jobs.reputation_policy import classify_verified_values
 from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
 from gpu_marketplace.result_verification.verifier_v1 import (
     SIGNED_RESULT_V1_PREFIX,
@@ -277,17 +283,34 @@ def manager_uow(engine: Engine, *, session_class: type[Session] = Session, lock_
     )
 
 
-def fixture_policy(outcome: str, failure_reason: str | None) -> FinalizationDecision:
-    """The mapping GA-7 fixes, as an injected test fixture. The production classifier is TV5's."""
-    return FinalizationDecision(
-        *{
-            ("SUCCESS", None): ("COMPLETED", None, "SUCCESS"),
-            ("FAILED", "WORKER_FAULT"): ("FAILED", "WORKER_FAULT", "WORKER_FAULT"),
-            ("FAILED", "JOB_FAULT"): ("FAILED", "JOB_FAULT", "NONE"),
-        }[(outcome, failure_reason)]
+def build_port(
+    uow: Any, *, policy: Any = classify_verified_values, owner_instance: uuid.UUID | None = None
+) -> FinalizationRepository:
+    """The ``IF-1`` seam: ``FinalizationRepository(uow, max_bytes=, max_depth=, policy=, owner_instance=)``."""
+    return FinalizationRepository(uow, policy=policy, owner_instance=owner_instance or uuid.uuid4(), **LIMITS)
+
+
+def open_for(port: FinalizationRepository, job_id: uuid.UUID, verified: Any) -> Any:
+    """``T1`` for this candidate, required to open."""
+    first = port.open_intent(
+        job_id, SettlementKind.FINALIZE, uuid.uuid4(), inbox_id=verified.inbox_id, result_id=verified.result_id
     )
+    assert type(first) is IntentOpened, first
+    return first.intent
 
 
-def build_port(uow: Any, *, policy: Any = fixture_policy) -> FinalizationRepository:
-    """The ``IF-1`` seam: ``FinalizationRepository(uow, max_bytes=, max_depth=, policy=)``."""
-    return FinalizationRepository(uow, policy=policy, **LIMITS)
+def settle(port: FinalizationRepository, job_id: uuid.UUID, verified: Any) -> Any:
+    """``T1``, ``T2`` and, after a closure without effect, its acknowledgement: what one conforming caller does.
+
+    Returns the business outcome: the ``T1`` refusal, the ``T2`` result, or the decision inside ``NoEffectClosed``.
+    """
+    first = port.open_intent(
+        job_id, SettlementKind.FINALIZE, uuid.uuid4(), inbox_id=verified.inbox_id, result_id=verified.result_id
+    )
+    if type(first) is not IntentOpened:
+        return first
+    outcome = port.finalize_one(job_id, verified, first.intent)
+    if type(outcome) is not NoEffectClosed:
+        return outcome
+    assert type(port.acknowledge(outcome.closure)) is FenceAcknowledged
+    return outcome.outcome

@@ -109,7 +109,8 @@ def refused(engine: Engine, statement: str) -> None:
 
 
 def test_the_revision_is_the_single_child_of_r2(script: ScriptDirectory) -> None:
-    assert script.get_heads() == [REVISION]
+    (head,) = script.get_heads()
+    assert script.get_revision(head).down_revision == REVISION  # the settlement fence follows it
     assert script.get_revision(REVISION).down_revision == R2_REVISION
 
 

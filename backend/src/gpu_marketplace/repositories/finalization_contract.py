@@ -1,8 +1,8 @@
 """Neutral typed contract of finalization, deadline settlement and discovery (``B-IF-05``, ``B-IF-07``).
 
 Owned by TV2 (``DEC-P2B-GATE-A-SCOPED-01`` IF-2). Types only: no statement, no Session, no classifier. It imports
-nothing but the shared unit of work's cleanup value, so every adapter can import it without a cycle and none keeps
-a second copy.
+only the shared unit of work's cleanup value and TV5's pure decision type, so every adapter can import it without a
+cycle and none keeps a second copy.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import NamedTuple
 
+from gpu_marketplace.jobs.reputation_policy import FinalizationDecision
 from gpu_marketplace.repositories.unit_of_work import Cleanup
 
 DEFINITIVE_REJECTION_CODES = frozenset(
@@ -36,6 +37,8 @@ class PendingCursor(NamedTuple):
 class FallbackExpectation:
     job_id: uuid.UUID
     attempt_id: uuid.UUID
+    operation_id: uuid.UUID
+    version: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +47,8 @@ class FinalizeExpectation:
     attempt_id: uuid.UUID
     inbox_id: uuid.UUID
     result_id: uuid.UUID
+    operation_id: uuid.UUID
+    version: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +58,8 @@ class RejectExpectation:
     inbox_id: uuid.UUID
     result_id: uuid.UUID
     rejection_code: str
+    operation_id: uuid.UUID
+    version: int
 
     def __post_init__(self) -> None:
         if self.rejection_code not in DEFINITIVE_REJECTION_CODES:
@@ -74,7 +81,39 @@ class HousekeepingExpectation:
             raise ValueError("a batch names at least one row")
 
 
-SettlementExpectation = FallbackExpectation | FinalizeExpectation | RejectExpectation | HousekeepingExpectation
+# --- reconciliation answers (``B-IF-07A`` section 4) -----------------------------------
+
+
+class GraphClass(StrEnum):
+    INVALID = "G-INVALID"
+    FINALIZED = "G-FINALIZED"
+    FALLBACK = "G-FALLBACK"
+    RUNNING = "G-RUNNING"
+
+
+@dataclass(frozen=True, slots=True)
+class Settled:
+    graph: GraphClass
+
+
+@dataclass(frozen=True, slots=True)
+class SettledOther:
+    graph: GraphClass
+
+
+@dataclass(frozen=True, slots=True)
+class NotSettled:
+    """A classification only. It does not prove the lost COMMIT rolled back and authorizes no write."""
+
+    graph: GraphClass
+
+
+@dataclass(frozen=True, slots=True)
+class SettlementUnknown:
+    graph: GraphClass
+
+
+Reconciliation = Settled | SettledOther | NotSettled | SettlementUnknown
 
 
 # --- faults --------------------------------------------------------------------------
@@ -108,24 +147,10 @@ class RejectionProvenanceBlocked(Exception):
         super().__init__("rejection provenance is not decided (GA-6); no rejection is written")
 
 
-# --- scoring policy (TV5 owns the function; TV2 consumes it) -------------------------
+# --- scoring policy (TV5 owns the type and the function; TV2 consumes them) ----------
 
-
-@dataclass(frozen=True, slots=True)
-class FinalizationDecision:
-    """What one verified ``(outcome, failure_reason)`` does. The counter delta follows from the category (D-11)."""
-
-    job_status: str
-    job_failure_reason: str | None
-    contribution_category: str
-
-    def __post_init__(self) -> None:
-        if self.job_status not in ("COMPLETED", "FAILED"):
-            raise ValueError("a verified result ends the Job COMPLETED or FAILED")
-        if self.contribution_category not in ("SUCCESS", "WORKER_FAULT", "NONE"):
-            raise ValueError("unknown contribution category")
-
-
+# ``FinalizationDecision`` is re-exported from its one definition (``DEC-P2E-GA7-CANONICAL-TYPE-03``). The counter
+# delta follows from its category (D-11).
 FinalizationPolicy = Callable[[str, str | None], FinalizationDecision]
 
 
@@ -164,6 +189,44 @@ class PrecedingPending:
     first_pending_cursor: PendingCursor
 
 
+# --- deadline fallback outcomes (``B-IF-07``) ------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class SystemFaultFinalized:
+    job_id: uuid.UUID
+    attempt_id: uuid.UUID
+    terminal_at: datetime
+    # Diagnostic only, it authorizes nothing. True: on-time receipts existed and all were definitively rejected.
+    had_rejected_receipt: bool
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class ContinueCandidateScan:
+    """A hint that an on-time ``PENDING`` receipt exists. Rescan the Job from ``None``: candidate reads return
+    rows strictly after their cursor, so starting at ``first_pending_cursor`` would skip that row."""
+
+    job_id: uuid.UUID
+    first_pending_cursor: PendingCursor
+
+
+@dataclass(frozen=True, slots=True)
+class NotYetDue:
+    job_id: uuid.UUID
+    hard_deadline_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class FallbackRolledBack:
+    """PostgreSQL proved the COMMIT failed. Nothing is durable; this port does not retry."""
+
+    job_id: uuid.UUID
+    attempt_id: uuid.UUID
+    sqlstate: str
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
 class RejectionReason(StrEnum):
     BINDING_MISMATCH = "BINDING_MISMATCH"
 
@@ -176,9 +239,233 @@ class RejectedCandidate:
     reason: RejectionReason = RejectionReason.BINDING_MISMATCH
 
 
-FinalizeOutcome = (
-    Finalized | FinalizeRolledBack | AlreadyTerminalNoop | AlreadyDecidedNoop | PrecedingPending | RejectedCandidate
+# --- Gate B settlement fence (``database-design.md`` 11.1.2) --------------------------
+
+
+class SettlementKind(StrEnum):
+    FINALIZE = "FINALIZE"
+    FALLBACK = "FALLBACK"
+    REJECT = "REJECT"
+
+
+class FenceState(StrEnum):
+    IDLE = "IDLE"
+    OPEN = "OPEN"
+    CLOSED = "CLOSED"
+    UNRESOLVED = "UNRESOLVED"
+
+
+class ClosedAs(StrEnum):
+    COMMITTED = "COMMITTED"
+    NO_EFFECT = "NO_EFFECT"
+    ROLLED_BACK = "ROLLED_BACK"
+    LIFTED = "LIFTED"  # written only by the recovery path, which this change does not enable
+
+
+class UnresolvedReason(StrEnum):
+    COMMIT_UNKNOWN = "COMMIT_UNKNOWN"
+    VERDICT_CHANGED = "VERDICT_CHANGED"
+    ROLLBACK_UNPROVEN = "ROLLBACK_UNPROVEN"
+    CONTRADICTION = "CONTRADICTION"
+
+
+class FenceIntent(NamedTuple):
+    """The identity of one open intent and the slot version it holds."""
+
+    job_id: uuid.UUID
+    attempt_id: uuid.UUID
+    operation_id: uuid.UUID
+    kind: SettlementKind
+    inbox_id: uuid.UUID | None
+    result_id: uuid.UUID | None
+    rejection_code: str | None
+    version: int
+
+
+class ClosedFence(NamedTuple):
+    """A closure the caller positively knows, and the slot version it produced."""
+
+    intent: FenceIntent
+    closed_as: ClosedAs
+    version: int
+
+
+class FenceSnapshot(NamedTuple):
+    state: FenceState
+    version: int
+    operation_id: uuid.UUID | None
+    kind: SettlementKind | None
+    closed_as: ClosedAs | None
+    unresolved_reason: UnresolvedReason | None
+    owner_instance: uuid.UUID | None
+
+
+@dataclass(frozen=True, slots=True)
+class IntentExpectation:
+    intent: FenceIntent
+
+
+@dataclass(frozen=True, slots=True)
+class ClosureExpectation:
+    closure: ClosedFence
+
+
+SettlementExpectation = (
+    FallbackExpectation
+    | FinalizeExpectation
+    | RejectExpectation
+    | HousekeepingExpectation
+    | IntentExpectation
+    | ClosureExpectation
 )
+
+
+@dataclass(frozen=True, slots=True)
+class IntentOpened:
+    intent: FenceIntent
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class IntentAlreadyOpen:
+    """This process already holds exactly this intent; nothing was written."""
+
+    intent: FenceIntent
+
+
+@dataclass(frozen=True, slots=True)
+class IntentAlreadyClosed:
+    """The operation id is used up. Its ``T2`` must never be sent again."""
+
+    job_id: uuid.UUID
+    closed_as: ClosedAs
+
+
+@dataclass(frozen=True, slots=True)
+class OperationIdReused:
+    job_id: uuid.UUID
+
+
+@dataclass(frozen=True, slots=True)
+class IntentRolledBack:
+    job_id: uuid.UUID
+    sqlstate: str
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class FenceHeld:
+    """Another intent, owner or unresolved outcome holds the slot; nothing was written."""
+
+    job_id: uuid.UUID
+    state: FenceState
+
+
+@dataclass(frozen=True, slots=True)
+class FenceLost:
+    """The slot no longer carries this intent at this version; nothing was written."""
+
+    job_id: uuid.UUID
+
+
+@dataclass(frozen=True, slots=True)
+class FenceAcknowledged:
+    job_id: uuid.UUID
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class FenceContradiction:
+    """The locked graph contradicts the closure; the slot is now ``UNRESOLVED``."""
+
+    job_id: uuid.UUID
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class FenceMarked:
+    job_id: uuid.UUID
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class FenceWriteRolledBack:
+    """PostgreSQL proved that a fence-only COMMIT failed; the slot is as it was."""
+
+    job_id: uuid.UUID
+    sqlstate: str
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class NoEffectClosed:
+    """``T2`` decided to write no effect; the closure is durable and still needs its acknowledgement."""
+
+    job_id: uuid.UUID
+    outcome: object
+    closure: ClosedFence
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+IntentOutcome = (
+    IntentOpened
+    | IntentAlreadyOpen
+    | IntentAlreadyClosed
+    | OperationIdReused
+    | IntentRolledBack
+    | FenceHeld
+    | AlreadyTerminalNoop
+    | AlreadyDecidedNoop
+    | RejectedCandidate
+)
+
+
+FinalizeOutcome = (
+    Finalized
+    | FinalizeRolledBack
+    | NoEffectClosed
+    | RejectedCandidate
+    | FenceLost
+    | FenceWriteRolledBack
+)
+
+
+FallbackOutcome = (
+    SystemFaultFinalized
+    | FallbackRolledBack
+    | NoEffectClosed
+    | AlreadyTerminalNoop  # the unlocked hint only; under the fence it arrives inside ``NoEffectClosed``
+    | FenceLost
+    | FenceWriteRolledBack
+)
+
+
+class FenceAction(StrEnum):
+    """What the owning process may do with the slot of a lost ``T2``. The graph answer alone authorizes nothing."""
+
+    ACKNOWLEDGE = "ACKNOWLEDGE"  # a durable closure: ``acknowledge(closure)`` rechecks it under the locks
+    FINISHED = "FINISHED"  # a terminal ``COMMITTED`` closure over its effects; nothing is left to do
+    TIGHTEN = "TIGHTEN"  # ``mark_unresolved`` with ``reason``; a changed verdict uses ``VERDICT_CHANGED``
+    DONE = "DONE"  # already acknowledged
+    HELD = "HELD"  # not this process's slot, or ``UNRESOLVED``: write nothing
+
+
+@dataclass(frozen=True, slots=True)
+class FencedReconciliation:
+    answer: Reconciliation
+    action: FenceAction
+    reason: UnresolvedReason | None = None
+    closure: ClosedFence | None = None
+
+
+class FenceReport(NamedTuple):
+    """The startup read. ``finished`` are terminal ``COMMITTED`` closures; ``held_gpus`` are still allocated."""
+
+    open: int
+    closed: int
+    unresolved: int
+    finished: int
+    held_gpus: int
 
 
 # --- post-terminal housekeeping (IF-7) -----------------------------------------------
@@ -218,4 +505,18 @@ class HousekeepingNotTerminal:
     job_id: uuid.UUID
 
 
-HousekeepingOutcome = HousekeepingSettled | HousekeepingRolledBack | HousekeepingNoWork | HousekeepingNotTerminal
+@dataclass(frozen=True, slots=True)
+class HousekeepingDeferred:
+    """The terminal Job's fence is held; no row was touched."""
+
+    job_id: uuid.UUID
+    state: FenceState
+
+
+HousekeepingOutcome = (
+    HousekeepingSettled
+    | HousekeepingRolledBack
+    | HousekeepingNoWork
+    | HousekeepingNotTerminal
+    | HousekeepingDeferred
+)

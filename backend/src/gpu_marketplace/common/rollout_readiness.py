@@ -33,7 +33,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 
 # Both pins change only through review, together with the migration that moves the head.
-PHASE2_ROLLOUT_REVISION = "0008_manager_revision_read"
+PHASE2_ROLLOUT_REVISION = "0009_settlement_fence"
 MATRIX_REVISION = "0007_phase2b_r2_grants"
 PROBE_IDENTITY = RoleNames().manager_login
 SUPPORTED_SERVER_MAJOR = 16
@@ -41,24 +41,46 @@ MAX_PROBLEMS = 20
 
 # pg_trigger.tgtype bits: ROW = 1, BEFORE = 2, DELETE = 8, UPDATE = 16.
 _TRIGGER_TYPES = {"UPDATE": 19, "DELETE": 11}
+# AFTER ROW constraint triggers, DEFERRABLE INITIALLY DEFERRED: INSERT = 5, UPDATE = 17.
+_DEFERRED_TYPES = {"DEFERRED_INSERT": 5, "DEFERRED_UPDATE": 17}
 
-# The guards of revisions 0003, 0004, 0005 and 0007: (table, trigger, function, event).
+# The guards of revisions 0003, 0004, 0005, 0007 and 0009: (table, trigger, function, event).
 GUARDS = (
     ("jobs", "trg_jobs_guard_update", "fn_jobs_guard_update", "UPDATE"),
     ("jobs", "trg_jobs_guard_delete", "fn_jobs_guard_delete", "DELETE"),
     ("gpu_listings", "trg_gpu_listings_guard_update", "fn_gpu_listings_guard_update", "UPDATE"),
     ("allocations", "trg_allocations_guard_update", "fn_allocations_guard_update", "UPDATE"),
     ("result_inbox", "trg_result_inbox_guard_update", "fn_result_inbox_guard_update", "UPDATE"),
+    ("execution_attempts", "trg_execution_attempts_guard_update", "fn_execution_attempts_guard_update", "UPDATE"),
+    (
+        "execution_attempts",
+        "trg_execution_attempts_settlement_closure",
+        "fn_settlement_closure_guard",
+        "DEFERRED_UPDATE",
+    ),
+    ("jobs", "trg_jobs_settlement_effect", "fn_settlement_effect_guard", "DEFERRED_UPDATE"),
+    ("allocations", "trg_allocations_settlement_effect", "fn_settlement_effect_guard", "DEFERRED_UPDATE"),
+    ("result_inbox", "trg_result_inbox_settlement_effect", "fn_settlement_effect_guard", "DEFERRED_UPDATE"),
+    ("signed_results", "trg_signed_results_settlement_effect", "fn_settlement_effect_guard", "DEFERRED_INSERT"),
+    (
+        "job_reputation_contributions",
+        "trg_job_reputation_contributions_settlement_effect",
+        "fn_settlement_effect_guard",
+        "DEFERRED_INSERT",
+    ),
 )
 
 # SHA-256 of each function body (``pg_proc.prosrc``, UTF-8, no normalization) as the reviewed migration files define
 # it. ``tests/test_rollout_readiness.py`` derives them from those files, never from a database.
 GUARD_FINGERPRINTS = {
     "fn_jobs_guard_update": "37e76fceaa2cbd40571fd73dca1ea55f49b362308a736198df161bbdf3f3cdcd",
-    "fn_jobs_guard_delete": "f385653051dd77d4a80080126f4aefbf01ef411c6bbd434dcbc3e4492bebf5d7",
+    "fn_jobs_guard_delete": "6463ca49fb19d47f846b102a7097ad17bd9c15088c179efd4712d1d2ea887498",
     "fn_gpu_listings_guard_update": "3bde72b3c0f1e529bcf604d89fb11f53e7c77cf265a0f79610601fff690d7d36",
     "fn_allocations_guard_update": "a0fc55897b120f4f3edb7e19e85b6b1c3c45004132d8d25eb5a3fdff33f2a05d",
     "fn_result_inbox_guard_update": "ac094aea08d624a07ddb0351e5c7f7191d02d0ccbeb70a2fde5323a4af2d5446",
+    "fn_execution_attempts_guard_update": "218a08cc4bd19d7a5c1657c1c9b29bec4fa3b422974a14ecf1a3a0839d908b61",
+    "fn_settlement_effect_guard": "1021fa399f671abafb95eb5a1ca8ae54a4664b53f32f251f5fa9f2623b637625",
+    "fn_settlement_closure_guard": "43e9fe417cc5b35666a587ebb8940302d9bdef7ebc82a59081cb80d66942e467",
 }
 
 # Everything else about a guard function, as all four migrations create it.
@@ -342,9 +364,10 @@ _TRIGGER_QUERY = text("""
            t.tgname AS trigger_name,
            t.tgenabled IN ('O', 'A') AS enabled,
            t.tgtype AS kind,
-           t.tgqual IS NULL AND t.tgattr = ''::pg_catalog.int2vector AND t.tgnargs = 0 AND t.tgconstraint = 0
-               AND NOT t.tgdeferrable AND NOT t.tginitdeferred AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL
-               AND t.tgparentid = 0 AS plain,
+           t.tgqual IS NULL AND t.tgattr = ''::pg_catalog.int2vector AND t.tgnargs = 0
+               AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL AND t.tgparentid = 0 AS plain,
+           t.tgconstraint = 0 AND NOT t.tgdeferrable AND NOT t.tginitdeferred AS immediate,
+           t.tgconstraint <> 0 AND t.tgdeferrable AND t.tginitdeferred AS deferred,
            n.nspname AS function_schema,
            p.proname AS function_name,
            p.pronargs = 0 AND NOT p.proretset
@@ -391,7 +414,9 @@ def _guard_problems(row: RowMapping, function: str, event_name: str) -> list[Pro
     codes: list[ProblemCode] = []
     if not row["enabled"]:
         codes.append(ProblemCode.GUARD_DISABLED)
-    if row["kind"] != _TRIGGER_TYPES[event_name] or not row["plain"]:
+    deferred = event_name in _DEFERRED_TYPES
+    kind = _DEFERRED_TYPES[event_name] if deferred else _TRIGGER_TYPES[event_name]
+    if row["kind"] != kind or not row["plain"] or not row["deferred" if deferred else "immediate"]:
         codes.append(ProblemCode.GUARD_SHAPE)
     if (row["function_schema"], row["function_name"]) != ("public", function) or not row["trigger_signature"]:
         return [*codes, ProblemCode.GUARD_FUNCTION]
