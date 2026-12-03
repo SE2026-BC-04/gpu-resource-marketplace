@@ -26,6 +26,7 @@ from gpu_marketplace.repositories.outbox_delivery import (
     RetryAfter,
     SettlementRequest,
     SettlementRolledBack,
+    reported_settlement_operation,
     settlement_operation,
 )
 from gpu_marketplace.repositories.unit_of_work import (
@@ -55,9 +56,11 @@ class _Unit:
     def __init__(self, result: Any) -> None:
         self.result = result
         self.calls = 0
+        self.reports: list[Any] = []
 
-    def write(self, work: Callable[[Any], Any]) -> Any:
+    def write(self, work: Callable[[Any], Any], *, report: Any = None) -> Any:
         self.calls += 1
+        self.reports.append(report)
         return self.result
 
 
@@ -208,10 +211,10 @@ class _BlockingUnit(_Unit):
         self.entered = threading.Event()
         self.release = threading.Event()
 
-    def write(self, work: Callable[[Any], Any]) -> Any:
+    def write(self, work: Callable[[Any], Any], *, report: Any = None) -> Any:
         self.entered.set()
         assert self.release.wait(20), "barrier timeout"
-        return super().write(work)
+        return super().write(work, report=report)
 
 
 _FAULTS = [
@@ -279,3 +282,41 @@ def test_the_settlement_operation_requires_both_owners(missing: str) -> None:
 
     with pytest.raises(TypeError):
         settlement_operation(_delivery(_Unit(None)), **parts)
+
+
+# -- the cleanup report sink is only ever handed to the unit of work -----------------------
+
+
+def test_the_claim_takes_the_sink_as_the_argument_submit_db_supplies() -> None:
+    first = next(iter(inspect.signature(OutboxDelivery.claim_one).parameters.values()))
+    second = list(inspect.signature(OutboxDelivery.claim_one).parameters.values())[1:]
+
+    assert (first.name, [p.name for p in second]) == ("self", ["report"])
+    assert second[0].default is None
+
+
+def test_claim_and_settlement_hand_the_sink_to_the_unit_of_work_unchanged() -> None:
+    def sink(_report: Any) -> None:
+        raise AssertionError("only the unit of work may call the sink")
+
+    claiming = _Unit(Committed(None))
+    _delivery(claiming).claim_one(sink)
+    settling = _Unit(_FAULTS[0])
+    delivery = _delivery(settling)
+    delivery.settle(_CLAIM, Acknowledged(), report=sink)
+    reported_settlement_operation(
+        delivery, decide=lambda *_: Acknowledged(), consume=lambda _: None
+    )(sink, _CLAIM, 202)
+    delivery.settle(_CLAIM, Acknowledged())
+
+    assert claiming.reports == [sink]
+    assert settling.reports == [sink, sink, None]
+
+
+@pytest.mark.parametrize("missing", ["decide", "consume"])
+def test_the_reported_settlement_operation_requires_both_owners(missing: str) -> None:
+    parts: dict[str, Any] = {"decide": lambda *_: Acknowledged(), "consume": lambda _: None}
+    parts[missing] = None
+
+    with pytest.raises(TypeError):
+        reported_settlement_operation(_delivery(_Unit(None)), **parts)

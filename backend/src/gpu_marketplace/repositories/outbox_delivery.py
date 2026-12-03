@@ -27,6 +27,13 @@ The deadline and Job facts are checked at claim time. A claim carries ``claimed_
 terminalize, or the deadline pass, between that check and the send. Delivery is at least once
 (ADR-003) and a repeated event has no second business effect.
 
+Cleanup reporting (``DEC-P2A-DB-OWNERSHIP-01``). ``report`` is the one-shot sink that
+``ManagerResourceAdmission.submit_db`` passes first to its operation. The adapter only hands it to
+the unit of work, which alone attests the release: :meth:`OutboxDelivery.claim_one` is such an
+operation as it stands, and :func:`reported_settlement_operation` is the settlement one. A failure
+before the unit of work, such as a ``decide`` that raises, publishes nothing, so the admission
+owner fails closed. The ``cleanup`` fields and :class:`ClaimCleanupFault` stay diagnostic.
+
 Only ``execution_outbox`` is locked or written: a ``202`` acknowledgement terminalizes nothing, a
 retry creates no Attempt or Allocation and Listing status is not consulted. The missing-receipt
 repair of an ``ACKED`` row (``B-IF-06R``, D-19) is not implemented.
@@ -47,6 +54,7 @@ from typing import Any, TypeVar
 
 from sqlalchemy import text
 
+from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
 from gpu_marketplace.repositories.unit_of_work import (
     Abandon,
     Abandoned,
@@ -301,14 +309,14 @@ class OutboxDelivery:
             "WHERE a.attempt_id = :attempt_id"
         ).bindparams(**clock_values)
 
-    def claim_one(self) -> FencedClaim | None:
+    def claim_one(self, report: UowCleanupReportSink | None = None) -> FencedClaim | None:
         """Lease the next dispatchable row and return it once the lease is committed.
 
         ``None`` means this call has nothing to send. Raises :class:`ClaimCommitUnknown`,
         :class:`ClaimCleanupFault` or ``DependencyUnavailable``; either way no row may be
         dispatched from this call.
         """
-        result = self._unit.write(self._claim_body)
+        result = self._unit.write(self._claim_body, report=report)
         if isinstance(result, CommitUnknown):
             raise ClaimCommitUnknown(sqlstate=result.sqlstate, cleanup=result.cleanup)
         if isinstance(result, CommitRolledBack):
@@ -323,7 +331,13 @@ class OutboxDelivery:
             return None
         return replace(result.value, cleanup=result.cleanup)
 
-    def settle(self, claim: FencedClaim, decision: SettlementDecision) -> SettlementResult:
+    def settle(
+        self,
+        claim: FencedClaim,
+        decision: SettlementDecision,
+        *,
+        report: UowCleanupReportSink | None = None,
+    ) -> SettlementResult:
         """Record ``decision`` for ``claim`` if it still holds the row. Never retried here.
 
         Raises :class:`ClaimIdentityMismatch` when the held row carries another attempt.
@@ -356,7 +370,7 @@ class OutboxDelivery:
             state = tx.execute(statement, parameters).scalar_one()
             return IntendedWrite(state, facts.now, parameters.get("next_retry_at"))
 
-        result = self._unit.write(body)
+        result = self._unit.write(body, report=report)
         if isinstance(result, Abandoned):
             return StaleClaimNoop(request)
         if isinstance(result, CommitRolledBack):
@@ -412,11 +426,32 @@ def settlement_operation(
     exactly once, on the worker, whether or not anything still awaits the call. If it raises, the
     exception carries ``outbox_outcome`` and nothing is settled again. Both belong to the caller.
     """
+    managed = reported_settlement_operation(delivery, decide=decide, consume=consume)
+
+    def operation(claim: FencedClaim, observation: _Observation) -> None:
+        managed(None, claim, observation)
+
+    return operation
+
+
+def reported_settlement_operation(
+    delivery: OutboxDelivery,
+    *,
+    decide: Callable[[FencedClaim, _Observation], SettlementDecision],
+    consume: Callable[[SettlementResult], None],
+) -> Callable[[UowCleanupReportSink | None, FencedClaim, _Observation], None]:
+    """:func:`settlement_operation` as ``submit_db`` calls it, with the report sink first.
+
+    The unit of work publishes the report before ``consume`` runs, so a consumer failure does not
+    change what the admission owner releases.
+    """
     if not callable(decide) or not callable(consume):
         raise TypeError("decide and consume must be callable")
 
-    def operation(claim: FencedClaim, observation: _Observation) -> None:
-        outcome = delivery.settle(claim, decide(claim, observation))
+    def operation(
+        report: UowCleanupReportSink | None, claim: FencedClaim, observation: _Observation
+    ) -> None:
+        outcome = delivery.settle(claim, decide(claim, observation), report=report)
         try:
             consume(outcome)
         except BaseException as error:

@@ -11,20 +11,22 @@ authorized, landing preparation. Section 5 records both responses; the second ha
 
 | Revision | Commit | Tree |
 |---|---|---|
-| `origin/main` now merged (contains #112, #113, #121) | `c6191147602eeb6dbfb1a6b5f32499f7196c0fc7` | `3748e11344f2090500821d3d4bbbb73432924ac4` |
-| Merge of that `main` into this branch | `743716cfe68ab6ac756fbb8a73035abe52e4c823` | `e5ebbfecc8db15edbcc53c4a69a03f8133e92b51` |
+| `origin/main` now merged (adds #123, the unit-of-work cleanup reporter) | `6077fbac86e19caf81095d05e5923b28aad0e454` | `581e59567afe0c4fa90ca24e7a98a84fc74048c7` |
+| Branch head the merge was applied to | `6f161a908fffa109b8c364cdbce44f13eefd22dc` | `fa1e6db5f189a86ac4ad1de28add35958c5cdce8` |
+| Merged tree before this change (`git write-tree`) | | `c1926d4280fe3d7527aaef5d6f323bc878013e14` |
 | First reviewed head | `60113903121e9649f8512fdc11f3d32a3e02f21f` | `796daec4` |
 
-`unit_of_work.py`, `outbox.py`, `outbox_executor.py`, migrations, grants, roles and runtime files are not changed by
-this task. #123 (UoW cleanup reporter) is not merged and is not integrated.
+`unit_of_work.py` (blob `894d098`, as on `main`), `outbox.py`, `outbox_executor.py` (blob `17347b7`),
+`resource_admission.py`, migrations, grants, roles and runtime files are not changed by this task.
 
 ## 2. Files
 
 | File | Blob | Content |
 |---|---|---|
-| `backend/src/gpu_marketplace/repositories/outbox_delivery.py` | `ea31aa0` | adapter |
-| `backend/tests/test_outbox_delivery.py` | `1a6e33b` | database-free contract tests |
+| `backend/src/gpu_marketplace/repositories/outbox_delivery.py` | `41d4afc` | adapter |
+| `backend/tests/test_outbox_delivery.py` | `a3f7d3f` | database-free contract tests |
 | `backend/tests/test_outbox_delivery_postgres.py` | `6d9b07c` | native Manager-login PostgreSQL tests |
+| `backend/tests/test_outbox_delivery_report_postgres.py` | `8769ed5` | tests under `ManagerResourceAdmission.submit_db` |
 | `docs/development/handoffs/phase2/tv2-p2b-precode/P2B_UOW_INTERFACES.md` | | B-IF-06 erratum |
 | this note | | |
 
@@ -36,9 +38,10 @@ a `FixedTestClock` holding a timezone-aware instant; otherwise time is PostgreSQ
 
 | Call | Returns | Raises |
 |---|---|---|
-| `claim_one()` | committed `FencedClaim`, or `None` | `ClaimCommitUnknown`, `ClaimCleanupFault`, `DependencyUnavailable` |
-| `settle(claim, Acknowledged() \| RetryAfter(delay) \| Exhausted())` | `FencedUpdated`, `StaleClaimNoop`, `SettlementRolledBack`, `CommitOutcomeUnknown` | `ClaimIdentityMismatch`, `DependencyUnavailable` (including `55P03`) |
+| `claim_one(report=None)` | committed `FencedClaim`, or `None` | `ClaimCommitUnknown`, `ClaimCleanupFault`, `DependencyUnavailable` |
+| `settle(claim, Acknowledged() \| RetryAfter(delay) \| Exhausted(), report=None)` | `FencedUpdated`, `StaleClaimNoop`, `SettlementRolledBack`, `CommitOutcomeUnknown` | `ClaimIdentityMismatch`, `DependencyUnavailable` (including `55P03`) |
 | `settlement_operation(delivery, decide=, consume=)` | the `(claim, observation) -> None` operation for `wrap_settlement` | `TypeError` without both owners |
+| `reported_settlement_operation(delivery, decide=, consume=)` | the `(report, claim, observation) -> None` operation for `submit_db` | `TypeError` without both owners |
 
 `FencedClaim`: `event_id`, `attempt_id`, `owner`, `lease_version`, `delivery_attempts`, `claimed_at`,
 `lease_until`, `hard_deadline_at`, `payload_json` (not printed), `cleanup`; `payload()` returns a fresh copy of the
@@ -47,8 +50,9 @@ stored body.
 Every settlement outcome carries `request` (`event_id`, `attempt_id`, `owner`, `lease_version`, `decision`).
 `SettlementRolledBack` and `CommitOutcomeUnknown` also carry `intended` (`state`, `recorded_at`, `next_retry_at`).
 
-`claim_one()` and the settlement operation are complete blocking calls for `OutboxExecutorAdapter.wrap_claim` /
-`wrap_settlement`.
+All are complete blocking calls. `claim_one` and `settlement_operation` fit
+`OutboxExecutorAdapter.wrap_claim` / `wrap_settlement`; `claim_one` and `reported_settlement_operation` fit
+`ManagerResourceAdmission.submit_db`.
 
 ## 4. Behaviour
 
@@ -68,7 +72,7 @@ Every settlement outcome carries `request` (`event_id`, `attempt_id`, `owner`, `
 | Decision 4 (detached claim, storage-only JSON) | Test shows identical ten-key bytes across claim, takeover, retry and a second engine. The serialization rule is restated in the test; the production function is TV1's |
 | Decision 5, OB-R01 (outcomes behind `Settle -> None`) | `settlement_operation` consumes each outcome once on the worker; tested for unknown and rolled back, awaited and with the waiter cancelled. No duplicate observer path |
 | OB-R02 (deadline before send) | Claim carries `claimed_at` and `hard_deadline_at`. The pre-send check is TV1's and is not built |
-| OB-R03 (cleanup ownership) | A suppression-only claim with a non-clean release raises `ClaimCleanupFault` with `uow_cleanup`. `StaleClaimNoop` comes from an abandon, where the UoW raises on a cleanup fault. Report-sink forwarding is **BLOCKED**: the merged UoW accepts no sink (#123 open). `submit_db` is not called |
+| OB-R03 (cleanup ownership) | A suppression-only claim with a non-clean release raises `ClaimCleanupFault` with `uow_cleanup`. `StaleClaimNoop` comes from an abandon, where the UoW raises on a cleanup fault. Report-sink forwarding was blocked at that time; see section 5.1 |
 | OB-R04 (clock) | SQL text parameter removed; only `FixedTestClock` replaces the database clock |
 
 Response to `DEC-P2B-OUTBOX-REVIEW-02`:
@@ -77,12 +81,39 @@ Response to `DEC-P2B-OUTBOX-REVIEW-02`:
 |---|---|
 | Held `attempt_id` must equal `claim.attempt_id` | Checked under the row lock before any write. A mismatch raises `ClaimIdentityMismatch`, rolls back and produces no outcome; tested for all three decisions through `settlement_operation` |
 | Bind the test clock | `FixedTestClock` is now a bound parameter; no timestamp text enters SQL |
-| OB-R03 report sink through `submit_db` | Still **BLOCKED**: #123 is open (head `7d8c427`). Mandatory after it lands, with native forwarding and stale / no-handle cleanup cases, before runtime use. `ClaimCleanupFault` is diagnostic only |
+| OB-R03 report sink through `submit_db` | Done at the adapter after #123 landed (section 5.1). Not wired through `OutboxExecutorAdapter` |
 | OB-R01, OB-R02 | Accepted for the isolated scope; unchanged. The pre-send check and no-send path are TV1's |
 
 If `consume` raises, the exception carries `outbox_outcome` and nothing is settled again; keeping that record is the
 consumer owner's duty. Mapping a transport observation to a decision, the `2, 4, 8, 16, 30` delays, the 30-second
 `401` / `403` rate and the production values of owner, lease, `scan_limit` and UoW timeouts are not decided here.
+
+### 5.1 Cleanup report sink (OB-R03, after #123)
+
+`claim_one(report)` and `settle(..., report=)` hand the sink to `PostgresUnitOfWork.write` and never call it.
+Native tests on the Manager login, through the real `submit_db` on the `OUTBOX` lane:
+
+| Case | Report | Admission owner | Result seen |
+|---|---|---|---|
+| Claim, then settlement | | released | `FencedClaim`; `FencedUpdated` consumed |
+| No handle: nothing due; suppression only | `CLEAN` | released | `None` |
+| Stale settlement | `CLEAN` | released | `StaleClaimNoop` consumed |
+| Mismatched attempt | `CLEAN` | released | `ClaimIdentityMismatch`, nothing consumed |
+| Consumer raises | `CLEAN` | released | error carries `outbox_outcome` |
+| Lock timeout on claim | `CLEAN` | released | `DependencyUnavailable` |
+| Claim `COMMIT` answer lost, durable or not | `CLEAN` | released | `ClaimCommitUnknown` |
+| Suppression only, Session close fails | `UNRESOLVED` | retained, DB admissions closed | `ClaimCleanupFault` |
+| Stale settlement, Session close fails | `UNRESOLVED` | retained, DB admissions closed | error with `uow_cleanup`, nothing consumed |
+| Durable settlement, pool check-in fails | `UNRESOLVED` | retained, DB admissions closed | `CommitOutcomeUnknown` consumed |
+| `decide` raises before the unit of work | none | retained, DB admissions closed | the `decide` error |
+
+For TV1:
+- `manager/outbox_executor.py` (blob `17347b7` on `main@6077fba`) submits with `resource_admission.submit` at line 89,
+  not `submit_db`, so `wrap_claim` / `wrap_settlement` supply no sink. Using these operations in the managed
+  composition needs that file changed, or a composition that calls `submit_db` itself. Not edited here.
+- A failure before the unit of work publishes no report, so a faulty `decide` closes every DB admission of the owner.
+  The adapter does not attest on the unit of work's behalf. Confirm this is wanted.
+- `on_outcome` also sees every completion; it must not reconcile an outcome that `consume` already received.
 
 ## 6. Limits
 
@@ -92,7 +123,8 @@ consumer owner's duty. Mapping a transport observation to a decision, the `2, 4,
 - A `CLAIMED` row whose lease has expired on a terminal Job or past the deadline is suppressed even if its owner
   had received a `202`; that late ACK is then `StaleClaimNoop`.
 - A `PENDING` row of a terminal Job that is not yet due stays `PENDING` until it falls due.
-- Cleanup: `cleanup` on claims and outcomes is diagnostic, not authoritative proof of release (DB-R07).
+- Cleanup: `cleanup` on claims and outcomes and `ClaimCleanupFault` are diagnostic. Only the report decides what the
+  admission owner releases. A claim can return a handle while the report is `UNRESOLVED`.
 - The #113 DB-R04 residual applies: this adapter uses only parameterized data statements.
 - The attempt check applies to a row the claim still holds. A claim that no longer holds the row returns
   `StaleClaimNoop` echoing the caller's identity, and writes nothing.
@@ -116,6 +148,10 @@ guards. Python 3.12.13, SQLAlchemy 2.1.5, psycopg 3.3.6, pytest 9.1.1 from `uv.l
 | Second review: RED, 4 new tests against a names-only stub | 4 failed, 84 passed |
 | Second review: GREEN, both files (new disposable cluster, same recipe) | 88 passed |
 | Ruff 0.17.4 check of the three Python files, line length 100 | passed |
+| Report sink: RED, new tests on `main@6077fba` merged, names-only stub | 17 failed, 88 passed |
+| Report sink: GREEN, the three adapter test files | 105 passed |
+| Targeted regression: adapter, unit of work, cleanup contract, Manager outbox, admission and finalization adapter tests | 473 passed |
+| Ruff 0.17.4 check of the adapter and its three test files | passed |
 
 ### 7.1 Full-suite failures
 
@@ -141,9 +177,9 @@ unknown-COMMIT part only).
 
 | Item | State |
 |---|---|
-| CI on the second review changes | NOT_RUN when this note was written; the pull request checks are the record |
-| Local full suite after the second review changes | NOT_RUN |
-| Cleanup report-sink forwarding through the unit of work (OB-R03) | BLOCKED on #123 |
+| CI on the report-sink changes | NOT_RUN: uncommitted local work when this note was written |
+| Local full suite after the second review and report-sink changes | NOT_RUN |
+| `OutboxExecutorAdapter` use of `submit_db` (TV1 file) | NOT_RUN, not changed |
 | TV1's pre-send deadline check (OB-R02), production `canonical_dispatch_body`, executor / composition wiring | NOT_RUN |
 | Runtime wiring, Manager composition, readiness probe (P2B-MIG-05) | NOT_RUN, out of scope |
 | Real HTTP dispatch, `RT-03` lost `202`, wire bytes of `P2B-DRT-18`, `canonical_dispatch_body` | NOT_RUN, TV1 / TV5 |
