@@ -24,7 +24,7 @@ import base64
 import binascii
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 
@@ -110,7 +110,7 @@ class SignedPayloadV1:
 @dataclass(frozen=True, slots=True)
 class SignedEnvelopeV1:
     payload: SignedPayloadV1
-    signature: str
+    signature: str = field(repr=False)
     signature_encoding: str
 
 
@@ -119,7 +119,7 @@ class ParsedSignedEnvelopeV1:
     """A validated envelope together with the exact bytes it was parsed from."""
 
     envelope: SignedEnvelopeV1
-    raw_envelope: bytes
+    raw_envelope: bytes = field(repr=False)
 
 
 def _validate_limit(value: object, name: str) -> int:
@@ -187,8 +187,11 @@ def _timestamp(value: object) -> str:
     try:
         datetime(*(int(part) for part in match.groups()))
     except ValueError:
-        raise SignedV1WireError(WireErrorCode.FIELD_VALUE) from None
-    return value
+        pass
+    else:
+        return value
+    # Raised outside ``except`` (here and below): library errors can hold the input.
+    raise SignedV1WireError(WireErrorCode.FIELD_VALUE)
 
 
 def _decode_signature(value: object) -> bytes:
@@ -197,7 +200,9 @@ def _decode_signature(value: object) -> bytes:
     try:
         decoded = base64.urlsafe_b64decode(value + "==")
     except (binascii.Error, ValueError):
-        raise SignedV1WireError(WireErrorCode.FIELD_VALUE) from None
+        decoded = None
+    if decoded is None:
+        raise SignedV1WireError(WireErrorCode.FIELD_VALUE)
     if len(decoded) != 64 or base64.urlsafe_b64encode(decoded).rstrip(b"=").decode("ascii") != value:
         raise SignedV1WireError(WireErrorCode.FIELD_VALUE)
     return decoded
@@ -247,9 +252,12 @@ def _parse(
     try:
         text = raw.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
-        raise SignedV1WireError(WireErrorCode.NOT_UTF8) from None
+        text = None
+    if text is None:
+        raise SignedV1WireError(WireErrorCode.NOT_UTF8)
     if _max_nesting_depth(text, max_depth) > max_depth:
         raise SignedV1WireError(WireErrorCode.TOO_DEEP)
+    malformed = False
     try:
         decoded = json.loads(
             text, object_pairs_hook=_unique_object, parse_constant=_reject_constant
@@ -258,7 +266,9 @@ def _parse(
         raise
     except (ValueError, RecursionError, TypeError):
         # json.JSONDecodeError and the integer-conversion limit are ValueErrors.
-        raise SignedV1WireError(WireErrorCode.MALFORMED_JSON) from None
+        malformed = True
+    if malformed:
+        raise SignedV1WireError(WireErrorCode.MALFORMED_JSON)
 
     if type(decoded) is not dict or set(decoded) != _ENVELOPE_FIELDS:
         raise SignedV1WireError(WireErrorCode.ENVELOPE_SHAPE)
