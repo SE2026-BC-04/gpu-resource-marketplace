@@ -140,7 +140,7 @@ def test_bounded_actual_ports_revisit_blocked_head_and_progress_other_listing(
             )
         }
         assert statuses == {
-            UUID(blocked.job_id): "RUNNING", UUID(later_job): "QUEUED",
+            UUID(blocked.job_id): "RUNNING", later_job: "QUEUED",
             UUID(tail_job): "QUEUED",
             UUID(ready.job_id): "RUNNING", UUID(paused.job_id): "QUEUED",
         }
