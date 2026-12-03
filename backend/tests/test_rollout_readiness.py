@@ -23,7 +23,9 @@ from gpu_marketplace.common.rollout_readiness import (
     create_probe_engine,
     probe_phase2_rollout,
 )
-from gpu_marketplace.manager.service import run_manager
+from gpu_marketplace.manager.composition import ManagerRuntimeComposition
+from gpu_marketplace.manager.service import ManagerStartupProbeError, run_manager
+from gpu_marketplace.manager.supervisor import ManagerGroup, ManagerGroupContext
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 FAKE_SECRET = "not-a-real-password"
@@ -136,19 +138,47 @@ def test_a_script_directory_without_the_expected_head_blocks_before_connecting(
 
 
 def test_a_blocked_report_keeps_the_manager_from_starting() -> None:
-    """Composition over the existing ``database_probe`` seam; the production wiring belongs to TV1."""
+    """A real blocked Phase 2 probe stops the isolated Manager before any runner starts."""
     engine = create_probe_engine(UNREACHABLE_URL, BUDGETS)
 
+    async def wait_for_stop(context: ManagerGroupContext) -> None:
+        await context.stop_event.wait()
+
+    class TestLifecycle:
+        async def run(self, supervisor) -> None:
+            await supervisor.run()
+
+        async def cleanup_before_start(self) -> None:
+            return None
+
+    async def phase2_readiness_probe() -> None:
+        report = await asyncio.to_thread(
+            probe_phase2_rollout, engine, repository_script(), BUDGETS
+        )
+        if not report.ready:
+            raise RuntimeError("PostgreSQL readiness report is blocked")
+
+    composition = ManagerRuntimeComposition(
+        isolated_test_only=True,
+        group_runners={group: wait_for_stop for group in ManagerGroup},
+        phase2_readiness_probe=phase2_readiness_probe,
+        resource_lifecycle=TestLifecycle(),
+    )
+
     async def scenario() -> None:
-        with pytest.raises(RuntimeError, match="PostgreSQL readiness"):
+        with pytest.raises(ManagerStartupProbeError) as raised:
             # The timeout turns a probe that wrongly reports ready into a failure instead of a hang.
             await asyncio.wait_for(
                 run_manager(
                     settings=Settings(_env_file=None),
-                    database_probe=lambda: probe_phase2_rollout(engine, repository_script(), BUDGETS).ready,
+                    # Phase 1 connectivity is an isolated stub; the separate Phase 2 operation above is real.
+                    database_probe=lambda: True,
+                    composition=composition,
                 ),
                 timeout=15,
             )
+        assert raised.value.probe_name == "phase2_schema_acl_guard"
+        assert raised.value.cause_type == "RuntimeError"
 
     try:
         asyncio.run(scenario())
