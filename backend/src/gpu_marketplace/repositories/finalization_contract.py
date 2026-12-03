@@ -19,6 +19,7 @@ from gpu_marketplace.repositories.unit_of_work import Cleanup
 DEFINITIVE_REJECTION_CODES = frozenset(
     {"UNKNOWN_KEY", "KEY_WORKER_MISMATCH", "CONTEXT_MISMATCH", "INVALID_SIGNATURE"}
 )
+HOUSEKEEPING_CODES = frozenset({"NOT_SELECTED", "ALREADY_TERMINAL"})
 
 
 class PendingCursor(NamedTuple):
@@ -58,7 +59,22 @@ class RejectExpectation:
             raise ValueError("rejection_code must be a definitive verifier code")
 
 
-SettlementExpectation = FallbackExpectation | FinalizeExpectation | RejectExpectation
+@dataclass(frozen=True, slots=True)
+class HousekeepingExpectation:
+    """One post-terminal batch: exactly these rows were to become ``REJECTED`` with this code."""
+
+    job_id: uuid.UUID
+    inbox_ids: tuple[uuid.UUID, ...]
+    rejection_code: str
+
+    def __post_init__(self) -> None:
+        if self.rejection_code not in HOUSEKEEPING_CODES:
+            raise ValueError("rejection_code must be a housekeeping code")
+        if not self.inbox_ids:
+            raise ValueError("a batch names at least one row")
+
+
+SettlementExpectation = FallbackExpectation | FinalizeExpectation | RejectExpectation | HousekeepingExpectation
 
 
 # --- faults --------------------------------------------------------------------------
@@ -163,3 +179,43 @@ class RejectedCandidate:
 FinalizeOutcome = (
     Finalized | FinalizeRolledBack | AlreadyTerminalNoop | AlreadyDecidedNoop | PrecedingPending | RejectedCandidate
 )
+
+
+# --- post-terminal housekeeping (IF-7) -----------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class HousekeepingSettled:
+    """``count`` pending rows of a terminal Job were settled; ``has_more`` rows are still pending."""
+
+    job_id: uuid.UUID
+    count: int
+    rejection_code: str
+    has_more: bool
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class HousekeepingRolledBack:
+    """PostgreSQL proved the COMMIT failed. Nothing is durable; this port does not retry."""
+
+    expected: HousekeepingExpectation
+    sqlstate: str
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class HousekeepingNoWork:
+    """The Job is terminal and consistent, and has no pending row."""
+
+    job_id: uuid.UUID
+
+
+@dataclass(frozen=True, slots=True)
+class HousekeepingNotTerminal:
+    """The Job is still ``QUEUED`` or ``RUNNING``. Nothing was touched."""
+
+    job_id: uuid.UUID
+
+
+HousekeepingOutcome = HousekeepingSettled | HousekeepingRolledBack | HousekeepingNoWork | HousekeepingNotTerminal

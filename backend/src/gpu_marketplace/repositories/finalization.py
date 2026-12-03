@@ -10,6 +10,9 @@ the carrier. One COMMIT writes the signed result, the terminal Job, the release,
 contribution and the aggregate delta, with one database instant read after the locks. The only deadline test is
 on the stored ``received_at``.
 
+``settle_terminal_pending`` is the separate, bounded post-terminal housekeeping call (``IF-7``): same lock order,
+one instant read after the locks, consistent terminal graphs only, and nothing but pending Inbox rows is written.
+
 **Trust residual (GA-5, V-OUT).** The signature is verified outside this module and is not verified again under
 the locks. Equality with the stored bytes does not attest the signature: a carrier forged inside the Manager
 process for a stored row whose signature is invalid cannot be told apart from an honest one. Only the output of
@@ -40,10 +43,17 @@ from gpu_marketplace.repositories.finalization_contract import (
     FinalizeOutcome,
     Finalized,
     FinalizeRolledBack,
+    HousekeepingExpectation,
+    HousekeepingNotTerminal,
+    HousekeepingNoWork,
+    HousekeepingOutcome,
+    HousekeepingRolledBack,
+    HousekeepingSettled,
     PendingCursor,
     PrecedingPending,
     RejectedCandidate,
     RejectionProvenanceBlocked,
+    SettlementExpectation,
     SettlementInvariantBroken,
 )
 from gpu_marketplace.repositories.unit_of_work import (
@@ -106,6 +116,18 @@ _EARLIER_PENDING = text(
     "ORDER BY received_at, id LIMIT 1"
 )
 _CLOCK = text("SELECT clock_timestamp()")
+# Housekeeping: one row past the bound is read to answer ``has_more``.
+_UNIDENTIFIED_PENDING = text(
+    "SELECT EXISTS (SELECT 1 FROM result_inbox WHERE bound_job_id = :job AND state = 'PENDING' AND result_id IS NULL)"
+)
+_LOCK_PENDING = text(
+    "SELECT id FROM result_inbox WHERE bound_job_id = :job AND state = 'PENDING' "
+    "ORDER BY received_at, id LIMIT :rows FOR UPDATE"
+)
+_SETTLE_PENDING = text(
+    "UPDATE result_inbox SET state = 'REJECTED', rejection_code = :code, processed_at = :now "
+    "WHERE id = ANY(:ids) AND state = 'PENDING' RETURNING id"
+)
 _RELEASE_COUNTER = text(
     "UPDATE gpu_listings SET allocated_gpu_count = allocated_gpu_count - :gpus "
     "WHERE id = :listing AND allocated_gpu_count >= :gpus RETURNING id"
@@ -158,6 +180,14 @@ class _SignedEvidence:
     signature_raw: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class _Batch:
+    """What one housekeeping transaction intends to commit."""
+
+    expected: HousekeepingExpectation
+    has_more: bool
+
+
 class FinalizationRepository:
     """Manager-role adapter. The limits and the scoring policy are required; none has a default.
 
@@ -192,10 +222,28 @@ class FinalizationRepository:
         if isinstance(result, CommitRolledBack):
             return FinalizeRolledBack(result.intended, result.sqlstate, result.cleanup)
         if isinstance(result, CommitUnknown):
-            error = CommitOutcomeUnknown(result.intended, result.sqlstate)
-            error.uow_cleanup = result.cleanup  # type: ignore[attr-defined]
-            raise error from None
+            raise _unknown(result.intended, result) from None
         return Finalized(job_id, result.cleanup)
+
+    def settle_terminal_pending(self, job_id: uuid.UUID, *, limit: int) -> HousekeepingOutcome:
+        """Settle at most ``limit`` pending rows of a terminal Job, oldest first (``IF-7``). No business effect.
+
+        Rows of a Job with a verified result become ``NOT_SELECTED``, others ``ALREADY_TERMINAL``; settled rows
+        keep their code. Never retried here; raises as :meth:`finalize_one` does.
+        """
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        result = self._unit.write(lambda tx: self._settle_terminal(tx, job_id, limit))
+        if isinstance(result, Abandoned):
+            return result.value
+        if isinstance(result, CommitRolledBack):
+            return HousekeepingRolledBack(result.intended.expected, result.sqlstate, result.cleanup)
+        if isinstance(result, CommitUnknown):
+            raise _unknown(result.intended.expected, result) from None
+        batch = result.value
+        return HousekeepingSettled(
+            job_id, len(batch.expected.inbox_ids), batch.expected.rejection_code, batch.has_more, result.cleanup
+        )
 
     def reject_candidate(self, job_id: uuid.UUID, rejected: Any) -> NoReturn:
         """Refused until GA-6 is decided. Touches no database and trusts no carried code."""
@@ -212,13 +260,7 @@ class FinalizationRepository:
         listing_id = tx.execute(_LOCATE_JOB, {"job": job_id}).scalar_one_or_none()
         if listing_id is None or verified.job_id != job_id:
             return mismatch
-        # Global lock order: Listing, Job, allocation, Inbox, contribution, aggregate.
-        tx.execute(_LOCK_LISTING, {"listing": listing_id})
-        job = tx.execute(_LOCK_JOB, {"job": job_id, "listing": listing_id}).one_or_none()
-        if job is None:
-            raise broken("JOB_NOT_FOUND")
-        allocation = tx.execute(_LOCK_ALLOCATION, {"job": job_id}).one_or_none()
-        graph = tx.execute(_GRAPH, {"job": job_id}).one()
+        job, allocation, graph = self._lock_job(tx, job_id, listing_id)
         if job.status in _TERMINAL_STATUSES:
             if not self._terminal_graph_is_consistent(job, allocation, graph):
                 raise broken("TERMINAL_GRAPH_INVALID")
@@ -337,6 +379,36 @@ class FinalizationRepository:
             )
         return FinalizeExpectation(job_id, graph.attempt_id, verified.inbox_id, row.result_id)
 
+    def _lock_job(self, tx: Transaction, job_id: uuid.UUID, listing_id: uuid.UUID) -> tuple[Any, Any, Any]:
+        """Global lock order: Listing, Job, allocation; Inbox, contribution and aggregate follow in the caller."""
+        tx.execute(_LOCK_LISTING, {"listing": listing_id})
+        job = tx.execute(_LOCK_JOB, {"job": job_id, "listing": listing_id}).one_or_none()
+        if job is None:
+            raise SettlementInvariantBroken(job_id, "JOB_NOT_FOUND")
+        allocation = tx.execute(_LOCK_ALLOCATION, {"job": job_id}).one_or_none()
+        return job, allocation, tx.execute(_GRAPH, {"job": job_id}).one()
+
+    def _settle_terminal(self, tx: Transaction, job_id: uuid.UUID, limit: int) -> _Batch | Abandon[HousekeepingOutcome]:
+        listing_id = tx.execute(_LOCATE_JOB, {"job": job_id}).scalar_one_or_none()
+        if listing_id is None:
+            raise SettlementInvariantBroken(job_id, "JOB_NOT_FOUND")
+        job, allocation, graph = self._lock_job(tx, job_id, listing_id)
+        if job.status not in _TERMINAL_STATUSES:
+            return Abandon(HousekeepingNotTerminal(job_id))
+        if not self._terminal_graph_is_consistent(job, allocation, graph):
+            raise SettlementInvariantBroken(job_id, "TERMINAL_GRAPH_INVALID")
+        if tx.execute(_UNIDENTIFIED_PENDING, {"job": job_id}).scalar_one():
+            raise SettlementInvariantBroken(job_id, "PENDING_ROW_WITHOUT_RESULT_ID")
+        rows = tx.execute(_LOCK_PENDING, {"job": job_id, "rows": limit + 1}).scalars().all()
+        if not rows:
+            return Abandon(HousekeepingNoWork(job_id))
+        ids = list(rows[:limit])
+        code = "NOT_SELECTED" if graph.has_signed else "ALREADY_TERMINAL"
+        now = tx.execute(_CLOCK).scalar_one()
+        if len(tx.execute(_SETTLE_PENDING, {"ids": ids, "code": code, "now": now}).all()) != len(ids):
+            raise SettlementInvariantBroken(job_id, "WRITE_REFUSED")
+        return _Batch(HousekeepingExpectation(job_id, tuple(ids), code), len(rows) > limit)
+
     def _decide(self, outcome: str, failure_reason: str | None) -> FinalizationDecision:
         decision = self._policy(outcome, failure_reason)
         if type(decision) is not FinalizationDecision:
@@ -394,3 +466,9 @@ class FinalizationRepository:
             return _SignedEvidence(payload, payload_jcs_raw, signature_raw)
         # Raised outside ``except``: a library error can hold the input.
         raise SettlementInvariantBroken(job_id, f"SIGNED_EVIDENCE_{category}")
+
+
+def _unknown(expected: SettlementExpectation, result: CommitUnknown[Any]) -> CommitOutcomeUnknown:
+    error = CommitOutcomeUnknown(expected, result.sqlstate)
+    error.uow_cleanup = result.cleanup  # type: ignore[attr-defined]
+    return error
