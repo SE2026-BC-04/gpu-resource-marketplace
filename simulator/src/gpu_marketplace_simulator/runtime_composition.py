@@ -795,12 +795,15 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
             return False
         key = str(receipt.result_id)
         current = self._retained_replays.get(key)
+        if current is not None and current[2].done():
+            self._retained_replays.pop(key, None)
+            current = None
         if current is not None:
             return current[0] == receipt.raw_envelope and current[1] == deadline
         if len(self._retained_replays) >= self._max_in_flight:
             return False
         frozen = FrozenCallbackReceipt(result_id=key, raw_envelope=receipt.raw_envelope)
-        task = loop.create_task(self._callback_client.deliver(frozen, hard_deadline_at=deadline))
+        task = loop.create_task(self._callback_client.deliver_retained_replay(frozen, hard_deadline_at=deadline))
         self._retained_replays[key] = (receipt.raw_envelope, deadline, task)
 
         def finished(done: asyncio.Task) -> None:
