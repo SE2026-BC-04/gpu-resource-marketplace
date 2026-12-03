@@ -262,5 +262,6 @@ Key rotation/compromise, cold-restart conflict resolution, FIFO/fairness policy,
 | `DEC-P2B-GATE-B-MVP-SCOPE-03` (#139 comment 7368449030) | MVP scope reduction | applied in the v0.3 delta |
 | `DEC-P2B-GATE-B-MVP-ACCEPT-04` (#139 comment 7368885983) | `B1`, `B2` accepted; `B3` bounds are an activation parameter; `GBA-1..10` accepted | design direction accepted; migration, code, activation on hold |
 | `DEC-P2B-GA6-SEAM-ACCEPT-03` (#140 comment 7368891546) | GA-6 seam, key lock and order; writer contract (option A) first | scoped acceptance; durable rejection on hold |
+| `DEC-P2B-GATE-B-MVP-CODE-AUTH-05` (#139 comment 7371536282) | steps 1 to 3 of the plan: test-first migration and implementation in existing TV2 packages, development and test databases; step 4 may only be prepared on disposable databases | recovery roles, grants, actors, bounds, lift, step 5, production migration, durable GA-6 rejection, Gate B acceptance and activation on hold |
 
-Open: audit bound values and named recovery approver (activation); writer-coverage evidence for `UNKNOWN_KEY`; key immutability evidence for present-key codes; final code authorization. D-18, D-20 and the rows above do not change `PENDING_PARAMS` budgets.
+Open: audit bound values and named recovery approver (activation); writer-coverage evidence for `UNKNOWN_KEY`; key immutability evidence for present-key codes. D-18, D-20 and the rows above do not change `PENDING_PARAMS` budgets.

@@ -597,9 +597,11 @@ A transaction may **skip levels it does not need**; it must not acquire an earli
 
 **Gate:** See DEC-P2-L2-SOURCE-SYNC-01 in docs/architecture/decisions. Exact-head owner ACK, two independent human L2 reviews and separate lead merge authorization remain required. All Phase 2 runtime PostgreSQL/role/concurrency/crypto tests are NOT_RUN.
 
-### 11.1.2. Gate B settlement fence and GA-6 key lock (TV1 accepted design direction; docs-only)
+### 11.1.2. Gate B settlement fence and GA-6 key lock (TV1 accepted design direction)
 
-`DEC-P2B-GATE-B-MVP-ACCEPT-04` (PR #139 comment 7368885983) and `DEC-P2B-GA6-SEAM-ACCEPT-03` (PR #140 comment 7368891546). **Not migrated, not implemented; migration, code and activation are on hold.** Detail: `docs/development/handoffs/phase2/TV2_GATE_B_FENCE_LEDGER_V03_DELTA.md`.
+`DEC-P2B-GATE-B-MVP-ACCEPT-04` (PR #139 comment 7368885983) and `DEC-P2B-GA6-SEAM-ACCEPT-03` (PR #140 comment 7368891546). **Not migrated, not implemented.** `DEC-P2B-GATE-B-MVP-CODE-AUTH-05` (PR #139 comment 7371536282) authorizes test-first development of implementation steps 1 to 3; recovery grants and enablement, production migration and activation stay on hold.
+
+**When it applies:** the attempt-before-allocation lock order and the mandatory durable intent take effect when the fence migration is in place. Existing isolated adapters without a fence stay unwired and on `HOLD`. Detail: `docs/development/handoffs/phase2/TV2_GATE_B_FENCE_LEDGER_V03_DELTA.md`.
 
 - **Storage:** one Job-level fence in `settlement_*` columns of `execution_attempts` (one attempt per Job). No new table. This extends the column list of Section 9 for that table; the exact DDL is part of the migration review.
 - **Protocol:** intent durable (`IDLE` to `OPEN`) before any settlement effect; effect and closure (`CLOSED`) in one COMMIT; owner acknowledgement returns a `RUNNING` Job to `IDLE`; uncertainty is `UNRESOLVED`. No restart, timeout or retry clears a fence; manual two-person recovery only.

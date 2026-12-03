@@ -156,13 +156,17 @@ From `DEC-P2B-GATE-B-MVP-ACCEPT-04` and `DEC-P2B-GA6-SEAM-ACCEPT-03` (PR #140 co
 - One order everywhere: attempt before allocation. No port locks them the other way.
 - GA-6 amends v0.2 section 8 ("No advisory or Outbox lock") for `REJECT` only: `Worker advisory (where required) -> key_id advisory (try, shared) -> Listing -> Job -> attempt -> allocation -> Inbox -> contribution -> aggregate`. When the try fails, the same `T2` continues in that order and commits only the `NO_EFFECT` closure (`KEY_BUSY`); `KEY_FACTS_CHANGED` likewise. An unknown outcome stays fenced. A terminal Job takes no rejection. No parser, cryptography or network under locks; the locked raw bytes are compared with the assessed bytes. Registry writer coverage starts as a writer contract (option A, TV3 policy, TV2 persistence); `UNKNOWN_KEY` and, until their evidence exists, present-key codes stay non-durable.
 
-## 11. Smallest implementation plan (for final code authorization; nothing here is authorized)
+## 11. Smallest implementation plan
+
+**Authorization:** `DEC-P2B-GATE-B-MVP-CODE-AUTH-05` (PR #139 comment 7371536282) accepts the sync at `a285970` and authorizes steps 1 to 3 test-first, on native PostgreSQL development and test databases, with `GBA` evidence. Step 4 may only be prepared and tested on disposable databases; its roles, grants, named actors, audit bounds and lift enablement are separate gates. Step 5 belongs to TV1 (#111). **When it applies:** the attempt-before-allocation lock order and the mandatory durable intent take effect when the fence migration is in place. Existing isolated adapters without a fence stay unwired and on `HOLD`.
+
+Landed since the pins: #126 (its `B-IF-06` erratum and settlement outcome contract are unchanged by this design) and #141 (`assess_rejection_v1` over the trusted read port, which accepts the cleanup report sink; step 2 and #140 reuse it rather than a second assessment).
 
 Existing packages only. The isolated slices (#135, #127, #128, #136, #137) can land on their own gates **without** waiting for this plan; they stay unwired.
 
 | Step | Package | Content | Needs | Tests |
 |---|---|---|---|---|
-| `1` | TV2 migration with `P2B-MIG-05` | one revision after the accepted head: fence columns and checks, slot guard, deferred guards, Job delete guard, Manager column `UPDATE`; rollout probe pins and shapes in the same change | #135, #127 and #128 landed; migration authorization | `GBA-1`, `-9` |
+| `1` | TV2 migration with `P2B-MIG-05` | one revision after the accepted head: fence columns and checks, slot guard, deferred guards, Job delete guard, Manager column `UPDATE`; rollout probe pins and shapes in the same change | landing order #135, #127, #128 (preparation may run in parallel); development and test databases only (`CODE-AUTH-05`) | `GBA-1`, `-9` |
 | `2` | `P2B-14` | shared types in `finalization_contract.py`; `T1` / `T2` / acknowledgement helper; `finalize_one`; housekeeping check; #123 report forwarding | step 1 | `GBA-2`, `-3`, `-5`, `-10` |
 | `3` | `P2B-15` | `deadline_fallback` and `reconcile_settlement` on the same helper; startup read | step 2 | `GBA-4`, `-5`, `-6`, `-8` |
 | `4` | TV2 migration, recovery | recovery groups, owner, two functions, bounds validation (disabled without bounds), short runbook | step 1; its own grant and role authorization | `GBA-1`, `-7` |
