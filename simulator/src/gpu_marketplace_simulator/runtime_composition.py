@@ -198,6 +198,7 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
         # Bounded by producer permits. Values are observed/cancelled only on
         # the callback client's owning event loop.
         self._callback_owners: set[_CallbackTaskOwner] = set()
+        self._retained_replays: dict[str, tuple[bytes, datetime, asyncio.Task]] = {}
         self._closed = False
         self._shutdown_drained: bool | None = None
         self._shutdown_cleanup_complete: bool | None = None
@@ -265,6 +266,12 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
                 cleanup_ok = False
             else:
                 cleanup_ok = True
+        replay_tasks = {entry[2] for entry in self._retained_replays.values() if not entry[2].done()}
+        if replay_tasks:
+            remaining = max(0.0, (deadline or time.monotonic()) - time.monotonic())
+            _, replay_pending = await asyncio.wait(replay_tasks, timeout=remaining)
+            if replay_pending:
+                cleanup_ok = False
         self._shutdown_cleanup_complete = cleanup_ok
         self._shutdown_drained = not not_done and not deadline_elapsed and cleanup_ok
         if not self._shutdown_drained:
@@ -763,6 +770,7 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
             settings,
             producer_registrar=self,
             runtime_lifecycle=self,
+            retained_replay=self._register_retained_replay,
             attempt_cache_clock=self._cache_clock,
         )
         admission_executor = app.state.admission_executor
@@ -776,6 +784,41 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
 
             admission_executor.shutdown = shutdown_with_shared_deadline
         return app
+
+    def _register_retained_replay(self, dispatch: DispatchRequest, receipt: Receipt) -> bool:
+        """On an authenticated retained duplicate, register one bounded replay owner."""
+        loop = asyncio.get_running_loop()
+        if loop is not self._loop or self._closed or self._callback_closing or not isinstance(receipt, Receipt):
+            return False
+        deadline = datetime.fromisoformat(dispatch.hard_deadline_at.replace('Z', '+00:00'))
+        if self._clock() >= deadline:
+            return False
+        key = str(receipt.result_id)
+        current = self._retained_replays.get(key)
+        if current is not None and current[2].done():
+            self._retained_replays.pop(key, None)
+            current = None
+        if current is not None:
+            return current[0] == receipt.raw_envelope and current[1] == deadline
+        if len(self._retained_replays) >= self._max_in_flight:
+            return False
+        frozen = FrozenCallbackReceipt(result_id=key, raw_envelope=receipt.raw_envelope)
+        task = loop.create_task(self._callback_client.deliver_retained_replay(frozen, hard_deadline_at=deadline))
+        self._retained_replays[key] = (receipt.raw_envelope, deadline, task)
+
+        def finished(done: asyncio.Task) -> None:
+            current = self._retained_replays.get(key)
+            if current is not None and current[2] is done:
+                self._retained_replays.pop(key, None)
+            try:
+                done.result()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.warning('stage_a_retained_callback_replay_failed')
+
+        task.add_done_callback(finished)
+        return True
 
     @property
     def callback_results(self) -> dict[str, CallbackAccepted | Exception]:
