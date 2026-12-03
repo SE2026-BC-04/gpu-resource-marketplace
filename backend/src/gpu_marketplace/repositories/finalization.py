@@ -32,13 +32,13 @@ from typing import Any, NoReturn
 
 from sqlalchemy import text
 
+from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
+from gpu_marketplace.jobs.reputation_policy import FinalizationDecision, classify_verified_values
 from gpu_marketplace.repositories.finalization_contract import (
     DEFINITIVE_REJECTION_CODES,
     AlreadyDecidedNoop,
     AlreadyTerminalNoop,
     CommitOutcomeUnknown,
-    FinalizationDecision,
-    FinalizationPolicy,
     FinalizeExpectation,
     FinalizeOutcome,
     Finalized,
@@ -189,26 +189,22 @@ class _Batch:
 
 
 class FinalizationRepository:
-    """Manager-role adapter. The limits and the scoring policy are required; none has a default.
+    """Manager-role adapter. Parser limits are required and have no production defaults.
 
-    ``max_bytes`` / ``max_depth`` must be the values ingress admits with (GA-10). ``policy`` is TV5's pure typed
-    function (GA-7); it is called with the signed claim only: re-derived from the locked bytes when scoring, read
-    from the immutable signed result when checking a terminal Job.
+    ``max_bytes`` / ``max_depth`` must be the values ingress admits with (GA-10). The canonical TV5 value-based
+    policy is called only with claims re-derived from locked bytes or an immutable signed result (GA-7).
     """
 
-    def __init__(
-        self, unit: PostgresUnitOfWork, *, max_bytes: int, max_depth: int, policy: FinalizationPolicy
-    ) -> None:
+    def __init__(self, unit: PostgresUnitOfWork, *, max_bytes: int, max_depth: int) -> None:
         for value in (max_bytes, max_depth):
             if type(value) is not int or value < 1:
                 raise ValueError("limits must be positive integers")
-        if not callable(policy):
-            raise TypeError("policy must be callable")
         self._unit = unit
         self._limits = {"max_bytes": max_bytes, "max_depth": max_depth}
-        self._policy = policy
 
-    def finalize_one(self, job_id: uuid.UUID, verified: VerifiedV1Receipt) -> FinalizeOutcome:
+    def finalize_one(
+        self, job_id: uuid.UUID, verified: VerifiedV1Receipt, *, report: UowCleanupReportSink | None = None
+    ) -> FinalizeOutcome:
         """Run one ``TX-FINALIZE``. Never retried here.
 
         Raises :class:`CommitOutcomeUnknown` after the Session is closed, :class:`SettlementInvariantBroken`
@@ -217,7 +213,7 @@ class FinalizationRepository:
         """
         if type(verified) is not VerifiedV1Receipt:
             raise TypeError("verified must be a VerifiedV1Receipt issued by the verifier")
-        result = self._unit.write(lambda tx: self._finalize(tx, job_id, verified))
+        result = self._unit.write(lambda tx: self._finalize(tx, job_id, verified), report=report)
         if isinstance(result, Abandoned):
             return result.value
         if isinstance(result, CommitRolledBack):
@@ -226,7 +222,9 @@ class FinalizationRepository:
             raise _unknown(result.intended, result) from None
         return Finalized(job_id, result.cleanup)
 
-    def settle_terminal_pending(self, job_id: uuid.UUID, *, limit: int) -> HousekeepingOutcome:
+    def settle_terminal_pending(
+        self, job_id: uuid.UUID, *, limit: int, report: UowCleanupReportSink | None = None
+    ) -> HousekeepingOutcome:
         """Settle at most ``limit`` pending rows of a terminal Job, oldest first (``IF-7``). No business effect.
 
         Rows of a Job with a verified result become ``NOT_SELECTED``, others ``ALREADY_TERMINAL``; settled rows
@@ -234,7 +232,7 @@ class FinalizationRepository:
         """
         if type(limit) is not int or limit < 1:
             raise ValueError("limit must be a positive integer")
-        result = self._unit.write(lambda tx: self._settle_terminal(tx, job_id, limit))
+        result = self._unit.write(lambda tx: self._settle_terminal(tx, job_id, limit), report=report)
         if isinstance(result, Abandoned):
             return result.value
         if isinstance(result, CommitRolledBack):
@@ -411,9 +409,9 @@ class FinalizationRepository:
         return _Batch(HousekeepingExpectation(job_id, tuple(ids), code), len(rows) > limit)
 
     def _decide(self, outcome: str, failure_reason: str | None) -> FinalizationDecision:
-        decision = self._policy(outcome, failure_reason)
+        decision = classify_verified_values(outcome, failure_reason)
         if type(decision) is not FinalizationDecision:
-            raise TypeError("policy must return a FinalizationDecision")
+            raise TypeError("canonical classifier must return a FinalizationDecision")
         return decision
 
     def _terminal_graph_is_consistent(self, job: Any, allocation: Any, graph: Any) -> bool:
