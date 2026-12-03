@@ -157,6 +157,10 @@ Windows host; own disposable PostgreSQL 16.15 cluster on loopback port 55446 (ti
 | `DN` and `N` with `PGTZ=UTC` | `ebfa9a3` | 52 passed |
 | `pytest backend/tests tests` | `ebfa9a3` | 3909 passed, 13 xfailed, **18 failed** (same failure list as at `74fab96`) |
 | Closure tests before the change | `75adb9a` + #128 `34af4ee` | `D`: 34 failed, 78 passed (RED) |
+| The four P2B-13 test files with report forwarding | `6c76451` (main `6077fba`, #128 `276a2fd`) | 242 passed, none skipped |
+| `DN` and `N` with `PGTZ=UTC` | `6c76451` | 54 passed |
+| `pytest backend/tests tests` | `6c76451` | 4019 passed, 13 xfailed, **18 failed** (same failure list as before) |
+| Report forwarding tests before the change | `main` merge `95f5e61` | `D` and `F`: 21 failed, 167 passed (RED) |
 | CI of this slice | | not run when this note was written; see the pull request checks |
 
 The 18 failures are 16 in `test_cd_delivery.py` and `test_cd_final_remediation.py` (Windows host, for example `os.fchmod` is missing) and 2 browser end-to-end tests (frontend dependencies not installed in these trees). They are not reported as passed.
