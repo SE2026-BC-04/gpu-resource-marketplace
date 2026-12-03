@@ -116,7 +116,8 @@ Drift of the retained bytes or hash between the two statements is covered only w
 
 | Item | Detail |
 |---|---|
-| Non-winner housekeeping is not implemented | `B-IF-05` names the call but gives no signature or outcome, and nothing says when the code is `NOT_SELECTED` and when `ALREADY_TERMINAL`. A written code cannot be changed. `B-IF-07A` also names no read that finds a terminal Job whose `PENDING` rows were left behind by a crash |
+| Non-winner housekeeping is not implemented | IF-7 of `DEC-P2B-GATE-A-SCOPED-01` (#128 comment 7356684808) gives the separate post-terminal call to P2B-14: `NOT_SELECTED` for a non-winner of an accepted result, `ALREADY_TERMINAL` for an otherwise terminal Job, with discovery to be coordinated in P2B-13. Still open: the call's signature and outcomes, its code authorization, and the read that finds a terminal Job whose `PENDING` rows were left behind by a crash (`B-IF-07A` names none) |
+| Shared discovery types | IF-2 of the same decision asks for one neutral typed contract module for finalization, deadline and discovery, owned by TV2, with a canonical `PendingCursor(received_at, inbox_id)` and no second copies. It is not on `main`; this slice defines `CandidateLocator`, `DueJob` and its batches locally and takes the cursor as a `(received_at, inbox_id)` tuple. **Known incompatibility:** #128 (`34af4ee`) defines that module as `finalization_contract.py` with `PendingCursor` as a `NamedTuple`, and `_page_parameters` here accepts only an exact `tuple` (`type(after) is not tuple`), so passing a `PendingCursor` raises `TypeError`. Follow-up for whichever of P2B-13 and P2B-14 lands second: move to the shared types, take `PendingCursor` in the discovery reads and cover it with a test |
 | `reject_candidate` is not in this slice | #66 places locked rejection work under P2B-14 |
 | `P2B-DRT-40` versus the R2 matrix | The matrix expects `42501` for the discovery reads as `gpm_api_app`. The due-Job statement uses only `jobs` and `execution_attempts` columns the API also holds, so only the port's identity check refuses it. Either the test wording or the matrix has to change; neither is changed here |
 | `scanned_through` is under-specified | `B-IF-05` does not define it for an empty or final page. Implemented: key of the last returned candidate, `None` when empty (a caller that resumes from `None` only rescans) |
@@ -134,13 +135,14 @@ Windows host; own disposable PostgreSQL 16.15 cluster on loopback port 55446 (ti
 
 | Check | Tree | Result |
 |---|---|---|
-| The four P2B-13 test files (`D` 73, `DN` 25, `F` 55, `N` 19) | merged | 172 passed, none skipped |
-| `pytest backend/tests tests` | merged | 3759 passed, 5 xfailed, **18 failed** |
+| The four P2B-13 test files (`D` 73, `DN` 25, `F` 55, `N` 19) | merged, rerun on branch merge `74fab96` | 172 passed, none skipped |
+| `DN` and `N` with `PGTZ=UTC` | `74fab96` | 44 passed |
+| `pytest backend/tests tests` | merged, rerun on `74fab96` | 3759 passed, 5 xfailed, **18 failed** (same failure list in both runs) |
 | The four files holding those failures | `main` `c619114` export | the same 18 failed, 85 passed |
 | `D` and `DN` before the module existed | before the landing | collection error `ModuleNotFoundError` (RED) |
 | `DN` and `N` with `PGTZ=UTC` | `main` `7abbfe3` + #112 overlay, before the landing | 44 passed |
 | 12 mutations of the discovery statements and page logic | same overlay | all killed. The inclusive-cursor mutation first hung an unbounded test loop; the run was stopped, the loop bounded and the mutation rerun |
-| CI of this slice | | `NOT_RUN` (nothing pushed) |
+| CI of this slice | | not run when this note was written; see the pull request checks |
 
 The 18 failures are 16 in `test_cd_delivery.py` and `test_cd_final_remediation.py` (Windows host, for example `os.fchmod` is missing) and 2 browser end-to-end tests (frontend dependencies not installed in these trees). They are not reported as passed.
 
