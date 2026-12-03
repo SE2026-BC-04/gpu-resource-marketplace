@@ -10,6 +10,7 @@ Nothing here selects the Gate B restart rule: no test re-drives after ``NotSettl
 
 from __future__ import annotations
 
+import hashlib
 import secrets
 import threading
 import uuid
@@ -19,6 +20,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
+from gpu_marketplace.common.uow_cleanup import CleanupDisposition, UowCleanupReport
 from gpu_marketplace.repositories.deadline_fallback import (
     AlreadyTerminalNoop,
     CommitOutcomeUnknown,
@@ -537,6 +539,94 @@ def test_a_contradictory_terminal_graph_is_never_a_silent_no_op(
 
     assert (caught.value.job_id, caught.value.reason) == (due.job_id, "TERMINAL_GRAPH_INVALID")
     assert _snapshot(owner) == before
+
+
+@pytest.mark.parametrize("case", ["attempt", "released-allocation"])
+def test_a_cancelled_job_that_holds_an_execution_graph_fails_closed(
+    owner: Engine, manager: sessionmaker[Session], case: str
+) -> None:
+    """``DEC-P2B-BATCH-CLOSEOUT-02`` C2: ``CANCELLED`` only follows ``QUEUED``."""
+    with owner.begin() as connection:
+        seed = seed_phase1(connection, status="QUEUED")
+        if case == "attempt":
+            insert_attempt(connection, seed.job_id)
+        else:
+            insert_allocation(connection, seed.job_id, seed.listing_id)
+            connection.execute(
+                text("UPDATE allocations SET state = 'RELEASED', released_at = clock_timestamp() WHERE job_id = :id"),
+                {"id": seed.job_id},
+            )
+        connection.execute(
+            text("UPDATE jobs SET status = 'CANCELLED', terminal_at = clock_timestamp() WHERE id = :id"),
+            {"id": seed.job_id},
+        )
+    before = _snapshot(owner)
+
+    with pytest.raises(SettlementInvariantBroken) as caught:
+        _port(manager).deadline_fallback(uuid.UUID(seed.job_id))
+
+    assert caught.value.reason == "TERMINAL_GRAPH_INVALID"
+    assert _snapshot(owner) == before
+
+
+def test_an_accepted_row_that_is_not_the_signed_bytes_is_never_a_finalized_graph(
+    owner: Engine, manager: sessionmaker[Session]
+) -> None:
+    due = _due(owner)
+    with owner.begin() as connection:
+        raw = b'{"other":"bytes"}'
+        _, result = _receipt(
+            connection, due, received=_on_time(due), state="ACCEPTED", raw=raw, sha=hashlib.sha256(raw).digest()
+        )
+        insert_signed(connection, due.seed, str(due.attempt_id), result=str(result), raw=ENVELOPE)
+        insert_contribution(connection, due.seed)
+        connection.execute(
+            text("UPDATE jobs SET status = 'COMPLETED', terminal_at = clock_timestamp() WHERE id = :id"),
+            {"id": due.job_id},
+        )
+        connection.execute(
+            text("UPDATE allocations SET state = 'RELEASED', released_at = clock_timestamp() WHERE job_id = :id"),
+            {"id": due.job_id},
+        )
+    port = _port(manager)
+
+    assert port.reconcile_settlement(FallbackExpectation(due.job_id, due.attempt_id)) == SettlementUnknown(
+        GraphClass.INVALID
+    )
+    with pytest.raises(SettlementInvariantBroken) as caught:
+        port.deadline_fallback(due.job_id)
+    assert caught.value.reason == "TERMINAL_GRAPH_INVALID"
+
+
+@pytest.mark.parametrize("case", ["settled", "not-due", "invariant"])
+def test_each_operation_publishes_its_one_cleanup_report(
+    owner: Engine, manager: sessionmaker[Session], case: str
+) -> None:
+    """``DEC-P2A-DB-OWNERSHIP-01``: the owner's one-shot sink is forwarded to the unit of work."""
+    due = _due(owner, deadline_in=timedelta(hours=1) if case == "not-due" else timedelta(seconds=-5),
+               allocated=0 if case == "invariant" else 2)
+    reports: list[UowCleanupReport] = []
+    port = _port(manager)
+
+    if case == "invariant":
+        with pytest.raises(SettlementInvariantBroken):
+            port.deadline_fallback(due.job_id, report=reports.append)
+    else:
+        port.deadline_fallback(due.job_id, report=reports.append)
+
+    assert [report.disposition for report in reports] == [CleanupDisposition.CLEAN]
+    port.reconcile_settlement(FallbackExpectation(due.job_id, due.attempt_id), report=reports.append)
+    assert [report.disposition for report in reports] == [CleanupDisposition.CLEAN] * 2
+
+
+def test_an_unknown_commit_still_publishes_its_report(owner: Engine, manager: sessionmaker[Session]) -> None:
+    due = _due(owner)
+    reports: list[UowCleanupReport] = []
+
+    with pytest.raises(CommitOutcomeUnknown):
+        _port(_losing_the_ack(manager, durable=True)).deadline_fallback(due.job_id, report=reports.append)
+
+    assert len(reports) == 1
 
 
 def test_a_cancelled_job_that_never_ran_is_a_no_op(owner: Engine, manager: sessionmaker[Session]) -> None:
