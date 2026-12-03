@@ -1,0 +1,104 @@
+# PERF-736-V1 verification tools
+
+This directory contains a deterministic k6 workload, fixture-plan and authenticated-account manifest generators, telemetry collector/validator, a native PostgreSQL read-only correctness oracle, and a runner for the repository's existing Phase 2 acceptance tests. It does not alter services, database migrations, runtime composition, or acceptance thresholds.
+
+## Approved campaign
+
+`profile.mjs` fixes the accepted ADR-007 profile: 736 VUs (552 Client, 147 Worker, 37 Admin), a 120-second ramp, 600-second plateau, 5-second post-action think time, seed `20261017`, three repetitions for each of SCA-1X and SCA-5X. The campaign planner emits six runs and pins k6 2.4.0 by image digest. Read/submit p95 and unexpected 5xx thresholds are copied from the approved design. A local tool check is not performance acceptance.
+
+## Deterministic fixture and account files
+
+Generate a source-pinned logical fixture plan with:
+
+```powershell
+node benchmarks/perf736/generate-fixture.mjs `
+  --dataset=SCA-1X `
+  --source-revision=<full-40-character-SHA> `
+  --fixture-epoch-utc=<fixed-UTC-ISO-timestamp> `
+  --output=<new-fixture-plan.json>
+```
+
+The plan has deterministic test identities and IDs, role-correct job/listing references, fixed counts, supported submit dimensions, and an SCA-1X prefix preserved in SCA-5X. It is a seed input artifact, not a database mutator. Load it only through the integrated candidate's approved disposable-database fixture provisioning path. Native account provisioning/login is an external prerequisite; then bind only test actor tokens:
+
+```powershell
+node benchmarks/perf736/bind-accounts.mjs `
+  --plan=<fixture-plan.json> `
+  --actors=<private-native-actor-token-inventory.json> `
+  --fixture-sha256=<normalized-database-snapshot-SHA256> `
+  --output=<new-private-accounts.json>
+```
+
+The token inventory schema is `perf736.actor-tokens.v1`, contains `source_revision` and `accounts.CLIENT|WORKER|ADMIN` entries with `profile_id` and `access_token`; each Admin also supplies `review_targets` for existing seeded `{kind: "dispute", job_id}` and/or `{kind: "reputation", worker_id}` reads. The inventory must come from disposable test identities and existing fixture graph. Files are created exclusively with owner-only permissions. Never use production credentials or commit generated manifests.
+
+## Campaign and one run
+
+Create a six-run plan from the exact source and Agent A's matching `BENCHMARK_CANDIDATE` manifest:
+
+```powershell
+node benchmarks/perf736/plan-campaign.mjs `
+  --candidate=<runtime-candidate.json> `
+  --fixture-epoch-utc=<same-fixed-UTC-ISO-timestamp> `
+  --output=<new-campaign-plan.json>
+```
+
+For each planned run, provide an exact source-matched account file, candidate manifest, telemetry contract, host/config manifest, and disposable SUT URL. The host manifest must record separate ADR-007 load/SUT hosts, actual machine/process/resource configuration and images, and the pinned k6 image. Run one repetition at a time:
+
+```powershell
+$env:PERF736_BASE_URL = "<disposable-SUT-base-url>"
+$env:PERF736_FIXTURE_EPOCH_UTC = "<same-fixed-UTC-ISO-timestamp>"
+$env:PERF736_HOST_MANIFEST = "<host-manifest.json>"
+node benchmarks/perf736/run-k6.mjs `
+  --dataset=SCA-1X --repetition=1 `
+  --accounts=<private-accounts.json> `
+  --candidate=<runtime-candidate.json> `
+  --telemetry-contract=<telemetry-contract.json> `
+  --evidence-dir=<new-evidence-directory>
+```
+
+Repeat exactly for the three repetitions at both dataset sizes. The command refuses missing/mismatched revisions, fixture epoch/hash, candidate profile, host separation, or image pinning. It writes raw k6 JSON and per-run summary; no smoke profile substitutes for ADR-007 acceptance.
+
+## Telemetry and correctness evidence
+
+The telemetry contract (`perf736.telemetry-contract.v1`) pins the source revision and supplies the exact Prometheus range query for load-host and SUT CPU/RSS, PostgreSQL pool wait/checked-out connections, Manager queue depth/oldest due age, and deadline progress. Query strings and credentials are supplied by the disposable integrated environment, not guessed by this tool. Collection requires one-second samples covering the requested plateau window and writes JSONL evidence. `PERF736_PROMETHEUS_BEARER` is read from the protected environment and never printed.
+
+Score one completed run against the accepted nearest-rank latency/sample/error targets and generator headroom limits with `node benchmarks/perf736/analyze-run.mjs --k6-raw=<k6-raw.json> --telemetry=<telemetry.jsonl> --plateau-start-ms=<epoch-ms> --plateau-end-ms=<epoch-ms> --output=<new-report.json>`. The analyzer fails closed for missing samples, dropped actions, insufficient counts, exceeded p95/error limits, or load-generator CPU/RAM over ADR-007 limits. Keep all per-run decisions separate; campaign comparisons do not average runs into a pass.
+
+Run the existing native PostgreSQL snapshot helper as a read-only observer, with a disposable read-only observer URL supplied out-of-band:
+
+```powershell
+$env:PERF736_ORACLE_DATABASE_URL = "<disposable-read-only-postgres-url>"
+uv run --project backend --locked --group dev python tests/perf736_oracle.py `
+  --source-revision=<exact-SUT-source-SHA> `
+  --expected-alembic-revision=<explicit-approved-revision> `
+  --fixture-sha256=<normalized-fixture-SHA256> `
+  --output=<new-oracle-report.json>
+```
+
+It uses `phase2a_acceptance_support.capture_committed_snapshot` (a fresh repeatable-read, read-only transaction), requires exactly one matching Alembic revision, and counts capacity/accounting mismatch, duplicate allocations, release/status mismatch, reputation settlement/aggregate mismatch, and inconsistent terminal graphs. Any nonzero counter is a correctness failure. It does not repair state or infer a successful outcome.
+
+## Existing acceptance suites
+
+Print a plan for the existing component suites, TV1-T01..T16, Gate A/B, D-19, native PostgreSQL and fault/shutdown/recovery groups:
+
+```powershell
+node benchmarks/perf736/acceptance-runner.mjs
+node benchmarks/perf736/acceptance-runner.mjs TV1-T04,TV1-T09,TV1-T10,TV1-T14
+```
+
+Run selected existing tests only when their dependencies are ready:
+
+```powershell
+node benchmarks/perf736/acceptance-runner.mjs TV1-T04,TV1-T09 --run
+```
+
+Missing suite files, unapproved Gate A/B selection, or absent exact integrated candidate fail closed. `READY_COMPONENT` describes existing tests that can be invoked; it is not an integrated acceptance PASS. Full runtime execution remains B9 and is deferred until TV1 declares the exact integrated candidate ready.
+
+## Local verification boundary
+
+The tooling tests use Node's built-in test runner:
+
+```powershell
+node --test benchmarks/perf736/tests/tooling.test.mjs
+```
+
+The backend bridge `backend/tests/test_perf736_tooling.py` includes those checks in normal pytest/CI. Native PostgreSQL oracle execution, actual fixture materialization/authentication, runtime telemetry, smoke load, full E2E, and all six 736-VU runs require an integrated disposable environment and are not implied by local tooling tests.
