@@ -8,6 +8,7 @@
 - `DEC-P2B-PARALLEL-DELIVERY-01` (PR #113 comment 7354827429): fallback and settlement reconciliation "on accepted isolated paths"; Gate B-dependent restart, recovery and fresh-write behaviour stays blocked.
 - `DEC-P2B-GATE-A-SCOPED-01` (PR #128 comment 7356684808): IF-2 shared contract module, IF-5, IF-6, IF-7.
 - `DEC-P2E-VERDICT-POLICY-03` section 3 (PR #73 comment 7365144133): `deadline_fallback` outcome names and eligibility rules.
+- `DEC-P2B-GATE-B-DIRECTION-01` (PR #137 comment 7367756959): answers GB-1..GB-5 and IF-1..IF-6 as reviewed at `6593cba0b6a66e39feddac3701002fa3a67a0f88`; authorizes isolated interface and test corrections, `EXPLAIN` and native tests, and recovery design only.
 - Branch `feat/tv2-p2b-15-deadline-fallback`, stacked on PR #128 head `34af4ee99928361dd28511632a7b52a9e5eb0c53`, which contains `main` `c6191147602eeb6dbfb1a6b5f32499f7196c0fc7` (#112, #113, #121). `unit_of_work.py` is unchanged from that `main` (blob `07dc45416baa450cac9f7c81ec6aa42359fc959c`).
 - Change class: L2 proposed (concurrency, capacity release, Job terminal state).
 - Contract read: `P2B_UOW_INTERFACES.md` common contract, `B-IF-05`, `B-IF-07`, `B-IF-07A` section 4. These sections are still `PENDING_ACK` / `PROPOSED_FOR_ACK` in the checked-in text; this slice relies on the TV1 batch decision above, which is not a signature of TV3 or TV5.
@@ -21,7 +22,7 @@
 | `backend/tests/test_deadline_fallback_postgres.py` | native `gpm_manager_app` proofs at R2 |
 | this note | |
 
-Shared types (expectations, `PendingCursor`, `AlreadyTerminalNoop`, `CommitOutcomeUnknown`, `SettlementInvariantBroken`, definitive codes) are imported from P2B-14's `repositories/finalization_contract.py`; no second copy, and that file is not edited. Outcomes only this port produces stay in `deadline_fallback.py`.
+Every externally consumed type (expectations, `PendingCursor`, faults, deadline outcomes, `GraphClass` and the reconciliation answers) lives in `repositories/finalization_contract.py` (`IF-1`), a file introduced by #128 that this branch extends additively. `ExpectedRow`, the snapshot types and the classifiers stay in `deadline_fallback.py`.
 
 No change to `unit_of_work.py`, migrations, grants, schema, another task's files, runtime composition or configuration. No numeric default: both timeouts are required arguments.
 
@@ -50,7 +51,9 @@ No signed result, contribution, aggregate, audit, Inbox or Outbox write exists i
 
 Read-only unit of work, one `SELECT` for the whole graph, therefore one snapshot. The unit of work only runs `READ COMMITTED`, so the single-statement option of `B-IF-07A` section 4 is used, not the `REPEATABLE READ` one. `FINALIZE`, `REJECT` and `FALLBACK` follow the decision table; unlisted combinations are `SettlementUnknown`; an unknown Job is `SettlementUnknown`; a read fault raises. `reconcile_settlement` never reads stored bytes or `simulation_references`.
 
-`NotSettled` is only a classification. **No caller may re-drive on it until Gate B is closed.**
+`NotSettled` is only a classification. It does not prove that the lost COMMIT rolled back. **No caller may re-drive on it until Gate B is accepted, and no production caller may invoke `deadline_fallback` before then (`GB-4`).**
+
+`ContinueCandidateScan` is a hint: the consumer rescans the Job from `None` (`IF-2`).
 
 ## 4. Actual verification
 
@@ -66,6 +69,9 @@ Local, Windows host, own disposable PostgreSQL 16.15 container `gpm-pg-test-p2b1
 | RED on the current base: shared types and terminal graph cases | `FAIL` as expected: 9 identity cases and 4 contradictory terminal graphs; the added `CANCELLED` case also failed on a bad seed, then fixed |
 | GREEN on the current base: both new files and `test_finalization_repository*.py` | `PASS`: 234 passed, 8 xfailed (the xfails are P2B-14's) |
 | Current base: `pytest backend/tests tests` | `FAIL`: 3821 passed, 13 xfailed, 18 failed |
+| After `DEC-P2B-GATE-B-DIRECTION-01`: RED, 11 type-location cases | `FAIL` as expected; the 2 unbound-row cases (`IF-4`) passed at once, they pin existing behaviour |
+| After that decision: both new files and `test_finalization_repository*.py` | `PASS`: 250 passed, 8 xfailed |
+| After that decision: full local suite | `NOT_RUN`; the PR's CI covers the backend suite |
 | `git diff --check` | clean |
 
 The 18 failures are outside this slice: 13 in `test_cd_delivery.py` and 3 in `test_cd_final_remediation.py` (Windows host), plus `test_auth_session_browser_e2e.py` and `test_phase1_runtime_http_postgres_e2e.py` (this worktree has no `frontend/node_modules`). The P2B-13 session reports the same 18 on a pristine export of `main` `c619114`; that export was not rerun here.
@@ -78,7 +84,7 @@ The 18 failures are outside this slice: 13 in `test_cd_delivery.py` and 3 in `te
 |---|---|---|
 | `P2B-DRT-21` | on-time `PENDING` blocks; a receipt committed under the Job lock is seen; after only definitive rejections one `SYSTEM_FAULT`, one release, no signed result, contribution or aggregate | `PASS` for the fallback port; ingress and finalization are owner-role stand-ins |
 | `P2B-DRT-50` | full decision table (database-free), native samples of each answer, single-statement snapshot against an uncommitted settlement | `PASS` for those parts; the "independent statements can build a partial graph" negative demonstration and late-outcome cases are `NOT_RUN` |
-| `P2B-DRT-55` | bound `PENDING` and verifier-`REJECTED` rows with a NULL `result_id` block fallback and reconcile to `SettlementUnknown` | `PASS` for those; unbound rows `NOT_RUN` (question IF-4); `finalize_one` / `reject_candidate` parts belong to P2B-14 |
+| `P2B-DRT-55` | bound `PENDING` and verifier-`REJECTED` rows with a NULL `result_id` block fallback and reconcile to `SettlementUnknown` | `PASS` for those; unbound `ACCEPTED` and verifier-`REJECTED` rows are proved not to block the claimed Job (`IF-4`, see the erratum in section 7); the global alert is `NOT_RUN`; `finalize_one` / `reject_candidate` parts belong to P2B-14 |
 | `P2B-DRT-19`, `-22` fallback side | no contribution or aggregate on `SYSTEM_FAULT` | `PASS` for the fallback side only |
 | `P2B-DRT-37`, `-39..49`, `-51..54`, `-57` | restart rescan, discovery, cycle liveness, fence, restart | `NOT_RUN` / `BLOCKED` |
 
@@ -86,7 +92,7 @@ The 18 failures are outside this slice: 13 in `test_cd_delivery.py` and 3 in `te
 
 | Item | Blocked by |
 |---|---|
-| any re-drive after `NotSettled`; identity fence; unresolved-settlement set; recovery ledger; what a restarted Manager may write (`P2B-DRT-54`, `-57` (1)-(4)) | Gate B |
+| any re-drive after `NotSettled`; identity fence; unresolved-settlement set; recovery ledger; what a restarted Manager may write (`P2B-DRT-54`, `-57` (1)-(4)) | Gate B: ledger design not yet written or accepted |
 | runtime wiring, Manager cycle, activation of the fallback loop | Gate B, TV1 orchestration, activation gates |
 | `list_due_running_jobs` and candidate discovery | P2B-13 |
 | real ingress and finalization races | P2B-12, P2B-14 (Gate A) |
@@ -94,28 +100,31 @@ The 18 failures are outside this slice: 13 in `test_cd_delivery.py` and 3 in `te
 | authoritative per-operation cleanup evidence (the `cleanup` field here is the legacy #113 carrier, not proof of pool release) | #123 / #121, `DB-R07` |
 | landing | #128 on `main`, exact-head CI, two independent human L2 reviews |
 
-## 6. Gate B questions for TV1
+## 6. Gate B direction (`DEC-P2B-GATE-B-DIRECTION-01`)
 
-- **GB-1.** Which restart rule: (a) rebuild unresolved fences from a durable alert or recovery ledger, or (b) fail-closed reclassification from a coherent snapshot before any fresh write? Option (a) needs a durable location that R1/R2 do not provide, so a separate L2 schema or grant decision.
-- **GB-2.** Under (b), an identity whose COMMIT was lost and never classified before a kill looks exactly like `G-RUNNING` after restart. Is "`G-RUNNING`, then the locked port rechecks and writes at most once" an acceptable classification, or must such an identity stay blocked? The snapshot alone cannot tell the two apart.
-- **GB-3.** Concrete case: the expected row is definitively `REJECTED` while the lost call was `FINALIZE`, graph `G-RUNNING`. `reconcile_settlement` answers `SettlementUnknown` and the process-local fence holds the Job. After a restart the fence is gone, the graph is valid and no on-time `PENDING` row remains, so `deadline_fallback` would write `SYSTEM_FAULT`. Is that acceptable, and if not, what durable fact must stop it?
-- **GB-4.** May the Manager be wired to call `deadline_fallback` at all before Gate B closes, or is every call from a restarted process a fresh write covered by the gate?
-- **GB-5.** Who may lift a `SettlementUnknown` fence, with which audit trail, and what bounds the re-drive budget after `NotSettled`?
+| Question | Decision | Effect on this slice |
+|---|---|---|
+| `GB-1` restart rule | durable intent/fence ledger; identity persisted before mutation; unresolved fence survives restart; coherent graph reconciled before any re-drive | none built; needs a separate L2 design, reviewed before any migration or code |
+| `GB-2` `G-RUNNING` after restart | never proves that an unknown COMMIT rolled back | `NotSettled` stays non-authorizing |
+| `GB-3` rejected candidate of a lost `FINALIZE`, `G-RUNNING` | stays `SettlementUnknown`; the durable fence blocks fallback and re-drive | the answer is already `SettlementUnknown` (decision table test); the durable fence does not exist yet |
+| `GB-4` production calls | none before Gate B acceptance; isolated test path allowed | adapter stays unwired |
+| `GB-5` lifting a fence | only an explicitly authorized recovery owner, with exact-identity evidence and durable audit; no automatic clearing; re-drive budget `PENDING_PARAMS` | none built |
 
-## 7. Interface questions for TV1
+Still to design separately: ledger schema and ACL, intent atomicity, crash windows, lock order, retention, ownership, fail-closed startup and tests.
 
-Answered by `DEC-P2B-GATE-A-SCOPED-01`: one shared contract module (applied by import); post-terminal housekeeping belongs to P2B-14.
+## 7. Interface decisions
 
-- **IF-1.** The deadline outcomes (`SystemFaultFinalized`, `ContinueCandidateScan`, `NotYetDue`, `FallbackRolledBack`) and the reconciliation answers stay in `deadline_fallback.py`, because the shared module sits in P2B-14's file. Should they move there, and in which PR?
-- **IF-2.** Conflict with P2B-13 (local head `74fab96`): `_page_parameters` accepts only `type(after) is tuple`, so passing the canonical `PendingCursor` to `iter_eligible_inbox` raises `TypeError: a cursor must be a (datetime, uuid.UUID) pair` (reproduced). Also, that read returns rows strictly after its cursor, so a consumer of `ContinueCandidateScan` must not pass `first_pending_cursor` as the starting cursor, or it skips that very row. It should scan from `None`.
-- **IF-3.** The `B-IF-07` signature has no outcome for an unknown or `QUEUED` Job. This port raises `SettlementInvariantBroken` for both, and returns `FallbackRolledBack` for a definite COMMIT rollback. Confirm, together with the added `had_rejected_receipt` field.
-- **IF-4.** `P2B-DRT-55` expects unbound `ACCEPTED` or verifier-`REJECTED` rows to block "that Job". An unbound row can only be attributed through the untrusted `claimed_job_id`. This adapter attributes by `bound_job_id` only, so such a row does not block fallback. Which is wanted? (A DDL CHECK would be a separate R1 decision.)
-- **IF-5.** Fallback leaves the Job's Outbox row as it is. A `PENDING` or `CLAIMED` row of a terminal Job can still be claimed and dispatched by the normal Outbox ports. Is that intended (P2B-11)?
-- **IF-6.** No audit event is written (`D-04` is on hold).
+- **IF-1.** Externally consumed deadline and reconciliation types moved to `finalization_contract.py`. Applied.
+- **IF-2.** `ContinueCandidateScan` is a hint; rescan from `None`. Documented on the type. `candidate_discovery._page_parameters` of P2B-13 (`74fab96` when checked) still accepts only an exact `tuple`, so a canonical `PendingCursor` passed to it raises `TypeError`; that file is P2B-13's.
+- **IF-3.** Invariant faults for a missing or `QUEUED` Job, `FallbackRolledBack` and `had_rejected_receipt` accepted; the flag is diagnostic, not authorization.
+- **IF-4.** Rows are attributed by the trusted `bound_job_id` only. **Proposed erratum** to `P2B_UOW_INTERFACES.md` common contract item 9 and `P2B-DRT-55` (those files are not edited here): replace "only that Job is blocked" for an unbound `ACCEPTED` or verifier-`REJECTED` row with "no Job is blocked through `claimed_job_id`; the row is a global invariant break that is alerted and quarantined". **Open:** no slice yet owns that global alert and quarantine. A reconciliation that expects such a row answers `SettlementUnknown`.
+- **IF-5.** Fallback leaves the Outbox row unchanged. Suppression of a new dispatch belongs to #126 at claim time and to the TV1 pre-send check; a late acknowledgement is fenced.
+- **IF-6.** No audit event; the `D-04` hold is unchanged.
 
 ## 8. Notes and residual risk
 
-- The snapshot aggregates every Inbox row of one Job by `bound_job_id`. Only `PENDING` rows are indexed (`ix_result_inbox_pending`), so the other states are found by scanning `result_inbox`, inside the Listing and Job locks on the fallback path. This needs `EXPLAIN` under load before runtime; no index is added here.
+- The snapshot aggregates every Inbox row of one Job by `bound_job_id`. Only `PENDING` rows are indexed (`ix_result_inbox_pending`), so the other states are found by scanning `result_inbox`, inside the Listing and Job locks on the fallback path.
+- `EXPLAIN (ANALYZE, BUFFERS)` of the snapshot statement as `gpm_manager_app`, one local sample after `ANALYZE` with 3 rows for the Job and 50000 other settled rows: `Seq Scan on result_inbox` for the per-Job aggregate (50000 rows removed by filter, 910 shared buffers, about 9 ms of a 9.8 ms execution); the first-pending probe used `ix_result_inbox_pending`. The cost grows with the whole table while the Listing and Job locks are held. An index on `bound_job_id` is a schema change that needs its own approval; none is added. This is not a load or performance acceptance result.
 - `clock_sql` is the T-D1 test clock: a trusted SQL fragment that only test composition passes.
 - The `DB-R04` boundary applies: statements are fixed, parameterized data statements with no transaction control.
 
@@ -146,7 +155,7 @@ Answered by `DEC-P2B-GATE-A-SCOPED-01`: one shared contract module (applied by i
 > See section 4 of `docs/development/handoffs/phase2/TV2_P2B15_DEADLINE_FALLBACK.md`. CI: `NOT_RUN` until pushed.
 >
 > ## 5. Blockers and questions for the lead
-> Gate B questions GB-1..GB-5 and interface questions IF-1..IF-6 in that note. IF-2 is a concrete cursor conflict with P2B-13 `74fab96`. Landing also needs #128, then #123 before runtime integration. `NotSettled` permits no re-drive until Gate B is closed.
+> Gate B direction and interface decisions are recorded in sections 6 and 7 of that note. The cursor conflict with P2B-13 `74fab96` remains. Landing also needs #128, then #123 before runtime integration. `NotSettled` permits no re-drive until Gate B is closed.
 >
 > ## 6. Reviewer and merge gate
 > - [ ] Two independent human L2 reviews. No self-approval, no merge.

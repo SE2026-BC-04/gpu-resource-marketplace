@@ -11,12 +11,12 @@ the native ``gpm_manager_app`` login with the R2 grants. Nothing imports this mo
 * A terminal Job is a no-op only when its graph is consistent; a contradictory one is an invariant fault.
 * ``reconcile_settlement(expected)`` is read-only and decides from one statement, so one snapshot.
 
-**Gate B is open.** ``NotSettled`` is a classification, not permission to write: nothing here re-drives,
-keeps an identity fence or a recovery ledger, or decides what a restarted process may write. Those wait
-for TV1's decision.
+**Gate B is not accepted.** ``DEC-P2B-GATE-B-DIRECTION-01`` chooses a durable intent/fence ledger that is
+still to be designed and reviewed. Until then no production caller may invoke the fallback, ``NotSettled``
+permits no write, and nothing here re-drives, keeps a fence or decides what a restarted process may write.
 
-The expectations, ``PendingCursor``, ``AlreadyTerminalNoop`` and the two settlement faults come from
-``finalization_contract`` (``DEC-P2B-GATE-A-SCOPED-01`` IF-2); this module keeps no second copy.
+Every type a consumer sees comes from ``finalization_contract`` (``DEC-P2B-GATE-A-SCOPED-01`` IF-2,
+``DEC-P2B-GATE-B-DIRECTION-01`` IF-1); only the classifiers and their snapshot stay here.
 """
 
 from __future__ import annotations
@@ -34,18 +34,28 @@ from gpu_marketplace.repositories.finalization_contract import (
     DEFINITIVE_REJECTION_CODES,
     AlreadyTerminalNoop,
     CommitOutcomeUnknown,
+    ContinueCandidateScan,
     FallbackExpectation,
+    FallbackOutcome,
+    FallbackRolledBack,
     FinalizeExpectation,
+    GraphClass,
+    NotSettled,
+    NotYetDue,
     PendingCursor,
+    Reconciliation,
     RejectExpectation,
+    Settled,
+    SettledOther,
     SettlementExpectation,
     SettlementInvariantBroken,
+    SettlementUnknown,
+    SystemFaultFinalized,
 )
 from gpu_marketplace.repositories.unit_of_work import (
     MANAGER_IDENTITY,
     Abandon,
     Abandoned,
-    Cleanup,
     CommitRolledBack,
     CommitUnknown,
     PostgresUnitOfWork,
@@ -126,13 +136,6 @@ _RELEASE_ALLOCATION = text(
 )
 
 
-class GraphClass(StrEnum):
-    INVALID = "G-INVALID"
-    FINALIZED = "G-FINALIZED"
-    FALLBACK = "G-FALLBACK"
-    RUNNING = "G-RUNNING"
-
-
 class ExpectedRow(StrEnum):
     WIN = "E-WIN"
     PENDING = "E-PEND"
@@ -193,64 +196,6 @@ _NO_JOB = SettlementSnapshot(
     has_forbidden_row=False,
     first_pending_on_time=None,
     expected_row=None,
-)
-
-
-@dataclass(frozen=True, slots=True)
-class Settled:
-    graph: GraphClass
-
-
-@dataclass(frozen=True, slots=True)
-class SettledOther:
-    graph: GraphClass
-
-
-@dataclass(frozen=True, slots=True)
-class NotSettled:
-    graph: GraphClass
-
-
-@dataclass(frozen=True, slots=True)
-class SettlementUnknown:
-    graph: GraphClass
-
-
-Reconciliation = Settled | SettledOther | NotSettled | SettlementUnknown
-
-
-@dataclass(frozen=True, slots=True)
-class SystemFaultFinalized:
-    job_id: uuid.UUID
-    attempt_id: uuid.UUID
-    terminal_at: datetime
-    # True: on-time receipts existed and were all definitively rejected. False: none was stored.
-    had_rejected_receipt: bool
-    cleanup: Cleanup = Cleanup.CLEAN
-
-
-@dataclass(frozen=True, slots=True)
-class ContinueCandidateScan:
-    job_id: uuid.UUID
-    first_pending_cursor: PendingCursor
-
-
-@dataclass(frozen=True, slots=True)
-class NotYetDue:
-    job_id: uuid.UUID
-    hard_deadline_at: datetime
-
-
-@dataclass(frozen=True, slots=True)
-class FallbackRolledBack:
-    job_id: uuid.UUID
-    attempt_id: uuid.UUID
-    sqlstate: str
-    cleanup: Cleanup = Cleanup.CLEAN
-
-
-FallbackOutcome = (
-    SystemFaultFinalized | ContinueCandidateScan | NotYetDue | AlreadyTerminalNoop | FallbackRolledBack
 )
 
 

@@ -131,6 +131,32 @@ def test_shared_types_are_the_one_copy_of_the_neutral_contract(name: str) -> Non
     assert getattr(deadline_fallback, name) is getattr(finalization_contract, name)
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "ContinueCandidateScan",
+        "FallbackOutcome",
+        "FallbackRolledBack",
+        "GraphClass",
+        "NotSettled",
+        "NotYetDue",
+        "Reconciliation",
+        "Settled",
+        "SettledOther",
+        "SettlementUnknown",
+        "SystemFaultFinalized",
+    ],
+)
+def test_externally_consumed_types_live_in_the_neutral_contract(name: str) -> None:
+    """``DEC-P2B-GATE-B-DIRECTION-01`` IF-1."""
+    assert getattr(finalization_contract, name) is getattr(deadline_fallback, name)
+
+
+@pytest.mark.parametrize("name", ["ExpectedRow", "InboxRowFacts", "SettlementSnapshot"])
+def test_port_private_helpers_stay_out_of_the_contract(name: str) -> None:
+    assert not hasattr(finalization_contract, name)
+
+
 def test_rejection_code_sets_match_the_verifier_and_the_database_check() -> None:
     assert DEFINITIVE_REJECTION_CODES == {code.value for code in RejectionCodeV1}
     assert HOUSEKEEPING_REJECTION_CODES == {"NOT_SELECTED", "ALREADY_TERMINAL"}

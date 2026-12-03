@@ -552,6 +552,26 @@ def test_a_cancelled_job_that_never_ran_is_a_no_op(owner: Engine, manager: sessi
     assert _snapshot(owner) == before
 
 
+@pytest.mark.parametrize(("state", "code"), [("ACCEPTED", None), ("REJECTED", "INVALID_SIGNATURE")])
+def test_an_unbound_settled_row_that_claims_the_job_is_not_attributed_to_it(
+    owner: Engine, manager: sessionmaker[Session], state: str, code: str | None
+) -> None:
+    """``DEC-P2B-GATE-B-DIRECTION-01`` IF-4: only the trusted ``bound_job_id`` attributes a row."""
+    due = _due(owner)
+    with owner.begin() as connection:
+        inbox, result = _receipt(
+            connection, due, received=_on_time(due), state=state, code=code, bound_job=None, bound_attempt=None
+        )
+    port = _port(manager)
+
+    expected = RejectExpectation(due.job_id, due.attempt_id, inbox, result, "INVALID_SIGNATURE")
+    assert port.reconcile_settlement(expected) == SettlementUnknown(GraphClass.RUNNING)
+    outcome = port.deadline_fallback(due.job_id)
+
+    assert isinstance(outcome, SystemFaultFinalized) and not outcome.had_rejected_receipt
+    assert port.reconcile_settlement(expected) == SettlementUnknown(GraphClass.FALLBACK)
+
+
 @pytest.mark.parametrize(("case", "reason"), [("unknown", "JOB_NOT_FOUND"), ("queued", "JOB_NOT_ALLOCATED")])
 def test_a_job_that_was_never_allocated_is_a_caller_fault(
     owner: Engine, manager: sessionmaker[Session], case: str, reason: str
