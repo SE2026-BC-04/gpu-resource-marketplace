@@ -41,6 +41,26 @@ def signer(owner, seed, *, key_id=None) -> SignerReadiness:  # type: ignore[no-u
     )
 
 
+def add_large_job(owner, seed) -> str:  # type: ignore[no-untyped-def]
+    job_id = uuid4()
+    owner.execute(
+        text(
+            "INSERT INTO jobs (id, client_id, listing_id, worker_id, "
+            "requested_gpu_count, duration_seconds, submitted_at, correlation_id) "
+            "VALUES (:id, :client_id, :listing_id, :worker_id, "
+            "100, 60, clock_timestamp(), :correlation_id)"
+        ),
+        {
+            "id": job_id,
+            "client_id": seed.client_id,
+            "listing_id": seed.listing_id,
+            "worker_id": seed.worker_id,
+            "correlation_id": uuid4(),
+        },
+    )
+    return str(job_id)
+
+
 def test_native_allocate_writes_one_complete_graph_and_fixed_payload(
     r2_database: Engine, native_engines: dict[str, Engine]
 ) -> None:
@@ -109,10 +129,7 @@ def test_native_blocked_head_does_not_allocate_smaller_later_job(
             text("UPDATE jobs SET status = 'CANCELLED', terminal_at = clock_timestamp() WHERE id = :id"),
             {"id": seed.job_id},
         )
-        large = add_job(
-            owner, seed.client_id, seed.listing_id, seed.worker_id,
-            {"requested_gpu_count": 100},
-        )
+        large = add_large_job(owner, seed)
         later = add_job(owner, seed.client_id, seed.listing_id, seed.worker_id)
         proof = signer(owner, seed)
     result = adapter(native_engines["gpm_manager_app"]).allocate_one_listing(UUID(seed.listing_id), proof)
@@ -213,10 +230,7 @@ def test_native_precedence_keeps_queued_job_and_no_graph(
                 text("UPDATE jobs SET status = 'CANCELLED', terminal_at = clock_timestamp() WHERE id = :id"),
                 {"id": seed.job_id},
             )
-            large = add_job(
-                owner, seed.client_id, seed.listing_id, seed.worker_id,
-                {"requested_gpu_count": 100},
-            )
+            large = add_large_job(owner, seed)
         elif setup == "two_keys":
             owner.execute(
                 text("INSERT INTO worker_public_keys (key_id, worker_id, public_key_raw) "
