@@ -30,3 +30,7 @@ Existing approved `DAT-06`, `DAT-07` and `DAT-08` verify basic hold, release and
 ## Non-goals
 
 No automatic REJECTED/UPHELD fallback at a calendar deadline; no manual Admin arbitration in MVP; no retention extension for unrelated audit data; no claim of production-grade privacy/erasure compliance.
+
+## Addendum — hold for an unfinished settlement fence (design direction, not implemented)
+
+`DEC-P2B-GATE-B-MVP-ACCEPT-04` (PR #139 comment 7368885983). Besides the OPEN-Dispute hold, Job history is not purged while the Job's settlement fence is `OPEN`, `UNRESOLVED`, or `CLOSED` other than a finished terminal `COMMITTED` closure of `FINALIZE` or `FALLBACK` with a consistent graph. The whole evidence graph and the recovery records are kept and an alert is raised; only authorized recovery releases the hold. The 23-day rule, the OPEN-Dispute hold and audit-log TTLs are otherwise unchanged. All tests are `NOT_RUN`.
