@@ -2,9 +2,17 @@ import asyncio
 import logging
 import threading
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
+from gpu_marketplace.common.uow_cleanup import (
+    CleanupDisposition,
+    CleanupEvidence,
+    UowCleanupReport,
+)
 from gpu_marketplace.manager.bounded_executor import (
     BoundedExecutor,
     ExecutorCapacityError,
@@ -12,6 +20,23 @@ from gpu_marketplace.manager.bounded_executor import (
 )
 from gpu_marketplace.manager.outbox import OutboxDispatchCoordinator
 from gpu_marketplace.manager.outbox_executor import OutboxExecutorAdapter
+from gpu_marketplace.manager.outbox_runtime import guard_outbox_dispatch_deadline
+from gpu_marketplace.manager.composition import ManagerOwnedResources
+from gpu_marketplace.manager.resource_admission import (
+    ManagerResourceAdmissionClosedError,
+    ManagerResourceLane,
+    ManagerResourceVector,
+)
+from gpu_marketplace.repositories.outbox_delivery import (
+    Acknowledged,
+    Exhausted,
+    FencedClaim,
+    FencedUpdated,
+    OutboxDelivery,
+    SettlementRequest,
+)
+from gpu_marketplace.manager.supervisor import ManagerGroup
+from test_manager_resource_admission import _admission, _budget
 
 
 @dataclass(frozen=True)
@@ -26,6 +51,30 @@ class _Outcome:
 
 def _executor() -> BoundedExecutor:
     return BoundedExecutor(max_workers=1, max_pending=0)
+
+
+def _managed_admission():
+    return _admission(
+        _budget(),
+        BoundedExecutor(max_workers=2, max_pending=1),
+        BoundedExecutor(max_workers=1, max_pending=0),
+    )
+
+
+def _clean_uow_report(report) -> None:
+    report(
+        UowCleanupReport(
+            CleanupDisposition.CLEAN,
+            frozenset({CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED}),
+        )
+    )
+
+
+async def _close_admission(admission) -> None:
+    admission.close_admission()
+    await admission.drain()
+    for executor in admission.executors:
+        await executor.shutdown()
 
 
 def _assert_no_pending_executor_tasks() -> None:
@@ -601,5 +650,278 @@ def test_unknown_claim_commit_propagates_without_dispatch_or_resubmission() -> N
         assert executor.snapshot().accepted == 1
         assert executor.snapshot().failed == 1
         _assert_no_pending_executor_tasks()
+
+    asyncio.run(scenario())
+
+
+def test_managed_delivery_ports_forward_real_operation_bound_cleanup_reports() -> None:
+    async def scenario() -> None:
+        admission = _managed_admission()
+        completions = []
+        reports = []
+        consumed = []
+        now = datetime.now(timezone.utc)
+        claim = FencedClaim(
+            event_id=uuid4(),
+            attempt_id=uuid4(),
+            owner="manager-test",
+            lease_version=1,
+            delivery_attempts=1,
+            lease_until=now + timedelta(seconds=30),
+            claimed_at=now,
+            hard_deadline_at=now + timedelta(minutes=2),
+            payload_json='{"workload_profile":"demo-v1"}',
+        )
+        request = SettlementRequest(
+            claim.event_id,
+            claim.attempt_id,
+            claim.owner,
+            claim.lease_version,
+            Acknowledged(),
+        )
+        outcome = FencedUpdated(request, "ACKED")
+        delivery = object.__new__(OutboxDelivery)
+
+        def claim_one(report):
+            reports.append(report)
+            _clean_uow_report(report)
+            return claim
+
+        def settle(received_claim, decision, *, report=None):
+            reports.append(report)
+            assert received_claim is claim
+            assert isinstance(decision, Acknowledged)
+            _clean_uow_report(report)
+            return outcome
+
+        delivery.claim_one = claim_one
+        delivery.settle = settle
+        adapter = OutboxExecutorAdapter(
+            resource_admission=admission,
+            on_outcome=completions.append,
+        )
+        try:
+            claim_port, settle_port = adapter.wrap_delivery(
+                delivery,
+                decide=lambda _claim, _observation: Acknowledged(),
+                consume=consumed.append,
+            )
+
+            returned_claim = await claim_port()
+            await settle_port(returned_claim, object())
+            await admission.drain()
+
+            assert returned_claim is claim
+            assert reports and all(callable(report) for report in reports)
+            assert len(reports) == 2
+            assert consumed == [outcome]
+            assert len(completions) == 2
+            snapshot = admission.snapshot()
+            assert snapshot.worker_idle is True
+            assert snapshot.db_ownership_complete is True
+            assert snapshot.registry_complete is True
+            assert snapshot.outcome_delivery_complete is True
+        finally:
+            await _close_admission(admission)
+
+    asyncio.run(scenario())
+
+
+def test_managed_settlement_decide_failure_has_no_report_and_fails_closed() -> None:
+    async def scenario() -> None:
+        admission = _managed_admission()
+        claim = FencedClaim(
+            event_id=uuid4(),
+            attempt_id=uuid4(),
+            owner="manager-test",
+            lease_version=1,
+            delivery_attempts=1,
+            lease_until=datetime.now(timezone.utc) + timedelta(seconds=30),
+            claimed_at=datetime.now(timezone.utc),
+            hard_deadline_at=datetime.now(timezone.utc) + timedelta(minutes=2),
+            payload_json="{}",
+        )
+        reports = []
+        settlement_calls = []
+        primary = RuntimeError("decision failed before unit of work")
+        delivery = object.__new__(OutboxDelivery)
+
+        def settle(_claim, _decision, *, report=None):
+            settlement_calls.append((report,))
+            reports.append(report)
+            _clean_uow_report(report)
+            raise AssertionError("settlement must not run after decide fails")
+
+        delivery.settle = settle
+        adapter = OutboxExecutorAdapter(
+            resource_admission=admission,
+            on_outcome=lambda _completion: None,
+        )
+        try:
+            _claim_port, settle_port = adapter.wrap_delivery(
+                delivery,
+                decide=lambda _claim, _observation: (_ for _ in ()).throw(primary),
+                consume=lambda _outcome: pytest.fail("there is no settlement outcome"),
+            )
+
+            with pytest.raises(RuntimeError) as caught:
+                await settle_port(claim, object())
+            await admission.wait_for_idle()
+
+            assert caught.value is primary
+            assert settlement_calls == []
+            assert reports == []
+            assert admission.snapshot().worker_idle is True
+            assert admission.snapshot().db_ownership_complete is False
+            assert admission.snapshot().db_admissions_closed is True
+            with pytest.raises(ManagerResourceAdmissionClosedError):
+                admission.submit_db(
+                    ManagerResourceLane.OUTBOX,
+                    ManagerResourceVector(1, 1, 1),
+                    lambda report: _clean_uow_report(report),
+                    on_outcome=lambda _completion: None,
+                )
+            snapshot = await admission.drain()
+            assert snapshot.db_ownership_complete is False
+            assert snapshot.unresolved_db_ownership
+        finally:
+            await _close_admission(admission)
+
+    asyncio.run(scenario())
+
+
+def test_composed_outbox_runner_skips_send_at_deadline_and_fences_exhausted_settlement() -> None:
+    async def scenario() -> None:
+        admission = _managed_admission()
+        now = datetime.now(timezone.utc)
+        claim = FencedClaim(
+            event_id=uuid4(),
+            attempt_id=uuid4(),
+            owner="manager-test",
+            lease_version=2,
+            delivery_attempts=2,
+            lease_until=now + timedelta(seconds=30),
+            claimed_at=now - timedelta(seconds=3),
+            hard_deadline_at=now - timedelta(microseconds=1),
+            payload_json='{"workload_profile":"demo-v1"}',
+        )
+        request = SettlementRequest(
+            claim.event_id,
+            claim.attempt_id,
+            claim.owner,
+            claim.lease_version,
+            Exhausted(),
+        )
+        result = FencedUpdated(request, "EXHAUSTED")
+        reports = []
+        consumed = []
+        dispatched = []
+        heartbeat = []
+        delivery = object.__new__(OutboxDelivery)
+
+        def claim_one(report):
+            reports.append(report)
+            _clean_uow_report(report)
+            return claim
+
+        def settle(received_claim, decision, *, report=None):
+            assert received_claim is claim
+            assert isinstance(decision, Exhausted)
+            reports.append(report)
+            _clean_uow_report(report)
+            return result
+
+        delivery.claim_one = claim_one
+        delivery.settle = settle
+        resources = ManagerOwnedResources(
+            admission,
+            lambda _completion: None,
+            1,
+            1,
+            lambda report: _clean_uow_report(report),
+        )
+
+        async def dispatch(_claim):
+            dispatched.append(_claim)
+            return object()
+
+        def decide(_claim, _observation):
+            pytest.fail("deadline expiry must map directly to Exhausted")
+
+        async def stop_after_cycle(stop_event, _interval):
+            stop_event.set()
+            return True
+
+        stop_event = asyncio.Event()
+        runner = resources.create_outbox_runner(
+            delivery=delivery,
+            dispatch=dispatch,
+            decide=decide,
+            consume=consumed.append,
+            wait_for_interval=stop_after_cycle,
+        )
+        context = SimpleNamespace(
+            group=ManagerGroup.OUTBOX_DISPATCH_RETRY,
+            stop_event=stop_event,
+            claims_allowed=True,
+            heartbeat=lambda: heartbeat.append(True),
+        )
+
+        try:
+            await runner(context)
+            await admission.drain()
+
+            assert dispatched == []
+            assert reports and len(reports) == 2
+            assert all(callable(report) for report in reports)
+            assert consumed == [result]
+            assert heartbeat == [True]
+            snapshot = admission.snapshot()
+            assert snapshot.worker_idle is True
+            assert snapshot.db_ownership_complete is True
+            assert snapshot.registry_complete is True
+            assert snapshot.outcome_delivery_complete is True
+        finally:
+            await _close_admission(admission)
+
+    asyncio.run(scenario())
+
+
+def test_outbox_deadline_guard_uses_strict_deadline_and_preserves_claim() -> None:
+    async def scenario() -> None:
+        deadline = datetime.now(timezone.utc) + timedelta(seconds=30)
+        claim = FencedClaim(
+            event_id=uuid4(),
+            attempt_id=uuid4(),
+            owner="manager-test",
+            lease_version=1,
+            delivery_attempts=1,
+            lease_until=deadline,
+            claimed_at=deadline - timedelta(seconds=1),
+            hard_deadline_at=deadline,
+            payload_json="{}",
+        )
+        sent = []
+
+        async def dispatch(received_claim):
+            sent.append(received_claim)
+            return "transport-observed"
+
+        before_deadline = guard_outbox_dispatch_deadline(
+            dispatch,
+            utc_clock=lambda: deadline - timedelta(microseconds=1),
+        )
+        at_deadline = guard_outbox_dispatch_deadline(
+            dispatch,
+            utc_clock=lambda: deadline,
+        )
+
+        assert await before_deadline(claim) == "transport-observed"
+        late = await at_deadline(claim)
+
+        from gpu_marketplace.manager.outbox_runtime import DispatchDeadlineElapsed
+
+        assert isinstance(late, DispatchDeadlineElapsed)
+        assert sent == [claim]
 
     asyncio.run(scenario())

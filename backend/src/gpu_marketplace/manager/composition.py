@@ -1,10 +1,10 @@
 """Fail-closed dependency composition for the Manager Phase 2 runtime.
 
-This module defines injection boundaries only. It does not provide production
-database ports, readiness checks, or business runners. The merged DB ownership
-provider accepts operation-bound cleanup reports, but the authoritative
-production reporter and business ports are supplied by separate integrations.
-A test probe can exercise startup ordering but is not evidence that Phase 2 is ready.
+This module defines injection boundaries only. It does not instantiate the
+production ``PostgresUnitOfWork``, readiness query, or Scheduler/Finalization
+business ports. The merged UoW reporter and admission provider supply
+operation-bound cleanup evidence; trusted factories must pass actual
+report-aware ports into these adapters. A test probe is not Phase 2 readiness.
 """
 
 from __future__ import annotations
@@ -12,24 +12,39 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor
 from gpu_marketplace.manager.executor_lifecycle import SupervisorExecutorLifecycle
 from gpu_marketplace.manager.finalization_resource_adapter import FinalizationResourceAdapter
+from gpu_marketplace.manager.outbox import Dispatch, WaitForInterval
 from gpu_marketplace.manager.outbox_executor import OutboxExecutorAdapter
+from gpu_marketplace.manager.outbox_runtime import (
+    DispatchDeadlineElapsed,
+    create_outbox_group_runner,
+    guard_outbox_dispatch_deadline,
+)
 from gpu_marketplace.manager.resource_admission import (
     ManagerResourceAdmission,
     ManagerResourceAdmissionState,
     ManagerResourceLane,
     ManagerResourceVector,
 )
+from gpu_marketplace.repositories.outbox_delivery import (
+    Exhausted,
+    FencedClaim,
+    OutboxDelivery,
+    SettlementDecision,
+    SettlementResult,
+)
 from gpu_marketplace.manager.supervisor import (
     GroupRunner,
     ManagerGroup,
     ManagerSupervisor,
 )
+
+TransportOutcomeT = TypeVar("TransportOutcomeT")
 
 
 class ManagerPhase2ReadinessProbe(Protocol):
@@ -187,7 +202,9 @@ class AdmissionManagerLifecycle:
     Worker drain is not DB-cleanup evidence. Engine disposal is authorized
     only when separate provider and owner barriers prove worker idle, DB
     ownership, outcome delivery, owner termination, registry settlement,
-    closed admission, and closed executors. The production reporter is separate.
+    closed admission, and closed executors. Production operations must publish
+    through the merged ``PostgresUnitOfWork`` reporter; this owner never
+    manufactures cleanup evidence.
     """
 
     def __init__(
@@ -276,8 +293,8 @@ class AdmissionManagerComposition:
 
     Factories must use the supplied owner for every managed DB operation;
     arbitrary closures cannot be inspected to prove that contract. The
-    authoritative reporter and production business ports are separate
-    integrations; isolated tests supply synthetic cleanup reports only.
+    production factories must construct real UoW-backed ports; isolated tests
+    may supply synthetic cleanup reports only.
     """
 
     def __init__(
@@ -354,6 +371,48 @@ class ManagerOwnedResources:
             admission=admission, on_completion=on_outcome,
             candidate_observation_seconds=candidate_seconds,
             deadline_observation_seconds=deadline_seconds,
+        )
+
+    def create_outbox_runner(
+        self,
+        *,
+        delivery: OutboxDelivery,
+        dispatch: Dispatch[FencedClaim, TransportOutcomeT],
+        decide: Callable[[FencedClaim, TransportOutcomeT], SettlementDecision],
+        consume: Callable[[SettlementResult], None],
+        wait_for_interval: WaitForInterval | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+    ) -> GroupRunner:
+        """Wire TV2's committed Outbox adapter through this composition owner.
+
+        Trusted production factories supply the configured delivery and
+        dispatch ports. The claim and settlement UoWs use this owner's
+        ``submit_db`` adapter; the pre-send deadline guard suppresses transport
+        at equality and settles it as ``Exhausted``. No lease, scan or retry
+        parameters are selected here.
+        """
+
+        guarded_dispatch = guard_outbox_dispatch_deadline(dispatch)
+
+        def decide_with_deadline(
+            claim: FencedClaim,
+            outcome: TransportOutcomeT | DispatchDeadlineElapsed,
+        ) -> SettlementDecision:
+            if isinstance(outcome, DispatchDeadlineElapsed):
+                return Exhausted()
+            return decide(claim, outcome)
+
+        claim_one, settle = self.outbox.wrap_delivery(
+            delivery,
+            decide=decide_with_deadline,
+            consume=consume,
+        )
+        return create_outbox_group_runner(
+            claim_one_committed=claim_one,
+            dispatch=guarded_dispatch,
+            settle=settle,
+            wait_for_interval=wait_for_interval,
+            monotonic_clock=monotonic_clock,
         )
 
 

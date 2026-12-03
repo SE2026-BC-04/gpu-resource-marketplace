@@ -50,8 +50,9 @@ async def run(
         # An executor becoming idle does not prove that its DB Session closed.
         # Only the canonical admission lifecycle, backed by operation-bound
         # cleanup reports and all independent barriers, can authorize disposal.
-        # The authoritative production reporter is still a separate integration;
-        # missing evidence and arbitrary truthy callables leave the Engine owned.
+        # The merged reporter only attests cleanup when a real UoW publishes its
+        # operation-bound report; missing evidence and arbitrary truthy callables
+        # leave the Engine owned.
         lifecycle = composition.resource_lifecycle if composition is not None else None
         if composition is None:
             safe_to_dispose = True  # no injected owner and no probe was started

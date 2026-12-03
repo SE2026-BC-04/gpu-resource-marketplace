@@ -12,8 +12,11 @@ resubmission behavior.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import TypeVar
 
+from gpu_marketplace.repositories.outbox_delivery import FencedClaim
 from gpu_marketplace.manager.outbox import (
     ClaimOneCommitted,
     Dispatch,
@@ -30,6 +33,47 @@ from gpu_marketplace.manager.supervisor import (
 
 ClaimT = TypeVar("ClaimT")
 TransportOutcomeT = TypeVar("TransportOutcomeT")
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchDeadlineElapsed:
+    """No transport call was made because the committed claim was already late."""
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def guard_outbox_dispatch_deadline(
+    dispatch: Dispatch[FencedClaim, TransportOutcomeT],
+    *,
+    utc_clock: Callable[[], datetime] = _utc_now,
+) -> Dispatch[FencedClaim, TransportOutcomeT | DispatchDeadlineElapsed]:
+    """Check the persisted hard deadline immediately before invoking transport.
+
+    ``utc_clock`` is a deterministic test seam. Production uses the host's
+    aware UTC clock and supplies no timing parameter. A claim at equality is
+    late; the integration maps this sentinel to ``Exhausted`` without sending.
+    """
+
+    if not callable(dispatch):
+        raise TypeError("dispatch must be callable")
+    if not callable(utc_clock):
+        raise TypeError("utc_clock must be callable")
+
+    async def guarded(
+        claim: FencedClaim,
+    ) -> TransportOutcomeT | DispatchDeadlineElapsed:
+        if not isinstance(claim, FencedClaim):
+            raise TypeError("deadline guard requires a committed FencedClaim")
+        now = utc_clock()
+        if not isinstance(now, datetime) or now.utcoffset() is None:
+            raise TypeError("UTC clock must return an aware datetime")
+        if now >= claim.hard_deadline_at:
+            return DispatchDeadlineElapsed()
+        return await dispatch(claim)
+
+    return guarded
 
 
 def create_outbox_group_runner(

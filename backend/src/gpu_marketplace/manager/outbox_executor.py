@@ -28,6 +28,13 @@ from gpu_marketplace.manager.resource_admission import (
     ManagerResourceLane,
     ManagerResourceVector,
 )
+from gpu_marketplace.repositories.outbox_delivery import (
+    FencedClaim,
+    OutboxDelivery,
+    SettlementDecision,
+    SettlementResult,
+    reported_settlement_operation,
+)
 
 ClaimT = TypeVar("ClaimT")
 TransportOutcomeT = TypeVar("TransportOutcomeT")
@@ -121,6 +128,38 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
             return await handle.wait()
 
         return claim_one_committed
+
+    def wrap_delivery(
+        self,
+        delivery: OutboxDelivery,
+        *,
+        decide: Callable[[FencedClaim, TransportOutcomeT], SettlementDecision],
+        consume: Callable[[SettlementResult], None],
+    ) -> tuple[ClaimOneCommitted[FencedClaim], Settle[FencedClaim, TransportOutcomeT]]:
+        """Bind TV2's actual claim and report-aware settlement operations.
+
+        This production wiring is available only through the canonical
+        ``submit_db`` owner. Claim cleanup is reported by
+        ``delivery.claim_one(report)``; settlement uses TV2's
+        ``reported_settlement_operation`` so the same operation-bound sink is
+        passed into ``delivery.settle(..., report=report)``. The typed result
+        is consumed once inside the accepted worker operation.
+        """
+
+        if self._resource_admission is None:
+            raise ValueError(
+                "OutboxDelivery operations require managed DB resource admission"
+            )
+        if not isinstance(delivery, OutboxDelivery):
+            raise TypeError("delivery must be the managed OutboxDelivery adapter")
+        claim = self.wrap_claim(delivery.claim_one)
+        settlement = reported_settlement_operation(
+            delivery,
+            decide=decide,
+            consume=consume,
+        )
+        settle = self.wrap_settlement(settlement)
+        return claim, settle
 
     def wrap_settlement(
         self,
