@@ -451,6 +451,17 @@ def test_assessment_holds_the_exact_assessed_bytes_and_their_hash(code) -> None:
     assert assessment.envelope_sha256 == hashlib.sha256(assessment.envelope_raw).digest()
 
 
+@pytest.mark.parametrize("code", FOUR_CODES)
+def test_assessment_preserves_trusted_received_at(code) -> None:
+    snapshot = case_for(code).snapshot()
+    assessment = assess(SnapshotPort(snapshot))
+    assert assessment.received_at == snapshot.inbox.received_at
+    with pytest.raises(ValueError):
+        dataclasses.replace(assessment, received_at=RECEIVED_AT.replace(tzinfo=None))
+    with pytest.raises(TypeError):
+        dataclasses.replace(assessment, received_at="2026-12-03")
+
+
 def test_trusted_identities_come_from_the_snapshot_never_from_the_payload() -> None:
     case, assessment = assessment_for(RejectionCodeV1.CONTEXT_MISMATCH)
     payload = json.loads(case.raw)["payload"]
