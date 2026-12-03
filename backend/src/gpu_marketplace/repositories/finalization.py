@@ -192,7 +192,8 @@ class FinalizationRepository:
     """Manager-role adapter. The limits and the scoring policy are required; none has a default.
 
     ``max_bytes`` / ``max_depth`` must be the values ingress admits with (GA-10). ``policy`` is TV5's pure typed
-    function (GA-7); it is called only with values re-derived from the locked bytes.
+    function (GA-7); it is called with the signed claim only: re-derived from the locked bytes when scoring, read
+    from the immutable signed result when checking a terminal Job.
     """
 
     def __init__(
