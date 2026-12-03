@@ -52,6 +52,7 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
         *,
         resource_admission: ManagerResourceAdmission | None = None,
         on_outcome: Callable[[ManagerResourceCompletion], Any] | None = None,
+        isolated_test_only: bool = False,
     ) -> None:
         """Build a legacy unit-test adapter or a managed OUTBOX lane adapter.
 
@@ -63,12 +64,20 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
         if resource_admission is None:
             if executor is None:
                 raise TypeError("executor is required without resource_admission")
+            if isolated_test_only is not True:
+                raise ValueError(
+                    "raw Outbox executor injection is restricted to isolated tests"
+                )
             if on_outcome is not None:
                 raise ValueError("on_outcome is only used with resource_admission")
         else:
             if executor is not None:
                 raise ValueError(
                     "provide resource_admission or executor, not both"
+                )
+            if isolated_test_only:
+                raise ValueError(
+                    "isolated_test_only cannot be combined with managed admission"
                 )
             if not callable(on_outcome):
                 raise TypeError(
@@ -86,7 +95,7 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
     ) -> OperationHandle[Any]:
         if self._resource_admission is not None:
             assert self._on_outcome is not None
-            return self._resource_admission.submit(
+            return self._resource_admission.submit_db(
                 ManagerResourceLane.OUTBOX,
                 _OUTBOX_RESOURCES,
                 operation,
@@ -98,9 +107,14 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
 
     def wrap_claim(
         self,
-        operation: Callable[[], ClaimT | None],
+        operation: Callable[..., ClaimT | None],
     ) -> ClaimOneCommitted[ClaimT]:
-        """Return one committed claim as detached immutable data."""
+        """Return one committed claim as detached immutable data.
+
+        With managed admission the operation must accept the operation-bound
+        cleanup sink as its first positional argument. The zero-argument form
+        is available only through the explicit isolated-test adapter.
+        """
 
         async def claim_one_committed() -> ClaimT | None:
             handle = self._submit(operation)
@@ -110,9 +124,14 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
 
     def wrap_settlement(
         self,
-        operation: Callable[[ClaimT, TransportOutcomeT], None],
+        operation: Callable[..., None],
     ) -> Settle[ClaimT, TransportOutcomeT]:
-        """Adapt one complete settlement using detached immutable values."""
+        """Adapt one complete settlement using detached immutable values.
+
+        With managed admission the operation must accept the operation-bound
+        cleanup sink first, followed by the detached claim and transport
+        outcome. The legacy no-sink form is isolated-test-only.
+        """
 
         async def settle(claim: ClaimT, outcome: TransportOutcomeT) -> None:
             handle = self._submit(operation, claim, outcome)

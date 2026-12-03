@@ -656,7 +656,7 @@ def test_entrypoint_without_real_phase2_dependencies_fails_closed(
     [True, False, "raise"],
     ids=["true", "false", "exception"],
 )
-def test_cancelled_database_probe_preserves_cancellation_and_engine_order(
+def test_cancelled_database_probe_preserves_cancellation_without_cleanup_attestation(
     probe_outcome: bool | str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -714,7 +714,9 @@ def test_cancelled_database_probe_preserves_cancellation_and_engine_order(
                 await asyncio.wait_for(task, timeout=2)
 
             assert probe_finished.is_set()
-            assert engine.disposed
+            # The isolated legacy lifecycle cannot attest the shared DB
+            # ownership barriers, even though the connectivity worker ended.
+            assert not engine.disposed
             assert not any(
                 active.get_name() == "manager:database_connectivity-probe"
                 and not active.done()

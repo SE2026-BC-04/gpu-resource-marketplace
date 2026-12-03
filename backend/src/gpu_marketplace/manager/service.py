@@ -167,8 +167,10 @@ def _report_shutdown_status(
                 "workers_idle": status.get("workers_idle") is True,
                 "db_ownership_complete": status.get("db_ownership_complete") is True,
                 "outcome_delivery_complete": status.get("outcome_delivery_complete") is True,
-                "admission_closed": status.get("admission_closed") is True,
                 "outcome_owner_terminated": status.get("outcome_owner_terminated") is True,
+                "registry_settled": status.get("registry_settled") is True,
+                "admission_closed": status.get("admission_closed") is True,
+                "executors_closed": status.get("executors_closed") is True,
             },
         )
 

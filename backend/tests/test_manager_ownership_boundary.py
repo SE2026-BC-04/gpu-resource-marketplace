@@ -5,6 +5,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from gpu_marketplace.common.uow_cleanup import (
+    CleanupDisposition,
+    CleanupEvidence,
+    UowCleanupReport,
+)
 from gpu_marketplace.manager import __main__ as manager_main
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor, ExecutorLifecycle
 from gpu_marketplace.manager.composition import AdmissionManagerComposition
@@ -15,6 +20,28 @@ from gpu_marketplace.manager.service import _cleanup_before_start
 from gpu_marketplace.manager.service import run_manager
 from gpu_marketplace.manager.supervisor import ManagerGroup, ManagerSupervisor
 from test_manager_resource_admission import _admission, _budget
+
+def _report_clean(report_sink) -> None:
+    report_sink(
+        UowCleanupReport(
+            CleanupDisposition.CLEAN,
+            frozenset({CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED}),
+        )
+    )
+
+
+def _with_clean_report(operation):
+    def invoke(report_sink, *args, **kwargs):
+        try:
+            return operation(*args, **kwargs)
+        finally:
+            _report_clean(report_sink)
+    return invoke
+
+
+def _readiness_operation(report_sink) -> None:
+    _report_clean(report_sink)
+
 
 
 @pytest.mark.parametrize("evidence", [False, True, None])
@@ -70,7 +97,7 @@ def test_engine_disposal_failure_does_not_replace_primary_manager_error(
     assert any("Engine disposal also failed" in note for note in raised.value.__notes__)
 
 
-def test_injected_admission_composition_keeps_engine_without_db_cleanup_proof(
+def test_injected_admission_composition_disposes_after_clean_readiness_report(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class Engine:
@@ -112,7 +139,7 @@ def test_injected_admission_composition_keeps_engine_without_db_cleanup_proof(
         composition = AdmissionManagerComposition(
             admission=owner,
             runner_factories={group: factory for group in ManagerGroup},
-            phase2_readiness_probe=ready,
+            phase2_readiness_operation=_readiness_operation,
             outcome_owner_drain=outcome_owner_drain,
             on_outcome=lambda _: None,
             candidate_observation_seconds=1,
@@ -126,13 +153,15 @@ def test_injected_admission_composition_keeps_engine_without_db_cleanup_proof(
 
         try:
             await manager_main.run(composition=composition)
-            assert engine.disposed is False
+            assert engine.disposed is True
             assert composition.resource_lifecycle.shutdown_status() == {
                 "workers_idle": True,
-                "db_ownership_complete": False,
+                "db_ownership_complete": True,
                 "outcome_delivery_complete": True,
-                "admission_closed": True,
                 "outcome_owner_terminated": True,
+                "registry_settled": True,
+                "admission_closed": True,
+                "executors_closed": True,
             }
         finally:
             if any(executor.snapshot().lifecycle is not ExecutorLifecycle.CLOSED for executor in owner.executors):
@@ -172,7 +201,7 @@ def test_factories_and_lifecycle_share_one_admission_owner(
         composition = AdmissionManagerComposition(
             admission=owner,
             runner_factories={group: factory for group in ManagerGroup},
-            phase2_readiness_probe=readiness,
+            phase2_readiness_operation=_readiness_operation,
             outcome_owner_drain=drain,
             on_outcome=lambda _: None,
             candidate_observation_seconds=1,
@@ -186,22 +215,19 @@ def test_factories_and_lifecycle_share_one_admission_owner(
         assert seen == [composition.resources] * 3
         assert drained == [owner]
         assert all(executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED for executor in owner.executors)
-        assert composition.resource_lifecycle.engine_disposal_is_safe() is False
+        assert composition.resource_lifecycle.engine_disposal_is_safe() is True
         assert composition.resource_lifecycle.shutdown_status() == {
             "workers_idle": True,
-            "db_ownership_complete": False,
+            "db_ownership_complete": True,
             "outcome_delivery_complete": True,
-            "admission_closed": True,
             "outcome_owner_terminated": True,
+            "registry_settled": True,
+            "admission_closed": True,
+            "executors_closed": True,
         }
         assert "manager_runners_stopped" in caplog.text
-        assert "manager_shutdown_incomplete" in caplog.text
-        assert "manager_stopped" not in caplog.text
-        assert any(
-            record.getMessage() == "manager_shutdown_incomplete"
-            and record.db_ownership_complete is False
-            for record in caplog.records
-        )
+        assert "manager_stopped" in caplog.text
+        assert "manager_shutdown_incomplete" not in caplog.text
 
     asyncio.run(scenario())
 
@@ -226,7 +252,7 @@ def test_factory_failure_drains_injected_owner_before_return() -> None:
         composition = AdmissionManagerComposition(
             admission=owner,
             runner_factories={group: broken for group in ManagerGroup},
-            phase2_readiness_probe=readiness,
+            phase2_readiness_operation=_readiness_operation,
             outcome_owner_drain=drain,
             on_outcome=lambda _: None,
             candidate_observation_seconds=1,
@@ -317,19 +343,19 @@ def test_concrete_adapters_submit_and_deadline_runs_during_candidate_block() -> 
 
         composition = AdmissionManagerComposition(
             admission=owner, runner_factories={group: factory for group in ManagerGroup},
-            phase2_readiness_probe=ready, outcome_owner_drain=drain,
+            phase2_readiness_operation=_readiness_operation, outcome_owner_drain=drain,
             on_outcome=completions.append, candidate_observation_seconds=2,
             deadline_observation_seconds=2,
         )
         resources = composition.resources
         try:
-            scheduler = resources.scheduler.submit(lambda: "scheduler")
+            scheduler = resources.scheduler.submit(_with_clean_report(lambda: "scheduler"))
             assert await scheduler.wait() == "scheduler"
-            claim = resources.outbox.wrap_claim(lambda: "outbox")
+            claim = resources.outbox.wrap_claim(_with_clean_report(lambda: "outbox"))
             assert await claim() == "outbox"
-            pending = asyncio.create_task(resources.finalization.candidate_uow("candidate", candidate))
+            pending = asyncio.create_task(resources.finalization.candidate_uow("candidate", _with_clean_report(candidate)))
             assert await asyncio.to_thread(candidate_started.wait, 2)
-            result = await resources.finalization.deadline_uow("deadline", lambda: "deadline")
+            result = await resources.finalization.deadline_uow("deadline", _with_clean_report(lambda: "deadline"))
             assert result.state.value == "observed"
             assert not pending.done()
             release_candidate.set()
@@ -395,7 +421,7 @@ def test_repeated_cancellation_joins_runner_and_outcome_owner() -> None:
 
         composition = AdmissionManagerComposition(
             admission=owner, runner_factories={group: factory for group in ManagerGroup},
-            phase2_readiness_probe=ready, outcome_owner_drain=drain,
+            phase2_readiness_operation=_readiness_operation, outcome_owner_drain=drain,
             on_outcome=lambda _: None, candidate_observation_seconds=1,
             deadline_observation_seconds=1,
         )
@@ -412,7 +438,7 @@ def test_repeated_cancellation_joins_runner_and_outcome_owner() -> None:
                 await task
             assert child_finished.is_set() and all(item.done() for item in task_holder)
             assert all(executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED for executor in owner.executors)
-            assert composition.resource_lifecycle.engine_disposal_is_safe() is False
+            assert composition.resource_lifecycle.engine_disposal_is_safe() is True
         finally:
             release_drain.set()
 

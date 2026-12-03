@@ -1,0 +1,464 @@
+"""Isolated composition tests with synthetic UoW cleanup evidence only.
+
+These doubles exercise the provider/adapters contract. They are not native
+PostgreSQL evidence and do not replace TV2's reporter.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from gpu_marketplace.common.uow_cleanup import (
+    CleanupDisposition,
+    CleanupEvidence,
+    UowCleanupReport,
+)
+from gpu_marketplace.manager import __main__ as manager_main
+from gpu_marketplace.manager.bounded_executor import BoundedExecutor, ExecutorLifecycle
+from gpu_marketplace.manager.composition import (
+    AdmissionManagerComposition,
+    AdmissionManagerLifecycle,
+)
+from gpu_marketplace.manager.resource_admission import (
+    ManagerResourceAdmissionClosedError,
+    ManagerResourceLane,
+    ManagerResourceOutcomeDeliveryError,
+    ManagerResourceOwnershipError,
+    ManagerResourceVector,
+)
+from gpu_marketplace.manager.supervisor import (
+    ManagerGroup,
+    ManagerSupervisor,
+    ManagerSupervisorError,
+)
+from gpu_marketplace.repositories.unit_of_work import CommitUnknown, Cleanup
+from test_manager_resource_admission import _admission, _budget
+
+
+def _clean_report(sink) -> None:
+    sink(
+        UowCleanupReport(
+            CleanupDisposition.CLEAN,
+            frozenset(
+                {CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED}
+            ),
+        )
+    )
+
+
+async def _close_owner(owner) -> None:
+    owner.close_admission()
+    await owner.drain()
+    for executor in owner.executors:
+        if executor.snapshot().lifecycle is not ExecutorLifecycle.CLOSED:
+            await executor.shutdown()
+
+
+def _readiness_operation(report_sink) -> None:
+    _clean_report(report_sink)
+
+
+def _factory(_resources):
+    async def runner(context) -> None:
+        await context.stop_event.wait()
+
+    return runner
+
+
+def test_all_managed_adapters_submit_report_bound_uows_and_preserve_unknown_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        owner = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        completions = []
+        published = []
+
+        def publish_result(sink, value):
+            published.append(sink)
+            _clean_report(sink)
+            return value
+
+        def readiness_operation(sink) -> None:
+            publish_result(sink, None)
+
+        composition = AdmissionManagerComposition(
+            admission=owner,
+            runner_factories={group: _factory for group in ManagerGroup},
+            phase2_readiness_operation=readiness_operation,
+            outcome_owner_drain=lambda: _noop(),
+            on_outcome=completions.append,
+            candidate_observation_seconds=1,
+            deadline_observation_seconds=1,
+        )
+
+        def reject_legacy_submit(*_args, **_kwargs):
+            pytest.fail("a managed DB adapter used legacy admission.submit()")
+
+        monkeypatch.setattr(owner, "submit", reject_legacy_submit)
+        unknown = CommitUnknown(
+            sqlstate="08007", intended="durable-state-unknown", cleanup=Cleanup.CLEAN
+        )
+        try:
+            handle = composition.resources.scheduler.submit(
+                lambda sink: publish_result(sink, unknown)
+            )
+            assert await handle.wait() is unknown
+
+            claim = composition.resources.outbox.wrap_claim(
+                lambda sink: publish_result(sink, "detached-claim")
+            )
+            assert await claim() == "detached-claim"
+
+            settle = composition.resources.outbox.wrap_settlement(
+                lambda sink, _claim, _outcome: publish_result(sink, None)
+            )
+            await settle("detached-claim", "delivered")
+
+            finalization = await composition.resources.finalization.candidate_uow(
+                "job:attempt-1", lambda sink: publish_result(sink, "finalized")
+            )
+            assert finalization.state.value == "observed"
+
+            await composition.phase2_readiness_probe()
+
+            snapshot = owner.snapshot()
+            assert len(published) == 5
+            assert len(completions) == 4
+            assert snapshot.worker_idle is True
+            assert snapshot.db_ownership_complete is True
+            assert snapshot.registry_complete is True
+            assert snapshot.outcome_delivery_complete is True
+            unknown_completion = next(
+                item for item in completions
+                if item.outcome.value is unknown
+            )
+            assert unknown_completion.operation.lane is ManagerResourceLane.SCHEDULER
+        finally:
+            await _close_owner(owner)
+
+    asyncio.run(scenario())
+
+
+def test_worker_idle_does_not_imply_db_ownership_or_registry_settled() -> None:
+    async def scenario() -> None:
+        owner = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+
+        async def owner_drain() -> None:
+            return None
+
+        lifecycle = AdmissionManagerLifecycle(owner, owner_drain)
+
+        def operation(_sink):
+            # Deliberately withhold synthetic evidence to model an unresolved
+            # checkout; this must retain DB ownership after the worker exits.
+            return "worker-finished"
+
+        try:
+            handle = owner.submit_db(
+                ManagerResourceLane.SCHEDULER,
+                ManagerResourceVector(1, 1, 1),
+                operation,
+                on_outcome=lambda _completion: None,
+                owner_identity="job:attempt-unresolved",
+            )
+            assert await handle.wait() == "worker-finished"
+            provider = owner.snapshot()
+            status = lifecycle.shutdown_status()
+            assert provider.worker_idle is True
+            assert provider.db_ownership_complete is False
+            assert provider.registry_complete is False
+            assert status["workers_idle"] is True
+            assert status["db_ownership_complete"] is False
+            assert status["registry_settled"] is False
+            assert lifecycle.engine_disposal_is_safe() is False
+        finally:
+            await _close_owner(owner)
+
+    asyncio.run(scenario())
+
+
+def test_owner_drain_failure_keeps_operation_identity_and_delivery_incomplete() -> None:
+    async def scenario() -> None:
+        owner = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+
+        def failed_delivery(_completion) -> None:
+            raise RuntimeError("synthetic outcome delivery failure")
+
+        def operation(sink):
+            _clean_report(sink)
+            return "completed"
+
+        handle = owner.submit_db(
+            ManagerResourceLane.SCHEDULER,
+            ManagerResourceVector(1, 1, 1),
+            operation,
+            on_outcome=failed_delivery,
+            owner_identity=("job-42", "attempt-7"),
+        )
+        assert await handle.wait() == "completed"
+        assert await owner.wait_for_outcome_delivery() is False
+        unresolved = owner.unresolved_outcome_completions()
+        assert len(unresolved) == 1
+        operation_id = unresolved[0].operation.operation_id
+
+        async def failed_owner_drain() -> None:
+            raise ManagerResourceOutcomeDeliveryError(
+                tuple(item.operation for item in unresolved),
+                unresolved_completions=unresolved,
+                unresolved_owner_identities=(("job-42", "attempt-7"),),
+            )
+
+        lifecycle = AdmissionManagerLifecycle(owner, failed_owner_drain)
+
+        async def failing_runner(_context) -> None:
+            raise RuntimeError("synthetic primary manager error")
+
+        async def passive_runner(context) -> None:
+            await context.stop_event.wait()
+
+        runners = {
+            group: (
+                failing_runner
+                if group is ManagerGroup.SCHEDULING_ALLOCATION
+                else passive_runner
+            )
+            for group in ManagerGroup
+        }
+        try:
+            with pytest.raises(ManagerSupervisorError) as raised:
+                await lifecycle.run(
+                    ManagerSupervisor(runners=runners, stop_event=asyncio.Event())
+                )
+            status = lifecycle.shutdown_status()
+            assert raised.value.cause_type == "RuntimeError"
+            delivery_error = raised.value.outcome_delivery_error
+            assert delivery_error.unresolved_operation_ids == (operation_id,)
+            assert delivery_error.unresolved_owner_identities == (
+                ("job-42", "attempt-7"),
+            )
+            assert status["workers_idle"] is True
+            assert status["outcome_delivery_complete"] is False
+            assert status["outcome_owner_terminated"] is False
+            assert status["registry_settled"] is False
+            assert lifecycle.engine_disposal_is_safe() is False
+            assert all(
+                executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED
+                for executor in owner.executors
+            )
+        finally:
+            await _close_owner(owner)
+
+    asyncio.run(scenario())
+
+
+def test_provider_delivery_does_not_mask_outcome_owner_drain_failure() -> None:
+    async def scenario() -> None:
+        owner = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+
+        async def failed_owner_drain() -> None:
+            raise ManagerResourceOutcomeDeliveryError(
+                (),
+                unresolved_owner_identities=(("reconciliation-queue",),),
+            )
+
+        lifecycle = AdmissionManagerLifecycle(owner, failed_owner_drain)
+        stop = asyncio.Event()
+        stop.set()
+        try:
+            with pytest.raises(ManagerResourceOutcomeDeliveryError):
+                await lifecycle.run(ManagerSupervisor(runners={}, stop_event=stop))
+            provider = owner.snapshot()
+            status = lifecycle.shutdown_status()
+            assert provider.outcome_delivery_complete is True
+            assert provider.worker_idle is True
+            assert provider.db_ownership_complete is True
+            assert provider.registry_complete is True
+            assert status["outcome_delivery_complete"] is False
+            assert status["outcome_owner_terminated"] is False
+            assert status["workers_idle"] is True
+            assert status["db_ownership_complete"] is True
+            assert status["registry_settled"] is True
+            assert lifecycle.engine_disposal_is_safe() is False
+            assert all(
+                executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED
+                for executor in owner.executors
+            )
+        finally:
+            await _close_owner(owner)
+
+    asyncio.run(scenario())
+
+
+def test_engine_is_not_disposed_when_worker_finishes_without_cleanup_evidence(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    class Engine:
+        disposed = False
+
+        def dispose(self) -> None:
+            self.disposed = True
+
+    class SignalStub:
+        SIGINT = 2
+        SIGTERM = 15
+
+        @staticmethod
+        def add_signal_handler(_signum, _callback) -> None:
+            return None
+
+        @staticmethod
+        def signal(_signum, _handler) -> None:
+            return None
+
+    async def scenario() -> None:
+        owner = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        engine = Engine()
+
+        def no_cleanup_report(_sink):
+            return "worker-finished"
+
+        def factory(resources):
+            async def runner(context) -> None:
+                handle = resources.scheduler.submit(no_cleanup_report)
+                await handle.wait()
+                context.stop_event.set()
+            return runner
+
+        def passive_factory(_resources):
+            async def runner(context) -> None:
+                await context.stop_event.wait()
+            return runner
+
+        composition = AdmissionManagerComposition(
+            admission=owner,
+            runner_factories={
+                group: (
+                    factory
+                    if group is ManagerGroup.SCHEDULING_ALLOCATION
+                    else passive_factory
+                )
+                for group in ManagerGroup
+            },
+            phase2_readiness_operation=_readiness_operation,
+            outcome_owner_drain=_noop,
+            on_outcome=lambda _completion: None,
+            candidate_observation_seconds=1,
+            deadline_observation_seconds=1,
+        )
+
+        monkeypatch.setattr(
+            manager_main,
+            "Settings",
+            lambda: SimpleNamespace(log_level="INFO", database_url="unused"),
+        )
+        monkeypatch.setattr(manager_main, "configure_logging", lambda _level: None)
+        monkeypatch.setattr(manager_main, "create_engine", lambda _url: engine)
+        monkeypatch.setattr(manager_main, "database_is_ready", lambda _engine: True)
+        monkeypatch.setattr(manager_main, "signal", SignalStub())
+        caplog.set_level("INFO")
+
+        try:
+            with pytest.raises(ManagerResourceOwnershipError):
+                await manager_main.run(composition=composition)
+            status = composition.resource_lifecycle.shutdown_status()
+            assert status["workers_idle"] is True
+            assert status["db_ownership_complete"] is False
+            assert status["registry_settled"] is False
+            assert composition.resource_lifecycle.engine_disposal_is_safe() is False
+            assert engine.disposed is False
+            assert "manager_runners_stopped" in caplog.text
+            assert "manager_shutdown_incomplete" in caplog.text
+            assert "manager_stopped" not in caplog.text
+            incomplete = next(
+                record for record in caplog.records
+                if record.getMessage() == "manager_shutdown_incomplete"
+            )
+            assert incomplete.db_ownership_complete is False
+            assert incomplete.workers_idle is True
+            assert incomplete.registry_settled is False
+            assert all(
+                executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED
+                for executor in owner.executors
+            )
+        finally:
+            await _close_owner(owner)
+
+    asyncio.run(scenario())
+
+
+def test_cancellation_and_admission_close_do_not_abandon_accepted_worker() -> None:
+    async def scenario() -> None:
+        owner = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        started = threading.Event()
+        release = threading.Event()
+
+        def operation(sink):
+            started.set()
+            assert release.wait(3)
+            _clean_report(sink)
+            return "accepted-result"
+
+        try:
+            handle = owner.submit_db(
+                ManagerResourceLane.SCHEDULER,
+                ManagerResourceVector(1, 1, 1),
+                operation,
+                on_outcome=lambda _completion: None,
+            )
+            waiter = asyncio.create_task(handle.wait())
+            assert await asyncio.to_thread(started.wait, 3)
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+
+            owner.close_admission()
+            with pytest.raises(ManagerResourceAdmissionClosedError):
+                owner.submit_db(
+                    ManagerResourceLane.SCHEDULER,
+                    ManagerResourceVector(1, 1, 1),
+                    lambda sink: _clean_report(sink),
+                    on_outcome=lambda _completion: None,
+                )
+            assert owner.snapshot().worker_idle is False
+            release.set()
+            snapshot = await owner.drain()
+            assert snapshot.worker_idle is True
+            assert snapshot.db_ownership_complete is True
+            assert snapshot.registry_complete is True
+            assert snapshot.outcome_delivery_complete is True
+        finally:
+            release.set()
+            await _close_owner(owner)
+
+
+
+async def _noop() -> None:
+    return None

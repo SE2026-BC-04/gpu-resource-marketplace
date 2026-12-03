@@ -1,8 +1,10 @@
 """Fail-closed dependency composition for the Manager Phase 2 runtime.
 
 This module defines injection boundaries only. It does not provide production
-database ports, readiness checks, or business runners. In particular, a test
-probe can exercise startup ordering but is not evidence that Phase 2 is ready.
+database ports, readiness checks, or business runners. The merged DB ownership
+provider accepts operation-bound cleanup reports, but the authoritative
+production reporter and business ports are supplied by separate integrations.
+A test probe can exercise startup ordering but is not evidence that Phase 2 is ready.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
+from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor
 from gpu_marketplace.manager.executor_lifecycle import SupervisorExecutorLifecycle
 from gpu_marketplace.manager.finalization_resource_adapter import FinalizationResourceAdapter
@@ -30,17 +33,22 @@ from gpu_marketplace.manager.supervisor import (
 
 
 class ManagerPhase2ReadinessProbe(Protocol):
-    """Check the accepted native Phase 2 schema, ACL, and guard contract.
+    """Legacy direct readiness callable for isolated prebuilt-runner tests.
 
-    Implementations must raise on any missing or incompatible dependency and
-    return ``None`` only after the check completes. A native implementation
-    can submit its synchronous database unit of work to the injected shared
-    bounded executor. This is separate from the Phase 1 database-connectivity
-    probe and supervisor progress. No concrete production implementation is
-    supplied until the owner port is available.
+    This callable shape is accepted only by ManagerRuntimeComposition when
+    isolated_test_only is true. Production readiness is a synchronous
+    ManagerPhase2ReadinessOperation passed to ManagerReadinessResourceAdapter,
+    which submits it through the canonical DB-ownership admission port.
     """
 
     def __call__(self) -> Awaitable[None]: ...
+
+
+
+class ManagerPhase2ReadinessOperation(Protocol):
+    """Trusted synchronous readiness UoW that publishes its cleanup report."""
+
+    def __call__(self, report_sink: UowCleanupReportSink, /) -> None: ...
 
 
 class ManagerRuntimeLifecycle(Protocol):
@@ -176,8 +184,10 @@ class SharedExecutorManagerLifecycle:
 class AdmissionManagerLifecycle:
     """Own the existing admission provider and its outcome-owner drain.
 
-    Worker drain is not DB-cleanup evidence. This adapter intentionally does
-    not authorize Engine disposal until the shared ownership contract lands.
+    Worker drain is not DB-cleanup evidence. Engine disposal is authorized
+    only when separate provider and owner barriers prove worker idle, DB
+    ownership, outcome delivery, owner termination, registry settlement,
+    closed admission, and closed executors. The production reporter is separate.
     """
 
     def __init__(
@@ -193,22 +203,46 @@ class AdmissionManagerLifecycle:
         self._outcome_owner_drain = outcome_owner_drain
         self._used = False
         self._lifecycle: SupervisorExecutorLifecycle | None = None
+        self._outcome_owner_drain_complete = False
         self._outcome_owner_terminated = False
 
     def engine_disposal_is_safe(self) -> bool:
-        # The shared UoW cleanup reporter is not in #116; worker-idle is not
-        # proof that DB ownership has been released.
-        return False
+        if self._lifecycle is None or not self._lifecycle.cleanup_complete:
+            return False
+        status = self.shutdown_status()
+        return all(
+            status[key] is True
+            for key in (
+                "workers_idle",
+                "db_ownership_complete",
+                "outcome_delivery_complete",
+                "outcome_owner_terminated",
+                "registry_settled",
+                "admission_closed",
+                "executors_closed",
+            )
+        )
 
     def shutdown_status(self) -> Mapping[str, bool]:
         """Report independent barriers from existing owners, without a new ledger."""
         snapshot = self.admission.snapshot()
         return {
-            "workers_idle": bool(self._lifecycle and self._lifecycle.cleanup_complete),
-            "db_ownership_complete": False,
-            "outcome_delivery_complete": not snapshot.unresolved_outcome_deliveries,
-            "admission_closed": snapshot.lifecycle is not ManagerResourceAdmissionState.ACCEPTING,
+            "workers_idle": snapshot.worker_idle,
+            "db_ownership_complete": snapshot.db_ownership_complete,
+            "outcome_delivery_complete": (
+                snapshot.outcome_delivery_complete
+                and self._outcome_owner_drain_complete
+            ),
             "outcome_owner_terminated": self._outcome_owner_terminated,
+            "registry_settled": snapshot.registry_complete,
+            "admission_closed": (
+                snapshot.db_admissions_closed
+                and snapshot.lifecycle is not ManagerResourceAdmissionState.ACCEPTING
+            ),
+            "executors_closed": all(
+                executor.snapshot().lifecycle.value == "closed"
+                for executor in self.admission.executors
+            ),
         }
 
     async def run(self, supervisor: ManagerSupervisor) -> None:
@@ -216,8 +250,12 @@ class AdmissionManagerLifecycle:
             raise RuntimeError("Manager resource lifecycle is one-shot")
         self._used = True
         async def drain_owner() -> None:
+            self._outcome_owner_drain_complete = False
+            self._outcome_owner_terminated = False
             await self._outcome_owner_drain()
-            # The injected owner contract requires it to join all child work.
+            # The trusted owner contract requires it to join all child work.
+            # Keep delivery and termination as separate lifecycle evidence.
+            self._outcome_owner_drain_complete = True
             self._outcome_owner_terminated = True
 
         self._lifecycle = SupervisorExecutorLifecycle(
@@ -237,8 +275,9 @@ class AdmissionManagerComposition:
     """Construct each group with the same owner used by lifecycle cleanup.
 
     Factories must use the supplied owner for every managed DB operation;
-    arbitrary closures cannot be inspected to prove that contract. There is no
-    native readiness or DB-cleanup evidence in this isolated composition.
+    arbitrary closures cannot be inspected to prove that contract. The
+    authoritative reporter and production business ports are separate
+    integrations; isolated tests supply synthetic cleanup reports only.
     """
 
     def __init__(
@@ -248,7 +287,7 @@ class AdmissionManagerComposition:
         runner_factories: Mapping[
             ManagerGroup, Callable[[ManagerOwnedResources], GroupRunner]
         ],
-        phase2_readiness_probe: ManagerPhase2ReadinessProbe,
+        phase2_readiness_operation: ManagerPhase2ReadinessOperation,
         outcome_owner_drain: Callable[[], Awaitable[None]],
         on_outcome: Callable,
         candidate_observation_seconds: float,
@@ -258,11 +297,11 @@ class AdmissionManagerComposition:
             admission, outcome_owner_drain
         )
         self._runner_factories = runner_factories
-        self.phase2_readiness_probe = phase2_readiness_probe
         self.resources = ManagerOwnedResources(
             admission, on_outcome, candidate_observation_seconds,
-            deadline_observation_seconds,
+            deadline_observation_seconds, phase2_readiness_operation,
         )
+        self.phase2_readiness_probe = self.resources.readiness_probe
 
     def build_supervisor(self, *, stop_event: asyncio.Event) -> ManagerSupervisor:
         if not isinstance(self._runner_factories, Mapping):
@@ -277,8 +316,6 @@ class AdmissionManagerComposition:
             raise ManagerCompositionError(missing_dependencies=missing)
         if set(self._runner_factories) != set(ManagerGroup):
             raise ManagerCompositionError(invalid_dependencies=("runner_factories",))
-        if not callable(self.phase2_readiness_probe):
-            raise ManagerCompositionError(missing_dependencies=("phase2_readiness_probe",))
         runners = {
             group: self._runner_factories[group](self.resources)
             for group in ManagerGroup
@@ -294,15 +331,21 @@ class AdmissionManagerComposition:
 
 
 class ManagerOwnedResources:
-    """Adapters constructed together against one owner; factories are trusted code.
+    """Adapters constructed together against one owner for trusted factories.
 
-    This is an isolated legacy provider seam, not native cleanup attestation.
-    Factory code can ignore its inputs; Python cannot prove otherwise.
+    Factory code can ignore its inputs; Python cannot prove otherwise. This
+    object binds the provided ports but does not attest that a factory uses them.
     """
 
-    def __init__(self, admission, on_outcome, candidate_seconds, deadline_seconds):
+    def __init__(
+        self, admission, on_outcome, candidate_seconds, deadline_seconds,
+        phase2_readiness_operation: ManagerPhase2ReadinessOperation,
+    ):
         self._admission = admission
         self._on_outcome = on_outcome
+        self.readiness_probe = ManagerReadinessResourceAdapter(
+            admission, phase2_readiness_operation
+        )
         self.scheduler = SchedulerResourceAdapter(admission, on_outcome)
         self.outbox = OutboxExecutorAdapter(
             resource_admission=admission, on_outcome=on_outcome,
@@ -313,6 +356,31 @@ class ManagerOwnedResources:
             deadline_observation_seconds=deadline_seconds,
         )
 
+
+
+class ManagerReadinessResourceAdapter:
+    """Run the readiness UoW through the same owner before starting runners."""
+
+    def __init__(
+        self,
+        admission: ManagerResourceAdmission,
+        operation: ManagerPhase2ReadinessOperation,
+    ) -> None:
+        if not isinstance(admission, ManagerResourceAdmission):
+            raise TypeError("admission must be a ManagerResourceAdmission")
+        if not callable(operation):
+            raise TypeError("phase 2 readiness operation must be callable")
+        self._admission = admission
+        self._operation = operation
+
+    async def __call__(self) -> None:
+        handle = self._admission.submit_db(
+            ManagerResourceLane.SCHEDULER,
+            ManagerResourceVector(1, 1, 1),
+            self._operation,
+            on_outcome=lambda _completion: None,
+        )
+        await handle.wait()
 
 
 class SchedulerResourceAdapter:
@@ -327,7 +395,7 @@ class SchedulerResourceAdapter:
         self._on_outcome = on_outcome
 
     def submit(self, operation, /, *args, **kwargs):
-        return self._admission.submit(
+        return self._admission.submit_db(
             ManagerResourceLane.SCHEDULER,
             ManagerResourceVector(1, 1, 1),
             operation,

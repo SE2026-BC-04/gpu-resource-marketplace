@@ -43,7 +43,7 @@ def _assert_no_pending_executor_tasks() -> None:
 def test_sync_claim_and_settlement_preserve_typed_results_and_async_dispatch() -> None:
     async def scenario() -> None:
         executor = _executor()
-        adapter = OutboxExecutorAdapter(executor)
+        adapter = OutboxExecutorAdapter(executor, isolated_test_only=True)
         event_loop_thread = threading.get_ident()
         claim = _Claim("claim-typed")
         outcome = _Outcome(True)
@@ -86,7 +86,7 @@ def test_sync_claim_and_settlement_preserve_typed_results_and_async_dispatch() -
 def test_sync_operation_runs_off_loop_while_event_loop_remains_responsive() -> None:
     async def scenario() -> None:
         executor = _executor()
-        adapter = OutboxExecutorAdapter(executor)
+        adapter = OutboxExecutorAdapter(executor, isolated_test_only=True)
         loop = asyncio.get_running_loop()
         event_loop_thread = threading.get_ident()
         worker_started = asyncio.Event()
@@ -128,7 +128,7 @@ def test_sync_operation_runs_off_loop_while_event_loop_remains_responsive() -> N
 def test_worker_exception_propagates_original_and_diagnostic_is_redacted(caplog) -> None:
     async def scenario() -> None:
         executor = _executor()
-        adapter = OutboxExecutorAdapter(executor)
+        adapter = OutboxExecutorAdapter(executor, isolated_test_only=True)
         sentinel = "OUTBOX-SYNC-PRIVATE-DETAIL"
         error = RuntimeError(sentinel)
 
@@ -153,7 +153,7 @@ def test_worker_exception_propagates_original_and_diagnostic_is_redacted(caplog)
 def test_capacity_exhaustion_does_not_start_claim_dispatch_or_settlement() -> None:
     async def scenario() -> None:
         executor = _executor()
-        adapter = OutboxExecutorAdapter(executor)
+        adapter = OutboxExecutorAdapter(executor, isolated_test_only=True)
         loop = asyncio.get_running_loop()
         blocker_started = asyncio.Event()
         release_blocker = threading.Event()
@@ -202,7 +202,7 @@ def test_capacity_exhaustion_does_not_start_claim_dispatch_or_settlement() -> No
 def test_closed_executor_admission_propagates_without_outbox_side_effects() -> None:
     async def scenario() -> None:
         executor = _executor()
-        adapter = OutboxExecutorAdapter(executor)
+        adapter = OutboxExecutorAdapter(executor, isolated_test_only=True)
         executor.close_admission()
         calls: list[str] = []
 
@@ -238,7 +238,7 @@ def test_closed_executor_admission_propagates_without_outbox_side_effects() -> N
 def test_cancellation_before_worker_admission_submits_nothing() -> None:
     async def scenario() -> None:
         executor = _executor()
-        adapter = OutboxExecutorAdapter(executor)
+        adapter = OutboxExecutorAdapter(executor, isolated_test_only=True)
         calls: list[str] = []
 
         def sync_claim() -> _Claim:
@@ -262,7 +262,7 @@ def test_cancellation_before_worker_admission_submits_nothing() -> None:
 def test_cancellation_during_worker_keeps_executor_slot_until_real_completion() -> None:
     async def scenario() -> None:
         executor = _executor()
-        adapter = OutboxExecutorAdapter(executor)
+        adapter = OutboxExecutorAdapter(executor, isolated_test_only=True)
         loop = asyncio.get_running_loop()
         worker_started = asyncio.Event()
         release_worker = threading.Event()
@@ -306,7 +306,7 @@ def test_cancellation_during_worker_keeps_executor_slot_until_real_completion() 
 def test_late_success_after_cancellation_is_accounted_without_resubmission() -> None:
     async def scenario() -> None:
         executor = _executor()
-        adapter = OutboxExecutorAdapter(executor)
+        adapter = OutboxExecutorAdapter(executor, isolated_test_only=True)
         loop = asyncio.get_running_loop()
         worker_started = asyncio.Event()
         release_worker = threading.Event()
@@ -346,7 +346,7 @@ def test_late_success_after_cancellation_is_accounted_without_resubmission() -> 
 def test_cancelled_claim_that_commits_late_is_not_dispatched() -> None:
     async def scenario() -> None:
         executor = _executor()
-        adapter = OutboxExecutorAdapter(executor)
+        adapter = OutboxExecutorAdapter(executor, isolated_test_only=True)
         loop = asyncio.get_running_loop()
         claim_started = asyncio.Event()
         release_claim = threading.Event()
@@ -397,7 +397,7 @@ def test_cancelled_claim_that_commits_late_is_not_dispatched() -> None:
 def test_late_worker_failure_after_cancellation_is_redacted_and_accounted(caplog) -> None:
     async def scenario() -> None:
         executor = _executor()
-        adapter = OutboxExecutorAdapter(executor)
+        adapter = OutboxExecutorAdapter(executor, isolated_test_only=True)
         loop = asyncio.get_running_loop()
         worker_started = asyncio.Event()
         release_worker = threading.Event()
@@ -434,7 +434,7 @@ def test_late_worker_failure_after_cancellation_is_redacted_and_accounted(caplog
 def test_capacity_rejection_during_settlement_is_not_reported_as_success() -> None:
     async def scenario() -> None:
         executor = _executor()
-        adapter = OutboxExecutorAdapter(executor)
+        adapter = OutboxExecutorAdapter(executor, isolated_test_only=True)
         loop = asyncio.get_running_loop()
         blocker_started = asyncio.Event()
         release_blocker = threading.Event()
@@ -485,7 +485,7 @@ def test_capacity_rejection_during_settlement_is_not_reported_as_success() -> No
 def test_cancellation_during_settlement_is_not_reported_as_success_or_retried() -> None:
     async def scenario() -> None:
         executor = _executor()
-        adapter = OutboxExecutorAdapter(executor)
+        adapter = OutboxExecutorAdapter(executor, isolated_test_only=True)
         loop = asyncio.get_running_loop()
         settle_started = asyncio.Event()
         release_settlement = threading.Event()
@@ -538,7 +538,7 @@ def test_cancellation_during_settlement_is_not_reported_as_success_or_retried() 
 def test_complete_synchronous_uow_stays_in_one_worker_context() -> None:
     async def scenario() -> None:
         executor = _executor()
-        adapter = OutboxExecutorAdapter(executor)
+        adapter = OutboxExecutorAdapter(executor, isolated_test_only=True)
         event_loop_thread = threading.get_ident()
         phases: list[tuple[str, int]] = []
 
@@ -570,7 +570,7 @@ def test_unknown_claim_commit_propagates_without_dispatch_or_resubmission() -> N
 
     async def scenario() -> None:
         executor = _executor()
-        adapter = OutboxExecutorAdapter(executor)
+        adapter = OutboxExecutorAdapter(executor, isolated_test_only=True)
         calls: list[str] = []
         unknown = CommitOutcomeUnknown("commit result is unknown")
 
