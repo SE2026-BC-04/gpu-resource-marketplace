@@ -8,8 +8,12 @@ the native ``gpm_manager_app`` login with the R2 grants. Nothing imports this mo
   becomes ``FAILED/SYSTEM_FAULT`` with one allocation release and one counter decrement, and with no signed
   result, contribution or aggregate change. A receipt is on time iff its stored ``received_at`` is strictly
   before the attempt's ``hard_deadline_at``.
-* A terminal Job is a no-op only when its graph is consistent; a contradictory one is an invariant fault.
-* ``reconcile_settlement(expected)`` is read-only and decides from one statement, so one snapshot.
+* A terminal Job is a no-op only when its whole graph is consistent (``DEC-P2B-BATCH-CLOSEOUT-02`` C2); a
+  contradictory one is an invariant fault. A signed settlement is judged by TV5's one value-based mapping.
+* ``reconcile_settlement(expected)`` is read-only and decides from one statement, so one snapshot. Stored
+  signed bytes are compared inside the database and never returned. Housekeeping batches are refused: no
+  decision table exists for them.
+* ``report`` is the optional owner-issued cleanup sink, forwarded unchanged to the unit of work.
 
 **Gate B is not accepted.** ``DEC-P2B-GATE-B-DIRECTION-01`` chooses a durable intent/fence ledger that is
 still to be designed and reviewed. Until then no production caller may invoke the fallback, ``NotSettled``
@@ -31,8 +35,10 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
+from gpu_marketplace.jobs.reputation_policy import classify_verified_values
 from gpu_marketplace.repositories.finalization_contract import (
     DEFINITIVE_REJECTION_CODES,
+    HOUSEKEEPING_CODES,
     AlreadyTerminalNoop,
     CommitOutcomeUnknown,
     ContinueCandidateScan,
@@ -41,6 +47,7 @@ from gpu_marketplace.repositories.finalization_contract import (
     FallbackRolledBack,
     FinalizeExpectation,
     GraphClass,
+    HousekeepingExpectation,
     NotSettled,
     NotYetDue,
     PendingCursor,
@@ -63,21 +70,13 @@ from gpu_marketplace.repositories.unit_of_work import (
     Transaction,
 )
 
-HOUSEKEEPING_REJECTION_CODES = frozenset({"NOT_SELECTED", "ALREADY_TERMINAL"})
-
 _TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
-# (signed outcome, signed failure reason) -> (Job status, Job failure reason, contribution category)
-_SETTLEMENTS = {
-    ("SUCCESS", None): ("COMPLETED", None, "SUCCESS"),
-    ("FAILED", "WORKER_FAULT"): ("FAILED", "WORKER_FAULT", "WORKER_FAULT"),
-    ("FAILED", "JOB_FAULT"): ("FAILED", "JOB_FAULT", "NONE"),
-}
 
 _LOCATE_JOB = text("SELECT listing_id FROM jobs WHERE id = :job")
 _LOCK_LISTING = text("SELECT id FROM gpu_listings WHERE id = :listing FOR UPDATE")
 _LOCK_JOB = text("SELECT status FROM jobs WHERE id = :job AND listing_id = :listing FOR UPDATE")
 _LOCK_ALLOCATION = text("SELECT job_id FROM allocations WHERE job_id = :job FOR UPDATE")
-# One statement, therefore one snapshot (B-IF-07A section 4). Explicit columns; no stored bytes.
+# One statement, therefore one snapshot (B-IF-07A section 4). Explicit columns; stored bytes are never returned.
 _SNAPSHOT = text(
     """
     SELECT j.status AS job_status, j.failure_reason AS job_failure_reason, j.requested_gpu_count,
@@ -88,6 +87,14 @@ _SNAPSHOT = text(
            c.initial_category AS contribution_category,
            i.accepted_count, i.accepted_result_id, i.has_housekeeping_rejection,
            i.has_definitive_rejection, i.has_forbidden_row,
+           (s.job_id IS NULL
+            OR coalesce(s.attempt_id = a.attempt_id AND s.worker_id = j.worker_id
+                        AND s.listing_id = j.listing_id AND c.worker_id = j.worker_id
+                        AND EXISTS (SELECT 1 FROM result_inbox w
+                                     WHERE w.bound_job_id = j.id AND w.state = 'ACCEPTED'
+                                       AND w.result_id = s.result_id AND w.bound_attempt_id = s.attempt_id
+                                       AND w.original_envelope_raw = s.original_envelope_raw), false))
+               AS signed_graph_matches,
            p.id AS pending_inbox_id, p.received_at AS pending_received_at,
            e.id AS expected_inbox_id, e.result_id AS expected_result_id,
            e.bound_job_id AS expected_job_id, e.bound_attempt_id AS expected_attempt_id,
@@ -176,6 +183,8 @@ class SettlementSnapshot:
     has_forbidden_row: bool
     first_pending_on_time: PendingCursor | None
     expected_row: InboxRowFacts | None
+    # The signed result, accepted row and contribution agree with the Job's own identities and bytes.
+    signed_graph_matches: bool
 
 
 _NO_JOB = SettlementSnapshot(
@@ -197,6 +206,7 @@ _NO_JOB = SettlementSnapshot(
     has_forbidden_row=False,
     first_pending_on_time=None,
     expected_row=None,
+    signed_graph_matches=False,
 )
 
 
@@ -227,18 +237,32 @@ def classify_graph(snapshot: SettlementSnapshot, attempt_id: uuid.UUID) -> Graph
         signed
         and accepted
         and snapshot.signed_result_id == snapshot.accepted_result_id
-        and _SETTLEMENTS.get((snapshot.signed_outcome, snapshot.signed_failure_reason))
-        == (snapshot.job_status, snapshot.job_failure_reason, snapshot.contribution_category)
+        and snapshot.signed_graph_matches
+        and _is_scored_as_signed(snapshot)
     ):
         return GraphClass.FINALIZED
     return GraphClass.INVALID
 
 
+def _is_scored_as_signed(snapshot: SettlementSnapshot) -> bool:
+    """Job status, failure reason and original category are what the canonical mapping answers."""
+    try:
+        decision = classify_verified_values(snapshot.signed_outcome, snapshot.signed_failure_reason)
+    except (TypeError, ValueError):
+        return False
+    return (snapshot.job_status, snapshot.job_failure_reason, snapshot.contribution_category) == (
+        decision.job_status,
+        decision.job_failure_reason,
+        decision.contribution_category,
+    )
+
+
 def _terminal_graph_is_consistent(snapshot: SettlementSnapshot) -> bool:
-    """``IF-6``: a Job cancelled while queued holds and scored nothing; every other end is a valid class."""
+    """``IF-6``, C2: ``CANCELLED`` only follows ``QUEUED``; every other end is a complete valid class."""
     if snapshot.job_status == "CANCELLED":
         return not (
-            snapshot.allocation_state not in (None, "RELEASED")
+            snapshot.attempt_id is not None
+            or snapshot.allocation_state is not None
             or snapshot.signed_result_id is not None
             or snapshot.accepted_count
             or snapshot.contribution_category is not None
@@ -264,13 +288,19 @@ def classify_expected_row(
         return ExpectedRow.PENDING
     if facts.rejection_code in DEFINITIVE_REJECTION_CODES:
         return ExpectedRow.DEFINITIVE
-    if facts.rejection_code in HOUSEKEEPING_REJECTION_CODES:
+    if facts.rejection_code in HOUSEKEEPING_CODES:
         return ExpectedRow.HOUSEKEEPING
     return ExpectedRow.BAD
 
 
+def _refuse_housekeeping(expected: SettlementExpectation) -> None:
+    if isinstance(expected, HousekeepingExpectation):
+        raise TypeError("a housekeeping batch is not reconciled by this port")
+
+
 def reconcile_snapshot(snapshot: SettlementSnapshot, expected: SettlementExpectation) -> Reconciliation:
     """The ``B-IF-07A`` section 4 decision table. Every unlisted combination is ``SettlementUnknown``."""
+    _refuse_housekeeping(expected)
     graph = classify_graph(snapshot, expected.attempt_id)
     if graph is GraphClass.INVALID:
         return SettlementUnknown(graph)
@@ -338,6 +368,7 @@ class PostgresDeadlineSettlement:
         self, expected: SettlementExpectation, *, report: UowCleanupReportSink | None = None
     ) -> Reconciliation:
         """Classify the durable graph of ``expected``. A read failure raises; it is never ``NotSettled``."""
+        _refuse_housekeeping(expected)
         inbox_id = None if isinstance(expected, FallbackExpectation) else expected.inbox_id
         snapshot = self._unit.read(lambda tx: _read_snapshot(tx, expected.job_id, inbox_id), report=report)
         return reconcile_snapshot(snapshot, expected)
@@ -386,7 +417,7 @@ def _read_snapshot(tx: Transaction, job_id: uuid.UUID, inbox_id: uuid.UUID | Non
             "job": job_id,
             "inbox": inbox_id,
             "definitive": sorted(DEFINITIVE_REJECTION_CODES),
-            "housekeeping": sorted(HOUSEKEEPING_REJECTION_CODES),
+            "housekeeping": sorted(HOUSEKEEPING_CODES),
         },
     ).one_or_none()
     if row is None:
@@ -422,4 +453,5 @@ def _read_snapshot(tx: Transaction, job_id: uuid.UUID, inbox_id: uuid.UUID | Non
         has_forbidden_row=row.has_forbidden_row,
         first_pending_on_time=pending,
         expected_row=expected,
+        signed_graph_matches=row.signed_graph_matches,
     )

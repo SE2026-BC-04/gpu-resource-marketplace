@@ -15,11 +15,10 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from gpu_marketplace.jobs import reputation_policy
 from gpu_marketplace.repositories import deadline_fallback, finalization_contract
-from gpu_marketplace.repositories.unit_of_work import Abandoned
 from gpu_marketplace.repositories.deadline_fallback import (
     DEFINITIVE_REJECTION_CODES,
-    HOUSEKEEPING_REJECTION_CODES,
     CommitOutcomeUnknown,
     ExpectedRow,
     FallbackExpectation,
@@ -39,6 +38,7 @@ from gpu_marketplace.repositories.deadline_fallback import (
     classify_graph,
     reconcile_snapshot,
 )
+from gpu_marketplace.repositories.unit_of_work import Abandoned
 from gpu_marketplace.result_verification.verifier_v1 import RejectionCodeV1
 
 JOB = uuid.UUID("11111111-1111-4111-8111-111111111111")
@@ -80,6 +80,7 @@ def running(**overrides: Any) -> SettlementSnapshot:
         has_forbidden_row=False,
         first_pending_on_time=None,
         expected_row=None,
+        signed_graph_matches=True,
     )
     return replace(snapshot, **overrides)
 
@@ -159,9 +160,36 @@ def test_port_private_helpers_stay_out_of_the_contract(name: str) -> None:
     assert not hasattr(finalization_contract, name)
 
 
+def test_the_housekeeping_codes_are_the_one_copy_of_the_contract() -> None:
+    assert deadline_fallback.HOUSEKEEPING_CODES is finalization_contract.HOUSEKEEPING_CODES
+    assert not hasattr(deadline_fallback, "HOUSEKEEPING_REJECTION_CODES")
+
+
+def test_a_finalized_graph_is_judged_by_the_canonical_mapping_only() -> None:
+    """``DEC-P2B-BATCH-CLOSEOUT-02`` GA-7: TV5 owns the one mapping; no second classifier."""
+    assert deadline_fallback.classify_verified_values is reputation_policy.classify_verified_values
+    assert not hasattr(deadline_fallback, "_SETTLEMENTS")
+
+
+def test_a_signed_graph_that_does_not_match_itself_is_invalid() -> None:
+    """``DEC-P2B-BATCH-CLOSEOUT-02`` C2: identities and the accepted winner, not row existence."""
+    assert classify_graph(finalized(signed_graph_matches=False), ATTEMPT) is GraphClass.INVALID
+
+
+def test_reconciliation_refuses_a_housekeeping_batch_before_any_database_work() -> None:
+    def never() -> Any:
+        raise AssertionError("no unit of work may be opened")
+
+    port = PostgresDeadlineSettlement(never, lock_timeout_ms=1, statement_timeout_ms=1)
+    expected = finalization_contract.HousekeepingExpectation(JOB, (INBOX,), "ALREADY_TERMINAL")
+
+    with pytest.raises(TypeError, match="not reconciled by this port"):
+        port.reconcile_settlement(expected)
+
+
 def test_rejection_code_sets_match_the_verifier_and_the_database_check() -> None:
     assert DEFINITIVE_REJECTION_CODES == {code.value for code in RejectionCodeV1}
-    assert HOUSEKEEPING_REJECTION_CODES == {"NOT_SELECTED", "ALREADY_TERMINAL"}
+    assert finalization_contract.HOUSEKEEPING_CODES == {"NOT_SELECTED", "ALREADY_TERMINAL"}
 
 
 @pytest.mark.parametrize(
