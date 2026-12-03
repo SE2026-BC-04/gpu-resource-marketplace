@@ -1,0 +1,475 @@
+"""``TX-DEADLINE-FALLBACK`` and ``reconcile_settlement`` (TV2-P2B-15), isolated and unwired.
+
+Contract: ``P2B_UOW_INTERFACES.md`` ``B-IF-07`` and ``B-IF-07A`` section 4, on the shared unit of work as
+the native ``gpm_manager_app`` login with the R2 grants. Nothing imports this module at runtime.
+
+* ``deadline_fallback(job_id)`` takes no proof, cursor or flag from its caller. Under the Listing, Job and
+  allocation locks it reads the committed graph. A due ``RUNNING`` Job with no on-time ``PENDING`` receipt
+  becomes ``FAILED/SYSTEM_FAULT`` with one allocation release and one counter decrement, and with no signed
+  result, contribution or aggregate change. A receipt is on time iff its stored ``received_at`` is strictly
+  before the attempt's ``hard_deadline_at``.
+* A terminal Job is a no-op only when its graph is consistent; a contradictory one is an invariant fault.
+* ``reconcile_settlement(expected)`` is read-only and decides from one statement, so one snapshot.
+
+**Gate B is open.** ``NotSettled`` is a classification, not permission to write: nothing here re-drives,
+keeps an identity fence or a recovery ledger, or decides what a restarted process may write. Those wait
+for TV1's decision.
+
+The expectations, ``PendingCursor``, ``AlreadyTerminalNoop`` and the two settlement faults come from
+``finalization_contract`` (``DEC-P2B-GATE-A-SCOPED-01`` IF-2); this module keeps no second copy.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import datetime
+from enum import StrEnum
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from gpu_marketplace.repositories.finalization_contract import (
+    DEFINITIVE_REJECTION_CODES,
+    AlreadyTerminalNoop,
+    CommitOutcomeUnknown,
+    FallbackExpectation,
+    FinalizeExpectation,
+    PendingCursor,
+    RejectExpectation,
+    SettlementExpectation,
+    SettlementInvariantBroken,
+)
+from gpu_marketplace.repositories.unit_of_work import (
+    MANAGER_IDENTITY,
+    Abandon,
+    Abandoned,
+    Cleanup,
+    CommitRolledBack,
+    CommitUnknown,
+    PostgresUnitOfWork,
+    Transaction,
+)
+
+HOUSEKEEPING_REJECTION_CODES = frozenset({"NOT_SELECTED", "ALREADY_TERMINAL"})
+
+_TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
+# (signed outcome, signed failure reason) -> (Job status, Job failure reason, contribution category)
+_SETTLEMENTS = {
+    ("SUCCESS", None): ("COMPLETED", None, "SUCCESS"),
+    ("FAILED", "WORKER_FAULT"): ("FAILED", "WORKER_FAULT", "WORKER_FAULT"),
+    ("FAILED", "JOB_FAULT"): ("FAILED", "JOB_FAULT", "NONE"),
+}
+
+_LOCATE_JOB = text("SELECT listing_id FROM jobs WHERE id = :job")
+_LOCK_LISTING = text("SELECT id FROM gpu_listings WHERE id = :listing FOR UPDATE")
+_LOCK_JOB = text("SELECT status FROM jobs WHERE id = :job AND listing_id = :listing FOR UPDATE")
+_LOCK_ALLOCATION = text("SELECT job_id FROM allocations WHERE job_id = :job FOR UPDATE")
+# One statement, therefore one snapshot (B-IF-07A section 4). Explicit columns; no stored bytes.
+_SNAPSHOT = text(
+    """
+    SELECT j.status AS job_status, j.failure_reason AS job_failure_reason, j.requested_gpu_count,
+           a.attempt_id, a.hard_deadline_at,
+           al.gpu_count AS allocation_gpu_count, al.state AS allocation_state,
+           s.result_id AS signed_result_id, s.outcome AS signed_outcome,
+           s.failure_reason AS signed_failure_reason,
+           c.initial_category AS contribution_category,
+           i.accepted_count, i.accepted_result_id, i.has_housekeeping_rejection,
+           i.has_definitive_rejection, i.has_forbidden_row,
+           p.id AS pending_inbox_id, p.received_at AS pending_received_at,
+           e.id AS expected_inbox_id, e.result_id AS expected_result_id,
+           e.bound_job_id AS expected_job_id, e.bound_attempt_id AS expected_attempt_id,
+           e.state AS expected_state, e.rejection_code AS expected_rejection_code
+      FROM jobs j
+      LEFT JOIN execution_attempts a ON a.job_id = j.id
+      LEFT JOIN allocations al ON al.job_id = j.id
+      LEFT JOIN signed_results s ON s.job_id = j.id
+      LEFT JOIN job_reputation_contributions c ON c.job_id = j.id
+     CROSS JOIN LATERAL (
+           SELECT count(*) FILTER (WHERE r.state = 'ACCEPTED') AS accepted_count,
+                  (array_agg(r.result_id) FILTER (WHERE r.state = 'ACCEPTED'))[1] AS accepted_result_id,
+                  coalesce(bool_or(r.rejection_code = ANY(CAST(:housekeeping AS text[]))), false)
+                      AS has_housekeeping_rejection,
+                  coalesce(bool_or(r.rejection_code = ANY(CAST(:definitive AS text[]))
+                                   AND r.received_at < a.hard_deadline_at), false)
+                      AS has_definitive_rejection,
+                  coalesce(bool_or(r.result_id IS NULL
+                                   AND (r.state IN ('PENDING', 'ACCEPTED')
+                                        OR r.rejection_code = ANY(CAST(:definitive AS text[])))), false)
+                      AS has_forbidden_row
+             FROM result_inbox r
+            WHERE r.bound_job_id = j.id
+           ) i
+      LEFT JOIN LATERAL (
+           SELECT r.id, r.received_at
+             FROM result_inbox r
+            WHERE r.bound_job_id = j.id AND r.state = 'PENDING' AND r.received_at < a.hard_deadline_at
+            ORDER BY r.received_at, r.id
+            LIMIT 1
+           ) p ON true
+      LEFT JOIN result_inbox e ON e.id = CAST(:inbox AS uuid)
+     WHERE j.id = :job
+    """
+)
+_RELEASE_COUNTER = text(
+    "UPDATE gpu_listings SET allocated_gpu_count = allocated_gpu_count - :gpus "
+    "WHERE id = :listing AND allocated_gpu_count >= :gpus RETURNING id"
+)
+_FAIL_JOB = text(
+    "UPDATE jobs SET status = 'FAILED', failure_reason = 'SYSTEM_FAULT', terminal_at = :now "
+    "WHERE id = :job AND status = 'RUNNING' RETURNING id"
+)
+_RELEASE_ALLOCATION = text(
+    "UPDATE allocations SET state = 'RELEASED', released_at = :now "
+    "WHERE job_id = :job AND state = 'ACTIVE' RETURNING id"
+)
+
+
+class GraphClass(StrEnum):
+    INVALID = "G-INVALID"
+    FINALIZED = "G-FINALIZED"
+    FALLBACK = "G-FALLBACK"
+    RUNNING = "G-RUNNING"
+
+
+class ExpectedRow(StrEnum):
+    WIN = "E-WIN"
+    PENDING = "E-PEND"
+    DEFINITIVE = "E-DEF"
+    HOUSEKEEPING = "E-HK"
+    BAD = "E-BAD"
+
+
+@dataclass(frozen=True, slots=True)
+class InboxRowFacts:
+    result_id: uuid.UUID | None
+    bound_job_id: uuid.UUID | None
+    bound_attempt_id: uuid.UUID | None
+    state: str
+    rejection_code: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class SettlementSnapshot:
+    """One Job's durable graph as of one statement. ``job_status`` is ``None`` for an unknown Job."""
+
+    job_status: str | None
+    job_failure_reason: str | None
+    requested_gpu_count: int | None
+    attempt_id: uuid.UUID | None
+    hard_deadline_at: datetime | None
+    allocation_gpu_count: int | None
+    allocation_state: str | None
+    signed_result_id: uuid.UUID | None
+    signed_outcome: str | None
+    signed_failure_reason: str | None
+    contribution_category: str | None
+    accepted_count: int
+    accepted_result_id: uuid.UUID | None
+    has_housekeeping_rejection: bool
+    has_definitive_rejection: bool
+    has_forbidden_row: bool
+    first_pending_on_time: PendingCursor | None
+    expected_row: InboxRowFacts | None
+
+
+_NO_JOB = SettlementSnapshot(
+    job_status=None,
+    job_failure_reason=None,
+    requested_gpu_count=None,
+    attempt_id=None,
+    hard_deadline_at=None,
+    allocation_gpu_count=None,
+    allocation_state=None,
+    signed_result_id=None,
+    signed_outcome=None,
+    signed_failure_reason=None,
+    contribution_category=None,
+    accepted_count=0,
+    accepted_result_id=None,
+    has_housekeeping_rejection=False,
+    has_definitive_rejection=False,
+    has_forbidden_row=False,
+    first_pending_on_time=None,
+    expected_row=None,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Settled:
+    graph: GraphClass
+
+
+@dataclass(frozen=True, slots=True)
+class SettledOther:
+    graph: GraphClass
+
+
+@dataclass(frozen=True, slots=True)
+class NotSettled:
+    graph: GraphClass
+
+
+@dataclass(frozen=True, slots=True)
+class SettlementUnknown:
+    graph: GraphClass
+
+
+Reconciliation = Settled | SettledOther | NotSettled | SettlementUnknown
+
+
+@dataclass(frozen=True, slots=True)
+class SystemFaultFinalized:
+    job_id: uuid.UUID
+    attempt_id: uuid.UUID
+    terminal_at: datetime
+    # True: on-time receipts existed and were all definitively rejected. False: none was stored.
+    had_rejected_receipt: bool
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class ContinueCandidateScan:
+    job_id: uuid.UUID
+    first_pending_cursor: PendingCursor
+
+
+@dataclass(frozen=True, slots=True)
+class NotYetDue:
+    job_id: uuid.UUID
+    hard_deadline_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class FallbackRolledBack:
+    job_id: uuid.UUID
+    attempt_id: uuid.UUID
+    sqlstate: str
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+FallbackOutcome = (
+    SystemFaultFinalized | ContinueCandidateScan | NotYetDue | AlreadyTerminalNoop | FallbackRolledBack
+)
+
+
+def classify_graph(snapshot: SettlementSnapshot, attempt_id: uuid.UUID) -> GraphClass:
+    """Exactly one of the four classes; anything not completely valid is ``G-INVALID``."""
+    if (
+        snapshot.job_status is None
+        or snapshot.attempt_id is None
+        or snapshot.attempt_id != attempt_id
+        or snapshot.allocation_state is None
+        or snapshot.allocation_gpu_count != snapshot.requested_gpu_count
+        or snapshot.accepted_count > 1
+        or snapshot.has_forbidden_row
+    ):
+        return GraphClass.INVALID
+    signed = snapshot.signed_result_id is not None
+    accepted = snapshot.accepted_count == 1
+    untouched = not (signed or accepted or snapshot.contribution_category is not None)
+    if snapshot.job_status == "RUNNING":
+        if snapshot.allocation_state == "ACTIVE" and untouched and not snapshot.has_housekeeping_rejection:
+            return GraphClass.RUNNING
+        return GraphClass.INVALID
+    if snapshot.allocation_state != "RELEASED":
+        return GraphClass.INVALID
+    if snapshot.job_status == "FAILED" and snapshot.job_failure_reason == "SYSTEM_FAULT":
+        return GraphClass.FALLBACK if untouched else GraphClass.INVALID
+    if (
+        signed
+        and accepted
+        and snapshot.signed_result_id == snapshot.accepted_result_id
+        and _SETTLEMENTS.get((snapshot.signed_outcome, snapshot.signed_failure_reason))
+        == (snapshot.job_status, snapshot.job_failure_reason, snapshot.contribution_category)
+    ):
+        return GraphClass.FINALIZED
+    return GraphClass.INVALID
+
+
+def _terminal_graph_is_consistent(snapshot: SettlementSnapshot) -> bool:
+    """``IF-6``: a Job cancelled while queued holds and scored nothing; every other end is a valid class."""
+    if snapshot.job_status == "CANCELLED":
+        return not (
+            snapshot.allocation_state not in (None, "RELEASED")
+            or snapshot.signed_result_id is not None
+            or snapshot.accepted_count
+            or snapshot.contribution_category is not None
+        )
+    if snapshot.attempt_id is None:
+        return False
+    return classify_graph(snapshot, snapshot.attempt_id) in (GraphClass.FINALIZED, GraphClass.FALLBACK)
+
+
+def classify_expected_row(
+    facts: InboxRowFacts | None, expected: FinalizeExpectation | RejectExpectation
+) -> ExpectedRow:
+    if (
+        facts is None
+        or facts.result_id != expected.result_id
+        or facts.bound_job_id != expected.job_id
+        or facts.bound_attempt_id != expected.attempt_id
+    ):
+        return ExpectedRow.BAD
+    if facts.state == "ACCEPTED":
+        return ExpectedRow.WIN
+    if facts.state == "PENDING":
+        return ExpectedRow.PENDING
+    if facts.rejection_code in DEFINITIVE_REJECTION_CODES:
+        return ExpectedRow.DEFINITIVE
+    if facts.rejection_code in HOUSEKEEPING_REJECTION_CODES:
+        return ExpectedRow.HOUSEKEEPING
+    return ExpectedRow.BAD
+
+
+def reconcile_snapshot(snapshot: SettlementSnapshot, expected: SettlementExpectation) -> Reconciliation:
+    """The ``B-IF-07A`` section 4 decision table. Every unlisted combination is ``SettlementUnknown``."""
+    graph = classify_graph(snapshot, expected.attempt_id)
+    if graph is GraphClass.INVALID:
+        return SettlementUnknown(graph)
+    if isinstance(expected, FallbackExpectation):
+        if graph is GraphClass.FALLBACK:
+            return Settled(graph)
+        return SettledOther(graph) if graph is GraphClass.FINALIZED else NotSettled(graph)
+    facts = snapshot.expected_row
+    row = classify_expected_row(facts, expected)
+    if isinstance(expected, RejectExpectation):
+        if row is ExpectedRow.DEFINITIVE and facts is not None and facts.rejection_code == expected.rejection_code:
+            return Settled(graph)
+    elif row is ExpectedRow.WIN and graph is GraphClass.FINALIZED:
+        return Settled(graph)
+    if graph is GraphClass.RUNNING:
+        return NotSettled(graph) if row is ExpectedRow.PENDING else SettlementUnknown(graph)
+    if row in (ExpectedRow.PENDING, ExpectedRow.HOUSEKEEPING):
+        return SettledOther(graph)
+    return SettlementUnknown(graph)
+
+
+class PostgresDeadlineSettlement:
+    """Manager-role adapter. Timeouts are required; their values belong to the runtime budget.
+
+    ``clock_sql`` is the T-D1 test clock of ``P2B_TEST_MATRIX.md``: a trusted SQL expression that only
+    test composition may pass. Production wiring never does.
+    """
+
+    def __init__(
+        self,
+        sessions: Callable[[], Session],
+        *,
+        lock_timeout_ms: int,
+        statement_timeout_ms: int,
+        clock_sql: str = "clock_timestamp()",
+    ) -> None:
+        self._unit = PostgresUnitOfWork(
+            sessions,
+            identity=MANAGER_IDENTITY,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=statement_timeout_ms,
+        )
+        self._clock = text(f"SELECT {clock_sql}")
+
+    def deadline_fallback(self, job_id: uuid.UUID) -> FallbackOutcome:
+        """Run one ``TX-DEADLINE-FALLBACK``. Never retried here.
+
+        Raises :class:`CommitOutcomeUnknown` after the Session is closed, :class:`SettlementInvariantBroken`
+        after rollback, and the unit of work's ``DependencyUnavailable`` (``55P03`` for a busy lock).
+        """
+        result = self._unit.write(lambda tx: self._fall_back(tx, job_id))
+        if isinstance(result, Abandoned):
+            return result.value
+        if isinstance(result, CommitRolledBack):
+            return FallbackRolledBack(job_id, result.intended.attempt_id, result.sqlstate, result.cleanup)
+        if isinstance(result, CommitUnknown):
+            error = CommitOutcomeUnknown(FallbackExpectation(job_id, result.intended.attempt_id), result.sqlstate)
+            error.uow_cleanup = result.cleanup  # type: ignore[attr-defined]
+            raise error from None
+        return replace(result.value, cleanup=result.cleanup)
+
+    def reconcile_settlement(self, expected: SettlementExpectation) -> Reconciliation:
+        """Classify the durable graph of ``expected``. A read failure raises; it is never ``NotSettled``."""
+        inbox_id = None if isinstance(expected, FallbackExpectation) else expected.inbox_id
+        snapshot = self._unit.read(lambda tx: _read_snapshot(tx, expected.job_id, inbox_id))
+        return reconcile_snapshot(snapshot, expected)
+
+    def _fall_back(self, tx: Transaction, job_id: uuid.UUID) -> SystemFaultFinalized | Abandon[FallbackOutcome]:
+        listing_id = tx.execute(_LOCATE_JOB, {"job": job_id}).scalar_one_or_none()
+        if listing_id is None:
+            raise SettlementInvariantBroken(job_id, "JOB_NOT_FOUND")
+        # Global lock order: Listing, Job, allocation. Inbox rows are only read: ingress and
+        # finalization of this Job need the Job lock held here.
+        tx.execute(_LOCK_LISTING, {"listing": listing_id})
+        status = tx.execute(_LOCK_JOB, {"job": job_id, "listing": listing_id}).scalar_one_or_none()
+        if status is None:
+            raise SettlementInvariantBroken(job_id, "JOB_NOT_FOUND")
+        if status != "RUNNING" and status not in _TERMINAL_STATUSES:
+            raise SettlementInvariantBroken(job_id, "JOB_NOT_ALLOCATED")
+        tx.execute(_LOCK_ALLOCATION, {"job": job_id})
+        snapshot = _read_snapshot(tx, job_id, None)
+        if status in _TERMINAL_STATUSES:
+            if not _terminal_graph_is_consistent(snapshot):
+                raise SettlementInvariantBroken(job_id, "TERMINAL_GRAPH_INVALID")
+            return Abandon(AlreadyTerminalNoop(job_id))
+        attempt_id, deadline = snapshot.attempt_id, snapshot.hard_deadline_at
+        if attempt_id is None or deadline is None:
+            raise SettlementInvariantBroken(job_id, "GRAPH_INVALID")
+        now = tx.execute(self._clock).scalar_one()  # trusted time, read after the locks
+        if now < deadline:
+            return Abandon(NotYetDue(job_id, deadline))
+        if classify_graph(snapshot, attempt_id) is not GraphClass.RUNNING:
+            raise SettlementInvariantBroken(job_id, "GRAPH_INVALID")
+        if snapshot.first_pending_on_time is not None:
+            return Abandon(ContinueCandidateScan(job_id, snapshot.first_pending_on_time))
+        released = {"listing": listing_id, "gpus": snapshot.allocation_gpu_count}
+        if tx.execute(_RELEASE_COUNTER, released).first() is None:
+            raise SettlementInvariantBroken(job_id, "COUNTER_MISMATCH")
+        for statement in (_FAIL_JOB, _RELEASE_ALLOCATION):
+            if tx.execute(statement, {"job": job_id, "now": now}).first() is None:
+                raise SettlementInvariantBroken(job_id, "WRITE_REFUSED")
+        return SystemFaultFinalized(job_id, attempt_id, now, snapshot.has_definitive_rejection)
+
+
+def _read_snapshot(tx: Transaction, job_id: uuid.UUID, inbox_id: uuid.UUID | None) -> SettlementSnapshot:
+    row = tx.execute(
+        _SNAPSHOT,
+        {
+            "job": job_id,
+            "inbox": inbox_id,
+            "definitive": sorted(DEFINITIVE_REJECTION_CODES),
+            "housekeeping": sorted(HOUSEKEEPING_REJECTION_CODES),
+        },
+    ).one_or_none()
+    if row is None:
+        return _NO_JOB
+    pending = None
+    if row.pending_inbox_id is not None:
+        pending = PendingCursor(row.pending_received_at, row.pending_inbox_id)
+    expected = None
+    if row.expected_inbox_id is not None:
+        expected = InboxRowFacts(
+            row.expected_result_id,
+            row.expected_job_id,
+            row.expected_attempt_id,
+            row.expected_state,
+            row.expected_rejection_code,
+        )
+    return SettlementSnapshot(
+        job_status=row.job_status,
+        job_failure_reason=row.job_failure_reason,
+        requested_gpu_count=row.requested_gpu_count,
+        attempt_id=row.attempt_id,
+        hard_deadline_at=row.hard_deadline_at,
+        allocation_gpu_count=row.allocation_gpu_count,
+        allocation_state=row.allocation_state,
+        signed_result_id=row.signed_result_id,
+        signed_outcome=row.signed_outcome,
+        signed_failure_reason=row.signed_failure_reason,
+        contribution_category=row.contribution_category,
+        accepted_count=row.accepted_count,
+        accepted_result_id=row.accepted_result_id,
+        has_housekeeping_rejection=row.has_housekeeping_rejection,
+        has_definitive_rejection=row.has_definitive_rejection,
+        has_forbidden_row=row.has_forbidden_row,
+        first_pending_on_time=pending,
+        expected_row=expected,
+    )
