@@ -72,14 +72,26 @@ _LOCK_JOB = text(
     "WHERE id = :job AND listing_id = :listing FOR UPDATE"
 )
 _LOCK_ALLOCATION = text("SELECT state, gpu_count FROM allocations WHERE job_id = :job FOR UPDATE")
-# One statement after the locks: the rest of the Job's graph.
+# One statement after the locks: the rest of the Job's graph. ``winner_matches`` ties the one signed result to the
+# accepted Inbox row it was copied from (identities and original bytes).
 _GRAPH = text(
     """
-    SELECT (SELECT attempt_id FROM execution_attempts WHERE job_id = :job) AS attempt_id,
-           (SELECT hard_deadline_at FROM execution_attempts WHERE job_id = :job) AS hard_deadline_at,
-           EXISTS (SELECT 1 FROM signed_results WHERE job_id = :job) AS has_signed,
-           EXISTS (SELECT 1 FROM job_reputation_contributions WHERE job_id = :job) AS has_contribution,
-           EXISTS (SELECT 1 FROM result_inbox WHERE bound_job_id = :job AND state = 'ACCEPTED') AS has_accepted
+    SELECT a.attempt_id, a.hard_deadline_at,
+           s.job_id IS NOT NULL AS has_signed,
+           s.attempt_id AS signed_attempt_id, s.worker_id AS signed_worker_id, s.listing_id AS signed_listing_id,
+           s.outcome AS signed_outcome, s.failure_reason AS signed_failure_reason,
+           c.job_id IS NOT NULL AS has_contribution,
+           c.worker_id AS contribution_worker_id, c.initial_category,
+           (SELECT count(*) FROM result_inbox WHERE bound_job_id = j.id AND state = 'ACCEPTED') AS accepted_rows,
+           EXISTS (SELECT 1 FROM result_inbox i
+                    WHERE i.bound_job_id = j.id AND i.state = 'ACCEPTED' AND i.result_id = s.result_id
+                      AND i.bound_attempt_id = s.attempt_id
+                      AND i.original_envelope_raw = s.original_envelope_raw) AS winner_matches
+      FROM jobs j
+      LEFT JOIN execution_attempts a ON a.job_id = j.id
+      LEFT JOIN signed_results s ON s.job_id = j.id
+      LEFT JOIN job_reputation_contributions c ON c.job_id = j.id
+     WHERE j.id = :job
     """
 )
 _LOCK_CANDIDATE = text(
@@ -208,7 +220,7 @@ class FinalizationRepository:
         allocation = tx.execute(_LOCK_ALLOCATION, {"job": job_id}).one_or_none()
         graph = tx.execute(_GRAPH, {"job": job_id}).one()
         if job.status in _TERMINAL_STATUSES:
-            if not _terminal_graph_is_consistent(job, allocation, graph):
+            if not self._terminal_graph_is_consistent(job, allocation, graph):
                 raise broken("TERMINAL_GRAPH_INVALID")
             return Abandon(AlreadyTerminalNoop(job_id))
         if (
@@ -219,7 +231,7 @@ class FinalizationRepository:
             or allocation.gpu_count != job.requested_gpu_count
             or graph.has_signed
             or graph.has_contribution
-            or graph.has_accepted
+            or graph.accepted_rows
         ):
             raise broken("RUNNING_GRAPH_INVALID")
 
@@ -284,9 +296,7 @@ class FinalizationRepository:
         if earlier is not None:
             return Abandon(PrecedingPending(job_id, PendingCursor(earlier.received_at, earlier.id)))
 
-        decision = self._policy(signed.outcome, signed.failure_reason)
-        if type(decision) is not FinalizationDecision:
-            raise TypeError("policy must return a FinalizationDecision")
+        decision = self._decide(signed.outcome, signed.failure_reason)
         now = tx.execute(_CLOCK).scalar_one()  # one instant for every timestamp of this commit (GA-8/9)
 
         released = tx.execute(_RELEASE_COUNTER, {"listing": listing_id, "gpus": allocation.gpu_count}).first()
@@ -327,6 +337,48 @@ class FinalizationRepository:
             )
         return FinalizeExpectation(job_id, graph.attempt_id, verified.inbox_id, row.result_id)
 
+    def _decide(self, outcome: str, failure_reason: str | None) -> FinalizationDecision:
+        decision = self._policy(outcome, failure_reason)
+        if type(decision) is not FinalizationDecision:
+            raise TypeError("policy must return a FinalizationDecision")
+        return decision
+
+    def _terminal_graph_is_consistent(self, job: Any, allocation: Any, graph: Any) -> bool:
+        """The whole terminal graph, identities and verdict included (``DEC-P2B-BATCH-CLOSEOUT-02`` C2).
+
+        ``CANCELLED`` only follows ``QUEUED``, so it has no attempt (hence no Outbox or bound Inbox row), no
+        allocation and no result effect. ``SYSTEM_FAULT`` has its released allocation and no result effect. Every
+        other terminal Job has one accepted winner whose signed claim the Job and the contribution agree with.
+        """
+        scored = graph.has_signed or graph.has_contribution or graph.accepted_rows
+        if job.status == "CANCELLED":
+            return graph.attempt_id is None and allocation is None and not scored
+        if (
+            graph.attempt_id is None
+            or allocation is None
+            or allocation.state != "RELEASED"
+            or allocation.gpu_count != job.requested_gpu_count
+        ):
+            return False
+        if job.status == "FAILED" and job.failure_reason == "SYSTEM_FAULT":
+            return not scored
+        if not (graph.has_signed and graph.has_contribution and graph.accepted_rows == 1 and graph.winner_matches):
+            return False
+        if (graph.signed_attempt_id, graph.signed_worker_id, graph.signed_listing_id, graph.contribution_worker_id) != (
+            graph.attempt_id,
+            job.worker_id,
+            job.listing_id,
+            job.worker_id,
+        ):
+            return False
+        expected = self._decide(graph.signed_outcome, graph.signed_failure_reason)
+        # The original category: a later correction changes only the effective one.
+        return (job.status, job.failure_reason, graph.initial_category) == (
+            expected.job_status,
+            expected.job_failure_reason,
+            expected.contribution_category,
+        )
+
     def _read_evidence(self, job_id: uuid.UUID, raw: bytes, sha256: bytes) -> _SignedEvidence:
         """Strictly re-parse the locked bytes. A failure is an invariant fault with its category, never a verdict."""
         if hashlib.sha256(raw).digest() != sha256:
@@ -342,15 +394,3 @@ class FinalizationRepository:
             return _SignedEvidence(payload, payload_jcs_raw, signature_raw)
         # Raised outside ``except``: a library error can hold the input.
         raise SettlementInvariantBroken(job_id, f"SIGNED_EVIDENCE_{category}")
-
-
-def _terminal_graph_is_consistent(job: Any, allocation: Any, graph: Any) -> bool:
-    """A terminal Job holds nothing, and carries signed evidence exactly when a receipt decided it."""
-    if allocation is not None and allocation.state != "RELEASED":
-        return False
-    scored = graph.has_signed or graph.has_contribution or graph.has_accepted
-    if job.status == "CANCELLED":
-        return not scored
-    if job.status == "FAILED" and job.failure_reason == "SYSTEM_FAULT":
-        return allocation is not None and not scored
-    return allocation is not None and graph.has_signed and graph.has_contribution and graph.has_accepted
