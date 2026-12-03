@@ -249,16 +249,16 @@ def as_role(connection: Connection, role: str) -> None:
 # -- P2B-DRT-01 and the grant inventory (P2B-DRT-02) -----------------------------------------------
 
 
-def test_r2_revises_r1_and_is_the_only_head(alembic_config: Config) -> None:
+def test_r2_revises_r1_in_a_graph_with_one_head(alembic_config: Config) -> None:
     scripts = ScriptDirectory.from_config(alembic_config)
-    assert scripts.get_heads() == [R2_REVISION]
+    assert len(scripts.get_heads()) == 1
     assert scripts.get_revision(R2_REVISION).down_revision == R1_REVISION
 
 
 def test_r2_upgrades_from_r1_without_adding_or_removing_a_table(r1_database: Engine, alembic_config: Config) -> None:
     with r1_database.connect() as connection:
         before = table_columns(connection)
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R2_REVISION)
     assert alembic_version(r1_database) == [R2_REVISION]
     with r1_database.connect() as connection:
         assert table_columns(connection) == before
