@@ -2,8 +2,7 @@
 
 Signed envelopes are really signed (Ed25519 key generated in memory, never written) and the receipts come from
 TV3's pure verifier. Rows are seeded by the disposable-cluster owner. ``max_bytes`` / ``max_depth`` are the
-PROPOSED_* values (``PENDING_PARAMS``), the UoW timeouts are test values, and :func:`fixture_policy` is a test
-stand-in for TV5's pure policy function (``DEC-P2B-GATE-A-SCOPED-01`` GA-7, GA-10).
+PROPOSED_* values (``PENDING_PARAMS``); the canonical TV5 value policy is used. UoW timeouts are test values.
 """
 
 from __future__ import annotations
@@ -27,7 +26,6 @@ from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from gpu_marketplace.repositories.finalization import FinalizationRepository
-from gpu_marketplace.repositories.finalization_contract import FinalizationDecision
 from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
 from gpu_marketplace.result_verification.verifier_v1 import (
     SIGNED_RESULT_V1_PREFIX,
@@ -277,17 +275,6 @@ def manager_uow(engine: Engine, *, session_class: type[Session] = Session, lock_
     )
 
 
-def fixture_policy(outcome: str, failure_reason: str | None) -> FinalizationDecision:
-    """The mapping GA-7 fixes, as an injected test fixture. The production classifier is TV5's."""
-    return FinalizationDecision(
-        *{
-            ("SUCCESS", None): ("COMPLETED", None, "SUCCESS"),
-            ("FAILED", "WORKER_FAULT"): ("FAILED", "WORKER_FAULT", "WORKER_FAULT"),
-            ("FAILED", "JOB_FAULT"): ("FAILED", "JOB_FAULT", "NONE"),
-        }[(outcome, failure_reason)]
-    )
-
-
-def build_port(uow: Any, *, policy: Any = fixture_policy) -> FinalizationRepository:
-    """The ``IF-1`` seam: ``FinalizationRepository(uow, max_bytes=, max_depth=, policy=)``."""
-    return FinalizationRepository(uow, policy=policy, **LIMITS)
+def build_port(uow: Any) -> FinalizationRepository:
+    """Construct the finalizer with the canonical GA-7 classifier and explicit parser limits."""
+    return FinalizationRepository(uow, **LIMITS)

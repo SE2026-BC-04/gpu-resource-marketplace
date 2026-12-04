@@ -364,11 +364,20 @@ class SimulatorCallbackClient:
         handle = await self._register_delivery(receipt, hard_deadline_at=hard_deadline_at)
         return await self._await_delivery(handle)
 
+    async def deliver_retained_replay(
+        self, receipt: FrozenCallbackReceipt, *, hard_deadline_at: datetime,
+    ) -> CallbackAccepted:
+        """Replay retained bytes after an authenticated same-attempt redispatch."""
+        handle = await self._register_delivery(receipt, hard_deadline_at=hard_deadline_at,
+                                               replay_completed=True)
+        return await self._await_delivery(handle)
+
     async def _register_delivery(
         self,
         receipt: FrozenCallbackReceipt,
         *,
         hard_deadline_at: datetime,
+        replay_completed: bool = False,
     ) -> CallbackDeliveryHandle:
         """Atomically register or join a delivery and return its actual owner."""
         if self._closed:
@@ -386,6 +395,11 @@ class SimulatorCallbackClient:
             if self._closed:
                 raise InvalidCallbackConfiguration("Callback client is closed.")
             current = self._in_flight.get(receipt.result_id)
+            if replay_completed and current is not None and current.task.done():
+                # The task is terminal even if its deferred cleanup callback has
+                # not run yet; a later redispatch must own a fresh delivery.
+                self._in_flight.pop(receipt.result_id, None)
+                current = None
             if current is not None:
                 if current.raw_envelope != receipt.raw_envelope or current.deadline != deadline:
                     raise InvalidFrozenReceipt(

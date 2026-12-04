@@ -1,7 +1,7 @@
 """TV2-P2B-14 contract tests for ``finalize_one`` (``B-IF-05``, ``B-IF-07``, ``DEC-P2B-GATE-A-SCOPED-01``).
 
 Every case runs against real PostgreSQL with the R2 grants under the native ``gpm_manager_app`` login. The
-scoring policy and the limits are test fixtures (see the support module).
+canonical scoring classifier is tested against the locked evidence; parser limits are test values.
 
 **GA-6 is open:** ``reject_candidate`` has no production implementation. Its acceptance cases still execute and
 are strict expected failures on ``RejectionProvenanceBlocked``. An xfail there means BLOCKED, never PASS.
@@ -20,21 +20,28 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEvidence
+from gpu_marketplace.jobs.reputation_policy import (
+    FinalizationDecision as CanonicalFinalizationDecision,
+)
+from gpu_marketplace.repositories import finalization as finalization_module
 from gpu_marketplace.repositories.finalization import FinalizationRepository
 from gpu_marketplace.repositories.finalization_contract import (
     CommitOutcomeUnknown,
+    FinalizationDecision,
     FinalizeExpectation,
     FinalizeRolledBack,
     RejectionProvenanceBlocked,
     SettlementInvariantBroken,
 )
-from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
+from gpu_marketplace.repositories.unit_of_work import Abandoned, Cleanup, DependencyUnavailable
 from gpu_marketplace.result_verification.verifier_v1 import RejectionCodeV1
 from gpu_marketplace.result_verification.wire_v1 import extract_signed_parts_v1
 from test_finalization_repository_support import (
@@ -44,13 +51,15 @@ from test_finalization_repository_support import (
     RunningJob,
     add_candidate,
     build_port,
-    fixture_policy,
     inbox_row,
     manager_engine,  # noqa: F401 - pytest fixture
     manager_uow,
+    payload_for,
+    signed_envelope,
     seed_running_job,
     settle_rejected,
     snapshot,
+    verify,
 )
 
 BLOCKED_GA6 = pytest.mark.xfail(
@@ -67,8 +76,8 @@ class World:
         self.owner = owner
         self.manager = manager
 
-    def port(self, *, policy: Any = fixture_policy, **uow: Any) -> Any:
-        return build_port(manager_uow(self.manager, **uow), policy=policy)
+    def port(self, **uow: Any) -> Any:
+        return build_port(manager_uow(self.manager, **uow))
 
     def seed(self, *, candidate: dict[str, Any] | None = None, **job: Any) -> tuple[RunningJob, Candidate]:
         with self.owner.begin() as connection:
@@ -180,6 +189,65 @@ def test_one_commit_writes_the_whole_finalization(
     assert str(result.job_id) == job.job_id
     state = assert_finalized(world, job, candidate, job_status=job_status, category=category)
     assert counters(state) == expected
+
+
+def test_finalization_contract_decision_is_the_canonical_policy_type() -> None:
+    assert FinalizationDecision is CanonicalFinalizationDecision
+
+
+def test_finalizer_requires_the_exact_canonical_decision_class(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(finalization_module, "classify_verified_values", lambda *_: SimpleNamespace())
+    port = FinalizationRepository(object(), max_bytes=1, max_depth=1)
+
+    with pytest.raises(TypeError, match="canonical classifier must return a FinalizationDecision"):
+        port._decide("SUCCESS", None)
+
+
+def test_finalize_one_forwards_the_operation_cleanup_sink() -> None:
+    ids = {name: str(uuid.uuid4()) for name in ("job_id", "attempt_id", "worker_id", "listing_id", "key_id")}
+    payload = payload_for(**ids)
+    raw, inbox_id = signed_envelope(payload), str(uuid.uuid4())
+    verified = verify(raw, inbox_id, payload)
+    job_id = uuid.UUID(payload["job_id"])
+    report = object()
+    unit = Mock()
+    unit.write.return_value = SimpleNamespace(cleanup=Cleanup.CLEAN)
+    port = FinalizationRepository(unit, max_bytes=1, max_depth=1)
+
+    result = port.finalize_one(job_id, verified, report=report)
+
+    assert result.job_id == job_id
+    assert unit.write.call_args.kwargs["report"] is report
+
+
+def test_terminal_housekeeping_forwards_the_operation_cleanup_sink() -> None:
+    job_id = uuid.uuid4()
+    report = object()
+    no_work = object()
+    unit = Mock()
+    unit.write.return_value = Abandoned(no_work)
+    port = FinalizationRepository(unit, max_bytes=1, max_depth=1)
+
+    result = port.settle_terminal_pending(job_id, limit=1, report=report)
+
+    assert result is no_work
+    assert unit.write.call_args.kwargs["report"] is report
+
+
+def test_native_finalization_forwards_checkout_cleanup_report(world: World) -> None:
+    job, candidate = world.seed()
+    reports = []
+
+    result = world.port().finalize_one(
+        uuid.UUID(job.job_id), candidate.receipt(), report=reports.append
+    )
+
+    assert name(result) == "Finalized"
+    assert len(reports) == 1
+    assert reports[0].disposition is CleanupDisposition.CLEAN
+    assert reports[0].evidence == frozenset(
+        {CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED}
+    )
 
 
 @pytest.mark.parametrize(
@@ -541,18 +609,20 @@ def test_a_carrier_that_differs_from_the_locked_rows_changes_nothing(
     ids=["outcome-to-failed", "outcome-to-success", "failure-reason", "result-digest", "finished-at", "schema-version"],
 )
 def test_gate_a_a_modified_signed_value_has_zero_business_effect(
-    world: World, signed: tuple[str, str | None], changes: dict[str, object]
+    world: World, signed: tuple[str, str | None], changes: dict[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """GA-1/2, P2B-DRT-57 (5): refused, and the policy is never asked about a carrier value."""
+    """GA-1/2, P2B-DRT-57 (5): refused, and the canonical mapper sees no carrier value."""
     job, candidate = world.seed(candidate={"outcome": signed[0], "failure_reason": signed[1]})
     untouched = world.state(job)
     asked: list[tuple[str, str | None]] = []
+    canonical = finalization_module.classify_verified_values
 
     def recording(outcome: str, reason: str | None) -> Any:
         asked.append((outcome, reason))
-        return fixture_policy(outcome, reason)
+        return canonical(outcome, reason)
 
-    port = world.port(policy=recording)
+    monkeypatch.setattr(finalization_module, "classify_verified_values", recording)
+    port = world.port()
 
     result = port.finalize_one(uuid.UUID(job.job_id), dataclasses.replace(candidate.receipt(), **changes))
 
@@ -607,9 +677,9 @@ def test_only_the_verifier_receipt_type_is_accepted(world: World, kind: str) -> 
     assert world.state(job) == untouched
 
 
-@pytest.mark.parametrize("missing", ["max_bytes", "max_depth", "policy"])
-def test_limits_and_policy_have_no_default(missing: str) -> None:
-    arguments: dict[str, Any] = {"max_bytes": 1, "max_depth": 1, "policy": fixture_policy}
+@pytest.mark.parametrize("missing", ["max_bytes", "max_depth"])
+def test_parser_limits_have_no_default(missing: str) -> None:
+    arguments: dict[str, Any] = {"max_bytes": 1, "max_depth": 1}
     del arguments[missing]
 
     with pytest.raises(TypeError):
