@@ -1,0 +1,76 @@
+{
+  "profile": "TEST_PROFILE",
+  "source_revision": "c64e8bf8a5df0630513932d56ca704e970bc142a",
+  "parameters": {
+    "manager.executor.max_workers": {
+      "value": 1,
+      "unit": "workers",
+      "owner": "TV1",
+      "status": "TEST_PROFILE",
+      "source_ref": "TV1 A9 test-only manifest example"
+    },
+    "manager.executor.max_pending": {
+      "value": 0,
+      "unit": "operations",
+      "owner": "TV1",
+      "status": "TEST_PROFILE",
+      "source_ref": "TV1 A9 test-only manifest example"
+    },
+    "manager.candidate.executor_id": {
+      "value": "test-candidate-pool",
+      "unit": "pool-id",
+      "owner": "TV1",
+      "status": "TEST_PROFILE",
+      "source_ref": "TV1 A9 test-only manifest example"
+    },
+    "manager.deadline.executor_id": {
+      "value": "test-deadline-pool",
+      "unit": "pool-id",
+      "owner": "TV1",
+      "status": "TEST_PROFILE",
+      "source_ref": "TV1 A9 test-only manifest example"
+    },
+    "manager.candidate.max_workers": {
+      "value": 1,
+      "unit": "workers",
+      "owner": "TV1",
+      "status": "TEST_PROFILE",
+      "source_ref": "TV1 A9 test-only manifest example"
+    },
+    "manager.candidate.reserved_workers": {
+      "value": 1,
+      "unit": "workers",
+      "owner": "TV1",
+      "status": "TEST_PROFILE",
+      "source_ref": "TV1 A9 test-only manifest example"
+    },
+    "manager.deadline.max_workers": {
+      "value": 1,
+      "unit": "workers",
+      "owner": "TV1",
+      "status": "TEST_PROFILE",
+      "source_ref": "TV1 A9 test-only manifest example"
+    },
+    "manager.deadline.reserved_workers": {
+      "value": 1,
+      "unit": "workers",
+      "owner": "TV1",
+      "status": "TEST_PROFILE",
+      "source_ref": "TV1 A9 test-only manifest example"
+    },
+    "postgres.lock_timeout_ms": {
+      "value": 1000,
+      "unit": "milliseconds",
+      "owner": "TV2",
+      "status": "TEST_PROFILE",
+      "source_ref": "TV1 A9 test-only manifest example"
+    },
+    "postgres.statement_timeout_ms": {
+      "value": 2000,
+      "unit": "milliseconds",
+      "owner": "TV2",
+      "status": "TEST_PROFILE",
+      "source_ref": "TV1 A9 test-only manifest example"
+    }
+  }
+}
