@@ -2,8 +2,10 @@
 
 The claim and settlement callables each run as one bounded-executor
 operation. The asynchronous transport port remains outside this adapter and
-must never run in a database worker. This adapter does not provide persistence,
-retry, outcome reconciliation, or production executor sizing.
+must never run in a database worker. Normal persistence, retry policy and
+executor sizing stay in their existing owners. The separate D-19 wrapper binds
+TV2's actual claim, read-only claim reconciliation and finish operations through
+managed DB admission; it does not add a repair scanner or retry policy.
 
 Claim and transport-outcome values crossing the thread boundary must be
 immutable and detached data, never a live Session or attached ORM object. If a
@@ -14,8 +16,12 @@ with the existing lease expiry and fenced re-claim path.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any, Generic, TypeVar
+from uuid import UUID
 
 from gpu_marketplace.manager.bounded_executor import (
     BoundedExecutor,
@@ -26,6 +32,7 @@ from gpu_marketplace.manager.resource_admission import (
     ManagerResourceAdmission,
     ManagerResourceCompletion,
     ManagerResourceLane,
+    ManagerResourceOutcomeDeliveryError,
     ManagerResourceVector,
 )
 from gpu_marketplace.repositories.outbox_delivery import (
@@ -34,6 +41,14 @@ from gpu_marketplace.repositories.outbox_delivery import (
     SettlementDecision,
     SettlementResult,
     reported_settlement_operation,
+)
+
+from gpu_marketplace.repositories.outbox_repair import (
+    PostgresOutboxRepair,
+    RepairClaimCommitUnknown,
+    RepairClaimResult,
+    RepairFinishResult,
+    RepairReconciled,
 )
 
 ClaimT = TypeVar("ClaimT")
@@ -49,8 +64,9 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
     unchanged. Cancellation propagates to the async caller while the injected
     ``BoundedExecutor`` retains the accepted worker and its capacity slot until
     actual completion. Cancellation does not imply worker termination, a
-    rollback, or a known transaction outcome; this adapter never retries or
-    reconciles an operation.
+    rollback, or a known transaction outcome. The normal Outbox adapter never
+    retries or reconciles an operation; the D-19 surface exposes only TV2's
+    explicit read-only claim reconciliation operation.
     """
 
     def __init__(
@@ -111,6 +127,106 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
             )
         assert self._executor is not None
         return self._executor.submit(operation, *args)
+
+    def _submit_managed_db(
+        self,
+        operation: Callable[..., Any],
+        *,
+        owner_identity: tuple[str, str],
+    ) -> tuple[
+        OperationHandle[Any],
+        asyncio.Future[tuple[ManagerResourceCompletion, BaseException | None]],
+    ]:
+        if self._resource_admission is None:
+            raise ValueError("D-19 repair operations require managed DB admission")
+        assert self._on_outcome is not None
+        loop = asyncio.get_running_loop()
+        delivered: asyncio.Future[
+            tuple[ManagerResourceCompletion, BaseException | None]
+        ] = loop.create_future()
+
+        def observe(completion: ManagerResourceCompletion) -> None:
+            try:
+                if completion.operation.owner_identity != owner_identity:
+                    raise ManagerResourceOutcomeDeliveryError(
+                        unresolved_completions=(completion,),
+                        unresolved_owner_identities=(owner_identity,),
+                    )
+                current = self._resource_admission.snapshot()
+                unresolved_ids = {
+                    item.operation.operation_id
+                    for item in current.unresolved_db_ownership
+                }
+                if completion.operation.operation_id in unresolved_ids:
+                    raise ManagerResourceOutcomeDeliveryError(
+                        unresolved_operations=(completion.operation,),
+                        unresolved_completions=(completion,),
+                    )
+                result = self._on_outcome(completion)
+                if inspect.isawaitable(result):
+                    if isinstance(result, asyncio.Future):
+                        result.cancel()
+                    close = getattr(result, "close", None)
+                    if callable(close):
+                        close()
+                    raise TypeError(
+                        "Manager operation outcome observers must be synchronous"
+                    )
+            except BaseException as error:
+                delivered.set_result((completion, error))
+                raise
+            delivered.set_result((completion, None))
+
+        handle = self._resource_admission.submit_db(
+            ManagerResourceLane.OUTBOX,
+            _OUTBOX_RESOURCES,
+            operation,
+            on_outcome=observe,
+            owner_identity=owner_identity,
+        )
+        return handle, delivered
+
+    @staticmethod
+    async def _wait_managed_db(
+        handle: OperationHandle[Any],
+        delivered: asyncio.Future[
+            tuple[ManagerResourceCompletion, BaseException | None]
+        ],
+    ) -> Any:
+        try:
+            result = await handle.wait()
+        except asyncio.CancelledError:
+            # Accepted UoWs and their completion owner remain with admission;
+            # cancellation never waits here or turns into dispatch permission.
+            raise
+        except BaseException as primary_error:
+            _completion, delivery_error = await asyncio.shield(delivered)
+            if delivery_error is not None:
+                primary_error.add_note(
+                    "D-19 outcome delivery also failed "
+                    f"({type(delivery_error).__name__}); primary operation error preserved."
+                )
+            raise
+
+        _completion, delivery_error = await asyncio.shield(delivered)
+        if delivery_error is not None:
+            raise delivery_error
+        return result
+
+    def wrap_repair(self, repair: PostgresOutboxRepair) -> ManagedOutboxRepairOperations:
+        """Bind the actual D-19 provider's UoWs to this canonical admission owner.
+
+        The returned operations do not create a due-work scanner, dispatch
+        policy, repair backoff or polling loop. Callers can dispatch only a
+        ``RepairClaimed`` returned by the claim operation; unknown COMMIT is
+        exposed as its identity-only typed result for read-only reconciliation.
+        """
+
+        if self._resource_admission is None:
+            raise ValueError("D-19 repair operations require managed DB admission")
+        if type(repair) is not PostgresOutboxRepair:
+            raise TypeError("repair must be the trusted PostgresOutboxRepair provider")
+        return ManagedOutboxRepairOperations(self, repair)
 
     def wrap_claim(
         self,
@@ -177,3 +293,63 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
             await handle.wait()
 
         return settle
+
+
+class ManagedOutboxRepairOperations:
+    """Operation-bound ``submit_db`` wrapper around TV2's D-19 provider."""
+
+    def __init__(
+        self,
+        adapter: OutboxExecutorAdapter[Any, Any],
+        repair: PostgresOutboxRepair,
+    ) -> None:
+        self._adapter = adapter
+        self._repair = repair
+
+    async def claim_repair_resend(self, job_id: UUID | str) -> RepairClaimResult:
+        def operation(report: Callable[..., Any]) -> RepairClaimResult:
+            return self._repair.claim_repair_resend(job_id, report=report)
+
+        handle, delivered = self._adapter._submit_managed_db(
+            operation,
+            owner_identity=("d19-claim", str(job_id)),
+        )
+        return await self._adapter._wait_managed_db(handle, delivered)
+
+    async def reconcile_repair_claim(
+        self,
+        uncertain: RepairClaimCommitUnknown,
+    ) -> RepairReconciled:
+        if type(uncertain) is not RepairClaimCommitUnknown:
+            raise TypeError("uncertain must be an exact RepairClaimCommitUnknown")
+
+        def operation(report: Callable[..., Any]) -> RepairReconciled:
+            return self._repair.reconcile_repair_claim(uncertain, report=report)
+
+        handle, delivered = self._adapter._submit_managed_db(
+            operation,
+            owner_identity=("d19-reconcile-claim", str(uncertain.event_id)),
+        )
+        return await self._adapter._wait_managed_db(handle, delivered)
+
+    async def finish_repair_resend(
+        self,
+        event_id: UUID | str,
+        observed_repair_version: int,
+        owner: str,
+        next_repair_at: datetime | None,
+    ) -> RepairFinishResult:
+        def operation(report: Callable[..., Any]) -> RepairFinishResult:
+            return self._repair.finish_repair_resend(
+                event_id,
+                observed_repair_version,
+                owner,
+                next_repair_at,
+                report=report,
+            )
+
+        handle, delivered = self._adapter._submit_managed_db(
+            operation,
+            owner_identity=("d19-finish", str(event_id)),
+        )
+        return await self._adapter._wait_managed_db(handle, delivered)

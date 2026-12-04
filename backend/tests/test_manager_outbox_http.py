@@ -1,5 +1,6 @@
 import asyncio
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -18,6 +19,10 @@ from gpu_marketplace.repositories.outbox_delivery import (
     Exhausted,
     FencedClaim,
     RetryAfter,
+)
+from gpu_marketplace.repositories.outbox_repair import (
+    RepairClaimed,
+    RepairClaimCommitUnknown,
 )
 
 
@@ -106,6 +111,71 @@ def test_dispatch_http_accepts_only_matching_202_and_sends_immutable_payload() -
         "hard_deadline_at",
     }
     assert payload["simulation_input"] == {"workload_profile": "demo-v1"}
+
+
+def test_d19_dispatch_uses_committed_repair_payload_and_same_attempt_identity() -> None:
+    base_claim = _claim()
+    payload = json.loads(base_claim.payload_json)
+    payload["outbox_event_id"] = str(base_claim.event_id)
+    payload["hard_deadline_at"] = (
+        base_claim.hard_deadline_at.isoformat(timespec="microseconds").replace(
+            "+00:00", "Z"
+        )
+    )
+    payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    claim = RepairClaimed(
+        event_id=base_claim.event_id,
+        attempt_id=base_claim.attempt_id,
+        owner="manager-test-owner",
+        repair_version=1,
+        repair_count=1,
+        lease_until=base_claim.lease_until,
+        claimed_at=base_claim.claimed_at,
+        hard_deadline_at=base_claim.hard_deadline_at,
+        payload_json=payload_json,
+    )
+    received: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        received.append(request)
+        return httpx.Response(
+            202,
+            json={"attempt_id": str(claim.attempt_id), "accepted": True},
+        )
+
+    async def scenario() -> None:
+        dispatch = _adapter(handler)
+        result = await dispatch(claim)
+        assert result.kind is DispatchObservationKind.ACCEPTED
+        stale_deadline = replace(
+            claim,
+            hard_deadline_at=claim.hard_deadline_at + timedelta(seconds=1),
+        )
+        stale_event = replace(claim, event_id=uuid4())
+        assert (await dispatch(stale_deadline)).kind is DispatchObservationKind.PERMANENT
+        assert (await dispatch(stale_event)).kind is DispatchObservationKind.PERMANENT
+
+    asyncio.run(scenario())
+    assert len(received) == 1
+    assert received[0].content == payload_json.encode("utf-8")
+
+
+def test_unknown_d19_claim_is_not_dispatchable() -> None:
+    uncertain = RepairClaimCommitUnknown(
+        event_id=uuid4(),
+        attempt_id=uuid4(),
+        owner="manager-test-owner",
+        repair_version=1,
+        sqlstate="08006",
+    )
+    received: list[httpx.Request] = []
+
+    async def scenario() -> None:
+        with pytest.raises(TypeError, match="committed claim"):
+            await _adapter(lambda request: received.append(request) or httpx.Response(202))(uncertain)
+
+    asyncio.run(scenario())
+    assert received == []
 
 
 @pytest.mark.parametrize(

@@ -25,6 +25,7 @@ from gpu_marketplace.manager.composition import ManagerOwnedResources
 from gpu_marketplace.manager.resource_admission import (
     ManagerResourceAdmissionClosedError,
     ManagerResourceLane,
+    ManagerResourceOutcomeDeliveryError,
     ManagerResourceVector,
 )
 from gpu_marketplace.repositories.outbox_delivery import (
@@ -35,6 +36,16 @@ from gpu_marketplace.repositories.outbox_delivery import (
     OutboxDelivery,
     SettlementRequest,
 )
+from gpu_marketplace.repositories.outbox_repair import (
+    PostgresOutboxRepair,
+    RepairClaimed,
+    RepairClaimCommitUnknown,
+    RepairFinishCommitUnknown,
+    RepairNoopReason,
+    RepairReconciled,
+    StaleRepairNoop,
+)
+from gpu_marketplace.repositories.unit_of_work import Abandoned, Committed, CommitUnknown
 from gpu_marketplace.manager.supervisor import ManagerGroup
 from test_manager_resource_admission import _admission, _budget
 
@@ -923,5 +934,191 @@ def test_outbox_deadline_guard_uses_strict_deadline_and_preserves_claim() -> Non
 
         assert isinstance(late, DispatchDeadlineElapsed)
         assert sent == [claim]
+
+    asyncio.run(scenario())
+
+
+def test_d19_deadline_guard_uses_persisted_attempt_deadline() -> None:
+    async def scenario() -> None:
+        deadline = datetime.now(timezone.utc) + timedelta(seconds=30)
+        claim = RepairClaimed(
+            event_id=uuid4(),
+            attempt_id=uuid4(),
+            owner="manager-test",
+            repair_version=1,
+            repair_count=1,
+            lease_until=deadline,
+            claimed_at=deadline - timedelta(seconds=1),
+            hard_deadline_at=deadline,
+            payload_json="{}",
+        )
+        sent = []
+
+        async def dispatch(received):
+            sent.append(received)
+            return "sent"
+
+        guarded = guard_outbox_dispatch_deadline(
+            dispatch,
+            utc_clock=lambda: deadline,
+        )
+        result = await guarded(claim)
+
+        from gpu_marketplace.manager.outbox_runtime import DispatchDeadlineElapsed
+
+        assert type(result) is DispatchDeadlineElapsed
+        assert sent == []
+
+    asyncio.run(scenario())
+
+
+def test_d19_repair_operations_use_managed_db_admission_and_forward_reports() -> None:
+    async def scenario() -> None:
+        admission = _managed_admission()
+        completions = []
+        adapter = OutboxExecutorAdapter(
+            resource_admission=admission,
+            on_outcome=completions.append,
+        )
+        event_id = uuid4()
+        attempt_id = uuid4()
+        claimed_at = datetime.now(timezone.utc)
+        lease_until = claimed_at + timedelta(seconds=20)
+        claim = RepairClaimed(
+            event_id=event_id,
+            attempt_id=attempt_id,
+            owner="manager-test",
+            repair_version=1,
+            repair_count=1,
+            lease_until=lease_until,
+            claimed_at=claimed_at,
+            hard_deadline_at=claimed_at + timedelta(seconds=100),
+            payload_json="{}",
+        )
+        reports = []
+
+        class _Unit:
+            def write(self, operation, *, report):
+                reports.append(report)
+                _clean_uow_report(report)
+                return write_results.pop(0)
+
+            def read(self, operation, *, report):
+                reports.append(report)
+                _clean_uow_report(report)
+                return SimpleNamespace(
+                    attempt_id=attempt_id,
+                    repair_owner="manager-test",
+                    repair_version=1,
+                    repair_lease_until=lease_until,
+                )
+
+        write_results = [
+            Committed(claim),
+            CommitUnknown(
+                "08006",
+                SimpleNamespace(
+                    event_id=event_id,
+                    attempt_id=attempt_id,
+                    owner="manager-test",
+                    repair_version=1,
+                ),
+            ),
+            Abandoned(RepairNoopReason.STALE),
+            CommitUnknown("08006", SimpleNamespace()),
+        ]
+        unit = _Unit()
+        provider = PostgresOutboxRepair(
+            unit, owner="manager-test", lease=timedelta(seconds=30), repair_budget=3
+        )
+        operations = adapter.wrap_repair(provider)
+        try:
+            committed_claim = await operations.claim_repair_resend(uuid4())
+            assert committed_claim is claim
+
+            uncertain = await operations.claim_repair_resend(uuid4())
+            assert type(uncertain) is RepairClaimCommitUnknown
+            reconciled = await operations.reconcile_repair_claim(uncertain)
+            assert type(reconciled) is RepairReconciled
+            assert reconciled.durable is True
+
+            finished = await operations.finish_repair_resend(
+                event_id,
+                1,
+                "manager-test",
+                claimed_at + timedelta(seconds=60),
+            )
+            assert type(finished) is StaleRepairNoop
+            finish_uncertain = await operations.finish_repair_resend(
+                event_id,
+                1,
+                "manager-test",
+                claimed_at + timedelta(seconds=60),
+            )
+            assert type(finish_uncertain) is RepairFinishCommitUnknown
+
+            await admission.drain()
+            assert admission.snapshot().db_ownership_complete is True
+            assert admission.snapshot().outcome_delivery_complete is True
+            assert len(completions) == 5
+            assert len(reports) == 5
+            assert all(callable(report) for report in reports)
+            assert all(
+                completion.operation.lane is ManagerResourceLane.OUTBOX
+                for completion in completions
+            )
+            assert [completion.outcome.value for completion in completions] == [
+                committed_claim,
+                uncertain,
+                reconciled,
+                finished,
+                finish_uncertain,
+            ]
+        finally:
+            await _close_admission(admission)
+
+    asyncio.run(scenario())
+
+
+def test_d19_report_delivery_failure_closes_shared_db_admission() -> None:
+    async def scenario() -> None:
+        admission = _managed_admission()
+        external_outcomes = []
+        adapter = OutboxExecutorAdapter(
+            resource_admission=admission,
+            on_outcome=external_outcomes.append,
+        )
+        now = datetime.now(timezone.utc)
+        claim = RepairClaimed(
+            event_id=uuid4(),
+            attempt_id=uuid4(),
+            owner="manager-test",
+            repair_version=1,
+            repair_count=1,
+            lease_until=now + timedelta(seconds=30),
+            claimed_at=now,
+            hard_deadline_at=now + timedelta(seconds=100),
+            payload_json="{}",
+        )
+        provider = PostgresOutboxRepair(
+            SimpleNamespace(
+                write=lambda _operation, *, report: Committed(claim),
+                read=lambda _operation, *, report: None,
+            ),
+            owner="manager-test",
+            lease=timedelta(seconds=30),
+            repair_budget=3,
+        )
+        try:
+            with pytest.raises(ManagerResourceOutcomeDeliveryError):
+                await adapter.wrap_repair(provider).claim_repair_resend(uuid4())
+            snapshot = await admission.drain()
+            assert snapshot.worker_idle is True
+            assert snapshot.db_ownership_complete is False
+            assert snapshot.db_admissions_closed is True
+            assert snapshot.unresolved_db_ownership
+            assert external_outcomes == []
+        finally:
+            await _close_admission(admission)
 
     asyncio.run(scenario())

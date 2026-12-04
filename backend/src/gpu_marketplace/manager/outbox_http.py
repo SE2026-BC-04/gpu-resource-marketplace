@@ -12,7 +12,7 @@ import asyncio
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from enum import StrEnum
 from urllib.parse import urlsplit
 
@@ -27,6 +27,9 @@ from gpu_marketplace.repositories.outbox_delivery import (
     RetryAfter,
     SettlementDecision,
 )
+from gpu_marketplace.repositories.outbox_repair import RepairClaimed
+
+DispatchClaim = FencedClaim | RepairClaimed
 
 _DISPATCH_PATH = "/internal/v1/executions"
 _TOTAL_TIMEOUT_SECONDS = 5.0
@@ -122,25 +125,53 @@ class SimulatorDispatchHttpAdapter:
         self._max_response_bytes = max_response_bytes
         self._transport = transport
 
-    async def __call__(self, claim: FencedClaim) -> DispatchObservation:
-        if type(claim) is not FencedClaim:
-            raise TypeError("dispatch requires a committed FencedClaim")
+    async def __call__(self, claim: DispatchClaim) -> DispatchObservation:
+        if type(claim) not in {FencedClaim, RepairClaimed}:
+            raise TypeError(
+                "dispatch requires a committed claim (FencedClaim or RepairClaimed)"
+            )
         try:
             payload = claim.payload()
             if (
                 type(payload) is not dict
                 or frozenset(payload) != _DISPATCH_FIELDS
+                or (
+                    type(claim) is RepairClaimed
+                    and payload.get("outbox_event_id") != str(claim.event_id)
+                )
                 or payload.get("attempt_id") != str(claim.attempt_id)
                 or payload.get("simulation_input") != {"workload_profile": "demo-v1"}
             ):
                 return DispatchObservation(DispatchObservationKind.PERMANENT)
-            body = json.dumps(
-                payload,
-                ensure_ascii=False,
-                allow_nan=False,
-                separators=(",", ":"),
-                sort_keys=True,
-            ).encode("utf-8")
+            if type(claim) is RepairClaimed:
+                persisted_deadline = payload.get("hard_deadline_at")
+                if (
+                    type(claim.payload_json) is not str
+                    or not isinstance(persisted_deadline, str)
+                    or not isinstance(claim.hard_deadline_at, datetime)
+                    or claim.hard_deadline_at.utcoffset() is None
+                ):
+                    return DispatchObservation(DispatchObservationKind.PERMANENT)
+                parsed_deadline = datetime.fromisoformat(
+                    persisted_deadline.replace("Z", "+00:00")
+                )
+                if (
+                    parsed_deadline.utcoffset() is None
+                    or parsed_deadline != claim.hard_deadline_at
+                ):
+                    return DispatchObservation(DispatchObservationKind.PERMANENT)
+                # The D-19 provider supplied the detached persisted JSONB
+                # representation. Send those exact bytes without rewriting the
+                # same Job/Attempt/Event dispatch payload.
+                body = claim.payload_json.encode("utf-8")
+            else:
+                body = json.dumps(
+                    payload,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ).encode("utf-8")
         except (TypeError, ValueError, UnicodeError, RecursionError):
             return DispatchObservation(DispatchObservationKind.PERMANENT)
 
@@ -247,7 +278,7 @@ async def _read_bounded(
     return bytes(data)
 
 
-def _accepted_response(content: bytes, claim: FencedClaim) -> bool:
+def _accepted_response(content: bytes, claim: DispatchClaim) -> bool:
     try:
         value = json.loads(
             content.decode("utf-8"),

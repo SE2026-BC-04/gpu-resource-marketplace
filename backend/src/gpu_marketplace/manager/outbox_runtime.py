@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import TypeVar
 
 from gpu_marketplace.repositories.outbox_delivery import FencedClaim
+from gpu_marketplace.repositories.outbox_repair import RepairClaimed
 from gpu_marketplace.manager.outbox import (
     ClaimOneCommitted,
     Dispatch,
@@ -45,10 +46,10 @@ def _utc_now() -> datetime:
 
 
 def guard_outbox_dispatch_deadline(
-    dispatch: Dispatch[FencedClaim, TransportOutcomeT],
+    dispatch: Dispatch[ClaimT, TransportOutcomeT],
     *,
     utc_clock: Callable[[], datetime] = _utc_now,
-) -> Dispatch[FencedClaim, TransportOutcomeT | DispatchDeadlineElapsed]:
+) -> Dispatch[ClaimT, TransportOutcomeT | DispatchDeadlineElapsed]:
     """Check the persisted hard deadline immediately before invoking transport.
 
     ``utc_clock`` is a deterministic test seam. Production uses the host's
@@ -62,14 +63,16 @@ def guard_outbox_dispatch_deadline(
         raise TypeError("utc_clock must be callable")
 
     async def guarded(
-        claim: FencedClaim,
+        claim: ClaimT,
     ) -> TransportOutcomeT | DispatchDeadlineElapsed:
-        if not isinstance(claim, FencedClaim):
-            raise TypeError("deadline guard requires a committed FencedClaim")
+        if type(claim) not in {FencedClaim, RepairClaimed}:
+            raise TypeError(
+                "deadline guard requires a committed FencedClaim or RepairClaimed"
+            )
         now = utc_clock()
         if not isinstance(now, datetime) or now.utcoffset() is None:
             raise TypeError("UTC clock must return an aware datetime")
-        if now >= claim.hard_deadline_at:
+        if now >= claim.hard_deadline_at:  # type: ignore[attr-defined]
             return DispatchDeadlineElapsed()
         return await dispatch(claim)
 
