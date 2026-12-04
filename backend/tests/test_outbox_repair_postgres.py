@@ -47,6 +47,7 @@ from phase2_pg_support import (
     FINISH_DUE_AT as _FIXED_FINISH_DUE_AT,
     HARD_DEADLINE_AT as _FIXED_HARD_DEADLINE_AT,
     STARTED_AT as _FIXED_STARTED_AT,
+    dispatch_payload,
     wire_time,
 )
 from test_outbox_delivery_postgres import Seeded, _delivery, _seed, _wire_bytes, native, owner_engine, sessions
@@ -445,7 +446,7 @@ def test_takeover_makes_old_finish_stale_and_duplicate_finish_is_a_noop(
     with owner_engine.connect() as connection:
         database_now = connection.execute(text("SELECT clock_timestamp()")).scalar_one()
     finish_due = database_now - timedelta(seconds=11)
-    hard_deadline = database_now + timedelta(seconds=5)
+    hard_deadline = finish_due + timedelta(seconds=120)
     seeded = _acked(owner_engine, attempt={
         "started": finish_due - timedelta(seconds=60),
         "finish": finish_due,
@@ -541,16 +542,13 @@ def test_finalization_and_repair_commit_orders_preserve_one_terminal_graph(
 ) -> None:
     # Finalization first: repair observes the committed terminal Job and performs no write.
     terminal, candidate = world.seed(deadline_in=timedelta(minutes=10))
+    terminal_event_id = _insert_world_acked_outbox(world, terminal)
     finalize(world, terminal, candidate.receipt())
-    with world.owner.begin() as connection:
-        connection.execute(text(
-            "UPDATE execution_outbox SET state = 'ACKED', acked_at = clock_timestamp() "
-            "WHERE attempt_id = :attempt"
-        ), {"attempt": terminal.attempt_id})
+    with world.owner.connect() as connection:
         timing = connection.execute(text(
             "SELECT finish_due_at FROM execution_attempts WHERE attempt_id = :attempt"
         ), {"attempt": terminal.attempt_id}).scalar_one()
-    terminal_event = _row(world.owner, _event_for_job(world, terminal.job_id))
+    terminal_event = _row(world.owner, terminal_event_id)
     refused = _provider(sessionmaker(world.manager), timing + timedelta(seconds=10)).claim_repair_resend(
         terminal.job_id, report=_Reports()
     )
@@ -559,16 +557,12 @@ def test_finalization_and_repair_commit_orders_preserve_one_terminal_graph(
 
     # Repair first: a later verified result finalizes the same attempt exactly once.
     running, initial = world.seed(deadline_in=timedelta(minutes=10))
+    event_id = _insert_world_acked_outbox(world, running)
     world.run("DELETE FROM result_inbox WHERE id = :id", id=initial.inbox_id)
     with world.owner.connect() as connection:
         timing = connection.execute(text(
             "SELECT finish_due_at FROM execution_attempts WHERE attempt_id = :attempt"
         ), {"attempt": running.attempt_id}).scalar_one()
-        event_id = connection.execute(text(
-            "SELECT event_id FROM execution_outbox WHERE attempt_id = :attempt"
-        ), {"attempt": running.attempt_id}).scalar_one()
-    world.run("UPDATE execution_outbox SET state = 'ACKED', acked_at = clock_timestamp() WHERE event_id = :id",
-              id=event_id)
     repair = _provider(sessionmaker(world.manager), timing + timedelta(seconds=10)).claim_repair_resend(
         running.job_id, report=_Reports()
     )
@@ -586,12 +580,28 @@ def test_finalization_and_repair_commit_orders_preserve_one_terminal_graph(
     assert len(state["signed"]) == 1 and len(state["contribution"]) == 1
 
 
-def _event_for_job(world: World, job_id: str) -> str:
+def _insert_world_acked_outbox(world: World, job: Any) -> uuid.UUID:
+    """Add the durable ACKED event missing from the finalization-only World fixture."""
+    event_id = uuid.uuid4()
     with world.owner.connect() as connection:
-        return str(connection.execute(text(
-            "SELECT o.event_id FROM execution_outbox o JOIN execution_attempts a USING (attempt_id) "
-            "WHERE a.job_id = :job"
-        ), {"job": job_id}).scalar_one())
+        finish_due, hard_deadline = connection.execute(text(
+            "SELECT finish_due_at, hard_deadline_at FROM execution_attempts WHERE attempt_id = :attempt"
+        ), {"attempt": job.attempt_id}).one()
+    payload = dispatch_payload(
+        event_id=str(event_id), attempt_id=job.attempt_id, job_id=job.job_id,
+        worker_id=job.worker_id, listing_id=job.listing_id,
+    )
+    payload["finish_due_at"] = wire_time(finish_due)
+    payload["hard_deadline_at"] = wire_time(hard_deadline)
+    with world.owner.begin() as connection:
+        connection.execute(text(
+            "INSERT INTO execution_outbox (event_id, attempt_id, event_type, dispatch_payload, state, "
+            "delivery_attempts, next_retry_at, lease_owner, lease_until, lease_version, acked_at) "
+            "VALUES (:event, :attempt, 'EXECUTE_JOB', CAST(:payload AS jsonb), 'ACKED', 0, "
+            "clock_timestamp(), NULL, NULL, 0, clock_timestamp())"
+        ), {"event": event_id, "attempt": job.attempt_id,
+            "payload": json.dumps(payload, sort_keys=True, separators=(",", ":"))})
+    return event_id
 
 
 def test_deadline_fallback_and_repair_commit_orders_leave_one_effect(
