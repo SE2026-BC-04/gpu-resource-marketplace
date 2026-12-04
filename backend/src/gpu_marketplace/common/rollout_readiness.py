@@ -3,9 +3,9 @@
 ``probe_phase2_rollout`` is the one fail-closed preflight a Manager runs, as ``gpm_manager_app``, before it admits a
 Phase 2 task. It reports why the database does not carry the complete rollout: the exact single Alembic head, the
 tables and effective privileges of the approved matrix, the runtime role definitions, the session identity and
-``session_replication_role``, and the five guard triggers including a pinned fingerprint of each function body. It
+``session_replication_role``, and the six guard triggers including a pinned fingerprint of each function body. It
 reuses the checks the migrations own (``run_privilege_check`` of revision 0007 and ``table_level_problems`` of
-revision 0008, both over the 0007 matrix plus the 0008 delta, and ``role_definition_problems``), so there is one
+revision 0009, over the 0007 matrix plus the metadata-read and repair-column deltas, and ``role_definition_problems``), so there is one
 privilege matrix.
 
 It runs in one ``READ ONLY`` transaction with transaction-local timeouts, always rolls back and closes, repairs
@@ -34,7 +34,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 
 # Both pins change only through review, together with the migration that moves the head.
-PHASE2_ROLLOUT_REVISION = "0008_manager_revision_read"
+PHASE2_ROLLOUT_REVISION = "0009_outbox_repair_fence"
 MATRIX_REVISION = "0007_phase2b_r2_grants"
 PROBE_IDENTITY = RoleNames().manager_login
 SUPPORTED_SERVER_MAJOR = 16
@@ -50,6 +50,7 @@ GUARDS = (
     ("gpu_listings", "trg_gpu_listings_guard_update", "fn_gpu_listings_guard_update", "UPDATE"),
     ("allocations", "trg_allocations_guard_update", "fn_allocations_guard_update", "UPDATE"),
     ("result_inbox", "trg_result_inbox_guard_update", "fn_result_inbox_guard_update", "UPDATE"),
+    ("execution_outbox", "trg_execution_outbox_repair_guard", "fn_execution_outbox_repair_guard", "UPDATE"),
 )
 
 # SHA-256 of each function body (``pg_proc.prosrc``, UTF-8, no normalization) as the reviewed migration files define
@@ -60,6 +61,7 @@ GUARD_FINGERPRINTS = {
     "fn_gpu_listings_guard_update": "3bde72b3c0f1e529bcf604d89fb11f53e7c77cf265a0f79610601fff690d7d36",
     "fn_allocations_guard_update": "a0fc55897b120f4f3edb7e19e85b6b1c3c45004132d8d25eb5a3fdff33f2a05d",
     "fn_result_inbox_guard_update": "ac094aea08d624a07ddb0351e5c7f7191d02d0ccbeb70a2fde5323a4af2d5446",
+    "fn_execution_outbox_repair_guard": "da0649546d2ff6cfde600bb4fd5b754f76051e16e80e3ed805eba972d047078e",
 }
 
 # Everything else about a guard function, as all four migrations create it.
