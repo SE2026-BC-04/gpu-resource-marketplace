@@ -231,7 +231,13 @@ PHASE2_INDEXES = {
 
 ALL_TABLES = EXPECTED_TABLES | PHASE2_TABLES
 ALL_FOREIGN_KEYS = {**EXPECTED_FOREIGN_KEYS, **PHASE2_FOREIGN_KEYS}
-ALL_CHECKS = EXPECTED_CHECKS | PHASE2_CHECKS
+OUTBOX_REPAIR_CHECKS = {
+    "ck_execution_outbox_repair_version_nonneg",
+    "ck_execution_outbox_repair_count_nonneg",
+    "ck_execution_outbox_repair_lease_pair",
+    "ck_execution_outbox_repair_state_lease",
+}
+ALL_CHECKS = EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS
 ALL_UNIQUES = EXPECTED_UNIQUES | PHASE2_UNIQUES
 ALL_INDEXES = EXPECTED_INDEXES | PHASE2_INDEXES
 
