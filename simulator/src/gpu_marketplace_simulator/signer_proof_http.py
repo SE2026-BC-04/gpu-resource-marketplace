@@ -14,12 +14,15 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import SecretStr
 
+from gpu_marketplace_simulator.admission_executor import BoundedAdmissionExecutor
 from gpu_marketplace_simulator.active_signer import (
+    ActiveSignerProof,
     ActiveSignerProvider,
     ActiveSignerUnavailable,
     WorkerKeyBundleNotFound,
     sign_active_signer_proof,
 )
+from gpu_marketplace_simulator.dispatch import AttemptAdmissionUnavailable
 from gpu_marketplace_simulator.internal_auth import manager_bearer_token_matches
 from gpu_marketplace_simulator.signer_proof import (
     SignerProofRequestError,
@@ -81,6 +84,15 @@ async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
     return bytes(body)
 
 
+def _issue_proof(
+    provider: ActiveSignerProvider, worker_id: UUID, nonce_raw: bytes
+) -> ActiveSignerProof:
+    """Acquire, sign, and verify while holding the provider lease off-loop."""
+    return sign_active_signer_proof(
+        provider, worker_id=worker_id, nonce_raw=nonce_raw
+    )
+
+
 def _has_json_content_type(request: Request) -> bool:
     content_type = request.headers.get("content-type", "")
     media_type, *parameters = content_type.split(";")
@@ -97,6 +109,7 @@ def create_signer_proof_router(
     manager_token: SecretStr | None,
     max_request_body_bytes: int | None,
     provider: ActiveSignerProvider | None = None,
+    signer_proof_executor: BoundedAdmissionExecutor | None = None,
 ) -> APIRouter:
     if max_request_body_bytes is not None and (
         type(max_request_body_bytes) is not int or max_request_body_bytes <= 0
@@ -145,17 +158,18 @@ def create_signer_proof_router(
                 request_id, 422, "VALIDATION_ERROR", "Invalid signer-proof request.",
             )
 
-        if provider is None:
-            logger.info("signer_proof_provider_unavailable", extra={"request_id": request_id})
+        if provider is None or signer_proof_executor is None:
+            logger.info("signer_proof_execution_unavailable", extra={"request_id": request_id})
             return _error(
                 request_id, 503, "DEPENDENCY_UNAVAILABLE", "Service temporarily unavailable.",
             )
 
         try:
-            proof = sign_active_signer_proof(
+            proof = await signer_proof_executor.run(
+                _issue_proof,
                 provider,
-                worker_id=UUID(parsed_request.worker_id),
-                nonce_raw=parsed_request.nonce_raw,
+                UUID(parsed_request.worker_id),
+                parsed_request.nonce_raw,
             )
             response = SignerProofResponse(
                 worker_id=str(proof.worker_id),
@@ -174,6 +188,11 @@ def create_signer_proof_router(
             )
         except ActiveSignerUnavailable:
             logger.info("signer_proof_issuance_unavailable", extra={"request_id": request_id})
+            return _error(
+                request_id, 503, "DEPENDENCY_UNAVAILABLE", "Service temporarily unavailable.",
+            )
+        except AttemptAdmissionUnavailable:
+            logger.info("signer_proof_executor_unavailable", extra={"request_id": request_id})
             return _error(
                 request_id, 503, "DEPENDENCY_UNAVAILABLE", "Service temporarily unavailable.",
             )
