@@ -48,7 +48,7 @@ from phase2_pg_support import (
     STARTED_AT as _FIXED_STARTED_AT,
     wire_time,
 )
-from test_outbox_delivery_postgres import Seeded, _delivery, _seed, _wire_bytes, native, owner_engine
+from test_outbox_delivery_postgres import Seeded, _delivery, _seed, _wire_bytes, native, owner_engine, sessions
 from test_finalization_repository_contract_postgres import World, finalize, world  # noqa: F401 - shared native fixture
 
 STARTED_AT = _FIXED_STARTED_AT
