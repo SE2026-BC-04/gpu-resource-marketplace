@@ -27,6 +27,7 @@ from gpu_marketplace.repositories.outbox_delivery import Acknowledged, FixedTest
 from gpu_marketplace.repositories.deadline_fallback import PostgresDeadlineSettlement, SystemFaultFinalized
 from gpu_marketplace.repositories.outbox_repair import (
     PostgresOutboxRepair,
+    RepairCleanupReportDeliveryError,
     RepairClaimCommitUnknown,
     RepairClaimed,
     RepairFinishCommitUnknown,
@@ -50,6 +51,7 @@ from phase2_pg_support import (
 )
 from test_outbox_delivery_postgres import Seeded, _delivery, _seed, _wire_bytes, native, owner_engine, sessions
 from test_finalization_repository_contract_postgres import World, finalize, world  # noqa: F401 - shared native fixture
+from test_finalization_repository_support import manager_engine  # noqa: F401 - pytest fixture
 
 STARTED_AT = _FIXED_STARTED_AT
 FINISH_DUE_AT = _FIXED_FINISH_DUE_AT
@@ -93,14 +95,14 @@ def _provider(
 ) -> PostgresOutboxRepair:
     # Parametrize values are evaluated at import time from the historical seed
     # fixture. Translate only those values; runtime DB timestamps are already aligned.
-    if at <= _FIXED_HARD_DEADLINE_AT:
+    if at is not None and at <= _FIXED_HARD_DEADLINE_AT:
         at = at + _TEST_CLOCK_SHIFT
     unit = PostgresUnitOfWork(
         sessions, identity=MANAGER_IDENTITY, lock_timeout_ms=lock_timeout_ms, statement_timeout_ms=10_000
     )
     return PostgresOutboxRepair(
         unit, owner=owner, lease=lease, repair_budget=budget,
-        test_clock=FixedTestClock(at),
+        test_clock=None if at is None else FixedTestClock(at),
     )
 
 
@@ -440,31 +442,57 @@ def test_concurrent_claimers_have_one_winner_and_one_version_increment(
 def test_takeover_makes_old_finish_stale_and_duplicate_finish_is_a_noop(
     owner_engine: Engine, sessions: sessionmaker[Session]
 ) -> None:
-    seeded = _acked(owner_engine)
-    first = _provider(sessions, LATE_PROBE, owner="repair-a").claim_repair_resend(seeded.job_id, report=_Reports())
+    with owner_engine.connect() as connection:
+        database_now = connection.execute(text("SELECT clock_timestamp()")).scalar_one()
+    finish_due = database_now - timedelta(seconds=11)
+    hard_deadline = database_now + timedelta(seconds=5)
+    seeded = _acked(owner_engine, attempt={
+        "started": finish_due - timedelta(seconds=60),
+        "finish": finish_due,
+        "hard": hard_deadline,
+    })
+    first = _provider(sessions, None, owner="repair-a", lease=timedelta(milliseconds=100)).claim_repair_resend(
+        seeded.job_id, report=_Reports()
+    )
     assert isinstance(first, RepairClaimed)
-    second = _provider(sessions, first.lease_until, owner="repair-a").claim_repair_resend(
+    _await_database_time(owner_engine, first.lease_until)
+    second = _provider(sessions, None, owner="repair-a", lease=timedelta(milliseconds=100)).claim_repair_resend(
         seeded.job_id, report=_Reports()
     )
     assert isinstance(second, RepairClaimed) and second.repair_version == first.repair_version + 1
-    stale = _provider(sessions, second.claimed_at).finish_repair_resend(
+    stale = _provider(sessions, None).finish_repair_resend(
         first.event_id, first.repair_version, first.owner, None, report=_Reports()
     )
     assert isinstance(stale, StaleRepairNoop)
-    foreign = _provider(sessions, second.claimed_at).finish_repair_resend(
+    foreign = _provider(sessions, None).finish_repair_resend(
         second.event_id, second.repair_version, "foreign-owner", None, report=_Reports()
     )
     assert isinstance(foreign, StaleRepairNoop)
-    finished = _provider(sessions, second.claimed_at).finish_repair_resend(
+    finished = _provider(sessions, None).finish_repair_resend(
         second.event_id, second.repair_version, second.owner, None, report=_Reports()
     )
-    duplicate = _provider(sessions, second.claimed_at).finish_repair_resend(
+    duplicate = _provider(sessions, None).finish_repair_resend(
         second.event_id, second.repair_version, second.owner, None, report=_Reports()
     )
     assert isinstance(finished, RepairFinished)
     assert isinstance(duplicate, StaleRepairNoop)
     row = _row(owner_engine, seeded.event_id)
     assert (row["repair_version"], row["repair_count"], row["repair_owner"]) == (2, 2, None)
+
+
+def _await_database_time(owner_engine: Engine, instant: Any) -> None:
+    """Wait on PostgreSQL's trigger clock, not a competing Python clock."""
+    deadline = threading.Event()
+    for _ in range(BARRIER_SECONDS * 200):
+        with owner_engine.connect() as connection:
+            reached = connection.execute(
+                text("SELECT clock_timestamp() >= :instant"), {"instant": instant}
+            ).scalar_one()
+        if reached:
+            return
+        if deadline.wait(0.005):
+            break
+    raise AssertionError("database clock did not reach the repair lease deadline")
 
 
 def test_current_owner_may_finish_after_lease_expiry_without_takeover(
@@ -501,7 +529,7 @@ def test_normal_outbox_ports_and_repair_leave_each_others_fences_untouched(
 def test_normal_pending_claim_cannot_be_repaired_before_it_is_acked(
     owner_engine: Engine, sessions: sessionmaker[Session]
 ) -> None:
-    seeded = _seed(owner_engine)
+    seeded = _seed_for_repair(owner_engine)
     normal = _delivery(sessions, FINISH_DUE_AT).claim_one()
     assert normal is not None and normal.event_id.hex == seeded.event_id.replace("-", "")
     result = _provider(sessions, PROBE_AT).claim_repair_resend(seeded.job_id, report=_Reports())
@@ -570,7 +598,14 @@ def test_deadline_fallback_and_repair_commit_orders_leave_one_effect(
     owner_engine: Engine, sessions: sessionmaker[Session]
 ) -> None:
     # Fallback first terminalizes the Job; the later repair rechecks RUNNING and does nothing.
-    fallback_first = _acked(owner_engine)
+    with owner_engine.connect() as connection:
+        database_now = connection.execute(text("SELECT clock_timestamp()")).scalar_one()
+    past_hard_deadline = database_now - timedelta(seconds=1)
+    fallback_first = _acked(owner_engine, attempt={
+        "started": past_hard_deadline - timedelta(seconds=180),
+        "finish": past_hard_deadline - timedelta(seconds=120),
+        "hard": past_hard_deadline,
+    })
     fallback = PostgresDeadlineSettlement(sessions, lock_timeout_ms=5_000, statement_timeout_ms=10_000)
     result = fallback.deadline_fallback(uuid.UUID(fallback_first.job_id))
     assert isinstance(result, SystemFaultFinalized)
@@ -580,11 +615,20 @@ def test_deadline_fallback_and_repair_commit_orders_leave_one_effect(
     assert refused == RepairNoop(RepairNoopReason.JOB_NOT_RUNNING)
 
     # Repair first commits only its own fence; fallback then writes the normal once-only terminal graph.
-    repair_first = _acked(owner_engine)
+    future_hard_deadline = database_now + timedelta(seconds=180)
+    repair_first = _acked(owner_engine, attempt={
+        "started": database_now,
+        "finish": database_now + timedelta(seconds=60),
+        "hard": future_hard_deadline,
+    })
     claim = _provider(sessions, LATE_PROBE).claim_repair_resend(repair_first.job_id, report=_Reports())
     assert isinstance(claim, RepairClaimed)
     before = _row(owner_engine, repair_first.event_id)
-    outcome = fallback.deadline_fallback(uuid.UUID(repair_first.job_id))
+    deadline_clock = f"TIMESTAMPTZ '{(future_hard_deadline + timedelta(microseconds=1)).isoformat()}'"
+    after_deadline = PostgresDeadlineSettlement(
+        sessions, lock_timeout_ms=5_000, statement_timeout_ms=10_000, clock_sql=deadline_clock
+    )
+    outcome = after_deadline.deadline_fallback(uuid.UUID(repair_first.job_id))
     assert isinstance(outcome, SystemFaultFinalized)
     after = _row(owner_engine, repair_first.event_id)
     for field in ("state", "acked_at", "repair_owner", "repair_lease_until", "repair_version", "repair_count", "repair_next_at"):
@@ -671,9 +715,13 @@ def test_report_sink_failure_never_hands_out_a_committed_dispatch_claim(
 ) -> None:
     seeded = _acked(owner_engine)
     sink = _Reports(fail=True)
-    with pytest.raises(RuntimeError, match="report delivery failed"):
+    with pytest.raises(RepairCleanupReportDeliveryError, match="cleanup report delivery failed") as failed:
         _provider(sessions, LATE_PROBE).claim_repair_resend(seeded.job_id, report=sink)
     assert len(sink.rows) == 1
+    assert failed.value.event_id == uuid.UUID(seeded.event_id)
+    assert failed.value.attempt_id == uuid.UUID(seeded.attempt_id)
+    assert failed.value.repair_version == 1
+    assert not hasattr(failed.value, "payload_json")
     # The UoW committed its claim, but a failed ownership handoff yielded no dispatch payload.
     assert _row(owner_engine, seeded.event_id)["repair_owner"] == "repair-a"
 

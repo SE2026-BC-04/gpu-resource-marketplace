@@ -15,7 +15,7 @@ from enum import StrEnum
 
 from sqlalchemy import text
 
-from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
+from gpu_marketplace.common.uow_cleanup import UowCleanupReport, UowCleanupReportSink
 from gpu_marketplace.repositories.outbox_delivery import FixedTestClock
 from gpu_marketplace.repositories.unit_of_work import (
     Abandon,
@@ -114,6 +114,38 @@ class RepairFinishCommitUnknown:
 RepairClaimResult = RepairClaimed | RepairNoop | RepairClaimCommitUnknown
 RepairFinishResult = RepairFinished | StaleRepairNoop | RepairFinishCommitUnknown
 
+
+class RepairCleanupReportDeliveryError(RuntimeError):
+    """Cleanup ownership could not be handed to its owner; any dispatch payload is withheld."""
+
+    def __init__(self, outcome: object) -> None:
+        super().__init__("repair cleanup report delivery failed")
+        value = getattr(outcome, "value", outcome)
+        event_id = getattr(value, "event_id", None)
+        attempt_id = getattr(value, "attempt_id", None)
+        version = getattr(value, "repair_version", getattr(value, "observed_repair_version", None))
+        self.event_id = event_id if isinstance(event_id, uuid.UUID) else None
+        self.attempt_id = attempt_id if isinstance(attempt_id, uuid.UUID) else None
+        self.repair_version = version if type(version) is int else None
+
+
+class _ReportDelivery:
+    """Observe ordinary sink faults without changing the shared UoW outcome contract."""
+
+    def __init__(self, sink: UowCleanupReportSink) -> None:
+        self._sink = sink
+        self.failed = False
+
+    def __call__(self, report: UowCleanupReport, /) -> None:
+        try:
+            self._sink(report)
+        except Exception:  # noqa: BLE001 - report failures must not leak their contents
+            self.failed = True
+
+    def require_delivery(self, outcome: object) -> None:
+        if self.failed:
+            raise RepairCleanupReportDeliveryError(outcome) from None
+
 _LOCATE = text(
     "SELECT j.listing_id, a.attempt_id, a.finish_due_at, a.hard_deadline_at, o.event_id "
     "FROM jobs j JOIN execution_attempts a ON a.job_id = j.id "
@@ -185,12 +217,15 @@ class PostgresOutboxRepair:
     ) -> RepairClaimResult:
         """Claim the existing ACKED event after the persisted +10s probe and before hard deadline."""
         _require_report(report)
+        delivery = _ReportDelivery(report)
         try:
-            result = self._unit.write(lambda tx: self._claim_body(tx, job_id), report=report)
+            result = self._unit.write(lambda tx: self._claim_body(tx, job_id), report=delivery)
         except DependencyUnavailable as error:
+            delivery.require_delivery(error)
             if error.sqlstate == "55P03":
                 return RepairNoop(RepairNoopReason.LOCK_BUSY)
             raise
+        delivery.require_delivery(result)
         if isinstance(result, Abandoned):
             return RepairNoop(result.value)
         if isinstance(result, CommitRolledBack):
@@ -212,10 +247,12 @@ class PostgresOutboxRepair:
     ) -> RepairReconciled:
         """Fresh read-only identity check after unknown COMMIT; never returns payload or send permission."""
         _require_report(report)
+        delivery = _ReportDelivery(report)
         row = self._unit.read(
             lambda tx: tx.execute(_RECONCILE, {"event_id": uncertain.event_id}).one_or_none(),
-            report=report,
+            report=delivery,
         )
+        delivery.require_delivery(uncertain)
         durable = bool(
             row is not None and row.attempt_id == uncertain.attempt_id
             and row.repair_owner == uncertain.owner
@@ -244,6 +281,7 @@ class PostgresOutboxRepair:
             raise ValueError("owner must be 1 to 128 characters")
         if next_repair_at is not None and next_repair_at.utcoffset() is None:
             raise ValueError("next_repair_at must be timezone-aware")
+        delivery = _ReportDelivery(report)
 
         def body(tx: Transaction) -> RepairFinished | Abandon[RepairNoopReason]:
             located = tx.execute(text(
@@ -271,7 +309,8 @@ class PostgresOutboxRepair:
             return RepairFinished(event_uuid, row.repair_version, next_repair_at)
 
         try:
-            result = self._unit.write(body, report=report)
+            result = self._unit.write(body, report=delivery)
+            delivery.require_delivery(result)
         except DependencyUnavailable as error:
             if error.sqlstate == "55P03":
                 return StaleRepairNoop(event_uuid, observed_repair_version)
