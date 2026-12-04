@@ -41,14 +41,39 @@ from gpu_marketplace.repositories.unit_of_work import (
     DependencyUnavailable,
     PostgresUnitOfWork,
 )
-from phase2_pg_support import ENVELOPE, FINISH_DUE_AT, HARD_DEADLINE_AT
+from phase2_pg_support import (
+    ENVELOPE,
+    FINISH_DUE_AT as _FIXED_FINISH_DUE_AT,
+    HARD_DEADLINE_AT as _FIXED_HARD_DEADLINE_AT,
+    STARTED_AT as _FIXED_STARTED_AT,
+    wire_time,
+)
 from test_outbox_delivery_postgres import Seeded, _delivery, _seed, _wire_bytes, native, owner_engine
 from test_finalization_repository_contract_postgres import World, finalize, world  # noqa: F401 - shared native fixture
 
+STARTED_AT = _FIXED_STARTED_AT
+FINISH_DUE_AT = _FIXED_FINISH_DUE_AT
+HARD_DEADLINE_AT = _FIXED_HARD_DEADLINE_AT
 PROBE_AT = FINISH_DUE_AT + timedelta(seconds=10)
 LATE_PROBE = PROBE_AT + timedelta(microseconds=1)
 LEASE = timedelta(seconds=20)
 BARRIER_SECONDS = 20
+_TEST_CLOCK_SHIFT = timedelta(0)
+
+
+@pytest.fixture(autouse=True)
+def _database_aligned_fixed_clock(owner_engine: Engine) -> Any:
+    """Keep the frozen test instant ahead of PostgreSQL's real trigger clock."""
+    global STARTED_AT, FINISH_DUE_AT, HARD_DEADLINE_AT, PROBE_AT, LATE_PROBE, _TEST_CLOCK_SHIFT
+    with owner_engine.connect() as connection:
+        database_now = connection.execute(text("SELECT clock_timestamp()")).scalar_one()
+    STARTED_AT = database_now + timedelta(seconds=1)
+    _TEST_CLOCK_SHIFT = STARTED_AT - _FIXED_STARTED_AT
+    FINISH_DUE_AT = _FIXED_FINISH_DUE_AT + _TEST_CLOCK_SHIFT
+    HARD_DEADLINE_AT = _FIXED_HARD_DEADLINE_AT + _TEST_CLOCK_SHIFT
+    PROBE_AT = FINISH_DUE_AT + timedelta(seconds=10)
+    LATE_PROBE = PROBE_AT + timedelta(microseconds=1)
+    yield
 
 
 class _Reports:
@@ -66,6 +91,10 @@ def _provider(
     sessions: sessionmaker[Session], at: Any, *, owner: str = "repair-a", budget: int = 3,
     lease: timedelta = LEASE, lock_timeout_ms: int = 5_000,
 ) -> PostgresOutboxRepair:
+    # Parametrize values are evaluated at import time from the historical seed
+    # fixture. Translate only those values; runtime DB timestamps are already aligned.
+    if at <= _FIXED_HARD_DEADLINE_AT:
+        at = at + _TEST_CLOCK_SHIFT
     unit = PostgresUnitOfWork(
         sessions, identity=MANAGER_IDENTITY, lock_timeout_ms=lock_timeout_ms, statement_timeout_ms=10_000
     )
@@ -76,7 +105,43 @@ def _provider(
 
 
 def _acked(owner_engine: Engine, *, job_status: str = "RUNNING", **kwargs: Any) -> Seeded:
-    return _seed(owner_engine, job_status=job_status, state="ACKED", acked_at=FINISH_DUE_AT, **kwargs)
+    return _seed_for_repair(
+        owner_engine, job_status=job_status, state="ACKED", acked_at=STARTED_AT + timedelta(seconds=1), **kwargs
+    )
+
+
+def _seed_for_repair(owner_engine: Engine, *, state: str = "PENDING", **kwargs: Any) -> Seeded:
+    attempt = kwargs.pop(
+        "attempt",
+        {"started": STARTED_AT, "finish": FINISH_DUE_AT, "hard": HARD_DEADLINE_AT},
+    )
+    seeded = _seed(owner_engine, state=state, attempt=attempt, **kwargs)
+    # The seed helper owns the shared historical fixture. Retiming this isolated
+    # test graph keeps its persisted Attempt and immutable payload internally consistent.
+    with owner_engine.connect() as connection:
+        stored = connection.execute(
+            text("SELECT dispatch_payload::text FROM execution_outbox WHERE event_id = :event"),
+            {"event": seeded.event_id},
+        ).scalar_one()
+    payload = json.loads(stored)
+    payload["finish_due_at"] = wire_time(attempt["finish"])
+    payload["hard_deadline_at"] = wire_time(attempt["hard"])
+    with owner_engine.begin() as connection:
+        connection.execute(
+            text("UPDATE jobs SET started_at = :started WHERE id = :job AND started_at IS NOT NULL"),
+            {"started": attempt["started"], "job": seeded.job_id},
+        )
+        connection.execute(
+            text("UPDATE allocations SET allocated_at = :started WHERE job_id = :job"),
+            {"started": attempt["started"], "job": seeded.job_id},
+        )
+        connection.execute(
+            text(
+                "UPDATE execution_outbox SET dispatch_payload = CAST(:payload AS jsonb) WHERE event_id = :event"
+            ),
+            {"payload": json.dumps(payload, sort_keys=True, separators=(",", ":")), "event": seeded.event_id},
+        )
+    return seeded
 
 
 def _row(owner_engine: Engine, event_id: str) -> dict[str, Any]:
@@ -152,6 +217,19 @@ def test_acknowledged_event_is_claimed_only_after_probe_and_finished_by_exact_ca
     assert _business_graph(owner_engine, seeded) == graph
 
 
+def test_fixed_test_clock_claim_lease_is_future_of_database_guard_clock(
+    owner_engine: Engine, sessions: sessionmaker[Session]
+) -> None:
+    seeded = _acked(owner_engine)
+    with owner_engine.connect() as connection:
+        database_now = connection.execute(text("SELECT clock_timestamp()")).scalar_one()
+
+    claim = _provider(sessions, LATE_PROBE).claim_repair_resend(seeded.job_id, report=_Reports())
+
+    assert isinstance(claim, RepairClaimed)
+    assert claim.lease_until > database_now
+
+
 def test_last_instant_before_persisted_hard_deadline_is_claimable(
     owner_engine: Engine, sessions: sessionmaker[Session]
 ) -> None:
@@ -178,8 +256,8 @@ def test_probe_deadline_and_ack_running_gates_are_exact_and_write_nothing(
     job_status: str, at: Any, state: str, expected: RepairNoopReason,
 ) -> None:
     lease = {"lease_owner": "delivery-a", "lease_until": LATE_PROBE + LEASE, "lease_version": 1} if state == "CLAIMED" else {}
-    seeded = _seed(owner_engine, job_status=job_status, state=state,
-                   acked_at=FINISH_DUE_AT if state == "ACKED" else None, **lease)
+    seeded = _seed_for_repair(owner_engine, job_status=job_status, state=state,
+                              acked_at=FINISH_DUE_AT if state == "ACKED" else None, **lease)
     before = _row(owner_engine, seeded.event_id)
     result = _provider(sessions, at).claim_repair_resend(seeded.job_id, report=_Reports())
     assert result == RepairNoop(expected)
@@ -413,7 +491,7 @@ def test_current_owner_may_finish_after_lease_expiry_without_takeover(
 def test_normal_outbox_ports_and_repair_leave_each_others_fences_untouched(
     owner_engine: Engine, sessions: sessionmaker[Session]
 ) -> None:
-    seeded = _seed(owner_engine)
+    seeded = _seed_for_repair(owner_engine)
     delivery = _delivery(sessions, FINISH_DUE_AT)
     claim = delivery.claim_one()
     assert claim is not None
