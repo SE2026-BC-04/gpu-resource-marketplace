@@ -1,0 +1,70 @@
+"""D-IF-05 detached due-repair hints and inspected-prefix cursor ownership.
+
+TV2 owns the read-only PostgreSQL query. TV1 owns polling and runtime wiring.
+These hints never authorize an HTTP resend; the D-19 claim must recheck the
+authoritative Job/Attempt/Outbox state under Listing -> Job -> Outbox locks.
+"""
+
+from dataclasses import dataclass
+from typing import Protocol
+from uuid import UUID
+
+from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
+
+
+@dataclass(frozen=True, slots=True)
+class RepairDiscoveryBatch:
+    """Unique Job IDs in keyset order, with at most one wrap at the cursor."""
+
+    job_ids: tuple[UUID, ...]
+    starting_cursor: UUID | None
+
+    def __post_init__(self) -> None:
+        if self.starting_cursor is not None and type(self.starting_cursor) is not UUID:
+            raise ValueError("starting_cursor must be a UUID or None")
+        if type(self.job_ids) is not tuple:
+            raise ValueError("job_ids must be a detached tuple")
+
+        previous: UUID | None = None
+        wrapped = False
+        for job_id in self.job_ids:
+            if type(job_id) is not UUID:
+                raise ValueError("job_ids must contain only UUIDs")
+            in_wrapped_segment = self.starting_cursor is not None and job_id <= self.starting_cursor
+            if wrapped and not in_wrapped_segment:
+                raise ValueError("job_ids must not return to the after-cursor segment")
+            if in_wrapped_segment and not wrapped:
+                wrapped = True
+                previous = None
+            if previous is not None and job_id <= previous:
+                raise ValueError("job_ids must be unique and ascending within each segment")
+            previous = job_id
+
+    def cursor_after(self, inspected_count: int) -> UUID | None:
+        """Advance only through inspected hints; keep the old cursor on zero work."""
+        if type(inspected_count) is not int or not 0 <= inspected_count <= len(self.job_ids):
+            raise ValueError("inspected_count must be within the planned batch")
+        if inspected_count == 0:
+            return self.starting_cursor
+        return self.job_ids[inspected_count - 1]
+
+
+class RepairDiscovery(Protocol):
+    def discover_due_repairs(
+        self, *, cursor: UUID | None, max_jobs: int, report: UowCleanupReportSink
+    ) -> RepairDiscoveryBatch:
+        """Return at most ``max_jobs`` detached Job hints in one read-only UoW.
+
+        ``cursor`` is UUID or None and ``max_jobs`` is an explicit positive int,
+        never bool. Reject bad arguments before opening a Session. Use native
+        PostgreSQL UUID ascending keysets: IDs > cursor, then IDs <= cursor
+        only for remaining capacity. No OFFSET, SKIP LOCKED, row lock, or
+        candidate table. The read uses DB-trusted time and the D-19 eligibility
+        predicates approved in DEC-P2-D19-CLOSEOUT-01. A PAUSED Listing does
+        not exclude a RUNNING Job. The claim rechecks every hint under locks.
+
+        ``report`` is the required per-operation cleanup sink. On read or
+        cleanup failure, return no partial batch; the consumer keeps its
+        previous cursor and sends no HTTP. TV2 owns SQL, shared UoW and grants.
+        """
+        ...
