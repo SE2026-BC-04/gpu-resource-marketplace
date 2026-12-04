@@ -314,3 +314,145 @@ def test_a_clean_commit_logs_no_cleanup_event(caplog: pytest.LogCaptureFixture) 
         _ingest(_provider(_Scripted(_admission()))[0])
 
     assert caplog.records == []
+
+
+# -- authoritative cleanup reports (DEC-P2A-DB-OWNERSHIP-01) --------------------------
+
+
+class _Owner:
+    """An operation owner: one sink for the write, and a second one issued only on demand."""
+
+    def __init__(self, refuse: BaseException | None = None) -> None:
+        self.write: list[UowCleanupReport] = []
+        self.reconcile: list[UowCleanupReport] = []
+        self.issued = 0
+        self.refuse = refuse
+
+    def issue(self) -> Any:
+        self.issued += 1
+        if self.refuse is not None:
+            raise self.refuse
+        return self.reconcile.append
+
+    def ingest(self, provider: PostgresResultIngress) -> Any:
+        return provider.ingest_signed_result(
+            RAW, CTX, LISTING, report=self.write.append, reconcile_report=self.issue
+        )
+
+    def counts(self) -> tuple[int, int, int]:
+        return len(self.write), self.issued, len(self.reconcile)
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        (_admission(), Stored(INBOX, BEFORE)),
+        (_admission(DEADLINE), Ineligible(IneligibleReason.LATE)),
+        ([LOCATOR, LISTING_LOCK, JOB_ROW, ATTEMPT_ROW, _evidence()], ExactDuplicate()),
+    ],
+    ids=["committed", "late-rollback", "duplicate-rollback"],
+)
+def test_the_write_publishes_one_report_and_issues_no_second_sink(
+    rows: list[Any], expected: object
+) -> None:
+    owner = _Owner()
+
+    assert owner.ingest(_provider(_Scripted(rows))[0]) == expected
+
+    assert owner.counts() == (1, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("errors", "raised"),
+    [
+        ({"commit": _commit_error("40001")}, DependencyUnavailable),
+        ({"connection": _db_error("08006")}, DependencyUnavailable),
+    ],
+    ids=["proven-rollback", "no-connection"],
+)
+def test_a_failed_write_publishes_one_report_before_the_port_error(
+    errors: dict[str, BaseException], raised: type[Exception]
+) -> None:
+    owner = _Owner()
+
+    with pytest.raises(raised) as caught:
+        owner.ingest(_provider(_Scripted(_admission(), errors=errors))[0])
+
+    assert owner.counts() == (1, 0, 0)
+    _assert_sanitized(caught.value)
+
+
+@pytest.mark.parametrize("found", [_evidence(), None], ids=["reconciled", "unreconciled"])
+def test_the_reconciliation_read_reports_to_a_sink_of_its_own(found: Any) -> None:
+    owner = _Owner()
+    first = _Scripted(_admission(), errors={"commit": _commit_error(None)})
+    provider, _factory = _provider(first, _Scripted([found]))
+
+    if found is None:
+        with pytest.raises(CommitOutcomeUnknown):
+            owner.ingest(provider)
+    else:
+        assert owner.ingest(provider) == Stored(INBOX, BEFORE)
+
+    assert owner.counts() == (1, 1, 1)
+    assert owner.write[0] is not owner.reconcile[0]
+
+
+def test_the_write_report_is_published_before_the_second_sink_is_issued() -> None:
+    owner = _Owner()
+    seen: list[int] = []
+    first = _Scripted(_admission(), errors={"commit": _commit_error(None)})
+    provider, _factory = _provider(first, _Scripted([_evidence()]))
+
+    def issue() -> Any:
+        seen.append(len(owner.write))
+        return owner.issue()
+
+    provider.ingest_signed_result(RAW, CTX, LISTING, report=owner.write.append, reconcile_report=issue)
+
+    assert seen == [1]
+
+
+def test_a_refused_second_sink_leaves_the_commit_unknown_and_reads_nothing() -> None:
+    owner = _Owner(refuse=RuntimeError(SECRET))
+    first = _Scripted(_admission(), errors={"commit": _commit_error(None)})
+    provider, factory = _provider(first)
+
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        owner.ingest(provider)
+
+    assert (factory.opened, owner.counts()) == (1, (1, 1, 0))
+    _assert_sanitized(caught.value)
+
+
+@pytest.mark.parametrize("given", ["report", "reconcile_report"])
+def test_half_of_the_reporting_pair_is_refused_before_any_unit_of_work(given: str) -> None:
+    owner = _Owner()
+    provider, factory = _provider(_Scripted(_admission()))
+    value = owner.write.append if given == "report" else owner.issue
+
+    with pytest.raises(TypeError, match="given together"):
+        provider.ingest_signed_result(RAW, CTX, LISTING, **{given: value})
+
+    assert (factory.opened, owner.counts()) == (0, (0, 0, 0))
+
+
+def test_a_process_control_exception_still_leaves_after_the_write_report() -> None:
+    owner = _Owner()
+    session = _Scripted(_admission(), errors={"commit": KeyboardInterrupt()})
+
+    with pytest.raises(KeyboardInterrupt):
+        owner.ingest(_provider(session)[0])
+
+    assert owner.counts() == (1, 0, 0)
+
+
+def test_an_issuer_that_returns_no_sink_reads_nothing() -> None:
+    first = _Scripted(_admission(), errors={"commit": _commit_error(None)})
+    provider, factory = _provider(first)
+    write: list[UowCleanupReport] = []
+
+    with pytest.raises(CommitOutcomeUnknown):
+        provider.ingest_signed_result(RAW, CTX, LISTING, report=write.append, reconcile_report=lambda: None)
+
+    assert (factory.opened, len(write)) == (1, 1)
