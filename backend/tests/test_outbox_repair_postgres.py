@@ -117,7 +117,7 @@ def _seed_for_repair(owner_engine: Engine, *, state: str = "PENDING", **kwargs: 
     )
     seeded = _seed(owner_engine, state=state, attempt=attempt, **kwargs)
     # The seed helper owns the shared historical fixture. Retiming this isolated
-    # test graph keeps its persisted Attempt and immutable payload internally consistent.
+    # Attempt and its immutable payload keeps the repair deadline internally consistent.
     with owner_engine.connect() as connection:
         stored = connection.execute(
             text("SELECT dispatch_payload::text FROM execution_outbox WHERE event_id = :event"),
@@ -127,14 +127,6 @@ def _seed_for_repair(owner_engine: Engine, *, state: str = "PENDING", **kwargs: 
     payload["finish_due_at"] = wire_time(attempt["finish"])
     payload["hard_deadline_at"] = wire_time(attempt["hard"])
     with owner_engine.begin() as connection:
-        connection.execute(
-            text("UPDATE jobs SET started_at = :started WHERE id = :job AND started_at IS NOT NULL"),
-            {"started": attempt["started"], "job": seeded.job_id},
-        )
-        connection.execute(
-            text("UPDATE allocations SET allocated_at = :started WHERE job_id = :job"),
-            {"started": attempt["started"], "job": seeded.job_id},
-        )
         connection.execute(
             text(
                 "UPDATE execution_outbox SET dispatch_payload = CAST(:payload AS jsonb) WHERE event_id = :event"
