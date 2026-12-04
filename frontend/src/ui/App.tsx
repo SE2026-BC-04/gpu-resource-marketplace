@@ -1,30 +1,76 @@
 import { useSyncExternalStore } from "react";
 
 import type { SessionStore } from "../api/session";
-import { AccountPanel } from "./auth/AccountPanel";
-import { LoginForm } from "./auth/LoginForm";
-import { SessionListingsPage } from "./listings/SessionListingsPage";
+import { PageIntro, StatusPill, Surface } from "./design-system/components";
+import { LandingPage } from "./landing/LandingPage";
 import { SessionJobsPage } from "./jobs/SessionJobsPage";
+import { SessionListingsPage } from "./listings/SessionListingsPage";
+import { AppShell } from "./shell/AppShell";
+import type { AppRoute } from "./shell/routes";
+import { routeFromHash } from "./shell/routes";
 import "./auth/auth.css";
+import "./explorer.css";
+
+function subscribeToRoute(onChange: () => void) {
+  window.addEventListener("hashchange", onChange);
+  return () => window.removeEventListener("hashchange", onChange);
+}
+
+function getRouteSnapshot() {
+  return window.location.hash;
+}
+
+function ExplorerPage() {
+  return (
+    <>
+      <PageIntro
+        eyebrow="Network view"
+        title="Blockchain Explorer"
+        description="The explorer will show verified network data after its RPC and chain manifest are approved."
+      />
+      <Surface className="fx-explorer-pending">
+        <div className="fx-explorer-symbol" aria-hidden="true">◇</div>
+        <div>
+          <StatusPill tone="pending" dot>Setup pending</StatusPill>
+          <h2>Network connection is not configured</h2>
+          <p>No chain, wallet, token or transaction data is available in this preview.</p>
+          <p className="fx-explorer-note">This view stays empty until the approved RPC and manifest are ready.</p>
+        </div>
+      </Surface>
+    </>
+  );
+}
+
+function WorkspaceContent({ route, session }: { route: AppRoute; session: SessionStore }) {
+  if (route === "explorer") return <ExplorerPage />;
+  if (route === "listings") return <SessionListingsPage session={session} />;
+  if (route === "jobs") return <SessionJobsPage session={session} />;
+
+  return (
+    <div className="fx-workspace-grid">
+      <PageIntro
+        eyebrow="Your workspace"
+        title="Overview"
+        description="Browse GPU Listings and keep track of your Jobs in one place."
+      />
+      <SessionListingsPage session={session} />
+      <SessionJobsPage session={session} />
+    </div>
+  );
+}
 
 export function App({ session }: { session: SessionStore }) {
   const state = useSyncExternalStore(session.subscribe, session.getState);
+  const hash = useSyncExternalStore(subscribeToRoute, getRouteSnapshot, () => "");
+  const route = routeFromHash(hash);
+
+  if (state.status !== "signed-in") {
+    return <LandingPage session={session} reason={state.reason} />;
+  }
 
   return (
-    <main className={`page-shell${state.status === "signed-in" ? " page-shell--workspace" : ""}`}>
-      <section className="welcome-card" aria-labelledby="welcome-title">
-        <span className="eyebrow">A shared computing workspace</span>
-        <h1 id="welcome-title">GPU Resource Marketplace</h1>
-        <p>
-          A place to discover and share GPU resources. The marketplace is being prepared.
-        </p>
-        {state.status === "signed-in"
-          ? <AccountPanel store={session} user={state.user} />
-          : <LoginForm store={session} reason={state.reason} />}
-        <span className="status"><span aria-hidden="true" /> Development preview</span>
-      </section>
-      {state.status === "signed-in" && <SessionListingsPage session={session} />}
-      {state.status === "signed-in" && <SessionJobsPage session={session} />}
-    </main>
+    <AppShell route={route} user={state.user} session={session}>
+      <WorkspaceContent route={route} session={session} />
+    </AppShell>
   );
 }
