@@ -4,14 +4,29 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
 from uuid import UUID
 
 from fastapi import FastAPI, Request
 import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 from pydantic import SecretStr
 from starlette.responses import JSONResponse
 
+from gpu_marketplace_simulator.active_signer import (
+    ActiveSignerBundle,
+    ActiveSignerProvider,
+    ActiveSignerUnavailable,
+    ActiveSignerUnavailableCode,
+    WorkerKeyBundleNotFound,
+)
 from gpu_marketplace_simulator.app import create_app
 from gpu_marketplace_simulator.signer_proof_http import create_signer_proof_router
 
@@ -23,6 +38,67 @@ WORKER_ID = "abcdefab-cdef-4abc-8def-abcdefabcdef"
 NONCE = base64.urlsafe_b64encode(bytes(range(32))).rstrip(b"=").decode("ascii")
 VALID_BODY = json.dumps({"worker_id": WORKER_ID, "nonce": NONCE}).encode()
 BODY_LIMIT = 128
+_VECTOR_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "tests"
+    / "fixtures"
+    / "g1_signer_proof_v1.json"
+)
+_VECTOR = json.loads(_VECTOR_PATH.read_text(encoding="utf-8"))
+
+
+class _TestOnlySigner:
+    def __init__(self, provider: "_TestOnlyProvider", *, return_invalid_signature: bool = False):
+        self.provider = provider
+        self.private_key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+        self.return_invalid_signature = return_invalid_signature
+        self.messages: list[bytes] = []
+        self.lease_counts_during_sign: list[int] = []
+        self.public_key_raw = self.private_key.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
+
+    def sign(self, message: bytes) -> bytes:
+        self.lease_counts_during_sign.append(self.provider.active_leases)
+        self.messages.append(message)
+        if self.return_invalid_signature:
+            return bytes(64)
+        return self.private_key.sign(message)
+
+
+class _TestOnlyProvider:
+    def __init__(
+        self,
+        *,
+        failure: Exception | None = None,
+        worker_id: UUID | None = None,
+        return_invalid_signature: bool = False,
+    ) -> None:
+        self.failure = failure
+        self.worker_id = worker_id or UUID(_VECTOR["worker_id"])
+        self.key_id = UUID(_VECTOR["key_id"])
+        self.active_leases = 0
+        self.release_count = 0
+        self.requested_worker_ids: list[UUID] = []
+        self.signer = _TestOnlySigner(self, return_invalid_signature=return_invalid_signature)
+        self.bundle = ActiveSignerBundle(
+            worker_id=self.worker_id,
+            key_id=self.key_id,
+            public_key_raw=self.signer.public_key_raw,
+            signer=self.signer,
+        )
+
+    @contextmanager
+    def acquire_active(self, *, worker_id: UUID) -> Iterator[ActiveSignerBundle]:
+        self.requested_worker_ids.append(worker_id)
+        if self.failure is not None:
+            raise self.failure
+        self.active_leases += 1
+        try:
+            yield self.bundle
+        finally:
+            self.active_leases -= 1
+            self.release_count += 1
 
 
 class LocalASGIClient:
@@ -43,12 +119,21 @@ class LocalASGIClient:
 def boundary_app(
     *, manager_token: str | None = MANAGER_TOKEN,
     max_request_body_bytes: int | None = BODY_LIMIT,
+    provider: ActiveSignerProvider | None = None,
 ) -> FastAPI:
     app = FastAPI()
-    router = create_signer_proof_router(
-        manager_token=SecretStr(manager_token) if manager_token is not None else None,
-        max_request_body_bytes=max_request_body_bytes,
-    )
+    manager_secret = SecretStr(manager_token) if manager_token is not None else None
+    if provider is None:
+        router = create_signer_proof_router(
+            manager_token=manager_secret,
+            max_request_body_bytes=max_request_body_bytes,
+        )
+    else:
+        router = create_signer_proof_router(
+            manager_token=manager_secret,
+            max_request_body_bytes=max_request_body_bytes,
+            provider=provider,
+        )
     app.state.signer_proof_router = router
     app.include_router(router)
     return app
@@ -119,11 +204,12 @@ def assert_private_error(
 def test_authentication_rejects_missing_wrong_reverse_and_jwt_before_body_read(
     authorization: str | None,
 ) -> None:
+    provider = _TestOnlyProvider()
     headers = [(b"content-type", b"application/json")]
     if authorization is not None:
         headers.append((b"authorization", authorization.encode("ascii")))
 
-    response, receive_count = invoke_endpoint(boundary_app(), headers=headers)
+    response, receive_count = invoke_endpoint(boundary_app(provider=provider), headers=headers)
 
     assert_private_error(response, 401, "UNAUTHENTICATED")
     assert response.headers["www-authenticate"] == "Bearer"
@@ -131,6 +217,7 @@ def test_authentication_rejects_missing_wrong_reverse_and_jwt_before_body_read(
     assert MANAGER_TOKEN not in response.body.decode("utf-8")
     assert CALLBACK_TOKEN not in response.body.decode("utf-8")
     assert USER_JWT not in response.body.decode("utf-8")
+    assert provider.requested_worker_ids == []
 
 
 def test_duplicate_authorization_headers_are_rejected_before_body_read() -> None:
@@ -266,3 +353,141 @@ def test_router_rejects_invalid_injected_body_limit(limit: object) -> None:
             manager_token=SecretStr(MANAGER_TOKEN),
             max_request_body_bytes=limit,  # type: ignore[arg-type]
         )
+
+
+def test_valid_http_proof_matches_cross_runtime_vector_and_holds_lease_until_verified() -> None:
+    provider = _TestOnlyProvider()
+    response = LocalASGIClient(boundary_app(provider=provider)).post(
+        "/internal/v1/signer-proof",
+        content=VALID_BODY,
+        headers={"Authorization": f"Bearer {MANAGER_TOKEN}", "Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert UUID(response.headers["x-request-id"]).version == 4
+    body = response.json()
+    assert set(body) == {"worker_id", "key_id", "signature"}
+    assert body["worker_id"] == _VECTOR["worker_id"]
+    assert body["key_id"] == _VECTOR["key_id"]
+    signature_raw = base64.urlsafe_b64decode(body["signature"] + "==")
+    assert signature_raw.hex() == _VECTOR["signature_hex"]
+    message = bytes.fromhex(_VECTOR["message_hex"])
+    assert provider.signer.messages == [message]
+    assert provider.signer.lease_counts_during_sign == [1]
+    assert provider.requested_worker_ids == [UUID(_VECTOR["worker_id"])]
+    assert provider.bundle.public_key_raw.hex() == _VECTOR["public_key_raw_hex"]
+    assert provider.active_leases == 0
+    assert provider.release_count == 1
+    Ed25519PublicKey.from_public_bytes(bytes.fromhex(_VECTOR["public_key_raw_hex"])).verify(
+        signature_raw, message
+    )
+
+
+def test_same_nonce_is_stateless_and_can_be_signed_repeatedly() -> None:
+    provider = _TestOnlyProvider()
+    client = LocalASGIClient(boundary_app(provider=provider))
+    headers = {"Authorization": f"Bearer {MANAGER_TOKEN}", "Content-Type": "application/json"}
+
+    first = client.post("/internal/v1/signer-proof", content=VALID_BODY, headers=headers)
+    second = client.post("/internal/v1/signer-proof", content=VALID_BODY, headers=headers)
+
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json()
+    assert len(provider.signer.messages) == 2
+    assert provider.release_count == 2
+
+
+def test_missing_worker_bundle_maps_to_redacted_404() -> None:
+    provider = _TestOnlyProvider(failure=WorkerKeyBundleNotFound())
+    response = LocalASGIClient(boundary_app(provider=provider)).post(
+        "/internal/v1/signer-proof", content=VALID_BODY,
+        headers={"Authorization": f"Bearer {MANAGER_TOKEN}", "Content-Type": "application/json"},
+    )
+
+    assert_private_error(response, 404, "WORKER_KEY_BUNDLE_NOT_FOUND")
+    assert _VECTOR["worker_id"] not in response.text
+    assert provider.active_leases == 0
+    assert provider.release_count == 0
+
+
+@pytest.mark.parametrize("code", list(ActiveSignerUnavailableCode))
+def test_typed_signer_unavailability_maps_to_redacted_503(
+    code: ActiveSignerUnavailableCode,
+) -> None:
+    provider = _TestOnlyProvider(failure=ActiveSignerUnavailable(code))
+    response = LocalASGIClient(boundary_app(provider=provider)).post(
+        "/internal/v1/signer-proof", content=VALID_BODY,
+        headers={"Authorization": f"Bearer {MANAGER_TOKEN}", "Content-Type": "application/json"},
+    )
+
+    assert_private_error(response, 503, "DEPENDENCY_UNAVAILABLE")
+    assert code.value not in response.text
+    assert "signature" not in response.json()
+
+
+def test_unexpected_provider_exception_is_redacted(caplog: pytest.LogCaptureFixture) -> None:
+    secret_detail = "synthetic-provider-error-marker-51c7"
+
+    class UnexpectedProvider:
+        def acquire_active(self, *, worker_id: UUID):
+            raise RuntimeError(secret_detail)
+
+    response = LocalASGIClient(boundary_app(provider=UnexpectedProvider())).post(
+        "/internal/v1/signer-proof", content=VALID_BODY,
+        headers={"Authorization": f"Bearer {MANAGER_TOKEN}", "Content-Type": "application/json"},
+    )
+
+    assert_private_error(response, 503, "DEPENDENCY_UNAVAILABLE")
+    assert secret_detail not in response.text
+    assert "RuntimeError" not in response.text
+    assert secret_detail not in caplog.text
+    assert "RuntimeError" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "provider",
+    [
+        _TestOnlyProvider(worker_id=UUID("11111111-1111-4111-8111-111111111111")),
+        _TestOnlyProvider(return_invalid_signature=True),
+    ],
+    ids=["wrong-worker", "invalid-signature"],
+)
+def test_wrong_identity_or_signature_fails_closed_and_releases_lease(
+    provider: _TestOnlyProvider,
+) -> None:
+    response = LocalASGIClient(boundary_app(provider=provider)).post(
+        "/internal/v1/signer-proof", content=VALID_BODY,
+        headers={"Authorization": f"Bearer {MANAGER_TOKEN}", "Content-Type": "application/json"},
+    )
+
+    assert_private_error(response, 503, "DEPENDENCY_UNAVAILABLE")
+    assert "signature" not in response.json()
+    assert provider.active_leases == 0
+    assert provider.release_count == 1
+
+
+def test_concurrent_http_requests_preserve_identity_and_release_each_lease() -> None:
+    provider = _TestOnlyProvider()
+    app = boundary_app(provider=provider)
+
+    async def send_concurrently() -> list[httpx.Response]:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://simulator.test"
+        ) as client:
+            return await asyncio.gather(*[
+                client.post(
+                    "/internal/v1/signer-proof", content=VALID_BODY,
+                    headers={"Authorization": f"Bearer {MANAGER_TOKEN}", "Content-Type": "application/json"},
+                )
+                for _ in range(4)
+            ])
+
+    responses = asyncio.run(send_concurrently())
+
+    assert [response.status_code for response in responses] == [200] * 4
+    assert all(set(response.json()) == {"worker_id", "key_id", "signature"} for response in responses)
+    assert all(response.json()["worker_id"] == _VECTOR["worker_id"] for response in responses)
+    assert len(provider.signer.messages) == 4
+    assert provider.release_count == 4
+    assert provider.active_leases == 0
