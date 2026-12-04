@@ -120,7 +120,7 @@ SELECT pg_advisory_xact_lock(hashtext('gpm:worker-key-id'), hashtext(:key_id));
 | Key deletion or identity repair (no such path exists) | exclusive | exclusive | none | none | none | none | delete / update |
 | GA-6 rejection write (Gate B `T2`) | none | try shared | `FOR UPDATE` | `FOR UPDATE` | `T2`: attempt | `FOR UPDATE`, update | plain read |
 | `finalize_one` | none | none | `FOR UPDATE` | `FOR UPDATE` | allocation | `FOR UPDATE` | FK `KEY SHARE` on insert of the signed result |
-| Gate B `T1`, mark, closure, lift | none | none | row | row | attempt | as #139 | none |
+| Gate B `T1`, tightening, closure, acknowledgement, lift | none | none | row | row | attempt | as #139 | none |
 | Housekeeping, fallback, ingress | none | none | row | row | as today | as today | none |
 
 A future key deletion is its own transaction (key lock first, row second) and never part of a Job purge, which would take a key lock after domain locks.
@@ -160,7 +160,7 @@ A receipt rejected as `UNKNOWN_KEY` stays rejected if its key is registered late
 
 **Decided.** `ACCEPT-03` chooses the **writer contract (option A)** for the MVP: TV3 owns the provisioning and security policy, TV2 the native persistence evidence; no trigger or migration is added merely for this seam, and the guard-trigger alternative (B) is escalated only if A cannot prove safety. Every writer that changes a registry fact must really serialize, ordinary runtime identities must be refused natively, and offline owner or maintenance work needs an explicit policy. `DEC-P2C-D03-S10-01` adds a **dedicated provisioning identity**, separate from the runtime logins: TV3 leads the key lifecycle contract, TV2 implements role, grants, guard and native denial tests from it; real identities, credentials and production grants need their own authorization.
 
-**Policy proposed by TV3** (#140 comment 7370362764): registration under the exclusive Worker lock then the exclusive key lock; retirement under the exclusive Worker lock; deletion only of a retired key under both; `key_id`, `worker_id`, `public_key_raw` and `registered_at` immutable after insert, so a repair retires and registers a new key; admission only of 32 bytes that decode to a valid Ed25519 point.
+**Policy proposed by TV3** (#140 comment 7370362764): registration under the exclusive Worker lock then the exclusive key lock; retirement under the exclusive Worker lock; deletion only of a retired key under both; `key_id`, `worker_id`, `public_key_raw` and `registered_at` immutable after insert, so a repair retires and registers a new key; admission only of 32 bytes that decode to a valid Ed25519 point; and an explicit offline owner or maintenance procedure with no runtime path.
 
 **Durability: all four codes are on hold.**
 
@@ -173,20 +173,22 @@ A pending row that cannot be decided stays fail-closed and is escalated to TV1 w
 
 Rejected alternatives: `LOCK TABLE ... IN SHARE MODE` and `SELECT ... FOR SHARE` need privileges the Manager lacks; a placeholder row needs `INSERT`; `SERIALIZABLE` helps only if every writer uses it and the shared unit of work is `READ COMMITTED`; reading `pg_locks` for writers is check-then-act.
 
-## 7. Composition with Gate B (#139 v0.2)
+## 7. Composition with Gate B (#139: v0.2 as amended by the v0.3 delta)
+
+State and reason names are those of v0.3; `Q` numbers and "v0.2" section numbers refer to the base design. A `T2` closure is `state='CLOSED'` with `closed_as`. A rejection leaves the Job `RUNNING`, so after a positively known closure (`COMMITTED` or `NO_EFFECT`) the owner acknowledges it (`CLOSED` to `IDLE`) in a separate transaction before another `T1` can open (v0.3 section 3).
 
 - Steps 1 to 3 run before `T1`; `T1` records the assessment's code. `FRESH_VERIFIED`, `CODE_DIFFERS`, `BindingMismatchNoop` and assessment faults therefore open no intent (`Q14`).
 - `T2` takes the key try lock **before** Listing, Job and attempt. Gate B v0.3 amends v0.2 section 8 ("No advisory or Outbox lock") for `REJECT` only. When the try fails, the same `T2` continues in the lock order and commits only the `NO_EFFECT` closure (`KEY_BUSY`); `KEY_FACTS_CHANGED` closes the same way. An unknown outcome stays fenced.
 
 | `T2` answer | Proposed slot result |
 |---|---|
-| `Rejected` | `COMMITTED` |
-| `AlreadyDecidedNoop`, `AlreadyTerminalNoop` | `NO_EFFECT` (already listed in section 5.2 step 5) |
-| `KEY_BUSY`, `KEY_FACTS_CHANGED` | `NO_EFFECT` only on a positively committed closure with no business write. This is a live answer, not the lost `REJECT` of `Q9` |
-| `ASSESSED_*` and `KEY_FACTS_CONTRADICTORY` faults | `UNRESOLVED` `INVARIANT_BROKEN` |
-| `DependencyUnavailable` (registry outage, lock or statement timeout) | `UNRESOLVED` or `OPEN` per `Q6`: the row stays `PENDING` and the Job is fenced |
+| `Rejected` | `CLOSED`, `COMMITTED` |
+| `AlreadyDecidedNoop`, `AlreadyTerminalNoop` | `CLOSED`, `NO_EFFECT` (already listed in v0.2 section 5.2 step 5) |
+| `KEY_BUSY`, `KEY_FACTS_CHANGED` | `CLOSED`, `NO_EFFECT` only on a positively committed closure with no business write. This is a live answer, not the lost `REJECT` of `Q9` |
+| `ASSESSED_*` and `KEY_FACTS_CONTRADICTORY` faults | `UNRESOLVED`, `CONTRADICTION` |
+| `DependencyUnavailable` (registry outage, lock or statement timeout) | `CLOSED`, `ROLLED_BACK` only with positive rollback proof (`Q6`); otherwise `OPEN` or `UNRESOLVED`, `ROLLBACK_UNPROVEN`: the row stays `PENDING` and the Job is fenced |
 
-A lost `REJECT` whose fresh verdict differs stays `UNRESOLVED` (`Q9`), which supersedes `B-IF-07A` Option A for an intent.
+A lost `REJECT` whose fresh verdict differs is tightened to `UNRESOLVED`, `VERDICT_CHANGED` (`Q9`), which supersedes `B-IF-07A` Option A for an intent.
 
 ## 8. Earlier conflicts
 
