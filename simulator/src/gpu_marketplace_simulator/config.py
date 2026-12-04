@@ -1,10 +1,11 @@
 import base64
 import binascii
+import hmac
 import math
 import re
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -27,6 +28,21 @@ class Settings(BaseSettings):
     shutdown_drain_timeout_seconds: float | None = Field(default=None, ge=0)
     callback_url: str | None = None
     callback_token: SecretStr | None = Field(default=None, repr=False)
+
+    @model_validator(mode="after")
+    def require_distinct_direction_tokens(self) -> "Settings":
+        """Keep Manager dispatch and Backend callback credentials independent."""
+        dispatch_token = self.manager_dispatch_token
+        callback_token = self.callback_token
+        if (
+            dispatch_token is not None
+            and callback_token is not None
+            and hmac.compare_digest(
+                dispatch_token.get_secret_value(), callback_token.get_secret_value()
+            )
+        ):
+            raise ValueError("dispatch and callback tokens must be distinct")
+        return self
 
     @field_validator("manager_dispatch_token")
     @classmethod

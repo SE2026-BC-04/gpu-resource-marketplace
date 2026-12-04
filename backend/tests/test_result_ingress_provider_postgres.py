@@ -22,6 +22,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from gpu_marketplace.common.uow_cleanup import CleanupDisposition, UowCleanupReport
 from gpu_marketplace.repositories.result_ingress import PostgresResultIngress
 from gpu_marketplace.result_ingress.ports import (
     Collision,
@@ -703,6 +704,90 @@ def test_a_close_fault_after_a_real_commit_keeps_the_stored_answer(
     (row,) = _inbox(owner)
     assert outcome == Stored(row.id, row.received_at)
     assert held and _idle(api) == 0
+
+
+# -- authoritative cleanup reports on the native login ---------------------------------
+
+
+def _reported(provider: PostgresResultIngress, case: Case) -> tuple[Any, list[str], list[str]]:
+    """The outcome or port error, and what the write sink and the reconciliation sink received."""
+    write: list[UowCleanupReport] = []
+    reconcile: list[UowCleanupReport] = []
+    try:
+        answer: Any = provider.ingest_signed_result(
+            case.raw, case.ctx, case.listing, report=write.append, reconcile_report=lambda: reconcile.append
+        )
+    except CommitOutcomeUnknown as error:
+        answer = type(error)
+    return answer, [r.disposition for r in write], [r.disposition for r in reconcile]
+
+
+def test_a_clean_commit_and_a_clean_rollback_report_the_write_only(
+    owner: Engine, api: sessionmaker[Session]
+) -> None:
+    case = _seed(owner)
+
+    stored, write, reconcile = _reported(_provider(api), case)
+    assert isinstance(stored, Stored)
+    assert (write, reconcile) == ([CleanupDisposition.CLEAN], [])
+
+    assert _reported(_provider(api), case) == (ExactDuplicate(), [CleanupDisposition.CLEAN], [])
+    assert _idle(api) == 0
+
+
+def test_a_lost_acknowledgement_reports_the_write_and_the_reconciliation_separately(
+    owner: Engine, api: sessionmaker[Session]
+) -> None:
+    case = _seed(owner)
+
+    def lose_the_answer(_session: Session, commit: Callable[[], None]) -> None:
+        commit()
+        raise ConnectionError("injected: the COMMIT answer was lost")
+
+    outcome, write, reconcile = _reported(_provider(_with_commit(api, lose_the_answer)), case)
+
+    (row,) = _inbox(owner)
+    assert outcome == Stored(row.id, row.received_at)
+    assert len(write) == 1
+    assert reconcile == [CleanupDisposition.CLEAN]
+    assert _idle(api) == 0
+
+
+def test_a_backend_lost_during_commit_reports_a_discarded_write_and_a_clean_read(
+    owner: Engine, api: sessionmaker[Session]
+) -> None:
+    case = _seed(owner)
+    _on_commit(owner, "PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(5)")
+
+    outcome, write, reconcile = _reported(_provider(api), case)
+
+    assert outcome is CommitOutcomeUnknown
+    assert write == [CleanupDisposition.INVALIDATED]
+    assert reconcile == [CleanupDisposition.CLEAN]
+    assert _inbox(owner) == [] and _idle(api) == 0
+
+
+def test_a_close_fault_after_a_real_commit_is_not_reported_clean(
+    owner: Engine, api: sessionmaker[Session]
+) -> None:
+    case = _seed(owner)
+
+    def commit_then_break_close(session: Session, commit: Callable[[], None]) -> None:
+        commit()
+        real_close = session.close
+
+        def close() -> None:
+            real_close()
+            raise RuntimeError("injected close fault")
+
+        session.close = close  # type: ignore[method-assign]
+
+    outcome, write, reconcile = _reported(_provider(_with_commit(api, commit_then_break_close)), case)
+
+    (row,) = _inbox(owner)
+    assert outcome == Stored(row.id, row.received_at)
+    assert len(write) == 1 and write != [CleanupDisposition.CLEAN]
+    assert reconcile == []
 
 
 # -- through the (unmounted) callback handler ------------------------------------------

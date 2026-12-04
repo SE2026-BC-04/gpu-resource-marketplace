@@ -22,7 +22,17 @@ One unit of work, ``READ COMMITTED``:
 
 An outcome leaves only after the unit of work has committed or rolled back. An unknown
 COMMIT is decided by a new read-only unit of work from durable evidence; nothing is ever
-inserted again. Only the port's two exceptions cross the boundary, raised outside the
+inserted again.
+
+**Cleanup reporting** (``DEC-P2A-DB-OWNERSHIP-01``). Each of the two units of work has its own
+one-shot owner sink. ``report`` belongs to the write. ``reconcile_report`` issues the sink of the
+reconciliation read and is called only when that read is about to run, after the write report
+was published, so an owner never holds a capability that nothing will report to. The two are
+given together or not at all: a managed write must not be followed by an unmanaged read. If no
+second sink is issued, nothing is read and the COMMIT stays unknown. The unit of work alone
+builds and publishes both reports; they never change an outcome.
+
+Only the port's two exceptions cross the boundary, raised outside the
 handler so that no driver error, statement or envelope stays attached to them. Log records
 are fixed codes.
 """
@@ -39,6 +49,7 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
 from gpu_marketplace.repositories.unit_of_work import (
     API_IDENTITY,
     Abandon,
@@ -110,13 +121,27 @@ class PostgresResultIngress:
         )
 
     def ingest_signed_result(
-        self, raw: bytes, ctx: UntrustedContext, listing_hint: UUID
+        self,
+        raw: bytes,
+        ctx: UntrustedContext,
+        listing_hint: UUID,
+        *,
+        report: UowCleanupReportSink | None = None,
+        reconcile_report: Callable[[], UowCleanupReportSink] | None = None,
     ) -> IngestOutcome:
-        """Store one candidate receipt, or say why it was not stored."""
+        """Store one candidate receipt, or say why it was not stored.
+
+        ``report`` and ``reconcile_report`` are the optional cleanup reporting pair described
+        in the module docstring; a managed owner calls this method with both.
+        """
+        if (report is None) != (reconcile_report is None):
+            raise TypeError("report and reconcile_report are given together or not at all")
         failure: type[Exception] = DependencyUnavailable
         try:
             digest = hashlib.sha256(raw).digest()
-            result = self._unit.write(lambda tx: _admit(tx, raw, digest, ctx, listing_hint))
+            result = self._unit.write(
+                lambda tx: _admit(tx, raw, digest, ctx, listing_hint), report=report
+            )
             if isinstance(result, Abandoned):
                 return result.value
             if result.cleanup is not Cleanup.CLEAN:
@@ -125,7 +150,7 @@ class PostgresResultIngress:
             if isinstance(result, Committed):
                 return result.value
             if isinstance(result, CommitUnknown):
-                reconciled = self._reconcile(result.intended, digest, ctx)
+                reconciled = self._reconcile(result.intended, digest, ctx, reconcile_report)
                 if reconciled is not None:
                     return reconciled
                 failure = CommitOutcomeUnknown
@@ -140,12 +165,19 @@ class PostgresResultIngress:
         raise failure() from None
 
     def _reconcile(
-        self, intended: Stored, digest: bytes, ctx: UntrustedContext
+        self,
+        intended: Stored,
+        digest: bytes,
+        ctx: UntrustedContext,
+        issue: Callable[[], UowCleanupReportSink] | None,
     ) -> IngestOutcome | None:
         """Decide an unknown COMMIT from what is durable now. ``None``: still unknown."""
         try:
-            row = self._unit.read(lambda tx: _retained(tx, ctx.result_id))
-        except Exception:  # noqa: BLE001 - an unreadable database reconciles nothing
+            sink = None if issue is None else issue()
+            if issue is not None and sink is None:
+                return None
+            row = self._unit.read(lambda tx: _retained(tx, ctx.result_id), report=sink)
+        except Exception:  # noqa: BLE001 - no sink or an unreadable database reconciles nothing
             return None
         if row is None:
             return None
