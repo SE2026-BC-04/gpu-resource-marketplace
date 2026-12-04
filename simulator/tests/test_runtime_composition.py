@@ -1360,6 +1360,543 @@ def test_33_registration_waits_for_authoritative_callback_task_under_guard_conte
                 producer.result(timeout=2)
 
 
+def test_global_callback_cap_is_shared_by_original_and_retained_replay() -> None:
+    """A retained replay cannot start a second transport beside an original owner."""
+    active = 0
+    maximum_active = 0
+    counter_lock = Lock()
+    original_entered = Event()
+    release_original = asyncio.Event()
+    retained_replay_completed = Event()
+    replay_attempt = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    replay_job = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    replay_callback_count = 0
+
+    class CountedAckStream(httpx.AsyncByteStream):
+        def __init__(self, result_id: str, *, hold: bool = False, replay: bool = False) -> None:
+            self.result_id = result_id
+            self.hold = hold
+            self.replay = replay
+
+        async def __aiter__(self):
+            nonlocal active, maximum_active
+            with counter_lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+            if self.hold:
+                original_entered.set()
+            try:
+                if self.hold:
+                    await release_original.wait()
+                yield json.dumps(
+                    {"receipt_status": "STORED", "result_id": self.result_id}
+                ).encode()
+            finally:
+                with counter_lock:
+                    active -= 1
+                    if self.replay:
+                        retained_replay_completed.set()
+
+    def callback_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal replay_callback_count
+        payload = json.loads(request.content)["payload"]
+        held = payload["attempt_id"] == ATTEMPT_ID
+        replay = payload["attempt_id"] == replay_attempt
+        if replay:
+            with counter_lock:
+                replay_callback_count += 1
+                replay = replay_callback_count > 1
+        return httpx.Response(
+            202,
+            headers={"content-type": "application/json"},
+            stream=CountedAckStream(payload["result_id"], hold=held, replay=replay),
+            request=request,
+        )
+
+    with runtime_context(
+        callback_handler=callback_handler,
+        callback_policy=retry_policy(total_timeout_seconds=5, max_attempts=1),
+        threaded_client=True,
+        result_ids=(
+            "88888888-8888-4888-8888-888888888888",
+            "77777777-7777-4777-8777-777777777777",
+        ),
+        worker_count=1,
+        max_in_flight=1,
+    ) as (runtime, client, requests, signer):
+        try:
+            replay_body = valid_dispatch(replay_attempt) | {"job_id": replay_job}
+            assert post(client, replay_body).status_code == 202
+            assert client.wait_for_attempt(replay_attempt)
+            assert runtime.available_callback_capacity == 1
+
+            assert post(client).status_code == 202
+            assert original_entered.wait(2)
+            original_producer = runtime.execution_futures[ATTEMPT_ID]
+            assert runtime.available_callback_capacity == 0
+
+            denied_replay = post(client, replay_body)
+            assert denied_replay.status_code == 503
+            assert len(requests) == 2
+            assert runtime.registration_count == 2
+            assert len(signer.calls) == 2
+            assert runtime.available_callback_capacity == 0
+            with counter_lock:
+                assert maximum_active == 1
+
+            client.loop.call_soon_threadsafe(release_original.set)
+            original_producer.result(timeout=2)
+            assert client.wait_for_attempt(ATTEMPT_ID, timeout=2)
+            assert runtime.available_callback_capacity == 1
+
+            assert post(client, replay_body).status_code == 202
+            assert retained_replay_completed.wait(2)
+
+            async def await_replay_owner() -> None:
+                owner = runtime._retained_replays.get(
+                    "88888888-8888-4888-8888-888888888888"
+                )
+                if owner is not None:
+                    await asyncio.gather(owner.task, return_exceptions=True)
+
+            asyncio.run_coroutine_threadsafe(
+                await_replay_owner(), client.loop
+            ).result(timeout=2)
+            assert len(requests) == 3
+            assert runtime.registration_count == 2
+            assert len(signer.calls) == 2
+            assert runtime.available_callback_capacity == 1
+            with counter_lock:
+                assert maximum_active == 1
+        finally:
+            client.loop.call_soon_threadsafe(release_original.set)
+            for producer in tuple(runtime.execution_futures.values()):
+                producer.result(timeout=2)
+
+
+def test_replay_fails_closed_while_original_slot_is_reserved_before_delivery() -> None:
+    schedule_entered = Event()
+    release_schedule = Event()
+    replay_transport_started = Event()
+    callback_count = 0
+    callback_lock = Lock()
+
+    def hold_before_callback(_dispatch) -> None:
+        schedule_entered.set()
+        assert release_schedule.wait(3)
+
+    def callback_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal callback_count
+        with callback_lock:
+            callback_count += 1
+            if callback_count == 2:
+                replay_transport_started.set()
+        result_id = json.loads(request.content)["payload"]["result_id"]
+        return httpx.Response(
+            202,
+            json={
+                "receipt_status": "STORED" if callback_count == 1 else "DUPLICATE",
+                "result_id": result_id,
+            },
+            request=request,
+        )
+
+    with runtime_context(
+        callback_handler=callback_handler,
+        before_callback_schedule=hold_before_callback,
+        callback_policy=retry_policy(total_timeout_seconds=5, max_attempts=1),
+        threaded_client=True,
+        worker_count=1,
+        max_in_flight=1,
+    ) as (runtime, client, requests, signer):
+        try:
+            dispatch = valid_dispatch()
+            assert post(client, dispatch).status_code == 202
+            assert schedule_entered.wait(2)
+            cached = client.app.state.attempt_cache.snapshot(UUID(ATTEMPT_ID))
+            assert cached.state is AttemptState.FINISHED
+            assert cached.receipt is not None
+            assert runtime.available_callback_capacity == 0
+            assert requests == []
+
+            # FINISHED is visible before the original callback registers its
+            # loop task. The reservation blocks replay without opening transport.
+            assert post(client, dispatch).status_code == 503
+            assert requests == []
+            assert callback_count == 0
+            assert runtime.registration_count == 1
+            assert len(signer.calls) == 1
+            assert runtime.available_callback_capacity == 0
+        finally:
+            release_schedule.set()
+
+        assert client.wait_for_attempt(ATTEMPT_ID)
+        assert len(requests) == 1
+        assert runtime.available_callback_capacity == 1
+
+        assert post(client, dispatch).status_code == 202
+        assert replay_transport_started.wait(2)
+
+        async def await_replay_owner() -> None:
+            owner = runtime._retained_replays.get(RESULT_ID)
+            if owner is not None:
+                await asyncio.gather(owner.task, return_exceptions=True)
+
+        asyncio.run_coroutine_threadsafe(
+            await_replay_owner(), client.loop
+        ).result(timeout=2)
+        assert len(requests) == 2
+        assert callback_count == 2
+        assert runtime.registration_count == 1
+        assert len(signer.calls) == 1
+        assert runtime.available_callback_capacity == 1
+
+
+def test_retained_replay_coalesces_and_blocks_original_admission_at_global_cap() -> None:
+    active = 0
+    maximum_active = 0
+    callback_count = 0
+    counter_lock = Lock()
+    replay_entered = Event()
+    release_replay = asyncio.Event()
+    held_replay_finished = Event()
+    quick_replay_finished = Event()
+    attempt_b = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    job_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+    class AckStream(httpx.AsyncByteStream):
+        def __init__(
+            self,
+            result_id: str,
+            status: str,
+            *,
+            hold: bool = False,
+            completed: Event | None = None,
+        ) -> None:
+            self.result_id = result_id
+            self.status = status
+            self.hold = hold
+            self.completed = completed
+
+        async def __aiter__(self):
+            nonlocal active, maximum_active
+            with counter_lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+            try:
+                if self.hold:
+                    replay_entered.set()
+                    await release_replay.wait()
+                yield json.dumps(
+                    {"receipt_status": self.status, "result_id": self.result_id}
+                ).encode()
+            finally:
+                with counter_lock:
+                    active -= 1
+                if self.completed is not None:
+                    self.completed.set()
+
+    def callback_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal callback_count
+        with counter_lock:
+            callback_count += 1
+            current = callback_count
+        payload = json.loads(request.content)["payload"]
+        completed = held_replay_finished if current == 2 else (
+            quick_replay_finished if current == 3 else None
+        )
+        return httpx.Response(
+            202,
+            headers={"content-type": "application/json"},
+            stream=AckStream(payload["result_id"],
+                             "STORED" if current == 1 else "DUPLICATE",
+                             hold=current == 2, completed=completed),
+            request=request,
+        )
+
+    with runtime_context(
+        callback_handler=callback_handler,
+        callback_policy=retry_policy(total_timeout_seconds=5, max_attempts=1),
+        threaded_client=True,
+        result_ids=(RESULT_ID, "88888888-8888-4888-8888-888888888888"),
+        worker_count=1,
+        max_in_flight=1,
+    ) as (runtime, client, requests, signer):
+        try:
+            receipt_dispatch = valid_dispatch()  # original owner A
+            assert post(client, receipt_dispatch).status_code == 202
+            assert client.wait_for_attempt(ATTEMPT_ID)
+            assert runtime.available_callback_capacity == 1  # STORED was terminal
+
+            assert post(client, receipt_dispatch).status_code == 202  # replay A
+            assert replay_entered.wait(2)
+            assert runtime.available_callback_capacity == 0
+            assert len(requests) == 2
+
+            # An identical duplicate joins the retained replay owner: no new
+            # transport and no second global permit.
+            assert post(client, receipt_dispatch).status_code == 202
+            assert len(requests) == 2
+            assert runtime.available_callback_capacity == 0
+
+            # A new original B has producer capacity available, but must fail
+            # admission before execution/signing while replay A owns the cap.
+            response = post(
+                client,
+                valid_dispatch(attempt_b) | {"job_id": job_b},
+            )
+            assert response.status_code == 503
+            assert runtime.registration_count == 1
+            assert len(signer.calls) == 1
+            assert client.app.state.attempt_cache.snapshot(UUID(attempt_b)) is None
+            assert runtime.available_callback_capacity == 0
+            with counter_lock:
+                assert maximum_active == 1
+
+            client.loop.call_soon_threadsafe(release_replay.set)
+            assert held_replay_finished.wait(2)
+
+            async def await_retained_owner() -> None:
+                owner = runtime._retained_replays.get(RESULT_ID)
+                if owner is not None:
+                    await asyncio.gather(owner.task, return_exceptions=True)
+
+            asyncio.run_coroutine_threadsafe(
+                await_retained_owner(), client.loop
+            ).result(timeout=2)
+            assert runtime.available_callback_capacity == 1
+
+            # A later retained duplicate reaches the callback and a DUPLICATE
+            # ACK releases the same slot exactly once.
+            assert post(client, receipt_dispatch).status_code == 202
+            assert quick_replay_finished.wait(2)
+            asyncio.run_coroutine_threadsafe(
+                await_retained_owner(), client.loop
+            ).result(timeout=2)
+            assert len(requests) == 3
+            assert runtime.registration_count == 1
+            assert len(signer.calls) == 1
+            assert runtime.available_callback_capacity == 1
+            with counter_lock:
+                assert maximum_active == 1
+
+            # The rejected B admission did not leak either callback or producer
+            # capacity; once replay A is terminal, B can be admitted normally.
+            assert post(
+                client,
+                valid_dispatch(attempt_b) | {"job_id": job_b},
+            ).status_code == 202
+            assert client.wait_for_attempt(attempt_b)
+            assert runtime.registration_count == 2
+            assert len(signer.calls) == 2
+            assert runtime.available_callback_capacity == 1
+        finally:
+            client.loop.call_soon_threadsafe(release_replay.set)
+            for producer in tuple(runtime.execution_futures.values()):
+                producer.result(timeout=2)
+
+
+def test_retained_transport_timeout_releases_global_capacity_after_owner_ends() -> None:
+    callback_count = 0
+    callback_lock = Lock()
+    timeout_seen = Event()
+    successful_replay_finished = Event()
+
+    def callback_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal callback_count
+        with callback_lock:
+            callback_count += 1
+            current = callback_count
+        payload = json.loads(request.content)
+        result_id = payload["payload"]["result_id"]
+        if current == 2:
+            timeout_seen.set()
+            raise httpx.ReadTimeout("synthetic transport timeout", request=request)
+        response = httpx.Response(
+            202,
+            headers={"content-type": "application/json"},
+            json={"receipt_status": "DUPLICATE" if current > 1 else "STORED",
+                  "result_id": result_id},
+            request=request,
+        )
+        if current == 3:
+            successful_replay_finished.set()
+        return response
+
+    with runtime_context(
+        callback_handler=callback_handler,
+        callback_policy=retry_policy(total_timeout_seconds=5, max_attempts=1),
+        threaded_client=True,
+        worker_count=1,
+        max_in_flight=1,
+    ) as (runtime, client, requests, signer):
+        dispatch = valid_dispatch()
+        assert post(client, dispatch).status_code == 202
+        assert client.wait_for_attempt(ATTEMPT_ID)
+        assert runtime.available_callback_capacity == 1
+
+        assert post(client, dispatch).status_code == 202
+        assert timeout_seen.wait(2)
+
+        async def await_replay_terminal() -> None:
+            owner = runtime._retained_replays.get(RESULT_ID)
+            if owner is not None:
+                try:
+                    await owner.task
+                except Exception:
+                    pass
+
+        asyncio.run_coroutine_threadsafe(
+            await_replay_terminal(), client.loop
+        ).result(timeout=2)
+        assert runtime.available_callback_capacity == 1
+
+        # Successful DUPLICATE replay after the failed owner proves the permit
+        # was returned and was not stranded by a transport error.
+        assert post(client, dispatch).status_code == 202
+        assert successful_replay_finished.wait(2)
+        asyncio.run_coroutine_threadsafe(
+            await_replay_terminal(), client.loop
+        ).result(timeout=2)
+        assert len(requests) == 3
+        assert runtime.registration_count == 1
+        assert len(signer.calls) == 1
+        assert runtime.available_callback_capacity == 1
+
+
+def test_shutdown_cancels_retained_delivery_and_releases_one_global_permit() -> None:
+    replay_entered = Event()
+    cancellation_seen = Event()
+    never_release = asyncio.Event()
+    replay_count = 0
+    replay_lock = Lock()
+
+    class CancellationAwareStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            replay_entered.set()
+            try:
+                await never_release.wait()
+            except asyncio.CancelledError:
+                cancellation_seen.set()
+                raise
+            yield b'{"receipt_status":"DUPLICATE","result_id":"' + RESULT_ID.encode() + b'"}'
+
+    def callback_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal replay_count
+        with replay_lock:
+            replay_count += 1
+            current = replay_count
+        if current == 2:
+            return httpx.Response(
+                202,
+                headers={"content-type": "application/json"},
+                stream=CancellationAwareStream(),
+                request=request,
+            )
+        result_id = json.loads(request.content)["payload"]["result_id"]
+        return httpx.Response(
+            202,
+            json={"receipt_status": "STORED", "result_id": result_id},
+            request=request,
+        )
+
+    with runtime_context(
+        callback_handler=callback_handler,
+        callback_policy=retry_policy(total_timeout_seconds=5, max_attempts=1),
+        threaded_client=True,
+        worker_count=1,
+        max_in_flight=1,
+    ) as (runtime, client, _, _):
+        dispatch = valid_dispatch()
+        assert post(client, dispatch).status_code == 202
+        assert client.wait_for_attempt(ATTEMPT_ID)
+        assert post(client, dispatch).status_code == 202
+        assert replay_entered.wait(2)
+        assert runtime.available_callback_capacity == 0
+
+        client.begin_shutdown()
+        client.wait_shutdown()
+        assert cancellation_seen.is_set()
+        assert runtime.shutdown_cleanup_complete is True
+        assert runtime.shutdown_drained is True
+        assert runtime.available_callback_capacity == 1
+
+        # Repeated shutdown is idempotent and cannot release a bounded permit twice.
+        asyncio.run_coroutine_threadsafe(runtime.shutdown(), client.loop).result(timeout=2)
+        assert runtime.available_callback_capacity == 1
+
+
+def test_shutdown_timeout_retains_retained_callback_permit_until_transport_ends() -> None:
+    replay_entered = Event()
+    cancellation_seen = Event()
+    release_transport = asyncio.Event()
+    callback_count = 0
+    callback_lock = Lock()
+
+    def callback_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal callback_count
+        with callback_lock:
+            callback_count += 1
+            current = callback_count
+        if current == 2:
+            return httpx.Response(
+                202,
+                headers={"content-type": "application/json"},
+                stream=HeldCallbackStream(
+                    replay_entered,
+                    release_transport,
+                    cancellation_seen=cancellation_seen,
+                    resist_cancellation=True,
+                ),
+                request=request,
+            )
+        result_id = json.loads(request.content)["payload"]["result_id"]
+        return httpx.Response(
+            202,
+            json={"receipt_status": "STORED", "result_id": result_id},
+            request=request,
+        )
+
+    with runtime_context(
+        callback_handler=callback_handler,
+        callback_policy=retry_policy(total_timeout_seconds=5, max_attempts=1),
+        threaded_client=True,
+        worker_count=1,
+        max_in_flight=1,
+        shutdown_timeout_seconds=0.05,
+    ) as (runtime, client, _, _):
+        dispatch = valid_dispatch()
+        assert post(client, dispatch).status_code == 202
+        assert client.wait_for_attempt(ATTEMPT_ID)
+        assert post(client, dispatch).status_code == 202
+        assert replay_entered.wait(2)
+        assert runtime.available_callback_capacity == 0
+
+        client.begin_shutdown()
+        client.wait_shutdown()
+        assert cancellation_seen.is_set()
+        assert runtime.shutdown_drained is False
+        assert runtime.shutdown_cleanup_complete is False
+        assert runtime.available_callback_capacity == 0
+
+        # The shutdown result remains truthful, but the permit returns only
+        # after the cancellation-resistant transport actually terminates.
+        client.loop.call_soon_threadsafe(release_transport.set)
+
+        async def await_callback_close() -> None:
+            assert runtime._callback_close_task is not None
+            await asyncio.wait_for(
+                asyncio.shield(runtime._callback_close_task), timeout=2
+            )
+
+        asyncio.run_coroutine_threadsafe(
+            await_callback_close(), client.loop
+        ).result(timeout=3)
+        assert runtime.shutdown_drained is False
+        assert runtime.shutdown_cleanup_complete is True
+        assert runtime.available_callback_capacity == 1
+
+
 def test_27_shutdown_cancels_queued_future_but_retains_running_capacity() -> None:
     running_started, release_running = Event(), Event()
     second_attempt_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"

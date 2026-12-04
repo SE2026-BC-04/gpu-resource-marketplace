@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
 import math
-from threading import BoundedSemaphore, Event, RLock, current_thread
+from threading import BoundedSemaphore, Event, Lock, RLock, current_thread
 import time
 from typing import Callable, Protocol
 from uuid import UUID, uuid4
@@ -62,6 +62,7 @@ class _ExecutionRegistration:
     wake_worker: Event = field(default_factory=Event)
     execution_allowed: Event = field(default_factory=Event)
     callback_wait_wake: Event = field(default_factory=Event)
+    callback_capacity_permit: _CallbackCapacityPermit | None = None
     accepted: bool = False
     capacity_released: bool = False
 
@@ -70,10 +71,36 @@ class _ExecutionRegistration:
 class _CallbackTaskOwner:
     """Cross-thread producer owner linked to a loop-owned callback handle."""
 
+    receipt: FrozenCallbackReceipt
+    hard_deadline_at: datetime
     completion: Future[CallbackAccepted | Exception] = field(default_factory=Future)
     cancel_requested: Event = field(default_factory=Event)
     handle: CallbackDeliveryHandle | None = None
     hard_deadline_monotonic: float = 0.0
+
+
+@dataclass(slots=True)
+class _RetainedReplayOwner:
+    raw_envelope: bytes
+    deadline: datetime
+    task: asyncio.Task[CallbackAccepted]
+    capacity_permit: _CallbackCapacityPermit | None
+
+
+@dataclass(slots=True)
+class _CallbackCapacityPermit:
+    """One cross-thread-safe, exactly-once release of shared callback capacity."""
+
+    semaphore: BoundedSemaphore
+    _lock: Lock = field(default_factory=Lock)
+    _released: bool = False
+
+    def release(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+        self.semaphore.release()
 
 
 def _canonical_service_token(value: str) -> bool:
@@ -166,7 +193,6 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
         self._admission_workers = admission_workers
         self._admission_max_outstanding = admission_max_outstanding
         self._worker_count = worker_count
-        self._max_in_flight = max_in_flight
         self._shutdown_timeout = float(shutdown_timeout_seconds)
         self._callback_policy = callback_policy
         self._callback_client = SimulatorCallbackClient(
@@ -182,6 +208,7 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
             max_workers=worker_count, thread_name_prefix="stage-a-producer"
         )
         self._capacity = BoundedSemaphore(max_in_flight)
+        self._callback_capacity = BoundedSemaphore(max_in_flight)
         self._guard = RLock()
         # Every submitted Future owns one capacity permit until its done
         # callback observes actual termination. This set is bounded by
@@ -195,10 +222,10 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
         self._registration_count = 0
         self._callback_results: dict[str, CallbackAccepted | Exception] = {}
         self._callback_waiters: set[Event] = set()
-        # Bounded by producer permits. Values are observed/cancelled only on
-        # the callback client's owning event loop.
+        # Original owners hold callback permits reserved before producer work.
+        # Values are observed/cancelled only on the callback client's loop.
         self._callback_owners: set[_CallbackTaskOwner] = set()
-        self._retained_replays: dict[str, tuple[bytes, datetime, asyncio.Task]] = {}
+        self._retained_replays: dict[str, _RetainedReplayOwner] = {}
         self._closed = False
         self._shutdown_drained: bool | None = None
         self._shutdown_cleanup_complete: bool | None = None
@@ -266,7 +293,9 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
                 cleanup_ok = False
             else:
                 cleanup_ok = True
-        replay_tasks = {entry[2] for entry in self._retained_replays.values() if not entry[2].done()}
+        replay_tasks = {
+            entry.task for entry in self._retained_replays.values() if not entry.task.done()
+        }
         if replay_tasks:
             remaining = max(0.0, (deadline or time.monotonic()) - time.monotonic())
             _, replay_pending = await asyncio.wait(replay_tasks, timeout=remaining)
@@ -416,6 +445,10 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
             # producer is either in the shutdown snapshot or is rejected.
             if self._closed or not self._capacity.acquire(blocking=False):
                 return False
+            if not self._callback_capacity.acquire(blocking=False):
+                self._capacity.release()
+                return False
+            callback_capacity_permit = _CallbackCapacityPermit(self._callback_capacity)
             try:
                 future = self._executor.submit(
                     self._execute, dispatch, _admission, lifecycle,
@@ -423,6 +456,7 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
                     receipt_retained,
                 )
             except BaseException as error:
+                callback_capacity_permit.release()
                 self._capacity.release()
                 if isinstance(error, RuntimeError):
                     return False
@@ -435,6 +469,7 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
                 wake_worker=wake_worker,
                 execution_allowed=execution_allowed,
                 callback_wait_wake=callback_wait_wake,
+                callback_capacity_permit=callback_capacity_permit,
             )
             self._active_futures.add(future)
             self._active_registrations[future] = registration
@@ -559,6 +594,8 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
             dispatch.hard_deadline_at.replace("Z", "+00:00")
         )
         owner = _CallbackTaskOwner(
+            receipt=receipt,
+            hard_deadline_at=hard_deadline_at,
             hard_deadline_monotonic=time.monotonic() + max(
                 0.0,
                 (hard_deadline_at - self._clock().astimezone(timezone.utc)).total_seconds(),
@@ -728,6 +765,11 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
             logger.error("stage_a_producer_succeeded_without_retained_receipt")
             # Option A remains fail-closed: retain the bounded capacity permit
             # and producer identity. Do not evict, retry, or fabricate a receipt.
+            # No callback owner exists in this branch, so return only its
+            # callback reservation while retaining producer admission capacity.
+            permit = registration.callback_capacity_permit
+            if permit is not None:
+                permit.release()
             with self._guard:
                 registration.done.set()
             return
@@ -740,6 +782,9 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
                 self._capacity.release()
             if self._futures.get(registration.attempt_id) is future:
                 self._futures.pop(registration.attempt_id, None)
+        permit = registration.callback_capacity_permit
+        if permit is not None:
+            permit.release()
         if registration.accepted and (cancelled or failure is not None):
             try:
                 registration.lifecycle.fail_after_start()
@@ -795,20 +840,59 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
             return False
         key = str(receipt.result_id)
         current = self._retained_replays.get(key)
-        if current is not None and current[2].done():
+        if current is not None and current.task.done():
             self._retained_replays.pop(key, None)
             current = None
         if current is not None:
-            return current[0] == receipt.raw_envelope and current[1] == deadline
-        if len(self._retained_replays) >= self._max_in_flight:
-            return False
+            return current.raw_envelope == receipt.raw_envelope and current.deadline == deadline
+
+        # A replay may join an original callback only after its loop-owned
+        # delivery task exists. A pre-delivery reservation still blocks this
+        # replay, but is not borrowed: its producer Future remains the permit
+        # owner until the original callback task reaches terminal evidence.
+        owns_capacity = True
+        with self._guard:
+            original_owners = tuple(
+                owner for owner in self._callback_owners
+                if owner.receipt.result_id == key
+            )
+        for owner in original_owners:
+            if (
+                owner.receipt.raw_envelope != receipt.raw_envelope
+                or owner.hard_deadline_at != deadline
+            ):
+                return False
+            if owner.handle is not None and not owner.handle.done():
+                owns_capacity = False
+                break
+
+        delivery = self._callback_client._in_flight.get(key)
+        if delivery is not None and not delivery.task.done():
+            if delivery.raw_envelope != receipt.raw_envelope or delivery.deadline != deadline:
+                return False
+            owns_capacity = False
+
         frozen = FrozenCallbackReceipt(result_id=key, raw_envelope=receipt.raw_envelope)
-        task = loop.create_task(self._callback_client.deliver_retained_replay(frozen, hard_deadline_at=deadline))
-        self._retained_replays[key] = (receipt.raw_envelope, deadline, task)
+        permit: _CallbackCapacityPermit | None = None
+        if owns_capacity:
+            if not self._callback_capacity.acquire(blocking=False):
+                return False
+            permit = _CallbackCapacityPermit(self._callback_capacity)
+
+        try:
+            task = loop.create_task(
+                self._deliver_retained_replay_owned(frozen, deadline, permit)
+            )
+        except BaseException:
+            if permit is not None:
+                permit.release()
+            raise
+        owner = _RetainedReplayOwner(receipt.raw_envelope, deadline, task, permit)
+        self._retained_replays[key] = owner
 
         def finished(done: asyncio.Task) -> None:
-            current = self._retained_replays.get(key)
-            if current is not None and current[2] is done:
+            current_owner = self._retained_replays.get(key)
+            if current_owner is not None and current_owner.task is done:
                 self._retained_replays.pop(key, None)
             try:
                 done.result()
@@ -819,6 +903,26 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
 
         task.add_done_callback(finished)
         return True
+
+    async def _deliver_retained_replay_owned(
+        self,
+        receipt: FrozenCallbackReceipt,
+        deadline: datetime,
+        permit: _CallbackCapacityPermit | None,
+    ) -> CallbackAccepted:
+        """Observe actual callback-task termination before releasing its slot."""
+        permit_observed = False
+        try:
+            handle = await self._callback_client._register_delivery(
+                receipt, hard_deadline_at=deadline, replay_completed=True
+            )
+            if permit is not None:
+                handle.observe(lambda _outcome, current=permit: current.release())
+                permit_observed = True
+            return await self._callback_client._await_delivery(handle)
+        finally:
+            if permit is not None and not permit_observed:
+                permit.release()
 
     @property
     def callback_results(self) -> dict[str, CallbackAccepted | Exception]:
@@ -882,3 +986,9 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
     def available_execution_capacity(self) -> int:
         # Test-only diagnostic for deterministic lifecycle assertions.
         return self._capacity._value
+
+    @property
+    def available_callback_capacity(self) -> int:
+        # Includes original callback reservations before signing begins and
+        # retained replay owners until the real transport task is terminal.
+        return self._callback_capacity._value
