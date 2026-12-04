@@ -1,20 +1,32 @@
 """Fail-closed Simulator-local HTTP boundary for G1 signer-proof.
 
-This router is intentionally not mounted by ``create_app`` until the active
-Worker-to-signer provider contract and its runtime budgets are available.
+The router accepts an explicitly injected active-signer provider. It is
+intentionally not mounted by ``create_app``; production wiring and runtime
+budgets remain separate gates.
 """
 from __future__ import annotations
 
+import base64
 import logging
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import SecretStr
 
+from gpu_marketplace_simulator.admission_executor import BoundedAdmissionExecutor
+from gpu_marketplace_simulator.active_signer import (
+    ActiveSignerProof,
+    ActiveSignerProvider,
+    ActiveSignerUnavailable,
+    WorkerKeyBundleNotFound,
+    sign_active_signer_proof,
+)
+from gpu_marketplace_simulator.dispatch import AttemptAdmissionUnavailable
 from gpu_marketplace_simulator.internal_auth import manager_bearer_token_matches
 from gpu_marketplace_simulator.signer_proof import (
     SignerProofRequestError,
+    SignerProofResponse,
     parse_signer_proof_request,
 )
 
@@ -72,6 +84,15 @@ async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
     return bytes(body)
 
 
+def _issue_proof(
+    provider: ActiveSignerProvider, worker_id: UUID, nonce_raw: bytes
+) -> ActiveSignerProof:
+    """Acquire, sign, and verify while holding the provider lease off-loop."""
+    return sign_active_signer_proof(
+        provider, worker_id=worker_id, nonce_raw=nonce_raw
+    )
+
+
 def _has_json_content_type(request: Request) -> bool:
     content_type = request.headers.get("content-type", "")
     media_type, *parameters = content_type.split(";")
@@ -84,7 +105,11 @@ def _has_json_content_type(request: Request) -> bool:
 
 
 def create_signer_proof_router(
-    *, manager_token: SecretStr | None, max_request_body_bytes: int | None,
+    *,
+    manager_token: SecretStr | None,
+    max_request_body_bytes: int | None,
+    provider: ActiveSignerProvider | None = None,
+    signer_proof_executor: BoundedAdmissionExecutor | None = None,
 ) -> APIRouter:
     if max_request_body_bytes is not None and (
         type(max_request_body_bytes) is not int or max_request_body_bytes <= 0
@@ -121,7 +146,7 @@ def create_signer_proof_router(
 
         try:
             raw_body = await _read_bounded_body(request, max_request_body_bytes)
-            parse_signer_proof_request(raw_body)
+            parsed_request = parse_signer_proof_request(raw_body)
         except _BodyTooLarge:
             # G1's exact-body validation is the only approved body rejection for
             # this internal route; no endpoint-specific numeric limit is chosen here.
@@ -133,11 +158,56 @@ def create_signer_proof_router(
                 request_id, 422, "VALIDATION_ERROR", "Invalid signer-proof request.",
             )
 
-        # A valid request must remain fail-closed until TV3's active Worker/key
-        # bundle resolver is available. Do not sign with a fixed or test identity.
-        logger.info("signer_proof_provider_unavailable", extra={"request_id": request_id})
-        return _error(
-            request_id, 503, "DEPENDENCY_UNAVAILABLE", "Service temporarily unavailable.",
+        if provider is None or signer_proof_executor is None:
+            logger.info("signer_proof_execution_unavailable", extra={"request_id": request_id})
+            return _error(
+                request_id, 503, "DEPENDENCY_UNAVAILABLE", "Service temporarily unavailable.",
+            )
+
+        try:
+            proof = await signer_proof_executor.run(
+                _issue_proof,
+                provider,
+                UUID(parsed_request.worker_id),
+                parsed_request.nonce_raw,
+            )
+            response = SignerProofResponse(
+                worker_id=str(proof.worker_id),
+                key_id=str(proof.key_id),
+                signature=base64.urlsafe_b64encode(proof.signature_raw)
+                .rstrip(b"=")
+                .decode("ascii"),
+            )
+        except WorkerKeyBundleNotFound:
+            logger.info("signer_proof_worker_bundle_not_found", extra={"request_id": request_id})
+            return _error(
+                request_id,
+                404,
+                "WORKER_KEY_BUNDLE_NOT_FOUND",
+                "Worker key bundle not found.",
+            )
+        except ActiveSignerUnavailable:
+            logger.info("signer_proof_issuance_unavailable", extra={"request_id": request_id})
+            return _error(
+                request_id, 503, "DEPENDENCY_UNAVAILABLE", "Service temporarily unavailable.",
+            )
+        except AttemptAdmissionUnavailable:
+            logger.info("signer_proof_executor_unavailable", extra={"request_id": request_id})
+            return _error(
+                request_id, 503, "DEPENDENCY_UNAVAILABLE", "Service temporarily unavailable.",
+            )
+        except Exception:
+            # Provider and signer exceptions may contain key paths or credentials.
+            # Log only a fixed event and request ID; never log exception text/traceback.
+            logger.info("signer_proof_issuance_failed", extra={"request_id": request_id})
+            return _error(
+                request_id, 503, "DEPENDENCY_UNAVAILABLE", "Service temporarily unavailable.",
+            )
+
+        return JSONResponse(
+            status_code=200,
+            headers={"X-Request-ID": request_id, "Cache-Control": "no-store"},
+            content=response.model_dump(mode="json"),
         )
 
     return router

@@ -110,6 +110,10 @@ class ExecutionOutbox(Base):
         CheckConstraint("(lease_owner IS NULL) = (lease_until IS NULL)", name="ck_execution_outbox_lease_pair"),
         CheckConstraint("(state = 'CLAIMED') = (lease_owner IS NOT NULL)", name="ck_execution_outbox_state_lease"),
         CheckConstraint("(state = 'ACKED') = (acked_at IS NOT NULL)", name="ck_execution_outbox_acked_at"),
+        CheckConstraint("repair_version >= 0", name="ck_execution_outbox_repair_version_nonneg"),
+        CheckConstraint("repair_count >= 0", name="ck_execution_outbox_repair_count_nonneg"),
+        CheckConstraint("(repair_owner IS NULL) = (repair_lease_until IS NULL)", name="ck_execution_outbox_repair_lease_pair"),
+        CheckConstraint("repair_owner IS NULL OR state = 'ACKED'", name="ck_execution_outbox_repair_state_lease"),
         Index(
             "ix_execution_outbox_due",
             "next_retry_at",
@@ -134,3 +138,8 @@ class ExecutionOutbox(Base):
     acked_at: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, server_default=NOW)
     updated_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, server_default=NOW)
+    repair_owner: Mapped[str | None] = mapped_column(String(128))
+    repair_lease_until: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ)
+    repair_version: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    repair_count: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    repair_next_at: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ)
