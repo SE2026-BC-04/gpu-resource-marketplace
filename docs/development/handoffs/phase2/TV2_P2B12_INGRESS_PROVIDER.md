@@ -25,6 +25,15 @@ No change to the unit of work, port, router, migrations, grants, schema, workflo
 
 `PostgresResultIngress(sessions, *, lock_timeout_ms, statement_timeout_ms)` implements `ResultIngressPort`. `sessions` must create fresh Sessions that log in as `gpm_api_app`; the identity is fixed to `API_IDENTITY` inside the adapter. The call is synchronous. Both timeouts are required (`PENDING_PARAMS`); the adapter holds no default and never retries.
 
+**Cleanup reporting** (`DEC-P2A-DB-OWNERSHIP-01`; follow-up on `main` `c64e8bf` under `DEC-P2B` closeout, #140 comment 7379590169; finding on #130, review comment 4782503682). `ingest_signed_result(raw, ctx, listing_hint, *, report=None, reconcile_report=None)`:
+
+| Argument | Meaning |
+|---|---|
+| `report` | one-shot sink of the write unit of work; published once, before the answer or port error leaves |
+| `reconcile_report` | zero-argument issuer of the sink for the reconciliation read; called only after an unknown COMMIT, after the write report was published |
+
+Both are given together or neither is: one alone raises `TypeError` before any database work, so a managed write is never followed by an unmanaged read. An issuer that raises or returns `None` means no read happens and the answer stays `CommitOutcomeUnknown`. Reports never change an outcome and the adapter builds none itself. `ResultIngressPort` is unchanged: the extra arguments are optional on the provider, and a managed composition passes them from the owner that holds the admission.
+
 ## 4. Behaviour
 
 One `READ COMMITTED` unit of work: unlocked `job_id -> listing_id` locator, lock Listing, lock Job, read the attempt, probe the retained `result_id`, then insert a new candidate with a targetless `ON CONFLICT DO NOTHING RETURNING id, received_at`. Under TV1's accepted D-02 decision (#113 comment 7367742382; provider handoff 7347114987), a suppressed insert is followed by a fresh conflict probe in this same UoW and then rollback; no second UoW or retry is used for that path.
@@ -62,7 +71,7 @@ Nothing is inserted a second time in any path. Port errors are raised outside th
 
 - Duplicate detection is SHA-256 plus trusted binding (D-01 option C), not literal byte comparison.
 - The reconciling read can run while PostgreSQL is still finishing the lost COMMIT. It then finds nothing and the answer is `CommitOutcomeUnknown` (503); the sender's retry resolves it.
-- `Stored` with unclean cleanup is durable but is not evidence that the pool slot returned. The adapter does not take the cleanup report sink of `DEC-P2A-DB-OWNERSHIP-01` (#123, not landed). If the API composition needs it, it is a small follow-up after #123.
+- `Stored` with unclean cleanup is durable but is not evidence that the pool slot returned; the owner learns that only from the report (section 3). The unmounted callback handler calls the port with three arguments, so a runtime composition needs an owner that supplies the pair (TV1).
 - The `P2B-DRT-05` replay "after finalization" uses an owner-written terminal Job state; `TX-FINALIZE` does not exist yet.
 - Equality at the deadline is proved on the predicate and through a scripted Session. PostgreSQL cannot be given `received_at` by the API role, so the native cases cross the deadline while waiting on the Job lock and sweep deadlines a few milliseconds ahead (T-D2).
 
@@ -86,6 +95,18 @@ The 16 CD names fall in the two files known to fail on this Windows host; the tw
 The `winner-rolls-back` race and the lost-backend case were first written with a wrong expectation about timing and statement order; the tests were corrected after the first GREEN run, the provider was not changed.
 
 Coverage against the test matrix: `P2B-DRT-02` (ingress statements under the native login), `03`, `04`, `05` (see residual), `17`. `P2B-MIG-06` already exists in the R2 base.
+
+### Cleanup reporting follow-up (base `main` `c64e8bf`)
+
+Local Windows host, disposable PostgreSQL 16.15 (`postgres:16.15-bookworm`, `127.0.0.1:55432`, cluster time zone `Asia/Bangkok`), same guards.
+
+| Check | Result |
+|---|---|
+| Both ingress files before any change | `PASS` 67 |
+| RED: new report cases against the unchanged adapter | `FAIL` as expected: 14 failed, then the 2 pairing cases after their message assertion was tightened |
+| GREEN: both ingress files, callback contract and handler tests, `test_unit_of_work*.py` | `PASS` 483 |
+| `returns None` issuer case with its guard removed | `FAIL` as expected |
+| Full `pytest backend/tests tests` | `FAIL`: 4812 passed, 13 xfailed, 18 failed (13 `test_cd_delivery.py`, 3 `test_cd_final_remediation.py` on this Windows host; 2 browser E2E without `frontend/node_modules`) |
 
 ## 8. NOT_RUN / BLOCKED
 
