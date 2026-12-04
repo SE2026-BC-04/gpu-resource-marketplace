@@ -56,3 +56,23 @@ def test_malformed_or_duplicate_hints_fail_closed(job_ids: tuple[object, ...], c
 def test_cursor_may_be_missing_from_current_candidate_set() -> None:
     batch = RepairDiscoveryBatch((_id(9), _id(1), _id(3)), starting_cursor=_id(7))
     assert batch.cursor_after(3) == _id(3)
+
+
+def test_consumer_accepts_only_the_requested_bounded_batch() -> None:
+    batch = RepairDiscoveryBatch((_id(8), _id(1)), starting_cursor=_id(7))
+    assert batch.validate_for_request(cursor=_id(7), max_jobs=2) is batch
+    assert RepairDiscoveryBatch((), starting_cursor=None).validate_for_request(
+        cursor=None, max_jobs=1
+    ).cursor_after(0) is None
+
+
+@pytest.mark.parametrize(
+    "requested_cursor,max_jobs",
+    [(_id(6), 2), (None, 2), (_id(7), 1), (_id(7), 0), (_id(7), True)],
+)
+def test_consumer_rejects_mismatched_cursor_or_overfull_batch_before_processing(
+    requested_cursor: UUID | None, max_jobs: int
+) -> None:
+    batch = RepairDiscoveryBatch((_id(8), _id(1)), starting_cursor=_id(7))
+    with pytest.raises(ValueError):
+        batch.validate_for_request(cursor=requested_cursor, max_jobs=max_jobs)

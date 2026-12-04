@@ -5,6 +5,8 @@ These hints never authorize an HTTP resend; the D-19 claim must recheck the
 authoritative Job/Attempt/Outbox state under Listing -> Job -> Outbox locks.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID
@@ -48,6 +50,20 @@ class RepairDiscoveryBatch:
             return self.starting_cursor
         return self.job_ids[inspected_count - 1]
 
+    def validate_for_request(
+        self, *, cursor: UUID | None, max_jobs: int
+    ) -> RepairDiscoveryBatch:
+        """Fail closed before processing a batch that violates the caller's bound."""
+        if cursor is not None and type(cursor) is not UUID:
+            raise ValueError("cursor must be a UUID or None")
+        if type(max_jobs) is not int or max_jobs < 1:
+            raise ValueError("max_jobs must be a positive integer")
+        if self.starting_cursor != cursor:
+            raise ValueError("batch cursor does not match the requested cursor")
+        if len(self.job_ids) > max_jobs:
+            raise ValueError("batch exceeds max_jobs")
+        return self
+
 
 class RepairDiscovery(Protocol):
     def discover_due_repairs(
@@ -63,8 +79,11 @@ class RepairDiscovery(Protocol):
         predicates approved in DEC-P2-D19-CLOSEOUT-01. A PAUSED Listing does
         not exclude a RUNNING Job. The claim rechecks every hint under locks.
 
-        ``report`` is the required per-operation cleanup sink. On read or
-        cleanup failure, return no partial batch; the consumer keeps its
-        previous cursor and sends no HTTP. TV2 owns SQL, shared UoW and grants.
+        The consumer calls ``batch.validate_for_request`` before inspecting
+        any hint, so a mismatched cursor or overfull batch cannot bypass its
+        resource budget. ``report`` is the required per-operation cleanup
+        sink. On read or cleanup failure, return no partial batch; the
+        consumer keeps its previous cursor and sends no HTTP. TV2 owns SQL,
+        shared UoW and grants.
         """
         ...
