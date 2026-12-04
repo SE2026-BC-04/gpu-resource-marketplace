@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-import hmac
 import json
 import logging
 import re
@@ -22,6 +21,12 @@ from pydantic import (
     ValidationError,
     field_validator,
     model_validator,
+)
+
+from gpu_marketplace_simulator.internal_auth import manager_bearer_token_matches
+from gpu_marketplace_simulator.strict_json import (
+    reject_duplicate_json_keys,
+    reject_non_json_constant,
 )
 
 
@@ -150,19 +155,6 @@ class RetainedReplayPort(Protocol):
     def __call__(self, dispatch: DispatchRequest, receipt: object) -> bool: ...
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate JSON key")
-        result[key] = value
-    return result
-
-
-def _reject_non_json_constant(value: str) -> None:
-    raise ValueError(f"invalid JSON constant: {value}")
-
-
 async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
     """Read chunks only while the accumulated body remains within the bound."""
     content_lengths = request.headers.getlist("content-length")
@@ -232,24 +224,9 @@ def create_dispatch_router(
                 "Service temporarily unavailable.",
             )
 
-        authorization_values = request.headers.getlist("authorization")
-        if len(authorization_values) != 1:
-            return _error(
-                request_id, 401, "UNAUTHENTICATED", "Manager authentication is required.",
-                bearer_challenge=True,
-            )
-        auth = authorization_values[0]
-        scheme, separator, supplied_token = auth.partition(" ")
-        if not separator or not scheme.isascii() or scheme.lower() != "bearer":
-            return _error(
-                request_id, 401, "UNAUTHENTICATED", "Manager authentication is required.",
-                bearer_challenge=True,
-            )
-        expected_token = manager_token.get_secret_value()
-        if (not supplied_token or any(character.isspace() for character in supplied_token)
-                or not hmac.compare_digest(
-                    supplied_token.encode("utf-8"), expected_token.encode("utf-8")
-                )):
+        if not manager_bearer_token_matches(
+            request.headers.getlist("authorization"), manager_token
+        ):
             return _error(
                 request_id, 401, "UNAUTHENTICATED", "Manager authentication is required.",
                 bearer_challenge=True,
@@ -267,8 +244,8 @@ def create_dispatch_router(
             raw_body = await _read_bounded_body(request, max_request_body_bytes)
             payload = json.loads(
                 raw_body.decode("utf-8", errors="strict"),
-                object_pairs_hook=_reject_duplicate_json_keys,
-                parse_constant=_reject_non_json_constant,
+                object_pairs_hook=reject_duplicate_json_keys,
+                parse_constant=reject_non_json_constant,
             )
             dispatch = DispatchRequest.model_validate(payload, strict=True)
         except (
