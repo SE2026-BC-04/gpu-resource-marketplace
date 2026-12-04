@@ -184,6 +184,7 @@ class PostgresOutboxRepair:
         self, job_id: uuid.UUID | str, *, report: UowCleanupReportSink
     ) -> RepairClaimResult:
         """Claim the existing ACKED event after the persisted +10s probe and before hard deadline."""
+        _require_report(report)
         try:
             result = self._unit.write(lambda tx: self._claim_body(tx, job_id), report=report)
         except DependencyUnavailable as error:
@@ -210,6 +211,7 @@ class PostgresOutboxRepair:
         self, uncertain: RepairClaimCommitUnknown, *, report: UowCleanupReportSink
     ) -> RepairReconciled:
         """Fresh read-only identity check after unknown COMMIT; never returns payload or send permission."""
+        _require_report(report)
         row = self._unit.read(
             lambda tx: tx.execute(_RECONCILE, {"event_id": uncertain.event_id}).one_or_none(),
             report=report,
@@ -234,6 +236,7 @@ class PostgresOutboxRepair:
         report: UowCleanupReportSink,
     ) -> RepairFinishResult:
         """Clear the exact live owner/version fence after dispatch observation; never resets ACKED."""
+        _require_report(report)
         event_uuid = uuid.UUID(str(event_id))
         if type(observed_repair_version) is not int or observed_repair_version < 1:
             raise ValueError("observed_repair_version must be positive")
@@ -330,3 +333,8 @@ class PostgresOutboxRepair:
         if self._clock is None:
             return tx.execute(text("SELECT clock_timestamp()")).scalar_one()
         return self._clock.instant
+
+
+def _require_report(report: UowCleanupReportSink) -> None:
+    if not callable(report):
+        raise TypeError("a per-operation cleanup report sink is required")

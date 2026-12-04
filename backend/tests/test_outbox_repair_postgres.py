@@ -608,6 +608,15 @@ def test_report_sink_failure_never_hands_out_a_committed_dispatch_claim(
     assert _row(owner_engine, seeded.event_id)["repair_owner"] == "repair-a"
 
 
+def test_every_public_uow_requires_the_operation_cleanup_report_sink(
+    owner_engine: Engine, sessions: sessionmaker[Session]
+) -> None:
+    seeded = _acked(owner_engine)
+    provider = _provider(sessions, LATE_PROBE)
+    with pytest.raises(TypeError, match="cleanup report sink"):
+        provider.claim_repair_resend(seeded.job_id, report=None)  # type: ignore[arg-type]
+
+
 def test_manager_scope_is_column_limited_and_api_cannot_repair(
     owner_engine: Engine, native: Callable[..., sessionmaker[Session]]
 ) -> None:
