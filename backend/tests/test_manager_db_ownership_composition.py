@@ -124,10 +124,18 @@ def test_all_managed_adapters_submit_report_bound_uows_and_preserve_unknown_comm
             )
             await settle("detached-claim", "delivered")
 
+            ticket = composition.resources.finalization_outcome_owner.register(
+                "test-finalization"
+            )
             finalization = await composition.resources.finalization.candidate_uow(
-                "job:attempt-1", lambda sink: publish_result(sink, "finalized")
+                ticket.owner_identity,
+                lambda sink: publish_result(sink, "finalized"),
             )
             assert finalization.state.value == "observed"
+            completion = await composition.resources.finalization_outcome_owner.take(
+                ticket
+            )
+            assert completion.outcome.value == "finalized"
 
             await composition.phase2_readiness_probe()
 

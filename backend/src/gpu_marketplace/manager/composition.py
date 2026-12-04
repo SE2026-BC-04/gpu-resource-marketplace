@@ -1,10 +1,11 @@
 """Fail-closed dependency composition for the Manager Phase 2 runtime.
 
-This module defines the fail-closed composition boundary and concrete Scheduler
-and Outbox runner wiring. Runtime sizes, signer proof, readiness operations,
-Finalization outcome ownership, and process activation remain injected. The
-merged UoW reporter and admission provider supply operation-bound cleanup
-evidence; test probes are not Phase 2 readiness.
+This module defines the fail-closed composition boundary and concrete Scheduler,
+Outbox, and PostgreSQL Finalization runner wiring. Runtime sizes, signer proof,
+readiness operations, and process activation remain injected. The composition
+constructs one Finalization outcome owner beside the shared admission provider;
+the merged UoW reporter supplies operation-bound cleanup evidence. Test probes
+are not Phase 2 readiness.
 """
 
 from __future__ import annotations
@@ -29,7 +30,17 @@ from gpu_marketplace.manager.allocation_ports import (
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor, OperationHandle
 from gpu_marketplace.manager.config import ManagerPhase2Config
 from gpu_marketplace.manager.executor_lifecycle import SupervisorExecutorLifecycle
-from gpu_marketplace.manager.finalization_resource_adapter import FinalizationResourceAdapter
+from gpu_marketplace.manager.finalization_resource_adapter import (
+    FinalizationResourceAdapter,
+    FinalizationResourceState,
+)
+from gpu_marketplace.manager.finalization_outcome_owner import (
+    ManagerFinalizationOutcomeOwner,
+)
+from gpu_marketplace.manager.finalization import (
+    InboxFinalizationCoordinator,
+    InboxFinalizationPoller,
+)
 from gpu_marketplace.manager.listing_discovery_ports import (
     ListingDiscoveryBatch,
     ListingLocator,
@@ -50,8 +61,10 @@ from gpu_marketplace.manager.outbox_runtime import (
 from gpu_marketplace.manager.resource_admission import (
     ManagerResourceAdmission,
     ManagerResourceAdmissionState,
+    ManagerResourceCompletion,
     ManagerResourceLane,
     ManagerResourceVector,
+    ManagerResourceOutcomeDeliveryError,
 )
 from gpu_marketplace.repositories.outbox_delivery import (
     Exhausted,
@@ -69,7 +82,38 @@ from gpu_marketplace.repositories.allocation_reconciliation import (
     AllocationReconciliation,
     PostgresAllocationReconciliation,
 )
-from gpu_marketplace.repositories.unit_of_work import PostgresUnitOfWork
+from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
+from gpu_marketplace.repositories.candidate_discovery import (
+    CandidateBatch,
+    CandidateLocator,
+    DueBatch,
+    PostgresCandidateDiscovery,
+)
+from gpu_marketplace.repositories.finalization import FinalizationRepository
+from gpu_marketplace.repositories.finalization_contract import (
+    CommitOutcomeUnknown as FinalizationCommitOutcomeUnknown,
+    FinalizeExpectation,
+    GraphClass,
+    PendingCursor,
+    PrecedingPending,
+    Settled,
+)
+from gpu_marketplace.repositories.deadline_fallback import PostgresDeadlineSettlement
+from gpu_marketplace.repositories.trusted_verification_read import (
+    PostgresTrustedVerificationReadV1,
+)
+from gpu_marketplace.repositories.unit_of_work import (
+    DependencyUnavailable,
+)
+from gpu_marketplace.result_verification.trusted_snapshot_v1 import (
+    TrustedReadUnavailableV1,
+    VerificationSnapshotV1,
+    verify_snapshot_v1,
+)
+from gpu_marketplace.result_verification.verifier_v1 import (
+    RejectedV1Receipt,
+    VerifiedV1Receipt,
+)
 from gpu_marketplace.manager.supervisor import (
     GroupRunner,
     ManagerGroup,
@@ -130,15 +174,27 @@ class ManagerCompositionError(RuntimeError):
         )
 
 
+class FinalizationObservationPending(RuntimeError):
+    """The bounded caller observation ended while the owner retained the UoW."""
+
+
+class ManagerFinalizationCommitUnresolved(RuntimeError):
+    """The finalize COMMIT could not be proven from the authoritative graph."""
+
+
+@dataclass(frozen=True, slots=True)
+class _FinalizationCommitReconciled:
+    job_id: UUID
+
+
 @dataclass(frozen=True, slots=True)
 class ManagerRuntimeComposition:
-    """Injected dependencies required before any Phase 2 business loop starts.
+    """Legacy prebuilt-runner path reserved for isolated tests.
 
-    The finalization runner is injected under
-    ``INBOX_VERIFICATION_FINALIZATION_DEADLINE`` when Agent A's adapter is
-    available. The composition root never substitutes a production no-op.
-    Callable validation does not attest that injected ports implement the
-    accepted native database contract; production activation remains gated.
+    Production-capable runners are constructed by ``AdmissionManagerComposition``
+    through trusted factories bound to its canonical resource owner. Callable
+    validation does not attest that injected ports implement the accepted native
+    database contract; production activation remains gated.
     """
 
     group_runners: Mapping[ManagerGroup, GroupRunner] | None = None
@@ -343,13 +399,48 @@ class AdmissionManagerComposition:
         candidate_observation_seconds: float,
         deadline_observation_seconds: float,
     ) -> None:
-        self.resource_lifecycle = AdmissionManagerLifecycle(
-            admission, outcome_owner_drain
-        )
         self._runner_factories = runner_factories
         self.resources = ManagerOwnedResources(
             admission, on_outcome, candidate_observation_seconds,
             deadline_observation_seconds, phase2_readiness_operation,
+        )
+        async def drain_outcome_owners() -> None:
+            failures: list[BaseException] = []
+            for drain in (
+                self.resources.finalization_outcome_owner.drain,
+                outcome_owner_drain,
+            ):
+                try:
+                    await drain()
+                except BaseException as error:
+                    failures.append(error)
+            if failures:
+                completions = {
+                    completion.operation.operation_id: completion
+                    for error in failures
+                    for completion in getattr(error, "unresolved_completions", ())
+                }
+                operations = {
+                    operation.operation_id: operation
+                    for error in failures
+                    for operation in getattr(error, "unresolved_operations", ())
+                }
+                owner_identities = tuple(
+                    identity
+                    for error in failures
+                    for identity in getattr(error, "unresolved_owner_identities", ())
+                )
+                raise ManagerResourceOutcomeDeliveryError(
+                    tuple(operations[key] for key in sorted(operations)),
+                    unresolved_completions=tuple(
+                        completions[key] for key in sorted(completions)
+                    ),
+                    unresolved_owner_identities=owner_identities,
+                    owner_drain_error=failures[0],
+                ) from None
+
+        self.resource_lifecycle = AdmissionManagerLifecycle(
+            admission, drain_outcome_owners
         )
         self.phase2_readiness_probe = self.resources.readiness_probe
 
@@ -393,15 +484,27 @@ class ManagerOwnedResources:
     ):
         self._admission = admission
         self._on_outcome = on_outcome
+        self.finalization_outcome_owner = ManagerFinalizationOutcomeOwner(
+            max_pending=admission.snapshot().capacity.outstanding_operations
+        )
+
+        def deliver_outcome(completion) -> None:
+            on_outcome(completion)
+            if completion.operation.lane in {
+                ManagerResourceLane.FINALIZATION_CANDIDATE,
+                ManagerResourceLane.FINALIZATION_DEADLINE,
+            }:
+                self.finalization_outcome_owner.receive(completion)
+
         self.readiness_probe = ManagerReadinessResourceAdapter(
             admission, phase2_readiness_operation
         )
-        self.scheduler = SchedulerResourceAdapter(admission, on_outcome)
+        self.scheduler = SchedulerResourceAdapter(admission, deliver_outcome)
         self.outbox = OutboxExecutorAdapter(
-            resource_admission=admission, on_outcome=on_outcome,
+            resource_admission=admission, on_outcome=deliver_outcome,
         )
         self.finalization = FinalizationResourceAdapter(
-            admission=admission, on_completion=on_outcome,
+            admission=admission, on_completion=deliver_outcome,
             candidate_observation_seconds=candidate_seconds,
             deadline_observation_seconds=deadline_seconds,
         )
@@ -597,6 +700,354 @@ class ManagerOwnedResources:
             wait_for_interval=wait_for_interval,
             monotonic_clock=monotonic_clock,
         )
+
+    def create_postgres_finalization_runner(
+        self,
+        *,
+        sessions: Callable,
+        lock_timeout_ms: int,
+        statement_timeout_ms: int,
+        max_bytes: int,
+        max_depth: int,
+        candidate_scan_bound: int,
+        due_scan_bound: int,
+        wait_for_interval: Callable[[asyncio.Event, float], Awaitable[bool]] | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+    ) -> GroupRunner:
+        """Create the real PostgreSQL Inbox verifier/finalizer runner.
+
+        Every database operation is one report-bound UoW submitted through this
+        composition's canonical admission owner. Finalization COMMIT ambiguity
+        is reconciled with the read-only #137 provider on the reserved deadline
+        lane. GA-6 rejection and Gate B deadline fallback remain unmounted.
+        Runtime limits are required inputs; no pool, timeout, parser or scan
+        parameter is selected here.
+        """
+        for name, value in (
+            ("lock_timeout_ms", lock_timeout_ms),
+            ("statement_timeout_ms", statement_timeout_ms),
+            ("max_bytes", max_bytes),
+            ("max_depth", max_depth),
+            ("candidate_scan_bound", candidate_scan_bound),
+            ("due_scan_bound", due_scan_bound),
+        ):
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if not callable(sessions):
+            raise TypeError("a trusted PostgreSQL Session factory is required")
+
+        discovery = PostgresCandidateDiscovery(
+            sessions,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=statement_timeout_ms,
+        )
+        trusted_read = PostgresTrustedVerificationReadV1(
+            sessions,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=statement_timeout_ms,
+            max_bytes=max_bytes,
+            max_depth=max_depth,
+        )
+        unit_of_work = PostgresUnitOfWork(
+            sessions,
+            identity=MANAGER_IDENTITY,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=statement_timeout_ms,
+        )
+        finalizer = FinalizationRepository(
+            unit_of_work,
+            max_bytes=max_bytes,
+            max_depth=max_depth,
+        )
+        settlement = PostgresDeadlineSettlement(
+            sessions,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=statement_timeout_ms,
+        )
+        owner = self.finalization_outcome_owner
+
+        async def observe_uow(
+            *,
+            kind: str,
+            lane: ManagerResourceLane,
+            operation: Callable[..., object],
+            wait_after_observation: bool = False,
+        ) -> ManagerResourceCompletion | None:
+            ticket = owner.register(kind)
+            try:
+                if lane is ManagerResourceLane.FINALIZATION_CANDIDATE:
+                    observation = await self.finalization.candidate_uow(
+                        ticket.owner_identity, operation
+                    )
+                else:
+                    observation = await self.finalization.deadline_uow(
+                        ticket.owner_identity, operation
+                    )
+            except BaseException:
+                owner.detach(ticket)
+                raise
+
+            if observation.state is FinalizationResourceState.SATURATED:
+                owner.discard_unsubmitted(ticket)
+                return None
+            if observation.state is FinalizationResourceState.OUTSTANDING:
+                owner.detach(ticket)
+                if not wait_after_observation:
+                    return None
+            return await owner.take(ticket)
+
+        async def reconcile_unknown_commit(
+            completion: ManagerResourceCompletion,
+        ) -> bool:
+            error = completion.outcome.error
+            if type(error) is not FinalizationCommitOutcomeUnknown:
+                return False
+            expected = error.expected
+            if type(expected) is not FinalizeExpectation:
+                return False
+
+            def reconcile(report_sink: UowCleanupReportSink):
+                return settlement.reconcile_settlement(expected, report=report_sink)
+
+            reconciled = await observe_uow(
+                kind="reconcile",
+                lane=ManagerResourceLane.FINALIZATION_DEADLINE,
+                operation=reconcile,
+                wait_after_observation=True,
+            )
+            if reconciled is None or reconciled.outcome.error is not None:
+                return False
+            result = reconciled.outcome.value
+            return type(result) is Settled and result.graph is GraphClass.FINALIZED
+
+        owner.set_late_reconciler(reconcile_unknown_commit)
+
+        candidate_cursor: PendingCursor | None = None
+        due_cursor = None
+
+        async def locate_candidate() -> CandidateLocator | None:
+            nonlocal candidate_cursor
+            requested_cursor = candidate_cursor
+
+            def discover(report_sink: UowCleanupReportSink) -> CandidateBatch:
+                return discovery.list_pending_candidates(
+                    requested_cursor,
+                    candidate_scan_bound,
+                    report=report_sink,
+                )
+
+            try:
+                completion = await observe_uow(
+                    kind="candidate_discovery",
+                    lane=ManagerResourceLane.FINALIZATION_CANDIDATE,
+                    operation=discover,
+                )
+            except DependencyUnavailable:
+                logger.info("manager_finalization_candidate_discovery_unavailable")
+                return None
+            if completion is None:
+                return None
+            if completion.outcome.error is not None:
+                raise completion.outcome.error
+            batch = completion.outcome.value
+            if type(batch) is not CandidateBatch:
+                raise TypeError("candidate discovery returned an invalid batch")
+            if not batch.candidates:
+                candidate_cursor = None
+                return None
+            candidate = batch.candidates[0]
+            if type(candidate) is not CandidateLocator:
+                raise TypeError("candidate discovery returned an invalid locator")
+            candidate_cursor = PendingCursor(candidate.received_at, candidate.inbox_id)
+            return candidate
+
+        async def load_evidence(
+            candidate: CandidateLocator,
+        ) -> VerificationSnapshotV1:
+            def read(report_sink: UowCleanupReportSink) -> VerificationSnapshotV1:
+                return trusted_read.read_verification_snapshot(
+                    candidate.inbox_id,
+                    report=report_sink,
+                )
+
+            completion = await observe_uow(
+                kind="trusted_read",
+                lane=ManagerResourceLane.FINALIZATION_CANDIDATE,
+                operation=read,
+            )
+            if completion is None:
+                raise FinalizationObservationPending()
+            if completion.outcome.error is not None:
+                raise completion.outcome.error
+            snapshot = completion.outcome.value
+            if type(snapshot) is not VerificationSnapshotV1:
+                raise TypeError("trusted verification read returned an invalid snapshot")
+            return snapshot
+
+        async def verify(evidence: VerificationSnapshotV1):
+            return verify_snapshot_v1(
+                evidence,
+                max_bytes=max_bytes,
+                max_depth=max_depth,
+            )
+
+        async def finalize(
+            candidate: CandidateLocator,
+            _evidence: VerificationSnapshotV1,
+            verdict: VerifiedV1Receipt | RejectedV1Receipt,
+        ) -> object:
+            if type(verdict) is RejectedV1Receipt:
+                # GA-6 is held. Do not call reject_candidate or mutate durable
+                # state from an unapproved rejection-provenance path.
+                logger.info("manager_finalization_rejection_held_ga6")
+                return None
+            if type(verdict) is not VerifiedV1Receipt:
+                raise TypeError("verifier returned an invalid typed verdict")
+
+            def commit(report_sink: UowCleanupReportSink):
+                return finalizer.finalize_one(
+                    candidate.job_id,
+                    verdict,
+                    report=report_sink,
+                )
+
+            completion = await observe_uow(
+                kind="finalize",
+                lane=ManagerResourceLane.FINALIZATION_CANDIDATE,
+                operation=commit,
+            )
+            if completion is None:
+                return None
+            if type(completion.outcome.error) is FinalizationCommitOutcomeUnknown:
+                if await reconcile_unknown_commit(completion):
+                    return _FinalizationCommitReconciled(candidate.job_id)
+                owner.mark_unresolved(completion)
+                raise ManagerFinalizationCommitUnresolved()
+            if completion.outcome.error is not None:
+                raise completion.outcome.error
+            result = completion.outcome.value
+            if type(result) is PrecedingPending:
+                # The provider's cursor is authoritative only within its scan;
+                # restart the next candidate pass from the head.
+                nonlocal candidate_cursor
+                candidate_cursor = None
+            return result
+
+        async def evaluate_deadlines() -> DueBatch | None:
+            nonlocal due_cursor
+            requested_cursor = due_cursor
+
+            def scan_due(report_sink: UowCleanupReportSink) -> DueBatch:
+                return discovery.list_due_running_jobs(
+                    requested_cursor,
+                    due_scan_bound,
+                    report=report_sink,
+                )
+
+            try:
+                completion = await observe_uow(
+                    kind="deadline_scan",
+                    lane=ManagerResourceLane.FINALIZATION_DEADLINE,
+                    operation=scan_due,
+                )
+            except DependencyUnavailable:
+                logger.info("manager_finalization_deadline_discovery_unavailable")
+                return None
+            if completion is None:
+                return None
+            if completion.outcome.error is not None:
+                raise completion.outcome.error
+            batch = completion.outcome.value
+            if type(batch) is not DueBatch:
+                raise TypeError("deadline discovery returned an invalid batch")
+            due_cursor = batch.next_after if batch.has_more else None
+            if batch.jobs:
+                # Gate B remains HOLD. Discovery is read-only and no fallback
+                # write is issued from the composition root.
+                logger.info(
+                    "manager_finalization_deadline_fallback_held",
+                    extra={"due_job_count": len(batch.jobs)},
+                )
+            return batch
+
+        def transient(error: Exception) -> bool:
+            return type(error) in {
+                FinalizationObservationPending,
+                DependencyUnavailable,
+                TrustedReadUnavailableV1,
+            }
+
+        def report_transient(
+            _candidate: CandidateLocator,
+            category: str,
+        ) -> None:
+            logger.info(
+                "manager_finalization_dependency_unavailable",
+                extra={"failure_category": category},
+            )
+
+        coordinator = InboxFinalizationCoordinator(
+            locate_candidate=locate_candidate,
+            load_evidence=load_evidence,
+            verify=verify,
+            finalize=finalize,
+            evaluate_deadlines=evaluate_deadlines,
+            is_transient_dependency_failure=transient,
+            report_transient_dependency_failure=report_transient,
+        )
+
+        async def wait_for_stop_or_owner_failure(
+            stop_event: asyncio.Event,
+            seconds: float,
+        ) -> bool:
+            wait = wait_for_interval
+            if wait is None:
+                async def wait(stop: asyncio.Event, delay: float) -> bool:
+                    try:
+                        await asyncio.wait_for(stop.wait(), timeout=delay)
+                    except TimeoutError:
+                        return stop.is_set()
+                    return True
+
+            interval_task = asyncio.create_task(wait(stop_event, seconds))
+            fatal_task = asyncio.create_task(owner.fatal_event.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    (interval_task, fatal_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if fatal_task in done and owner.has_fatal_outcome:
+                    return True
+                return interval_task.result()
+            finally:
+                for task in (interval_task, fatal_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(interval_task, fatal_task, return_exceptions=True)
+
+        async def run(context) -> None:
+            if context.group is not ManagerGroup.INBOX_VERIFICATION_FINALIZATION_DEADLINE:
+                raise ValueError("Finalization runner requires its dedicated Manager group")
+
+            async def cycle() -> None:
+                await coordinator.run_once()
+                if owner.has_fatal_outcome:
+                    raise ManagerFinalizationCommitUnresolved()
+
+            poller_options: dict[str, object] = {
+                "cycle": cycle,
+                "stop_event": context.stop_event,
+                "claim_allowed": lambda: context.claims_allowed,
+                "on_cycle_completed": context.heartbeat,
+                "wait_for_interval": wait_for_stop_or_owner_failure,
+            }
+            if monotonic_clock is not None:
+                poller_options["monotonic_clock"] = monotonic_clock
+            await InboxFinalizationPoller(**poller_options).run()  # type: ignore[arg-type]
+            if owner.has_fatal_outcome:
+                raise ManagerFinalizationCommitUnresolved()
+
+        return run
 
 
 

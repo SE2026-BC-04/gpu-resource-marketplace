@@ -362,13 +362,35 @@ def test_concrete_adapters_submit_and_deadline_runs_during_candidate_block() -> 
             assert await scheduler.wait() == "scheduler"
             claim = resources.outbox.wrap_claim(_with_clean_report(lambda: "outbox"))
             assert await claim() == "outbox"
-            pending = asyncio.create_task(resources.finalization.candidate_uow("candidate", _with_clean_report(candidate)))
+            candidate_ticket = resources.finalization_outcome_owner.register(
+                "candidate_isolation_test"
+            )
+            pending = asyncio.create_task(
+                resources.finalization.candidate_uow(
+                    candidate_ticket.owner_identity,
+                    _with_clean_report(candidate),
+                )
+            )
             assert await asyncio.to_thread(candidate_started.wait, 2)
-            result = await resources.finalization.deadline_uow("deadline", _with_clean_report(lambda: "deadline"))
+            deadline_ticket = resources.finalization_outcome_owner.register(
+                "deadline_isolation_test"
+            )
+            result = await resources.finalization.deadline_uow(
+                deadline_ticket.owner_identity,
+                _with_clean_report(lambda: "deadline"),
+            )
             assert result.state.value == "observed"
+            deadline_completion = await resources.finalization_outcome_owner.take(
+                deadline_ticket
+            )
+            assert deadline_completion.outcome.value == "deadline"
             assert not pending.done()
             release_candidate.set()
             assert (await pending).state.value == "observed"
+            candidate_completion = await resources.finalization_outcome_owner.take(
+                candidate_ticket
+            )
+            assert candidate_completion.outcome.value == "candidate"
             assert {item.operation.lane for item in completions} == set(ManagerResourceLane)
         finally:
             release_candidate.set()
