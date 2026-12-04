@@ -2,7 +2,7 @@ import http from "k6/http";
 import exec from "k6/execution";
 import { check, fail, sleep } from "k6";
 import { Counter, Rate, Trend } from "k6/metrics";
-import { ACTIONS, PROFILE, scenarioOptions, selectAction, validateAccountsManifest, weightedChoice } from "./profile.mjs";
+import { ACTIONS, PROFILE, scenarioOptions, selectAction, selectFixtureItem, validateAccountsManifest, weightedChoice } from "./profile.mjs";
 
 const plateauReadMs = new Trend("perf736_read_latency_ms", true);
 const plateauSubmitMs = new Trend("perf736_submit_latency_ms", true);
@@ -13,6 +13,8 @@ const unexpected4xx = new Counter("perf736_unexpected_4xx");
 const transportFailures = new Counter("perf736_transport_failures");
 const failedChecks = new Counter("perf736_failed_checks");
 const allResponses = new Counter("perf736_all_responses");
+const selectedActions = new Counter("perf736_selected_actions");
+const completedActions = new Counter("perf736_completed_actions");
 
 export const options = {
   scenarios: scenarioOptions(),
@@ -72,6 +74,7 @@ function request(account, action, method, path, body = undefined, expected = (st
   const tags = { ...runTag, role: account.role, operation: action.id, phase: plateau ? "plateau" : "ramp" };
   const params = { headers: jsonHeaders(account, action.id), tags };
   const response = http.request(method, `${baseUrl}${path}`, body === undefined ? null : JSON.stringify(body), params);
+  completedActions.add(1, tags);
   allResponses.add(1, tags);
   unexpected5xx.add(response.status >= 500 && response.status <= 599, tags);
   if (response.status >= 400 && response.status <= 499) unexpected4xx.add(1, tags);
@@ -91,7 +94,10 @@ function request(account, action, method, path, body = undefined, expected = (st
 }
 
 function choose(role, account) {
-  return selectAction(role, PROFILE.seed, account.profile_id, exec.vu.idInTest, exec.vu.iterationInScenario);
+  const action = selectAction(role, PROFILE.seed, account.profile_id, exec.vu.idInTest, exec.vu.iterationInScenario);
+  const plateau = Date.now() - exec.scenario.startTime >= PROFILE.rampSeconds * 1000;
+  selectedActions.add(1, { ...runTag, role, phase: plateau ? "plateau" : "ramp" });
+  return action;
 }
 
 function requireItem(items, label) {

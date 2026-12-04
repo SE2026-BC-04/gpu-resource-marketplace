@@ -89,6 +89,8 @@ export function analyzeRun({ k6Points, telemetrySamples, startMs, endMs, serverE
   const errors4xx = sumMetric(plateau, "perf736_unexpected_4xx");
   const transportFailures = sumMetric(plateau, "perf736_transport_failures");
   const failedChecks = sumMetric(plateau, "perf736_failed_checks");
+  const selectedActions = sumMetric(plateau, "perf736_selected_actions");
+  const completedActions = sumMetric(plateau, "perf736_completed_actions");
   if (readSamples.length + submitSamples.length > responses) throw new TypeError("inconsistent request counts: read and submit samples exceed all responses");
   const loadCpu = telemetrySamples.filter((sample) => sample.metric === "load_host_cpu_percent").map((sample) => sample.value);
   const loadRss = telemetrySamples.filter((sample) => sample.metric === "load_host_rss_bytes").map((sample) => sample.value);
@@ -105,16 +107,18 @@ export function analyzeRun({ k6Points, telemetrySamples, startMs, endMs, serverE
     unexpected_5xx: errorFraction !== null && errorFraction < GENERATOR_LIMITS.maximum_unexpected_5xx_fraction,
     no_unexpected_4xx: errors4xx === 0,
     no_transport_failures: transportFailures === 0,
+    action_response_accounting: selectedActions > 0 && selectedActions === completedActions && completedActions === responses,
+    no_failed_checks: failedChecks === 0,
     generator_cpu_headroom: cpuP95 !== null && cpuP95 <= GENERATOR_LIMITS.cpu_p95_percent,
     generator_memory_headroom: memoryPeak !== null && memoryPeak <= GENERATOR_LIMITS.memory_peak_bytes,
   };
   const blockingReasons = validateAcceptanceEvidence({ plateau, startMs, endMs, serverEvidence, cohortEvidence });
   if (!timestampValidation.valid) blockingReasons.push(timestampValidation.reason);
-  const completeEvidence = blockingReasons.length === 0;
+  blockingReasons.push("B9 integrated verification is required before PERF-736 acceptance");
   return Object.freeze({
     schema: "perf736.run-analysis.v1",
-    verdict: !completeEvidence ? "BLOCKED" : Object.values(criteria).every(Boolean) ? "PASS" : "FAIL",
-    analysis_scope: "client metrics are diagnostic; PERF-736 acceptance requires exact-window server-linked timings and per-second role cohort evidence",
+    verdict: "BLOCKED",
+    analysis_scope: "all current metrics are diagnostic; PERF-736 acceptance remains BLOCKED until B9",
     blocking_reasons: Object.freeze(blockingReasons),
     plateau: Object.freeze({ start_ms: startMs, end_ms: endMs, duration_seconds: (endMs - startMs) / 1000 }),
     observations: Object.freeze({
@@ -128,6 +132,9 @@ export function analyzeRun({ k6Points, telemetrySamples, startMs, endMs, serverE
       unexpected_5xx_fraction: errorFraction,
       unexpected_4xx_count: errors4xx,
       transport_failure_count: transportFailures,
+      selected_action_count: selectedActions,
+      completed_action_count: completedActions,
+      dropped_action_count: Math.max(0, selectedActions - completedActions),
       failed_check_count: failedChecks,
       load_host_cpu_p95_percent: cpuP95,
       load_host_rss_peak_bytes: memoryPeak,

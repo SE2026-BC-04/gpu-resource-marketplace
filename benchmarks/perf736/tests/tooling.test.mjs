@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { PROFILE, ACTIONS, deterministicUnit, selectAction, selectFixtureItem, scenarioOptions, validateAccountsManifest } from "../profile.mjs";
 import { buildFixturePlan, compareBaselinePreserved } from "../fixture-plan.mjs";
 import { buildAccountsManifest } from "../accounts.mjs";
@@ -7,6 +8,50 @@ import { evaluateOracleReport, REQUIRED_CHECKS, compareSnapshotCounts } from "..
 import { REQUIRED_TELEMETRY, validateTelemetryContract, validateTelemetrySamples } from "../telemetry.mjs";
 import { ACCEPTANCE_SUITES, planAcceptance, summarizeJUnitXml } from "../acceptance.mjs";
 import { analyzeRun, GENERATOR_LIMITS } from "../analyze-run.mjs";
+
+const perf736Source = await readFile(new URL("../perf736.js", import.meta.url), "utf8");
+
+function completeRunEvidence({ selectedActions = 1500, completedActions = 1500, failedChecks = 0 } = {}) {
+  const startMs = 100_000;
+  const endMs = startMs + 600_000;
+  const telemetrySamples = REQUIRED_TELEMETRY.flatMap((metric) => Array.from({ length: 600 }, (_, index) => ({
+    metric,
+    timestamp_ms: startMs + index * 1000,
+    value: metric === "load_host_cpu_percent" ? 50 : metric === "load_host_rss_bytes" ? 1024 : 1,
+  })));
+  const k6Points = [];
+  const requests = [];
+  for (let index = 0; index < 1500; index += 1) {
+    const requestId = `request-${index}`;
+    const timestamp_ms = startMs + (index % 600) * 1000;
+    const operation = index < 1000 ? "read" : "submit";
+    requests.push({ request_id: requestId, timestamp_ms, duration_ms: 100, operation });
+    k6Points.push({ metric: "perf736_all_responses", value: 1, timestamp_ms, tags: { phase: "plateau", request_id: requestId } });
+    if (operation === "read") k6Points.push({ metric: "perf736_read_latency_ms", value: 100, timestamp_ms, tags: { phase: "plateau" } });
+    else k6Points.push({ metric: "perf736_submit_latency_ms", value: 200, timestamp_ms, tags: { phase: "plateau" } });
+  }
+  k6Points.push({ metric: "perf736_selected_actions", value: selectedActions, timestamp_ms: startMs, tags: { phase: "plateau" } });
+  k6Points.push({ metric: "perf736_completed_actions", value: completedActions, timestamp_ms: startMs, tags: { phase: "plateau" } });
+  k6Points.push({ metric: "perf736_failed_checks", value: failedChecks, timestamp_ms: startMs, tags: { phase: "plateau" } });
+  return {
+    k6Points,
+    telemetrySamples,
+    startMs,
+    endMs,
+    serverEvidence: { schema: "perf736.server-timing.v1", start_ms: startMs, end_ms: endMs, samples: requests },
+    cohortEvidence: {
+      schema: "perf736.role-cohort.v1",
+      start_ms: startMs,
+      end_ms: endMs,
+      samples: Array.from({ length: 600 }, (_, index) => ({
+        timestamp_ms: startMs + index * 1000,
+        CLIENT: PROFILE.roles.CLIENT,
+        WORKER: PROFILE.roles.WORKER,
+        ADMIN: PROFILE.roles.ADMIN,
+      })),
+    },
+  };
+}
 
 test("PERF-736-V1 profile is fixed to the approved cohort and schedule", () => {
   assert.deepEqual(PROFILE.roles, { CLIENT: 552, WORKER: 147, ADMIN: 37 });
@@ -40,6 +85,15 @@ test("fixture selection uses k6's zero-based iteration ordinal", () => {
   assert.equal(selectFixtureItem(rows, 2), "last");
   assert.equal(selectFixtureItem(rows, 3), "first");
   assert.throws(() => selectFixtureItem([], 0), /non-empty/);
+});
+
+test("real k6 workload imports and applies the fixture selector to its zero-based iteration", () => {
+  assert.match(perf736Source, /import\s*\{[^}]*\bselectFixtureItem\b[^}]*\}\s*from\s*["']\.\/profile\.mjs["']/s);
+  assert.match(perf736Source, /selectFixtureItem\(items,\s*exec\.vu\.iterationInScenario\)/);
+  const fixtures = [{ id: "first" }, { id: "last" }];
+  assert.equal(selectFixtureItem(fixtures, 0), fixtures[0]);
+  assert.equal(selectFixtureItem(fixtures, 1), fixtures[1]);
+  assert.equal(selectFixtureItem(fixtures, 2), fixtures[0]);
 });
 
 test("fixture plan matches exact dataset row counts and preserves SCA-1X prefix in SCA-5X", () => {
@@ -153,6 +207,23 @@ test("client-only run analysis is diagnostic and cannot claim PERF acceptance", 
   assert.equal(fakeEvidence.verdict, "BLOCKED");
   assert.ok(fakeEvidence.blocking_reasons.includes("server timing evidence is not exact-window and request-linked"));
   assert.ok(fakeEvidence.blocking_reasons.includes("per-second role cohort evidence does not cover the exact approved cohort/window"));
+});
+
+test("complete-looking client metrics stay BLOCKED until B9 and dropped actions or failed checks cannot pass", () => {
+  const complete = analyzeRun(completeRunEvidence());
+  assert.equal(complete.criteria.read_sample_count, true);
+  assert.equal(complete.criteria.submit_sample_count, true);
+  assert.equal(complete.criteria.action_response_accounting, true);
+  assert.equal(complete.criteria.no_failed_checks, true);
+  assert.equal(complete.verdict, "BLOCKED");
+  assert.ok(complete.blocking_reasons.includes("B9 integrated verification is required before PERF-736 acceptance"));
+
+  const skippedAction = analyzeRun(completeRunEvidence({ selectedActions: 1501, completedActions: 1500, failedChecks: 1 }));
+  assert.equal(skippedAction.verdict, "BLOCKED");
+  assert.equal(skippedAction.criteria.action_response_accounting, false);
+  assert.equal(skippedAction.criteria.no_failed_checks, false);
+  assert.equal(skippedAction.observations.dropped_action_count, 1);
+  assert.equal(skippedAction.observations.failed_check_count, 1);
 });
 
 test("acceptance plan reuses existing paths and blocks full runtime by default", () => {
