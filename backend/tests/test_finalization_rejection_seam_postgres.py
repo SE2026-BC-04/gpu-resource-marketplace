@@ -1,8 +1,9 @@
 """GA-6 seam: rejection provenance and key-identity serialization. RED tests only.
 
-``DEC-P2B-GA6-GA7-02``, ``DEC-P2C-GA6-SEAM-DIRECTION-01``.
+``DEC-P2B-GA6-GA7-02``, ``DEC-P2C-GA6-SEAM-DIRECTION-01``, ``DEC-P2B-GA6-SEAM-ACCEPT-03``.
 
-Design: ``docs/development/handoffs/phase2/TV2_P2B14_GA6_REJECTION_SEAM.md`` (``PROPOSED_FOR_REVIEW``).
+Design: ``docs/development/handoffs/phase2/TV2_P2B14_GA6_REJECTION_SEAM.md`` (seam design accepted;
+``DURABLE_REJECTION_HOLD``).
 
 ``reject_candidate`` has no durable implementation. Every acceptance case here is a strict expected failure on
 ``RejectionProvenanceBlocked``: **BLOCKED, never PASS**. The current port refuses at its first line, so what follows
@@ -35,7 +36,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from test_finalization_repository_support import (
     LIMITS,
     OTHER_DIGEST,
@@ -43,7 +44,6 @@ from test_finalization_repository_support import (
     Candidate,
     RunningJob,
     add_candidate,
-    fixture_policy,
     inbox_row,
     manager_engine,  # noqa: F401 - pytest fixture
     manager_uow,
@@ -53,6 +53,7 @@ from test_finalization_repository_support import (
     snapshot,
 )
 
+from gpu_marketplace.common.uow_cleanup import CleanupDisposition, UowCleanupReport
 from gpu_marketplace.repositories.finalization import FinalizationRepository
 from gpu_marketplace.repositories.finalization_contract import (
     CommitOutcomeUnknown,
@@ -60,13 +61,16 @@ from gpu_marketplace.repositories.finalization_contract import (
     RejectionProvenanceBlocked,
     SettlementInvariantBroken,
 )
+from gpu_marketplace.repositories.trusted_verification_read import PostgresTrustedVerificationReadV1
 from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
 from gpu_marketplace.result_verification import verifier_v1
 from gpu_marketplace.result_verification.trusted_snapshot_v1 import (
     InboxCandidateSnapshotV1,
+    RejectionAssessmentV1,
     TrustedContextSnapshotV1,
     TrustedReadUnavailableV1,
     VerificationSnapshotV1,
+    assess_rejection_v1,
     read_and_verify_v1,
     verify_snapshot_v1,
 )
@@ -86,7 +90,7 @@ from gpu_marketplace.result_verification.verifier_v1 import (
 BLOCKED_GA6 = pytest.mark.xfail(
     strict=True,
     raises=RejectionProvenanceBlocked,
-    reason="BLOCKED: GA-6 seam is not reviewed; reject_candidate is not implemented. Not a PASS.",
+    reason="BLOCKED: DURABLE_REJECTION_HOLD; reject_candidate is not implemented. Not a PASS.",
 )
 BLOCKED_GA6_ENFORCEMENT = pytest.mark.xfail(
     strict=True,
@@ -181,7 +185,7 @@ class World:
         extra: dict[str, Any] = {}
         if "trusted_reads" in inspect.signature(FinalizationRepository).parameters:
             extra["trusted_reads"] = reads or self.reads()
-        return FinalizationRepository(manager_uow(self.manager, **uow), policy=fixture_policy, **LIMITS, **extra)
+        return FinalizationRepository(manager_uow(self.manager, **uow), **LIMITS, **extra)
 
     def run(self, statement: str, **params: object) -> None:
         with self.owner.begin() as connection:
@@ -351,6 +355,52 @@ def advisory_waiter_appeared(owner: Engine, call: Call) -> bool:
 
 
 # --- premises: pass today, not GA-6 acceptance ----------------------------------------
+
+
+@pytest.mark.parametrize("code", CODES)
+def test_premise_the_landed_assessment_over_the_landed_provider_matches_the_retained_rows(
+    world: World, code: RejectionCodeV1
+) -> None:
+    """#136 and #141 on the native Manager login: every fact the write boundary has to compare under locks."""
+    case = rejectable(world, code)
+    untouched = world.state(case.job)
+    provider = PostgresTrustedVerificationReadV1(
+        sessionmaker(world.manager), lock_timeout_ms=1_500, statement_timeout_ms=15_000, **LIMITS
+    )
+    published: list[UowCleanupReport] = []
+
+    assessment = assess_rejection_v1(
+        provider, uuid.UUID(case.candidate.inbox_id), report=published.append, **LIMITS
+    )
+
+    assert type(assessment) is RejectionAssessmentV1 and assessment.code is code
+    assert [report.disposition for report in published] == [CleanupDisposition.CLEAN]
+    with world.owner.connect() as connection:
+        row = connection.execute(
+            text(
+                "SELECT i.original_envelope_raw, i.envelope_sha256, i.received_at, i.result_id, i.bound_job_id, "
+                "i.bound_attempt_id, j.worker_id, j.listing_id FROM result_inbox AS i "
+                "JOIN jobs AS j ON j.id = i.bound_job_id WHERE i.id = :inbox"
+            ),
+            {"inbox": assessment.inbox_id},
+        ).one()
+        key = connection.execute(_READ_KEY, {"key": assessment.signed_key_id}).one_or_none()
+    assert assessment.envelope_raw == bytes(row.original_envelope_raw)
+    assert assessment.envelope_sha256 == bytes(row.envelope_sha256)
+    assert (assessment.received_at, assessment.result_id) == (row.received_at, row.result_id)
+    assert (assessment.job_id, assessment.attempt_id) == (row.bound_job_id, row.bound_attempt_id)
+    assert (assessment.worker_id, assessment.listing_id) == (row.worker_id, row.listing_id)
+    assert str(assessment.signed_key_id) == signed_key_id(case)
+    if code is RejectionCodeV1.UNKNOWN_KEY:
+        assert key is None
+        assert (assessment.key.present, assessment.key.owner_worker_id, assessment.key.public_key_sha256) == (
+            False, None, None,
+        )
+    else:
+        assert assessment.key.present
+        assert assessment.key.owner_worker_id == key.worker_id
+        assert assessment.key.public_key_sha256 == hashlib.sha256(bytes(key.public_key_raw)).digest()
+    assert world.state(case.job) == untouched
 
 
 @pytest.mark.parametrize("code", CODES)
