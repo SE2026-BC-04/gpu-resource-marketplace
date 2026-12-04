@@ -594,6 +594,132 @@ def test_postgres_scheduler_runner_uses_operation_bound_cleanup_and_reconciles_u
     asyncio.run(scenario())
 
 
+def test_scheduler_skips_unready_signers_and_advances_cursor_for_other_listings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listings = [ListingLocator(uuid4(), uuid4()) for _ in range(3)]
+    unavailable, ready, later_unavailable = listings
+    query_cursors = []
+    allocation_listing_ids = []
+
+    class FakeResult:
+        def __init__(self, *, rows=()):
+            self._rows = rows
+
+        def all(self):
+            return list(self._rows)
+
+    class FakeTransaction:
+        def execute(self, statement, parameters=None):
+            sql = str(statement)
+            parameters = parameters or {}
+            if "WHERE id > :cursor" in sql:
+                query_cursors.append(parameters["cursor"])
+                return FakeResult()
+            if "WHERE id <= :cursor" in sql:
+                query_cursors.append(parameters["cursor"])
+                return FakeResult(rows=[SimpleNamespace(
+                    listing_id=unavailable.listing_id,
+                    worker_id=unavailable.worker_id,
+                )])
+            if "FROM gpu_listings ORDER BY id ASC" in sql:
+                query_cursors.append(None)
+                return FakeResult(rows=[
+                    SimpleNamespace(listing_id=item.listing_id, worker_id=item.worker_id)
+                    for item in listings
+                ])
+            raise AssertionError("unexpected test statement")
+
+    class FakeUnitOfWork:
+        def read(self, operation, *, report):
+            try:
+                return operation(FakeTransaction())
+            finally:
+                _report_clean(report)
+
+        def write(self, operation, *, report):
+            try:
+                return operation(FakeTransaction())
+            finally:
+                _report_clean(report)
+
+    class FakeAllocationTransaction:
+        def __init__(self, unit):
+            self._unit = unit
+
+        def allocate_one_listing(self, listing_id, _signer):
+            allocation_listing_ids.append(listing_id)
+            return self._unit.write(
+                lambda _transaction: Allocated(uuid4(), uuid4(), uuid4())
+            )
+
+    monkeypatch.setattr(
+        manager_composition,
+        "PostgresAllocationTransaction",
+        FakeAllocationTransaction,
+    )
+
+    async def scenario() -> None:
+        owner = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        completions = []
+        resources = ManagerOwnedResources(
+            owner, completions.append, 1, 1, lambda _report: None
+        )
+        signer = SignerReadiness(
+            ready.worker_id,
+            uuid4(),
+            "b" * 64,
+            datetime.now(timezone.utc) + timedelta(minutes=1),
+        )
+        runner = resources.create_postgres_scheduler_runner(
+            unit_of_work=FakeUnitOfWork(),
+            signer_for_worker=lambda worker_id: (
+                signer if worker_id == ready.worker_id else None
+            ),
+            max_listings=3,
+            initial_scan_immediately=True,
+            scan_interval_seconds=2,
+            is_transient_failure=lambda _error: False,
+        )
+        stop = asyncio.Event()
+        heartbeat_count = 0
+
+        def heartbeat() -> None:
+            nonlocal heartbeat_count
+            heartbeat_count += 1
+            if heartbeat_count == 2:
+                stop.set()
+
+        async def wait_for_interval(_stop, _seconds):
+            return False
+
+        context = SimpleNamespace(
+            group=ManagerGroup.SCHEDULING_ALLOCATION,
+            stop_event=stop,
+            claims_allowed=True,
+            heartbeat=heartbeat,
+        )
+        try:
+            await runner(context)
+            await asyncio.sleep(0)
+            assert heartbeat_count == 2
+            assert query_cursors == [None, later_unavailable.listing_id, later_unavailable.listing_id]
+            assert allocation_listing_ids == [ready.listing_id]
+            assert len(completions) == 3  # Two discovery reads; one allocate/write.
+            assert all(completion.outcome.succeeded for completion in completions)
+        finally:
+            owner.close_admission()
+            await owner.drain()
+            for executor in owner.executors:
+                await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
 def test_simulator_outbox_factory_builds_real_provider_and_transport_on_shared_owner() -> None:
     async def scenario() -> None:
         owner = _admission(

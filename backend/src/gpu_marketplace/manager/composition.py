@@ -10,6 +10,7 @@ evidence; test probes are not Phase 2 readiness.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
@@ -76,6 +77,7 @@ from gpu_marketplace.manager.supervisor import (
 )
 
 TransportOutcomeT = TypeVar("TransportOutcomeT")
+logger = logging.getLogger(__name__)
 
 
 class ManagerPhase2ReadinessProbe(Protocol):
@@ -507,9 +509,10 @@ class ManagerOwnedResources:
         """Build the production Scheduler runner from the landed PostgreSQL ports.
 
         Runtime bounds, startup timing, transient classification and signer proof
-        are explicit dependencies. A missing or mismatched proof stops the group;
-        this factory never fabricates G1 readiness. TX-ALLOCATE's unknown COMMIT
-        is reconciled with its original four identities before the cursor advances.
+        are explicit dependencies. Missing, malformed, or mismatched readiness
+        skips only that Listing and advances the bounded cursor; it never fabricates
+        G1 readiness. TX-ALLOCATE's unknown COMMIT is reconciled with its original
+        four identities before the cursor advances.
         The runner consumes its handle result; the composition-wide completion
         observer must not repeat allocation reconciliation (or must deduplicate
         by operation_id).
@@ -539,8 +542,14 @@ class ManagerOwnedResources:
                 if type(locator) is not ListingLocator:
                     raise TypeError("Listing discovery returned an invalid locator")
                 signer = signer_for_worker(locator.worker_id)
-                if type(signer) is not SignerReadiness or signer.worker_id != locator.worker_id:
-                    raise RuntimeError("trusted signer readiness is unavailable for Listing")
+                if (
+                    type(signer) is not SignerReadiness
+                    or signer.worker_id != locator.worker_id
+                ):
+                    logger.info("manager_scheduler_signer_readiness_unavailable")
+                    inspected += 1
+                    cursor = batch.cursor_after(inspected)
+                    continue
                 outcome = await self.scheduler.submit_allocation_transaction(
                     unit_of_work,
                     listing_id=locator.listing_id,
