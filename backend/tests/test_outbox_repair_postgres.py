@@ -259,9 +259,21 @@ def test_probe_deadline_and_ack_running_gates_are_exact_and_write_nothing(
     assert _row(owner_engine, seeded.event_id) == before
 
 
-@pytest.mark.parametrize("receipt_state", ["PENDING", "ACCEPTED"])
+@pytest.mark.parametrize(
+    ("receipt_state", "received_offset", "blocks_repair"),
+    [
+        ("PENDING", timedelta(0), True),
+        ("PENDING", timedelta(seconds=5), True),
+        ("PENDING", timedelta(seconds=120) - timedelta(microseconds=1), True),
+        ("PENDING", timedelta(seconds=120), False),
+        ("ACCEPTED", timedelta(seconds=120), True),
+    ],
+    ids=["pending-at-finish", "pending-after-finish-before-deadline", "pending-one-us-before-deadline",
+         "pending-at-hard-deadline-is-late", "accepted-receipt-always-blocks"],
+)
 def test_on_time_pending_or_accepted_receipt_blocks_repair(
-    owner_engine: Engine, sessions: sessionmaker[Session], receipt_state: str
+    owner_engine: Engine, sessions: sessionmaker[Session], receipt_state: str,
+    received_offset: timedelta, blocks_repair: bool,
 ) -> None:
     seeded = _acked(owner_engine)
     with owner_engine.begin() as connection:
@@ -272,13 +284,19 @@ def test_on_time_pending_or_accepted_receipt_blocks_repair(
         ), {
             "id": uuid.uuid4(), "result": uuid.uuid4(), "job": seeded.job_id,
             "attempt": seeded.attempt_id, "raw": ENVELOPE, "digest": hashlib.sha256(ENVELOPE).digest(),
-            "received": FINISH_DUE_AT, "state": receipt_state,
-            "processed": FINISH_DUE_AT if receipt_state == "ACCEPTED" else None,
+            "received": FINISH_DUE_AT + received_offset, "state": receipt_state,
+            "processed": FINISH_DUE_AT + received_offset if receipt_state == "ACCEPTED" else None,
         })
     before = _row(owner_engine, seeded.event_id)
     result = _provider(sessions, LATE_PROBE).claim_repair_resend(seeded.job_id, report=_Reports())
-    assert result == RepairNoop(RepairNoopReason.RECEIPT_PRESENT)
-    assert _row(owner_engine, seeded.event_id) == before
+    if blocks_repair:
+        assert result == RepairNoop(RepairNoopReason.RECEIPT_PRESENT)
+        assert _row(owner_engine, seeded.event_id) == before
+    else:
+        assert isinstance(result, RepairClaimed)
+        after = _row(owner_engine, seeded.event_id)
+        assert after["repair_owner"] == "repair-a"
+        assert after["repair_version"] == before["repair_version"] + 1
 
 
 @pytest.mark.parametrize("receipt_first", [True, False], ids=["receipt-before-claim", "claim-before-receipt"])
@@ -659,7 +677,9 @@ def _fault_next_commit(sessions: sessionmaker[Session], *, durable: bool) -> Cal
         def faulty() -> None:
             if durable:
                 commit()
-            raise psycopg.OperationalError("acknowledgement lost")
+            error = psycopg.OperationalError("acknowledgement lost")
+            error.sqlstate = "08006"
+            raise error
         driver.commit = faulty
         armed.append((driver, commit))
     event.listen(sessions.kw["bind"], "checkout", on_checkout)
@@ -709,6 +729,30 @@ def test_unknown_finish_commit_is_typed_and_never_replayed(
     assert state["state"] == "ACKED"
 
 
+@pytest.mark.parametrize("durable", [True, False], ids=["commit-unknown-durable", "commit-unknown-lost"])
+def test_unknown_finish_report_failure_preserves_identity_and_sqlstate(
+    owner_engine: Engine, sessions: sessionmaker[Session], durable: bool
+) -> None:
+    seeded = _acked(owner_engine)
+    provider = _provider(sessions, LATE_PROBE)
+    claim = provider.claim_repair_resend(seeded.job_id, report=_Reports())
+    assert isinstance(claim, RepairClaimed)
+    sink = _Reports(fail=True)
+    restore = _fault_next_commit(sessions, durable=durable)
+    try:
+        with pytest.raises(RepairCleanupReportDeliveryError) as failed:
+            provider.finish_repair_resend(
+                claim.event_id, claim.repair_version, claim.owner, None, report=sink
+            )
+    finally:
+        restore()
+    assert len(sink.rows) == 1
+    assert failed.value.event_id == uuid.UUID(seeded.event_id)
+    assert failed.value.attempt_id == uuid.UUID(seeded.attempt_id)
+    assert failed.value.repair_version == claim.repair_version
+    assert failed.value.sqlstate == "08006"
+
+
 def test_claim_returns_after_database_locks_are_released(
     owner_engine: Engine, sessions: sessionmaker[Session]
 ) -> None:
@@ -734,6 +778,76 @@ def test_report_sink_failure_never_hands_out_a_committed_dispatch_claim(
     assert not hasattr(failed.value, "payload_json")
     # The UoW committed its claim, but a failed ownership handoff yielded no dispatch payload.
     assert _row(owner_engine, seeded.event_id)["repair_owner"] == "repair-a"
+
+
+@pytest.mark.parametrize("durable", [True, False], ids=["commit-unknown-durable", "commit-unknown-lost"])
+def test_unknown_claim_report_failure_preserves_operation_identity_and_sqlstate(
+    owner_engine: Engine, sessions: sessionmaker[Session], durable: bool
+) -> None:
+    seeded = _acked(owner_engine)
+    sink = _Reports(fail=True)
+    restore = _fault_next_commit(sessions, durable=durable)
+    try:
+        with pytest.raises(RepairCleanupReportDeliveryError) as failed:
+            _provider(sessions, LATE_PROBE).claim_repair_resend(seeded.job_id, report=sink)
+    finally:
+        restore()
+    assert len(sink.rows) == 1
+    assert failed.value.event_id == uuid.UUID(seeded.event_id)
+    assert failed.value.attempt_id == uuid.UUID(seeded.attempt_id)
+    assert failed.value.repair_version == 1
+    assert failed.value.sqlstate == "08006"
+    assert not hasattr(failed.value, "payload_json")
+    assert _row(owner_engine, seeded.event_id)["repair_owner"] == ("repair-a" if durable else None)
+
+
+def test_finish_lock_timeout_is_not_reported_as_stale_cas(
+    owner_engine: Engine, sessions: sessionmaker[Session]
+) -> None:
+    seeded = _acked(owner_engine)
+    provider = _provider(sessions, LATE_PROBE)
+    claim = provider.claim_repair_resend(seeded.job_id, report=_Reports())
+    assert isinstance(claim, RepairClaimed)
+    locker = owner_engine.connect()
+    transaction = locker.begin()
+    try:
+        locker.execute(text("SELECT id FROM gpu_listings WHERE id = :id FOR UPDATE"),
+                       {"id": seeded.listing_id}).one()
+        finish = _provider(sessions, LATE_PROBE, lock_timeout_ms=50)
+        with pytest.raises(DependencyUnavailable) as timed_out:
+            finish.finish_repair_resend(
+                claim.event_id, claim.repair_version, claim.owner, None, report=_Reports()
+            )
+        assert timed_out.value.sqlstate == "55P03"
+        assert _row(owner_engine, seeded.event_id)["repair_owner"] == claim.owner
+    finally:
+        transaction.rollback()
+        locker.close()
+
+
+def test_finish_lock_timeout_report_failure_retains_identity_and_sqlstate(
+    owner_engine: Engine, sessions: sessionmaker[Session]
+) -> None:
+    seeded = _acked(owner_engine)
+    claim = _provider(sessions, LATE_PROBE).claim_repair_resend(seeded.job_id, report=_Reports())
+    assert isinstance(claim, RepairClaimed)
+    sink = _Reports(fail=True)
+    locker = owner_engine.connect()
+    transaction = locker.begin()
+    try:
+        locker.execute(text("SELECT id FROM gpu_listings WHERE id = :id FOR UPDATE"),
+                       {"id": seeded.listing_id}).one()
+        with pytest.raises(RepairCleanupReportDeliveryError) as failed:
+            _provider(sessions, LATE_PROBE, lock_timeout_ms=50).finish_repair_resend(
+                claim.event_id, claim.repair_version, claim.owner, None, report=sink
+            )
+        assert failed.value.event_id == uuid.UUID(seeded.event_id)
+        assert failed.value.attempt_id == uuid.UUID(seeded.attempt_id)
+        assert failed.value.repair_version == claim.repair_version
+        assert failed.value.sqlstate == "55P03"
+    finally:
+        transaction.rollback()
+        locker.close()
 
 
 def test_every_public_uow_requires_the_operation_cleanup_report_sink(

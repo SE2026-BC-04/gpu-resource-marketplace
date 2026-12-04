@@ -118,15 +118,25 @@ RepairFinishResult = RepairFinished | StaleRepairNoop | RepairFinishCommitUnknow
 class RepairCleanupReportDeliveryError(RuntimeError):
     """Cleanup ownership could not be handed to its owner; any dispatch payload is withheld."""
 
-    def __init__(self, outcome: object) -> None:
+    def __init__(
+        self,
+        outcome: object,
+        *,
+        event_id: uuid.UUID | None = None,
+        attempt_id: uuid.UUID | None = None,
+        repair_version: int | None = None,
+    ) -> None:
         super().__init__("repair cleanup report delivery failed")
-        value = getattr(outcome, "value", outcome)
-        event_id = getattr(value, "event_id", None)
-        attempt_id = getattr(value, "attempt_id", None)
-        version = getattr(value, "repair_version", getattr(value, "observed_repair_version", None))
-        self.event_id = event_id if isinstance(event_id, uuid.UUID) else None
-        self.attempt_id = attempt_id if isinstance(attempt_id, uuid.UUID) else None
-        self.repair_version = version if type(version) is int else None
+        value = getattr(outcome, "intended", getattr(outcome, "value", outcome))
+        # CommitUnknown carries identity under ``intended`` and SQLSTATE alongside it.
+        # Do not retain the value itself: a RepairClaimed contains the dispatch payload.
+        reported_event_id = getattr(value, "event_id", None)
+        reported_attempt_id = getattr(value, "attempt_id", None)
+        reported_version = getattr(value, "repair_version", getattr(value, "observed_repair_version", None))
+        self.event_id = reported_event_id if isinstance(reported_event_id, uuid.UUID) else event_id
+        self.attempt_id = reported_attempt_id if isinstance(reported_attempt_id, uuid.UUID) else attempt_id
+        self.repair_version = reported_version if type(reported_version) is int else repair_version
+        self.sqlstate = getattr(outcome, "sqlstate", None)
 
 
 class _ReportDelivery:
@@ -142,9 +152,18 @@ class _ReportDelivery:
         except Exception:  # noqa: BLE001 - report failures must not leak their contents
             self.failed = True
 
-    def require_delivery(self, outcome: object) -> None:
+    def require_delivery(
+        self,
+        outcome: object,
+        *,
+        event_id: uuid.UUID | None = None,
+        attempt_id: uuid.UUID | None = None,
+        repair_version: int | None = None,
+    ) -> None:
         if self.failed:
-            raise RepairCleanupReportDeliveryError(outcome) from None
+            raise RepairCleanupReportDeliveryError(
+                outcome, event_id=event_id, attempt_id=attempt_id, repair_version=repair_version
+            ) from None
 
 _LOCATE = text(
     "SELECT j.listing_id, a.attempt_id, a.finish_due_at, a.hard_deadline_at, o.event_id "
@@ -161,7 +180,7 @@ _LOCK_OUTBOX = text(
 )
 _RECEIPT = text(
     "SELECT EXISTS (SELECT 1 FROM result_inbox WHERE bound_attempt_id = :attempt_id "
-    "AND (state = 'ACCEPTED' OR (state = 'PENDING' AND received_at <= :finish_due_at))) "
+    "AND (state = 'ACCEPTED' OR (state = 'PENDING' AND received_at < :hard_deadline_at))) "
     "OR EXISTS (SELECT 1 FROM signed_results WHERE attempt_id = :attempt_id)"
 )
 _CLAIM = text(
@@ -283,14 +302,18 @@ class PostgresOutboxRepair:
             raise ValueError("next_repair_at must be timezone-aware")
         delivery = _ReportDelivery(report)
 
+        attempt_identity: uuid.UUID | None = None
+
         def body(tx: Transaction) -> RepairFinished | Abandon[RepairNoopReason]:
+            nonlocal attempt_identity
             located = tx.execute(text(
-                "SELECT a.job_id, j.listing_id FROM execution_outbox o "
+                "SELECT a.job_id, a.attempt_id, j.listing_id FROM execution_outbox o "
                 "JOIN execution_attempts a ON a.attempt_id = o.attempt_id "
                 "JOIN jobs j ON j.id = a.job_id WHERE o.event_id = :event_id"
             ), {"event_id": event_uuid}).one_or_none()
             if located is None:
                 return Abandon(RepairNoopReason.NOT_FOUND)
+            attempt_identity = located.attempt_id
             listing = tx.execute(_LOCK_LISTING, {"listing_id": located.listing_id}).one_or_none()
             if listing is None:
                 return Abandon(RepairNoopReason.LISTING_NOT_FOUND)
@@ -298,6 +321,7 @@ class PostgresOutboxRepair:
             locked = tx.execute(_LOCK_OUTBOX, {"event_id": event_uuid}).one_or_none()
             if locked is None:
                 return Abandon(RepairNoopReason.NOT_FOUND)
+            attempt_identity = locked.attempt_id
             now = self._now(tx)
             row = tx.execute(_FINISH, {
                 "event_id": event_uuid, "version": observed_repair_version, "owner": owner,
@@ -310,10 +334,17 @@ class PostgresOutboxRepair:
 
         try:
             result = self._unit.write(body, report=delivery)
-            delivery.require_delivery(result)
+            delivery.require_delivery(
+                result, event_id=event_uuid, attempt_id=attempt_identity,
+                repair_version=observed_repair_version,
+            )
         except DependencyUnavailable as error:
-            if error.sqlstate == "55P03":
-                return StaleRepairNoop(event_uuid, observed_repair_version)
+            delivery.require_delivery(
+                error, event_id=event_uuid, attempt_id=attempt_identity,
+                repair_version=observed_repair_version,
+            )
+            # A lock timeout means this exact finish did not reach its CAS. Keep it
+            # distinct from the typed stale result, which means the CAS returned zero rows.
             raise
         if isinstance(result, Abandoned):
             return StaleRepairNoop(event_uuid, observed_repair_version)
@@ -341,7 +372,10 @@ class PostgresOutboxRepair:
         if job.status != "RUNNING":
             return Abandon(RepairNoopReason.JOB_NOT_RUNNING)
         now = self._now(tx)
-        if tx.execute(_RECEIPT, {"attempt_id": row.attempt_id, "finish_due_at": located.finish_due_at}).scalar_one():
+        if tx.execute(
+            _RECEIPT,
+            {"attempt_id": row.attempt_id, "hard_deadline_at": located.hard_deadline_at},
+        ).scalar_one():
             return Abandon(RepairNoopReason.RECEIPT_PRESENT)
         if now < located.finish_due_at + _PROBE_DELAY:
             return Abandon(RepairNoopReason.NOT_YET_DUE)
