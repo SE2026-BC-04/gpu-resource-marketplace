@@ -2054,11 +2054,18 @@ def test_30_shutdown_during_registration_rejects_without_untracked_execution() -
 
 def test_16_d16_conflicts_only_while_fingerprint_retained_and_cold_start_is_new_cache() -> None:
     monotonic = FakeMonotonic()
-    with runtime_context(cache_clock=monotonic, cache_ttl_seconds=5,
-                         result_ids=(RESULT_ID, "88888888-8888-4888-8888-888888888888")) as (runtime, client, _, _):
-        assert post(client).status_code == 202
+    original_dispatch = valid_dispatch()
+    with runtime_context(
+        cache_clock=monotonic,
+        cache_ttl_seconds=5,
+        result_ids=(RESULT_ID, "88888888-8888-4888-8888-888888888888"),
+    ) as (runtime, client, first_callbacks, _):
+        assert post(client, original_dispatch).status_code == 202
         assert client.wait_for_attempt(ATTEMPT_ID)
         first_result_id = client.app.state.attempt_cache.snapshot(UUID(ATTEMPT_ID)).receipt.result_id
+        assert first_callbacks
+        first_payload = json.loads(first_callbacks[0].content)["payload"]
+        assert first_payload["result_id"] == str(first_result_id)
         altered = valid_dispatch()
         altered["duration_seconds"] = 61
         assert post(client, altered).status_code == 409
@@ -2070,12 +2077,30 @@ def test_16_d16_conflicts_only_while_fingerprint_retained_and_cold_start_is_new_
         assert retained_result_id != first_result_id
 
     # A fresh process-local cache has no historical fingerprint guarantee.
-    with runtime_context(result_ids=("99999999-9999-4999-8999-999999999999",)) as (cold, cold_client, _, _):
-        assert post(cold_client).status_code == 202
+    with runtime_context(
+        result_ids=("99999999-9999-4999-8999-999999999999",),
+    ) as (cold, cold_client, cold_callbacks, _):
+        assert post(cold_client, original_dispatch).status_code == 202
         assert cold_client.wait_for_attempt(ATTEMPT_ID)
         assert cold.registration_count == 1
         cold_result_id = cold_client.app.state.attempt_cache.snapshot(UUID(ATTEMPT_ID)).receipt.result_id
         assert cold_result_id != retained_result_id
+        assert cold_callbacks
+        cold_payload = json.loads(cold_callbacks[0].content)["payload"]
+        assert cold_payload["result_id"] == str(cold_result_id)
+        assert cold_payload["result_id"] != first_payload["result_id"]
+        stable_claims = (
+            "job_id",
+            "attempt_id",
+            "worker_id",
+            "listing_id",
+            "outcome",
+            "failure_reason",
+            "result_digest",
+        )
+        assert {key: cold_payload[key] for key in stable_claims} == {
+            key: first_payload[key] for key in stable_claims
+        }
 
 
 def test_21_expired_same_attempt_old_callback_cannot_signal_new_registration() -> None:
