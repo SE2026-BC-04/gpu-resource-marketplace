@@ -280,6 +280,8 @@ def test_native_two_managers_reserve_the_head_once(
         ("empty", Noop, "NO_QUEUED_HEAD"),
         ("too_large", Blocked, "HEAD_DOES_NOT_FIT"),
         ("bad_signer", Blocked, "SIGNER_NOT_READY"),
+        ("wrong_worker", Blocked, "SIGNER_NOT_READY"),
+        ("wrong_fingerprint", Blocked, "SIGNER_NOT_READY"),
         ("two_keys", Blocked, "SIGNER_NOT_READY"),
         ("expired", Blocked, "SIGNER_NOT_READY"),
     ],
@@ -318,6 +320,10 @@ def test_native_precedence_keeps_queued_job_and_no_graph(
                 proof,
                 proof_expires_at=owner.execute(text("SELECT clock_timestamp() - interval '1 second'")).scalar_one(),
             )
+        elif setup == "wrong_worker":
+            proof = replace(proof, worker_id=uuid4())
+        elif setup == "wrong_fingerprint":
+            proof = replace(proof, public_key_fingerprint=sha256(bytes([1]) * 32).hexdigest())
     result = adapter(native_engines["gpm_manager_app"]).allocate_one_listing(
         UUID(seed.listing_id), proof
     )
