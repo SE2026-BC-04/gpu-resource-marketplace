@@ -109,8 +109,8 @@ def refused(engine: Engine, statement: str) -> None:
 
 
 def test_the_revision_is_the_single_child_of_r2(script: ScriptDirectory) -> None:
-    assert script.get_heads() == [REVISION]
     assert script.get_revision(REVISION).down_revision == R2_REVISION
+    assert script.get_revision(R2_REVISION).nextrev == {REVISION}
 
 
 def test_the_delta_is_exactly_one_column_grant_to_the_manager_group(script: ScriptDirectory) -> None:
