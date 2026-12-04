@@ -919,9 +919,8 @@ class ManagerOwnedResources:
             if completion is None:
                 return None
             if type(completion.outcome.error) is FinalizationCommitOutcomeUnknown:
-                if await reconcile_unknown_commit(completion):
+                if await owner.reconcile_observed(completion):
                     return _FinalizationCommitReconciled(candidate.job_id)
-                owner.mark_unresolved(completion)
                 raise ManagerFinalizationCommitUnresolved()
             if completion.outcome.error is not None:
                 raise completion.outcome.error

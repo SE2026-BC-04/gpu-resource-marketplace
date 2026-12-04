@@ -37,7 +37,7 @@ from gpu_marketplace.repositories.finalization_contract import (
     Settled,
 )
 from gpu_marketplace.manager.supervisor import ManagerGroup
-from gpu_marketplace.manager.supervisor import ManagerSupervisor
+from gpu_marketplace.manager.supervisor import ManagerSupervisor, ManagerSupervisorError
 from gpu_marketplace.repositories.candidate_discovery import (
     CandidateBatch,
     CandidateLocator,
@@ -422,6 +422,151 @@ def test_late_unknown_commit_reconciles_before_engine_disposal_barrier(
                 assert composition.resource_lifecycle.engine_disposal_is_safe() is False
         finally:
             release.set()
+            if not lifecycle_task.done():
+                await lifecycle_task
+
+    asyncio.run(scenario())
+
+
+def test_cancel_between_observed_unknown_commit_and_reconciliation_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reconciliation_started = threading.Event()
+    release_reconciliation = threading.Event()
+    completions: list[ManagerResourceCompletion] = []
+
+    class DiscoveryDouble:
+        def __init__(self, *_args, **_kwargs) -> None:
+            self.reads = 0
+
+        def list_pending_candidates(self, _after, _bound, *, report):
+            _clean(report)
+            self.reads += 1
+            if self.reads == 1:
+                return CandidateBatch(
+                    (CandidateLocator(INBOX_ID, JOB_ID, ATTEMPT_ID, RECEIVED_AT),),
+                    False,
+                    None,
+                )
+            return CandidateBatch((), False, None)
+
+        def list_due_running_jobs(self, _after, _bound, *, report):
+            _clean(report)
+            return DueBatch((), False, None)
+
+    class TrustedReadDouble:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def read_verification_snapshot(self, _inbox_id, *, report):
+            _clean(report)
+            return snapshot()
+
+    class FinalizerDouble:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def finalize_one(self, job_id, _verified, *, report):
+            _clean(report)
+            raise CommitOutcomeUnknown(
+                FinalizeExpectation(job_id, ATTEMPT_ID, INBOX_ID, uuid4()),
+                "08007",
+            )
+
+    class SettlementDouble:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def reconcile_settlement(self, _expected, *, report):
+            reconciliation_started.set()
+            assert release_reconciliation.wait(3)
+            _clean(report)
+            return NotSettled(GraphClass.RUNNING)
+
+    monkeypatch.setattr(composition_module, "PostgresCandidateDiscovery", DiscoveryDouble)
+    monkeypatch.setattr(
+        composition_module,
+        "PostgresTrustedVerificationReadV1",
+        TrustedReadDouble,
+    )
+    monkeypatch.setattr(composition_module, "FinalizationRepository", FinalizerDouble)
+    monkeypatch.setattr(composition_module, "PostgresDeadlineSettlement", SettlementDouble)
+
+    async def scenario() -> None:
+        admission = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+
+        async def no_owner_work() -> None:
+            return None
+
+        def idle_factory(_resources):
+            async def idle(context):
+                await context.stop_event.wait()
+
+            return idle
+
+        def finalization_factory(resources: ManagerOwnedResources):
+            return resources.create_postgres_finalization_runner(
+                sessions=lambda: object(),
+                lock_timeout_ms=10,
+                statement_timeout_ms=100,
+                max_bytes=LIMITS["max_bytes"],
+                max_depth=LIMITS["max_depth"],
+                candidate_scan_bound=1,
+                due_scan_bound=1,
+            )
+
+        composition = AdmissionManagerComposition(
+            admission=admission,
+            runner_factories={
+                ManagerGroup.SCHEDULING_ALLOCATION: idle_factory,
+                ManagerGroup.OUTBOX_DISPATCH_RETRY: idle_factory,
+                ManagerGroup.INBOX_VERIFICATION_FINALIZATION_DEADLINE: finalization_factory,
+            },
+            phase2_readiness_operation=_readiness,
+            outcome_owner_drain=no_owner_work,
+            on_outcome=completions.append,
+            candidate_observation_seconds=1,
+            deadline_observation_seconds=1,
+        )
+        supervisor = composition.build_supervisor(stop_event=asyncio.Event())
+        lifecycle_task = asyncio.create_task(
+            composition.resource_lifecycle.run(supervisor)
+        )
+        try:
+            assert await asyncio.to_thread(reconciliation_started.wait, 2)
+            finalization_task = supervisor._tasks[
+                ManagerGroup.INBOX_VERIFICATION_FINALIZATION_DEADLINE
+            ]
+            finalization_task.cancel()
+            await asyncio.wait_for(supervisor.stop_event.wait(), timeout=2)
+            assert not lifecycle_task.done()
+
+            release_reconciliation.set()
+            with pytest.raises(ManagerSupervisorError) as raised:
+                await asyncio.wait_for(lifecycle_task, timeout=3)
+
+            unresolved = getattr(raised.value, "outcome_delivery_error", None)
+            assert isinstance(unresolved, ManagerResourceOutcomeDeliveryError)
+            unknown = tuple(
+                completion
+                for completion in completions
+                if type(completion.outcome.error) is CommitOutcomeUnknown
+            )
+            assert len(unknown) == 1
+            assert unresolved.unresolved_completions == unknown
+
+            status = composition.resource_lifecycle.shutdown_status()
+            assert status["workers_idle"] is True
+            assert status["db_ownership_complete"] is True
+            assert status["outcome_delivery_complete"] is False
+            assert status["outcome_owner_terminated"] is False
+            assert composition.resource_lifecycle.engine_disposal_is_safe() is False
+        finally:
+            release_reconciliation.set()
             if not lifecycle_task.done():
                 await lifecycle_task
 

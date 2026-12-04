@@ -136,27 +136,45 @@ class ManagerFinalizationOutcomeOwner:
             if self._reconciler is None:
                 self._retain_unresolved(completion)
                 return
-            task = asyncio.create_task(
-                self._reconcile_late(completion),
-                name="manager:late-finalization-reconciliation",
-            )
-            self._late_tasks.add(task)
-            task.add_done_callback(self._late_tasks.discard)
+            self._start_reconciliation(completion)
             return
         # A detached read or a known finalization result needs no second
         # business action. The callback itself has accepted its exact outcome.
 
-    async def _reconcile_late(
+    def _start_reconciliation(
         self, completion: ManagerResourceCompletion
-    ) -> None:
+    ) -> asyncio.Task[bool]:
+        task = asyncio.create_task(
+            self._reconcile(completion),
+            name="manager:late-finalization-reconciliation",
+        )
+        self._late_tasks.add(task)
+        task.add_done_callback(self._late_tasks.discard)
+        return task
+
+    async def reconcile_observed(
+        self, completion: ManagerResourceCompletion
+    ) -> bool:
+        """Track reconciliation before awaiting so caller cancellation cannot lose it."""
+        if self._reconciler is None:
+            self._retain_unresolved(completion)
+            return False
+        task = self._start_reconciliation(completion)
+        return await asyncio.shield(task)
+
+    async def _reconcile(
+        self, completion: ManagerResourceCompletion
+    ) -> bool:
         try:
             assert self._reconciler is not None
             reconciled = await self._reconciler(completion)
         except BaseException:
             self._retain_unresolved(completion)
-            return
+            return False
         if reconciled is not True:
             self._retain_unresolved(completion)
+            return False
+        return True
 
     def _retain_unresolved(self, completion: ManagerResourceCompletion) -> None:
         self._unresolved[completion.operation.operation_id] = completion
