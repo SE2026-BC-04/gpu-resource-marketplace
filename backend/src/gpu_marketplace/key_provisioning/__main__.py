@@ -4,7 +4,10 @@
 comes from ``--database-url`` or ``GPU_MARKETPLACE_PROVISIONING_DATABASE_URL`` (prefer the
 variable: arguments are visible in process listings); there is no default and the API,
 Manager and migration settings are never read. API, Manager, superuser and table-owner
-identities are refused. Publish a signer bundle only after exit code 0.
+identities are refused. The expected
+provisioning role is required (``--expected-db-role`` or
+``GPU_MARKETPLACE_PROVISIONING_EXPECTED_ROLE``, no default); the writer connection must be
+exactly that role. Publish a signer bundle only after exit code 0.
 
 Exit codes: 0 done, 1 refused with nothing committed by this call (or unexpected failure),
 2 invalid invocation, 3 COMMIT outcome unknown (do not publish; do not mint a new key;
@@ -26,7 +29,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine
 from sqlalchemy.pool import NullPool
 
 from gpu_marketplace.key_provisioning.service import (
@@ -38,18 +41,9 @@ from gpu_marketplace.key_provisioning.service import (
 from gpu_marketplace.result_verification.verifier_v1 import PublicKeyNotAdmissibleError
 
 DATABASE_URL_VARIABLE = "GPU_MARKETPLACE_PROVISIONING_DATABASE_URL"
+EXPECTED_ROLE_VARIABLE = "GPU_MARKETPLACE_PROVISIONING_EXPECTED_ROLE"
 _MATERIAL_MEMBERS = ("worker_id", "key_id", "public_key", "self_check_signature")
 _BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
-_REFUSED_IDENTITY = text(
-    "SELECT EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname IN (current_user, session_user) AND r.rolsuper) "
-    "OR EXISTS (SELECT 1 FROM pg_roles g WHERE g.rolname IN "
-    "('gpm_api_rw', 'gpm_api_app', 'gpm_manager_rw', 'gpm_manager_app') "
-    "AND (pg_has_role(session_user, g.oid, 'MEMBER') OR pg_has_role(current_user, g.oid, 'MEMBER'))) "
-    "OR EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = to_regclass('public.worker_public_keys') "
-    "AND pg_has_role(session_user, c.relowner, 'MEMBER'))"
-)
-
-
 class _InvalidInput(Exception):
     pass
 
@@ -80,6 +74,9 @@ def _parser() -> _Parser:
     ):
         command = commands.add_parser(name, help=summary, description=summary, allow_abbrev=False)
         command.add_argument("--database-url", help=f"or set {DATABASE_URL_VARIABLE}")
+        command.add_argument(
+            "--expected-db-role", help=f"required; or set {EXPECTED_ROLE_VARIABLE}"
+        )
         command.add_argument("--lock-timeout-ms", type=_positive, required=True)
         command.add_argument("--statement-timeout-ms", type=_positive, required=True)
         if name == "retire":
@@ -141,11 +138,6 @@ def open_database(url: str) -> Callable[[], Any]:
     return create_engine(url, poolclass=NullPool, hide_parameters=True).connect
 
 
-def identity_is_refused(connect: Callable[[], Any]) -> bool:
-    with connect() as connection:
-        return connection.execute(_REFUSED_IDENTITY).scalar_one() is not False
-
-
 def _fail(code: int, label: str, reason: str) -> int:
     print(f"{label}: {reason}", file=sys.stderr)
     return code
@@ -161,13 +153,16 @@ def _run(args: argparse.Namespace, env: Mapping[str, str]) -> int:
         return _fail(2, "ERROR", "DATABASE_URL_REQUIRED")
     if not url.startswith("postgresql+psycopg://"):
         return _fail(2, "ERROR", "INVALID_INPUT")
+    expected_role = args.expected_db_role or env.get(EXPECTED_ROLE_VARIABLE)
+    if not expected_role:
+        return _fail(2, "ERROR", "EXPECTED_ROLE_REQUIRED")
     if material is not None:
         admit(material)  # an inadmissible key never opens a connection
-    connect = open_database(url)
-    if identity_is_refused(connect):
-        return _fail(1, "REFUSED", "IDENTITY_NOT_ALLOWED")
     service = WorkerKeyLifecycleV1(
-        connect, lock_timeout_ms=args.lock_timeout_ms, statement_timeout_ms=args.statement_timeout_ms
+        open_database(url),
+        expected_db_role=expected_role,
+        lock_timeout_ms=args.lock_timeout_ms,
+        statement_timeout_ms=args.statement_timeout_ms,
     )
     if args.command == "register":
         result = service.register(material)

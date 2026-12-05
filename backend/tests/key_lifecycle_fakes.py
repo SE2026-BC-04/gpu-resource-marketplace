@@ -17,6 +17,7 @@ from gpu_marketplace.result_verification.verifier_v1 import key_registration_mes
 from key_fixtures_v1 import new_signer
 
 RETIRED = datetime(2026, 11, 1, tzinfo=timezone.utc)
+ROLE = "test-provisioning-role"
 
 
 class _Driver(Exception):
@@ -53,6 +54,7 @@ class FakeDatabase:
         self.workers = set(workers)
         self.keys: dict[UUID, list] = {}
         self.running = 0
+        self.identity_allowed = True
         self.log: list[str] = []
         self.parameters: list[dict] = []
         self.connects = 0
@@ -118,6 +120,8 @@ class FakeConnection:
         db = self.db
         db.log.append(sql)
         db.parameters.append(p)
+        if sql.startswith("SELECT current_user = "):
+            return _Result([db.identity_allowed])
         if sql.startswith(("SET ", "SELECT set_config", "SELECT pg_advisory")):
             return _Result([None])
         if sql.startswith("SELECT id FROM workers"):

@@ -1,7 +1,7 @@
 """Native PostgreSQL evidence for the TV3 Worker key lifecycle service.
 
-Runs as the disposable test cluster's owner: it shows lock behaviour and business rules,
-NOT least privilege. Evidence under the real provisioning login is TV2's N-13 / N-14.
+The service writes as a temporary test role; the owner sets up and observes. It shows lock
+behaviour and business rules, NOT the least privilege of the real role. Evidence under the real provisioning login is TV2's N-13 / N-14.
 The GA-6 rejection write does not exist yet (durable rejection is on HOLD); its side of the
 race is modelled with the accepted ``key_id`` try-shared lock.
 
@@ -20,9 +20,9 @@ import pytest
 from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
 
-from gpu_marketplace.key_provisioning import __main__ as cli
 from gpu_marketplace.key_provisioning.service import KeyLifecycleError, WorkerKeyLifecycleV1
 from key_lifecycle_fakes import material
+from key_lifecycle_roles import temporary_role, writer_connect
 from test_phase2_role_grants_postgres import r1_database, r2_database  # noqa: F401
 from test_schema_constraints import add_job, add_listing, add_user, add_worker
 
@@ -33,9 +33,27 @@ SHARED_WORKER = text(
 )
 
 
-def service(owner: Engine) -> WorkerKeyLifecycleV1:
+_ROLE: list[str] = []
+
+
+@pytest.fixture(autouse=True)
+def writer_role(r2_database: Engine):
+    """The service refuses the cluster owner (KL-35), so each test writes as a temporary role."""
+    with temporary_role(r2_database) as role:
+        _ROLE.append(role)
+        try:
+            yield role
+        finally:
+            _ROLE.pop()
+
+
+def service(owner: Engine, connect=None) -> WorkerKeyLifecycleV1:
     # Explicit test values, not production budgets.
-    return WorkerKeyLifecycleV1(owner.connect, lock_timeout_ms=15_000, statement_timeout_ms=20_000)
+    role = _ROLE[-1]
+    return WorkerKeyLifecycleV1(
+        connect or writer_connect(owner, role), expected_db_role=role,
+        lock_timeout_ms=15_000, statement_timeout_ms=20_000,
+    )
 
 
 def new_worker(owner: Engine) -> UUID:
@@ -140,7 +158,7 @@ def test_a_ga6_rejection_cannot_take_the_key_id_while_it_is_being_registered(r2_
             inserted.set()
             assert release.wait(15)
 
-    event.listen(r2_database, "after_cursor_execute", hold_after_insert)
+    event.listen(Engine, "after_cursor_execute", hold_after_insert)
     try:
         with pool() as executor:
             writer = executor.submit(service(r2_database).register, item)
@@ -152,7 +170,7 @@ def test_a_ga6_rejection_cannot_take_the_key_id_while_it_is_being_registered(r2_
                 release.set()
             assert writer.result(timeout=15).outcome == "REGISTERED"
     finally:
-        event.remove(r2_database, "after_cursor_execute", hold_after_insert)
+        event.remove(Engine, "after_cursor_execute", hold_after_insert)
     with r2_database.begin() as rejection:
         assert rejection.execute(TRY_SHARED_KEY, {"key": item.key_id}).scalar_one() is True
 
@@ -201,10 +219,6 @@ def test_two_concurrent_registrations_cannot_both_become_the_third_key(r2_databa
             outcomes.append(call.result().outcome if error is None else error.code)
     assert sorted(outcomes) == ["REGISTERED", "TOO_MANY_ACTIVE_KEYS"]
     assert len(active_keys(r2_database, worker_id)) == 2
-
-
-def test_the_cli_identity_check_refuses_the_cluster_owner(r2_database: Engine) -> None:
-    assert cli.identity_is_refused(r2_database.connect) is True
 
 
 def test_the_primary_key_is_reported_by_the_name_the_service_maps(r2_database: Engine) -> None:

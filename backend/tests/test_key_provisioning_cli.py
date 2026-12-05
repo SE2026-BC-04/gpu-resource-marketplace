@@ -14,9 +14,10 @@ import sys
 import pytest
 
 from gpu_marketplace.key_provisioning import __main__ as cli
-from key_lifecycle_fakes import FakeDatabase, connection_lost, material
+from key_lifecycle_fakes import ROLE, FakeDatabase, connection_lost, material
 
 URL_VAR = "GPU_MARKETPLACE_PROVISIONING_DATABASE_URL"
+ROLE_VAR = "GPU_MARKETPLACE_PROVISIONING_EXPECTED_ROLE"
 URL = "postgresql+psycopg://operator:URL-PASSWORD-SENTINEL@127.0.0.1:1/x"
 TIMEOUTS = ["--lock-timeout-ms", "1000", "--statement-timeout-ms", "2000"]
 
@@ -49,12 +50,11 @@ def db(monkeypatch):
         return database.connect
 
     monkeypatch.setattr(cli, "open_database", open_database)
-    monkeypatch.setattr(cli, "identity_is_refused", lambda connect: False)
     return database
 
 
 def run(capsys, argv, env=None):
-    code = cli.main(argv, env={URL_VAR: URL} if env is None else env)
+    code = cli.main(argv, env={URL_VAR: URL, ROLE_VAR: ROLE} if env is None else env)
     out, err = capsys.readouterr()
     assert "SENTINEL" not in out + err
     return code, out, err
@@ -107,7 +107,7 @@ def test_a_bundle_that_is_not_exactly_the_four_public_members_is_refused(db, cap
 )
 def test_no_private_key_is_accepted_and_a_usage_error_echoes_nothing(db, capsys, extra) -> None:
     with pytest.raises(SystemExit) as caught:
-        cli.main(["register", *flags(material()), *TIMEOUTS, *extra], env={URL_VAR: URL})
+        cli.main(["register", *flags(material()), *TIMEOUTS, *extra], env={URL_VAR: URL, ROLE_VAR: ROLE})
     out, err = capsys.readouterr()
     assert caught.value.code == 2 and "SENTINEL" not in out + err
     assert db.urls == []
@@ -127,22 +127,22 @@ def test_there_is_no_default_or_borrowed_database_credential(db, capsys, env) ->
 def test_the_database_url_argument_is_used_when_given(db, capsys) -> None:
     item = material()
     db.workers.add(item.worker_id)
-    assert run(capsys, ["register", *flags(item), *TIMEOUTS, "--database-url", URL], env={})[0] == 0
+    assert run(capsys, ["register", *flags(item), *TIMEOUTS, "--database-url", URL], env={ROLE_VAR: ROLE})[0] == 0
     assert db.urls == [URL]
 
 
 def test_timeouts_have_no_default(db, capsys) -> None:
     with pytest.raises(SystemExit):
-        cli.main(["register", *flags(material())], env={URL_VAR: URL})
+        cli.main(["register", *flags(material())], env={URL_VAR: URL, ROLE_VAR: ROLE})
 
 
-def test_an_api_manager_or_owner_identity_is_refused_before_any_write(db, capsys, monkeypatch) -> None:
-    monkeypatch.setattr(cli, "identity_is_refused", lambda connect: True)
+def test_an_api_manager_or_owner_identity_is_refused_before_any_write(db, capsys) -> None:
+    db.identity_allowed = False
     item = material()
     db.workers.add(item.worker_id)
     code, _out, err = run(capsys, ["register", *flags(item), *TIMEOUTS])
     assert code == 1 and "IDENTITY_NOT_ALLOWED" in err
-    assert db.keys == {} and db.connects == 0
+    assert db.keys == {} and "COMMIT" not in db.log
 
 
 def test_an_inadmissible_key_never_reaches_the_database(db, capsys) -> None:

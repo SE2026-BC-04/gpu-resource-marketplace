@@ -18,13 +18,13 @@ from gpu_marketplace.key_provisioning.service import (
 )
 from gpu_marketplace.result_verification.verifier_v1 import PublicKeyNotAdmissibleError
 from key_fixtures_v1 import OFF_CURVE_KEY, SMALL_ORDER_OR_NONCANONICAL_KEYS
-from key_lifecycle_fakes import FakeDatabase, connection_lost, integrity_error, material
+from key_lifecycle_fakes import ROLE, FakeDatabase, connection_lost, integrity_error, material
 
 TIMEOUTS = {"lock_timeout_ms": 1_000, "statement_timeout_ms": 2_000}
 
 
 def service(db: FakeDatabase) -> WorkerKeyLifecycleV1:
-    return WorkerKeyLifecycleV1(db.connect, **TIMEOUTS)
+    return WorkerKeyLifecycleV1(db.connect, **TIMEOUTS, expected_db_role=ROLE)
 
 
 def refused(code: str, call) -> KeyLifecycleError:
@@ -190,7 +190,7 @@ def test_an_unknown_commit_that_finds_other_facts_is_a_conflict() -> None:
         return db.connect()
 
     db.commit_error = connection_lost()
-    lifecycle = WorkerKeyLifecycleV1(connect, **TIMEOUTS)
+    lifecycle = WorkerKeyLifecycleV1(connect, **TIMEOUTS, expected_db_role=ROLE)
     refused("KEY_ID_CONFLICT", lambda: lifecycle.register(item))
     assert len(writes(db)) == 1
 
@@ -205,7 +205,7 @@ def test_a_failed_reconciliation_read_stays_unknown() -> None:
             raise connection_lost()
         return db.connect()
 
-    lifecycle = WorkerKeyLifecycleV1(connect, **TIMEOUTS)
+    lifecycle = WorkerKeyLifecycleV1(connect, **TIMEOUTS, expected_db_role=ROLE)
     refused("COMMIT_OUTCOME_UNKNOWN", lambda: lifecycle.register(item))
 
 
@@ -343,9 +343,9 @@ def test_retire_refuses_a_key_the_worker_does_not_own(case) -> None:
 def test_timeouts_are_required_and_positive(missing) -> None:
     db = FakeDatabase()
     with pytest.raises(TypeError):
-        WorkerKeyLifecycleV1(db.connect, **{k: v for k, v in TIMEOUTS.items() if k != missing})
+        WorkerKeyLifecycleV1(db.connect, expected_db_role=ROLE, **{k: v for k, v in TIMEOUTS.items() if k != missing})
     with pytest.raises(ValueError):
-        WorkerKeyLifecycleV1(db.connect, **{**TIMEOUTS, missing: 0})
+        WorkerKeyLifecycleV1(db.connect, expected_db_role=ROLE, **{**TIMEOUTS, missing: 0})
 
 
 def test_key_material_repr_shows_no_key_or_signature() -> None:

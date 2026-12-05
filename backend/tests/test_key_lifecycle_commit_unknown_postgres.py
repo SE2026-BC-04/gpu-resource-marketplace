@@ -1,6 +1,6 @@
 """Native check of reconciliation after a COMMIT that raised a non-SQLAlchemy exception.
 
-The failure is injected around a real transaction of the disposable cluster's owner, before
+The failure is injected around a real transaction of a temporary test role on the disposable cluster, before
 or after PostgreSQL's COMMIT. It is not a real network loss and not least-privilege evidence.
 """
 
@@ -11,7 +11,8 @@ from sqlalchemy.engine import Engine
 
 from gpu_marketplace.key_provisioning.service import KeyLifecycleError, WorkerKeyLifecycleV1
 from key_lifecycle_fakes import material
-from test_key_lifecycle_postgres import active_keys, new_worker, service
+from key_lifecycle_roles import writer_connect
+from test_key_lifecycle_postgres import _ROLE, active_keys, new_worker, service, writer_role  # noqa: F401
 from test_phase2_role_grants_postgres import r1_database, r2_database  # noqa: F401
 
 
@@ -42,13 +43,14 @@ class _Connection:
 def failing_once(owner: Engine, failure, *, landed: bool) -> WorkerKeyLifecycleV1:
     """The first connection fails at COMMIT; the reconciliation connection is ordinary."""
     opened = []
+    writer = writer_connect(owner, _ROLE[-1])
 
     def connect():
         opened.append(None)
-        connection = owner.connect()
+        connection = writer()
         return _Connection(connection, failure, landed) if len(opened) == 1 else connection
 
-    return WorkerKeyLifecycleV1(connect, lock_timeout_ms=15_000, statement_timeout_ms=20_000)
+    return service(owner, connect)
 
 
 @pytest.mark.parametrize("failure", [RuntimeError, OSError])

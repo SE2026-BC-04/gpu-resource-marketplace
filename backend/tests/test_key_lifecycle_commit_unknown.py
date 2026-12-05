@@ -10,7 +10,7 @@ import pytest
 
 from gpu_marketplace.key_provisioning import __main__ as cli
 from gpu_marketplace.key_provisioning.service import KeyLifecycleError, WorkerKeyLifecycleV1
-from key_lifecycle_fakes import FakeDatabase, material
+from key_lifecycle_fakes import ROLE, FakeDatabase, material
 
 TIMEOUTS = {"lock_timeout_ms": 1_000, "statement_timeout_ms": 2_000}
 URL = "postgresql+psycopg://operator:x@127.0.0.1:1/x"
@@ -71,7 +71,7 @@ def refused_unknown(call, service):
 def test_a_commit_that_landed_is_reconciled_from_the_row(operation, failure) -> None:
     db, item, call = scenario(operation)
     fail_commit(db, failure, landed=True)
-    result = call(WorkerKeyLifecycleV1(db.connect, **TIMEOUTS))
+    result = call(WorkerKeyLifecycleV1(db.connect, **TIMEOUTS, expected_db_role=ROLE))
     expected = "ALREADY_REGISTERED" if operation in ("register", "rotate") else "RETIRED"
     assert (result.outcome, result.key_id, result.reconciled) == (expected, item.key_id, True)
     assert db.connects == 2 and len(writes(db)) == 1
@@ -83,7 +83,7 @@ def test_a_commit_that_landed_is_reconciled_from_the_row(operation, failure) -> 
 def test_a_commit_that_is_not_visible_stays_unknown_and_is_not_resent(operation, failure) -> None:
     db, _item, call = scenario(operation)
     fail_commit(db, failure, landed=False)
-    refused_unknown(call, WorkerKeyLifecycleV1(db.connect, **TIMEOUTS))
+    refused_unknown(call, WorkerKeyLifecycleV1(db.connect, **TIMEOUTS, expected_db_role=ROLE))
     assert db.connects == 2 and len(writes(db)) == 1
     assert_reconciled_under_both_locks(db)
 
@@ -101,7 +101,7 @@ def test_other_facts_under_the_key_id_are_a_conflict(operation, failure) -> None
         return db.connect()
 
     with pytest.raises(KeyLifecycleError) as caught:
-        call(WorkerKeyLifecycleV1(connect, **TIMEOUTS))
+        call(WorkerKeyLifecycleV1(connect, **TIMEOUTS, expected_db_role=ROLE))
     assert caught.value.code == "KEY_ID_CONFLICT"
     assert len(writes(db)) == 1
 
@@ -117,7 +117,7 @@ def test_a_reconciliation_that_fails_with_any_exception_stays_unknown(operation,
             raise failure("DRIVER-TEXT-SENTINEL")
         return db.connect()
 
-    refused_unknown(call, WorkerKeyLifecycleV1(connect, **TIMEOUTS))
+    refused_unknown(call, WorkerKeyLifecycleV1(connect, **TIMEOUTS, expected_db_role=ROLE))
 
 
 @FAILURES
@@ -128,7 +128,7 @@ def test_an_exception_before_commit_is_not_treated_as_a_commit_outcome(failure) 
         raise failure("before")
 
     with pytest.raises(failure):
-        call(WorkerKeyLifecycleV1(connect, **TIMEOUTS))
+        call(WorkerKeyLifecycleV1(connect, **TIMEOUTS, expected_db_role=ROLE))
 
 
 def cli_arguments(operation, db):
@@ -142,9 +142,11 @@ def test_cli_exit_code_after_a_failing_commit(monkeypatch, capsys, failure, land
     db, _item, _call = scenario("retire")
     fail_commit(db, failure, landed=landed)
     monkeypatch.setattr(cli, "open_database", lambda url: db.connect)
-    monkeypatch.setattr(cli, "identity_is_refused", lambda connect: False)
     argv = [*cli_arguments("retire", db), "--lock-timeout-ms", "1000", "--statement-timeout-ms", "2000"]
-    assert cli.main(argv, env={"GPU_MARKETPLACE_PROVISIONING_DATABASE_URL": URL}) == code
+    assert cli.main(argv, env={
+        "GPU_MARKETPLACE_PROVISIONING_DATABASE_URL": URL,
+        "GPU_MARKETPLACE_PROVISIONING_EXPECTED_ROLE": ROLE,
+    }) == code
     out, err = capsys.readouterr()
     assert "SENTINEL" not in out + err
     assert ("COMMIT_OUTCOME_UNKNOWN" in err) is (code == 3)

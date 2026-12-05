@@ -1,8 +1,13 @@
 """Serialized Worker signing key lifecycle: register, rotate K1 to K2, retire.
 
 Contract: ``TV3_KEY_LIFECYCLE_PROVISIONING_CONTRACT.md`` (KL-06..19) with
-``DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01``. The caller supplies ``connect``; credentials, role
-and grants are not chosen here. Only public key material passes through this module.
+``DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01``. The caller supplies ``connect`` and the name of the
+expected provisioning role; credentials, the real role name and grants are not chosen here.
+Only public key material passes through this module.
+
+Each writer transaction, on its own connection and before any lock or write, requires that
+``current_user`` and ``session_user`` both equal the expected role, that the role is not
+and cannot act as a superuser, a runtime group or the owner of the key table (KL-35).
 
 Every writer step is one short ``READ COMMITTED`` transaction that takes, in this order,
 the exclusive Worker advisory lock (D-18), the exclusive ``key_id`` advisory lock
@@ -34,6 +39,15 @@ from gpu_marketplace.result_verification.verifier_v1 import admit_worker_public_
 
 _ISOLATION = text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
 _SET_LOCAL = text("SELECT set_config(:name, :value, true)")
+_IDENTITY = text(
+    "SELECT current_user = CAST(:role AS text) AND session_user = CAST(:role AS text) "
+    "AND NOT EXISTS (SELECT 1 FROM pg_roles r WHERE (r.rolsuper OR r.rolname IN "
+    "('gpm_api_rw', 'gpm_api_app', 'gpm_manager_rw', 'gpm_manager_app')) "
+    "AND pg_has_role(session_user, r.oid, 'MEMBER')) "
+    "AND EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = to_regclass(CAST(:table AS text)) "
+    "AND NOT pg_has_role(session_user, c.relowner, 'MEMBER'))"
+)
+_KEY_TABLE = "public.worker_public_keys"
 # The same hashing of the Worker as TX-ALLOCATE (repositories/allocation.py), exclusive.
 _LOCK_WORKER = text(
     "SELECT pg_advisory_xact_lock("
@@ -113,9 +127,17 @@ def admit(material: KeyMaterialV1) -> None:
 
 class WorkerKeyLifecycleV1:
     def __init__(
-        self, connect: Callable[[], Any], *, lock_timeout_ms: int, statement_timeout_ms: int
+        self,
+        connect: Callable[[], Any],
+        *,
+        expected_db_role: str,
+        lock_timeout_ms: int,
+        statement_timeout_ms: int,
     ) -> None:
-        """``connect`` returns a new SQLAlchemy ``Connection``. Timeouts have no default."""
+        """``connect`` returns a new SQLAlchemy ``Connection``. Nothing has a default."""
+        if type(expected_db_role) is not str or not expected_db_role:
+            raise ValueError("the expected provisioning role must be a non-empty name")
+        self._expected_db_role = expected_db_role
         for value in (lock_timeout_ms, statement_timeout_ms):
             if type(value) is not int or value < 1:
                 raise ValueError("timeouts must be positive integer milliseconds")
@@ -254,7 +276,8 @@ class WorkerKeyLifecycleV1:
         try:
             found = self._transaction(worker_id, key_id, lambda connection: (reconcile(connection), False))
         except KeyLifecycleError as error:
-            if error.code != "DATABASE_UNAVAILABLE":
+            # Neither says anything about the earlier COMMIT.
+            if error.code not in ("DATABASE_UNAVAILABLE", "IDENTITY_NOT_ALLOWED"):
                 raise
         except Exception:  # noqa: BLE001 - a failed read-back leaves the outcome unknown
             pass
@@ -273,6 +296,9 @@ class WorkerKeyLifecycleV1:
             connection.execute(_ISOLATION)
             for name, value in self._timeouts:
                 connection.execute(_SET_LOCAL, {"name": name, "value": value})
+            identity = {"role": self._expected_db_role, "table": _KEY_TABLE}
+            if connection.execute(_IDENTITY, identity).scalar_one() is not True:
+                raise KeyLifecycleError("IDENTITY_NOT_ALLOWED")  # closing rolls back
             connection.execute(_LOCK_WORKER, {"worker_id": worker_id})
             connection.execute(_LOCK_KEY, {"key_id": key_id})
             value, wrote = work(connection)
