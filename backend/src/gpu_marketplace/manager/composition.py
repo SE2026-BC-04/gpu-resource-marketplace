@@ -1098,13 +1098,17 @@ class ManagerOwnedResources:
 
 
 class ManagerSignerReadinessResourceAdapter:
-    """Run the G1 key read as a bounded DB UoW, then prove outside DB ownership.
+    """Run G1 key read and proof through bounded ownership in two phases.
 
     The active-key read is a whole UoW submitted through ``submit_db`` with
     this operation's cleanup capability. The proof is attempted only after its
     exact completion callback ran and the same operation has no unresolved DB
-    ownership or outcome delivery. No DB connection or executor reservation is
-    held across the synchronous HTTP exchange.
+    ownership or outcome delivery. The proof runs through this same admission
+    owner's bounded executor and outcome registry with zero DB connections;
+    only the DB connection and DB reservation are released before HTTP. The
+    adapter submits only the canonical verifier's ``prove`` method with its
+    typed read result; the admission owner does not prove arbitrary callables
+    are DB-free.
     """
 
     def __init__(
@@ -1146,22 +1150,38 @@ class ManagerSignerReadinessResourceAdapter:
 
         # submit_db's synchronous observer has consumed the operation-bound
         # report and released this operation's executor/DB reservations before
-        # this coroutine resumes. The verifier's proof step is synchronous and
-        # is deliberately outside any DB admission; it cannot run via verify(),
-        # which would reacquire keys outside the canonical owner.
-        proof = self._verifier.prove(read)
+        # this coroutine resumes. Submit the blocking HTTP/verification step
+        # through the same owner with an executor slot and registry entry but
+        # zero DB connections. It cannot run via verify(), which would reacquire
+        # keys outside the canonical owner.
+        proof_completion = await self._submit_and_observe(
+            lambda on_outcome: self._admission.submit_non_db(
+                ManagerResourceLane.SCHEDULER,
+                ManagerResourceVector(1, 0, 1),
+                self._verifier.prove,
+                read,
+                on_outcome=on_outcome,
+            ),
+            deliver_to_manager_owner=False,
+        )
+        if proof_completion.outcome.error is not None:
+            raise proof_completion.outcome.error
+        proof = proof_completion.outcome.value
         if type(proof) not in {SignerReadiness, SignerNotReady}:
             raise TypeError("G1 proof returned an invalid typed outcome")
         return proof
 
-    async def _submit_and_observe(self, submit) -> ManagerResourceCompletion:
+    async def _submit_and_observe(
+        self, submit, *, deliver_to_manager_owner: bool = True
+    ) -> ManagerResourceCompletion:
         loop = asyncio.get_running_loop()
         delivered = asyncio.Event()
         completions: list[ManagerResourceCompletion] = []
 
         def observe(completion: ManagerResourceCompletion) -> None:
             try:
-                self._on_outcome(completion)
+                if deliver_to_manager_owner:
+                    self._on_outcome(completion)
             finally:
                 completions.append(completion)
                 # Wake only after ManagerResourceAdmission has finished its
