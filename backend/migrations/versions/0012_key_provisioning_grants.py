@@ -13,10 +13,14 @@ granted to ``PUBLIC``.
 time. It applies to every caller, the owner included.
 
 Preconditions, all fail closed: exact parent revision, one approved head, approved role definitions, the runtime
-matrix exactly, and a provisioning group and login that hold nothing beyond ``CONNECT`` on this database. After the
-grants the provisioning privileges are read back and must equal the matrix. Nothing is repaired.
+matrix exactly, and provisioning roles that hold nothing, except that the group may already hold ``CONNECT`` on this
+database. After the grants the provisioning privileges are read back and must equal the matrix. Nothing is repaired.
+The read-back covers effective privileges on the relations of schema public, and any grant, default privilege or
+ownership recorded for either role elsewhere in this database. It does not judge what ``PUBLIC`` may do outside those
+relations, such as the default ``EXECUTE`` on a function.
 
-Downgrade drops the guard and revokes what this revision granted, including ``CONNECT``. Roles and rows are kept.
+Downgrade drops the guard and revokes what this revision granted. That includes ``CONNECT``, also one the group held
+before the upgrade: no earlier state is recorded, and a downgrade never leaves more access. Roles and rows are kept.
 
 Revision ID: 0012_key_provisioning_grants
 Revises: 0011_worker_key_raw_unique
@@ -77,8 +81,10 @@ def provisioning_problems(
 ) -> list[str]:
     """Differences between what the provisioning roles can do and ``grants``. Read-only.
 
-    Effective privileges count, however they were obtained. ``CONNECT`` on this database and ``USAGE`` on schema
-    public are not judged here. The login may hold nothing directly.
+    On the relations of schema public effective privileges count, however they were obtained. Elsewhere in this
+    database any recorded grant, default privilege or ownership of either role counts; what ``PUBLIC`` may do there
+    does not. ``CONNECT`` on this database and ``USAGE`` on schema public are not judged for the group. The login may
+    hold nothing directly.
     """
     roles = existing_roles(bind)
     expected = {(privilege, table, column) for _, privilege, table, columns in grants for column in columns}
@@ -135,6 +141,25 @@ def provisioning_problems(
         ):
             if held_here:
                 found.append(f"{role} has {label}")
+
+    # Functions, other schemas and their relations, types, default privileges, ownership: pg_shdepend records every
+    # grant to a role. Database entries are shared (dbid 0); public relations and schema public are judged around this.
+    found += [
+        f"{role} holds a grant or ownership on {name}"
+        for role, name in bind.execute(
+            sa.text(
+                "SELECT r.rolname, pg_describe_object(d.classid, d.objid, d.objsubid) "
+                "FROM pg_shdepend d JOIN pg_roles r ON r.oid = d.refobjid "
+                "WHERE d.refclassid = 'pg_authid'::regclass AND r.rolname = ANY(CAST(:roles AS text[])) "
+                "AND d.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+                "AND NOT (d.classid = 'pg_namespace'::regclass AND d.objid = 'public'::regnamespace) "
+                "AND NOT (d.classid = 'pg_class'::regclass AND EXISTS (SELECT 1 FROM pg_class c "
+                "WHERE c.oid = d.objid AND c.relnamespace = 'public'::regnamespace)) "
+                "ORDER BY 1, 2"
+            ),
+            {"roles": roles},
+        )
+    ]
 
     found += [
         f"explicit {privilege}{' with grant option' if grantable else ''} to {role} on {name}"

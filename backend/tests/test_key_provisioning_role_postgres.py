@@ -437,21 +437,26 @@ def test_downgrade_removes_the_grants_and_the_guard_and_upgrade_restores_them(
 
     command.downgrade(alembic_config, PARENT)
     assert (version(owner), guard_exists(owner), privileges(owner, GROUP), keys(owner)) == (PARENT, False, set(), before)
-    with owner.connect() as c:
-        direct = c.execute(
-            text(
-                "SELECT count(*) FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a "
-                "WHERE d.datname = current_database() AND a.grantee = to_regrole(:r)"
-            ),
-            {"r": GROUP},
-        ).scalar_one()
-    assert direct == 0
+    assert direct_database_entries(owner, GROUP) == 0
 
     command.upgrade(alembic_config, REVISION)
     assert (version(owner), guard_exists(owner), privileges(owner, GROUP)) == (REVISION, True, MATRIX)
 
 
-def test_upgrade_accepts_a_database_connect_that_is_already_there(
+def direct_database_entries(engine: Engine, role: str) -> int:
+    with engine.connect() as c:
+        return int(
+            c.execute(
+                text(
+                    "SELECT count(*) FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a "
+                    "WHERE d.datname = current_database() AND a.grantee = to_regrole(:r)"
+                ),
+                {"r": role},
+            ).scalar_one()
+        )
+
+
+def test_a_database_connect_that_is_already_there_is_accepted_and_leaves_with_the_downgrade(
     at_parent: Engine, alembic_config: Config, test_database: TestDatabase
 ) -> None:
     run(at_parent, f'GRANT CONNECT ON DATABASE "{make_url(test_database.url).database}" TO {GROUP}')
@@ -459,6 +464,9 @@ def test_upgrade_accepts_a_database_connect_that_is_already_there(
     command.upgrade(alembic_config, REVISION)
 
     assert version(at_parent) == REVISION
+    # No state records who granted it first, so the downgrade takes it away: access never widens.
+    command.downgrade(alembic_config, PARENT)
+    assert (version(at_parent), direct_database_entries(at_parent, GROUP)) == (PARENT, 0)
 
 
 def _unchanged(engine: Engine) -> None:
@@ -528,6 +536,43 @@ def test_upgrade_refuses_privileges_given_to_the_login_itself(
             _unchanged(at_parent)
         finally:
             run(at_parent, f"DROP OWNED BY {LOGIN}")
+
+
+OTHER_SCHEMA = "gpm_t_provision_other"
+
+
+@pytest.mark.parametrize(
+    ("grant", "named"),
+    [
+        (f"GRANT EXECUTE ON FUNCTION public.fn_t_probe() TO {GROUP}", "fn_t_probe"),
+        (f"GRANT EXECUTE ON FUNCTION public.fn_t_probe() TO {LOGIN}", "fn_t_probe"),
+        (f"GRANT USAGE ON SCHEMA {OTHER_SCHEMA} TO {GROUP}", OTHER_SCHEMA),
+        (f"GRANT SELECT ON {OTHER_SCHEMA}.t TO {GROUP}", OTHER_SCHEMA),
+        (f"GRANT SELECT (id) ON {OTHER_SCHEMA}.t TO {LOGIN}", OTHER_SCHEMA),
+        (f"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO {GROUP}", "default privileges"),
+    ],
+    ids=["group-function", "login-function", "other-schema", "other-schema-table", "login-other-column", "default-acl"],
+)
+def test_upgrade_refuses_explicit_grants_beyond_the_public_relations(
+    at_parent: Engine, alembic_config: Config, test_database: TestDatabase, grant: str, named: str
+) -> None:
+    with provisioning_login(at_parent, test_database):
+        run(
+            at_parent,
+            f"DROP SCHEMA IF EXISTS {OTHER_SCHEMA} CASCADE",
+            f"CREATE SCHEMA {OTHER_SCHEMA}",
+            f"CREATE TABLE {OTHER_SCHEMA}.t (id integer)",
+            "CREATE FUNCTION public.fn_t_probe() RETURNS integer LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'",
+        )
+        try:
+            run(at_parent, grant)
+            with pytest.raises(RuntimeError, match="provisioning privileges") as caught:
+                command.upgrade(alembic_config, REVISION)
+            assert named in str(caught.value)
+            _unchanged(at_parent)
+        finally:
+            run(at_parent, f"DROP SCHEMA {OTHER_SCHEMA} CASCADE", f"DROP OWNED BY {LOGIN}")
+            reset_schema(at_parent, test_database)
 
 
 def test_upgrade_refuses_a_runtime_matrix_that_drifted(at_parent: Engine, alembic_config: Config) -> None:
