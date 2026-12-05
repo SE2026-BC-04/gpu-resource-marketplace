@@ -94,6 +94,7 @@ EXPECTED_UNIQUES = {
     "uq_user_roles_user_id_role_code",
     "uq_workers_user_id",
     "uq_worker_public_keys_worker_id_key_id",
+    "uq_worker_public_keys_raw",
     "uq_gpu_listings_id_worker_id",
     "uq_jobs_enqueue_seq",
     "uq_jobs_id_listing_id",
@@ -213,6 +214,15 @@ PHASE2_CHECKS = {
     "ck_job_reputation_contributions_phase2_no_correction",
 }
 
+# Added by 0009 to a Phase 2B table, so not part of what the 0006 revision creates.
+FENCE_CHECKS = {
+    "ck_execution_attempts_settlement_state",
+    "ck_execution_attempts_settlement_version",
+    "ck_execution_attempts_settlement_kind",
+    "ck_execution_attempts_settlement_shape",
+    "ck_execution_attempts_settlement_values",
+}
+
 PHASE2_UNIQUES = {
     "uq_execution_attempts_job_id",
     "uq_execution_attempts_job_id_attempt_id",
@@ -237,7 +247,7 @@ OUTBOX_REPAIR_CHECKS = {
     "ck_execution_outbox_repair_lease_pair",
     "ck_execution_outbox_repair_state_lease",
 }
-ALL_CHECKS = EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS
+ALL_CHECKS = EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS | FENCE_CHECKS
 ALL_UNIQUES = EXPECTED_UNIQUES | PHASE2_UNIQUES
 ALL_INDEXES = EXPECTED_INDEXES | PHASE2_INDEXES
 

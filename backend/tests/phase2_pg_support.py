@@ -64,6 +64,11 @@ class Graph:
     result_id: str
 
 
+def key_raw(key_id: str) -> bytes:
+    """Opaque 32-byte test public key of one ``key_id``; the registry refuses a reused one."""
+    return hashlib.sha256(b"phase2 test key " + key_id.encode()).digest()
+
+
 def seed_phase1(connection: Connection, *, status: str = "RUNNING", terminal_age: timedelta | None = None) -> Phase1Seed:
     """Client, Worker, Listing, one Job and one Worker key (the Phase 1 rows R1 builds on)."""
     client_id = add_user(connection, "CLIENT")
@@ -82,7 +87,7 @@ def seed_phase1(connection: Connection, *, status: str = "RUNNING", terminal_age
     key_id = new_id()
     connection.execute(
         text("INSERT INTO worker_public_keys (key_id, worker_id, public_key_raw) VALUES (:key, :worker, :raw)"),
-        {"key": key_id, "worker": worker_id, "raw": bytes(32)},
+        {"key": key_id, "worker": worker_id, "raw": key_raw(key_id)},
     )
     return Phase1Seed(client_id, worker_user_id, worker_id, listing_id, job_id, key_id)
 

@@ -115,6 +115,7 @@ from gpu_marketplace.repositories.commit_outcome import is_definite_commit_rollb
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+P = TypeVar("P")
 
 _MAX_TIMEOUT_MS = 120_000
 
@@ -387,6 +388,43 @@ class PostgresUnitOfWork:
         return marker
 
 
+def attested_connection(
+    prepare: Callable[[], P],
+    connect: Callable[[], Connection],
+    work: Callable[[Connection, P], T],
+    *,
+    report: UowCleanupReportSink,
+) -> T:
+    """Run ``work`` on one checkout under its own transaction settings and report that checkout's release.
+
+    Only for a trusted read that :class:`PostgresUnitOfWork`, fixed to ``READ COMMITTED``, cannot carry: the rollout
+    readiness inspection reads under ``REPEATABLE READ``. ``prepare`` runs before anything is acquired. Nothing is
+    committed: the connection is rolled back and closed, and the one report is built from the same observations as the
+    unit of work's own. Isolation, read only mode, identity and timeouts are ``work``'s to establish; none is verified
+    here.
+    """
+
+    def run(owned: _Ownership) -> T:
+        prepared = prepare()
+        owned.factory_entered = True
+        connection = connect()
+        held: _Held | None = None
+        try:
+            checkout = connection.connection
+            held = owned.held = _Held(connection, checkout, checkout.dbapi_connection)
+            _observe_return(held)
+            value = work(connection, prepared)
+        except BaseException as error:
+            raised = _release_after(connection, held, error)
+            if raised is error:
+                raise
+            raise raised from None
+        _discard(connection, held)
+        return value
+
+    return _reported(report, work, run)
+
+
 @dataclass(slots=True)
 class _Held:
     """The connection of one unit of work, its pool checkout and the driver connection."""
@@ -507,7 +545,7 @@ def _settled(result: R, failures: list[BaseException]) -> R:
 
 
 def _release(
-    session: Session, held: _Held | None, *, rollback: bool
+    session: Session | Connection, held: _Held | None, *, rollback: bool
 ) -> tuple[Cleanup, list[BaseException]]:
     """Roll back if asked, then close. Both are always attempted; failures are returned."""
     steps = (session.rollback, session.close) if rollback else (session.close,)
@@ -558,7 +596,7 @@ def _invalidate(held: _Held | None) -> list[BaseException]:
     return []
 
 
-def _release_after(session: Session, held: _Held | None, primary: BaseException) -> BaseException:
+def _release_after(session: Session | Connection, held: _Held | None, primary: BaseException) -> BaseException:
     """Release with ``primary`` in flight and return the exception that must propagate."""
     cleanup, failures = _release(session, held, rollback=True)
     interrupt = _interrupt(failures)
@@ -569,7 +607,7 @@ def _release_after(session: Session, held: _Held | None, primary: BaseException)
     return primary
 
 
-def _discard(session: Session, held: _Held) -> None:
+def _discard(session: Session | Connection, held: _Held) -> None:
     """Roll back and close a unit of work that attempted no COMMIT."""
     cleanup, failures = _release(session, held, rollback=True)
     if not failures:
