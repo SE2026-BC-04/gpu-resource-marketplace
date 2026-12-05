@@ -28,6 +28,7 @@ from gpu_marketplace.internal_auth.signer_proof_v1 import (
 )
 from gpu_marketplace.manager.allocation_ports import SignerReadiness
 from gpu_marketplace.manager.signer_readiness import (
+    ActiveWorkerKeySnapshotV1,
     ActiveWorkerKeyV1,
     SignerNotReady,
     SignerNotReadyReason,
@@ -139,7 +140,8 @@ def test_verifier_against_the_real_simulator_route(token, expected_reason) -> No
 
     class Keys:
         def read_active_worker_keys(self, requested: UUID):
-            return (ActiveWorkerKeyV1(requested, key_id, provider.bundle.public_key_raw),)
+            row = ActiveWorkerKeyV1(requested, key_id, provider.bundle.public_key_raw)
+            return ActiveWorkerKeySnapshotV1(db_now=now, keys=(row,))
 
     now = datetime(2026, 12, 5, tzinfo=UTC)
     verifier = SignerReadinessVerifier(
@@ -150,7 +152,6 @@ def test_verifier_against_the_real_simulator_route(token, expected_reason) -> No
         http_timeout_seconds=5,
         max_response_bytes=1024,
         retry_spacing_seconds=11,
-        utc_now=lambda: now,
     )
     try:
         outcome = verifier.verify(worker_id)

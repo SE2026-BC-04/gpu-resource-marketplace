@@ -9,7 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import pytest
@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from gpu_marketplace.manager.allocation_ports import SignerReadiness
 from gpu_marketplace.manager.signer_readiness import (
+    ActiveWorkerKeySnapshotV1,
     ActiveWorkerKeyV1,
     SignerNotReady,
     SignerNotReadyReason as Reason,
@@ -25,7 +26,8 @@ from gpu_marketplace.manager.signer_readiness import (
     SignerReadinessVerifier,
 )
 
-NOW = datetime(2026, 12, 5, 8, 0, tzinfo=UTC)
+# Deliberately far from the application clock: expiry may only come from here.
+DB_NOW = datetime(2001, 2, 3, 4, 5, 6, 789012, tzinfo=UTC)
 BUDGETS = {
     "proof_ttl_seconds": 7.0,
     "nonce_lifetime_seconds": 3.0,
@@ -57,22 +59,20 @@ class Clock:
     def monotonic(self) -> float:
         return 500.0 + self.elapsed
 
-    def utc_now(self) -> datetime:
-        return NOW + timedelta(seconds=self.elapsed)
-
 
 class FakeKeys:
     """Records the short read as session open/close around the returned snapshot."""
 
     def __init__(self, rows, events, failure: Exception | None = None) -> None:
         self.rows, self.events, self.failure = rows, events, failure
+        self.db_now: object = DB_NOW
 
     def read_active_worker_keys(self, worker_id: UUID):
         self.events.append("session_open")
         try:
             if self.failure is not None:
                 raise self.failure
-            return self.rows
+            return ActiveWorkerKeySnapshotV1(db_now=self.db_now, keys=self.rows)
         finally:
             self.events.append("session_close")
 
@@ -142,7 +142,6 @@ class World:
             keys=self.keys,
             transport=self.signer,
             monotonic=self.clock.monotonic,
-            utc_now=self.clock.utc_now,
             **{**BUDGETS, **changes},
         )
 
@@ -169,9 +168,54 @@ def test_valid_proof_yields_readiness_bound_to_the_trusted_key(world) -> None:
         worker_id=world.worker_id,
         key_id=world.key_id,
         public_key_fingerprint=hashlib.sha256(world.public).hexdigest(),
-        proof_expires_at=NOW + timedelta(seconds=1.0 + 7.0),
+        proof_expires_at=DB_NOW + timedelta(seconds=7.0),
     )
     assert world.signer.calls == [{"timeout_seconds": 2.0, "max_response_bytes": 1024}]
+
+
+@pytest.mark.parametrize("delay", [0.0, 1.0, 2.999])
+def test_a_slower_response_does_not_move_the_expiry_later(world, delay) -> None:
+    world.signer.delay = delay
+
+    assert world.verify().proof_expires_at == DB_NOW + timedelta(seconds=7.0)
+
+
+def test_expiry_follows_the_database_time_of_each_snapshot(world) -> None:
+    world.keys.db_now = DB_NOW + timedelta(days=9000)
+
+    assert world.verify().proof_expires_at == DB_NOW + timedelta(days=9000, seconds=7.0)
+
+
+def test_application_clock_cannot_be_supplied(world) -> None:
+    with pytest.raises(TypeError):
+        world.verifier(utc_now=lambda: DB_NOW)
+
+
+@pytest.mark.parametrize(
+    "db_now",
+    [
+        DB_NOW.replace(tzinfo=None),
+        DB_NOW.astimezone(timezone(timedelta(hours=7))),
+        None,
+        DB_NOW.isoformat(),
+        DB_NOW.timestamp(),
+        datetime.max.replace(tzinfo=UTC),
+    ],
+    ids=["naive", "non-utc", "none", "text", "epoch", "expiry-overflow"],
+)
+def test_unusable_database_time_sends_nothing(world, db_now) -> None:
+    world.keys.db_now = db_now
+
+    _assert_not_ready(world, world.verify(), Reason.KEY_SNAPSHOT_UNAVAILABLE)
+    assert world.events == ["session_open", "session_close"]
+
+
+@pytest.mark.parametrize("value", [None, (), object()], ids=["none", "bare-tuple", "foreign"])
+def test_port_returning_something_other_than_a_snapshot_sends_nothing(world, value) -> None:
+    world.keys.read_active_worker_keys = lambda _worker_id: value
+
+    _assert_not_ready(world, world.verify(), Reason.KEY_SNAPSHOT_UNAVAILABLE)
+    assert "http" not in world.events
 
 
 def test_key_read_session_is_closed_before_http(world) -> None:

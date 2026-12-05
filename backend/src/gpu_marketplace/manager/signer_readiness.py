@@ -4,10 +4,12 @@ Not wired: nothing in the Manager imports this module. Composition, scheduling,
 caching, concurrency and activation are TV1's; the key read provider is TV2's.
 Every budget is a required argument (``PENDING_PARAMS``); none has a default.
 
-Order of one attempt: read the active-key snapshot, which closes its Session before
-returning; send a fresh nonce; compare the response with the snapshot. No lock or
-Session is held across HTTP. A key change after the snapshot is caught by the
-under-lock recheck of ``TX-ALLOCATE``, not here.
+Order of one attempt: read the active-key snapshot with its database time, which
+closes the Session before returning; fix ``proof_expires_at`` from that time; send a
+fresh nonce; compare the response with the snapshot. No lock or Session is held across
+HTTP. No application wall clock is used; ``monotonic`` only measures elapsed time. A
+key change after the snapshot is caught by the under-lock recheck of ``TX-ALLOCATE``,
+not here.
 
 Every failure is a ``SignerNotReady`` with a closed reason: no exception text, key
 material, nonce, signature or body is returned or logged.
@@ -21,7 +23,7 @@ import secrets
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
@@ -46,17 +48,30 @@ class ActiveWorkerKeyV1:
     public_key_raw: bytes = field(repr=False)
 
 
+@dataclass(frozen=True, slots=True)
+class ActiveWorkerKeySnapshotV1:
+    """The active rows and the trusted database time read with them.
+
+    ``db_now`` is PostgreSQL ``clock_timestamp()``, aware and normalised to UTC.
+    """
+
+    db_now: datetime
+    keys: tuple[ActiveWorkerKeyV1, ...]
+
+
 class ActiveWorkerKeyReadPortV1(Protocol):
     """TV2's trusted active-key read (phase 2C section 7.2.1)."""
 
-    def read_active_worker_keys(self, worker_id: UUID) -> tuple[ActiveWorkerKeyV1, ...]:
+    def read_active_worker_keys(self, worker_id: UUID) -> ActiveWorkerKeySnapshotV1:
         """Return the Worker's committed rows with ``retired_at IS NULL``.
 
         One short read-only unit of work, committed or rolled back and its Session
-        closed before returning. No ORM object, cursor or lazy value. Return ``()``
-        when there is none and at least two rows when two or more are active, so the
-        caller can tell a rotation window apart. Raise when the read or its cleanup
-        fails. Timeouts are the provider's required arguments.
+        closed before returning. No ORM object, cursor or lazy value. ``db_now`` is
+        ``clock_timestamp()`` read in that same unit of work, never an application
+        clock. ``keys`` is ``()`` when there is none and holds at least two rows when
+        two or more are active, so the caller can tell a rotation window apart. Raise
+        when the read or its cleanup fails. Timeouts are the provider's required
+        arguments.
         """
 
 
@@ -131,8 +146,8 @@ class SignerReadinessVerifier:
 
     Each call draws its own nonce, keeps it only on its stack and sends it once, so a
     nonce cannot be reused by a later call. ``nonce_lifetime_seconds`` runs from just
-    before the send; ``proof_expires_at`` is the verification instant plus the TTL.
-    ``utc_now`` must share the database's time domain (single host in the MVP).
+    before the send; ``proof_expires_at`` is the snapshot's ``db_now`` plus the TTL,
+    so time spent on the exchange never extends it.
     """
 
     def __init__(
@@ -146,7 +161,6 @@ class SignerReadinessVerifier:
         max_response_bytes: int,
         retry_spacing_seconds: float,
         monotonic: Callable[[], float] = time.monotonic,
-        utc_now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         if type(max_response_bytes) is not int or max_response_bytes <= 0:
             raise ValueError("max_response_bytes must be a positive integer")
@@ -160,7 +174,6 @@ class SignerReadinessVerifier:
         self._max_response_bytes = max_response_bytes
         self._retry_spacing = _positive_seconds("retry_spacing_seconds", retry_spacing_seconds)
         self._monotonic = monotonic
-        self._utc_now = utc_now
 
     def verify(self, worker_id: UUID) -> SignerProofOutcome:
         if type(worker_id) is not UUID or worker_id.version != 4:
@@ -172,9 +185,10 @@ class SignerReadinessVerifier:
 
     def _attempt(self, worker_id: UUID) -> SignerReadiness | SignerNotReadyReason:
         reason = SignerNotReadyReason
-        key = self._sole_active_key(worker_id)
-        if isinstance(key, SignerNotReadyReason):
-            return key
+        trusted = self._trusted_key(worker_id)
+        if isinstance(trusted, SignerNotReadyReason):
+            return trusted
+        key, expires_at = trusted
 
         nonce = secrets.token_bytes(NONCE_BYTES)
         body = signer_proof_request_body_v1(worker_id, nonce)
@@ -218,14 +232,27 @@ class SignerReadinessVerifier:
             worker_id=worker_id,
             key_id=key.key_id,
             public_key_fingerprint=hashlib.sha256(key.public_key_raw).hexdigest(),
-            proof_expires_at=self._utc_now() + self._proof_ttl,
+            proof_expires_at=expires_at,
         )
 
-    def _sole_active_key(self, worker_id: UUID) -> ActiveWorkerKeyV1 | SignerNotReadyReason:
+    def _trusted_key(
+        self, worker_id: UUID
+    ) -> tuple[ActiveWorkerKeyV1, datetime] | SignerNotReadyReason:
+        """The sole usable key and the proof expiry, both from one snapshot."""
         reason = SignerNotReadyReason
         try:
-            rows = self._keys.read_active_worker_keys(worker_id)
+            snapshot = self._keys.read_active_worker_keys(worker_id)
         except Exception:
+            return reason.KEY_SNAPSHOT_UNAVAILABLE
+        if type(snapshot) is not ActiveWorkerKeySnapshotV1:
+            return reason.KEY_SNAPSHOT_UNAVAILABLE
+        db_now, rows = snapshot.db_now, snapshot.keys
+        # A naive or offset time is a provider defect; never reinterpret it.
+        if type(db_now) is not datetime or db_now.utcoffset() != timedelta(0):
+            return reason.KEY_SNAPSHOT_UNAVAILABLE
+        try:
+            expires_at = db_now + self._proof_ttl
+        except OverflowError:
             return reason.KEY_SNAPSHOT_UNAVAILABLE
         if type(rows) is not tuple or any(
             type(row) is not ActiveWorkerKeyV1 or row.worker_id != worker_id for row in rows
@@ -245,4 +272,4 @@ class SignerReadinessVerifier:
             or _unsafe_public_key_reason(key.public_key_raw) is not None
         ):
             return reason.TRUSTED_KEY_UNUSABLE
-        return key
+        return key, expires_at
