@@ -78,7 +78,20 @@
 - **KL-22** On suspected compromise: block new allocation for the affected Worker; stop planned rotation; keep every key row and all evidence; use the D-18 two-key quiesce for the replacement.
 - **KL-23** Record the incident window and the affected in-flight and retained results. A valid signature inside the suspect window is not by itself proof of trust. Ambiguous evidence stays `PENDING` or held. The incident MUST NOT by itself reject, settle, release a GPU, change or delete evidence, or assign `WORKER_FAULT` or a reputation effect.
 - **KL-24** Resume only after verified remediation, a fresh G1 proof of the replacement key and explicit TV1 incident authorization.
-- **KL-25** Incident hold: KL-D01 **option C**, a durable fence at Worker level on the existing Worker table. **Design pending TV1 schema decision, no schema change yet.** `security_hold`, `security_hold_at` and `security_hold_version` are candidate fields only. The fence has to survive restart, block new allocation, hold suspect on-time `PENDING` evidence, and stop finalization, deadline fallback, GA-6 rejection and repair from causing business effects within its scope; Job, attempt, allocation, Inbox, key history and reputation are preserved. It does not undo effects already committed; those are kept as evidence and escalated. Incident scope and history are established from existing evidence, and one boolean is not assumed to be enough; if the minimum schema cannot preserve them, report to TV1. TV2 and TV3 submit the exact schema, transaction and lock delta (hold checked inside the transaction, no Worker row lock after domain row locks) before any change. Clearing needs verified remediation, a fresh G1 proof, explicit TV1 authorization and a CAS on the exact version; lift is not authorized. Until the fence exists, incident hold is not working, nobody may claim that evidence is held, activation stays on HOLD and the case is escalated to TV1.
+- **KL-25** Incident hold: KL-D01 **option C**, a durable fence at Worker level on the existing Worker table. TV1 approved the **direction** of three columns (`workers.security_hold`, `security_hold_at`, `security_hold_version`) and Worker-first serialization (`DEC-P2C-SECURITY-CLOSEOUT-03`, [#159 comment 7430402200](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7430402200)). **TV1 has not confirmed the final delta; no schema change yet.** The delta, co-signed in direction by TV2 with amendments, is [`TV3_INCIDENT_FENCE_DELTA.md`](TV3_INCIDENT_FENCE_DELTA.md); every FEN test is `NOT_RUN`. The fence has to survive restart, block new allocation, hold suspect on-time `PENDING` evidence, and stop finalization, deadline fallback, GA-6 rejection and repair from causing business effects within its scope; Job, attempt, allocation, Inbox, key history and reputation are preserved. It does not undo effects already committed; those are kept as evidence and escalated. Incident scope and history are established from existing evidence, and one boolean is not assumed to be enough; if the minimum schema cannot preserve them, report to TV1. TV2 and TV3 submit the exact schema, transaction and lock delta (hold checked inside the transaction, no Worker row lock after domain row locks) before any change. Clearing needs verified remediation, a fresh G1 proof, explicit TV1 authorization and a CAS on the exact version; lift is not authorized. Only set-hold is designed. Until the fence exists, incident hold is not working, nobody may claim that evidence is held, activation stays on HOLD and the case is escalated to TV1.
+
+  TV1 answers to Q1..Q10 (same comment 7430402200):
+
+  1. Lift is on HOLD. A new key or a passing G1 proof MUST NOT release all suspect `PENDING` evidence into finalization; a safe disposition of held evidence is needed first.
+  2. Purge of a held Worker's evidence is suspended and referenced evidence is preserved. ADR-006 is to be synchronized and the purge/hold race proven; purged evidence is not restored.
+  3. The deadline is unchanged; late ingress is refused.
+  4. Submit is allowed (`QUEUED`); allocation is blocked.
+  5. First, retry and repair outbox claims and suppression are blocked while held: unlocked candidate locator, Worker `SHARED`, exact row lock and recheck, known `COMMIT`, then HTTP, bounded per candidate. No Worker-after-domain try-lock exception. A claim committed before the hold may still be sent. ACK and finish bookkeeping without business effect is still recorded.
+  6. The API keeps its current `SELECT`; no DTO or public API exposes the fence fields.
+  7. Defense is a transition guard, least privilege and authoritative transaction checks; no trigger on business effects yet.
+  8. The fence follows the Job's Worker. Trusted key-ownership verification is kept; a hold is never turned into a rejection and does not bypass the GA-6 HOLD.
+  9. The incident record is a controlled operator record outside the database (window start, affected key, evidence, remediation, authorization); no Manager `audit_events` INSERT and no new table.
+  10. The GPU stays held until authorized remediation; alert and escalate to TV1; nothing is released automatically.
 
 ## 7. Committed signer resolver (Simulator, for TV5)
 
@@ -99,7 +112,7 @@
 
 | Owner | Delivers |
 |---|---|
-| TV1 | Deployment authorization, identities, Manager G1 wiring (#111), incident authorization and the schema decision of KL-25 |
+| TV1 | Deployment authorization, identities, Manager G1 wiring (#111), incident authorization and confirmation of the final KL-25 delta |
 | TV2 | SQL, UoW, role, grants, guards, `uq_worker_public_keys_raw`, writer persistence under section 4, active-key snapshot port, native denial and concurrency evidence |
 | TV3 | This contract, provisioning CLI, lifecycle service rules, key admission and writer error mapping, pure G1 verification and `SignerReadiness` issuance |
 | TV5 | Committed secret-bundle consumption, quiesce, resolver integration, self-check, restart behavior |
@@ -114,7 +127,7 @@
 | KL-12..15 | `N-02..N-05`, `N-08` (premises); `N-10`; **`N-13`** provisioning writer under its own login, both orders against a real rejection; **`N-14`** killed lock holder, saturation, Gate B `T1`/`T2` composition; `P2B-DRT-24..29` |
 | KL-16..19 | `P2C-KEY-05`, `-06`, `-10`, `-11`; TV4-P2D-14 cases |
 | KL-20..21 | Retired key still verifies, including a `PENDING`-only reference; no deletion path (new) |
-| KL-22..25 | `P2C-KEY-09`; both commit orders of hold against allocation, finalization and fallback, restart, stale version, unknown `COMMIT`, ingress and repair races: BLOCKED until TV1 approves the schema and lock delta |
+| KL-22..25 | `P2C-KEY-09`; both commit orders of hold against allocation, finalization and fallback, restart, stale version, unknown `COMMIT`, ingress and repair races: `NOT_RUN`; BLOCKED until TV1 confirms the final delta (FEN-DB-01..20, FEN-SEC-01..07) |
 | KL-26..28 | `P2C-SIGN-01`, `-02`; #157 provider and #160 issuance cases against the real resolver |
 | KL-29..34 | `P2C-SIGN-03..10`; `P2B-DRT-29` fingerprint vector |
 
@@ -124,7 +137,7 @@ Proof TTL; nonce lifetime; proof HTTP connect and total timeout; proof retry spa
 
 ## 12. Questions for TV1 (all answered)
 
-1. **Incident hold (KL-25):** answered, [CLOSEOUT-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789) KL-D01 and [CLOSEOUT-02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429321476) KL-D01-FENCE-01: option C; exact schema and lock delta still to be approved. Normal retirement is refused while a Job is `RUNNING` (KL-17).
+1. **Incident hold (KL-25):** answered, [CLOSEOUT-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789) KL-D01 and [CLOSEOUT-02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429321476) KL-D01-FENCE-01: option C; three-column direction approved and Q1..Q10 answered ([#159 comment 7430402200](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7430402200)); the final delta is still to be confirmed. Normal retirement is refused while a Job is `RUNNING` (KL-17).
 2. **Deletion (KL-03, KL-21):** answered, [CLOSEOUT-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789) KL-D02: no `DELETE` and no offline deletion.
 3. **Writer execution (KL-35):** answered, [CLOSEOUT-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789) KL-D03: provisioning CLI, owners as in section 9.
 4. **Reused key material (KL-36):** answered, [CLOSEOUT-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789) KL-D04 and [CLOSEOUT-02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429321476) KL-D04-UNIQUE-01: refused by a global `UNIQUE` constraint.
