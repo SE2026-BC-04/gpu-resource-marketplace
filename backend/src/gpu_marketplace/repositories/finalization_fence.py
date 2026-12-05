@@ -7,10 +7,13 @@ leaves ``UNRESOLVED``.
 
 **Trust residual.** The database login is shared, so ``owner_instance`` separates conforming processes only. An
 acknowledgement that finds the slot already moved on is accepted only for one this instance actually sent.
+
+**Evidence of sent acknowledgements** lives in memory, bounded by :class:`IssuedAcknowledgements`; a restart has none.
 """
 
 from __future__ import annotations
 
+import threading
 import uuid
 from typing import Any
 
@@ -26,6 +29,7 @@ from gpu_marketplace.repositories.finalization_contract import (
     ClosureExpectation,
     CommitOutcomeUnknown,
     FenceAcknowledged,
+    FenceAcknowledgementDeferred,
     FenceContradiction,
     FenceHeld,
     FenceIntent,
@@ -173,16 +177,75 @@ def housekeeping_may_write(slot: Any) -> bool:
     )
 
 
+_Sent = tuple[uuid.UUID, int]  # operation id and closure version
+
+
+class IssuedAcknowledgements:
+    """The acknowledgements this process may still recognise as its own, at most ``capacity`` of them.
+
+    One is unanswered from just before its ``COMMIT`` can be sent until an answer is positively known, and answered
+    afterwards. Room is made only by dropping the oldest answered one, whose later repeat is then ``FenceLost``. An
+    unanswered one is never dropped, so a set full of them refuses a new send. Nothing here is durable.
+    """
+
+    def __init__(self, capacity: int) -> None:
+        if type(capacity) is not int or capacity < 1:
+            raise ValueError("acknowledgement_capacity must be a positive integer")
+        self._capacity = capacity
+        self._lock = threading.Lock()
+        self._unanswered: dict[_Sent, object] = {}  # the token of the latest send
+        self._answered: dict[_Sent, None] = {}  # insertion order: oldest first
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._unanswered) + len(self._answered)
+
+    def knows(self, key: _Sent) -> bool:
+        with self._lock:
+            return key in self._unanswered or key in self._answered
+
+    def issue(self, key: _Sent) -> object | None:
+        """Record a send that is about to commit and return its token; ``None`` when there is no room for it."""
+        with self._lock:
+            held = key in self._unanswered or key in self._answered
+            if not held and len(self._unanswered) + len(self._answered) >= self._capacity:
+                if not self._answered:
+                    return None
+                del self._answered[next(iter(self._answered))]
+            self._answered.pop(key, None)
+            token = self._unanswered[key] = object()
+            return token
+
+    def acknowledged(self, key: _Sent) -> None:
+        """The send is positively known to have been applied."""
+        with self._lock:
+            if self._unanswered.pop(key, None) is not None or key in self._answered:
+                self._answered.pop(key, None)
+                self._answered[key] = None
+
+    def withdraw(self, key: _Sent, token: object) -> None:
+        """The ``COMMIT`` of the send ``token`` is proven rolled back. A newer send of the key stays."""
+        with self._lock:
+            if self._unanswered.get(key) is token:
+                del self._unanswered[key]
+
+    def void(self, key: _Sent) -> None:
+        """The slot is ``UNRESOLVED`` or under recovery: this closure is never acknowledged or asked about again."""
+        with self._lock:
+            self._unanswered.pop(key, None)
+            self._answered.pop(key, None)
+
+
 class SettlementFenceMixin:
     """Fence calls of ``FinalizationRepository``, which supplies the unit of work, the lock and the graph checks."""
 
     _unit: Any
 
-    def _init_fence(self, owner_instance: uuid.UUID) -> None:
+    def _init_fence(self, owner_instance: uuid.UUID, acknowledgement_capacity: int) -> None:
         if type(owner_instance) is not uuid.UUID:
             raise TypeError("owner_instance must be a UUID chosen by this process")
         self._owner_instance = owner_instance
-        self._sent_acknowledgements: set[tuple[uuid.UUID, int]] = set()
+        self._acknowledgements = IssuedAcknowledgements(acknowledgement_capacity)
 
     def open_intent(
         self,
@@ -291,27 +354,33 @@ class SettlementFenceMixin:
         """``CLOSED`` to ``IDLE``, by the owner, only after it positively knows that exact closure.
 
         Returns ``FenceAcknowledged``, ``FenceContradiction`` (the slot was tightened), ``FenceHeld``,
-        ``FenceLost`` or ``FenceWriteRolledBack``; raises :class:`CommitOutcomeUnknown` with a
-        ``ClosureExpectation``, after which the same call may be repeated.
+        ``FenceLost``, ``FenceAcknowledgementDeferred`` (nothing written) or ``FenceWriteRolledBack``; raises
+        :class:`CommitOutcomeUnknown` with a ``ClosureExpectation``, after which the same call must be repeated
+        until it is answered.
         """
         if type(closure) is not ClosedFence:
             raise TypeError("closure must be the ClosedFence returned by the closing call")
         intent = closure.intent
-        sent = (intent.operation_id, closure.version)
+        evidence, key = self._acknowledgements, (intent.operation_id, closure.version)
+        sent: object | None = None  # the token of this call's own send
+        final = False  # the slot shows that this closure can never be acknowledged
 
         def body(tx: Transaction) -> Any:
+            nonlocal sent, final
             job, slot, allocation, graph = self._lock_located(tx, intent.job_id)
             if slot is None:
                 raise SettlementInvariantBroken(intent.job_id, "ATTEMPT_MISSING")
             held = Abandon(FenceHeld(intent.job_id, FenceState(slot.settlement_state)))
             if any(r.get("operation_id") == str(intent.operation_id) for r in slot.settlement_recovery_log):
+                final = True
                 return held
             moved_on = slot.settlement_operation_id != intent.operation_id or (
                 slot.settlement_state == "IDLE" and slot.settlement_version == closure.version + 1
             )
             if moved_on:
-                known = sent in self._sent_acknowledgements
+                known = evidence.knows(key)
                 return Abandon(FenceAcknowledged(intent.job_id) if known else FenceLost(intent.job_id))
+            final = slot.settlement_state == "UNRESOLVED"
             if (
                 slot.settlement_state != "CLOSED"
                 or slot.settlement_version != closure.version
@@ -325,17 +394,29 @@ class SettlementFenceMixin:
             if _move(tx, intent, closure.version, ["CLOSED"], target, reason=reason) is None:
                 raise SettlementInvariantBroken(intent.job_id, "FENCE_ACKNOWLEDGEMENT_REFUSED")
             if coherent:
-                self._sent_acknowledgements.add(sent)
+                sent = evidence.issue(key)
+                if sent is None:  # the move above is rolled back
+                    return Abandon(FenceAcknowledgementDeferred(intent.job_id))
             return coherent
 
         result = self._unit.write(body, report=report)
         if isinstance(result, Abandoned):
+            if isinstance(result.value, FenceAcknowledged):
+                evidence.acknowledged(key)
+            elif final:
+                evidence.void(key)
             return result.value
         if isinstance(result, CommitRolledBack):
+            if sent is not None:
+                evidence.withdraw(key, sent)
             return FenceWriteRolledBack(intent.job_id, result.sqlstate, result.cleanup)
         if isinstance(result, CommitUnknown):
             raise _lost(ClosureExpectation(closure), result) from None
-        return (FenceAcknowledged if result.value else FenceContradiction)(intent.job_id, result.cleanup)
+        if not result.value:  # the tightening committed
+            evidence.void(key)
+            return FenceContradiction(intent.job_id, result.cleanup)
+        evidence.acknowledged(key)
+        return FenceAcknowledged(intent.job_id, result.cleanup)
 
     def _closure_holds(self, tx: Transaction, closure: ClosedFence, job: Any, allocation: Any, graph: Any) -> bool:
         """The effect predicates of ``closed_as``, rechecked under the locks."""

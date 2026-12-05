@@ -201,7 +201,7 @@ def test_finalization_contract_decision_is_the_canonical_policy_type() -> None:
 
 def test_finalizer_requires_the_exact_canonical_decision_class(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(finalization_module, "classify_verified_values", lambda *_: SimpleNamespace())
-    port = FinalizationRepository(object(), max_bytes=1, max_depth=1, owner_instance=uuid.uuid4())
+    port = FinalizationRepository(object(), max_bytes=1, max_depth=1, owner_instance=uuid.uuid4(), acknowledgement_capacity=1)
 
     with pytest.raises(TypeError, match="canonical classifier must return a FinalizationDecision"):
         port._decide("SUCCESS", None)
@@ -219,7 +219,7 @@ def test_finalize_one_forwards_the_operation_cleanup_sink() -> None:
     )
     unit = Mock()
     unit.write.return_value = Abandoned(marker := object())
-    port = FinalizationRepository(unit, max_bytes=1, max_depth=1, owner_instance=uuid.uuid4())
+    port = FinalizationRepository(unit, max_bytes=1, max_depth=1, owner_instance=uuid.uuid4(), acknowledgement_capacity=1)
 
     result = port.finalize_one(job_id, verified, intent, report=report)
 
@@ -233,7 +233,7 @@ def test_terminal_housekeeping_forwards_the_operation_cleanup_sink() -> None:
     no_work = object()
     unit = Mock()
     unit.write.return_value = Abandoned(no_work)
-    port = FinalizationRepository(unit, max_bytes=1, max_depth=1, owner_instance=uuid.uuid4())
+    port = FinalizationRepository(unit, max_bytes=1, max_depth=1, owner_instance=uuid.uuid4(), acknowledgement_capacity=1)
 
     result = port.settle_terminal_pending(job_id, limit=1, report=report)
 
@@ -698,9 +698,11 @@ def test_only_the_verifier_receipt_type_is_accepted(world: World, kind: str) -> 
     assert world.state(job) == untouched
 
 
-@pytest.mark.parametrize("missing", ["max_bytes", "max_depth", "owner_instance"])
+@pytest.mark.parametrize("missing", ["max_bytes", "max_depth", "owner_instance", "acknowledgement_capacity"])
 def test_parser_limits_have_no_default(missing: str) -> None:
-    arguments: dict[str, Any] = {"max_bytes": 1, "max_depth": 1, "owner_instance": uuid.uuid4()}
+    arguments: dict[str, Any] = {
+        "max_bytes": 1, "max_depth": 1, "owner_instance": uuid.uuid4(), "acknowledgement_capacity": 1,
+    }
     del arguments[missing]
 
     with pytest.raises(TypeError):

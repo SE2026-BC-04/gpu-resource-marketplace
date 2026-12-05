@@ -10,11 +10,18 @@ separately authorized one, nothing but the database owner can leave a held slot.
 The runtime guards apply to every role except the database owner and superusers, against which the database cannot
 prove anything. It also cannot prove that a verdict is true or which process sends an acknowledgement.
 
-Preconditions, all fail closed: exact parent revision, one approved head, approved roles and effective privileges, no connected
-Manager login, a coherent graph for every ``RUNNING`` Job, and either a database that never numbered a Job or the
-operator attestation ``GPM_SETTLEMENT_NEVER_ENABLED=1``. Empty result tables are not proof: retention purges them.
+Preconditions, all fail closed: ``search_path`` resolving to schema ``public``, exact parent revision, one approved head,
+approved roles and effective privileges, no connected Manager login, a coherent graph for every ``RUNNING`` Job, and
+either a database that never numbered a Job or the operator attestation ``GPM_SETTLEMENT_NEVER_ENABLED=1``. Empty
+result tables are not proof: retention purges them.
 
-Downgrade needs ``READ COMMITTED`` and refuses while a slot is not ``IDLE`` or a recovery record exists.
+**Mandatory operator precondition:** settlement writers are stopped and cannot reconnect until the revision has
+committed, old binaries included. The connected-login check reads ``pg_stat_activity`` once: it catches a forgotten
+process and serializes nothing, so it does not replace that quiescence.
+
+Downgrade needs ``READ COMMITTED`` and refuses while a slot is not ``IDLE`` or a recovery record exists. Both
+directions need ``search_path`` to resolve to ``public`` and bound every lock wait: the session's ``lock_timeout``, or
+``10s`` when it has none. A timeout rolls the whole transaction back.
 
 Revision ID: 0010_settlement_fence
 Revises: 0009_outbox_repair_fence
@@ -45,6 +52,9 @@ ATTESTATION_VAR = "GPM_SETTLEMENT_NEVER_ENABLED"
 # A later revision adds its exact id here; no descendant is accepted automatically.
 APPROVED_HEADS = (revision, "0011_worker_key_raw_unique")
 TABLE = "execution_attempts"
+# Every table the revision reads, alters or puts a trigger on; the unqualified DDL must find these in ``public``.
+FENCE_TABLES = (TABLE, "jobs", "allocations", "result_inbox", "signed_results", "job_reputation_contributions")
+DEFAULT_LOCK_TIMEOUT = "10s"  # the value of revisions 0006 and 0009
 UUID = postgresql.UUID(as_uuid=False)
 
 
@@ -389,9 +399,30 @@ def jobs_delete_function(script, fenced: bool) -> str:  # noqa: ANN001 (alembic 
     return original.replace("    RETURN OLD;", JOBS_DELETE_FENCE, 1)
 
 
+def require_public_resolution(bind: sa.engine.Connection) -> None:
+    """``fn_jobs_guard_delete`` is replaced and the columns are added by unqualified name."""
+    names = ("alembic_version", *FENCE_TABLES)
+    resolves = bind.execute(
+        sa.text(
+            "SELECT current_schema() = 'public' AND bool_and(to_regclass(n) IS NOT DISTINCT FROM "
+            "to_regclass('public.' || n)) FROM unnest(CAST(:names AS text[])) AS n"
+        ),
+        {"names": list(names)},
+    ).scalar_one()
+    if not resolves:
+        raise refuse("search_path must resolve to schema public")
+
+
+def bound_lock_waits(bind: sa.engine.Connection) -> None:
+    if bind.execute(sa.text("SELECT current_setting('lock_timeout')")).scalar_one() == "0":
+        bind.execute(sa.text(f"SET LOCAL lock_timeout = '{DEFAULT_LOCK_TIMEOUT}'"))
+
+
 def run_preflight(
     bind: sa.engine.Connection, heads: Sequence[str], matrix: ModuleType, parent: ModuleType, reader: ModuleType
 ) -> None:
+    require_public_resolution(bind)
+    bound_lock_waits(bind)
     versions = list(bind.execute(sa.text("SELECT version_num FROM public.alembic_version")).scalars())
     if versions != [PARENT]:
         raise refuse(f"public.alembic_version must hold exactly [{PARENT!r}], found {versions!r}")
@@ -480,16 +511,19 @@ def upgrade() -> None:
     reader.check_privileges(bind, matrix, matrix.PHASE1_API_GRANTS + matrix.R2_GRANTS + METADATA_GRANTS)
 
 
-def downgrade() -> None:
-    if context.is_offline_mode():
-        raise RuntimeError("This revision needs a live connection for its downgrade; offline SQL is refused")
-    bind = op.get_bind()
+def run_downgrade_guard(bind: sa.engine.Connection) -> None:
+    """Lock the attempts, then refuse to drop a held slot or a recovery record.
+
+    The ``ACCESS EXCLUSIVE`` lock lasts until the surrounding transaction ends, so the drops run behind it.
+    """
     # A stronger level keeps the snapshot of Alembic's own reads, which would hide a slot opened while the table
     # lock is awaited; the drop below would then destroy it.
     isolation = bind.execute(sa.text("SELECT current_setting('transaction_isolation')")).scalar_one()
     if isolation != "read committed":
         raise refuse(f"downgrade needs READ COMMITTED, the session runs {isolation!r}")
-    op.execute(f"LOCK TABLE public.{TABLE} IN ACCESS EXCLUSIVE MODE")
+    require_public_resolution(bind)
+    bound_lock_waits(bind)
+    bind.execute(sa.text(f"LOCK TABLE public.{TABLE} IN ACCESS EXCLUSIVE MODE"))
     held = bind.execute(
         sa.text(
             "SELECT count(*) FROM public.execution_attempts "
@@ -498,6 +532,12 @@ def downgrade() -> None:
     ).scalar_one()
     if held:
         raise refuse(f"{held} settlement slot(s) are not IDLE or carry recovery records")
+
+
+def downgrade() -> None:
+    if context.is_offline_mode():
+        raise RuntimeError("This revision needs a live connection for its downgrade; offline SQL is refused")
+    run_downgrade_guard(op.get_bind())  # locks the attempts; the drops below run in the same transaction
     for group, privilege, table, columns in reversed(FENCE_GRANTS):
         op.execute(f"REVOKE {privilege} ({', '.join(columns)}) ON public.{table} FROM {group}")
     op.execute(jobs_delete_function(op.get_context().script, fenced=False))
