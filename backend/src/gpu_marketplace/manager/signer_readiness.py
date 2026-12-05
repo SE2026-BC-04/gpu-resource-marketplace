@@ -13,8 +13,16 @@ HTTP. No application wall clock is used; ``monotonic`` only measures elapsed tim
 key change after the snapshot is caught by the under-lock recheck of ``TX-ALLOCATE``,
 not here.
 
-Every failure is a ``SignerNotReady`` with a closed reason: no exception text, key
-material, nonce, signature or body is returned or logged.
+The attempt is two steps. ``read_key_snapshot`` is one whole database operation in the
+shape ``ManagerResourceAdmission.submit_db`` calls (cleanup report sink first); ``prove``
+does HTTP and verification and touches no database. A Manager composition (TV1, not wired)
+runs the first through ``submit_db`` and calls ``prove`` only after that operation succeeded
+and the admission owner holds no unresolved ownership, so no database worker, Session or
+capacity is held over HTTP. ``verify`` runs both inline for callers outside admission.
+
+A failed proof is a ``SignerNotReady`` with a closed reason. A key read whose ownership or
+cleanup is not settled is not one: it raises ``SignerKeyReadOwnershipFault``. No exception
+text, key material, nonce, signature or body is returned or logged.
 """
 
 from __future__ import annotations
@@ -30,6 +38,7 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
+from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
 from gpu_marketplace.internal_auth.signer_proof_v1 import (
     NONCE_BYTES,
     parse_signer_proof_response_v1,
@@ -38,6 +47,7 @@ from gpu_marketplace.internal_auth.signer_proof_v1 import (
     verify_signer_proof_signature_v1,
 )
 from gpu_marketplace.manager.allocation_ports import SignerReadiness
+from gpu_marketplace.repositories.unit_of_work import Cleanup, TransactionOwnershipLost
 from gpu_marketplace.result_verification.verifier_v1 import _unsafe_public_key_reason
 
 
@@ -64,7 +74,9 @@ class ActiveWorkerKeySnapshotV1:
 class ActiveWorkerKeyReadPortV1(Protocol):
     """TV2's trusted active-key read (phase 2C section 7.2.1)."""
 
-    def read_active_worker_keys(self, worker_id: UUID) -> ActiveWorkerKeySnapshotV1:
+    def read_active_worker_keys(
+        self, worker_id: UUID, *, report: UowCleanupReportSink | None = None
+    ) -> ActiveWorkerKeySnapshotV1:
         """Return the Worker's committed rows with ``retired_at IS NULL``.
 
         One short read-only unit of work, committed or rolled back and its Session
@@ -74,6 +86,10 @@ class ActiveWorkerKeyReadPortV1(Protocol):
         two or more are active, so the caller can tell a rotation window apart. Raise
         when the read or its cleanup fails. Timeouts are the provider's required
         arguments.
+
+        ``report`` is the operation-bound cleanup sink of ``DEC-P2A-DB-OWNERSHIP-01``. It
+        is passed only when there is one; the provider hands it to its unit of work, which
+        alone publishes the single report. The verifier never calls, wraps or keeps it.
         """
 
 
@@ -144,6 +160,23 @@ def _positive_seconds(name: str, value: object) -> float:
     return value
 
 
+class SignerKeyReadOwnershipFault(Exception):
+    """The key read did not settle its transaction ownership or cleanup. Not a "no proof"."""
+
+    def __init__(self) -> None:
+        super().__init__("signer key read ownership is unresolved")
+
+
+@dataclass(frozen=True, slots=True)
+class SignerKeyReadV1:
+    """What one settled key read hands to ``prove``."""
+
+    worker_id: UUID
+    started: float  # monotonic mark taken before the read
+    key: ActiveWorkerKeyV1 = field(repr=False)
+    expires_at: datetime
+
+
 class SignerReadinessVerifier:
     """Prove possession of a Worker's sole active key, once per call.
 
@@ -178,20 +211,33 @@ class SignerReadinessVerifier:
         self._monotonic = monotonic
 
     def verify(self, worker_id: UUID) -> SignerProofOutcome:
+        read = self.read_key_snapshot(None, worker_id)
+        return read if type(read) is SignerNotReady else self.prove(read)
+
+    def read_key_snapshot(
+        self, report: UowCleanupReportSink | None, worker_id: UUID
+    ) -> SignerKeyReadV1 | SignerNotReady:
+        """The database step. Sends nothing."""
         if type(worker_id) is not UUID or worker_id.version != 4:
             raise ValueError("worker_id must be a UUIDv4")
-        outcome = self._attempt(worker_id)
+        started = self._monotonic()  # before the snapshot, so elapsed time is never understated
+        trusted = self._trusted_key(worker_id, report)
+        if isinstance(trusted, SignerNotReadyReason):
+            return SignerNotReady(worker_id, trusted, self._retry_spacing)
+        return SignerKeyReadV1(worker_id, started, *trusted)
+
+    def prove(self, read: SignerKeyReadV1) -> SignerProofOutcome:
+        """The HTTP and verification step. Call only after the read's ownership is settled."""
+        if type(read) is not SignerKeyReadV1:
+            raise TypeError("prove takes the result of a successful key read")
+        outcome = self._attempt(read)
         if isinstance(outcome, SignerNotReadyReason):
-            return SignerNotReady(worker_id, outcome, self._retry_spacing)
+            return SignerNotReady(read.worker_id, outcome, self._retry_spacing)
         return outcome
 
-    def _attempt(self, worker_id: UUID) -> SignerReadiness | SignerNotReadyReason:
+    def _attempt(self, read: SignerKeyReadV1) -> SignerReadiness | SignerNotReadyReason:
         reason = SignerNotReadyReason
-        started = self._monotonic()  # before the snapshot, so elapsed time is never understated
-        trusted = self._trusted_key(worker_id)
-        if isinstance(trusted, SignerNotReadyReason):
-            return trusted
-        key, expires_at = trusted
+        worker_id, key, started = read.worker_id, read.key, read.started
         if self._ttl_spent(started):
             return reason.PROOF_EXPIRED
 
@@ -239,21 +285,37 @@ class SignerReadinessVerifier:
             worker_id=worker_id,
             key_id=key.key_id,
             public_key_fingerprint=hashlib.sha256(key.public_key_raw).hexdigest(),
-            proof_expires_at=expires_at,
+            proof_expires_at=read.expires_at,
         )
 
     def _ttl_spent(self, started: float) -> bool:
         return self._monotonic() - started >= self._proof_ttl_seconds
 
+    def _read_port(
+        self, worker_id: UUID, report: UowCleanupReportSink | None
+    ) -> object:
+        """The port's answer, ``None`` for an ordinary failure, or an ownership fault."""
+        try:
+            if report is None:
+                return self._keys.read_active_worker_keys(worker_id)
+            return self._keys.read_active_worker_keys(worker_id, report=report)
+        except Exception as error:
+            unsettled = (
+                isinstance(error, TransactionOwnershipLost)
+                or getattr(error, "uow_cleanup", None) == Cleanup.UNRESOLVED
+                # A port that cannot take the sink can never attest its cleanup.
+                or (report is not None and isinstance(error, TypeError))
+            )
+        if unsettled:
+            raise SignerKeyReadOwnershipFault()  # outside ``except``: no driver context
+        return None
+
     def _trusted_key(
-        self, worker_id: UUID
+        self, worker_id: UUID, report: UowCleanupReportSink | None
     ) -> tuple[ActiveWorkerKeyV1, datetime] | SignerNotReadyReason:
         """The sole usable key and the proof expiry, both from one snapshot."""
         reason = SignerNotReadyReason
-        try:
-            snapshot = self._keys.read_active_worker_keys(worker_id)
-        except Exception:
-            return reason.KEY_SNAPSHOT_UNAVAILABLE
+        snapshot = self._read_port(worker_id, report)
         if type(snapshot) is not ActiveWorkerKeySnapshotV1:
             return reason.KEY_SNAPSHOT_UNAVAILABLE
         db_now, rows = snapshot.db_now, snapshot.keys
