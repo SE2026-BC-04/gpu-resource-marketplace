@@ -1,6 +1,6 @@
 # TV2 Gate B settlement fence: implementation handoff (steps 1 to 3)
 
-**Owner:** TV2 · **Coordination:** TV1 · **Date:** 2026-12-04
+**Owner:** TV2 · **Coordination:** TV1 · **Date:** 2026-12-04, crash and liveness tests 2026-12-05
 **Authorization:** `DEC-P2B-GATE-B-MVP-CODE-AUTH-05` (PR #139 comment 7371536282) for steps 1 to 3 of `TV2_GATE_B_FENCE_LEDGER_V03_DELTA.md` section 11, test-first on native development and test databases; revision order and readiness handoff: TV1 comments 7401510741 and 7404074917 on issue #159.
 **Status:** implemented and tested on a disposable database; not wired. Gate B is **not** accepted. Recovery, lift, `GA-6` durable rejection, runtime composition and activation stay **HOLD**. Merging this does not authorize applying the revision to a deployment.
 
@@ -54,9 +54,22 @@ For TV1:
 
 | Group | State |
 |---|---|
-| `GBA-1`, `-2`, `-3`, `-4`, `-5`, `-8`, `-9`, `-10` | partly covered by the fence migration, fence repository, fallback fence and finalization tests |
-| `GBA-6` liveness | no test names it |
+| `GBA-1`, `-8`, `-9`, `-10` | partly covered by the fence migration, fence repository, fallback fence and finalization tests |
+| `GBA-2`, `-3`, `-4`, `-5` | partly covered by the same tests and by `test_settlement_fence_crash_postgres.py` (below) |
+| `GBA-6` liveness | covered for both discovery scans (`GBL-16`): with a page bound of one, `OPEN`, `UNRESOLVED` and foreign `CLOSED` Jobs sorted ahead do not stop the free Jobs behind them, including one on the Listing of a held Job; no Manager loop is involved |
 | `GBA-7` recovery authorization | `NOT_RUN`: step 4 is not authorized |
+
+`test_settlement_fence_crash_postgres.py` runs the ports as `gpm_manager_app` and ends an owner by terminating its PostgreSQL backend at `COMMIT`:
+
+| Case | Result |
+|---|---|
+| owner dies at the `T1` `COMMIT`, each kind (`W0`, `W1`) | slot stays `IDLE`, no effect; a new process opens normally |
+| owner dies at the `T2` `COMMIT`, each kind (`W3`, `GBL-03`) | neither effects nor closure; slot `OPEN`, held across restarts, also under a far-future clock (`GBL-11`) |
+| owner dies after a closure that leaves the Job `RUNNING` (`W13`) | foreign `CLOSED`, held; another process cannot acknowledge |
+| a tightening meets an uncommitted `T2`; a reconciliation reads during one (`GBL-09`, `GBL-18`) | the writer waits and gets `FenceLost`; the reader sees only the open intent; one effect |
+| an old intent arrives after a newer one (`W11` without a lift) | all three writes answer `FenceLost` and change nothing |
+
+An unknown `T2` `COMMIT` that is durable or not (`W4`, `W5`, `W9`) stays covered by the fence repository and fallback fence tests. `W6` to `W8` have no fault injection of their own; they leave the same durable `OPEN` or `UNRESOLVED` slot that is shown held. `W10` and the lift side of `W11` belong to step 4.
 
 ## 5. Blockers
 
@@ -77,6 +90,10 @@ Local, Windows 11, disposable PostgreSQL `16.15` (`postgres:16.15-bookworm`, `12
 | Readiness operation: RED, module absent | collection error |
 | Readiness and unit-of-work files | 414 passed |
 | Full `backend/tests tests` | 5114 passed, 13 xfailed, 18 failed (exit code 1) |
+| Crash and liveness tests, 2026-12-05 | 11 passed; they exercise existing behaviour, no production code changed |
+| Fence migration, fence repository, fallback fence and the crash file together (before the last crash case was added) | 99 passed |
+| Test reset ends leaked runtime-login sessions (`test_database_reset_postgres.py`): RED, 2 sessions left | failed as expected |
+| After the fix, with the unit-of-work report files that had flaked on the `0010` no-connected-Manager precondition, the fence migration and the crash file | 117 passed |
 
 The 18 failures are Windows-host or missing-setup failures also seen without this change: 13 tests of `test_cd_delivery.py` and 3 of `test_cd_final_remediation.py` (deployment controller on Windows, not confirmed on Linux) and 2 browser end-to-end tests (frontend dependencies not installed). They are not reported as passed.
 
