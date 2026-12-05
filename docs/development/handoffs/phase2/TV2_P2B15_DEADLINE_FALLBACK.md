@@ -10,6 +10,7 @@ Sections 2 to 9 describe the slice before the fence. On the fence branch (`B-IF-
 - `NotYetDue`, `ContinueCandidateScan` and a terminal Job found under the intent commit a `NO_EFFECT` closure and arrive inside `NoEffectClosed`, which the owner acknowledges.
 - `fallback_hint(job_id)` is the unlocked read before `T1`.
 - `reconcile_settlement` returns `FencedReconciliation(answer, action, reason, closure)` from one statement; it writes nothing. A lost closure is confirmed with `acknowledge`, a lost opening with `read_fence`.
+- `FinalizationRepository` also needs `acknowledgement_capacity`; `acknowledge` may answer `FenceAcknowledgementDeferred` (`TV2_GATE_B_FENCE_IMPLEMENTATION.md` section 3a).
 - `FallbackExpectation`, `FinalizeExpectation` and `RejectExpectation` carry `operation_id` and `version`.
 - `FinalizationRepository.fence_report()` is the startup read.
 
