@@ -939,7 +939,9 @@ def test_the_coordinator_dispatches_with_no_open_transaction_or_row_lock(
     async def run() -> None:
         executor = BoundedExecutor(max_workers=1, max_pending=0)
         try:
-            adapter: OutboxExecutorAdapter[FencedClaim, int] = OutboxExecutorAdapter(executor)
+            adapter: OutboxExecutorAdapter[FencedClaim, int] = OutboxExecutorAdapter(
+                executor, isolated_test_only=True
+            )
             coordinator = OutboxDispatchCoordinator(
                 claim_one_committed=adapter.wrap_claim(delivery.claim_one),
                 dispatch=dispatch,
