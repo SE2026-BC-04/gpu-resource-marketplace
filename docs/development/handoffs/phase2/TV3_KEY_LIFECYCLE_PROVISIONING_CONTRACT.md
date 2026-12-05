@@ -5,7 +5,7 @@
 - **Status:** contract for test-first work. Nothing here is implemented or accepted by this document; every test named below is `NOT_RUN` for acceptance unless its own record says otherwise. Production and activation stay on HOLD.
 - **No** migration, role, grant, trigger, credential, wire change, new table or numeric production value is made or chosen here.
 
-**Authority:** D01-D05 ([#143 comment 7372707971](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/143#issuecomment-7372707971)); `DEC-P2B-GA6-SEAM-ACCEPT-03` ([#140 comment 7368891546](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/140#issuecomment-7368891546)); [#159](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159); API Contract §13.1.1; Database Design §11.1 (D-18) and §11.1.2; Phase 2C §2.4, §6.6.5, §7; the provider port of #157; TV2's GA-6 note on #140 (lock matrix, `N-01..N-15`). Where this text and an accepted source differ, the accepted source wins and the difference goes to TV1.
+**Authority:** D01-D05 ([#143 comment 7372707971](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/143#issuecomment-7372707971)); `DEC-P2B-GA6-SEAM-ACCEPT-03` ([#140 comment 7368891546](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/140#issuecomment-7368891546)); `DEC-P2C-GA6-ISSUANCE-CLOSEOUT-04` ([#141 comment 7371079960](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/141#issuecomment-7371079960)); [#159](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159); API Contract §13.1.1; Database Design §11.1 (D-18) and §11.1.2; Phase 2C §2.4, §6.6.5, §7; the provider port of #157; TV2's GA-6 note on #140 (lock matrix, `N-01..N-15`). Where this text and an accepted source differ, the accepted source wins and the difference goes to TV1.
 
 "Writer" means any code or person that changes `worker_public_keys`. MUST, MUST NOT and MAY are normative.
 
@@ -20,10 +20,16 @@
 ## 2. Key facts and admission
 
 - **KL-06** `key_id`, `worker_id`, `public_key_raw` and `registered_at` are immutable after insert. `retired_at` changes once, from `NULL` to database time, and is never cleared or rewritten. A wrong row is repaired by retiring it and registering a new key under a new `key_id`.
-- **KL-07** Admission MUST refuse, before any write, unless all hold: `key_id` and `worker_id` are UUIDv4; the Worker exists; the public key is exactly 32 bytes; it has a canonical encoding; it decodes to a point on the Ed25519 curve (RFC 8032 §5.1.3); it is not one of the small-order encodings. This closes SF-4: the verifier does not detect an off-curve key. A refusal writes nothing and echoes no key bytes. The check adds no dependency without separate approval.
+- **KL-07** Admission MUST refuse, before any write, unless all hold: `key_id` and `worker_id` are UUIDv4; the Worker exists; the public key is exactly 32 bytes; its encoding is canonical (`y < p`); it is not one of the small-order encodings; and the registration self-check passes. For the self-check the provisioning step signs this fixed, domain-separated message with the private key, and backend code verifies the signature against the submitted public key with the existing Ed25519 primitive:
+
+  ```text
+  UTF-8 "GPU-MARKETPLACE:KEY-REGISTRATION:V1\n" + worker_id + "\n" + key_id   (canonical lowercase UUID text)
+  ```
+
+  The self-check is what establishes that the key is usable: a 32-byte string that is not a curve point cannot pass it, so it cannot be registered through this path (SF-4). No curve arithmetic is written and no dependency is added (`DEC-P2C-GA6-ISSUANCE-CLOSEOUT-04`). The verifier keeps its KNOWN LIMITATION, an ordinary signature mismatch is not reclassified as a key fault, and present-key durable rejection stays on HOLD. A refusal writes nothing and echoes no key or signature bytes.
 - **KL-08** Registration needs zero active keys (first key) or exactly one (rotation, KL-16). A third active key is refused.
 - **KL-09** The private key never enters the database, the repository, logs, test evidence or the Manager. The controlled provisioning step creates the pair and delivers the bundle `{worker_id, key_id, private key}` to the Simulator's untracked secret storage (Phase 2C §6.6.5 item 1). Real custody is not authorized here.
-- **KL-10** A key MUST NOT be used for allocation until the Manager has verified a G1 proof of possession (API Contract §13.1.1) for exactly that `(worker_id, key_id, public_key_raw)`. Passing admission, or the Simulator's startup self-check, is not proof of possession by the registered key.
+- **KL-10** A key MUST NOT be used for allocation until the Manager has verified a G1 proof of possession (API Contract §13.1.1) for exactly that `(worker_id, key_id, public_key_raw)`. Passing admission (including the registration self-check), or the Simulator's startup self-check, is not proof of possession by the registered key.
 - **KL-11** The bundle is published to the Simulator only after the registration `COMMIT` is positively known. An unknown `COMMIT` is reconciled by reading the same `key_id`; the writer does not blindly retry or mint a second key.
 
 ## 3. Transaction rules
@@ -102,7 +108,7 @@ TV4 keeps the locked allocation checks and rotation race cases (`TV4_P2D_14_SIGN
 | Clauses | Tests |
 |---|---|
 | KL-01..05 | `N-06`, `N-07` (premises today); native denial under each runtime login; allowed and refused columns under the real provisioning login (new, TV2) |
-| KL-06..11 | Admission negatives: length, non-canonical, off-curve, small order; immutability refusals; unknown `COMMIT` (new) |
+| KL-06..11 | Admission negatives: length, non-canonical, small order, self-check failure (off-curve key, wrong key, wrong `worker_id` or `key_id`, other domain); immutability refusals; unknown `COMMIT` (new) |
 | KL-12..15 | `N-02..N-05`, `N-08` (premises); `N-10`; **`N-13`** provisioning writer under its own login, both orders against a real rejection; **`N-14`** killed lock holder, saturation, Gate B `T1`/`T2` composition; `P2B-DRT-24..29` |
 | KL-16..19 | `P2C-KEY-05`, `-06`, `-10`, `-11`; TV4-P2D-14 cases |
 | KL-20..21 | `P2C-ACC-06`; deletion refused with `PENDING`-only reference (new) |
@@ -121,4 +127,5 @@ Proof TTL; nonce lifetime; proof HTTP connect and total timeout; proof retry spa
 3. **Writer execution:** who runs the provisioning step (operator and tool), and who owns the lifecycle service entrypoint?
 4. **Reused key material:** must registration refuse a `public_key_raw` already registered under another `key_id`? No constraint or approved rule exists.
 5. **Expiry time domain (KL-34):** TV3 proposes `proof_expires_at` = database time read with the key snapshot, before the request, plus the approved TTL. Accept?
-6. **Poison `PENDING` row (SF-7):** the recovery rule for a row whose key material is unusable is still open.
+
+Decided by `DEC-P2C-GA6-ISSUANCE-CLOSEOUT-04`, so not a question: pending-row liveness, including a poison `PENDING` row (SF-7), stays fail-closed and is alerted and escalated to TV1 with exact evidence. There is no timeout-based rejection, fallback or release, and no new recovery subsystem.
