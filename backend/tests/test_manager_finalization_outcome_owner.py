@@ -43,8 +43,10 @@ from gpu_marketplace.repositories.finalization_contract import (
     FenceMarked,
     FenceSnapshot,
     FenceState,
+    FenceWriteRolledBack,
     FencedReconciliation,
     FinalizeExpectation,
+    FinalizeRolledBack,
     IntentExpectation,
     IntentOpened,
     Finalized,
@@ -54,6 +56,7 @@ from gpu_marketplace.repositories.finalization_contract import (
     Settled,
     SettlementKind,
     UnresolvedReason,
+    RejectedCandidate,
 )
 from gpu_marketplace.manager.supervisor import ManagerGroup
 from gpu_marketplace.manager.supervisor import ManagerSupervisor, ManagerSupervisorError
@@ -187,6 +190,8 @@ def test_real_finalization_factory_binds_reports_and_reconciles_unknown_commit(
             _clean(report)
             return snapshot()
 
+    finalizer_instances = []
+
     class FinalizerDouble:
         def __init__(self, *_args, owner_instance, **_kwargs) -> None:
             self.owner_instance = owner_instance
@@ -265,6 +270,8 @@ def test_real_finalization_factory_binds_reports_and_reconciles_unknown_commit(
             max_depth=LIMITS["max_depth"],
             candidate_scan_bound=1,
             due_scan_bound=1,
+            acknowledgement_capacity=3,
+            acknowledgement_max_attempts=2,
             wait_for_interval=_stop_after_cycle,
         )
         context = _FinalizationContext()
@@ -293,15 +300,24 @@ def test_real_finalization_factory_binds_reports_and_reconciles_unknown_commit(
 
 
 @pytest.mark.parametrize(
-    ("ack_result", "expected_attempts", "resolves"),
-    [("unknown_then_ack", 2, True), ("deferred", 1, False)],
+    ("ack_result", "expected_attempts", "retry_budget", "resolves"),
+    [
+        ("unknown_then_ack", 2, 2, True),
+        ("unknown_cancelled", 2, 2, True),
+        ("deferred", 1, 2, False),
+        ("unknown_exhausted", 1, 1, False),
+    ],
 )
 def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_closed_on_deferred(
     monkeypatch: pytest.MonkeyPatch,
     ack_result: str,
     expected_attempts: int,
+    retry_budget: int,
     resolves: bool,
 ) -> None:
+    ack_started = threading.Event()
+    release_ack = threading.Event()
+
     class DiscoveryDouble:
         def __init__(self, *_args, **_kwargs) -> None:
             self.reads = 0
@@ -329,10 +345,14 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
             _clean(report)
             return snapshot()
 
+    finalizer_instances = []
+
     class FinalizerDouble:
         def __init__(self, *_args, owner_instance, **_kwargs) -> None:
             self.owner_instance = owner_instance
             self.acknowledgements = 0
+            self.acknowledgement_capacity = _kwargs["acknowledgement_capacity"]
+            finalizer_instances.append(self)
 
         def open_intent(self, job_id, kind, operation_id, *, inbox_id, result_id, report):
             _clean(report)
@@ -344,14 +364,18 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
         def finalize_one(self, job_id, _verified, intent, *, report):
             _clean(report)
             closure = ClosedFence(intent, ClosedAs.NO_EFFECT, intent.version + 1)
+            self.expected_closure = closure
             return NoEffectClosed(job_id, object(), closure)
 
         def acknowledge(self, closure, *, report):
             _clean(report)
             self.acknowledgements += 1
+            if ack_result == "unknown_cancelled" and self.acknowledgements == 1:
+                ack_started.set()
+                assert release_ack.wait(3)
             if ack_result == "deferred":
                 return FenceAcknowledgementDeferred(closure.intent.job_id)
-            if self.acknowledgements == 1:
+            if ack_result == "unknown_exhausted" or self.acknowledgements == 1:
                 raise CommitOutcomeUnknown(ClosureExpectation(closure), "08007")
             return FenceAcknowledged(closure.intent.job_id)
 
@@ -378,6 +402,12 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
             BoundedExecutor(max_workers=1, max_pending=0),
         )
         completions: list[ManagerResourceCompletion] = []
+        ack_delivered = asyncio.Event()
+
+        def on_outcome(completion: ManagerResourceCompletion) -> None:
+            completions.append(completion)
+            if completion.operation.owner_identity[0] == "fence_acknowledgement":
+                ack_delivered.set()
 
         async def no_owner_work() -> None:
             return None
@@ -387,7 +417,7 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
             runner_factories={group: _idle_runner for group in ManagerGroup},
             phase2_readiness_operation=_readiness,
             outcome_owner_drain=no_owner_work,
-            on_outcome=completions.append,
+            on_outcome=on_outcome,
             candidate_observation_seconds=1,
             deadline_observation_seconds=1,
         )
@@ -399,18 +429,42 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
             max_depth=LIMITS["max_depth"],
             candidate_scan_bound=1,
             due_scan_bound=1,
+            acknowledgement_capacity=3,
+            acknowledgement_max_attempts=retry_budget,
             wait_for_interval=_stop_after_cycle,
         )
         context = _FinalizationContext()
         try:
-            if resolves:
+            if ack_result == "unknown_cancelled":
+                task = asyncio.create_task(runner(context))
+                assert await asyncio.to_thread(ack_started.wait, 2)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                release_ack.set()
+                await asyncio.wait_for(ack_delivered.wait(), timeout=2)
+                await composition.resources.finalization_outcome_owner.drain()
+            elif resolves:
                 await runner(context)
                 await composition.resources.finalization_outcome_owner.drain()
             else:
                 with pytest.raises(ManagerFinalizationCommitUnresolved):
                     await runner(context)
-                with pytest.raises(ManagerResourceOutcomeDeliveryError):
+                with pytest.raises(ManagerResourceOutcomeDeliveryError) as raised:
                     await composition.resources.finalization_outcome_owner.drain()
+                if ack_result == "unknown_exhausted":
+                    assert len(raised.value.unresolved_completions) == 1
+                    unknown_ack = raised.value.unresolved_completions[0]
+                    assert type(unknown_ack.outcome.error) is CommitOutcomeUnknown
+                    assert unknown_ack.outcome.error.expected.closure == (
+                        finalizer_instances[-1].expected_closure
+                    )
+                elif ack_result == "deferred":
+                    assert len(raised.value.unresolved_completions) == 1
+                    retained = raised.value.unresolved_completions[0]
+                    assert retained.outcome.value.closure == (
+                        finalizer_instances[-1].expected_closure
+                    )
 
             ack_completions = [
                 completion
@@ -418,14 +472,22 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
                 if completion.operation.owner_identity[0] == "fence_acknowledgement"
             ]
             assert len(ack_completions) == expected_attempts
+            finalizer = finalizer_instances[-1]
+            assert finalizer.acknowledgements == expected_attempts
+            assert finalizer.acknowledgement_capacity == 3
+            assert finalizer.acknowledgement_capacity != (
+                admission.snapshot().capacity.outstanding_operations
+            )
             assert all(
                 completion.operation.lane is ManagerResourceLane.FINALIZATION_DEADLINE
                 for completion in ack_completions
             )
             assert admission.snapshot().db_ownership_complete is True
+            assert expected_attempts <= retry_budget
             if not resolves:
                 assert composition.resources.finalization_outcome_owner.has_fatal_outcome
         finally:
+            release_ack.set()
             admission.close_admission()
             await admission.drain()
             for executor in admission.executors:
@@ -550,6 +612,8 @@ def test_unknown_gate_b_t1_is_read_back_before_any_finalize_t2(
             max_depth=LIMITS["max_depth"],
             candidate_scan_bound=1,
             due_scan_bound=1,
+            acknowledgement_capacity=3,
+            acknowledgement_max_attempts=2,
             wait_for_interval=_stop_after_cycle,
         )
         try:
@@ -685,6 +749,8 @@ def test_cancelled_gate_b_t1_is_closed_and_acknowledged_before_owner_drain_finis
             max_depth=LIMITS["max_depth"],
             candidate_scan_bound=1,
             due_scan_bound=1,
+            acknowledgement_capacity=3,
+            acknowledgement_max_attempts=2,
             wait_for_interval=_stop_after_cycle,
         )
         task = asyncio.create_task(runner(_FinalizationContext()))
@@ -714,10 +780,373 @@ def test_cancelled_gate_b_t1_is_closed_and_acknowledged_before_owner_drain_finis
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("settled", [True, False])
+@pytest.mark.parametrize(
+    "detached_outcome",
+    ["no_effect", "rolled_back", "fence_write_rolled_back", "rejected", "unrecognized"],
+)
+def test_detached_gate_b_t2_known_outcome_is_reconciled_before_owner_drain(
+    monkeypatch: pytest.MonkeyPatch,
+    detached_outcome: str,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    delivered = asyncio.Event()
+    completions: list[ManagerResourceCompletion] = []
+    finalizers = []
+
+    class DiscoveryDouble:
+        def __init__(self, *_args, **_kwargs) -> None:
+            self.reads = 0
+
+        def list_pending_candidates(self, _after, _bound, *, report):
+            _clean(report)
+            self.reads += 1
+            if self.reads == 1:
+                return CandidateBatch(
+                    (CandidateLocator(INBOX_ID, JOB_ID, ATTEMPT_ID, RECEIVED_AT),),
+                    False,
+                    None,
+                )
+            return CandidateBatch((), False, None)
+
+        def list_due_running_jobs(self, _after, _bound, *, report):
+            _clean(report)
+            return DueBatch((), False, None)
+
+    class TrustedReadDouble:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def read_verification_snapshot(self, _inbox_id, *, report):
+            _clean(report)
+            return snapshot()
+
+    class FinalizerDouble:
+        def __init__(self, *_args, owner_instance, **_kwargs) -> None:
+            self.owner_instance = owner_instance
+            self.closed = 0
+            self.acknowledged: list[ClosedFence] = []
+            finalizers.append(self)
+
+        def open_intent(self, job_id, kind, operation_id, *, inbox_id, result_id, report):
+            _clean(report)
+            self.intent = FenceIntent(
+                job_id, ATTEMPT_ID, operation_id, kind, inbox_id, result_id, None, 17
+            )
+            return IntentOpened(self.intent)
+
+        def finalize_one(self, job_id, _verified, intent, *, report):
+            started.set()
+            assert release.wait(3)
+            _clean(report)
+            if detached_outcome == "no_effect":
+                closure = ClosedFence(intent, ClosedAs.NO_EFFECT, intent.version + 1)
+                self.expected_closure = closure
+                return NoEffectClosed(job_id, object(), closure)
+            if detached_outcome == "rejected":
+                return RejectedCandidate(job_id)
+            if detached_outcome == "unrecognized":
+                return "unrecognized-finalization-outcome"
+            if detached_outcome == "fence_write_rolled_back":
+                return FenceWriteRolledBack(job_id, "40001")
+            expected = FinalizeExpectation(
+                job_id,
+                intent.attempt_id,
+                intent.inbox_id,
+                intent.result_id,
+                intent.operation_id,
+                intent.version,
+            )
+            return FinalizeRolledBack(expected, "40001")
+
+        def close_rolled_back(self, intent, *, report):
+            _clean(report)
+            self.closed += 1
+            self.expected_closure = ClosedFence(
+                intent, ClosedAs.ROLLED_BACK, intent.version + 1
+            )
+            return self.expected_closure
+
+        def acknowledge(self, closure, *, report):
+            _clean(report)
+            self.acknowledged.append(closure)
+            return FenceAcknowledged(closure.intent.job_id)
+
+        def mark_unresolved(self, *_args, **_kwargs):
+            _clean(_kwargs["report"])
+            return FenceMarked(JOB_ID)
+
+    class SettlementDouble:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def reconcile_settlement(self, *_args, **_kwargs):
+            pytest.fail("known T2 completion must not use unknown-COMMIT reconciliation")
+
+    monkeypatch.setattr(composition_module, "PostgresCandidateDiscovery", DiscoveryDouble)
+    monkeypatch.setattr(
+        composition_module,
+        "PostgresTrustedVerificationReadV1",
+        TrustedReadDouble,
+    )
+    monkeypatch.setattr(composition_module, "FinalizationRepository", FinalizerDouble)
+    monkeypatch.setattr(composition_module, "PostgresDeadlineSettlement", SettlementDouble)
+
+    async def scenario() -> None:
+        admission = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+
+        async def no_owner_work() -> None:
+            return None
+
+        def on_outcome(completion: ManagerResourceCompletion) -> None:
+            completions.append(completion)
+            if completion.operation.owner_identity[0] == "finalize":
+                delivered.set()
+
+        composition = AdmissionManagerComposition(
+            admission=admission,
+            runner_factories={group: _idle_runner for group in ManagerGroup},
+            phase2_readiness_operation=_readiness,
+            outcome_owner_drain=no_owner_work,
+            on_outcome=on_outcome,
+            candidate_observation_seconds=1,
+            deadline_observation_seconds=1,
+        )
+        runner = composition.resources.create_postgres_finalization_runner(
+            sessions=lambda: object(),
+            lock_timeout_ms=10,
+            statement_timeout_ms=100,
+            max_bytes=LIMITS["max_bytes"],
+            max_depth=LIMITS["max_depth"],
+            candidate_scan_bound=1,
+            due_scan_bound=1,
+            acknowledgement_capacity=3,
+            acknowledgement_max_attempts=2,
+            wait_for_interval=_stop_after_cycle,
+        )
+        task = asyncio.create_task(runner(_FinalizationContext()))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release.set()
+            await asyncio.wait_for(delivered.wait(), timeout=2)
+            if detached_outcome in {"rejected", "unrecognized"}:
+                with pytest.raises(ManagerResourceOutcomeDeliveryError) as raised:
+                    await asyncio.wait_for(
+                        composition.resources.finalization_outcome_owner.drain(),
+                        timeout=3,
+                    )
+                finalize_completion = next(
+                    completion
+                    for completion in completions
+                    if completion.operation.owner_identity[0] == "finalize"
+                )
+                assert raised.value.unresolved_completions == (finalize_completion,)
+            else:
+                await asyncio.wait_for(
+                    composition.resources.finalization_outcome_owner.drain(), timeout=3
+                )
+
+            finalizer = finalizers[-1]
+            if detached_outcome in {"rolled_back", "fence_write_rolled_back"}:
+                assert finalizer.closed == 1
+            elif detached_outcome in {"rejected", "unrecognized"}:
+                assert finalizer.closed == 0
+                assert finalizer.acknowledged == []
+            else:
+                assert finalizer.closed == 0
+            if detached_outcome not in {"rejected", "unrecognized"}:
+                assert finalizer.acknowledged == [finalizer.expected_closure]
+            assert (
+                composition.resources.finalization_outcome_owner.has_fatal_outcome
+                is (detached_outcome in {"rejected", "unrecognized"})
+            )
+            assert admission.snapshot().db_ownership_complete is True
+        finally:
+            release.set()
+            admission.close_admission()
+            await admission.drain()
+            for executor in admission.executors:
+                if executor.snapshot().lifecycle is not ExecutorLifecycle.CLOSED:
+                    await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_cancellation_after_committed_t1_before_t2_submission_closes_exact_intent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    finalizers = []
+    committed = asyncio.Event()
+    runner_task: list[asyncio.Task] = []
+
+    class DiscoveryDouble:
+        def __init__(self, *_args, **_kwargs) -> None:
+            self.reads = 0
+
+        def list_pending_candidates(self, _after, _bound, *, report):
+            _clean(report)
+            self.reads += 1
+            if self.reads == 1:
+                return CandidateBatch(
+                    (CandidateLocator(INBOX_ID, JOB_ID, ATTEMPT_ID, RECEIVED_AT),),
+                    False,
+                    None,
+                )
+            return CandidateBatch((), False, None)
+
+        def list_due_running_jobs(self, _after, _bound, *, report):
+            _clean(report)
+            return DueBatch((), False, None)
+
+    class TrustedReadDouble:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def read_verification_snapshot(self, _inbox_id, *, report):
+            _clean(report)
+            return snapshot()
+
+    class FinalizerDouble:
+        def __init__(self, *_args, owner_instance, **_kwargs) -> None:
+            self.owner_instance = owner_instance
+            self.closed = 0
+            self.acknowledged = 0
+            self.reads = 0
+            finalizers.append(self)
+
+        def open_intent(self, job_id, kind, operation_id, *, inbox_id, result_id, report):
+            _clean(report)
+            self.intent = FenceIntent(
+                job_id, ATTEMPT_ID, operation_id, kind, inbox_id, result_id, None, 19
+            )
+            return IntentOpened(self.intent)
+
+        def finalize_one(self, *_args, **_kwargs):
+            pytest.fail("T2 must not be submitted after post-T1 cancellation")
+
+        def read_fence(self, _job_id, *, report):
+            _clean(report)
+            self.reads += 1
+            return FenceSnapshot(
+                FenceState.OPEN,
+                self.intent.version,
+                self.intent.operation_id,
+                SettlementKind.FINALIZE,
+                None,
+                None,
+                self.owner_instance,
+            )
+
+        def close_rolled_back(self, intent, *, report):
+            _clean(report)
+            self.closed += 1
+            return ClosedFence(intent, ClosedAs.ROLLED_BACK, intent.version + 1)
+
+        def acknowledge(self, closure, *, report):
+            _clean(report)
+            self.acknowledged += 1
+            return FenceAcknowledged(closure.intent.job_id)
+
+    class SettlementDouble:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def reconcile_settlement(self, *_args, **_kwargs):
+            pytest.fail("committed T1 cancellation must not enter T2 reconciliation")
+
+    monkeypatch.setattr(composition_module, "PostgresCandidateDiscovery", DiscoveryDouble)
+    monkeypatch.setattr(
+        composition_module,
+        "PostgresTrustedVerificationReadV1",
+        TrustedReadDouble,
+    )
+    monkeypatch.setattr(composition_module, "FinalizationRepository", FinalizerDouble)
+    monkeypatch.setattr(composition_module, "PostgresDeadlineSettlement", SettlementDouble)
+
+    async def scenario() -> None:
+        admission = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+
+        async def no_owner_work() -> None:
+            return None
+
+        def on_outcome(completion: ManagerResourceCompletion) -> None:
+            if completion.operation.owner_identity[0] == "finalization_intent":
+                committed.set()
+
+        composition = AdmissionManagerComposition(
+            admission=admission,
+            runner_factories={group: _idle_runner for group in ManagerGroup},
+            phase2_readiness_operation=_readiness,
+            outcome_owner_drain=no_owner_work,
+            on_outcome=on_outcome,
+            candidate_observation_seconds=1,
+            deadline_observation_seconds=1,
+        )
+        owner = composition.resources.finalization_outcome_owner
+        take_completion = owner.take
+
+        async def cancel_after_t1_is_observed(ticket):
+            completion = await take_completion(ticket)
+            if ticket.kind == "finalization_intent":
+                asyncio.get_running_loop().call_soon(runner_task[0].cancel)
+            return completion
+
+        owner.take = cancel_after_t1_is_observed
+        runner = composition.resources.create_postgres_finalization_runner(
+            sessions=lambda: object(),
+            lock_timeout_ms=10,
+            statement_timeout_ms=100,
+            max_bytes=LIMITS["max_bytes"],
+            max_depth=LIMITS["max_depth"],
+            candidate_scan_bound=1,
+            due_scan_bound=1,
+            acknowledgement_capacity=3,
+            acknowledgement_max_attempts=2,
+            wait_for_interval=_stop_after_cycle,
+        )
+        task = asyncio.create_task(runner(_FinalizationContext()))
+        runner_task.append(task)
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=3)
+            assert committed.is_set()
+            await asyncio.wait_for(
+                owner.drain(), timeout=3
+            )
+            finalizer = finalizers[-1]
+            assert finalizer.reads == 0
+            assert finalizer.closed == 1
+            assert finalizer.acknowledged == 1
+            assert owner.has_fatal_outcome is False
+            assert admission.snapshot().db_ownership_complete is True
+        finally:
+            admission.close_admission()
+            await admission.drain()
+            for executor in admission.executors:
+                if executor.snapshot().lifecycle is not ExecutorLifecycle.CLOSED:
+                    await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "reconciliation_case",
+    ["finished", "tighten", "unrecognized_graph", "unrecognized_action"],
+)
 def test_late_unknown_commit_reconciles_before_engine_disposal_barrier(
     monkeypatch: pytest.MonkeyPatch,
-    settled: bool,
+    reconciliation_case: str,
 ) -> None:
     started = threading.Event()
     release = threading.Event()
@@ -785,14 +1214,23 @@ def test_late_unknown_commit_reconciles_before_engine_disposal_barrier(
         def reconcile_settlement(self, _expected, *, report):
             _clean(report)
             reconciliation_calls.append("read-only-reconcile")
-            if settled:
+            if reconciliation_case == "finished":
                 return FencedReconciliation(
                     Settled(GraphClass.FINALIZED), FenceAction.FINISHED
                 )
+            if reconciliation_case == "tighten":
+                return FencedReconciliation(
+                    NotSettled(GraphClass.RUNNING),
+                    FenceAction.TIGHTEN,
+                    reason=UnresolvedReason.COMMIT_UNKNOWN,
+                )
+            if reconciliation_case == "unrecognized_graph":
+                return FencedReconciliation(
+                    NotSettled(GraphClass.FALLBACK), FenceAction.DONE
+                )
             return FencedReconciliation(
                 NotSettled(GraphClass.RUNNING),
-                FenceAction.TIGHTEN,
-                reason=UnresolvedReason.COMMIT_UNKNOWN,
+                "UNRECOGNIZED_ACTION",
             )
 
     monkeypatch.setattr(composition_module, "PostgresCandidateDiscovery", DiscoveryDouble)
@@ -833,6 +1271,8 @@ def test_late_unknown_commit_reconciles_before_engine_disposal_barrier(
                 max_depth=LIMITS["max_depth"],
                 candidate_scan_bound=1,
                 due_scan_bound=1,
+                acknowledgement_capacity=3,
+                acknowledgement_max_attempts=2,
                 wait_for_interval=stop_after_cycle,
             )
 
@@ -856,7 +1296,7 @@ def test_late_unknown_commit_reconciles_before_engine_disposal_barrier(
             await asyncio.wait_for(supervisor.stop_event.wait(), timeout=2)
             assert not lifecycle_task.done()
             release.set()
-            if settled:
+            if reconciliation_case == "finished":
                 await asyncio.wait_for(lifecycle_task, timeout=3)
             else:
                 with pytest.raises(ManagerResourceOutcomeDeliveryError) as raised:
@@ -868,7 +1308,7 @@ def test_late_unknown_commit_reconciles_before_engine_disposal_barrier(
                 )
 
             assert reconciliation_calls == ["read-only-reconcile"]
-            if settled:
+            if reconciliation_case == "finished":
                 assert composition.resource_lifecycle.shutdown_status() == {
                     "workers_idle": True,
                     "db_ownership_complete": True,
@@ -1002,6 +1442,8 @@ def test_cancel_between_observed_unknown_commit_and_reconciliation_fails_closed(
                 max_depth=LIMITS["max_depth"],
                 candidate_scan_bound=1,
                 due_scan_bound=1,
+                acknowledgement_capacity=3,
+                acknowledgement_max_attempts=2,
             )
 
         composition = AdmissionManagerComposition(

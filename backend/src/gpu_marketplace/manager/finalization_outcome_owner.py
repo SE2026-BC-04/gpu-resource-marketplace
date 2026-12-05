@@ -3,8 +3,8 @@
 The admission callback is the only business-outcome source for managed
 Finalization operations. A runner may observe the already-delivered completion
 through its ticket, but it never awaits the provider handle as a second outcome
-path. Late unknown COMMIT completions are handed to a tracked read-only
-reconciliation task while the shared admission owner is still open.
+path. Detached T1/T2 completions are handed to a tracked finalization owner while
+the shared admission owner is still open.
 """
 
 from __future__ import annotations
@@ -24,6 +24,9 @@ from gpu_marketplace.repositories.finalization_contract import CommitOutcomeUnkn
 LateFinalizationReconciler = Callable[
     [ManagerResourceCompletion], Awaitable[bool]
 ]
+DetachedCompletionReconciler = Callable[
+    [ManagerResourceCompletion], Awaitable[bool]
+]
 
 
 @dataclass(slots=True)
@@ -31,11 +34,12 @@ class _CompletionTicket:
     owner_identity: tuple[str, str]
     kind: str
     completion: asyncio.Future[ManagerResourceCompletion]
+    detached_reconciler: DetachedCompletionReconciler | None = None
     attached: bool = True
 
 
 class ManagerFinalizationOutcomeOwner:
-    """Route completion callbacks and own late unknown-COMMIT reconciliation.
+    """Route completion callbacks and own detached finalization reconciliation.
 
     Ticket capacity is bounded by the canonical admission registry capacity.
     The owner retains exact completion objects only while a runner or late
@@ -68,9 +72,16 @@ class ManagerFinalizationOutcomeOwner:
             raise RuntimeError("late finalization reconciler is already configured")
         self._reconciler = reconciler
 
-    def register(self, kind: str) -> _CompletionTicket:
+    def register(
+        self,
+        kind: str,
+        *,
+        detached_reconciler: DetachedCompletionReconciler | None = None,
+    ) -> _CompletionTicket:
         if not isinstance(kind, str) or not kind:
             raise ValueError("operation kind must be a non-empty string")
+        if detached_reconciler is not None and not callable(detached_reconciler):
+            raise TypeError("detached completion reconciler must be callable")
         if len(self._tickets) + len(self._late_tasks) >= self._max_pending:
             raise ManagerResourceOutcomeDeliveryError(
                 unresolved_owner_identities=tuple(
@@ -82,6 +93,7 @@ class ManagerFinalizationOutcomeOwner:
             identity,
             kind,
             asyncio.get_running_loop().create_future(),
+            detached_reconciler,
         )
         self._tickets[identity] = ticket
         return ticket
@@ -111,7 +123,7 @@ class ManagerFinalizationOutcomeOwner:
         return completion
 
     def detach(self, ticket: _CompletionTicket) -> None:
-        """Retain an unobserved operation and process late unknown COMMIT."""
+        """Retain an unobserved operation for its finalization owner."""
         if self._tickets.get(ticket.owner_identity) is not ticket:
             return
         ticket.attached = False
@@ -131,27 +143,35 @@ class ManagerFinalizationOutcomeOwner:
         completion: ManagerResourceCompletion,
     ) -> None:
         self._tickets.pop(ticket.owner_identity, None)
-        error = completion.outcome.error
         if ticket.kind == "finalization_intent":
             # If the caller was cancelled while T1 ran, T2 was never sent.
             # The composition reconciler closes a positively observed OPEN
             # intent as ROLLED_BACK before this owner releases the identity.
             self._start_reconciliation(completion)
             return
-        if ticket.kind == "finalize" and type(error) is CommitOutcomeUnknown:
-            if self._reconciler is None:
+        if ticket.detached_reconciler is not None:
+            self._start_reconciliation(completion, ticket.detached_reconciler)
+            return
+        if ticket.kind == "finalize":
+            reconciler = ticket.detached_reconciler or self._reconciler
+            if reconciler is None:
                 self._retain_unresolved(completion)
                 return
-            self._start_reconciliation(completion)
+            # Every detached T2 outcome must be interpreted by the trusted
+            # finalization owner. Known no-effect/rollback results can still
+            # require an exact fence close or acknowledgement.
+            self._start_reconciliation(completion, reconciler)
             return
         # A detached read or a known finalization result needs no second
         # business action. The callback itself has accepted its exact outcome.
 
     def _start_reconciliation(
-        self, completion: ManagerResourceCompletion
+        self,
+        completion: ManagerResourceCompletion,
+        reconciler: DetachedCompletionReconciler | None = None,
     ) -> asyncio.Task[bool]:
         task = asyncio.create_task(
-            self._reconcile(completion),
+            self._reconcile(completion, reconciler),
             name="manager:late-finalization-reconciliation",
         )
         self._late_tasks.add(task)
@@ -169,11 +189,16 @@ class ManagerFinalizationOutcomeOwner:
         return await asyncio.shield(task)
 
     async def _reconcile(
-        self, completion: ManagerResourceCompletion
+        self,
+        completion: ManagerResourceCompletion,
+        reconciler: DetachedCompletionReconciler | None = None,
     ) -> bool:
         try:
-            assert self._reconciler is not None
-            reconciled = await self._reconciler(completion)
+            handler = reconciler or self._reconciler
+            if handler is None:
+                self._retain_unresolved(completion)
+                return False
+            reconciled = await handler(completion)
         except BaseException:
             self._retain_unresolved(completion)
             return False
