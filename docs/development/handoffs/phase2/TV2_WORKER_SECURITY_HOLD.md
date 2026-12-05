@@ -53,7 +53,7 @@ The refusal of other isolation levels in `fn_jobs_guard_delete` is item R1 of th
 
 ## 7. Order against other open work
 
-This branch does not contain commit `4f41679` of PR #168. Landing order: #168, #169, #172, then this change, which then has to merge the updated parents and rerun the suite.
+PR #168 landed on `main` (`125cfd2`); `main` at `4baf065`, which includes commit `4f41679`, is merged into this branch. Remaining landing order: #169, #172, then this change, which has to merge the updated parents and rerun the suite.
 
 ## 8. Evidence
 
@@ -67,7 +67,9 @@ Windows 11, disposable PostgreSQL `16.15` (`postgres:16.15-bookworm`, `127.0.0.1
 | Provisioning and new test files and the stand-in graph test after that correction | 141 passed |
 | Full `backend/tests` and `tests` | 5631 passed, 20 failed, 13 xfailed |
 | Two of those 20, caused by this change: a granted deleting role without the new `workers` read, and a second-head graph that did not leave out the `0013` file; both tests corrected, then their two files | 120 passed; the full suite was not run again after these two test-only edits |
+| CI on `316d7c6`, before the merge of `main`, backend job on Linux | 5651 passed, 13 xfailed |
+| After the merge of `main` `4baf065`: migration, fence, readiness, key, provisioning, grant, finalization, repair and signer provider files | 850 passed, 9 xfailed; the full local suite was not run on this tree |
 
 The other 18 failures are the known set of this Windows host, seen on earlier trees without this change: 16 in `test_cd_delivery.py` and `test_cd_final_remediation.py`, 1 auth browser end-to-end test and 1 runtime HTTP browser end-to-end test.
 
-**NOT_RUN:** a Linux run; simulator and frontend suites; the Compose smoke and any deployed Compose stack; an upgrade against a deployment.
+**NOT_RUN:** a local Linux run; local simulator and frontend suites; a local Compose smoke; any deployed Compose stack; an upgrade against a deployment.
