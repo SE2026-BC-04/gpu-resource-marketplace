@@ -3,7 +3,12 @@
 Contract: ``P2B_UOW_INTERFACES.md`` ``B-IF-05`` / ``B-IF-07`` and ``DEC-P2B-GATE-A-SCOPED-01``, on the shared unit
 of work as the native ``gpm_manager_app`` login with the R2 grants. Nothing imports this module at runtime.
 
-``finalize_one`` locks Listing, Job, allocation and the candidate Inbox row, re-parses the **locked** original
+``finalize_one`` is ``T2`` of the Gate B fence (``finalization_fence``): it needs the intent ``open_intent``
+returned, and commits the effects together with the ``COMMITTED`` closure. A decision that writes no effect closes
+``NO_EFFECT`` and returns ``NoEffectClosed``, which the caller acknowledges. A binding mismatch after the intent
+tightens the slot to ``UNRESOLVED``.
+
+It locks Listing, Job, attempt slot, allocation and the candidate Inbox row, re-parses the **locked** original
 bytes with TV3's strict parser, and refuses the call with zero change if any carried value or identity differs
 from them or from the locked rows. Everything it persists or scores comes from those bytes and rows, never from
 the carrier. One COMMIT writes the signed result, the terminal Job, the release, the Inbox settlement, the
@@ -20,14 +25,15 @@ process for a stored row whose signature is invalid cannot be told apart from an
 hostile in-process caller.
 
 **GA-6 is open.** ``reject_candidate`` writes nothing: no approved design proves a definitive rejection code.
-**Gate B is open:** a raised ``CommitOutcomeUnknown`` is reconciled elsewhere; nothing here retries or re-drives.
+**Gate B is not accepted:** a raised ``CommitOutcomeUnknown`` is reconciled elsewhere; nothing here retries or
+re-drives.
 """
 
 from __future__ import annotations
 
 import hashlib
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, NoReturn
 
 from sqlalchemy import text
@@ -38,23 +44,42 @@ from gpu_marketplace.repositories.finalization_contract import (
     DEFINITIVE_REJECTION_CODES,
     AlreadyDecidedNoop,
     AlreadyTerminalNoop,
+    ClosedAs,
+    ClosureExpectation,
     CommitOutcomeUnknown,
+    FenceIntent,
+    FenceLost,
+    FenceState,
+    FenceWriteRolledBack,
     FinalizeExpectation,
     FinalizeOutcome,
     Finalized,
     FinalizeRolledBack,
+    HousekeepingDeferred,
     HousekeepingExpectation,
     HousekeepingNotTerminal,
     HousekeepingNoWork,
     HousekeepingOutcome,
     HousekeepingRolledBack,
     HousekeepingSettled,
+    IntentExpectation,
+    NoEffectClosed,
     PendingCursor,
     PrecedingPending,
     RejectedCandidate,
     RejectionProvenanceBlocked,
     SettlementExpectation,
     SettlementInvariantBroken,
+    SettlementKind,
+    UnresolvedReason,
+)
+from gpu_marketplace.repositories.finalization_fence import (
+    LOCK_SLOT,
+    SettlementFenceMixin,
+    close_slot,
+    housekeeping_may_write,
+    matches,
+    tighten_slot,
 )
 from gpu_marketplace.repositories.unit_of_work import (
     Abandon,
@@ -188,24 +213,40 @@ class _Batch:
     has_more: bool
 
 
-class FinalizationRepository:
+class FinalizationRepository(SettlementFenceMixin):
     """Manager-role adapter. Parser limits are required and have no production defaults.
 
     ``max_bytes`` / ``max_depth`` must be the values ingress admits with (GA-10). The canonical TV5 value-based
     policy is called only with claims re-derived from locked bytes or an immutable signed result (GA-7).
+    ``owner_instance`` is the UUID this process owns its settlement intents with.
+    ``acknowledgement_capacity`` bounds the evidence of sent acknowledgements and has no default either.
     """
 
-    def __init__(self, unit: PostgresUnitOfWork, *, max_bytes: int, max_depth: int) -> None:
+    def __init__(
+        self,
+        unit: PostgresUnitOfWork,
+        *,
+        max_bytes: int,
+        max_depth: int,
+        owner_instance: uuid.UUID,
+        acknowledgement_capacity: int,
+    ) -> None:
         for value in (max_bytes, max_depth):
             if type(value) is not int or value < 1:
                 raise ValueError("limits must be positive integers")
         self._unit = unit
         self._limits = {"max_bytes": max_bytes, "max_depth": max_depth}
+        self._init_fence(owner_instance, acknowledgement_capacity)
 
     def finalize_one(
-        self, job_id: uuid.UUID, verified: VerifiedV1Receipt, *, report: UowCleanupReportSink | None = None
+        self,
+        job_id: uuid.UUID,
+        verified: VerifiedV1Receipt,
+        intent: FenceIntent,
+        *,
+        report: UowCleanupReportSink | None = None,
     ) -> FinalizeOutcome:
-        """Run one ``TX-FINALIZE``. Never retried here.
+        """Run ``T2`` of one ``TX-FINALIZE`` under the open ``intent``. Never retried here.
 
         Raises :class:`CommitOutcomeUnknown` after the Session is closed, :class:`SettlementInvariantBroken`
         after rollback (the candidate stays as it was and keeps blocking fallback), and the unit of work's
@@ -213,14 +254,26 @@ class FinalizationRepository:
         """
         if type(verified) is not VerifiedV1Receipt:
             raise TypeError("verified must be a VerifiedV1Receipt issued by the verifier")
-        result = self._unit.write(lambda tx: self._finalize(tx, job_id, verified), report=report)
+        if (
+            type(intent) is not FenceIntent
+            or intent.kind is not SettlementKind.FINALIZE
+            or (intent.job_id, intent.inbox_id, intent.result_id) != (job_id, verified.inbox_id, verified.result_id)
+        ):
+            raise ValueError("intent must be the open FINALIZE intent of this Job and candidate")
+        result = self._unit.write(lambda tx: self._finalize(tx, job_id, verified, intent), report=report)
         if isinstance(result, Abandoned):
             return result.value
         if isinstance(result, CommitRolledBack):
-            return FinalizeRolledBack(result.intended, result.sqlstate, result.cleanup)
+            if isinstance(result.intended, FinalizeExpectation):
+                return FinalizeRolledBack(result.intended, result.sqlstate, result.cleanup)
+            return FenceWriteRolledBack(job_id, result.sqlstate, result.cleanup)
         if isinstance(result, CommitUnknown):
-            raise _unknown(result.intended, result) from None
-        return Finalized(job_id, result.cleanup)
+            raise _unknown(_expectation(result.intended, intent), result) from None
+        if isinstance(result.value, FinalizeExpectation):
+            return Finalized(job_id, result.cleanup)
+        if isinstance(result.value, NoEffectClosed):
+            return replace(result.value, cleanup=result.cleanup)
+        return result.value
 
     def settle_terminal_pending(
         self, job_id: uuid.UUID, *, limit: int, report: UowCleanupReportSink | None = None
@@ -249,44 +302,44 @@ class FinalizationRepository:
         raise RejectionProvenanceBlocked()
 
     def _finalize(
-        self, tx: Transaction, job_id: uuid.UUID, verified: VerifiedV1Receipt
-    ) -> FinalizeExpectation | Abandon[FinalizeOutcome]:
-        mismatch: Abandon[FinalizeOutcome] = Abandon(RejectedCandidate(job_id))
+        self, tx: Transaction, job_id: uuid.UUID, verified: VerifiedV1Receipt, intent: FenceIntent
+    ) -> FinalizeExpectation | NoEffectClosed | RejectedCandidate | Abandon[FinalizeOutcome]:
+        def mismatch() -> RejectedCandidate:
+            tighten_slot(tx, intent, UnresolvedReason.CONTRADICTION)  # committed: the intent cannot be honoured
+            return RejectedCandidate(job_id)
+
+        def no_effect(outcome: object) -> NoEffectClosed:
+            return NoEffectClosed(job_id, outcome, close_slot(tx, intent, ClosedAs.NO_EFFECT))
 
         def broken(reason: str) -> SettlementInvariantBroken:
             return SettlementInvariantBroken(job_id, reason)
 
         listing_id = tx.execute(_LOCATE_JOB, {"job": job_id}).scalar_one_or_none()
-        if listing_id is None or verified.job_id != job_id:
-            return mismatch
-        job, allocation, graph = self._lock_job(tx, job_id, listing_id)
+        if listing_id is None:
+            raise broken("JOB_NOT_FOUND")
+        job, slot, allocation, graph = self._lock_job(tx, job_id, listing_id)
+        if not matches(slot, intent, FenceState.OPEN, self._owner_instance):
+            return Abandon(FenceLost(job_id))
+        if verified.job_id != job_id:
+            return mismatch()
         if job.status in _TERMINAL_STATUSES:
             if not self._terminal_graph_is_consistent(job, allocation, graph):
                 raise broken("TERMINAL_GRAPH_INVALID")
-            return Abandon(AlreadyTerminalNoop(job_id))
-        if (
-            job.status != "RUNNING"
-            or graph.attempt_id is None
-            or allocation is None
-            or allocation.state != "ACTIVE"
-            or allocation.gpu_count != job.requested_gpu_count
-            or graph.has_signed
-            or graph.has_contribution
-            or graph.accepted_rows
-        ):
+            return no_effect(AlreadyTerminalNoop(job_id))
+        if not self._running_graph_is_coherent(job, allocation, graph):
             raise broken("RUNNING_GRAPH_INVALID")
 
         row = tx.execute(_LOCK_CANDIDATE, {"inbox": verified.inbox_id, "job": job_id}).one_or_none()
         if row is None:
-            return mismatch
+            return mismatch()
         if row.state != "PENDING":
             if row.state != "REJECTED" or row.rejection_code not in DEFINITIVE_REJECTION_CODES or row.result_id is None:
                 raise broken("SETTLED_ROW_INVALID")
-            return Abandon(AlreadyDecidedNoop(job_id, verified.inbox_id))
+            return no_effect(AlreadyDecidedNoop(job_id, verified.inbox_id))
         if row.result_id is None:
             raise broken("PENDING_ROW_WITHOUT_RESULT_ID")
         if row.bound_attempt_id != graph.attempt_id or not row.received_at < graph.hard_deadline_at:
-            return mismatch
+            return mismatch()
 
         evidence = self._read_evidence(job_id, bytes(row.original_envelope_raw), bytes(row.envelope_sha256))
         signed = evidence.payload
@@ -312,7 +365,7 @@ class FinalizationRepository:
             verified.listing_id,
         )
         if not (carried == locked == claimed):
-            return mismatch
+            return mismatch()
         key_id = uuid.UUID(signed.key_id)
         if (
             verified.envelope_sha256 != bytes(row.envelope_sha256)
@@ -325,17 +378,17 @@ class FinalizationRepository:
             or verified.payload_jcs_raw != evidence.payload_jcs_raw
             or verified.signature_raw != evidence.signature_raw
         ):
-            return mismatch
+            return mismatch()
         # The signed key, never a current one; a retired key stays valid for what it signed.
         if tx.execute(_REGISTERED_KEY, {"key": key_id, "worker": job.worker_id}).first() is None:
-            return mismatch
+            return mismatch()
 
         earlier = tx.execute(
             _EARLIER_PENDING,
             {"job": job_id, "deadline": graph.hard_deadline_at, "received": row.received_at, "inbox": verified.inbox_id},
         ).one_or_none()
         if earlier is not None:
-            return Abandon(PrecedingPending(job_id, PendingCursor(earlier.received_at, earlier.id)))
+            return no_effect(PrecedingPending(job_id, PendingCursor(earlier.received_at, earlier.id)))
 
         decision = self._decide(signed.outcome, signed.failure_reason)
         now = tx.execute(_CLOCK).scalar_one()  # one instant for every timestamp of this commit (GA-8/9)
@@ -376,26 +429,42 @@ class FinalizationRepository:
                 _ADD_TO_AGGREGATE,
                 {"worker": job.worker_id, "successes": successes, "faults": faults, "now": now},
             )
-        return FinalizeExpectation(job_id, graph.attempt_id, verified.inbox_id, row.result_id)
+        closure = close_slot(tx, intent, ClosedAs.COMMITTED)  # last: the effects it attests are written
+        return FinalizeExpectation(
+            job_id, graph.attempt_id, verified.inbox_id, row.result_id, intent.operation_id, closure.intent.version
+        )
 
-    def _lock_job(self, tx: Transaction, job_id: uuid.UUID, listing_id: uuid.UUID) -> tuple[Any, Any, Any]:
-        """Global lock order: Listing, Job, allocation; Inbox, contribution and aggregate follow in the caller."""
+    def _lock_job(self, tx: Transaction, job_id: uuid.UUID, listing_id: uuid.UUID) -> tuple[Any, Any, Any, Any]:
+        """Global lock order: Listing, Job, attempt slot, allocation; Inbox, contribution and aggregate follow."""
         tx.execute(_LOCK_LISTING, {"listing": listing_id})
         job = tx.execute(_LOCK_JOB, {"job": job_id, "listing": listing_id}).one_or_none()
         if job is None:
             raise SettlementInvariantBroken(job_id, "JOB_NOT_FOUND")
+        slot = tx.execute(LOCK_SLOT, {"job": job_id}).one_or_none()
         allocation = tx.execute(_LOCK_ALLOCATION, {"job": job_id}).one_or_none()
-        return job, allocation, tx.execute(_GRAPH, {"job": job_id}).one()
+        return job, slot, allocation, tx.execute(_GRAPH, {"job": job_id}).one()
+
+    def _running_graph_is_coherent(self, job: Any, allocation: Any, graph: Any) -> bool:
+        return (
+            job.status == "RUNNING"
+            and graph.attempt_id is not None
+            and allocation is not None
+            and allocation.state == "ACTIVE"
+            and allocation.gpu_count == job.requested_gpu_count
+            and not (graph.has_signed or graph.has_contribution or graph.accepted_rows)
+        )
 
     def _settle_terminal(self, tx: Transaction, job_id: uuid.UUID, limit: int) -> _Batch | Abandon[HousekeepingOutcome]:
         listing_id = tx.execute(_LOCATE_JOB, {"job": job_id}).scalar_one_or_none()
         if listing_id is None:
             raise SettlementInvariantBroken(job_id, "JOB_NOT_FOUND")
-        job, allocation, graph = self._lock_job(tx, job_id, listing_id)
+        job, slot, allocation, graph = self._lock_job(tx, job_id, listing_id)
         if job.status not in _TERMINAL_STATUSES:
             return Abandon(HousekeepingNotTerminal(job_id))
         if not self._terminal_graph_is_consistent(job, allocation, graph):
             raise SettlementInvariantBroken(job_id, "TERMINAL_GRAPH_INVALID")
+        if slot is not None and not housekeeping_may_write(slot):
+            return Abandon(HousekeepingDeferred(job_id, FenceState(slot.settlement_state)))
         if tx.execute(_UNIDENTIFIED_PENDING, {"job": job_id}).scalar_one():
             raise SettlementInvariantBroken(job_id, "PENDING_ROW_WITHOUT_RESULT_ID")
         rows = tx.execute(_LOCK_PENDING, {"job": job_id, "rows": limit + 1}).scalars().all()
@@ -465,6 +534,15 @@ class FinalizationRepository:
             return _SignedEvidence(payload, payload_jcs_raw, signature_raw)
         # Raised outside ``except``: a library error can hold the input.
         raise SettlementInvariantBroken(job_id, f"SIGNED_EVIDENCE_{category}")
+
+
+def _expectation(intended: object, intent: FenceIntent) -> SettlementExpectation:
+    """What a lost ``T2`` COMMIT answer was to make durable."""
+    if isinstance(intended, FinalizeExpectation):
+        return intended
+    if isinstance(intended, NoEffectClosed):
+        return ClosureExpectation(intended.closure)
+    return IntentExpectation(intent)
 
 
 def _unknown(expected: SettlementExpectation, result: CommitUnknown[Any]) -> CommitOutcomeUnknown:
