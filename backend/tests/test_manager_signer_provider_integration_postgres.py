@@ -1,11 +1,13 @@
 """P2C-SIGN: the TV2 key snapshot provider into TV3's G1 gate, through managed admission.
 
-Native: ``PostgresActiveWorkerKeyReadV1`` on the real Manager login and the real
-``ManagerResourceAdmission.submit_db``. The Simulator signer is a synthetic in-process
-stand-in and ``_compose`` below is a test composition: the Manager wiring is TV1's and is
-not built here, so this is component evidence only. ``verify()`` is made to fail in every
-test. Keys are synthetic and the budgets are explicit test values. Without the disposable
-cluster every test is NOT_RUN.
+Scope: provider (#170) -> ``read_key_snapshot`` -> signer readiness. Native:
+``PostgresActiveWorkerKeyReadV1`` on the real Manager login, run through
+``ManagerResourceAdmission.submit_db``. This does NOT prove the real ``submit_db`` wiring:
+``_compose`` below is a test composition that itself imposes "prove only after clean
+ownership". The Manager wiring is TV1's and is not built here, so this is component
+evidence only, not acceptance. The Simulator signer is a synthetic in-process stand-in.
+``verify()`` is made to fail in every test. Keys are synthetic and the budgets are explicit
+test values. Without the disposable cluster every test is NOT_RUN.
 """
 
 from __future__ import annotations
@@ -233,8 +235,10 @@ def test_a_failed_check_in_is_retained_and_never_reaches_prove(owner: Engine, ma
 
 @pytest.mark.xfail(
     strict=True,
-    reason="KL-29 gap: the owner's report is UNRESOLVED but the raised error carries INVALIDATED, "
-    "so the gate answers an ordinary KEY_SNAPSHOT_UNAVAILABLE. Needs a TV1/TV2 decision.",
+    reason="RED, KL-29: the owner's report is UNRESOLVED but the raised error carries "
+    "INVALIDATED, so the gate answers KEY_SNAPSHOT_UNAVAILABLE. Waits for TV2's shared "
+    "unit-of-work fix (TV1 D01, issue #159 comment 7437824914). Once fixed this XPASSes and "
+    "fails CI on purpose: remove the marker in TV2's PR or a follow-up PR.",
 )
 def test_a_failed_check_in_is_a_typed_fault(owner: Engine, manager) -> None:  # noqa: F811
     gate = Gate(owner, manager)
