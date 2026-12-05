@@ -4,9 +4,11 @@ Not wired: nothing in the Manager imports this module. Composition, scheduling,
 caching, concurrency and activation are TV1's; the key read provider is TV2's.
 Every budget is a required argument (``PENDING_PARAMS``); none has a default.
 
-Order of one attempt: read the active-key snapshot with its database time, which
-closes the Session before returning; fix ``proof_expires_at`` from that time; send a
-fresh nonce; compare the response with the snapshot. No lock or Session is held across
+Order of one attempt: take a monotonic mark; read the active-key snapshot with its
+database time, which closes the Session before returning; fix ``proof_expires_at`` from
+that time; send a fresh nonce; compare the response with the snapshot. The time since the
+mark must stay below the TTL before the send and before readiness is granted (equal is
+expired); this is conservative and never moves ``proof_expires_at``. No lock or Session is held across
 HTTP. No application wall clock is used; ``monotonic`` only measures elapsed time. A
 key change after the snapshot is caught by the under-lock recheck of ``TX-ALLOCATE``,
 not here.
@@ -109,6 +111,7 @@ class SignerNotReadyReason(StrEnum):
     SIGNER_UNAVAILABLE = "signer_unavailable"
     UNEXPECTED_STATUS = "unexpected_status"
     NONCE_EXPIRED = "nonce_expired"
+    PROOF_EXPIRED = "proof_expired"
     RESPONSE_TOO_LARGE = "response_too_large"
     RESPONSE_INVALID = "response_invalid"
     WORKER_MISMATCH = "worker_mismatch"
@@ -166,9 +169,8 @@ class SignerReadinessVerifier:
             raise ValueError("max_response_bytes must be a positive integer")
         self._keys = keys
         self._transport = transport
-        self._proof_ttl = timedelta(
-            seconds=_positive_seconds("proof_ttl_seconds", proof_ttl_seconds)
-        )
+        self._proof_ttl_seconds = _positive_seconds("proof_ttl_seconds", proof_ttl_seconds)
+        self._proof_ttl = timedelta(seconds=self._proof_ttl_seconds)
         self._nonce_lifetime = _positive_seconds("nonce_lifetime_seconds", nonce_lifetime_seconds)
         self._http_timeout = _positive_seconds("http_timeout_seconds", http_timeout_seconds)
         self._max_response_bytes = max_response_bytes
@@ -185,10 +187,13 @@ class SignerReadinessVerifier:
 
     def _attempt(self, worker_id: UUID) -> SignerReadiness | SignerNotReadyReason:
         reason = SignerNotReadyReason
+        started = self._monotonic()  # before the snapshot, so elapsed time is never understated
         trusted = self._trusted_key(worker_id)
         if isinstance(trusted, SignerNotReadyReason):
             return trusted
         key, expires_at = trusted
+        if self._ttl_spent(started):
+            return reason.PROOF_EXPIRED
 
         nonce = secrets.token_bytes(NONCE_BYTES)
         body = signer_proof_request_body_v1(worker_id, nonce)
@@ -228,12 +233,17 @@ class SignerReadinessVerifier:
         message = signer_proof_message_v1(worker_id, key.key_id, nonce)
         if not verify_signer_proof_signature_v1(key.public_key_raw, message, proof.signature_raw):
             return reason.SIGNATURE_INVALID
+        if self._ttl_spent(started):
+            return reason.PROOF_EXPIRED
         return SignerReadiness(
             worker_id=worker_id,
             key_id=key.key_id,
             public_key_fingerprint=hashlib.sha256(key.public_key_raw).hexdigest(),
             proof_expires_at=expires_at,
         )
+
+    def _ttl_spent(self, started: float) -> bool:
+        return self._monotonic() - started >= self._proof_ttl_seconds
 
     def _trusted_key(
         self, worker_id: UUID
