@@ -5,7 +5,7 @@
 - **Status:** contract for test-first work. Nothing here is implemented or accepted by this document; every test named below is `NOT_RUN` for acceptance unless its own record says otherwise. Production and activation stay on HOLD.
 - **No** migration, role, grant, trigger, credential, wire change, new table or numeric production value is made or chosen here.
 
-**Authority:** D01-D05 ([#143 comment 7372707971](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/143#issuecomment-7372707971)); `DEC-P2B-GA6-SEAM-ACCEPT-03` ([#140 comment 7368891546](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/140#issuecomment-7368891546)); `DEC-P2C-GA6-ISSUANCE-CLOSEOUT-04` ([#141 comment 7371079960](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/141#issuecomment-7371079960)); `DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01` ([#167 comment 7429273789](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789)); `DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-02` ([#167 comment 7429321476](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429321476)); `DEC-P2C-SECURITY-CLOSEOUT-03` ([#159 comment 7430402200](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7430402200)); [#159](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159); API Contract §13.1.1; Database Design §11.1 (D-18) and §11.1.2; Phase 2C §2.4, §6.6.5, §7; the provider port of #157; TV2's GA-6 note on #140 (lock matrix, `N-01..N-15`). Where this text and an accepted source differ, the accepted source wins and the difference goes to TV1.
+**Authority:** D01-D05 ([#143 comment 7372707971](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/143#issuecomment-7372707971)); `DEC-P2B-GA6-SEAM-ACCEPT-03` ([#140 comment 7368891546](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/140#issuecomment-7368891546)); `DEC-P2C-GA6-ISSUANCE-CLOSEOUT-04` ([#141 comment 7371079960](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/141#issuecomment-7371079960)); `DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01` ([#167 comment 7429273789](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789)); `DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-02` ([#167 comment 7429321476](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429321476)); `DEC-P2C-SECURITY-CLOSEOUT-03` ([#159 comment 7430402200](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7430402200)); `DEC-P2C-FENCE-FINAL-04` ([#159 comment 7432985035](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7432985035)); [#159](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159); API Contract §13.1.1; Database Design §11.1 (D-18) and §11.1.2; Phase 2C §2.4, §6.6.5, §7; the provider port of #157; TV2's GA-6 note on #140 (lock matrix, `N-01..N-15`). Where this text and an accepted source differ, the accepted source wins and the difference goes to TV1.
 
 "Writer" means any code or person that changes `worker_public_keys`. MUST, MUST NOT and MAY are normative. Clause numbers are stable identifiers, not positions.
 
@@ -49,16 +49,18 @@
 
   `TX-ALLOCATE` takes the Worker lock shared; writers take it exclusive (`pg_advisory_xact_lock`). `key_id` is the canonical lowercase UUID text.
 - **KL-14** Total order: `Worker advisory -> key_id advisory -> Listing -> Job -> attempt -> allocation -> Inbox -> contribution -> aggregate`. A transaction takes at most one key-identity lock. It never takes a Worker lock after a key lock, or a key lock after a domain row lock.
-- **KL-15** Lock matrix:
+- **KL-15** Lock matrix, with the incident fence rows approved by TV1 ([#159 comment 7432985035](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7432985035)):
 
 | Path | Worker advisory | Key advisory | Domain rows | Registry row |
 |---|---|---|---|---|
-| `TX-ALLOCATE` | shared | none | Listing, Job, inserts | read |
+| `TX-ALLOCATE` | shared; fence read after the lock | none | Listing, Job, inserts | read |
 | Register (first key, or K2) | exclusive | exclusive, the new key | none | insert |
 | Retire | exclusive, first | exclusive, the retiring key, second | none (plain read for KL-17) | update `retired_at` |
 | Rotate K1 to K2 | one Register transaction, later one Retire transaction (KL-16) | K2 only, at registration | as above | as above |
-| GA-6 rejection write | none | **try** shared, never waits | Listing, Job, attempt, Inbox | plain read |
-| `finalize_one` | none | none | Listing, Job, allocation, Inbox | foreign-key `KEY SHARE` on insert |
+| GA-6 rejection write | shared, before the key try-lock (with the fence; none today) | **try** shared, never waits | Listing, Job, attempt, Inbox | plain read |
+| `finalize_one` | shared (with the fence, migration `0013`; none today) | none | Listing, Job, allocation, Inbox | foreign-key `KEY SHARE` on insert |
+
+  With the incident fence (`DEC-P2C-FENCE-FINAL-04`, [#159 comment 7432985035](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7432985035)), `finalize_one`, terminal housekeeping, deadline fallback, allocation, outbox claims and any future purge take the Worker lock `SHARED` before any key or domain lock, read the fence in a statement issued after the lock returned, and recheck the immutable locator; the full matrix is section 3.2 of [`TV3_INCIDENT_FENCE_DELTA.md`](TV3_INCIDENT_FENCE_DELTA.md). Not implemented yet.
 
   A failed try-lock gives `KEY_BUSY` and no business write. Durable rejection stays on HOLD; this table does not lift it. Any identity repair done offline takes both exclusive locks.
 
@@ -78,7 +80,20 @@
 - **KL-22** On suspected compromise: block new allocation for the affected Worker; stop planned rotation; keep every key row and all evidence; use the D-18 two-key quiesce for the replacement.
 - **KL-23** Record the incident window and the affected in-flight and retained results. A valid signature inside the suspect window is not by itself proof of trust. Ambiguous evidence stays `PENDING` or held. The incident MUST NOT by itself reject, settle, release a GPU, change or delete evidence, or assign `WORKER_FAULT` or a reputation effect.
 - **KL-24** Resume only after verified remediation, a fresh G1 proof of the replacement key and explicit TV1 incident authorization.
-- **KL-25** Incident hold: KL-D01 **option C**, a durable fence at Worker level on the existing Worker table. **Design pending TV1 schema decision, no schema change yet.** `security_hold`, `security_hold_at` and `security_hold_version` are candidate fields only. The fence has to survive restart, block new allocation, hold suspect on-time `PENDING` evidence, and stop finalization, deadline fallback, GA-6 rejection and repair from causing business effects within its scope; Job, attempt, allocation, Inbox, key history and reputation are preserved. It does not undo effects already committed; those are kept as evidence and escalated. Incident scope and history are established from existing evidence, and one boolean is not assumed to be enough; if the minimum schema cannot preserve them, report to TV1. TV2 and TV3 submit the exact schema, transaction and lock delta (hold checked inside the transaction, no Worker row lock after domain row locks) before any change. Clearing needs verified remediation, a fresh G1 proof, explicit TV1 authorization and a CAS on the exact version; lift is not authorized. Until the fence exists, incident hold is not working, nobody may claim that evidence is held, activation stays on HOLD and the case is escalated to TV1.
+- **KL-25** Incident hold: KL-D01 **option C**, a durable fence at Worker level on the existing Worker table. TV1 approved the **direction** of three columns (`workers.security_hold`, `security_hold_at`, `security_hold_version`) and Worker-first serialization (`DEC-P2C-SECURITY-CLOSEOUT-03`, [#159 comment 7430402200](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7430402200)). TV1 accepted the final delta direction (`DEC-P2C-FENCE-FINAL-04`, [#159 comment 7432985035](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7432985035)); test-first set-hold is authorized; **no schema change yet.** The delta is [`TV3_INCIDENT_FENCE_DELTA.md`](TV3_INCIDENT_FENCE_DELTA.md); every FEN test is `NOT_RUN`. The fence has to survive restart, block new allocation, hold suspect on-time `PENDING` evidence, and stop finalization, deadline fallback, GA-6 rejection and repair from causing business effects within its scope; Job, attempt, allocation, Inbox, key history and reputation are preserved. It does not undo effects already committed; those are kept as evidence and escalated. Incident scope and history are established from existing evidence, and one boolean is not assumed to be enough; if the minimum schema cannot preserve them, report to TV1. The hold is checked inside the transaction, with no Worker row lock after domain row locks; TV2 synchronizes the exact SQL, grants, matrix and test inventory. Clearing needs verified remediation, a fresh G1 proof, explicit TV1 authorization and a CAS on the exact version; lift is not authorized. Only set-hold is designed. Until the fence exists, incident hold is not working, nobody may claim that evidence is held, activation stays on HOLD and the case is escalated to TV1.
+
+  TV1 answers to Q1..Q10 (same comment 7430402200):
+
+  1. Lift is on HOLD. A new key or a passing G1 proof MUST NOT release all suspect `PENDING` evidence into finalization; a safe disposition of held evidence is needed first.
+  2. Purge of a held Worker's evidence is suspended and referenced evidence is preserved. ADR-006 is to be synchronized and the purge/hold race proven; purged evidence is not restored.
+  3. The deadline is unchanged; late ingress is refused.
+  4. Submit is allowed (`QUEUED`); allocation is blocked.
+  5. First, retry and repair outbox claims and suppression are blocked while held: unlocked candidate locator, Worker `SHARED`, exact row lock and recheck, known `COMMIT`, then HTTP, bounded per candidate. No Worker-after-domain try-lock exception. A claim committed before the hold may still be sent. ACK and finish bookkeeping without business effect is still recorded.
+  6. The API keeps its current `SELECT`; no DTO or public API exposes the fence fields.
+  7. Defense is a transition guard, least privilege and authoritative transaction checks; no trigger on business effects yet.
+  8. The fence follows the Job's Worker. Trusted key-ownership verification is kept; a hold is never turned into a rejection and does not bypass the GA-6 HOLD.
+  9. The incident record is a controlled operator record outside the database (window start, affected key, evidence, remediation, authorization); no Manager `audit_events` INSERT and no new table.
+  10. The GPU stays held until authorized remediation; alert and escalate to TV1; nothing is released automatically.
 
 ## 7. Committed signer resolver (Simulator, for TV5)
 
@@ -99,7 +114,7 @@
 
 | Owner | Delivers |
 |---|---|
-| TV1 | Deployment authorization, identities, Manager G1 wiring (#111), incident authorization and the schema decision of KL-25 |
+| TV1 | Deployment authorization, identities, Manager G1 wiring (#111), incident authorization |
 | TV2 | SQL, UoW, role, grants, guards, `uq_worker_public_keys_raw`, writer persistence under section 4, active-key snapshot port, native denial and concurrency evidence |
 | TV3 | This contract, provisioning CLI, lifecycle service rules, key admission and writer error mapping, pure G1 verification and `SignerReadiness` issuance |
 | TV5 | Committed secret-bundle consumption, quiesce, resolver integration, self-check, restart behavior |
@@ -114,7 +129,7 @@
 | KL-12..15 | `N-02..N-05`, `N-08` (premises); `N-10`; **`N-13`** provisioning writer under its own login, both orders against a real rejection; **`N-14`** killed lock holder, saturation, Gate B `T1`/`T2` composition; `P2B-DRT-24..29` |
 | KL-16..19 | `P2C-KEY-05`, `-06`, `-10`, `-11`; TV4-P2D-14 cases |
 | KL-20..21 | Retired key still verifies, including a `PENDING`-only reference; no deletion path (new) |
-| KL-22..25 | `P2C-KEY-09`; both commit orders of hold against allocation, finalization and fallback, restart, stale version, unknown `COMMIT`, ingress and repair races: BLOCKED until TV1 approves the schema and lock delta |
+| KL-22..25 | `P2C-KEY-09`; both commit orders of hold against allocation, finalization and fallback, restart, stale version, unknown `COMMIT`, ingress and repair races: `NOT_RUN` until migration `0013` and the fenced paths exist (FEN-DB-01..20, FEN-SEC-01..07) |
 | KL-26..28 | `P2C-SIGN-01`, `-02`; #157 provider and #160 issuance cases against the real resolver |
 | KL-29..34 | `P2C-SIGN-03..10`; `P2B-DRT-29` fingerprint vector |
 
@@ -124,7 +139,7 @@ Proof TTL; nonce lifetime; proof HTTP connect and total timeout; proof retry spa
 
 ## 12. Questions for TV1 (all answered)
 
-1. **Incident hold (KL-25):** answered, [CLOSEOUT-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789) KL-D01 and [CLOSEOUT-02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429321476) KL-D01-FENCE-01: option C; exact schema and lock delta still to be approved. Normal retirement is refused while a Job is `RUNNING` (KL-17).
+1. **Incident hold (KL-25):** answered, [CLOSEOUT-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789) KL-D01 and [CLOSEOUT-02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429321476) KL-D01-FENCE-01: option C; three-column direction approved, Q1..Q10 answered and the final delta direction accepted (`DEC-P2C-FENCE-FINAL-04`) ([#159 comment 7430402200](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7430402200)). Normal retirement is refused while a Job is `RUNNING` (KL-17).
 2. **Deletion (KL-03, KL-21):** answered, [CLOSEOUT-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789) KL-D02: no `DELETE` and no offline deletion.
 3. **Writer execution (KL-35):** answered, [CLOSEOUT-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789) KL-D03: provisioning CLI, owners as in section 9.
 4. **Reused key material (KL-36):** answered, [CLOSEOUT-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789) KL-D04 and [CLOSEOUT-02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429321476) KL-D04-UNIQUE-01: refused by a global `UNIQUE` constraint.
