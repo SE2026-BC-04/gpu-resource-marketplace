@@ -1,9 +1,10 @@
 # Durable Worker-level incident fence, v3 final delta (KL-D01 option C, set-hold only)
 
-**Status:** the direction of this final delta is **accepted by TV1**: `DEC-P2C-FENCE-FINAL-04` ([#159 comment 7432985035](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7432985035)), on top of the Q1..Q10 answers and with the amendments of TV2. Test-first implementation of **set-hold only** is authorized in this scope. TV2 still synchronizes the exact SQL, grants, matrix and test inventory. Nothing is implemented by this document: no migration, grant or role exists for the fence, and every FEN test is `NOT_RUN`. Change class L2. **Clear, lift and recovery are on HOLD**, as are durable GA-6 rejection, Gate A/B acceptance, production credentials and parameters, mounting and activation. No new table, service or ledger.
+**Status:** the direction of this final delta is **accepted by TV1**: `DEC-P2C-FENCE-FINAL-04` ([#159 comment 7432985035](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7432985035)), on top of the Q1..Q10 answers and with the amendments of TV2. Test-first implementation of **set-hold only** is authorized in this scope. TV2 still synchronizes the exact SQL, grants, matrix and test inventory. Nothing is implemented by this document: no migration, grant or role exists for the fence, and every FEN test is `NOT_RUN`. Change class L2. **Clear, lift and recovery are on HOLD**, as are durable GA-6 rejection, Gate A/B acceptance, production credentials and parameters, mounting and activation. No new table, service or ledger. `DEC-P2C-FENCE-G1-CLOSEOUT-08` ([#159 comment 7437824914](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7437824914)): direction accepted, document synchronization required; **these exact documents are not approved for merge**.
 
 **Authority:** `DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01` ([#167 comment 7429273789](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789)); `DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-02` ([#167 comment 7429321476](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429321476)); `DEC-P2C-SECURITY-CLOSEOUT-03` ([#159 comment 7430402200](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7430402200)), which approves the three-column direction, Worker-first serialization and the retire lock order, and answers Q1..Q10. Supersedes v1 ([#167 comment 7430156402](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7430156402)) and v2 ([#167 comment 7430578555](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7430578555)). "TV2" below means comment 7432540223. `DEC-P2C-FENCE-FINAL-04` ([#159 comment 7432985035](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7432985035), "FINAL-04") is the latest TV1 decision and wins over earlier text.
 **Read at (TV3, v2):** `main` `3705c44b9a2ea6acc36a96e25d21c9701fe99ca3` (migrations 0001-0009); PR #167 `84a38fad1509e34858c651674da0b83f7e171aa1`; Database Design §11.1-11.3; ADR-006; Gate B v0.3 delta (#139). **Read at (TV2, as stated):** the same `main`; PR #168 `dd45645` (migration `0010`); PR #167 `edfcb55`. TV3 did not re-read #168 or #169 for v3.
+**Synchronized on 2026-12-05** with `main` `db733d6eb41484e6be684517eb1a83625542fb6e`. **Landed** on `main`: migrations 0001-0009, the key provisioning writer and CLI (#167), the 0009 downgrade guard (#165), the active Worker key read provider (#170). **Approved but not landed:** Gate B steps 1 to 3, migration `0010` (#168, accepted HEAD `4f41679a4b0dc4f28eadfafdddf611af0f93b34d`, `DEC-P2B-GATEB-D19-LANDING-07`, [#159 comment 7437786650](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7437786650)); TV3 read that HEAD for sections 3.2 and 3.5. **Neither:** `0011` (#169) and `0012` (#172) are Draft PRs.
 
 ## 0. Summary
 
@@ -61,7 +62,7 @@ One boolean is not an incident history: it names no key, window, evidence or rem
 ### 2.1 Identity and grants
 
 - Writer: the dedicated provisioning identity through the operator CLI (KL-D03), run by a TV1-authorized operator, with the positive identity check of review finding R03 on the writing connection. No API, Manager, Simulator or `PUBLIC` write path, no `SECURITY DEFINER` path to one.
-- Provisioning role (name `PENDING`): `SELECT (id, security_hold, security_hold_at, security_hold_version)`; `UPDATE` on the three fence columns (`security_hold`, `security_hold_at`, `security_hold_version`) only.
+- Provisioning role: `gpm_provision_rw` (`NOLOGIN` group) holds the grants; `gpm_provision_app` (dedicated login) is the exact expected identity of the writer, never the group. Names approved by TV1 ([#159 comment 7435571226](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7435571226)). **Approving the names approves no grant:** the grant matrix, `0012` (#172) included, still needs TV2 review. Proposed for the fence: `SELECT (id, security_hold, security_hold_at, security_hold_version)`; `UPDATE` on the three fence columns (`security_hold`, `security_hold_at`, `security_hold_version`) only.
 - A column `UPDATE` privilege also allows an explicit row lock on `workers`, and `FOR UPDATE` would block foreign-key checks. The writer therefore takes **no explicit row lock** (no `FOR UPDATE`) on `workers`; FEN-DB-20 pins the foreign-key compatibility. **Residual risk (FINAL-04):** grants do not prevent row locks.
 - Manager (`gpm_manager_rw`): exactly `SELECT (id, security_hold, security_hold_version)`. It has no privilege on `workers` today, so this is a new grant. No `UPDATE`, hence no row lock on `workers`.
 - API: keeps its existing table-level `SELECT` (Q6). No DTO or public route exposes the fence columns.
@@ -80,7 +81,7 @@ BEGIN READ COMMITTED
 COMMIT
 ```
 
-No key lock, no domain lock, no network call. It waits for in-flight shared holders. A lock timeout writes nothing.
+No key lock, no domain lock, no network call. It waits for in-flight shared holders. A lock timeout means this transaction wrote nothing; it says nothing about the current hold state (section 4).
 
 | Outcome | Handling |
 |---|---|
@@ -104,7 +105,7 @@ No key lock, no domain lock, no network call. It waits for in-flight shared hold
 6. No Worker lock after a domain row lock, and no try-lock exception to this (Q5).
 7. The fence is the **Job's** Worker (Q8). Trusted key-ownership verification is unchanged; a hold is never turned into a rejection and does not bypass the GA-6 HOLD.
 
-No deadlock: domain paths take the Worker lock shared and first; the setter and key writers take it exclusive and no domain row lock. A hash collision causes only false waiting.
+Intended lock-order property, not a proven result: domain paths take the Worker lock shared and first; the setter and key writers take it exclusive and no domain row lock, so this order is meant to introduce no lock cycle. The native evidence, FEN-DB-14 and FEN-DB-20, is `NOT_RUN`. A hash collision is expected to cause only false waiting.
 
 ### 3.2 Matrix
 
@@ -112,11 +113,11 @@ No deadlock: domain paths take the Worker lock shared and first; the setter and 
 |---|---|---|---|---|
 | Set-hold (new) | exclusive | CAS | Worker row via `UPDATE` | no-op |
 | Key register / K2 rotate | exclusive | none | key exclusive | **allowed** (replacement) |
-| Key retire | exclusive, first | read | key exclusive, second | Refused with a `RUNNING` Job (approved retire order; recheck active keys and `RUNNING`, then `retired_at`). Emergency exception needs its own TV1 decision |
+| Key retire | exclusive, first | read | key exclusive, second | Refused with a `RUNNING` Job (`JOB_RUNNING`, predicate order in 3.2.1; approved retire order; recheck active keys and `RUNNING`, then `retired_at`). Emergency exception needs its own TV1 decision |
 | `allocate_one_listing` | shared (exists) | after Worker lock, before any write | Listing, FIFO head | `Blocked` (new code `WORKER_SECURITY_HOLD`), zero writes |
-| `finalize_one` | shared (new) | after Listing, Job, allocation locks and the terminal check | Listing, Job, allocation, Inbox | New typed `SecurityHeld`; candidate stays `PENDING` |
+| `finalize_one` | shared (new) | after Listing, Job, attempt, allocation locks and the terminal check | Listing, Job, attempt, allocation, Inbox | New typed `SecurityHeld`; candidate stays `PENDING` |
 | `settle_terminal_pending` | shared (new) | same | same | `SecurityHeld`; `PENDING` rows not rewritten |
-| `deadline_fallback` | shared (new) | same | Listing, Job, allocation | `SecurityHeld`; no `SYSTEM_FAULT`, no release, also past the hard deadline |
+| `deadline_fallback` | shared (new) | same | Listing, Job, attempt, allocation | `SecurityHeld`; no `SYSTEM_FAULT`, no release, also past the hard deadline |
 | GA-6 `reject_candidate` (writes nothing today) | shared (new), before the key try-lock | after locks | key try-lock, Listing, Job, attempt, Inbox | `SecurityHeld`; durable rejection stays on HOLD |
 | First dispatch and retry claim, and suppression (`claim_one`) | shared (new), 3.3 | before claim or suppress | exact Outbox row | Row untouched: no claim, no suppression, no attempt counted |
 | Repair claim (`claim_repair_resend`) | shared (new), 3.3 | before the claim CAS | Listing, Job, Outbox | `RepairNoop(SECURITY_HOLD)`; count, version, lease unchanged |
@@ -129,19 +130,25 @@ No deadlock: domain paths take the Worker lock shared and first; the setter and 
 | Gate B slot housekeeping: acknowledgement, `ROLLED_BACK` closure, tightening to `UNRESOLVED` | none | none | as in Gate B | **Allowed**: no business row is written. Never takes a Worker lock after its domain locks (TV2) |
 | Candidate, due-Job, Listing discovery | none | hint filter only | none | Skip or page past held Workers so others do not starve |
 
-TV1 accepted this matrix (FINAL-04); the TV3 contract KL-15 follows it. Retirement stays Worker `EXCLUSIVE`, then `key_id` `EXCLUSIVE`.
+The `attempt` lock before `allocation` is the Gate B order of `0010` (#168, approved, not landed). TV1 accepted this matrix (FINAL-04); the TV3 contract KL-15 follows it. Retirement stays Worker `EXCLUSIVE`, then `key_id` `EXCLUSIVE`.
 
 ### 3.2.1 Key lifecycle on a held Worker (FINAL-04)
 
-| Operation | Held Worker |
-|---|---|
-| `register` | Allowed with zero active keys |
-| `rotate` | Allowed with the exact expected K1 |
-| Complete or abort a rotation | Allowed under the existing predicates (KL-17, KL-18) |
-| Third active key | Refused |
-| Retire with a `RUNNING` Job | Refused (`JOB_RUNNING`) |
-| Retire with no `RUNNING` Job | Allowed when the other predicates hold |
-| Emergency retirement | Needs a separate decision |
+Outcomes are those of the writer landed on `main` (`key_provisioning/service.py`); the hold adds none and changes none.
+
+| Operation | Held Worker | Landed outcome |
+|---|---|---|
+| `register` | Allowed with zero active keys | `REGISTERED`; with one active key `ROTATION_REQUIRED` |
+| `rotate` | Allowed with the exact expected K1 | `REGISTERED`; another active set `UNEXPECTED_ACTIVE_KEYS` |
+| Complete a rotation (`complete_rotation`, retiring K1) | Allowed under the existing predicates of KL-17: exactly `{K1, K2}` active, self-check statement supplied, no `RUNNING` Job | `RETIRED`; else `UNEXPECTED_ACTIVE_KEYS`, `SIGNER_SELF_CHECK_REQUIRED` or `JOB_RUNNING` |
+| Abort a rotation (`complete_rotation`, retiring K2; there is no separate abort call) | Allowed under the existing predicates of KL-18: K1 bundle restored, exact pair, no `RUNNING` Job | Same codes |
+| Third active key | Refused | `TOO_MANY_ACTIVE_KEYS` |
+| `retire` of the only active key, `RUNNING` Job | Refused | `JOB_RUNNING` |
+| `retire` of the only active key, no `RUNNING` Job | Allowed | `RETIRED` |
+| `retire` while two keys are active | Refused | `UNEXPECTED_ACTIVE_KEYS` |
+| Emergency retirement | Needs a separate decision | none exists |
+
+The writer checks ownership (`KEY_NOT_FOUND`), then an already retired key (`ALREADY_RETIRED` when the remaining active set is the expected one, with no write and no `RUNNING` check; else `UNEXPECTED_ACTIVE_KEYS`), then the active set, then `RUNNING`. An unreconciled lost `COMMIT` answer gives `COMMIT_OUTCOME_UNKNOWN`.
 
 No lifecycle step and no G1 proof clears the hold or changes the fence columns.
 
@@ -184,13 +191,16 @@ While a Worker is held, no evidence of its Jobs is purged, terminal Jobs include
 | Purge commits first | The Job's graph is gone; the hold covers what remains. Record the loss in the incident record |
 | Hold commits first | Purge reads held and deletes nothing |
 
-### 3.5 Gate B composition (migration 0010, not on `main`)
+### 3.5 Gate B composition (migration `0010`, #168 approved at `4f41679`, not landed)
 
+- The scope stays the Gate B v0.3 delta. Lock order inside `T1`, `T2` and the housekeeping calls: Listing, Job, attempt, then allocation.
 - `T1` takes the Worker lock shared first and reads the fence. Held: open no intent.
 - `T2` takes it again and rereads. Held (set between `T1` and `T2`): no business effect. A held `T2` closes `NO_EFFECT` on its own `OPEN` slot, and otherwise writes nothing, leaves the slot held by Gate B's rules and escalates.
 - Per TV2, the `0010` slot guard accepts `OPEN -> CLOSED` with `NO_EFFECT` for every kind (`FINALIZE`, `FALLBACK`, `REJECT`) when the identity is unchanged, the version steps by one and the intent was committed by an earlier transaction. It sets no condition on Job status or time. `CLOSED`, `UNRESOLVED` or another operation's slot cannot become `NO_EFFECT`. Own-slot (`owner_instance`) is enforced by the adapters; the database cannot prove it. Native tests on `0010` use the fallback path; the held case is FEN-DB-15.
 - A closure counts only when its `COMMIT` is **known**. Only then may the owner acknowledge. Unknown `T2` `COMMIT`: follow Gate B §3.3 (locked read: `CLOSED` with this id is durable; `OPEN` is not proof of rollback, so tighten). Never assume `NO_EFFECT`.
-- Acknowledgement, the `ROLLED_BACK` closure and tightening to `UNRESOLVED` take no Worker lock and stay allowed (section 3.2). If the owner dies before it, Gate B holds the slot (W13); the incident fence neither lifts nor recovers it, and a Gate B recovery does not clear the incident fence.
+- Acknowledgement, the `ROLLED_BACK` closure and tightening to `UNRESOLVED` take no Worker lock and stay allowed (section 3.2). If the owner dies before it, Gate B holds the slot (W13); the incident fence neither lifts nor recovers it, and a Gate B recovery does not clear the incident fence. Nothing lifts automatically.
+- Acknowledgement bound (#168, accepted as an unwired internal contract, [#159 comment 7437786650](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7437786650)): `FinalizationRepository` requires a positive `acknowledgement_capacity` with no default (`PENDING_PARAMS`). With the capacity full of unanswered acknowledgements, a new one returns `FenceAcknowledgementDeferred`, writes nothing and leaves the slot `CLOSED`. An unanswered one is never evicted; tightening a contradiction is not deferred; a restart has no evidence.
+- Caller obligation: keep the exact unanswered closures in bounded ownership and reconcile them before the deferred work; no busy retry, no unbounded queue; `FenceLost` does not mean the acknowledgement was applied.
 
 ## 4. Commit orders and failures
 
@@ -202,7 +212,7 @@ While a Worker is held, no evidence of its Jobs is purged, terminal Jobs include
 | Terminal housekeeping | Settled rows stay | Rows stay `PENDING` |
 | Outbox or repair claim | The claimed send may still happen | No claim, no suppression, no send |
 | Ingress | On-time row stored, then held | On-time row stored, then held; late refused |
-| Key retire | Retirement stays (no `RUNNING` Job was required) | Refused with a `RUNNING` Job |
+| Key retire | Retirement stays (it committed only with no `RUNNING` Job) | The predicates of section 3.2.1 apply unchanged: `JOB_RUNNING` with a `RUNNING` Job |
 | Retention purge | Not restored | Nothing purged |
 
 | Case | Behavior |
@@ -211,7 +221,7 @@ While a Worker is held, no evidence of its Jobs is purged, terminal Jobs include
 | Stale version | CAS affects 0 rows |
 | Unknown `COMMIT` of set | Section 2.2 |
 | Unknown `COMMIT` of a domain operation racing the hold | Read-only reconciliation decides what committed. Nothing committed and held: no re-drive. Committed: it preceded the hold; escalate |
-| Setter times out | Worker is **not** held; the operator is told so and retries |
+| Setter times out before `COMMIT` is sent | Proves only that **this** transaction did not set the hold, not that the Worker is not held: another setter may have set it. In a new transaction take the same exclusive Worker lock, then read, and report only what was read. Until that read succeeds the state is unknown to the operator. No unbounded automatic retry; a repeat is an operator decision after the read. A timeout at or after `COMMIT` is an unknown `COMMIT` (section 2.2) |
 
 **Availability (Q10):** non-terminal Jobs of a held Worker stay `RUNNING` and their GPUs stay allocated until authorized remediation, including Jobs outside the suspect window. Alert and escalate to TV1; nothing releases them automatically. Alert wiring and timings are TV1's and `PENDING_PARAMS`.
 
@@ -263,8 +273,8 @@ TV4: race and acceptance with the real Scheduler. TV5: signer quiesce compatibil
 ## 6. Delivery constraints
 
 - Migration order (TV2), one head, each earlier revision naming the new head explicitly:
-  1. `0011_worker_key_raw_unique` (`KL-D04-UNIQUE-01`; Draft PR #169, stacked on #168);
-  2. `0012`: provisioning role grants and key guard;
+  1. `0011_worker_key_raw_unique` (`KL-D04-UNIQUE-01`; Draft PR #169, stacked on #168, not landed);
+  2. `0012`: provisioning role grants and key guard (Draft PR #172, not landed);
   3. `0013_worker_security_hold`, which moves the readiness grant delta and adds the new guard to the mandatory list of the probe.
 - Numbering `0010` to `0013` with a single head, and readiness and downgrade guards, are accepted (FINAL-04).
 - `PROPOSED` preconditions (TV2), fail closed: exact parent, one head, approved roles and privileges, and no connected `gpm_manager_app`, because an older binary ignores the fence.
@@ -292,6 +302,6 @@ TV4: race and acceptance with the real Scheduler. TV5: signer quiesce compatibil
 FINAL-04 decided the former questions on the `INSERT` guard, row locks, FEN-DB-19, ADR-006, KL-15 and `fn_jobs_guard_delete`. Still open:
 
 1. **TV2:** exact SQL, grants, matrix and test inventory.
-2. **TV2 / TV3:** the provisioning role name (`PENDING`).
+2. **TV2:** review of the provisioning grant matrix (#172 and the fence grants), the read privilege of the delete guard, the `0013` preconditions and downgrade, and the no-reconnect quiescence ([#159 comment 7437824914](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7437824914)). The role names are decided (section 2.1).
 3. The retention cleanup identity is not defined, and no purge implementation was reported.
 4. Retention scope: FINAL-04 holds the whole Job graph of a held Worker. A Job of another Worker naming a held Worker's key is not held. Unbound rejected Inbox rows and audit events keep their own TTL. `TX-RESOLVE-DISPUTE` (Phase 3) on a held Worker is not decided.
