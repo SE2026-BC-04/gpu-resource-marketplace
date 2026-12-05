@@ -132,6 +132,12 @@ class ManagerFinalizationOutcomeOwner:
     ) -> None:
         self._tickets.pop(ticket.owner_identity, None)
         error = completion.outcome.error
+        if ticket.kind == "finalization_intent":
+            # If the caller was cancelled while T1 ran, T2 was never sent.
+            # The composition reconciler closes a positively observed OPEN
+            # intent as ROLLED_BACK before this owner releases the identity.
+            self._start_reconciliation(completion)
+            return
         if ticket.kind == "finalize" and type(error) is CommitOutcomeUnknown:
             if self._reconciler is None:
                 self._retain_unresolved(completion)

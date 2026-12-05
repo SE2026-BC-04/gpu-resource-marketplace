@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Protocol, TypeVar
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
 from gpu_marketplace.manager.allocation_ports import (
@@ -98,12 +98,33 @@ from gpu_marketplace.repositories.candidate_discovery import (
 )
 from gpu_marketplace.repositories.finalization import FinalizationRepository
 from gpu_marketplace.repositories.finalization_contract import (
+    ClosedAs,
+    ClosedFence,
+    ClosureExpectation,
     CommitOutcomeUnknown as FinalizationCommitOutcomeUnknown,
+    FenceAcknowledged,
+    FenceAcknowledgementDeferred,
+    FenceAction,
+    FenceIntent,
+    FenceMarked,
+    FenceLost,
+    FenceState,
+    FenceWriteRolledBack,
+    FencedReconciliation,
+    FinalizeRolledBack,
     FinalizeExpectation,
+    IntentAlreadyOpen,
+    IntentExpectation,
+    IntentOpened,
     GraphClass,
+    NoEffectClosed,
+    NotSettled,
     PendingCursor,
     PrecedingPending,
+    RejectedCandidate,
     Settled,
+    SettlementKind,
+    UnresolvedReason,
 )
 from gpu_marketplace.repositories.deadline_fallback import PostgresDeadlineSettlement
 from gpu_marketplace.repositories.active_worker_keys import PostgresActiveWorkerKeyReadV1
@@ -764,9 +785,10 @@ class ManagerOwnedResources:
         """Create the real PostgreSQL Inbox verifier/finalizer runner.
 
         Every database operation is one report-bound UoW submitted through this
-        composition's canonical admission owner. Finalization COMMIT ambiguity
-        is reconciled with the read-only #137 provider on the reserved deadline
-        lane. GA-6 rejection and Gate B deadline fallback remain unmounted.
+        composition's canonical admission owner. Finalization uses Gate B's
+        T1/T2 fence; unknown T2 commits use the read-only #137 provider and
+        required acknowledgements run on the reserved deadline lane. GA-6
+        rejection and deadline fallback writes remain unmounted.
         Runtime limits are required inputs; no pool, timeout, parser or scan
         parameter is selected here.
         """
@@ -801,17 +823,28 @@ class ManagerOwnedResources:
             lock_timeout_ms=lock_timeout_ms,
             statement_timeout_ms=statement_timeout_ms,
         )
+        owner_instance = uuid4()
+        # The fence's in-memory acknowledgement evidence uses the already
+        # injected Manager registry bound; no independent pool or default is
+        # introduced for Gate B retries.
+        acknowledgement_capacity = (
+            self._admission.snapshot().capacity.outstanding_operations
+        )
         finalizer = FinalizationRepository(
             unit_of_work,
             max_bytes=max_bytes,
             max_depth=max_depth,
+            owner_instance=owner_instance,
+            acknowledgement_capacity=acknowledgement_capacity,
         )
         settlement = PostgresDeadlineSettlement(
             sessions,
             lock_timeout_ms=lock_timeout_ms,
             statement_timeout_ms=statement_timeout_ms,
+            owner_instance=owner_instance,
         )
         owner = self.finalization_outcome_owner
+        acknowledgement_lock = asyncio.Lock()
 
         async def observe_uow(
             *,
@@ -843,9 +876,56 @@ class ManagerOwnedResources:
                     return None
             return await owner.take(ticket)
 
+        async def acknowledge_closure(
+            closure: ClosedFence,
+            source_completion: ManagerResourceCompletion,
+        ) -> bool:
+            """Repeat only the exact uncertain ACK, within the injected bound."""
+            async with acknowledgement_lock:
+                for _ in range(acknowledgement_capacity):
+                    def acknowledge(report_sink: UowCleanupReportSink):
+                        return finalizer.acknowledge(closure, report=report_sink)
+
+                    completion = await observe_uow(
+                        kind="fence_acknowledgement",
+                        lane=ManagerResourceLane.FINALIZATION_DEADLINE,
+                        operation=acknowledge,
+                        wait_after_observation=True,
+                    )
+                    if completion is None:
+                        break
+                    if completion.outcome.error is not None:
+                        error = completion.outcome.error
+                        if (
+                            type(error) is FinalizationCommitOutcomeUnknown
+                            and type(error.expected) is ClosureExpectation
+                            and error.expected.closure == closure
+                        ):
+                            continue
+                        break
+                    result = completion.outcome.value
+                    if type(result) is FenceAcknowledged:
+                        return True
+                    if type(result) is FenceWriteRolledBack:
+                        continue
+                    # Deferred is a no-write capacity signal. The exact source
+                    # outcome remains unresolved; never turn it into success.
+                    if type(result) is FenceAcknowledgementDeferred:
+                        break
+                    break
+            owner.mark_unresolved(source_completion)
+            return False
+
         async def reconcile_unknown_commit(
             completion: ManagerResourceCompletion,
         ) -> bool:
+            owner_identity = completion.operation.owner_identity
+            if (
+                type(owner_identity) is tuple
+                and len(owner_identity) == 2
+                and owner_identity[0] == "finalization_intent"
+            ):
+                return await reconcile_abandoned_intent(completion)
             error = completion.outcome.error
             if type(error) is not FinalizationCommitOutcomeUnknown:
                 return False
@@ -865,7 +945,130 @@ class ManagerOwnedResources:
             if reconciled is None or reconciled.outcome.error is not None:
                 return False
             result = reconciled.outcome.value
-            return type(result) is Settled and result.graph is GraphClass.FINALIZED
+            if type(result) is not FencedReconciliation:
+                return False
+            if (
+                result.action is FenceAction.FINISHED
+                and type(result.answer) is Settled
+                and result.answer.graph is GraphClass.FINALIZED
+            ):
+                return True
+            if result.action is FenceAction.DONE and type(result.answer) in {
+                Settled,
+                NotSettled,
+            }:
+                # The exact closure is already acknowledged. RUNNING means the
+                # T2 was a no-effect decision; FINALIZED means it committed.
+                return result.answer.graph is not GraphClass.INVALID
+            if result.action is FenceAction.ACKNOWLEDGE and type(result.closure) is ClosedFence:
+                return await acknowledge_closure(result.closure, completion)
+            if result.action is FenceAction.TIGHTEN and result.reason is not None:
+                intent = FenceIntent(
+                    expected.job_id,
+                    expected.attempt_id,
+                    expected.operation_id,
+                    SettlementKind.FINALIZE,
+                    expected.inbox_id,
+                    expected.result_id,
+                    None,
+                    expected.version,
+                )
+
+                def tighten(report_sink: UowCleanupReportSink):
+                    return finalizer.mark_unresolved(
+                        intent, result.reason, report=report_sink
+                    )
+
+                tightened = await observe_uow(
+                    kind="fence_unresolved",
+                    lane=ManagerResourceLane.FINALIZATION_DEADLINE,
+                    operation=tighten,
+                    wait_after_observation=True,
+                )
+                if tightened is not None and type(tightened.outcome.value) is FenceMarked:
+                    owner.mark_unresolved(completion)
+                return False
+            return False
+
+        async def reconcile_abandoned_intent(
+            completion: ManagerResourceCompletion,
+        ) -> bool:
+            """An unobserved T1 may be closed only because its caller never sent T2."""
+            error = completion.outcome.error
+            if error is None:
+                opened = completion.outcome.value
+                if type(opened) in {IntentOpened, IntentAlreadyOpen}:
+                    intent = opened.intent
+                else:
+                    # T1 returned a known no-open result (for example, a held
+                    # fence or proven rollback); no T2 could have been sent.
+                    return True
+            elif (
+                type(error) is FinalizationCommitOutcomeUnknown
+                and type(error.expected) is IntentExpectation
+            ):
+                intent = error.expected.intent
+                if type(intent) is not FenceIntent:
+                    return False
+
+                def read_intent(report_sink: UowCleanupReportSink):
+                    return finalizer.read_fence(intent.job_id, report=report_sink)
+
+                readback = await observe_uow(
+                    kind="late_finalization_intent_readback",
+                    lane=ManagerResourceLane.FINALIZATION_DEADLINE,
+                    operation=read_intent,
+                    wait_after_observation=True,
+                )
+                snapshot = (
+                    readback.outcome.value
+                    if readback is not None and readback.outcome.error is None
+                    else None
+                )
+                if not (
+                    snapshot is not None
+                    and snapshot.state is FenceState.OPEN
+                    and snapshot.operation_id == intent.operation_id
+                    and snapshot.kind is SettlementKind.FINALIZE
+                    and snapshot.version == intent.version
+                    and snapshot.owner_instance == owner_instance
+                ):
+                    return False
+            else:
+                return False
+
+            def close_rolled_back(report_sink: UowCleanupReportSink):
+                return finalizer.close_rolled_back(intent, report=report_sink)
+
+            closed = await observe_uow(
+                kind="late_finalization_intent_close",
+                lane=ManagerResourceLane.FINALIZATION_DEADLINE,
+                operation=close_rolled_back,
+                wait_after_observation=True,
+            )
+            if closed is None:
+                return False
+            if closed.outcome.error is not None:
+                error = closed.outcome.error
+                expected = getattr(error, "expected", None)
+                closure = (
+                    expected.closure
+                    if type(error) is FinalizationCommitOutcomeUnknown
+                    and type(expected) is ClosureExpectation
+                    else None
+                )
+                return (
+                    type(closure) is ClosedFence
+                    and closure.intent == intent
+                    and closure.closed_as is ClosedAs.ROLLED_BACK
+                    and await acknowledge_closure(closure, completion)
+                )
+            return (
+                type(closed.outcome.value) is ClosedFence
+                and closed.outcome.value.intent == intent
+                and closed.outcome.value.closed_as is ClosedAs.ROLLED_BACK
+                and await acknowledge_closure(closed.outcome.value, completion)
+            )
 
         owner.set_late_reconciler(reconcile_unknown_commit)
 
@@ -951,10 +1154,79 @@ class ManagerOwnedResources:
             if type(verdict) is not VerifiedV1Receipt:
                 raise TypeError("verifier returned an invalid typed verdict")
 
+            operation_id = uuid4()
+
+            def open_intent(report_sink: UowCleanupReportSink):
+                return finalizer.open_intent(
+                    candidate.job_id,
+                    SettlementKind.FINALIZE,
+                    operation_id,
+                    inbox_id=verdict.inbox_id,
+                    result_id=verdict.result_id,
+                    report=report_sink,
+                )
+
+            opened = await observe_uow(
+                kind="finalization_intent",
+                lane=ManagerResourceLane.FINALIZATION_CANDIDATE,
+                operation=open_intent,
+                wait_after_observation=True,
+            )
+            if opened is None:
+                return None
+            if opened.outcome.error is not None:
+                error = opened.outcome.error
+                if (
+                    type(error) is not FinalizationCommitOutcomeUnknown
+                    or type(error.expected) is not IntentExpectation
+                ):
+                    raise error
+                intent = error.expected.intent
+
+                def read_intent(report_sink: UowCleanupReportSink):
+                    return finalizer.read_fence(candidate.job_id, report=report_sink)
+
+                readback = await observe_uow(
+                    kind="finalization_intent_reconciliation",
+                    lane=ManagerResourceLane.FINALIZATION_CANDIDATE,
+                    operation=read_intent,
+                    wait_after_observation=True,
+                )
+                snapshot = (
+                    readback.outcome.value
+                    if readback is not None and readback.outcome.error is None
+                    else None
+                )
+                if not (
+                    type(intent) is FenceIntent
+                    and snapshot is not None
+                    and snapshot.state is FenceState.OPEN
+                    and snapshot.operation_id == intent.operation_id
+                    and snapshot.kind is SettlementKind.FINALIZE
+                    and snapshot.version == intent.version
+                    and snapshot.owner_instance == owner_instance
+                    and intent.operation_id == operation_id
+                    and intent.inbox_id == verdict.inbox_id
+                    and intent.result_id == verdict.result_id
+                ):
+                    owner.mark_unresolved(opened)
+                    raise ManagerFinalizationCommitUnresolved()
+            else:
+                intent_result = opened.outcome.value
+                if type(intent_result) is IntentOpened:
+                    intent = intent_result.intent
+                elif type(intent_result) is IntentAlreadyOpen:
+                    intent = intent_result.intent
+                else:
+                    # A held slot, stale candidate, terminal graph, or rolled
+                    # back T1 is not authority to send T2.
+                    return intent_result
+
             def commit(report_sink: UowCleanupReportSink):
                 return finalizer.finalize_one(
                     candidate.job_id,
                     verdict,
+                    intent,
                     report=report_sink,
                 )
 
@@ -972,6 +1244,56 @@ class ManagerOwnedResources:
             if completion.outcome.error is not None:
                 raise completion.outcome.error
             result = completion.outcome.value
+            if type(result) in {
+                FinalizeRolledBack,
+                FenceWriteRolledBack,
+                RejectedCandidate,
+            }:
+                # This result proves T2 did not commit (or abandoned before a
+                # COMMIT). Close only that exact OPEN intent as ROLLED_BACK.
+                def close_rolled_back(report_sink: UowCleanupReportSink):
+                    return finalizer.close_rolled_back(intent, report=report_sink)
+
+                closed = await observe_uow(
+                    kind="finalization_rolled_back_close",
+                    lane=ManagerResourceLane.FINALIZATION_CANDIDATE,
+                    operation=close_rolled_back,
+                    wait_after_observation=True,
+                )
+                if closed is None:
+                    owner.mark_unresolved(completion)
+                    raise ManagerFinalizationCommitUnresolved()
+                if closed.outcome.error is not None:
+                    error = closed.outcome.error
+                    expected = getattr(error, "expected", None)
+                    closure = (
+                        expected.closure
+                        if type(error) is FinalizationCommitOutcomeUnknown
+                        and type(expected) is ClosureExpectation
+                        else None
+                    )
+                    if (
+                        type(closure) is not ClosedFence
+                        or closure.intent != intent
+                        or closure.closed_as is not ClosedAs.ROLLED_BACK
+                        or not await acknowledge_closure(closure, completion)
+                    ):
+                        owner.mark_unresolved(completion)
+                        raise ManagerFinalizationCommitUnresolved()
+                elif (
+                    type(closed.outcome.value) is not ClosedFence
+                    or not await acknowledge_closure(closed.outcome.value, completion)
+                ):
+                    owner.mark_unresolved(completion)
+                    raise ManagerFinalizationCommitUnresolved()
+                return result
+            if type(result) is NoEffectClosed:
+                if not await acknowledge_closure(result.closure, completion):
+                    raise ManagerFinalizationCommitUnresolved()
+                result = result.outcome
+            elif type(result) is FenceLost:
+                owner.mark_unresolved(completion)
+                raise ManagerFinalizationCommitUnresolved()
             if type(result) is PrecedingPending:
                 # The provider's cursor is authoritative only within its scan;
                 # restart the next candidate pass from the head.
