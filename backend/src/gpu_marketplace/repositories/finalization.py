@@ -219,17 +219,24 @@ class FinalizationRepository(SettlementFenceMixin):
     ``max_bytes`` / ``max_depth`` must be the values ingress admits with (GA-10). The canonical TV5 value-based
     policy is called only with claims re-derived from locked bytes or an immutable signed result (GA-7).
     ``owner_instance`` is the UUID this process owns its settlement intents with.
+    ``acknowledgement_capacity`` bounds the evidence of sent acknowledgements and has no default either.
     """
 
     def __init__(
-        self, unit: PostgresUnitOfWork, *, max_bytes: int, max_depth: int, owner_instance: uuid.UUID
+        self,
+        unit: PostgresUnitOfWork,
+        *,
+        max_bytes: int,
+        max_depth: int,
+        owner_instance: uuid.UUID,
+        acknowledgement_capacity: int,
     ) -> None:
         for value in (max_bytes, max_depth):
             if type(value) is not int or value < 1:
                 raise ValueError("limits must be positive integers")
         self._unit = unit
         self._limits = {"max_bytes": max_bytes, "max_depth": max_depth}
-        self._init_fence(owner_instance)
+        self._init_fence(owner_instance, acknowledgement_capacity)
 
     def finalize_one(
         self,
