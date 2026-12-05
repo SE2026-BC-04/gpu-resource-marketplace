@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -15,7 +15,7 @@ from gpu_marketplace.common.uow_cleanup import (
 from gpu_marketplace.manager import __main__ as manager_main
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor, ExecutorLifecycle
 from gpu_marketplace.manager import composition as manager_composition
-from gpu_marketplace.manager.allocation_ports import Allocated, CommitOutcomeUnknown, SignerReadiness
+from gpu_marketplace.manager.allocation_ports import Allocated, CommitOutcomeUnknown
 from gpu_marketplace.manager.composition import AdmissionManagerComposition
 from gpu_marketplace.manager.composition import ManagerOwnedResources
 from gpu_marketplace.manager.config import ManagerPhase2Config
@@ -28,7 +28,10 @@ from gpu_marketplace.manager.supervisor import ManagerGroup, ManagerSupervisor
 from gpu_marketplace.manager.listing_discovery_ports import ListingLocator
 from gpu_marketplace.repositories.allocation_reconciliation import AllocationCommitted
 from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
+from gpu_marketplace.manager.signer_readiness import ActiveWorkerKeySnapshotV1
+from gpu_marketplace.manager.composition import ManagerSignerReadinessResourceAdapter
 from test_manager_resource_admission import _admission, _budget
+from test_manager_signer_readiness import DB_NOW, World
 
 def _report_clean(report_sink) -> None:
     report_sink(
@@ -50,6 +53,24 @@ def _with_clean_report(operation):
 
 def _readiness_operation(report_sink) -> None:
     _report_clean(report_sink)
+
+
+def _signer_readiness(resources, ready_workers):
+    """Use the real verifier and operation-bound sink with synthetic test keys."""
+    world = World()
+
+    def read_active_worker_keys(worker_id, *, report=None):
+        if report is not None:
+            _report_clean(report)
+        rows = (world.row(worker_id=worker_id),) if worker_id in ready_workers else ()
+        return ActiveWorkerKeySnapshotV1(db_now=DB_NOW, keys=rows)
+
+    world.keys.read_active_worker_keys = read_active_worker_keys
+    return ManagerSignerReadinessResourceAdapter(
+        resources._admission,
+        world.verifier(),
+        resources._deliver_outcome,
+    )
 
 
 
@@ -564,17 +585,9 @@ def test_postgres_scheduler_runner_uses_operation_bound_cleanup_and_reconciles_u
             lambda _report: None,
         )
         unit = FakeUnitOfWork()
-        signer = SignerReadiness(
-            worker_id,
-            uuid4(),
-            "a" * 64,
-            datetime.now(timezone.utc) + timedelta(minutes=1),
-        )
         runner = resources.create_postgres_scheduler_runner(
             unit_of_work=unit,
-            signer_for_worker=lambda requested_worker: (
-                signer if requested_worker == worker_id else None
-            ),
+            signer_readiness=_signer_readiness(resources, {worker_id}),
             max_listings=4,
             initial_scan_immediately=True,
             scan_interval_seconds=2,
@@ -597,7 +610,7 @@ def test_postgres_scheduler_runner_uses_operation_bound_cleanup_and_reconciles_u
             await runner(context)
             await asyncio.sleep(0)
             assert heartbeats == [True]
-            assert len(completions) == (3 if unknown_commit else 2)
+            assert len(completions) == (4 if unknown_commit else 3)
             assert all(
                 completion.operation.lane is ManagerResourceLane.SCHEDULER
                 for completion in completions
@@ -691,17 +704,9 @@ def test_scheduler_skips_unready_signers_and_advances_cursor_for_other_listings(
         resources = ManagerOwnedResources(
             owner, completions.append, 1, 1, lambda _report: None
         )
-        signer = SignerReadiness(
-            ready.worker_id,
-            uuid4(),
-            "b" * 64,
-            datetime.now(timezone.utc) + timedelta(minutes=1),
-        )
         runner = resources.create_postgres_scheduler_runner(
             unit_of_work=FakeUnitOfWork(),
-            signer_for_worker=lambda worker_id: (
-                signer if worker_id == ready.worker_id else None
-            ),
+            signer_readiness=_signer_readiness(resources, {ready.worker_id}),
             max_listings=3,
             initial_scan_immediately=True,
             scan_interval_seconds=2,
@@ -731,7 +736,7 @@ def test_scheduler_skips_unready_signers_and_advances_cursor_for_other_listings(
             assert heartbeat_count == 2
             assert query_cursors == [None, later_unavailable.listing_id, later_unavailable.listing_id]
             assert allocation_listing_ids == [ready.listing_id]
-            assert len(completions) == 3  # Two discovery reads; one allocate/write.
+            assert len(completions) == 7  # Two scans, four proof reads, one allocate/write.
             assert all(completion.outcome.succeeded for completion in completions)
         finally:
             owner.close_admission()

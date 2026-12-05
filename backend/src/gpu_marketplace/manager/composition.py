@@ -65,6 +65,13 @@ from gpu_marketplace.manager.resource_admission import (
     ManagerResourceLane,
     ManagerResourceVector,
     ManagerResourceOutcomeDeliveryError,
+    ManagerResourceOwnershipError,
+)
+from gpu_marketplace.manager.signer_readiness import (
+    SignerKeyReadV1,
+    SignerNotReady,
+    SignerProofTransport,
+    SignerReadinessVerifier,
 )
 from gpu_marketplace.repositories.outbox_delivery import (
     Exhausted,
@@ -99,6 +106,7 @@ from gpu_marketplace.repositories.finalization_contract import (
     Settled,
 )
 from gpu_marketplace.repositories.deadline_fallback import PostgresDeadlineSettlement
+from gpu_marketplace.repositories.active_worker_keys import PostgresActiveWorkerKeyReadV1
 from gpu_marketplace.repositories.trusted_verification_read import (
     PostgresTrustedVerificationReadV1,
 )
@@ -499,6 +507,7 @@ class ManagerOwnedResources:
         self.readiness_probe = ManagerReadinessResourceAdapter(
             admission, phase2_readiness_operation
         )
+        self._deliver_outcome = deliver_outcome
         self.scheduler = SchedulerResourceAdapter(admission, deliver_outcome)
         self.outbox = OutboxExecutorAdapter(
             resource_admission=admission, on_outcome=deliver_outcome,
@@ -507,6 +516,39 @@ class ManagerOwnedResources:
             admission=admission, on_completion=deliver_outcome,
             candidate_observation_seconds=candidate_seconds,
             deadline_observation_seconds=deadline_seconds,
+        )
+
+    def create_postgres_signer_readiness_provider(
+        self,
+        *,
+        sessions: Callable,
+        transport: SignerProofTransport,
+        lock_timeout_ms: int,
+        statement_timeout_ms: int,
+        proof_ttl_seconds: float,
+        nonce_lifetime_seconds: float,
+        http_timeout_seconds: float,
+        max_response_bytes: int,
+        retry_spacing_seconds: float,
+    ) -> ManagerSignerReadinessResourceAdapter:
+        """Bind the real active-key PostgreSQL provider and injected G1 budgets."""
+
+        keys = PostgresActiveWorkerKeyReadV1(
+            sessions,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=statement_timeout_ms,
+        )
+        verifier = SignerReadinessVerifier(
+            keys=keys,
+            transport=transport,
+            proof_ttl_seconds=proof_ttl_seconds,
+            nonce_lifetime_seconds=nonce_lifetime_seconds,
+            http_timeout_seconds=http_timeout_seconds,
+            max_response_bytes=max_response_bytes,
+            retry_spacing_seconds=retry_spacing_seconds,
+        )
+        return ManagerSignerReadinessResourceAdapter(
+            self._admission, verifier, self._deliver_outcome
         )
 
     def create_outbox_runner(
@@ -601,7 +643,7 @@ class ManagerOwnedResources:
         self,
         *,
         unit_of_work: PostgresUnitOfWork,
-        signer_for_worker: Callable[[UUID], SignerReadiness | None],
+        signer_readiness: ManagerSignerReadinessResourceAdapter,
         max_listings: int,
         initial_scan_immediately: bool,
         scan_interval_seconds: float,
@@ -622,8 +664,13 @@ class ManagerOwnedResources:
         """
         if type(max_listings) is not int or max_listings < 1:
             raise ValueError("max_listings must be a positive integer")
-        if not callable(signer_for_worker):
-            raise TypeError("a trusted signer-readiness provider is required")
+        if (
+            type(signer_readiness) is not ManagerSignerReadinessResourceAdapter
+            or signer_readiness._admission is not self._admission
+        ):
+            raise TypeError(
+                "signer readiness must use this composition's canonical admission owner"
+            )
         cursor: UUID | None = None
 
         async def cycle() -> None:
@@ -644,7 +691,7 @@ class ManagerOwnedResources:
             for locator in batch.locators:
                 if type(locator) is not ListingLocator:
                     raise TypeError("Listing discovery returned an invalid locator")
-                signer = signer_for_worker(locator.worker_id)
+                signer = await signer_readiness.for_worker(locator.worker_id)
                 if (
                     type(signer) is not SignerReadiness
                     or signer.worker_id != locator.worker_id
@@ -1048,6 +1095,111 @@ class ManagerOwnedResources:
 
         return run
 
+
+
+class ManagerSignerReadinessResourceAdapter:
+    """Run the G1 key read as a bounded DB UoW, then prove outside DB ownership.
+
+    The active-key read is a whole UoW submitted through ``submit_db`` with
+    this operation's cleanup capability. The proof is attempted only after its
+    exact completion callback ran and the same operation has no unresolved DB
+    ownership or outcome delivery. No DB connection or executor reservation is
+    held across the synchronous HTTP exchange.
+    """
+
+    def __init__(
+        self,
+        admission: ManagerResourceAdmission,
+        verifier: SignerReadinessVerifier,
+        on_outcome: Callable[[ManagerResourceCompletion], Any],
+    ) -> None:
+        if not isinstance(admission, ManagerResourceAdmission):
+            raise TypeError("admission must be a ManagerResourceAdmission")
+        if type(verifier) is not SignerReadinessVerifier:
+            raise TypeError("verifier must be the canonical SignerReadinessVerifier")
+        if not callable(on_outcome):
+            raise TypeError("on_outcome must be callable")
+        self._admission = admission
+        self._verifier = verifier
+        self._on_outcome = on_outcome
+
+    async def for_worker(self, worker_id: UUID) -> SignerReadiness | SignerNotReady:
+        """Read one trusted key snapshot, then prove it only after DB cleanup."""
+
+        read_completion = await self._submit_and_observe(
+            lambda on_outcome: self._admission.submit_db(
+                ManagerResourceLane.SCHEDULER,
+                ManagerResourceVector(1, 1, 1),
+                self._verifier.read_key_snapshot,
+                worker_id,
+                on_outcome=on_outcome,
+            )
+        )
+        if read_completion.outcome.error is not None:
+            raise read_completion.outcome.error
+
+        read = read_completion.outcome.value
+        if type(read) is SignerNotReady:
+            return read
+        if type(read) is not SignerKeyReadV1:
+            raise TypeError("G1 key read returned an invalid typed outcome")
+
+        # submit_db's synchronous observer has consumed the operation-bound
+        # report and released this operation's executor/DB reservations before
+        # this coroutine resumes. The verifier's proof step is synchronous and
+        # is deliberately outside any DB admission; it cannot run via verify(),
+        # which would reacquire keys outside the canonical owner.
+        proof = self._verifier.prove(read)
+        if type(proof) not in {SignerReadiness, SignerNotReady}:
+            raise TypeError("G1 proof returned an invalid typed outcome")
+        return proof
+
+    async def _submit_and_observe(self, submit) -> ManagerResourceCompletion:
+        loop = asyncio.get_running_loop()
+        delivered = asyncio.Event()
+        completions: list[ManagerResourceCompletion] = []
+
+        def observe(completion: ManagerResourceCompletion) -> None:
+            try:
+                self._on_outcome(completion)
+            finally:
+                completions.append(completion)
+                # Wake only after ManagerResourceAdmission has finished its
+                # cleanup, callback accounting, and per-operation release.
+                loop.call_soon(delivered.set)
+
+        submit(observe)
+        await delivered.wait()
+        if len(completions) != 1:
+            raise RuntimeError("Manager G1 operation completion was not unique")
+        completion = completions[0]
+        operation_id = completion.operation.operation_id
+        snapshot = self._admission.snapshot()
+
+        unresolved_db = tuple(
+            ownership
+            for ownership in snapshot.unresolved_db_ownership
+            if ownership.operation.operation_id == operation_id
+        )
+        if unresolved_db:
+            raise ManagerResourceOwnershipError(unresolved_db)
+
+        unresolved_operations = tuple(
+            operation
+            for operation in snapshot.unresolved_operations
+            if operation.operation_id == operation_id
+        )
+        if unresolved_operations:
+            unresolved_completions = tuple(
+                item
+                for item in self._admission.unresolved_outcome_completions()
+                if item.operation.operation_id == operation_id
+            )
+            raise ManagerResourceOutcomeDeliveryError(
+                unresolved_operations,
+                unresolved_completions=unresolved_completions,
+            )
+        return completion
 
 
 class ManagerReadinessResourceAdapter:
