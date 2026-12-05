@@ -167,7 +167,7 @@ def test_an_unknown_commit_that_landed_is_reconciled_by_key_id_as_registered() -
     db = FakeDatabase(item.worker_id)
     db.commit_error, db.commit_applies = connection_lost(), True
     result = service(db).register(item)
-    assert (result.outcome, result.reconciled) == ("REGISTERED", True)
+    assert (result.outcome, result.reconciled) == ("ALREADY_REGISTERED", True)
     assert len(writes(db)) == 1 and db.connects == 2
 
 

@@ -11,7 +11,9 @@ is locked explicitly. A key is inserted once and later only gets ``retired_at``;
 is ever removed and key facts are never edited.
 
 An unknown COMMIT is never retried: the same ``key_id`` is read again under the same
-locks. Errors carry a fixed code only, never driver text, parameters or key bytes.
+locks. Any exception from COMMIT is unknown, whatever its type, unless it is PostgreSQL's
+own answer proving a rollback; process-control exceptions propagate.
+Errors carry a fixed code only, never driver text, parameters or key bytes.
 
 Not implemented: the incident hold (KL-22..25). Nothing here holds evidence or blocks
 allocation across a restart.
@@ -196,7 +198,7 @@ class WorkerKeyLifecycleV1:
             if row is None:
                 return None
             registered_already(row)
-            return result("REGISTERED", reconciled=True)
+            return result("ALREADY_REGISTERED", reconciled=True)
 
         return self._run(worker_id, key_id, work, reconcile)
 
@@ -251,6 +253,8 @@ class WorkerKeyLifecycleV1:
         except KeyLifecycleError as error:
             if error.code != "DATABASE_UNAVAILABLE":
                 raise
+        except Exception:  # noqa: BLE001 - a failed read-back leaves the outcome unknown
+            pass
         if found is None:
             raise KeyLifecycleError("COMMIT_OUTCOME_UNKNOWN")
         return found
@@ -277,6 +281,10 @@ class WorkerKeyLifecycleV1:
             return value
         except SQLAlchemyError as error:
             code = _failure_code(error, committing=committing)
+        except Exception:
+            if not committing:
+                raise
+            # code stays None: whether the COMMIT happened is unknown
         finally:
             if connection is not None:
                 _close(connection)  # closing rolls back whatever was not committed
