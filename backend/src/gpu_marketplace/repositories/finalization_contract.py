@@ -360,6 +360,16 @@ class FenceLost:
 
 
 @dataclass(frozen=True, slots=True)
+class FenceAcknowledgementDeferred:
+    """The process holds as many unanswered acknowledgements as its capacity allows; nothing was written.
+
+    Repeat the unanswered ones until each has an answer, then this one.
+    """
+
+    job_id: uuid.UUID
+
+
+@dataclass(frozen=True, slots=True)
 class FenceAcknowledged:
     job_id: uuid.UUID
     cleanup: Cleanup = Cleanup.CLEAN

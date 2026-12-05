@@ -1,4 +1,4 @@
-"""Gate B fence under a dying owner, a late backend and a full scan (GBA-3..6; windows W1, W3, W13 of the design).
+"""Gate B fence under a dying owner, a late backend and a full scan (GBA-3..6; windows W1, W3, W6..W9, W13).
 
 An owner "dies" because its PostgreSQL backend is really terminated at its COMMIT; a "restart" is a new set of ports
 with a new owner instance. Port calls run as the native ``gpm_manager_app`` login. Without the disposable cluster
@@ -31,6 +31,7 @@ from gpu_marketplace.repositories.finalization_contract import (
     NoEffectClosed,
     NotSettled,
     NotYetDue,
+    RejectionProvenanceBlocked,
     SettlementKind,
     SystemFaultFinalized,
     UnresolvedReason,
@@ -214,6 +215,127 @@ def test_an_owner_that_dies_before_acknowledging_leaves_a_running_job_held(
     assert Process(manager_engine).repository.acknowledge(outcome.closure) == FenceHeld(_id(job), FenceState.CLOSED)
     _assert_held_across_restarts(owner, manager_engine, job, None)
     assert _slot(owner, job) == ("CLOSED", 2, "NO_EFFECT", None)
+
+
+# --- the verdict, the mark and a proven rollback (W6, W7, W8) ----------------------------
+
+
+def _lost_effect(owner: Engine, engine: Engine, kind: SettlementKind) -> tuple[Any, ...]:
+    """A live owner whose ``T2`` backend died at ``COMMIT``: it holds an unknown outcome over an ``OPEN`` slot."""
+    job, candidate = _seed(owner, kind)
+    process = Process(engine)
+    intent = process.opened(job, kind, candidate)
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        Process(engine, session_class=_dies_at_commit(owner), instance=process.instance).settle(job, candidate, intent)
+    assert _slot(owner, job) == ("OPEN", 1, None, None)
+    return job, candidate, process, intent, caught.value.expected
+
+
+def test_w6_an_owner_that_dies_after_the_verdict_changed_and_before_the_mark_leaves_the_job_held(
+    owner: Engine, manager_engine: Engine
+) -> None:
+    job, candidate, process, _, expected = _lost_effect(owner, manager_engine, FINALIZE)
+    before = snapshot(owner, job)
+    # The owner reconciles and is told to tighten; a fresh verdict that now rejects lives only in its memory.
+    told = process.fallback.reconcile_settlement(expected)
+    assert (told.action, told.reason) == (FenceAction.TIGHTEN, UnresolvedReason.COMMIT_UNKNOWN)
+    del process  # it dies here: no mark is ever sent
+
+    successor = Process(manager_engine)
+    assert successor.fallback.reconcile_settlement(expected).action is FenceAction.HELD
+    with pytest.raises(RejectionProvenanceBlocked):
+        successor.open(job, SettlementKind.REJECT, None)
+    assert snapshot(owner, job) == before
+    _assert_held_across_restarts(owner, manager_engine, job, candidate)
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["mark-lost", "mark-durable"])
+def test_w7_an_owner_that_dies_during_or_after_the_mark_leaves_the_job_held(
+    owner: Engine, manager_engine: Engine, durable: bool
+) -> None:
+    job, candidate, process, intent, expected = _lost_effect(owner, manager_engine, FINALIZE)
+    before = snapshot(owner, job)
+    session_class = _loses_the_answer() if durable else _dies_at_commit(owner)
+    marking = Process(manager_engine, session_class=session_class, instance=process.instance)
+
+    with pytest.raises(CommitOutcomeUnknown):
+        marking.repository.mark_unresolved(intent, UnresolvedReason.VERDICT_CHANGED)
+
+    left = ("UNRESOLVED", 2, None, "VERDICT_CHANGED") if durable else ("OPEN", 1, None, None)
+    assert _slot(owner, job) == left
+    assert Process(manager_engine).fallback.reconcile_settlement(expected).action is FenceAction.HELD
+    assert snapshot(owner, job) == before
+    _assert_held_across_restarts(owner, manager_engine, job, candidate)
+
+
+@KINDS
+@pytest.mark.parametrize("closing", [False, True], ids=["before-the-closure", "at-the-closure-commit"])
+def test_w8_an_owner_that_dies_after_a_proven_rollback_and_before_its_closure_leaves_the_job_held(
+    owner: Engine, manager_engine: Engine, kind: SettlementKind, closing: bool
+) -> None:
+    job, candidate = _seed(owner, kind)
+    process = Process(manager_engine)
+    intent = process.opened(job, kind, candidate)
+    before = snapshot(owner, job)
+    _refuse_terminal_commits(owner)
+
+    refused = process.settle(job, candidate, intent)
+
+    assert refused.sqlstate == "23514", refused  # the proof: PostgreSQL reported the COMMIT rolled back
+    if closing:
+        dying = Process(manager_engine, session_class=_dies_at_commit(owner), instance=process.instance)
+        with pytest.raises(CommitOutcomeUnknown):
+            dying.repository.close_rolled_back(intent)
+    # The proof dies with the process; a successor cannot close on its behalf.
+    assert Process(manager_engine).repository.close_rolled_back(intent) == FenceLost(_id(job))
+    assert (snapshot(owner, job), _slot(owner, job)) == (before, ("OPEN", 1, None, None))
+    _assert_held_across_restarts(owner, manager_engine, job, candidate)
+
+
+def test_w9_an_owner_that_dies_at_a_closure_only_commit_leaves_the_slot_open_and_held(
+    owner: Engine, manager_engine: Engine
+) -> None:
+    job, _ = _seed(owner, FALLBACK, deadline_in=timedelta(hours=1))
+    process = Process(manager_engine)
+    intent = process.opened(job, FALLBACK, None)
+    before = snapshot(owner, job)
+    dying = Process(manager_engine, session_class=_dies_at_commit(owner), instance=process.instance)
+
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        dying.settle(job, None, intent)
+
+    closure = caught.value.expected.closure
+    assert (snapshot(owner, job), _slot(owner, job)) == (before, ("OPEN", 1, None, None))
+    assert process.repository.acknowledge(closure) == FenceHeld(_id(job), FenceState.OPEN)
+    _assert_held_across_restarts(owner, manager_engine, job, None)
+
+
+def _loses_the_answer() -> type[Session]:
+    """Sessions whose COMMIT becomes durable and whose answer is lost."""
+
+    class Losing(Session):
+        def commit(self) -> None:
+            super().commit()
+            raise ConnectionError("lost")
+
+    return Losing
+
+
+def _refuse_terminal_commits(owner: Engine) -> None:
+    """A deferred constraint that fails the COMMIT of any transaction which ends a Job."""
+    with owner.begin() as c:
+        c.execute(
+            text(
+                "CREATE FUNCTION public.fn_t_refuse() RETURNS trigger LANGUAGE plpgsql AS "
+                "$t$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = '23514'; END; $t$"
+            )
+        )
+        c.execute(
+            text(
+                "CREATE CONSTRAINT TRIGGER trg_t_refuse AFTER UPDATE ON public.jobs "
+                "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.fn_t_refuse()"
+            )
+        )
 
 
 # --- a late backend -------------------------------------------------------------------

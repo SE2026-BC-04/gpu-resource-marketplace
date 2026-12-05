@@ -281,9 +281,16 @@ def manager_uow(engine: Engine, *, session_class: type[Session] = Session, lock_
     )
 
 
-def build_port(uow: Any, *, owner_instance: uuid.UUID | None = None) -> FinalizationRepository:
-    """The canonical GA-7 classifier, explicit parser limits and a fresh owner instance unless one is given."""
-    return FinalizationRepository(uow, owner_instance=owner_instance or uuid.uuid4(), **LIMITS)
+def build_port(
+    uow: Any, *, owner_instance: uuid.UUID | None = None, acknowledgement_capacity: int = 64
+) -> FinalizationRepository:
+    """The canonical GA-7 classifier, explicit parser limits and a fresh owner instance unless one is given.
+
+    The acknowledgement capacity is an explicit test value.
+    """
+    return FinalizationRepository(
+        uow, owner_instance=owner_instance or uuid.uuid4(), acknowledgement_capacity=acknowledgement_capacity, **LIMITS
+    )
 
 
 def open_for(port: FinalizationRepository, job_id: uuid.UUID, verified: Any) -> Any:

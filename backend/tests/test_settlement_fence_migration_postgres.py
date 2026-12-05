@@ -7,6 +7,8 @@ cluster that passes ``db_safety.py`` is used; otherwise these tests are NOT_RUN.
 from __future__ import annotations
 
 import shutil
+import threading
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -663,3 +665,140 @@ def test_downgrade_under_a_snapshot_isolation_session_is_refused(
 
     assert version(at_parent) == REVISION
     assert slot(at_parent, job)["state"] == "OPEN"
+
+
+# --- GBA-9: guarded migration session (TV1, #159 comment 7433044079) ------------------------
+
+FENCE_TABLES = ("execution_attempts", "jobs", "allocations", "result_inbox", "signed_results",
+                "job_reputation_contributions")
+THREAD_SECONDS = 40
+
+
+def fence_objects(engine: Engine) -> tuple[Any, ...]:
+    """Everything the revision creates or replaces, plus the recorded version."""
+    with engine.connect() as c:
+        return tuple(c.execute(text(
+            "SELECT (SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' "
+            " AND table_name = 'execution_attempts' AND column_name LIKE 'settlement\\_%'), "
+            "(SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'trg\\_%settlement%' "
+            " OR tgname = 'trg_execution_attempts_guard_update'), "
+            "(SELECT count(*) FROM pg_proc WHERE pronamespace = 'public'::regnamespace "
+            " AND proname LIKE 'fn\\_settlement%'), "
+            "position('job_delete_settlement_held' in "
+            " pg_get_functiondef('public.fn_jobs_guard_delete()'::regprocedure)) > 0, "
+            "(SELECT count(*) FROM information_schema.column_privileges WHERE table_schema = 'public' "
+            " AND table_name = 'execution_attempts' AND grantee = 'gpm_manager_rw' "
+            " AND column_name LIKE 'settlement\\_%' AND privilege_type = 'UPDATE'), "
+            "(SELECT version_num FROM public.alembic_version)"
+        )).one())
+
+
+def session_options(monkeypatch: pytest.MonkeyPatch, target: TestDatabase, options: str) -> None:
+    """Give the migration session (and only it) the libpq startup ``options``."""
+    url = make_url(target.url).update_query_dict({"options": options})
+    monkeypatch.setenv("GPU_MARKETPLACE_DATABASE_URL", url.render_as_string(hide_password=False))
+
+
+class Migration:
+    """One Alembic command in a thread, so a missing bound fails the test instead of hanging it."""
+
+    def __init__(self, run: Any, config: Config, target: str) -> None:
+        self.error: BaseException | None = None
+        self._thread = threading.Thread(target=self._run, args=(run, config, target), daemon=True)
+        self._thread.start()
+
+    def _run(self, run: Any, config: Config, target: str) -> None:
+        try:
+            run(config, target)
+        except BaseException as error:  # noqa: BLE001 (re-asserted by the test)
+            self.error = error
+
+    def join(self) -> bool:
+        self._thread.join(THREAD_SECONDS)
+        return not self._thread.is_alive()
+
+
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+@pytest.mark.parametrize(
+    ("options", "at_least", "below"),
+    [("-c lock_timeout=700", 0.6, 8.0), (None, 9.0, 25.0)],
+    ids=["session-lock-timeout-kept", "default-lock-timeout-when-unset"],
+)
+def test_a_blocked_migration_fails_on_a_bounded_lock_timeout_and_leaves_no_partial_change(
+    at_parent: Engine, alembic_config: Config, test_database: TestDatabase, monkeypatch: pytest.MonkeyPatch,
+    direction: str, options: str | None, at_least: float, below: float,
+) -> None:
+    """The blocked table is reached only after earlier DDL of the same revision has already run."""
+    if direction == "downgrade":
+        command.upgrade(alembic_config, REVISION)
+        run, target, mode = command.downgrade, PARENT, "ACCESS SHARE"
+    else:
+        run, target, mode = command.upgrade, REVISION, "ROW EXCLUSIVE"
+    before = fence_objects(at_parent)
+    if options is not None:
+        session_options(monkeypatch, test_database, options)
+    blocker = at_parent.connect()
+    blocking = blocker.begin()
+    try:
+        blocker.execute(text(f"LOCK TABLE public.jobs IN {mode} MODE"))
+        started = time.monotonic()
+        migration = Migration(run, alembic_config, target)
+        ended = migration.join()
+        elapsed = time.monotonic() - started
+    finally:
+        blocking.rollback()
+        blocker.close()
+
+    assert migration.join(), "the migration thread must not outlive the blocker"
+    assert ended, "the migration waited without a bound"
+    assert isinstance(migration.error, DBAPIError), repr(migration.error)
+    assert migration.error.orig.sqlstate == "55P03"  # type: ignore[union-attr]  # lock_not_available
+    assert at_least <= elapsed < below, elapsed
+    assert fence_objects(at_parent) == before
+
+
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+def test_a_shadowing_search_path_is_refused_before_any_change(
+    at_parent: Engine, alembic_config: Config, test_database: TestDatabase, monkeypatch: pytest.MonkeyPatch,
+    direction: str,
+) -> None:
+    if direction == "downgrade":
+        command.upgrade(alembic_config, REVISION)
+        run, target = command.downgrade, PARENT
+    else:
+        run, target = command.upgrade, REVISION
+    before = fence_objects(at_parent)
+    with at_parent.begin() as c:
+        c.execute(text("CREATE SCHEMA p2_fence_scratch"))
+    try:
+        session_options(monkeypatch, test_database, "-c search_path=p2_fence_scratch,public")
+        with pytest.raises(RuntimeError, match="search_path"):
+            run(alembic_config, target)
+        assert fence_objects(at_parent) == before
+        with at_parent.connect() as c:
+            assert c.execute(text(
+                "SELECT count(*) FROM pg_proc WHERE pronamespace = 'p2_fence_scratch'::regnamespace"
+            )).scalar_one() == 0
+    finally:
+        with at_parent.begin() as c:
+            c.execute(text("DROP SCHEMA p2_fence_scratch CASCADE"))
+
+
+@pytest.mark.parametrize("table", FENCE_TABLES)
+def test_a_temporary_table_shadowing_a_fence_table_is_refused_without_a_lock(
+    at_parent: Engine, alembic_config: Config, table: str
+) -> None:
+    command.upgrade(alembic_config, REVISION)
+    script = ScriptDirectory.from_config(alembic_config).get_revision(REVISION).module
+    with at_parent.connect() as c:
+        transaction = c.begin()
+        try:
+            c.execute(text(f"CREATE TEMPORARY TABLE {table} (squatter integer)"))
+            with pytest.raises(RuntimeError, match="search_path"):
+                script.run_downgrade_guard(c)
+            assert c.execute(text(
+                "SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND mode = 'AccessExclusiveLock' "
+                "AND relation = to_regclass('public.execution_attempts')"
+            )).scalar_one() == 0
+        finally:
+            transaction.rollback()
