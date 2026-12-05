@@ -1,6 +1,6 @@
 """TV2-P2B-14: terminal Job graphs (``DEC-P2B-BATCH-CLOSEOUT-02`` C2).
 
-Real PostgreSQL, native ``gpm_manager_app`` login, test-fixture policy and limits. The terminal graphs are built
+Real PostgreSQL, native ``gpm_manager_app`` login, TV5's canonical policy and limits. The terminal graphs are built
 by the disposable-cluster owner, so contradictions that ``finalize_one`` cannot produce can be stored.
 """
 
@@ -22,7 +22,7 @@ from test_finalization_repository_contract_postgres import (
     name,
     world,  # noqa: F401 - pytest fixture
 )
-from test_finalization_repository_support import Candidate, RunningJob, manager_engine  # noqa: F401 - pytest fixture
+from test_finalization_repository_support import settle, Candidate, RunningJob, manager_engine  # noqa: F401 - pytest fixture
 from test_schema_constraints import add_job, add_user
 
 _END = "UPDATE jobs SET status = :s, failure_reason = :f, terminal_at = clock_timestamp() WHERE id = :j"
@@ -98,7 +98,7 @@ def cancelled_job(world: World, donor: RunningJob) -> str:  # noqa: F811
 def finalize_for(world: World, job_id: str, candidate: Candidate) -> Any:  # noqa: F811
     receipt = candidate.receipt()
     receipt = dataclasses.replace(receipt, job_id=uuid.UUID(job_id))
-    return world.port().finalize_one(uuid.UUID(job_id), receipt)
+    return settle(world.port(), uuid.UUID(job_id), receipt)
 
 
 # --- consistent terminal graphs -------------------------------------------------------

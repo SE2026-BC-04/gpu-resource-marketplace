@@ -70,6 +70,13 @@ def reset_schema(engine: Engine, target: TestDatabase) -> None:
             verify_cluster(connection, target)
         except UnsafeTestDatabase as error:
             pytest.exit(f"Unsafe test cluster, aborting session: {error}", returncode=2)
+        # A runtime session leaked by an earlier test would make a later upgrade refuse (0010 allows none).
+        connection.execute(
+            text(
+                "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND usename IN ('gpm_api_app', 'gpm_manager_app')"
+            )
+        )
         connection.execute(text("DROP SCHEMA public CASCADE"))
         connection.execute(text("CREATE SCHEMA public"))
 

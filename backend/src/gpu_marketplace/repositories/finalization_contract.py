@@ -35,6 +35,8 @@ class PendingCursor(NamedTuple):
 class FallbackExpectation:
     job_id: uuid.UUID
     attempt_id: uuid.UUID
+    operation_id: uuid.UUID
+    version: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +45,8 @@ class FinalizeExpectation:
     attempt_id: uuid.UUID
     inbox_id: uuid.UUID
     result_id: uuid.UUID
+    operation_id: uuid.UUID
+    version: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +56,8 @@ class RejectExpectation:
     inbox_id: uuid.UUID
     result_id: uuid.UUID
     rejection_code: str
+    operation_id: uuid.UUID
+    version: int
 
     def __post_init__(self) -> None:
         if self.rejection_code not in DEFINITIVE_REJECTION_CODES:
@@ -71,9 +77,6 @@ class HousekeepingExpectation:
             raise ValueError("rejection_code must be a housekeeping code")
         if not self.inbox_ids:
             raise ValueError("a batch names at least one row")
-
-
-SettlementExpectation = FallbackExpectation | FinalizeExpectation | RejectExpectation | HousekeepingExpectation
 
 
 # --- reconciliation answers (``B-IF-07A`` section 4) -----------------------------------
@@ -161,6 +164,11 @@ class FinalizeRolledBack:
 
 
 @dataclass(frozen=True, slots=True)
+class AlreadyTerminalNoop:
+    job_id: uuid.UUID
+
+
+@dataclass(frozen=True, slots=True)
 class AlreadyDecidedNoop:
     job_id: uuid.UUID
     inbox_id: uuid.UUID
@@ -170,11 +178,6 @@ class AlreadyDecidedNoop:
 class PrecedingPending:
     job_id: uuid.UUID
     first_pending_cursor: PendingCursor
-
-
-@dataclass(frozen=True, slots=True)
-class AlreadyTerminalNoop:
-    job_id: uuid.UUID
 
 
 # --- deadline fallback outcomes (``B-IF-07``) ------------------------------------------
@@ -215,9 +218,6 @@ class FallbackRolledBack:
     cleanup: Cleanup = Cleanup.CLEAN
 
 
-FallbackOutcome = SystemFaultFinalized | ContinueCandidateScan | NotYetDue | AlreadyTerminalNoop | FallbackRolledBack
-
-
 class RejectionReason(StrEnum):
     BINDING_MISMATCH = "BINDING_MISMATCH"
 
@@ -230,9 +230,243 @@ class RejectedCandidate:
     reason: RejectionReason = RejectionReason.BINDING_MISMATCH
 
 
-FinalizeOutcome = (
-    Finalized | FinalizeRolledBack | AlreadyTerminalNoop | AlreadyDecidedNoop | PrecedingPending | RejectedCandidate
+# --- Gate B settlement fence (``database-design.md`` 11.1.2) --------------------------
+
+
+class SettlementKind(StrEnum):
+    FINALIZE = "FINALIZE"
+    FALLBACK = "FALLBACK"
+    REJECT = "REJECT"
+
+
+class FenceState(StrEnum):
+    IDLE = "IDLE"
+    OPEN = "OPEN"
+    CLOSED = "CLOSED"
+    UNRESOLVED = "UNRESOLVED"
+
+
+class ClosedAs(StrEnum):
+    COMMITTED = "COMMITTED"
+    NO_EFFECT = "NO_EFFECT"
+    ROLLED_BACK = "ROLLED_BACK"
+    LIFTED = "LIFTED"  # written only by the recovery path, which this change does not enable
+
+
+class UnresolvedReason(StrEnum):
+    COMMIT_UNKNOWN = "COMMIT_UNKNOWN"
+    VERDICT_CHANGED = "VERDICT_CHANGED"
+    ROLLBACK_UNPROVEN = "ROLLBACK_UNPROVEN"
+    CONTRADICTION = "CONTRADICTION"
+
+
+class FenceIntent(NamedTuple):
+    """The identity of one open intent and the slot version it holds."""
+
+    job_id: uuid.UUID
+    attempt_id: uuid.UUID
+    operation_id: uuid.UUID
+    kind: SettlementKind
+    inbox_id: uuid.UUID | None
+    result_id: uuid.UUID | None
+    rejection_code: str | None
+    version: int
+
+
+class ClosedFence(NamedTuple):
+    """A closure the caller positively knows, and the slot version it produced."""
+
+    intent: FenceIntent
+    closed_as: ClosedAs
+    version: int
+
+
+class FenceSnapshot(NamedTuple):
+    state: FenceState
+    version: int
+    operation_id: uuid.UUID | None
+    kind: SettlementKind | None
+    closed_as: ClosedAs | None
+    unresolved_reason: UnresolvedReason | None
+    owner_instance: uuid.UUID | None
+
+
+@dataclass(frozen=True, slots=True)
+class IntentExpectation:
+    intent: FenceIntent
+
+
+@dataclass(frozen=True, slots=True)
+class ClosureExpectation:
+    closure: ClosedFence
+
+
+SettlementExpectation = (
+    FallbackExpectation
+    | FinalizeExpectation
+    | RejectExpectation
+    | HousekeepingExpectation
+    | IntentExpectation
+    | ClosureExpectation
 )
+
+
+@dataclass(frozen=True, slots=True)
+class IntentOpened:
+    intent: FenceIntent
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class IntentAlreadyOpen:
+    """This process already holds exactly this intent; nothing was written."""
+
+    intent: FenceIntent
+
+
+@dataclass(frozen=True, slots=True)
+class IntentAlreadyClosed:
+    """The operation id is used up. Its ``T2`` must never be sent again."""
+
+    job_id: uuid.UUID
+    closed_as: ClosedAs
+
+
+@dataclass(frozen=True, slots=True)
+class OperationIdReused:
+    job_id: uuid.UUID
+
+
+@dataclass(frozen=True, slots=True)
+class IntentRolledBack:
+    job_id: uuid.UUID
+    sqlstate: str
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class FenceHeld:
+    """Another intent, owner or unresolved outcome holds the slot; nothing was written."""
+
+    job_id: uuid.UUID
+    state: FenceState
+
+
+@dataclass(frozen=True, slots=True)
+class FenceLost:
+    """The slot no longer carries this intent at this version; nothing was written."""
+
+    job_id: uuid.UUID
+
+
+@dataclass(frozen=True, slots=True)
+class FenceAcknowledgementDeferred:
+    """The process holds as many unanswered acknowledgements as its capacity allows; nothing was written.
+
+    Repeat the unanswered ones until each has an answer, then this one.
+    """
+
+    job_id: uuid.UUID
+
+
+@dataclass(frozen=True, slots=True)
+class FenceAcknowledged:
+    job_id: uuid.UUID
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class FenceContradiction:
+    """The locked graph contradicts the closure; the slot is now ``UNRESOLVED``."""
+
+    job_id: uuid.UUID
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class FenceMarked:
+    job_id: uuid.UUID
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class FenceWriteRolledBack:
+    """PostgreSQL proved that a fence-only COMMIT failed; the slot is as it was."""
+
+    job_id: uuid.UUID
+    sqlstate: str
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class NoEffectClosed:
+    """``T2`` decided to write no effect; the closure is durable and still needs its acknowledgement."""
+
+    job_id: uuid.UUID
+    outcome: object
+    closure: ClosedFence
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+IntentOutcome = (
+    IntentOpened
+    | IntentAlreadyOpen
+    | IntentAlreadyClosed
+    | OperationIdReused
+    | IntentRolledBack
+    | FenceHeld
+    | AlreadyTerminalNoop
+    | AlreadyDecidedNoop
+    | RejectedCandidate
+)
+
+
+FinalizeOutcome = (
+    Finalized
+    | FinalizeRolledBack
+    | NoEffectClosed
+    | RejectedCandidate
+    | FenceLost
+    | FenceWriteRolledBack
+)
+
+
+FallbackOutcome = (
+    SystemFaultFinalized
+    | FallbackRolledBack
+    | NoEffectClosed
+    | AlreadyTerminalNoop  # the unlocked hint only; under the fence it arrives inside ``NoEffectClosed``
+    | FenceLost
+    | FenceWriteRolledBack
+)
+
+
+class FenceAction(StrEnum):
+    """What the owning process may do with the slot of a lost ``T2``. The graph answer alone authorizes nothing."""
+
+    ACKNOWLEDGE = "ACKNOWLEDGE"  # a durable closure: ``acknowledge(closure)`` rechecks it under the locks
+    FINISHED = "FINISHED"  # a terminal ``COMMITTED`` closure over its effects; nothing is left to do
+    TIGHTEN = "TIGHTEN"  # ``mark_unresolved`` with ``reason``; a changed verdict uses ``VERDICT_CHANGED``
+    DONE = "DONE"  # already acknowledged
+    HELD = "HELD"  # not this process's slot, or ``UNRESOLVED``: write nothing
+
+
+@dataclass(frozen=True, slots=True)
+class FencedReconciliation:
+    answer: Reconciliation
+    action: FenceAction
+    reason: UnresolvedReason | None = None
+    closure: ClosedFence | None = None
+
+
+class FenceReport(NamedTuple):
+    """The startup read. ``finished`` are terminal ``COMMITTED`` closures; ``held_gpus`` are still allocated."""
+
+    open: int
+    closed: int
+    unresolved: int
+    finished: int
+    held_gpus: int
 
 
 # --- post-terminal housekeeping (IF-7) -----------------------------------------------
@@ -272,4 +506,18 @@ class HousekeepingNotTerminal:
     job_id: uuid.UUID
 
 
-HousekeepingOutcome = HousekeepingSettled | HousekeepingRolledBack | HousekeepingNoWork | HousekeepingNotTerminal
+@dataclass(frozen=True, slots=True)
+class HousekeepingDeferred:
+    """The terminal Job's fence is held; no row was touched."""
+
+    job_id: uuid.UUID
+    state: FenceState
+
+
+HousekeepingOutcome = (
+    HousekeepingSettled
+    | HousekeepingRolledBack
+    | HousekeepingNoWork
+    | HousekeepingNotTerminal
+    | HousekeepingDeferred
+)

@@ -26,6 +26,12 @@ from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from gpu_marketplace.repositories.finalization import FinalizationRepository
+from gpu_marketplace.repositories.finalization_contract import (
+    FenceAcknowledged,
+    IntentOpened,
+    NoEffectClosed,
+    SettlementKind,
+)
 from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
 from gpu_marketplace.result_verification.verifier_v1 import (
     SIGNED_RESULT_V1_PREFIX,
@@ -275,6 +281,39 @@ def manager_uow(engine: Engine, *, session_class: type[Session] = Session, lock_
     )
 
 
-def build_port(uow: Any) -> FinalizationRepository:
-    """Construct the finalizer with the canonical GA-7 classifier and explicit parser limits."""
-    return FinalizationRepository(uow, **LIMITS)
+def build_port(
+    uow: Any, *, owner_instance: uuid.UUID | None = None, acknowledgement_capacity: int = 64
+) -> FinalizationRepository:
+    """The canonical GA-7 classifier, explicit parser limits and a fresh owner instance unless one is given.
+
+    The acknowledgement capacity is an explicit test value.
+    """
+    return FinalizationRepository(
+        uow, owner_instance=owner_instance or uuid.uuid4(), acknowledgement_capacity=acknowledgement_capacity, **LIMITS
+    )
+
+
+def open_for(port: FinalizationRepository, job_id: uuid.UUID, verified: Any) -> Any:
+    """``T1`` for this candidate, required to open."""
+    first = port.open_intent(
+        job_id, SettlementKind.FINALIZE, uuid.uuid4(), inbox_id=verified.inbox_id, result_id=verified.result_id
+    )
+    assert type(first) is IntentOpened, first
+    return first.intent
+
+
+def settle(port: FinalizationRepository, job_id: uuid.UUID, verified: Any) -> Any:
+    """``T1``, ``T2`` and, after a closure without effect, its acknowledgement: what one conforming caller does.
+
+    Returns the business outcome: the ``T1`` refusal, the ``T2`` result, or the decision inside ``NoEffectClosed``.
+    """
+    first = port.open_intent(
+        job_id, SettlementKind.FINALIZE, uuid.uuid4(), inbox_id=verified.inbox_id, result_id=verified.result_id
+    )
+    if type(first) is not IntentOpened:
+        return first
+    outcome = port.finalize_one(job_id, verified, first.intent)
+    if type(outcome) is not NoEffectClosed:
+        return outcome
+    assert type(port.acknowledge(outcome.closure)) is FenceAcknowledged
+    return outcome.outcome

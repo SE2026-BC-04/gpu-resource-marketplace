@@ -2,6 +2,20 @@
 
 **Owner:** TV2. **Status:** implemented and tested in isolation; not wired; restart and recovery behaviour `BLOCKED` on Gate B. Nothing here is a landing, activation or merge approval.
 
+## 0. Superseded by the Gate B fence slice
+
+Sections 2 to 9 describe the slice before the fence. On the fence branch (`B-IF-07B`, steps 1 to 3 of `TV2_GATE_B_FENCE_LEDGER_V03_DELTA.md` section 11) the following replaces what they say:
+
+- `deadline_fallback(job_id, intent)` is `T2` under an open `FALLBACK` intent from `FinalizationRepository.open_intent`; both adapters take the same `owner_instance`.
+- `NotYetDue`, `ContinueCandidateScan` and a terminal Job found under the intent commit a `NO_EFFECT` closure and arrive inside `NoEffectClosed`, which the owner acknowledges.
+- `fallback_hint(job_id)` is the unlocked read before `T1`.
+- `reconcile_settlement` returns `FencedReconciliation(answer, action, reason, closure)` from one statement; it writes nothing. A lost closure is confirmed with `acknowledge`, a lost opening with `read_fence`.
+- `FinalizationRepository` also needs `acknowledgement_capacity`; `acknowledge` may answer `FenceAcknowledgementDeferred` (`TV2_GATE_B_FENCE_IMPLEMENTATION.md` section 3a).
+- `FallbackExpectation`, `FinalizeExpectation` and `RejectExpectation` carry `operation_id` and `version`.
+- `FinalizationRepository.fence_report()` is the startup read.
+
+Gate B is still not accepted: nothing is wired, no recovery or lift is enabled, and there is no re-drive.
+
 ## 1. Authorization and pins
 
 - `DEC-PHASE2-BATCH-CODE-01 / TV2` (PR #66 comment 7341337690), `P2B-15` row.
