@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from gpu_marketplace.common.uow_cleanup import CleanupDisposition, UowCleanupReport
 from gpu_marketplace.repositories.outbox_delivery import Acknowledged, FixedTestClock
-from gpu_marketplace.repositories.deadline_fallback import PostgresDeadlineSettlement, SystemFaultFinalized
+from gpu_marketplace.repositories.deadline_fallback import SystemFaultFinalized
 from gpu_marketplace.repositories.outbox_repair import (
     PostgresOutboxRepair,
     RepairCleanupReportDeliveryError,
@@ -50,6 +50,7 @@ from phase2_pg_support import (
     dispatch_payload,
     wire_time,
 )
+from test_deadline_fallback_postgres import _port as fenced_fallback  # one conforming Gate B process
 from test_outbox_delivery_postgres import Seeded, _delivery, _seed, _wire_bytes, native, owner_engine, sessions
 from test_finalization_repository_contract_postgres import World, finalize, world  # noqa: F401 - shared native fixture
 from test_finalization_repository_support import manager_engine  # noqa: F401 - pytest fixture
@@ -634,8 +635,7 @@ def test_deadline_fallback_and_repair_commit_orders_leave_one_effect(
         "finish": past_hard_deadline - timedelta(seconds=120),
         "hard": past_hard_deadline,
     })
-    fallback = PostgresDeadlineSettlement(sessions, lock_timeout_ms=5_000, statement_timeout_ms=10_000)
-    result = fallback.deadline_fallback(uuid.UUID(fallback_first.job_id))
+    result = fenced_fallback(sessions).deadline_fallback(uuid.UUID(fallback_first.job_id))
     assert isinstance(result, SystemFaultFinalized)
     refused = _provider(sessions, LATE_PROBE).claim_repair_resend(
         fallback_first.job_id, report=_Reports()
@@ -652,10 +652,7 @@ def test_deadline_fallback_and_repair_commit_orders_leave_one_effect(
     claim = _provider(sessions, LATE_PROBE).claim_repair_resend(repair_first.job_id, report=_Reports())
     assert isinstance(claim, RepairClaimed)
     before = _row(owner_engine, repair_first.event_id)
-    deadline_clock = f"TIMESTAMPTZ '{(future_hard_deadline + timedelta(microseconds=1)).isoformat()}'"
-    after_deadline = PostgresDeadlineSettlement(
-        sessions, lock_timeout_ms=5_000, statement_timeout_ms=10_000, clock_sql=deadline_clock
-    )
+    after_deadline = fenced_fallback(sessions, clock=future_hard_deadline + timedelta(microseconds=1))
     outcome = after_deadline.deadline_fallback(uuid.UUID(repair_first.job_id))
     assert isinstance(outcome, SystemFaultFinalized)
     after = _row(owner_engine, repair_first.event_id)
@@ -939,4 +936,3 @@ def test_repair_lock_order_is_listing_then_job_then_outbox(
     assert isinstance(result, RepairClaimed)
     tables = [next(table for table in ("GPU_LISTINGS", "JOBS", "EXECUTION_OUTBOX") if table in sql) for sql in statements]
     assert tables == ["GPU_LISTINGS", "JOBS", "EXECUTION_OUTBOX"]
-

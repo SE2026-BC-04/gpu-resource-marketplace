@@ -40,7 +40,18 @@ from gpu_marketplace.repositories.deadline_fallback import (
     SettlementUnknown,
     SystemFaultFinalized,
 )
-from gpu_marketplace.repositories.unit_of_work import Cleanup, DependencyUnavailable
+from gpu_marketplace.repositories.finalization_contract import (
+    FenceAcknowledged,
+    IntentOpened,
+    NoEffectClosed,
+    SettlementKind,
+)
+from gpu_marketplace.repositories.unit_of_work import (
+    MANAGER_IDENTITY,
+    Cleanup,
+    DependencyUnavailable,
+    PostgresUnitOfWork,
+)
 from phase2_pg_support import (
     ENVELOPE,
     Phase1Seed,
@@ -57,6 +68,7 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
+from test_finalization_repository_support import build_port
 from test_schema_constraints import new_id
 
 _WAIT = 15.0  # a missed barrier fails the test instead of hanging the suite
@@ -78,6 +90,14 @@ _TABLES = (
     "worker_reputation_aggregates",
     "audit_events",
 )
+_SLOT = [
+    f"settlement_{name}"
+    for name in (
+        "state version operation_id kind inbox_id result_id rejection_code opened_at owner_instance "
+        "unresolved_reason closed_as closed_xid recovery_log"
+    ).split()
+]
+_OPERATION = uuid.UUID(int=0x2B15)
 
 
 @dataclass(frozen=True)
@@ -158,7 +178,9 @@ def _snapshot(owner: Engine) -> dict[str, list[str]]:
     with owner.connect() as connection:
         return {
             table: sorted(
-                connection.execute(text(f"SELECT row_to_json(t)::text FROM {table} t")).scalars()  # noqa: S608
+                connection.execute(  # noqa: S608
+                    text(f"SELECT (to_jsonb(t) - CAST(:slot AS text[]))::text FROM {table} t"), {"slot": _SLOT}
+                ).scalars()
             )
             for table in _TABLES
         }
@@ -209,12 +231,65 @@ def native(owner: Engine, test_database: Any) -> Iterator[dict[str, sessionmaker
 
 
 def _port(
-    sessions: Any, *, lock_timeout_ms: int = 10_000, clock: datetime | None = None
-) -> PostgresDeadlineSettlement:
+    sessions: Any,
+    *,
+    lock_timeout_ms: int = 10_000,
+    clock: datetime | None = None,
+    opener: Any = None,
+    owner_instance: uuid.UUID | None = None,
+) -> Fenced:
+    """``opener`` runs ``T1`` and the acknowledgement when ``sessions`` is built to fail the ``T2`` COMMIT."""
+    instance = owner_instance or uuid.uuid4()
     extra = {} if clock is None else {"clock_sql": f"CAST('{clock.isoformat()}' AS timestamptz)"}
-    return PostgresDeadlineSettlement(
-        sessions, lock_timeout_ms=lock_timeout_ms, statement_timeout_ms=15_000, **extra
+    settlement = PostgresDeadlineSettlement(
+        sessions, lock_timeout_ms=lock_timeout_ms, statement_timeout_ms=15_000, owner_instance=instance, **extra
     )
+    unit = PostgresUnitOfWork(
+        opener or sessions, identity=MANAGER_IDENTITY, lock_timeout_ms=lock_timeout_ms, statement_timeout_ms=15_000
+    )
+    return Fenced(settlement, build_port(unit, owner_instance=instance), instance)
+
+
+class Fenced:
+    """One conforming process: ``T1``, ``T2`` and, after a closure without effect, its acknowledgement."""
+
+    def __init__(self, settlement: PostgresDeadlineSettlement, repository: Any, instance: uuid.UUID) -> None:
+        self.settlement = settlement
+        self.repository = repository
+        self.instance = instance
+
+    def open(self, job_id: uuid.UUID) -> Any:
+        first = self.repository.open_intent(job_id, SettlementKind.FALLBACK, uuid.uuid4())
+        assert type(first) is IntentOpened, first
+        return first.intent
+
+    def deadline_fallback(self, job_id: uuid.UUID, *, report: Any = None) -> Any:
+        first = self.repository.open_intent(job_id, SettlementKind.FALLBACK, uuid.uuid4())
+        if type(first) is not IntentOpened:
+            return first
+        outcome = self.settlement.deadline_fallback(job_id, first.intent, report=report)
+        if type(outcome) is not NoEffectClosed:
+            return outcome
+        assert type(self.repository.acknowledge(outcome.closure)) is FenceAcknowledged
+        return outcome.outcome
+
+    def reconcile_settlement(self, expected: Any, *, report: Any = None) -> Any:
+        """The graph answer alone; the slot action has its own tests."""
+        return self.settlement.reconcile_settlement(expected, report=report).answer
+
+
+def _fallback(job_id: uuid.UUID, attempt_id: uuid.UUID) -> FallbackExpectation:
+    return FallbackExpectation(job_id, attempt_id, _OPERATION, 1)
+
+
+def _finalized(job_id: uuid.UUID, attempt_id: uuid.UUID, inbox: uuid.UUID, result: uuid.UUID) -> FinalizeExpectation:
+    return FinalizeExpectation(job_id, attempt_id, inbox, result, _OPERATION, 1)
+
+
+def _rejected(
+    job_id: uuid.UUID, attempt_id: uuid.UUID, inbox: uuid.UUID, result: uuid.UUID, code: str
+) -> RejectExpectation:
+    return RejectExpectation(job_id, attempt_id, inbox, result, code, _OPERATION, 1)
 
 
 @pytest.fixture
@@ -382,7 +457,8 @@ def test_two_concurrent_fallbacks_release_the_gpu_once(owner: Engine, manager: s
             _blocked_on_lock(owner, 2)
     outcomes = [first(), second()]
 
-    assert sorted(type(outcome).__name__ for outcome in outcomes) == ["AlreadyTerminalNoop", "SystemFaultFinalized"]
+    names = sorted(type(outcome).__name__ for outcome in outcomes)
+    assert names[1] == "SystemFaultFinalized" and names[0] in ("AlreadyTerminalNoop", "FenceHeld")
     assert _facts(owner, due)["allocated"] == 1
 
 
@@ -474,15 +550,16 @@ BROKEN = (
 @pytest.mark.parametrize("case", BROKEN)
 def test_a_contradictory_graph_fails_closed(owner: Engine, manager: sessionmaker[Session], case: str) -> None:
     due = _due(owner)
+    port = _port(manager)
+    intent = port.open(due.job_id)
     _broken(owner, due, case)
     before = _snapshot(owner)
-    port = _port(manager)
 
     with pytest.raises(SettlementInvariantBroken) as caught:
-        port.deadline_fallback(due.job_id)
+        port.settlement.deadline_fallback(due.job_id, intent)
 
     assert (caught.value.job_id, caught.value.reason) == (due.job_id, "GRAPH_INVALID")
-    assert port.reconcile_settlement(FallbackExpectation(due.job_id, due.attempt_id)) == SettlementUnknown(
+    assert port.reconcile_settlement(_fallback(due.job_id, due.attempt_id)) == SettlementUnknown(
         GraphClass.INVALID
     )
     assert _snapshot(owner) == before
@@ -590,7 +667,7 @@ def test_an_accepted_row_that_is_not_the_signed_bytes_is_never_a_finalized_graph
         )
     port = _port(manager)
 
-    assert port.reconcile_settlement(FallbackExpectation(due.job_id, due.attempt_id)) == SettlementUnknown(
+    assert port.reconcile_settlement(_fallback(due.job_id, due.attempt_id)) == SettlementUnknown(
         GraphClass.INVALID
     )
     with pytest.raises(SettlementInvariantBroken) as caught:
@@ -615,7 +692,7 @@ def test_each_operation_publishes_its_one_cleanup_report(
         port.deadline_fallback(due.job_id, report=reports.append)
 
     assert [report.disposition for report in reports] == [CleanupDisposition.CLEAN]
-    port.reconcile_settlement(FallbackExpectation(due.job_id, due.attempt_id), report=reports.append)
+    port.reconcile_settlement(_fallback(due.job_id, due.attempt_id), report=reports.append)
     assert [report.disposition for report in reports] == [CleanupDisposition.CLEAN] * 2
 
 
@@ -624,7 +701,9 @@ def test_an_unknown_commit_still_publishes_its_report(owner: Engine, manager: se
     reports: list[UowCleanupReport] = []
 
     with pytest.raises(CommitOutcomeUnknown):
-        _port(_losing_the_ack(manager, durable=True)).deadline_fallback(due.job_id, report=reports.append)
+        _port(_losing_the_ack(manager, durable=True), opener=manager).deadline_fallback(
+            due.job_id, report=reports.append
+        )
 
     assert len(reports) == 1
 
@@ -654,7 +733,7 @@ def test_an_unbound_settled_row_that_claims_the_job_is_not_attributed_to_it(
         )
     port = _port(manager)
 
-    expected = RejectExpectation(due.job_id, due.attempt_id, inbox, result, "INVALID_SIGNATURE")
+    expected = _rejected(due.job_id, due.attempt_id, inbox, result, "INVALID_SIGNATURE")
     assert port.reconcile_settlement(expected) == SettlementUnknown(GraphClass.RUNNING)
     outcome = port.deadline_fallback(due.job_id)
 
@@ -739,9 +818,12 @@ def test_an_unknown_commit_is_raised_and_reconciled_from_the_database(
     due = _due(owner)
 
     with pytest.raises(CommitOutcomeUnknown) as caught:
-        _port(_losing_the_ack(manager, durable=durable)).deadline_fallback(due.job_id)
+        _port(_losing_the_ack(manager, durable=durable), opener=manager).deadline_fallback(due.job_id)
 
-    assert caught.value.expected == FallbackExpectation(due.job_id, due.attempt_id)
+    expected = caught.value.expected
+    assert (type(expected), expected.job_id, expected.attempt_id) == (
+        FallbackExpectation, due.job_id, due.attempt_id,
+    )
     assert caught.value.__cause__ is None and caught.value.__suppress_context__
     after = _snapshot(owner)
     graph = GraphClass.FALLBACK if durable else GraphClass.RUNNING
@@ -765,7 +847,7 @@ def test_a_backend_killed_at_commit_is_unknown_and_changes_nothing(
     event.listen(sessions, "before_commit", kill)
 
     with pytest.raises(CommitOutcomeUnknown):
-        _port(sessions).deadline_fallback(due.job_id)
+        _port(sessions, opener=manager).deadline_fallback(due.job_id)
 
     assert _snapshot(owner) == before
 
@@ -781,7 +863,7 @@ def test_only_the_native_manager_login_may_settle(
     with pytest.raises(DependencyUnavailable):
         _port(sessions).deadline_fallback(due.job_id)
     with pytest.raises(DependencyUnavailable):
-        _port(sessions).reconcile_settlement(FallbackExpectation(due.job_id, due.attempt_id))
+        _port(sessions).reconcile_settlement(_fallback(due.job_id, due.attempt_id))
 
     assert _snapshot(owner) == before
 
@@ -792,7 +874,7 @@ def test_only_the_native_manager_login_may_settle(
 def test_a_running_job_without_a_receipt_is_not_settled(owner: Engine, manager: sessionmaker[Session]) -> None:
     due = _due(owner)
 
-    answer = _port(manager).reconcile_settlement(FallbackExpectation(due.job_id, due.attempt_id))
+    answer = _port(manager).reconcile_settlement(_fallback(due.job_id, due.attempt_id))
 
     assert answer == NotSettled(GraphClass.RUNNING)
 
@@ -806,13 +888,13 @@ def test_a_finalized_graph_answers_each_kind(owner: Engine, manager: sessionmake
     before = _snapshot(owner)
 
     def finalize(inbox: uuid.UUID, result_id: uuid.UUID) -> Any:
-        return port.reconcile_settlement(FinalizeExpectation(due.job_id, due.attempt_id, inbox, result_id))
+        return port.reconcile_settlement(_finalized(due.job_id, due.attempt_id, inbox, result_id))
 
     def reject(inbox: uuid.UUID, result_id: uuid.UUID) -> Any:
-        expected = RejectExpectation(due.job_id, due.attempt_id, inbox, result_id, "INVALID_SIGNATURE")
+        expected = _rejected(due.job_id, due.attempt_id, inbox, result_id, "INVALID_SIGNATURE")
         return port.reconcile_settlement(expected)
 
-    assert port.reconcile_settlement(FallbackExpectation(due.job_id, due.attempt_id)) == SettledOther(
+    assert port.reconcile_settlement(_fallback(due.job_id, due.attempt_id)) == SettledOther(
         GraphClass.FINALIZED
     )
     assert finalize(winner, result) == Settled(GraphClass.FINALIZED)
@@ -833,7 +915,7 @@ def test_a_definitive_rejection_is_settled_only_with_its_own_code(
     port = _port(manager)
 
     def reject(code: str) -> Any:
-        return port.reconcile_settlement(RejectExpectation(due.job_id, due.attempt_id, inbox, result, code))
+        return port.reconcile_settlement(_rejected(due.job_id, due.attempt_id, inbox, result, code))
 
     assert reject("UNKNOWN_KEY") == Settled(GraphClass.RUNNING)
     assert reject("INVALID_SIGNATURE") == SettlementUnknown(GraphClass.RUNNING)
@@ -844,13 +926,13 @@ def test_a_receipt_of_another_job_is_never_the_expected_row(owner: Engine, manag
     with owner.begin() as connection:
         inbox, result = _receipt(connection, other, received=_on_time(other))
 
-    answer = _port(manager).reconcile_settlement(FinalizeExpectation(due.job_id, due.attempt_id, inbox, result))
+    answer = _port(manager).reconcile_settlement(_finalized(due.job_id, due.attempt_id, inbox, result))
 
     assert answer == SettlementUnknown(GraphClass.RUNNING)
 
 
 def test_an_unknown_job_is_never_not_settled(owner: Engine, manager: sessionmaker[Session]) -> None:
-    answer = _port(manager).reconcile_settlement(FallbackExpectation(uuid.uuid4(), uuid.uuid4()))
+    answer = _port(manager).reconcile_settlement(_fallback(uuid.uuid4(), uuid.uuid4()))
 
     assert answer == SettlementUnknown(GraphClass.INVALID)
 
@@ -866,7 +948,7 @@ def test_reconcile_reads_one_snapshot_in_one_read_only_statement(
         if " jobs " in statement or "result_inbox" in statement:
             domain.append(statement)
 
-    expected = FallbackExpectation(due.job_id, due.attempt_id)
+    expected = _fallback(due.job_id, due.attempt_id)
     event.listen(manager.kw["bind"], "before_cursor_execute", watch)
     try:
         with owner.connect() as holder:
