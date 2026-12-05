@@ -161,6 +161,9 @@ def _business_graph(owner_engine: Engine, seeded: Seeded) -> tuple[Any, ...]:
             "SELECT j.status, l.status, l.allocated_gpu_count FROM jobs j JOIN gpu_listings l ON l.id = j.listing_id "
             "WHERE j.id = :job"
         ), {"job": seeded.job_id}).one()
+        allocation_state = connection.execute(text(
+            "SELECT state FROM allocations WHERE job_id = :job"
+        ), {"job": seeded.job_id}).scalar_one_or_none()
         counts = connection.execute(text(
             "SELECT (SELECT count(*) FROM execution_attempts WHERE job_id = :job), "
             "(SELECT count(*) FROM allocations WHERE job_id = :job), "
@@ -168,7 +171,7 @@ def _business_graph(owner_engine: Engine, seeded: Seeded) -> tuple[Any, ...]:
             "(SELECT count(*) FROM signed_results WHERE attempt_id = :attempt), "
             "(SELECT count(*) FROM job_reputation_contributions WHERE job_id = :job)"
         ), {"job": seeded.job_id, "attempt": seeded.attempt_id}).one()
-        return tuple(outbox) + tuple(job_listing) + tuple(counts)
+        return tuple(outbox) + tuple(job_listing) + (allocation_state,) + tuple(counts)
 
 
 def test_acknowledged_event_is_claimed_only_after_probe_and_finished_by_exact_cas(
@@ -404,9 +407,14 @@ def test_paused_listing_does_not_cancel_repair_of_running_attempt(
     with owner_engine.begin() as connection:
         connection.execute(text("UPDATE gpu_listings SET status = 'PAUSED' WHERE id = :id"),
                            {"id": seeded.listing_id})
+    before = _business_graph(owner_engine, seeded)
     claim = _provider(sessions, PROBE_AT).claim_repair_resend(seeded.job_id, report=_Reports())
     assert isinstance(claim, RepairClaimed)
     assert claim.attempt_id.hex == seeded.attempt_id.replace("-", "")
+    after = _business_graph(owner_engine, seeded)
+    # The repair lease is the only permissible delta: PAUSED must not reserve a
+    # second GPU or create another execution identity for the RUNNING Job.
+    assert after == before
 
 
 def test_outbox_lock_timeout_is_a_typed_noop_with_no_write(
