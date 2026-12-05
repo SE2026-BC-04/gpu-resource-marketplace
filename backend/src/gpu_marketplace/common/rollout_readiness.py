@@ -35,7 +35,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 
 # The pins change only through review, together with the migration that moves the head or the runtime grants.
-PHASE2_ROLLOUT_REVISION = "0011_worker_key_raw_unique"
+PHASE2_ROLLOUT_REVISION = "0012_key_provisioning_grants"
 GRANT_DELTA_REVISION = "0010_settlement_fence"  # the last revision that changes runtime privileges
 MATRIX_REVISION = "0007_phase2b_r2_grants"
 WIDENED_CHECK_REVISION = "0008_manager_revision_read"  # owns table_level_problems
@@ -48,7 +48,7 @@ _TRIGGER_TYPES = {"UPDATE": 19, "DELETE": 11}
 # AFTER ROW constraint triggers, DEFERRABLE INITIALLY DEFERRED: INSERT = 5, UPDATE = 17.
 _DEFERRED_TYPES = {"DEFERRED_INSERT": 5, "DEFERRED_UPDATE": 17}
 
-# The guards of revisions 0003, 0004, 0005, 0007, 0009 and 0010: (table, trigger, function, event).
+# The guards of revisions 0003, 0004, 0005, 0007, 0009, 0010 and 0012: (table, trigger, function, event).
 GUARDS = (
     ("jobs", "trg_jobs_guard_update", "fn_jobs_guard_update", "UPDATE"),
     ("jobs", "trg_jobs_guard_delete", "fn_jobs_guard_delete", "DELETE"),
@@ -73,6 +73,12 @@ GUARDS = (
         "DEFERRED_INSERT",
     ),
     ("execution_outbox", "trg_execution_outbox_repair_guard", "fn_execution_outbox_repair_guard", "UPDATE"),
+    (
+        "worker_public_keys",
+        "trg_worker_public_keys_guard_update",
+        "fn_worker_public_keys_guard_update",
+        "UPDATE",
+    ),
 )
 
 # SHA-256 of each function body (``pg_proc.prosrc``, UTF-8, no normalization) as the reviewed migration files define
@@ -87,6 +93,7 @@ GUARD_FINGERPRINTS = {
     "fn_settlement_effect_guard": "1021fa399f671abafb95eb5a1ca8ae54a4664b53f32f251f5fa9f2623b637625",
     "fn_settlement_closure_guard": "43e9fe417cc5b35666a587ebb8940302d9bdef7ebc82a59081cb80d66942e467",
     "fn_execution_outbox_repair_guard": "da0649546d2ff6cfde600bb4fd5b754f76051e16e80e3ed805eba972d047078e",
+    "fn_worker_public_keys_guard_update": "d5f3894370d7d00977ea18c71d03e05d64f4e1b9e65dfc3b9a4dc5d06bb89dde",
 }
 
 # Everything else about a guard function, as every migration that creates one does.

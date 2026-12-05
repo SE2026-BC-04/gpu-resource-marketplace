@@ -4,6 +4,7 @@ Setup/DDL use the vetted owner fixture. Adapter SQL uses the restricted role;
 one test additionally opens a real gpm_api_app TCP connection without SET ROLE.
 """
 
+import re
 import secrets
 from datetime import timedelta
 from decimal import Decimal
@@ -69,6 +70,14 @@ def jobs_guard_snapshot(connection):
 
 def clock(uow):
     return uow._execute(text("SELECT clock_timestamp()")).scalar_one()
+
+
+def without_provisioning(acls):
+    # 0012 grants the provisioning group CONNECT and schema USAGE; its downgrade, passed here, takes them back.
+    relations, database, schema = acls
+    group = re.compile(r",gpm_provision_rw=\w+/\w+")
+    assert group.search(database) and group.search(schema)
+    return relations, group.sub("", database), group.sub("", schema)
 
 
 def migrate(config, engine, target, revision, *, downgrade=False):
@@ -429,7 +438,7 @@ def test_migration_round_trip_preserves_rows_d1_acls_and_rejects_missing_d7(
                 ).scalar_one()
                 is None
             )
-            assert acl_snapshot(owner) == expected_acls
+            assert acl_snapshot(owner) == without_provisioning(expected_acls)
             assert jobs_guard_snapshot(owner) == unfenced_jobs_guard
             assert (
                 owner.execute(
