@@ -128,7 +128,7 @@ def test_two_or_more_active_rows_are_told_apart_from_one(
     assert len(taken.keys) == 2 and {row.key_id for row in taken.keys} <= rows
 
 
-def test_the_read_waits_for_no_writer_and_sees_only_committed_rows(
+def test_the_read_has_no_row_or_advisory_wait_and_sees_only_committed_rows(
     owner: Engine, manager: sessionmaker[Session]  # noqa: F811
 ) -> None:
     target = worker(owner)

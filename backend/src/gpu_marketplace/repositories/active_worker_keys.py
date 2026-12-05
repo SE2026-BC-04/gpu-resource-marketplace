@@ -1,8 +1,10 @@
 """Active Worker key read for the Manager's G1 gate (TV2 provider of TV3's ``ActiveWorkerKeyReadPortV1``).
 
 ``TV3_KEY_LIFECYCLE_PROVISIONING_CONTRACT.md`` KL-29 and KL-34, ``DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01``. One short
-``READ COMMITTED``, read-only unit of work on the native Manager login. It takes no advisory or row lock: the
-snapshot may be stale once returned, and the recheck of ``TX-ALLOCATE`` under the Worker lock stays authoritative.
+``READ COMMITTED``, read-only unit of work on the native Manager login. It takes no advisory or row lock, so it has no
+row or advisory wait: the snapshot may be stale once returned, and the recheck of ``TX-ALLOCATE`` under the Worker lock
+stays authoritative. The plain read still takes the table's ``ACCESS SHARE`` lock, so a holder of ``ACCESS EXCLUSIVE``
+(a migration, for example) makes it wait, at most ``lock_timeout_ms``.
 
 The database time is read first, so a proof expiry counted from it can only be earlier than one counted from the
 moment the rows were seen. The consumer types and obligations are in ``manager/signer_readiness.py``. Nothing mounts
