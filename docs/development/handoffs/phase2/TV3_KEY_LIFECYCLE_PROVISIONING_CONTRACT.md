@@ -55,12 +55,14 @@
 |---|---|---|---|---|
 | `TX-ALLOCATE` | shared | none | Listing, Job, inserts | read |
 | Register (first key, or K2) | exclusive | exclusive, the new key | none | insert |
-| Retire | exclusive | none | none (plain read for KL-17) | update `retired_at` |
+| Retire | exclusive, first | exclusive, the retiring key, second | none (plain read for KL-17) | update `retired_at` |
 | Rotate K1 to K2 | one Register transaction, later one Retire transaction (KL-16) | K2 only, at registration | as above | as above |
 | GA-6 rejection write | none | **try** shared, never waits | Listing, Job, attempt, Inbox | plain read |
 | `finalize_one` | none | none | Listing, Job, allocation, Inbox | foreign-key `KEY SHARE` on insert |
 
   A failed try-lock gives `KEY_BUSY` and no business write. Durable rejection stays on HOLD; this table does not lift it. Any identity repair done offline takes both exclusive locks.
+
+  The Retire row follows Database Design §11.1.2 (a registry writer takes the exclusive `key_id` lock) and the lifecycle code. It is **stricter than the ACCEPT-03 matrix**, where retirement takes no key lock, and **needs TV1 confirmation**. The total order of KL-14 is unchanged.
 
 ## 5. Rotation, quiesce and history
 
@@ -80,9 +82,9 @@
 
 ## 7. Committed signer resolver (Simulator, for TV5)
 
-- **KL-26** The resolver implements `ActiveSignerProvider.acquire_active(worker_id)` and returns `ActiveSignerBundle` from the provisioned secret bundle of KL-09 and KL-11. It MUST NOT connect to PostgreSQL or hold database credentials. "Committed, registered" is established by the publication rule KL-11 and proven to the Manager by G1.
-- **KL-27** The lease pins one immutable bundle until signing and verification finish. Quiesce refuses new leases and drains old ones; a new key is a new bundle with a new `key_id`, never a replacement of private material under an existing one.
-- **KL-28** Faults: definitively no bundle for the Worker gives `WorkerKeyBundleNotFound` (404). Unreadable, permission denied, malformed, identity or public-key mismatch, quiescing, more than one candidate bundle, or unknown gives `ActiveSignerUnavailable` (503). Faults carry no path, key or secret. There is no default, created-on-demand or fallback signer; test keys stay test-only.
+- **KL-26** The resolver implements `ActiveSignerProvider.acquire_active(worker_id)` and returns `ActiveSignerBundle` from the provisioned secret bundle of KL-09 and KL-11. It MUST NOT connect to PostgreSQL or hold database credentials. "Committed, registered" is established by the publication rule KL-11 and proven to the Manager by G1. `CommittedKeyBundleProvider` (`simulator/src/gpu_marketplace_simulator/committed_signer.py`) is the **reference provider handed over by TV3**; TV5 owns its integration (KL-D03). It takes records from its caller: it reads no file, defines no secret format, generates no key and is not wired.
+- **KL-27** The lease pins one immutable bundle until signing and verification finish. Quiesce refuses new leases and drains old ones; a new key is a new bundle with a new `key_id`, never a replacement of private material under an existing one. The reference provider does this in process memory only; behavior across a restart and the integration of quiesce are TV5's.
+- **KL-28** Faults: definitively no bundle for the Worker gives `WorkerKeyBundleNotFound` (404). Unreadable, permission denied, malformed, identity or public-key mismatch, quiescing, more than one candidate bundle, or unknown gives `ActiveSignerUnavailable` (503). Faults carry no path, key or secret. There is no default, created-on-demand or fallback signer; test keys stay test-only. The reference provider requires the caller to supply the admission check; reading the secret source and its faults belong to TV5's integration.
 
 ## 8. Manager-side G1
 
