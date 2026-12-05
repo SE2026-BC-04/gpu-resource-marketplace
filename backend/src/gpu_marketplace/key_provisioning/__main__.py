@@ -1,4 +1,4 @@
-"""Operator CLI: ``python -m gpu_marketplace.key_provisioning register|rotate|retire``.
+"""Operator CLI: ``python -m gpu_marketplace.key_provisioning register|rotate|retire|set-hold``.
 
 ``DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01`` KL-D03. Takes public material only. The database URL
 comes from ``--database-url`` or ``GPU_MARKETPLACE_PROVISIONING_DATABASE_URL`` (prefer the
@@ -12,6 +12,9 @@ exactly that role. Publish a signer bundle only after exit code 0.
 Exit codes: 0 done, 1 refused with nothing committed by this call (or unexpected failure),
 2 invalid invocation, 3 COMMIT outcome unknown (do not publish; do not mint a new key;
 run the same command again with the same ``key_id``).
+
+``set-hold`` only sets the incident hold (see ``security_hold``); nothing clears it. After exit
+code 3 read the Worker before repeating it.
 
 An unexpected failure (``ERROR``) proves nothing about the database: check before retrying.
 """
@@ -32,6 +35,7 @@ from uuid import UUID
 from sqlalchemy import create_engine
 from sqlalchemy.pool import NullPool
 
+from gpu_marketplace.key_provisioning.security_hold import WorkerSecurityHoldV1
 from gpu_marketplace.key_provisioning.service import (
     KeyLifecycleError,
     KeyMaterialV1,
@@ -71,6 +75,7 @@ def _parser() -> _Parser:
         ("register", "register the first key of a Worker with no active key"),
         ("rotate", "register K2 while exactly --old-key-id is active"),
         ("retire", "set retired_at; with --keep-key-id, finish a rotation"),
+        ("set-hold", "set the incident hold of a Worker; it cannot be cleared here"),
     ):
         command = commands.add_parser(name, help=summary, description=summary, allow_abbrev=False)
         command.add_argument("--database-url", help=f"or set {DATABASE_URL_VARIABLE}")
@@ -79,6 +84,10 @@ def _parser() -> _Parser:
         )
         command.add_argument("--lock-timeout-ms", type=_positive, required=True)
         command.add_argument("--statement-timeout-ms", type=_positive, required=True)
+        if name == "set-hold":
+            command.add_argument("--worker-id", type=UUID, required=True)
+            command.add_argument("--expected-version", type=int, choices=range(2**31), metavar="N", required=True)
+            continue
         if name == "retire":
             command.add_argument("--worker-id", type=UUID, required=True)
             command.add_argument("--key-id", type=UUID, required=True)
@@ -145,7 +154,7 @@ def _fail(code: int, label: str, reason: str) -> int:
 
 def _run(args: argparse.Namespace, env: Mapping[str, str]) -> int:
     try:
-        material = None if args.command == "retire" else _material(args)
+        material = _material(args) if args.command in ("register", "rotate") else None
     except _InvalidInput:
         return _fail(2, "ERROR", "INVALID_INPUT")
     url = args.database_url or env.get(DATABASE_URL_VARIABLE)
@@ -158,6 +167,21 @@ def _run(args: argparse.Namespace, env: Mapping[str, str]) -> int:
         return _fail(2, "ERROR", "EXPECTED_ROLE_REQUIRED")
     if material is not None:
         admit(material)  # an inadmissible key never opens a connection
+    if args.command == "set-hold":
+        held = WorkerSecurityHoldV1(
+            open_database(url),
+            expected_db_role=expected_role,
+            lock_timeout_ms=args.lock_timeout_ms,
+            statement_timeout_ms=args.statement_timeout_ms,
+        ).set_hold(args.worker_id, expected_version=args.expected_version)
+        print(json.dumps({
+            "outcome": held.outcome,
+            "worker_id": str(held.worker_id),
+            "security_hold_version": held.version,
+            "security_hold_at": held.held_at.isoformat(),
+            "reconciled": held.reconciled,
+        }))
+        return 0
     service = WorkerKeyLifecycleV1(
         open_database(url),
         expected_db_role=expected_role,
