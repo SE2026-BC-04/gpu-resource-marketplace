@@ -1,0 +1,133 @@
+# Worker signing key lifecycle and provisioning contract (TV3)
+
+- **Decision:** `DEC-P2C-D03-S10-01` (TV3 leads this contract; TV2 builds role, grants, guard and native denial tests from it). Change class L2.
+- **Base:** `main` at `3705c44b9a2ea6acc36a96e25d21c9701fe99ca3`.
+- **Status:** contract for test-first work. Nothing here is implemented or accepted by this document; every test named below is `NOT_RUN` for acceptance unless its own record says otherwise. Production and activation stay on HOLD.
+- **No** migration, role, grant, trigger, credential, wire change, new table or numeric production value is made or chosen here.
+
+**Authority:** D01-D05 ([#143 comment 7372707971](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/143#issuecomment-7372707971)); `DEC-P2B-GA6-SEAM-ACCEPT-03` ([#140 comment 7368891546](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/140#issuecomment-7368891546)); `DEC-P2C-GA6-ISSUANCE-CLOSEOUT-04` ([#141 comment 7371079960](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/141#issuecomment-7371079960)); `DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01` ([#167 comment 7429273789](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789)); `DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-02` ([#167 comment 7429321476](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429321476)); `DEC-P2C-SECURITY-CLOSEOUT-03` ([#159 comment 7430402200](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7430402200)); [#159](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159); API Contract §13.1.1; Database Design §11.1 (D-18) and §11.1.2; Phase 2C §2.4, §6.6.5, §7; the provider port of #157; TV2's GA-6 note on #140 (lock matrix, `N-01..N-15`). Where this text and an accepted source differ, the accepted source wins and the difference goes to TV1.
+
+"Writer" means any code or person that changes `worker_public_keys`. MUST, MUST NOT and MAY are normative. Clause numbers are stable identifiers, not positions.
+
+## 1. Provisioning identity
+
+- **KL-01** Registry facts MUST be written only by one dedicated provisioning identity, distinct from the Manager, API and Simulator identities. It is not reachable from a user route or the browser.
+- **KL-02** In the MVP its privileges on the registry are limited to: the `SELECT` it needs; `INSERT` of a new key; a guarded `UPDATE` of `retired_at` only. It MUST NOT hold `DELETE`, `TRUNCATE`, `UPDATE` on `key_id`, `worker_id`, `public_key_raw` or `registered_at`, schema ownership or superuser rights. Any further read it needs (Worker existence; `worker_id` and `status` of Jobs for KL-17) is column-limited (KL-D02).
+- **KL-03** No provisioning or runtime identity deletes or truncates registry rows. Registration, rotation, repair and incident handling never delete a key.
+- **KL-04** `gpm_api_rw`, `gpm_api_app`, `gpm_manager_rw`, `gpm_manager_app` and `PUBLIC` MUST be refused every registry write natively with SQLSTATE `42501`. No `SECURITY DEFINER` path may give them one.
+- **KL-05** Role name, login, credential, secret delivery and real grants are not chosen here. TV2 and TV1 own them, and real ones need a separate deployment authorization. Owner or superuser work is an explicit offline maintenance procedure with no runtime path; it bypasses this contract and MUST take the locks of section 4. It does not include key deletion (KL-21).
+- **KL-35** The writer is a dedicated provisioning CLI run by an operator authorized by TV1. It is not a public API, a microservice or a UI, and it MUST NOT use API, Manager or superuser credentials. The expected provisioning role is a required input with no default. On the very connection of each writer transaction, before any lock or write, `current_user` and `session_user` MUST both equal it, and it MUST NOT be, or be able to act as, a superuser, a runtime group or the owner of the key table; otherwise the writer refuses. The real role name is decided by TV2 and TV3. Owner-only or temporary-role tests do not replace `N-13` / `N-14`. Neither it nor its logs expose private keys. Real operator credentials and deployment stay on HOLD (KL-D03).
+
+## 2. Key facts and admission
+
+- **KL-06** `key_id`, `worker_id`, `public_key_raw` and `registered_at` are immutable after insert. `retired_at` changes once, from `NULL` to database time, and is never cleared or rewritten. A wrong row is repaired by retiring it and registering a new key under a new `key_id`.
+- **KL-07** Admission MUST refuse, before any write, unless all hold: `key_id` and `worker_id` are UUIDv4; the Worker exists; the public key is exactly 32 bytes; its encoding is canonical (`y < p`); it is not one of the small-order encodings; and the registration self-check passes. For the self-check the provisioning step signs this fixed, domain-separated message with the private key, and backend code verifies the signature against the submitted public key with the existing Ed25519 primitive:
+
+  ```text
+  UTF-8 "GPU-MARKETPLACE:KEY-REGISTRATION:V1\n" + worker_id + "\n" + key_id   (canonical lowercase UUID text)
+  ```
+
+  No full curve or subgroup validation is claimed. The only claim is that a key which does not pass admission cannot be registered through the provisioning path (SF4-ADMISSION-01). There is no runtime bypass, and a fresh G1 proof is still required before allocation (KL-10). No curve arithmetic is written and no dependency is added (`DEC-P2C-GA6-ISSUANCE-CLOSEOUT-04`). The verifier and its three existing regression tests are unchanged: it keeps its KNOWN LIMITATION, an ordinary signature mismatch is not reclassified as a key fault, and present-key durable rejection stays on HOLD. A refusal writes nothing and echoes no key or signature bytes.
+- **KL-08** `register` needs zero active keys. With exactly one active key it is refused: the second key goes only through `rotate`, which names the expected K1 (KL-16). Both are checked under the locks of KL-13, and a third active key is refused. Repeating a committed `key_id` with the same facts stays idempotent (KL-11).
+- **KL-09** The private key never enters the database, the repository, logs, test evidence or the Manager. The controlled provisioning step creates the pair and delivers the bundle `{worker_id, key_id, private key}` to the Simulator's untracked secret storage (Phase 2C §6.6.5 item 1). Real custody is not authorized here.
+- **KL-10** A key MUST NOT be used for allocation until the Manager has verified a G1 proof of possession (API Contract §13.1.1) for exactly that `(worker_id, key_id, public_key_raw)`. Passing admission (including the registration self-check), or the Simulator's startup self-check, is not proof of possession by the registered key.
+- **KL-11** The bundle is published to the Simulator only after the registration `COMMIT` is positively known. An unknown `COMMIT` is reconciled by reading the same `key_id` and comparing the exact immutable facts (`worker_id`, `public_key_raw`); the writer does not blindly retry, mint a second key or publish early. A mismatch or an undeterminable result publishes nothing.
+- **KL-36** The same `public_key_raw` MUST NOT be registered under a different `key_id` anywhere in the registry: any Worker, retired keys included. Rotation creates a new key pair. The database enforces this with the global `UNIQUE` constraint `uq_worker_public_keys_raw` (TV2); an application precheck alone is not enough. The migration preflight fails closed on existing duplicates and never repairs or deletes rows or evidence; it keeps a single Alembic head, numbered after Gate B 0010. A duplicate refusal is typed, redacted and leaves no partial write. Reconciling the same `key_id` with the exact committed facts is not reuse (KL-D04, KL-D04-UNIQUE-01). Not implemented yet.
+
+## 3. Transaction rules
+
+- **KL-12** Each writer step is one short `READ COMMITTED` transaction: take the advisory locks first, then read, recheck and write in later statements. No network call, signing or user input happens inside it. A failed recheck writes nothing. No timeout value is chosen here.
+
+## 4. Serialization
+
+- **KL-13** Lock namespaces:
+
+  ```text
+  Worker (D-18, one bigint):  hashtextextended('gpm:worker-key:' || worker_id, 0)
+  Key id (two int4, ACCEPT-03): hashtext('gpm:worker-key-id'), hashtext(key_id)
+  ```
+
+  `TX-ALLOCATE` takes the Worker lock shared; writers take it exclusive (`pg_advisory_xact_lock`). `key_id` is the canonical lowercase UUID text.
+- **KL-14** Total order: `Worker advisory -> key_id advisory -> Listing -> Job -> attempt -> allocation -> Inbox -> contribution -> aggregate`. A transaction takes at most one key-identity lock. It never takes a Worker lock after a key lock, or a key lock after a domain row lock.
+- **KL-15** Lock matrix:
+
+| Path | Worker advisory | Key advisory | Domain rows | Registry row |
+|---|---|---|---|---|
+| `TX-ALLOCATE` | shared | none | Listing, Job, inserts | read |
+| Register (first key, or K2) | exclusive | exclusive, the new key | none | insert |
+| Retire | exclusive, first | exclusive, the retiring key, second | none (plain read for KL-17) | update `retired_at` |
+| Rotate K1 to K2 | one Register transaction, later one Retire transaction (KL-16) | K2 only, at registration | as above | as above |
+| GA-6 rejection write | none | **try** shared, never waits | Listing, Job, attempt, Inbox | plain read |
+| `finalize_one` | none | none | Listing, Job, allocation, Inbox | foreign-key `KEY SHARE` on insert |
+
+  A failed try-lock gives `KEY_BUSY` and no business write. Durable rejection stays on HOLD; this table does not lift it. Any identity repair done offline takes both exclusive locks.
+
+  Retire lock order, **APPROVED by TV1** (`DEC-P2C-SECURITY-CLOSEOUT-03`, [#159 comment 7430402200](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7430402200)): Worker advisory `EXCLUSIVE`, then `key_id` advisory `EXCLUSIVE`, then recheck the active keys and `RUNNING` Jobs, then set `retired_at`. It follows Database Design §11.1.2 and the lifecycle code and replaces the ACCEPT-03 matrix row, where retirement takes no key lock; TV2 aligns that matrix and the native concurrency evidence. The total order of KL-14 is unchanged.
+
+## 5. Rotation, quiesce and history
+
+- **KL-16** Planned rotation is: (1) register K2 with `rotate`, naming the expected K1, under KL-07 and KL-08; the committed second active row is the durable fence, so `TX-ALLOCATE` answers `Blocked(SIGNER_NOT_READY)`; (2) drain until no attempt of the Worker is non-terminal, K1 signing and verification continuing; (3) quiesce the Simulator signer (refuse new leases, drain issued ones), install K2, pass the startup self-check; (4) retire K1 per KL-17; (5) obtain a fresh G1 proof for K2 before allocating.
+- **KL-17** The retire transaction MUST recheck under the Worker lock that the active rows are exactly the expected `{K1, K2}`, that the trusted step 3 self-check result was supplied, and that the Worker has no `RUNNING` Job. Otherwise it writes nothing. Normal retirement never retires a key while its Worker has a `RUNNING` Job; an emergency exception needs its own TV1 decision.
+- **KL-18** Abort: if step 3 fails, restore the K1 bundle, then retire K2 under the same lock after rechecking the pair and that no Job is `RUNNING`. K2 is not deleted and its `key_id` is not reused. Any other state with two active rows stays blocked and raises an alert.
+- **KL-19** Retired keys remain usable for historical verification. Retirement never makes a stored candidate `UNKNOWN_KEY` or invalid. The number of active keys is not a verification input.
+- **KL-20** Retired keys are kept for historical verification, including a key named only by a `PENDING` `result_inbox` row. The 23-day retention of execution evidence is not key retention. The Inbox stores no `key_id` column and a foreign key protects only `signed_results`, so the protection is the missing `DELETE` privilege (KL-02), not a reference check.
+- **KL-21** The MVP has no key deletion, neither at runtime nor as an offline procedure. Introducing one needs a separate TV1 decision (KL-D02).
+
+## 6. Compromise incident (D04)
+
+- **KL-22** On suspected compromise: block new allocation for the affected Worker; stop planned rotation; keep every key row and all evidence; use the D-18 two-key quiesce for the replacement.
+- **KL-23** Record the incident window and the affected in-flight and retained results. A valid signature inside the suspect window is not by itself proof of trust. Ambiguous evidence stays `PENDING` or held. The incident MUST NOT by itself reject, settle, release a GPU, change or delete evidence, or assign `WORKER_FAULT` or a reputation effect.
+- **KL-24** Resume only after verified remediation, a fresh G1 proof of the replacement key and explicit TV1 incident authorization.
+- **KL-25** Incident hold: KL-D01 **option C**, a durable fence at Worker level on the existing Worker table. **Design pending TV1 schema decision, no schema change yet.** `security_hold`, `security_hold_at` and `security_hold_version` are candidate fields only. The fence has to survive restart, block new allocation, hold suspect on-time `PENDING` evidence, and stop finalization, deadline fallback, GA-6 rejection and repair from causing business effects within its scope; Job, attempt, allocation, Inbox, key history and reputation are preserved. It does not undo effects already committed; those are kept as evidence and escalated. Incident scope and history are established from existing evidence, and one boolean is not assumed to be enough; if the minimum schema cannot preserve them, report to TV1. TV2 and TV3 submit the exact schema, transaction and lock delta (hold checked inside the transaction, no Worker row lock after domain row locks) before any change. Clearing needs verified remediation, a fresh G1 proof, explicit TV1 authorization and a CAS on the exact version; lift is not authorized. Until the fence exists, incident hold is not working, nobody may claim that evidence is held, activation stays on HOLD and the case is escalated to TV1.
+
+## 7. Committed signer resolver (Simulator, for TV5)
+
+- **KL-26** The resolver implements `ActiveSignerProvider.acquire_active(worker_id)` and returns `ActiveSignerBundle` from the provisioned secret bundle of KL-09 and KL-11. It MUST NOT connect to PostgreSQL or hold database credentials. "Committed, registered" is established by the publication rule KL-11 and proven to the Manager by G1. `CommittedKeyBundleProvider` (`simulator/src/gpu_marketplace_simulator/committed_signer.py`) is the **reference provider handed over by TV3**; TV5 owns its integration (KL-D03). It takes records from its caller: it reads no file, defines no secret format, generates no key and is not wired.
+- **KL-27** The lease pins one immutable bundle until signing and verification finish. Quiesce refuses new leases and drains old ones; a new key is a new bundle with a new `key_id`, never a replacement of private material under an existing one. The reference provider does this in process memory only; behavior across a restart and the integration of quiesce are TV5's.
+- **KL-28** Faults: definitively no bundle for the Worker gives `WorkerKeyBundleNotFound` (404). Unreadable, permission denied, malformed, identity or public-key mismatch, quiescing, more than one candidate bundle, or unknown gives `ActiveSignerUnavailable` (503). Faults carry no path, key or secret. There is no default, created-on-demand or fallback signer; test keys stay test-only. The reference provider requires the caller to supply the admission check; reading the secret source and its faults belong to TV5's integration.
+
+## 8. Manager-side G1
+
+- **KL-29** TV2 provides a short read-only port returning the Worker's active rows (`worker_id`, `key_id`, `public_key_raw`) and the PostgreSQL time read with that snapshot, as plain immutable values, enough to detect more than one. The port takes the operation-bound cleanup report sink of #123 (passed only when there is one). The snapshot is one database operation, run in a Manager composition through `ManagerResourceAdmission.submit_db`; HTTP and verification follow only after that operation succeeded with no unresolved ownership, holding no database worker, Session or capacity. An unsettled ownership or cleanup is a typed fault, not an ordinary "no proof". That composition is TV1's and is not wired. Zero, two or more rows, or a read fault give no proof.
+- **KL-30** Each attempt uses a fresh 32-byte CSPRNG nonce, once. It is never resent, retried or cached, whatever the outcome.
+- **KL-31** Verification is a pure TV3 function: strict response with exactly `worker_id`, `key_id`, `signature`; both identities equal the snapshot; the public key passes the unsafe-encoding check; Ed25519 verifies over the §13.1.1 message with the raw nonce. The shared vector `tests/fixtures/g1_signer_proof_v1.json` stays the cross-runtime check.
+- **KL-32** Only a verified, fresh response yields `SignerReadiness(worker_id, key_id, public_key_fingerprint, proof_expires_at)`, in Manager memory only. Any `401`, `404`, `422`, `503`, timeout, transport fault, late reply or mismatch yields none: no allocation transaction, no business mutation, no penalty.
+- **KL-33** The cached value is dropped on expiry, Manager restart, any key lifecycle change, a stale under-lock check or a failed proof. `TX-ALLOCATE` rechecks the exact key, fingerprint and expiry against database time under the lock; time equal to `proof_expires_at` is expired. The residual risk of a Simulator restart inside the TTL remains as documented.
+- **KL-34** `proof_expires_at` = trusted PostgreSQL time read with the same active-key snapshot, before the HTTP request, plus the approved TTL (KL-D05). Elapsed time and timeouts use a monotonic clock; the response time never extends the TTL. The Manager also takes a monotonic mark before the snapshot read and refuses to send, or to grant readiness, once the time since that mark reaches the TTL (equal is expired); this check only refuses and never changes `proof_expires_at`. A late reply, mismatch or fault yields no readiness. TTL, timeouts, concurrency and budgets are `PENDING_PARAMS`; tests use explicit test profiles and no default is allowed. TV1 owns wiring, HTTP client, token and scheduling.
+
+## 9. Responsibilities
+
+| Owner | Delivers |
+|---|---|
+| TV1 | Deployment authorization, identities, Manager G1 wiring (#111), incident authorization and the schema decision of KL-25 |
+| TV2 | SQL, UoW, role, grants, guards, `uq_worker_public_keys_raw`, writer persistence under section 4, active-key snapshot port, native denial and concurrency evidence |
+| TV3 | This contract, provisioning CLI, lifecycle service rules, key admission and writer error mapping, pure G1 verification and `SignerReadiness` issuance |
+| TV5 | Committed secret-bundle consumption, quiesce, resolver integration, self-check, restart behavior |
+| TV4 | Rotation and allocation acceptance with the real provider, locked allocation checks, rotation and incident race cases (`TV4_P2D_14_SIGNER_ROTATION_CASES.md`) |
+
+## 10. Test mapping
+
+| Clauses | Tests |
+|---|---|
+| KL-01..05, KL-35 | `N-06`, `N-07` (premises today); native denial under each runtime login; allowed and refused columns, `DELETE` and `TRUNCATE` refused under the real provisioning login (new, TV2); CLI redaction (new) |
+| KL-06..11, KL-36 | Test-first admission negatives with no write: length, off-curve, non-canonical, small order, wrong key, wrong Worker, `key_id` or domain, malformed signature; immutability refusals; unknown `COMMIT`; concurrent inserts of one raw key (at most one commits), fresh and lagging upgrade, downgrade safety (new) |
+| KL-12..15 | `N-02..N-05`, `N-08` (premises); `N-10`; **`N-13`** provisioning writer under its own login, both orders against a real rejection; **`N-14`** killed lock holder, saturation, Gate B `T1`/`T2` composition; `P2B-DRT-24..29` |
+| KL-16..19 | `P2C-KEY-05`, `-06`, `-10`, `-11`; TV4-P2D-14 cases |
+| KL-20..21 | Retired key still verifies, including a `PENDING`-only reference; no deletion path (new) |
+| KL-22..25 | `P2C-KEY-09`; both commit orders of hold against allocation, finalization and fallback, restart, stale version, unknown `COMMIT`, ingress and repair races: BLOCKED until TV1 approves the schema and lock delta |
+| KL-26..28 | `P2C-SIGN-01`, `-02`; #157 provider and #160 issuance cases against the real resolver |
+| KL-29..34 | `P2C-SIGN-03..10`; `P2B-DRT-29` fingerprint vector |
+
+## 11. PENDING_PARAMS
+
+Proof TTL; nonce lifetime; proof HTTP connect and total timeout; proof retry spacing; proof concurrency and rate per Worker; signer executor and request body limits; signer quiesce drain budget; rotation drain alert age; writer `lock_timeout` and `statement_timeout`; incident alert and escalation times. Tests inject explicit values; none is a production default.
+
+## 12. Questions for TV1 (all answered)
+
+1. **Incident hold (KL-25):** answered, [CLOSEOUT-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789) KL-D01 and [CLOSEOUT-02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429321476) KL-D01-FENCE-01: option C; exact schema and lock delta still to be approved. Normal retirement is refused while a Job is `RUNNING` (KL-17).
+2. **Deletion (KL-03, KL-21):** answered, [CLOSEOUT-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789) KL-D02: no `DELETE` and no offline deletion.
+3. **Writer execution (KL-35):** answered, [CLOSEOUT-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789) KL-D03: provisioning CLI, owners as in section 9.
+4. **Reused key material (KL-36):** answered, [CLOSEOUT-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789) KL-D04 and [CLOSEOUT-02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429321476) KL-D04-UNIQUE-01: refused by a global `UNIQUE` constraint.
+5. **Expiry time domain (KL-34):** answered, [CLOSEOUT-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789) KL-D05: accepted.
+
+Decided by `DEC-P2C-GA6-ISSUANCE-CLOSEOUT-04`, so not a question: pending-row liveness, including a poison `PENDING` row (SF-7), stays fail-closed and is alerted and escalated to TV1 with exact evidence. There is no timeout-based rejection, fallback or release, and no new recovery subsystem.
