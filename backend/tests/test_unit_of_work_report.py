@@ -16,9 +16,11 @@ from gpu_marketplace.repositories.unit_of_work import (
     Abandoned,
     Cleanup,
     Committed,
+    CommitRolledBack,
     CommitUnknown,
     DependencyUnavailable,
     TransactionOwnershipLost,
+    attested_connection,
 )
 from test_unit_of_work import (
     _body,
@@ -220,7 +222,7 @@ def test_a_proxy_that_forgot_its_record_without_a_finished_checkin_is_unresolved
 def test_a_checkout_without_a_pool_record_cannot_be_attested() -> None:
     reports: list[UowCleanupReport] = []
 
-    assert _run(_FakeSession(), "write", reports) == Committed("outcome")
+    assert _run(_FakeSession(), "write", reports) == Committed("outcome", Cleanup.UNRESOLVED)
     assert [report.disposition for report in reports] == [CleanupDisposition.UNRESOLVED]
 
 
@@ -413,7 +415,7 @@ class _OddRecordSession(_PooledSession):
 def test_unknown_pool_internals_are_unresolved_and_leave_the_outcome_alone(shape: type) -> None:
     reports: list[UowCleanupReport] = []
 
-    assert _run(_OddRecordSession(shape), "write", reports) == Committed("outcome")
+    assert _run(_OddRecordSession(shape), "write", reports) == Committed("outcome", Cleanup.UNRESOLVED)
     assert [report.disposition for report in reports] == [CleanupDisposition.UNRESOLVED]
 
 
@@ -429,9 +431,180 @@ def _hostile_session() -> _FakeSession:
     return session
 
 
-def test_pool_internals_that_raise_never_change_a_call_managed_or_not() -> None:
+def test_pool_internals_that_raise_never_change_an_outcome_only_a_managed_cleanup_value() -> None:
     reports: list[UowCleanupReport] = []
 
     assert _unit(_hostile_session()).write(_body) == Committed("outcome")
-    assert _run(_hostile_session(), "write", reports) == Committed("outcome")
+    assert _run(_hostile_session(), "write", reports) == Committed("outcome", Cleanup.UNRESOLVED)
+    assert [report.disposition for report in reports] == [CleanupDisposition.UNRESOLVED]
+
+
+# -- the cleanup value never outruns the report (DEC-P2C-FENCE-G1-CLOSEOUT-08 D01) -----
+
+
+def _failing_checkin(**kwargs: Any) -> _PooledSession:
+    session = _PooledSession(**kwargs)
+    session.held.connection._connection_record.fault = _db_error("08006")  # type: ignore[attr-defined]
+    return session
+
+
+@pytest.mark.parametrize(
+    ("path", "errors", "kind"),
+    [
+        ("read", {}, DependencyUnavailable),
+        ("abandon", {}, DependencyUnavailable),
+        ("write", {"body": _db_error("23505")}, DependencyUnavailable),
+        ("write", {"body": KeyError("caller bug")}, KeyError),
+        ("write", {"body": KeyboardInterrupt()}, KeyboardInterrupt),
+        # A discard that then closes everything: only the check-in itself is missing.
+        ("write", {"body": _db_error("23505"), "rollback": _db_error("08006")}, DependencyUnavailable),
+        ("write", {"body": KeyError("caller bug"), "rollback": _db_error("08006")}, KeyError),
+        ("read", {"rollback": _db_error("08006")}, DependencyUnavailable),
+    ],
+    ids=["read", "abandon", "statement", "bug", "interrupt", "discarded-statement", "discarded-bug", "discarded-read"],
+)
+def test_an_exception_beside_an_unfinished_check_in_carries_unresolved(
+    path: str, errors: dict[str, BaseException], kind: type[BaseException]
+) -> None:
+    reports: list[UowCleanupReport] = []
+
+    with pytest.raises(kind) as caught:
+        _run(_failing_checkin(errors=errors), path, reports)
+
+    assert caught.value.uow_cleanup is Cleanup.UNRESOLVED  # type: ignore[attr-defined]
+    assert [report.disposition for report in reports] == [CleanupDisposition.UNRESOLVED]
+    if "body" in errors and kind is not DependencyUnavailable:
+        assert caught.value is errors["body"]
+
+
+@pytest.mark.parametrize(
+    ("commit_error", "expected"),
+    [
+        (None, CommitUnknown("08006", "outcome", Cleanup.UNRESOLVED)),
+        (_commit_error("40003"), CommitUnknown("40003", "outcome", Cleanup.UNRESOLVED)),
+        (_commit_error("40001"), CommitRolledBack("40001", "outcome", Cleanup.UNRESOLVED)),
+    ],
+    ids=["check-in-during-commit", "unknown", "rolled-back"],
+)
+def test_a_result_beside_an_unfinished_check_in_keeps_its_kind_and_says_unresolved(
+    commit_error: Exception | None, expected: Any
+) -> None:
+    session = _failing_checkin(errors={} if commit_error is None else {"commit": commit_error})
+    reports: list[UowCleanupReport] = []
+
+    result = _run(session, "write", reports)
+
+    if commit_error is None:
+        assert type(result) is CommitUnknown and result.cleanup is Cleanup.UNRESOLVED
+    else:
+        assert result == expected
+    assert session.calls.count("commit") == 1
+    assert [report.disposition for report in reports] == [CleanupDisposition.UNRESOLVED]
+
+
+def test_a_commit_interrupt_beside_an_unfinished_check_in_carries_unresolved_on_both() -> None:
+    boom = KeyboardInterrupt()
+    session = _failing_checkin(errors={"commit": boom})
+    reports: list[UowCleanupReport] = []
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        _run(session, "write", reports)
+
+    assert caught.value is boom
+    assert caught.value.uow_cleanup is Cleanup.UNRESOLVED  # type: ignore[attr-defined]
+    assert caught.value.uow_commit == CommitUnknown(None, "outcome", Cleanup.UNRESOLVED)  # type: ignore[attr-defined]
+    assert len(reports) == 1
+
+
+@pytest.mark.parametrize("problem", ["foreign", "factory-raises", "factory-interrupted", "checkout-failed"])
+def test_an_acquisition_that_cannot_be_attested_never_reads_clean(problem: str) -> None:
+    session = _PooledSession(errors={"connection": _db_error("08006")} if problem == "checkout-failed" else {})
+    session.active = problem == "foreign"
+    boom: BaseException = KeyboardInterrupt() if problem == "factory-interrupted" else RuntimeError("factory")
+
+    def failing() -> Any:
+        raise boom
+
+    unit = _unit(session)
+    if problem.startswith("factory"):
+        unit._sessions = failing
+
+    with pytest.raises(type(boom) if problem.startswith("factory") else DependencyUnavailable) as caught:
+        unit.write(_body, report=[].append)
+
+    assert caught.value.uow_cleanup is Cleanup.UNRESOLVED  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("errors", "expected", "report"),
+    [
+        ({"body": _db_error("23505")}, Cleanup.CLEAN, CLEAN),
+        ({"body": _db_error("23505"), "rollback": _db_error("08006")}, Cleanup.INVALIDATED, INVALIDATED),
+    ],
+    ids=["clean", "invalidated"],
+)
+@pytest.mark.parametrize("sink_fails", [False, True], ids=["published", "publication-failed"])
+def test_a_proven_check_in_keeps_its_cleanup_value(
+    errors: dict[str, BaseException], expected: Cleanup, report: UowCleanupReport, sink_fails: bool
+) -> None:
+    calls: list[UowCleanupReport] = []
+    sink = _sink(RuntimeError("sink"), calls) if sink_fails else calls.append
+
+    with pytest.raises(DependencyUnavailable) as caught:
+        _unit(_PooledSession(errors=errors)).write(_body, report=sink)
+
+    assert caught.value.uow_cleanup is expected
+    assert calls == [report]
+
+
+def test_a_failed_publication_does_not_restore_an_optimistic_value() -> None:
+    calls: list[UowCleanupReport] = []
+
+    result = _unit(_failing_checkin()).write(_body, report=_sink(RuntimeError("sink"), calls))
+
+    assert type(result) is CommitUnknown and result.cleanup is Cleanup.UNRESOLVED
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("path", ["result", "error"])
+def test_an_interrupt_during_publication_carries_unresolved_everywhere(path: str) -> None:
+    primary = KeyError("caller bug")
+    session = _failing_checkin(errors={"body": primary} if path == "error" else {})
+    calls: list[UowCleanupReport] = []
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        _unit(session).write(_body, report=_sink(KeyboardInterrupt(), calls))
+
+    assert caught.value.uow_cleanup is Cleanup.UNRESOLVED  # type: ignore[attr-defined]
+    if path == "error":
+        assert caught.value.uow_primary is primary  # type: ignore[attr-defined]
+        assert primary.uow_cleanup is Cleanup.UNRESOLVED  # type: ignore[attr-defined]
+    else:
+        assert caught.value.uow_commit.cleanup is Cleanup.UNRESOLVED  # type: ignore[attr-defined]
+    assert len(calls) == 1
+
+
+def test_without_a_sink_a_failed_check_in_is_not_observed() -> None:
+    """Unchanged and documented: only a managed call has an attestation to agree with."""
+    result = _unit(_failing_checkin()).write(_body)
+
+    assert type(result) is CommitUnknown and result.cleanup is Cleanup.CLEAN
+
+
+@pytest.mark.parametrize("work_fails", [False, True], ids=["discard", "work-raises"])
+def test_an_attested_connection_beside_an_unfinished_check_in_carries_unresolved(work_fails: bool) -> None:
+    session = _failing_checkin()
+    connection = session.held
+    connection.rollback, connection.close = session.rollback, session.close  # type: ignore[attr-defined]
+    primary = KeyError("caller bug")
+    reports: list[UowCleanupReport] = []
+
+    def work(_connection: Any, _prepared: None) -> None:
+        if work_fails:
+            raise primary
+
+    with pytest.raises(KeyError if work_fails else DependencyUnavailable) as caught:
+        attested_connection(lambda: None, lambda: connection, work, report=reports.append)  # type: ignore[arg-type, return-value]
+
+    assert caught.value.uow_cleanup is Cleanup.UNRESOLVED  # type: ignore[attr-defined]
     assert [report.disposition for report in reports] == [CleanupDisposition.UNRESOLVED]
