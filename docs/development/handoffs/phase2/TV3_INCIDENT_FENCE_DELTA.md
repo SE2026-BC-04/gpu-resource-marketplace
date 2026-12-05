@@ -1,8 +1,8 @@
-# Durable Worker-level incident fence, v3 (KL-D01 option C, set-hold only)
+# Durable Worker-level incident fence, v3 final delta (KL-D01 option C, set-hold only)
 
-**Status:** TV3 draft v3. It is v2 plus the amendments of TV2 ([#167 comment 7432540223](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7432540223)), which co-signs the **direction** of sections 1 to 4. **TV1 has not confirmed the final delta**, and no incident migration comes before that. Design only: no code, migration, grant or role exists for the fence. Every FEN test is `NOT_RUN`. Change class L2 (schema, grants, lock order, retention). **Only set-hold is designed. Clear, lift and recovery are on HOLD.** Gate A/B, durable GA-6 rejection, activation, real credentials and `PENDING_PARAMS` stay on HOLD.
+**Status:** the direction of this final delta is **accepted by TV1**: `DEC-P2C-FENCE-FINAL-04` ([#159 comment 7432985035](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7432985035)), on top of the Q1..Q10 answers and with the amendments of TV2. Test-first implementation of **set-hold only** is authorized in this scope. TV2 still synchronizes the exact SQL, grants, matrix and test inventory. Nothing is implemented by this document: no migration, grant or role exists for the fence, and every FEN test is `NOT_RUN`. Change class L2. **Clear, lift and recovery are on HOLD**, as are durable GA-6 rejection, Gate A/B acceptance, production credentials and parameters, mounting and activation. No new table, service or ledger.
 
-**Authority:** `DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01` ([#167 comment 7429273789](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789)); `DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-02` ([#167 comment 7429321476](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429321476)); `DEC-P2C-SECURITY-CLOSEOUT-03` ([#159 comment 7430402200](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7430402200)), which approves the three-column direction, Worker-first serialization and the retire lock order, and answers Q1..Q10. Supersedes v1 ([#167 comment 7430156402](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7430156402)) and v2 ([#167 comment 7430578555](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7430578555)). "TV2" below means comment 7432540223; it is not a TV1 decision.
+**Authority:** `DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01` ([#167 comment 7429273789](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789)); `DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-02` ([#167 comment 7429321476](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429321476)); `DEC-P2C-SECURITY-CLOSEOUT-03` ([#159 comment 7430402200](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7430402200)), which approves the three-column direction, Worker-first serialization and the retire lock order, and answers Q1..Q10. Supersedes v1 ([#167 comment 7430156402](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7430156402)) and v2 ([#167 comment 7430578555](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7430578555)). "TV2" below means comment 7432540223. `DEC-P2C-FENCE-FINAL-04` ([#159 comment 7432985035](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7432985035), "FINAL-04") is the latest TV1 decision and wins over earlier text.
 **Read at (TV3, v2):** `main` `3705c44b9a2ea6acc36a96e25d21c9701fe99ca3` (migrations 0001-0009); PR #167 `84a38fad1509e34858c651674da0b83f7e171aa1`; Database Design §11.1-11.3; ADR-006; Gate B v0.3 delta (#139). **Read at (TV2, as stated):** the same `main`; PR #168 `dd45645` (migration `0010`); PR #167 `edfcb55`. TV3 did not re-read #168 or #169 for v3.
 
 ## 0. Summary
@@ -36,11 +36,13 @@ The columns must not join any key or unique index referenced by a foreign key. A
 
 Guard on the fence transitions, least privilege, and authoritative checks inside each transaction. **No** trigger on business effects (Q7).
 
-- Guard (TV2): function `fn_workers_security_hold_guard`, trigger `trg_workers_security_hold_guard`, `BEFORE UPDATE` on `workers`, `search_path=pg_catalog`, `SECURITY INVOKER`.
-- If none of the three columns changes, the row passes.
+- Guard (TV2): function `fn_workers_security_hold_guard`, trigger `trg_workers_security_hold_guard`, `BEFORE INSERT OR UPDATE` on `workers` (FINAL-04), `search_path=pg_catalog`, `SECURITY INVOKER`.
+- `INSERT` accepts only `security_hold = false`, `security_hold_at IS NULL`, `security_hold_version = 0` (FINAL-04).
+- On `UPDATE`, if none of the three columns changes, the row passes.
 - Otherwise the only accepted change is `OLD.security_hold = false` to `NEW.security_hold = true` with `NEW.security_hold_version = OLD.security_hold_version + 1`, and the guard itself assigns `NEW.security_hold_at = clock_timestamp()`.
 - Every other change to the three columns is refused, including `true -> false`.
-- `PROPOSED` (TV2): the guard applies to every caller, the owner included, as the allocation and Inbox guards of `0007` do. An offline change then needs an explicit, visible trigger disable.
+- The guard applies to every caller, the owner included (FINAL-04). An offline change then needs an explicit, visible trigger disable.
+- `fn_jobs_guard_delete` additionally reads the Job Worker's fence and refuses, fail closed (FINAL-04). It is defense in depth: it replaces neither the Worker-first cleanup lock nor the recheck in the same transaction. No generic business-effect trigger.
 - Setting an already held Worker writes nothing; the first `security_hold_at` stays.
 
 ### 1.3 Scope and history
@@ -60,7 +62,7 @@ One boolean is not an incident history: it names no key, window, evidence or rem
 
 - Writer: the dedicated provisioning identity through the operator CLI (KL-D03), run by a TV1-authorized operator, with the positive identity check of review finding R03 on the writing connection. No API, Manager, Simulator or `PUBLIC` write path, no `SECURITY DEFINER` path to one.
 - Provisioning role (name `PENDING`): `SELECT (id, security_hold, security_hold_at, security_hold_version)`; `UPDATE` on the three fence columns (`security_hold`, `security_hold_at`, `security_hold_version`) only.
-- A column `UPDATE` privilege also allows an explicit row lock on `workers`, and `FOR UPDATE` would block foreign-key checks. The writer therefore takes **no explicit row lock** (no `FOR UPDATE`) on `workers`; FEN-DB-20 pins this.
+- A column `UPDATE` privilege also allows an explicit row lock on `workers`, and `FOR UPDATE` would block foreign-key checks. The writer therefore takes **no explicit row lock** (no `FOR UPDATE`) on `workers`; FEN-DB-20 pins the foreign-key compatibility. **Residual risk (FINAL-04):** grants do not prevent row locks.
 - Manager (`gpm_manager_rw`): exactly `SELECT (id, security_hold, security_hold_version)`. It has no privilege on `workers` today, so this is a new grant. No `UPDATE`, hence no row lock on `workers`.
 - API: keeps its existing table-level `SELECT` (Q6). No DTO or public route exposes the fence columns.
 - No retention cleanup identity exists yet; when one is defined, it needs the same read as the Manager (section 3.4).
@@ -127,7 +129,21 @@ No deadlock: domain paths take the Worker lock shared and first; the setter and 
 | Gate B slot housekeeping: acknowledgement, `ROLLED_BACK` closure, tightening to `UNRESOLVED` | none | none | as in Gate B | **Allowed**: no business row is written. Never takes a Worker lock after its domain locks (TV2) |
 | Candidate, due-Job, Listing discovery | none | hint filter only | none | Skip or page past held Workers so others do not starve |
 
-The TV3 contract KL-15 row "`finalize_one`: no Worker advisory" changes once TV1 confirms this delta.
+TV1 accepted this matrix (FINAL-04); the TV3 contract KL-15 follows it. Retirement stays Worker `EXCLUSIVE`, then `key_id` `EXCLUSIVE`.
+
+### 3.2.1 Key lifecycle on a held Worker (FINAL-04)
+
+| Operation | Held Worker |
+|---|---|
+| `register` | Allowed with zero active keys |
+| `rotate` | Allowed with the exact expected K1 |
+| Complete or abort a rotation | Allowed under the existing predicates (KL-17, KL-18) |
+| Third active key | Refused |
+| Retire with a `RUNNING` Job | Refused (`JOB_RUNNING`) |
+| Retire with no `RUNNING` Job | Allowed when the other predicates hold |
+| Emergency retirement | Needs a separate decision |
+
+No lifecycle step and no G1 proof clears the hold or changes the fence columns.
 
 ### 3.3 Outbox claims: per candidate
 
@@ -154,7 +170,7 @@ For first dispatch, retry, repair and suppression:
 
 While a Worker is held, no evidence of its Jobs is purged, terminal Jobs included.
 
-- Open question to TV1 (section 8): a second read in `fn_jobs_guard_delete`.
+- `fn_jobs_guard_delete` also reads the fence (section 1.2). Native purge/hold race and progress of an unrelated Worker are required (FINAL-04).
 - Cleanup locates `jobs.worker_id` without a lock, takes the Worker lock shared, then `Listing -> Job -> Dispute`, then reads the fence in a later statement. Held: delete zero rows of the Job's graph (Inbox, signed result, protected reference, attempt, Outbox, allocation, contribution, Dispute data, Job).
 - The check belongs inside the same transaction, or the guarded cleanup function, that deletes. A scan result never authorizes a delete.
 - Monitoring that only adds information (OPEN-Dispute exception marker, warnings) continues.
@@ -208,7 +224,7 @@ Two sessions, real PostgreSQL, native runtime logins, deterministic barriers, no
 | ID | Test |
 |---|---|
 | FEN-DB-01 | Upgrade from fresh and populated databases; defaults; single Alembic head |
-| FEN-DB-02 | Guard: only the set edge succeeds; `true -> false`, version skip or decrease, re-stamping refused |
+| FEN-DB-02 | Guard: `INSERT` accepts only false/NULL/0; on `UPDATE` only the set edge succeeds; `true -> false`, version skip or decrease, re-stamping refused |
 | FEN-DB-03 | Least privilege: API and Manager writes `42501`; provisioning login limited to the three columns; Manager cannot lock the Worker row |
 | FEN-DB-04 | Downgrade refuses while any `security_hold_version > 0`, also against a concurrent set |
 | FEN-DB-05 | Set vs set; stale version |
@@ -223,12 +239,12 @@ Two sessions, real PostgreSQL, native runtime logins, deterministic barriers, no
 | FEN-DB-14 | Concurrency stress of set, key writers and all domain paths: no `40P01` |
 | FEN-DB-15 | Gate B: set before `T1`, between `T1` and `T2`, after `T2`; refused `NO_EFFECT`; unknown `T2` `COMMIT` |
 | FEN-DB-16 | Readiness expects the new revision and privilege matrix and fails closed on a lagging database |
-| FEN-DB-17 | Set vs retention purge, both orders; held Worker keeps the whole graph; another Worker is still purged |
+| FEN-DB-17 | Set vs retention purge, both orders, including the delete guard; held Worker keeps the whole graph; another Worker is still purged |
 | FEN-DB-18 | Outbox per candidate: no HTTP before a known claim `COMMIT`; unknown `COMMIT` sends nothing; scan stays bounded |
-| FEN-DB-19 | Set vs key register, rotate and retire, both orders |
+| FEN-DB-19 | Set vs key register, rotate, complete/abort and retire, both orders, with the outcomes of section 3.2.1; the fence columns are unchanged by every key operation |
 | FEN-DB-20 | The uncommitted `UPDATE` of the setter does not block the foreign-key checks of finalization; the writer holds no `FOR UPDATE` row lock |
 
-TV2 takes FEN-DB-01 to -18 and asks to add -19 and -20.
+TV2 owns FEN-DB-01 to -20 (FINAL-04).
 
 ### 5.2 TV3
 
@@ -250,10 +266,11 @@ TV4: race and acceptance with the real Scheduler. TV5: signer quiesce compatibil
   1. `0011_worker_key_raw_unique` (`KL-D04-UNIQUE-01`; Draft PR #169, stacked on #168);
   2. `0012`: provisioning role grants and key guard;
   3. `0013_worker_security_hold`, which moves the readiness grant delta and adds the new guard to the mandatory list of the probe.
+- Numbering `0010` to `0013` with a single head, and readiness and downgrade guards, are accepted (FINAL-04).
 - `PROPOSED` preconditions (TV2), fail closed: exact parent, one head, approved roles and privileges, and no connected `gpm_manager_app`, because an older binary ignores the fence.
 - `PROPOSED` downgrade (TV2): needs `READ COMMITTED`, takes `ACCESS EXCLUSIVE` on `workers`, and refuses while any `security_hold_version > 0`.
 - Protection starts only when schema **and** fenced code are both deployed. Older binaries ignore the fence. Do not claim an incident hold works before every effect path is fenced and the native tests pass.
-- Same change updates `rollout_readiness`, the ORM model, Database Design §9 and §11, ADR-006 (retention addendum) and the TV3 contract KL-15 and KL-25.
+- Same change updates `rollout_readiness`, the ORM model, Database Design §9 and §11, and the TV3 contract KL-15 and KL-25. The ADR-006 retention addendum is a separate small docs change that lands before any retention implementation (FINAL-04). Older binaries must not run once the fence is applied.
 
 ## 7. Resolved by TV1 7430402200
 
@@ -272,10 +289,9 @@ TV4: race and acceptance with the real Scheduler. TV5: signer quiesce compatibil
 
 ## 8. Open points
 
-TV2 answered the seven v2 questions in comment 7432540223 (names, grants, numbering, tests, `NO_EFFECT`, `settle`, retention scope: no objection). Still open:
+FINAL-04 decided the former questions on the `INSERT` guard, row locks, FEN-DB-19, ADR-006, KL-15 and `fn_jobs_guard_delete`. Still open:
 
-1. **TV1:** confirmation of this final delta.
-2. **TV1 (question of TV2):** is a read of the Job Worker's fence inside `fn_jobs_guard_delete` wanted as defense in depth? It cannot replace the Worker lock taken first by cleanup. Default **no** unless TV1 asks.
-3. **TV2 / TV3:** the provisioning role name (`PENDING`).
-4. The retention cleanup identity is not defined; ADR-006 still needs its addendum (Q2).
-5. Retention scope as read by TV3 (no objection from TV2): "referenced evidence" is covered by the Job's Worker (Q8) plus the no-`DELETE` key registry. A Job of another Worker naming a held Worker's key is not held. Unbound rejected Inbox rows and audit events keep their own TTL. `TX-RESOLVE-DISPUTE` (Phase 3) on a held Worker is not decided.
+1. **TV2:** exact SQL, grants, matrix and test inventory.
+2. **TV2 / TV3:** the provisioning role name (`PENDING`).
+3. The retention cleanup identity is not defined, and no purge implementation was reported.
+4. Retention scope: FINAL-04 holds the whole Job graph of a held Worker. A Job of another Worker naming a held Worker's key is not held. Unbound rejected Inbox rows and audit events keep their own TTL. `TX-RESOLVE-DISPUTE` (Phase 3) on a held Worker is not decided.
