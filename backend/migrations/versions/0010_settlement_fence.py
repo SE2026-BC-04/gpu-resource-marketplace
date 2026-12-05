@@ -10,15 +10,15 @@ separately authorized one, nothing but the database owner can leave a held slot.
 The runtime guards apply to every role except the database owner and superusers, against which the database cannot
 prove anything. It also cannot prove that a verdict is true or which process sends an acknowledgement.
 
-Preconditions, all fail closed: exact parent revision, one head, approved roles and effective privileges, no connected
+Preconditions, all fail closed: exact parent revision, one approved head, approved roles and effective privileges, no connected
 Manager login, a coherent graph for every ``RUNNING`` Job, and either a database that never numbered a Job or the
 operator attestation ``GPM_SETTLEMENT_NEVER_ENABLED=1``. Empty result tables are not proof: retention purges them.
 
-Downgrade refuses while a slot is not ``IDLE`` or a recovery record exists.
+Downgrade needs ``READ COMMITTED`` and refuses while a slot is not ``IDLE`` or a recovery record exists.
 
-Revision ID: 0009_settlement_fence
-Revises: 0008_manager_revision_read
-Create Date: 2026-12-03
+Revision ID: 0010_settlement_fence
+Revises: 0009_outbox_repair_fence
+Create Date: 2026-12-04
 """
 
 import os
@@ -32,14 +32,18 @@ from sqlalchemy.dialects import postgresql
 
 from gpu_marketplace.common.db_roles import role_definition_problems
 
-revision: str = "0009_settlement_fence"
-down_revision: Union[str, None] = "0008_manager_revision_read"
+revision: str = "0010_settlement_fence"
+down_revision: Union[str, None] = "0009_outbox_repair_fence"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
-PARENT = "0008_manager_revision_read"
+PARENT = "0009_outbox_repair_fence"
+# The revision whose ``check_privileges`` compares an arbitrary grant list, column by column.
+READER = "0008_manager_revision_read"
 MATRIX = "0007_phase2b_r2_grants"
 ATTESTATION_VAR = "GPM_SETTLEMENT_NEVER_ENABLED"
+# A later revision adds its exact id here; no descendant is accepted automatically.
+APPROVED_HEADS = (revision,)
 TABLE = "execution_attempts"
 UUID = postgresql.UUID(as_uuid=False)
 
@@ -66,10 +70,14 @@ MANAGER_COLUMNS = tuple(
 FENCE_GRANTS: tuple[tuple[str, str, str, tuple[str, ...] | None], ...] = (
     ("gpm_manager_rw", "UPDATE", TABLE, MANAGER_COLUMNS),
 )
-# The whole delta over the 0007 matrix once this revision is applied (0008's column read plus the fence grant); the
-# rollout probe reads it from the head revision.
+# The whole delta over the 0007 matrix once this revision is applied (0008's column read, the 0009 repair columns
+# and the fence grant); the rollout probe reads it from the head revision.
 METADATA_GRANTS: tuple[tuple[str, str, str, tuple[str, ...] | None], ...] = (
     ("gpm_manager_rw", "SELECT", "alembic_version", ("version_num",)),
+    (
+        "gpm_manager_rw", "UPDATE", "execution_outbox",
+        ("repair_owner", "repair_lease_until", "repair_version", "repair_count", "repair_next_at"),
+    ),
 ) + FENCE_GRANTS
 
 DEFINITIVE = "'UNKNOWN_KEY','KEY_WORKER_MISMATCH','CONTEXT_MISMATCH','INVALID_SIGNATURE'"
@@ -381,16 +389,18 @@ def jobs_delete_function(script, fenced: bool) -> str:  # noqa: ANN001 (alembic 
     return original.replace("    RETURN OLD;", JOBS_DELETE_FENCE, 1)
 
 
-def run_preflight(bind: sa.engine.Connection, heads: Sequence[str], matrix: ModuleType, parent: ModuleType) -> None:
+def run_preflight(
+    bind: sa.engine.Connection, heads: Sequence[str], matrix: ModuleType, parent: ModuleType, reader: ModuleType
+) -> None:
     versions = list(bind.execute(sa.text("SELECT version_num FROM public.alembic_version")).scalars())
     if versions != [PARENT]:
         raise refuse(f"public.alembic_version must hold exactly [{PARENT!r}], found {versions!r}")
-    if len(heads) != 1:
-        raise refuse(f"the migration graph must have exactly one head, found {len(heads)} ({', '.join(sorted(heads))})")
+    if len(heads) != 1 or heads[0] not in APPROVED_HEADS:
+        raise refuse(f"the migration graph must have one approved head {APPROVED_HEADS!r}, found {sorted(heads)!r}")
     drift = role_definition_problems(bind)
     if drift:
         raise refuse("runtime roles differ from the approved definition: " + matrix.report(drift))
-    parent.check_privileges(bind, matrix, matrix.PHASE1_API_GRANTS + matrix.R2_GRANTS + parent.METADATA_GRANTS)
+    reader.check_privileges(bind, matrix, matrix.PHASE1_API_GRANTS + matrix.R2_GRANTS + parent.METADATA_GRANTS)
     connected = bind.execute(
         sa.text(
             "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename = 'gpm_manager_app'"
@@ -425,7 +435,8 @@ def upgrade() -> None:
     script = op.get_context().script
     matrix = script.get_revision(MATRIX).module
     parent = script.get_revision(PARENT).module
-    run_preflight(bind, script.get_heads(), matrix, parent)
+    reader = script.get_revision(READER).module
+    run_preflight(bind, script.get_heads(), matrix, parent, reader)
 
     for column in (
         sa.Column("settlement_state", sa.String(10), nullable=False, server_default="IDLE"),
@@ -466,13 +477,18 @@ def upgrade() -> None:
         op.execute(f"GRANT {privilege} ({', '.join(columns)}) ON public.{table} TO {group}")
 
     # Last statement before the revision can commit.
-    parent.check_privileges(bind, matrix, matrix.PHASE1_API_GRANTS + matrix.R2_GRANTS + METADATA_GRANTS)
+    reader.check_privileges(bind, matrix, matrix.PHASE1_API_GRANTS + matrix.R2_GRANTS + METADATA_GRANTS)
 
 
 def downgrade() -> None:
     if context.is_offline_mode():
         raise RuntimeError("This revision needs a live connection for its downgrade; offline SQL is refused")
     bind = op.get_bind()
+    # A stronger level keeps the snapshot of Alembic's own reads, which would hide a slot opened while the table
+    # lock is awaited; the drop below would then destroy it.
+    isolation = bind.execute(sa.text("SELECT current_setting('transaction_isolation')")).scalar_one()
+    if isolation != "read committed":
+        raise refuse(f"downgrade needs READ COMMITTED, the session runs {isolation!r}")
     op.execute(f"LOCK TABLE public.{TABLE} IN ACCESS EXCLUSIVE MODE")
     held = bind.execute(
         sa.text(

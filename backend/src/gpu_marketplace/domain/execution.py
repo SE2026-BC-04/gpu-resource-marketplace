@@ -1,6 +1,7 @@
 """Phase 2B execution tables: ``execution_attempts``, ``allocations`` and ``execution_outbox``.
 
-Declarative mirror of migration ``0006_phase2b_schema`` (``PHASE2_SCHEMA_MATRIX.md`` sections 2-4). It exists so
+Declarative mirror of migration ``0006_phase2b_schema`` (``PHASE2_SCHEMA_MATRIX.md`` sections 2-4) and of the
+settlement fence slot ``0009_settlement_fence`` adds to ``execution_attempts``. It exists so
 the constraint and index names stay pinned by ``test_schema_metadata.py`` and so Alembic's drift check sees no
 difference. Nothing imports these classes yet: the Phase 2 transaction adapters are later, separately gated work.
 """
@@ -22,6 +23,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.types import UserDefinedType
 
 from gpu_marketplace.domain.base import Base
 from gpu_marketplace.domain.columns import NEW_UUID, NOW, TIMESTAMPTZ, UUID_PK
@@ -50,6 +52,54 @@ DISPATCH_PAYLOAD_SHAPE = (
 )
 
 
+class XID8(UserDefinedType):
+    """``xid8``: the closing transaction id, which SQLAlchemy has no type for."""
+
+    cache_ok = True
+
+    def get_col_spec(self, **_: object) -> str:
+        return "xid8"
+
+
+# Mirror of the 0009 settlement slot checks.
+_SETTLEMENT_IDENTITY = (
+    "settlement_operation_id IS NOT NULL AND settlement_kind IS NOT NULL AND settlement_opened_at IS NOT NULL "
+    "AND settlement_owner_instance IS NOT NULL"
+)
+_NO_SETTLEMENT_IDENTITY = (
+    "settlement_operation_id IS NULL AND settlement_kind IS NULL AND settlement_inbox_id IS NULL "
+    "AND settlement_result_id IS NULL AND settlement_rejection_code IS NULL AND settlement_opened_at IS NULL "
+    "AND settlement_owner_instance IS NULL"
+)
+SETTLEMENT_KIND_SHAPE = (
+    "settlement_kind IS NULL OR COALESCE(CASE settlement_kind "
+    "WHEN 'FINALIZE' THEN settlement_inbox_id IS NOT NULL AND settlement_result_id IS NOT NULL "
+    "AND settlement_rejection_code IS NULL "
+    "WHEN 'REJECT' THEN settlement_inbox_id IS NOT NULL AND settlement_result_id IS NOT NULL "
+    "AND settlement_rejection_code IN ('UNKNOWN_KEY','KEY_WORKER_MISMATCH','CONTEXT_MISMATCH','INVALID_SIGNATURE') "
+    "WHEN 'FALLBACK' THEN settlement_inbox_id IS NULL AND settlement_result_id IS NULL "
+    "AND settlement_rejection_code IS NULL "
+    "ELSE false END, false)"
+)
+SETTLEMENT_STATE_SHAPE = (
+    "COALESCE(CASE settlement_state "
+    f"WHEN 'IDLE' THEN settlement_unresolved_reason IS NULL AND (({_NO_SETTLEMENT_IDENTITY} "
+    f"AND settlement_closed_as IS NULL) OR ({_SETTLEMENT_IDENTITY} AND settlement_closed_as IS NOT NULL)) "
+    f"WHEN 'OPEN' THEN {_SETTLEMENT_IDENTITY} AND settlement_closed_as IS NULL "
+    "AND settlement_unresolved_reason IS NULL "
+    f"WHEN 'CLOSED' THEN {_SETTLEMENT_IDENTITY} AND settlement_closed_as IN ('COMMITTED','NO_EFFECT','ROLLED_BACK') "
+    "AND settlement_unresolved_reason IS NULL "
+    f"WHEN 'UNRESOLVED' THEN {_SETTLEMENT_IDENTITY} AND settlement_unresolved_reason IS NOT NULL "
+    "ELSE false END, false)"
+)
+SETTLEMENT_VALUES = (
+    "COALESCE(settlement_closed_as IN ('COMMITTED','NO_EFFECT','ROLLED_BACK','LIFTED'), true) AND "
+    "COALESCE(settlement_unresolved_reason IN "
+    "('COMMIT_UNKNOWN','VERDICT_CHANGED','ROLLBACK_UNPROVEN','CONTRADICTION'), true) AND "
+    "jsonb_typeof(settlement_recovery_log) = 'array'"
+)
+
+
 class ExecutionAttempt(Base):
     __tablename__ = "execution_attempts"
     __table_args__ = (
@@ -59,6 +109,13 @@ class ExecutionAttempt(Base):
             "finish_due_at > started_at AND hard_deadline_at = finish_due_at + interval '120 seconds'",
             name="ck_execution_attempts_deadlines",
         ),
+        CheckConstraint(
+            "settlement_state IN ('IDLE','OPEN','CLOSED','UNRESOLVED')", name="ck_execution_attempts_settlement_state"
+        ),
+        CheckConstraint("settlement_version >= 0", name="ck_execution_attempts_settlement_version"),
+        CheckConstraint(SETTLEMENT_KIND_SHAPE, name="ck_execution_attempts_settlement_kind"),
+        CheckConstraint(SETTLEMENT_STATE_SHAPE, name="ck_execution_attempts_settlement_shape"),
+        CheckConstraint(SETTLEMENT_VALUES, name="ck_execution_attempts_settlement_values"),
     )
 
     attempt_id: Mapped[uuid.UUID] = mapped_column(UUID_PK, primary_key=True, server_default=NEW_UUID)
@@ -69,6 +126,19 @@ class ExecutionAttempt(Base):
     finish_due_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ)
     hard_deadline_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, server_default=NOW)
+    settlement_state: Mapped[str] = mapped_column(String(10), server_default=text("'IDLE'"))
+    settlement_version: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    settlement_operation_id: Mapped[uuid.UUID | None] = mapped_column(UUID_PK)
+    settlement_kind: Mapped[str | None] = mapped_column(String(8))
+    settlement_inbox_id: Mapped[uuid.UUID | None] = mapped_column(UUID_PK)
+    settlement_result_id: Mapped[uuid.UUID | None] = mapped_column(UUID_PK)
+    settlement_rejection_code: Mapped[str | None] = mapped_column(String(48))
+    settlement_opened_at: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ)
+    settlement_owner_instance: Mapped[uuid.UUID | None] = mapped_column(UUID_PK)
+    settlement_unresolved_reason: Mapped[str | None] = mapped_column(String(32))
+    settlement_closed_as: Mapped[str | None] = mapped_column(String(16))
+    settlement_closed_xid: Mapped[str | None] = mapped_column(XID8())
+    settlement_recovery_log: Mapped[list[Any]] = mapped_column(JSONB, server_default=text("'[]'::jsonb"))
 
 
 class Allocation(Base):
@@ -110,6 +180,10 @@ class ExecutionOutbox(Base):
         CheckConstraint("(lease_owner IS NULL) = (lease_until IS NULL)", name="ck_execution_outbox_lease_pair"),
         CheckConstraint("(state = 'CLAIMED') = (lease_owner IS NOT NULL)", name="ck_execution_outbox_state_lease"),
         CheckConstraint("(state = 'ACKED') = (acked_at IS NOT NULL)", name="ck_execution_outbox_acked_at"),
+        CheckConstraint("repair_version >= 0", name="ck_execution_outbox_repair_version_nonneg"),
+        CheckConstraint("repair_count >= 0", name="ck_execution_outbox_repair_count_nonneg"),
+        CheckConstraint("(repair_owner IS NULL) = (repair_lease_until IS NULL)", name="ck_execution_outbox_repair_lease_pair"),
+        CheckConstraint("repair_owner IS NULL OR state = 'ACKED'", name="ck_execution_outbox_repair_state_lease"),
         Index(
             "ix_execution_outbox_due",
             "next_retry_at",
@@ -134,3 +208,8 @@ class ExecutionOutbox(Base):
     acked_at: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, server_default=NOW)
     updated_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, server_default=NOW)
+    repair_owner: Mapped[str | None] = mapped_column(String(128))
+    repair_lease_until: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ)
+    repair_version: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    repair_count: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    repair_next_at: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ)

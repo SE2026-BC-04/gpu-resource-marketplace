@@ -1,4 +1,4 @@
-"""``0009_settlement_fence`` on real PostgreSQL: the Gate B fence columns, guards and grant (GBA-1, GBA-2, GBA-8, GBA-9).
+"""``0010_settlement_fence`` on real PostgreSQL: the Gate B fence columns, guards and grant (GBA-1, GBA-2, GBA-8, GBA-9).
 
 Every runtime statement here logs in as ``gpm_manager_app``; the owner only seeds and inspects. Only the disposable
 cluster that passes ``db_safety.py`` is used; otherwise these tests are NOT_RUN.
@@ -6,17 +6,20 @@ cluster that passes ``db_safety.py`` is used; otherwise these tests are NOT_RUN.
 
 from __future__ import annotations
 
+import shutil
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import text
-from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.exc import DBAPIError
 
 from conftest import reset_schema
@@ -31,8 +34,9 @@ from test_finalization_repository_support import (  # noqa: F401  (fixture)
     snapshot,
 )
 
-PARENT = "0008_manager_revision_read"
-REVISION = "0009_settlement_fence"
+PARENT = "0009_outbox_repair_fence"
+REVISION = "0010_settlement_fence"
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
@@ -509,7 +513,7 @@ def test_upgrade_refuses_a_database_with_history_and_no_attestation(at_parent: E
 def test_upgrade_refuses_a_column_grant_widened_to_the_whole_table(
     at_parent: Engine, alembic_config: Config
 ) -> None:
-    """The per-column comparison cannot see this one; 0009 reuses the 0008 check that can."""
+    """The per-column comparison cannot see this one; 0010 reuses the 0008 check that can."""
     with at_parent.begin() as c:
         c.execute(text("GRANT SELECT ON public.alembic_version TO gpm_manager_rw"))
     try:
@@ -561,3 +565,101 @@ def test_downgrade_refuses_a_held_slot(
         command.downgrade(alembic_config, PARENT)
 
     assert version(at_parent) == REVISION
+
+
+# --- GBA-9: place in the graph (TV1, #159 comment 7401510741, option A) ---------------------
+
+
+@pytest.fixture
+def empty(db_engine: Engine, test_database: TestDatabase, alembic_config: Config) -> Iterator[Engine]:
+    reset_schema(db_engine, test_database)
+    try:
+        yield db_engine
+    finally:
+        reset_schema(db_engine, test_database)
+
+
+def test_each_revision_names_its_approved_heads_and_the_fence_keeps_the_parent_grants(alembic_config: Config) -> None:
+    script = ScriptDirectory.from_config(alembic_config)
+    fence = script.get_revision(REVISION).module
+    parent = script.get_revision(PARENT).module
+
+    assert list(script.get_heads()) == [REVISION]
+    assert script.get_revision(REVISION).down_revision == PARENT
+    assert parent.APPROVED_HEADS == (PARENT, REVISION)
+    assert fence.APPROVED_HEADS == (REVISION,)
+    assert fence.METADATA_GRANTS == parent.METADATA_GRANTS + fence.FENCE_GRANTS
+
+
+@pytest.mark.parametrize("start", [None, "0007_phase2b_r2_grants", "0008_manager_revision_read", PARENT])
+def test_upgrade_head_reaches_the_fence_from_a_new_or_earlier_database(
+    empty: Engine, alembic_config: Config, start: str | None
+) -> None:
+    if start is not None:
+        command.upgrade(alembic_config, start)
+
+    command.upgrade(alembic_config, "head")
+
+    assert version(empty) == REVISION
+    with empty.connect() as c:
+        columns = set(
+            c.execute(
+                text("SELECT table_name || '.' || column_name FROM information_schema.columns WHERE table_schema = 'public'")
+            ).scalars()
+        )
+    assert {"execution_attempts.settlement_state", "execution_outbox.repair_version"} <= columns
+
+
+@pytest.mark.parametrize(
+    ("start", "extra_parent"),
+    [(PARENT, REVISION), (PARENT, PARENT), ("0007_phase2b_r2_grants", REVISION), ("0008_manager_revision_read", REVISION)],
+    ids=["unknown-descendant", "second-head", "from-0007", "from-0008"],
+)
+def test_upgrade_refuses_an_unknown_descendant_or_a_second_head(
+    empty: Engine, alembic_config: Config, tmp_path: Path, start: str, extra_parent: str
+) -> None:
+    command.upgrade(alembic_config, start)
+    scripts = tmp_path / "migrations"
+    shutil.copytree(BACKEND_ROOT / "migrations", scripts, ignore=shutil.ignore_patterns("__pycache__"))
+    (scripts / "versions" / "9999_unapproved.py").write_text(
+        f'revision = "9999_unapproved"\ndown_revision = "{extra_parent}"\n'
+        "branch_labels = None\ndepends_on = None\n\n\ndef upgrade() -> None:\n    pass\n\n\n"
+        "def downgrade() -> None:\n    pass\n",
+        encoding="utf-8",
+    )
+    forked = Config(str(BACKEND_ROOT / "alembic.ini"))
+    forked.set_main_option("script_location", str(scripts))
+
+    with pytest.raises(RuntimeError, match="head"):
+        command.upgrade(forked, REVISION)
+
+    assert version(empty) == start
+
+
+def test_downgrade_under_a_snapshot_isolation_session_is_refused(
+    at_parent: Engine, alembic_config: Config, test_database: TestDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fixed snapshot would hide a slot opened while the downgrade waits for its table lock."""
+    command.upgrade(alembic_config, REVISION)
+    with at_parent.begin() as c:
+        job = seed_running_job(c)
+    monkeypatch.setenv(
+        "GPU_MARKETPLACE_DATABASE_URL",
+        make_url(test_database.url)
+        .update_query_dict({"options": "-c default_transaction_isolation=serializable"})
+        .render_as_string(hide_password=False),
+    )
+    writer = at_parent.connect()
+    writing = writer.begin()
+    try:
+        open_slot(writer, job, "FALLBACK")  # uncommitted while the downgrade runs
+        with pytest.raises(RuntimeError, match="READ COMMITTED"):
+            command.downgrade(alembic_config, PARENT)
+        writing.commit()
+    finally:
+        if writing.is_active:
+            writing.rollback()
+        writer.close()
+
+    assert version(at_parent) == REVISION
+    assert slot(at_parent, job)["state"] == "OPEN"

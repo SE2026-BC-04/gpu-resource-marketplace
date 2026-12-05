@@ -17,7 +17,6 @@ from unittest.mock import Mock
 import pytest
 from gpu_marketplace.jobs import reputation_policy
 from gpu_marketplace.repositories import deadline_fallback, finalization_contract
-from gpu_marketplace.repositories.unit_of_work import Abandoned
 from gpu_marketplace.repositories.deadline_fallback import (
     DEFINITIVE_REJECTION_CODES,
     CommitOutcomeUnknown,
@@ -39,6 +38,7 @@ from gpu_marketplace.repositories.deadline_fallback import (
     classify_graph,
     reconcile_snapshot,
 )
+from gpu_marketplace.repositories.unit_of_work import Abandoned
 from gpu_marketplace.result_verification.verifier_v1 import RejectionCodeV1
 
 JOB = uuid.UUID("11111111-1111-4111-8111-111111111111")

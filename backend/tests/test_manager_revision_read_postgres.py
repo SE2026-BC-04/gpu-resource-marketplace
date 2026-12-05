@@ -109,9 +109,8 @@ def refused(engine: Engine, statement: str) -> None:
 
 
 def test_the_revision_is_the_single_child_of_r2(script: ScriptDirectory) -> None:
-    (head,) = script.get_heads()
-    assert script.get_revision(head).down_revision == REVISION  # the settlement fence follows it
     assert script.get_revision(REVISION).down_revision == R2_REVISION
+    assert script.get_revision(R2_REVISION).nextrev == {REVISION}
 
 
 def test_the_delta_is_exactly_one_column_grant_to_the_manager_group(script: ScriptDirectory) -> None:
@@ -206,7 +205,7 @@ def test_preflight_refuses_another_revision_record_or_a_second_head(
 
 def test_preflight_accepts_the_approved_graph(at_r2: Engine, script: ScriptDirectory) -> None:
     module = script.get_revision(REVISION).module
-    assert module.APPROVED_HEADS == (REVISION, "0009_settlement_fence")
+    assert module.APPROVED_HEADS == (REVISION, "0009_outbox_repair_fence", "0010_settlement_fence")
     with at_r2.connect() as connection:
         module.run_preflight(connection, [REVISION], script.get_revision(R2_REVISION).module)
 

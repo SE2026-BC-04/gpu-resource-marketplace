@@ -3,9 +3,9 @@
 ``probe_phase2_rollout`` is the one fail-closed preflight a Manager runs, as ``gpm_manager_app``, before it admits a
 Phase 2 task. It reports why the database does not carry the complete rollout: the exact single Alembic head, the
 tables and effective privileges of the approved matrix, the runtime role definitions, the session identity and
-``session_replication_role``, and the five guard triggers including a pinned fingerprint of each function body. It
+``session_replication_role``, and the six guard triggers including a pinned fingerprint of each function body. It
 reuses the checks the migrations own (``run_privilege_check`` of revision 0007 and ``table_level_problems`` of
-revision 0008, both over the 0007 matrix plus the 0008 delta, and ``role_definition_problems``), so there is one
+revision 0009, over the 0007 matrix plus the metadata-read and repair-column deltas, and ``role_definition_problems``), so there is one
 privilege matrix.
 
 It runs in one ``READ ONLY`` transaction with transaction-local timeouts, always rolls back and closes, repairs
@@ -34,7 +34,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 
 # Both pins change only through review, together with the migration that moves the head.
-PHASE2_ROLLOUT_REVISION = "0009_settlement_fence"
+PHASE2_ROLLOUT_REVISION = "0010_settlement_fence"
 MATRIX_REVISION = "0007_phase2b_r2_grants"
 WIDENED_CHECK_REVISION = "0008_manager_revision_read"  # owns table_level_problems
 PROBE_IDENTITY = RoleNames().manager_login
@@ -70,6 +70,7 @@ GUARDS = (
         "fn_settlement_effect_guard",
         "DEFERRED_INSERT",
     ),
+    ("execution_outbox", "trg_execution_outbox_repair_guard", "fn_execution_outbox_repair_guard", "UPDATE"),
 )
 
 # SHA-256 of each function body (``pg_proc.prosrc``, UTF-8, no normalization) as the reviewed migration files define
@@ -83,6 +84,7 @@ GUARD_FINGERPRINTS = {
     "fn_execution_attempts_guard_update": "218a08cc4bd19d7a5c1657c1c9b29bec4fa3b422974a14ecf1a3a0839d908b61",
     "fn_settlement_effect_guard": "1021fa399f671abafb95eb5a1ca8ae54a4664b53f32f251f5fa9f2623b637625",
     "fn_settlement_closure_guard": "43e9fe417cc5b35666a587ebb8940302d9bdef7ebc82a59081cb80d66942e467",
+    "fn_execution_outbox_repair_guard": "da0649546d2ff6cfde600bb4fd5b754f76051e16e80e3ed805eba972d047078e",
 }
 
 # Everything else about a guard function, as all four migrations create it.
