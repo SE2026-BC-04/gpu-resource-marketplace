@@ -258,11 +258,13 @@ Do not put private signing keys here. `UQ(id,user_id)` not needed for lookup; st
 |---|---|---|---|
 | `key_id` | `uuid` | NN; `gen_random_uuid()` | PK; ADR-004 signed `key_id` |
 | `worker_id` | `uuid` | NN | FK -> `workers(id)` `ON DELETE RESTRICT` |
-| `public_key_raw` | `bytea` | NN | `CHECK(octet_length(public_key_raw)=32)` |
+| `public_key_raw` | `bytea` | NN | `CHECK(octet_length(public_key_raw)=32)`; `UQ` (`uq_worker_public_keys_raw`) |
 | `registered_at` | `timestamptz(6)` | NN; DB time | Key provisioning |
 | `retired_at` | `timestamptz(6)` | nullable | `CHECK(retired_at IS NULL OR retired_at>=registered_at)` |
 
-`UQ(worker_id,key_id)` is the target for signature-context FK. **Superseded by D-18/E-C3 (two-active-key quiesce):** DO NOT create a partial UNIQUE index on `(worker_id)` WHERE `retired_at IS NULL`. Under exclusive per-Worker advisory lock, rotation may temporarily retain exactly `{K1,K2}` active while fencing new allocation; allocation uses shared Worker advisory first, then Listing/Job and exactly one active key after rotation. Rollback restores K1 before lifting the fence. Historical keys stay protected. Exact role grants, lock SQL and tests are NOT_RUN. Retired keys remain until **all** retained receipts/held Disputes referencing them can be safely cleaned; DB FK `RESTRICT` on key deletion protects this.
+`UQ(worker_id,key_id)` is the target for signature-context FK. `UQ(public_key_raw)` (`0011_worker_key_raw_unique`, TV1 `KL-D04-UNIQUE-01`) registers a public key once across all Workers, retired rows included; rotation creates a new key pair. **Superseded by D-18/E-C3 (two-active-key quiesce):** DO NOT create a partial UNIQUE index on `(worker_id)` WHERE `retired_at IS NULL`. Under exclusive per-Worker advisory lock, rotation may temporarily retain exactly `{K1,K2}` active while fencing new allocation; allocation uses shared Worker advisory first, then Listing/Job and exactly one active key after rotation. Rollback restores K1 before lifting the fence. Historical keys stay protected. Rotation lock SQL in the writer and its acceptance tests are NOT_RUN here. Retired keys remain until **all** retained receipts/held Disputes referencing them can be safely cleaned; DB FK `RESTRICT` on key deletion protects this.
+
+**Provisioning identity (`0012_key_provisioning_grants`, TV1 `KL-D02` / `KL-D03`).** Only the `NOLOGIN` group `gpm_provision_rw`, acting through the reserved login `gpm_provision_app`, writes this table: `SELECT(key_id, worker_id, public_key_raw, retired_at)`, `INSERT(key_id, worker_id, public_key_raw)` and `UPDATE(retired_at)`, plus `SELECT(id)` on `workers` and `SELECT(worker_id, status)` on `jobs`. No identity holds `DELETE` or `TRUNCATE`. `trg_worker_public_keys_guard_update` lets a row change once, from active to retired, stores database time in `retired_at` and applies to the owner too. The login, its credential and any deployment are not authorized by the revision. The MVP has no key deletion (`KL-D02`).
 
 **06 — `gpu_listings` (Worker-owned simulated inventory)**
 
@@ -499,6 +501,7 @@ Insert-only operational log until expiry. `created_at + interval '23 days'` is *
 | Physical index / uniqueness | Workload / evidence |
 |---|---|
 | `UQ(user_roles.user_id,role_code)` and `UQ(worker_public_keys.worker_id,key_id)` | Role and signer composite FK binding |
+| `UQ(worker_public_keys.public_key_raw)` | One registration per public key, retired keys included (`KL-D04-UNIQUE-01`) |
 | `UQ(gpu_listings.id,worker_id)`; `UQ(jobs.id,listing_id)`; `UQ(jobs.id,worker_id)`; `UQ(jobs.id,client_id)`; `UQ(jobs.id,listing_id,worker_id)` | Prevent cross-Worker/Listing job evidence and allocation mismatch |
 | `UQ(execution_attempts.job_id)`; `UQ(execution_attempts.job_id,attempt_id)` | Stable single Job attempt, consistent bound receipts |
 | `UQ(allocations.job_id)`; `UQ(execution_outbox.attempt_id,event_type)` | Once-only allocation and logical dispatch |
@@ -607,6 +610,7 @@ A transaction may **skip levels it does not need**; it must not acquire an earli
 - **Protocol:** intent durable (`IDLE` to `OPEN`) before any settlement effect; effect and closure (`CLOSED`) in one COMMIT; owner acknowledgement returns a `RUNNING` Job to `IDLE`; uncertainty is `UNRESOLVED`. No restart, timeout or retry clears a fence; manual two-person recovery only.
 - **Order inside level 2:** `execution_attempts` before `allocations` in every settlement, housekeeping, recovery and cleanup transaction. A transaction never locks an allocation row and then its attempt row. The attempt row lock exists only once the fence migration grants it (today the Manager cannot lock that row); until then the current ports take no attempt lock. Older phase and handoff notes that write the shorter chain are superseded here.
 - **GA-6 exception:** a rejection write takes a non-waiting shared advisory lock on the signed `key_id` before Listing; a registry writer takes the exclusive one. Total order: `Worker advisory (where D-18 requires it) -> key_id advisory -> Listing -> Job -> attempt -> allocation -> Inbox -> contribution -> aggregate`. At most one key lock per transaction; never a Worker lock after a key lock, nor a key lock after a domain row lock. Durable rejection stays on hold.
+- **Registry writer order (TV1 approved, `DEC-P2C-SECURITY-CLOSEOUT-03`, issue #159 comment 7430402200):** retirement takes the exclusive Worker advisory lock, then the exclusive `key_id` advisory lock, then rechecks the active keys and `RUNNING` Jobs, then sets `retired_at`. This replaces the `DEC-P2B-GA6-SEAM-ACCEPT-03` lock matrix row in which retirement takes no key lock; the total order above is unchanged.
 - **Retention:** a terminal Job with an unfinished or unresolved fence is not purged (ADR-006 addendum).
 
 ### 11.2. Transaction ownership, protected decision and lock set

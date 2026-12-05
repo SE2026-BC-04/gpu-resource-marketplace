@@ -471,9 +471,12 @@ def trigger_and_function_counts(engine: Engine) -> tuple[int, int]:
 
 
 def test_downgrade_removes_the_trigger_and_function_and_upgrade_restores_them(
-    baseline_database: Engine, alembic_config: Config
+    baseline_database: Engine, alembic_config: Config, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert trigger_and_function_counts(baseline_database) == (1, 1)
+    with baseline_database.begin() as connection:
+        connection.execute(text("TRUNCATE jobs CASCADE"))  # 0009 refuses the incoherent graphs seeded above
+    monkeypatch.setenv("GPM_SETTLEMENT_NEVER_ENABLED", "1")  # disposable history; 0009 refuses it unattested
     command.downgrade(alembic_config, BASELINE_WITH_GRANTS)
     try:
         assert trigger_and_function_counts(baseline_database) == (0, 0)
