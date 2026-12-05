@@ -22,6 +22,7 @@ TV1 approved both names (issue #159 comment 7435571226) and TV3 confirmed them i
 - The privilege check judges effective privileges on the relations of schema `public`, and any recorded grant, default privilege or ownership of either role elsewhere in this database. What `PUBLIC` may do outside those relations is not judged.
 - No runtime privilege changes. `0008` to `0011` name the new head in `APPROVED_HEADS`.
 - The rollout readiness probe expects `0012` and lists the new guard as mandatory. It does not audit the provisioning roles: the Manager does not depend on them.
+- Revision `0013_worker_security_hold` later adds the fence columns of `workers` to this group; that `UPDATE` also permits a row lock on `workers`. See `TV2_WORKER_SECURITY_HOLD.md`.
 
 **Rollout order:** run the role bootstrap of this revision before `alembic upgrade head`; otherwise the revision refuses with the group missing.
 

@@ -35,23 +35,24 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 
 # The pins change only through review, together with the migration that moves the head or the runtime grants.
-PHASE2_ROLLOUT_REVISION = "0012_key_provisioning_grants"
-GRANT_DELTA_REVISION = "0010_settlement_fence"  # the last revision that changes runtime privileges
+PHASE2_ROLLOUT_REVISION = "0013_worker_security_hold"
+GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 MATRIX_REVISION = "0007_phase2b_r2_grants"
 WIDENED_CHECK_REVISION = "0008_manager_revision_read"  # owns table_level_problems
 PROBE_IDENTITY = RoleNames().manager_login
 SUPPORTED_SERVER_MAJOR = 16
 MAX_PROBLEMS = 20
 
-# pg_trigger.tgtype bits: ROW = 1, BEFORE = 2, DELETE = 8, UPDATE = 16.
-_TRIGGER_TYPES = {"UPDATE": 19, "DELETE": 11}
+# pg_trigger.tgtype bits: ROW = 1, BEFORE = 2, INSERT = 4, DELETE = 8, UPDATE = 16.
+_TRIGGER_TYPES = {"UPDATE": 19, "DELETE": 11, "INSERT_UPDATE": 23}
 # AFTER ROW constraint triggers, DEFERRABLE INITIALLY DEFERRED: INSERT = 5, UPDATE = 17.
 _DEFERRED_TYPES = {"DEFERRED_INSERT": 5, "DEFERRED_UPDATE": 17}
 
-# The guards of revisions 0003, 0004, 0005, 0007, 0009, 0010 and 0012: (table, trigger, function, event).
+# The guards of revisions 0003, 0004, 0005, 0007, 0009, 0010, 0012 and 0013: (table, trigger, function, event).
 GUARDS = (
     ("jobs", "trg_jobs_guard_update", "fn_jobs_guard_update", "UPDATE"),
     ("jobs", "trg_jobs_guard_delete", "fn_jobs_guard_delete", "DELETE"),
+    ("workers", "trg_workers_security_hold_guard", "fn_workers_security_hold_guard", "INSERT_UPDATE"),
     ("gpu_listings", "trg_gpu_listings_guard_update", "fn_gpu_listings_guard_update", "UPDATE"),
     ("allocations", "trg_allocations_guard_update", "fn_allocations_guard_update", "UPDATE"),
     ("result_inbox", "trg_result_inbox_guard_update", "fn_result_inbox_guard_update", "UPDATE"),
@@ -85,7 +86,8 @@ GUARDS = (
 # it. ``tests/test_rollout_readiness.py`` derives them from those files, never from a database.
 GUARD_FINGERPRINTS = {
     "fn_jobs_guard_update": "37e76fceaa2cbd40571fd73dca1ea55f49b362308a736198df161bbdf3f3cdcd",
-    "fn_jobs_guard_delete": "6463ca49fb19d47f846b102a7097ad17bd9c15088c179efd4712d1d2ea887498",
+    "fn_jobs_guard_delete": "79163853ba732c7cda5e335aa79ce6157a5917989edc67cf8a69ed60d3cee75e",
+    "fn_workers_security_hold_guard": "89f9631445bfb2fab9e44459ba7bbc8d01e51f04c092f77f725cf906947daa16",
     "fn_gpu_listings_guard_update": "3bde72b3c0f1e529bcf604d89fb11f53e7c77cf265a0f79610601fff690d7d36",
     "fn_allocations_guard_update": "a0fc55897b120f4f3edb7e19e85b6b1c3c45004132d8d25eb5a3fdff33f2a05d",
     "fn_result_inbox_guard_update": "ac094aea08d624a07ddb0351e5c7f7191d02d0ccbeb70a2fde5323a4af2d5446",

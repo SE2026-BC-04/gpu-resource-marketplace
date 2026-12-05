@@ -44,6 +44,12 @@ MATRIX = {
     *(("INSERT", "worker_public_keys", name) for name in ("key_id", "worker_id", "public_key_raw")),
     ("UPDATE", "worker_public_keys", "retired_at"),
 }
+# What revision 0013 adds on workers for the set-hold writer; the database at head carries both.
+FENCE_PROVISION = {
+    (privilege, "workers", name)
+    for privilege in ("SELECT", "UPDATE")
+    for name in ("security_hold", "security_hold_at", "security_hold_version")
+}
 
 WORKER_LOCK = "pg_advisory_xact_lock(hashtextextended('gpm:worker-key:' || CAST(:w AS text), 0))"
 WORKER_SHARED = "pg_advisory_xact_lock_shared(hashtextextended('gpm:worker-key:' || CAST(:w AS text), 0))"
@@ -225,10 +231,10 @@ def test_a_provisioning_login_in_a_runtime_group_is_drift(
 # --- the grants -----------------------------------------------------------------------
 
 
-def test_the_group_holds_exactly_the_matrix(owner: Engine, test_database: TestDatabase) -> None:
+def test_the_group_holds_exactly_the_matrix_and_the_fence_columns(owner: Engine, test_database: TestDatabase) -> None:
     with provisioning_login(owner, test_database):
         for role in (GROUP, LOGIN):
-            assert privileges(owner, role) == MATRIX, role
+            assert privileges(owner, role) == MATRIX | FENCE_PROVISION, role
             assert broader(owner, role) == [], role
 
 
@@ -268,7 +274,6 @@ def test_the_login_writes_the_lifecycle_statements_as_itself(owner: Engine, test
         "INSERT INTO worker_public_keys (key_id, worker_id, public_key_raw, retired_at) "
         "VALUES (gen_random_uuid(), gen_random_uuid(), decode(repeat('00', 32), 'hex'), clock_timestamp())",
         "SELECT * FROM workers",
-        "SELECT id FROM workers FOR UPDATE",
         "SELECT id FROM jobs",
         "UPDATE jobs SET status = 'CANCELLED'",
         "SELECT id FROM users",
@@ -281,6 +286,12 @@ def test_the_login_writes_the_lifecycle_statements_as_itself(owner: Engine, test
 )
 def test_the_provisioning_group_is_refused_everything_else(owner: Engine, statement: str) -> None:
     assert refused(owner, GROUP, statement) == "42501"
+
+
+def test_the_fence_update_grant_also_lets_the_group_lock_a_worker_row(owner: Engine) -> None:
+    """PostgreSQL has no narrower grant: accepted residual risk of ``DEC-P2C-FENCE-FINAL-04``."""
+    with acting_as(owner, GROUP) as c:
+        c.exec_driver_sql("SELECT id FROM workers FOR UPDATE")
 
 
 @pytest.mark.parametrize("role", RUNTIME)
@@ -422,11 +433,11 @@ def test_the_approved_retire_order_waits_for_an_allocation_lock_and_blocks_the_n
 def test_the_earlier_revisions_name_the_new_head(alembic_config: Config) -> None:
     script = ScriptDirectory.from_config(alembic_config)
 
-    assert script.get_heads() == [REVISION]
+    assert script.get_heads() == ["0013_worker_security_hold"]
     for revision in (
         "0008_manager_revision_read", "0009_outbox_repair_fence", "0010_settlement_fence", PARENT, REVISION,
     ):
-        assert REVISION in script.get_revision(revision).module.APPROVED_HEADS, revision
+        assert {REVISION, "0013_worker_security_hold"} <= set(script.get_revision(revision).module.APPROVED_HEADS), revision
 
 
 def test_downgrade_removes_the_grants_and_the_guard_and_upgrade_restores_them(

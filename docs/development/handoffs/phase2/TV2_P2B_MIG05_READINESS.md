@@ -33,14 +33,14 @@ Decided by `DEC-P2B-MIG05-01` Q2 and left to TV1: run it once before any Phase 2
 
 | Area | Rule | Codes |
 |---|---|---|
-| Repository graph | exactly one head, `0010_settlement_fence` | `MIGRATION_GRAPH` |
+| Repository graph | exactly one head, `0013_worker_security_hold` | `MIGRATION_GRAPH` |
 | Server | PostgreSQL major 16 | `UNSUPPORTED_SERVER` |
 | Identity | `session_user` and `current_user` are `gpm_manager_app` | `IDENTITY` |
-| Applied revision | readable through the column privilege and exactly `['0010_settlement_fence']`; missing, extra, earlier or later rows fail | `REVISION_*` |
+| Applied revision | readable through the column privilege and exactly `['0013_worker_security_hold']`; missing, extra, earlier or later rows fail | `REVISION_*` |
 | Tables, roles | every table of the matrix; four runtime roles as approved | `TABLE_MISSING`, `ROLE_MISSING`, `ROLE_DEFINITION` |
-| Privileges | `run_privilege_check` of `0007` and `table_level_problems` of `0008`, both over the `0007` matrix plus the `METADATA_GRANTS` of the head revision: no entry that names columns may be held on the whole table | `PRIVILEGE_MATRIX`, `PRIVILEGES_NOT_EVALUATED` |
+| Privileges | `run_privilege_check` of `0007` and `table_level_problems` of `0008`, both over the `0007` matrix plus the `METADATA_GRANTS` of `GRANT_DELTA_REVISION`: no entry that names columns may be held on the whole table | `PRIVILEGE_MATRIX`, `PRIVILEGES_NOT_EVALUATED` |
 | Trigger bypass | session `session_replication_role` is `origin`; no stored role or database setting for the runtime roles sets another value; no runtime role may `SET` it | `SESSION_REPLICATION_ROLE`, `REPLICATION_OVERRIDE` |
-| Thirteen guards (`0003`, `0004`, `0005`, `0007`, `0009`, `0010`) | present; enabled (`O`/`A`); expected timing, event and level; no `WHEN`, column list, argument, transition table or parent; the settlement effect and closure guards of `0010` are constraint triggers `DEFERRABLE INITIALLY DEFERRED`, the others neither; expected function | `GUARD_MISSING`, `GUARD_DISABLED`, `GUARD_SHAPE`, `GUARD_FUNCTION` |
+| Fifteen guards (`0003`, `0004`, `0005`, `0007`, `0009`, `0010`, `0012`, `0013`) | present; enabled (`O`/`A`); expected timing, event and level; no `WHEN`, column list, argument, transition table or parent; the settlement effect and closure guards of `0010` are constraint triggers `DEFERRABLE INITIALLY DEFERRED`, the others neither; expected function | `GUARD_MISSING`, `GUARD_DISABLED`, `GUARD_SHAPE`, `GUARD_FUNCTION` |
 | Guard functions | `plpgsql`, volatile, parallel unsafe, not strict, not leakproof, `SECURITY INVOKER`, configuration exactly `search_path=pg_catalog`, not executable by `PUBLIC`, body fingerprint | `GUARD_FUNCTION_ATTRIBUTES`, `GUARD_FUNCTION_CONFIG`, `GUARD_FUNCTION_PUBLIC`, `GUARD_FUNCTION_BODY` |
 | Other triggers | no other user trigger on a guarded table | `UNEXPECTED_TRIGGER` |
 
@@ -89,5 +89,7 @@ Follow-up for the closeout decisions:
 The 20 failures also occur without either change: 1 auth browser end-to-end test and 1 runtime HTTP browser end-to-end test (frontend dependencies not installed); 2 workflow-policy tests that fail only because pytest ran from `backend/`; 16 deployment-controller tests in `test_cd_delivery.py` and `test_cd_final_remediation.py` on a Windows host (not confirmed on Linux).
 
 The head `0010_settlement_fence` and the unit-of-work form are covered by the evidence table of `TV2_GATE_B_FENCE_IMPLEMENTATION.md`.
+
+Later heads and guards are covered by the handoffs of their revisions (`TV2_D04_UNIQUE_WORKER_KEY.md`, `TV2_KEY_PROVISIONING_ROLE.md`, `TV2_WORKER_SECURITY_HOLD.md`).
 
 **NOT_RUN:** a Linux run; simulator and frontend suites; browser end-to-end tests; any deployed Compose stack; the Manager runtime with Phase 2 loops; composition wiring; a native upgrade and probe run against a deployment.

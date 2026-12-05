@@ -63,6 +63,7 @@ BUDGETS = ProbeBudgets(
 GUARDS = (
     ("jobs", "trg_jobs_guard_update", "fn_jobs_guard_update", "UPDATE"),
     ("jobs", "trg_jobs_guard_delete", "fn_jobs_guard_delete", "DELETE"),
+    ("workers", "trg_workers_security_hold_guard", "fn_workers_security_hold_guard", "INSERT_UPDATE"),
     ("gpu_listings", "trg_gpu_listings_guard_update", "fn_gpu_listings_guard_update", "UPDATE"),
     ("allocations", "trg_allocations_guard_update", "fn_allocations_guard_update", "UPDATE"),
     ("result_inbox", "trg_result_inbox_guard_update", "fn_result_inbox_guard_update", "UPDATE"),
@@ -694,9 +695,10 @@ def test_the_database_refuses_a_write_from_inside_the_probe(
         f"revision = {GRANT_DELTA_REVISION!r}\ndown_revision = {WIDENED_CHECK_REVISION!r}\nMETADATA_GRANTS = ()\n",
         encoding="utf-8",
     )
-    (versions / "head.py").write_text(
-        f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {GRANT_DELTA_REVISION!r}\n", encoding="utf-8"
-    )
+    if GRANT_DELTA_REVISION != PHASE2_ROLLOUT_REVISION:  # one file when the head also changes the grants
+        (versions / "head.py").write_text(
+            f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {GRANT_DELTA_REVISION!r}\n", encoding="utf-8"
+        )
     engine = create_engine(test_database.url, isolation_level=isolation)
     try:
         report = probe_phase2_rollout(engine, ScriptDirectory(str(tmp_path)), BUDGETS)
