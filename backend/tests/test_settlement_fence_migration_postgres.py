@@ -36,6 +36,7 @@ from test_finalization_repository_support import (  # noqa: F401  (fixture)
 
 PARENT = "0009_outbox_repair_fence"
 REVISION = "0010_settlement_fence"
+HEAD = "0011_worker_key_raw_unique"  # a later revision, approved by name
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -584,10 +585,10 @@ def test_each_revision_names_its_approved_heads_and_the_fence_keeps_the_parent_g
     fence = script.get_revision(REVISION).module
     parent = script.get_revision(PARENT).module
 
-    assert list(script.get_heads()) == [REVISION]
+    assert list(script.get_heads()) == [HEAD]
     assert script.get_revision(REVISION).down_revision == PARENT
-    assert parent.APPROVED_HEADS == (PARENT, REVISION)
-    assert fence.APPROVED_HEADS == (REVISION,)
+    assert parent.APPROVED_HEADS == (PARENT, REVISION, HEAD)
+    assert fence.APPROVED_HEADS == (REVISION, HEAD)
     assert fence.METADATA_GRANTS == parent.METADATA_GRANTS + fence.FENCE_GRANTS
 
 
@@ -600,7 +601,7 @@ def test_upgrade_head_reaches_the_fence_from_a_new_or_earlier_database(
 
     command.upgrade(alembic_config, "head")
 
-    assert version(empty) == REVISION
+    assert version(empty) == HEAD
     with empty.connect() as c:
         columns = set(
             c.execute(
@@ -612,7 +613,7 @@ def test_upgrade_head_reaches_the_fence_from_a_new_or_earlier_database(
 
 @pytest.mark.parametrize(
     ("start", "extra_parent"),
-    [(PARENT, REVISION), (PARENT, PARENT), ("0007_phase2b_r2_grants", REVISION), ("0008_manager_revision_read", REVISION)],
+    [(PARENT, HEAD), (PARENT, PARENT), ("0007_phase2b_r2_grants", HEAD), ("0008_manager_revision_read", HEAD)],
     ids=["unknown-descendant", "second-head", "from-0007", "from-0008"],
 )
 def test_upgrade_refuses_an_unknown_descendant_or_a_second_head(

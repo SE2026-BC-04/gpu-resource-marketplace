@@ -26,6 +26,7 @@ from db_safety import TestDatabase
 from gpu_marketplace.common import rollout_readiness as readiness
 from gpu_marketplace.common.db_roles import bootstrap_roles
 from gpu_marketplace.common.rollout_readiness import (
+    GRANT_DELTA_REVISION,
     PHASE2_ROLLOUT_REVISION,
     WIDENED_CHECK_REVISION,
     ProbeBudgets,
@@ -390,7 +391,7 @@ def test_every_column_entry_covering_its_table_blocks_when_held_on_the_whole_tab
 ) -> None:
     """Where an entry names every column of its table, a per-column comparison cannot tell the two grants apart."""
     r2 = script.get_revision(R2_REVISION).module
-    delta = script.get_revision(PHASE2_ROLLOUT_REVISION).module.METADATA_GRANTS
+    delta = script.get_revision(GRANT_DELTA_REVISION).module.METADATA_GRANTS
     matrix = r2.allowed(r2.PHASE1_API_GRANTS + r2.R2_GRANTS + delta)
     covering = []
     with rolled_out.connect() as connection:
@@ -689,9 +690,12 @@ def test_the_database_refuses_a_write_from_inside_the_probe(
         "    return []\n",
         encoding="utf-8",
     )
-    (versions / "head.py").write_text(
-        f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {WIDENED_CHECK_REVISION!r}\nMETADATA_GRANTS = ()\n",
+    (versions / "delta.py").write_text(
+        f"revision = {GRANT_DELTA_REVISION!r}\ndown_revision = {WIDENED_CHECK_REVISION!r}\nMETADATA_GRANTS = ()\n",
         encoding="utf-8",
+    )
+    (versions / "head.py").write_text(
+        f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {GRANT_DELTA_REVISION!r}\n", encoding="utf-8"
     )
     engine = create_engine(test_database.url, isolation_level=isolation)
     try:

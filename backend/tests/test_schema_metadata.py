@@ -94,6 +94,7 @@ EXPECTED_UNIQUES = {
     "uq_user_roles_user_id_role_code",
     "uq_workers_user_id",
     "uq_worker_public_keys_worker_id_key_id",
+    "uq_worker_public_keys_raw",
     "uq_gpu_listings_id_worker_id",
     "uq_jobs_enqueue_seq",
     "uq_jobs_id_listing_id",

@@ -5,7 +5,7 @@ Phase 2 task. It reports why the database does not carry the complete rollout: t
 tables and effective privileges of the approved matrix, the runtime role definitions, the session identity and
 ``session_replication_role``, and the mandatory guard triggers including a pinned fingerprint of each function body. It
 reuses the checks the migrations own (``run_privilege_check`` of revision 0007 and ``table_level_problems`` of
-revision 0008, over the 0007 matrix plus the deltas the head revision names, and ``role_definition_problems``), so there is one
+revision 0008, over the 0007 matrix plus the deltas ``GRANT_DELTA_REVISION`` names, and ``role_definition_problems``), so there is one
 privilege matrix.
 
 It runs in one ``READ ONLY`` transaction with transaction-local timeouts, always rolls back and closes, repairs
@@ -34,8 +34,9 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 
-# Both pins change only through review, together with the migration that moves the head.
-PHASE2_ROLLOUT_REVISION = "0010_settlement_fence"
+# The pins change only through review, together with the migration that moves the head or the runtime grants.
+PHASE2_ROLLOUT_REVISION = "0011_worker_key_raw_unique"
+GRANT_DELTA_REVISION = "0010_settlement_fence"  # the last revision that changes runtime privileges
 MATRIX_REVISION = "0007_phase2b_r2_grants"
 WIDENED_CHECK_REVISION = "0008_manager_revision_read"  # owns table_level_problems
 PROBE_IDENTITY = RoleNames().manager_login
@@ -232,9 +233,9 @@ def load_rollout_graph(script: ScriptDirectory) -> RolloutGraph | None:
         if script.get_heads() != [PHASE2_ROLLOUT_REVISION]:
             return None
         matrix = script.get_revision(MATRIX_REVISION).module
-        head = script.get_revision(PHASE2_ROLLOUT_REVISION).module
+        delta = script.get_revision(GRANT_DELTA_REVISION).module.METADATA_GRANTS
         widened = script.get_revision(WIDENED_CHECK_REVISION).module.table_level_problems
-        return RolloutGraph(matrix, head.METADATA_GRANTS, widened)
+        return RolloutGraph(matrix, delta, widened)
     except Exception:
         return None
 

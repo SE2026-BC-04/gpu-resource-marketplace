@@ -43,7 +43,7 @@ READER = "0008_manager_revision_read"
 MATRIX = "0007_phase2b_r2_grants"
 ATTESTATION_VAR = "GPM_SETTLEMENT_NEVER_ENABLED"
 # A later revision adds its exact id here; no descendant is accepted automatically.
-APPROVED_HEADS = (revision,)
+APPROVED_HEADS = (revision, "0011_worker_key_raw_unique")
 TABLE = "execution_attempts"
 UUID = postgresql.UUID(as_uuid=False)
 
