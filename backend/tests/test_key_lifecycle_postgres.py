@@ -180,11 +180,15 @@ def test_a_writer_queued_behind_allocation_holds_no_key_lock_so_no_cycle_forms(r
 def test_two_concurrent_registrations_cannot_both_become_the_third_key(r2_database: Engine) -> None:
     worker_id = new_worker(r2_database)
     lifecycle = service(r2_database)
-    lifecycle.register(material(worker_id))
+    k1 = material(worker_id)
+    lifecycle.register(k1)
     with pool() as executor, r2_database.connect() as gate:
         transaction = gate.begin()
         gate.execute(SHARED_WORKER, {"worker": worker_id})
-        calls = [executor.submit(lifecycle.register, material(worker_id)) for _ in range(2)]
+        calls = [
+            executor.submit(lifecycle.rotate, material(worker_id), expected_active_key_id=k1.key_id)
+            for _ in range(2)
+        ]
         try:
             deadline = monotonic() + 10
             while len(advisory_locks(r2_database, granted=False)) < 2:

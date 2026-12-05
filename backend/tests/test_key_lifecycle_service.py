@@ -100,12 +100,12 @@ def test_register_refuses_an_unknown_worker() -> None:
     assert writes(db) == [] and "COMMIT" not in db.log
 
 
-def test_a_second_key_is_allowed_and_a_third_is_refused() -> None:
+def test_a_second_key_is_added_by_rotation_and_a_third_is_refused() -> None:
     first = material()
     db = FakeDatabase(first.worker_id)
     lifecycle = service(db)
     lifecycle.register(first)
-    lifecycle.register(material(first.worker_id))
+    lifecycle.rotate(material(first.worker_id), expected_active_key_id=first.key_id)
     refused("TOO_MANY_ACTIVE_KEYS", lambda: lifecycle.register(material(first.worker_id)))
     assert len(db.keys) == 2
 

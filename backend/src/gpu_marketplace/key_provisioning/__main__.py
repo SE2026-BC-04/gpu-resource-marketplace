@@ -74,7 +74,7 @@ def _parser() -> _Parser:
     )
     commands = parser.add_subparsers(dest="command", required=True)
     for name, summary in (
-        ("register", "register a first or second public key"),
+        ("register", "register the first key of a Worker with no active key"),
         ("rotate", "register K2 while exactly --old-key-id is active"),
         ("retire", "set retired_at; with --keep-key-id, finish a rotation"),
     ):

@@ -128,7 +128,7 @@ class WorkerKeyLifecycleV1:
     # --- operations ---------------------------------------------------------------
 
     def register(self, material: KeyMaterialV1) -> KeyLifecycleResult:
-        """First key of a Worker, or a second one beside it (KL-08)."""
+        """First key of a Worker with no active key (KL-08). A second one needs ``rotate``."""
         return self._add_key(material, expected_active_key_id=None)
 
     def rotate(self, material: KeyMaterialV1, *, expected_active_key_id: UUID) -> KeyLifecycleResult:
@@ -185,7 +185,10 @@ class WorkerKeyLifecycleV1:
             active = self._active(connection, worker_id)
             if len(active) >= 2:
                 raise KeyLifecycleError("TOO_MANY_ACTIVE_KEYS")
-            if expected_active_key_id is not None and active != {expected_active_key_id}:
+            if expected_active_key_id is None:
+                if active:
+                    raise KeyLifecycleError("ROTATION_REQUIRED")
+            elif active != {expected_active_key_id}:
                 raise KeyLifecycleError("UNEXPECTED_ACTIVE_KEYS")
             connection.execute(
                 _INSERT,
