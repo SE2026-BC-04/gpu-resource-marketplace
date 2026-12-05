@@ -369,6 +369,67 @@ def _unsafe_public_key_reason(public_key_raw: bytes) -> str | None:
     return None
 
 
+# --- key admission (registration path only; the verifier above and below is unaffected) --------
+
+KEY_REGISTRATION_V1_PREFIX = b"GPU-MARKETPLACE:KEY-REGISTRATION:V1\n"
+
+
+class PublicKeyNotAdmissibleError(ValueError):
+    """A registration refused before any write. Fixed reason; never the key or signature.
+
+    Not a ``SignedV1VerificationFault``: no receipt was examined and no verdict exists.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"PUBLIC_KEY_NOT_ADMISSIBLE: {reason}")
+        self.reason = reason
+
+
+def _is_uuid4(value: object) -> bool:
+    return type(value) is UUID and value.version == 4
+
+
+def key_registration_message_v1(worker_id: UUID, key_id: UUID) -> bytes:
+    """The bytes the new private key signs to register: domain, ``worker_id``, ``key_id``."""
+    if not _is_uuid4(worker_id) or not _is_uuid4(key_id):
+        raise PublicKeyNotAdmissibleError("IDENTITY_NOT_UUID4")
+    return KEY_REGISTRATION_V1_PREFIX + f"{worker_id}\n{key_id}".encode("ascii")
+
+
+def _self_check_passes(public_key_raw: bytes, signature: bytes, message: bytes) -> bool:
+    try:
+        Ed25519PublicKey.from_public_bytes(public_key_raw).verify(signature, message)
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+def admit_worker_public_key_v1(
+    *, worker_id: UUID, key_id: UUID, public_key_raw: bytes, self_check_signature: bytes
+) -> None:
+    """Admission of ``DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01`` (SF4-ADMISSION-01), contract KL-07.
+
+    Exactly 32 bytes, canonical ``y``, not small-order, and the key verifies a signature
+    over ``key_registration_message_v1``. Pure; returns ``None`` when admitted, else raises
+    ``PublicKeyNotAdmissibleError``. This is not curve or subgroup validation: it only keeps
+    a key that cannot pass out of the provisioning path. It is not the G1 proof of
+    possession required before allocation. Any other backend exception propagates.
+    """
+    message = key_registration_message_v1(worker_id, key_id)
+    if type(public_key_raw) is not bytes or len(public_key_raw) != 32:
+        raise PublicKeyNotAdmissibleError("PUBLIC_KEY_NOT_32_BYTES")
+    unsafe_reason = _unsafe_public_key_reason(public_key_raw)
+    if unsafe_reason is not None:
+        raise PublicKeyNotAdmissibleError(unsafe_reason)
+    if type(self_check_signature) is not bytes or len(self_check_signature) != 64:
+        raise PublicKeyNotAdmissibleError("SELF_CHECK_SIGNATURE_MALFORMED")
+    if not _self_check_passes(public_key_raw, self_check_signature, message):
+        raise PublicKeyNotAdmissibleError("SELF_CHECK_FAILED")
+
+
+# --- lookup and verification ------------------------------------------------------------------
+
+
 def read_signed_key_id_v1(
     original_envelope_raw: bytes,
     *,
