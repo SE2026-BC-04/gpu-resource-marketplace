@@ -3,16 +3,17 @@
 ``probe_phase2_rollout`` is the one fail-closed preflight a Manager runs, as ``gpm_manager_app``, before it admits a
 Phase 2 task. It reports why the database does not carry the complete rollout: the exact single Alembic head, the
 tables and effective privileges of the approved matrix, the runtime role definitions, the session identity and
-``session_replication_role``, and the six guard triggers including a pinned fingerprint of each function body. It
+``session_replication_role``, and the mandatory guard triggers including a pinned fingerprint of each function body. It
 reuses the checks the migrations own (``run_privilege_check`` of revision 0007 and ``table_level_problems`` of
-revision 0009, over the 0007 matrix plus the metadata-read and repair-column deltas, and ``role_definition_problems``), so there is one
+revision 0008, over the 0007 matrix plus the deltas the head revision names, and ``role_definition_problems``), so there is one
 privilege matrix.
 
 It runs in one ``READ ONLY`` transaction with transaction-local timeouts, always rolls back and closes, repairs
 nothing and never retries. A report holds only closed codes and object names taken from reviewed constants; no
 driver, SQL or exception text reaches it. Whatever cannot be verified is a problem.
 
-Composition into Manager startup belongs to TV1; nothing calls this yet. A report is a point-in-time observation and
+Composition into Manager startup belongs to TV1; nothing calls this yet. ``repositories.phase2_readiness`` runs the
+same inspection as a Manager unit of work with a cleanup report. A report is a point-in-time observation and
 not an audit of constraints, indexes, column types or rewrite rules. It does not replace
 ``tools/verify_alembic_head.py``. See ``docs/development/handoffs/phase2/TV2_P2B_MIG05_READINESS.md``.
 """
@@ -46,7 +47,7 @@ _TRIGGER_TYPES = {"UPDATE": 19, "DELETE": 11}
 # AFTER ROW constraint triggers, DEFERRABLE INITIALLY DEFERRED: INSERT = 5, UPDATE = 17.
 _DEFERRED_TYPES = {"DEFERRED_INSERT": 5, "DEFERRED_UPDATE": 17}
 
-# The guards of revisions 0003, 0004, 0005, 0007 and 0009: (table, trigger, function, event).
+# The guards of revisions 0003, 0004, 0005, 0007, 0009 and 0010: (table, trigger, function, event).
 GUARDS = (
     ("jobs", "trg_jobs_guard_update", "fn_jobs_guard_update", "UPDATE"),
     ("jobs", "trg_jobs_guard_delete", "fn_jobs_guard_delete", "DELETE"),
@@ -87,7 +88,7 @@ GUARD_FINGERPRINTS = {
     "fn_execution_outbox_repair_guard": "da0649546d2ff6cfde600bb4fd5b754f76051e16e80e3ed805eba972d047078e",
 }
 
-# Everything else about a guard function, as all four migrations create it.
+# Everything else about a guard function, as every migration that creates one does.
 _FUNCTION_ATTRIBUTES = {
     "language": "plpgsql",
     "volatility": "v",
@@ -165,6 +166,15 @@ class RolloutReadiness:
         return (*lines, f"and {self.omitted} more") if self.omitted else lines
 
 
+@dataclass(frozen=True)
+class RolloutGraph:
+    """What the inspection takes from the reviewed migrations."""
+
+    matrix: ModuleType
+    delta: tuple
+    widened: Callable[..., list[str]]
+
+
 @dataclass(frozen=True, kw_only=True)
 class ProbeBudgets:
     """Explicit time limits of one probe. There are no defaults: production values are not decided."""
@@ -198,34 +208,53 @@ def create_probe_engine(database_url: str, budgets: ProbeBudgets) -> Engine:
 
 def probe_phase2_rollout(engine: Engine, script: ScriptDirectory, budgets: ProbeBudgets) -> RolloutReadiness:
     """Inspect the database behind ``engine``; ``script`` is the repository migration directory."""
-    try:
-        if script.get_heads() != [PHASE2_ROLLOUT_REVISION]:
-            return RolloutReadiness((Problem(ProblemCode.MIGRATION_GRAPH),))
-        matrix = script.get_revision(MATRIX_REVISION).module
-        head = script.get_revision(PHASE2_ROLLOUT_REVISION).module
-        delta, widened = head.METADATA_GRANTS, script.get_revision(WIDENED_CHECK_REVISION).module.table_level_problems
-    except Exception:
+    graph = load_rollout_graph(script)
+    if graph is None:
         return RolloutReadiness((Problem(ProblemCode.MIGRATION_GRAPH),))
 
     try:
         connection = engine.connect()
-    except PoolTimeoutError:
-        return RolloutReadiness((Problem(ProblemCode.CHECKOUT_TIMEOUT),))
-    except Exception:
-        return RolloutReadiness((Problem(ProblemCode.CONNECT_FAILED),))
+    except Exception as error:  # noqa: BLE001 - reduced to a closed code
+        return RolloutReadiness((connect_problem(error),))
 
     found: list[Problem] = []
     try:
-        _inspect(connection, matrix, delta, widened, budgets, found)
+        found = inspect_rollout(connection, graph, budgets)
+    finally:
+        if not _release(connection):
+            found.append(Problem(ProblemCode.CLEANUP_FAILED))
+    return RolloutReadiness.of(found)
+
+
+def load_rollout_graph(script: ScriptDirectory) -> RolloutGraph | None:
+    """``None`` unless ``script`` has exactly the expected head and the checks it needs."""
+    try:
+        if script.get_heads() != [PHASE2_ROLLOUT_REVISION]:
+            return None
+        matrix = script.get_revision(MATRIX_REVISION).module
+        head = script.get_revision(PHASE2_ROLLOUT_REVISION).module
+        widened = script.get_revision(WIDENED_CHECK_REVISION).module.table_level_problems
+        return RolloutGraph(matrix, head.METADATA_GRANTS, widened)
+    except Exception:
+        return None
+
+
+def connect_problem(error: Exception) -> Problem:
+    timed_out = isinstance(error, PoolTimeoutError)
+    return Problem(ProblemCode.CHECKOUT_TIMEOUT if timed_out else ProblemCode.CONNECT_FAILED)
+
+
+def inspect_rollout(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets) -> list[Problem]:
+    """Inspect over a connection with no transaction yet; the caller rolls it back and closes it."""
+    found: list[Problem] = []
+    try:
+        _inspect(connection, graph, budgets, found)
     except DBAPIError as error:
         timed_out = getattr(error.orig, "sqlstate", None) in _TIMEOUT_STATES
         found.append(Problem(ProblemCode.DATABASE_TIMEOUT if timed_out else ProblemCode.DATABASE_ERROR))
     except Exception:
         found.append(Problem(ProblemCode.DATABASE_ERROR))
-    finally:
-        if not _release(connection):
-            found.append(Problem(ProblemCode.CLEANUP_FAILED))
-    return RolloutReadiness.of(found)
+    return found
 
 
 def _release(connection: Connection) -> bool:
@@ -246,14 +275,7 @@ def _release(connection: Connection) -> bool:
     return clean
 
 
-def _inspect(
-    connection: Connection,
-    matrix: ModuleType,
-    delta: tuple,
-    widened: Callable[..., list[str]],
-    budgets: ProbeBudgets,
-    found: list[Problem],
-) -> None:
+def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets, found: list[Problem]) -> None:
     # An explicit isolation level also overrides an AUTOCOMMIT engine, where READ ONLY would not hold.
     connection.execution_options(isolation_level="REPEATABLE READ")
     connection.exec_driver_sql("SET TRANSACTION READ ONLY")
@@ -266,7 +288,7 @@ def _inspect(
     )
     _session_checks(connection, found)
     _revision_checks(connection, found)
-    _matrix_checks(connection, matrix, delta, widened, found)
+    _matrix_checks(connection, graph.matrix, graph.delta, graph.widened, found)
     _guard_checks(connection, found)
 
 

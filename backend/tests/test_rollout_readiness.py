@@ -23,7 +23,9 @@ from gpu_marketplace.common.rollout_readiness import (
     create_probe_engine,
     probe_phase2_rollout,
 )
+from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEvidence, UowCleanupReport
 from gpu_marketplace.manager.service import run_manager
+from gpu_marketplace.repositories.phase2_readiness import PostgresPhase2ReadinessOperation, RolloutNotReady
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 FAKE_SECRET = "not-a-real-password"
@@ -164,3 +166,45 @@ def test_a_blocked_report_keeps_the_manager_from_starting() -> None:
         asyncio.run(scenario())
     finally:
         engine.dispose()
+
+
+def test_the_readiness_operation_never_connects_for_a_wrong_graph_and_says_it_acquired_nothing(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "versions").mkdir()
+    engine = create_probe_engine(UNREACHABLE_URL, BUDGETS)
+    connects: list[bool] = []
+    event.listen(engine, "do_connect", lambda *_: connects.append(True))
+    reports: list[UowCleanupReport] = []
+    try:
+        operation = PostgresPhase2ReadinessOperation(engine, ScriptDirectory(str(tmp_path)), BUDGETS)
+        with pytest.raises(RolloutNotReady) as raised:
+            operation(reports.append)
+    finally:
+        engine.dispose()
+
+    assert raised.value.readiness.problems == (Problem(ProblemCode.MIGRATION_GRAPH),)
+    assert connects == []
+    assert reports == [
+        UowCleanupReport(
+            CleanupDisposition.NO_OWNERSHIP_ACQUIRED, frozenset({CleanupEvidence.NO_ACQUISITION})
+        )
+    ]
+
+
+def test_an_unreachable_database_leaves_the_readiness_cleanup_unresolved_and_leaks_nothing() -> None:
+    engine = create_probe_engine(UNREACHABLE_URL, BUDGETS)
+    reports: list[UowCleanupReport] = []
+    try:
+        with pytest.raises(RolloutNotReady) as raised:
+            PostgresPhase2ReadinessOperation(engine, repository_script(), BUDGETS)(reports.append)
+    finally:
+        engine.dispose()
+
+    assert raised.value.readiness.problems == (Problem(ProblemCode.CONNECT_FAILED),)
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__
+    rendered = str(raised.value) + repr(raised.value) + repr(raised.value.readiness)
+    assert "CONNECT_FAILED" in str(raised.value)
+    for secret in (FAKE_SECRET, "probe_user", "probe_database", "127.0.0.1"):
+        assert secret not in rendered
+    assert reports == [UowCleanupReport(CleanupDisposition.UNRESOLVED, frozenset())]
