@@ -48,9 +48,10 @@ RESULT = uuid.UUID("44444444-4444-4444-8444-444444444444")
 OTHER = uuid.UUID("55555555-5555-4555-8555-555555555555")
 DEADLINE = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
 
-FALLBACK = FallbackExpectation(JOB, ATTEMPT)
-FINALIZE = FinalizeExpectation(JOB, ATTEMPT, INBOX, RESULT)
-REJECT = RejectExpectation(JOB, ATTEMPT, INBOX, RESULT, "INVALID_SIGNATURE")
+OPERATION = uuid.UUID(int=0x2B15)
+FALLBACK = FallbackExpectation(JOB, ATTEMPT, OPERATION, 1)
+FINALIZE = FinalizeExpectation(JOB, ATTEMPT, INBOX, RESULT, OPERATION, 1)
+REJECT = RejectExpectation(JOB, ATTEMPT, INBOX, RESULT, "INVALID_SIGNATURE", OPERATION, 1)
 
 
 def row(state: str, code: str | None = None, **overrides: Any) -> InboxRowFacts:
@@ -180,7 +181,7 @@ def test_reconciliation_refuses_a_housekeeping_batch_before_any_database_work() 
     def never() -> Any:
         raise AssertionError("no unit of work may be opened")
 
-    port = PostgresDeadlineSettlement(never, lock_timeout_ms=1, statement_timeout_ms=1)
+    port = PostgresDeadlineSettlement(never, lock_timeout_ms=1, statement_timeout_ms=1, owner_instance=OPERATION)
     expected = finalization_contract.HousekeepingExpectation(JOB, (INBOX,), "ALREADY_TERMINAL")
 
     with pytest.raises(TypeError, match="not reconciled by this port"):
@@ -336,13 +337,13 @@ def test_fallback_is_answered_from_the_graph_alone(graph: GraphClass, answer: ty
 
 
 def test_fallback_with_another_attempt_fails_closed() -> None:
-    assert reconcile_snapshot(fallen_back(), FallbackExpectation(JOB, OTHER)) == SettlementUnknown(GraphClass.INVALID)
+    assert reconcile_snapshot(fallen_back(), FallbackExpectation(JOB, OTHER, OPERATION, 1)) == SettlementUnknown(GraphClass.INVALID)
 
 
 @pytest.mark.parametrize("code", ["NOT_SELECTED", "ALREADY_TERMINAL", "INVALID_STRUCTURE", ""])
 def test_a_reject_expectation_carries_only_a_definitive_code(code: str) -> None:
     with pytest.raises(ValueError):
-        RejectExpectation(JOB, ATTEMPT, INBOX, RESULT, code)
+        RejectExpectation(JOB, ATTEMPT, INBOX, RESULT, code, OPERATION, 1)
 
 
 def test_the_pending_cursor_is_the_contract_pair() -> None:
@@ -372,17 +373,20 @@ def test_the_adapter_has_no_default_budget(missing: str) -> None:
     del budgets[missing]
 
     with pytest.raises(TypeError):
-        PostgresDeadlineSettlement(lambda: None, **budgets)  # type: ignore[arg-type,return-value]
+        PostgresDeadlineSettlement(lambda: None, owner_instance=OPERATION, **budgets)  # type: ignore[arg-type,return-value]
 
 
 def test_deadline_fallback_forwards_the_operation_cleanup_sink() -> None:
     report = object()
     unit = Mock()
     unit.write.return_value = Abandoned("fallback-result")
-    port = PostgresDeadlineSettlement(lambda: None, lock_timeout_ms=1, statement_timeout_ms=1)
+    port = PostgresDeadlineSettlement(lambda: None, lock_timeout_ms=1, statement_timeout_ms=1, owner_instance=OPERATION)
     port._unit = unit
+    intent = finalization_contract.FenceIntent(
+        JOB, ATTEMPT, OPERATION, finalization_contract.SettlementKind.FALLBACK, None, None, None, 1
+    )
 
-    result = port.deadline_fallback(JOB, report=report)
+    result = port.deadline_fallback(JOB, intent, report=report)
 
     assert result == "fallback-result"
     assert unit.write.call_args.kwargs["report"] is report
@@ -392,10 +396,10 @@ def test_settlement_reconciliation_forwards_the_operation_cleanup_sink() -> None
     report = object()
     unit = Mock()
     unit.read.return_value = running()
-    port = PostgresDeadlineSettlement(lambda: None, lock_timeout_ms=1, statement_timeout_ms=1)
+    port = PostgresDeadlineSettlement(lambda: None, lock_timeout_ms=1, statement_timeout_ms=1, owner_instance=OPERATION)
     port._unit = unit
 
     result = port.reconcile_settlement(FALLBACK, report=report)
 
-    assert type(result) is NotSettled
+    assert type(result.answer) is NotSettled
     assert unit.read.call_args.kwargs["report"] is report

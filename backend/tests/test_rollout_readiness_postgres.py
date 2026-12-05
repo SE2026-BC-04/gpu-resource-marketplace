@@ -8,6 +8,7 @@ so every test that changes one restores it before it ends.
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -26,6 +27,7 @@ from gpu_marketplace.common import rollout_readiness as readiness
 from gpu_marketplace.common.db_roles import bootstrap_roles
 from gpu_marketplace.common.rollout_readiness import (
     PHASE2_ROLLOUT_REVISION,
+    WIDENED_CHECK_REVISION,
     ProbeBudgets,
     Problem,
     ProblemCode,
@@ -34,6 +36,15 @@ from gpu_marketplace.common.rollout_readiness import (
     probe_phase2_rollout,
 )
 from role_credentials import restored_login_role_credentials
+from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEvidence, UowCleanupReport
+from gpu_marketplace.manager.bounded_executor import BoundedExecutor
+from gpu_marketplace.manager.resource_admission import (
+    ManagerResourceAdmission,
+    ManagerResourceBudget,
+    ManagerResourceLane,
+    ManagerResourceVector,
+)
+from gpu_marketplace.repositories.phase2_readiness import PostgresPhase2ReadinessOperation, RolloutNotReady
 
 PHASE1_HEAD = "0005_listing_d7"
 R1_REVISION = "0006_phase2b_schema"
@@ -54,6 +65,18 @@ GUARDS = (
     ("gpu_listings", "trg_gpu_listings_guard_update", "fn_gpu_listings_guard_update", "UPDATE"),
     ("allocations", "trg_allocations_guard_update", "fn_allocations_guard_update", "UPDATE"),
     ("result_inbox", "trg_result_inbox_guard_update", "fn_result_inbox_guard_update", "UPDATE"),
+    ("execution_attempts", "trg_execution_attempts_guard_update", "fn_execution_attempts_guard_update", "UPDATE"),
+    ("execution_attempts", "trg_execution_attempts_settlement_closure", "fn_settlement_closure_guard", "UPDATE"),
+    ("jobs", "trg_jobs_settlement_effect", "fn_settlement_effect_guard", "UPDATE"),
+    ("allocations", "trg_allocations_settlement_effect", "fn_settlement_effect_guard", "UPDATE"),
+    ("result_inbox", "trg_result_inbox_settlement_effect", "fn_settlement_effect_guard", "UPDATE"),
+    ("signed_results", "trg_signed_results_settlement_effect", "fn_settlement_effect_guard", "INSERT"),
+    (
+        "job_reputation_contributions",
+        "trg_job_reputation_contributions_settlement_effect",
+        "fn_settlement_effect_guard",
+        "INSERT",
+    ),
 )
 
 
@@ -214,6 +237,7 @@ def test_downgrading_blocks_and_upgrading_again_is_ready(
     command.downgrade(alembic_config, R2_REVISION)
     assert not probe(logins, script).ready
 
+    logins.dispose()  # the fence revision refuses while a Manager writer is connected
     command.upgrade(alembic_config, PHASE2_ROLLOUT_REVISION)
     assert probe(logins, script).problems == ()
 
@@ -488,7 +512,25 @@ def test_every_mandatory_guard_must_exist_be_enabled_and_unchanged(
 
     report = probe(logins, script)
 
-    assert report.problems == (Problem(code, trigger),)
+    # A shared function body is reported once for every trigger that calls it.
+    subjects = [g[1] for g in GUARDS if g[2] == function] if change == "tamper" else [trigger]
+    assert report.problems == tuple(Problem(code, subject) for subject in subjects)
+
+
+@pytest.mark.parametrize("timing", ("NOT DEFERRABLE", "DEFERRABLE INITIALLY IMMEDIATE"))
+def test_a_settlement_guard_that_is_not_checked_at_commit_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, timing: str
+) -> None:
+    run(
+        rolled_out,
+        "DROP TRIGGER trg_jobs_settlement_effect ON public.jobs",
+        f"CREATE CONSTRAINT TRIGGER trg_jobs_settlement_effect AFTER UPDATE ON public.jobs {timing} "
+        "FOR EACH ROW EXECUTE FUNCTION public.fn_settlement_effect_guard()",
+    )
+
+    report = probe(logins, script)
+
+    assert report.problems == (Problem(ProblemCode.GUARD_SHAPE, "trg_jobs_settlement_effect"),)
 
 
 def test_one_extra_character_in_a_guard_body_blocks(
@@ -641,10 +683,14 @@ def test_the_database_refuses_a_write_from_inside_the_probe(
         "    bind.execute(sa.text('CREATE TABLE public.t_probe_write (id integer)'))\n",
         encoding="utf-8",
     )
-    (versions / "head.py").write_text(
-        f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {R2_REVISION!r}\nMETADATA_GRANTS = ()\n"
+    (versions / "widened.py").write_text(
+        f"revision = {WIDENED_CHECK_REVISION!r}\ndown_revision = {R2_REVISION!r}\n"
         "def table_level_problems(bind, r2, grants):\n"
         "    return []\n",
+        encoding="utf-8",
+    )
+    (versions / "head.py").write_text(
+        f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {WIDENED_CHECK_REVISION!r}\nMETADATA_GRANTS = ()\n",
         encoding="utf-8",
     )
     engine = create_engine(test_database.url, isolation_level=isolation)
@@ -723,3 +769,177 @@ def test_a_cleanup_failure_blocks_without_the_driver_message(
     assert report.problems == (Problem(ProblemCode.CLEANUP_FAILED),)
     assert "private" not in " ".join(report.describe()) + repr(report)
     assert engine.pool.checkedout() == 0
+
+
+# The same inspection as a Manager unit of work (#111): one operation-bound cleanup report.
+
+CLEAN_REPORT = UowCleanupReport(
+    CleanupDisposition.CLEAN,
+    frozenset({CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED}),
+)
+
+
+def operation_on(engine: Engine, script: ScriptDirectory, budgets: ProbeBudgets = BUDGETS):
+    return PostgresPhase2ReadinessOperation(engine, script, budgets)
+
+
+def refused(engine: Engine, script: ScriptDirectory, budgets: ProbeBudgets = BUDGETS) -> tuple[RolloutNotReady, list]:
+    reports: list[UowCleanupReport] = []
+    with pytest.raises(RolloutNotReady) as raised:
+        operation_on(engine, script, budgets)(reports.append)
+    return raised.value, reports
+
+
+def test_a_ready_rollout_returns_after_one_repeatable_read_only_transaction_and_a_clean_report(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = logins.engine()
+    seen: list[tuple[str, str]] = []
+    original = readiness._guard_checks
+
+    def observing(connection, found) -> None:
+        seen.append(
+            tuple(
+                connection.execute(text(f"SHOW {name}")).scalar_one()
+                for name in ("transaction_isolation", "transaction_read_only")
+            )
+        )
+        original(connection, found)
+
+    monkeypatch.setattr(readiness, "_guard_checks", observing)
+    operation = operation_on(engine, script)
+    reports: list[UowCleanupReport] = []
+
+    assert operation(reports.append) is None
+    assert operation(reports.append) is None
+
+    assert seen == [("repeatable read", "on")] * 2
+    assert reports == [CLEAN_REPORT] * 2
+    assert engine.pool.checkedout() == 0
+
+
+def test_a_missing_rollout_raises_its_reasons_after_a_clean_report(
+    owner: Engine, logins: Logins, script: ScriptDirectory
+) -> None:
+    engine = logins.engine()
+
+    error, reports = refused(engine, script)
+
+    assert ProblemCode.REVISION_UNREADABLE in {problem.code for problem in error.readiness.problems}
+    assert reports == [CLEAN_REPORT]
+    assert engine.pool.checkedout() == 0
+
+
+def test_a_readiness_read_that_times_out_is_not_ready_and_still_clean(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory
+) -> None:
+    budgets = ProbeBudgets(
+        connect_timeout_seconds=5, pool_timeout_seconds=1, statement_timeout_ms=10_000, lock_timeout_ms=200
+    )
+    engine = logins.engine(budgets=budgets)
+    with rolled_out.connect() as holder:
+        holder.exec_driver_sql("LOCK TABLE public.alembic_version IN ACCESS EXCLUSIVE MODE")
+        error, reports = refused(engine, script, budgets)
+        holder.rollback()
+
+    assert error.readiness.problems == (Problem(ProblemCode.DATABASE_TIMEOUT),)
+    assert reports == [CLEAN_REPORT]
+    assert engine.pool.checkedout() == 0
+
+
+def test_a_readiness_checkout_that_times_out_stays_unresolved(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory
+) -> None:
+    engine = logins.engine()
+    with engine.connect():
+        error, reports = refused(engine, script)
+
+    assert error.readiness.problems == (Problem(ProblemCode.CHECKOUT_TIMEOUT),)
+    assert reports == [UowCleanupReport(CleanupDisposition.UNRESOLVED, frozenset())]
+
+
+@pytest.mark.parametrize(
+    ("step", "disposition"),
+    (("rollback", CleanupDisposition.INVALIDATED), ("close", CleanupDisposition.UNRESOLVED)),
+)
+def test_a_failed_release_is_never_ready_and_never_reported_clean(
+    rolled_out: Engine,
+    logins: Logins,
+    script: ScriptDirectory,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+    disposition: CleanupDisposition,
+) -> None:
+    from sqlalchemy.engine import Connection
+
+    engine = logins.engine()
+    operation_on(engine, script)(lambda report: None)  # dialect initialisation also rolls back
+    original = getattr(Connection, step)
+
+    def failing(self: Connection) -> None:
+        original(self)
+        raise RuntimeError("driver detail that must stay private")
+
+    monkeypatch.setattr(Connection, step, failing)
+    error, reports = refused(engine, script)
+    monkeypatch.undo()
+
+    assert error.readiness.problems == (Problem(ProblemCode.CLEANUP_FAILED),)
+    assert "private" not in str(error) + repr(error)
+    assert error.__suppress_context__
+    assert [report.disposition for report in reports] == [disposition]
+    assert engine.pool.checkedout() == 0
+
+
+def test_an_interrupted_readiness_read_propagates_after_releasing_and_reporting(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = logins.engine()
+
+    def interrupted(connection, found) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(readiness, "_guard_checks", interrupted)
+    reports: list[UowCleanupReport] = []
+    with pytest.raises(KeyboardInterrupt):
+        operation_on(engine, script)(reports.append)
+
+    assert reports == [CLEAN_REPORT]
+    assert engine.pool.checkedout() == 0
+
+
+@pytest.mark.parametrize("ready", (True, False), ids=("ready", "not-ready"))
+def test_the_admission_owner_releases_what_the_readiness_operation_reports(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, ready: bool
+) -> None:
+    engine = logins.engine() if ready else logins.engine("gpm_api_app")
+    operation = operation_on(engine, script)
+    vector = ManagerResourceVector(1, 1, 1)
+
+    async def scenario() -> None:
+        executors = {lane: BoundedExecutor(max_workers=2, max_pending=0) for lane in ManagerResourceLane}
+        admission = ManagerResourceAdmission(
+            ManagerResourceBudget(ManagerResourceVector(8, 8, 8), {lane: vector for lane in ManagerResourceLane}),
+            lane_executors=executors,
+        )
+        try:
+            handle = admission.submit_db(
+                ManagerResourceLane.SCHEDULER, vector, operation, on_outcome=lambda completion: None
+            )
+            if ready:
+                assert await handle.wait() is None
+            else:
+                with pytest.raises(RolloutNotReady):
+                    await handle.wait()
+            await admission.wait_for_workers_idle()
+            snapshot = admission.snapshot()
+            assert snapshot.used.database_connections == 0
+            assert snapshot.db_ownership_complete
+            assert not snapshot.db_admissions_closed
+        finally:
+            admission.close_admission()
+            await admission.drain()
+            for executor in executors.values():
+                await executor.shutdown()
+
+    asyncio.run(scenario())
