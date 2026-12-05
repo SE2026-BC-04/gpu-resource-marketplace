@@ -177,7 +177,7 @@ While a Worker is held, no evidence of its Jobs is purged, terminal Jobs include
 - Keys are unaffected: there is no `DELETE` on `worker_public_keys`.
 - This is an additional hold beside the OPEN-Dispute hold and the Gate B fence hold; each is checked independently. The 23-day rule and audit-log TTLs are otherwise unchanged.
 - **Not retroactive:** evidence purged before the hold committed is not restored.
-- ADR-006 needs an addendum saying this. I found no purge implementation in `backend/src` at the SHA read, so this binds the future cleanup path and it must not be wired without the check.
+- ADR-006 is **not** changed together with this delta: it gets a separate small docs PR (FINAL-04). That addendum states the hold over the whole Job graph of a held Worker, independent of the OPEN-Dispute and Gate B holds and not retroactive, and it is synchronized before any retention implementation lands. I found no purge implementation in `backend/src` at the SHA read, so this binds the future cleanup path and it must not be wired without the check.
 
 | Race | Result |
 |---|---|
