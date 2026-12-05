@@ -1,0 +1,271 @@
+# GA-6: rejection provenance and key-identity serialization seam (v0.3)
+
+**Owner:** TV2 (persistence, write boundary, SQL and lock plan). TV3 owns the trusted assessment and the verifier-facing provenance contract. **Acceptance:** TV1.
+**Status:** `SCOPED_SEAM_DESIGN_ACCEPTED` / `MINIMAL_CONTRACT_SYNC_AND_TEST_PREPARATION_AUTHORIZED` / `DURABLE_REJECTION_HOLD`. v0.2 was accepted as scoped design at `78e9aa8`; v0.3 records that decision and the contracts landed since. **Change class:** L2.
+**Authority:** `DEC-P2B-GA6-GA7-02` (#128 comment 7367753724), `DEC-P2C-GA6-SEAM-DIRECTION-01` (#128 comment 7368292051), `DEC-P2B-GA6-SEAM-ACCEPT-03` (#140 comment 7368891546), `DEC-P2C-GA6-ISSUANCE-CLOSEOUT-04` (#141 comment 7371079960) and `DEC-P2C-D03-S10-01` (#143 comment 7372707971). Read with `TV2_P2B14_FINALIZE_PREP.md`, `P2B_UOW_INTERFACES.md` (`B-IF-05`, `B-IF-07`, `B-IF-07A`), `database-design.md` section 11, `Phase_2C_v0.9.md` sections 6.6.2 to 6.6.5, and the Gate B design (#139).
+
+No production code, migration, grant, role, trigger, signature, wire format, runtime wiring or numeric default changes here.
+
+## 1. Pins
+
+| Item | Value |
+|---|---|
+| `main` this version is synced to | `3705c44b9a2ea6acc36a96e25d21c9701fe99ca3`, tree `d5ce18ebf5569af7f453aea691e5ccd81be5b2ea` |
+| `verifier_v1.py` / `trusted_snapshot_v1.py` / `wire_v1.py` blobs on it | `c24042f4a7d4` / `1c45340704c5` / `affd35f47224` |
+| Trusted read provider (#136) | landed, `repositories/trusted_verification_read.py` |
+| Assessment issuance (#141) | landed in `result_verification/trusted_snapshot_v1.py` |
+| Gate B design (#139, v0.3) | landed, `TV2_GATE_B_FENCE_LEDGER_V03_DELTA.md` |
+| v0.2 of this note, as accepted | `78e9aa8b5c1ab2a7ed46abc7befa1c50651e777c` |
+
+## 2. What has to be true before a rejection is written
+
+1. The code written is one the **actual verifier** answered during this very operation. Nothing the caller passes in is a source of the code: not the field, not the private issuer token, not the frozen dataclass.
+2. Verification (parse, Ed25519) runs outside every lock, from one immutable snapshot and one key lookup (V-OUT).
+3. Under the locks, the stored bytes, hash, binding, context and key facts are read again and equal the assessed ones.
+4. Absence of a key is proven only if every writer of that key identity takes part in its serialization.
+5. Anything stale, ambiguous, unavailable, timed out or contradictory writes no rejection and no `SYSTEM_FAULT`; the row stays `PENDING`.
+
+## 3. Assessment: the landed TV3 contract (#141)
+
+```
+assess_rejection_v1(port, inbox_id, *, max_bytes, max_depth, report=None)
+    -> VerifiedV1Receipt | RejectionAssessmentV1
+KeyFactsV1(present, owner_worker_id, public_key_sha256)
+```
+
+TV2 imports these types and defines no second receipt or assessment. The verifier gains no dependency on repositories or Manager.
+
+| Requirement of this seam | Landed field or rule |
+|---|---|
+| Exact immutable bytes and their hash | `envelope_raw`, `envelope_sha256`; revalidation compares the bytes |
+| Identities from trusted rows | `inbox_id`, `result_id`, `job_id`, `attempt_id`, `worker_id`, `listing_id`, `received_at` (compared with the retained row) |
+| The actually signed `key_id` | `signed_key_id`, derived by the verifier outside every lock; not parsed again under locks |
+| Key facts used | `KeyFactsV1`: absent, or the owner Worker and SHA-256 of the raw public key; no raw-key field, no `retired_at` |
+| One definitive code | `code: RejectionCodeV1`, the verifier's own; every fault propagates and yields no assessment |
+| Operation-bound issuance and consumption | a value carrier, **not** a capability: the write boundary calls `assess_rejection_v1` itself, inside the operation, over the read port bound at composition; no public method accepts an assessment; it is consumed once and not retained |
+
+## 4. Persistence seam (TV2)
+
+```
+FinalizationRepository(uow, max_bytes=, max_depth=, policy=, trusted_reads=)
+    reject_candidate(job_id, rejected: RejectedV1Receipt)
+```
+
+`trusted_reads` is a `TrustedVerificationReadPortV1` bound once at trusted composition, never per call, with no default. The verifier is imported, not injected. Outcomes and expectations belong in `finalization_contract.py`. On `main` `reject_candidate` still refuses with `RejectionProvenanceBlocked`, and `DEFINITIVE_REJECTION_CODES` is pinned equal to the `RejectionCodeV1` values.
+
+| Outcome | Meaning | Write |
+|---|---|---|
+| `Rejected(job_id, inbox_id, rejection_code)` | fresh verdict reproduced and revalidated | one Inbox row |
+| `AlreadyDecidedNoop(job_id, inbox_id)` | the row is no longer `PENDING` | none |
+| `AlreadyTerminalNoop(job_id)` | the Job is terminal with a consistent graph (Gate B `Q11`); housekeeping settles its rows | none |
+| `BindingMismatchNoop(job_id)` | no such row for this Job, or an identity field of the carrier differs from the assessment | none |
+| `RejectionNotReproduced(job_id, inbox_id, reason)` | `FRESH_VERIFIED`, `CODE_DIFFERS`, `KEY_FACTS_CHANGED`, `KEY_BUSY`, `KEY_ABSENCE_NOT_PROVABLE` | none |
+| `RejectRolledBack(expected, sqlstate)` | PostgreSQL proved the `COMMIT` failed | none |
+
+Raised, never turned into a verdict: `TrustedReadUnavailableV1` and every `SignedV1VerificationFault` (unchanged), `SettlementInvariantBroken`, `DependencyUnavailable`, `CommitOutcomeUnknown(RejectExpectation)`. Nothing is retried inside the port. A carrier that is not exactly a `RejectedV1Receipt` is a `TypeError`. Each managed database operation of `reject_candidate` (locate read, assessment read, write) needs its own one-shot #123 report sink (`GB-R05`); `assess_rejection_v1` hands `report=` to its single port read only when one is given. How the write boundary obtains the sinks is decided with the implementation.
+
+### 4.1 Operation
+
+| Step | Locks | Action |
+|---|---|---|
+| 1. Locate | none, read-only | `job_id` equals the carrier's; the row exists and is bound to this Job, else `BindingMismatchNoop`. A terminal Job: `AlreadyTerminalNoop` (invariant fault if its graph is inconsistent). A settled row on a `RUNNING` Job: `AlreadyDecidedNoop`, or an invariant fault if it cannot be right, as in `finalize_one` |
+| 2. Assess | none, no open transaction | `assess_rejection_v1` (section 3) |
+| 3. Compare | none | verified: `FRESH_VERIFIED`. Identity fields compared one by one: `BindingMismatchNoop`. Code differs: `CODE_DIFFERS`. The carrier is not read again |
+| 4. Write | key identity (try, shared), Listing, Job, Inbox row | key busy: no business write, outcome `KEY_BUSY` (with the Gate B fence in place, see section 7). Revalidate (4.2), then `state='REJECTED'`, `rejection_code` = the **assessment's** code, `processed_at` = one `clock_timestamp()` after the locks. No business effect |
+
+No deadline test and no earlier-row ordering applies to a rejection.
+
+### 4.2 Locked revalidation
+
+| Fact | Compared with the assessment | Difference means |
+|---|---|---|
+| Job status; row state | `RUNNING`; `PENDING` | `AlreadyTerminalNoop`; `AlreadyDecidedNoop` |
+| `original_envelope_raw` | the bytes themselves | `SettlementInvariantBroken("ASSESSED_EVIDENCE_DIFFERS")` |
+| `sha256(locked bytes)` | equals the locked `envelope_sha256` and the assessed one | same fault |
+| `result_id`, bound Job and attempt, `received_at` | equal | same fault |
+| Job `worker_id`, `listing_id`; attempt of the Job | equal the assessed context | `SettlementInvariantBroken("ASSESSED_CONTEXT_DIFFERS")` |
+| Key row looked up by the assessed `signed_key_id` alone (batch decision B3); the locked bytes are not parsed again | absent and `key.present` false; or present with `worker_id` equal to `key.owner_worker_id` and `sha256(public_key_raw)` equal to `key.public_key_sha256` | absent then present: `KEY_FACTS_CHANGED`. Present then absent or different: `SettlementInvariantBroken("KEY_FACTS_CONTRADICTORY")`. Registry unreadable: `DependencyUnavailable` |
+
+`retired_at` is not a verification input (Phase 2C section 6.6.3) and is not compared; there is no sole-active-key requirement. All four codes take the same path.
+
+## 5. Serialization
+
+A `SELECT` that returns no row locks nothing, and `gpm_manager_app` holds only `SELECT` on `worker_public_keys`, so it cannot row-lock even an existing key. The D-18 Worker lock cannot cover absence: `key_id` is the primary key across **all** Workers.
+
+### 5.1 Namespace (accepted by `ACCEPT-03`; no writer SQL, migration or grant is authorized by it)
+
+```sql
+-- rejecter, first statement of the write transaction
+SELECT pg_try_advisory_xact_lock_shared(hashtext('gpm:worker-key-id'), hashtext(:key_id));
+-- registry writer, after the D-18 Worker lock, before touching the row
+SELECT pg_advisory_xact_lock(hashtext('gpm:worker-key-id'), hashtext(:key_id));
+```
+
+- `:key_id` is the canonical lowercase UUID text of the **signed** key id (`signed_key_id` of the assessment), whatever Worker the payload claims.
+- The two-integer advisory space is disjoint from the single-`bigint` space the D-18 Worker lock uses, so the namespaces cannot collide. A 32-bit collision between two key ids only causes a false `KEY_BUSY` or a short writer wait.
+- Executable by `PUBLIC`: no grant change.
+- The key is read by a **later** statement, so under `READ COMMITTED` it sees every registration committed before the lock was granted.
+- **The rejecter never waits for this lock.** `false` abandons the transaction with no write. This adds no wait edge into the advisory level, and under Gate B it gives the positive rollback proof `Abandoned` instead of a lock timeout, which `Q6` would leave unresolved.
+- **Single-key protocol:** a transaction takes at most one key-identity lock. Registration of K2 and retirement of K1 are already separate steps (Phase 2C section 6.6.5 item 6).
+
+### 5.2 Total order and lock matrix (accepted)
+
+`Worker advisory (where D-18 requires it) → key-identity advisory → Listing → Job → attempt → allocation → Inbox → contribution → aggregate`. No path takes the Worker lock after a key lock, or a key lock after a domain row lock.
+
+| Path | Worker advisory | Key advisory | Listing | Job | attempt / allocation | Inbox | key row |
+|---|---|---|---|---|---|---|---|
+| `TX-ALLOCATE` | shared | none | row | row | insert | none | read; FK none |
+| Key registration | exclusive | exclusive | none | none | none | none | insert |
+| Key retirement (`retired_at`) | exclusive | none | none | none | none | none | update |
+| Key deletion or identity repair (no such path exists) | exclusive | exclusive | none | none | none | none | delete / update |
+| GA-6 rejection write (Gate B `T2`) | none | try shared | `FOR UPDATE` | `FOR UPDATE` | `T2`: attempt | `FOR UPDATE`, update | plain read |
+| `finalize_one` | none | none | `FOR UPDATE` | `FOR UPDATE` | allocation | `FOR UPDATE` | FK `KEY SHARE` on insert of the signed result |
+| Gate B `T1`, tightening, closure, acknowledgement, lift | none | none | row | row | attempt | as #139 | none |
+| Housekeeping, fallback, ingress | none | none | row | row | as today | as today | none |
+
+A future key deletion is its own transaction (key lock first, row second) and never part of a Job purge, which would take a key lock after domain locks.
+
+### 5.3 Commit orders
+
+| Order | Result |
+|---|---|
+| Registration committed before the assessment | the assessment sees the key; no `UNKNOWN_KEY` |
+| Registration committed between assessment and the rejecter's lock | locked read finds the row: `KEY_FACTS_CHANGED`, no write |
+| Registration holds the lock | rejecter gets `false`: `KEY_BUSY`, no write; a later cycle assesses again |
+| Rejecter holds the lock first | registration waits; the rejection linearizes first and stays |
+| Registration rolls back | a later cycle may reproduce `UNKNOWN_KEY` |
+| Rejection rolls back or its `COMMIT` is unknown | registration proceeds; the rejection follows `B-IF-07A` / Gate B reconciliation, never a blind re-drive |
+
+A receipt rejected as `UNKNOWN_KEY` stays rejected if its key is registered later. Provisioning must register a key before a Simulator signs with it.
+
+### 5.4 Deadlock analysis
+
+- Every path takes a subsequence of the total order, so row and advisory waits cannot form a cycle.
+- The rejecter never waits on an advisory lock. A writer waits only on advisory locks and on implicit row locks of its own insert (`FOR KEY SHARE` on its `workers` row); no current `src` path row-locks `workers`.
+- A writer holding the Worker lock while it waits for a rejecter delays allocation of that Worker for the length of that transaction. It cannot cycle: the rejecter never asks for the Worker lock.
+- `finalize_one` takes `KEY SHARE` on a key row late (foreign key). Retirement is a non-key update and does not conflict. A deletion would wait on it while holding advisory locks `finalize_one` never asks for.
+- Two writers each hold one key lock; there is no key-to-key cycle.
+- Tested now with raw statements: allocation, rotation and a rejection-shaped transaction all finish in the proposed order; taking the Worker lock after a key lock produces `40P01`.
+
+## 6. Writer and role audit; durability of the codes
+
+| Writer | State at `main@3705c44` |
+|---|---|
+| Application code | none: no statement in `backend/src` inserts, updates or deletes `worker_public_keys` |
+| `gpm_api_rw` / `gpm_api_app`, `gpm_manager_rw` / `gpm_manager_app`, `PUBLIC` | no `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` (catalog and native refusal tests) |
+| `SECURITY DEFINER` functions in `backend/src` or `backend/migrations` | none |
+| Provisioning writer (registration, rotation) | **does not exist** |
+| Retention | no code deletes keys. Only `signed_results` restricts deletion, so a key named only by `PENDING` evidence can be deleted |
+| Owner / migration login, seeds, manual repair, tests | unrestricted; the demo seed registers no key |
+
+**Decided.** `ACCEPT-03` chooses the **writer contract (option A)** for the MVP: TV3 owns the provisioning and security policy, TV2 the native persistence evidence; no trigger or migration is added merely for this seam, and the guard-trigger alternative (B) is escalated only if A cannot prove safety. Every writer that changes a registry fact must really serialize, ordinary runtime identities must be refused natively, and offline owner or maintenance work needs an explicit policy. `DEC-P2C-D03-S10-01` adds a **dedicated provisioning identity**, separate from the runtime logins: TV3 leads the key lifecycle contract, TV2 implements role, grants, guard and native denial tests from it; real identities, credentials and production grants need their own authorization.
+
+**Policy proposed by TV3** (#140 comment 7370362764): registration under the exclusive Worker lock then the exclusive key lock; retirement under the exclusive Worker lock; deletion only of a retired key under both; `key_id`, `worker_id`, `public_key_raw` and `registered_at` immutable after insert, so a repair retires and registers a new key; admission only of 32 bytes that decode to a valid Ed25519 point; and an explicit offline owner or maintenance procedure with no runtime path.
+
+**Durability: all four codes are on hold.**
+
+| Code | Needs before it may be written |
+|---|---|
+| `UNKNOWN_KEY` | proven coverage of every writer of that key identity; until then an assessment answers `RejectionNotReproduced(KEY_ABSENCE_NOT_PROVABLE)` and writes nothing, with no configuration switch (no test covers that interim answer yet) |
+| `INVALID_SIGNATURE`, `KEY_WORKER_MISMATCH`, `CONTEXT_MISMATCH` | demonstrated immutable key facts, deletion and repair restrictions, and valid Ed25519 key registration with provenance. `CONTEXT_MISMATCH` is not exempted until verifier precedence and the native locked predicates are proven (`CLOSEOUT-04`) |
+
+A pending row that cannot be decided stays fail-closed and is escalated to TV1 with exact evidence: no timeout-based rejection, fallback or release (`CLOSEOUT-04`).
+
+Rejected alternatives: `LOCK TABLE ... IN SHARE MODE` and `SELECT ... FOR SHARE` need privileges the Manager lacks; a placeholder row needs `INSERT`; `SERIALIZABLE` helps only if every writer uses it and the shared unit of work is `READ COMMITTED`; reading `pg_locks` for writers is check-then-act.
+
+## 7. Composition with Gate B (#139: v0.2 as amended by the v0.3 delta)
+
+State and reason names are those of v0.3; `Q` numbers and "v0.2" section numbers refer to the base design. A `T2` closure is `state='CLOSED'` with `closed_as`. A rejection leaves the Job `RUNNING`, so after a positively known closure (`COMMITTED` or `NO_EFFECT`) the owner acknowledges it (`CLOSED` to `IDLE`) in a separate transaction before another `T1` can open (v0.3 section 3).
+
+- Steps 1 to 3 run before `T1`; `T1` records the assessment's code. `FRESH_VERIFIED`, `CODE_DIFFERS`, `BindingMismatchNoop` and assessment faults therefore open no intent (`Q14`).
+- `T2` takes the key try lock **before** Listing, Job and attempt. Gate B v0.3 amends v0.2 section 8 ("No advisory or Outbox lock") for `REJECT` only. When the try fails, the same `T2` continues in the lock order and commits only the `NO_EFFECT` closure (`KEY_BUSY`); `KEY_FACTS_CHANGED` closes the same way. An unknown outcome stays fenced.
+
+| `T2` answer | Proposed slot result |
+|---|---|
+| `Rejected` | `CLOSED`, `COMMITTED` |
+| `AlreadyDecidedNoop`, `AlreadyTerminalNoop` | `CLOSED`, `NO_EFFECT` (already listed in v0.2 section 5.2 step 5) |
+| `KEY_BUSY`, `KEY_FACTS_CHANGED` | `CLOSED`, `NO_EFFECT` only on a positively committed closure with no business write. This is a live answer, not the lost `REJECT` of `Q9` |
+| `ASSESSED_*` and `KEY_FACTS_CONTRADICTORY` faults | `UNRESOLVED`, `CONTRADICTION` |
+| `DependencyUnavailable` (registry outage, lock or statement timeout) | `CLOSED`, `ROLLED_BACK` only with positive rollback proof (`Q6`); otherwise `OPEN` or `UNRESOLVED`, `ROLLBACK_UNPROVEN`: the row stays `PENDING` and the Job is fenced |
+
+A lost `REJECT` whose fresh verdict differs is tightened to `UNRESOLVED`, `VERDICT_CHANGED` (`Q9`), which supersedes `B-IF-07A` Option A for an intent.
+
+## 8. Earlier conflicts
+
+| Conflict raised in v0.2 | Resolution |
+|---|---|
+| `B-IF-05` / `B-IF-07` allowed a rejection on a terminal Job | `ACCEPT-03`: a terminal Job uses housekeeping only (`Q11`). The superseded blocked test `test_a_rejection_is_allowed_on_a_terminal_job` is removed; `test_a_terminal_job_takes_no_rejection` stays |
+| #139 section 8 excluded advisory locks | amended by Gate B v0.3 for `REJECT` (section 7) |
+| `B-IF-05` listed neither `AlreadyTerminalNoop` nor `RejectionNotReproduced` | `ACCEPT-03` keeps the typed no-write outcomes and faults of section 4 |
+| The read port could not forward the #123 report | resolved by #136 and #141: optional `report=` on the port, passed only when given |
+
+## 9. Residuals
+
+- **In-process hostility (GA-5).** The seam removes the caller's data as a source of the verdict. It does not defend against code in the Manager process that replaces the read provider or the verifier module.
+- **A stored key that is not a curve point** is answered `INVALID_SIGNATURE` for a genuine receipt (verifier "KNOWN LIMITATION", unchanged on `main`). A durable rejection would make that permanent, so present-key durable rejection stays on hold. `CLOSEOUT-04` lets TV3 reclassify it as the existing key fault only where invalid key material is positively established, without a new cryptographic dependency; registration must refuse such keys.
+- **Limits.** `trusted_reads` and the port must be configured with the same `max_bytes` / `max_depth`; neither can check the other.
+- **Owner and superuser** can bypass every mechanism here.
+
+## 10. Native PostgreSQL test plan
+
+`backend/tests/test_finalization_rejection_seam_postgres.py` unless noted. The key writer in it is a **test fixture**, and so is the read provider of every case except `N-15`.
+
+- `test_premise_*` pass today: fixtures, PostgreSQL, role and lock-order facts, and that the current port writes nothing. **Not** GA-6 acceptance.
+- Everything else is a strict expected failure on `RejectionProvenanceBlocked`: **BLOCKED, never PASS**. The port refuses at its first line, so assertions after that call and their thread choreography have **not** been exercised against any implementation; the first implementation reviews each when it removes a mark.
+
+| ID | Claim | Status |
+|---|---|---|
+| N-01 | each of the four codes comes from the real verifier; the current port writes nothing | PASS (premise) |
+| N-02 | Manager login takes the key lock without a grant; rejecters share; a writer is excluded | PASS (premise) |
+| N-03 | key and Worker namespaces are disjoint | PASS (premise) |
+| N-04 | Manager cannot row-lock a key; a no-row read does not stop a registration | PASS (premise) |
+| N-05 | try lock fails during a registration; a later read sees the commit | PASS (premise) |
+| N-06 | no runtime role or `PUBLIC` can write the registry; native API and Manager refusal; no definer function | PASS (premise) |
+| N-07 | coverage gap: owner writes without the lock; a key named only by pending evidence can be deleted | PASS (premise) |
+| N-08 | proposed order completes; Worker-after-key deadlocks with `40P01` | PASS (premise, raw statements) |
+| N-09 | four codes settle only their row; every swapped code; carrier on a verifiable row; no crypto under a transaction or lock | BLOCKED |
+| N-10 | both commit orders, registration rollback, other-Worker registration | BLOCKED; durable `UNKNOWN_KEY` cases also wait for coverage |
+| N-11 | rotation; stale bytes, context, key facts; settled row; terminal Job | BLOCKED |
+| N-12 | read, integrity, drift, key and verifier faults; registry outage; failed, refused and lost `COMMIT` | BLOCKED |
+| N-13 | provisioning writer under its own native login, both orders against a real rejection (needs `S-10`) | NOT_RUN |
+| N-14 | backend killed while holding the key lock; saturation; Gate B `T1`/`T2` composition | NOT_RUN |
+| N-15 | the landed provider (#136) and `assess_rejection_v1` (#141) on the native Manager login give, for each of the four codes, bytes, hash, identities, `received_at` and key facts equal to the retained rows and registry, one `CLEAN` report, nothing written | PASS (premise) |
+
+The eight earlier `BLOCKED_GA6` cases (four test functions) in `test_finalization_repository_contract_postgres.py` stay. At implementation their port construction needs a `trusted_reads` provider.
+
+### Results
+
+v0.2, local, Windows host, own disposable PostgreSQL 16.15 (`gpm-pg-test-ga6`, loopback 55447).
+
+| Check | Tree | Result |
+|---|---|---|
+| `test_finalization_rejection_seam_postgres.py` | base `276a2fd` | `PASS` 20 (premises only); 40 strict expected failures, `BLOCKED` |
+| `test_finalization_*.py`, `test_signed_v1_verifier.py`, `test_trusted_snapshot_v1.py` | base `276a2fd` | `PASS` 366; 48 expected failures, `BLOCKED` (the 40 above and 8 from #128) |
+| The same files and `test_unit_of_work*.py` | local merge of `276a2fd` with `main@6077fba`, tree `360cb8bd7c43`, plus the new test file; not committed | `PASS` 621; 48 expected failures, `BLOCKED` |
+| Full `pytest backend/tests tests`, CI | | `NOT_RUN` |
+| GA-6 acceptance of any rejection behaviour | | `NOT_RUN` (`BLOCKED`) |
+
+v0.3, after the ordinary merge of `main@2c2ef0c` (merge commit `f53ba65`) and the contract sync:
+
+| Check | Tree | Result |
+|---|---|---|
+| Collection of the seam, finalization contract and TV3 assessment files | working tree | `PASS`: 215 tests collected (before the sync the seam file failed to import) |
+| `test_ga6_assessment_red.py`, `test_deadline_fallback.py`, seam file without a database | working tree | 226 passed, 60 `NOT_RUN` (PostgreSQL) |
+| `test_finalization_*.py`, `test_ga6_assessment_red.py`, `test_signed_v1_verifier.py`, `test_trusted_*.py`, `test_deadline_fallback*.py`, `test_unit_of_work*.py`, disposable PostgreSQL 16.15 | working tree before `N-15` | `PASS`: 987 passed, 47 strict expected failures (`BLOCKED`) |
+| `N-15`; the same with a deliberately wrong key fingerprint in the assessment (reverted) | working tree | `PASS`: 4 passed; with the fault 3 failed, 1 passed (`UNKNOWN_KEY` has no key fact) |
+| Full `pytest backend/tests tests` | working tree | `FAIL`: 4844 passed, 52 strict expected failures, 18 failed, all outside this change: 13 in `test_cd_delivery.py` and 3 in `test_cd_final_remediation.py` (Windows host), 2 browser E2E tests without frontend dependencies |
+| CI | | `NOT_RUN` |
+
+After the ordinary merge of `main@3705c44` (merge commit `5a85e83`):
+
+| Check | Tree | Result |
+|---|---|---|
+| Full `pytest backend/tests tests`, disposable PostgreSQL 16.15, Windows host | merge `5a85e83` plus the contract sync in the working tree | `FAIL`: 5010 passed, 52 strict expected failures (`BLOCKED`), 18 failed, all outside this change: the same 13 and 3 CD tests (Windows host) and the 2 browser E2E tests, which stop because `frontend/node_modules` is not installed in this worktree |
+| CI | | `NOT_RUN` |
+
+## 11. Open items
+
+- **TV3:** the key lifecycle and provisioning contract of `DEC-P2C-D03-S10-01`, from which TV2 builds the dedicated role, grants, guard and native denial tests; the curve-point classification allowed by `CLOSEOUT-04`.
+- **TV2, after that contract:** native writer-serialization evidence under the real provisioning login (`N-13`), then `N-14`.
+- **TV1:** durable rejection stays on hold until the evidence of section 6 exists and is accepted; any escalation to coverage option B.
+- **With the implementation:** the report sinks of `reject_candidate` (section 4); the interim `KEY_ABSENCE_NOT_PROVABLE` test; review of every blocked case when its mark is removed.

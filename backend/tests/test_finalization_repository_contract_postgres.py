@@ -65,7 +65,7 @@ from test_finalization_repository_support import (
 BLOCKED_GA6 = pytest.mark.xfail(
     strict=True,
     raises=RejectionProvenanceBlocked,
-    reason="BLOCKED: GA-6 rejection provenance is undecided; reject_candidate is not implemented. Not a PASS.",
+    reason="BLOCKED: DURABLE_REJECTION_HOLD; reject_candidate is not implemented. Not a PASS.",
 )
 
 
@@ -517,16 +517,6 @@ def test_a_definitive_rejection_settles_only_its_row(world: World) -> None:
     assert {k: v for k, v in state.items() if k != "inbox"} == {k: v for k, v in untouched.items() if k != "inbox"}
     assert name(reject(world, job, candidate.receipt())) == "AlreadyDecidedNoop"
     assert world.state(job) == state
-
-
-@BLOCKED_GA6
-def test_a_rejection_is_allowed_on_a_terminal_job(world: World) -> None:
-    job, winner = world.seed(candidate={"before_deadline": timedelta(seconds=40)})
-    late_invalid = world.add(job, valid_signature=False, before_deadline=timedelta(seconds=20))
-    assert name(finalize(world, job, winner.receipt())) == "Finalized"
-
-    assert name(reject(world, job, late_invalid.receipt())) == "Rejected"
-    assert len(world.state(job)["signed"]) == 1
 
 
 @BLOCKED_GA6
