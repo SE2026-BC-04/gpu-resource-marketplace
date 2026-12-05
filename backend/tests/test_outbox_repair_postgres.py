@@ -161,6 +161,9 @@ def _business_graph(owner_engine: Engine, seeded: Seeded) -> tuple[Any, ...]:
             "SELECT j.status, l.status, l.allocated_gpu_count FROM jobs j JOIN gpu_listings l ON l.id = j.listing_id "
             "WHERE j.id = :job"
         ), {"job": seeded.job_id}).one()
+        allocation_state = connection.execute(text(
+            "SELECT state FROM allocations WHERE job_id = :job"
+        ), {"job": seeded.job_id}).scalar_one_or_none()
         counts = connection.execute(text(
             "SELECT (SELECT count(*) FROM execution_attempts WHERE job_id = :job), "
             "(SELECT count(*) FROM allocations WHERE job_id = :job), "
@@ -168,7 +171,7 @@ def _business_graph(owner_engine: Engine, seeded: Seeded) -> tuple[Any, ...]:
             "(SELECT count(*) FROM signed_results WHERE attempt_id = :attempt), "
             "(SELECT count(*) FROM job_reputation_contributions WHERE job_id = :job)"
         ), {"job": seeded.job_id, "attempt": seeded.attempt_id}).one()
-        return tuple(outbox) + tuple(job_listing) + tuple(counts)
+        return tuple(outbox) + tuple(job_listing) + (allocation_state,) + tuple(counts)
 
 
 def test_acknowledged_event_is_claimed_only_after_probe_and_finished_by_exact_cas(
