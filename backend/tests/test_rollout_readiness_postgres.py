@@ -375,8 +375,12 @@ def test_privilege_drift_blocks(rolled_out: Engine, logins: Logins, script: Scri
 
     report = probe(logins, script)
 
-    # What PUBLIC holds, the provisioning identity holds too.
-    also = (Problem(ProblemCode.PROVISIONING_PRIVILEGES),) if statement.endswith("TO PUBLIC") else ()
+    # What PUBLIC holds, the provisioning identity and the recovery roles hold too.
+    also = (
+        (Problem(ProblemCode.PROVISIONING_PRIVILEGES), Problem(ProblemCode.RECOVERY_PRIVILEGES))
+        if statement.endswith("TO PUBLIC")
+        else ()
+    )
     assert report.problems == (Problem(ProblemCode.PRIVILEGE_MATRIX), *also)
 
 
@@ -963,6 +967,84 @@ def test_the_constraint_of_a_look_alike_table_in_another_schema_does_not_count(
         run(rolled_out, "DROP SCHEMA p2_key_lookalike CASCADE")
 
     assert report.problems == (Problem(ProblemCode.UNIQUE_KEY_MISSING, UNIQUE_KEY),)
+
+
+# ---------------------------------------------------------------------------------------------- settlement recovery
+
+APPROVE_SIGNATURE = "public.settlement_approve(uuid, uuid, bigint, text, bytea, text, text, uuid)"
+APPLY_SIGNATURE = "public.settlement_apply(uuid, uuid, bigint, text, bytea, uuid)"
+
+
+@pytest.mark.parametrize(
+    ("statement", "function"),
+    [
+        (f"ALTER FUNCTION {APPLY_SIGNATURE} SET search_path = public", "settlement_apply"),
+        (f"ALTER FUNCTION {APPROVE_SIGNATURE} RESET search_path", "settlement_approve"),
+        (f"ALTER FUNCTION {APPLY_SIGNATURE} SECURITY INVOKER", "settlement_apply"),
+        (f"ALTER FUNCTION {APPROVE_SIGNATURE} OWNER TO CURRENT_USER", "settlement_approve"),
+        (f"GRANT EXECUTE ON FUNCTION {APPROVE_SIGNATURE} TO PUBLIC", "settlement_approve"),
+        (f"DROP FUNCTION {APPLY_SIGNATURE}", "settlement_apply"),
+    ],
+    ids=["search-path", "no-search-path", "invoker", "owner", "public-execute", "dropped"],
+)
+def test_a_recovery_function_of_another_shape_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, statement: str, function: str
+) -> None:
+    run(rolled_out, statement)
+
+    report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.RECOVERY_FUNCTION, function)
+
+
+def test_a_recovery_function_with_another_body_blocks(rolled_out: Engine, logins: Logins, script: ScriptDirectory) -> None:
+    run(
+        rolled_out,
+        f"""
+        CREATE OR REPLACE FUNCTION public.settlement_apply(
+            p_job uuid, p_operation uuid, p_version bigint, p_decision text, p_digest bytea, p_request uuid
+        ) RETURNS jsonb
+        LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog
+        AS $$ BEGIN RETURN '{{}}'::jsonb; END; $$
+        """,
+    )
+
+    report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.RECOVERY_FUNCTION, "settlement_apply")
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "GRANT SELECT ON public.workers TO gpm_recovery_executor",
+        "GRANT UPDATE (id) ON public.jobs TO gpm_recovery_approver",
+        "GRANT SELECT (id) ON public.jobs TO gpm_recovery_owner WITH GRANT OPTION",
+        "GRANT INSERT ON public.execution_attempts TO gpm_recovery_owner",
+        "REVOKE SELECT (job_id) ON public.execution_attempts FROM gpm_recovery_approver",
+    ],
+    ids=["table-wide-read", "approver-write", "owner-grant-option", "owner-insert", "lost-read"],
+)
+def test_privilege_drift_of_the_recovery_roles_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, statement: str
+) -> None:
+    run(rolled_out, statement)
+
+    report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.RECOVERY_PRIVILEGES)
+
+
+def test_a_recovery_group_with_a_stranger_blocks(rolled_out: Engine, logins: Logins, script: ScriptDirectory) -> None:
+    """A member of the owner role would run the SECURITY DEFINER functions' owner privileges."""
+    stranger = f"stranger_{secrets.token_hex(4)}"
+    run(rolled_out, f"CREATE ROLE {stranger} NOLOGIN", f"GRANT gpm_recovery_owner TO {stranger}")
+    try:
+        report = probe(logins, script)
+    finally:
+        run(rolled_out, f"DROP ROLE {stranger}")
+
+    blocked_with(report, ProblemCode.ROLE_DEFINITION, "gpm_recovery_owner")
 
 
 def test_an_always_enabled_guard_stays_ready(rolled_out: Engine, logins: Logins, script: ScriptDirectory) -> None:

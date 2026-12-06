@@ -16,7 +16,8 @@ Composition into Manager startup belongs to TV1; nothing calls this yet. ``repos
 same inspection as a Manager unit of work with a cleanup report. A report is a point-in-time observation and
 not an audit of constraints, indexes, column types or rewrite rules. It does check the provisioning identity of
 revision 0012 (group, the reserved login when it exists, exact privileges, plus the fence grants of 0013) with that
-revision's own function, and the three Worker security hold columns and their checks of 0013 (targeted, not a schema audit). It does not replace
+revision's own function, the three Worker security hold columns and their checks of 0013, and the recovery roles, privileges and
+pinned functions of 0014 (targeted, not a schema audit). It does not replace
 ``tools/verify_alembic_head.py``. See ``docs/development/handoffs/phase2/TV2_P2B_MIG05_READINESS.md``.
 """
 
@@ -37,10 +38,11 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 
 # The pins change only through review, together with the migration that moves the head or the runtime grants.
-PHASE2_ROLLOUT_REVISION = "0013_worker_security_hold"
+PHASE2_ROLLOUT_REVISION = "0014_gate_b_recovery"
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
 HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
+RECOVERY_REVISION = "0014_gate_b_recovery"  # adds the settlement recovery roles, functions and slot guard branch
 MATRIX_REVISION = "0007_phase2b_r2_grants"
 WIDENED_CHECK_REVISION = "0008_manager_revision_read"  # owns table_level_problems
 PROBE_IDENTITY = RoleNames().manager_login
@@ -52,7 +54,7 @@ _TRIGGER_TYPES = {"UPDATE": 19, "DELETE": 11, "INSERT_UPDATE": 23}
 # AFTER ROW constraint triggers, DEFERRABLE INITIALLY DEFERRED: INSERT = 5, UPDATE = 17.
 _DEFERRED_TYPES = {"DEFERRED_INSERT": 5, "DEFERRED_UPDATE": 17}
 
-# The guards of revisions 0003, 0004, 0005, 0007, 0009, 0010, 0012 and 0013: (table, trigger, function, event).
+# The guards of revisions 0003, 0004, 0005, 0007, 0009, 0010, 0012, 0013 and 0014: (table, trigger, function, event).
 GUARDS = (
     ("jobs", "trg_jobs_guard_update", "fn_jobs_guard_update", "UPDATE"),
     ("jobs", "trg_jobs_guard_delete", "fn_jobs_guard_delete", "DELETE"),
@@ -95,7 +97,7 @@ GUARD_FINGERPRINTS = {
     "fn_gpu_listings_guard_update": "3bde72b3c0f1e529bcf604d89fb11f53e7c77cf265a0f79610601fff690d7d36",
     "fn_allocations_guard_update": "a0fc55897b120f4f3edb7e19e85b6b1c3c45004132d8d25eb5a3fdff33f2a05d",
     "fn_result_inbox_guard_update": "ac094aea08d624a07ddb0351e5c7f7191d02d0ccbeb70a2fde5323a4af2d5446",
-    "fn_execution_attempts_guard_update": "218a08cc4bd19d7a5c1657c1c9b29bec4fa3b422974a14ecf1a3a0839d908b61",
+    "fn_execution_attempts_guard_update": "524bbb97d6048c4b46e56d128a02a4763b6754d457423d12e0f59732d5c5c6ed",
     "fn_settlement_effect_guard": "1021fa399f671abafb95eb5a1ca8ae54a4664b53f32f251f5fa9f2623b637625",
     "fn_settlement_closure_guard": "43e9fe417cc5b35666a587ebb8940302d9bdef7ebc82a59081cb80d66942e467",
     "fn_execution_outbox_repair_guard": "da0649546d2ff6cfde600bb4fd5b754f76051e16e80e3ed805eba972d047078e",
@@ -154,6 +156,8 @@ class ProblemCode(StrEnum):
     HOLD_COLUMN_SHAPE = "HOLD_COLUMN_SHAPE"
     HOLD_CHECK_MISSING = "HOLD_CHECK_MISSING"
     HOLD_CHECK_SHAPE = "HOLD_CHECK_SHAPE"
+    RECOVERY_FUNCTION = "RECOVERY_FUNCTION"
+    RECOVERY_PRIVILEGES = "RECOVERY_PRIVILEGES"
 
 
 @dataclass(frozen=True)
@@ -196,6 +200,7 @@ class RolloutGraph:
     widened: Callable[..., list[str]]
     provisioning: ModuleType
     provision_grants: tuple
+    recovery: ModuleType
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -260,7 +265,8 @@ def load_rollout_graph(script: ScriptDirectory) -> RolloutGraph | None:
         provisioning = script.get_revision(PROVISIONING_REVISION).module
         hold = script.get_revision(HOLD_REVISION).module
         grants = provisioning.PROVISION_GRANTS + hold.PROVISION_GRANTS
-        return RolloutGraph(matrix, delta, widened, provisioning, grants)
+        recovery = script.get_revision(RECOVERY_REVISION).module
+        return RolloutGraph(matrix, delta, widened, provisioning, grants, recovery)
     except Exception:
         return None
 
@@ -319,6 +325,7 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     _unique_key_checks(connection, found)
     _hold_checks(connection, found)
     _provisioning_checks(connection, graph.provisioning, graph.provision_grants, found)
+    _recovery_checks(connection, graph.recovery, found)
 
 
 def _session_checks(connection: Connection, found: list[Problem]) -> None:
@@ -566,6 +573,63 @@ def _hold_checks(connection: Connection, found: list[Problem]) -> None:
             found.append(Problem(ProblemCode.HOLD_CHECK_MISSING, name))
         elif row["definition"] != definition or not row["validated"]:
             found.append(Problem(ProblemCode.HOLD_CHECK_SHAPE, name))
+
+
+# Revision 0014: the two settlement recovery functions, pinned like the guard functions. The bounds function is the one
+# object an operator changes (its body is the enabling step), so only its existence and shape are judged.
+RECOVERY_FUNCTION_FINGERPRINTS = {
+    "settlement_approve": "36004ed7b0dc00a0e093b07abad4b20ea6299621a953f43ab2d3d9e5aa8735e4",
+    "settlement_apply": "2c5e3379199d4251451aff9199a3e3e76d1b03c7f106a501884a49cfcdaa9ce6",
+}
+_RECOVERY_FUNCTION_QUERY = text("""
+    SELECT p.proname AS name,
+           pg_catalog.pg_get_userbyid(p.proowner) AS owner,
+           p.prosecdef AS security_definer,
+           p.prolang = (SELECT oid FROM pg_catalog.pg_language WHERE lanname = 'plpgsql') AS plpgsql,
+           p.proconfig AS config,
+           p.prosrc AS body,
+           EXISTS (
+               SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS a
+               WHERE a.grantee = 0
+           ) AS public_execute
+    FROM pg_catalog.pg_proc AS p
+    WHERE p.pronamespace = 'public'::pg_catalog.regnamespace AND p.proname = ANY(CAST(:names AS pg_catalog.text[]))
+""")
+
+
+def _recovery_checks(connection: Connection, recovery: ModuleType, found: list[Problem]) -> None:
+    """The recovery roles, their privileges and the pinned recovery functions of revision 0014 (catalog reads only)."""
+    roles = set(connection.execute(text("SELECT rolname FROM pg_catalog.pg_roles")).scalars())
+    names = (recovery.OWNER, recovery.APPROVER, recovery.EXECUTOR)
+    missing = [role for role in names if role not in roles]
+    found.extend(Problem(ProblemCode.ROLE_MISSING, role) for role in missing)
+    if missing:
+        return
+    drifted = {problem.split(":", 1)[0] for problem in role_definition_problems(connection)}
+    found.extend(Problem(ProblemCode.ROLE_DEFINITION, role) for role in names if role in drifted)
+    if recovery.recovery_problems(connection):
+        found.append(Problem(ProblemCode.RECOVERY_PRIVILEGES))
+    rows = {
+        row["name"]: row
+        for row in connection.execute(
+            _RECOVERY_FUNCTION_QUERY, {"names": [*RECOVERY_FUNCTION_FINGERPRINTS, recovery.BOUNDS]}
+        ).mappings()
+    }
+    for name, fingerprint in RECOVERY_FUNCTION_FINGERPRINTS.items():
+        row = rows.get(name)
+        if (
+            row is None
+            or row["owner"] != recovery.OWNER
+            or not row["security_definer"]
+            or not row["plpgsql"]
+            or row["config"] != _FUNCTION_CONFIG
+            or row["public_execute"]
+            or hashlib.sha256(row["body"].encode("utf-8")).hexdigest() != fingerprint
+        ):
+            found.append(Problem(ProblemCode.RECOVERY_FUNCTION, name))
+    bounds = rows.get(recovery.BOUNDS)
+    if bounds is None or bounds["owner"] != recovery.OWNER or bounds["security_definer"] or bounds["public_execute"]:
+        found.append(Problem(ProblemCode.RECOVERY_FUNCTION, recovery.BOUNDS))
 
 
 def _guard_checks(
