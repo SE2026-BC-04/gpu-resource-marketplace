@@ -802,3 +802,36 @@ def test_simulator_outbox_factory_builds_real_provider_and_transport_on_shared_o
                 await executor.shutdown()
 
     asyncio.run(scenario())
+
+
+def test_scheduler_observation_rejects_missing_cleanup_before_business_progress():
+    from gpu_marketplace.manager.composition import SchedulerResourceAdapter
+    from gpu_marketplace.manager.resource_admission import ManagerResourceOwnershipError
+    async def scenario():
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
+        adapter = SchedulerResourceAdapter(owner, lambda _: None)
+        with pytest.raises(ManagerResourceOwnershipError):
+            await adapter.observe(adapter.submit(lambda _report: 'allocation'))
+        owner.close_admission()
+        await owner.wait_for_workers_idle()
+        for executor in owner.executors:
+            await executor.shutdown()
+    asyncio.run(scenario())
+
+
+def test_scheduler_observation_retains_failed_outcome_delivery():
+    from gpu_marketplace.manager.composition import SchedulerResourceAdapter
+    from gpu_marketplace.manager.resource_admission import ManagerResourceOutcomeDeliveryError
+    async def scenario():
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
+        def fail(_completion):
+            raise RuntimeError('observer failure')
+        adapter = SchedulerResourceAdapter(owner, fail)
+        with pytest.raises(ManagerResourceOutcomeDeliveryError):
+            await adapter.observe(adapter.submit(_with_clean_report(lambda: 'allocation')))
+        assert not owner.snapshot().outcome_delivery_complete
+        owner.close_admission()
+        await owner.wait_for_workers_idle()
+        for executor in owner.executors:
+            await executor.shutdown()
+    asyncio.run(scenario())

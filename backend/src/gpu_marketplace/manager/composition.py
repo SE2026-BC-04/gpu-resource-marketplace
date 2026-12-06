@@ -697,11 +697,11 @@ class ManagerOwnedResources:
 
         async def cycle() -> None:
             nonlocal cursor
-            batch = await self.scheduler.submit_listing_discovery(
+            batch = await self.scheduler.observe(self.scheduler.submit_listing_discovery(
                 unit_of_work,
                 cursor=cursor,
                 max_listings=max_listings,
-            ).wait()
+            ))
             if type(batch) is not ListingDiscoveryBatch:
                 raise TypeError("Listing discovery returned an invalid batch")
             if batch.starting_cursor != cursor:
@@ -722,13 +722,13 @@ class ManagerOwnedResources:
                     inspected += 1
                     cursor = batch.cursor_after(inspected)
                     continue
-                outcome = await self.scheduler.submit_allocation_transaction(
+                outcome = await self.scheduler.observe(self.scheduler.submit_allocation_transaction(
                     unit_of_work,
                     listing_id=locator.listing_id,
                     signer=signer,
-                ).wait()
+                ))
                 if type(outcome) is CommitOutcomeUnknown:
-                    resolved = await self.scheduler.submit_allocation_reconciliation(
+                    resolved = await self.scheduler.observe(self.scheduler.submit_allocation_reconciliation(
                         unit_of_work,
                         expected=(
                             outcome.listing_id,
@@ -736,7 +736,7 @@ class ManagerOwnedResources:
                             outcome.attempt_id,
                             outcome.event_id,
                         ),
-                    ).wait()
+                    ))
                     if type(resolved) is AllocationUnknown:
                         raise RuntimeError(
                             "TX-ALLOCATE durable state remains unresolved; Scheduler stopped"
@@ -1790,6 +1790,22 @@ class SchedulerResourceAdapter:
             on_outcome=self._on_outcome,
             **kwargs,
         )
+
+    async def observe(self, handle):
+        """Do not advance the Scheduler after ownership or delivery fails."""
+        result = await handle.wait()
+        # Admission's completion observer runs on this loop; give its callback
+        # an event-loop turn before reading the shared fail-closed barriers.
+        await asyncio.sleep(0)
+        snapshot = self._admission.snapshot()
+        if snapshot.unresolved_outcome_deliveries:
+            raise ManagerResourceOutcomeDeliveryError(
+                snapshot.unresolved_outcome_deliveries,
+                unresolved_completions=self._admission.unresolved_outcome_completions(),
+            )
+        if snapshot.db_admissions_closed:
+            raise ManagerResourceOwnershipError(snapshot.unresolved_db_ownership)
+        return result
 
     def submit_listing_discovery(
         self,
