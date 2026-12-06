@@ -1171,3 +1171,74 @@ def test_managed_settlement_does_not_report_success_without_cleanup():
         for executor in admission.executors:
             await executor.shutdown()
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('evidence', ['clean', 'missing'])
+def test_d19_discovery_uses_canonical_db_admission_and_cleanup(monkeypatch, evidence):
+    from gpu_marketplace.manager.repair_discovery_ports import RepairDiscoveryBatch
+    async def scenario():
+        admission = _managed_admission()
+        completed = []
+        adapter = OutboxExecutorAdapter(resource_admission=admission, on_outcome=completed.append)
+        provider = PostgresOutboxRepair(SimpleNamespace(), owner='test', lease=timedelta(seconds=30), repair_budget=3)
+        job_id = uuid4()
+        seen = []
+        def discover(*, cursor, max_jobs, report):
+            seen.append((cursor, max_jobs, report))
+            if evidence == 'clean':
+                _clean_uow_report(report)
+            return RepairDiscoveryBatch((job_id,), cursor)
+        monkeypatch.setattr(provider, 'discover_due_repairs', discover, raising=False)
+        operations = adapter.wrap_repair(provider)
+        try:
+            if evidence == 'missing':
+                with pytest.raises(ManagerResourceOutcomeDeliveryError):
+                    await operations.discover_due_repairs(cursor=None, max_jobs=1)
+                assert not admission.snapshot().db_ownership_complete
+            else:
+                batch = await operations.discover_due_repairs(cursor=None, max_jobs=1)
+                assert batch.job_ids == (job_id,)
+                assert completed[0].operation.lane is ManagerResourceLane.OUTBOX
+                assert admission.snapshot().db_ownership_complete
+            assert len(seen) == 1 and seen[0][:2] == (None, 1) and callable(seen[0][2])
+        finally:
+            await _close_admission(admission)
+    asyncio.run(scenario())
+
+
+def test_d19_discovery_missing_provider_and_invalid_input_do_not_acquire_ownership(monkeypatch):
+    async def scenario():
+        admission = _managed_admission()
+        adapter = OutboxExecutorAdapter(resource_admission=admission, on_outcome=lambda _: None)
+        provider = PostgresOutboxRepair(SimpleNamespace(), owner='test', lease=timedelta(seconds=30), repair_budget=3)
+        monkeypatch.setattr(provider, 'discover_due_repairs', None, raising=False)
+        operations = adapter.wrap_repair(provider)
+        try:
+            for cursor, bound in [(False, 1), (None, True), (None, 0)]:
+                with pytest.raises(ValueError):
+                    await operations.discover_due_repairs(cursor=cursor, max_jobs=bound)
+            with pytest.raises(RuntimeError, match='discovery provider'):
+                await operations.discover_due_repairs(cursor=None, max_jobs=1)
+            assert admission.snapshot().accepted_operations == 0
+        finally:
+            await _close_admission(admission)
+    asyncio.run(scenario())
+
+
+def test_d19_discovery_rejects_overfull_provider_batch(monkeypatch):
+    from gpu_marketplace.manager.repair_discovery_ports import RepairDiscoveryBatch
+    async def scenario():
+        admission = _managed_admission()
+        adapter = OutboxExecutorAdapter(resource_admission=admission, on_outcome=lambda _: None)
+        provider = PostgresOutboxRepair(SimpleNamespace(), owner='test', lease=timedelta(seconds=30), repair_budget=3)
+        def discover(*, cursor, max_jobs, report):
+            _clean_uow_report(report)
+            return RepairDiscoveryBatch(tuple(sorted((uuid4(), uuid4()))), cursor)
+        monkeypatch.setattr(provider, 'discover_due_repairs', discover, raising=False)
+        try:
+            with pytest.raises(ValueError, match='exceeds max_jobs'):
+                await adapter.wrap_repair(provider).discover_due_repairs(cursor=None, max_jobs=1)
+            assert admission.snapshot().db_ownership_complete
+        finally:
+            await _close_admission(admission)
+    asyncio.run(scenario())

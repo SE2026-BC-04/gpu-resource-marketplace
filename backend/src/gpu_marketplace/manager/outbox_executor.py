@@ -28,6 +28,7 @@ from gpu_marketplace.manager.bounded_executor import (
     OperationHandle,
 )
 from gpu_marketplace.manager.outbox import ClaimOneCommitted, Settle
+from gpu_marketplace.manager.repair_discovery_ports import RepairDiscoveryBatch
 from gpu_marketplace.manager.resource_admission import (
     ManagerResourceAdmission,
     ManagerResourceCompletion,
@@ -319,6 +320,33 @@ class ManagedOutboxRepairOperations:
     ) -> None:
         self._adapter = adapter
         self._repair = repair
+
+    async def discover_due_repairs(
+        self, *, cursor: UUID | None, max_jobs: int
+    ) -> RepairDiscoveryBatch:
+        """Bind D-IF-05 hints to the same owner; hints never authorize HTTP.
+
+        The SQL provider is external (#166). Until it lands, fail before any
+        admission rather than fabricate an empty batch or cleanup evidence.
+        """
+        if cursor is not None and type(cursor) is not UUID:
+            raise ValueError("cursor must be a UUID or None")
+        if type(max_jobs) is not int or max_jobs < 1:
+            raise ValueError("max_jobs must be a positive integer")
+        discover = getattr(self._repair, "discover_due_repairs", None)
+        if not callable(discover):
+            raise RuntimeError("D-19 discovery provider is not available")
+
+        def operation(report):
+            return discover(cursor=cursor, max_jobs=max_jobs, report=report)
+
+        handle, delivered = self._adapter._submit_managed_db(
+            operation, owner_identity=("d19-discovery", str(cursor) if cursor else "initial")
+        )
+        batch = await self._adapter._wait_managed_db(handle, delivered)
+        if type(batch) is not RepairDiscoveryBatch:
+            raise TypeError("D-19 discovery returned an invalid batch")
+        return batch.validate_for_request(cursor=cursor, max_jobs=max_jobs)
 
     async def claim_repair_resend(self, job_id: UUID | str) -> RepairClaimResult:
         def operation(report: Callable[..., Any]) -> RepairClaimResult:
