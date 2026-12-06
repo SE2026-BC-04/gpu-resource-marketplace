@@ -7,7 +7,6 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
-
 from gpu_marketplace.key_provisioning import __main__ as cli
 from gpu_marketplace.key_provisioning.security_hold import SecurityHoldResult
 from gpu_marketplace.key_provisioning.service import KeyLifecycleError

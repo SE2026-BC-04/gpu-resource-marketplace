@@ -11,7 +11,6 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-
 from gpu_marketplace.key_provisioning.security_hold import WorkerSecurityHoldV1
 from gpu_marketplace.key_provisioning.service import KeyLifecycleError
 from key_lifecycle_fakes import ROLE, connection_lost

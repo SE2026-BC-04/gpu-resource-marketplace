@@ -20,15 +20,17 @@ from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
+from db_safety import TestDatabase
+from gpu_marketplace.key_provisioning.security_hold import WorkerSecurityHoldV1
+from gpu_marketplace.key_provisioning.service import (
+    KeyLifecycleError,
+    WorkerKeyLifecycleV1,
+)
+from key_lifecycle_fakes import material
+from key_lifecycle_roles import temporary_role, writer_connect
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import DBAPIError
-
-from db_safety import TestDatabase
-from gpu_marketplace.key_provisioning.security_hold import WorkerSecurityHoldV1
-from gpu_marketplace.key_provisioning.service import KeyLifecycleError, WorkerKeyLifecycleV1
-from key_lifecycle_fakes import material
-from key_lifecycle_roles import temporary_role, writer_connect
 from test_key_provisioning_role_postgres import GROUP, LOGIN, provisioning_login, run
 from test_schema_constraints import add_job, add_listing, add_user, add_worker
 

@@ -116,7 +116,7 @@ class WorkerSecurityHoldV1:
         current = None
         try:
             current = self._transaction(worker_id, reconcile)
-        except Exception:  # noqa: BLE001 - a failed read-back leaves the outcome unknown
+        except Exception:  # noqa: BLE001, S110 - a failed read-back leaves the outcome unknown
             pass
         if current is None:
             raise KeyLifecycleError("COMMIT_OUTCOME_UNKNOWN")
