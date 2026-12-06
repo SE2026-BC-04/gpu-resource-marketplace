@@ -52,3 +52,64 @@ def test_builder_uses_injected_owner_and_real_readiness_operation():
         assert built.resource_lifecycle.engine_disposal_is_safe()
         engine.dispose()
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('case', ['clean', 'invalidated', 'unresolved', 'missing', 'duplicate'])
+def test_builder_readiness_cleanup_controls_shutdown(case, monkeypatch):
+    import asyncio
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import create_engine
+    from gpu_marketplace.common.rollout_readiness import ProbeBudgets
+    from gpu_marketplace.common.uow_cleanup import CleanupDisposition as D, CleanupEvidence as E, UowCleanupReport
+    from gpu_marketplace.manager.bounded_executor import BoundedExecutor
+    from gpu_marketplace.manager.resource_admission import ManagerResourceOwnershipError
+    from gpu_marketplace.repositories.phase2_readiness import PostgresPhase2ReadinessOperation
+    from test_manager_resource_admission import _admission, _budget
+
+    async def scenario():
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
+        original_submit_db = owner.submit_db
+        submitted = []
+        def submit_db(*args, **kwargs):
+            submitted.append(True)
+            return original_submit_db(*args, **kwargs)
+        monkeypatch.setattr(owner, 'submit_db', submit_db)
+        def probe(self, sink):
+            if case == 'missing':
+                return
+            disposition = {'clean': D.CLEAN, 'invalidated': D.INVALIDATED, 'unresolved': D.UNRESOLVED, 'duplicate': D.CLEAN}[case]
+            evidence = {E.SESSION_CLOSED, E.CHECKOUT_ENDED} if disposition in {D.CLEAN, D.INVALIDATED} else set()
+            if disposition is D.INVALIDATED:
+                evidence.add(E.PHYSICAL_DISCARD)
+            report = UowCleanupReport(disposition, frozenset(evidence))
+            sink(report)
+            if case == 'duplicate':
+                sink(UowCleanupReport(D.UNRESOLVED, frozenset()))
+        monkeypatch.setattr(PostgresPhase2ReadinessOperation, '__call__', probe)
+        async def drain():
+            pass
+        engine = create_engine('postgresql+psycopg://localhost/test')
+        built = composition.build_postgres_manager_composition(
+            admission=owner, runner_factories={g: lambda _: None for g in ManagerGroup},
+            probe_engine=engine, migration_script=ScriptDirectory.from_config(Config('alembic.ini')),
+            probe_budgets=ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=1, lock_timeout_ms=1),
+            outcome_owner_drain=drain, on_outcome=lambda _: None,
+            candidate_observation_seconds=1, deadline_observation_seconds=1,
+        )
+        try:
+            await built.phase2_readiness_probe()
+        except Exception:
+            if case != 'duplicate':
+                raise
+        assert submitted == [True]
+        if case in {'clean', 'invalidated'}:
+            await built.resource_lifecycle.cleanup_before_start()
+            assert built.resource_lifecycle.engine_disposal_is_safe()
+        else:
+            with pytest.raises(ManagerResourceOwnershipError):
+                await built.resource_lifecycle.cleanup_before_start()
+            assert not built.resource_lifecycle.engine_disposal_is_safe()
+        engine.dispose()
+    asyncio.run(scenario())
+
