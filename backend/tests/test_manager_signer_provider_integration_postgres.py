@@ -233,13 +233,6 @@ def test_a_failed_check_in_is_retained_and_never_reaches_prove(owner: Engine, ma
     _assert_retained_and_unproven(gate, taken, proof)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="RED, KL-29: the owner's report is UNRESOLVED but the raised error carries "
-    "INVALIDATED, so the gate answers KEY_SNAPSHOT_UNAVAILABLE. Waits for TV2's shared "
-    "unit-of-work fix (TV1 D01, issue #159 comment 7437824914). Once fixed this XPASSes and "
-    "fails CI on purpose: remove the marker in TV2's PR or a follow-up PR.",
-)
 def test_a_failed_check_in_is_a_typed_fault(owner: Engine, manager) -> None:  # noqa: F811
     gate = Gate(owner, manager)
     gate.register()
