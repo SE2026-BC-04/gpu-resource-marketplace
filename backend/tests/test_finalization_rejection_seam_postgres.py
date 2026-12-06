@@ -40,13 +40,13 @@ from sqlalchemy.orm import Session, sessionmaker
 from test_finalization_repository_support import (
     LIMITS,
     OTHER_DIGEST,
-    PUBLIC_RAW,
     Candidate,
     RunningJob,
     add_candidate,
     inbox_row,
     manager_engine,  # noqa: F401 - pytest fixture
     manager_uow,
+    public_raw,
     seed_running_job,
     settle_rejected,
     signed_envelope,
@@ -99,6 +99,7 @@ BLOCKED_GA6_ENFORCEMENT = pytest.mark.xfail(
 )
 
 CODES = list(RejectionCodeV1)
+ACKNOWLEDGEMENT_CAPACITY = 64  # an explicit test value, as in ``build_port``
 
 
 def blocked_for(code: RejectionCodeV1, *values: object) -> Any:
@@ -185,7 +186,13 @@ class World:
         extra: dict[str, Any] = {}
         if "trusted_reads" in inspect.signature(FinalizationRepository).parameters:
             extra["trusted_reads"] = reads or self.reads()
-        return FinalizationRepository(manager_uow(self.manager, **uow), **LIMITS, **extra)
+        return FinalizationRepository(
+            manager_uow(self.manager, **uow),
+            owner_instance=uuid.uuid4(),
+            acknowledgement_capacity=ACKNOWLEDGEMENT_CAPACITY,
+            **LIMITS,
+            **extra,
+        )
 
     def run(self, statement: str, **params: object) -> None:
         with self.owner.begin() as connection:
@@ -284,7 +291,7 @@ def take_worker_lock(connection: Connection, worker_id: str) -> None:
 
 @contextmanager
 def registrar(
-    owner: Engine, *, key_id: str, worker_id: str, raw: bytes = PUBLIC_RAW, locks: bool = True
+    owner: Engine, *, key_id: str, worker_id: str, raw: bytes | None = None, locks: bool = True
 ) -> Iterator[Any]:
     """An open registration: Worker lock (D-18), then key-identity lock, INSERT. The caller commits or rolls back."""
     with owner.connect() as connection:
@@ -293,14 +300,14 @@ def registrar(
             if locks:
                 take_worker_lock(connection, worker_id)
                 connection.execute(text(_KEY_LOCK), key_parameter(key_id))
-            connection.execute(text(_INSERT_KEY), {"k": key_id, "w": worker_id, "raw": raw})
+            connection.execute(text(_INSERT_KEY), {"k": key_id, "w": worker_id, "raw": public_raw(key_id) if raw is None else raw})
             yield transaction
         finally:
             if transaction.is_active:
                 transaction.rollback()
 
 
-def register(world: World, *, key_id: str, worker_id: str, raw: bytes = PUBLIC_RAW) -> None:
+def register(world: World, *, key_id: str, worker_id: str, raw: bytes | None = None) -> None:
     with registrar(world.owner, key_id=key_id, worker_id=worker_id, raw=raw) as transaction:
         transaction.commit()
 
@@ -508,7 +515,8 @@ def test_premise_a_native_runtime_login_is_refused_every_key_write(
     try:
         with engine.connect() as connection, pytest.raises(DBAPIError) as caught:
             assert connection.execute(text("SELECT session_user")).scalar_one() == login
-            connection.execute(text(statement), {"k": uuid.uuid4(), "raw": PUBLIC_RAW})
+            key_id = uuid.uuid4()
+            connection.execute(text(statement), {"k": key_id, "raw": public_raw(str(key_id))})
         assert caught.value.orig.sqlstate == "42501"
     finally:
         engine.dispose()

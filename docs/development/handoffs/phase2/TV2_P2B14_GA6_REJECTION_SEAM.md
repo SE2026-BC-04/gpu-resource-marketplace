@@ -1,7 +1,7 @@
-# GA-6: rejection provenance and key-identity serialization seam (v0.3)
+# GA-6: rejection provenance and key-identity serialization seam (v0.4)
 
 **Owner:** TV2 (persistence, write boundary, SQL and lock plan). TV3 owns the trusted assessment and the verifier-facing provenance contract. **Acceptance:** TV1.
-**Status:** `SCOPED_SEAM_DESIGN_ACCEPTED` / `MINIMAL_CONTRACT_SYNC_AND_TEST_PREPARATION_AUTHORIZED` / `DURABLE_REJECTION_HOLD`. v0.2 was accepted as scoped design at `78e9aa8`; v0.3 records that decision and the contracts landed since. **Change class:** L2.
+**Status:** `SCOPED_SEAM_DESIGN_ACCEPTED` / `MINIMAL_CONTRACT_SYNC_AND_TEST_PREPARATION_AUTHORIZED` / `DURABLE_REJECTION_HOLD`. v0.2 was accepted as scoped design at `78e9aa8`; v0.3 records that decision and the contracts landed since. v0.4 syncs to `main@37755ee` for landing preparation only (`SCOPED_SEAM_DESIGN_ACCEPTED`, `TEST_PREPARATION_ONLY`; durable rejection stays `DURABLE_REJECTION_HOLD`). **Change class:** L2.
 **Authority:** `DEC-P2B-GA6-GA7-02` (#128 comment 7367753724), `DEC-P2C-GA6-SEAM-DIRECTION-01` (#128 comment 7368292051), `DEC-P2B-GA6-SEAM-ACCEPT-03` (#140 comment 7368891546), `DEC-P2C-GA6-ISSUANCE-CLOSEOUT-04` (#141 comment 7371079960) and `DEC-P2C-D03-S10-01` (#143 comment 7372707971). Read with `TV2_P2B14_FINALIZE_PREP.md`, `P2B_UOW_INTERFACES.md` (`B-IF-05`, `B-IF-07`, `B-IF-07A`), `database-design.md` section 11, `Phase_2C_v0.9.md` sections 6.6.2 to 6.6.5, and the Gate B design (#139).
 
 No production code, migration, grant, role, trigger, signature, wire format, runtime wiring or numeric default changes here.
@@ -10,11 +10,12 @@ No production code, migration, grant, role, trigger, signature, wire format, run
 
 | Item | Value |
 |---|---|
-| `main` this version is synced to | `3705c44b9a2ea6acc36a96e25d21c9701fe99ca3`, tree `d5ce18ebf5569af7f453aea691e5ccd81be5b2ea` |
-| `verifier_v1.py` / `trusted_snapshot_v1.py` / `wire_v1.py` blobs on it | `c24042f4a7d4` / `1c45340704c5` / `affd35f47224` |
+| `main` this version is synced to | `37755ee4a4c277903fed613920f69c2dec3bad48`, tree `e6a4a4b996d36e8c4089cf94038d1d18f5a7fa1b` (v0.3 was `3705c44b9a2ea6acc36a96e25d21c9701fe99ca3`, tree `d5ce18ebf5569af7f453aea691e5ccd81be5b2ea`) |
+| `verifier_v1.py` / `trusted_snapshot_v1.py` / `wire_v1.py` blobs on it | `db1180dac18f` / `1c45340704c5` / `affd35f47224`. Only `verifier_v1.py` moved since v0.3 (`c24042f4a7d4`): it gained the registration-path key admission `admit_worker_public_key_v1`; the verification code this seam uses is unchanged |
 | Trusted read provider (#136) | landed, `repositories/trusted_verification_read.py` |
 | Assessment issuance (#141) | landed in `result_verification/trusted_snapshot_v1.py` |
 | Gate B design (#139, v0.3) | landed, `TV2_GATE_B_FENCE_LEDGER_V03_DELTA.md` |
+| Landed since v0.3 | #168 Gate B fence `0010`; #169 global `UNIQUE (public_key_raw)` `0011`; #172 provisioning role and key writer `0012` (`key_provisioning/service.py`); #176 Worker security hold `0013`; #175 cleanup consistency; #174 provider integration; TV3 `TV3_KEY_LIFECYCLE_PROVISIONING_CONTRACT.md` |
 | v0.2 of this note, as accepted | `78e9aa8b5c1ab2a7ed46abc7befa1c50651e777c` |
 
 ## 2. What has to be true before a rejection is written
@@ -149,14 +150,17 @@ A receipt rejected as `UNKNOWN_KEY` stays rejected if its key is registered late
 
 ## 6. Writer and role audit; durability of the codes
 
-| Writer | State at `main@3705c44` |
+| Writer | State at `main@37755ee` |
 |---|---|
-| Application code | none: no statement in `backend/src` inserts, updates or deletes `worker_public_keys` |
-| `gpm_api_rw` / `gpm_api_app`, `gpm_manager_rw` / `gpm_manager_app`, `PUBLIC` | no `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` (catalog and native refusal tests) |
-| `SECURITY DEFINER` functions in `backend/src` or `backend/migrations` | none |
-| Provisioning writer (registration, rotation) | **does not exist** |
-| Retention | no code deletes keys. Only `signed_results` restricts deletion, so a key named only by `PENDING` evidence can be deleted |
+| Application code | one writer: `key_provisioning/service.py` (register, rotate, retire) under the exclusive Worker lock and the exclusive key-identity lock; no other statement in `backend/src` inserts, updates or deletes `worker_public_keys` |
+| `gpm_provision_rw` (`0012`, NOLOGIN group) | `INSERT` of a key and `UPDATE (retired_at)` only; the provisioning writer checks `current_user` and `session_user` itself (KL-35) |
+| `gpm_api_rw` / `gpm_api_app`, `gpm_manager_rw` / `gpm_manager_app`, `PUBLIC` | no `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` (catalog and native refusal tests, `N-06`) |
+| `SECURITY DEFINER` functions on the registry | none; `0014` adds only the recovery functions of PR #177, which do not touch the registry |
+| Registry facts | globally unique `public_key_raw` (`0011`); admission of 32-byte keys with a registration self-check (`admit_worker_public_key_v1`, KL-07); immutability of key facts is enforced by the `0012` guard |
+| Retention | no code deletes keys. Only `signed_results` restricts deletion, so a key named only by `PENDING` evidence can be deleted by the owner |
 | Owner / migration login, seeds, manual repair, tests | unrestricted; the demo seed registers no key |
+
+The writer exists, but this PR does not exercise it: the key writer in the seam tests is still a test fixture, and no test here runs the actual provisioning writer under its own native login. That evidence is `N-13` and `N-14`, which stay `NOT_RUN` (section 10).
 
 **Decided.** `ACCEPT-03` chooses the **writer contract (option A)** for the MVP: TV3 owns the provisioning and security policy, TV2 the native persistence evidence; no trigger or migration is added merely for this seam, and the guard-trigger alternative (B) is escalated only if A cannot prove safety. Every writer that changes a registry fact must really serialize, ordinary runtime identities must be refused natively, and offline owner or maintenance work needs an explicit policy. `DEC-P2C-D03-S10-01` adds a **dedicated provisioning identity**, separate from the runtime logins: TV3 leads the key lifecycle contract, TV2 implements role, grants, guard and native denial tests from it; real identities, credentials and production grants need their own authorization.
 
@@ -263,9 +267,17 @@ After the ordinary merge of `main@3705c44` (merge commit `5a85e83`):
 | Full `pytest backend/tests tests`, disposable PostgreSQL 16.15, Windows host | merge `5a85e83` plus the contract sync in the working tree | `FAIL`: 5010 passed, 52 strict expected failures (`BLOCKED`), 18 failed, all outside this change: the same 13 and 3 CD tests (Windows host) and the 2 browser E2E tests, which stop because `frontend/node_modules` is not installed in this worktree |
 | CI | | `NOT_RUN` |
 
+v0.4, after the ordinary merge of `main@37755ee` (merge commit `ab193db`, tree and CI recorded in the PR report). Two test-side adjustments were needed and nothing was removed or weakened: the registry now refuses a reused public key (`0011`), so the registrar derives each key from its own `key_id` (`public_raw(key_id)`, as `test_finalization_repository_support.py` does after #169), and `FinalizationRepository` now needs `owner_instance` and `acknowledgement_capacity` (the seam fixture passes explicit values).
+
+| Check | Tree | Result |
+|---|---|---|
+| `test_finalization_rejection_seam_postgres.py` and `test_finalization_repository_contract_postgres.py`, disposable PostgreSQL 16.15, Windows host | merge `ab193db` plus the two test-side adjustments | 86 passed (premises `N-01` to `N-08`, `N-15`, the unchanged contract cases); 47 strict expected failures (`BLOCKED`), none unexpectedly passing |
+| `N-13`, `N-14` | | `NOT_RUN` |
+| GA-6 acceptance of any rejection behaviour | | `NOT_RUN` (`BLOCKED`) |
+
 ## 11. Open items
 
-- **TV3:** the key lifecycle and provisioning contract of `DEC-P2C-D03-S10-01`, from which TV2 builds the dedicated role, grants, guard and native denial tests; the curve-point classification allowed by `CLOSEOUT-04`.
-- **TV2, after that contract:** native writer-serialization evidence under the real provisioning login (`N-13`), then `N-14`.
+- **TV3:** final compatibility confirmation of this design and test delta with the landed contracts (key lifecycle, incident fence); the curve-point classification allowed by `CLOSEOUT-04` (the landed admission is not curve or subgroup validation).
+- **TV2, after this PR lands:** native writer-serialization evidence with the actual provisioning writer (`key_provisioning/service.py`) under its own native login (`N-13`), then `N-14`. The test fixture writer and the strict expected failures are not evidence for either.
 - **TV1:** durable rejection stays on hold until the evidence of section 6 exists and is accepted; any escalation to coverage option B.
 - **With the implementation:** the report sinks of `reject_candidate` (section 4); the interim `KEY_ABSENCE_NOT_PROVABLE` test; review of every blocked case when its mark is removed.
