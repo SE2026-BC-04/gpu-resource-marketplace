@@ -69,14 +69,21 @@ async def run(
             # attest DB ownership resolution by returning a truthy value.
             safe_to_dispose = False
         if safe_to_dispose:
-            try:
-                engine.dispose()
-            except BaseException as disposal_error:
+            probe_engine = getattr(composition, "probe_engine", None)
+            engines = (engine,) if probe_engine is None or probe_engine is engine else (engine, probe_engine)
+            disposal_failure = None
+            for owned_engine in engines:
+                try:
+                    owned_engine.dispose()
+                except BaseException as disposal_error:
+                    if disposal_failure is None:
+                        disposal_failure = disposal_error
+            if disposal_failure is not None:
                 if primary_error is None:
-                    raise
+                    raise disposal_failure
                 primary_error.add_note(
                     "Engine disposal also failed "
-                    f"({type(disposal_error).__name__}); the primary Manager error is preserved."
+                    f"({type(disposal_failure).__name__}); the primary Manager error is preserved."
                 )
         else:
             logger.error("manager_engine_disposal_blocked_unresolved_ownership")

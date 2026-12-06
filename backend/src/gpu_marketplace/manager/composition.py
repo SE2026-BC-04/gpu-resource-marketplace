@@ -1907,7 +1907,7 @@ def build_postgres_manager_composition(
         raise TypeError("a PostgreSQL probe engine and explicit probe budgets are required")
     if not callable(outcome_owner_drain) or not callable(on_outcome):
         raise TypeError("outcome owner drain and observer must be callable")
-    return AdmissionManagerComposition(
+    result = AdmissionManagerComposition(
         admission=admission,
         runner_factories=runner_factories,
         phase2_readiness_operation=PostgresPhase2ReadinessOperation(
@@ -1918,6 +1918,8 @@ def build_postgres_manager_composition(
         candidate_observation_seconds=candidate_observation_seconds,
         deadline_observation_seconds=deadline_observation_seconds,
     )
+    result.probe_engine = probe_engine
+    return result
 
 
 def postgres_runner_factories(*, signer_inputs, scheduler_inputs, outbox_inputs, finalization_inputs):

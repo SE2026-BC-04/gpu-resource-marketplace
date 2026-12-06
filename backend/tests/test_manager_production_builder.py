@@ -163,3 +163,28 @@ def test_production_builder_can_assemble_landed_runner_map():
     import inspect
     assert 'runner_factories' not in inspect.signature(composition.build_production_manager).parameters
     assert all(p.default is inspect.Parameter.empty for p in inspect.signature(composition.build_production_manager).parameters.values())
+
+
+def test_builder_retains_probe_engine_for_entrypoint_shutdown():
+    import asyncio
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import create_engine
+    from gpu_marketplace.common.rollout_readiness import ProbeBudgets
+    from gpu_marketplace.manager.bounded_executor import BoundedExecutor
+    from test_manager_resource_admission import _admission, _budget
+    async def scenario():
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
+        engine = create_engine('postgresql+psycopg://localhost/test')
+        async def drain(): pass
+        built = composition.build_postgres_manager_composition(
+            admission=owner, runner_factories={g: lambda _: None for g in ManagerGroup},
+            probe_engine=engine, migration_script=ScriptDirectory.from_config(Config('alembic.ini')),
+            probe_budgets=ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=1, lock_timeout_ms=1),
+            outcome_owner_drain=drain, on_outcome=lambda _: None,
+            candidate_observation_seconds=1, deadline_observation_seconds=1,
+        )
+        assert built.probe_engine is engine
+        await built.resource_lifecycle.cleanup_before_start()
+        engine.dispose()
+    asyncio.run(scenario())
