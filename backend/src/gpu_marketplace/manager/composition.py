@@ -1872,3 +1872,49 @@ class _OperationBoundReadUnitOfWork:
         if report is not None:
             raise ValueError("the operation-bound cleanup report cannot be replaced")
         return self._unit_of_work.write(operation, report=self._report_sink)
+
+
+def build_postgres_manager_composition(
+    *,
+    admission,
+    runner_factories,
+    probe_engine,
+    migration_script,
+    probe_budgets,
+    outcome_owner_drain,
+    on_outcome,
+    candidate_observation_seconds,
+    deadline_observation_seconds,
+):
+    """Build the managed boundary from explicit, externally owned dependencies."""
+    from alembic.script import ScriptDirectory
+    from sqlalchemy.engine import Engine
+    from gpu_marketplace.common.rollout_readiness import ProbeBudgets
+    from gpu_marketplace.repositories.phase2_readiness import PostgresPhase2ReadinessOperation
+
+    if not isinstance(runner_factories, Mapping):
+        raise ManagerCompositionError(missing_dependencies=tuple(group.value for group in ManagerGroup))
+    missing = tuple(group.value for group in ManagerGroup if not callable(runner_factories.get(group)))
+    if missing:
+        raise ManagerCompositionError(missing_dependencies=missing)
+    if set(runner_factories) != set(ManagerGroup):
+        raise ManagerCompositionError(invalid_dependencies=("runner_factories",))
+    if not isinstance(admission, ManagerResourceAdmission):
+        raise TypeError("admission must be a ManagerResourceAdmission")
+    if not isinstance(probe_engine, Engine) or not isinstance(migration_script, ScriptDirectory):
+        raise TypeError("a PostgreSQL probe engine and migration script directory are required")
+    if probe_engine.dialect.name != "postgresql" or not isinstance(probe_budgets, ProbeBudgets):
+        raise TypeError("a PostgreSQL probe engine and explicit probe budgets are required")
+    if not callable(outcome_owner_drain) or not callable(on_outcome):
+        raise TypeError("outcome owner drain and observer must be callable")
+    return AdmissionManagerComposition(
+        admission=admission,
+        runner_factories=runner_factories,
+        phase2_readiness_operation=PostgresPhase2ReadinessOperation(
+            probe_engine, migration_script, probe_budgets
+        ),
+        outcome_owner_drain=outcome_owner_drain,
+        on_outcome=on_outcome,
+        candidate_observation_seconds=candidate_observation_seconds,
+        deadline_observation_seconds=deadline_observation_seconds,
+    )
