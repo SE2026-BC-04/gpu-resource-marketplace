@@ -182,6 +182,9 @@ def test_injected_admission_composition_disposes_after_clean_readiness_report(
         monkeypatch.setattr(manager_main, "create_engine", lambda _: engine)
         monkeypatch.setattr(manager_main, "database_is_ready", lambda _engine: True)
         monkeypatch.setattr(manager_main, "signal", SignalStub())
+        # Production registers callbacks on the loop on Unix. Mock that API,
+        # rather than relying on Windows' signal.signal fallback to stop us.
+        monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", SignalStub.add_signal_handler)
 
         try:
             await manager_main.run(composition=composition)
