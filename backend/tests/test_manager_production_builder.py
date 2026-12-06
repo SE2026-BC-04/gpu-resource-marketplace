@@ -188,3 +188,50 @@ def test_builder_retains_probe_engine_for_entrypoint_shutdown():
         await built.resource_lifecycle.cleanup_before_start()
         engine.dispose()
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('mode', ['clean', 'unresolved', 'same', 'dispose_error'])
+def test_entrypoint_disposes_probe_and_runtime_only_after_ownership_barrier(mode, monkeypatch):
+    from types import SimpleNamespace
+    from gpu_marketplace.manager import __main__ as main
+    from gpu_marketplace.manager.bounded_executor import BoundedExecutor
+    from gpu_marketplace.manager.composition import AdmissionManagerLifecycle
+    from test_manager_resource_admission import _admission, _budget
+    import asyncio
+
+    class Engine:
+        def __init__(self, fail=False):
+            self.calls = 0
+            self.fail = fail
+        def dispose(self):
+            self.calls += 1
+            if self.fail:
+                raise ValueError('dispose failed')
+
+    async def scenario():
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
+        async def drain(): pass
+        lifecycle = AdmissionManagerLifecycle(owner, drain)
+        if mode != 'unresolved':
+            await lifecycle.cleanup_before_start()
+        runtime = Engine(fail=mode == 'dispose_error')
+        probe = runtime if mode == 'same' else Engine()
+        comp = SimpleNamespace(resource_lifecycle=lifecycle, probe_engine=probe)
+        monkeypatch.setattr(main, 'Settings', lambda: SimpleNamespace(log_level='INFO', database_url='unused'))
+        monkeypatch.setattr(main, 'configure_logging', lambda _: None)
+        monkeypatch.setattr(main, 'signal', SimpleNamespace(SIGINT=None, SIGTERM=None))
+        async def manager(**kwargs):
+            if mode == 'dispose_error':
+                raise RuntimeError('primary failure')
+        monkeypatch.setattr(main, 'run_manager', manager)
+        if mode == 'dispose_error':
+            with pytest.raises(RuntimeError, match='primary failure') as error:
+                await main.run(composition=comp, engine=runtime)
+            assert any('Engine disposal also failed' in note for note in error.value.__notes__)
+        else:
+            await main.run(composition=comp, engine=runtime)
+        assert runtime.calls == (0 if mode == 'unresolved' else 1)
+        assert probe.calls == (0 if mode == 'unresolved' else 1)
+        if mode == 'unresolved':
+            await lifecycle.cleanup_before_start()
+    asyncio.run(scenario())
