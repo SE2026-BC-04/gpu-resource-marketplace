@@ -336,3 +336,11 @@ def test_engine_bound_entrypoint_passes_real_assembly_to_run(monkeypatch):
     monkeypatch.setattr(main, 'run', run)
     asyncio.run(main.run_engine_bound(runtime_engine=engine, composition_inputs={'probe_engine': 'probe'}))
     assert seen == [{'runtime_engine': engine, 'probe_engine': 'probe'}, {'composition': built, 'engine': engine}]
+
+
+def test_signer_transport_rejects_missing_real_http_port():
+    from gpu_marketplace.manager.signer_readiness import SignerReadinessVerifier
+    with pytest.raises(TypeError, match='transport'):
+        SignerReadinessVerifier(keys=object(), transport=None, proof_ttl_seconds=1,
+            nonce_lifetime_seconds=1, http_timeout_seconds=1, max_response_bytes=1,
+            retry_spacing_seconds=1)

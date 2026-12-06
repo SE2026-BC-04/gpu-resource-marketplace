@@ -203,6 +203,8 @@ class SignerReadinessVerifier:
         retry_spacing_seconds: float,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
+        if not callable(getattr(transport, "post_signer_proof", None)):
+            raise TypeError("transport must provide post_signer_proof")
         if type(max_response_bytes) is not int or max_response_bytes <= 0:
             raise ValueError("max_response_bytes must be a positive integer")
         self._keys = keys
