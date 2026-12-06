@@ -212,7 +212,17 @@ def test_entrypoint_disposes_probe_and_runtime_only_after_ownership_barrier(mode
         owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
         async def drain(): pass
         lifecycle = AdmissionManagerLifecycle(owner, drain)
-        if mode != 'unresolved':
+        if mode == 'unresolved':
+            from gpu_marketplace.manager.resource_admission import ManagerResourceLane, ManagerResourceVector, ManagerResourceOwnershipError
+            handle = owner.submit_db(
+                ManagerResourceLane.SCHEDULER, ManagerResourceVector(1, 1, 1),
+                lambda _sink: None, on_outcome=lambda _: None,
+            )
+            await handle.wait()
+            with pytest.raises(ManagerResourceOwnershipError):
+                await lifecycle.cleanup_before_start()
+            assert owner.snapshot().db_ownership_complete is False
+        else:
             await lifecycle.cleanup_before_start()
         runtime = Engine(fail=mode == 'dispose_error')
         probe = runtime if mode == 'same' else Engine()
@@ -232,6 +242,4 @@ def test_entrypoint_disposes_probe_and_runtime_only_after_ownership_barrier(mode
             await main.run(composition=comp, engine=runtime)
         assert runtime.calls == (0 if mode == 'unresolved' else 1)
         assert probe.calls == (0 if mode == 'unresolved' else 1)
-        if mode == 'unresolved':
-            await lifecycle.cleanup_before_start()
     asyncio.run(scenario())
