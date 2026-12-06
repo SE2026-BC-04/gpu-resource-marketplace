@@ -64,8 +64,22 @@ def rendered_fence_bodies() -> dict[str, str]:
 
 
 def test_the_probe_expects_the_single_head_of_the_repository_graph() -> None:
-    assert PHASE2_ROLLOUT_REVISION == "0010_settlement_fence"
+    assert PHASE2_ROLLOUT_REVISION == "0011_worker_key_raw_unique"
     assert repository_script().get_heads() == [PHASE2_ROLLOUT_REVISION]
+
+
+def test_the_privilege_delta_is_read_from_the_last_revision_that_names_runtime_grants() -> None:
+    script = repository_script()
+    named = [
+        revision.revision
+        for revision in script.walk_revisions()  # head first
+        if hasattr(revision.module, "METADATA_GRANTS")
+    ]
+
+    assert named[0] == readiness.GRANT_DELTA_REVISION == "0010_settlement_fence"
+    graph = readiness.load_rollout_graph(script)
+    assert graph is not None
+    assert graph.delta == script.get_revision(readiness.GRANT_DELTA_REVISION).module.METADATA_GRANTS
 
 
 def test_every_pinned_fingerprint_matches_the_reviewed_migration_definition() -> None:

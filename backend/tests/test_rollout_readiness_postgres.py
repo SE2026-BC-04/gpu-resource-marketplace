@@ -26,6 +26,7 @@ from db_safety import TestDatabase
 from gpu_marketplace.common import rollout_readiness as readiness
 from gpu_marketplace.common.db_roles import bootstrap_roles
 from gpu_marketplace.common.rollout_readiness import (
+    GRANT_DELTA_REVISION,
     PHASE2_ROLLOUT_REVISION,
     WIDENED_CHECK_REVISION,
     ProbeBudgets,
@@ -390,7 +391,7 @@ def test_every_column_entry_covering_its_table_blocks_when_held_on_the_whole_tab
 ) -> None:
     """Where an entry names every column of its table, a per-column comparison cannot tell the two grants apart."""
     r2 = script.get_revision(R2_REVISION).module
-    delta = script.get_revision(PHASE2_ROLLOUT_REVISION).module.METADATA_GRANTS
+    delta = script.get_revision(GRANT_DELTA_REVISION).module.METADATA_GRANTS
     matrix = r2.allowed(r2.PHASE1_API_GRANTS + r2.R2_GRANTS + delta)
     covering = []
     with rolled_out.connect() as connection:
@@ -628,6 +629,83 @@ def test_another_trigger_on_a_guarded_table_blocks(
     assert "trg_zz_rewrite" not in " ".join(report.describe()) + repr(report)
 
 
+# ---------------------------------------------------------------------------------------------- key uniqueness
+
+UNIQUE_KEY = "uq_worker_public_keys_raw"
+
+
+def test_a_missing_global_unique_key_blocks_although_the_revision_pin_holds(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory
+) -> None:
+    run(rolled_out, f"ALTER TABLE public.worker_public_keys DROP CONSTRAINT {UNIQUE_KEY}")
+
+    report = probe(logins, script)
+
+    assert report.problems == (Problem(ProblemCode.UNIQUE_KEY_MISSING, UNIQUE_KEY),)
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    (
+        "UNIQUE (worker_id, public_key_raw)",
+        "UNIQUE (public_key_raw, worker_id)",
+        "UNIQUE (public_key_raw) DEFERRABLE INITIALLY IMMEDIATE",
+        "UNIQUE (public_key_raw) DEFERRABLE INITIALLY DEFERRED",
+        "UNIQUE (public_key_raw) INCLUDE (worker_id)",
+    ),
+    ids=("other-column-first", "extra-column", "deferrable-immediate", "deferred", "included-column"),
+)
+def test_a_named_unique_key_of_another_shape_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, replacement: str
+) -> None:
+    run(
+        rolled_out,
+        f"ALTER TABLE public.worker_public_keys DROP CONSTRAINT {UNIQUE_KEY}",
+        f"ALTER TABLE public.worker_public_keys ADD CONSTRAINT {UNIQUE_KEY} {replacement}",
+    )
+
+    report = probe(logins, script)
+
+    assert report.problems == (Problem(ProblemCode.UNIQUE_KEY_SHAPE, UNIQUE_KEY),)
+
+
+@pytest.mark.parametrize(
+    "index",
+    (
+        f"CREATE UNIQUE INDEX {UNIQUE_KEY} ON public.worker_public_keys (public_key_raw)",
+        f"CREATE UNIQUE INDEX {UNIQUE_KEY} ON public.worker_public_keys (public_key_raw) WHERE retired_at IS NULL",
+        f"CREATE INDEX {UNIQUE_KEY} ON public.worker_public_keys (public_key_raw)",
+    ),
+    ids=("unique-index-only", "partial-unique-index", "non-unique-index"),
+)
+def test_an_index_of_that_name_is_not_the_constraint(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, index: str
+) -> None:
+    run(rolled_out, f"ALTER TABLE public.worker_public_keys DROP CONSTRAINT {UNIQUE_KEY}", index)
+
+    report = probe(logins, script)
+
+    assert report.problems == (Problem(ProblemCode.UNIQUE_KEY_MISSING, UNIQUE_KEY),)
+
+
+def test_the_constraint_of_a_look_alike_table_in_another_schema_does_not_count(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory
+) -> None:
+    run(
+        rolled_out,
+        f"ALTER TABLE public.worker_public_keys DROP CONSTRAINT {UNIQUE_KEY}",
+        "CREATE SCHEMA p2_key_lookalike",
+        "CREATE TABLE p2_key_lookalike.worker_public_keys (public_key_raw bytea)",
+        f"ALTER TABLE p2_key_lookalike.worker_public_keys ADD CONSTRAINT {UNIQUE_KEY} UNIQUE (public_key_raw)",
+    )
+    try:
+        report = probe(logins, script)
+    finally:
+        run(rolled_out, "DROP SCHEMA p2_key_lookalike CASCADE")
+
+    assert report.problems == (Problem(ProblemCode.UNIQUE_KEY_MISSING, UNIQUE_KEY),)
+
+
 def test_an_always_enabled_guard_stays_ready(rolled_out: Engine, logins: Logins, script: ScriptDirectory) -> None:
     run(rolled_out, "ALTER TABLE public.allocations ENABLE ALWAYS TRIGGER trg_allocations_guard_update")
 
@@ -689,9 +767,12 @@ def test_the_database_refuses_a_write_from_inside_the_probe(
         "    return []\n",
         encoding="utf-8",
     )
-    (versions / "head.py").write_text(
-        f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {WIDENED_CHECK_REVISION!r}\nMETADATA_GRANTS = ()\n",
+    (versions / "delta.py").write_text(
+        f"revision = {GRANT_DELTA_REVISION!r}\ndown_revision = {WIDENED_CHECK_REVISION!r}\nMETADATA_GRANTS = ()\n",
         encoding="utf-8",
+    )
+    (versions / "head.py").write_text(
+        f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {GRANT_DELTA_REVISION!r}\n", encoding="utf-8"
     )
     engine = create_engine(test_database.url, isolation_level=isolation)
     try:
