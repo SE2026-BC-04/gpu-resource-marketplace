@@ -805,3 +805,53 @@ def test_real_signer_http_never_runs_after_unresolved_key_cleanup():
         for executor in owner.executors:
             await executor.shutdown()
     asyncio.run(scenario())
+
+
+def test_real_dns_cancellation_saturation_and_drain_keep_canonical_ownership(monkeypatch):
+    from gpu_marketplace.manager import signer_http
+    from gpu_marketplace.manager.config import ManagerPhase2Config
+    processes = []
+    entered = threading.Event()
+    spawn = asyncio.create_subprocess_exec
+    async def record(*args, **kwargs):
+        process = await spawn(*args, **kwargs)
+        processes.append(process)
+        entered.set()
+        return process
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', record)
+    monkeypatch.setattr(signer_http, '_DNS_LOOKUP', "import time; time.sleep(10)")
+    async def scenario():
+        owner = _owner(general_workers=2)
+        world = World()
+        _publish(world)
+        config = ManagerPhase2Config(dispatch_token='A' * 43, database_url='postgresql+psycopg://gpm_manager_app:password@localhost/test')
+        world.signer = signer_http.SignerProofHttpTransport(base_url='http://signer.invalid:8080', config=config)
+        adapter = ManagerSignerReadinessResourceAdapter(owner, world.verifier(http_timeout_seconds=0.4), lambda _: None)
+        task = asyncio.create_task(adapter.for_worker(world.worker_id))
+        try:
+            async with asyncio.timeout(2):
+                while not entered.is_set():
+                    await asyncio.sleep(0.001)
+            assert owner.snapshot().used == ManagerResourceVector(1, 0, 1)
+            with pytest.raises(ManagerResourceCapacityError):
+                await adapter.for_worker(uuid4())
+            def unrelated(report):
+                report(CLEAN)
+                return 'outbox-progress'
+            handle = owner.submit_db(ManagerResourceLane.OUTBOX, ManagerResourceVector(1, 1, 1), unrelated, on_outcome=lambda _: None)
+            assert await handle.wait() == 'outbox-progress'
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not owner.snapshot().worker_idle
+            assert owner.snapshot().db_ownership_complete
+            await asyncio.wait_for(_close(owner), 2)
+            snapshot = owner.snapshot()
+            assert snapshot.worker_idle and snapshot.outcome_delivery_complete and snapshot.registry_complete
+            assert len(processes) == 1 and processes[0].returncode is not None
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await _close(owner)
+    asyncio.run(scenario())

@@ -481,3 +481,142 @@ def test_signer_http_does_not_use_ambient_proxy_settings(monkeypatch):
         transport=httpx.MockTransport(lambda _: httpx.Response(200)), isolated_test_only=True)
     transport.post_signer_proof(body=b'{}', timeout_seconds=1, max_response_bytes=8)
     assert seen == [False]
+
+
+def test_signer_http_timeout_includes_slow_dns(monkeypatch):
+    import time
+    from gpu_marketplace.manager.config import ManagerPhase2Config
+    from gpu_marketplace.manager import signer_http
+    from gpu_marketplace.manager.signer_http import SignerProofHttpTransport
+    # Delay resolution inside the owned helper, rather than a thread in this
+    # interpreter. The same whole-exchange deadline must cover DNS and reap it.
+    monkeypatch.setattr(signer_http, '_DNS_LOOKUP', "import time; time.sleep(0.5)")
+    config = ManagerPhase2Config(dispatch_token='A' * 43, database_url='postgresql+psycopg://gpm_manager_app:password@localhost/test')
+    transport = SignerProofHttpTransport(base_url='http://signer.invalid:8080', config=config)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        transport.post_signer_proof(body=b'{}', timeout_seconds=0.05, max_response_bytes=8)
+    assert time.monotonic() - started < 0.3
+
+
+def test_signer_dns_helpers_are_reaped_on_repeated_timeout(monkeypatch):
+    import asyncio
+    import time
+    from gpu_marketplace.manager import signer_http
+    from gpu_marketplace.manager.config import ManagerPhase2Config
+    processes = []
+    spawn = asyncio.create_subprocess_exec
+    async def record(*args, **kwargs):
+        process = await spawn(*args, **kwargs)
+        processes.append(process)
+        return process
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', record)
+    monkeypatch.setattr(signer_http, '_DNS_LOOKUP', "import time; time.sleep(10)")
+    config = ManagerPhase2Config(dispatch_token='A' * 43, database_url='postgresql+psycopg://gpm_manager_app:password@localhost/test')
+    transport = signer_http.SignerProofHttpTransport(base_url='http://signer.invalid:8080', config=config)
+    for _ in range(3):
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            transport.post_signer_proof(body=b'{}', timeout_seconds=0.05, max_response_bytes=8)
+        assert time.monotonic() - started < 0.3
+        assert processes and all(process.returncode is not None for process in processes)
+    assert len(processes) == 3
+
+
+def test_signer_dns_returns_standard_address_records_without_threads():
+    import asyncio
+    import socket
+    from gpu_marketplace.manager.signer_http import _owned_getaddrinfo
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        records = await _owned_getaddrinfo('localhost', 8080, type=socket.SOCK_STREAM)
+        assert records
+        assert all(type(record) is tuple and type(record[4]) is tuple for record in records)
+        assert all(record[1] == socket.SOCK_STREAM and record[4][1] == 8080 for record in records)
+        assert loop._default_executor is None
+    asyncio.run(scenario())
+
+
+def test_signer_dns_creation_and_reap_survive_repeated_cancellation(monkeypatch):
+    import asyncio
+    from gpu_marketplace.manager import signer_http
+    processes = []
+    spawn = asyncio.create_subprocess_exec
+    async def delayed_spawn(*args, **kwargs):
+        assert 'Authorization' not in str(args)
+        assert all('TOKEN' not in key and 'DATABASE' not in key for key in kwargs['env'])
+        process = await spawn(*args, **kwargs)
+        processes.append(process)
+        await asyncio.sleep(0.05)
+        return process
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', delayed_spawn)
+    monkeypatch.setattr(signer_http, '_DNS_LOOKUP', "import time; time.sleep(10)")
+    async def scenario():
+        task = asyncio.create_task(signer_http._owned_getaddrinfo('signer.invalid', 8080))
+        try:
+            async with asyncio.timeout(2):
+                while not processes:
+                    await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert all(process.returncode is not None for process in processes)
+            assert asyncio.get_running_loop()._default_executor is None
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(scenario())
+
+
+def test_signer_http_uses_owned_dns_for_real_local_exchange():
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from gpu_marketplace.manager import signer_http
+    from gpu_marketplace.manager.config import ManagerPhase2Config
+    observed = []
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            observed.append((self.path, self.headers['Authorization'], self.rfile.read(int(self.headers['Content-Length']))))
+            self.send_response(200)
+            self.send_header('Content-Length', '3')
+            self.end_headers()
+            self.wfile.write(b'abc')
+        def log_message(self, *args):
+            pass
+    server = HTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01})
+    thread.start()
+    try:
+        config = ManagerPhase2Config(dispatch_token='A' * 43, database_url='postgresql+psycopg://gpm_manager_app:password@localhost/test')
+        transport = signer_http.SignerProofHttpTransport(base_url=f'http://localhost:{server.server_port}', config=config)
+        response = transport.post_signer_proof(body=b'{}', timeout_seconds=2, max_response_bytes=3)
+        assert response.status == 200 and response.body == b'abc'
+        assert observed == [('/internal/v1/signer-proof', 'Bearer ' + 'A' * 43, b'{}')]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(2)
+        assert not thread.is_alive()
+
+
+def test_signer_dns_oversized_output_is_bounded_and_reaped(monkeypatch):
+    import asyncio
+    import socket
+    from gpu_marketplace.manager import signer_http
+    processes = []
+    spawn = asyncio.create_subprocess_exec
+    async def record(*args, **kwargs):
+        process = await spawn(*args, **kwargs)
+        processes.append(process)
+        return process
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', record)
+    monkeypatch.setattr(signer_http, '_DNS_LOOKUP', "print('x' * 1000000)")
+    async def scenario():
+        async with asyncio.timeout(2):
+            with pytest.raises(socket.gaierror, match='exceeds limit'):
+                await signer_http._owned_getaddrinfo('signer.invalid', 8080)
+        assert len(processes) == 1 and processes[0].returncode is not None
+    asyncio.run(scenario())
