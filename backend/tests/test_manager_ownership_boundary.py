@@ -862,3 +862,36 @@ def test_scheduler_observation_does_not_confuse_other_active_worker_with_cleanup
             for executor in owner.executors:
                 await executor.shutdown()
     asyncio.run(scenario())
+
+
+def test_scheduler_cancelled_wait_keeps_late_unknown_commit_owned():
+    from gpu_marketplace.manager.composition import SchedulerResourceAdapter
+    async def scenario():
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
+        entered, release = threading.Event(), threading.Event()
+        delivered = []
+        unknown = CommitOutcomeUnknown(uuid4(), uuid4(), uuid4(), uuid4())
+        def allocate(report):
+            entered.set()
+            assert release.wait(3)
+            _report_clean(report)
+            return unknown
+        adapter = SchedulerResourceAdapter(owner, delivered.append)
+        task = asyncio.create_task(adapter.observe(adapter.submit(allocate)))
+        try:
+            assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 2), 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not owner.snapshot().worker_idle
+            release.set()
+            await asyncio.wait_for(owner.wait_for_workers_idle(), 2)
+            assert len(delivered) == 1
+            assert delivered[0].outcome.value is unknown
+        finally:
+            release.set()
+            owner.close_admission()
+            await owner.drain()
+            for executor in owner.executors:
+                await executor.shutdown()
+    asyncio.run(scenario())
