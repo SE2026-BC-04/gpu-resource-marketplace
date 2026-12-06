@@ -40,7 +40,7 @@ from gpu_marketplace.repositories.active_worker_keys import PostgresActiveWorker
 from gpu_marketplace.repositories.unit_of_work import TransactionOwnershipLost
 from test_manager_resource_admission import _budget
 from test_manager_signer_readiness import DB_NOW, World
-from test_active_worker_keys_postgres import manager, owner, worker  # noqa: F401
+from test_active_worker_keys_postgres import manager, native, owner, worker  # noqa: F401
 
 CLEAN = UowCleanupReport(
     CleanupDisposition.CLEAN,
@@ -376,9 +376,10 @@ def test_native_postgres_key_read_is_operation_owned_before_signer_http(
 
     async def scenario() -> None:
         admission = _owner()
+        completions = []
         resources = ManagerOwnedResources(
             admission,
-            lambda _completion: None,
+            completions.append,
             1.0,
             1.0,
             lambda report: report(CLEAN),
@@ -401,7 +402,13 @@ def test_native_postgres_key_read_is_operation_owned_before_signer_http(
             assert readiness.worker_id == worker_id
             assert readiness.key_id == world.key_id
             assert world.events == ["http"]
-            assert snapshot.accepted_operations == 1
+            # One report-bound DB read, then one DB-free proof operation.
+            assert snapshot.accepted_operations == 2
+            assert snapshot.completed_operations == 2
+            # Proof completion is observed locally, not delivered a second
+            # time to the Manager business-outcome owner.
+            assert len(completions) == 1
+            assert completions[0].operation.resources.database_connections == 1
             assert snapshot.db_ownership_complete
             assert snapshot.registry_complete
             assert snapshot.used == ManagerResourceVector(0, 0, 0)
