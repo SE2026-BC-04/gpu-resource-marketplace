@@ -134,6 +134,8 @@ class ProblemCode(StrEnum):
     GUARD_FUNCTION_PUBLIC = "GUARD_FUNCTION_PUBLIC"
     GUARD_FUNCTION_BODY = "GUARD_FUNCTION_BODY"
     UNEXPECTED_TRIGGER = "UNEXPECTED_TRIGGER"
+    UNIQUE_KEY_MISSING = "UNIQUE_KEY_MISSING"
+    UNIQUE_KEY_SHAPE = "UNIQUE_KEY_SHAPE"
 
 
 @dataclass(frozen=True)
@@ -291,6 +293,7 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     _revision_checks(connection, found)
     _matrix_checks(connection, graph.matrix, graph.delta, graph.widened, found)
     _guard_checks(connection, found)
+    _unique_key_checks(connection, found)
 
 
 def _session_checks(connection: Connection, found: list[Problem]) -> None:
@@ -416,6 +419,40 @@ _TRIGGER_QUERY = text("""
     WHERE c.relnamespace = 'public'::pg_catalog.regnamespace AND c.relname = ANY(CAST(:tables AS text[]))
         AND NOT t.tgisinternal
 """)
+
+
+# Revision 0011: one public key is registered once, across all Workers and retired rows.
+UNIQUE_KEY_CONSTRAINT = "uq_worker_public_keys_raw"
+
+_UNIQUE_KEY_QUERY = text("""
+    SELECT k.condeferrable AS deferrable,
+           k.condeferred AS deferred,
+           k.convalidated AS validated,
+           k.conkey = ARRAY[a.attnum] AS raw_only,
+           i.indisunique AND i.indisvalid AND i.indisready AND i.indnkeyatts = 1 AND i.indnatts = 1
+               AND i.indpred IS NULL AND i.indexprs IS NULL AS plain_unique_index
+    FROM pg_catalog.pg_constraint AS k
+    JOIN pg_catalog.pg_index AS i ON i.indexrelid = k.conindid
+    LEFT JOIN pg_catalog.pg_attribute AS a
+           ON a.attrelid = k.conrelid AND a.attname = 'public_key_raw' AND NOT a.attisdropped
+    WHERE k.conrelid = pg_catalog.to_regclass('public.worker_public_keys')
+        AND k.conname = :name AND k.contype = 'u'
+""")
+
+
+def _unique_key_checks(connection: Connection, found: list[Problem]) -> None:
+    """The named global ``UNIQUE`` of ``0011`` on ``public.worker_public_keys``, whatever the revision pin says.
+
+    Only this constraint is judged; this is not a general constraint or index audit.
+    """
+    row = connection.execute(_UNIQUE_KEY_QUERY, {"name": UNIQUE_KEY_CONSTRAINT}).mappings().one_or_none()
+    if row is None:
+        found.append(Problem(ProblemCode.UNIQUE_KEY_MISSING, UNIQUE_KEY_CONSTRAINT))
+    elif (
+        row["deferrable"] or row["deferred"] or not row["validated"] or not row["raw_only"]
+        or not row["plain_unique_index"]
+    ):
+        found.append(Problem(ProblemCode.UNIQUE_KEY_SHAPE, UNIQUE_KEY_CONSTRAINT))
 
 
 def _guard_checks(connection: Connection, found: list[Problem]) -> None:

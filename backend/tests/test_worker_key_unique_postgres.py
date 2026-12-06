@@ -18,9 +18,9 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.engine import Connection, Engine, make_url
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from conftest import reset_schema
 from db_safety import TestDatabase
@@ -29,6 +29,8 @@ from test_schema_constraints import add_worker
 PARENT = "0010_settlement_fence"
 REVISION = "0011_worker_key_raw_unique"
 CONSTRAINT = "uq_worker_public_keys_raw"
+THREAD_SECONDS = 40
+TABLE = "worker_public_keys"
 INSERT = text("INSERT INTO worker_public_keys (key_id, worker_id, public_key_raw) VALUES (:key, :worker, :raw)")
 
 
@@ -291,6 +293,158 @@ def test_downgrade_drops_only_the_constraint_and_a_new_duplicate_blocks_the_way_
     with pytest.raises(RuntimeError, match="reused public key"):
         command.upgrade(alembic_config, REVISION)
     assert version(owner) == PARENT
+
+
+def session_options(monkeypatch: pytest.MonkeyPatch, target: TestDatabase, options: str) -> None:
+    """Give the migration session (and only it) the libpq startup ``options``."""
+    url = make_url(target.url).update_query_dict({"options": options})
+    monkeypatch.setenv("GPU_MARKETPLACE_DATABASE_URL", url.render_as_string(hide_password=False))
+
+
+def revision_module(alembic_config: Config) -> Any:
+    return ScriptDirectory.from_config(alembic_config).get_revision(REVISION).module
+
+
+class Migration:
+    """One Alembic command in a thread, so a missing bound fails the test instead of hanging it."""
+
+    def __init__(self, run: Any, config: Config, target: str) -> None:
+        self.error: BaseException | None = None
+        self._thread = threading.Thread(target=self._run, args=(run, config, target), daemon=True)
+        self._thread.start()
+
+    def _run(self, run: Any, config: Config, target: str) -> None:
+        try:
+            run(config, target)
+        except BaseException as error:  # noqa: BLE001 (re-asserted by the test)
+            self.error = error
+
+    def join(self) -> bool:
+        self._thread.join(THREAD_SECONDS)
+        return not self._thread.is_alive()
+
+
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+@pytest.mark.parametrize(
+    ("options", "at_least", "below"),
+    [("-c lock_timeout=700", 0.6, 8.0), (None, 9.0, 25.0)],
+    ids=["session-lock-timeout-kept", "default-lock-timeout-when-unset"],
+)
+def test_a_blocked_migration_fails_on_a_bounded_lock_timeout_and_changes_nothing(
+    at_parent: Engine, alembic_config: Config, test_database: TestDatabase, monkeypatch: pytest.MonkeyPatch,
+    direction: str, options: str | None, at_least: float, below: float,
+) -> None:
+    register(at_parent, worker(at_parent), secrets.token_bytes(32))
+    if direction == "downgrade":
+        command.upgrade(alembic_config, REVISION)
+        run, target = command.downgrade, PARENT
+    else:
+        run, target = command.upgrade, REVISION
+    before = (version(at_parent), definition(at_parent), keys(at_parent))
+    if options is not None:
+        session_options(monkeypatch, test_database, options)
+    blocker = at_parent.connect()
+    blocking = blocker.begin()
+    try:
+        blocker.execute(text(f"LOCK TABLE public.{TABLE} IN ACCESS SHARE MODE"))
+        started_at = time.monotonic()
+        migration = Migration(run, alembic_config, target)
+        ended = migration.join()
+        elapsed = time.monotonic() - started_at
+    finally:
+        blocking.rollback()
+        blocker.close()
+
+    assert migration.join(), "the migration thread must not outlive the blocker"
+    assert ended, "the migration waited without a bound"
+    assert isinstance(migration.error, DBAPIError), repr(migration.error)
+    assert migration.error.orig.sqlstate == "55P03"  # type: ignore[union-attr]  # lock_not_available
+    assert at_least <= elapsed < below, elapsed
+    assert (version(at_parent), definition(at_parent), keys(at_parent)) == before
+
+
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+def test_a_shadowing_search_path_is_refused_before_any_change(
+    at_parent: Engine, alembic_config: Config, test_database: TestDatabase, monkeypatch: pytest.MonkeyPatch,
+    direction: str,
+) -> None:
+    if direction == "downgrade":
+        command.upgrade(alembic_config, REVISION)
+        run, target = command.downgrade, PARENT
+    else:
+        run, target = command.upgrade, REVISION
+    before = (version(at_parent), definition(at_parent), keys(at_parent))
+    with at_parent.begin() as c:
+        c.execute(text("CREATE SCHEMA p2_key_scratch"))
+    try:
+        session_options(monkeypatch, test_database, "-c search_path=p2_key_scratch,public")
+        with pytest.raises(RuntimeError, match="search_path"):
+            run(alembic_config, target)
+        assert (version(at_parent), definition(at_parent), keys(at_parent)) == before
+    finally:
+        with at_parent.begin() as c:
+            c.execute(text("DROP SCHEMA p2_key_scratch CASCADE"))
+
+
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+@pytest.mark.parametrize("shadowed", [TABLE, "alembic_version"])
+def test_a_temporary_table_shadowing_a_read_table_is_refused_without_a_lock(
+    at_parent: Engine, alembic_config: Config, direction: str, shadowed: str
+) -> None:
+    command.upgrade(alembic_config, REVISION)
+    module = revision_module(alembic_config)
+    if direction == "upgrade":
+        command.downgrade(alembic_config, PARENT)
+    with at_parent.connect() as c:
+        transaction = c.begin()
+        try:
+            c.execute(text(f"CREATE TEMPORARY TABLE {shadowed} (squatter integer)"))
+            with pytest.raises(RuntimeError, match="search_path"):
+                if direction == "upgrade":
+                    module.run_preflight(c, [REVISION])
+                else:
+                    module.run_downgrade_guard(c)
+            assert c.execute(text(
+                "SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND mode = 'AccessExclusiveLock' "
+                f"AND relation = to_regclass('public.{TABLE}')"
+            )).scalar_one() == 0
+        finally:
+            transaction.rollback()
+
+
+def test_the_refusal_counts_every_reused_row_but_fetches_and_names_only_twenty(
+    at_parent: Engine, alembic_config: Config
+) -> None:
+    module = revision_module(alembic_config)
+    owner_id = worker(at_parent)
+    reused: list[uuid.UUID] = []
+    raws: list[bytes] = []
+    for _ in range(25):
+        raw = secrets.token_bytes(32)
+        raws.append(raw)
+        reused += [register(at_parent, owner_id, raw), register(at_parent, owner_id, raw)]
+    seen: list[str] = []
+
+    def record(connection: Any, cursor: Any, statement: str, *rest: Any) -> None:
+        seen.append(statement)
+
+    event.listen(at_parent, "before_cursor_execute", record)
+    try:
+        with at_parent.connect() as c:
+            with pytest.raises(RuntimeError, match="reused public key") as caught:
+                module.run_preflight(c, [REVISION])
+    finally:
+        event.remove(at_parent, "before_cursor_execute", record)
+
+    message = str(caught.value)
+    named = sorted(reused)[:20]
+    assert "50 rows hold a reused public key" in message, message
+    assert all(str(key_id) in message for key_id in named), message
+    assert not any(str(key_id) in message for key_id in sorted(reused)[20:]), message
+    assert "and 30 more" in message, message
+    assert not any(raw.hex() in message for raw in raws)
+    fetches = [statement for statement in seen if "SELECT key_id" in statement]
+    assert fetches and all("LIMIT" in statement for statement in fetches), fetches
 
 
 def test_offline_sql_is_refused(alembic_config: Config) -> None:
