@@ -67,6 +67,11 @@ from gpu_marketplace.repositories.candidate_discovery import (
 )
 from gpu_marketplace.result_verification.trusted_snapshot_v1 import VerificationSnapshotV1
 from test_manager_resource_admission import _admission, _budget
+from test_finalization_repository_contract_postgres import (
+    assert_finalized as assert_native_finalized,
+    world as native_world,  # noqa: F401
+)
+from test_finalization_repository_support import manager_engine  # noqa: F401
 from test_trusted_snapshot_v1 import (
     ATTEMPT_ID,
     INBOX_ID,
@@ -1532,3 +1537,97 @@ class _FinalizationContext:
 
     def heartbeat(self) -> None:
         self.heartbeats += 1
+
+
+@pytest.mark.parametrize('lose_t2_ack', [False, True])
+def test_native_postgres_finalization_runner_owns_fence_and_cleanup(native_world, lose_t2_ack):
+    """One real Finalization slice; passive companion groups are isolated test scaffolding.
+
+    This does not activate the default production entrypoint, GA-6 rejection,
+    deadline fallback writes or Gate B recovery/lift.
+    """
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from pathlib import Path
+    from sqlalchemy import event, text
+    from sqlalchemy.orm import Session, sessionmaker
+    from gpu_marketplace.common.rollout_readiness import ProbeBudgets
+    from gpu_marketplace.repositories.phase2_readiness import PostgresPhase2ReadinessOperation
+    job, candidate = native_world.seed()
+    signed_writes, lost_acknowledgements = [], []
+    class ObservedSession(Session):
+        def commit(self):
+            super().commit()
+            if self.info.pop('lose_t2_ack', False):
+                lost_acknowledgements.append(True)
+                raise RuntimeError('COMMIT acknowledgement lost')
+    @event.listens_for(ObservedSession, 'do_orm_execute')
+    def observe_t2(state):
+        if 'INSERT INTO signed_results' in str(state.statement):
+            signed_writes.append(True)
+            state.session.info['lose_t2_ack'] = lose_t2_ack
+    async def scenario():
+        admission = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
+        delivered = []
+        async def empty_external_owner():
+            return None
+        async def stop_after_cycle(stop_event, _seconds):
+            stop_event.set()
+            return True
+        def passive(_resources):
+            async def run(context):
+                await context.stop_event.wait()
+            return run
+        def finalization(resources):
+            return resources.create_postgres_finalization_runner(
+                sessions=sessionmaker(bind=native_world.manager, class_=ObservedSession),
+                lock_timeout_ms=500, statement_timeout_ms=5000,
+                max_bytes=LIMITS['max_bytes'], max_depth=LIMITS['max_depth'],
+                candidate_scan_bound=1, due_scan_bound=1,
+                acknowledgement_capacity=3, acknowledgement_max_attempts=2,
+                wait_for_interval=stop_after_cycle,
+            )
+        probe = PostgresPhase2ReadinessOperation(
+            native_world.manager,
+            ScriptDirectory.from_config(Config(str(Path(__file__).resolve().parents[1] / 'alembic.ini'))),
+            ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=5000, lock_timeout_ms=500),
+        )
+        composition = AdmissionManagerComposition(
+            admission=admission,
+            runner_factories={
+                ManagerGroup.SCHEDULING_ALLOCATION: passive,
+                ManagerGroup.OUTBOX_DISPATCH_RETRY: passive,
+                ManagerGroup.INBOX_VERIFICATION_FINALIZATION_DEADLINE: finalization,
+            },
+            phase2_readiness_operation=probe,
+            outcome_owner_drain=empty_external_owner, on_outcome=delivered.append,
+            candidate_observation_seconds=5, deadline_observation_seconds=5,
+        )
+        supervisor = composition.build_supervisor(stop_event=asyncio.Event())
+        try:
+            await asyncio.wait_for(composition.resource_lifecycle.run(supervisor), 30)
+            status = composition.resource_lifecycle.shutdown_status()
+            assert all(status.values())
+            assert composition.resource_lifecycle.engine_disposal_is_safe()
+            assert sum(type(item.outcome.value) is Finalized for item in delivered) == (0 if lose_t2_ack else 1)
+            # A committed terminal fence is FINISHED; its contract requires no
+            # ACK. NO_EFFECT/ROLLED_BACK closures have the separate ACK path.
+            assert not any(type(item.outcome.value) is FenceAcknowledged for item in delivered)
+            if lose_t2_ack:
+                assert sum(type(item.outcome.error) is CommitOutcomeUnknown for item in delivered) == 1
+                assert any(type(item.outcome.value) is FencedReconciliation
+                    and item.outcome.value.action is FenceAction.FINISHED
+                    and item.operation.lane is ManagerResourceLane.FINALIZATION_DEADLINE for item in delivered)
+            assert native_world.manager.pool.checkedout() == 0
+        finally:
+            admission.close_admission()
+            await admission.wait_for_workers_idle()
+            for executor in admission.executors:
+                await executor.shutdown()
+    asyncio.run(scenario())
+    assert_native_finalized(native_world, job, candidate, job_status='COMPLETED', category='SUCCESS')
+    assert len(signed_writes) == 1
+    assert len(lost_acknowledgements) == (1 if lose_t2_ack else 0)
+    with native_world.owner.connect() as connection:
+        closure = connection.execute(text('SELECT settlement_state, settlement_closed_as FROM execution_attempts WHERE job_id = :job'), {'job': job.job_id}).one()
+    assert tuple(closure) == ('CLOSED', 'COMMITTED')
