@@ -38,7 +38,9 @@ The cessation read is necessary, not sufficient. The offline evidence is bound b
 
 `W10` is covered: a backend killed before `COMMIT` (approval and application) leaves nothing and the same request is retried, and a `COMMIT` whose answer is lost is answered by the stored record without a second effect.
 
-**Not run, not claimed:** further `W11` races, the source inventory and race proofs of `GB4-D04`, evidence access (`GB4-D05`, HOLD), and a deployed Compose smoke. Purge-versus-hold commit-order proofs still need the cleanup implementation.
+**GB4-D04 (conditional on source inventory and races):** the recovery functions take no allocation or Inbox row lock. `test_gate_b_recovery_source_inventory.py` pins the four modules that write `allocations`, `result_inbox`, `signed_results` or `job_reputation_contributions` (`allocation.py`, `deadline_fallback.py`, `finalization.py`, `result_ingress.py`) and checks that each declares the Listing lock before the Job lock before its first graph write; a new writer or a changed order fails the test. Deterministic native races in `test_gate_b_recovery_postgres.py`: an apply (and an approval) queued behind a settling writer that holds Listing and Job waits on the lock, then judges the committed graph and is refused (`recovery_not_held`) without writing; two concurrent applies lift once and the other is refused; two applies with one request id lift once and both receive the same record. If a future writer takes row locks without Listing and Job, this condition no longer holds and the required locks and grants must go to TV1 for review.
+
+**Not run, not claimed:** the remaining `W11` combinations beyond the races above (for example a Manager reconnect racing the lift, which is covered only by the cessation checks), evidence access (`GB4-D05`, HOLD: affected FINALIZE and REJECT recovery stays `KEEP`-only), the purge-versus-hold commit-order proofs (they need the cleanup provider, TV2 with TV3), N-13 and N-14 with the actual provisioning writer, a Linux run on the synchronized HEAD (GitHub Actions) and a deployed Compose smoke (TV1 integrated acceptance).
 
 ## 5. For TV1
 

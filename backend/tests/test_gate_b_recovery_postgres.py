@@ -15,8 +15,10 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
+import time
 import uuid
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any
 
@@ -1003,6 +1005,168 @@ def test_after_the_lift_a_new_intent_has_a_new_operation_and_the_old_one_stays_u
             {"i": candidate.inbox_id, "r": candidate.payload["result_id"], "a": job.attempt_id},
         )
     assert slot(owner, job)["state"] == "OPEN"
+
+
+# --- D04 / W11: recovery serializes with every writer through Listing -> Job -> attempt ------------
+
+
+def waiting_on_a_lock(owner: Engine, names: list[str], expected: int, seconds: float = 20.0) -> None:
+    """Block until ``expected`` backends of the given logins are waiting for a lock (deterministic, bounded)."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        with owner.connect() as c:
+            waiting = c.execute(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity WHERE usename = ANY(CAST(:n AS text[])) "
+                    "AND wait_event_type = 'Lock'"
+                ),
+                {"n": names},
+            ).scalar_one()
+        if waiting >= expected:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"{expected} backend(s) never waited for a lock")
+
+
+def in_thread(pool: ThreadPoolExecutor, engine: Engine, built: tuple[str, dict[str, Any]], **ids: Any):  # noqa: ANN201
+    def attempt() -> tuple[str, Any]:
+        try:
+            return "ok", call(engine, built, **ids)
+        except DBAPIError as error:
+            return "refused", str(error.orig)
+
+    return pool.submit(attempt)
+
+
+@pytest.mark.parametrize("kind", ["FINALIZE", "FALLBACK"])
+def test_an_apply_waits_for_a_settling_writer_and_then_judges_the_committed_graph(
+    owner: Engine, test_database: TestDatabase, kind: str
+) -> None:
+    """A writer that holds Listing and Job (as every settling writer does) closes the slot with its effects first."""
+    install_bounds(owner)
+    job, candidate, _ = held_job(owner, kind, state="OPEN")
+    ids = identity(owner, job)
+    with personal_login(owner, test_database, APPROVER) as (_, approver), personal_login(
+        owner, test_database, EXECUTOR
+    ) as (executor_name, executor), ThreadPoolExecutor(max_workers=1) as pool:
+        call(approver, approve_sql(), **ids)
+        writer = owner.connect()
+        try:
+            transaction = writer.begin()
+            writer.execute(text("SELECT id FROM gpu_listings WHERE id = :l FOR UPDATE"), {"l": job.listing_id})
+            writer.execute(text("SELECT id FROM jobs WHERE id = :j FOR UPDATE"), {"j": job.job_id})
+            if kind == "FINALIZE":
+                finalize_effects(writer, job, candidate)  # type: ignore[arg-type]
+                writer.execute(
+                    text(
+                        "INSERT INTO job_reputation_contributions (job_id, worker_id, initial_category, effective_category, "
+                        "applied_at, updated_at) VALUES (:j, :w, 'SUCCESS', 'SUCCESS', clock_timestamp(), clock_timestamp())"
+                    ),
+                    {"j": job.job_id, "w": job.worker_id},
+                )
+            else:
+                fallback_effects(writer, job)
+            move(writer, job, "CLOSED", closed_as="COMMITTED")
+            outcome = in_thread(pool, executor, apply_sql(), **ids)
+            waiting_on_a_lock(owner, [executor_name], 1)
+            assert not outcome.done()
+            transaction.commit()
+        finally:
+            writer.close()
+        status, detail = outcome.result(timeout=30)
+
+    assert status == "refused" and "recovery_not_held" in detail, (status, detail)
+    state = slot(owner, job)
+    assert (state["state"], state["closed_as"], state["kind"]) == ("CLOSED", "COMMITTED", kind)
+    assert len(log_of(owner, job)) == 1  # the approval only; the apply wrote nothing
+
+
+def test_two_concurrent_applies_lift_once_and_the_other_is_refused(owner: Engine, test_database: TestDatabase) -> None:
+    install_bounds(owner)
+    job, _, _ = held_job(owner)
+    ids = identity(owner, job)
+    with personal_login(owner, test_database, APPROVER) as (_, approver), personal_login(
+        owner, test_database, EXECUTOR
+    ) as (executor_name, executor), ThreadPoolExecutor(max_workers=2) as pool:
+        call(approver, approve_sql(), **ids)
+        gate = owner.connect()
+        try:
+            transaction = gate.begin()
+            gate.execute(text("SELECT id FROM gpu_listings WHERE id = :l FOR UPDATE"), {"l": job.listing_id})
+            first = in_thread(pool, executor, apply_sql(), **ids)
+            second = in_thread(pool, executor, apply_sql(), **ids)
+            waiting_on_a_lock(owner, [executor_name], 2)
+            transaction.commit()
+        finally:
+            gate.close()
+        results = sorted([first.result(timeout=30), second.result(timeout=30)], key=lambda item: item[0])
+
+    assert [kind for kind, _ in results] == ["ok", "refused"], results
+    assert "recovery_not_held" in results[1][1]
+    after = slot(owner, job)
+    assert (after["state"], after["version"]) == ("IDLE", ids["ver"] + 1)
+    assert len(log_of(owner, job)) == 2
+
+
+def test_two_concurrent_applies_with_one_request_id_lift_once_and_both_get_the_record(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    install_bounds(owner)
+    job, _, _ = held_job(owner)
+    ids = identity(owner, job)
+    request = str(uuid.uuid4())
+    with personal_login(owner, test_database, APPROVER) as (_, approver), personal_login(
+        owner, test_database, EXECUTOR
+    ) as (executor_name, executor), ThreadPoolExecutor(max_workers=2) as pool:
+        call(approver, approve_sql(), **ids)
+        gate = owner.connect()
+        try:
+            transaction = gate.begin()
+            gate.execute(text("SELECT id FROM gpu_listings WHERE id = :l FOR UPDATE"), {"l": job.listing_id})
+            first = in_thread(pool, executor, apply_sql(req=request), **ids)
+            second = in_thread(pool, executor, apply_sql(req=request), **ids)
+            waiting_on_a_lock(owner, [executor_name], 2)
+            transaction.commit()
+        finally:
+            gate.close()
+        results = [first.result(timeout=30), second.result(timeout=30)]
+
+    assert [kind for kind, _ in results] == ["ok", "ok"], results
+    assert results[0][1] == results[1][1] and results[0][1]["request_id"] == request
+    assert slot(owner, job)["version"] == ids["ver"] + 1 and len(log_of(owner, job)) == 2
+
+
+def test_an_approval_waits_for_the_writer_holding_the_job_and_sees_its_committed_effects(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    """An approval of RELEASE queued behind a settling writer judges the graph the writer committed, not the one before."""
+    install_bounds(owner)
+    job, candidate, _ = held_job(owner, "FINALIZE", state="OPEN")
+    ids = identity(owner, job)
+    with personal_login(owner, test_database, APPROVER) as (approver_name, approver), ThreadPoolExecutor(max_workers=1) as pool:
+        writer = owner.connect()
+        try:
+            transaction = writer.begin()
+            writer.execute(text("SELECT id FROM gpu_listings WHERE id = :l FOR UPDATE"), {"l": job.listing_id})
+            writer.execute(text("SELECT id FROM jobs WHERE id = :j FOR UPDATE"), {"j": job.job_id})
+            finalize_effects(writer, job, candidate)  # type: ignore[arg-type]
+            writer.execute(
+                text(
+                    "INSERT INTO job_reputation_contributions (job_id, worker_id, initial_category, effective_category, "
+                    "applied_at, updated_at) VALUES (:j, :w, 'SUCCESS', 'SUCCESS', clock_timestamp(), clock_timestamp())"
+                ),
+                {"j": job.job_id, "w": job.worker_id},
+            )
+            move(writer, job, "CLOSED", closed_as="COMMITTED")
+            outcome = in_thread(pool, approver, approve_sql(dec="RELEASE"), **ids)
+            waiting_on_a_lock(owner, [approver_name], 1)
+            transaction.commit()
+        finally:
+            writer.close()
+        status, detail = outcome.result(timeout=30)
+
+    assert status == "refused" and "recovery_not_held" in detail, (status, detail)
+    assert log_of(owner, job) == []
 
 
 # --- W10: a backend that dies before COMMIT, and a COMMIT whose answer is lost -----------------------
