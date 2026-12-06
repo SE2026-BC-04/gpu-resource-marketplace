@@ -64,7 +64,7 @@ def rendered_fence_bodies() -> dict[str, str]:
 
 
 def test_the_probe_expects_the_single_head_of_the_repository_graph() -> None:
-    assert PHASE2_ROLLOUT_REVISION == "0011_worker_key_raw_unique"
+    assert PHASE2_ROLLOUT_REVISION == "0012_key_provisioning_grants"
     assert repository_script().get_heads() == [PHASE2_ROLLOUT_REVISION]
 
 
@@ -86,7 +86,7 @@ def test_every_pinned_fingerprint_matches_the_reviewed_migration_definition() ->
     bodies = reviewed_function_bodies()
 
     assert set(readiness.GUARD_FINGERPRINTS) == {guard[2] for guard in readiness.GUARDS}
-    assert len(readiness.GUARDS) == 13
+    assert len(readiness.GUARDS) == 14
     for function, fingerprint in readiness.GUARD_FINGERPRINTS.items():
         assert fingerprint == hashlib.sha256(bodies[function].encode("utf-8")).hexdigest(), function
 

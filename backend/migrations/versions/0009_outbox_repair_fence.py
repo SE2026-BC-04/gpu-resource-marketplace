@@ -22,7 +22,7 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 PARENT = "0008_manager_revision_read"
-APPROVED_HEADS = (revision, "0010_settlement_fence", "0011_worker_key_raw_unique")
+APPROVED_HEADS = (revision, "0010_settlement_fence", "0011_worker_key_raw_unique", "0012_key_provisioning_grants")
 REPAIR_GRANTS = (
     ("gpm_manager_rw", "UPDATE", "execution_outbox", (
         "repair_owner", "repair_lease_until", "repair_version", "repair_count", "repair_next_at"

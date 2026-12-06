@@ -43,6 +43,7 @@ Decided by `DEC-P2B-MIG05-01` Q2 and left to TV1: run it once before any Phase 2
 | Thirteen guards (`0003`, `0004`, `0005`, `0007`, `0009`, `0010`) | present; enabled (`O`/`A`); expected timing, event and level; no `WHEN`, column list, argument, transition table or parent; the settlement effect and closure guards of `0010` are constraint triggers `DEFERRABLE INITIALLY DEFERRED`, the others neither; expected function | `GUARD_MISSING`, `GUARD_DISABLED`, `GUARD_SHAPE`, `GUARD_FUNCTION` |
 | Guard functions | `plpgsql`, volatile, parallel unsafe, not strict, not leakproof, `SECURITY INVOKER`, configuration exactly `search_path=pg_catalog`, not executable by `PUBLIC`, body fingerprint | `GUARD_FUNCTION_ATTRIBUTES`, `GUARD_FUNCTION_CONFIG`, `GUARD_FUNCTION_PUBLIC`, `GUARD_FUNCTION_BODY` |
 | Other triggers | no other user trigger on a guarded table | `UNEXPECTED_TRIGGER` |
+| Provisioning identity (`0012`) | group `gpm_provision_rw` exists and both it and the reserved login (when that exists) match the approved definition; `provisioning_problems` of revision `0012` finds no drift: exact column grants as explicit entries, no table-wide or grantable entry, no ownership, no callable function outside the system schemas, no tablespace or parameter grant, login with no direct entry. An absent login is accepted (provisioning disabled) | `ROLE_MISSING`, `ROLE_DEFINITION`, `PROVISIONING_PRIVILEGES` |
 | Key uniqueness (`0011`) | constraint `uq_worker_public_keys_raw` of type `UNIQUE` on `public.worker_public_keys`: single column `public_key_raw`, immediate, validated, plain unique index | `UNIQUE_KEY_MISSING`, `UNIQUE_KEY_SHAPE` |
 
 **Fingerprint:** SHA-256 of `pg_proc.prosrc` as UTF-8, with no normalization on either side. The pins are constants; a test derives them from the migration source files (text between the dollar quotes, read with universal newlines, which is also how Python passes the literal to the server), so they never come from an installed database. A later reviewed change of a guard body must move the pin in the same change. Only PostgreSQL 16 is accepted.
@@ -53,7 +54,7 @@ Decided by `DEC-P2B-MIG05-01` Q2 and left to TV1: run it once before any Phase 2
 
 ## 4. Not covered (a ready report is not a schema certification)
 
-- Constraints and indexes other than the named key uniqueness constraint, column types, rewrite rules, event triggers, object ownership.
+- Constraints and indexes other than the named key uniqueness constraint, column types, rewrite rules, event triggers, object ownership outside the provisioning roles. The provisioning check lists the findings only to the owner, who runs `provisioning_problems`; the probe reports its closed code.
 - A server that stops answering after the connection is open: the time limits are enforced by the server, there is no client-side read timeout.
 - Settings that the production Engine adds on its own sessions (connect options, session events). The probe observes its own session and the stored role and database settings.
 - Anything that changes after the probe: it is a startup observation, not a periodic check.
