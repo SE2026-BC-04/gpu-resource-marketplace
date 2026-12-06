@@ -1,0 +1,432 @@
+"""Native evidence for the TV3 set-hold writer under the reserved provisioning login.
+
+``TV3_INCIDENT_FENCE_DELTA.md`` sections 1.2, 2 and 3 and ``DEC-P2C-FENCE-FINAL-04``. The columns, the guard and the
+grants are migration ``0013`` (TV2); this file runs the real ``WorkerSecurityHoldV1`` and ``WorkerKeyLifecycleV1``
+through the reserved login ``gpm_provision_app`` created for one test and dropped again (roles are cluster-wide).
+It covers FEN-DB-19 and FEN-DB-20 at the level of the writer, and the identity refusals of KL-35.
+
+What this is not: no domain path reads the fence, so nothing here shows that a hold blocks any effect. It is not
+N-13 or N-14 (see the module docstring of ``test_key_provisioning_role_postgres``). Waits are observed in
+``pg_locks``; nothing is ordered by sleeping. Only the disposable cluster that passes ``db_safety.py`` is used;
+otherwise these tests are NOT_RUN.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event
+from time import monotonic, sleep
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import DBAPIError
+
+from db_safety import TestDatabase
+from gpu_marketplace.key_provisioning.security_hold import WorkerSecurityHoldV1
+from gpu_marketplace.key_provisioning.service import KeyLifecycleError, WorkerKeyLifecycleV1
+from key_lifecycle_fakes import material
+from key_lifecycle_roles import temporary_role, writer_connect
+from test_key_provisioning_role_postgres import GROUP, LOGIN, provisioning_login, run
+from test_schema_constraints import add_job, add_listing, add_user, add_worker
+
+# Explicit test values, not production budgets.
+BUDGETS = {"lock_timeout_ms": 15_000, "statement_timeout_ms": 20_000}
+CLEAR = (False, None, 0)
+
+
+@pytest.fixture
+def owner(migrated_database_with_teardown: Engine) -> Engine:
+    return migrated_database_with_teardown
+
+
+def new_worker(owner: Engine) -> UUID:
+    with owner.begin() as connection:
+        return UUID(add_worker(connection)[1])
+
+
+def fence(owner: Engine, worker_id: UUID) -> tuple:
+    with owner.connect() as connection:
+        return tuple(connection.execute(
+            text("SELECT security_hold, security_hold_at, security_hold_version FROM workers WHERE id = :w"),
+            {"w": worker_id},
+        ).one())
+
+
+def active_keys(owner: Engine, worker_id: UUID) -> set[UUID]:
+    with owner.connect() as connection:
+        return set(connection.execute(
+            text("SELECT key_id FROM worker_public_keys WHERE worker_id = :w AND retired_at IS NULL"),
+            {"w": worker_id},
+        ).scalars())
+
+
+def setter(connect: Callable, role: str = LOGIN) -> WorkerSecurityHoldV1:
+    return WorkerSecurityHoldV1(connect, expected_db_role=role, **BUDGETS)
+
+
+def lifecycle(connect: Callable, role: str = LOGIN) -> WorkerKeyLifecycleV1:
+    return WorkerKeyLifecycleV1(connect, expected_db_role=role, **BUDGETS)
+
+
+def running_job(owner: Engine, worker_id: UUID) -> None:
+    with owner.begin() as connection:
+        listing_id = add_listing(connection, str(worker_id))
+        job_id = add_job(connection, add_user(connection, "CLIENT"), listing_id, str(worker_id))
+        connection.execute(
+            text("UPDATE jobs SET status = 'RUNNING', started_at = clock_timestamp() WHERE id = :j"), {"j": job_id}
+        )
+
+
+def worker_lock_waiters(owner: Engine) -> int:
+    """Ungranted advisory requests in the one-bigint space (objsubid 1) of the D-18 Worker lock."""
+    with owner.connect() as connection:
+        return connection.execute(text(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1 "
+            "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+        )).scalar_one()
+
+
+def advisory_held(owner: Engine, pid: int) -> list[tuple[int, str]]:
+    with owner.connect() as connection:
+        return [tuple(row) for row in connection.execute(text(
+            "SELECT objsubid, mode FROM pg_locks WHERE locktype = 'advisory' AND granted AND pid = :pid "
+            "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) ORDER BY 1, 2"
+        ), {"pid": pid})]
+
+
+def wait_until(condition: Callable[[], bool], what: str) -> None:
+    deadline = monotonic() + 20
+    while not condition():
+        assert monotonic() < deadline, f"timed out waiting for {what}"
+        sleep(0.02)
+
+
+class PausedCommit:
+    """A connection source whose transaction stops just before COMMIT, so the test can look at the open writer."""
+
+    def __init__(self, connect: Callable) -> None:
+        self._connect = connect
+        self.at_commit = Event()
+        self.release = Event()
+        self.pid: int | None = None
+
+    def __call__(self):
+        connection = self._connect()
+        self.pid = connection.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+        connection.rollback()  # the probe is not part of the writer's transaction
+        pause = self
+
+        class Transaction:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def commit(self) -> None:
+                pause.at_commit.set()
+                assert pause.release.wait(30), "the test never released the COMMIT"
+                self._inner.commit()
+
+            def rollback(self) -> None:
+                self._inner.rollback()
+
+        class Wrapped:
+            def begin(self) -> Transaction:
+                return Transaction(connection.begin())
+
+            def __getattr__(self, name: str):
+                return getattr(connection, name)
+
+        return Wrapped()
+
+
+# --- (a) the identity that may set: false -> true, version + 1, database time ---------------
+
+
+def test_the_reserved_login_sets_the_hold_with_the_next_version_and_database_time(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    worker_id = new_worker(owner)
+    with owner.connect() as connection:
+        before = connection.execute(text("SELECT clock_timestamp()")).scalar_one()
+    with provisioning_login(owner, test_database) as login:
+        result = setter(login.connect).set_hold(worker_id, expected_version=0)
+    with owner.connect() as connection:
+        after = connection.execute(text("SELECT clock_timestamp()")).scalar_one()
+    held, held_at, version = fence(owner, worker_id)
+    assert (result.outcome, result.version, result.reconciled) == ("HELD", 1, False)
+    assert (held, version) == (True, 1)
+    assert before <= held_at <= after and result.held_at == held_at
+
+
+def test_a_second_call_reports_the_hold_and_changes_nothing(owner: Engine, test_database: TestDatabase) -> None:
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login:
+        first = setter(login.connect).set_hold(worker_id, expected_version=0)
+        state = fence(owner, worker_id)
+        for expected in (0, 1):
+            again = setter(login.connect).set_hold(worker_id, expected_version=expected)
+            assert (again.outcome, again.version, again.held_at) == ("ALREADY_HELD", 1, first.held_at)
+            assert fence(owner, worker_id) == state
+
+
+def test_a_stale_version_and_an_unknown_worker_write_nothing(owner: Engine, test_database: TestDatabase) -> None:
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login:
+        with pytest.raises(KeyLifecycleError) as stale:
+            setter(login.connect).set_hold(worker_id, expected_version=5)
+        assert stale.value.code == "STALE_VERSION" and fence(owner, worker_id) == CLEAR
+        with pytest.raises(KeyLifecycleError) as unknown:
+            setter(login.connect).set_hold(uuid4(), expected_version=0)
+        assert unknown.value.code == "WORKER_NOT_FOUND"
+
+
+# --- (b) the guard refuses every other edge, for the login and for the owner ----------------
+
+EDGES = {
+    "clear": "UPDATE workers SET security_hold = false WHERE id = :w",
+    "clear with the version back": (
+        "UPDATE workers SET security_hold = false, security_hold_at = NULL, security_hold_version = 0 WHERE id = :w"
+    ),
+    "version skip": "UPDATE workers SET security_hold_version = security_hold_version + 2 WHERE id = :w",
+    "re-stamp": "UPDATE workers SET security_hold_at = clock_timestamp() WHERE id = :w",
+}
+
+
+@pytest.mark.parametrize("who", ["login", "owner"])
+@pytest.mark.parametrize("edge", EDGES)
+def test_every_edge_other_than_the_set_is_refused_once_held(
+    owner: Engine, test_database: TestDatabase, who: str, edge: str
+) -> None:
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login:
+        setter(login.connect).set_hold(worker_id, expected_version=0)
+        state = fence(owner, worker_id)
+        engine = login if who == "login" else owner
+        with engine.connect() as connection, pytest.raises(DBAPIError) as refused:
+            connection.execute(text(EDGES[edge]), {"w": worker_id})
+        assert refused.value.orig.sqlstate == "23000"  # type: ignore[union-attr]
+        assert fence(owner, worker_id) == state
+
+
+@pytest.mark.parametrize("who", ["login", "owner"])
+def test_a_version_skip_on_a_clear_worker_and_a_new_row_with_a_fence_value_are_refused(
+    owner: Engine, test_database: TestDatabase, who: str
+) -> None:
+    worker_id = new_worker(owner)
+    skip = (
+        "UPDATE workers SET security_hold = true, security_hold_version = security_hold_version + 2 "
+        "WHERE id = :w AND NOT security_hold"
+    )
+    with provisioning_login(owner, test_database) as login:
+        engine = login if who == "login" else owner
+        with engine.connect() as connection, pytest.raises(DBAPIError) as refused:
+            connection.execute(text(skip), {"w": worker_id})
+        assert refused.value.orig.sqlstate == "23000"  # type: ignore[union-attr]
+        assert fence(owner, worker_id) == CLEAR
+        # The login has no INSERT privilege on workers at all (42501); the owner reaches the guard (23000).
+        with owner.connect() as connection:
+            user_id = connection.execute(
+                text("SELECT user_id FROM workers WHERE id = :w"), {"w": worker_id}
+            ).scalar_one()
+        insert = (
+            "INSERT INTO workers (id, user_id, display_name, security_hold, security_hold_at, security_hold_version) "
+            "VALUES (gen_random_uuid(), :u, 'Worker', true, clock_timestamp(), 1)"
+        )
+        with engine.connect() as connection, pytest.raises(DBAPIError) as inserted:
+            connection.execute(text(insert), {"u": user_id})
+        assert inserted.value.orig.sqlstate == ("42501" if who == "login" else "23000")  # type: ignore[union-attr]
+
+
+# --- (c) FEN-DB-19: the key writer on a held Worker, both orders --------------------------
+
+
+def test_a_held_worker_still_registers_rotates_and_completes_but_not_a_third_key(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    worker_id = new_worker(owner)
+    k1, k2 = material(worker_id), material(worker_id)
+    with provisioning_login(owner, test_database) as login:
+        setter(login.connect).set_hold(worker_id, expected_version=0)
+        held = fence(owner, worker_id)
+        keys = lifecycle(login.connect)
+        assert keys.register(k1).outcome == "REGISTERED"
+        assert keys.rotate(k2, expected_active_key_id=k1.key_id).outcome == "REGISTERED"
+        with pytest.raises(KeyLifecycleError) as third:
+            keys.register(material(worker_id))
+        assert third.value.code == "TOO_MANY_ACTIVE_KEYS"
+        done = keys.complete_rotation(worker_id, k1.key_id, keep_key_id=k2.key_id, signer_self_check_passed=True)
+        assert done.outcome == "RETIRED" and active_keys(owner, worker_id) == {k2.key_id}
+        assert fence(owner, worker_id) == held  # no key operation touches the fence
+
+
+def test_a_held_worker_refuses_to_retire_its_key_under_a_running_job_and_retires_it_otherwise(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    busy, idle = new_worker(owner), new_worker(owner)
+    first, second = material(busy), material(idle)
+    with provisioning_login(owner, test_database) as login:
+        keys = lifecycle(login.connect)
+        for worker_id, item in ((busy, first), (idle, second)):
+            keys.register(item)
+            setter(login.connect).set_hold(worker_id, expected_version=0)
+        running_job(owner, busy)
+        with pytest.raises(KeyLifecycleError) as refused:
+            keys.retire(busy, first.key_id)
+        assert refused.value.code == "JOB_RUNNING" and active_keys(owner, busy) == {first.key_id}
+        assert keys.retire(idle, second.key_id).outcome == "RETIRED"
+        assert active_keys(owner, idle) == set()
+
+
+def test_keys_written_before_the_hold_are_unchanged_by_it(owner: Engine, test_database: TestDatabase) -> None:
+    worker_id = new_worker(owner)
+    k1, k2 = material(worker_id), material(worker_id)
+    with provisioning_login(owner, test_database) as login:
+        keys = lifecycle(login.connect)
+        keys.register(k1)
+        keys.rotate(k2, expected_active_key_id=k1.key_id)
+        before = active_keys(owner, worker_id)
+        setter(login.connect).set_hold(worker_id, expected_version=0)
+        assert active_keys(owner, worker_id) == before == {k1.key_id, k2.key_id}
+
+
+def test_a_set_waits_for_a_key_writer_that_holds_the_worker_lock_and_then_succeeds(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login, owner.connect() as holder, ThreadPoolExecutor(1) as pool:
+        transaction = holder.begin()  # stands in for a key writer in the middle of its transaction
+        holder.execute(text(
+            "SELECT pg_advisory_xact_lock(hashtextextended('gpm:worker-key:' || CAST(:w AS text), 0))"
+        ), {"w": worker_id})
+        future: Future = pool.submit(setter(login.connect).set_hold, worker_id, expected_version=0)
+        wait_until(lambda: worker_lock_waiters(owner) == 1, "the setter to queue on the Worker lock")
+        assert fence(owner, worker_id) == CLEAR and not future.done()
+        transaction.commit()
+        assert future.result(timeout=20).outcome == "HELD"
+    assert fence(owner, worker_id)[2] == 1
+
+
+def test_a_key_writer_waits_for_a_set_that_has_not_committed_and_then_registers_under_the_hold(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    worker_id = new_worker(owner)
+    item = material(worker_id)
+    with provisioning_login(owner, test_database) as login, ThreadPoolExecutor(2) as pool:
+        paused = PausedCommit(login.connect)
+        hold: Future = pool.submit(setter(paused).set_hold, worker_id, expected_version=0)
+        assert paused.at_commit.wait(20)
+        register: Future = pool.submit(lifecycle(login.connect).register, item)
+        wait_until(lambda: worker_lock_waiters(owner) == 1, "the key writer to queue on the Worker lock")
+        assert fence(owner, worker_id) == CLEAR and active_keys(owner, worker_id) == set()  # nothing is committed
+        paused.release.set()
+        assert hold.result(timeout=20).outcome == "HELD"
+        assert register.result(timeout=20).outcome == "REGISTERED"
+    assert fence(owner, worker_id)[2] == 1 and active_keys(owner, worker_id) == {item.key_id}
+
+
+# --- (d) FEN-DB-20 at the level of the writer: Worker lock exclusive, no row lock, no key lock ----
+
+
+def test_the_open_writer_holds_only_the_exclusive_worker_lock_and_blocks_no_referencing_row(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login, ThreadPoolExecutor(1) as pool:
+        paused = PausedCommit(login.connect)
+        hold: Future = pool.submit(setter(paused).set_hold, worker_id, expected_version=0)
+        assert paused.at_commit.wait(20)
+        try:
+            # Exactly one advisory lock, in the Worker space, exclusive: no key-identity lock (objsubid 2).
+            assert advisory_held(owner, paused.pid) == [(1, "ExclusiveLock")]
+            with owner.connect() as other:
+                other.exec_driver_sql("SET lock_timeout = '1s'")
+                with pytest.raises(DBAPIError) as shared:  # a TX-ALLOCATE style shared request has to wait
+                    other.execute(text(
+                        "SELECT pg_advisory_xact_lock_shared(hashtextextended('gpm:worker-key:' || CAST(:w AS text), 0))"
+                    ), {"w": worker_id})
+                assert shared.value.orig.sqlstate == "55P03"  # type: ignore[union-attr]
+            with owner.connect() as other:
+                other.exec_driver_sql("SET lock_timeout = '0'")
+                # The uncommitted UPDATE is a NO KEY UPDATE: it is compatible with the KEY SHARE of foreign keys ...
+                other.execute(text("SELECT id FROM workers WHERE id = :w FOR KEY SHARE NOWAIT"), {"w": worker_id}).one()
+                other.rollback()
+                # ... and the positive control: a FOR UPDATE row lock would not be.
+                with pytest.raises(DBAPIError) as control:
+                    other.execute(text("SELECT id FROM workers WHERE id = :w FOR UPDATE NOWAIT"), {"w": worker_id})
+                assert control.value.orig.sqlstate == "55P03"  # type: ignore[union-attr]
+            with owner.begin() as other:  # rows that reference the Worker go in while the set is open
+                other.exec_driver_sql("SET LOCAL lock_timeout = '2s'")
+                add_listing(other, str(worker_id))
+                other.execute(text(
+                    "INSERT INTO worker_public_keys (key_id, worker_id, public_key_raw) "
+                    "VALUES (gen_random_uuid(), :w, uuid_send(gen_random_uuid()) || uuid_send(gen_random_uuid()))"
+                ), {"w": worker_id})
+            assert fence(owner, worker_id) == CLEAR
+        finally:
+            paused.release.set()
+        assert hold.result(timeout=20).outcome == "HELD"
+    assert fence(owner, worker_id)[:1] == (True,)
+
+
+# --- (e) the identity: current_user and session_user, the group, the runtime roles ------------
+
+
+def _refused(connect: Callable, expected: str, owner: Engine, worker_id: UUID) -> None:
+    with pytest.raises(KeyLifecycleError) as refused:
+        setter(connect, expected).set_hold(worker_id, expected_version=0)
+    assert refused.value.code == "IDENTITY_NOT_ALLOWED"
+    assert fence(owner, worker_id) == CLEAR
+
+
+def test_another_role_with_the_name_of_the_login_expected_is_refused(owner: Engine) -> None:
+    worker_id = new_worker(owner)
+    with temporary_role(owner) as other:
+        _refused(writer_connect(owner, other), LOGIN, owner, worker_id)
+
+
+def test_the_group_entered_directly_is_refused_for_the_expected_login(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database):
+        _refused(writer_connect(owner, GROUP), LOGIN, owner, worker_id)
+
+
+def test_the_login_with_set_role_to_its_group_is_refused_because_current_user_differs(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login:
+        def connect() -> Connection:
+            connection = login.connect()
+            connection.exec_driver_sql(f"SET ROLE {GROUP}")
+            connection.commit()
+            return connection
+
+        _refused(connect, LOGIN, owner, worker_id)
+        _refused(connect, GROUP, owner, worker_id)  # session_user is still the login
+
+
+@pytest.mark.parametrize("runtime", ["gpm_manager_rw", "gpm_api_rw"])
+def test_a_runtime_group_is_refused_even_when_named_as_the_expected_role(owner: Engine, runtime: str) -> None:
+    worker_id = new_worker(owner)
+    _refused(writer_connect(owner, runtime), runtime, owner, worker_id)
+
+
+@pytest.mark.parametrize("runtime", ["gpm_manager_rw", "gpm_api_rw"])
+def test_the_login_that_is_also_a_member_of_a_runtime_group_is_refused(
+    owner: Engine, test_database: TestDatabase, runtime: str
+) -> None:
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login:
+        run(owner, f"GRANT {runtime} TO {LOGIN}")
+        _refused(login.connect, LOGIN, owner, worker_id)
+
+
+def test_the_cluster_owner_is_refused_even_when_named_as_the_expected_role(owner: Engine) -> None:
+    worker_id = new_worker(owner)
+    with owner.connect() as connection:
+        name = str(connection.execute(text("SELECT current_user")).scalar_one())
+    _refused(owner.connect, name, owner, worker_id)
