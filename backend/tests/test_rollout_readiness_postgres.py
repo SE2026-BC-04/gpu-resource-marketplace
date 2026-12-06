@@ -630,6 +630,83 @@ def test_another_trigger_on_a_guarded_table_blocks(
     assert "trg_zz_rewrite" not in " ".join(report.describe()) + repr(report)
 
 
+# ---------------------------------------------------------------------------------------------- key uniqueness
+
+UNIQUE_KEY = "uq_worker_public_keys_raw"
+
+
+def test_a_missing_global_unique_key_blocks_although_the_revision_pin_holds(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory
+) -> None:
+    run(rolled_out, f"ALTER TABLE public.worker_public_keys DROP CONSTRAINT {UNIQUE_KEY}")
+
+    report = probe(logins, script)
+
+    assert report.problems == (Problem(ProblemCode.UNIQUE_KEY_MISSING, UNIQUE_KEY),)
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    (
+        "UNIQUE (worker_id, public_key_raw)",
+        "UNIQUE (public_key_raw, worker_id)",
+        "UNIQUE (public_key_raw) DEFERRABLE INITIALLY IMMEDIATE",
+        "UNIQUE (public_key_raw) DEFERRABLE INITIALLY DEFERRED",
+        "UNIQUE (public_key_raw) INCLUDE (worker_id)",
+    ),
+    ids=("other-column-first", "extra-column", "deferrable-immediate", "deferred", "included-column"),
+)
+def test_a_named_unique_key_of_another_shape_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, replacement: str
+) -> None:
+    run(
+        rolled_out,
+        f"ALTER TABLE public.worker_public_keys DROP CONSTRAINT {UNIQUE_KEY}",
+        f"ALTER TABLE public.worker_public_keys ADD CONSTRAINT {UNIQUE_KEY} {replacement}",
+    )
+
+    report = probe(logins, script)
+
+    assert report.problems == (Problem(ProblemCode.UNIQUE_KEY_SHAPE, UNIQUE_KEY),)
+
+
+@pytest.mark.parametrize(
+    "index",
+    (
+        f"CREATE UNIQUE INDEX {UNIQUE_KEY} ON public.worker_public_keys (public_key_raw)",
+        f"CREATE UNIQUE INDEX {UNIQUE_KEY} ON public.worker_public_keys (public_key_raw) WHERE retired_at IS NULL",
+        f"CREATE INDEX {UNIQUE_KEY} ON public.worker_public_keys (public_key_raw)",
+    ),
+    ids=("unique-index-only", "partial-unique-index", "non-unique-index"),
+)
+def test_an_index_of_that_name_is_not_the_constraint(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, index: str
+) -> None:
+    run(rolled_out, f"ALTER TABLE public.worker_public_keys DROP CONSTRAINT {UNIQUE_KEY}", index)
+
+    report = probe(logins, script)
+
+    assert report.problems == (Problem(ProblemCode.UNIQUE_KEY_MISSING, UNIQUE_KEY),)
+
+
+def test_the_constraint_of_a_look_alike_table_in_another_schema_does_not_count(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory
+) -> None:
+    run(
+        rolled_out,
+        f"ALTER TABLE public.worker_public_keys DROP CONSTRAINT {UNIQUE_KEY}",
+        "CREATE SCHEMA p2_key_lookalike",
+        "CREATE TABLE p2_key_lookalike.worker_public_keys (public_key_raw bytea)",
+        f"ALTER TABLE p2_key_lookalike.worker_public_keys ADD CONSTRAINT {UNIQUE_KEY} UNIQUE (public_key_raw)",
+    )
+    try:
+        report = probe(logins, script)
+    finally:
+        run(rolled_out, "DROP SCHEMA p2_key_lookalike CASCADE")
+
+    assert report.problems == (Problem(ProblemCode.UNIQUE_KEY_MISSING, UNIQUE_KEY),)
+
+
 def test_an_always_enabled_guard_stays_ready(rolled_out: Engine, logins: Logins, script: ScriptDirectory) -> None:
     run(rolled_out, "ALTER TABLE public.allocations ENABLE ALWAYS TRIGGER trg_allocations_guard_update")
 
