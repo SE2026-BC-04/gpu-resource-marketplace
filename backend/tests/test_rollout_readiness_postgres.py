@@ -63,6 +63,7 @@ BUDGETS = ProbeBudgets(
 GUARDS = (
     ("jobs", "trg_jobs_guard_update", "fn_jobs_guard_update", "UPDATE"),
     ("jobs", "trg_jobs_guard_delete", "fn_jobs_guard_delete", "DELETE"),
+    ("workers", "trg_workers_security_hold_guard", "fn_workers_security_hold_guard", "INSERT_UPDATE"),
     ("gpu_listings", "trg_gpu_listings_guard_update", "fn_gpu_listings_guard_update", "UPDATE"),
     ("allocations", "trg_allocations_guard_update", "fn_allocations_guard_update", "UPDATE"),
     ("result_inbox", "trg_result_inbox_guard_update", "fn_result_inbox_guard_update", "UPDATE"),
@@ -789,6 +790,104 @@ def test_the_provisioning_inspection_reads_only(rolled_out: Engine, logins: Logi
     assert before == after
 
 
+# ---------------------------------------------------------------------------------------------- security hold fence
+
+HOLD_COLUMNS = ("security_hold", "security_hold_at", "security_hold_version")
+HOLD_CHECKS = ("ck_workers_security_hold_version", "ck_workers_security_hold_at", "ck_workers_security_hold_state")
+
+
+@pytest.mark.parametrize("column", HOLD_COLUMNS)
+def test_a_missing_hold_column_blocks(rolled_out: Engine, logins: Logins, script: ScriptDirectory, column: str) -> None:
+    run(rolled_out, f"ALTER TABLE public.workers DROP COLUMN {column} CASCADE")
+
+    report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.HOLD_COLUMN_MISSING, column)
+
+
+@pytest.mark.parametrize(
+    ("statement", "column"),
+    [
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold DROP NOT NULL", "security_hold"),
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold SET DEFAULT true", "security_hold"),
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold DROP DEFAULT", "security_hold"),
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold_at SET NOT NULL", "security_hold_at"),
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold_at SET DEFAULT now()", "security_hold_at"),
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold_at TYPE timestamp without time zone", "security_hold_at"),
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold_version DROP NOT NULL", "security_hold_version"),
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold_version SET DEFAULT 1", "security_hold_version"),
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold_version TYPE integer", "security_hold_version"),
+    ],
+    ids=[
+        "hold-nullable", "hold-default-true", "hold-no-default", "at-not-null", "at-default", "at-no-zone",
+        "version-nullable", "version-default", "version-integer",
+    ],
+)
+def test_a_hold_column_of_another_definition_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, statement: str, column: str
+) -> None:
+    run(rolled_out, statement)
+
+    report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.HOLD_COLUMN_SHAPE, column)
+
+
+@pytest.mark.parametrize("check", HOLD_CHECKS)
+def test_a_missing_hold_check_blocks(rolled_out: Engine, logins: Logins, script: ScriptDirectory, check: str) -> None:
+    run(rolled_out, f"ALTER TABLE public.workers DROP CONSTRAINT {check}")
+
+    report = probe(logins, script)
+
+    assert report.problems == (Problem(ProblemCode.HOLD_CHECK_MISSING, check),)
+
+
+@pytest.mark.parametrize(
+    ("check", "replacement"),
+    [
+        ("ck_workers_security_hold_version", "CHECK (security_hold_version >= -1)"),
+        ("ck_workers_security_hold_at", "CHECK (security_hold_version >= 0)"),
+        ("ck_workers_security_hold_state", "CHECK (NOT security_hold OR security_hold_version > 0) NOT VALID"),
+        ("ck_workers_security_hold_state", "CHECK (true)"),
+    ],
+    ids=["version-weaker", "at-other-expression", "state-not-validated", "state-always-true"],
+)
+def test_a_hold_check_of_another_definition_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, check: str, replacement: str
+) -> None:
+    run(
+        rolled_out,
+        f"ALTER TABLE public.workers DROP CONSTRAINT {check}",
+        f"ALTER TABLE public.workers ADD CONSTRAINT {check} {replacement}",
+    )
+
+    report = probe(logins, script)
+
+    assert report.problems == (Problem(ProblemCode.HOLD_CHECK_SHAPE, check),)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        f"REVOKE UPDATE (security_hold) ON public.workers FROM {PROVISION_GROUP}",
+        f"REVOKE SELECT (security_hold_version) ON public.workers FROM {PROVISION_GROUP}",
+        f"GRANT UPDATE (display_name) ON public.workers TO {PROVISION_GROUP}",
+        f"GRANT UPDATE ON public.workers TO {PROVISION_GROUP}",
+        f"GRANT SELECT (security_hold_at) ON public.workers TO {MANAGER_GROUP}",
+    ],
+    ids=["fence-update-lost", "fence-read-lost", "other-column-writable", "table-wide-update", "manager-reads-the-stamp"],
+)
+def test_drift_of_the_fence_grants_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, statement: str
+) -> None:
+    run(rolled_out, statement)
+
+    report = probe(logins, script)
+
+    assert not report.ready
+    assert {Problem(ProblemCode.PROVISIONING_PRIVILEGES), Problem(ProblemCode.PRIVILEGE_MATRIX)} & set(report.problems)
+
+
 # ---------------------------------------------------------------------------------------------- key uniqueness
 
 UNIQUE_KEY = "uq_worker_public_keys_raw"
@@ -927,13 +1026,23 @@ def test_the_database_refuses_a_write_from_inside_the_probe(
         "    return []\n",
         encoding="utf-8",
     )
-    (versions / "delta.py").write_text(
-        f"revision = {GRANT_DELTA_REVISION!r}\ndown_revision = {WIDENED_CHECK_REVISION!r}\nMETADATA_GRANTS = ()\n",
+    # The provisioning and fence revisions only have to load; the write is stopped before their checks run.
+    (versions / "provisioning.py").write_text(
+        f"revision = {readiness.PROVISIONING_REVISION!r}\ndown_revision = {WIDENED_CHECK_REVISION!r}\n"
+        "PROVISION_GRANTS = ()\n",
         encoding="utf-8",
     )
-    (versions / "head.py").write_text(
-        f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {GRANT_DELTA_REVISION!r}\n", encoding="utf-8"
+    (versions / "delta.py").write_text(
+        f"revision = {GRANT_DELTA_REVISION!r}\ndown_revision = {readiness.PROVISIONING_REVISION!r}\n"
+        "METADATA_GRANTS = ()\nPROVISION_GRANTS = ()\n",
+        encoding="utf-8",
     )
+    if GRANT_DELTA_REVISION != PHASE2_ROLLOUT_REVISION:  # one file when the head also changes the grants
+        (versions / "head.py").write_text(
+            f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {GRANT_DELTA_REVISION!r}\n"
+            "PROVISION_GRANTS = ()\n",
+            encoding="utf-8",
+        )
     engine = create_engine(test_database.url, isolation_level=isolation)
     try:
         report = probe_phase2_rollout(engine, ScriptDirectory(str(tmp_path)), BUDGETS)

@@ -3,6 +3,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     ForeignKey,
     ForeignKeyConstraint,
@@ -62,6 +63,11 @@ class Worker(Base):
     __table_args__ = (
         UniqueConstraint("user_id", name="uq_workers_user_id"),
         CheckConstraint("role_code = 'WORKER'", name="ck_workers_role_code"),
+        CheckConstraint("security_hold_version >= 0", name="ck_workers_security_hold_version"),
+        CheckConstraint(
+            "(security_hold_version = 0) = (security_hold_at IS NULL)", name="ck_workers_security_hold_at"
+        ),
+        CheckConstraint("NOT security_hold OR security_hold_version > 0", name="ck_workers_security_hold_state"),
         ForeignKeyConstraint(
             ["user_id", "role_code"],
             ["user_roles.user_id", "user_roles.role_code"],
@@ -75,6 +81,10 @@ class Worker(Base):
     role_code: Mapped[str] = mapped_column(String(8), server_default=text("'WORKER'"))
     display_name: Mapped[str] = mapped_column(String(160))
     created_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, server_default=NOW)
+    # Incident fence (revision 0013): the database stores the time; no domain path reads it yet.
+    security_hold: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    security_hold_at: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ)
+    security_hold_version: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
 
 
 class WorkerPublicKey(Base):

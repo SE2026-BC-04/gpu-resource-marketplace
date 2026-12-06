@@ -28,7 +28,7 @@ from test_schema_constraints import add_worker
 
 PARENT = "0010_settlement_fence"
 REVISION = "0011_worker_key_raw_unique"
-HEAD = "0012_key_provisioning_grants"  # a later revision, approved by name
+HEAD = "0013_worker_security_hold"  # a later revision, approved by name
 CONSTRAINT = "uq_worker_public_keys_raw"
 THREAD_SECONDS = 40
 TABLE = "worker_public_keys"

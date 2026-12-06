@@ -249,8 +249,13 @@ Additional `UQ(user_id,role_code)` supports **composite role FKs** below; PK(`us
 | `role_code` | `varchar(8)` | NN; `'WORKER'` | `CHECK(role_code='WORKER')`; composite FK (`user_id`,`role_code`) -> `user_roles` |
 | `display_name` | `varchar(160)` | NN | Worker display text |
 | `created_at` | `timestamptz(6)` | NN; DB time | Provisioning time |
+| `security_hold` | `boolean` | NN; `false` | Incident fence (`0013_worker_security_hold`) |
+| `security_hold_at` | `timestamptz(6)` | nullable; DB time | `CHECK((security_hold_version = 0) = (security_hold_at IS NULL))` |
+| `security_hold_version` | `bigint` | NN; `0` | `CHECK(security_hold_version >= 0)`; `CHECK(NOT security_hold OR security_hold_version > 0)` |
 
 Do not put private signing keys here. `UQ(id,user_id)` not needed for lookup; stable `workers.id` is referenced by listings and keys.
+
+**Incident fence (`0013_worker_security_hold`, set-hold only, `DEC-P2C-FENCE-FINAL-04`).** `trg_workers_security_hold_guard` accepts a new row only clear and one change of the fence, clear to held with the version plus one, and stores database time; the owner is not exempt. `gpm_manager_rw` reads `id`, `security_hold` and `security_hold_version`; `gpm_provision_rw` reads and updates the three fence columns, which also permits a row lock (accepted residual risk). Clear and lift are on hold. Details: Section 11.1.3.
 
 **05 — `worker_public_keys` (versioned Ed25519 verifier material)**
 
@@ -612,6 +617,15 @@ A transaction may **skip levels it does not need**; it must not acquire an earli
 - **GA-6 exception:** a rejection write takes a non-waiting shared advisory lock on the signed `key_id` before Listing; a registry writer takes the exclusive one. Total order: `Worker advisory (where D-18 requires it) -> key_id advisory -> Listing -> Job -> attempt -> allocation -> Inbox -> contribution -> aggregate`. At most one key lock per transaction; never a Worker lock after a key lock, nor a key lock after a domain row lock. Durable rejection stays on hold.
 - **Registry writer order (TV1 approved, `DEC-P2C-SECURITY-CLOSEOUT-03`, issue #159 comment 7430402200):** retirement takes the exclusive Worker advisory lock, then the exclusive `key_id` advisory lock, then rechecks the active keys and `RUNNING` Jobs, then sets `retired_at`. This replaces the `DEC-P2B-GA6-SEAM-ACCEPT-03` lock matrix row in which retirement takes no key lock; the total order above is unchanged.
 - **Retention:** a terminal Job with an unfinished or unresolved fence is not purged (ADR-006 addendum).
+
+### 11.1.3. Worker incident fence, set-hold (`0013_worker_security_hold`)
+
+`DEC-P2C-FENCE-FINAL-04` (issue #159 comment 7432985035) authorizes test-first set-hold only. **Schema implemented; the writer and every fenced domain path are not implemented**, so a hold blocks no allocation, settlement or claim yet. Contract: `TV3_INCIDENT_FENCE_DELTA.md` (PR #171). Handoff: `docs/development/handoffs/phase2/TV2_WORKER_SECURITY_HOLD.md`.
+
+- **Writer:** one `READ COMMITTED` transaction that takes the exclusive Worker advisory lock and then compare-and-sets the three columns. It takes no row lock on `workers`.
+- **Readers:** a fenced path reads the fence after the shared Worker advisory lock, in the same `READ COMMITTED` transaction as its effect.
+- **Job delete:** the guard refuses a Job of a held Worker and any other isolation level. It is defence in depth: the cleanup path still takes the Worker lock first and rereads. Security Hold overrides the ADR-006 retention bound (`DEC-P2C-RETENTION-KEY-LIFECYCLE-09` D01); the ADR addendum is a separate change.
+- **Rollout:** every Manager binary without the fence stays stopped until the revision and the fenced code are deployed together.
 
 ### 11.2. Transaction ownership, protected decision and lock set
 
