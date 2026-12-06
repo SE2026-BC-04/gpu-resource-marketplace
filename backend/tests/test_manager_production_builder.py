@@ -243,3 +243,40 @@ def test_entrypoint_disposes_probe_and_runtime_only_after_ownership_barrier(mode
         assert runtime.calls == (0 if mode == 'unresolved' else 1)
         assert probe.calls == (0 if mode == 'unresolved' else 1)
     asyncio.run(scenario())
+
+
+def test_partial_factory_failure_closes_canonical_owner(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import create_engine
+    from gpu_marketplace.common.rollout_readiness import ProbeBudgets
+    from gpu_marketplace.manager.bounded_executor import BoundedExecutor, ExecutorLifecycle
+    from gpu_marketplace.manager.service import run_manager
+    from test_manager_resource_admission import _admission, _budget
+
+    async def scenario():
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
+        async def drain(): pass
+        def fail(_resources):
+            raise RuntimeError('factory failed')
+        def unused(_resources):
+            async def runner(_context): pass
+            return runner
+        engine = create_engine('postgresql+psycopg://localhost/test')
+        factories = {group: unused for group in ManagerGroup}
+        factories[ManagerGroup.OUTBOX_DISPATCH_RETRY] = fail
+        built = composition.build_postgres_manager_composition(
+            admission=owner, runner_factories=factories, probe_engine=engine,
+            migration_script=ScriptDirectory.from_config(Config('alembic.ini')),
+            probe_budgets=ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=1, lock_timeout_ms=1),
+            outcome_owner_drain=drain, on_outcome=lambda _: None,
+            candidate_observation_seconds=1, deadline_observation_seconds=1,
+        )
+        with pytest.raises(RuntimeError, match='factory failed'):
+            await run_manager(settings=SimpleNamespace(), database_probe=lambda: pytest.fail('probe must not run'), composition=built)
+        assert built.resource_lifecycle.engine_disposal_is_safe()
+        assert all(executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED for executor in owner.executors)
+        engine.dispose()
+    asyncio.run(scenario())
