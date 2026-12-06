@@ -438,6 +438,7 @@ class AdmissionManagerComposition:
             failures: list[BaseException] = []
             for drain in (
                 self.resources.finalization_outcome_owner.drain,
+                self.resources.scheduler.drain,
                 outcome_owner_drain,
             ):
                 try:
@@ -722,41 +723,12 @@ class ManagerOwnedResources:
                     inspected += 1
                     cursor = batch.cursor_after(inspected)
                     continue
-                outcome = await self.scheduler.observe(self.scheduler.submit_allocation_transaction(
+                await self.scheduler.resolve_allocation(
+                    self.scheduler.submit_allocation_transaction(
+                        unit_of_work, listing_id=locator.listing_id, signer=signer,
+                    ),
                     unit_of_work,
-                    listing_id=locator.listing_id,
-                    signer=signer,
-                ))
-                if type(outcome) is CommitOutcomeUnknown:
-                    resolved = await self.scheduler.observe(self.scheduler.submit_allocation_reconciliation(
-                        unit_of_work,
-                        expected=(
-                            outcome.listing_id,
-                            outcome.job_id,
-                            outcome.attempt_id,
-                            outcome.event_id,
-                        ),
-                    ))
-                    if type(resolved) is AllocationUnknown:
-                        raise RuntimeError(
-                            "TX-ALLOCATE durable state remains unresolved; Scheduler stopped"
-                        )
-                    if type(resolved) not in {AllocationCommitted, AllocationNotCommitted}:
-                        raise TypeError("allocation reconciliation returned an invalid result")
-                    if type(resolved) is AllocationCommitted and (
-                        resolved.job_id,
-                        resolved.attempt_id,
-                        resolved.event_id,
-                    ) != (
-                        outcome.job_id,
-                        outcome.attempt_id,
-                        outcome.event_id,
-                    ):
-                        raise RuntimeError(
-                            "TX-ALLOCATE reconciliation returned a different operation"
-                        )
-                elif type(outcome) not in {Allocated, Blocked, Noop}:
-                    raise TypeError("TX-ALLOCATE returned an invalid outcome")
+                )
 
                 inspected += 1
                 cursor = batch.cursor_after(inspected)
@@ -1780,6 +1752,10 @@ class SchedulerResourceAdapter:
             raise TypeError("on_outcome must be callable")
         self._admission = admission
         self._on_outcome = on_outcome
+        self._allocation_tasks = set()
+        self._allocation_failures = []
+        self._allocation_overflow = False
+
 
     def submit(self, operation, /, *args, **kwargs):
         return self._admission.submit_db(
@@ -1806,6 +1782,57 @@ class SchedulerResourceAdapter:
         if snapshot.db_admissions_closed:
             raise ManagerResourceOwnershipError(snapshot.unresolved_db_ownership)
         return result
+
+    async def resolve_allocation(self, handle, unit_of_work):
+        """Own accepted allocation and its read-only reconciliation past cancellation."""
+        async def resolve():
+            identity = ("allocation", "pending")
+            try:
+                result = await self.observe(handle)
+                if type(result) is CommitOutcomeUnknown:
+                    expected = (result.listing_id, result.job_id, result.attempt_id, result.event_id)
+                    identity = (str(result.job_id), str(result.attempt_id))
+                    reconciled = await self.observe(self.submit_allocation_reconciliation(
+                        unit_of_work, expected=expected
+                    ))
+                    if type(reconciled) is AllocationNotCommitted:
+                        return result
+                    if type(reconciled) is not AllocationCommitted or (
+                        reconciled.job_id, reconciled.attempt_id, reconciled.event_id
+                    ) != expected[1:]:
+                        raise RuntimeError("allocation durable state remains unresolved")
+                    return result
+                if type(result) not in {Allocated, Blocked, Noop}:
+                    raise TypeError("invalid allocation outcome")
+                return result
+            except BaseException:
+                outcome = handle.outcome().value
+                if type(outcome) in {CommitOutcomeUnknown, Allocated}:
+                    identity = (str(outcome.job_id), str(outcome.attempt_id))
+                self._allocation_failures.append(identity)
+                raise
+        # A runner submits only one allocation at a time. Retained work and
+        # failures share the existing admission registry's explicit bound.
+        bound = self._admission.snapshot().capacity.outstanding_operations
+        if len(self._allocation_tasks) + len(self._allocation_failures) >= bound:
+            self._allocation_overflow = True
+            raise ManagerResourceOutcomeDeliveryError(unresolved_owner_identities=tuple(self._allocation_failures) + (("allocation", "owner_capacity"),))
+        task = asyncio.create_task(resolve(), name="manager:allocation-reconciliation")
+        self._allocation_tasks.add(task)
+        def finished(done):
+            self._allocation_tasks.discard(done)
+            if not done.cancelled():
+                done.exception()
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
+    async def drain(self):
+        while self._allocation_tasks:
+            await asyncio.gather(*tuple(self._allocation_tasks), return_exceptions=True)
+        if self._allocation_failures or self._allocation_overflow:
+            raise ManagerResourceOutcomeDeliveryError(
+                unresolved_owner_identities=tuple(self._allocation_failures) + ((("allocation", "owner_capacity"),) if self._allocation_overflow else ())
+            )
 
     def submit_listing_discovery(
         self,

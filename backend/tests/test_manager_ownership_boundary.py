@@ -895,3 +895,58 @@ def test_scheduler_cancelled_wait_keeps_late_unknown_commit_owned():
             for executor in owner.executors:
                 await executor.shutdown()
     asyncio.run(scenario())
+
+
+def test_scheduler_owned_allocation_reconciles_after_caller_cancellation(monkeypatch):
+    from gpu_marketplace.manager.composition import SchedulerResourceAdapter
+    async def scenario():
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
+        adapter = SchedulerResourceAdapter(owner, lambda _: None)
+        unknown = CommitOutcomeUnknown(uuid4(), uuid4(), uuid4(), uuid4())
+        entered, release = threading.Event(), threading.Event()
+        def allocate(report):
+            entered.set()
+            assert release.wait(3)
+            _report_clean(report)
+            return unknown
+        reconciled = []
+        def reconcile(unit, *, expected):
+            reconciled.append(expected)
+            return adapter.submit(_with_clean_report(lambda: AllocationCommitted(expected[1], expected[2], expected[3], 'RUNNING', 'ACTIVE')))
+        monkeypatch.setattr(adapter, 'submit_allocation_reconciliation', reconcile)
+        task = asyncio.create_task(adapter.resolve_allocation(adapter.submit(allocate), object()))
+        try:
+            assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 2), 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError): await task
+            release.set()
+            await adapter.drain()
+            assert reconciled == [(unknown.listing_id, unknown.job_id, unknown.attempt_id, unknown.event_id)]
+        finally:
+            release.set()
+            owner.close_admission()
+            await owner.drain()
+            for executor in owner.executors: await executor.shutdown()
+    asyncio.run(scenario())
+
+
+def test_scheduler_unresolved_allocation_prevents_owner_drain(monkeypatch):
+    from gpu_marketplace.manager.composition import SchedulerResourceAdapter
+    from gpu_marketplace.manager.resource_admission import ManagerResourceOutcomeDeliveryError
+    from gpu_marketplace.repositories.allocation_reconciliation import AllocationUnknown
+    async def scenario():
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
+        adapter = SchedulerResourceAdapter(owner, lambda _: None)
+        unknown = CommitOutcomeUnknown(uuid4(), uuid4(), uuid4(), uuid4())
+        monkeypatch.setattr(adapter, 'submit_allocation_reconciliation', lambda unit, *, expected: adapter.submit(_with_clean_report(lambda: AllocationUnknown())))
+        try:
+            with pytest.raises(RuntimeError, match='unresolved'):
+                await adapter.resolve_allocation(adapter.submit(_with_clean_report(lambda: unknown)), object())
+            with pytest.raises(ManagerResourceOutcomeDeliveryError) as error:
+                await adapter.drain()
+            assert (str(unknown.job_id), str(unknown.attempt_id)) in error.value.unresolved_owner_identities
+        finally:
+            owner.close_admission()
+            await owner.drain()
+            for executor in owner.executors: await executor.shutdown()
+    asyncio.run(scenario())
