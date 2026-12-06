@@ -1810,6 +1810,10 @@ class SchedulerResourceAdapter:
                 if type(outcome) in {CommitOutcomeUnknown, Allocated}:
                     identity = (str(outcome.job_id), str(outcome.attempt_id))
                 self._allocation_failures.append(identity)
+                if type(outcome) is CommitOutcomeUnknown:
+                    # Preserve all four original UUIDs in the existing redacted
+                    # owner-identity envelope; these are transient outcomes only.
+                    self._allocation_failures.append((str(outcome.listing_id), str(outcome.event_id)))
                 raise
         # A runner submits only one allocation at a time. Retained work and
         # failures share the existing admission registry's explicit bound.
@@ -1827,12 +1831,28 @@ class SchedulerResourceAdapter:
         return await asyncio.shield(task)
 
     async def drain(self):
+        cancellation = None
         while self._allocation_tasks:
-            await asyncio.gather(*tuple(self._allocation_tasks), return_exceptions=True)
+            joined = asyncio.gather(*tuple(self._allocation_tasks), return_exceptions=True)
+            while not joined.done():
+                try:
+                    await asyncio.shield(joined)
+                except asyncio.CancelledError as error:
+                    if cancellation is None:
+                        cancellation = error
+            await joined
+        failure = None
         if self._allocation_failures or self._allocation_overflow:
-            raise ManagerResourceOutcomeDeliveryError(
+            failure = ManagerResourceOutcomeDeliveryError(
                 unresolved_owner_identities=tuple(self._allocation_failures) + ((("allocation", "owner_capacity"),) if self._allocation_overflow else ())
             )
+        if cancellation is not None:
+            if failure is not None:
+                cancellation.outcome_delivery_error = failure
+                cancellation.add_note("Allocation reconciliation remains unresolved after owner drain.")
+            raise cancellation
+        if failure is not None:
+            raise failure
 
     def submit_listing_discovery(
         self,

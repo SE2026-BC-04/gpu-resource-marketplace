@@ -945,7 +945,52 @@ def test_scheduler_unresolved_allocation_prevents_owner_drain(monkeypatch):
             with pytest.raises(ManagerResourceOutcomeDeliveryError) as error:
                 await adapter.drain()
             assert (str(unknown.job_id), str(unknown.attempt_id)) in error.value.unresolved_owner_identities
+            assert (str(unknown.listing_id), str(unknown.event_id)) in error.value.unresolved_owner_identities
         finally:
+            owner.close_admission()
+            await owner.drain()
+            for executor in owner.executors: await executor.shutdown()
+    asyncio.run(scenario())
+
+
+def test_scheduler_owner_drain_survives_repeated_cancellation(monkeypatch):
+    from gpu_marketplace.manager.composition import SchedulerResourceAdapter
+    async def scenario():
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
+        adapter = SchedulerResourceAdapter(owner, lambda _: None)
+        entered, release = threading.Event(), threading.Event()
+        unknown = CommitOutcomeUnknown(uuid4(), uuid4(), uuid4(), uuid4())
+        reconciled = []
+        def reconcile(unit, *, expected):
+            reconciled.append(expected)
+            return adapter.submit(_with_clean_report(lambda: AllocationCommitted(expected[1], expected[2], expected[3], 'RUNNING', 'ACTIVE')))
+        monkeypatch.setattr(adapter, 'submit_allocation_reconciliation', reconcile)
+        def allocate(report):
+            entered.set()
+            assert release.wait(3)
+            _report_clean(report)
+            return unknown
+        waiter = asyncio.create_task(adapter.resolve_allocation(adapter.submit(allocate), object()))
+        drain = None
+        try:
+            assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 2), 3)
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError): await waiter
+            drain = asyncio.create_task(adapter.drain())
+            await asyncio.sleep(0)
+            drain.cancel()
+            await asyncio.sleep(0)
+            drain.cancel()
+            await asyncio.sleep(0)
+            assert not drain.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError): await drain
+            await adapter.drain()
+            assert reconciled == [(unknown.listing_id, unknown.job_id, unknown.attempt_id, unknown.event_id)]
+        finally:
+            release.set()
+            if drain is not None:
+                await asyncio.gather(drain, return_exceptions=True)
             owner.close_admission()
             await owner.drain()
             for executor in owner.executors: await executor.shutdown()
