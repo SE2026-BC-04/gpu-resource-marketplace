@@ -23,6 +23,7 @@ from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEviden
 from gpu_marketplace.manager.signer_readiness import (
     ActiveWorkerKeySnapshotV1,
     ActiveWorkerKeyV1,
+    SignerKeyReadOwnershipFault,
     SignerKeyReadV1,
     SignerNotReady,
     SignerNotReadyReason,
@@ -269,3 +270,28 @@ def test_a_release_that_fails_is_never_a_proof(owner: Engine, manager: sessionma
     assert type(read) is SignerNotReady and read.reason is SignerNotReadyReason.KEY_SNAPSHOT_UNAVAILABLE, read
     assert [report.disposition for report in published] == [CleanupDisposition.INVALIDATED]
     assert held(manager) == 0
+
+
+@pytest.mark.parametrize("rollback_also_fails", [False, True], ids=["check-in", "rollback-and-check-in"])
+def test_a_pool_check_in_that_fails_is_the_typed_ownership_fault(
+    owner: Engine, manager: sessionmaker[Session], rollback_also_fails: bool  # noqa: F811
+) -> None:
+    target = worker(owner)
+    key(owner, target)
+    published: list[Any] = []
+    engine = manager.kw["bind"]
+
+    def fail(*_: Any) -> None:
+        raise RuntimeError("release fault")
+
+    if rollback_also_fails:
+        on_the_key_statement(manager, "after_cursor_execute", lambda driver: setattr(driver, "rollback", fail))
+    event.listen(engine, "checkin", fail)
+    try:
+        with pytest.raises(SignerKeyReadOwnershipFault):
+            verifier(manager).read_key_snapshot(published.append, target)
+    finally:
+        event.remove(engine, "checkin", fail)
+
+    assert [report.disposition for report in published] == [CleanupDisposition.UNRESOLVED]
+    assert held(manager) == 1  # the slot never came back: the owner has to keep it
