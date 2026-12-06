@@ -1,13 +1,17 @@
-import { useSyncExternalStore } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 
+import type { AuthUser } from "../api/auth";
+import { createJobsApi } from "../api/jobs";
 import type { SessionStore } from "../api/session";
 import { PageIntro, StatusPill, Surface } from "./design-system/components";
+import { ClientDashboard } from "./dashboard/ClientDashboard";
+import { JobHistoryPage } from "./history/JobHistoryPage";
 import { LandingPage } from "./landing/LandingPage";
 import { SessionJobsPage } from "./jobs/SessionJobsPage";
 import { SessionListingsPage } from "./listings/SessionListingsPage";
 import { AppShell } from "./shell/AppShell";
 import type { AppRoute } from "./shell/routes";
-import { routeFromHash } from "./shell/routes";
+import { jobIdFromHash, routeFromHash } from "./shell/routes";
 import "./auth/auth.css";
 import "./explorer.css";
 
@@ -41,10 +45,14 @@ function ExplorerPage() {
   );
 }
 
-function WorkspaceContent({ route, session }: { route: AppRoute; session: SessionStore }) {
+function WorkspaceContent({ route, session, user, selectedJobId }: { route: AppRoute; session: SessionStore; user: AuthUser; selectedJobId: string | null }) {
+  const jobsApi = useMemo(() => createJobsApi(session), [session]);
   if (route === "explorer") return <ExplorerPage />;
   if (route === "listings") return <SessionListingsPage session={session} />;
-  if (route === "jobs") return <SessionJobsPage session={session} />;
+  if (route === "jobs") return <SessionJobsPage session={session} selectedJobId={selectedJobId} />;
+  if (route === "history") return <JobHistoryPage api={jobsApi} user={user} />;
+
+  if (user.role === "CLIENT") return <ClientDashboard api={jobsApi} user={user} />;
 
   return (
     <div className="fx-workspace-grid">
@@ -70,7 +78,7 @@ export function App({ session }: { session: SessionStore }) {
 
   return (
     <AppShell route={route} user={state.user} session={session}>
-      <WorkspaceContent route={route} session={session} />
+      <WorkspaceContent route={route} session={session} user={state.user} selectedJobId={jobIdFromHash(hash)} />
     </AppShell>
   );
 }

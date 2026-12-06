@@ -12,6 +12,7 @@ const navigation: { route: AppRoute; label: string; icon: string }[] = [
   { route: "workspace", label: "Workspace", icon: "⌂" },
   { route: "listings", label: "GPU Listings", icon: "▤" },
   { route: "jobs", label: "My Jobs", icon: "◷" },
+  { route: "history", label: "Job History", icon: "↺" },
   { route: "explorer", label: "Explorer", icon: "◇" },
 ];
 

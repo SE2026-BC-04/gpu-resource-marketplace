@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { AuthApi, AuthUser } from "../../api/auth";
 import { createSessionStore } from "../../api/session";
 import { App } from "../App";
-import { routeFromHash } from "./routes";
+import { jobDetailsHref, jobIdFromHash, routeFromHash } from "./routes";
 
 const TOKEN = "test-token";
 const USER: AuthUser = {
@@ -34,12 +34,23 @@ function signIn() {
 describe("Foxism route foundation", () => {
   it.each([
     ["#/jobs", "jobs"],
+    ["#/jobs/33333333-3333-4333-8333-333333333351", "jobs"],
+    ["#/history", "history"],
     ["#/listings?scope=mine", "listings"],
     ["#/explorer", "explorer"],
     ["", "workspace"],
     ["#/not-a-route", "workspace"],
   ] as const)("resolves %s to %s", (hash, expected) => {
     expect(routeFromHash(hash)).toBe(expected);
+  });
+
+  it("accepts canonical Job detail deep links and rejects malformed IDs", () => {
+    const jobId = "33333333-3333-4333-8333-333333333351";
+    expect(jobIdFromHash(`#/jobs/${jobId}`)).toBe(jobId);
+    expect(jobDetailsHref(jobId)).toBe(`#/jobs/${jobId}`);
+    expect(jobIdFromHash("#/jobs/33333333333343338333333333333351")).toBeNull();
+    expect(jobIdFromHash("#/jobs/33333333-3333-1333-8333-333333333351")).toBeNull();
+    expect(jobIdFromHash("#/jobs/33333333-3333-4333-8333-333333333351/extra")).toBeNull();
   });
 
   it("shows the App Shell and truthful Explorer setup state, then navigates locally", async () => {
