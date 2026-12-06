@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from gpu_marketplace.common.uow_cleanup import CleanupDisposition, UowCleanupReport
 from gpu_marketplace.repositories.outbox_delivery import Acknowledged, FixedTestClock
-from gpu_marketplace.repositories.deadline_fallback import PostgresDeadlineSettlement, SystemFaultFinalized
+from gpu_marketplace.repositories.deadline_fallback import SystemFaultFinalized
 from gpu_marketplace.repositories.outbox_repair import (
     PostgresOutboxRepair,
     RepairCleanupReportDeliveryError,
@@ -50,6 +50,7 @@ from phase2_pg_support import (
     dispatch_payload,
     wire_time,
 )
+from test_deadline_fallback_postgres import _port as fenced_fallback  # one conforming Gate B process
 from test_outbox_delivery_postgres import Seeded, _delivery, _seed, _wire_bytes, native, owner_engine, sessions
 from test_finalization_repository_contract_postgres import World, finalize, world  # noqa: F401 - shared native fixture
 from test_finalization_repository_support import manager_engine  # noqa: F401 - pytest fixture
@@ -161,6 +162,9 @@ def _business_graph(owner_engine: Engine, seeded: Seeded) -> tuple[Any, ...]:
             "SELECT j.status, l.status, l.allocated_gpu_count FROM jobs j JOIN gpu_listings l ON l.id = j.listing_id "
             "WHERE j.id = :job"
         ), {"job": seeded.job_id}).one()
+        allocation_state = connection.execute(text(
+            "SELECT state FROM allocations WHERE job_id = :job"
+        ), {"job": seeded.job_id}).scalar_one_or_none()
         counts = connection.execute(text(
             "SELECT (SELECT count(*) FROM execution_attempts WHERE job_id = :job), "
             "(SELECT count(*) FROM allocations WHERE job_id = :job), "
@@ -168,7 +172,7 @@ def _business_graph(owner_engine: Engine, seeded: Seeded) -> tuple[Any, ...]:
             "(SELECT count(*) FROM signed_results WHERE attempt_id = :attempt), "
             "(SELECT count(*) FROM job_reputation_contributions WHERE job_id = :job)"
         ), {"job": seeded.job_id, "attempt": seeded.attempt_id}).one()
-        return tuple(outbox) + tuple(job_listing) + tuple(counts)
+        return tuple(outbox) + tuple(job_listing) + (allocation_state,) + tuple(counts)
 
 
 def test_acknowledged_event_is_claimed_only_after_probe_and_finished_by_exact_cas(
@@ -639,8 +643,7 @@ def test_deadline_fallback_and_repair_commit_orders_leave_one_effect(
         "finish": past_hard_deadline - timedelta(seconds=120),
         "hard": past_hard_deadline,
     })
-    fallback = PostgresDeadlineSettlement(sessions, lock_timeout_ms=5_000, statement_timeout_ms=10_000)
-    result = fallback.deadline_fallback(uuid.UUID(fallback_first.job_id))
+    result = fenced_fallback(sessions).deadline_fallback(uuid.UUID(fallback_first.job_id))
     assert isinstance(result, SystemFaultFinalized)
     refused = _provider(sessions, LATE_PROBE).claim_repair_resend(
         fallback_first.job_id, report=_Reports()
@@ -657,10 +660,7 @@ def test_deadline_fallback_and_repair_commit_orders_leave_one_effect(
     claim = _provider(sessions, LATE_PROBE).claim_repair_resend(repair_first.job_id, report=_Reports())
     assert isinstance(claim, RepairClaimed)
     before = _row(owner_engine, repair_first.event_id)
-    deadline_clock = f"TIMESTAMPTZ '{(future_hard_deadline + timedelta(microseconds=1)).isoformat()}'"
-    after_deadline = PostgresDeadlineSettlement(
-        sessions, lock_timeout_ms=5_000, statement_timeout_ms=10_000, clock_sql=deadline_clock
-    )
+    after_deadline = fenced_fallback(sessions, clock=future_hard_deadline + timedelta(microseconds=1))
     outcome = after_deadline.deadline_fallback(uuid.UUID(repair_first.job_id))
     assert isinstance(outcome, SystemFaultFinalized)
     after = _row(owner_engine, repair_first.event_id)
@@ -944,4 +944,3 @@ def test_repair_lock_order_is_listing_then_job_then_outbox(
     assert isinstance(result, RepairClaimed)
     tables = [next(table for table in ("GPU_LISTINGS", "JOBS", "EXECUTION_OUTBOX") if table in sql) for sql in statements]
     assert tables == ["GPU_LISTINGS", "JOBS", "EXECUTION_OUTBOX"]
-

@@ -36,7 +36,7 @@ depends_on: Union[str, Sequence[str], None] = None
 
 PARENT = "0007_phase2b_r2_grants"
 # The graphs this revision may run in, named by their single head.
-APPROVED_HEADS = (revision, "0009_outbox_repair_fence")
+APPROVED_HEADS = (revision, "0009_outbox_repair_fence", "0010_settlement_fence", "0011_worker_key_raw_unique")
 # The delta to the 0007 matrix, in its shape: (group, privilege, table, columns).
 METADATA_GRANTS: tuple[tuple[str, str, str, tuple[str, ...] | None], ...] = (
     ("gpm_manager_rw", "SELECT", "alembic_version", ("version_num",)),

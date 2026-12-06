@@ -40,6 +40,7 @@ FUNCTION = "public.fn_gpu_listings_guard_update()"
 IDENTITY_ERROR = "ck_gpu_listings_identity_immutable"
 D7_REVISION = "0005_listing_d7"
 D7_PARENT = "0004_phase1b_jobs_guard_delete"
+BEFORE_FENCE = "0008_manager_revision_read"  # 0009 replaces the Job delete guard body
 
 
 def test_migration_graph_has_one_head_and_d7_follows_accepted_d3():
@@ -410,6 +411,9 @@ def test_migration_round_trip_preserves_rows_d1_acls_and_rejects_missing_d7(
     with baseline_database.connect() as owner:
         expected_acls = acl_snapshot(owner)
         expected_jobs_guard = jobs_guard_snapshot(owner)
+    migrate(alembic_config, baseline_database, test_database, BEFORE_FENCE, downgrade=True)
+    with baseline_database.connect() as owner:
+        unfenced_jobs_guard = jobs_guard_snapshot(owner)
     migrate(
         alembic_config,
         baseline_database,
@@ -426,7 +430,7 @@ def test_migration_round_trip_preserves_rows_d1_acls_and_rejects_missing_d7(
                 is None
             )
             assert acl_snapshot(owner) == expected_acls
-            assert jobs_guard_snapshot(owner) == expected_jobs_guard
+            assert jobs_guard_snapshot(owner) == unfenced_jobs_guard
             assert (
                 owner.execute(
                     text("SELECT version_num FROM alembic_version")

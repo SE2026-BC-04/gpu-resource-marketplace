@@ -29,7 +29,7 @@ from gpu_marketplace.repositories.jobs import PostgresJobCancelUnitOfWork, Postg
 from gpu_marketplace.repositories.job_submit import PostgresJobSubmissionStore
 from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
 
-from phase2_pg_support import Phase1Seed, seed_phase1
+from phase2_pg_support import Phase1Seed, key_raw, seed_phase1
 from phase2d_job_race_support import (
     AllocationRow, AttemptRow, JobRaceSnapshot, OutboxRow,
     assert_cancel_first_snapshot, assert_head_race_snapshot,
@@ -104,7 +104,7 @@ def _proof(owner, seed: Phase1Seed) -> SignerReadiness:
     now = owner.execute(text("SELECT clock_timestamp()")).scalar_one()
     return SignerReadiness(
         worker_id=UUID(seed.worker_id), key_id=UUID(seed.key_id),
-        public_key_fingerprint=sha256(bytes(32)).hexdigest(),
+        public_key_fingerprint=sha256(key_raw(seed.key_id)).hexdigest(),
         proof_expires_at=now + timedelta(minutes=5),
     )
 
@@ -131,7 +131,7 @@ def _seed_two_three_gpu_jobs(owner) -> tuple[Phase1Seed, UUID]:
     owner.execute(
         text("INSERT INTO worker_public_keys (key_id, worker_id, public_key_raw) "
              "VALUES (:key, :worker, :raw)"),
-        {"key": key_id, "worker": worker_id, "raw": bytes(32)},
+        {"key": key_id, "worker": worker_id, "raw": key_raw(str(key_id))},
     )
     return Phase1Seed(client_id, worker_user_id, worker_id, listing_id,
                       str(jobs[0]), str(key_id)), jobs[1]

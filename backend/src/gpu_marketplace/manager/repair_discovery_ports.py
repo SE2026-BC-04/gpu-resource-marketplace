@@ -72,18 +72,25 @@ class RepairDiscovery(Protocol):
         """Return at most ``max_jobs`` detached Job hints in one read-only UoW.
 
         ``cursor`` is UUID or None and ``max_jobs`` is an explicit positive int,
-        never bool. Reject bad arguments before opening a Session. Use native
+        never bool. Invalid cursor/max_jobs raise ``ValueError``; a missing
+        ``report`` sink raises ``TypeError``. Validate these before submitting
+        an admitted DB operation: rejection before a Session opens publishes
+        no cleanup report, so an already admitted operation cannot prove its
+        cleanup ownership. Use native
         PostgreSQL UUID ascending keysets: IDs > cursor, then IDs <= cursor
         only for remaining capacity. No OFFSET, SKIP LOCKED, row lock, or
         candidate table. The read uses DB-trusted time and the D-19 eligibility
-        predicates approved in DEC-P2-D19-CLOSEOUT-01. A PAUSED Listing does
-        not exclude a RUNNING Job. The claim rechecks every hint under locks.
+        predicates approved in DEC-P2-D19-CLOSEOUT-01, including the same
+        configured ``repair_budget`` as the claim (not a per-call default).
+        A PAUSED Listing does not exclude a RUNNING Job. The claim rechecks
+        every hint under locks.
 
         The consumer calls ``batch.validate_for_request`` before inspecting
         any hint, so a mismatched cursor or overfull batch cannot bypass its
         resource budget. ``report`` is the required per-operation cleanup
-        sink. On read or cleanup failure, return no partial batch; the
-        consumer keeps its previous cursor and sends no HTTP. TV2 owns SQL,
-        shared UoW and grants.
+        sink. A failed read raises sanitized ``DependencyUnavailable``; failed
+        cleanup-report delivery raises ``RepairCleanupReportDeliveryError``.
+        Neither returns a partial batch: the consumer keeps its cursor and
+        sends no HTTP. TV2 owns SQL, shared UoW and grants.
         """
         ...
