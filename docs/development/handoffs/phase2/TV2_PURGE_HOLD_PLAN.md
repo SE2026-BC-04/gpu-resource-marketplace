@@ -1,7 +1,7 @@
 # TV2 purge versus Worker hold: implementation and test plan
 
 **Owner:** TV2 with TV3 · **Decision:** `DEC-P2B-REMAINING-BLOCKERS-14` item 3 (issue #159 comment 7458385436) · **Date:** 2026-12-06
-**Status:** PLAN ONLY. Nothing below is implemented, and no commit-order proof has run. It is not evidence and nothing here is marked PASS.
+**Status:** PLAN, plus a protocol proof. The provider is not implemented. `backend/tests/test_purge_hold_order_postgres.py` runs orders A, B, C and D of section 3 on a disposable PostgreSQL with a **reference purge transaction that lives only in that test file** (it follows section 2, runs as the cluster owner and decides no login or grant). It shows the setter, the shared Worker lock, the post-lock fence read and `fn_jobs_guard_delete` compose as planned. Removing the post-lock fence read makes three of the six cases fail. It is not evidence that a provider exists, and the provider, its login and its native proofs remain open.
 
 ## 1. What exists and what does not
 
