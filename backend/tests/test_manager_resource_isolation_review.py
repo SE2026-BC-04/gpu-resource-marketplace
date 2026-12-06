@@ -7,6 +7,11 @@ import threading
 
 import pytest
 
+from gpu_marketplace.common.uow_cleanup import (
+    CleanupDisposition,
+    CleanupEvidence,
+    UowCleanupReport,
+)
 from gpu_marketplace.manager.bounded_executor import (
     BoundedExecutor,
     ExecutorAdmissionOwnedError,
@@ -31,6 +36,16 @@ from gpu_marketplace.manager.supervisor import (
     ManagerGroupContext,
     ManagerSupervisor,
 )
+
+
+def _publish_clean(report_sink, value=None):
+    report_sink(
+        UowCleanupReport(
+            CleanupDisposition.CLEAN,
+            frozenset({CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED}),
+        )
+    )
+    return value
 
 
 def _unit() -> ManagerResourceVector:
@@ -361,15 +376,15 @@ def test_outbox_adapter_uses_managed_lane_and_never_falls_back_to_raw_submit() -
             resource_admission=admission,
             on_outcome=outcomes.append,
         )
-        bypass_outbox = OutboxExecutorAdapter(general)
+        bypass_outbox = OutboxExecutorAdapter(general, isolated_test_only=True)
         try:
             with pytest.raises(ExecutorAdmissionOwnedError):
                 await bypass_outbox.wrap_claim(lambda: "bypass")()
 
-            assert await managed_outbox.wrap_claim(lambda: "claim-1")() == "claim-1"
+            assert await managed_outbox.wrap_claim(lambda sink: _publish_clean(sink, "claim-1"))() == "claim-1"
             settled = []
             await managed_outbox.wrap_settlement(
-                lambda claim, outcome: settled.append((claim, outcome))
+                lambda sink, claim, outcome: _publish_clean(sink, settled.append((claim, outcome)))
             )("claim-1", "accepted")
 
             admission.close_admission()

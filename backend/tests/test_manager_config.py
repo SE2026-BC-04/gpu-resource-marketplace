@@ -1,7 +1,8 @@
 """Tests for the explicitly invoked, isolated Phase 2 Manager config gate."""
 
 import base64
-import importlib
+import importlib.util
+import sys
 from dataclasses import MISSING, fields
 
 import pytest
@@ -527,9 +528,15 @@ def test_cfg16_explicit_validator_does_not_read_environment_or_touch_database(
     monkeypatch.setattr(database, "create_engine", fail_if_database_is_touched)
     monkeypatch.setattr(Engine, "connect", fail_if_database_is_touched)
 
-    reloaded = importlib.reload(manager_config)
+    # Execute the import under an isolated name. Reloading the canonical
+    # module replaces its exact classes in every later composition test.
+    name = "gpu_marketplace.manager._isolated_config_test"
+    spec = importlib.util.spec_from_file_location(name, manager_config.__file__)
+    reloaded = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, reloaded)
+    spec.loader.exec_module(reloaded)
 
-    with pytest.raises(manager_config.ManagerConfigValidationError):
+    with pytest.raises(reloaded.ManagerConfigValidationError):
         reloaded.validate_manager_phase2_config({})
 
     config = reloaded.validate_manager_phase2_config(_valid_values())
