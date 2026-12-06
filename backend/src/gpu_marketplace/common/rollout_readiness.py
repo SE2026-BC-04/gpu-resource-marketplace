@@ -14,7 +14,8 @@ driver, SQL or exception text reaches it. Whatever cannot be verified is a probl
 
 Composition into Manager startup belongs to TV1; nothing calls this yet. ``repositories.phase2_readiness`` runs the
 same inspection as a Manager unit of work with a cleanup report. A report is a point-in-time observation and
-not an audit of constraints, indexes, column types or rewrite rules. It does not replace
+not an audit of constraints, indexes, column types or rewrite rules. It does check the provisioning identity of
+revision 0012 (group, the reserved login when it exists, exact privileges) with that revision's own function. It does not replace
 ``tools/verify_alembic_head.py``. See ``docs/development/handoffs/phase2/TV2_P2B_MIG05_READINESS.md``.
 """
 
@@ -37,6 +38,7 @@ from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 # The pins change only through review, together with the migration that moves the head or the runtime grants.
 PHASE2_ROLLOUT_REVISION = "0013_worker_security_hold"
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
+PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
 MATRIX_REVISION = "0007_phase2b_r2_grants"
 WIDENED_CHECK_REVISION = "0008_manager_revision_read"  # owns table_level_problems
 PROBE_IDENTITY = RoleNames().manager_login
@@ -145,6 +147,7 @@ class ProblemCode(StrEnum):
     UNEXPECTED_TRIGGER = "UNEXPECTED_TRIGGER"
     UNIQUE_KEY_MISSING = "UNIQUE_KEY_MISSING"
     UNIQUE_KEY_SHAPE = "UNIQUE_KEY_SHAPE"
+    PROVISIONING_PRIVILEGES = "PROVISIONING_PRIVILEGES"
 
 
 @dataclass(frozen=True)
@@ -185,6 +188,7 @@ class RolloutGraph:
     matrix: ModuleType
     delta: tuple
     widened: Callable[..., list[str]]
+    provisioning: ModuleType
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -246,7 +250,8 @@ def load_rollout_graph(script: ScriptDirectory) -> RolloutGraph | None:
         matrix = script.get_revision(MATRIX_REVISION).module
         delta = script.get_revision(GRANT_DELTA_REVISION).module.METADATA_GRANTS
         widened = script.get_revision(WIDENED_CHECK_REVISION).module.table_level_problems
-        return RolloutGraph(matrix, delta, widened)
+        provisioning = script.get_revision(PROVISIONING_REVISION).module
+        return RolloutGraph(matrix, delta, widened, provisioning)
     except Exception:
         return None
 
@@ -303,6 +308,7 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     _matrix_checks(connection, graph.matrix, graph.delta, graph.widened, found)
     _guard_checks(connection, found)
     _unique_key_checks(connection, found)
+    _provisioning_checks(connection, graph.provisioning, found)
 
 
 def _session_checks(connection: Connection, found: list[Problem]) -> None:
@@ -372,6 +378,24 @@ def _matrix_checks(
         # The per-column comparison cannot see a whole-table grant where an entry names every column.
         if widened(connection, matrix, grants):
             found.append(Problem(ProblemCode.PRIVILEGE_MATRIX))
+
+
+def _provisioning_checks(connection: Connection, provisioning: ModuleType, found: list[Problem]) -> None:
+    """The provisioning group and, when it exists, the reserved login, against the checks of revision 0012.
+
+    A login that does not exist means provisioning is disabled and is not a problem. A login that does exist is judged
+    as strictly as the group: definition, membership and every privilege. The check reads catalogs only, so the
+    Manager needs no privilege beyond its own; the findings are free text, so only the fact is reported.
+    """
+    group, login = provisioning.GROUP, provisioning.LOGIN
+    roles = set(connection.execute(text("SELECT rolname FROM pg_catalog.pg_roles")).scalars())
+    if group not in roles:
+        found.append(Problem(ProblemCode.ROLE_MISSING, group))
+        return
+    drifted = {problem.split(":", 1)[0] for problem in role_definition_problems(connection)}
+    found.extend(Problem(ProblemCode.ROLE_DEFINITION, role) for role in (group, login) if role in drifted)
+    if provisioning.provisioning_problems(connection, provisioning.PROVISION_GRANTS, granted=True):
+        found.append(Problem(ProblemCode.PROVISIONING_PRIVILEGES))
 
 
 def _replication_override(connection: Connection, runtime_roles: list[str]) -> bool:

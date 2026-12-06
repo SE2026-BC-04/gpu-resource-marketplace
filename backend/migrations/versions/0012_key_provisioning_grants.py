@@ -12,12 +12,19 @@ granted to ``PUBLIC``.
 ``trg_worker_public_keys_guard_update`` allows one change of a key row, from active to retired, and stores database
 time. It applies to every caller, the owner included.
 
-Preconditions, all fail closed: exact parent revision, one approved head, approved role definitions, the runtime
-matrix exactly, and provisioning roles that hold nothing, except that the group may already hold ``CONNECT`` on this
-database. After the grants the provisioning privileges are read back and must equal the matrix. Nothing is repaired.
-The read-back covers effective privileges on the relations of schema public, and any grant, default privilege or
-ownership recorded for either role elsewhere in this database. It does not judge what ``PUBLIC`` may do outside those
-relations, such as the default ``EXECUTE`` on a function.
+Preconditions, all fail closed: ``search_path`` resolving to schema ``public`` (``alembic_version``, ``workers``,
+``jobs`` and ``worker_public_keys`` must not be shadowed, for example by a temporary table), exact parent revision, one
+approved head, approved role definitions, the runtime matrix exactly, and provisioning roles that hold nothing, except
+that the group may already hold ``CONNECT`` on this database. Upgrade and downgrade bound every lock wait (the session's
+``lock_timeout``, or ``10s`` when it has none); a timeout rolls the whole transaction back.
+
+After the grants the provisioning privileges are read back and must equal the matrix exactly, as effective privileges
+and as ACL entries. The group holds column grants only (never a table-wide one), no grant option, ``CONNECT`` on this
+database and ``USAGE`` on schema public as its own entries and not through ``PUBLIC``, and owns nothing. The login holds
+no entry at all and reaches the group's privileges by membership alone. Beyond that, neither role can call a function
+outside the system schemas (``PUBLIC`` holds ``EXECUTE`` by default, so the effective privilege is read), create in a
+tablespace, or hold a parameter grant; any grant, default privilege or ownership recorded for either role elsewhere in
+this database counts. Nothing is repaired. The rollout readiness probe runs the same check as the Manager.
 
 Downgrade drops the guard and revokes what this revision granted. That includes ``CONNECT``, also one the group held
 before the upgrade: no earlier state is recorded, and a downgrade never leaves more access. Roles and rows are kept.
@@ -50,6 +57,8 @@ APPROVED_HEADS = (revision, "0013_worker_security_hold")
 GROUP = RoleNames().provision_group
 LOGIN = RoleNames().provision_login
 TABLE = "worker_public_keys"
+DEFAULT_LOCK_TIMEOUT = "10s"  # the value of revisions 0006, 0009, 0010 and 0011
+READ_NAMES = ("alembic_version", "workers", "jobs", TABLE)
 FUNCTION = "fn_worker_public_keys_guard_update"
 TRIGGER = "trg_worker_public_keys_guard_update"
 
@@ -67,36 +76,80 @@ def refuse(message: str) -> RuntimeError:
     return RuntimeError(f"Key provisioning grants refused: {message}. The revision is rolled back as a whole; nothing was changed")
 
 
+def require_public_resolution(bind: sa.engine.Connection) -> None:
+    """The preflight and Alembic read these relations by unqualified name, as revisions 0010 and 0011 do."""
+    resolves = bind.execute(
+        sa.text(
+            "SELECT current_schema() = 'public' AND bool_and(to_regclass(n) IS NOT DISTINCT FROM "
+            "to_regclass('public.' || n)) FROM unnest(CAST(:names AS text[])) AS n"
+        ),
+        {"names": list(READ_NAMES)},
+    ).scalar_one()
+    if not resolves:
+        raise refuse("search_path must resolve to schema public")
+
+
+def bound_lock_waits(bind: sa.engine.Connection) -> None:
+    if bind.execute(sa.text("SELECT current_setting('lock_timeout')")).scalar_one() == "0":
+        bind.execute(sa.text(f"SET LOCAL lock_timeout = '{DEFAULT_LOCK_TIMEOUT}'"))
+
+
 def existing_roles(bind: sa.engine.Connection) -> list[str]:
     return list(
         bind.execute(
-            sa.text("SELECT rolname FROM pg_roles WHERE rolname = ANY(CAST(:names AS text[])) ORDER BY rolname"),
+            sa.text(
+                "SELECT rolname FROM pg_catalog.pg_roles WHERE rolname = ANY(CAST(:names AS pg_catalog.text[])) "
+                "ORDER BY rolname"
+            ),
             {"names": [GROUP, LOGIN]},
         ).scalars()
     )
 
 
-def provisioning_problems(
-    bind: sa.engine.Connection, grants: Sequence[tuple[str, str, str, tuple[str, ...]]]
-) -> list[str]:
-    """Differences between what the provisioning roles can do and ``grants``. Read-only.
+# Functions in these schemas are callable by PUBLIC by design; every other function a role can run is judged.
+SYSTEM_SCHEMAS = ("pg_catalog", "information_schema")
 
-    On the relations of schema public effective privileges count, however they were obtained. Elsewhere in this
-    database any recorded grant, default privilege or ownership of either role counts; what ``PUBLIC`` may do there
-    does not. ``CONNECT`` on this database and ``USAGE`` on schema public are not judged for the group. The login may
-    hold nothing directly.
-    """
-    roles = existing_roles(bind)
-    expected = {(privilege, table, column) for _, privilege, table, columns in grants for column in columns}
+_ROLES = "pg_catalog.unnest(CAST(:roles AS pg_catalog.text[])) AS r(rolname)"
+_RELATIONS = "c.relnamespace = 'public'::pg_catalog.regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'f')"
+
+# Every explicit ACL entry that names one of the roles: (role, level, object, privilege, grantable).
+_ACL_ENTRIES = (
+    "WITH entries AS ("
+    " SELECT 'relation' AS level, c.relname AS object, a.grantee, a.privilege_type, a.is_grantable"
+    " FROM pg_catalog.pg_class c CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) AS a"
+    " WHERE c.relnamespace = 'public'::pg_catalog.regnamespace"
+    " UNION ALL"
+    " SELECT 'column', c.relname || '(' || att.attname || ')', a.grantee, a.privilege_type, a.is_grantable"
+    " FROM pg_catalog.pg_class c"
+    " JOIN pg_catalog.pg_attribute att ON att.attrelid = c.oid AND NOT att.attisdropped"
+    " CROSS JOIN LATERAL pg_catalog.aclexplode(att.attacl) AS a WHERE c.relnamespace = 'public'::pg_catalog.regnamespace"
+    " UNION ALL"
+    " SELECT 'database', 'this database', a.grantee, a.privilege_type, a.is_grantable"
+    " FROM pg_catalog.pg_database d CROSS JOIN LATERAL pg_catalog.aclexplode(d.datacl) AS a"
+    " WHERE d.datname = pg_catalog.current_database()"
+    " UNION ALL"
+    " SELECT 'schema', 'schema public', a.grantee, a.privilege_type, a.is_grantable"
+    " FROM pg_catalog.pg_namespace n CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) AS a WHERE n.nspname = 'public'"
+    " UNION ALL"
+    " SELECT 'parameter', 'parameter ' || p.parname, a.grantee, a.privilege_type, a.is_grantable"
+    " FROM pg_catalog.pg_parameter_acl p CROSS JOIN LATERAL pg_catalog.aclexplode(p.paracl) AS a) "
+    "SELECT r.rolname, e.level, e.object, e.privilege_type, e.is_grantable "
+    "FROM entries e JOIN pg_catalog.pg_roles r ON r.oid = e.grantee "
+    "WHERE r.rolname = ANY(CAST(:roles AS pg_catalog.text[])) ORDER BY 1, 2, 3, 4"
+)
+
+
+def effective_findings(bind: sa.engine.Connection, roles: list[str], expected: set[tuple[str, str, str]]) -> list[str]:
+    """What the roles can do, however they obtained it, against ``expected`` on the relations of schema public."""
     found: list[str] = []
     held: dict[str, set[tuple[str, str, str]]] = {role: set() for role in roles}
     for role, privilege, table, column in bind.execute(
         sa.text(
-            "SELECT r.rolname, p.privilege, c.relname, a.attname FROM unnest(CAST(:roles AS text[])) AS r(rolname) "
-            "CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','REFERENCES']) AS p(privilege) "
-            "JOIN pg_class c ON c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'f') "
-            "JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped "
-            "WHERE has_column_privilege(CAST(r.rolname AS name), c.oid, a.attnum, p.privilege)"
+            f"SELECT r.rolname, p.privilege, c.relname, a.attname FROM {_ROLES} "
+            "CROSS JOIN pg_catalog.unnest(ARRAY['SELECT','INSERT','UPDATE','REFERENCES']) AS p(privilege) "
+            f"JOIN pg_catalog.pg_class c ON {_RELATIONS} "
+            "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped "
+            "WHERE pg_catalog.has_column_privilege(CAST(r.rolname AS name), c.oid, a.attnum, p.privilege)"
         ),
         {"roles": roles},
     ):
@@ -109,16 +162,15 @@ def provisioning_problems(
         f"{role} has {privilege} on {name}"
         for role, privilege, name in bind.execute(
             sa.text(
-                "SELECT r.rolname, p.privilege, c.relname FROM unnest(CAST(:roles AS text[])) AS r(rolname) "
-                "CROSS JOIN unnest(ARRAY['DELETE','TRUNCATE','REFERENCES','TRIGGER']) AS p(privilege) "
-                "JOIN pg_class c ON c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'f') "
-                "WHERE has_table_privilege(CAST(r.rolname AS name), c.oid, p.privilege) "
-                "UNION ALL SELECT r.rolname, 'a sequence privilege', c.relname "
-                "FROM unnest(CAST(:roles AS text[])) AS r(rolname) "
-                "JOIN pg_class c ON c.relnamespace = 'public'::regnamespace "
+                f"SELECT r.rolname, p.privilege, c.relname FROM {_ROLES} "
+                "CROSS JOIN pg_catalog.unnest(ARRAY['DELETE','TRUNCATE','REFERENCES','TRIGGER']) AS p(privilege) "
+                f"JOIN pg_catalog.pg_class c ON {_RELATIONS} "
+                "WHERE pg_catalog.has_table_privilege(CAST(r.rolname AS name), c.oid, p.privilege) "
+                f"UNION ALL SELECT r.rolname, 'a sequence privilege', c.relname FROM {_ROLES} "
+                "JOIN pg_catalog.pg_class c ON c.relnamespace = 'public'::pg_catalog.regnamespace "
                 # CASE: the planner may otherwise ask for a sequence privilege on a relation that is none.
-                "WHERE CASE WHEN c.relkind = 'S' "
-                "THEN has_sequence_privilege(CAST(r.rolname AS name), c.oid, 'USAGE, SELECT, UPDATE') ELSE false END "
+                "WHERE CASE WHEN c.relkind = 'S' THEN pg_catalog.has_sequence_privilege("
+                "CAST(r.rolname AS name), c.oid, 'USAGE, SELECT, UPDATE') ELSE false END "
                 "ORDER BY 1, 3, 2"
             ),
             {"roles": roles},
@@ -131,10 +183,10 @@ def provisioning_problems(
              "SET on session_replication_role"),
             bind.execute(
                 sa.text(
-                    "SELECT has_schema_privilege(CAST(:role AS name), 'public', 'CREATE'), "
-                    "has_database_privilege(CAST(:role AS name), current_database(), 'CREATE'), "
-                    "has_database_privilege(CAST(:role AS name), current_database(), 'TEMPORARY'), "
-                    "has_parameter_privilege(CAST(:role AS name), 'session_replication_role', 'SET')"
+                    "SELECT pg_catalog.has_schema_privilege(CAST(:role AS name), 'public', 'CREATE'), "
+                    "pg_catalog.has_database_privilege(CAST(:role AS name), pg_catalog.current_database(), 'CREATE'), "
+                    "pg_catalog.has_database_privilege(CAST(:role AS name), pg_catalog.current_database(), 'TEMPORARY'), "
+                    "pg_catalog.has_parameter_privilege(CAST(:role AS name), 'session_replication_role', 'SET')"
                 ),
                 {"role": role},
             ).one(),
@@ -142,57 +194,142 @@ def provisioning_problems(
             if held_here:
                 found.append(f"{role} has {label}")
 
-    # Functions, other schemas and their relations, types, default privileges, ownership: pg_shdepend records every
-    # grant to a role. Database entries are shared (dbid 0); public relations and schema public are judged around this.
+    # Callable functions: PUBLIC holds EXECUTE by default, so only the effective privilege tells.
     found += [
-        f"{role} holds a grant or ownership on {name}"
+        f"{role} can execute function {name}"
         for role, name in bind.execute(
             sa.text(
-                "SELECT r.rolname, pg_describe_object(d.classid, d.objid, d.objsubid) "
-                "FROM pg_shdepend d JOIN pg_roles r ON r.oid = d.refobjid "
-                "WHERE d.refclassid = 'pg_authid'::regclass AND r.rolname = ANY(CAST(:roles AS text[])) "
-                "AND d.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) "
-                "AND NOT (d.classid = 'pg_namespace'::regclass AND d.objid = 'public'::regnamespace) "
-                "AND NOT (d.classid = 'pg_class'::regclass AND EXISTS (SELECT 1 FROM pg_class c "
-                "WHERE c.oid = d.objid AND c.relnamespace = 'public'::regnamespace)) "
-                "ORDER BY 1, 2"
+                f"SELECT r.rolname, n.nspname || '.' || p.proname FROM {_ROLES} "
+                "CROSS JOIN pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+                "WHERE n.nspname <> ALL(CAST(:system AS pg_catalog.text[])) AND n.nspname NOT LIKE 'pg\\_toast%' "
+                "AND n.nspname NOT LIKE 'pg\\_temp\\_%' "
+                "AND pg_catalog.has_function_privilege(CAST(r.rolname AS name), p.oid, 'EXECUTE') ORDER BY 1, 2"
             ),
-            {"roles": roles},
+            {"roles": roles, "system": list(SYSTEM_SCHEMAS)},
         )
     ]
-
     found += [
-        f"explicit {privilege}{' with grant option' if grantable else ''} to {role} on {name}"
-        for role, privilege, name, grantable in bind.execute(
+        f"{role} can create in tablespace {name}"
+        for role, name in bind.execute(
             sa.text(
-                "WITH entries AS ("
-                " SELECT c.relname AS object, a.grantee, a.privilege_type, a.is_grantable"
-                " FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) AS a"
-                " WHERE c.relnamespace = 'public'::regnamespace"
-                " UNION ALL"
-                " SELECT c.relname || '(' || att.attname || ')', a.grantee, a.privilege_type, a.is_grantable"
-                " FROM pg_class c JOIN pg_attribute att ON att.attrelid = c.oid AND NOT att.attisdropped"
-                " CROSS JOIN LATERAL aclexplode(att.attacl) AS a WHERE c.relnamespace = 'public'::regnamespace"
-                " UNION ALL"
-                " SELECT 'this database', a.grantee, a.privilege_type, a.is_grantable"
-                " FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) AS a WHERE d.datname = current_database()"
-                " UNION ALL"
-                " SELECT 'schema public', a.grantee, a.privilege_type, a.is_grantable"
-                " FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) AS a WHERE n.nspname = 'public') "
-                "SELECT r.rolname, e.privilege_type, e.object, e.is_grantable "
-                "FROM entries e JOIN pg_roles r ON r.oid = e.grantee "
-                "WHERE r.rolname = :login OR (r.rolname = :group AND e.is_grantable) ORDER BY 1, 3, 2"
+                f"SELECT r.rolname, t.spcname FROM {_ROLES} CROSS JOIN pg_catalog.pg_tablespace t "
+                "WHERE pg_catalog.has_tablespace_privilege(CAST(r.rolname AS name), t.oid, 'CREATE') ORDER BY 1, 2"
             ),
-            {"group": GROUP, "login": LOGIN},
+            {"roles": roles},
         )
     ]
     return found
 
 
+def ownership_findings(bind: sa.engine.Connection, roles: list[str]) -> list[str]:
+    """Ownership is an unlimited privilege on the object. ``pg_shdepend`` sees it elsewhere in this database."""
+    return [
+        f"{role} owns {name}"
+        for role, name in bind.execute(
+            sa.text(
+                "SELECT r.rolname, c.relname FROM pg_catalog.pg_class c "
+                "JOIN pg_catalog.pg_roles r ON r.oid = c.relowner "
+                "WHERE c.relnamespace = 'public'::pg_catalog.regnamespace "
+                "AND r.rolname = ANY(CAST(:roles AS pg_catalog.text[])) "
+                "UNION ALL SELECT r.rolname, 'schema public' FROM pg_catalog.pg_namespace n "
+                "JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner WHERE n.nspname = 'public' "
+                "AND r.rolname = ANY(CAST(:roles AS pg_catalog.text[])) "
+                "UNION ALL SELECT r.rolname, 'this database' FROM pg_catalog.pg_database d "
+                "JOIN pg_catalog.pg_roles r ON r.oid = d.datdba WHERE d.datname = pg_catalog.current_database() "
+                "AND r.rolname = ANY(CAST(:roles AS pg_catalog.text[])) ORDER BY 1, 2"
+            ),
+            {"roles": roles},
+        )
+    ]
+
+
+def explicit_findings(
+    bind: sa.engine.Connection, expected: set[tuple[str, str, str]], *, granted: bool
+) -> list[str]:
+    """Which ACL entries exist, not only what they add up to.
+
+    The group's privileges must be its own entries: a column grant, never a table-wide one, without grant option, and
+    not borrowed from ``PUBLIC``. The login holds no entry at all. Before the upgrade the group may hold ``CONNECT``
+    and nothing else; after it, ``CONNECT`` on this database and ``USAGE`` on schema public are required explicitly.
+    """
+    found: list[str] = []
+    seen: set[tuple[str, str, str]] = set()
+    for role, level, name, privilege, grantable in bind.execute(sa.text(_ACL_ENTRIES), {"roles": [GROUP, LOGIN]}):
+        label = f"explicit {privilege}{' with grant option' if grantable else ''} to {role} on {name}"
+        if role == LOGIN:
+            found.append(label)
+        elif grantable:
+            found.append(label)
+        elif level == "relation":
+            found.append(f"{label} (table-wide, the matrix names columns only)")
+        elif level == "database" and privilege == "CONNECT":
+            seen.add(("CONNECT", "this database", ""))
+        elif level == "schema" and privilege == "USAGE" and granted:
+            seen.add(("USAGE", "schema public", ""))
+        elif level == "column" and granted and (privilege, *name.rstrip(")").split("(")) in expected:
+            seen.add((privilege, *name.rstrip(")").split("(")))
+        else:
+            found.append(label)
+    if granted:
+        required = {("CONNECT", "this database", ""), ("USAGE", "schema public", "")} | expected
+        for privilege, table, column in sorted(required - seen):
+            target = table if not column else f"{table}({column})"
+            found.append(f"{GROUP} lacks explicit {privilege} on {target}")
+    return found
+
+
+def provisioning_problems(
+    bind: sa.engine.Connection, grants: Sequence[tuple[str, str, str, tuple[str, ...]]], *, granted: bool = False
+) -> list[str]:
+    """Differences between what the provisioning roles can do and ``grants``. Read-only, catalog only.
+
+    ``granted`` is the state after this revision: the group's own ``CONNECT`` and ``USAGE`` and each column grant must
+    exist as explicit, non-grantable entries. Without it the group may hold ``CONNECT`` and nothing else.
+
+    Effective privileges count, however they were obtained: on the relations of schema public, schema, database and
+    parameter privileges, the functions the role can call outside the system schemas, and tablespaces. Explicit
+    entries, ownership and, elsewhere in this database, any recorded grant, default privilege or ownership count too.
+    The login may hold nothing directly. A login that does not exist is not judged: provisioning is then disabled.
+    """
+    roles = existing_roles(bind)
+    expected = {(privilege, table, column) for _, privilege, table, columns in grants for column in columns}
+    found = effective_findings(bind, roles, expected)
+    found += ownership_findings(bind, roles)
+
+    # Functions, other schemas and their relations, types, default privileges, ownership: pg_shdepend records every
+    # grant to a role. Public relations and schema public are judged above and through the ACL entries.
+    found += [
+        f"{role} holds a grant or ownership on {name}"
+        for role, name in bind.execute(
+            sa.text(
+                "SELECT r.rolname, pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid) "
+                "FROM pg_catalog.pg_shdepend d JOIN pg_catalog.pg_roles r ON r.oid = d.refobjid "
+                "WHERE d.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass "
+                "AND r.rolname = ANY(CAST(:roles AS pg_catalog.text[])) "
+                "AND d.dbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) "
+                "AND NOT (d.classid = 'pg_catalog.pg_namespace'::pg_catalog.regclass "
+                "AND d.objid = 'public'::pg_catalog.regnamespace) "
+                "AND NOT (d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND EXISTS ("
+                "SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid = d.objid "
+                "AND c.relnamespace = 'public'::pg_catalog.regnamespace)) "
+                "ORDER BY 1, 2"
+            ),
+            {"roles": roles},
+        )
+    ]
+    if roles:
+        found += explicit_findings(bind, expected, granted=granted)
+    return found
+
+
 def check_provisioning(
-    bind: sa.engine.Connection, matrix: ModuleType, grants: Sequence[tuple[str, str, str, tuple[str, ...]]]
+    bind: sa.engine.Connection,
+    matrix: ModuleType,
+    grants: Sequence[tuple[str, str, str, tuple[str, ...]]],
+    *,
+    granted: bool = False,
 ) -> None:
-    found = provisioning_problems(bind, grants)
+    found = provisioning_problems(bind, grants, granted=granted)
     if found:
         raise refuse("provisioning privileges do not equal the approved matrix: " + matrix.report(found))
 
@@ -200,6 +337,8 @@ def check_provisioning(
 def run_preflight(
     bind: sa.engine.Connection, heads: Sequence[str], matrix: ModuleType, reader: ModuleType, delta: ModuleType
 ) -> None:
+    require_public_resolution(bind)
+    bound_lock_waits(bind)
     versions = list(bind.execute(sa.text("SELECT version_num FROM public.alembic_version")).scalars())
     if versions != [PARENT]:
         raise refuse(f"public.alembic_version must hold exactly [{PARENT!r}], found {versions!r}")
@@ -263,12 +402,18 @@ def upgrade() -> None:
     )
 
     # Last statement before the revision can commit.
-    check_provisioning(bind, matrix, PROVISION_GRANTS)
+    check_provisioning(bind, matrix, PROVISION_GRANTS, granted=True)
+
+
+def run_downgrade_guard(bind: sa.engine.Connection) -> None:
+    require_public_resolution(bind)
+    bound_lock_waits(bind)
 
 
 def downgrade() -> None:
     if context.is_offline_mode():
         raise RuntimeError("This revision needs a live connection for its downgrade; offline SQL is refused")
+    run_downgrade_guard(op.get_bind())
     op.execute(f"DROP TRIGGER {TRIGGER} ON public.{TABLE}")
     op.execute(f"DROP FUNCTION public.{FUNCTION}()")
     for group, privilege, table, columns in reversed(PROVISION_GRANTS):

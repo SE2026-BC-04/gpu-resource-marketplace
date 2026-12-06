@@ -2,7 +2,7 @@
 
 **Owner:** TV2 · **Writer and CLI:** TV3 · **Deployment and credentials:** TV1 · **Date:** 2026-12-05
 **Authorization:** `DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01` (PR #167 comment 7429273789, KL-D02 and KL-D03); TV2 queue in issue #159 comment 7429432197; retire lock order in `DEC-P2C-SECURITY-CLOSEOUT-03` (issue #159 comment 7430402200).
-**Status:** implemented and tested on a disposable database; no login, credential or deployment. It sits on top of PR #169 (`0011_worker_key_raw_unique`). Merging does not authorize applying the revision to a deployment.
+**Status:** implemented and tested on a disposable database; no login, credential or deployment. It sits on top of PR #169 (`0011_worker_key_raw_unique`, merged into this branch at `a6705f9`). TV1 review `DEC-P2B-PROVISION-FENCE-LANDING-12` (issue #159 comment 7441786859) accepted the direction and required revisions R172-01 to R172-06; section 6 tracks them. Merging does not authorize applying the revision to a deployment.
 
 ## 1. Identity
 
@@ -19,9 +19,10 @@ TV1 approved both names (issue #159 comment 7435571226) and TV3 confirmed them i
 - Guard `trg_worker_public_keys_guard_update`: only active to retired, once, with `retired_at` replaced by database time; any other update is `23514` / `ck_worker_public_keys_retire_once`, for the owner too. Offline repair of a key row therefore needs an explicit trigger disable.
 - No `DELETE` guard: deletion is denied by privilege (KL-D02); retention does not delete keys.
 - Preconditions and downgrade rules are in `backend/migrations/README.md`. The downgrade also revokes a `CONNECT` the group held before the upgrade; this is intended.
-- The privilege check judges effective privileges on the relations of schema `public`, and any recorded grant, default privilege or ownership of either role elsewhere in this database. What `PUBLIC` may do outside those relations is not judged.
+- Upgrade and downgrade refuse unless `alembic_version`, `workers`, `jobs` and `worker_public_keys` resolve to schema `public` (a shadowing `search_path` or temporary table is refused before any lock) and bound every lock wait (the session's `lock_timeout`, or `10s` when it has none, as `0010` and `0011` do); a timeout rolls the transaction back and changes nothing.
+- The privilege check (`provisioning_problems`, read-only, catalog only) judges, for the group and for the login when it exists: effective privileges on the relations of schema `public`; schema, database and parameter privileges; functions the role can call outside `pg_catalog` and `information_schema` (`PUBLIC` holds `EXECUTE` by default, so the effective privilege is read); `CREATE` on a tablespace; ownership of any public relation, schema `public` or this database; and any recorded grant, default privilege or ownership elsewhere in this database. It also reads the ACL entries themselves: the group holds column grants only (a table-wide grant is a finding even when its columns equal the matrix), nothing with grant option, and after the revision `CONNECT`, `USAGE` on schema `public` and every matrix column as its own entries, not borrowed from `PUBLIC`. Before the revision the group may hold `CONNECT` and nothing else. The login holds no entry at all and has its privileges by membership alone.
 - No runtime privilege changes. `0008` to `0011` name the new head in `APPROVED_HEADS`.
-- The rollout readiness probe expects `0012` and lists the new guard as mandatory. It does not audit the provisioning roles: the Manager does not depend on them.
+- The rollout readiness probe expects `0012`, lists the new guard as mandatory and runs the same `provisioning_problems` as the Manager (catalog reads only, no new privilege): `ROLE_MISSING` for an absent group, `ROLE_DEFINITION` for a drifted group or login, `PROVISIONING_PRIVILEGES` for any privilege finding. An absent reserved login is not a problem (provisioning disabled); a login that exists is judged as strictly as the group, so a login outside the group, with an extra attribute or a direct grant is reported. The report carries the closed code only; run `provisioning_problems` as the owner for the findings.
 - Revision `0013_worker_security_hold` later adds the fence columns of `workers` to this group; that `UPDATE` also permits a row lock on `workers`. See `TV2_WORKER_SECURITY_HOLD.md`.
 
 **Rollout order:** run the role bootstrap of this revision before `alembic upgrade head`; otherwise the revision refuses with the group missing.
@@ -56,3 +57,16 @@ The 18 known local failures are 13 tests of `test_cd_delivery.py` and 3 of `test
 
 - TV1: source review of the grant matrix; the real login, credential delivery and any deployment.
 - No committed test runs `WorkerKeyLifecycleV1` under the reserved login at head `0012`; TV3 offered to add it after this lands. Then `N-13` / `N-14` on #140.
+
+## 6. TV1 revisions R172-01 to R172-06
+
+| Item | State |
+|---|---|
+| R172-01 synchronize accepted #169 and `main`, one head | `main` `4baf065` was merged earlier; the #169 branch at `a6705f9` (bounded `0011`, `public` resolution, key uniqueness readiness) is merged here; head still `0012_key_provisioning_grants`, one head. #169 is not yet accepted by TV1. |
+| R172-02 bounded lock waits and `public` / `search_path` preflight, both directions | Done: `require_public_resolution`, `bound_lock_waits`, `run_downgrade_guard`; native timeout and shadowing refusals with no partial change. |
+| R172-03 exact effective privilege verification | Done: ACL-entry level, ownership, grant options, `CONNECT` / `USAGE`, callable functions, tablespace and parameter grants. No new grant. |
+| R172-04 readiness detects provisioning ACL drift | Done: same function, read-only; absent login distinguished from an active misconfigured one. |
+| R172-05 role names, PR description and handoff | Names unchanged (`gpm_provision_rw` `NOLOGIN`, `gpm_provision_app`); handoff synced here; the PR description is updated only with the user's approval. A real login or credential is not authorized. |
+| R172-06 native tests and full CI on the exact synchronized head | Native tests in this change; CI on the final head is read after the push. `N-13` / `N-14` writer serialization stays separate acceptance. |
+
+Run table (disposable PostgreSQL `16.15`, timezone `Asia/Bangkok`): new tests before the change, 53 failed, 80 passed of the selected ones (the session-own lock timeout cases already held); `test_key_provisioning_role_postgres.py` after, 114 passed; readiness files after, 184 passed; full `backend/tests tests` on the revised tree: 5708 passed, 14 xfailed, 18 failed, the known Windows-host and browser failures below and nothing else.
