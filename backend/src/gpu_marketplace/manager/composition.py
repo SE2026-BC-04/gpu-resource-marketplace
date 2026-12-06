@@ -1948,3 +1948,29 @@ def postgres_runner_factories(*, signer_inputs, scheduler_inputs, outbox_inputs,
         ManagerGroup.OUTBOX_DISPATCH_RETRY: create_outbox,
         ManagerGroup.INBOX_VERIFICATION_FINALIZATION_DEADLINE: create_finalization,
     }
+
+
+def build_production_manager(
+    *, admission, probe_engine, migration_script, probe_budgets,
+    outcome_owner_drain, on_outcome, candidate_observation_seconds,
+    deadline_observation_seconds, signer_inputs, scheduler_inputs,
+    outbox_inputs, finalization_inputs,
+):
+    """Assemble the landed runners with one admission owner and real readiness."""
+    factories = postgres_runner_factories(
+        signer_inputs=signer_inputs,
+        scheduler_inputs=scheduler_inputs,
+        outbox_inputs=outbox_inputs,
+        finalization_inputs=finalization_inputs,
+    )
+    return build_postgres_manager_composition(
+        admission=admission,
+        runner_factories=factories,
+        probe_engine=probe_engine,
+        migration_script=migration_script,
+        probe_budgets=probe_budgets,
+        outcome_owner_drain=outcome_owner_drain,
+        on_outcome=on_outcome,
+        candidate_observation_seconds=candidate_observation_seconds,
+        deadline_observation_seconds=deadline_observation_seconds,
+    )

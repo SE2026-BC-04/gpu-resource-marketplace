@@ -157,3 +157,9 @@ def test_real_runner_factory_map_uses_one_resource_owner():
     assert factories[ManagerGroup.INBOX_VERIFICATION_FINALIZATION_DEADLINE](resources) == 'finalization-runner'
     assert all(call[1] is resources for call in calls)
     assert calls[1][2]['signer_readiness'] == 'signer-port'
+
+
+def test_production_builder_can_assemble_landed_runner_map():
+    import inspect
+    assert 'runner_factories' not in inspect.signature(composition.build_production_manager).parameters
+    assert all(p.default is inspect.Parameter.empty for p in inspect.signature(composition.build_production_manager).parameters.values())
