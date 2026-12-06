@@ -22,7 +22,7 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 PARENT = "0008_manager_revision_read"
-APPROVED_HEADS = (revision,)
+APPROVED_HEADS = (revision, "0010_settlement_fence", "0011_worker_key_raw_unique", "0012_key_provisioning_grants", "0013_worker_security_hold")
 REPAIR_GRANTS = (
     ("gpm_manager_rw", "UPDATE", "execution_outbox", (
         "repair_owner", "repair_lease_until", "repair_version", "repair_count", "repair_next_at"
@@ -33,6 +33,7 @@ METADATA_GRANTS = (
     *REPAIR_GRANTS,
 )
 REPAIR_COLUMNS = ("repair_owner", "repair_lease_until", "repair_version", "repair_count", "repair_next_at")
+DEFAULT_LOCK_TIMEOUT = "10s"
 
 
 def refuse(message: str) -> RuntimeError:
@@ -160,16 +161,39 @@ def upgrade() -> None:
     check_privileges(bind, parent, r2)
 
 
-def downgrade() -> None:
-    if context.is_offline_mode():
-        raise RuntimeError("This revision requires live ownership preflight; offline SQL is refused")
-    bind = op.get_bind()
+def run_downgrade_guard(bind: sa.engine.Connection) -> None:
+    """Lock the Outbox, then refuse to drop durable repair state.
+
+    The ACCESS EXCLUSIVE lock is taken before the check and lasts until the surrounding transaction ends, so no
+    repair claim can commit between the check and the drops in ``downgrade()``. The check after the lock sees a
+    writer that committed while it waited only at READ COMMITTED (see ``require_read_committed`` in revision
+    ``0006``), so any other level is refused before a lock is requested.
+    """
+    isolation = bind.execute(sa.text("SELECT current_setting('transaction_isolation')")).scalar_one()
+    if isolation != "read committed":
+        raise refuse(f"downgrade needs READ COMMITTED, the transaction isolation level is {isolation!r}")
+    resolves = bind.execute(sa.text(
+        "SELECT current_schema() = 'public' AND "
+        "to_regclass('alembic_version') IS NOT DISTINCT FROM to_regclass('public.alembic_version') AND "
+        "to_regclass('execution_outbox') IS NOT DISTINCT FROM to_regclass('public.execution_outbox')"
+    )).scalar_one()
+    if not resolves:
+        raise refuse("search_path must resolve to schema public")
+    if bind.execute(sa.text("SELECT current_setting('lock_timeout')")).scalar_one() == "0":
+        bind.execute(sa.text(f"SET LOCAL lock_timeout = '{DEFAULT_LOCK_TIMEOUT}'"))
+    bind.execute(sa.text("LOCK TABLE public.execution_outbox IN ACCESS EXCLUSIVE MODE"))
     active = bind.execute(sa.text(
         "SELECT EXISTS (SELECT 1 FROM public.execution_outbox WHERE repair_owner IS NOT NULL "
         "OR repair_lease_until IS NOT NULL OR repair_version <> 0 OR repair_count <> 0 OR repair_next_at IS NOT NULL)"
     )).scalar_one()
     if active:
         raise refuse("repair fence has durable state")
+
+
+def downgrade() -> None:
+    if context.is_offline_mode():
+        raise RuntimeError("This revision requires live ownership preflight; offline SQL is refused")
+    run_downgrade_guard(op.get_bind())  # locks the Outbox; the drops below run in the same transaction
     op.execute("REVOKE UPDATE (repair_owner, repair_lease_until, repair_version, repair_count, repair_next_at) "
                "ON public.execution_outbox FROM gpm_manager_rw")
     op.execute("DROP TRIGGER trg_execution_outbox_repair_guard ON public.execution_outbox")
