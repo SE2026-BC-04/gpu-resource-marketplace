@@ -237,6 +237,7 @@ def test_a_failed_check_in_is_a_typed_fault(owner: Engine, manager) -> None:  # 
     gate = Gate(owner, manager)
     gate.register()
 
-    completion, _taken, _proof = _compose_with_failed_check_in(gate)
+    completion, taken, proof = _compose_with_failed_check_in(gate)
 
     assert type(completion.outcome.error) is SignerKeyReadOwnershipFault
+    _assert_retained_and_unproven(gate, taken, proof)
