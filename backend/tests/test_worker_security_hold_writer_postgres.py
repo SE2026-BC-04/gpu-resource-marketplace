@@ -13,20 +13,26 @@ otherwise these tests are NOT_RUN.
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event
 from time import monotonic, sleep
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from db_safety import TestDatabase
+from gpu_marketplace.key_provisioning import __main__ as cli
 from gpu_marketplace.key_provisioning.security_hold import WorkerSecurityHoldV1
 from gpu_marketplace.key_provisioning.service import (
     KeyLifecycleError,
     WorkerKeyLifecycleV1,
 )
-from key_lifecycle_fakes import material
+from key_lifecycle_fakes import connection_lost, material
 from key_lifecycle_roles import temporary_role, writer_connect
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
@@ -432,3 +438,135 @@ def test_the_cluster_owner_is_refused_even_when_named_as_the_expected_role(owner
     with owner.connect() as connection:
         name = str(connection.execute(text("SELECT current_user")).scalar_one())
     _refused(owner.connect, name, owner, worker_id)
+
+
+# --- the operator CLI, run for real against the reserved login -------------------------------
+
+URL_VAR = "GPU_MARKETPLACE_PROVISIONING_DATABASE_URL"
+ROLE_VAR = "GPU_MARKETPLACE_PROVISIONING_EXPECTED_ROLE"
+CLI_TIMEOUTS = ["--lock-timeout-ms", "10000", "--statement-timeout-ms", "20000"]
+
+
+def login_url(login: Engine, *, password: str | None = None) -> str:
+    url = login.url if password is None else login.url.set(password=password)
+    return url.render_as_string(hide_password=False)
+
+
+def cli_run(url: str, expected_role: str, worker_id: UUID, expected_version: int) -> subprocess.CompletedProcess:
+    """The command as an operator runs it: its own process, the URL and the role from the environment only."""
+    environment = {
+        key: value for key, value in os.environ.items() if key in ("PATH", "SYSTEMROOT", "TEMP", "TMP")
+    } | {URL_VAR: url, ROLE_VAR: expected_role}
+    return subprocess.run(
+        [sys.executable, "-m", "gpu_marketplace.key_provisioning", "set-hold", "--worker-id", str(worker_id),
+         "--expected-version", str(expected_version), *CLI_TIMEOUTS],
+        capture_output=True, text=True, env=environment, timeout=60, check=False,
+    )
+
+
+def test_the_cli_sets_the_hold_and_reports_it_as_json(owner: Engine, test_database: TestDatabase) -> None:
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login:
+        done = cli_run(login_url(login), LOGIN, worker_id, 0)
+    held, held_at, version = fence(owner, worker_id)
+    assert (done.returncode, done.stderr) == (0, "")
+    report = json.loads(done.stdout)
+    assert report == {
+        "outcome": "HELD", "worker_id": str(worker_id), "security_hold_version": 1,
+        "security_hold_at": held_at.isoformat(), "reconciled": False,
+    }
+    assert (held, version) == (True, 1)
+
+
+def test_the_cli_reports_an_already_held_worker_and_refuses_with_closed_codes(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    held_worker, clear_worker = new_worker(owner), new_worker(owner)
+    with provisioning_login(owner, test_database) as login:
+        url = login_url(login)
+        first = json.loads(cli_run(url, LOGIN, held_worker, 0).stdout)
+        state = fence(owner, held_worker)
+        again = cli_run(url, LOGIN, held_worker, 0)
+        assert again.returncode == 0 and again.stderr == ""
+        assert json.loads(again.stdout) == first | {"outcome": "ALREADY_HELD"}
+        assert fence(owner, held_worker) == state
+        for target, version, code in ((clear_worker, 5, "STALE_VERSION"), (uuid4(), 0, "WORKER_NOT_FOUND")):
+            refused = cli_run(url, LOGIN, target, version)
+            assert (refused.returncode, refused.stdout, refused.stderr) == (1, "", f"REFUSED: {code}\n")
+        assert fence(owner, clear_worker) == CLEAR
+
+
+@pytest.mark.parametrize("expected_role", [GROUP, "someone_else"])
+def test_the_cli_refuses_a_wrong_expected_identity_without_leaking_the_credential(
+    owner: Engine, test_database: TestDatabase, expected_role: str
+) -> None:
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login:
+        url = login_url(login)
+        refused = cli_run(url, expected_role, worker_id, 0)
+    secret = login.url.password
+    assert (refused.returncode, refused.stdout, refused.stderr) == (1, "", "REFUSED: IDENTITY_NOT_ALLOWED\n")
+    assert secret not in refused.stdout + refused.stderr and fence(owner, worker_id) == CLEAR
+
+
+def test_the_cli_refuses_a_login_that_cannot_connect_and_prints_nothing_of_the_url(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login:
+        refused = cli_run(login_url(login, password="WRONG-PASSWORD-SENTINEL"), LOGIN, worker_id, 0)
+    assert (refused.returncode, refused.stdout, refused.stderr) == (1, "", "REFUSED: DATABASE_UNAVAILABLE\n")
+    assert fence(owner, worker_id) == CLEAR
+
+
+@pytest.mark.parametrize("read_back_works", [False, True])
+def test_a_lost_commit_answer_is_exit_3_unless_the_read_back_proves_the_hold(
+    owner: Engine, test_database: TestDatabase, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture, read_back_works: bool,
+) -> None:
+    """The COMMIT really happens, then the answer is lost; the failure is injected in this process."""
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login:
+        connects: list[int] = []
+
+        def source() -> Any:
+            connects.append(1)
+            if len(connects) > 1:
+                if not read_back_works:
+                    raise connection_lost()
+                return login.connect()
+            connection = login.connect()
+
+            class Transaction:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+
+                def commit(self) -> None:
+                    self._inner.commit()
+                    raise connection_lost()
+
+                def rollback(self) -> None:
+                    self._inner.rollback()
+
+            class Wrapped:
+                def begin(self) -> Transaction:
+                    return Transaction(connection.begin())
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(connection, name)
+
+            return Wrapped()
+
+        monkeypatch.setattr(cli, "open_database", lambda url: source)
+        code = cli.main(
+            ["set-hold", "--worker-id", str(worker_id), "--expected-version", "0", *CLI_TIMEOUTS,
+             "--database-url", "postgresql+psycopg://x:URL-SECRET-SENTINEL@h/d", "--expected-db-role", LOGIN],
+            env={},
+        )
+    out = capsys.readouterr()
+    assert "URL-SECRET-SENTINEL" not in out.out + out.err
+    assert fence(owner, worker_id)[0::2] == (True, 1)  # durable either way
+    if read_back_works:
+        assert code == 0 and json.loads(out.out)["reconciled"] is True and out.err == ""
+    else:
+        assert (code, out.out, out.err) == (3, "", "UNKNOWN: COMMIT_OUTCOME_UNKNOWN\n")
