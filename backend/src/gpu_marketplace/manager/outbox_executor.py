@@ -295,6 +295,14 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
         """
 
         async def settle(claim: ClaimT, outcome: TransportOutcomeT) -> None:
+            if self._resource_admission is not None:
+                identity = ("outbox_settlement", str(uuid4()))
+                handle, delivered = self._submit_managed_db(
+                    lambda report: operation(report, claim, outcome),
+                    owner_identity=identity,
+                )
+                await self._wait_managed_db(handle, delivered)
+                return
             handle = self._submit(operation, claim, outcome)
             await handle.wait()
 

@@ -1156,3 +1156,18 @@ def test_managed_claim_does_not_escape_failed_outcome_observer():
         for executor in admission.executors:
             await executor.shutdown()
     asyncio.run(scenario())
+
+
+def test_managed_settlement_does_not_report_success_without_cleanup():
+    async def scenario():
+        admission = _managed_admission()
+        adapter = OutboxExecutorAdapter(resource_admission=admission, on_outcome=lambda _: None)
+        settle = adapter.wrap_settlement(lambda _report, _claim, _outcome: None)
+        with pytest.raises(ManagerResourceOutcomeDeliveryError):
+            await settle(_Claim('committed'), _Outcome(True))
+        assert not admission.snapshot().db_ownership_complete
+        admission.close_admission()
+        await admission.wait_for_workers_idle()
+        for executor in admission.executors:
+            await executor.shutdown()
+    asyncio.run(scenario())
