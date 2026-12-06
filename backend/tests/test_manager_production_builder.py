@@ -113,3 +113,20 @@ def test_builder_readiness_cleanup_controls_shutdown(case, monkeypatch):
         engine.dispose()
     asyncio.run(scenario())
 
+
+
+def test_entrypoint_uses_injected_engine_for_probe_and_disposal(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from gpu_marketplace.manager import __main__ as main
+    engine = SimpleNamespace(dispose=lambda: None)
+    seen = []
+    monkeypatch.setattr(main, 'Settings', lambda: SimpleNamespace(log_level='INFO', database_url='unused'))
+    monkeypatch.setattr(main, 'configure_logging', lambda _: None)
+    monkeypatch.setattr(main, 'create_engine', lambda _: pytest.fail('must reuse injected engine'))
+    async def run_manager(**kwargs):
+        seen.append(kwargs['database_probe']())
+    monkeypatch.setattr(main, 'run_manager', run_manager)
+    monkeypatch.setattr(main, 'database_is_ready', lambda value: value is engine)
+    asyncio.run(main.run(engine=engine))
+    assert seen == [True]

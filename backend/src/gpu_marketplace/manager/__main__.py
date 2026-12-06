@@ -18,10 +18,12 @@ logger = logging.getLogger(__name__)
 async def run(
     *,
     composition: ManagerRuntimeComposition | AdmissionManagerComposition | None = None,
+    engine=None,
 ) -> None:
     settings = Settings()
     configure_logging(settings.log_level)
-    engine = create_engine(settings.database_url)
+    if engine is None:
+        engine = create_engine(settings.database_url)
     primary_error: BaseException | None = None
     try:
         stop_event = asyncio.Event()
