@@ -464,3 +464,20 @@ def test_engine_bound_assembly_rejects_manager_config_for_another_database():
     finally:
         runtime.dispose()
         probe.dispose()
+
+
+def test_signer_http_does_not_use_ambient_proxy_settings(monkeypatch):
+    import httpx
+    from gpu_marketplace.manager.config import ManagerPhase2Config
+    from gpu_marketplace.manager.signer_http import SignerProofHttpTransport
+    seen = []
+    real_client = httpx.AsyncClient
+    def client(*args, **kwargs):
+        seen.append(kwargs.get('trust_env'))
+        return real_client(*args, **kwargs)
+    monkeypatch.setattr(httpx, 'AsyncClient', client)
+    config = ManagerPhase2Config(dispatch_token='A' * 43, database_url='postgresql+psycopg://gpm_manager_app:password@localhost/test')
+    transport = SignerProofHttpTransport(base_url='http://simulator:8080', config=config,
+        transport=httpx.MockTransport(lambda _: httpx.Response(200)), isolated_test_only=True)
+    transport.post_signer_proof(body=b'{}', timeout_seconds=1, max_response_bytes=8)
+    assert seen == [False]

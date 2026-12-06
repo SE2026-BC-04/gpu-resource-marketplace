@@ -35,7 +35,7 @@ class SignerProofHttpTransport:
         async def exchange():
             try:
                 async with asyncio.timeout(timeout_seconds):
-                    async with httpx.AsyncClient(transport=self._transport, follow_redirects=False,
+                    async with httpx.AsyncClient(transport=self._transport, follow_redirects=False, trust_env=False,
                                                  timeout=httpx.Timeout(timeout_seconds),
                                                  headers={'Accept-Encoding': 'identity'}) as client:
                         async with client.stream('POST', self._url, content=body, headers={
