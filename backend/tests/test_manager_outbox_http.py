@@ -267,3 +267,14 @@ def test_dispatch_deadline_is_exhausted_without_http() -> None:
     claim = _claim()
     decision = decide_dispatch_observation(claim, DispatchDeadlineElapsed())
     assert isinstance(decision, Exhausted)
+
+
+def test_dispatch_does_not_use_ambient_proxy(monkeypatch):
+    seen = []
+    original = httpx.AsyncClient
+    def client(*args, **kwargs):
+        seen.append(kwargs.get('trust_env'))
+        return original(*args, **kwargs)
+    monkeypatch.setattr(httpx, 'AsyncClient', client)
+    asyncio.run(_adapter(lambda _: httpx.Response(503))(_claim()))
+    assert seen == [False]

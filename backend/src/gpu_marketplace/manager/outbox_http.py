@@ -187,6 +187,7 @@ class SimulatorDispatchHttpAdapter:
                 transport=self._transport,
                 timeout=timeout,
                 follow_redirects=False,
+                trust_env=False,
                 headers={"Accept-Encoding": "identity"},
             ) as client:
                 async with asyncio.timeout(_TOTAL_TIMEOUT_SECONDS):
