@@ -1122,3 +1122,37 @@ def test_d19_report_delivery_failure_closes_shared_db_admission() -> None:
             await _close_admission(admission)
 
     asyncio.run(scenario())
+
+
+def test_managed_claim_cannot_escape_when_cleanup_evidence_missing():
+    async def scenario():
+        admission = _managed_admission()
+        adapter = OutboxExecutorAdapter(resource_admission=admission, on_outcome=lambda _: None)
+        claim = adapter.wrap_claim(lambda _report: _Claim('committed'))
+        with pytest.raises(ManagerResourceOutcomeDeliveryError):
+            await claim()
+        assert not admission.snapshot().db_ownership_complete
+        admission.close_admission()
+        await admission.wait_for_workers_idle()
+        for executor in admission.executors:
+            await executor.shutdown()
+    asyncio.run(scenario())
+
+
+def test_managed_claim_does_not_escape_failed_outcome_observer():
+    async def scenario():
+        admission = _managed_admission()
+        def fail(_completion):
+            raise RuntimeError('delivery failure')
+        def claim(report):
+            _clean_uow_report(report)
+            return _Claim('committed')
+        adapter = OutboxExecutorAdapter(resource_admission=admission, on_outcome=fail)
+        with pytest.raises(RuntimeError, match='delivery failure'):
+            await adapter.wrap_claim(claim)()
+        assert not admission.snapshot().outcome_delivery_complete
+        admission.close_admission()
+        await admission.wait_for_workers_idle()
+        for executor in admission.executors:
+            await executor.shutdown()
+    asyncio.run(scenario())

@@ -21,7 +21,7 @@ import inspect
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Generic, TypeVar
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from gpu_marketplace.manager.bounded_executor import (
     BoundedExecutor,
@@ -240,6 +240,12 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
         """
 
         async def claim_one_committed() -> ClaimT | None:
+            if self._resource_admission is not None:
+                identity = ("outbox_claim", str(uuid4()))
+                handle, delivered = self._submit_managed_db(
+                    operation, owner_identity=identity
+                )
+                return await self._wait_managed_db(handle, delivered)
             handle = self._submit(operation)
             return await handle.wait()
 
