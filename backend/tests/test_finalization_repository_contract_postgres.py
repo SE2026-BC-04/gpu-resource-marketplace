@@ -37,9 +37,11 @@ from gpu_marketplace.repositories.finalization_contract import (
     CommitOutcomeUnknown,
     FinalizationDecision,
     FinalizeExpectation,
+    FenceIntent,
     FinalizeRolledBack,
     RejectionProvenanceBlocked,
     SettlementInvariantBroken,
+    SettlementKind,
 )
 from gpu_marketplace.repositories.unit_of_work import Abandoned, Cleanup, DependencyUnavailable
 from gpu_marketplace.result_verification.verifier_v1 import RejectionCodeV1
@@ -54,9 +56,11 @@ from test_finalization_repository_support import (
     inbox_row,
     manager_engine,  # noqa: F401 - pytest fixture
     manager_uow,
+    open_for,
     payload_for,
     signed_envelope,
     seed_running_job,
+    settle,
     settle_rejected,
     snapshot,
     verify,
@@ -76,8 +80,8 @@ class World:
         self.owner = owner
         self.manager = manager
 
-    def port(self, **uow: Any) -> Any:
-        return build_port(manager_uow(self.manager, **uow))
+    def port(self, *, owner_instance: uuid.UUID | None = None, **uow: Any) -> Any:
+        return build_port(manager_uow(self.manager, **uow), owner_instance=owner_instance)
 
     def seed(self, *, candidate: dict[str, Any] | None = None, **job: Any) -> tuple[RunningJob, Candidate]:
         with self.owner.begin() as connection:
@@ -106,7 +110,7 @@ def name(outcome: object) -> str:
 
 
 def finalize(world: World, job: RunningJob, receipt: Any) -> Any:
-    return world.port().finalize_one(uuid.UUID(job.job_id), receipt)
+    return settle(world.port(), uuid.UUID(job.job_id), receipt)
 
 
 def reject(world: World, job: RunningJob, receipt: Any) -> Any:
@@ -197,7 +201,7 @@ def test_finalization_contract_decision_is_the_canonical_policy_type() -> None:
 
 def test_finalizer_requires_the_exact_canonical_decision_class(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(finalization_module, "classify_verified_values", lambda *_: SimpleNamespace())
-    port = FinalizationRepository(object(), max_bytes=1, max_depth=1)
+    port = FinalizationRepository(object(), max_bytes=1, max_depth=1, owner_instance=uuid.uuid4(), acknowledgement_capacity=1)
 
     with pytest.raises(TypeError, match="canonical classifier must return a FinalizationDecision"):
         port._decide("SUCCESS", None)
@@ -210,13 +214,16 @@ def test_finalize_one_forwards_the_operation_cleanup_sink() -> None:
     verified = verify(raw, inbox_id, payload)
     job_id = uuid.UUID(payload["job_id"])
     report = object()
+    intent = FenceIntent(
+        job_id, uuid.uuid4(), uuid.uuid4(), SettlementKind.FINALIZE, verified.inbox_id, verified.result_id, None, 1
+    )
     unit = Mock()
-    unit.write.return_value = SimpleNamespace(cleanup=Cleanup.CLEAN)
-    port = FinalizationRepository(unit, max_bytes=1, max_depth=1)
+    unit.write.return_value = Abandoned(marker := object())
+    port = FinalizationRepository(unit, max_bytes=1, max_depth=1, owner_instance=uuid.uuid4(), acknowledgement_capacity=1)
 
-    result = port.finalize_one(job_id, verified, report=report)
+    result = port.finalize_one(job_id, verified, intent, report=report)
 
-    assert result.job_id == job_id
+    assert result is marker
     assert unit.write.call_args.kwargs["report"] is report
 
 
@@ -226,7 +233,7 @@ def test_terminal_housekeeping_forwards_the_operation_cleanup_sink() -> None:
     no_work = object()
     unit = Mock()
     unit.write.return_value = Abandoned(no_work)
-    port = FinalizationRepository(unit, max_bytes=1, max_depth=1)
+    port = FinalizationRepository(unit, max_bytes=1, max_depth=1, owner_instance=uuid.uuid4(), acknowledgement_capacity=1)
 
     result = port.settle_terminal_pending(job_id, limit=1, report=report)
 
@@ -237,10 +244,10 @@ def test_terminal_housekeeping_forwards_the_operation_cleanup_sink() -> None:
 def test_native_finalization_forwards_checkout_cleanup_report(world: World) -> None:
     job, candidate = world.seed()
     reports = []
+    port, receipt = world.port(), candidate.receipt()
+    intent = open_for(port, uuid.UUID(job.job_id), receipt)
 
-    result = world.port().finalize_one(
-        uuid.UUID(job.job_id), candidate.receipt(), report=reports.append
-    )
+    result = port.finalize_one(uuid.UUID(job.job_id), receipt, intent, report=reports.append)
 
     assert name(result) == "Finalized"
     assert len(reports) == 1
@@ -397,8 +404,10 @@ def test_two_concurrent_finalizers_commit_one_effect(world: World) -> None:
     second = world.add(job, before_deadline=timedelta(seconds=20))
     results = _race(world, job.listing_id, [(job, first), (job, second)])
 
-    assert sorted(results).count("Finalized") == 1
-    assert set(results) <= {"Finalized", "AlreadyTerminalNoop", "PrecedingPending"}
+    assert set(results) <= {"Finalized", "AlreadyTerminalNoop", "PrecedingPending", "FenceHeld"}
+    # The fence refuses a caller that meets another's open intent; that caller comes back later.
+    results.append(name(finalize(world, job, first.receipt())))
+    assert results.count("Finalized") == 1
     state = world.state(job)
     assert len(state["signed"]) == len(state["contribution"]) == 1
     assert state["listing"][0]["allocated_gpu_count"] == 0
@@ -428,7 +437,7 @@ def _race(world: World, listing_id: str, calls: list[tuple[RunningJob, Candidate
 
     def call(index: int) -> None:
         try:
-            results[index] = name(port.finalize_one(*receipts[index]))
+            results[index] = name(settle(port, *receipts[index]))
         except Exception as error:  # reported through the result list
             results[index] = f"raised {name(error)}"
 
@@ -614,12 +623,16 @@ def test_gate_a_a_modified_signed_value_has_zero_business_effect(
     monkeypatch.setattr(finalization_module, "classify_verified_values", recording)
     port = world.port()
 
-    result = port.finalize_one(uuid.UUID(job.job_id), dataclasses.replace(candidate.receipt(), **changes))
+    result = settle(port, uuid.UUID(job.job_id), dataclasses.replace(candidate.receipt(), **changes))
 
     assert_mismatch(result)
     assert asked == []
     assert world.state(job) == untouched
-    assert name(port.finalize_one(uuid.UUID(job.job_id), candidate.receipt())) == "Finalized"
+    # A contradiction after the intent holds the slot: the honest receipt does not clear it.
+    assert name(settle(port, uuid.UUID(job.job_id), candidate.receipt())) == "FenceHeld"
+    assert world.state(job) == untouched
+    other, honest = world.seed(candidate={"outcome": signed[0], "failure_reason": signed[1]})
+    assert name(settle(port, uuid.UUID(other.job_id), honest.receipt())) == "Finalized"
     assert asked == [signed]
 
 
@@ -657,19 +670,29 @@ def test_only_the_verifier_receipt_type_is_accepted(world: World, kind: str) -> 
     """GA-5 boundary: a lookalike or a rejection carrier is refused."""
     job, candidate = world.seed(candidate={"valid_signature": kind == "lookalike"})
     receipt = candidate.receipt()
+    port = world.port()
+    opened = port.open_intent(
+        uuid.UUID(job.job_id),
+        SettlementKind.FINALIZE,
+        uuid.uuid4(),
+        inbox_id=uuid.UUID(candidate.inbox_id),
+        result_id=uuid.UUID(candidate.payload["result_id"]),
+    )
     if kind == "lookalike":
         receipt = SimpleNamespace(**{f.name: getattr(receipt, f.name) for f in dataclasses.fields(receipt)})
     untouched = world.state(job)
 
     with pytest.raises(TypeError):
-        finalize(world, job, receipt)
+        port.finalize_one(uuid.UUID(job.job_id), receipt, opened.intent)
 
     assert world.state(job) == untouched
 
 
-@pytest.mark.parametrize("missing", ["max_bytes", "max_depth"])
+@pytest.mark.parametrize("missing", ["max_bytes", "max_depth", "owner_instance", "acknowledgement_capacity"])
 def test_parser_limits_have_no_default(missing: str) -> None:
-    arguments: dict[str, Any] = {"max_bytes": 1, "max_depth": 1}
+    arguments: dict[str, Any] = {
+        "max_bytes": 1, "max_depth": 1, "owner_instance": uuid.uuid4(), "acknowledgement_capacity": 1,
+    }
     del arguments[missing]
 
     with pytest.raises(TypeError):
@@ -715,9 +738,10 @@ def test_a_failure_at_any_write_leaves_nothing_behind(world: World, table: str) 
     untouched = world.state(job)
     port = world.port()
     receipt = candidate.receipt()
+    intent = open_for(port, uuid.UUID(job.job_id), receipt)
 
     with pytest.raises(DependencyUnavailable) as caught:
-        port.finalize_one(uuid.UUID(job.job_id), receipt)
+        port.finalize_one(uuid.UUID(job.job_id), receipt, intent)
 
     assert caught.value.sqlstate == "P0001"
     assert world.state(job) == untouched
@@ -751,11 +775,13 @@ class _LostCommitAck(Session):
 def test_a_lost_commit_acknowledgement_raises_and_is_not_resent(world: World) -> None:
     """D-20: ``CommitOutcomeUnknown`` is raised after the Session closed; reconciliation is TV2-P2B-15."""
     job, candidate = world.seed()
-    port = world.port(session_class=_LostCommitAck)
+    instance = uuid.uuid4()
+    port = world.port(session_class=_LostCommitAck, owner_instance=instance)
     receipt = candidate.receipt()
+    intent = open_for(world.port(owner_instance=instance), uuid.UUID(job.job_id), receipt)
 
     with pytest.raises(CommitOutcomeUnknown) as caught:
-        port.finalize_one(uuid.UUID(job.job_id), receipt)
+        port.finalize_one(uuid.UUID(job.job_id), receipt, intent)
 
     assert type(caught.value.expected) is FinalizeExpectation
     assert caught.value.__suppress_context__

@@ -205,7 +205,14 @@ def test_preflight_refuses_another_revision_record_or_a_second_head(
 
 def test_preflight_accepts_the_approved_graph(at_r2: Engine, script: ScriptDirectory) -> None:
     module = script.get_revision(REVISION).module
-    assert module.APPROVED_HEADS == (REVISION, "0009_outbox_repair_fence")
+    assert module.APPROVED_HEADS == (
+        REVISION,
+        "0009_outbox_repair_fence",
+        "0010_settlement_fence",
+        "0011_worker_key_raw_unique",
+        "0012_key_provisioning_grants",
+        "0013_worker_security_hold",
+    )
     with at_r2.connect() as connection:
         module.run_preflight(connection, [REVISION], script.get_revision(R2_REVISION).module)
 

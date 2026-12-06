@@ -187,6 +187,10 @@ def test_a_role_granted_delete_is_still_bound_by_the_trigger(conn: Connection) -
     # Phase 3 will grant DELETE to the Manager for cleanup; the trigger must hold for such a role too.
     role = new_role(conn, update=False)
     conn.execute(text(f'GRANT DELETE ON jobs TO "{role}"'))
+    # Since 0009 the guard reads the settlement slot with the caller's privileges: without this it fails closed.
+    conn.execute(text(f'GRANT SELECT ON execution_attempts TO "{role}"'))
+    # Since 0013 it also reads the Worker fence.
+    conn.execute(text(f'GRANT SELECT (id, security_hold) ON workers TO "{role}"'))
     young = make_job(conn, "CANCELLED", timedelta(days=1))
     old = make_job(conn, "CANCELLED", CUTOFF + MARGIN)
     conn.execute(text(f'SET LOCAL ROLE "{role}"'))
@@ -212,9 +216,10 @@ def trigger_and_function_counts(engine: Engine) -> tuple[int, int]:
 
 
 def test_downgrade_removes_the_trigger_and_function_and_upgrade_restores_them(
-    baseline_database: Engine, alembic_config: Config
+    baseline_database: Engine, alembic_config: Config, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert trigger_and_function_counts(baseline_database) == (1, 1)
+    monkeypatch.setenv("GPM_SETTLEMENT_NEVER_ENABLED", "1")  # disposable history; 0009 refuses it unattested
     command.downgrade(alembic_config, BEFORE_D3)
     try:
         assert trigger_and_function_counts(baseline_database) == (0, 0)
