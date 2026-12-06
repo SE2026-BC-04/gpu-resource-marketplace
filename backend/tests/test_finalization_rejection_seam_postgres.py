@@ -52,6 +52,7 @@ from test_finalization_repository_support import (
     signed_envelope,
     snapshot,
 )
+from test_worker_security_hold_postgres import SET_HOLD
 
 from gpu_marketplace.common.uow_cleanup import CleanupDisposition, UowCleanupReport
 from gpu_marketplace.repositories.finalization import FinalizationRepository
@@ -270,6 +271,7 @@ def assert_not_reproduced(world: World, case: Case, result: Any, reason: str, un
 
 _WORKER_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended(:name, 0))"  # D-18, existing protocol
 _WORKER_LOCK_SHARED = "SELECT pg_advisory_xact_lock_shared(hashtextextended(:name, 0))"
+_WORKER_TRY_SHARED = "SELECT pg_try_advisory_xact_lock_shared(hashtextextended(:name, 0))"
 # Proposed key-identity namespace: the two-integer lock space, disjoint from the D-18 single-bigint space.
 _KEY_ID = "hashtext('gpm:worker-key-id'), hashtext(:key)"
 _KEY_LOCK = f"SELECT pg_advisory_xact_lock({_KEY_ID})"
@@ -424,6 +426,7 @@ def test_premise_the_real_verifier_answers_each_code_and_nothing_is_written_toda
 
 
 def test_premise_the_manager_login_can_take_the_key_identity_lock_without_a_new_grant(world: World) -> None:
+    """Isolated key-lock premise (raw statements). The full rejection takes the Worker lock first (section 5.2)."""
     key = key_parameter(str(uuid.uuid4()))
     with world.manager.connect() as first, world.manager.connect() as second, world.owner.connect() as writer:
         assert first.execute(text(_KEY_TRY_SHARED), key).scalar_one() is True
@@ -465,6 +468,7 @@ def test_premise_reading_no_row_does_not_stop_a_registration(world: World) -> No
 
 
 def test_premise_a_try_lock_fails_during_a_registration_and_a_later_read_sees_it(world: World) -> None:
+    """Isolated key-lock premise: the key try-lock alone, with no Worker lock taken first."""
     with world.owner.begin() as connection:
         job = seed_running_job(connection)
     key_id = str(uuid.uuid4())
@@ -549,14 +553,16 @@ _LOCK_LISTING_ROW = text("SELECT id FROM gpu_listings WHERE id = :l FOR UPDATE")
 
 
 def test_premise_the_proposed_order_lets_allocation_rotation_and_rejection_finish(world: World) -> None:
-    """Allocation holds Worker (shared) and the Listing; rotation queues on the Worker; the rejection, holding the
-    key lock, queues on the Listing. Rotation never holds a key lock while it waits, so all three finish."""
+    """Allocation holds Worker (shared) and the Listing. The rejection takes the Worker lock (shared) first, then the
+    key try-lock, and queues on the Listing; rotation then queues on the Worker (exclusive). Rotation never holds a
+    key lock while it waits and the rejection never asks for the Worker lock after a key lock, so all three finish."""
     with world.owner.begin() as connection:
         job = seed_running_job(connection)
     key_id = str(uuid.uuid4())
 
     def reject_like() -> str:
         with world.manager.begin() as connection:
+            connection.execute(text(_WORKER_LOCK_SHARED), worker_parameter(job.worker_id))
             assert connection.execute(text(_KEY_TRY_SHARED), key_parameter(key_id)).scalar_one()
             connection.execute(_LOCK_LISTING_ROW, {"l": job.listing_id})
         return "done"
@@ -608,6 +614,39 @@ def test_premise_taking_the_worker_lock_after_the_key_lock_deadlocks(world: Worl
         errors.append(error.orig.sqlstate)
 
     assert errors == ["40P01"]  # PostgreSQL aborts exactly one of the two
+
+
+def test_premise_a_registration_of_the_same_worker_stops_the_rejecter_at_the_worker_lock(world: World) -> None:
+    """With the Worker lock first, the key try-lock is reached only by a rejecter that holds the Worker lock shared,
+    so a registration of the job's own Worker (Worker exclusive, then key exclusive) is met at the Worker lock."""
+    with world.owner.begin() as connection:
+        job = seed_running_job(connection)
+    with world.manager.connect() as manager:
+        with registrar(world.owner, key_id=str(uuid.uuid4()), worker_id=job.worker_id):
+            assert manager.execute(text(_WORKER_TRY_SHARED), worker_parameter(job.worker_id)).scalar_one() is False
+        assert manager.execute(text(_WORKER_TRY_SHARED), worker_parameter(job.worker_id)).scalar_one() is True
+
+
+def test_premise_a_registration_under_another_worker_is_met_at_the_key_try_lock(world: World) -> None:
+    """The claimed key id may be registered under any Worker: that registration holds only its own Worker lock, so the
+    rejecter passes the Worker lock and the key try-lock reports the registration (KEY_BUSY)."""
+    with world.owner.begin() as connection:
+        job, other = seed_running_job(connection), seed_running_job(connection)
+    key_id = str(uuid.uuid4())
+    with world.manager.connect() as manager:
+        with registrar(world.owner, key_id=key_id, worker_id=other.worker_id):
+            assert manager.execute(text(_WORKER_TRY_SHARED), worker_parameter(job.worker_id)).scalar_one() is True
+            assert manager.execute(text(_KEY_TRY_SHARED), key_parameter(key_id)).scalar_one() is False
+
+
+def test_premise_the_job_worker_is_immutable_so_the_locator_is_only_a_hint(world: World) -> None:
+    """The unlocked locator can differ from the locked Job only if the Job guard is bypassed (a test does it below)."""
+    with world.owner.begin() as connection:
+        job, other = seed_running_job(connection), seed_running_job(connection)
+    with world.owner.connect() as connection, connection.begin() as transaction:
+        with pytest.raises(DBAPIError):
+            connection.execute(text("UPDATE jobs SET worker_id = :w WHERE id = :j"), {"w": other.worker_id, "j": job.job_id})
+        transaction.rollback()
 
 
 # --- the four codes -------------------------------------------------------------------
@@ -729,21 +768,51 @@ def test_a_key_registered_to_another_worker_in_the_window_needs_a_fresh_verdict(
     "ending",
     [pytest.param("commit", marks=BLOCKED_GA6), pytest.param("rollback", marks=BLOCKED_GA6_ENFORCEMENT)],
 )
-def test_a_registration_in_flight_makes_the_rejection_give_up(world: World, ending: str) -> None:
-    """The rejecter never waits for the key lock: busy means no write now and a fresh assessment later."""
+def test_a_registration_under_another_worker_in_flight_makes_the_rejection_give_up(world: World, ending: str) -> None:
+    """The rejecter passes the Worker lock and never waits for the key lock: busy means no write now and a fresh
+    assessment later. A registration of the job's own Worker is met earlier, at the Worker lock (next test)."""
     case = rejectable(world, RejectionCodeV1.UNKNOWN_KEY)
+    with world.owner.begin() as connection:
+        other = seed_running_job(connection)
     untouched = world.state(case.job)
 
-    with registrar(world.owner, key_id=signed_key_id(case), worker_id=case.job.worker_id) as transaction:
+    with registrar(world.owner, key_id=signed_key_id(case), worker_id=other.worker_id) as transaction:
         result = reject(world, case.job, case.carrier)
         assert_not_reproduced(world, case, result, "KEY_BUSY", untouched)
         getattr(transaction, ending)()
 
     retried = reject(world, case.job, case.carrier)
     if ending == "commit":
-        assert_not_reproduced(world, case, retried, "FRESH_VERIFIED", untouched)
+        assert_not_reproduced(world, case, retried, "CODE_DIFFERS", untouched)  # the key now belongs to another Worker
     else:
         assert name(retried) == "Rejected"
+        assert_rejected(world, case, untouched, RejectionCodeV1.UNKNOWN_KEY)
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [pytest.param("commit", marks=BLOCKED_GA6), pytest.param("rollback", marks=BLOCKED_GA6_ENFORCEMENT)],
+)
+def test_a_registration_of_the_same_worker_in_flight_holds_the_rejection_at_the_worker_lock(
+    world: World, ending: str
+) -> None:
+    """Worker-first: the rejection waits for the Worker lock (it is the one blocking wait), then continues from its
+    own fresh facts. A committed registration of the claimed key shows up as a changed key fact; a rolled-back one
+    leaves the verdict to be written."""
+    case = rejectable(world, RejectionCodeV1.UNKNOWN_KEY)
+    untouched = world.state(case.job)
+
+    with registrar(world.owner, key_id=signed_key_id(case), worker_id=case.job.worker_id) as transaction:
+        rejection = Call(lambda: reject(world, case.job, case.carrier))
+        waited = advisory_waiter_appeared(world.owner, rejection)
+        getattr(transaction, ending)()
+
+    result = rejection.outcome()
+    assert waited
+    if ending == "commit":
+        assert_not_reproduced(world, case, result, "KEY_FACTS_CHANGED", untouched)
+    else:
+        assert name(result) == "Rejected"
         assert_rejected(world, case, untouched, RejectionCodeV1.UNKNOWN_KEY)
 
 
@@ -810,16 +879,155 @@ def test_a_rotation_in_the_window_does_not_change_a_verdict_on_the_old_key(world
 
 
 @BLOCKED_GA6
-def test_a_rotation_holding_the_worker_lock_does_not_block_a_rejection(world: World) -> None:
+def test_a_rotation_holding_the_worker_lock_makes_the_rejection_wait_and_then_it_proceeds(world: World) -> None:
+    """Worker-first (R140-02): the rejection takes the Worker lock shared, so it waits for the exclusive holder. The
+    earlier version of this test expected the opposite; the accepted incident-fence contract forbids it."""
     case = rejectable(world, RejectionCodeV1.INVALID_SIGNATURE)
     untouched = world.state(case.job)
 
-    with world.owner.connect() as rotation, rotation.begin():
+    with world.owner.connect() as rotation, rotation.begin() as holding:
         take_worker_lock(rotation, case.job.worker_id)
-        result = reject(world, case.job, case.carrier, lock_timeout_ms=500)
+        rejection = Call(lambda: reject(world, case.job, case.carrier))
+        waited = advisory_waiter_appeared(world.owner, rejection)
+        holding.rollback()
 
+    result = rejection.outcome()
+    assert waited
     assert name(result) == "Rejected"
     assert_rejected(world, case, untouched, RejectionCodeV1.INVALID_SIGNATURE)
+
+
+# --- incident fence: the Worker-first rejection (accepted #171 contract, R140-02) ------
+# A held Worker yields the typed outcome ``SecurityHeld``: no durable rejection, no business effect, no SYSTEM_FAULT,
+# the row stays PENDING. Order: unlocked locator, Worker SHARED, key try-lock SHARED, domain locks, then the
+# authoritative fence read and the locator recheck. All of these are strict expected failures until implemented.
+
+
+def set_hold(connection: Connection, worker_id: str) -> None:
+    """The setter: exclusive Worker lock, then the one set-only statement (the 0013 contract)."""
+    take_worker_lock(connection, worker_id)
+    assert connection.execute(text(SET_HOLD), {"w": worker_id, "expected": 0}).one_or_none()
+
+
+def fence_of(world: World, worker_id: str) -> tuple[bool, int]:
+    with world.owner.connect() as connection:
+        row = connection.execute(
+            text("SELECT security_hold, security_hold_version FROM workers WHERE id = :w"), {"w": worker_id}
+        ).one()
+    return bool(row.security_hold), int(row.security_hold_version)
+
+
+@pytest.mark.parametrize("code", [blocked_for(code) for code in CODES])
+def test_a_held_worker_yields_security_held_and_writes_nothing(world: World, code: RejectionCodeV1) -> None:
+    case = rejectable(world, code)
+    with world.owner.begin() as connection:
+        set_hold(connection, case.job.worker_id)
+    untouched = world.state(case.job)
+
+    result = reject(world, case.job, case.carrier)
+
+    assert name(result) == "SecurityHeld"
+    assert world.state(case.job) == untouched
+    assert inbox_row(world.state(case.job), case.candidate.inbox_id)["state"] == "PENDING"
+
+
+@BLOCKED_GA6
+def test_order_hold_first_a_rejection_queued_behind_the_setter_finds_the_committed_hold(world: World) -> None:
+    case = rejectable(world, RejectionCodeV1.INVALID_SIGNATURE)
+    untouched = world.state(case.job)
+    setter = world.owner.connect()
+    setting = setter.begin()
+    try:
+        set_hold(setter, case.job.worker_id)
+        rejection = Call(lambda: reject(world, case.job, case.carrier))
+        waited = advisory_waiter_appeared(world.owner, rejection)
+        setting.commit()
+    finally:
+        if setting.is_active:
+            setting.rollback()
+        setter.close()
+
+    result = rejection.outcome()
+    assert waited  # the rejection stood at the Worker lock; it did not decide from an older snapshot
+    assert name(result) == "SecurityHeld"
+    assert world.state(case.job) == untouched
+    assert fence_of(world, case.job.worker_id) == (True, 1)
+
+
+@BLOCKED_GA6
+def test_order_rejection_first_the_setter_waits_and_the_committed_rejection_stays(world: World) -> None:
+    case = rejectable(world, RejectionCodeV1.INVALID_SIGNATURE)
+    untouched = world.state(case.job)
+    committing, release = threading.Event(), threading.Event()
+
+    class PausedCommit(Session):
+        def commit(self) -> None:
+            committing.set()
+            assert release.wait(20)
+            super().commit()
+
+    rejection = Call(lambda: reject(world, case.job, case.carrier, session_class=PausedCommit))
+    try:
+        while not committing.wait(0.05):
+            if not rejection.is_alive():
+                rejection.outcome()
+                pytest.fail("the rejection ended without committing")
+
+        def setting() -> None:
+            with world.owner.begin() as connection:
+                set_hold(connection, case.job.worker_id)
+
+        setter = Call(setting)
+        waited = advisory_waiter_appeared(world.owner, setter)
+    finally:
+        release.set()
+
+    assert name(rejection.outcome()) == "Rejected"
+    setter.outcome()
+    assert waited  # the exclusive request queued behind the rejection's shared Worker lock
+    assert_rejected(world, case, untouched, RejectionCodeV1.INVALID_SIGNATURE)  # the hold does not undo it
+    assert fence_of(world, case.job.worker_id) == (True, 1)
+
+
+@BLOCKED_GA6
+def test_an_unreadable_fence_fails_closed_and_leaves_the_row_pending(world: World) -> None:
+    case = rejectable(world, RejectionCodeV1.INVALID_SIGNATURE)
+    untouched = world.state(case.job)
+    revoke = "REVOKE SELECT (security_hold) ON workers FROM gpm_manager_rw"
+    reads = world.reads(after_read=lambda: world.run(revoke))  # the schema is dropped on teardown
+
+    with pytest.raises(DependencyUnavailable) as caught:
+        reject(world, case.job, case.carrier, reads)
+
+    assert caught.value.sqlstate == "42501"
+    assert world.state(case.job) == untouched
+
+
+@BLOCKED_GA6
+def test_a_locator_that_differs_under_the_locks_aborts_with_no_write(world: World) -> None:
+    """The Job guard keeps ``worker_id`` immutable (premise above), so this simulates a bypass: the unlocked locator
+    names the first Worker, the locked Job another. The Worker lock taken would be the wrong one, so nothing is
+    written."""
+    case = rejectable(world, RejectionCodeV1.INVALID_SIGNATURE)
+    with world.owner.begin() as connection:
+        other = seed_running_job(connection)
+
+    def move_job() -> None:
+        with world.owner.begin() as connection:
+            connection.execute(text("ALTER TABLE jobs DISABLE TRIGGER trg_jobs_guard_update"))
+            try:
+                connection.execute(
+                    text("UPDATE jobs SET worker_id = :w WHERE id = :j"), {"w": other.worker_id, "j": case.job.job_id}
+                )
+            finally:
+                connection.execute(text("ALTER TABLE jobs ENABLE TRIGGER trg_jobs_guard_update"))
+
+    untouched_inbox = inbox_row(world.state(case.job), case.candidate.inbox_id)
+
+    with pytest.raises(SettlementInvariantBroken):
+        reject(world, case.job, case.carrier, world.reads(after_read=move_job))
+
+    assert inbox_row(world.state(case.job), case.candidate.inbox_id) == untouched_inbox
 
 
 # --- stale evidence -------------------------------------------------------------------
