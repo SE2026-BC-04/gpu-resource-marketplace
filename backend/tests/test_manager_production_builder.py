@@ -344,3 +344,20 @@ def test_signer_transport_rejects_missing_real_http_port():
         SignerReadinessVerifier(keys=object(), transport=None, proof_ttl_seconds=1,
             nonce_lifetime_seconds=1, http_timeout_seconds=1, max_response_bytes=1,
             retry_spacing_seconds=1)
+
+
+def test_signer_http_transport_sends_bearer_without_redirect_and_bounds_body():
+    import httpx
+    from gpu_marketplace.manager.config import ManagerPhase2Config
+    from gpu_marketplace.manager.signer_http import SignerProofHttpTransport
+    requests = []
+    def reply(request):
+        requests.append(request)
+        return httpx.Response(200, content=b'abcdef')
+    config = ManagerPhase2Config(dispatch_token='A' * 43, database_url='postgresql+psycopg://gpm_manager_app:password@localhost/test')
+    transport = SignerProofHttpTransport(base_url='http://simulator:8080', config=config,
+        transport=httpx.MockTransport(reply), isolated_test_only=True)
+    result = transport.post_signer_proof(body=b'{}', timeout_seconds=1, max_response_bytes=3)
+    assert result.status == 200 and result.body == b'abcd'
+    assert len(requests) == 1 and requests[0].url.path == '/internal/v1/signer-proof'
+    assert requests[0].headers['authorization'] == 'Bearer ' + 'A' * 43
