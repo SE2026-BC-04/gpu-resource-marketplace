@@ -781,3 +781,27 @@ def test_real_signer_http_transport_cancellation_retains_worker_without_db_slot(
             release.set()
             await _close(owner)
     asyncio.run(scenario())
+
+
+def test_real_signer_http_never_runs_after_unresolved_key_cleanup():
+    import httpx
+    from gpu_marketplace.manager.config import ManagerPhase2Config
+    from gpu_marketplace.manager.signer_http import SignerProofHttpTransport
+    async def scenario():
+        owner = _owner()
+        world = World()
+        _publish(world, disposition=CleanupDisposition.UNRESOLVED)
+        calls = []
+        config = ManagerPhase2Config(dispatch_token='A' * 43, database_url='postgresql+psycopg://gpm_manager_app:password@localhost/test')
+        world.signer = SignerProofHttpTransport(base_url='http://simulator:8080', config=config,
+            transport=httpx.MockTransport(lambda request: calls.append(request) or httpx.Response(200)), isolated_test_only=True)
+        adapter = ManagerSignerReadinessResourceAdapter(owner, world.verifier(), lambda _: None)
+        with pytest.raises(ManagerResourceOwnershipError):
+            await adapter.for_worker(world.worker_id)
+        assert calls == []
+        assert not owner.snapshot().db_ownership_complete
+        owner.close_admission()
+        await owner.wait_for_workers_idle()
+        for executor in owner.executors:
+            await executor.shutdown()
+    asyncio.run(scenario())
