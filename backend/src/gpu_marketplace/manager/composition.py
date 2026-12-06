@@ -1976,3 +1976,47 @@ def build_production_manager(
         candidate_observation_seconds=candidate_observation_seconds,
         deadline_observation_seconds=deadline_observation_seconds,
     )
+
+
+def build_engine_bound_manager(
+    *, runtime_engine, probe_engine, admission, migration_script, probe_budgets,
+    outcome_owner_drain, on_outcome, candidate_observation_seconds,
+    deadline_observation_seconds, lock_timeout_ms, statement_timeout_ms,
+    signer_inputs, scheduler_inputs, outbox_inputs, finalization_inputs,
+):
+    """Bind every landed DB port to one runtime Engine and matching probe target."""
+    from sqlalchemy.engine import Engine
+    from sqlalchemy.orm import sessionmaker
+
+    if not isinstance(runtime_engine, Engine) or not isinstance(probe_engine, Engine):
+        raise TypeError("runtime and readiness require PostgreSQL engines")
+    if runtime_engine.dialect.name != 'postgresql' or probe_engine.url != runtime_engine.url:
+        raise ValueError("runtime and readiness must use the same database URL")
+    signer = dict(signer_inputs)
+    scheduler = dict(scheduler_inputs)
+    outbox = dict(outbox_inputs)
+    finalization = dict(finalization_inputs)
+    for values, forbidden in (
+        (signer, {'sessions', 'lock_timeout_ms', 'statement_timeout_ms'}),
+        (scheduler, {'unit_of_work'}),
+        (outbox, {'unit_of_work'}),
+        (finalization, {'sessions', 'lock_timeout_ms', 'statement_timeout_ms'}),
+    ):
+        if forbidden.intersection(values):
+            raise ValueError("database ownership inputs are bound by the composition")
+    sessions = sessionmaker(bind=runtime_engine)
+    unit = PostgresUnitOfWork(
+        sessions, identity=MANAGER_IDENTITY, lock_timeout_ms=lock_timeout_ms,
+        statement_timeout_ms=statement_timeout_ms,
+    )
+    signer.update(sessions=sessions, lock_timeout_ms=lock_timeout_ms, statement_timeout_ms=statement_timeout_ms)
+    finalization.update(sessions=sessions, lock_timeout_ms=lock_timeout_ms, statement_timeout_ms=statement_timeout_ms)
+    scheduler['unit_of_work'] = unit
+    outbox['unit_of_work'] = unit
+    return build_production_manager(
+        admission=admission, probe_engine=probe_engine, migration_script=migration_script,
+        probe_budgets=probe_budgets, outcome_owner_drain=outcome_owner_drain,
+        on_outcome=on_outcome, candidate_observation_seconds=candidate_observation_seconds,
+        deadline_observation_seconds=deadline_observation_seconds, signer_inputs=signer,
+        scheduler_inputs=scheduler, outbox_inputs=outbox, finalization_inputs=finalization,
+    )
