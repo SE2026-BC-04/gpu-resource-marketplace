@@ -81,6 +81,7 @@ class WorkerPublicKey(Base):
     __tablename__ = "worker_public_keys"
     __table_args__ = (
         UniqueConstraint("worker_id", "key_id", name="uq_worker_public_keys_worker_id_key_id"),
+        UniqueConstraint("public_key_raw", name="uq_worker_public_keys_raw"),
         CheckConstraint("octet_length(public_key_raw) = 32", name="ck_worker_public_keys_raw_len"),
         CheckConstraint(
             "retired_at IS NULL OR retired_at >= registered_at",

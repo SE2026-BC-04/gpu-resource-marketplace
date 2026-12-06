@@ -33,16 +33,17 @@ Decided by `DEC-P2B-MIG05-01` Q2 and left to TV1: run it once before any Phase 2
 
 | Area | Rule | Codes |
 |---|---|---|
-| Repository graph | exactly one head, `0010_settlement_fence` | `MIGRATION_GRAPH` |
+| Repository graph | exactly one head, `0011_worker_key_raw_unique` | `MIGRATION_GRAPH` |
 | Server | PostgreSQL major 16 | `UNSUPPORTED_SERVER` |
 | Identity | `session_user` and `current_user` are `gpm_manager_app` | `IDENTITY` |
-| Applied revision | readable through the column privilege and exactly `['0010_settlement_fence']`; missing, extra, earlier or later rows fail | `REVISION_*` |
+| Applied revision | readable through the column privilege and exactly `['0011_worker_key_raw_unique']`; missing, extra, earlier or later rows fail | `REVISION_*` |
 | Tables, roles | every table of the matrix; four runtime roles as approved | `TABLE_MISSING`, `ROLE_MISSING`, `ROLE_DEFINITION` |
 | Privileges | `run_privilege_check` of `0007` and `table_level_problems` of `0008`, both over the `0007` matrix plus the `METADATA_GRANTS` of the head revision: no entry that names columns may be held on the whole table | `PRIVILEGE_MATRIX`, `PRIVILEGES_NOT_EVALUATED` |
 | Trigger bypass | session `session_replication_role` is `origin`; no stored role or database setting for the runtime roles sets another value; no runtime role may `SET` it | `SESSION_REPLICATION_ROLE`, `REPLICATION_OVERRIDE` |
 | Thirteen guards (`0003`, `0004`, `0005`, `0007`, `0009`, `0010`) | present; enabled (`O`/`A`); expected timing, event and level; no `WHEN`, column list, argument, transition table or parent; the settlement effect and closure guards of `0010` are constraint triggers `DEFERRABLE INITIALLY DEFERRED`, the others neither; expected function | `GUARD_MISSING`, `GUARD_DISABLED`, `GUARD_SHAPE`, `GUARD_FUNCTION` |
 | Guard functions | `plpgsql`, volatile, parallel unsafe, not strict, not leakproof, `SECURITY INVOKER`, configuration exactly `search_path=pg_catalog`, not executable by `PUBLIC`, body fingerprint | `GUARD_FUNCTION_ATTRIBUTES`, `GUARD_FUNCTION_CONFIG`, `GUARD_FUNCTION_PUBLIC`, `GUARD_FUNCTION_BODY` |
 | Other triggers | no other user trigger on a guarded table | `UNEXPECTED_TRIGGER` |
+| Key uniqueness (`0011`) | constraint `uq_worker_public_keys_raw` of type `UNIQUE` on `public.worker_public_keys`: single column `public_key_raw`, immediate, validated, plain unique index | `UNIQUE_KEY_MISSING`, `UNIQUE_KEY_SHAPE` |
 
 **Fingerprint:** SHA-256 of `pg_proc.prosrc` as UTF-8, with no normalization on either side. The pins are constants; a test derives them from the migration source files (text between the dollar quotes, read with universal newlines, which is also how Python passes the literal to the server), so they never come from an installed database. A later reviewed change of a guard body must move the pin in the same change. Only PostgreSQL 16 is accepted.
 
@@ -52,7 +53,7 @@ Decided by `DEC-P2B-MIG05-01` Q2 and left to TV1: run it once before any Phase 2
 
 ## 4. Not covered (a ready report is not a schema certification)
 
-- Constraints, indexes, column types, rewrite rules, event triggers, object ownership.
+- Constraints and indexes other than the named key uniqueness constraint, column types, rewrite rules, event triggers, object ownership.
 - A server that stops answering after the connection is open: the time limits are enforced by the server, there is no client-side read timeout.
 - Settings that the production Engine adds on its own sessions (connect options, session events). The probe observes its own session and the stored role and database settings.
 - Anything that changes after the probe: it is a startup observation, not a periodic check.
