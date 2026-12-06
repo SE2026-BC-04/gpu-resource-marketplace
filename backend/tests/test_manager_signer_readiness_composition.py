@@ -745,3 +745,39 @@ def test_supervisor_drain_waits_for_cancelled_signer_http_worker() -> None:
             await asyncio.to_thread(watchdog.join, 3)
 
     asyncio.run(scenario())
+
+
+def test_real_signer_http_transport_cancellation_retains_worker_without_db_slot():
+    import httpx
+    from gpu_marketplace.manager.config import ManagerPhase2Config
+    from gpu_marketplace.manager.signer_http import SignerProofHttpTransport
+    async def scenario():
+        owner = _owner()
+        world = World()
+        _publish(world)
+        entered, release = threading.Event(), threading.Event()
+        async def response(_request):
+            entered.set()
+            while not release.is_set():
+                await asyncio.sleep(0.005)
+            return httpx.Response(503)
+        config = ManagerPhase2Config(dispatch_token='A' * 43, database_url='postgresql+psycopg://gpm_manager_app:password@localhost/test')
+        world.signer = SignerProofHttpTransport(base_url='http://simulator:8080', config=config,
+            transport=httpx.MockTransport(response), isolated_test_only=True)
+        adapter = ManagerSignerReadinessResourceAdapter(owner, world.verifier(), lambda _: None)
+        task = asyncio.create_task(adapter.for_worker(world.worker_id))
+        try:
+            assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 2), 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            snapshot = owner.snapshot()
+            assert not snapshot.worker_idle
+            assert snapshot.db_ownership_complete
+            assert snapshot.used == ManagerResourceVector(1, 0, 1)
+            release.set()
+            await asyncio.wait_for(owner.wait_for_workers_idle(), 2)
+        finally:
+            release.set()
+            await _close(owner)
+    asyncio.run(scenario())
