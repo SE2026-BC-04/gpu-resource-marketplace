@@ -361,3 +361,46 @@ def test_signer_http_transport_sends_bearer_without_redirect_and_bounds_body():
     assert result.status == 200 and result.body == b'abcd'
     assert len(requests) == 1 and requests[0].url.path == '/internal/v1/signer-proof'
     assert requests[0].headers['authorization'] == 'Bearer ' + 'A' * 43
+
+
+def test_signer_http_transport_total_timeout_and_no_redirect():
+    import asyncio
+    import httpx
+    from gpu_marketplace.manager.config import ManagerPhase2Config
+    from gpu_marketplace.manager.signer_http import SignerProofHttpTransport
+    config = ManagerPhase2Config(dispatch_token='A' * 43, database_url='postgresql+psycopg://gpm_manager_app:password@localhost/test')
+    calls = []
+    async def redirect(request):
+        calls.append(request.url.path)
+        return httpx.Response(307, headers={'location': 'http://other.invalid/secret'})
+    transport = SignerProofHttpTransport(base_url='http://simulator:8080', config=config,
+        transport=httpx.MockTransport(redirect), isolated_test_only=True)
+    assert transport.post_signer_proof(body=b'{}', timeout_seconds=1, max_response_bytes=8).status == 307
+    assert calls == ['/internal/v1/signer-proof']
+    async def slow(request):
+        await asyncio.sleep(1)
+        return httpx.Response(200)
+    transport = SignerProofHttpTransport(base_url='http://simulator:8080', config=config,
+        transport=httpx.MockTransport(slow), isolated_test_only=True)
+    with pytest.raises(TimeoutError):
+        transport.post_signer_proof(body=b'{}', timeout_seconds=0.01, max_response_bytes=8)
+
+
+def test_signer_http_transport_bounds_stream_and_closes_it():
+    import httpx
+    from gpu_marketplace.manager.config import ManagerPhase2Config
+    from gpu_marketplace.manager.signer_http import SignerProofHttpTransport
+    class Stream(httpx.AsyncByteStream):
+        closed = False
+        async def __aiter__(self):
+            yield b'ab'
+            yield b'cdefgh'
+            pytest.fail('must stop reading after the limit')
+        async def aclose(self):
+            self.closed = True
+    stream = Stream()
+    config = ManagerPhase2Config(dispatch_token='A' * 43, database_url='postgresql+psycopg://gpm_manager_app:password@localhost/test')
+    transport = SignerProofHttpTransport(base_url='http://simulator:8080', config=config,
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=stream)), isolated_test_only=True)
+    assert transport.post_signer_proof(body=b'{}', timeout_seconds=1, max_response_bytes=3).body == b'abcd'
+    assert stream.closed
