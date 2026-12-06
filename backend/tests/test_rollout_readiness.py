@@ -57,24 +57,42 @@ def reviewed_function_bodies() -> dict[str, str]:
 
 
 def rendered_fence_bodies() -> dict[str, str]:
-    """Revision 0009 renders its functions from templates and replaces one earlier body: render the reviewed source."""
+    """Revisions 0010 and 0013 render functions and replace one earlier body: render the reviewed source."""
     script = repository_script()
     fence = script.get_revision("0010_settlement_fence").module
     statements = [fence._guard_function(name, declare, body) for name, declare, body in fence.FUNCTIONS]
     statements.append(fence.jobs_delete_function(script, fenced=True).replace("CREATE OR REPLACE", "CREATE", 1))
-    return {name: body for statement in statements for name, _, body in FUNCTION_BODY.findall(statement)}
+    bodies = {name: body for statement in statements for name, _, body in FUNCTION_BODY.findall(statement)}
+    hold = script.get_revision("0013_worker_security_hold").module
+    replaced = hold.jobs_delete_function(script, held=True).replace("CREATE OR REPLACE", "CREATE", 1)
+    bodies.update({name: body for name, _, body in FUNCTION_BODY.findall(replaced)})
+    return bodies
 
 
 def test_the_probe_expects_the_single_head_of_the_repository_graph() -> None:
-    assert PHASE2_ROLLOUT_REVISION == "0010_settlement_fence"
+    assert PHASE2_ROLLOUT_REVISION == "0013_worker_security_hold"
     assert repository_script().get_heads() == [PHASE2_ROLLOUT_REVISION]
+
+
+def test_the_privilege_delta_is_read_from_the_last_revision_that_names_runtime_grants() -> None:
+    script = repository_script()
+    named = [
+        revision.revision
+        for revision in script.walk_revisions()  # head first
+        if hasattr(revision.module, "METADATA_GRANTS")
+    ]
+
+    assert named[0] == readiness.GRANT_DELTA_REVISION == "0013_worker_security_hold"
+    graph = readiness.load_rollout_graph(script)
+    assert graph is not None
+    assert graph.delta == script.get_revision(readiness.GRANT_DELTA_REVISION).module.METADATA_GRANTS
 
 
 def test_every_pinned_fingerprint_matches_the_reviewed_migration_definition() -> None:
     bodies = reviewed_function_bodies()
 
     assert set(readiness.GUARD_FINGERPRINTS) == {guard[2] for guard in readiness.GUARDS}
-    assert len(readiness.GUARDS) == 13
+    assert len(readiness.GUARDS) == 15
     for function, fingerprint in readiness.GUARD_FINGERPRINTS.items():
         assert fingerprint == hashlib.sha256(bodies[function].encode("utf-8")).hexdigest(), function
 

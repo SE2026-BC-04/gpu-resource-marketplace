@@ -54,10 +54,16 @@ MANAGER_LOGIN = "gpm_manager_app"
 DIGEST = "sha256:" + hashlib.sha256(b"p2b14 fixture result").hexdigest()
 OTHER_DIGEST = "sha256:" + hashlib.sha256(b"p2b14 other result").hexdigest()
 
-# Test-only signing key, derived in memory from a fixed label.
-SIGNER = Ed25519PrivateKey.from_private_bytes(hashlib.sha256(b"P2B14 TEST ONLY worker").digest())
-PUBLIC_RAW = SIGNER.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 _PLACEHOLDER_SIGNATURE = "A" * 86
+
+
+def signer_for(key_id: str) -> Ed25519PrivateKey:
+    """Test-only signing key of one ``key_id``, derived in memory: the registry refuses a reused public key."""
+    return Ed25519PrivateKey.from_private_bytes(hashlib.sha256(b"P2B14 TEST ONLY worker " + key_id.encode()).digest())
+
+
+def public_raw(key_id: str) -> bytes:
+    return signer_for(key_id).public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 
 
 def signed_envelope(payload: dict[str, Any], *, valid: bool = True) -> bytes:
@@ -67,7 +73,8 @@ def signed_envelope(payload: dict[str, Any], *, valid: bool = True) -> bytes:
 
     jcs, _ = extract_signed_parts_v1(envelope(_PLACEHOLDER_SIGNATURE), **LIMITS)
     message = SIGNED_RESULT_V1_PREFIX + jcs + (b"" if valid else b"tampered")
-    return envelope(base64.urlsafe_b64encode(SIGNER.sign(message)).rstrip(b"=").decode("ascii"))
+    signature = signer_for(payload["key_id"]).sign(message)
+    return envelope(base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii"))
 
 
 def payload_for(
@@ -107,7 +114,7 @@ def verify(raw: bytes, inbox_id: str, payload: dict[str, Any]) -> Any:
         worker_id=UUID(payload["worker_id"]),
         listing_id=UUID(payload["listing_id"]),
     )
-    key = TrustedWorkerKeyV1(UUID(payload["key_id"]), UUID(payload["worker_id"]), PUBLIC_RAW, None)
+    key = TrustedWorkerKeyV1(UUID(payload["key_id"]), UUID(payload["worker_id"]), public_raw(payload["key_id"]), None)
     return verify_signed_result_v1(raw, binding=binding, key=key, **LIMITS)
 
 
@@ -156,7 +163,7 @@ def seed_running_job(
         key_id = str(uuid.uuid4())
         connection.execute(
             text("INSERT INTO worker_public_keys (key_id, worker_id, public_key_raw) VALUES (:k, :w, :raw)"),
-            {"k": key_id, "w": worker_id, "raw": PUBLIC_RAW},
+            {"k": key_id, "w": worker_id, "raw": public_raw(key_id)},
         )
     else:
         worker_id, listing_id, key_id = same_worker_as.worker_id, same_worker_as.listing_id, same_worker_as.key_id
