@@ -302,6 +302,8 @@ def test_runtime_assembly_rejects_mismatched_readiness_database():
 
 def test_runtime_assembly_binds_all_database_ports_to_one_engine(monkeypatch):
     from sqlalchemy import create_engine
+    from gpu_marketplace.manager.config import ManagerPhase2Config
+    from gpu_marketplace.manager.signer_http import SignerProofHttpTransport
     captured = {}
     monkeypatch.setattr(composition, 'build_production_manager', lambda **kw: captured.update(kw) or captured)
     engine = create_engine('postgresql+psycopg://localhost/test')
@@ -312,8 +314,9 @@ def test_runtime_assembly_binds_all_database_ports_to_one_engine(monkeypatch):
             migration_script=None, probe_budgets=None, outcome_owner_drain=None,
             on_outcome=None, candidate_observation_seconds=1, deadline_observation_seconds=1,
             lock_timeout_ms=1, statement_timeout_ms=1, signer_inputs={},
-            scheduler_inputs={}, outbox_inputs={}, finalization_inputs={},
+            scheduler_inputs={}, outbox_inputs={'base_url': 'http://simulator:8080', 'config': ManagerPhase2Config(dispatch_token='A' * 43, database_url='postgresql+psycopg://gpm_manager_app:password@localhost/test')}, finalization_inputs={},
         )
+        assert type(captured['signer_inputs']['transport']) is SignerProofHttpTransport
         sessions = captured['signer_inputs']['sessions']
         assert sessions is captured['finalization_inputs']['sessions']
         assert sessions.kw['bind'] is engine

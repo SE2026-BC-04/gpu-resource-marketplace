@@ -1987,6 +1987,7 @@ def build_engine_bound_manager(
     """Bind every landed DB port to one runtime Engine and matching probe target."""
     from sqlalchemy.engine import Engine
     from sqlalchemy.orm import sessionmaker
+    from gpu_marketplace.manager.signer_http import SignerProofHttpTransport
 
     if not isinstance(runtime_engine, Engine) or not isinstance(probe_engine, Engine):
         raise TypeError("runtime and readiness require PostgreSQL engines")
@@ -1997,13 +1998,16 @@ def build_engine_bound_manager(
     outbox = dict(outbox_inputs)
     finalization = dict(finalization_inputs)
     for values, forbidden in (
-        (signer, {'sessions', 'lock_timeout_ms', 'statement_timeout_ms'}),
+        (signer, {'sessions', 'lock_timeout_ms', 'statement_timeout_ms', 'transport'}),
         (scheduler, {'unit_of_work'}),
         (outbox, {'unit_of_work'}),
         (finalization, {'sessions', 'lock_timeout_ms', 'statement_timeout_ms'}),
     ):
         if forbidden.intersection(values):
             raise ValueError("database ownership inputs are bound by the composition")
+    signer['transport'] = SignerProofHttpTransport(
+        base_url=outbox['base_url'], config=outbox['config']
+    )
     sessions = sessionmaker(bind=runtime_engine)
     unit = PostgresUnitOfWork(
         sessions, identity=MANAGER_IDENTITY, lock_timeout_ms=lock_timeout_ms,
