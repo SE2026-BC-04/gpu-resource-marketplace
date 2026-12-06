@@ -9,6 +9,7 @@ from gpu_marketplace.manager.composition import (
     AdmissionManagerLifecycle,
     AdmissionManagerComposition,
     ManagerRuntimeComposition,
+    build_engine_bound_manager,
 )
 from gpu_marketplace.manager.service import run_manager
 
@@ -87,6 +88,18 @@ async def run(
                 )
         else:
             logger.error("manager_engine_disposal_blocked_unresolved_ownership")
+
+
+async def run_engine_bound(*, runtime_engine, composition_inputs):
+    """Start from explicit resources; caller retains them if assembly fails.
+
+    Ownership transfers to ``run`` only once the composition is constructed.
+    No environment profile or production parameter is selected here.
+    """
+    composition = build_engine_bound_manager(
+        runtime_engine=runtime_engine, **composition_inputs
+    )
+    await run(composition=composition, engine=runtime_engine)
 
 
 if __name__ == "__main__":

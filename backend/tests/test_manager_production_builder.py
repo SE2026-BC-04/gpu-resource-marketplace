@@ -322,3 +322,17 @@ def test_runtime_assembly_binds_all_database_ports_to_one_engine(monkeypatch):
     finally:
         engine.dispose()
         probe.dispose()
+
+
+def test_engine_bound_entrypoint_passes_real_assembly_to_run(monkeypatch):
+    import asyncio
+    from gpu_marketplace.manager import __main__ as main
+    engine = object()
+    built = object()
+    seen = []
+    monkeypatch.setattr(main, 'build_engine_bound_manager', lambda **kw: seen.append(kw) or built)
+    async def run(**kwargs):
+        seen.append(kwargs)
+    monkeypatch.setattr(main, 'run', run)
+    asyncio.run(main.run_engine_bound(runtime_engine=engine, composition_inputs={'probe_engine': 'probe'}))
+    assert seen == [{'runtime_engine': engine, 'probe_engine': 'probe'}, {'composition': built, 'engine': engine}]
