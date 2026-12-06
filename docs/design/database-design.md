@@ -627,6 +627,16 @@ A transaction may **skip levels it does not need**; it must not acquire an earli
 - **Job delete:** the guard refuses a Job of a held Worker and any other isolation level. It is defence in depth: the cleanup path still takes the Worker lock first and rereads. Security Hold overrides the ADR-006 retention bound (`DEC-P2C-RETENTION-KEY-LIFECYCLE-09` D01); the ADR addendum is a separate change.
 - **Rollout:** every Manager binary without the fence stays stopped until the revision and the fenced code are deployed together.
 
+### 11.1.4. Offline settlement recovery (`0014_gate_b_recovery`)
+
+`DEC-P2B-GATEB-STEP4-10` (issue #159 comment 7441587406) authorizes test-first implementation on disposable PostgreSQL. **Implemented as a Draft change; disabled until an owner installs bounds; not deployed.**
+
+- **Objects:** `NOLOGIN` roles `gpm_recovery_owner` (no members), `gpm_recovery_approver`, `gpm_recovery_executor`; `SECURITY DEFINER` functions `settlement_approve` and `settlement_apply` owned by the recovery owner, `search_path = pg_catalog`, `EXECUTE` only for the matching group; `fn_settlement_recovery_bounds()` returns no row (disabled).
+- **Effect:** a call appends one record to `execution_attempts.settlement_recovery_log` of a held slot; an application of `RELEASE` or `CONFIRM_SETTLED` also lifts the hold (`IDLE` / `LIFTED`, version plus one). No business row, table or ledger is written. The slot guard accepts the recovery owner for exactly these two shapes.
+- **Refusals:** isolation other than `READ COMMITTED`; an actor (`session_user`) outside the exact group, privileged, or in a runtime, provisioning or owner role; invalid bounds or references; a replay with different content; a slot that is not held or does not match the operation and version; an application without a matching approval by another still-valid approver; a running Manager (except for `KEEP`); a graph class that does not allow the decision.
+- **Not implemented:** the personal logins, the bounds installation, the offline evidence access (`GB4-D05`, HOLD), and the remaining `W11` races. See `docs/development/handoffs/phase2/TV2_GATE_B_RECOVERY.md`.
+
+
 ### 11.2. Transaction ownership, protected decision and lock set
 
 | Logical unit | Writer and required locks | Decision within ONE DB commit | Failure/losing path |
