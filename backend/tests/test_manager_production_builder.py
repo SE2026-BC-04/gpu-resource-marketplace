@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import inspect
 
 import pytest
@@ -40,7 +42,7 @@ def test_builder_uses_injected_owner_and_real_readiness_operation():
         engine = create_engine('postgresql+psycopg://localhost/test')
         built = composition.build_postgres_manager_composition(
             admission=owner, runner_factories={g: lambda _: None for g in ManagerGroup},
-            probe_engine=engine, migration_script=ScriptDirectory.from_config(Config('alembic.ini')),
+            probe_engine=engine, migration_script=ScriptDirectory.from_config(Config(str(Path(__file__).resolve().parents[1] / 'alembic.ini'))),
             probe_budgets=ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=1, lock_timeout_ms=1),
             outcome_owner_drain=drain, on_outcome=lambda _: None,
             candidate_observation_seconds=1, deadline_observation_seconds=1,
@@ -92,7 +94,7 @@ def test_builder_readiness_cleanup_controls_shutdown(case, monkeypatch):
         engine = create_engine('postgresql+psycopg://localhost/test')
         built = composition.build_postgres_manager_composition(
             admission=owner, runner_factories={g: lambda _: None for g in ManagerGroup},
-            probe_engine=engine, migration_script=ScriptDirectory.from_config(Config('alembic.ini')),
+            probe_engine=engine, migration_script=ScriptDirectory.from_config(Config(str(Path(__file__).resolve().parents[1] / 'alembic.ini'))),
             probe_budgets=ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=1, lock_timeout_ms=1),
             outcome_owner_drain=drain, on_outcome=lambda _: None,
             candidate_observation_seconds=1, deadline_observation_seconds=1,
@@ -179,7 +181,7 @@ def test_builder_retains_probe_engine_for_entrypoint_shutdown():
         async def drain(): pass
         built = composition.build_postgres_manager_composition(
             admission=owner, runner_factories={g: lambda _: None for g in ManagerGroup},
-            probe_engine=engine, migration_script=ScriptDirectory.from_config(Config('alembic.ini')),
+            probe_engine=engine, migration_script=ScriptDirectory.from_config(Config(str(Path(__file__).resolve().parents[1] / 'alembic.ini'))),
             probe_budgets=ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=1, lock_timeout_ms=1),
             outcome_owner_drain=drain, on_outcome=lambda _: None,
             candidate_observation_seconds=1, deadline_observation_seconds=1,
@@ -269,7 +271,7 @@ def test_partial_factory_failure_closes_canonical_owner(monkeypatch):
         factories[ManagerGroup.OUTBOX_DISPATCH_RETRY] = fail
         built = composition.build_postgres_manager_composition(
             admission=owner, runner_factories=factories, probe_engine=engine,
-            migration_script=ScriptDirectory.from_config(Config('alembic.ini')),
+            migration_script=ScriptDirectory.from_config(Config(str(Path(__file__).resolve().parents[1] / 'alembic.ini'))),
             probe_budgets=ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=1, lock_timeout_ms=1),
             outcome_owner_drain=drain, on_outcome=lambda _: None,
             candidate_observation_seconds=1, deadline_observation_seconds=1,
@@ -428,7 +430,7 @@ def test_engine_bound_assembly_constructs_all_landed_runners():
         config = ManagerPhase2Config(dispatch_token='A' * 43, database_url=url)
         built = composition.build_engine_bound_manager(
             runtime_engine=runtime, probe_engine=probe, admission=owner,
-            migration_script=ScriptDirectory.from_config(Config('alembic.ini')),
+            migration_script=ScriptDirectory.from_config(Config(str(Path(__file__).resolve().parents[1] / 'alembic.ini'))),
             probe_budgets=ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=1, lock_timeout_ms=1),
             outcome_owner_drain=drain, on_outcome=lambda _: None,
             candidate_observation_seconds=1, deadline_observation_seconds=1,
