@@ -63,6 +63,7 @@ BUDGETS = ProbeBudgets(
 GUARDS = (
     ("jobs", "trg_jobs_guard_update", "fn_jobs_guard_update", "UPDATE"),
     ("jobs", "trg_jobs_guard_delete", "fn_jobs_guard_delete", "DELETE"),
+    ("workers", "trg_workers_security_hold_guard", "fn_workers_security_hold_guard", "INSERT_UPDATE"),
     ("gpu_listings", "trg_gpu_listings_guard_update", "fn_gpu_listings_guard_update", "UPDATE"),
     ("allocations", "trg_allocations_guard_update", "fn_allocations_guard_update", "UPDATE"),
     ("result_inbox", "trg_result_inbox_guard_update", "fn_result_inbox_guard_update", "UPDATE"),
@@ -374,7 +375,9 @@ def test_privilege_drift_blocks(rolled_out: Engine, logins: Logins, script: Scri
 
     report = probe(logins, script)
 
-    assert report.problems == (Problem(ProblemCode.PRIVILEGE_MATRIX),)
+    # What PUBLIC holds, the provisioning identity holds too.
+    also = (Problem(ProblemCode.PROVISIONING_PRIVILEGES),) if statement.endswith("TO PUBLIC") else ()
+    assert report.problems == (Problem(ProblemCode.PRIVILEGE_MATRIX), *also)
 
 
 def test_losing_the_metadata_grant_blocks(rolled_out: Engine, logins: Logins, script: ScriptDirectory) -> None:
@@ -561,6 +564,8 @@ NOOP_FUNCTION = (
     "CREATE FUNCTION public.fn_t_noop() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog "
     "AS $noop$ BEGIN RETURN NEW; END; $noop$"
 )
+# A function PUBLIC can call is itself a provisioning finding, so the test functions are closed to PUBLIC.
+NOOP_CLOSED = "REVOKE ALL ON FUNCTION public.fn_t_noop() FROM PUBLIC"
 ALTER_GUARD = "ALTER FUNCTION public.fn_allocations_guard_update() "
 
 
@@ -574,7 +579,7 @@ ALTER_GUARD = "ALTER FUNCTION public.fn_allocations_guard_update() "
         (recreate("BEFORE UPDATE", condition="WHEN (false)"), "GUARD_SHAPE"),
         (recreate("BEFORE UPDATE OF gpu_count"), "GUARD_SHAPE"),
         (recreate("BEFORE UPDATE", call="public.fn_allocations_guard_update('bypass')"), "GUARD_SHAPE"),
-        ((NOOP_FUNCTION, *recreate("BEFORE UPDATE", call="public.fn_t_noop()")), "GUARD_FUNCTION"),
+        ((NOOP_FUNCTION, NOOP_CLOSED, *recreate("BEFORE UPDATE", call="public.fn_t_noop()")), "GUARD_FUNCTION"),
         ((ALTER_GUARD + "SECURITY DEFINER",), "GUARD_FUNCTION_ATTRIBUTES"),
         ((ALTER_GUARD + "STABLE",), "GUARD_FUNCTION_ATTRIBUTES"),
         ((ALTER_GUARD + "STRICT",), "GUARD_FUNCTION_ATTRIBUTES"),
@@ -610,7 +615,9 @@ def test_a_weakened_guard_blocks(
 
     report = probe(logins, script)
 
-    assert report.problems == (Problem(ProblemCode[code], "trg_allocations_guard_update"),)
+    # A guard function that PUBLIC can execute is also a function the provisioning identity can call.
+    also = (Problem(ProblemCode.PROVISIONING_PRIVILEGES),) if code == "GUARD_FUNCTION_PUBLIC" else ()
+    assert report.problems == (Problem(ProblemCode[code], "trg_allocations_guard_update"), *also)
 
 
 @pytest.mark.parametrize("table", ("jobs", "gpu_listings", "allocations", "result_inbox"))
@@ -620,6 +627,7 @@ def test_another_trigger_on_a_guarded_table_blocks(
     run(
         rolled_out,
         NOOP_FUNCTION,
+        NOOP_CLOSED,
         f"CREATE TRIGGER trg_zz_rewrite BEFORE UPDATE ON public.{table} FOR EACH ROW EXECUTE FUNCTION public.fn_t_noop()",
     )
 
@@ -627,6 +635,257 @@ def test_another_trigger_on_a_guarded_table_blocks(
 
     assert report.problems == (Problem(ProblemCode.UNEXPECTED_TRIGGER, table),)
     assert "trg_zz_rewrite" not in " ".join(report.describe()) + repr(report)
+
+
+# ---------------------------------------------------------------------------------------------- provisioning identity
+
+PROVISION_GROUP = "gpm_provision_rw"
+PROVISION_LOGIN = "gpm_provision_app"
+
+
+@contextmanager
+def reserved_login(engine: Engine, *, member: bool = True, attributes: str = "") -> Iterator[None]:
+    """The reserved login as an operator would create it; a role is cluster-wide, so it is always dropped again."""
+    run(
+        engine,
+        f"CREATE ROLE {PROVISION_LOGIN} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT "
+        f"PASSWORD '{secrets.token_hex(16)}'",
+        *([f"GRANT {PROVISION_GROUP} TO {PROVISION_LOGIN}"] if member else []),
+        *([f"ALTER ROLE {PROVISION_LOGIN} {attributes}"] if attributes else []),
+    )
+    try:
+        yield
+    finally:
+        run(engine, f"DROP OWNED BY {PROVISION_LOGIN}", f"DROP ROLE {PROVISION_LOGIN}")
+
+
+def test_a_correctly_configured_active_login_is_ready(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory
+) -> None:
+    with reserved_login(rolled_out):
+        report = probe(logins, script)
+
+    assert report.problems == ()
+
+
+def test_an_absent_reserved_login_is_not_a_problem_while_provisioning_is_disabled(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory
+) -> None:
+    assert run_query(rolled_out, f"SELECT count(*) FROM pg_roles WHERE rolname = '{PROVISION_LOGIN}'") == 0
+
+    assert probe(logins, script).problems == ()
+
+
+def run_query(engine: Engine, statement: str) -> object:
+    with engine.connect() as connection:
+        return connection.execute(text(statement)).scalar_one()
+
+
+def test_a_missing_provisioning_group_blocks(rolled_out: Engine, logins: Logins, script: ScriptDirectory) -> None:
+    parked = f"gpm_t{secrets.token_hex(4)}_parked"
+    with changed(
+        rolled_out, f"ALTER ROLE {PROVISION_GROUP} RENAME TO {parked}", f"ALTER ROLE {parked} RENAME TO {PROVISION_GROUP}"
+    ):
+        report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.ROLE_MISSING, PROVISION_GROUP)
+
+
+def test_a_stranger_in_the_provisioning_group_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory
+) -> None:
+    stranger = f"gpm_t{secrets.token_hex(4)}_stranger"
+    with changed(
+        rolled_out,
+        f"CREATE ROLE {stranger} NOLOGIN; GRANT {PROVISION_GROUP} TO {stranger}",
+        f"DROP ROLE {stranger}",
+    ):
+        report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.ROLE_DEFINITION, PROVISION_GROUP)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "extra"),
+    [
+        ({"member": False}, ("lacks",)),
+        ({"attributes": "CREATEDB"}, ()),
+    ],
+    ids=["not-a-member-of-the-group", "created-with-an-extra-attribute"],
+)
+def test_an_incorrectly_configured_active_login_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, kwargs: dict[str, object], extra: tuple[str, ...]
+) -> None:
+    with reserved_login(rolled_out, **kwargs):
+        report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.ROLE_DEFINITION, PROVISION_LOGIN)
+    if extra:
+        assert Problem(ProblemCode.PROVISIONING_PRIVILEGES) in report.problems, report.describe()
+
+
+DB_REVOKE = "DO $$ BEGIN EXECUTE format('REVOKE CONNECT ON DATABASE %%I FROM " + PROVISION_GROUP + "', current_database()); END $$"
+DB_GRANT = "DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %%I TO " + PROVISION_GROUP + "', current_database()); END $$"
+
+
+@pytest.mark.parametrize(
+    ("apply", "restore"),
+    [
+        (f"GRANT SELECT ON public.worker_public_keys TO {PROVISION_GROUP}", f"REVOKE SELECT ON public.worker_public_keys FROM {PROVISION_GROUP}"),
+        (f"GRANT DELETE ON public.worker_public_keys TO {PROVISION_GROUP}", f"REVOKE DELETE ON public.worker_public_keys FROM {PROVISION_GROUP}"),
+        (f"GRANT SELECT (id) ON public.workers TO {PROVISION_GROUP} WITH GRANT OPTION", f"GRANT SELECT (id) ON public.workers TO {PROVISION_GROUP}"),
+        (f"GRANT CREATE ON SCHEMA public TO {PROVISION_GROUP}", f"REVOKE CREATE ON SCHEMA public FROM {PROVISION_GROUP}"),
+        (f"GRANT SELECT ON public.users TO {PROVISION_GROUP}", f"REVOKE SELECT ON public.users FROM {PROVISION_GROUP}"),
+        (f"REVOKE UPDATE (retired_at) ON public.worker_public_keys FROM {PROVISION_GROUP}", f"GRANT UPDATE (retired_at) ON public.worker_public_keys TO {PROVISION_GROUP}"),
+        (f"REVOKE USAGE ON SCHEMA public FROM {PROVISION_GROUP}", f"GRANT USAGE ON SCHEMA public TO {PROVISION_GROUP}"),
+        (DB_REVOKE, DB_GRANT),
+        (f"GRANT SET ON PARAMETER work_mem TO {PROVISION_GROUP}", f"REVOKE SET ON PARAMETER work_mem FROM {PROVISION_GROUP}"),
+    ],
+    ids=[
+        "table-wide-select", "delete", "grant-option", "schema-create", "other-table", "absent-required-grant",
+        "schema-usage-not-explicit", "database-connect-not-explicit", "parameter-grant",
+    ],
+)
+def test_material_privilege_drift_of_the_provisioning_group_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, apply: str, restore: str
+) -> None:
+    with changed(rolled_out, apply, restore):
+        report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.PROVISIONING_PRIVILEGES)
+
+
+def test_a_function_callable_through_public_blocks(rolled_out: Engine, logins: Logins, script: ScriptDirectory) -> None:
+    run(rolled_out, "CREATE FUNCTION public.fn_t_open() RETURNS integer LANGUAGE sql AS 'SELECT 1'")
+
+    report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.PROVISIONING_PRIVILEGES)
+
+
+def test_an_owned_relation_blocks(rolled_out: Engine, logins: Logins, script: ScriptDirectory) -> None:
+    run(rolled_out, "CREATE TABLE public.t_owned (id integer)", f"ALTER TABLE public.t_owned OWNER TO {PROVISION_GROUP}")
+
+    report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.PROVISIONING_PRIVILEGES)
+
+
+def test_a_direct_grant_to_the_active_login_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory
+) -> None:
+    with reserved_login(rolled_out):
+        run(rolled_out, f"GRANT SELECT (id) ON public.users TO {PROVISION_LOGIN}")
+        report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.PROVISIONING_PRIVILEGES)
+
+
+def test_the_provisioning_inspection_reads_only(rolled_out: Engine, logins: Logins, script: ScriptDirectory) -> None:
+    with reserved_login(rolled_out):
+        before = catalog_snapshot(rolled_out)
+        probe(logins, script)
+        after = catalog_snapshot(rolled_out)
+
+    assert before == after
+
+
+# ---------------------------------------------------------------------------------------------- security hold fence
+
+HOLD_COLUMNS = ("security_hold", "security_hold_at", "security_hold_version")
+HOLD_CHECKS = ("ck_workers_security_hold_version", "ck_workers_security_hold_at", "ck_workers_security_hold_state")
+
+
+@pytest.mark.parametrize("column", HOLD_COLUMNS)
+def test_a_missing_hold_column_blocks(rolled_out: Engine, logins: Logins, script: ScriptDirectory, column: str) -> None:
+    run(rolled_out, f"ALTER TABLE public.workers DROP COLUMN {column} CASCADE")
+
+    report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.HOLD_COLUMN_MISSING, column)
+
+
+@pytest.mark.parametrize(
+    ("statement", "column"),
+    [
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold DROP NOT NULL", "security_hold"),
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold SET DEFAULT true", "security_hold"),
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold DROP DEFAULT", "security_hold"),
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold_at SET NOT NULL", "security_hold_at"),
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold_at SET DEFAULT now()", "security_hold_at"),
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold_at TYPE timestamp without time zone", "security_hold_at"),
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold_version DROP NOT NULL", "security_hold_version"),
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold_version SET DEFAULT 1", "security_hold_version"),
+        ("ALTER TABLE public.workers ALTER COLUMN security_hold_version TYPE integer", "security_hold_version"),
+    ],
+    ids=[
+        "hold-nullable", "hold-default-true", "hold-no-default", "at-not-null", "at-default", "at-no-zone",
+        "version-nullable", "version-default", "version-integer",
+    ],
+)
+def test_a_hold_column_of_another_definition_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, statement: str, column: str
+) -> None:
+    run(rolled_out, statement)
+
+    report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.HOLD_COLUMN_SHAPE, column)
+
+
+@pytest.mark.parametrize("check", HOLD_CHECKS)
+def test_a_missing_hold_check_blocks(rolled_out: Engine, logins: Logins, script: ScriptDirectory, check: str) -> None:
+    run(rolled_out, f"ALTER TABLE public.workers DROP CONSTRAINT {check}")
+
+    report = probe(logins, script)
+
+    assert report.problems == (Problem(ProblemCode.HOLD_CHECK_MISSING, check),)
+
+
+@pytest.mark.parametrize(
+    ("check", "replacement"),
+    [
+        ("ck_workers_security_hold_version", "CHECK (security_hold_version >= -1)"),
+        ("ck_workers_security_hold_at", "CHECK (security_hold_version >= 0)"),
+        ("ck_workers_security_hold_state", "CHECK (NOT security_hold OR security_hold_version > 0) NOT VALID"),
+        ("ck_workers_security_hold_state", "CHECK (true)"),
+    ],
+    ids=["version-weaker", "at-other-expression", "state-not-validated", "state-always-true"],
+)
+def test_a_hold_check_of_another_definition_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, check: str, replacement: str
+) -> None:
+    run(
+        rolled_out,
+        f"ALTER TABLE public.workers DROP CONSTRAINT {check}",
+        f"ALTER TABLE public.workers ADD CONSTRAINT {check} {replacement}",
+    )
+
+    report = probe(logins, script)
+
+    assert report.problems == (Problem(ProblemCode.HOLD_CHECK_SHAPE, check),)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        f"REVOKE UPDATE (security_hold) ON public.workers FROM {PROVISION_GROUP}",
+        f"REVOKE SELECT (security_hold_version) ON public.workers FROM {PROVISION_GROUP}",
+        f"GRANT UPDATE (display_name) ON public.workers TO {PROVISION_GROUP}",
+        f"GRANT UPDATE ON public.workers TO {PROVISION_GROUP}",
+        f"GRANT SELECT (security_hold_at) ON public.workers TO {MANAGER_GROUP}",
+    ],
+    ids=["fence-update-lost", "fence-read-lost", "other-column-writable", "table-wide-update", "manager-reads-the-stamp"],
+)
+def test_drift_of_the_fence_grants_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, statement: str
+) -> None:
+    run(rolled_out, statement)
+
+    report = probe(logins, script)
+
+    assert not report.ready
+    assert {Problem(ProblemCode.PROVISIONING_PRIVILEGES), Problem(ProblemCode.PRIVILEGE_MATRIX)} & set(report.problems)
 
 
 # ---------------------------------------------------------------------------------------------- key uniqueness
@@ -767,13 +1026,23 @@ def test_the_database_refuses_a_write_from_inside_the_probe(
         "    return []\n",
         encoding="utf-8",
     )
-    (versions / "delta.py").write_text(
-        f"revision = {GRANT_DELTA_REVISION!r}\ndown_revision = {WIDENED_CHECK_REVISION!r}\nMETADATA_GRANTS = ()\n",
+    # The provisioning and fence revisions only have to load; the write is stopped before their checks run.
+    (versions / "provisioning.py").write_text(
+        f"revision = {readiness.PROVISIONING_REVISION!r}\ndown_revision = {WIDENED_CHECK_REVISION!r}\n"
+        "PROVISION_GRANTS = ()\n",
         encoding="utf-8",
     )
-    (versions / "head.py").write_text(
-        f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {GRANT_DELTA_REVISION!r}\n", encoding="utf-8"
+    (versions / "delta.py").write_text(
+        f"revision = {GRANT_DELTA_REVISION!r}\ndown_revision = {readiness.PROVISIONING_REVISION!r}\n"
+        "METADATA_GRANTS = ()\nPROVISION_GRANTS = ()\n",
+        encoding="utf-8",
     )
+    if GRANT_DELTA_REVISION != PHASE2_ROLLOUT_REVISION:  # one file when the head also changes the grants
+        (versions / "head.py").write_text(
+            f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {GRANT_DELTA_REVISION!r}\n"
+            "PROVISION_GRANTS = ()\n",
+            encoding="utf-8",
+        )
     engine = create_engine(test_database.url, isolation_level=isolation)
     try:
         report = probe_phase2_rollout(engine, ScriptDirectory(str(tmp_path)), BUDGETS)

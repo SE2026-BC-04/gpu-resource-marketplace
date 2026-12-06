@@ -189,6 +189,8 @@ def test_a_role_granted_delete_is_still_bound_by_the_trigger(conn: Connection) -
     conn.execute(text(f'GRANT DELETE ON jobs TO "{role}"'))
     # Since 0009 the guard reads the settlement slot with the caller's privileges: without this it fails closed.
     conn.execute(text(f'GRANT SELECT ON execution_attempts TO "{role}"'))
+    # Since 0013 it also reads the Worker fence.
+    conn.execute(text(f'GRANT SELECT (id, security_hold) ON workers TO "{role}"'))
     young = make_job(conn, "CANCELLED", timedelta(days=1))
     old = make_job(conn, "CANCELLED", CUTOFF + MARGIN)
     conn.execute(text(f'SET LOCAL ROLE "{role}"'))
