@@ -407,3 +407,42 @@ def test_signer_http_transport_bounds_stream_and_closes_it():
         transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=stream)), isolated_test_only=True)
     assert transport.post_signer_proof(body=b'{}', timeout_seconds=1, max_response_bytes=3).body == b'abcd'
     assert stream.closed
+
+
+def test_engine_bound_assembly_constructs_all_landed_runners():
+    import asyncio
+    from datetime import timedelta
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import create_engine
+    from gpu_marketplace.common.rollout_readiness import ProbeBudgets
+    from gpu_marketplace.manager.bounded_executor import BoundedExecutor
+    from gpu_marketplace.manager.config import ManagerPhase2Config
+    from test_manager_resource_admission import _admission, _budget
+
+    async def scenario():
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
+        url = 'postgresql+psycopg://gpm_manager_app:password@localhost/test'
+        runtime, probe = create_engine(url), create_engine(url)
+        async def drain(): pass
+        config = ManagerPhase2Config(dispatch_token='A' * 43, database_url=url)
+        built = composition.build_engine_bound_manager(
+            runtime_engine=runtime, probe_engine=probe, admission=owner,
+            migration_script=ScriptDirectory.from_config(Config('alembic.ini')),
+            probe_budgets=ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=1, lock_timeout_ms=1),
+            outcome_owner_drain=drain, on_outcome=lambda _: None,
+            candidate_observation_seconds=1, deadline_observation_seconds=1,
+            lock_timeout_ms=1, statement_timeout_ms=1,
+            signer_inputs={'proof_ttl_seconds': 1, 'nonce_lifetime_seconds': 1, 'http_timeout_seconds': 1, 'max_response_bytes': 1024, 'retry_spacing_seconds': 1},
+            scheduler_inputs={'max_listings': 1, 'initial_scan_immediately': True, 'scan_interval_seconds': 2, 'is_transient_failure': lambda _: False},
+            outbox_inputs={'owner': 'disposable-test', 'lease': timedelta(seconds=30), 'scan_limit': 1, 'base_url': 'http://simulator:8080', 'config': config, 'max_request_bytes': 4096, 'max_response_bytes': 4096, 'consume': lambda _: None},
+            finalization_inputs={'max_bytes': 4096, 'max_depth': 8, 'candidate_scan_bound': 1, 'due_scan_bound': 1, 'acknowledgement_capacity': 1, 'acknowledgement_max_attempts': 1},
+        )
+        supervisor = built.build_supervisor(stop_event=asyncio.Event())
+        assert set(supervisor._runners) == set(ManagerGroup)
+        assert built.resource_lifecycle.admission is owner
+        await built.resource_lifecycle.cleanup_before_start()
+        assert built.resource_lifecycle.engine_disposal_is_safe()
+        runtime.dispose()
+        probe.dispose()
+    asyncio.run(scenario())
