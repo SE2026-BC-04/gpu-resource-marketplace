@@ -28,6 +28,7 @@ from test_schema_constraints import add_worker
 
 PARENT = "0010_settlement_fence"
 REVISION = "0011_worker_key_raw_unique"
+HEAD = "0013_worker_security_hold"  # a later revision, approved by name
 CONSTRAINT = "uq_worker_public_keys_raw"
 THREAD_SECONDS = 40
 TABLE = "worker_public_keys"
@@ -214,7 +215,7 @@ def test_a_fresh_or_lagging_database_upgrades_to_head(
 
         command.upgrade(alembic_config, "head")
 
-        assert (version(db_engine), definition(db_engine)) == (REVISION, "UNIQUE (public_key_raw)")
+        assert (version(db_engine), definition(db_engine)) == (HEAD, "UNIQUE (public_key_raw)")
     finally:
         reset_schema(db_engine, test_database)
 
@@ -222,9 +223,9 @@ def test_a_fresh_or_lagging_database_upgrades_to_head(
 def test_the_earlier_revisions_name_the_new_head(alembic_config: Config) -> None:
     script = ScriptDirectory.from_config(alembic_config)
 
-    assert script.get_heads() == [REVISION]
+    assert script.get_heads() == [HEAD]
     for revision in ("0008_manager_revision_read", "0009_outbox_repair_fence", PARENT, REVISION):
-        assert REVISION in script.get_revision(revision).module.APPROVED_HEADS, revision
+        assert {REVISION, HEAD} <= set(script.get_revision(revision).module.APPROVED_HEADS), revision
 
 
 def test_upgrade_refuses_existing_duplicates_and_changes_nothing(at_parent: Engine, alembic_config: Config) -> None:
