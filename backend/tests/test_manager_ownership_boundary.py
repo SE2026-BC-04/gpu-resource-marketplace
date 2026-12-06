@@ -32,6 +32,8 @@ from gpu_marketplace.manager.signer_readiness import ActiveWorkerKeySnapshotV1
 from gpu_marketplace.manager.composition import ManagerSignerReadinessResourceAdapter
 from test_manager_resource_admission import _admission, _budget
 from test_manager_signer_readiness import DB_NOW, World
+from test_finalization_repository_contract_postgres import world as native_world  # noqa: F401
+from test_finalization_repository_support import manager_engine  # noqa: F401
 
 def _report_clean(report_sink) -> None:
     report_sink(
@@ -995,3 +997,114 @@ def test_scheduler_owner_drain_survives_repeated_cancellation(monkeypatch):
             await owner.drain()
             for executor in owner.executors: await executor.shutdown()
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('reconcile_available', [True, False])
+def test_native_late_allocation_keeps_ownership_until_reconciliation(native_world, reconcile_available):
+    """Native ownership slice, not default startup or full runtime acceptance."""
+    from pathlib import Path
+    from uuid import UUID
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import event, text
+    from sqlalchemy.orm import Session, sessionmaker
+    from gpu_marketplace.common.rollout_readiness import ProbeBudgets
+    from gpu_marketplace.manager.resource_admission import ManagerResourceOutcomeDeliveryError
+    from gpu_marketplace.repositories.phase2_readiness import PostgresPhase2ReadinessOperation
+    from test_schema_constraints import add_user, add_worker, add_listing, add_job
+    world = World()
+    with native_world.owner.begin() as connection:
+        client = add_user(connection, 'CLIENT')
+        _, worker_id = add_worker(connection)
+        listing_id = add_listing(connection, worker_id)
+        job_id = add_job(connection, client, listing_id, worker_id)
+        connection.execute(text('INSERT INTO worker_public_keys (key_id, worker_id, public_key_raw) VALUES (:key, :worker, :raw)'), {'key': world.key_id, 'worker': worker_id, 'raw': world.public})
+    committed, release = threading.Event(), threading.Event()
+    allocation_writes = []
+    class LostAllocationReply(Session):
+        def commit(self):
+            super().commit()
+            if self.info.pop('allocation', False):
+                committed.set()
+                if not release.wait(10):
+                    raise RuntimeError('native test did not release allocation worker')
+                raise RuntimeError('COMMIT acknowledgement lost')
+    @event.listens_for(LostAllocationReply, 'do_orm_execute')
+    def observe(state):
+        sql = str(state.statement)
+        if 'INSERT INTO allocations' in sql:
+            allocation_writes.append(True)
+            state.session.info['allocation'] = True
+        if not reconcile_available and 'LEFT JOIN execution_outbox' in sql:
+            raise RuntimeError('reconciliation read unavailable')
+    async def scenario():
+        admission = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
+        completions = []
+        async def empty_external_owner():
+            return None
+        probe = PostgresPhase2ReadinessOperation(native_world.manager,
+            ScriptDirectory.from_config(Config(str(Path(__file__).resolve().parents[1] / 'alembic.ini'))),
+            ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=5000, lock_timeout_ms=500))
+        # No runner is mounted: exercise the canonical accepted-work owner and
+        # its startup-failure cleanup seam without pretending startup is ready.
+        composition = AdmissionManagerComposition(admission=admission, runner_factories={},
+            phase2_readiness_operation=probe, outcome_owner_drain=empty_external_owner,
+            on_outcome=completions.append, candidate_observation_seconds=5, deadline_observation_seconds=5)
+        sessions = sessionmaker(bind=native_world.manager, class_=LostAllocationReply)
+        unit = PostgresUnitOfWork(sessions, identity=MANAGER_IDENTITY, lock_timeout_ms=500, statement_timeout_ms=5000)
+        signer = composition.resources.create_postgres_signer_readiness_provider(sessions=sessions,
+            transport=world.signer, lock_timeout_ms=500, statement_timeout_ms=5000,
+            proof_ttl_seconds=7, nonce_lifetime_seconds=3, http_timeout_seconds=2,
+            max_response_bytes=1024, retry_spacing_seconds=1)
+        adapter = composition.resources.scheduler
+        waiter = cleanup = None
+        try:
+            proof = await signer.for_worker(UUID(worker_id))
+            handle = adapter.submit_allocation_transaction(unit, listing_id=UUID(listing_id), signer=proof)
+            waiter = asyncio.create_task(adapter.resolve_allocation(handle, unit))
+            assert await asyncio.wait_for(asyncio.to_thread(committed.wait, 5), 6)
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            snapshot = admission.snapshot()
+            assert not snapshot.worker_idle and not snapshot.db_ownership_complete
+            cleanup = asyncio.create_task(composition.resource_lifecycle.cleanup_before_start())
+            await asyncio.sleep(0)
+            assert not cleanup.done()
+            assert not composition.resource_lifecycle.engine_disposal_is_safe()
+            release.set()
+            if reconcile_available:
+                await asyncio.wait_for(cleanup, 5)
+                assert composition.resource_lifecycle.engine_disposal_is_safe()
+            else:
+                with pytest.raises(ManagerResourceOutcomeDeliveryError) as caught:
+                    await asyncio.wait_for(cleanup, 5)
+                assert not composition.resource_lifecycle.engine_disposal_is_safe()
+                assert composition.resource_lifecycle.shutdown_status()['outcome_delivery_complete'] is False
+            unknowns = [item.outcome.value for item in completions if type(item.outcome.value) is CommitOutcomeUnknown]
+            assert len(unknowns) == 1
+            unknown = unknowns[0]
+            assert (unknown.listing_id, unknown.job_id) == (UUID(listing_id), UUID(job_id))
+            if reconcile_available:
+                assert any(type(item.outcome.value) is AllocationCommitted for item in completions)
+            else:
+                assert (str(unknown.job_id), str(unknown.attempt_id)) in caught.value.unresolved_owner_identities
+                assert (str(unknown.listing_id), str(unknown.event_id)) in caught.value.unresolved_owner_identities
+            assert admission.snapshot().worker_idle and admission.snapshot().db_ownership_complete
+            assert native_world.manager.pool.checkedout() == 0
+        finally:
+            release.set()
+            for task in (waiter, cleanup):
+                if task is not None:
+                    await asyncio.gather(task, return_exceptions=True)
+            admission.close_admission()
+            await admission.wait_for_workers_idle()
+            for executor in admission.executors:
+                await executor.shutdown()
+    asyncio.run(scenario())
+    assert len(allocation_writes) == 1
+    with native_world.owner.connect() as connection:
+        assert connection.execute(text('SELECT status FROM jobs WHERE id=:job'), {'job': job_id}).scalar_one() == 'RUNNING'
+        assert connection.execute(text('SELECT state FROM allocations WHERE job_id=:job'), {'job': job_id}).scalar_one() == 'ACTIVE'
+        for table in ('allocations', 'execution_attempts', 'execution_outbox'):
+            assert connection.execute(text(f'SELECT count(*) FROM {table}')).scalar_one() == 1
