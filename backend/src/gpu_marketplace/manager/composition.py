@@ -1918,3 +1918,33 @@ def build_postgres_manager_composition(
         candidate_observation_seconds=candidate_observation_seconds,
         deadline_observation_seconds=deadline_observation_seconds,
     )
+
+
+def postgres_runner_factories(*, signer_inputs, scheduler_inputs, outbox_inputs, finalization_inputs):
+    """Bind landed runner constructors to the composition's single resource owner.
+
+    All constructor arguments are supplied by the caller. The signer port is
+    constructed from the same owner and cannot be overridden by the caller.
+    """
+    signer = dict(signer_inputs)
+    scheduler = dict(scheduler_inputs)
+    outbox = dict(outbox_inputs)
+    finalization = dict(finalization_inputs)
+    if 'signer_readiness' in scheduler:
+        raise ValueError('signer readiness is bound by the canonical resource owner')
+
+    def create_scheduler(resources):
+        readiness = resources.create_postgres_signer_readiness_provider(**signer)
+        return resources.create_postgres_scheduler_runner(signer_readiness=readiness, **scheduler)
+
+    def create_outbox(resources):
+        return resources.create_simulator_outbox_runner(**outbox)
+
+    def create_finalization(resources):
+        return resources.create_postgres_finalization_runner(**finalization)
+
+    return {
+        ManagerGroup.SCHEDULING_ALLOCATION: create_scheduler,
+        ManagerGroup.OUTBOX_DISPATCH_RETRY: create_outbox,
+        ManagerGroup.INBOX_VERIFICATION_FINALIZATION_DEADLINE: create_finalization,
+    }

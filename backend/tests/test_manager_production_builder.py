@@ -130,3 +130,30 @@ def test_entrypoint_uses_injected_engine_for_probe_and_disposal(monkeypatch):
     monkeypatch.setattr(main, 'database_is_ready', lambda value: value is engine)
     asyncio.run(main.run(engine=engine))
     assert seen == [True]
+
+
+def test_real_runner_factory_map_uses_one_resource_owner():
+    calls = []
+    class Resources:
+        def create_postgres_signer_readiness_provider(self, **kwargs):
+            calls.append(('signer', self, kwargs))
+            return 'signer-port'
+        def create_postgres_scheduler_runner(self, **kwargs):
+            calls.append(('scheduler', self, kwargs))
+            return 'scheduler-runner'
+        def create_simulator_outbox_runner(self, **kwargs):
+            calls.append(('outbox', self, kwargs))
+            return 'outbox-runner'
+        def create_postgres_finalization_runner(self, **kwargs):
+            calls.append(('finalization', self, kwargs))
+            return 'finalization-runner'
+    resources = Resources()
+    factories = composition.postgres_runner_factories(
+        signer_inputs={'sessions': 'sessions'}, scheduler_inputs={'max_listings': 2},
+        outbox_inputs={'owner': 'test'}, finalization_inputs={'max_bytes': 8},
+    )
+    assert factories[ManagerGroup.SCHEDULING_ALLOCATION](resources) == 'scheduler-runner'
+    assert factories[ManagerGroup.OUTBOX_DISPATCH_RETRY](resources) == 'outbox-runner'
+    assert factories[ManagerGroup.INBOX_VERIFICATION_FINALIZATION_DEADLINE](resources) == 'finalization-runner'
+    assert all(call[1] is resources for call in calls)
+    assert calls[1][2]['signer_readiness'] == 'signer-port'
