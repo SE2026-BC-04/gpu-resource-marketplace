@@ -8,6 +8,7 @@ cluster that passes ``db_safety.py`` is used; otherwise these tests are NOT_RUN.
 from __future__ import annotations
 
 import secrets
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -26,7 +27,7 @@ from conftest import reset_schema
 from db_safety import TestDatabase
 from gpu_marketplace.common.db_roles import RoleDriftError, bootstrap_roles
 from test_schema_constraints import add_worker
-from test_worker_key_unique_postgres import blocked, keys, register, started, version
+from test_worker_key_unique_postgres import Migration, blocked, keys, register, session_options, started, version
 
 PARENT = "0011_worker_key_raw_unique"
 REVISION = "0012_key_provisioning_grants"
@@ -563,6 +564,7 @@ def test_upgrade_refuses_explicit_grants_beyond_the_public_relations(
             f"CREATE SCHEMA {OTHER_SCHEMA}",
             f"CREATE TABLE {OTHER_SCHEMA}.t (id integer)",
             "CREATE FUNCTION public.fn_t_probe() RETURNS integer LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'",
+            "REVOKE ALL ON FUNCTION public.fn_t_probe() FROM PUBLIC",
         )
         try:
             run(at_parent, grant)
@@ -589,3 +591,231 @@ def test_offline_sql_is_refused(alembic_config: Config) -> None:
         command.upgrade(alembic_config, f"{PARENT}:{REVISION}", sql=True)
     with pytest.raises(RuntimeError, match="live connection"):
         command.downgrade(alembic_config, f"{REVISION}:{PARENT}", sql=True)
+
+
+# --- R172-02: bounded lock waits and public resolution, both directions ----------------------------------------------
+
+THREAD_SECONDS = 40.0
+READ_TABLES = ("alembic_version", "workers", "jobs", "worker_public_keys")
+
+
+def provisioning_module(alembic_config: Config) -> Any:
+    return ScriptDirectory.from_config(alembic_config).get_revision(REVISION).module
+
+
+def state(engine: Engine) -> tuple[Any, ...]:
+    return (version(engine), guard_exists(engine), privileges(engine, GROUP), direct_database_entries(engine, GROUP))
+
+
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+@pytest.mark.parametrize(
+    ("options", "at_least", "below"),
+    [("-c lock_timeout=700", 0.6, 8.0), (None, 9.0, 25.0)],
+    ids=["session-lock-timeout-kept", "default-lock-timeout-when-unset"],
+)
+def test_a_blocked_migration_fails_on_a_bounded_lock_timeout_and_changes_nothing(
+    at_parent: Engine, alembic_config: Config, test_database: TestDatabase, monkeypatch: pytest.MonkeyPatch,
+    direction: str, options: str | None, at_least: float, below: float,
+) -> None:
+    if direction == "downgrade":
+        command.upgrade(alembic_config, REVISION)
+        run_command, target = command.downgrade, PARENT
+    else:
+        run_command, target = command.upgrade, REVISION
+    before = state(at_parent)
+    if options is not None:
+        session_options(monkeypatch, test_database, options)
+    blocker = at_parent.connect()
+    blocking = blocker.begin()
+    try:
+        # ROW EXCLUSIVE conflicts with the SHARE ROW EXCLUSIVE of CREATE TRIGGER and the ACCESS EXCLUSIVE of DROP TRIGGER.
+        blocker.execute(text("LOCK TABLE public.worker_public_keys IN ROW EXCLUSIVE MODE"))
+        started_at = time.monotonic()
+        migration = Migration(run_command, alembic_config, target)
+        ended = migration.join()
+        elapsed = time.monotonic() - started_at
+    finally:
+        blocking.rollback()
+        blocker.close()
+
+    assert migration.join(), "the migration thread must not outlive the blocker"
+    assert ended, "the migration waited without a bound"
+    assert isinstance(migration.error, DBAPIError), repr(migration.error)
+    assert migration.error.orig.sqlstate == "55P03"  # type: ignore[union-attr]  # lock_not_available
+    assert at_least <= elapsed < below, elapsed
+    assert state(at_parent) == before
+
+
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+def test_a_shadowing_search_path_is_refused_before_any_change(
+    at_parent: Engine, alembic_config: Config, test_database: TestDatabase, monkeypatch: pytest.MonkeyPatch,
+    direction: str,
+) -> None:
+    if direction == "downgrade":
+        command.upgrade(alembic_config, REVISION)
+        run_command, target = command.downgrade, PARENT
+    else:
+        run_command, target = command.upgrade, REVISION
+    before = state(at_parent)
+    run(at_parent, "CREATE SCHEMA p2_prov_scratch")
+    try:
+        session_options(monkeypatch, test_database, "-c search_path=p2_prov_scratch,public")
+        with pytest.raises(RuntimeError, match="search_path"):
+            run_command(alembic_config, target)
+        assert state(at_parent) == before
+    finally:
+        run(at_parent, "DROP SCHEMA p2_prov_scratch CASCADE")
+
+
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+@pytest.mark.parametrize("shadowed", READ_TABLES)
+def test_a_temporary_table_shadowing_a_read_table_is_refused_without_a_lock(
+    at_parent: Engine, alembic_config: Config, direction: str, shadowed: str
+) -> None:
+    command.upgrade(alembic_config, REVISION)
+    module = provisioning_module(alembic_config)
+    script = ScriptDirectory.from_config(alembic_config)
+    if direction == "upgrade":
+        command.downgrade(alembic_config, PARENT)
+    with at_parent.connect() as c:
+        transaction = c.begin()
+        try:
+            c.execute(text(f"CREATE TEMPORARY TABLE {shadowed} (squatter integer)"))
+            with pytest.raises(RuntimeError, match="search_path"):
+                if direction == "upgrade":
+                    module.run_preflight(
+                        c, [REVISION], script.get_revision(module.MATRIX).module,
+                        script.get_revision(module.READER).module, script.get_revision(module.RUNTIME_DELTA).module,
+                    )
+                else:
+                    module.run_downgrade_guard(c)
+            assert c.execute(text(
+                "SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND mode = 'AccessExclusiveLock' "
+                "AND relation = to_regclass('public.worker_public_keys')"
+            )).scalar_one() == 0
+        finally:
+            transaction.rollback()
+
+
+# --- R172-03: exact effective privilege verification -----------------------------------------------------------------
+
+
+@contextmanager
+def drifted(owner: Engine, *statements: str) -> Iterator[Connection]:
+    """One rolled-back transaction in which the drift is applied; nothing outlives it, roles included."""
+    with owner.connect() as c:
+        transaction = c.begin()
+        try:
+            for statement in statements:
+                c.exec_driver_sql(statement)
+            yield c
+        finally:
+            transaction.rollback()
+
+
+RESERVED_LOGIN = (
+    f"CREATE ROLE {LOGIN} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT",
+    f"GRANT {GROUP} TO {LOGIN}",
+)
+REVOKE_CONNECT = (
+    "DO $$ BEGIN EXECUTE format('REVOKE CONNECT ON DATABASE %%I FROM " + GROUP + "', current_database()); END $$"
+)
+
+
+def final_problems(owner: Engine, alembic_config: Config, *statements: str) -> list[str]:
+    module = provisioning_module(alembic_config)
+    with drifted(owner, *statements) as c:
+        return module.provisioning_problems(c, module.PROVISION_GRANTS, granted=True)
+
+
+def test_the_final_state_has_no_finding_with_or_without_the_reserved_login(
+    owner: Engine, alembic_config: Config
+) -> None:
+    assert final_problems(owner, alembic_config) == []
+    assert final_problems(owner, alembic_config, *RESERVED_LOGIN) == []
+
+
+@pytest.mark.parametrize(
+    ("statements", "named"),
+    [
+        ((f"GRANT SELECT ON worker_public_keys TO {GROUP}",), "table-wide"),
+        ((f"GRANT SELECT ON worker_public_keys TO {GROUP} WITH GRANT OPTION",), "grant option"),
+        ((f"GRANT SELECT (id) ON workers TO {GROUP} WITH GRANT OPTION",), "grant option"),
+        ((f"GRANT DELETE ON worker_public_keys TO {GROUP}",), "DELETE"),
+        ((f"GRANT CREATE ON SCHEMA public TO {GROUP}",), "CREATE"),
+        ((f"GRANT SELECT ON users TO {GROUP}",), "users"),
+        ((f"GRANT USAGE ON SCHEMA public TO {GROUP} WITH GRANT OPTION",), "grant option"),
+        (
+            (f"REVOKE SELECT (id) ON workers FROM {GROUP}", "GRANT SELECT (id) ON workers TO PUBLIC"),
+            "explicit SELECT on workers(id)",
+        ),
+        ((f"REVOKE UPDATE (retired_at) ON worker_public_keys FROM {GROUP}",), "lacks UPDATE on worker_public_keys"),
+        ((f"REVOKE USAGE ON SCHEMA public FROM {GROUP}",), "explicit USAGE on schema public"),
+        ((REVOKE_CONNECT,), "explicit CONNECT on this database"),
+        (
+            ("CREATE FUNCTION public.fn_t_open() RETURNS integer LANGUAGE sql AS 'SELECT 1'",),
+            "can execute function public.fn_t_open",
+        ),
+        (
+            ("CREATE TABLE public.t_owned (id integer)", f"ALTER TABLE public.t_owned OWNER TO {GROUP}"),
+            "owns t_owned",
+        ),
+        ((f"ALTER SCHEMA public OWNER TO {GROUP}",), "owns schema public"),
+        ((f"GRANT CREATE ON TABLESPACE pg_default TO {GROUP}",), "tablespace pg_default"),
+        ((f"GRANT SET ON PARAMETER work_mem TO {GROUP}",), "work_mem"),
+    ],
+    ids=[
+        "table-wide-select", "table-wide-grant-option", "column-grant-option", "delete", "schema-create",
+        "other-table", "usage-grant-option", "public-grant-masks-a-missing-one", "absent-required-grant",
+        "schema-usage-not-explicit", "database-connect-not-explicit", "function-callable-through-public",
+        "owned-relation", "owned-schema", "tablespace-create", "parameter-grant",
+    ],
+)
+def test_the_final_state_reports_every_drift_of_the_group(
+    owner: Engine, alembic_config: Config, statements: tuple[str, ...], named: str
+) -> None:
+    found = final_problems(owner, alembic_config, *statements)
+
+    assert any(named in line for line in found), found
+
+
+@pytest.mark.parametrize(
+    ("statements", "named"),
+    [
+        ((f"GRANT SELECT (id) ON workers TO {LOGIN}",), f"to {LOGIN}"),
+        ((f"GRANT SELECT ON worker_public_keys TO {LOGIN}",), f"to {LOGIN}"),
+        ((f"GRANT CREATE ON SCHEMA public TO {LOGIN}",), f"to {LOGIN}"),
+        (("CREATE FUNCTION public.fn_t_open() RETURNS integer LANGUAGE sql AS 'SELECT 1'",), "fn_t_open"),
+        ((f"GRANT SET ON PARAMETER work_mem TO {LOGIN}",), "work_mem"),
+        ((f"REVOKE {GROUP} FROM {LOGIN}",), f"{LOGIN} lacks"),
+    ],
+    ids=["direct-column", "direct-table", "direct-schema", "function-callable-through-public", "parameter", "no-group"],
+)
+def test_the_final_state_reports_a_misconfigured_active_login(
+    owner: Engine, alembic_config: Config, statements: tuple[str, ...], named: str
+) -> None:
+    found = final_problems(owner, alembic_config, *RESERVED_LOGIN, *statements)
+
+    assert any(named in line for line in found), found
+
+
+@pytest.mark.parametrize(
+    ("grant", "named"),
+    [
+        (f"GRANT USAGE ON SCHEMA public TO {GROUP}", "USAGE"),
+        ("CREATE FUNCTION public.fn_t_open() RETURNS integer LANGUAGE sql AS 'SELECT 1'", "fn_t_open"),
+        (f"CREATE TABLE public.t_owned (id integer); ALTER TABLE public.t_owned OWNER TO {GROUP}", "t_owned"),
+        (f"GRANT SELECT ON worker_public_keys TO {GROUP}", "worker_public_keys"),
+    ],
+    ids=["schema-usage", "function-callable-through-public", "owned-relation", "table-wide"],
+)
+def test_upgrade_refuses_what_the_final_state_would_report_too(
+    at_parent: Engine, alembic_config: Config, grant: str, named: str
+) -> None:
+    run(at_parent, *grant.split("; "))
+
+    with pytest.raises(RuntimeError, match="provisioning privileges") as caught:
+        command.upgrade(alembic_config, REVISION)
+
+    assert named in str(caught.value)
+    _unchanged(at_parent)
