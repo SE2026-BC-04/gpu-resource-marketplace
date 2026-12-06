@@ -835,3 +835,30 @@ def test_scheduler_observation_retains_failed_outcome_delivery():
         for executor in owner.executors:
             await executor.shutdown()
     asyncio.run(scenario())
+
+
+def test_scheduler_observation_does_not_confuse_other_active_worker_with_cleanup_failure():
+    from gpu_marketplace.manager.composition import SchedulerResourceAdapter
+    from gpu_marketplace.manager.resource_admission import ManagerResourceVector
+    async def scenario():
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
+        entered, release = threading.Event(), threading.Event()
+        def other(_report):
+            entered.set()
+            assert release.wait(3)
+            _report_clean(_report)
+            return None
+        other_handle = owner.submit_db(ManagerResourceLane.OUTBOX, ManagerResourceVector(1, 1, 1), other, on_outcome=lambda _: None)
+        try:
+            assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 2), 3)
+            adapter = SchedulerResourceAdapter(owner, lambda _: None)
+            assert await adapter.observe(adapter.submit(_with_clean_report(lambda: 'ready'))) == 'ready'
+            assert not owner.snapshot().worker_idle
+        finally:
+            release.set()
+            await other_handle.wait()
+            owner.close_admission()
+            await owner.wait_for_workers_idle()
+            for executor in owner.executors:
+                await executor.shutdown()
+    asyncio.run(scenario())
