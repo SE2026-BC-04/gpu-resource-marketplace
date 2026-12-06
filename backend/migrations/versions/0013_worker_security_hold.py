@@ -15,14 +15,16 @@ still takes the Worker lock first and rereads. It is ``SECURITY INVOKER``, so a 
 
 Preconditions, all fail closed: ``search_path`` resolving to schema ``public``, exact parent revision, one approved
 head, approved roles, the exact runtime and provisioning privileges, the ``fn_jobs_guard_delete`` body of revision
-0010 and no connected Manager login. Privileges are read back after the grants. Nothing is repaired.
+0010, no connected Manager login, and the predecessors' own checks: the global ``UNIQUE`` of revision 0011 and the key
+guard of revision 0012 (the functions the rollout probe runs). Privileges are read back after the grants as ACL
+entries as well as effective privileges. Nothing is repaired.
 
 **Mandatory operator precondition:** every Manager binary without the fence is stopped and cannot reconnect until both
 this revision and the fenced code are deployed. The connected-login check reads ``pg_stat_activity`` once: it catches
 a forgotten process and serializes nothing.
 
-Downgrade needs ``READ COMMITTED``, takes ``ACCESS EXCLUSIVE`` on ``workers`` and refuses while any Worker carries a
-hold record. Both directions need ``search_path`` to resolve to ``public`` and bound every lock wait: the session's
+Downgrade needs ``READ COMMITTED``, takes ``ACCESS EXCLUSIVE`` on ``workers`` before it reads any hold, refuses while a
+fenced Manager is connected and refuses while any Worker carries a hold record. Both directions need ``search_path`` to resolve to ``public`` and bound every lock wait: the session's
 ``lock_timeout``, or ``10s`` when it has none. A timeout rolls the whole transaction back.
 
 Revision ID: 0013_worker_security_hold
@@ -37,6 +39,7 @@ import sqlalchemy as sa
 from alembic import context, op
 from sqlalchemy.dialects import postgresql
 
+from gpu_marketplace.common import rollout_readiness
 from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 
 revision: str = "0013_worker_security_hold"
@@ -58,6 +61,9 @@ FUNCTION_NAME = "fn_workers_security_hold_guard"
 TRIGGER = "trg_workers_security_hold_guard"
 DEFAULT_LOCK_TIMEOUT = "10s"  # the value of revisions 0006 and 0009
 PROVISION_GROUP = RoleNames().provision_group
+MANAGER_LOGIN = RoleNames().manager_login
+# The predecessor guards this revision builds on, judged by the same function the rollout probe uses.
+KEY_GUARDS = tuple(guard for guard in rollout_readiness.GUARDS if guard[0] == "worker_public_keys")
 
 CHECKS = (
     ("ck_workers_security_hold_version", "security_hold_version >= 0"),
@@ -161,6 +167,14 @@ def bound_lock_waits(bind: sa.engine.Connection) -> None:
         bind.execute(sa.text(f"SET LOCAL lock_timeout = '{DEFAULT_LOCK_TIMEOUT}'"))
 
 
+def connected_managers(bind: sa.engine.Connection) -> int:
+    """A point-in-time count of Manager sessions: it catches a forgotten process and is no proof against a reconnect."""
+    return bind.execute(
+        sa.text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename = :login"),
+        {"login": MANAGER_LOGIN},
+    ).scalar_one()
+
+
 def run_preflight(bind: sa.engine.Connection, heads: Sequence[str], script) -> None:  # noqa: ANN001
     require_public_resolution(bind)
     bound_lock_waits(bind)
@@ -180,18 +194,17 @@ def run_preflight(bind: sa.engine.Connection, heads: Sequence[str], script) -> N
     keys = script.get_revision(PARENT).module
     if PROVISION_GROUP not in keys.existing_roles(bind):
         raise refuse(f"role {PROVISION_GROUP} not found; run the role bootstrap")
-    keys.check_provisioning(bind, matrix, keys.PROVISION_GRANTS)
+    keys.check_provisioning(bind, matrix, keys.PROVISION_GRANTS, granted=True)
+    # The predecessors' own checks, not a second matrix: the global key uniqueness of 0011 and the key guard of 0012.
+    drifted = rollout_readiness.unique_key_problems(bind) + rollout_readiness.guard_problems(bind, KEY_GUARDS)
+    if drifted:
+        raise refuse("a predecessor revision drifted: " + ", ".join(str(problem) for problem in drifted))
     installed = bind.execute(
         sa.text("SELECT prosrc FROM pg_proc WHERE oid = to_regprocedure('public.fn_jobs_guard_delete()')")
     ).scalar_one_or_none()
     if installed != jobs_delete_function(script, held=False).split("$guard$")[1]:
         raise refuse("fn_jobs_guard_delete is not the body of revision 0010")
-    connected = bind.execute(
-        sa.text(
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename = 'gpm_manager_app'"
-        )
-    ).scalar_one()
-    if connected:
+    if connected_managers(bind):
         raise refuse("Managers without the fence may be running: gpm_manager_app is connected")
 
 
@@ -226,7 +239,7 @@ def upgrade() -> None:
         bind, matrix, matrix.PHASE1_API_GRANTS + matrix.R2_GRANTS + METADATA_GRANTS
     )
     keys = script.get_revision(PARENT).module
-    keys.check_provisioning(bind, matrix, keys.PROVISION_GRANTS + PROVISION_GRANTS)
+    keys.check_provisioning(bind, matrix, keys.PROVISION_GRANTS + PROVISION_GRANTS, granted=True)
 
 
 def run_downgrade_guard(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
@@ -242,6 +255,10 @@ def run_downgrade_guard(bind: sa.engine.Connection, script) -> None:  # noqa: AN
     require_public_resolution(bind)
     bound_lock_waits(bind)
     bind.execute(sa.text(f"LOCK TABLE public.{TABLE} IN ACCESS EXCLUSIVE MODE"))
+    # A fenced Manager reads the columns about to be dropped; one connected now would fail on them or, worse, go on
+    # with a stale view. Like the upgrade check this reads ``pg_stat_activity`` once and serializes nothing.
+    if connected_managers(bind):
+        raise refuse("fenced Managers may be running: gpm_manager_app is connected")
     recorded = bind.execute(sa.text("SELECT count(*) FROM public.workers WHERE security_hold_version > 0")).scalar_one()
     if recorded:
         raise refuse(f"{recorded} Worker(s) carry a security hold record, which lift on HOLD cannot remove")

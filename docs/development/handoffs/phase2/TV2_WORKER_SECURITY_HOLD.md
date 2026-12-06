@@ -2,7 +2,7 @@
 
 **Owner:** TV2 · **Contract:** TV3 (`TV3_INCIDENT_FENCE_DELTA.md`, PR #171) · **Acceptance and landing:** TV1 · **Date:** 2026-12-05
 **Authorization:** `DEC-P2C-FENCE-FINAL-04` (issue #159 comment 7432985035): test-first implementation of set-hold on development and test databases. Contract read at PR #171 head `56349f4`; TV2 review of it in PR #171 comment 7439166355.
-**Status:** revision implemented and tested on a disposable database. No writer, no CLI, no fenced domain path, no deployment. It sits on top of PR #172 (`0012_key_provisioning_grants`). Merging does not authorize applying the revision to a deployment.
+**Status:** revision implemented and tested on a disposable database. No writer, no CLI, no fenced domain path, no deployment. It sits on top of PR #172 (`0012_key_provisioning_grants`, merged here at `b11afb8`). TV1 review `DEC-P2B-PROVISION-FENCE-LANDING-12` (issue #159 comment 7441786859) accepted the direction and required revisions R176-01 to R176-06; section 9 tracks them. Merging does not authorize applying the revision to a deployment.
 
 ## 1. What `0013_worker_security_hold` adds
 
@@ -22,7 +22,9 @@ The API keeps its existing table `SELECT` on `workers` and receives nothing new.
 - **Quiescence is mandatory.** Every Manager binary without the fence is stopped and cannot reconnect until this revision and the fenced code are both deployed. The connected-login check reads `pg_stat_activity` once; it serializes nothing.
 - **No domain path reads the fence yet.** Setting a hold today blocks no allocation, settlement, claim, repair or discovery. Do not treat a set hold as containment until the fenced code ships.
 - Preconditions, downgrade rules and lock bounds are in `backend/migrations/README.md`.
-- The rollout readiness probe expects `0013`, lists the new guard as mandatory (`INSERT OR UPDATE`) and pins the new body of `fn_jobs_guard_delete`. A database at `0012` is not ready for this code.
+- The rollout readiness probe expects `0013`, lists the new guard as mandatory (`INSERT OR UPDATE`) and pins the new body of `fn_jobs_guard_delete`. It also judges the three fence columns (type, nullability, default) and the three CHECKs by their reviewed definitions, and runs the provisioning ACL check over the `0012` grants plus the fence grants of this revision. A database at `0012` is not ready for this code.
+- Upgrade refuses a drifted predecessor before any change, with the functions the rollout probe uses: the global `UNIQUE` of `0011` and the key guard of `0012` (no second matrix). The provisioning privileges of `0012` are read as ACL entries as well as effective privileges.
+- Downgrade takes `ACCESS EXCLUSIVE` on `workers` before it reads any hold, so a hold committed before is seen and refuses the downgrade, and a setter arriving after queues and then finds no column. It also refuses while a `gpm_manager_app` session is connected. `pg_stat_activity` is read once: a point-in-time check that catches a forgotten process and never proves that nothing reconnects.
 - `0008` to `0012` name the new head in `APPROVED_HEADS`.
 
 ## 3. Privilege consequences
@@ -30,9 +32,9 @@ The API keeps its existing table `SELECT` on `workers` and receives nothing new.
 - Any role that deletes Jobs needs `SELECT(id, security_hold)` on `workers` in addition to `SELECT(job_id, settlement_state, settlement_closed_as, settlement_kind)` on `execution_attempts`. The guard is `SECURITY INVOKER`.
 - PostgreSQL grants a row lock to any role with a column `UPDATE`. The provisioning group can therefore now run `SELECT ... FOR UPDATE` on `workers`. The writer takes no such lock; this is the residual risk `DEC-P2C-FENCE-FINAL-04` accepted. A test records it.
 
-## 4. Stricter than the contract: needs acceptance
+## 4. Stricter than the contract: approved
 
-The refusal of other isolation levels in `fn_jobs_guard_delete` is item R1 of the TV2 review of PR #171. Neither TV3 nor TV1 has accepted it yet. Reason: a `REPEATABLE READ` transaction keeps a snapshot from before the setter committed, so it reads the fence as clear even after waiting for the setter. If R1 is rejected, the change is the two lines of the isolation check, its test and the pinned fingerprint.
+The refusal of other isolation levels in `fn_jobs_guard_delete` is item R1 of the TV2 review of PR #171. TV1 approved it in `DEC-P2B-GATEB-STEP4-10` (issue #159 comment 7441587406). Reason: a `REPEATABLE READ` transaction keeps a snapshot from before the setter committed, so it reads the fence as clear even after waiting for the setter.
 
 ## 5. Acceptance coverage
 
@@ -73,3 +75,14 @@ Windows 11, disposable PostgreSQL `16.15` (`postgres:16.15-bookworm`, `127.0.0.1
 The other 18 failures are the known set of this Windows host, seen on earlier trees without this change: 16 in `test_cd_delivery.py` and `test_cd_final_remediation.py`, 1 auth browser end-to-end test and 1 runtime HTTP browser end-to-end test.
 
 **NOT_RUN:** a local Linux run; local simulator and frontend suites; a local Compose smoke; any deployed Compose stack; an upgrade against a deployment.
+
+## 9. TV1 revisions R176-01 to R176-06
+
+| Item | State |
+|---|---|
+| R176-01 synchronize accepted predecessors and landed fixes, one head, runtime grant delta and guard fingerprints | `main` at `2e13170` (#169 landed) and the #172 branch at `b11afb8` are merged here; one head `0013_worker_security_hold`. #172 is not yet accepted or landed, so the order #172 then this change still holds and a later merge of `main` is needed. |
+| R176-02 preflight refuses a missing or wrong `0011` unique and a missing or drifted `0012` guard | Done with the rollout probe's own functions (`unique_key_problems`, `guard_problems`); native cases for missing, other shape, missing, disabled, definer, PUBLIC-callable and rewritten guard, none changing anything. |
+| R176-03 targeted readiness for the three columns, CHECKs, guard identity and provisioning ACL | Done: `HOLD_COLUMN_*` and `HOLD_CHECK_*` codes, fingerprint and shape of the guard (already pinned), provisioning ACL over the `0012` plus `0013` grants. Not a schema auditor. |
+| R176-04 quiescence, Manager exclusion, setter and cleanup race, bounded waits | Downgrade refuses a connected Manager; `ACCESS EXCLUSIVE` stays before any hold is read; both commit orders of a setter against the downgrade are proved natively; waits stay bounded. The orders of a purge against a hold (Worker-first shared lock, then the fence read) need the cleanup implementation: `NOT_RUN`. Schema-only tests are not `FEN` acceptance. |
+| R176-05 sync #171 and the decisions | R1 approved (section 4). The contract at #171 head `8605bb9` was not re-read in this change; contract documents are TV3's. No claim that this migration alone prevents allocation, finalization, fallback or Outbox effects. |
+| R176-06 native regression and full CI on the exact synchronized head | Native files rerun; CI on the final head is read after the push. Unimplemented `FEN` paths stay `NOT_RUN`. |

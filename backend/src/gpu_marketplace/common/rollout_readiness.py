@@ -15,7 +15,8 @@ driver, SQL or exception text reaches it. Whatever cannot be verified is a probl
 Composition into Manager startup belongs to TV1; nothing calls this yet. ``repositories.phase2_readiness`` runs the
 same inspection as a Manager unit of work with a cleanup report. A report is a point-in-time observation and
 not an audit of constraints, indexes, column types or rewrite rules. It does check the provisioning identity of
-revision 0012 (group, the reserved login when it exists, exact privileges) with that revision's own function. It does not replace
+revision 0012 (group, the reserved login when it exists, exact privileges, plus the fence grants of 0013) with that
+revision's own function, and the three Worker security hold columns and their checks of 0013 (targeted, not a schema audit). It does not replace
 ``tools/verify_alembic_head.py``. See ``docs/development/handoffs/phase2/TV2_P2B_MIG05_READINESS.md``.
 """
 
@@ -39,6 +40,7 @@ from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 PHASE2_ROLLOUT_REVISION = "0013_worker_security_hold"
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
+HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
 MATRIX_REVISION = "0007_phase2b_r2_grants"
 WIDENED_CHECK_REVISION = "0008_manager_revision_read"  # owns table_level_problems
 PROBE_IDENTITY = RoleNames().manager_login
@@ -148,6 +150,10 @@ class ProblemCode(StrEnum):
     UNIQUE_KEY_MISSING = "UNIQUE_KEY_MISSING"
     UNIQUE_KEY_SHAPE = "UNIQUE_KEY_SHAPE"
     PROVISIONING_PRIVILEGES = "PROVISIONING_PRIVILEGES"
+    HOLD_COLUMN_MISSING = "HOLD_COLUMN_MISSING"
+    HOLD_COLUMN_SHAPE = "HOLD_COLUMN_SHAPE"
+    HOLD_CHECK_MISSING = "HOLD_CHECK_MISSING"
+    HOLD_CHECK_SHAPE = "HOLD_CHECK_SHAPE"
 
 
 @dataclass(frozen=True)
@@ -189,6 +195,7 @@ class RolloutGraph:
     delta: tuple
     widened: Callable[..., list[str]]
     provisioning: ModuleType
+    provision_grants: tuple
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -251,7 +258,9 @@ def load_rollout_graph(script: ScriptDirectory) -> RolloutGraph | None:
         delta = script.get_revision(GRANT_DELTA_REVISION).module.METADATA_GRANTS
         widened = script.get_revision(WIDENED_CHECK_REVISION).module.table_level_problems
         provisioning = script.get_revision(PROVISIONING_REVISION).module
-        return RolloutGraph(matrix, delta, widened, provisioning)
+        hold = script.get_revision(HOLD_REVISION).module
+        grants = provisioning.PROVISION_GRANTS + hold.PROVISION_GRANTS
+        return RolloutGraph(matrix, delta, widened, provisioning, grants)
     except Exception:
         return None
 
@@ -308,7 +317,8 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     _matrix_checks(connection, graph.matrix, graph.delta, graph.widened, found)
     _guard_checks(connection, found)
     _unique_key_checks(connection, found)
-    _provisioning_checks(connection, graph.provisioning, found)
+    _hold_checks(connection, found)
+    _provisioning_checks(connection, graph.provisioning, graph.provision_grants, found)
 
 
 def _session_checks(connection: Connection, found: list[Problem]) -> None:
@@ -380,7 +390,9 @@ def _matrix_checks(
             found.append(Problem(ProblemCode.PRIVILEGE_MATRIX))
 
 
-def _provisioning_checks(connection: Connection, provisioning: ModuleType, found: list[Problem]) -> None:
+def _provisioning_checks(
+    connection: Connection, provisioning: ModuleType, grants: tuple, found: list[Problem]
+) -> None:
     """The provisioning group and, when it exists, the reserved login, against the checks of revision 0012.
 
     A login that does not exist means provisioning is disabled and is not a problem. A login that does exist is judged
@@ -394,7 +406,7 @@ def _provisioning_checks(connection: Connection, provisioning: ModuleType, found
         return
     drifted = {problem.split(":", 1)[0] for problem in role_definition_problems(connection)}
     found.extend(Problem(ProblemCode.ROLE_DEFINITION, role) for role in (group, login) if role in drifted)
-    if provisioning.provisioning_problems(connection, provisioning.PROVISION_GRANTS, granted=True):
+    if provisioning.provisioning_problems(connection, grants, granted=True):
         found.append(Problem(ProblemCode.PROVISIONING_PRIVILEGES))
 
 
@@ -473,6 +485,13 @@ _UNIQUE_KEY_QUERY = text("""
 """)
 
 
+def unique_key_problems(connection: Connection) -> list[Problem]:
+    """The ``0011`` check on its own, for a migration that builds on it."""
+    found: list[Problem] = []
+    _unique_key_checks(connection, found)
+    return found
+
+
 def _unique_key_checks(connection: Connection, found: list[Problem]) -> None:
     """The named global ``UNIQUE`` of ``0011`` on ``public.worker_public_keys``, whatever the revision pin says.
 
@@ -488,13 +507,76 @@ def _unique_key_checks(connection: Connection, found: list[Problem]) -> None:
         found.append(Problem(ProblemCode.UNIQUE_KEY_SHAPE, UNIQUE_KEY_CONSTRAINT))
 
 
-def _guard_checks(connection: Connection, found: list[Problem]) -> None:
-    tables = sorted({table for table, _, _, _ in GUARDS})
+def guard_problems(connection: Connection, guards: Sequence[tuple[str, str, str, str]] = GUARDS) -> list[Problem]:
+    """Judge ``guards`` (default: every mandatory guard); a migration passes the guards of its predecessors."""
+    found: list[Problem] = []
+    _guard_checks(connection, found, guards)
+    return found
+
+
+HOLD_TABLE = "workers"
+# (type, NOT NULL, default expression) as ``format_type``, ``attnotnull`` and ``pg_get_expr`` report them.
+HOLD_COLUMNS = {
+    "security_hold": ("boolean", True, "false"),
+    "security_hold_at": ("timestamp(6) with time zone", False, None),
+    "security_hold_version": ("bigint", True, "'0'::bigint"),
+}
+# ``pg_get_constraintdef`` text of the three CHECK constraints of revision 0013.
+HOLD_CHECKS = {
+    "ck_workers_security_hold_version": "CHECK ((security_hold_version >= 0))",
+    "ck_workers_security_hold_at": "CHECK (((security_hold_version = 0) = (security_hold_at IS NULL)))",
+    "ck_workers_security_hold_state": "CHECK (((NOT security_hold) OR (security_hold_version > 0)))",
+}
+
+_HOLD_COLUMN_QUERY = text("""
+    SELECT a.attname AS name,
+           pg_catalog.format_type(a.atttypid, a.atttypmod) AS type,
+           a.attnotnull AS not_null,
+           pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default_expression,
+           a.attgenerated = '' AND a.attidentity = '' AS plain
+    FROM pg_catalog.pg_attribute AS a
+    LEFT JOIN pg_catalog.pg_attrdef AS d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE a.attrelid = pg_catalog.to_regclass('public.workers') AND a.attnum > 0 AND NOT a.attisdropped
+      AND a.attname = ANY(CAST(:names AS pg_catalog.text[]))
+""")
+_HOLD_CHECK_QUERY = text("""
+    SELECT c.conname AS name, pg_catalog.pg_get_constraintdef(c.oid) AS definition, c.convalidated AS validated
+    FROM pg_catalog.pg_constraint AS c
+    WHERE c.conrelid = pg_catalog.to_regclass('public.workers') AND c.contype = 'c'
+      AND c.conname = ANY(CAST(:names AS pg_catalog.text[]))
+""")
+
+
+def _hold_checks(connection: Connection, found: list[Problem]) -> None:
+    """Definition, nullability and default of the three fence columns and the three CHECKs of ``0013``.
+
+    Targeted security invariants of the Worker incident fence, not a general schema audit.
+    """
+    columns = {row["name"]: row for row in connection.execute(_HOLD_COLUMN_QUERY, {"names": list(HOLD_COLUMNS)}).mappings()}
+    for name, (kind, not_null, default) in HOLD_COLUMNS.items():
+        row = columns.get(name)
+        if row is None:
+            found.append(Problem(ProblemCode.HOLD_COLUMN_MISSING, name))
+        elif (row["type"], row["not_null"], row["default_expression"]) != (kind, not_null, default) or not row["plain"]:
+            found.append(Problem(ProblemCode.HOLD_COLUMN_SHAPE, name))
+    checks = {row["name"]: row for row in connection.execute(_HOLD_CHECK_QUERY, {"names": list(HOLD_CHECKS)}).mappings()}
+    for name, definition in HOLD_CHECKS.items():
+        row = checks.get(name)
+        if row is None:
+            found.append(Problem(ProblemCode.HOLD_CHECK_MISSING, name))
+        elif row["definition"] != definition or not row["validated"]:
+            found.append(Problem(ProblemCode.HOLD_CHECK_SHAPE, name))
+
+
+def _guard_checks(
+    connection: Connection, found: list[Problem], guards: Sequence[tuple[str, str, str, str]] = GUARDS
+) -> None:
+    tables = sorted({table for table, _, _, _ in guards})
     rows = {
         (row["table_name"], row["trigger_name"]): row
         for row in connection.execute(_TRIGGER_QUERY, {"tables": tables}).mappings()
     }
-    for table, trigger, function, event_name in GUARDS:
+    for table, trigger, function, event_name in guards:
         row = rows.pop((table, trigger), None)
         if row is None:
             found.append(Problem(ProblemCode.GUARD_MISSING, trigger))

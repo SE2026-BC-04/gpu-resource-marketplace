@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 import shutil
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
@@ -22,7 +23,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, Engine, make_url
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError, ProgrammingError
 from sqlalchemy.pool import NullPool
 
 from conftest import reset_schema
@@ -545,6 +546,62 @@ def test_upgrade_refuses_a_connected_manager(
     unchanged(at_parent, delete_body)
 
 
+KEY_GUARD = "trg_worker_public_keys_guard_update"
+KEY_FUNCTION = "fn_worker_public_keys_guard_update"
+KEY_UNIQUE = "uq_worker_public_keys_raw"
+
+
+@pytest.mark.parametrize(
+    ("break_it", "named", "match"),
+    [
+        (
+            (f"ALTER TABLE worker_public_keys DROP CONSTRAINT {KEY_UNIQUE}",),
+            f"UNIQUE_KEY_MISSING:{KEY_UNIQUE}", "predecessor revision drifted",
+        ),
+        (
+            (
+                f"ALTER TABLE worker_public_keys DROP CONSTRAINT {KEY_UNIQUE}",
+                f"ALTER TABLE worker_public_keys ADD CONSTRAINT {KEY_UNIQUE} UNIQUE (worker_id, public_key_raw)",
+            ),
+            f"UNIQUE_KEY_SHAPE:{KEY_UNIQUE}", "predecessor revision drifted",
+        ),
+        ((f"DROP TRIGGER {KEY_GUARD} ON worker_public_keys",), f"GUARD_MISSING:{KEY_GUARD}", "predecessor revision drifted"),
+        (
+            (f"ALTER TABLE worker_public_keys DISABLE TRIGGER {KEY_GUARD}",),
+            f"GUARD_DISABLED:{KEY_GUARD}", "predecessor revision drifted",
+        ),
+        (
+            (f"ALTER FUNCTION public.{KEY_FUNCTION}() SECURITY DEFINER",),
+            f"GUARD_FUNCTION_ATTRIBUTES:{KEY_GUARD}", "predecessor revision drifted",
+        ),
+        # PUBLIC may call the guard function: the provisioning check of 0012 refuses it first.
+        (
+            (f"GRANT EXECUTE ON FUNCTION public.{KEY_FUNCTION}() TO PUBLIC",),
+            f"can execute function public.{KEY_FUNCTION}", "provisioning privileges",
+        ),
+        (
+            (
+                f"CREATE OR REPLACE FUNCTION public.{KEY_FUNCTION}() RETURNS trigger LANGUAGE plpgsql "
+                "SET search_path = pg_catalog AS $x$ BEGIN RETURN NEW; END $x$",
+            ),
+            f"GUARD_FUNCTION_BODY:{KEY_GUARD}", "predecessor revision drifted",
+        ),
+    ],
+    ids=["unique-missing", "unique-other-shape", "guard-missing", "guard-disabled", "guard-definer", "guard-public", "guard-body"],
+)
+def test_upgrade_refuses_a_drifted_predecessor_before_any_change(
+    at_parent: Engine, alembic_config: Config, break_it: tuple[str, ...], named: str, match: str
+) -> None:
+    delete_body = body(at_parent, "fn_jobs_guard_delete")
+    run(at_parent, *break_it)
+
+    with pytest.raises(RuntimeError, match=match) as caught:
+        command.upgrade(alembic_config, REVISION)
+
+    assert named in str(caught.value)
+    unchanged(at_parent, delete_body)
+
+
 def test_upgrade_refuses_a_shadowing_temporary_table(
     at_parent: Engine, alembic_config: Config
 ) -> None:
@@ -680,6 +737,60 @@ def test_downgrade_waits_for_a_set_in_progress_and_then_refuses(at_parent: Engin
 
     assert isinstance(out[0], RuntimeError) and "security hold" in str(out[0])
     assert (version(at_parent), fence(at_parent, worker_id)[::2]) == (REVISION, (True, 1))
+
+
+def test_downgrade_refuses_a_connected_manager_and_changes_nothing(
+    at_parent: Engine, alembic_config: Config, test_database: TestDatabase
+) -> None:
+    """A fenced Manager reads the columns the downgrade drops."""
+    command.upgrade(alembic_config, REVISION)
+    with restored_login_role_credentials(at_parent):
+        password = secrets.token_hex(16)
+        run(at_parent, f"ALTER ROLE gpm_manager_app PASSWORD '{password}'")
+        url = make_url(test_database.url).set(username="gpm_manager_app", password=password)
+        manager = create_engine(url.render_as_string(hide_password=False), poolclass=NullPool)
+        try:
+            with manager.connect() as c:
+                c.execute(text("SELECT 1"))
+                with pytest.raises(RuntimeError, match="gpm_manager_app"):
+                    command.downgrade(alembic_config, PARENT)
+        finally:
+            manager.dispose()
+    assert (version(at_parent), fence_columns(at_parent)) == (REVISION, set(COLUMNS))
+
+
+def test_a_setter_queued_behind_the_downgrade_finds_no_column_instead_of_a_lost_hold(
+    at_parent: Engine, alembic_config: Config
+) -> None:
+    """The other commit order: the downgrade owns the Worker lock first, the setter arrives afterwards.
+
+    A reader keeps the downgrade waiting for its lock; the setter queues behind the downgrade's pending request. When the
+    downgrade commits, the setter must fail on the dropped column, never succeed against a table that lost the fence.
+    """
+    command.upgrade(alembic_config, REVISION)
+    worker_id = seeded_worker(at_parent)
+    reader = at_parent.connect()
+    reading = reader.begin()
+    setter = at_parent.connect()
+    try:
+        reader.execute(text("SELECT count(*) FROM workers"))
+        downgrade, downgraded = started(lambda: command.downgrade(alembic_config, PARENT))
+        blocked(at_parent)
+        queued, outcome = started(lambda: setter.execute(text(SET_HOLD), {"w": worker_id, "expected": 0}).one())
+        time.sleep(1.0)
+        assert queued.is_alive(), "the setter must queue behind the pending downgrade lock"
+        reading.rollback()
+        downgrade.join(30)
+        queued.join(30)
+    finally:
+        if reading.is_active:
+            reading.rollback()
+        reader.close()
+        setter.close()
+
+    assert downgraded == [None], downgraded
+    assert isinstance(outcome[0], (DBAPIError, ProgrammingError)), outcome
+    assert (version(at_parent), fence_columns(at_parent)) == (PARENT, set())
 
 
 def test_downgrade_gives_up_on_a_lock_without_a_partial_change(
