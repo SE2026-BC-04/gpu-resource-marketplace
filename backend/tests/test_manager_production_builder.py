@@ -306,8 +306,8 @@ def test_runtime_assembly_binds_all_database_ports_to_one_engine(monkeypatch):
     from gpu_marketplace.manager.signer_http import SignerProofHttpTransport
     captured = {}
     monkeypatch.setattr(composition, 'build_production_manager', lambda **kw: captured.update(kw) or captured)
-    engine = create_engine('postgresql+psycopg://localhost/test')
-    probe = create_engine('postgresql+psycopg://localhost/test')
+    engine = create_engine('postgresql+psycopg://gpm_manager_app:password@localhost/test')
+    probe = create_engine('postgresql+psycopg://gpm_manager_app:password@localhost/test')
     try:
         composition.build_engine_bound_manager(
             runtime_engine=engine, probe_engine=probe, admission=None,
@@ -446,3 +446,21 @@ def test_engine_bound_assembly_constructs_all_landed_runners():
         runtime.dispose()
         probe.dispose()
     asyncio.run(scenario())
+
+
+def test_engine_bound_assembly_rejects_manager_config_for_another_database():
+    from sqlalchemy import create_engine
+    from gpu_marketplace.manager.config import ManagerPhase2Config
+    url = 'postgresql+psycopg://gpm_manager_app:password@localhost/test'
+    runtime, probe = create_engine(url), create_engine(url)
+    config = ManagerPhase2Config(dispatch_token='A' * 43, database_url='postgresql+psycopg://gpm_manager_app:password@localhost/other')
+    try:
+        with pytest.raises(ValueError, match='database'):
+            composition.build_engine_bound_manager(runtime_engine=runtime, probe_engine=probe,
+                admission=None, migration_script=None, probe_budgets=None, outcome_owner_drain=None,
+                on_outcome=None, candidate_observation_seconds=1, deadline_observation_seconds=1,
+                lock_timeout_ms=1, statement_timeout_ms=1, signer_inputs={}, scheduler_inputs={},
+                outbox_inputs={'base_url': 'http://simulator:8080', 'config': config}, finalization_inputs={})
+    finally:
+        runtime.dispose()
+        probe.dispose()

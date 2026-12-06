@@ -1997,6 +1997,10 @@ def build_engine_bound_manager(
     scheduler = dict(scheduler_inputs)
     outbox = dict(outbox_inputs)
     finalization = dict(finalization_inputs)
+    from sqlalchemy.engine import make_url
+    config = outbox.get('config')
+    if type(config) is not ManagerPhase2Config or make_url(config.database_url.get_secret_value()) != runtime_engine.url:
+        raise ValueError('Manager config and runtime must use the same database URL')
     for values, forbidden in (
         (signer, {'sessions', 'lock_timeout_ms', 'statement_timeout_ms', 'transport'}),
         (scheduler, {'unit_of_work'}),
