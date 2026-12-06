@@ -61,6 +61,7 @@ from gpu_marketplace.repositories.finalization_contract import (
     RejectExpectation,
     RejectionProvenanceBlocked,
     SettlementInvariantBroken,
+    SettlementKind,
 )
 from gpu_marketplace.repositories.trusted_verification_read import PostgresTrustedVerificationReadV1
 from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
@@ -987,6 +988,28 @@ def test_order_rejection_first_the_setter_waits_and_the_committed_rejection_stay
     assert waited  # the exclusive request queued behind the rejection's shared Worker lock
     assert_rejected(world, case, untouched, RejectionCodeV1.INVALID_SIGNATURE)  # the hold does not undo it
     assert fence_of(world, case.job.worker_id) == (True, 1)
+
+
+@BLOCKED_GA6
+def test_gate_b_t1_of_a_held_worker_opens_no_intent(world: World) -> None:
+    """#171 section 3.5: ``T1`` takes the Worker lock shared first and reads the fence; held, it opens no intent.
+    Housekeeping that writes no business row (acknowledgement, the ``ROLLED_BACK`` closure, tightening) takes no Worker
+    lock and stays allowed, so it is not covered by this case."""
+    case = rejectable(world, RejectionCodeV1.INVALID_SIGNATURE)
+    with world.owner.begin() as connection:
+        set_hold(connection, case.job.worker_id)
+    untouched = world.state(case.job)
+
+    result = world.port().open_intent(
+        uuid.UUID(case.job.job_id),
+        SettlementKind.REJECT,
+        uuid.uuid4(),
+        inbox_id=uuid.UUID(case.candidate.inbox_id),
+        result_id=uuid.UUID(case.candidate.payload["result_id"]),
+    )
+
+    assert name(result) != "IntentOpened"
+    assert world.state(case.job) == untouched  # the slot is still idle: no intent, no fence write
 
 
 @BLOCKED_GA6

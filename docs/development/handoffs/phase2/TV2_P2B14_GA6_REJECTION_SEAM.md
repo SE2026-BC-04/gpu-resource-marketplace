@@ -126,7 +126,10 @@ SELECT pg_advisory_xact_lock(hashtext('gpm:worker-key-id'), hashtext(:key_id));
 | Set-hold (incident fence, `0013` schema only) | exclusive | none | none | none | none | none | `workers` row by `UPDATE` |
 | GA-6 rejection write (Gate B `T2`) | shared, first | try shared | `FOR UPDATE` | `FOR UPDATE` | `T2`: attempt | `FOR UPDATE`, update | plain read |
 | `finalize_one` | none | none | `FOR UPDATE` | `FOR UPDATE` | allocation | `FOR UPDATE` | FK `KEY SHARE` on insert of the signed result |
-| Gate B `T1`, tightening, closure, acknowledgement, lift | none | none | row | row | attempt | as #139 | none |
+| Gate B `T1` (intent creation) | shared, first; reads the authoritative fence in a later statement; held: no intent is opened (#171 section 3.5) | none | row | row | attempt | as #139 | none |
+| Gate B `T2` of another kind (finalize, fallback) | shared, first (fenced paths of #171, not this seam) | none | row | row | attempt | as #139 | none |
+| Gate B housekeeping without a business effect: acknowledgement, `ROLLED_BACK` closure, tightening to `UNRESOLVED` | none (separate lock contract, allowed while held, #171 section 3.2) | none | row | row | attempt | as #139 | none |
+| Lift | on hold (no path exists) | | | | | | |
 | Housekeeping, fallback, ingress | none | none | row | row | as today | as today | none |
 
 There is no key deletion. If one were ever authorized it would be its own transaction (Worker lock, then key lock, then the row) and never part of a Job purge, which would take a key lock after domain locks.
@@ -174,14 +177,17 @@ The writer exists, but this PR does not exercise it: the key writer in the seam 
 
 **Accepted key lifecycle policy** (`TV3_KEY_LIFECYCLE_PROVISIONING_CONTRACT.md` KL-15, KL-17, KL-18, KL-20, KL-25, with `DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01` and `DEC-P2C-RETENTION-KEY-LIFECYCLE-09`; this replaces the earlier proposal of #140 comment 7370362764):
 
-- **Registration** under the Worker lock exclusive, then the key-identity lock exclusive. **Retirement** under the Worker lock exclusive first, then the retiring key's lock exclusive, and only when the active rows are exactly the expected `{K1, K2}` and the Worker has no `RUNNING` Job (KL-17); while an incident hold is set it is refused with a `RUNNING` Job, and an emergency exception needs its own TV1 decision (KL-25).
+- **Registration** under the Worker lock exclusive, then the key-identity lock exclusive. **Retirement** always takes the Worker lock exclusive first, then the retiring key's lock exclusive, and needs the Worker to have no `RUNNING` Job (KL-17); no key is ever deleted. There are two distinct retirements (`DEC-P2C-RETENTION-KEY-LIFECYCLE-09` D05):
+  - **Completing or aborting a rotation** (two active keys): the active rows must be exactly the expected `{K1, K2}` (which proves ownership) and the operator attests the self-check of the exact kept key (KL-17, KL-18).
+  - **Authorized sole-active-key decommissioning** (`retire` of the only active key): an intentional decommissioning of the signer by the authorized operator after quiesce and drain. A new retirement then requires exactly that sole active key and no `RUNNING` Job; two active keys require complete or abort. With zero active keys G1 gives no proof, so allocation stays blocked, retired evidence is kept and no hold is lifted. A fresh G1 proof of possession is required before any subsequent allocation (KL-10, KL-16). The no-write `ALREADY_RETIRED` answer and the reconciliation of a lost `COMMIT` are not new retirements, and an attestation does not prove live possession of a key.
+  - While an incident hold is set retirement is refused with a `RUNNING` Job; an emergency exception needs its own TV1 decision (KL-25).
 - **No key deletion** by any runtime or provisioning identity (KL-03, KL-20, KL-21). A retired key is kept for historical verification, including a key named only by a `PENDING` Inbox row. The earlier wording that allowed deleting a retired key is withdrawn. The owner can still delete (the premise `N-07` shows it); that is the controlled offline maintenance procedure, with no runtime path.
 - **Immutable registry facts:** `key_id`, `worker_id`, `public_key_raw` and `registered_at` never change; `retired_at` changes once from `NULL` to database time. A repair retires the row and registers a new key under a new `key_id`. The public key is also globally unique (`0011`).
 - **Admission** of exactly 32 bytes, canonical `y`, not small-order, with a registration self-check (`admit_worker_public_key_v1`). It is not curve or subgroup validation and not the G1 proof of possession.
 - **Dedicated provisioning identity:** the group `gpm_provision_rw` holds the grants (`0012`), the login `gpm_provision_app` is the exact expected identity of the writer, which checks `current_user` and `session_user` itself (KL-35). Real credentials and deployment need their own authorization.
 - **Offline owner or maintenance work** is an explicit procedure that bypasses this contract and must take the locks of section 5; it never includes key deletion.
 
-TV3 confirms the compatibility of this policy text (TV1 review R140-03); that confirmation is not recorded here until TV3 gives it.
+TV1 reports that TV3 confirms the final compatibility delta (#140 comment 7462300635, after R140-06 and R140-07).
 
 **Durability: all four codes are on hold.**
 
@@ -198,7 +204,7 @@ Rejected alternatives: `LOCK TABLE ... IN SHARE MODE` and `SELECT ... FOR SHARE`
 
 State and reason names are those of v0.3; `Q` numbers and "v0.2" section numbers refer to the base design. A `T2` closure is `state='CLOSED'` with `closed_as`. A rejection leaves the Job `RUNNING`, so after a positively known closure (`COMMITTED` or `NO_EFFECT`) the owner acknowledges it (`CLOSED` to `IDLE`) in a separate transaction before another `T1` can open (v0.3 section 3).
 
-- Steps 1 to 3 run before `T1`; `T1` records the assessment's code. `FRESH_VERIFIED`, `CODE_DIFFERS`, `BindingMismatchNoop` and assessment faults therefore open no intent (`Q14`).
+- Steps 1 to 3 run before `T1`; `T1` records the assessment's code. `FRESH_VERIFIED`, `CODE_DIFFERS`, `BindingMismatchNoop` and assessment faults therefore open no intent (`Q14`). `T1` itself takes the Worker lock shared first and reads the authoritative fence in a later statement; a held Worker opens no new intent (`SecurityHeld` before any slot write, #171 section 3.5). That is intent creation. Acknowledgement of a positively known closure, the `ROLLED_BACK` closure and tightening to `UNRESOLVED` write no business row, take no Worker lock and stay allowed while held; they keep their own lock contract and are never blocked by the fence. A closure counts only when its `COMMIT` is known.
 - `T2` takes the Worker lock shared first, then the key try lock, **before** Listing, Job and attempt. Gate B v0.3 amends v0.2 section 8 ("No advisory or Outbox lock") for `REJECT` only. A held Worker answers `SecurityHeld`: with a committed intent the closure is `CLOSED`, `NO_EFFECT` only on a positively committed closure with no business write (slot housekeeping needs no Worker lock, #171 section 3.2); without one, nothing was opened. When the try fails, the same `T2` continues in the lock order and commits only the `NO_EFFECT` closure (`KEY_BUSY`); `KEY_FACTS_CHANGED` closes the same way. An unknown outcome stays fenced.
 
 | `T2` answer | Proposed slot result |
@@ -251,7 +257,7 @@ A lost `REJECT` whose fresh verdict differs is tightened to `UNRESOLVED`, `VERDI
 | N-13 | the actual provisioning writer (`key_provisioning/service.py`, landed) under its own native login (`gpm_provision_app`), both orders against a real rejection | NOT_RUN. Needs durable rejection for the rejection half, which stays `BLOCKED`; writer serialization and role isolation premises may be run independently under disposable credentials, and are not part of this PR |
 | N-14 | backend killed while holding the key lock; saturation; Gate B `T1`/`T2` composition | NOT_RUN |
 | N-16 | Worker-first lock order: allocation, rotation and a rejection-shaped transaction finish; Worker after key deadlocks; a same-Worker registration is met at the Worker lock and a registration under another Worker at the key try-lock; the Job worker is immutable (so the locator is a hint) | PASS (premise, raw statements) |
-| N-17 | incident fence: a held Worker yields `SecurityHeld` for each of the four codes, nothing written; both commit orders (hold first with the rejection queued behind the setter; rejection first with the setter queued, hold never undoes it); unreadable fence fails closed; a locator that differs under the locks aborts with no write | BLOCKED (strict expected failures; durable rejection and the fenced domain paths do not exist) |
+| N-17 | incident fence: a held Worker yields `SecurityHeld` for each of the four codes, nothing written; Gate B `T1` of a held Worker opens no intent (housekeeping without a business effect stays allowed and is not blocked); both commit orders (hold first with the rejection queued behind the setter; rejection first with the setter queued, hold never undoes it); unreadable fence fails closed; a locator that differs under the locks aborts with no write | BLOCKED (strict expected failures; durable rejection and the fenced domain paths do not exist) |
 | N-15 | the landed provider (#136) and `assess_rejection_v1` (#141) on the native Manager login give, for each of the four codes, bytes, hash, identities, `received_at` and key facts equal to the retained rows and registry, one `CLEAN` report, nothing written | PASS (premise) |
 
 The eight earlier `BLOCKED_GA6` cases (four test functions) in `test_finalization_repository_contract_postgres.py` stay. At implementation their port construction needs a `trusted_reads` provider.
@@ -298,12 +304,12 @@ v0.5, after the review of #140 (R140-01 to R140-05): the rejection tests follow 
 
 | Check | Tree | Result |
 |---|---|---|
-| `test_finalization_rejection_seam_postgres.py` and `test_finalization_repository_contract_postgres.py`, disposable PostgreSQL 16.15, Windows host | the branch after the ordinary merge of `main@0537add` (includes #166, #173 and #175) | 89 passed (premises, including three new ones, and the unchanged contract cases); 57 strict expected failures (`BLOCKED`), none unexpectedly passing. The RED choreography after `reject_candidate` has not run against any implementation |
+| `test_finalization_rejection_seam_postgres.py` and `test_finalization_repository_contract_postgres.py`, disposable PostgreSQL 16.15, Windows host | the branch after the ordinary merge of `main@0537add` (includes #166, #173 and #175) | 89 passed (premises, including three new ones, and the unchanged contract cases); 58 strict expected failures (`BLOCKED`), none unexpectedly passing. The RED choreography after `reject_candidate` has not run against any implementation |
 | Full Linux CI on the exact head | | recorded in the PR report |
 
 ## 11. Open items
 
-- **TV3:** final compatibility confirmation of this design and test delta with the accepted contracts (key lifecycle KL-15/17/18/20/25, incident fence #171, which is still open on its own PR); the curve-point classification allowed by `CLOSEOUT-04` (the landed admission is not curve or subgroup validation).
+- **TV3:** confirmed the final compatibility delta as reported by TV1 (#140 comment 7462300635); the incident fence document of #171 is still open on its own PR, so it is read from that branch; the curve-point classification allowed by `CLOSEOUT-04` (the landed admission is not curve or subgroup validation).
 - **TV2, after this PR lands:** native writer-serialization evidence with the actual provisioning writer (`key_provisioning/service.py`) under its own native login (`N-13`), then `N-14`. The test fixture writer and the strict expected failures are not evidence for either.
 - **TV1:** durable rejection stays on hold until the evidence of section 6 exists and is accepted; any escalation to coverage option B.
 - **With the implementation:** the report sinks of `reject_candidate` (section 4); the interim `KEY_ABSENCE_NOT_PROVABLE` test; review of every blocked case when its mark is removed.
