@@ -735,8 +735,18 @@ REVOKE_CONNECT = (
 
 def final_problems(owner: Engine, alembic_config: Config, *statements: str) -> list[str]:
     module = provisioning_module(alembic_config)
+    script = ScriptDirectory.from_config(alembic_config)
+    # A later revision adds grants of its own (the fence columns of 0013): the group holds all of them at the head.
+    grants = module.PROVISION_GRANTS + sum(
+        (
+            revision.module.PROVISION_GRANTS
+            for revision in script.walk_revisions(base=REVISION, head=script.get_current_head())
+            if revision.revision != REVISION and hasattr(revision.module, "PROVISION_GRANTS")
+        ),
+        (),
+    )
     with drifted(owner, *statements) as c:
-        return module.provisioning_problems(c, module.PROVISION_GRANTS, granted=True)
+        return module.provisioning_problems(c, grants, granted=True)
 
 
 def test_the_final_state_has_no_finding_with_or_without_the_reserved_login(

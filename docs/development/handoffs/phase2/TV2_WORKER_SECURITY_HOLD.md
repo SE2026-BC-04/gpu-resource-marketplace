@@ -86,3 +86,12 @@ The other 18 failures are the known set of this Windows host, seen on earlier tr
 | R176-04 quiescence, Manager exclusion, setter and cleanup race, bounded waits | Downgrade refuses a connected Manager; `ACCESS EXCLUSIVE` stays before any hold is read; both commit orders of a setter against the downgrade are proved natively; waits stay bounded. The orders of a purge against a hold (Worker-first shared lock, then the fence read) need the cleanup implementation: `NOT_RUN`. Schema-only tests are not `FEN` acceptance. |
 | R176-05 sync #171 and the decisions | R1 approved (section 4). The contract at #171 head `8605bb9` was not re-read in this change; contract documents are TV3's. No claim that this migration alone prevents allocation, finalization, fallback or Outbox effects. |
 | R176-06 native regression and full CI on the exact synchronized head | Native files rerun; CI on the final head is read after the push. Unimplemented `FEN` paths stay `NOT_RUN`. |
+
+### Evidence of the R176 revisions
+
+| Run | Result |
+|---|---|
+| New tests (predecessor drift, fence columns and checks, fence grants, downgrade with a connected Manager and with a queued setter) before the code | 9 failed, 25 errors (the errors: the upgrade to the head already failed after merging #172, whose provisioning check needs the `granted` state) |
+| The same tests after the code | 34 passed |
+| Full `backend/tests tests` at `31b6a9e` | 5807 passed, 14 xfailed, 21 failed: the 18 known Windows-host and browser failures and 3 tests of this branch (two stand-in graph cases and one final-state helper that did not know the `0013` grants); CI at `31b6a9e` showed the same 3 |
+| Provisioning, readiness, readiness unit and hold files after correcting those 3 tests | 400 passed |

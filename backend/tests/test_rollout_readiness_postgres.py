@@ -1026,13 +1026,22 @@ def test_the_database_refuses_a_write_from_inside_the_probe(
         "    return []\n",
         encoding="utf-8",
     )
+    # The provisioning and fence revisions only have to load; the write is stopped before their checks run.
+    (versions / "provisioning.py").write_text(
+        f"revision = {readiness.PROVISIONING_REVISION!r}\ndown_revision = {WIDENED_CHECK_REVISION!r}\n"
+        "PROVISION_GRANTS = ()\n",
+        encoding="utf-8",
+    )
     (versions / "delta.py").write_text(
-        f"revision = {GRANT_DELTA_REVISION!r}\ndown_revision = {WIDENED_CHECK_REVISION!r}\nMETADATA_GRANTS = ()\n",
+        f"revision = {GRANT_DELTA_REVISION!r}\ndown_revision = {readiness.PROVISIONING_REVISION!r}\n"
+        "METADATA_GRANTS = ()\nPROVISION_GRANTS = ()\n",
         encoding="utf-8",
     )
     if GRANT_DELTA_REVISION != PHASE2_ROLLOUT_REVISION:  # one file when the head also changes the grants
         (versions / "head.py").write_text(
-            f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {GRANT_DELTA_REVISION!r}\n", encoding="utf-8"
+            f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {GRANT_DELTA_REVISION!r}\n"
+            "PROVISION_GRANTS = ()\n",
+            encoding="utf-8",
         )
     engine = create_engine(test_database.url, isolation_level=isolation)
     try:
