@@ -8,11 +8,14 @@ from uuid import uuid4
 
 import pytest
 from gpu_marketplace.key_provisioning import __main__ as cli
-from gpu_marketplace.key_provisioning.security_hold import SecurityHoldResult
+from gpu_marketplace.key_provisioning.security_hold import (
+    PROVISION_LOGIN,
+    SecurityHoldResult,
+)
 from gpu_marketplace.key_provisioning.service import KeyLifecycleError
-from key_lifecycle_fakes import ROLE
 
 AT = datetime(2026, 12, 5, tzinfo=UTC)
+ROLE = PROVISION_LOGIN
 URL = "postgresql+psycopg://u:SECRET-SENTINEL@h/d"
 
 

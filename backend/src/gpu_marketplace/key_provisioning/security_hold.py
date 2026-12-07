@@ -22,6 +22,7 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from gpu_marketplace.common.db_roles import RoleNames
 from gpu_marketplace.key_provisioning.service import (
     _IDENTITY,
     _ISOLATION,
@@ -43,6 +44,16 @@ _READ = text(
     "SELECT security_hold, security_hold_at, security_hold_version FROM workers WHERE id = :worker_id"
 )
 _TABLES = (_KEY_TABLE, "public.workers")
+# The only identity that may set a hold: the approved reserved login (KL-05), never the NOLOGIN group and never
+# whatever name the operator passes. The operator's input must equal it; it does not choose it.
+PROVISION_LOGIN = RoleNames().provision_login
+# The authenticated user of this backend is not changed by SET SESSION AUTHORIZATION, so a superuser acting as the
+# login is told apart from the login itself; a role that cannot log in (the group) never passes.
+_LOGIN_IDENTITY = text(
+    "SELECT EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname = session_user AND r.rolcanlogin) "
+    "AND EXISTS (SELECT 1 FROM pg_stat_activity a WHERE a.pid = pg_backend_pid() "
+    "AND a.usename = CAST(:role AS name))"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +100,8 @@ class WorkerSecurityHoldV1:
         """Report success only after a known COMMIT or a read of the committed state."""
         if type(expected_version) is not int or expected_version < 0:
             raise ValueError("the expected version must be a non-negative integer")
+        if self._expected_db_role != PROVISION_LOGIN:
+            raise KeyLifecycleError("IDENTITY_NOT_ALLOWED")  # before any connection is opened
 
         def work(connection: Any) -> tuple[SecurityHoldResult, bool]:
             parameters = {"worker_id": worker_id, "expected_version": expected_version}
@@ -150,6 +163,9 @@ class WorkerSecurityHoldV1:
                 identity = {"role": self._expected_db_role, "table": table}
                 if connection.execute(_IDENTITY, identity).scalar_one() is not True:
                     raise KeyLifecycleError("IDENTITY_NOT_ALLOWED")  # closing rolls back
+            login = {"role": self._expected_db_role}
+            if connection.execute(_LOGIN_IDENTITY, login).scalar_one() is not True:
+                raise KeyLifecycleError("IDENTITY_NOT_ALLOWED")
             connection.execute(_LOCK_WORKER, {"worker_id": worker_id})
             value, wrote = work(connection)
             if wrote:

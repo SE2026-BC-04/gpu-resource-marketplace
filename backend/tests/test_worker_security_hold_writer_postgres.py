@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from threading import Event
 from time import monotonic, sleep
 from typing import Any
@@ -34,9 +36,11 @@ from gpu_marketplace.key_provisioning.service import (
 )
 from key_lifecycle_fakes import connection_lost, material
 from key_lifecycle_roles import temporary_role, writer_connect
-from sqlalchemy import text
+from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.pool import NullPool
 from test_key_provisioning_role_postgres import GROUP, LOGIN, provisioning_login, run
 from test_schema_constraints import add_job, add_listing, add_user, add_worker
 
@@ -438,6 +442,62 @@ def test_the_cluster_owner_is_refused_even_when_named_as_the_expected_role(owner
     with owner.connect() as connection:
         name = str(connection.execute(text("SELECT current_user")).scalar_one())
     _refused(owner.connect, name, owner, worker_id)
+
+
+# --- R180-01: the exact approved login, not whatever the operator names ----------------------
+
+
+@contextmanager
+def real_login(owner: Engine, test_database: TestDatabase, name: str, *groups: str) -> Iterator[Engine]:
+    """A login with a random password that connects by itself, so nothing is faked by SET SESSION AUTHORIZATION."""
+    password = secrets.token_hex(16)
+    run(
+        owner,
+        f"CREATE ROLE {name} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{password}'",
+        *(f"GRANT {group} TO {name}" for group in groups),
+    )
+    engine = create_engine(
+        make_url(test_database.url).set(username=name, password=password).render_as_string(hide_password=False),
+        poolclass=NullPool,
+    )
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+        run(
+            owner,
+            f"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '{name}'",
+            f"DROP OWNED BY {name}",
+            f"DROP ROLE {name}",
+        )
+
+
+def test_a_second_member_of_the_provisioning_group_is_refused_under_its_own_name(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    worker_id = new_worker(owner)
+    with real_login(owner, test_database, "gpm_second_member", GROUP) as second:
+        _refused(second.connect, "gpm_second_member", owner, worker_id)
+
+
+def test_a_superuser_session_authorized_as_the_login_is_refused(owner: Engine, test_database: TestDatabase) -> None:
+    """``SET SESSION AUTHORIZATION`` makes session_user and current_user the login; the authenticated user stays."""
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database):
+        _refused(writer_connect(owner, LOGIN), LOGIN, owner, worker_id)
+
+
+@pytest.mark.parametrize("expected", [GROUP, "someone_else", "gpm_manager_app", "gpm_provision_app "])
+def test_only_the_approved_login_name_is_accepted_and_nothing_is_opened_otherwise(expected: str) -> None:
+    opened: list[int] = []
+
+    def connect() -> Connection:
+        opened.append(1)
+        raise AssertionError("no connection may be opened for a role other than the approved login")
+
+    with pytest.raises(KeyLifecycleError) as refused:
+        setter(connect, expected).set_hold(uuid4(), expected_version=0)
+    assert refused.value.code == "IDENTITY_NOT_ALLOWED" and opened == []
 
 
 # --- the operator CLI, run for real against the reserved login -------------------------------

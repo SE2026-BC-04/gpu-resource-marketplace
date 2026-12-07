@@ -11,11 +11,15 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from gpu_marketplace.key_provisioning.security_hold import WorkerSecurityHoldV1
+from gpu_marketplace.key_provisioning.security_hold import (
+    PROVISION_LOGIN,
+    WorkerSecurityHoldV1,
+)
 from gpu_marketplace.key_provisioning.service import KeyLifecycleError
-from key_lifecycle_fakes import ROLE, connection_lost
+from key_lifecycle_fakes import connection_lost
 
 AT = datetime(2026, 12, 5, tzinfo=UTC)
+ROLE = PROVISION_LOGIN
 
 
 class _Result:
@@ -74,7 +78,7 @@ class _Connection:
         sql = " ".join(str(statement).split())
         p, db = dict(parameters or {}), self.db
         db.log.append(sql)
-        if sql.startswith("SELECT current_user = "):
+        if sql.startswith(("SELECT current_user = ", "SELECT EXISTS (SELECT 1 FROM pg_roles r")):
             return _Result([db.identity_allowed])
         if sql.startswith(("SET ", "SELECT set_config", "SELECT pg_advisory")):
             return _Result([None])
