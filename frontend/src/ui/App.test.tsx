@@ -72,7 +72,7 @@ describe("App shell with Login", () => {
     consoleSpies.forEach((spy) => expect(spy).not.toHaveBeenCalled());
   });
 
-  it("mounts Listings and Jobs with the same volatile SessionStore after sign-in", async () => {
+  it("mounts the Client Dashboard with the volatile SessionStore and links to existing Jobs and Listings", async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(JSON.stringify({ items: [], next_cursor: null }), {
         status: 200,
@@ -87,13 +87,13 @@ describe("App shell with Login", () => {
 
     fillAndSubmit(user.loginName);
 
-    expect(await screen.findByRole("heading", { name: "GPU Listings" })).toBeInTheDocument();
-    expect(await screen.findByRole("heading", { name: "My Jobs" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Gửi công việc" })).toBeInTheDocument();
-    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole("heading", { name: "Client Dashboard" })).toBeInTheDocument();
+    expect(await screen.findByText("No Jobs are available in this view yet.")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "View Jobs" })).toHaveAttribute("href", "#/jobs");
+    expect(screen.getByRole("link", { name: "Browse GPU Listings" })).toHaveAttribute("href", "#/listings");
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
     const requests = fetcher.mock.calls;
     const urls = requests.map(([input]) => String(input));
-    expect(urls.some((url) => url.includes("/api/v1/gpu-listings?"))).toBe(true);
     expect(urls.some((url) => url.includes("/api/v1/jobs?"))).toBe(true);
     for (const request of requests) {
       const headers = new Headers(request[1]?.headers);
@@ -101,6 +101,35 @@ describe("App shell with Login", () => {
       expect(request[1]?.cache).toBe("no-store");
       expect(request[1]?.credentials).toBe("omit");
     }
+  });
+
+  it("opens a Job detail from its canonical hash deep link and exposes history navigation", async () => {
+    const jobId = "33333333-3333-4333-8333-333333333351";
+    const response = {
+      id: jobId,
+      listing_id: "11111111-1111-4111-8111-111111111111",
+      worker_id: "22222222-2222-4222-8222-222222222222",
+      gpu_count: 1,
+      duration_seconds: 60,
+      status: "COMPLETED",
+      failure_reason: null,
+      submitted_at: "2026-12-01T10:00:00.000000Z",
+      started_at: "2026-12-01T10:01:00.000000Z",
+      terminal_at: "2026-12-01T10:02:00.000000Z",
+    };
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const url = String(input);
+      return url.endsWith(`/api/v1/jobs/${jobId}`)
+        ? new Response(JSON.stringify(response), { status: 200 })
+        : new Response(JSON.stringify({ items: [response], next_cursor: null }), { status: 200 });
+    }));
+    window.location.hash = `#/jobs/${jobId}`;
+    const { user } = setup({}, "CLIENT");
+    fillAndSubmit(user.loginName);
+
+    expect(await screen.findByRole("heading", { name: "Chi tiết công việc" })).toBeInTheDocument();
+    expect(await screen.findByText(jobId, { selector: ".job-detail code" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Job History" })).toHaveAttribute("href", "#/history");
   });
 
   it("asks for both fields without calling the API", () => {

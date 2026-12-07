@@ -9,6 +9,7 @@ import {
   JOB_STATUSES,
 } from "../../api/jobs";
 import type { JobCollectionResponse, JobFailureReason, JobResponse, JobStatus, JobsApi, SubmitJobRequest } from "../../api/jobs";
+import { jobDetailsHref } from "../shell/routes";
 import "./jobs.css";
 
 const statusLabels: Record<JobStatus, string> = {
@@ -295,7 +296,7 @@ export function SubmitJobForm({ onSubmit, onSubmitted }: {
   );
 }
 
-export function JobsPage({ api, user, allowSubmit = true }: { api: JobsApi; user: AuthUser; allowSubmit?: boolean }) {
+export function JobsPage({ api, user, allowSubmit = true, selectedJobId }: { api: JobsApi; user: AuthUser; allowSubmit?: boolean; selectedJobId?: string | null }) {
   const emptyCollection: JobCollectionResponse = { items: [], next_cursor: null };
   const [listResult, setListResult] = useState<{
     key: string;
@@ -305,7 +306,7 @@ export function JobsPage({ api, user, allowSubmit = true }: { api: JobsApi; user
   const [statusFilter, setStatusFilter] = useState<JobStatus | "">("");
   const [cursor, setCursor] = useState<string | undefined>();
   const [previousCursors, setPreviousCursors] = useState<Array<string | undefined>>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(selectedJobId ?? null);
   const [detailResult, setDetailResult] = useState<{
     key: string;
     job: JobResponse | null;
@@ -447,7 +448,23 @@ export function JobsPage({ api, user, allowSubmit = true }: { api: JobsApi; user
     detailRequestKeyRef.current = nextKey;
     selectedIdRef.current = id;
     setSelectedId(id);
+    if (selectedJobId !== undefined && window.location.hash.startsWith("#/jobs")) {
+      window.location.hash = jobDetailsHref(id);
+    }
   }
+
+  useEffect(() => {
+    if (selectedJobId === undefined || selectedJobId === selectedIdRef.current) return;
+    if (selectedJobId === null) {
+      detailGenerationRef.current += 1;
+      setDetailGeneration(detailGenerationRef.current);
+      selectedIdRef.current = null;
+      setSelectedId(null);
+      setDetailResult(null);
+      return;
+    }
+    selectJob(selectedJobId);
+  }, [selectedJobId]);
 
   return (
     <section className="jobs-page" aria-labelledby="jobs-page-title">

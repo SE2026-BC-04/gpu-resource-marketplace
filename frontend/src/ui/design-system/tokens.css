@@ -1,0 +1,41 @@
+:root {
+  color-scheme: dark;
+  --fx-canvas: #0b0d12;
+  --fx-surface: #121720;
+  --fx-surface-raised: #1a202b;
+  --fx-surface-soft: #171d27;
+  --fx-brand: #ff8643;
+  --fx-brand-strong: #ff9b62;
+  --fx-text: #f4f6fa;
+  --fx-muted: #a9b2c3;
+  --fx-subtle: #7e899c;
+  --fx-border: #354153;
+  --fx-border-strong: #697588;
+  --fx-success: #4adea5;
+  --fx-pending: #f4c66a;
+  --fx-error: #ff7c85;
+  --fx-info: #82b4ff;
+  --fx-radius-sm: 9px;
+  --fx-radius-md: 14px;
+  --fx-radius-lg: 20px;
+  --fx-shadow-panel: 0 20px 56px rgb(0 0 0 / 24%);
+  --fx-space-1: 4px;
+  --fx-space-2: 8px;
+  --fx-space-3: 12px;
+  --fx-space-4: 16px;
+  --fx-space-6: 24px;
+  --fx-space-8: 32px;
+  --fx-space-10: 40px;
+  --fx-space-12: 48px;
+  --fx-space-16: 64px;
+}
+
+body {
+  color: var(--fx-text);
+  background:
+    radial-gradient(ellipse at 72% -15%, rgb(255 134 67 / 9%), transparent 38rem),
+    var(--fx-canvas);
+}
+
+::selection { color: #160d08; background: var(--fx-brand); }
+
