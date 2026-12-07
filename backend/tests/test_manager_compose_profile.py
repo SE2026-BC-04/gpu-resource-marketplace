@@ -85,5 +85,7 @@ def test_standalone_provisions_real_schema_before_manager_and_uses_restricted_lo
     assert bootstrap < migration < startup
     assert 'gpm_manager_app:' in runtime_values['GPU_MARKETPLACE_MANAGER_DATABASE_URL']
     assert 'gpm_api_app:' in runtime_values['GPU_MARKETPLACE_API_DATABASE_URL']
+    from gpu_marketplace.common.config import Settings
+    Settings.validate_cors_origins(json.loads(runtime_values['GPU_MARKETPLACE_CORS_ORIGINS']))
     assert any(args[0] == 'up' and args[-1] == 'postgres' for args in calls)
     assert calls[-1] == ('down', '--volumes', '--remove-orphans')

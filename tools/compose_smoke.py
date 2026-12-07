@@ -101,9 +101,10 @@ def verify_standalone_manager(used_ports: set[int]) -> None:
         f"postgresql+psycopg://gpu_marketplace:{owner_password}@postgres:5432/{database_name}"
     )
     manager_port = available_port(used_ports)
+    frontend_port = available_port(used_ports)
     manager_env = make_smoke_env_file(
         {
-            "FRONTEND_HOST_PORT": available_port(used_ports),
+            "FRONTEND_HOST_PORT": frontend_port,
             "API_HOST_PORT": available_port(used_ports),
             "POSTGRES_HOST_PORT": manager_port,
             "POSTGRES_DB": database_name,
@@ -119,7 +120,7 @@ def verify_standalone_manager(used_ports: set[int]) -> None:
             "GPU_MARKETPLACE_LISTING_CURSOR_SECRET": secrets.token_hex(32),
             "GPU_MARKETPLACE_JOBS_CURSOR_SECRET": secrets.token_hex(32),
             "GPU_MARKETPLACE_PUBLIC_API_URL": "",
-            "GPU_MARKETPLACE_CORS_ORIGINS": "[]",
+            "GPU_MARKETPLACE_CORS_ORIGINS": f'["http://localhost:{frontend_port}"]',
         }
     )
     manager_values = read_env_values(manager_env)
