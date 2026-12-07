@@ -117,3 +117,15 @@ export function compareBaselinePreserved(oneX, fiveX) {
   }
   return oneX.seed === fiveX.seed && oneX.fixture_epoch_utc === fiveX.fixture_epoch_utc;
 }
+
+export function validateFixturePlan(plan) {
+  if (!plan || typeof plan !== "object") throw new TypeError("fixture plan is required");
+  let expected;
+  try {
+    expected = buildFixturePlan(plan.dataset, { sourceRevision: plan.source_revision, fixtureEpochUtc: plan.fixture_epoch_utc });
+  } catch {
+    throw new TypeError("fixture plan metadata is invalid");
+  }
+  if (JSON.stringify(plan) !== JSON.stringify(expected)) throw new TypeError("fixture plan differs from deterministic approved graph");
+  return plan;
+}
