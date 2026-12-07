@@ -214,8 +214,12 @@ test("E2-01/03/06/07/08/14: Login, Bearer use, storage, console and Logout", asy
   // E2-01: role from the database is shown; exactly one Login, then /me confirms it.
   await expect(page.getByRole("region", { name: "Tài khoản hiện tại" })).toContainText("Client — thuê GPU");
   await expect(page.getByRole("heading", { name: "Client Dashboard" })).toBeVisible();
+  const listingsResponse = page.waitForResponse((response) =>
+    response.request().method() === "GET" && new URL(response.url()).pathname === "/api/v1/gpu-listings",
+  );
   await page.getByRole("link", { name: "Browse GPU Listings" }).click();
   await expect(page).toHaveURL(/#\/listings$/);
+  expect((await listingsResponse).status()).toBe(200);
   const afterLogin = await recorder.after(beforeLogin);
   expect(authOf(afterLogin, "POST", "/api/v1/auth/login")).toHaveLength(1);
   const loginIndex = afterLogin.findIndex((r) => r.path === "/api/v1/auth/login");
