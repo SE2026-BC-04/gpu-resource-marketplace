@@ -17,23 +17,32 @@ durable business state. Three-round concurrency run
 [47865771756](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/47865771756)
 also passed. This checkpoint remains accepted for that exact revision.
 
-The R185-01..06 remediation changes callback cleanup ownership and runtime shutdown. Therefore
-the accepted checkpoint is preserved as prior evidence, while the remediation still requires fresh
-exact-head Linux Compose, business E2E, and concurrency evidence before its final verdict. PR #185
-remains Draft/HOLD.
+The R185-01..06 remediation changes callback cleanup ownership and runtime shutdown. The accepted
+checkpoint is preserved as prior evidence. The exact #185 source `38281a4184fa48ee974c3c76fbccb3c3ed17020d`
+was freshly verified against #111 `00a7ded125b182fde7c4ad065f54ab66e90f0e46`: Compose run
+[47887275307](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/47887275307)
+passed all 8 applicable technical jobs, including the disposable business E2E; concurrency run
+[47887275289](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/47887275289)
+passed 1,110 tests across three rounds with zero skips, failures, or errors. Those runs tested merge
+`fa2b10bbf5d5b9aa315817eeb470dfcf4650f6e3`, tree
+`9dfce7156f1cc92bf32f2dd6ecb13b3715de13d7`.
+
+After those runs, Agent C synchronized #111 with the latest main using an ordinary merge. The
+current #111 base is `0f181f45fec6a6f15a9fa9cc0a191a0bb45f3957`, tree
+`dcaece8306fd0597714bb941016c629123346d2c`; latest main is
+`b7a6fe4abe4f97271a2f36fb0dcfff182d1d0556`. PR #185 has now ordinary-merged that exact #111 head.
+Fresh exact-head Compose/business E2E and concurrency verification are required for this refreshed
+stack. PR #185 remains Draft/HOLD. The final source SHA/tree, tested merge/tree, and fresh CI run
+links are maintained in the PR description.
 
 ## Current integration candidate
 
-Latest main is `491822ca8e55f431c6ecfbeb3e76171e9c59ca3f`, tree
-`2a00b3a9f16116a6fce5e9f95454056eb0e109c8`. Agent C's refreshed #111 base is
-`00a7ded125b182fde7c4ad065f54ab66e90f0e46`, tree
-`c85b236a38742693813dab6ef8b7b3316e1b4d11`; it has latest main as an ancestor. The published
-#185 verification candidate before the final test-contract correction was HEAD
-`bb242f6fda4cd4680caf55710b4872d26118c60c`, tree
-`cfc97b915f831db65c85e66bbaefc6012b4d1eef`, with refreshed #111 as an ancestor. The current PR
-source HEAD/tree and exact tested merge/tree after the final correction are recorded in the PR
-description. The target landing branch is #111, not main. Manager composition and benchmark
-tooling remain Agent C-owned.
+Latest main is `b7a6fe4abe4f97271a2f36fb0dcfff182d1d0556`. Agent C's refreshed #111 base is
+`0f181f45fec6a6f15a9fa9cc0a191a0bb45f3957`, tree
+`dcaece8306fd0597714bb941016c629123346d2c`; this base contains latest main as an ancestor. PR #185
+has ordinary-merged that exact base. The exact final PR source HEAD/tree and tested merge/tree are
+recorded in the PR description after fresh verification. The target landing branch is #111, not
+main. Manager composition and benchmark tooling remain Agent C-owned.
 
 Local targeted evidence on Python 3.12.15 with the repository's locked environment:
 
@@ -139,6 +148,7 @@ identity fixtures, performs approved test database setup, and observes final row
 reconciliation do not issue callback HTTP.
 
 **R185 final status at this handoff revision:** **PENDING** fresh Linux Compose/business
-E2E/concurrency on the final source HEAD stacked against #111 `00a7ded`. The prior accepted B9
-remains valid for its exact checkpoint. Passing refreshed disposable E2E does not authorize
-production activation or close Gate A/B.
+E2E/concurrency on the refreshed stack with #111 `0f181f45fec6a6f15a9fa9cc0a191a0bb45f3957`.
+The prior accepted B9 and the successful exact-source CI on the previous #111 base remain valid for
+their stated revisions. Passing refreshed disposable E2E does not authorize production activation
+or close Gate A/B.

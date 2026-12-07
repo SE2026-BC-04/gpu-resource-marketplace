@@ -42,4 +42,3 @@ def test_result_is_bound_to_active_worker_key():
         assert provider.quiesce(worker_id=worker, drain_timeout=0) is True
     finally:
         provider.resume(worker_id=worker)
-
