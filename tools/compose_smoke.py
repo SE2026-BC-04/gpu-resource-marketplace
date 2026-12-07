@@ -46,7 +46,9 @@ def compose(
     return subprocess.run(
         [
             "docker", "compose", "--env-file", str(env_file),
-            "-p", project, "-f", "compose.yaml", *args,
+            "-p", project, "-f", "compose.yaml",
+            *(() if project == LOCAL_PROJECT else ("-f", "compose.manager-test.yaml")),
+            *args,
         ],
         cwd=ROOT,
         text=True,
@@ -93,6 +95,8 @@ def verify_standalone_manager(used_ports: set[int]) -> None:
     backend_image = f"{image_namespace}/backend:{image_tag}"
     database_name = "gpu_marketplace_manager_smoke"
     owner_password = secrets.token_hex(24)
+    api_password = secrets.token_hex(24)
+    manager_password = secrets.token_hex(24)
     database_url = (
         f"postgresql+psycopg://gpu_marketplace:{owner_password}@postgres:5432/{database_name}"
     )
@@ -105,8 +109,12 @@ def verify_standalone_manager(used_ports: set[int]) -> None:
             "POSTGRES_DB": database_name,
             "POSTGRES_USER": "gpu_marketplace",
             "POSTGRES_PASSWORD": owner_password,
-            "GPU_MARKETPLACE_API_DATABASE_URL": database_url,
-            "GPU_MARKETPLACE_MANAGER_DATABASE_URL": database_url,
+            "GPU_MARKETPLACE_API_DATABASE_URL": (
+                f"postgresql+psycopg://gpm_api_app:{api_password}@postgres:5432/{database_name}"
+            ),
+            "GPU_MARKETPLACE_MANAGER_DATABASE_URL": (
+                f"postgresql+psycopg://gpm_manager_app:{manager_password}@postgres:5432/{database_name}"
+            ),
             "GPU_MARKETPLACE_JWT_SECRET": secrets.token_hex(32),
             "GPU_MARKETPLACE_LISTING_CURSOR_SECRET": secrets.token_hex(32),
             "GPU_MARKETPLACE_JOBS_CURSOR_SECRET": secrets.token_hex(32),
@@ -129,6 +137,33 @@ def verify_standalone_manager(used_ports: set[int]) -> None:
         require_compose_success(
             compose(manager_env, project, "build", "api", process_env=manager_process_env),
             "standalone Manager prerequisite Backend image build",
+        )
+        # The standalone slice still ends with only Manager and PostgreSQL.
+        # Real Phase 2 readiness requires the accepted schema and restricted
+        # runtime login, so disposable provisioning precedes Manager startup.
+        require_compose_success(
+            compose(manager_env, project, "up", "--detach", "--wait",
+                "--wait-timeout", "120", "postgres", process_env=manager_process_env),
+            "standalone disposable PostgreSQL startup",
+        )
+        require_compose_success(
+            compose(manager_env, project, "run", "--rm", "--no-deps",
+                "--env", "GPU_MARKETPLACE_MIGRATION_DATABASE_URL",
+                "--env", "GPU_MARKETPLACE_API_DB_PASSWORD",
+                "--env", "GPU_MARKETPLACE_MANAGER_DB_PASSWORD",
+                "api", "python", "-m", "gpu_marketplace.common.db_roles",
+                process_env={**manager_process_env,
+                    "GPU_MARKETPLACE_MIGRATION_DATABASE_URL": database_url,
+                    "GPU_MARKETPLACE_API_DB_PASSWORD": api_password,
+                    "GPU_MARKETPLACE_MANAGER_DB_PASSWORD": manager_password}),
+            "standalone disposable runtime-role bootstrap",
+        )
+        require_compose_success(
+            compose(manager_env, project, "run", "--rm", "--no-deps",
+                "--env", "GPU_MARKETPLACE_DATABASE_URL", "api", "python", "-m",
+                "alembic", "upgrade", "head",
+                process_env={**manager_process_env, "GPU_MARKETPLACE_DATABASE_URL": database_url}),
+            "standalone disposable schema migrations",
         )
         require_compose_success(
             compose(
@@ -160,6 +195,8 @@ def verify_standalone_manager(used_ports: set[int]) -> None:
             for service in state
         ):
             raise RuntimeError("Standalone Manager startup did not produce only healthy Manager and PostgreSQL services")
+        verify_runtime_role(manager_env, "manager", "gpm_manager_app",
+            project=project, process_env=manager_process_env)
         require_compose_success(
             compose(
                 manager_env,
@@ -231,6 +268,9 @@ def available_port(used: set[int]) -> int:
 
 
 def make_smoke_env_file(values: dict[str, str | int]) -> Path:
+    # This temporary test-only file never promotes a parameter or credential
+    # into compose.yaml. The token is fresh and canonical for each project.
+    values = {"GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN": secrets.token_urlsafe(32), **values}
     source = (ROOT / ".env.example").read_text(encoding="utf-8")
     for name, value in values.items():
         pattern = re.compile(rf"(?m)^{re.escape(name)}=.*$")
@@ -361,7 +401,10 @@ def require_compose_success(result: subprocess.CompletedProcess[str], action: st
         raise RuntimeError(f"Smoke-only {action} failed (exit {result.returncode})")
 
 
-def verify_runtime_role(env_file: Path, service: str, expected_role: str) -> None:
+def verify_runtime_role(
+    env_file: Path, service: str, expected_role: str, *, project: str = PROJECT,
+    process_env: dict[str, str] | None = None,
+) -> None:
     probe = (
         "import os; from sqlalchemy import create_engine, text; "
         "engine=create_engine(os.environ['GPU_MARKETPLACE_DATABASE_URL']); "
@@ -377,7 +420,8 @@ def verify_runtime_role(env_file: Path, service: str, expected_role: str) -> Non
         "row[2] != row[0] and not any(row[3:]), 'runtime role privilege check failed'; "
         "print('runtime_role_ok')"
     )
-    result = compose(env_file, PROJECT, "exec", "--no-TTY", service, "python", "-c", probe)
+    result = compose(env_file, project, "exec", "--no-TTY", service, "python", "-c", probe,
+        process_env=process_env)
     if result.returncode or result.stdout.strip() != "runtime_role_ok":
         raise RuntimeError(f"{service} runtime database-role verification failed")
 
