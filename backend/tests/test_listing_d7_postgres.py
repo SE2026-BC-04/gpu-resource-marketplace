@@ -73,9 +73,10 @@ def clock(uow):
 
 
 def without_provisioning(acls):
-    # 0012 grants the provisioning group CONNECT and schema USAGE; its downgrade, passed here, takes them back.
+    # 0012 grants the provisioning group, and 0014 the recovery roles, CONNECT and schema USAGE; the downgrades, passed
+    # here, take them back.
     relations, database, schema = acls
-    group = re.compile(r",gpm_provision_rw=\w+/\w+")
+    group = re.compile(r",gpm_(?:provision_rw|recovery_\w+)=\w+/\w+")
     assert group.search(database) and group.search(schema)
     return relations, group.sub("", database), group.sub("", schema)
 

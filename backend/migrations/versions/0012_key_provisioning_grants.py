@@ -53,7 +53,7 @@ MATRIX = "0007_phase2b_r2_grants"
 READER = "0008_manager_revision_read"  # its ``check_privileges`` compares an arbitrary grant list, column by column
 RUNTIME_DELTA = "0010_settlement_fence"
 # A later revision adds its exact id here; no descendant is accepted automatically.
-APPROVED_HEADS = (revision, "0013_worker_security_hold")
+APPROVED_HEADS = (revision, "0013_worker_security_hold", "0014_gate_b_recovery")
 GROUP = RoleNames().provision_group
 LOGIN = RoleNames().provision_login
 TABLE = "worker_public_keys"
