@@ -11,6 +11,8 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
+from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
+
 
 class PurgeStatus(StrEnum):
     PURGED = "PURGED"  # the delete committed
@@ -27,6 +29,7 @@ class PurgeRefusal(StrEnum):
     SECURITY_HELD = "SECURITY_HELD"
     FENCE_UNREADABLE = "FENCE_UNREADABLE"
     SETTLEMENT_HELD = "SETTLEMENT_HELD"
+    ALLOCATION_ACTIVE = "ALLOCATION_ACTIVE"  # not released: nothing is released or repaired here
     LOCATOR_CHANGED = "LOCATOR_CHANGED"
     GUARD_REFUSED = "GUARD_REFUSED"  # the database delete guard, the last line of defence
 
@@ -72,10 +75,16 @@ class PurgeOutcome:
 
 
 class JobPurge(Protocol):
-    def purge(self, job_id: UUID) -> PurgeOutcome:
+    """``report`` is the owner-issued one-shot cleanup sink of the call, published once before anything leaves.
+
+    A cleanup fault or a failing sink never changes what is known about the ``COMMIT``. A process-control exception
+    after a ``COMMIT`` carries the result as ``uow_commit``.
+    """
+
+    def purge(self, job_id: UUID, *, report: UowCleanupReportSink | None = None) -> PurgeOutcome:
         """Delete one expired terminal Job and everything that cascades from it, in one transaction."""
         ...
 
-    def reconcile(self, job_id: UUID) -> PurgeState:
+    def reconcile(self, job_id: UUID, *, report: UowCleanupReportSink | None = None) -> PurgeState:
         """Read only. After ``OUTCOME_UNKNOWN`` only ``PRESENT`` allows a new, fully rechecked ``purge``."""
         ...

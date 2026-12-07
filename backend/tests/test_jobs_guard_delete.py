@@ -191,9 +191,22 @@ def test_a_role_granted_delete_is_still_bound_by_the_trigger(conn: Connection) -
     conn.execute(text(f'GRANT SELECT ON execution_attempts TO "{role}"'))
     # Since 0013 it also reads the Worker fence.
     conn.execute(text(f'GRANT SELECT (id, security_hold) ON workers TO "{role}"'))
+    # Since 0015 it reads the allocations as well, and wants the caller to hold the Job's Worker lock.
+    conn.execute(text(f'GRANT SELECT (job_id, state) ON allocations TO "{role}"'))
     young = make_job(conn, "CANCELLED", timedelta(days=1))
     old = make_job(conn, "CANCELLED", CUTOFF + MARGIN)
+    unlocked = make_job(conn, "CANCELLED", CUTOFF + MARGIN)
+    for job in (young, old):
+        conn.execute(
+            text(
+                "SELECT pg_advisory_xact_lock_shared(hashtextextended('gpm:worker-key:' || worker_id::text, 0)) "
+                "FROM jobs WHERE id = :id"
+            ),
+            {"id": job},
+        )
     conn.execute(text(f'SET LOCAL ROLE "{role}"'))
+    refused = rejection(conn, "DELETE FROM jobs WHERE id = :id", id=unlocked)
+    assert refused == (INTEGRITY, TRIGGER, "job_delete_without_worker_lock")
     assert rejection(conn, "DELETE FROM jobs WHERE id = :id", id=young) == (INTEGRITY, TRIGGER, REASON)
     conn.execute(text("DELETE FROM jobs WHERE id = :id"), {"id": old})
     conn.execute(text("RESET ROLE"))

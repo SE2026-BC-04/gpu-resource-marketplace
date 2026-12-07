@@ -1,21 +1,24 @@
-# TV2 Job retention purge: provider and proposed grant matrix
+# TV2 Job retention purge: provider, migration and grant matrix
 
-**Owner:** TV2 · **Review:** TV3 (fence semantics, closed codes, role isolation) · **Acceptance, wiring and deployment:** TV1 · **Date:** 2026-12-07
-**Authorization:** `DEC-P2B-CLOSEOUT-15` (issue #159 comment 7461135961).
-**Status:** port, provider and native tests on a disposable PostgreSQL. **No migration, no role bootstrap change, no production login, no Manager wiring.** The grants below exist only inside the test fixture until TV1 accepts the matrix.
+**Owner:** TV2 · **Review:** TV3 (fence semantics, closed outcomes, role isolation) · **Acceptance, wiring and deployment:** TV1 · **Date:** 2026-12-07
+**Authorization:** `DEC-P2B-CLOSEOUT-15` (issue #159 comment 7461135961), `DEC-P2B-PURGE-PROVIDER-16` (PR #182 comment 7481912526).
+**Status:** port, provider, migration `0015_job_purge` and native tests on a disposable PostgreSQL. Draft and on hold: **the exact grant matrix and the landing of the migration are TV1 decisions.** No production grant, login, credential, Manager wiring or activation.
 
 ## 1. What exists
 
 | Item | Where |
 |---|---|
-| Port `JobPurge` (`purge`, `reconcile`) and closed outcomes | `backend/src/gpu_marketplace/jobs/purge_ports.py` |
+| Port `JobPurge` (`purge`, `reconcile`, optional cleanup report sink) and closed outcomes | `backend/src/gpu_marketplace/jobs/purge_ports.py` |
 | Provider `PostgresJobPurge` | `backend/src/gpu_marketplace/repositories/job_purge.py` |
-| Unit of work identity `PURGE_IDENTITY` (`gpm_purge_app` / `gpm_purge_rw`) | `repositories/unit_of_work.py` |
-| Native tests and the proposed grants (`PURGE_GRANTS`) | `backend/tests/test_job_purge_postgres.py` |
+| Unit of work identity `PURGE_IDENTITY`, which pins `search_path` | `repositories/unit_of_work.py` |
+| Grants, delete guard checks, Listing write refusal | `backend/migrations/versions/0015_job_purge.py` |
+| Roles `gpm_purge_rw` (created) and `gpm_purge_app` (reserved, never created) | `common/db_roles.py` |
+| Readiness: head, purge privileges, guard fingerprints | `common/rollout_readiness.py` |
+| Native tests | `backend/tests/test_job_purge_postgres.py`, `test_job_purge_migration_postgres.py` |
 
-## 2. Proposed exact matrix
+## 2. Exact matrix proposed for acceptance
 
-Group `gpm_purge_rw` (`NOLOGIN`); the login name `gpm_purge_app` is reserved and never created by a migration. Both without superuser, `CREATEDB`, `CREATEROLE`, `REPLICATION` or `BYPASSRLS`. Database `CONNECT` and schema `USAGE` for the group.
+Group `gpm_purge_rw` (`NOLOGIN`); login `gpm_purge_app`, never created by the bootstrap or a migration. Both without superuser, `CREATEDB`, `CREATEROLE`, `REPLICATION` or `BYPASSRLS`. Database `CONNECT` and schema `USAGE` for the group.
 
 | Table | `SELECT` | `UPDATE` (row lock only) | `DELETE` |
 |---|---|---|---|
@@ -23,31 +26,50 @@ Group `gpm_purge_rw` (`NOLOGIN`); the login name `gpm_purge_app` is reserved and
 | `gpu_listings` | `id` | `id` | no |
 | `execution_attempts` | `job_id, settlement_state, settlement_closed_as, settlement_kind` | `job_id` | no |
 | `workers` | `id, security_hold` | none (advisory lock) | no |
+| `allocations` | `job_id, state` | none | no |
 
-Nothing else. In particular **no privilege on any child table**: the foreign keys are `ON DELETE CASCADE` and PostgreSQL runs the cascade as the table owner. A test deletes a Job with a simulation reference, an attempt, a bound Inbox row and an allocation and shows all of them gone.
+Nothing else. In particular no `DELETE` on any child table: the foreign keys are `ON DELETE CASCADE` and PostgreSQL runs the cascade as the table owner. `gpm_manager_rw` and `gpm_api_rw` get nothing. The Manager uses a separate pool for `gpm_purge_app` and needs no membership in the group.
 
-`gpm_manager_rw` gets nothing new. The Manager coordinates the purge by using a second connection pool for `gpm_purge_app`; it needs no membership in `gpm_purge_rw`, and membership would break the isolation (the unit of work and the update guards expect one runtime identity per login).
+Tested: the effective privileges equal this list; revoking any one column or privilege in it makes the purge fail closed with nothing deleted; the migration refuses a purge role that already holds anything but `CONNECT`.
 
-Tested: the effective privileges equal this list; revoking any one column or privilege in it makes the purge fail closed with nothing deleted. `workers.security_hold_version`, which the Manager reads since `0013`, is not needed here.
-
-### Residual of the lock columns
+### The row lock columns give no write
 
 PostgreSQL has no lock-only privilege: `SELECT ... FOR UPDATE` needs `UPDATE` on at least one column.
 
-- `jobs` and `execution_attempts`: the existing update guards refuse every `UPDATE` by a role that is neither API, Manager nor maintenance, so the grant gives no write. Tested.
-- `gpu_listings`: the `0005` guard keeps the identity immutable but accepts a no-op `SET id = id` from any role, which advances `updated_at`. A compromised purge login could do that and nothing else to a Listing. Tested. Closing it needs a change to the Listing guard; not proposed here.
+- `jobs`, `execution_attempts`: the existing update guards refuse this role.
+- `gpu_listings` (R182-02): `trg_gpu_listings_refuse_purge` refuses every `UPDATE` by a member of `gpm_purge_rw`, `SET id = id` included, so `updated_at` cannot move. `FOR UPDATE` fires no `UPDATE` trigger and keeps working.
 
 ## 3. Transaction
 
-One `READ COMMITTED` unit of work, native login checked:
+One `READ COMMITTED` unit of work, native login checked, `search_path = pg_catalog, pg_temp` set before that check, every relation and function qualified (R182-06):
 
 1. Unlocked locator: `listing_id`, `worker_id`.
 2. Worker advisory lock, shared (`gpm:worker-key:<worker_id>`), the key the hold setter takes exclusively.
 3. Security fence read after the lock.
 4. Listing `FOR UPDATE`, Job `FOR UPDATE`, locator recheck.
 5. Attempt rows `FOR UPDATE`.
-6. Terminal status; slot `IDLE`, or `CLOSED` + `COMMITTED` + `FINALIZE`/`FALLBACK`; `clock_timestamp() >= terminal_at + 552 hours`.
-7. `DELETE FROM jobs ... RETURNING id`. `trg_jobs_guard_delete` judges again.
+6. Terminal status; slot `IDLE`, or `CLOSED` + `COMMITTED` + `FINALIZE`/`FALLBACK`; no allocation that is not `RELEASED`; `clock_timestamp() >= terminal_at + 552 hours`.
+7. `DELETE FROM public.jobs ... RETURNING id`.
+
+### Why the allocation read is stable (R182-01)
+
+The login holds no lock privilege on `allocations`, and needs none:
+
+- a **new** allocation of the Job needs `FOR KEY SHARE` on the Job row through `fk_allocations_job_listing`, which waits for the `FOR UPDATE` of step 4 (tested: the insert waits and then fails, the Job being gone);
+- an **existing** allocation accepts one change only, `ACTIVE` to `RELEASED` (`trg_allocations_guard_update`, every caller). A concurrent release can only make the refusal conservative.
+
+Nothing releases an allocation or repairs a counter here. A Job refused with `ALLOCATION_ACTIVE` is an inconsistency for an operator.
+
+### Delete guard
+
+`fn_jobs_guard_delete` now also refuses:
+
+- a Job with an allocation that is not `RELEASED`, for every caller;
+- a caller that is neither a superuser nor the database owner and does not hold the Job's Worker advisory lock (R182-05).
+
+**The R182-05 concern was real.** Before this change a direct `DELETE` by the purge login took no Worker lock: with the delete still open, the hold setter committed, and the delete committed after it. The guard had read the hold before it existed. The guard now reads `pg_locks` for the lock of the Job's Worker held by its own backend. It acquires nothing: taking the Worker lock after the Job row lock would invert the lock order. A caller that takes the lock inside or after taking row locks of its own can deadlock; that is a liveness fault of that caller, not a way past the fence.
+
+Owner and superuser maintenance deletes need no lock and stay a controlled offline procedure.
 
 ## 4. Closed outcomes
 
@@ -55,22 +77,28 @@ One `READ COMMITTED` unit of work, native login checked:
 |---|---|---|
 | `PURGED` | delete committed | done |
 | `NOT_FOUND` | no such Job | done |
-| `REFUSED` + reason | `NOT_TERMINAL`, `NOT_EXPIRED`, `SECURITY_HELD`, `FENCE_UNREADABLE`, `SETTLEMENT_HELD`, `LOCATOR_CHANGED`, `GUARD_REFUSED` | do not repeat in a loop; `GUARD_REFUSED` and `LOCATOR_CHANGED` mean something broke the protocol and deserve an alert |
+| `REFUSED` + reason | `NOT_TERMINAL`, `NOT_EXPIRED`, `SECURITY_HELD`, `FENCE_UNREADABLE`, `SETTLEMENT_HELD`, `ALLOCATION_ACTIVE`, `LOCATOR_CHANGED`, `GUARD_REFUSED` | do not repeat in a loop; `ALLOCATION_ACTIVE`, `GUARD_REFUSED` and `LOCATOR_CHANGED` deserve an alert |
 | `BUSY` | lock timeout or deadlock | a later sweep |
 | `UNAVAILABLE` | database, identity or grant problem; nothing committed | operator |
 | `OUTCOME_UNKNOWN` | the `COMMIT` may be durable | `reconcile(job_id)`: `ABSENT` is done; `PRESENT` allows a new, fully rechecked `purge`; `UNKNOWN` waits. Never resend a `DELETE` |
 
-## 5. Evidence
+### Cleanup report (R182-03)
 
-Commit orders with the actual provider and the native login: **A** (a purge queued behind an uncommitted setter reads the committed hold), **B** (the setter queues behind the purge's shared lock; the purge commits first), **C** (a `REPEATABLE READ` or `SERIALIZABLE` snapshot of the purge login cannot delete), **D** (a setter on one Worker does not block another Worker's purge). Also: two concurrent purges delete once; a backend killed before `COMMIT` reconciles `PRESENT`; a lost `COMMIT` answer reconciles `ABSENT` with one `DELETE` sent; a hold written without the lock is stopped by the guard.
+`purge` and `reconcile` take the owner-issued one-shot `UowCleanupReportSink` of the shared unit of work, published once before anything leaves. A cleanup fault or a failing sink never changes the outcome of a `COMMIT`; a process-control exception carries it as `uow_commit`; only the report attests the release of the connection. Consuming the report in the Manager belongs to the consumer integration (Agent C).
 
-Mutation check: removing the Worker lock, the fence check or the Listing lock each makes tests fail.
+## 5. Not covered: Dispute hold (R182-04)
 
-Not run, not claimed: a Linux run (GitHub Actions) on a pushed head, the Manager's use of the port, a deployed smoke.
+An open dispute has no table, so nothing here can check it. **This is a Phase 3 integration gate:** the provider and `fn_jobs_guard_delete` must be extended before Disputes are activated. No table is added now.
 
-## 6. Questions for TV1 and TV3
+## 6. Evidence
 
-1. **Accept the matrix** (section 2)? On acceptance TV2 adds the migration (role bootstrap, grants, preflight, downgrade, rollout readiness). It takes the next revision after whatever head is then on `main`; `0014_gate_b_recovery` is still in Draft PR #177.
-2. **Allocation consistency:** the database does not forbid a terminal Job with an `ACTIVE` allocation. Purging one would remove the row and leave the Listing counter raised. Should the purge refuse it? That adds `SELECT (job_id, state)` on `allocations`.
-3. **Retention exceptions:** an open dispute has no table yet, so nothing can check it. The step that adds disputes must extend this transaction and the delete guard.
-4. **TV1:** which Jobs the Manager offers to the port, how often, the timeouts, and who creates `gpm_purge_app` with which secret.
+Commit orders with the actual provider and the native login: **A** (a purge queued behind an uncommitted setter reads the committed hold), **B** (the setter queues behind the purge's shared lock; the purge commits first), **C** (a `REPEATABLE READ` or `SERIALIZABLE` snapshot of the purge login cannot delete), **D** (a setter on one Worker does not block another Worker's purge). Also: two concurrent purges delete once; a backend killed before `COMMIT` reconciles `PRESENT`; a lost `COMMIT` answer reconciles `ABSENT` with one `DELETE` sent; a hold written without the lock is stopped by the guard; a direct `DELETE` without the lock, or with another Worker's lock, is refused; a hostile `search_path` and temporary look-alike tables change nothing; upgrade, downgrade, preflight refusals and readiness drift of `0015`.
+
+Not run, not claimed: the Manager's use of the port, bounded discovery and scheduling, pool budget, a deployed smoke, production timeouts (`PENDING_PARAMS`). The Linux run on the exact head is recorded in the PR report.
+
+## 7. Open for TV1 and TV3
+
+1. **TV1:** accept the exact matrix (section 2), including `allocations (job_id, state)`, and decide the landing of `0015`.
+2. **TV1:** `0015` moves the Manager's expected head (`PHASE2_ROLLOUT_REVISION`). Applying it refuses a deployment whose purge role already holds privileges.
+3. **TV3:** fence semantics, the closed outcomes with `ALLOCATION_ACTIVE`, and role isolation.
+4. **TV1 / Agent C:** which Jobs the Manager offers to the port, a deterministic cursor, the dedicated pool inside the total budget, the timeouts, and who creates `gpm_purge_app` with which secret.

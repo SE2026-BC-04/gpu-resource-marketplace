@@ -38,11 +38,12 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 
 # The pins change only through review, together with the migration that moves the head or the runtime grants.
-PHASE2_ROLLOUT_REVISION = "0014_gate_b_recovery"
+PHASE2_ROLLOUT_REVISION = "0015_job_purge"
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
 HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
 RECOVERY_REVISION = "0014_gate_b_recovery"  # adds the settlement recovery roles, functions and slot guard branch
+PURGE_REVISION = "0015_job_purge"  # adds the purge grants, the delete guard checks and the Listing write refusal
 MATRIX_REVISION = "0007_phase2b_r2_grants"
 WIDENED_CHECK_REVISION = "0008_manager_revision_read"  # owns table_level_problems
 PROBE_IDENTITY = RoleNames().manager_login
@@ -54,12 +55,14 @@ _TRIGGER_TYPES = {"UPDATE": 19, "DELETE": 11, "INSERT_UPDATE": 23}
 # AFTER ROW constraint triggers, DEFERRABLE INITIALLY DEFERRED: INSERT = 5, UPDATE = 17.
 _DEFERRED_TYPES = {"DEFERRED_INSERT": 5, "DEFERRED_UPDATE": 17}
 
-# The guards of revisions 0003, 0004, 0005, 0007, 0009, 0010, 0012, 0013 and 0014: (table, trigger, function, event).
+# The guards of revisions 0003, 0004, 0005, 0007, 0009, 0010, 0012, 0013, 0014 and 0015:
+# (table, trigger, function, event).
 GUARDS = (
     ("jobs", "trg_jobs_guard_update", "fn_jobs_guard_update", "UPDATE"),
     ("jobs", "trg_jobs_guard_delete", "fn_jobs_guard_delete", "DELETE"),
     ("workers", "trg_workers_security_hold_guard", "fn_workers_security_hold_guard", "INSERT_UPDATE"),
     ("gpu_listings", "trg_gpu_listings_guard_update", "fn_gpu_listings_guard_update", "UPDATE"),
+    ("gpu_listings", "trg_gpu_listings_refuse_purge", "fn_gpu_listings_refuse_purge", "UPDATE"),
     ("allocations", "trg_allocations_guard_update", "fn_allocations_guard_update", "UPDATE"),
     ("result_inbox", "trg_result_inbox_guard_update", "fn_result_inbox_guard_update", "UPDATE"),
     ("execution_attempts", "trg_execution_attempts_guard_update", "fn_execution_attempts_guard_update", "UPDATE"),
@@ -92,7 +95,7 @@ GUARDS = (
 # it. ``tests/test_rollout_readiness.py`` derives them from those files, never from a database.
 GUARD_FINGERPRINTS = {
     "fn_jobs_guard_update": "37e76fceaa2cbd40571fd73dca1ea55f49b362308a736198df161bbdf3f3cdcd",
-    "fn_jobs_guard_delete": "79163853ba732c7cda5e335aa79ce6157a5917989edc67cf8a69ed60d3cee75e",
+    "fn_jobs_guard_delete": "9c794756142bd1f5cef0de2260371f32c699e584df6b9e35500d7798ee0eec9e",
     "fn_workers_security_hold_guard": "89f9631445bfb2fab9e44459ba7bbc8d01e51f04c092f77f725cf906947daa16",
     "fn_gpu_listings_guard_update": "3bde72b3c0f1e529bcf604d89fb11f53e7c77cf265a0f79610601fff690d7d36",
     "fn_allocations_guard_update": "a0fc55897b120f4f3edb7e19e85b6b1c3c45004132d8d25eb5a3fdff33f2a05d",
@@ -102,6 +105,7 @@ GUARD_FINGERPRINTS = {
     "fn_settlement_closure_guard": "43e9fe417cc5b35666a587ebb8940302d9bdef7ebc82a59081cb80d66942e467",
     "fn_execution_outbox_repair_guard": "da0649546d2ff6cfde600bb4fd5b754f76051e16e80e3ed805eba972d047078e",
     "fn_worker_public_keys_guard_update": "d5f3894370d7d00977ea18c71d03e05d64f4e1b9e65dfc3b9a4dc5d06bb89dde",
+    "fn_gpu_listings_refuse_purge": "fc58c9c704b4e3facc4cf585a5a60e20f084ab301c14bcd83119294f1d8a3df5",
 }
 
 # Everything else about a guard function, as every migration that creates one does.
@@ -158,6 +162,7 @@ class ProblemCode(StrEnum):
     HOLD_CHECK_SHAPE = "HOLD_CHECK_SHAPE"
     RECOVERY_FUNCTION = "RECOVERY_FUNCTION"
     RECOVERY_PRIVILEGES = "RECOVERY_PRIVILEGES"
+    PURGE_PRIVILEGES = "PURGE_PRIVILEGES"
 
 
 @dataclass(frozen=True)
@@ -201,6 +206,8 @@ class RolloutGraph:
     provisioning: ModuleType
     provision_grants: tuple
     recovery: ModuleType
+    purge: ModuleType
+    script: ScriptDirectory
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -266,7 +273,8 @@ def load_rollout_graph(script: ScriptDirectory) -> RolloutGraph | None:
         hold = script.get_revision(HOLD_REVISION).module
         grants = provisioning.PROVISION_GRANTS + hold.PROVISION_GRANTS
         recovery = script.get_revision(RECOVERY_REVISION).module
-        return RolloutGraph(matrix, delta, widened, provisioning, grants, recovery)
+        purge = script.get_revision(PURGE_REVISION).module
+        return RolloutGraph(matrix, delta, widened, provisioning, grants, recovery, purge, script)
     except Exception:
         return None
 
@@ -326,6 +334,7 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     _hold_checks(connection, found)
     _provisioning_checks(connection, graph.provisioning, graph.provision_grants, found)
     _recovery_checks(connection, graph.recovery, found)
+    _purge_checks(connection, graph, found)
 
 
 def _session_checks(connection: Connection, found: list[Problem]) -> None:
@@ -415,6 +424,18 @@ def _provisioning_checks(
     found.extend(Problem(ProblemCode.ROLE_DEFINITION, role) for role in (group, login) if role in drifted)
     if provisioning.provisioning_problems(connection, grants, granted=True):
         found.append(Problem(ProblemCode.PROVISIONING_PRIVILEGES))
+
+
+def _purge_checks(connection: Connection, graph: RolloutGraph, found: list[Problem]) -> None:
+    """The purge group and, when it exists, the reserved login, against the matrix of revision 0015."""
+    group, login = graph.purge.GROUP, graph.purge.LOGIN
+    if group not in graph.purge.existing_roles(connection):
+        found.append(Problem(ProblemCode.ROLE_MISSING, group))
+        return
+    drifted = {problem.split(":", 1)[0] for problem in role_definition_problems(connection)}
+    found.extend(Problem(ProblemCode.ROLE_DEFINITION, role) for role in (group, login) if role in drifted)
+    if graph.purge.purge_problems(connection, graph.script):
+        found.append(Problem(ProblemCode.PURGE_PRIVILEGES))
 
 
 def _replication_override(connection: Connection, runtime_roles: list[str]) -> bool:

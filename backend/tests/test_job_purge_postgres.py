@@ -1,8 +1,8 @@
 """The Job purge provider under its own native login, on real PostgreSQL (``DEC-P2B-CLOSEOUT-15``).
 
-No migration grants the purge role yet: the exact matrix needs TV1 acceptance first. ``PURGE_GRANTS`` below is the
-proposed matrix, applied by the fixture to a disposable cluster and removed again. The commit orders A to D are those of
-``TV2_PURGE_HOLD_PLAN.md`` section 3, run here with the actual provider instead of a reference transaction.
+The group and its grants come from ``0015_job_purge``; the fixture only creates the reserved login on a disposable
+cluster. ``PURGE_GRANTS`` below states the expected matrix independently of the migration. The commit orders A to D are
+those of ``TV2_PURGE_HOLD_PLAN.md`` section 3, run here with the actual provider instead of a reference transaction.
 
 Each wait is observed in ``pg_stat_activity`` or held by an event (no sleeps), and every transaction is closed.
 """
@@ -42,7 +42,7 @@ from test_worker_security_hold_postgres import OLD_AGE, SET_HOLD, WORKER_LOCK, j
 GROUP = "gpm_purge_rw"
 LOGIN = "gpm_purge_app"
 
-# The proposed exact matrix; every column of every entry is shown necessary below.
+# The exact matrix proposed for acceptance; every column of every entry is shown necessary below.
 PURGE_GRANTS = (
     ("SELECT", "jobs", ("id", "listing_id", "worker_id", "status", "terminal_at")),
     ("UPDATE", "jobs", ("id",)),  # row lock only: the update guard refuses every UPDATE by this role
@@ -52,6 +52,7 @@ PURGE_GRANTS = (
     ("SELECT", "execution_attempts", ("job_id", "settlement_state", "settlement_closed_as", "settlement_kind")),
     ("UPDATE", "execution_attempts", ("job_id",)),  # row lock only: the slot guard refuses this role
     ("SELECT", "workers", ("id", "security_hold")),
+    ("SELECT", "allocations", ("job_id", "state")),
 )
 CHILD_TABLES = (
     "simulation_references",
@@ -69,21 +70,6 @@ def grant_sql(privilege: str, table: str, columns: tuple[str, ...], verb: str = 
     return f"{verb} {on} ON public.{table} {'TO' if verb == 'GRANT' else 'FROM'} {GROUP}"
 
 
-def drop_purge_roles(owner: Engine) -> None:
-    with owner.connect() as c:
-        found = set(
-            c.execute(text("SELECT rolname FROM pg_roles WHERE rolname IN (:g, :l)"), {"g": GROUP, "l": LOGIN}).scalars()
-        )
-    if LOGIN in found:
-        run(
-            owner,
-            f"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '{LOGIN}'",
-            f"DROP ROLE {LOGIN}",
-        )
-    if GROUP in found:
-        run(owner, f"DROP OWNED BY {GROUP}", f"DROP ROLE {GROUP}")
-
-
 @pytest.fixture
 def owner(migrated_database_with_teardown: Engine) -> Engine:
     return migrated_database_with_teardown
@@ -91,30 +77,29 @@ def owner(migrated_database_with_teardown: Engine) -> Engine:
 
 @pytest.fixture
 def purge_engine(owner: Engine, test_database: TestDatabase) -> Iterator[Engine]:
-    """The reserved purge login with exactly the proposed grants; both roles are removed again."""
-    drop_purge_roles(owner)
+    """The reserved login as an operator would create it; the group and its grants come from the migration."""
     password = secrets.token_hex(16)
     attributes = "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT"
-    url = make_url(test_database.url)
+    drop_login(owner)
+    run(owner, f"CREATE ROLE {LOGIN} LOGIN {attributes} PASSWORD '{password}'", f"GRANT {GROUP} TO {LOGIN}")
+    url = make_url(test_database.url).set(username=LOGIN, password=password)
+    engine = create_engine(url.render_as_string(hide_password=False), poolclass=NullPool)
     try:
+        yield engine
+    finally:
+        engine.dispose()
+        drop_login(owner)
+
+
+def drop_login(owner: Engine) -> None:
+    with owner.connect() as c:
+        found = c.execute(text("SELECT 1 FROM pg_roles WHERE rolname = :l"), {"l": LOGIN}).first()
+    if found:
         run(
             owner,
-            f"CREATE ROLE {GROUP} NOLOGIN {attributes}",
-            f"CREATE ROLE {LOGIN} LOGIN {attributes} PASSWORD '{password}'",
-            f"GRANT {GROUP} TO {LOGIN}",
-            f'GRANT CONNECT ON DATABASE "{url.database}" TO {GROUP}',
-            f"GRANT USAGE ON SCHEMA public TO {GROUP}",
-            *(grant_sql(*grant) for grant in PURGE_GRANTS),
+            f"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '{LOGIN}'",
+            f"DROP ROLE {LOGIN}",
         )
-        engine = create_engine(
-            url.set(username=LOGIN, password=password).render_as_string(hide_password=False), poolclass=NullPool
-        )
-        try:
-            yield engine
-        finally:
-            engine.dispose()
-    finally:
-        drop_purge_roles(owner)
 
 
 @pytest.fixture
@@ -160,6 +145,18 @@ def expire(c: Connection, job_id: str) -> None:
     )
 
 
+def release_allocation(c: Connection, job: RunningJob) -> None:
+    """What every terminal path does: release once and give the Listing counter back."""
+    c.execute(
+        text("UPDATE allocations SET state = 'RELEASED', released_at = clock_timestamp() WHERE job_id = :j"),
+        {"j": job.job_id},
+    )
+    c.execute(
+        text("UPDATE gpu_listings SET allocated_gpu_count = allocated_gpu_count - 1 WHERE id = :l"),
+        {"l": job.listing_id},
+    )
+
+
 def graph(owner: Engine) -> tuple[RunningJob, str]:
     """An expired Job with every kind of child row this schema lets a test build, and its Inbox id."""
     with owner.begin() as c:
@@ -167,14 +164,7 @@ def graph(owner: Engine) -> tuple[RunningJob, str]:
         candidate = add_candidate(c, job)
         add_reference(c, job.job_id)
         expire(c, job.job_id)
-        c.execute(
-            text("UPDATE allocations SET state = 'RELEASED', released_at = clock_timestamp() WHERE job_id = :j"),
-            {"j": job.job_id},
-        )
-        c.execute(
-            text("UPDATE gpu_listings SET allocated_gpu_count = allocated_gpu_count - 1 WHERE id = :l"),
-            {"l": job.listing_id},
-        )
+        release_allocation(c, job)
     return job, candidate.inbox_id
 
 
@@ -319,20 +309,33 @@ def test_the_purge_login_can_change_nothing_else(
     assert str(caught.value.orig.sqlstate) == sqlstate  # type: ignore[union-attr]
 
 
-def test_the_listing_lock_column_allows_only_an_update_that_changes_nothing_but_updated_at(
-    owner: Engine, purge_engine: Engine
+def listing_updated_at(owner: Engine, listing_id: str) -> Any:
+    with owner.connect() as c:
+        return c.execute(text("SELECT updated_at FROM gpu_listings WHERE id = :l"), {"l": listing_id}).scalar_one()
+
+
+@pytest.mark.parametrize("as_group", [False, True])
+def test_the_purge_identity_cannot_update_a_listing_even_without_changing_a_value(
+    owner: Engine, purge_engine: Engine, as_group: bool
 ) -> None:
-    """The documented residual of the Listing row lock: PostgreSQL has no lock-only privilege."""
     listing_id, _ = ids_of(owner, seeded(owner))
-    snapshot = "SELECT to_jsonb(l) - 'updated_at' FROM gpu_listings l WHERE id = :l"
-    with owner.connect() as c:
-        before = c.execute(text(snapshot), {"l": listing_id}).scalar_one()
-    with purge_engine.begin() as c:
+    before = listing_updated_at(owner, listing_id)
+    with purge_engine.connect() as c, pytest.raises(DBAPIError) as caught:
+        if as_group:
+            c.exec_driver_sql(f"SET ROLE {GROUP}")
         c.execute(text("UPDATE gpu_listings SET id = id WHERE id = :l"), {"l": listing_id})
-    with owner.connect() as c:
-        assert c.execute(text(snapshot), {"l": listing_id}).scalar_one() == before
-    with purge_engine.connect() as c, pytest.raises(DBAPIError):
-        c.execute(text("UPDATE gpu_listings SET id = gen_random_uuid() WHERE id = :l"), {"l": listing_id})
+    assert caught.value.orig.diag.constraint_name == "trg_gpu_listings_refuse_purge"  # type: ignore[union-attr]
+    assert listing_updated_at(owner, listing_id) == before
+
+
+def test_the_listing_row_lock_still_works_and_never_moves_updated_at(owner: Engine, purge_engine: Engine) -> None:
+    job_id = seeded(owner)
+    listing_id, _ = ids_of(owner, job_id)
+    before = listing_updated_at(owner, listing_id)
+    with purge_engine.begin() as c:
+        assert c.execute(text("SELECT id FROM gpu_listings WHERE id = :l FOR UPDATE"), {"l": listing_id}).one()
+    assert provider(purge_engine).purge(job_id) == PurgeOutcome.purged()
+    assert listing_updated_at(owner, listing_id) == before
 
 
 # --- identity and refusals --------------------------------------------------------
@@ -411,6 +414,7 @@ def test_a_committed_and_closed_slot_does_not_keep_the_job(owner: Engine, purge_
         open_slot(c, job, "FALLBACK")
         move(c, job, "CLOSED", closed_as="COMMITTED")
         expire(c, job.job_id)
+        release_allocation(c, job)
 
     assert provider(purge_engine).purge(uuid.UUID(job.job_id)) == PurgeOutcome.purged()
 
@@ -444,7 +448,7 @@ def test_a_hold_written_without_the_lock_is_still_stopped_by_the_delete_guard(
 ) -> None:
     job_id = seeded(owner)
     worker_id = ids_of(owner, job_id)[1]
-    with paused(purge_engine, "FROM execution_attempts") as pause:
+    with paused(purge_engine, "execution_attempts WHERE job_id") as pause:
         thread, out = started(lambda: provider(purge_engine).purge(job_id))
         pool.append(thread)
         assert pause.holding.wait(15)
@@ -474,11 +478,12 @@ def test_the_locks_and_rechecks_run_in_the_contract_order(owner: Engine, purge_e
     wanted = (
         "SELECT listing_id",  # unlocked locator
         "pg_advisory_xact_lock_shared",
-        "FROM workers",  # the fence, read after the lock
-        "FROM gpu_listings",
+        "FROM public.workers",  # the fence, read after the lock
+        "FROM public.gpu_listings",
         "SELECT listing_id, worker_id, status, terminal_at",
-        "FROM execution_attempts",
-        "DELETE FROM jobs",
+        "FROM public.execution_attempts",
+        "FROM public.allocations",
+        "DELETE FROM public.jobs",
     )
     positions = [next(i for i, s in enumerate(statements) if fragment in s) for fragment in wanted]
     assert positions == sorted(positions), statements
@@ -514,7 +519,7 @@ def test_order_b_a_purge_holding_the_shared_lock_commits_before_the_setter(
 ) -> None:
     job_id = seeded(owner)
     worker_id = ids_of(owner, job_id)[1]
-    with paused(purge_engine, "FROM execution_attempts") as pause:
+    with paused(purge_engine, "execution_attempts WHERE job_id") as pause:
         purge_thread, purged = started(lambda: provider(purge_engine).purge(job_id))
         pool.append(purge_thread)
         assert pause.holding.wait(15)
@@ -569,7 +574,7 @@ def test_order_d_a_hold_in_progress_on_one_worker_does_not_block_another(owner: 
 
 def test_two_concurrent_purges_delete_once(owner: Engine, purge_engine: Engine, pool: list[threading.Thread]) -> None:
     job_id = seeded(owner)
-    with paused(purge_engine, "FROM execution_attempts") as pause:
+    with paused(purge_engine, "execution_attempts WHERE job_id") as pause:
         first, first_out = started(lambda: provider(purge_engine).purge(job_id))
         pool.append(first)
         assert pause.holding.wait(15)
@@ -593,7 +598,7 @@ def test_a_backend_killed_before_commit_is_reconciled_as_present_and_nothing_is_
     job_id = seeded(owner)
     purge = provider(purge_engine)
     with recorded(purge_engine) as statements:
-        with paused(purge_engine, "DELETE FROM jobs") as pause:
+        with paused(purge_engine, "RETURNING id") as pause:
             thread, out = started(lambda: purge.purge(job_id))
             pool.append(thread)
             assert pause.holding.wait(15)
@@ -621,3 +626,308 @@ def test_a_lost_commit_answer_is_unknown_and_reconciled_as_absent(owner: Engine,
         assert provider(purge_engine).reconcile(job_id) is PurgeState.ABSENT
 
     assert sum(s.startswith("DELETE") for s in statements) == 1
+
+
+# --- R182-01: allocation consistency ----------------------------------------------
+
+ACTIVE_ALLOCATION_CHECK = "state <> 'RELEASED'"
+
+
+def stranded(owner: Engine) -> RunningJob:
+    """A terminal, expired Job whose allocation is still ``ACTIVE``."""
+    with owner.begin() as c:
+        job = seed_running_job(c)
+        expire(c, job.job_id)
+    return job
+
+
+def allocation_and_counter(owner: Engine, job: RunningJob) -> tuple[str, int]:
+    with owner.connect() as c:
+        row = c.execute(
+            text(
+                "SELECT a.state, l.allocated_gpu_count FROM allocations a JOIN gpu_listings l ON l.id = a.listing_id "
+                "WHERE a.job_id = :j"
+            ),
+            {"j": job.job_id},
+        ).one()
+    return row[0], row[1]
+
+
+def test_a_terminal_job_with_an_active_allocation_is_kept_and_nothing_is_repaired(
+    owner: Engine, purge_engine: Engine
+) -> None:
+    job = stranded(owner)
+    before = allocation_and_counter(owner, job)
+    assert before[0] == "ACTIVE"
+
+    assert provider(purge_engine).purge(uuid.UUID(job.job_id)) == refused(PurgeRefusal.ALLOCATION_ACTIVE)
+
+    assert job_exists(owner, job.job_id)
+    assert allocation_and_counter(owner, job) == before
+
+
+def worker_lock_shared(c: Connection, worker_id: str) -> None:
+    c.execute(
+        text("SELECT pg_advisory_xact_lock_shared(hashtextextended('gpm:worker-key:' || CAST(:w AS text), 0))"),
+        {"w": worker_id},
+    )
+
+
+def direct_delete(c: Connection, job_id: Any) -> None:
+    c.execute(text("DELETE FROM public.jobs WHERE id = :j RETURNING id"), {"j": job_id}).one()
+
+
+@pytest.mark.parametrize("login", ["purge", "owner"])
+def test_the_delete_guard_also_keeps_a_job_with_an_active_allocation(
+    owner: Engine, purge_engine: Engine, login: str
+) -> None:
+    job = stranded(owner)
+    engine = purge_engine if login == "purge" else owner
+    with engine.connect() as c, pytest.raises(DBAPIError, match="job_delete_active_allocation"):
+        worker_lock_shared(c, job.worker_id)
+        direct_delete(c, job.job_id)
+    assert job_exists(owner, job.job_id)
+
+
+def test_no_allocation_can_appear_while_the_purge_holds_the_job_lock(
+    owner: Engine, purge_engine: Engine, pool: list[threading.Thread]
+) -> None:
+    """The read is stable: a new allocation needs ``FOR KEY SHARE`` on the Job row the purge holds ``FOR UPDATE``."""
+    job_id = seeded(owner)
+    listing_id, _ = ids_of(owner, job_id)
+
+    def allocate() -> None:
+        with owner.begin() as c:
+            c.execute(
+                text(
+                    "INSERT INTO allocations (job_id, listing_id, gpu_count, allocated_at) "
+                    "VALUES (:j, :l, 1, clock_timestamp())"
+                ),
+                {"j": job_id, "l": listing_id},
+            )
+
+    with paused(purge_engine, ACTIVE_ALLOCATION_CHECK) as pause:
+        purge_thread, purged = started(lambda: provider(purge_engine).purge(job_id))
+        pool.append(purge_thread)
+        assert pause.holding.wait(15)
+        insert_thread, inserted = started(allocate)
+        pool.append(insert_thread)
+        blocked(owner)
+        assert not inserted
+        pause.release.set()
+        purge_thread.join(15)
+        insert_thread.join(15)
+
+    assert purged == [PurgeOutcome.purged()]
+    assert isinstance(inserted[0], DBAPIError) and inserted[0].orig.sqlstate == "23503"  # the Job is gone
+
+
+def test_a_released_allocation_can_never_become_active_again(owner: Engine) -> None:
+    """The other half of the stability argument; the guard of 0007 binds every caller."""
+    job, _ = graph(owner)
+    with owner.connect() as c, pytest.raises(DBAPIError, match="released, once"):
+        c.execute(
+            text("UPDATE allocations SET state = 'ACTIVE', released_at = NULL WHERE job_id = :j"), {"j": job.job_id}
+        )
+
+
+# --- R182-05: a direct DELETE under the purge identity ----------------------------
+
+
+def test_a_direct_delete_without_the_worker_lock_cannot_outrun_the_hold_setter(
+    owner: Engine, purge_engine: Engine
+) -> None:
+    job_id = seeded(owner)
+    worker_id = ids_of(owner, job_id)[1]
+    connection = purge_engine.connect()
+    transaction = connection.begin()
+    refusal: DBAPIError | None = None
+    try:
+        try:
+            direct_delete(connection, job_id)
+        except DBAPIError as error:
+            refusal = error
+        hold_worker(owner, worker_id)  # nothing serializes it behind this transaction
+        if refusal is None:
+            transaction.commit()
+    finally:
+        if transaction.is_active:
+            transaction.rollback()
+        connection.close()
+
+    assert job_exists(owner, str(job_id)), "a Job of a held Worker was deleted"
+    assert refusal is not None and "job_delete_without_worker_lock" in str(refusal.orig)
+
+
+def test_the_lock_of_another_worker_does_not_satisfy_the_guard(owner: Engine, purge_engine: Engine) -> None:
+    job_id = seeded(owner)
+    other = ids_of(owner, seeded(owner))[1]
+    with purge_engine.connect() as c, pytest.raises(DBAPIError, match="job_delete_without_worker_lock"):
+        worker_lock_shared(c, other)
+        direct_delete(c, job_id)
+    assert job_exists(owner, str(job_id))
+
+
+def test_a_direct_delete_under_the_worker_lock_serializes_the_hold_setter(
+    owner: Engine, purge_engine: Engine, pool: list[threading.Thread]
+) -> None:
+    job_id = seeded(owner)
+    worker_id = ids_of(owner, job_id)[1]
+    with purge_engine.connect() as c:
+        transaction = c.begin()
+        worker_lock_shared(c, worker_id)
+        direct_delete(c, job_id)
+        setter, held = started(lambda: hold_worker(owner, worker_id))
+        pool.append(setter)
+        blocked(owner)
+        assert not held
+        transaction.commit()
+        setter.join(15)
+    assert held == [None]
+    assert not job_exists(owner, str(job_id))
+
+
+# --- R182-03: the managed cleanup report ------------------------------------------
+
+
+@pytest.fixture
+def pooled_engine(purge_engine: Engine) -> Iterator[Engine]:
+    """One reused connection, so that a clean check-in is observable."""
+    engine = create_engine(purge_engine.url, pool_size=1, max_overflow=0)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+def dispositions(reports: list[Any]) -> list[str]:
+    return [report.disposition.name for report in reports]
+
+
+def test_every_call_publishes_exactly_one_cleanup_report(owner: Engine, pooled_engine: Engine) -> None:
+    job_id = seeded(owner)
+    young = seeded(owner, age=timedelta(hours=1))
+    purge = provider(pooled_engine)
+    calls = (
+        (lambda sink: purge.reconcile(job_id, report=sink), PurgeState.PRESENT),
+        (lambda sink: purge.purge(young, report=sink), refused(PurgeRefusal.NOT_EXPIRED)),
+        (lambda sink: purge.purge(uuid.uuid4(), report=sink), PurgeOutcome.not_found()),
+        (lambda sink: purge.purge(job_id, report=sink), PurgeOutcome.purged()),
+        (lambda sink: purge.reconcile(job_id, report=sink), PurgeState.ABSENT),
+    )
+    for call, expected in calls:
+        reports: list[Any] = []
+        assert call(reports.append) == expected
+        assert dispositions(reports) == ["CLEAN"]
+
+
+def test_a_refused_identity_is_reported_and_stays_unavailable(owner: Engine) -> None:
+    reports: list[Any] = []
+    assert provider(owner).purge(uuid.uuid4(), report=reports.append) == PurgeOutcome.unavailable()
+    assert len(reports) == 1
+
+
+def test_a_sink_that_raises_leaves_the_committed_outcome(owner: Engine, pooled_engine: Engine) -> None:
+    job_id = seeded(owner)
+
+    def broken(report: Any) -> None:
+        raise RuntimeError("the sink failed")
+
+    assert provider(pooled_engine).reconcile(job_id, report=broken) is PurgeState.PRESENT
+    assert provider(pooled_engine).purge(job_id, report=broken) == PurgeOutcome.purged()
+    assert not job_exists(owner, str(job_id))
+
+
+def test_an_interrupt_from_the_sink_carries_the_committed_outcome(owner: Engine, pooled_engine: Engine) -> None:
+    job_id = seeded(owner)
+
+    def interrupted(report: Any) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        provider(pooled_engine).purge(job_id, report=interrupted)
+
+    assert caught.value.uow_commit.value == PurgeOutcome.purged()  # type: ignore[attr-defined]
+    assert not job_exists(owner, str(job_id))
+
+
+class _CloseFails(Session):
+    def close(self) -> None:
+        super().close()
+        raise OSError("close failed")
+
+
+def test_a_cleanup_fault_after_commit_keeps_purged_and_is_not_reported_clean(
+    owner: Engine, pooled_engine: Engine
+) -> None:
+    job_id = seeded(owner)
+    reports: list[Any] = []
+
+    outcome = provider(pooled_engine, session_class=_CloseFails).purge(job_id, report=reports.append)
+
+    assert outcome == PurgeOutcome.purged()
+    assert len(reports) == 1 and dispositions(reports) != ["CLEAN"]
+    assert not job_exists(owner, str(job_id))
+
+
+# --- R182-06: hostile schema and temporary objects --------------------------------
+
+SHADOW_TABLES = (
+    "jobs (id uuid, listing_id uuid, worker_id uuid, status text, terminal_at timestamptz)",
+    "workers (id uuid, security_hold boolean)",
+    "gpu_listings (id uuid)",
+    "execution_attempts (job_id uuid, settlement_state text, settlement_closed_as text, settlement_kind text)",
+    "allocations (job_id uuid, state text)",
+)
+
+
+@pytest.fixture
+def hostile_search_path(owner: Engine, purge_engine: Engine) -> Iterator[None]:
+    """The login's own search_path puts a schema of look-alike tables and functions in front of the catalogs."""
+    run(
+        owner,
+        "CREATE SCHEMA hostile",
+        *(f"CREATE TABLE hostile.{table}" for table in SHADOW_TABLES),
+        "CREATE FUNCTION hostile.pg_advisory_xact_lock_shared(bigint) RETURNS void LANGUAGE sql AS 'SELECT NULL::void'",
+        "CREATE FUNCTION hostile.clock_timestamp() RETURNS timestamptz LANGUAGE sql "
+        "AS $f$SELECT timestamptz '2000-01-01'$f$",
+        f"GRANT USAGE ON SCHEMA hostile TO {GROUP}",
+        f"GRANT SELECT, UPDATE, DELETE ON ALL TABLES IN SCHEMA hostile TO {GROUP}",
+        f"ALTER ROLE {LOGIN} SET search_path = hostile, pg_catalog, public",
+    )
+    try:
+        yield
+    finally:
+        run(owner, "DROP SCHEMA hostile CASCADE")
+
+
+def test_a_hostile_search_path_changes_nothing(
+    owner: Engine, purge_engine: Engine, hostile_search_path: None
+) -> None:
+    job_id = seeded(owner)
+    purge = provider(purge_engine)
+
+    assert purge.reconcile(job_id) is PurgeState.PRESENT
+    assert purge.purge(job_id) == PurgeOutcome.purged()
+
+    assert not job_exists(owner, str(job_id))
+
+
+def test_temporary_objects_on_a_reused_connection_change_nothing(
+    owner: Engine, pooled_engine: Engine, test_database: TestDatabase
+) -> None:
+    """The role is not meant to hold TEMPORARY; this is the drifted case."""
+    database = make_url(test_database.url).database
+    job_id = seeded(owner)
+    run(owner, f'GRANT TEMPORARY ON DATABASE "{database}" TO {GROUP}')
+    try:
+        with pooled_engine.begin() as c:
+            for table in SHADOW_TABLES:
+                c.exec_driver_sql(f"CREATE TEMPORARY TABLE {table}")
+        purge = provider(pooled_engine)
+        assert purge.reconcile(job_id) is PurgeState.PRESENT
+        assert purge.purge(job_id) == PurgeOutcome.purged()
+        assert not job_exists(owner, str(job_id))
+    finally:
+        pooled_engine.dispose()
+        run(owner, f'REVOKE TEMPORARY ON DATABASE "{database}" FROM {GROUP}')
