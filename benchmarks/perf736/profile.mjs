@@ -127,3 +127,10 @@ export function validateAccountsManifest(value, dataset) {
   }
   return value;
 }
+
+
+/** Stable, non-secret correlation for one exact workload action. */
+export function correlationId(dataset, repetition, vuId, iteration) {
+  if (!["SCA-1X", "SCA-5X"].includes(dataset) || !Number.isInteger(repetition) || repetition < 1 || repetition > 3 || !Number.isSafeInteger(vuId) || vuId < 1 || !Number.isSafeInteger(iteration) || iteration < 0) throw new TypeError("invalid correlation inputs");
+  return `perf736-${dataset}-${repetition}-${vuId}-${iteration}`;
+}

@@ -255,3 +255,17 @@ test("acceptance JUnit summary fails closed on skips, xfails, and empty test rep
   assert.equal(summarizeJUnitXml('<testsuite tests="0" failures="0" errors="0"/>').component_status, "BLOCKED");
   assert.equal(summarizeJUnitXml('<testsuite tests="2" failures="1" errors="0" skipped="0"/>').component_status, "FAIL");
 });
+
+
+test("request correlation is unique, deterministic, and attached to HTTP and raw response metric", async () => {
+  const { correlationId } = await import("../profile.mjs");
+  const first = correlationId("SCA-1X", 1, 1, 0);
+  assert.equal(first, correlationId("SCA-1X", 1, 1, 0));
+  assert.notEqual(first, correlationId("SCA-1X", 1, 1, 1));
+  assert.notEqual(first, correlationId("SCA-1X", 1, 2, 0));
+  assert.notEqual(first, correlationId("SCA-5X", 1, 1, 0));
+  assert.throws(() => correlationId("SCA-1X", 1, 0, 0));
+  const source = await readFile(new URL("../perf736.js", import.meta.url), "utf8");
+  assert.match(source, /request_id:\s*requestId/);
+  assert.match(source, /["']X-Perf736-Request-Id["']:\s*requestId/);
+});
