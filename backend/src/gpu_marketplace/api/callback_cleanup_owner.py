@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 import logging
 import math
-from threading import Condition, Lock
+from threading import Condition, Lock, get_ident
 from typing import Any
 from uuid import uuid4
 
@@ -27,9 +27,15 @@ logger = logging.getLogger(__name__)
 @dataclass(slots=True)
 class _Operation:
     operation_id: str
+    owner_thread_id: int
     issued: set[str] = field(default_factory=lambda: {"write"})
     reports: dict[str, UowCleanupReport] = field(default_factory=dict)
+    late_reports: list[UowCleanupReport] = field(default_factory=list)
+    late_report_phases: set[str] = field(default_factory=set)
     delivery_fault: bool = False
+    terminal: bool = False
+    terminal_outcome: object | None = None
+    terminal_fault: BaseException | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +44,7 @@ class _UnresolvedOperation:
     reports: tuple[UowCleanupReport, ...]
     outcome: object | None
     fault_type: str | None
+    late_reports: tuple[UowCleanupReport, ...] = ()
 
 
 class CallbackCleanupOwner:
@@ -92,19 +99,30 @@ class CallbackCleanupOwner:
                 or len(self._in_flight) >= self._max_in_flight
             ):
                 raise DependencyUnavailable()
-            operation = _Operation(str(uuid4()))
+            operation = _Operation(str(uuid4()), owner_thread_id=get_ident())
             self._in_flight[operation.operation_id] = operation
             return operation
 
     def _sink(self, operation: _Operation, phase: str) -> Callable[[UowCleanupReport], None]:
         def receive(report: UowCleanupReport) -> None:
             with self._condition:
-                if (
-                    type(report) is not UowCleanupReport
-                    or phase not in operation.issued
-                    or phase in operation.reports
-                ):
+                if type(report) is not UowCleanupReport:
                     operation.delivery_fault = True
+                    if operation.terminal:
+                        self._record_late_delivery_locked(operation)
+                    return
+                if operation.terminal:
+                    operation.delivery_fault = True
+                    self._append_late_report_locked(operation, phase, report)
+                    self._record_late_delivery_locked(operation)
+                    return
+                if get_ident() != operation.owner_thread_id:
+                    operation.delivery_fault = True
+                    self._append_late_report_locked(operation, phase, report)
+                    return
+                if phase not in operation.issued or phase in operation.reports:
+                    operation.delivery_fault = True
+                    self._append_late_report_locked(operation, phase, report)
                     return
                 operation.reports[phase] = report
                 self._condition.notify_all()
@@ -127,6 +145,13 @@ class CallbackCleanupOwner:
         fault: BaseException | None = None,
     ) -> bool:
         with self._condition:
+            if operation.terminal:
+                operation.delivery_fault = True
+                self._record_late_delivery_locked(operation)
+                return False
+            operation.terminal = True
+            operation.terminal_outcome = result
+            operation.terminal_fault = fault
             complete = (
                 not operation.delivery_fault
                 and set(operation.reports) == operation.issued
@@ -152,11 +177,19 @@ class CallbackCleanupOwner:
             safe = complete and all_reports_safe
             self._in_flight.pop(operation.operation_id, None)
             if not safe:
+                fault_type = (
+                    type(fault).__name__
+                    if fault is not None
+                    else "CleanupReportDeliveryError"
+                    if operation.delivery_fault
+                    else None
+                )
                 self._unresolved[operation.operation_id] = _UnresolvedOperation(
                     operation_id=operation.operation_id,
                     reports=reports,
                     outcome=result,
-                    fault_type=type(fault).__name__ if fault is not None else None,
+                    fault_type=fault_type,
+                    late_reports=tuple(operation.late_reports),
                 )
                 dispositions = ",".join(report.disposition.value for report in reports) or "missing"
                 logger.error("callback_cleanup_unresolved dispositions=%s", dispositions)
@@ -181,7 +214,38 @@ class CallbackCleanupOwner:
                     operation_id: tuple(report.disposition.value for report in item.reports)
                     for operation_id, item in sorted(self._unresolved.items())
                 },
+                "late_cleanup_dispositions": {
+                    operation_id: tuple(report.disposition.value for report in item.late_reports)
+                    for operation_id, item in sorted(self._unresolved.items())
+                },
             }
+
+    def _record_late_delivery_locked(self, operation: _Operation) -> None:
+        """Retain post-terminal cleanup evidence without reopening the operation."""
+        fault_type = (
+            type(operation.terminal_fault).__name__
+            if operation.terminal_fault is not None
+            else "CleanupReportDeliveryError"
+        )
+        self._unresolved[operation.operation_id] = _UnresolvedOperation(
+            operation_id=operation.operation_id,
+            reports=tuple(operation.reports.values()),
+            outcome=operation.terminal_outcome,
+            fault_type=fault_type,
+            late_reports=tuple(operation.late_reports),
+        )
+        self._condition.notify_all()
+
+    @staticmethod
+    def _append_late_report_locked(
+        operation: _Operation, phase: str, report: UowCleanupReport
+    ) -> None:
+        # At most one late report per operation phase is retained. The two
+        # phases (write and read-only reconciliation) provide a strict bound;
+        # repeated callbacks keep admission fail-closed without growing memory.
+        if phase not in operation.late_report_phases and len(operation.late_reports) < 2:
+            operation.late_report_phases.add(phase)
+            operation.late_reports.append(report)
 
     async def close_and_drain(self, timeout_seconds: float) -> bool:
         try:

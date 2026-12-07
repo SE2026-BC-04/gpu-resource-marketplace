@@ -157,6 +157,7 @@ class ThreadedASGIClient:
         self.client: httpx.AsyncClient | None = None
         self.lifespan = app.router.lifespan_context(app)
         self.shutdown_future = None
+        self.shutdown_failure_observed = False
 
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self.loop)
@@ -203,9 +204,13 @@ class ThreadedASGIClient:
 
     def wait_shutdown(self, timeout: float = 2) -> None:
         assert self.shutdown_future is not None
-        asyncio.run_coroutine_threadsafe(
-            _await_task(self.shutdown_future), self.loop
-        ).result(timeout=timeout)
+        try:
+            asyncio.run_coroutine_threadsafe(
+                _await_task(self.shutdown_future), self.loop
+            ).result(timeout=timeout)
+        except RuntimeError:
+            self.shutdown_failure_observed = True
+            raise
 
     def __exit__(self, exc_type, exc, tb) -> None:
         async def shutdown() -> None:
@@ -216,11 +221,19 @@ class ThreadedASGIClient:
             else:
                 await self.shutdown_future
 
-        asyncio.run_coroutine_threadsafe(shutdown(), self.loop).result(timeout=4)
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join(timeout=2)
-        assert not self.thread.is_alive()
-        self.loop.close()
+        shutdown_error: BaseException | None = None
+        try:
+            asyncio.run_coroutine_threadsafe(shutdown(), self.loop).result(timeout=4)
+        except BaseException as error:
+            if not (self.shutdown_failure_observed and isinstance(error, RuntimeError)):
+                shutdown_error = error
+        finally:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join(timeout=2)
+            assert not self.thread.is_alive()
+            self.loop.close()
+        if shutdown_error is not None:
+            raise shutdown_error
 
 
 async def _await_task(task: asyncio.Task[object]) -> None:
@@ -1003,7 +1016,8 @@ def test_24_shutdown_timeout_cancels_callback_and_preserves_finished_receipt() -
         available_before_shutdown = runtime.available_execution_capacity
 
         client.begin_shutdown()
-        client.wait_shutdown()
+        with pytest.raises(RuntimeError, match="did not drain"):
+            client.wait_shutdown()
 
         try:
             producer_future.result(timeout=2)
@@ -1062,7 +1076,8 @@ def test_25_shutdown_cancels_one_owned_same_receipt_retry() -> None:
 
         producer_future = runtime.execution_futures[ATTEMPT_ID]
         client.begin_shutdown()
-        client.wait_shutdown()
+        with pytest.raises(RuntimeError, match="did not drain"):
+            client.wait_shutdown()
         producer_future.result(timeout=2)
 
         assert runtime.shutdown_drained is False
@@ -1108,7 +1123,8 @@ def test_26_cancellation_resistant_transport_keeps_close_owner_until_released() 
         producer_future = runtime.execution_futures[ATTEMPT_ID]
 
         client.begin_shutdown()
-        client.wait_shutdown()
+        with pytest.raises(RuntimeError, match="did not drain"):
+            client.wait_shutdown()
         try:
             assert cancellation_seen.wait(1)
             assert runtime.shutdown_drained is False
@@ -1953,7 +1969,8 @@ def test_shutdown_timeout_retains_retained_callback_permit_until_transport_ends(
         assert runtime.available_callback_capacity == 0
 
         client.begin_shutdown()
-        client.wait_shutdown()
+        with pytest.raises(RuntimeError, match="did not drain"):
+            client.wait_shutdown()
         assert cancellation_seen.is_set()
         assert runtime.shutdown_drained is False
         assert runtime.shutdown_cleanup_complete is False
@@ -2001,7 +2018,8 @@ def test_27_shutdown_cancels_queued_future_but_retains_running_capacity() -> Non
         assert not queued_future.running()
 
         client.begin_shutdown()
-        client.wait_shutdown()
+        with pytest.raises(RuntimeError, match="did not drain"):
+            client.wait_shutdown()
         try:
             assert queued_future.cancelled()
             assert runtime.active_execution_count == 1
@@ -2041,11 +2059,21 @@ def test_28_callback_scheduled_after_close_is_rejected_without_unowned_task() ->
         producer_future = runtime.execution_futures[ATTEMPT_ID]
 
         client.begin_shutdown()
-        client.wait_shutdown()
+        with pytest.raises(RuntimeError, match="did not drain"):
+            client.wait_shutdown()
         try:
             assert runtime.callback_close_started is True
             assert not producer_future.done()
             assert runtime.available_execution_capacity == 7
+            async def await_callback_close() -> None:
+                assert runtime._callback_close_task is not None
+                await asyncio.wait_for(
+                    asyncio.shield(runtime._callback_close_task), timeout=2
+                )
+
+            asyncio.run_coroutine_threadsafe(
+                await_callback_close(), client.loop
+            ).result(timeout=3)
         finally:
             release_schedule.set()
 
@@ -2112,7 +2140,8 @@ def test_30_shutdown_during_registration_rejects_without_untracked_execution() -
         assert bind_entered.wait(1)
         producer_future = bound_futures[0]
         client.begin_shutdown(close_client=False)
-        client.wait_shutdown()
+        with pytest.raises(RuntimeError, match="did not drain"):
+            client.wait_shutdown()
 
         try:
             assert runtime.shutdown_drained is False
@@ -2449,31 +2478,32 @@ def test_option_a_success_without_retained_receipt_keeps_owner_and_capacity(
 
     monkeypatch.setattr(runtime_module.logger, "error", capture_error)
     monkeypatch.setattr(ProducerLifecycle, "complete", lambda self, receipt: None)
-    with runtime_context(worker_count=1, max_in_flight=1) as (runtime, client, requests, signer):
-        dispatch = DispatchRequest.model_validate(valid_dispatch(), strict=True)
-        first = client.app.state.admission_port.admit(dispatch)
-        assert first.producer_registered is True
-        assert runtime.wait_for_attempt(ATTEMPT_ID, timeout=2)
+    with pytest.raises(RuntimeError, match="runtime lifecycle did not drain"):
+        with runtime_context(worker_count=1, max_in_flight=1) as (runtime, client, requests, signer):
+            dispatch = DispatchRequest.model_validate(valid_dispatch(), strict=True)
+            first = client.app.state.admission_port.admit(dispatch)
+            assert first.producer_registered is True
+            assert runtime.wait_for_attempt(ATTEMPT_ID, timeout=2)
 
-        cache = client.app.state.attempt_cache
-        retained = cache.snapshot(UUID(ATTEMPT_ID))
-        assert retained is not None
-        assert retained.state is AttemptState.IN_FLIGHT
-        assert retained.receipt is None
-        assert runtime.registration_count == 1
-        assert runtime.available_execution_capacity == 0
-        assert runtime.active_execution_count == 1
-        assert len(signer.calls) == 1
-        assert requests == []
-        assert "stage_a_producer_succeeded_without_retained_receipt" in invariant_events
+            cache = client.app.state.attempt_cache
+            retained = cache.snapshot(UUID(ATTEMPT_ID))
+            assert retained is not None
+            assert retained.state is AttemptState.IN_FLIGHT
+            assert retained.receipt is None
+            assert runtime.registration_count == 1
+            assert runtime.available_execution_capacity == 0
+            assert runtime.active_execution_count == 1
+            assert len(signer.calls) == 1
+            assert requests == []
+            assert "stage_a_producer_succeeded_without_retained_receipt" in invariant_events
 
-        # A duplicate may observe the retained registration but must not launch
-        # a replacement producer or fabricate/forward a receipt.
-        duplicate = client.app.state.admission_port.admit(dispatch)
-        assert duplicate.producer_registered is True
-        assert runtime.registration_count == 1
-        assert len(signer.calls) == 1
-        assert requests == []
+            # A duplicate may observe the retained registration but must not launch
+            # a replacement producer or fabricate/forward a receipt.
+            duplicate = client.app.state.admission_port.admit(dispatch)
+            assert duplicate.producer_registered is True
+            assert runtime.registration_count == 1
+            assert len(signer.calls) == 1
+            assert requests == []
 
 
 @pytest.mark.parametrize("timeout", [math.nan, math.inf, -math.inf])

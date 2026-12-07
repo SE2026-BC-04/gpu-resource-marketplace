@@ -25,6 +25,9 @@ class RuntimeLifecycle(Protocol):
 
     async def shutdown(self) -> None: ...
 
+    @property
+    def shutdown_drained(self) -> bool | None: ...
+
 
 def create_app(settings: Settings | None = None, *,
                admission_port: AttemptAdmissionPort | None = None,
@@ -87,6 +90,7 @@ def create_app(settings: Settings | None = None, *,
                 await runtime_lifecycle.startup()
             yield
         finally:
+            producer_drain_failed = False
             proof_drain_failed = False
             if admission_executor is not None:
                 timeout = resolved_settings.shutdown_drain_timeout_seconds or 0
@@ -102,17 +106,27 @@ def create_app(settings: Settings | None = None, *,
                     timeout_seconds=timeout,
                 )
                 if adapter is not None and drained is not True:
-                    logger.warning("simulator_producer_drain_timed_out")
+                    logger.error("simulator_producer_drain_unresolved")
+                    producer_drain_failed = True
             if signer_proof_executor is not None:
                 timeout = resolved_settings.shutdown_drain_timeout_seconds or 0
                 drained = await signer_proof_executor.shutdown(lambda: True, timeout_seconds=timeout)
                 if drained is not True:
                     logger.warning("simulator_signer_proof_drain_timed_out")
                     proof_drain_failed = True
-            if runtime_lifecycle is not None:
-                await runtime_lifecycle.shutdown()
+            # Proof work may still hold an active signer lease. Keep the runtime
+            # lifecycle (and its signer provider) open until that owner drains.
             if proof_drain_failed:
                 raise RuntimeError("signer proof executor did not drain")
+            lifecycle_drained: bool | None = None
+            if runtime_lifecycle is not None:
+                await runtime_lifecycle.shutdown()
+                lifecycle_drained = runtime_lifecycle.shutdown_drained
+                if lifecycle_drained is not True:
+                    logger.error("simulator_runtime_lifecycle_drain_unresolved")
+                    raise RuntimeError("runtime lifecycle did not drain")
+            if producer_drain_failed and lifecycle_drained is not True:
+                raise RuntimeError("producer executor did not drain")
             logger.info("simulator_stopped")
 
     app = FastAPI(
