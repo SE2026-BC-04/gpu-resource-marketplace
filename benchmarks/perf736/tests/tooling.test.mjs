@@ -144,6 +144,9 @@ test("account binding is identity-exact and retains only the fixture's authorize
   assert.deepEqual(manifest.accounts.ADMIN[0].review_targets.map((target) => target.kind), ["reputation", "dispute"]);
   assert.throws(() => buildAccountsManifest(plan, { ...actors, accounts: { ...actors.accounts, ADMIN: [] } }, "b".repeat(64)), /count differ/);
   assert.throws(() => buildAccountsManifest(plan, actors, "bad-hash"), /SHA-256/);
+  const tampered = structuredClone(plan);
+  tampered.listings[0].worker_id = tampered.workers[1].id;
+  assert.throws(() => buildAccountsManifest(tampered, actors, "b".repeat(64)), /fixture plan/);
 });
 
 test("acceptance oracle requires native evidence and every correctness check", () => {
@@ -430,4 +433,24 @@ test("analysis fails closed when candidate, server and cohort revisions disagree
   e.serverEvidence.source_revision = "a".repeat(40);
   e.cohortEvidence.source_revision = "b".repeat(40);
   assert.ok(analyzeRun(e).blocking_reasons.includes("candidate, server and cohort source revisions must match"));
+});
+
+test("fixture plan integrity rejects altered graph and digest before account binding", async () => {
+  const { validateFixturePlan } = await import("../fixture-plan.mjs");
+  const plan = buildFixturePlan("SCA-1X", { sourceRevision: "a".repeat(40), fixtureEpochUtc: "2026-12-03T00:00:00Z" });
+  assert.doesNotThrow(() => validateFixturePlan(plan));
+  const changed = structuredClone(plan);
+  changed.listings[0].worker_id = changed.workers[1].id;
+  assert.throws(() => validateFixturePlan(changed), /fixture plan/);
+  const changedDigest = { ...plan, plan_sha256: "0".repeat(64) };
+  assert.throws(() => validateFixturePlan(changedDigest), /fixture plan/);
+});
+
+test("paired datasets require correct sizes and the same exact source revision", () => {
+  const args = { sourceRevision: "a".repeat(40), fixtureEpochUtc: "2026-12-03T00:00:00Z" };
+  const one = buildFixturePlan("SCA-1X", args);
+  const five = buildFixturePlan("SCA-5X", args);
+  assert.equal(compareBaselinePreserved(one, five), true);
+  assert.equal(compareBaselinePreserved(one, { ...five, source_revision: "b".repeat(40) }), false);
+  assert.equal(compareBaselinePreserved(one, one), false);
 });

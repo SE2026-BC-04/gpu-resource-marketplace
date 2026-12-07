@@ -1,4 +1,5 @@
 import { PROFILE } from "./profile.mjs";
+import { validateFixturePlan } from "./fixture-plan.mjs";
 
 function requireToken(actorAccounts, role, userId) {
   const entry = actorAccounts?.[role]?.find((item) => item.profile_id === userId);
@@ -22,6 +23,7 @@ export function buildAccountsManifest(plan, actors, fixtureSha) {
   if (plan?.schema !== "perf736.fixture-plan.v1" || actors?.schema !== "perf736.actor-tokens.v1" || actors.source_revision !== plan.source_revision) {
     throw new TypeError("fixture plan and actor-token inventory do not match");
   }
+  validateFixturePlan(plan);
   for (const role of Object.keys(PROFILE.roles)) {
     const planned = role === "CLIENT" ? plan.client_accounts : role === "WORKER" ? plan.workers.filter((worker) => worker.active_test_worker) : plan.admin_accounts;
     const supplied = actors.accounts?.[role];

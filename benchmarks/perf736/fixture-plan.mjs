@@ -107,6 +107,13 @@ export function buildFixturePlan(dataset, { sourceRevision, fixtureEpochUtc }) {
 }
 
 export function compareBaselinePreserved(oneX, fiveX) {
+  try {
+    validateFixturePlan(oneX);
+    validateFixturePlan(fiveX);
+  } catch {
+    return false;
+  }
+  if (oneX.dataset !== "SCA-1X" || fiveX.dataset !== "SCA-5X" || oneX.source_revision !== fiveX.source_revision) return false;
   for (const field of ["client_accounts", "admin_accounts", "workers", "listings", "terminal_jobs", "queued_jobs"]) {
     const left = oneX[field];
     const right = fiveX[field];
@@ -116,4 +123,16 @@ export function compareBaselinePreserved(oneX, fiveX) {
     }
   }
   return oneX.seed === fiveX.seed && oneX.fixture_epoch_utc === fiveX.fixture_epoch_utc;
+}
+
+export function validateFixturePlan(plan) {
+  if (!plan || typeof plan !== "object") throw new TypeError("fixture plan is required");
+  let expected;
+  try {
+    expected = buildFixturePlan(plan.dataset, { sourceRevision: plan.source_revision, fixtureEpochUtc: plan.fixture_epoch_utc });
+  } catch {
+    throw new TypeError("fixture plan metadata is invalid");
+  }
+  if (JSON.stringify(plan) !== JSON.stringify(expected)) throw new TypeError("fixture plan differs from deterministic approved graph");
+  return plan;
 }

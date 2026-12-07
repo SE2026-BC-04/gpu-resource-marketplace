@@ -138,7 +138,7 @@ def test_upgrade_of_a_populated_database_leaves_every_worker_clear(at_parent: En
 def test_the_revision_is_the_single_head_and_every_earlier_one_names_it(alembic_config: Config) -> None:
     script = ScriptDirectory.from_config(alembic_config)
 
-    assert script.get_heads() == [REVISION]
+    assert script.get_heads() == ["0014_gate_b_recovery"]
     assert script.get_revision(REVISION).down_revision == PARENT
     for revision in (
         "0008_manager_revision_read", "0009_outbox_repair_fence", "0010_settlement_fence",
