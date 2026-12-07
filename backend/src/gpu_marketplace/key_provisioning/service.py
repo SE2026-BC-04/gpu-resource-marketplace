@@ -2,7 +2,8 @@
 
 Contract: ``TV3_KEY_LIFECYCLE_PROVISIONING_CONTRACT.md`` (KL-06..19) with
 ``DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01``. The caller supplies ``connect`` and the name of the
-expected provisioning role; credentials, the real role name and grants are not chosen here.
+expected provisioning role: the exact login ``gpm_provision_app``, never the ``NOLOGIN`` group
+``gpm_provision_rw``. Credentials and grants are not chosen here.
 Only public key material passes through this module.
 
 Each writer transaction, on its own connection and before any lock or write, requires that
@@ -20,8 +21,8 @@ locks. Any exception from COMMIT is unknown, whatever its type, unless it is Pos
 own answer proving a rollback; process-control exceptions propagate.
 Errors carry a fixed code only, never driver text, parameters or key bytes.
 
-Not implemented: the incident hold (KL-22..25). Nothing here holds evidence or blocks
-allocation across a restart.
+The incident hold (KL-22..25) is only partly implemented: ``security_hold`` sets it, but no
+path reads it yet. Nothing holds evidence or blocks allocation across a restart.
 """
 
 from __future__ import annotations

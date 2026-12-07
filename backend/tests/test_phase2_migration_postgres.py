@@ -930,7 +930,7 @@ def test_upgrade_through_alembic_refuses_a_second_head_before_any_ddl(
     scripts = tmp_path / "migrations"
     shutil.copytree(
         BACKEND_ROOT / "migrations", scripts,
-        ignore=shutil.ignore_patterns("__pycache__", "0007_*", "0008_*", "0009_*", "0010_*", "0011_*", "0012_*", "0013_*"),
+        ignore=shutil.ignore_patterns("__pycache__", "0007_*", "0008_*", "0009_*", "0010_*", "0011_*", "0012_*", "0013_*", "0014_*"),
     )
     (scripts / "versions" / "9999_other_head.py").write_text(
         'revision = "9999_other_head"\ndown_revision = "0004_phase1b_jobs_guard_delete"\n'
