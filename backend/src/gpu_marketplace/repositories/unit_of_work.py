@@ -193,7 +193,9 @@ MANAGER_IDENTITY = RuntimeIdentity(
     "gpm_manager_app", frozenset({"gpm_manager_app", "gpm_manager_rw"})
 )
 API_IDENTITY = RuntimeIdentity("gpm_api_app", frozenset({"gpm_api_app", "gpm_api_rw"}))
-_APPROVED_IDENTITIES = (API_IDENTITY, MANAGER_IDENTITY)
+# DEC-P2B-CLOSEOUT-15: the retention purge only. No migration creates or grants this role yet.
+PURGE_IDENTITY = RuntimeIdentity("gpm_purge_app", frozenset({"gpm_purge_app", "gpm_purge_rw"}))
+_APPROVED_IDENTITIES = (API_IDENTITY, MANAGER_IDENTITY, PURGE_IDENTITY)
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,7 +280,7 @@ class PostgresUnitOfWork:
     """Runs each call in a fresh restricted-role ``READ COMMITTED`` Session.
 
     ``sessions`` must connect as the native login of ``identity``, never as an owner, and
-    ``identity`` is one of ``API_IDENTITY`` or ``MANAGER_IDENTITY``. Timeouts are required:
+    ``identity`` is one of ``API_IDENTITY``, ``MANAGER_IDENTITY`` or ``PURGE_IDENTITY``. Timeouts are required:
     their values belong to the runtime budget, not to this module.
     """
 

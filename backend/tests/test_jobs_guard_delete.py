@@ -184,7 +184,7 @@ def test_one_ineligible_row_refuses_the_whole_statement(conn: Connection) -> Non
 
 
 def test_a_role_granted_delete_is_still_bound_by_the_trigger(conn: Connection) -> None:
-    # Phase 3 will grant DELETE to the Manager for cleanup; the trigger must hold for such a role too.
+    # Only a dedicated purge identity may get DELETE (DEC-P2B-CLOSEOUT-15); the trigger must hold for such a role too.
     role = new_role(conn, update=False)
     conn.execute(text(f'GRANT DELETE ON jobs TO "{role}"'))
     # Since 0009 the guard reads the settlement slot with the caller's privileges: without this it fails closed.
