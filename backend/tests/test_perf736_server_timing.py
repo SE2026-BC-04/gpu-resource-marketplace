@@ -149,3 +149,63 @@ def test_disposable_runner_never_exports_when_server_fails(tmp_path):
     with pytest.raises(RuntimeError, match='server failed'):
         capture(lambda *args: None, serve=fail, capacity=1, start_ms=0, end_ms=1, output=output)
     assert not output.exists()
+
+def test_two_real_uvicorn_processes_capture_and_merge(tmp_path):
+    import json
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    import textwrap
+
+    root = Path(__file__).resolve().parents[2]
+    script = textwrap.dedent('''
+        import socket, sys, threading, time, urllib.error, urllib.request
+        import uvicorn
+        from benchmarks.perf736.capture_server import capture
+        from gpu_marketplace.api.app import create_app
+        from gpu_marketplace.common.config import Settings
+        settings = Settings(_env_file=None, jwt_secret='api-test-jwt-secret-value-at-least-32-bytes',
+            listing_cursor_secret='api-test-listing-secret-value-at-least-32-bytes',
+            jobs_cursor_secret='api-test-jobs-secret-value-at-least-32-bytes')
+        def serve(app):
+            sock = socket.socket()
+            sock.bind(('127.0.0.1', 0))
+            sock.listen(128)
+            port = sock.getsockname()[1]
+            server = uvicorn.Server(uvicorn.Config(app, log_level='error', access_log=False))
+            errors = []
+            def exercise():
+                try:
+                    for _ in range(200):
+                        if server.started: break
+                        time.sleep(0.05)
+                    if not server.started: raise RuntimeError('server did not start')
+                    request = urllib.request.Request(f'http://127.0.0.1:{port}/api/v1/auth/me', headers={
+                        'X-Perf736-Request-Id': f'perf736-SCA-1X-1-{sys.argv[2]}-0', 'X-Perf736-Operation': 'read'})
+                    try: urllib.request.urlopen(request, timeout=5)
+                    except urllib.error.HTTPError as error:
+                        if error.code != 401: raise
+                    else: raise RuntimeError('expected API auth refusal')
+                except Exception as error: errors.append(error)
+                finally: server.should_exit = True
+            thread = threading.Thread(target=exercise, daemon=True)
+            thread.start()
+            server.run(sockets=[sock])
+            thread.join(10)
+            if thread.is_alive() or errors: raise RuntimeError(f'exercise failed: {errors}')
+        capture(create_app(settings, database_probe=lambda: True), serve=serve,
+            capacity=4, start_ms=0, end_ms=4102444800000, output=sys.argv[1])
+    ''')
+    env = {**os.environ, 'PYTHONPATH': str(root / 'backend' / 'src') + os.pathsep + str(root)}
+    outputs = [tmp_path / 'api1.json', tmp_path / 'api2.json']
+    processes = [subprocess.Popen([sys.executable, '-c', script, str(path), str(i)], cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for i, path in enumerate(outputs, 1)]
+    for process in processes:
+        stdout, stderr = process.communicate(timeout=30)
+        assert process.returncode == 0, (stdout, stderr)
+    merged = tmp_path / 'merged.json'
+    result = subprocess.run(['node', str(root / 'benchmarks/perf736/merge-server.mjs'), *(f'--input={path}' for path in outputs), f'--output={merged}'], cwd=root, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    rows = json.loads(merged.read_text())['samples']
+    assert {row['request_id'] for row in rows} == {'perf736-SCA-1X-1-1-0', 'perf736-SCA-1X-1-2-0'}
+    assert [row['status'] for row in rows] == [401, 401]
