@@ -403,3 +403,12 @@ test("server read endpoint coverage cannot be inferred from a single action", ()
   const report = analyzeRun(e);
   assert.ok(report.blocking_reasons.includes("successful server evidence does not cover every required read action"));
 });
+
+test("two API timing streams merge only with identical windows and unique requests", async () => {
+  const { mergeServerEvidence } = await import("../merge-server.mjs");
+  const stream = (id) => ({ schema: "perf736.server-timing.v1", start_ms: 0, end_ms: 1000, samples: [{ request_id: id, timestamp_ms: 10, duration_ms: 1, operation: "read", status: 200 }] });
+  assert.deepEqual(mergeServerEvidence([stream("a"), stream("b")]).samples.map((s) => s.request_id), ["a", "b"]);
+  assert.throws(() => mergeServerEvidence([stream("a"), stream("a")]), /duplicate/);
+  assert.throws(() => mergeServerEvidence([stream("a"), { ...stream("b"), end_ms: 2000 }]), /window/);
+  assert.throws(() => mergeServerEvidence([stream("a")]), /two/);
+});

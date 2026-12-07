@@ -118,3 +118,34 @@ def test_timing_wraps_real_api_router_without_modifying_app_or_leaking_headers()
     assert sink.records[0]['status'] == 401
     assert sink.records[0]['operation'] == 'read'
     assert 'sensitive-invalid-test-token' not in repr(sink.records)
+
+def test_disposable_runner_exports_only_after_clean_server_shutdown(tmp_path):
+    import json
+    from fastapi.testclient import TestClient
+    from gpu_marketplace.api.app import create_app
+    from gpu_marketplace.common.config import Settings
+    from benchmarks.perf736.capture_server import capture
+    app = create_app(Settings(_env_file=None,
+        jwt_secret='api-test-jwt-secret-value-at-least-32-bytes',
+        listing_cursor_secret='api-test-listing-secret-value-at-least-32-bytes',
+        jobs_cursor_secret='api-test-jobs-secret-value-at-least-32-bytes'), database_probe=lambda: True)
+    output = tmp_path / 'api-evidence.json'
+    def serve(wrapped):
+        with TestClient(wrapped) as client:
+            assert client.get('/api/v1/auth/me', headers={'X-Perf736-Request-Id':'perf736-SCA-1X-1-1-0', 'X-Perf736-Operation':'read'}).status_code == 401
+        assert not output.exists()
+    capture(app, serve=serve, capacity=5, start_ms=0, end_ms=4102444800000, output=output)
+    report = json.loads(output.read_text())
+    assert report['schema'] == 'perf736.server-timing.v1'
+    assert len(report['samples']) == 1 and report['samples'][0]['status'] == 401
+    with pytest.raises(FileExistsError):
+        capture(app, serve=lambda _app: None, capacity=5, start_ms=0, end_ms=1, output=output)
+
+def test_disposable_runner_never_exports_when_server_fails(tmp_path):
+    from benchmarks.perf736.capture_server import capture
+    output = tmp_path / 'incomplete.json'
+    def fail(_app):
+        raise RuntimeError('server failed')
+    with pytest.raises(RuntimeError, match='server failed'):
+        capture(lambda *args: None, serve=fail, capacity=1, start_ms=0, end_ms=1, output=output)
+    assert not output.exists()
