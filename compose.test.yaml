@@ -6,3 +6,5 @@ services:
       com.gpu-marketplace.environment: disposable-ci
     ports: !override
       - "127.0.0.1::5432"
+    # The prepared-transaction cases of the Gate B recovery tests need a cluster that allows them (disposable only).
+    command: ["postgres", "-c", "max_prepared_transactions=8"]

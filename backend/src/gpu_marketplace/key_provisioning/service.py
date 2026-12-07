@@ -2,7 +2,8 @@
 
 Contract: ``TV3_KEY_LIFECYCLE_PROVISIONING_CONTRACT.md`` (KL-06..19) with
 ``DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01``. The caller supplies ``connect`` and the name of the
-expected provisioning role; credentials, the real role name and grants are not chosen here.
+expected provisioning role: the exact login ``gpm_provision_app``, never the ``NOLOGIN`` group
+``gpm_provision_rw``. Credentials and grants are not chosen here.
 Only public key material passes through this module.
 
 Each writer transaction, on its own connection and before any lock or write, requires that
