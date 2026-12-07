@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import time
 import uuid
@@ -59,7 +60,8 @@ APPLY = "settlement_apply"
 BOUNDS = "fn_settlement_recovery_bounds"
 DIGEST = hashlib.sha256(b"offline evidence").digest()
 ENTRIES, BYTES, REFERENCE = 8, 20000, 64
-APPROVAL_FIXED, APPLY_WORST = 600, 580  # kept equal to the revision constants (checked by the worst-case test)
+APPROVAL_FIXED, APPLY_WORST = 931, 916  # kept equal to the revision constants (checked by the worst-case test)
+INT4_MAX, INT8_MAX = 2**31 - 1, 2**63 - 1
 
 
 @pytest.fixture
@@ -426,8 +428,12 @@ def test_the_functions_are_disabled_until_an_owner_installs_bounds(owner: Engine
 
 @pytest.mark.parametrize(
     "bounds",
-    [(0, BYTES, REFERENCE), (1, BYTES, REFERENCE), (ENTRIES, 100, REFERENCE), (ENTRIES, BYTES, 0), (ENTRIES, 2 * (APPROVAL_FIXED + 2 * 64) + 3, 64)],
-    ids=["zero-entries", "one-entry", "small-bytes", "zero-reference", "one-byte-short"],
+    [
+        (0, BYTES, REFERENCE), (1, BYTES, REFERENCE), (ENTRIES, 100, REFERENCE), (ENTRIES, BYTES, 0),
+        (ENTRIES, 2 * (APPROVAL_FIXED + 2 * 64) + 3, 64),
+        (ENTRIES, INT4_MAX, INT4_MAX),  # the minimum for this reference length does not fit in 32 bits
+    ],
+    ids=["zero-entries", "one-entry", "small-bytes", "zero-reference", "one-byte-short", "reference-overflows-int4"],
 )
 def test_invalid_bounds_refuse_every_call(owner: Engine, test_database: TestDatabase, bounds: tuple[int, int, int]) -> None:
     install_bounds(owner, *bounds)
@@ -516,36 +522,17 @@ def test_an_approval_leaves_room_for_the_larger_of_the_apply_and_a_keep_withdraw
         # the log after one more record of the same shape (a RELEASE record is 3 bytes longer than a KEEP record)
         after_next = 2 * used + 3
         worst_withdrawal = APPROVAL_FIXED + 2 * REFERENCE
-        # room for the next approval and an apply (580) but not for an approval-sized withdrawal: refused
+        # room for the next approval and an apply record but not for an approval-sized withdrawal: refused
         install_bounds(owner, entries=50, size=after_next + (APPLY_WORST + worst_withdrawal) // 2)
         refused_with(owner, job, approver, approve_sql(dec="RELEASE", **long_refs), "recovery_log_full", **ids)
-        # room for both: accepted, and the withdrawal then still fits
-        install_bounds(owner, entries=50, size=after_next + worst_withdrawal + 8)
+        # one byte short of the worst withdrawal and its ", " separator: refused
+        install_bounds(owner, entries=50, size=after_next + worst_withdrawal + 1)
+        refused_with(owner, job, approver, approve_sql(dec="RELEASE", **long_refs), "recovery_log_full", **ids)
+        # exactly that room: accepted, and the withdrawal then still fits
+        install_bounds(owner, entries=50, size=after_next + worst_withdrawal + 2)
         call(approver, approve_sql(dec="RELEASE", **long_refs), **ids)
         call(approver, approve_sql(dec="KEEP", **long_refs), **ids)
     assert [r["decision"] for r in log_of(owner, job)] == ["KEEP", "RELEASE", "KEEP"]
-
-
-def worst_case_records(owner: Engine, test_database: TestDatabase) -> tuple[dict[str, Any], dict[str, Any]]:
-    """An approval and an apply by two 63-character logins with 64-character references, as stored text."""
-    install_bounds(owner)
-    job, _, _ = held_job(owner)
-    ids = identity(owner, job)
-    engines: list[tuple[str, Engine]] = []
-    try:
-        for group, letter in ((APPROVER, "a"), (EXECUTOR, "e")):
-            name = letter * 63
-            password = secrets.token_hex(16)
-            run(owner, f"CREATE ROLE {name} LOGIN PASSWORD '{password}'", f"GRANT {group} TO {name}")
-            url = make_url(test_database.url).set(username=name, password=password)
-            engines.append((name, create_engine(url.render_as_string(hide_password=False), poolclass=NullPool)))
-        approval = call(engines[0][1], approve_sql(opref="o" * REFERENCE, evref="e" * REFERENCE), **ids)
-        applied = call(engines[1][1], apply_sql(), **ids)
-    finally:
-        for name, engine in engines:
-            engine.dispose()
-            run(owner, f"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '{name}'", f"DROP ROLE {name}")
-    return approval, applied
 
 
 def text_size(owner: Engine, record: dict[str, Any]) -> int:
@@ -553,21 +540,112 @@ def text_size(owner: Engine, record: dict[str, Any]) -> int:
         return c.execute(text("SELECT octet_length(CAST(CAST(:r AS jsonb) AS text))"), {"r": json.dumps(record)}).scalar_one()
 
 
-def test_the_worst_case_records_fit_the_formula_the_bounds_validation_assumes(
+# Every value a record field can take at its longest: the widths of the column types, the longest member of each closed
+# set, and a 63-byte role name of control characters (``jsonb`` writes each as six bytes; an oid is written as a string).
+LONGEST_COMMON = f"""
+    'seq', {INT4_MAX}, 'decision', 'CONFIRM_SETTLED', 'request_id', gen_random_uuid()::text,
+    'operation_id', gen_random_uuid()::text, 'version', {INT8_MAX}, 'kind', 'FALLBACK', 'prior_state', 'UNRESOLVED',
+    'reason', 'ROLLBACK_UNPROVEN', 'closed_as', 'ROLLED_BACK', 'graph', 'SETTLED_FALLBACK', 'actor', repeat(chr(1), 63),
+    'actor_oid', '4294967295'::oid, 'at', '2026-12-07T00:00:00.000000Z', 'evidence_sha256', repeat('a', 64)
+"""
+LONGEST_APPROVAL = f"jsonb_build_object('type', 'APPROVAL', 'operator_ref', '', 'evidence_ref', '', {LONGEST_COMMON})"
+LONGEST_APPLY = f"jsonb_build_object('type', 'APPLY', 'approval_seq', {INT4_MAX}, {LONGEST_COMMON})"
+
+
+def test_the_record_constants_are_the_largest_record_of_the_accepted_domain(
     owner: Engine, test_database: TestDatabase, alembic_config: Config
 ) -> None:
-    """The validation reserves ``FIXED + PER_BYTE * L`` per approval and ``APPLY_WORST`` per apply; measure the shape."""
     from alembic.script import ScriptDirectory
 
     module = ScriptDirectory.from_config(alembic_config).get_revision(REVISION).module
-    approval, applied = worst_case_records(owner, test_database)
-    approval_size, apply_size = text_size(owner, approval), text_size(owner, applied)
-    print(f"MEASURED approval={approval_size} apply={apply_size}")
-    assert approval_size <= module.APPROVAL_FIXED + module.APPROVAL_PER_REFERENCE_BYTE * REFERENCE, approval_size
-    assert apply_size <= module.APPLY_WORST, apply_size
-    # not loose by more than a few percent: a bound far above the real shape would waste the operator's room
-    assert approval_size >= (module.APPROVAL_FIXED + module.APPROVAL_PER_REFERENCE_BYTE * REFERENCE) * 0.9
-    assert apply_size >= module.APPLY_WORST * 0.9
+    with owner.connect() as c:
+        approval = c.execute(text(f"SELECT octet_length({LONGEST_APPROVAL}::text), {LONGEST_APPROVAL}")).one()
+        applied = c.execute(text(f"SELECT octet_length({LONGEST_APPLY}::text), {LONGEST_APPLY}")).one()
+        values = c.execute(
+            text("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ck_execution_attempts_settlement_values'")
+        ).scalar_one()
+        widths = dict(
+            c.execute(
+                text(
+                    "SELECT column_name, coalesce(character_maximum_length::text, data_type) FROM information_schema.columns "
+                    "WHERE table_name = 'execution_attempts' AND column_name LIKE 'settlement%'"
+                )
+            ).all()
+        )
+    assert (module.APPROVAL_FIXED, module.APPROVAL_PER_REFERENCE_BYTE, module.APPLY_WORST) == (approval[0], 2, applied[0])
+    assert (APPROVAL_FIXED, APPLY_WORST) == (approval[0], applied[0])
+    # the closed sets the maxima were taken from (a new member needs this bound reviewed), and the type of the version
+    assert set(re.findall(r"'([A-Z_]+)'", values)) == {
+        "COMMITTED", "NO_EFFECT", "ROLLED_BACK", "LIFTED",
+        "COMMIT_UNKNOWN", "VERDICT_CHANGED", "ROLLBACK_UNPROVEN", "CONTRADICTION",
+    }
+    assert widths["settlement_version"] == "bigint" and widths["settlement_kind"] == "8"
+    # the real records have exactly the fields that were measured
+    install_bounds(owner)
+    first, second = approved_and_applied(owner, test_database, held_job(owner)[0], "RELEASE")
+    assert set(first) == set(approval[1]) and set(second) == set(applied[1])
+
+
+@contextmanager
+def escaped_name_login(owner: Engine, test_database: TestDatabase, group: str, letter: str) -> Iterator[Engine]:
+    """A 63-byte role name that ``jsonb`` writes six times as long."""
+    name = chr(1) * 62 + letter
+    password = secrets.token_hex(16)
+    run(owner, f"CREATE ROLE \"{name}\" LOGIN PASSWORD '{password}'", f"GRANT {group} TO \"{name}\"")
+    url = make_url(test_database.url).set(username=name, password=password)
+    engine = create_engine(url, poolclass=NullPool)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+        run(owner, f"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '{name}'", f"DROP ROLE \"{name}\"")
+
+
+def at_version(owner: Engine, job: RunningJob, version: int) -> None:
+    """Fixture only: the guard allows one step at a time, so the boundary value is written with the guard off."""
+    with owner.begin() as c:
+        c.exec_driver_sql("ALTER TABLE execution_attempts DISABLE TRIGGER USER")
+        c.execute(text("UPDATE execution_attempts SET settlement_version = :v WHERE job_id = :j"), {"v": version, "j": job.job_id})
+        c.exec_driver_sql("ALTER TABLE execution_attempts ENABLE TRIGGER USER")
+
+
+def test_the_longest_actor_names_and_version_fit_a_log_of_exactly_the_minimum_size(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    job, _, _ = held_job(owner)
+    at_version(owner, job, INT8_MAX - 1)
+    minimum = 2 * (APPROVAL_FIXED + 2 * REFERENCE) + 4
+    install_bounds(owner, entries=2, size=minimum)
+    ids = identity(owner, job)
+    refs = {"opref": "o" * REFERENCE, "evref": "e" * REFERENCE}
+    with escaped_name_login(owner, test_database, APPROVER, "a") as approver, escaped_name_login(
+        owner, test_database, EXECUTOR, "e"
+    ) as executor:
+        approval = call(approver, approve_sql(**refs), **ids)
+        applied = call(executor, apply_sql(), **ids)
+    assert approval["version"] == INT8_MAX - 1
+    assert text_size(owner, approval) <= APPROVAL_FIXED + 2 * REFERENCE
+    assert text_size(owner, applied) <= APPLY_WORST
+    assert log_bytes(owner, job) <= minimum
+
+
+def test_a_version_that_cannot_be_incremented_fails_closed(owner: Engine, test_database: TestDatabase) -> None:
+    job, _, _ = held_job(owner)
+    at_version(owner, job, INT8_MAX)
+    install_bounds(owner)
+    ids = identity(owner, job)
+    with personal_login(owner, test_database, APPROVER) as (_, approver), personal_login(
+        owner, test_database, EXECUTOR
+    ) as (_, executor):
+        call(approver, approve_sql(), **ids)
+        refused_with(owner, job, executor, apply_sql(), "bigint out of range", **ids)
+
+
+def test_the_largest_integer_bounds_are_usable(owner: Engine, test_database: TestDatabase) -> None:
+    install_bounds(owner, entries=INT4_MAX, size=INT4_MAX, ref=(INT4_MAX - 4) // 4 - APPROVAL_FIXED)
+    job, _, _ = held_job(owner)
+    approved_and_applied(owner, test_database, job, "RELEASE")
+    assert [r["type"] for r in log_of(owner, job)] == ["APPROVAL", "APPLY"]
 
 
 # --- GBA-7 actors: who may call, and as whom -----------------------------------------------
@@ -843,6 +921,156 @@ def test_an_approver_who_became_the_database_owner_after_approving_no_longer_bac
             refused_with(owner, job, executor, apply_sql(), "recovery_approver", **ids)
         finally:
             run(owner, f"DO $$ BEGIN EXECUTE format('ALTER DATABASE %%I OWNER TO {original}', current_database()); END $$")
+
+
+# --- R177-09: a session that outlives its login is no longer an actor ----------------------------------------------
+
+
+@pytest.mark.parametrize("function", ["approve", "keep", "apply", "approve-replay", "apply-replay"])
+def test_a_connected_session_of_a_login_that_became_nologin_is_refused(
+    owner: Engine, test_database: TestDatabase, function: str
+) -> None:
+    """``ALTER ROLE ... NOLOGIN`` does not end a session; the functions refuse it, replays included."""
+    install_bounds(owner)
+    job, _, _ = held_job(owner)
+    ids = identity(owner, job)
+    approval, application = str(uuid.uuid4()), str(uuid.uuid4())
+    with personal_login(owner, test_database, APPROVER) as (approver_name, approver), personal_login(
+        owner, test_database, EXECUTOR
+    ) as (executor_name, executor):
+        if function in ("apply", "approve-replay", "apply-replay"):
+            call(approver, approve_sql(req=approval), **ids)
+        if function == "apply-replay":
+            call(executor, apply_sql(req=application), **ids)
+        by_executor = function.startswith("apply")
+        name, engine = (executor_name, executor) if by_executor else (approver_name, approver)
+        statement, values = {
+            "approve": approve_sql(),
+            "keep": approve_sql(dec="KEEP"),
+            "apply": apply_sql(),
+            "approve-replay": approve_sql(req=approval),
+            "apply-replay": apply_sql(req=application),
+        }[function]
+        with engine.connect() as session:
+            session.exec_driver_sql("SELECT 1")
+            session.commit()
+            run(owner, f"ALTER ROLE {name} NOLOGIN")
+            before = snapshot(owner, job), slot(owner, job)
+            with pytest.raises(DBAPIError) as caught, session.begin():
+                session.execute(text(statement), {**ids, **values})
+        assert "recovery_actor" in str(caught.value.orig), str(caught.value.orig)
+        assert (snapshot(owner, job), slot(owner, job)) == before
+
+
+# --- R177-11: no way around the callable matrix through another membership, ownership or schema ----------------------
+
+# Each entry gives ``{name}`` something the recovery matrix does not approve; ``{extra}`` is a throwaway role or schema.
+BEYOND_THE_MATRIX = {
+    "predefined-write": ["GRANT pg_write_all_data TO {name}"],
+    "predefined-program": ["GRANT pg_execute_server_program TO {name}"],
+    "another-role": ["CREATE ROLE {extra} NOLOGIN", "GRANT {extra} TO {name}"],
+    "owns-table": ["CREATE TABLE public.{extra} (id integer)", "ALTER TABLE public.{extra} OWNER TO {name}"],
+    "owns-schema": ["CREATE SCHEMA {extra} AUTHORIZATION {name}"],
+    "owns-function": [
+        "CREATE SCHEMA {extra}",
+        "CREATE FUNCTION {extra}.f() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+        "ALTER FUNCTION {extra}.f() OWNER TO {name}",
+    ],
+}
+
+
+@contextmanager
+def beyond_the_matrix(owner: Engine, name: str, kind: str) -> Iterator[None]:
+    extra = f"rec_extra_{secrets.token_hex(5)}"
+    run(owner, *(statement.format(name=name, extra=extra) for statement in BEYOND_THE_MATRIX[kind]))
+    try:
+        yield
+    finally:
+        run(
+            owner,
+            f"DROP TABLE IF EXISTS public.{extra}",
+            f"DROP SCHEMA IF EXISTS {extra} CASCADE",
+            f"DROP ROLE IF EXISTS {extra}",
+        )
+
+
+@pytest.mark.parametrize("kind", list(BEYOND_THE_MATRIX))
+def test_a_login_with_a_membership_or_an_object_of_its_own_is_refused_as_an_actor(
+    owner: Engine, test_database: TestDatabase, kind: str
+) -> None:
+    install_bounds(owner)
+    job, _, _ = held_job(owner)
+    ids = identity(owner, job)
+    with personal_login(owner, test_database, APPROVER) as (name, person), beyond_the_matrix(owner, name, kind):
+        refused_with(owner, job, person, approve_sql(), "recovery_actor", **ids)
+
+
+@pytest.mark.parametrize("kind", list(BEYOND_THE_MATRIX))
+def test_an_approver_who_gained_a_membership_or_an_object_no_longer_backs_the_approval(
+    owner: Engine, test_database: TestDatabase, kind: str
+) -> None:
+    install_bounds(owner)
+    job, _, _ = held_job(owner)
+    ids = identity(owner, job)
+    with personal_login(owner, test_database, APPROVER) as (name, approver), personal_login(
+        owner, test_database, EXECUTOR
+    ) as (_, executor):
+        call(approver, approve_sql(), **ids)
+        with beyond_the_matrix(owner, name, kind):
+            refused_with(owner, job, executor, apply_sql(), "recovery_approver", **ids)
+
+
+# What a recovery role itself must not reach. ``{role}`` is one of the three, ``{extra}`` a throwaway schema.
+WIDER_THAN_THE_MATRIX = {
+    "function-in-another-schema": [
+        "CREATE SCHEMA {extra}",
+        "GRANT USAGE ON SCHEMA {extra} TO {role}",
+        "CREATE FUNCTION {extra}.f() RETURNS integer LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'",
+    ],
+    "table-in-another-schema": [
+        "CREATE SCHEMA {extra}",
+        "GRANT USAGE ON SCHEMA {extra} TO {role}",
+        "CREATE TABLE {extra}.t (id integer)",
+        "GRANT INSERT ON {extra}.t TO {role}",
+    ],
+    "column-in-another-schema": [
+        "CREATE SCHEMA {extra}",
+        "GRANT USAGE ON SCHEMA {extra} TO {role}",
+        "CREATE TABLE {extra}.t (id integer)",
+        "GRANT UPDATE (id) ON {extra}.t TO {role}",
+    ],
+    "create-in-public": ["GRANT CREATE ON SCHEMA public TO {role}"],
+    "create-in-another-schema": ["CREATE SCHEMA {extra}", "GRANT CREATE ON SCHEMA {extra} TO {role}"],
+    "owns-a-schema": ["CREATE SCHEMA {extra} AUTHORIZATION {role}"],
+    "owns-a-table": ["CREATE SCHEMA {extra}", "CREATE TABLE {extra}.t (id integer)", "ALTER TABLE {extra}.t OWNER TO {role}"],
+    "owns-a-function": [
+        "CREATE SCHEMA {extra}",
+        "CREATE FUNCTION {extra}.f() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+        "ALTER FUNCTION {extra}.f() OWNER TO {role}",
+    ],
+}
+
+
+@pytest.mark.parametrize("role", [OWNER_ROLE, APPROVER, EXECUTOR])
+@pytest.mark.parametrize("kind", list(WIDER_THAN_THE_MATRIX))
+def test_a_recovery_role_that_reaches_or_owns_anything_else_is_drift(
+    owner: Engine, alembic_config: Config, kind: str, role: str
+) -> None:
+    from alembic.script import ScriptDirectory
+
+    module = ScriptDirectory.from_config(alembic_config).get_revision(REVISION).module
+    with owner.connect() as c:
+        assert module.recovery_problems(c) == []
+    extra = f"rec_extra_{secrets.token_hex(5)}"
+    with owner.connect() as c:
+        transaction = c.begin()  # every statement is undone, whatever the check finds
+        try:
+            for statement in WIDER_THAN_THE_MATRIX[kind]:
+                c.exec_driver_sql(statement.format(role=role, extra=extra))
+            problems = module.recovery_problems(c)
+        finally:
+            transaction.rollback()
+    assert any(role in problem for problem in problems), problems
 
 
 # --- GBA-7 replay and audit ------------------------------------------------------------------
@@ -1214,6 +1442,29 @@ def test_a_manager_queued_behind_the_recovery_makes_it_refuse_and_then_proceeds(
 
     assert status == "refused" and "recovery_cessation" in detail, (status, detail)
     assert (snapshot(owner, job), slot(owner, job)) == before
+
+
+def test_a_manager_that_connects_after_the_cessation_read_is_not_stopped_by_the_database(
+    owner: Engine, test_database: TestDatabase, manager_engine: Engine
+) -> None:
+    """R177-12, the boundary: the read is an observation at one instant. Nothing here keeps a Manager from starting
+    before the recovery commits; that guarantee is the operators' and activation stays on HOLD until it is approved."""
+    install_bounds(owner)
+    job, _, _ = held_job(owner)
+    ids = identity(owner, job)
+    statement, values = apply_sql()
+    with personal_login(owner, test_database, APPROVER) as (_, approver), personal_login(
+        owner, test_database, EXECUTOR
+    ) as (_, executor):
+        call(approver, approve_sql(), **ids)
+        manager_engine.dispose()
+        with executor.connect() as recovery:
+            transaction = recovery.begin()
+            recovery.execute(text(statement), {**ids, **values})  # the read has passed, nothing is committed
+            with manager_engine.connect() as manager:
+                assert manager.exec_driver_sql("SELECT 1").scalar_one() == 1
+                transaction.commit()
+    assert slot(owner, job)["state"] == "IDLE"
 
 
 # --- GBA-7 stale owner and no business effect (W11 parts) ---------------------------------------

@@ -11,12 +11,13 @@ and one branch of the slot guard for the owner. No table, no ledger, no service.
 bootstrap as ``NOLOGIN`` groups; personal logins, their appointment and every bound value are not part of this file.
 
 A call is refused, with nothing written, unless: the session is ``READ COMMITTED``; the actor is ``session_user``
-(never ``current_user``), not a superuser, database owner or holder of a privileged attribute, in exactly the
-matching recovery group, in no runtime, provisioning or owner role and with ADMIN OPTION on none of them or on a recovery group; the bounds are valid; the slot is held and
-named exactly (operation and version). A FINALIZE or REJECT slot is KEEP-only while the offline evidence access (GB4-D05)
+(never ``current_user``), a role that may still log in, not a superuser, database owner or holder of a privileged
+attribute, in exactly the matching recovery group, with no other membership, no ADMIN OPTION on a recovery group and no
+schema, function or relation of its own; the bounds are valid; the slot is held and named exactly (operation and
+version). A FINALIZE or REJECT slot is KEEP-only while the offline evidence access (GB4-D05)
 is on hold. Approval and application are different persons. An application needs the last log record to be an approval
 of the same operation, version, decision and digest by the same role (name and OID) that still logs in, is not the
-database owner and is still only an approver. A replay is answered only for the role (name and OID) that wrote it. A non-``KEEP`` approval and every application need every Manager stopped
+database owner and is still only an approver, by the same rule as the actor. A replay is answered only for the role (name and OID) that wrote it. A non-``KEEP`` approval and every application need every Manager stopped
 (``pg_stat_clear_snapshot()``, no backend of a ``gpm_manager_rw`` member, no prepared transaction); that read is
 necessary, not sufficient: the offline cessation evidence is bound by the digest. The graph is judged under the
 Listing, Job and attempt locks, and no business row is written.
@@ -83,10 +84,13 @@ PREDECESSOR_BODIES = {
     "fn_execution_outbox_repair_guard": "da0649546d2ff6cfde600bb4fd5b754f76051e16e80e3ed805eba972d047078e",
     "fn_worker_public_keys_guard_update": "d5f3894370d7d00977ea18c71d03e05d64f4e1b9e65dfc3b9a4dc5d06bb89dde",
 }
-# The bounds validation assumes these worst-case record sizes (jsonb text bytes); the tests measure the real shape.
-APPROVAL_FIXED = 600
-APPROVAL_PER_REFERENCE_BYTE = 2
-APPLY_WORST = 580
+# The largest record, in jsonb text bytes, over every value the columns and closed sets allow: 10-digit entry numbers,
+# a 19-digit version, the longest enumerated values, an oid (written as a string) and a 63-byte role name in which every
+# byte is written as six (````). The tests rebuild both records from these maxima.
+APPROVAL_FIXED = 931
+APPROVAL_PER_REFERENCE_BYTE = 2  # two references, ASCII by their format, so one byte per character
+APPLY_WORST = 916
+SEPARATOR = 2  # ", " between two records of the log
 
 # What the owner reads and writes: the minimum the two functions use. The groups get the same reads and no write.
 READS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -220,20 +224,30 @@ COMMON_DECLARE = """
 """
 
 def _forbidden(role_oid: str) -> str:
-    """The roles a person must not hold, as one predicate for the actor and for the approver an apply relies on.
+    """What a person must not hold, as one predicate for the actor and for the approver an apply relies on.
 
-    Membership in a runtime, provisioning or owner role is refused; so is ADMIN OPTION on any of them or on a recovery
-    group, because a login that may grant roles can give itself the other group and the separation of persons would
-    rest on a promise.
+    Their only memberships are the recovery groups: any other role (a runtime, provisioning or owner role, a predefined
+    ``pg_`` role or one made for something else) could reach past the callable matrix. ADMIN OPTION on a recovery group
+    is refused too, because the login could give itself the other group. Neither the login nor a group it uses owns a
+    schema, a function or a relation (temporary tables apart): an owner holds rights no grant check shows.
     """
-    member = " OR ".join(
-        f"pg_catalog.pg_has_role({role_oid}, '{role}', 'MEMBER')" for role in ("gpm_api_rw", "gpm_manager_rw", "gpm_provision_rw", OWNER)
-    )
     admin = " OR ".join(
-        f"pg_catalog.pg_has_role({role_oid}, '{role}', 'MEMBER WITH ADMIN OPTION')"
-        for role in ("gpm_api_rw", "gpm_manager_rw", "gpm_provision_rw", OWNER, APPROVER, EXECUTOR)
+        f"pg_catalog.pg_has_role({role_oid}, '{group}', 'MEMBER WITH ADMIN OPTION')" for group in (APPROVER, EXECUTOR)
     )
-    return f"({member} OR {admin})"
+    other = (
+        f"EXISTS (SELECT 1 FROM pg_catalog.pg_roles g WHERE g.oid <> {role_oid} "
+        f"AND g.rolname NOT IN ('{APPROVER}', '{EXECUTOR}') AND pg_catalog.pg_has_role({role_oid}, g.oid, 'MEMBER'))"
+    )
+    holders = f"({role_oid}, '{APPROVER}'::pg_catalog.regrole::oid, '{EXECUTOR}'::pg_catalog.regrole::oid)"
+    owns = " OR ".join(
+        f"EXISTS (SELECT 1 FROM pg_catalog.{catalog} o WHERE o.{column} IN {holders}{extra})"
+        for catalog, column, extra in (
+            ("pg_namespace", "nspowner", ""),
+            ("pg_proc", "proowner", ""),
+            ("pg_class", "relowner", " AND o.relpersistence <> 't'"),
+        )
+    )
+    return f"({admin} OR {other} OR {owns})"
 
 
 # Steps 1 and 2: isolation, then the actor.
@@ -246,7 +260,7 @@ ACTOR_CHECK = f"""
     SELECT r.oid INTO actor_oid
       FROM pg_catalog.pg_roles r, pg_catalog.pg_database d
      WHERE r.rolname = actor AND d.datname = pg_catalog.current_database()
-       AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls
+       AND r.rolcanlogin AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls
                 OR r.oid = d.datdba);
     IF actor_oid IS NULL
        OR {_forbidden("actor_oid")}
@@ -256,14 +270,15 @@ ACTOR_CHECK = f"""
     END IF;
 """
 
-# Step 3: the bounds, installed by the owner. ``approval_max`` is the worst approval record for the longest reference.
+# Step 3: the bounds, installed by the owner. Two worst approval records, their separator and the brackets must fit;
+# the arithmetic is 64-bit because the reference length is an operator's value.
 BOUNDS_CHECK = f"""
     SELECT count(*), min(b.max_entries), min(b.max_bytes), min(b.evidence_ref_max_length)
       INTO bound_rows, max_entries, max_bytes, ref_max
       FROM public.{BOUNDS}() b;
     IF bound_rows <> 1 OR max_entries IS NULL OR max_bytes IS NULL OR ref_max IS NULL
        OR max_entries < 2 OR ref_max < 1
-       OR max_bytes < 2 * ({APPROVAL_FIXED} + {APPROVAL_PER_REFERENCE_BYTE} * ref_max) + 4 THEN
+       OR max_bytes < 2 * ({APPROVAL_FIXED}::bigint + {APPROVAL_PER_REFERENCE_BYTE} * ref_max::bigint) + 4 THEN
         {_refusal("bounds_invalid")}
     END IF;
 """
@@ -371,7 +386,7 @@ GRAPH_ALLOWS = f"""
     END IF;
 """
 
-# One record never exceeds the formula the bounds validation relies on; the entry and byte limits leave room.
+# No record exceeds the sizes the bounds validation relies on; the entry and byte limits leave room.
 APPROVE_BODY = f"""
 {ACTOR_CHECK}
     IF NOT pg_catalog.pg_has_role(actor_oid, '{APPROVER}', 'MEMBER') THEN
@@ -419,7 +434,8 @@ APPROVE_BODY = f"""
     -- after a non-KEEP approval the operator must still be able to apply it or to withdraw it with a KEEP record,
     -- and a withdrawal is an approval-sized record: reserve the larger of the two
     reserve_bytes := CASE WHEN p_decision = 'KEEP' THEN 0
-                          ELSE GREATEST({APPLY_WORST}, {APPROVAL_FIXED} + {APPROVAL_PER_REFERENCE_BYTE} * ref_max) END;
+                          ELSE {SEPARATOR}
+                               + GREATEST({APPLY_WORST}, {APPROVAL_FIXED} + {APPROVAL_PER_REFERENCE_BYTE} * ref_max) END;
     IF pg_catalog.jsonb_array_length(s_log) + need_entries > max_entries
        OR pg_catalog.octet_length((s_log || pg_catalog.jsonb_build_array(rec))::text) + reserve_bytes > max_bytes THEN
         {_refusal("log_full")}
@@ -689,7 +705,41 @@ def recovery_problems(bind: sa.engine.Connection, *, installed: bool = True) -> 
         approved = acl.get((name, arguments))
         if approved is not None and (grantee not in approved or (grantable and grantee != OWNER)):
             problems.append(f"the ACL of public.{name} names {grantee}{' with grant option' if grantable else ''}")
-    return problems
+    return problems + reach_problems(bind, installed=installed)
+
+
+def reach_problems(bind: sa.engine.Connection, *, installed: bool) -> list[str]:
+    """What the three roles own, may create in, or can use outside schema ``public``; the approved answer is nothing.
+
+    The one exception is the three functions the recovery owner owns once the revision is installed. System schemas
+    are not judged.
+    """
+    roles = "r.rolname = ANY(CAST(:roles AS text[]))"
+    user_schema = "n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'"
+    elsewhere = f"{user_schema} AND n.nspname <> 'public' AND has_schema_privilege(r.oid, n.oid, 'USAGE')"
+    queries = (
+        f"SELECT r.rolname, 'owns schema ' || n.nspname FROM pg_roles r JOIN pg_namespace n ON n.nspowner = r.oid WHERE {roles}",
+        "SELECT r.rolname, 'owns relation ' || c.oid::regclass::text FROM pg_roles r JOIN pg_class c ON c.relowner = r.oid "
+        f"WHERE {roles}",
+        "SELECT r.rolname, 'owns function ' || p.oid::regprocedure::text FROM pg_roles r JOIN pg_proc p ON p.proowner = r.oid "
+        f"WHERE {roles} AND NOT (CAST(:installed AS boolean) AND r.rolname = :owner "
+        "AND p.pronamespace = 'public'::regnamespace AND p.proname = ANY(CAST(:functions AS text[])))",
+        "SELECT r.rolname, 'owns the database' FROM pg_roles r JOIN pg_database d ON d.datdba = r.oid "
+        f"WHERE {roles} AND d.datname = current_database()",
+        "SELECT r.rolname, 'may create schemas in the database' FROM pg_roles r "
+        f"WHERE {roles} AND has_database_privilege(r.oid, current_database(), 'CREATE')",
+        "SELECT r.rolname, 'may create in schema ' || n.nspname FROM pg_roles r CROSS JOIN pg_namespace n "
+        f"WHERE {roles} AND {user_schema} AND has_schema_privilege(r.oid, n.oid, 'CREATE')",
+        "SELECT r.rolname, 'can execute ' || p.oid::regprocedure::text FROM pg_roles r CROSS JOIN pg_proc p "
+        f"JOIN pg_namespace n ON n.oid = p.pronamespace WHERE {roles} AND {elsewhere} "
+        "AND has_function_privilege(r.oid, p.oid, 'EXECUTE')",
+        "SELECT r.rolname, 'can use relation ' || c.oid::regclass::text FROM pg_roles r CROSS JOIN pg_class c "
+        f"JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {roles} AND {elsewhere} AND c.relkind IN ('r','p','v','m','f') "
+        "AND (has_table_privilege(r.oid, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') "
+        "OR has_any_column_privilege(r.oid, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'))",
+    )
+    values = {"roles": [OWNER, APPROVER, EXECUTOR], "installed": installed, "owner": OWNER, "functions": [APPROVE, APPLY, BOUNDS]}
+    return [f"{role} {finding}" for query in queries for role, finding in bind.execute(sa.text(query), values).all()]
 
 
 def run_preflight(bind: sa.engine.Connection, heads: Sequence[str], script) -> None:  # noqa: ANN001

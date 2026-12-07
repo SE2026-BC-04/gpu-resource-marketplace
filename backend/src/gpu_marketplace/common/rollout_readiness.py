@@ -586,8 +586,8 @@ def _hold_checks(connection: Connection, found: list[Problem]) -> None:
 # object an operator changes (its body is the enabling step), so its existence and shape are judged and not its body.
 _BOUNDS_RESULT = "TABLE(max_entries integer, max_bytes integer, evidence_ref_max_length integer)"
 RECOVERY_FUNCTION_FINGERPRINTS = {
-    "settlement_approve": "81396c7ad70e1e5190c5d43b770160355bc0905620e3bcc7769261c65d61d126",
-    "settlement_apply": "d8fac4e01d1f6697664a6d5609eb3c4ffaf296978070d3694424976667d40dcd",
+    "settlement_approve": "19a3b8fd774562b65b3c6a0fce0e76877f403423beaa08ea5ea903ffadc01f78",
+    "settlement_apply": "711c01252ddfc1642e3ae6a042b7d0dc932577cac6ffce575e6338d3c0f7095a",
 }
 _RECOVERY_FUNCTION_QUERY = text("""
     SELECT p.proname AS name,
