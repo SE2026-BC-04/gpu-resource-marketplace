@@ -129,7 +129,9 @@ fail-closed shutdown.
   PENDING_PARAMS. Runtime object/pool isolation and integrated budget acceptance remain Agent C's
   composition responsibility.
 - **R185-06:** This handoff preserves the exact accepted B9 evidence above and the unconfirmed
-  historical failure status. Final CI provenance will be captured in the PR description.
+  historical failure status. The older generic `RuntimeError` remains
+  **ROOT_CAUSE_UNCONFIRMED**; no fix is claimed. Final refreshed-stack evidence is recorded in the
+  PR description and below.
 
 ## E2E path and final acceptance
 
@@ -147,8 +149,20 @@ The native owner connection is read-only with respect to business progress: it s
 identity fixtures, performs approved test database setup, and observes final rows. Discovery and
 reconciliation do not issue callback HTTP.
 
-**R185 final status at this handoff revision:** **PENDING** fresh Linux Compose/business
-E2E/concurrency on the refreshed stack with #111 `0f181f45fec6a6f15a9fa9cc0a191a0bb45f3957`.
-The prior accepted B9 and the successful exact-source CI on the previous #111 base remain valid for
-their stated revisions. Passing refreshed disposable E2E does not authorize production activation
-or close Gate A/B.
+**R185 final status for source `bdee42f9f794f6ca9c9ab26e0eb76b33640134d8`** (tree
+`027118d53e2f8649a82dee7ab7ce8d8b855ec84b`), stacked on #111
+`0f181f45fec6a6f15a9fa9cc0a191a0bb45f3957` (tree
+`dcaece8306fd0597714bb941016c629123346d2c`) and latest main
+`b7a6fe4abe4f97271a2f36fb0dcfff182d1d0556`: **READY_FOR_TV1_STACKED_LANDING** for the
+disposable technical scope, pending TV1's landing sequence and authorization. Exact tested merge:
+`238f735010479e23e69c3871a357b3e95e2511d3`, tree
+`027118d53e2f8649a82dee7ab7ce8d8b855ec84b`.
+
+- Compose/Linux run [47896665807](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/47896665807): all 8 applicable technical jobs succeeded. Backend/PostgreSQL collected 6,654 tests: 6,589 passed, 2 skipped, 63 xfailed; the existing skips and expected xfails are not counted as passes. Three publish/deploy jobs were skipped by PR-event conditions. The provisioned-signer Manager → Simulator → callback → Finalization E2E reached COMPLETED/CLOSED/COMMITTED, Outbox ACKED, Inbox ACCEPTED, Allocation RELEASED, and operation-bound cleanup evidence.
+- Three-round concurrency run [47896665858](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/47896665858): 370 passed in each round, 1,110 total, zero skipped/failures/errors.
+- Local locked Python 3.12.15 focused suites: callback cleanup-owner/profile/mount/route **125 passed**; targeted Simulator composition/profile/signer/cache tests **149 passed**. Earlier full Simulator suite: **600 passed** on `38281a4184fa48ee974c3c76fbccb3c3ed17020d`; runtime code was unchanged in the refreshed stack. `git diff --check` passed.
+- The accepted B9 checkpoint above remains preserved for its exact source and tree. The older generic RuntimeError remains **ROOT_CAUSE_UNCONFIRMED** and is not represented as fixed.
+
+This is disposable technical readiness only. It does not authorize production activation, signer
+deployment, recovery/lift, durable GA-6 rejection, production parameter selection, or Gate A/B
+closure. PR #185 remains Draft/HOLD and lands into #111, not main.
