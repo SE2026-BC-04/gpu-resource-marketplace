@@ -240,6 +240,44 @@ def _business_state(values: dict[str, str], port: int, job_id: str):
             return cursor.fetchone()
 
 
+def _safe_business_state_evidence(state) -> dict[str, object]:
+    """Expose bounded state enums and presence bits without IDs or failure text."""
+    if state is None:
+        return {"row": "absent"}
+
+    def state_code(value: object) -> str:
+        if (
+            type(value) is str
+            and 0 < len(value) <= 32
+            and all(
+                "A" <= character <= "Z"
+                or "0" <= character <= "9"
+                or character == "_"
+                for character in value
+            )
+        ):
+            return value
+        return "OTHER"
+
+    return {
+        "job": state_code(state[0]),
+        "failure_reason_present": state[1] is not None,
+        "settlement": state_code(state[2]),
+        "settlement_closed_as": state_code(state[3]),
+        "outbox": state_code(state[4]),
+        "inbox": state_code(state[5]),
+        "signed_result": "present" if state[6] is not None else "absent",
+        "allocation": state_code(state[7]),
+    }
+
+
+class _BusinessStateFailure(RuntimeError):
+    def __init__(self, code: str, state) -> None:
+        super().__init__()
+        self.code = code
+        self.evidence = _safe_business_state_evidence(state)
+
+
 def _write_evidence(lines: list[str]) -> None:
     text = "\n".join(lines) + "\n"
     print(text, end="", flush=True)
@@ -258,7 +296,7 @@ def _wait_for_business_completion(values: dict[str, str], port: int, job_id: str
         if last and last[0] in {"COMPLETED", "FAILED", "CANCELLED"}:
             return last
         time.sleep(0.5)
-    raise RuntimeError(f"Manager -> Simulator -> API -> Finalization did not settle in time; last state={last}")
+    raise _BusinessStateFailure("BUSINESS_SETTLEMENT_TIMEOUT", last)
 
 
 def run() -> int:
@@ -524,7 +562,7 @@ def run() -> int:
                 and final[6] is not None
                 and final[7] == "RELEASED"
             ):
-                raise RuntimeError(f"E2E did not produce the expected settled business state: {final}")
+                raise _BusinessStateFailure("BUSINESS_SETTLEMENT_MISMATCH", final)
 
             logs = compose(
                 env_file,
@@ -596,7 +634,11 @@ def run() -> int:
                         diagnostic.stdout + diagnostic.stderr,
                         read_env_values(env_file),
                     )
-                    failure = f"FAIL: {type(error).__name__}\n{detail}"
+                    if isinstance(error, _BusinessStateFailure):
+                        safe_state = json.dumps(error.evidence, sort_keys=True, separators=(",", ":"))
+                        failure = f"FAIL: {error.code} state={safe_state}\n{detail}"
+                    else:
+                        failure = f"FAIL: {type(error).__name__}\n{detail}"
                     print(failure, file=sys.stderr)
                     _write_evidence([failure])
                 except Exception:
