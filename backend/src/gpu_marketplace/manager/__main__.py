@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import os
+from datetime import timedelta
 import signal
 
 from gpu_marketplace.common.config import Settings
@@ -105,5 +107,117 @@ async def run_engine_bound(*, runtime_engine, composition_inputs):
     await run(composition=composition, engine=runtime_engine)
 
 
+class ManagerRuntimeOutcomeObserver:
+    """Concrete redacted completion observation, without a business ledger.
+
+    Scheduler, Finalization and D-19 retain their own canonical reconciliation
+    paths. Normal Outbox unknown settlement recovers through its persisted
+    lease, as specified by OutboxDelivery, never through a write retry here.
+    """
+
+    def __init__(self, admission):
+        self.admission = admission
+
+    def receive(self, completion):
+        from gpu_marketplace.manager.resource_admission import ManagerResourceCompletion
+        if type(completion) is not ManagerResourceCompletion:
+            raise TypeError("invalid Manager operation completion")
+        outcome = completion.outcome
+        logger.info("manager_operation_observed", extra={
+            "operation_id": completion.operation.operation_id,
+            "lane": completion.operation.lane.value,
+            "outcome_type": type(outcome.error if outcome.error is not None else outcome.value).__name__,
+        })
+
+    def consume_settlement(self, outcome):
+        from gpu_marketplace.repositories.outbox_delivery import (
+            FencedUpdated, StaleClaimNoop, SettlementRolledBack, CommitOutcomeUnknown,
+        )
+        if type(outcome) not in {FencedUpdated, StaleClaimNoop, SettlementRolledBack, CommitOutcomeUnknown}:
+            raise TypeError("unrecognized normal Outbox settlement outcome")
+        event = ("manager_outbox_unknown_settlement_lease_recovery"
+                 if type(outcome) is CommitOutcomeUnknown else "manager_outbox_settlement_observed")
+        logger.info(event, extra={"outcome_type": type(outcome).__name__})
+
+    async def drain(self):
+        from gpu_marketplace.manager.resource_admission import (
+            ManagerResourceOutcomeDeliveryError, ManagerResourceOwnershipError,
+        )
+        await self.admission.wait_for_workers_idle()
+        snapshot = self.admission.snapshot()
+        if not snapshot.outcome_delivery_complete:
+            raise ManagerResourceOutcomeDeliveryError(
+                snapshot.unresolved_operations,
+                unresolved_completions=self.admission.unresolved_outcome_completions(),
+            )
+        if not snapshot.db_ownership_complete:
+            raise ManagerResourceOwnershipError(snapshot.unresolved_db_ownership)
+
+
+def assemble_runtime_composition(resources):
+    """Project explicit disposable inputs onto the existing real builders."""
+    from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
+    profile = resources.profile
+    observer = ManagerRuntimeOutcomeObserver(resources.admission)
+    scheduler = dict(profile.scheduler)
+    # Only a typed whole-UoW dependency failure is retryable here. Allocation
+    # unknown COMMIT has its separate identity-bound reconciliation owner.
+    scheduler['is_transient_failure'] = lambda error: type(error) is DependencyUnavailable
+    outbox = dict(profile.outbox)
+    outbox['lease'] = timedelta(seconds=outbox.pop('lease_seconds'))
+    outbox.update(config=resources.config, consume=observer.consume_settlement)
+    repair = profile.repair
+    outbox['repair_inputs'] = {
+        'lease': timedelta(seconds=repair['lease_seconds']),
+        'repair_budget': repair['repair_budget'], 'max_jobs': repair['max_jobs'],
+        'max_repairs_per_cycle': repair['max_repairs'], 'max_pending': repair['max_pending'],
+        'repair_backoff': timedelta(seconds=repair['backoff_seconds']),
+    }
+    return build_engine_bound_manager(
+        runtime_engine=resources.runtime_engine, probe_engine=resources.probe_engine,
+        admission=resources.admission, migration_script=resources.migration_script,
+        probe_budgets=resources.probe_budgets, outcome_owner_drain=observer.drain,
+        on_outcome=observer.receive,
+        candidate_observation_seconds=profile.observation['candidate_seconds'],
+        deadline_observation_seconds=profile.observation['deadline_seconds'],
+        lock_timeout_ms=profile.database['lock_timeout_ms'],
+        statement_timeout_ms=profile.database['statement_timeout_ms'],
+        signer_inputs=profile.signer, scheduler_inputs=scheduler,
+        outbox_inputs=outbox, finalization_inputs=profile.finalization,
+    )
+
+
+async def main():
+    """Default module entrypoint; only an explicit disposable profile can mount.
+
+    Missing configuration preserves the existing fail-closed dependency gate.
+    Production parameter approval is independent and is not inferred here.
+    """
+    from gpu_marketplace.manager.runtime_profile import (
+        ManagerRuntimeProfileError, load_runtime_profile, build_runtime_resources,
+    )
+    path = os.environ.get('GPU_MARKETPLACE_MANAGER_RUNTIME_PROFILE')
+    if path is None:
+        await run()
+        return
+    if os.environ.get('GPU_MARKETPLACE_MANAGER_DISPOSABLE_TEST_PROFILE') != '1':
+        raise ManagerRuntimeProfileError('disposable_authorization')
+    profile = load_runtime_profile(path)
+    settings = Settings()
+    token = os.environ.get('GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN')
+    resources = await build_runtime_resources(
+        profile, database_url=settings.database_url, dispatch_token=token,
+    )
+    try:
+        composition = assemble_runtime_composition(resources)
+    except BaseException as primary:
+        try:
+            await resources.close_unstarted()
+        except BaseException as cleanup_error:
+            primary.add_note(f'Unstarted Manager assembly cleanup failed ({type(cleanup_error).__name__}).')
+        raise
+    await run(composition=composition, engine=resources.runtime_engine)
+
+
 if __name__ == "__main__":
-    asyncio.run(run())
+    asyncio.run(main())
