@@ -166,7 +166,7 @@ A receipt rejected as `UNKNOWN_KEY` stays rejected if its key is registered late
 | Application code | one writer: `key_provisioning/service.py` (register, rotate, retire) under the exclusive Worker lock and the exclusive key-identity lock; no other statement in `backend/src` inserts, updates or deletes `worker_public_keys` |
 | `gpm_provision_rw` (`0012`, NOLOGIN group) | `INSERT` of a key and `UPDATE (retired_at)` only; the provisioning writer checks `current_user` and `session_user` itself (KL-35) |
 | `gpm_api_rw` / `gpm_api_app`, `gpm_manager_rw` / `gpm_manager_app`, `PUBLIC` | no `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` (catalog and native refusal tests, `N-06`) |
-| `SECURITY DEFINER` functions on the registry | none; `0014` adds only the recovery functions of PR #177, which do not touch the registry |
+| `SECURITY DEFINER` functions on the registry | none. `0014` (PR #177) adds the only two definer functions, `settlement_approve` and `settlement_apply`; their owner `gpm_recovery_owner` holds no write privilege on the registry (premise test) |
 | Registry facts | globally unique `public_key_raw` (`0011`); admission of 32-byte keys with a registration self-check (`admit_worker_public_key_v1`, KL-07); immutability of key facts is enforced by the `0012` guard |
 | Retention | no code deletes keys. Only `signed_results` restricts deletion, so a key named only by `PENDING` evidence can be deleted by the owner |
 | Owner / migration login, seeds, manual repair, tests | unrestricted; the demo seed registers no key |
@@ -247,7 +247,7 @@ A lost `REJECT` whose fresh verdict differs is tightened to `UNRESOLVED`, `VERDI
 | N-03 | key and Worker namespaces are disjoint | PASS (premise) |
 | N-04 | Manager cannot row-lock a key; a no-row read does not stop a registration | PASS (premise) |
 | N-05 | try lock fails during a registration; a later read sees the commit | PASS (premise) |
-| N-06 | no runtime role or `PUBLIC` can write the registry; native API and Manager refusal; no definer function | PASS (premise) |
+| N-06 | no runtime role or `PUBLIC` can write the registry; native API and Manager refusal; no definer function that can write it | PASS (premise) |
 | N-07 | coverage gap: owner writes without the lock; a key named only by pending evidence can be deleted | PASS (premise) |
 | N-08 | proposed order completes; Worker-after-key deadlocks with `40P01` | PASS (premise, raw statements) |
 | N-09 | four codes settle only their row; every swapped code; carrier on a verifiable row; no crypto under a transaction or lock | BLOCKED |
