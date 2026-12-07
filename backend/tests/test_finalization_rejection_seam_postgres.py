@@ -493,11 +493,28 @@ _WRITE_PRIVILEGES = text(
 )
 
 
+_DEFINER_WRITE_PRIVILEGES = text(
+    "SELECT p.privilege FROM (VALUES ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE')) AS p(privilege) "
+    "WHERE has_table_privilege('gpm_recovery_owner', 'public.worker_public_keys', p.privilege) "
+    "OR (p.privilege IN ('INSERT', 'UPDATE') AND "
+    "has_any_column_privilege('gpm_recovery_owner', 'public.worker_public_keys', p.privilege))"
+)
+
+
 def test_premise_no_runtime_role_can_write_the_key_registry(world: World) -> None:
     with world.owner.connect() as connection:
         assert connection.execute(_WRITE_PRIVILEGES).all() == []
-        definers = text("SELECT proname FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND prosecdef")
-        assert connection.execute(definers).all() == []  # no definer function can write on a role's behalf
+        # No definer function can write the registry on a role's behalf. The only definers are the two recovery
+        # functions of 0014, and the role they run as holds no write privilege on it. A third one fails here.
+        definers = text(
+            "SELECT proname, pg_get_userbyid(proowner) FROM pg_proc "
+            "WHERE pronamespace = 'public'::regnamespace AND prosecdef ORDER BY proname"
+        )
+        assert [tuple(row) for row in connection.execute(definers)] == [
+            ("settlement_apply", "gpm_recovery_owner"),
+            ("settlement_approve", "gpm_recovery_owner"),
+        ]
+        assert connection.execute(_DEFINER_WRITE_PRIVILEGES).all() == []
 
 
 @pytest.mark.parametrize("login", ["gpm_manager_app", "gpm_api_app"])
