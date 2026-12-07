@@ -227,8 +227,8 @@ def load_provisioned_signer_provider(path: str | Path) -> CommittedKeyBundleProv
             if type(candidate) is not bytes or candidate != public_key:
                 raise ValueError("provisioned key identity mismatch")
 
-        # The Manager independently checks this signer's worker/key/fingerprint against
-        # the active PostgreSQL registry before any allocation. The Simulator has no DB.
+        # The Manager validates this worker/key/fingerprint against its authoritative
+        # registry before allocation. The Simulator has no database connection.
         return CommittedKeyBundleProvider((record,), admit_public_key=admit_public_key)
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError, OverflowError):
         raise SimulatorRuntimeProfileError() from None
