@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { PROFILE, ACTIONS, deterministicUnit, selectAction, selectFixtureItem, scenarioOptions, validateAccountsManifest } from "../profile.mjs";
+import { PROFILE, ACTIONS, cohortIdentity, deterministicUnit, selectAction, selectFixtureItem, scenarioOptions, validateAccountsManifest } from "../profile.mjs";
 import { buildFixturePlan, compareBaselinePreserved } from "../fixture-plan.mjs";
 import { buildAccountsManifest } from "../accounts.mjs";
 import { evaluateOracleReport, REQUIRED_CHECKS, compareSnapshotCounts } from "../correctness-oracle.mjs";
@@ -61,9 +61,44 @@ test("PERF-736-V1 profile is fixed to the approved cohort and schedule", () => {
   assert.deepEqual([PROFILE.rampSeconds, PROFILE.plateauSeconds, PROFILE.seed, PROFILE.repetitions], [120, 600, 20261017, 3]);
   assert.deepEqual(Object.fromEntries(Object.entries(ACTIONS).map(([role, actions]) => [role, actions.reduce((sum, action) => sum + action.weight, 0)])), { CLIENT: 100, WORKER: 100, ADMIN: 100 });
   const scenarios = scenarioOptions();
-  assert.equal(scenarios.client.stages[0].duration, "120s");
-  assert.equal(scenarios.client.stages[1].duration, "600s");
-  assert.equal(scenarios.worker.stages[0].target, 147);
+  assert.deepEqual(Object.keys(scenarios), ["mixed"]);
+  assert.equal(scenarios.mixed.stages[0].duration, "120s");
+  assert.equal(scenarios.mixed.stages[0].target, 736);
+  assert.equal(scenarios.mixed.stages[1].duration, "600s");
+  assert.equal(scenarios.mixed.stages[1].target, 736);
+});
+
+test("global VU identities map uniquely and preserve the approved role split throughout the ramp", async () => {
+  const scenarios = scenarioOptions();
+  assert.deepEqual(Object.keys(scenarios), ["mixed"]);
+  assert.equal(scenarios.mixed.stages[0].duration, "120s");
+  assert.equal(scenarios.mixed.stages[0].target, 736);
+  assert.equal(scenarios.mixed.stages[1].duration, "600s");
+  assert.equal(scenarios.mixed.stages[1].target, 736);
+
+  const identities = Array.from({ length: 736 }, (_, index) => cohortIdentity(index + 1));
+  assert.match(perf736Source, /cohortIdentity\(exec\.vu\.idInTest\)/);
+  assert.match(perf736Source, /export function runMixed\(\)/);
+  const counts = Object.fromEntries(Object.keys(PROFILE.roles).map((role) => [role, 0]));
+  const seen = Object.fromEntries(Object.keys(PROFILE.roles).map((role) => [role, new Set()]));
+  for (let index = 0; index < identities.length; index += 1) {
+    const identity = identities[index];
+    counts[identity.role] += 1;
+    assert.ok(!seen[identity.role].has(identity.index), `${identity.role} account index is reused`);
+    seen[identity.role].add(identity.index);
+    for (const [role, target] of Object.entries(PROFILE.roles)) {
+      assert.ok(
+        Math.abs(counts[role] - ((index + 1) * target) / 736) <= 1,
+        `${role} prefix count deviates from the approved split at ${index + 1} VUs`,
+      );
+    }
+  }
+  assert.deepEqual(counts, PROFILE.roles);
+  for (const [role, target] of Object.entries(PROFILE.roles)) {
+    assert.deepEqual([...seen[role]].sort((left, right) => left - right), Array.from({ length: target }, (_, index) => index));
+  }
+  assert.throws(() => cohortIdentity(0));
+  assert.throws(() => cohortIdentity(737));
 });
 
 test("workload choices are deterministic and reproduce the approved weighted mix", () => {

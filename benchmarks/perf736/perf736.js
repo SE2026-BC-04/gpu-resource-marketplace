@@ -2,7 +2,7 @@ import http from "k6/http";
 import exec from "k6/execution";
 import { check, fail, sleep } from "k6";
 import { Counter, Rate, Trend } from "k6/metrics";
-import { ACTIONS, PROFILE, correlationId, scenarioOptions, selectAction, selectFixtureItem, validateAccountsManifest, weightedChoice } from "./profile.mjs";
+import { ACTIONS, PROFILE, cohortIdentity, correlationId, scenarioOptions, selectAction, selectFixtureItem, validateAccountsManifest, weightedChoice } from "./profile.mjs";
 
 const plateauReadMs = new Trend("perf736_read_latency_ms", true);
 const plateauSubmitMs = new Trend("perf736_submit_latency_ms", true);
@@ -52,7 +52,9 @@ const sleepSeconds = PROFILE.thinkSeconds;
 
 function currentAccount(role) {
   const list = accounts[role];
-  const index = (exec.vu.idInTest - 1) % list.length;
+  const identity = cohortIdentity(exec.vu.idInTest);
+  if (identity.role !== role) fail("VU role does not match its assigned cohort");
+  const index = identity.index;
   const account = list[index];
   if (!account || !account.access_token) fail("missing per-user authenticated account");
   return { ...account, role, index };
@@ -149,4 +151,12 @@ export function runAdmin() {
     fail("Admin review target must name a documented dispute or reputation read");
   }
   fail("unmapped Admin action");
+}
+
+export function runMixed() {
+  const { role } = cohortIdentity(exec.vu.idInTest);
+  if (role === "CLIENT") return runClient();
+  if (role === "WORKER") return runWorker();
+  if (role === "ADMIN") return runAdmin();
+  fail("unmapped PERF-736 role");
 }
