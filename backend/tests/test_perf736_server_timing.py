@@ -1,0 +1,120 @@
+"""Disposable benchmark ASGI timing captures complete responses without secrets."""
+import asyncio
+import pytest
+
+def test_timing_records_only_valid_benchmark_headers_after_final_response():
+    from gpu_marketplace.api.perf736_timing import Perf736TimingMiddleware
+    rows=[]
+    async def app(scope, receive, send):
+        await send({"type":"http.response.start","status":200,"headers":[]})
+        assert not rows
+        await send({"type":"http.response.body","body":b"secret-response","more_body":True})
+        assert not rows
+        await send({"type":"http.response.body","body":b"tail","more_body":False})
+    async def scenario():
+        times=iter([100.0,100.5])
+        wrapped=Perf736TimingMiddleware(app,rows.append,clock=lambda:next(times),wall_clock=lambda:123.0)
+        messages=[]
+        async def send(message): messages.append(message)
+        await wrapped({"type":"http","method":"GET","path":"/api/v1/jobs","headers":[(b"x-perf736-request-id",b"perf736-SCA-1X-1-1-0"),(b"x-perf736-operation",b"read"),(b"authorization",b"secret-token")]},lambda:None,send)
+        assert rows == [{"request_id":"perf736-SCA-1X-1-1-0","timestamp_ms":123000,"duration_ms":500.0,"operation":"read","status":200}]
+        assert "secret" not in repr(rows)
+    asyncio.run(scenario())
+
+@pytest.mark.parametrize("headers",[[],[(b"x-perf736-request-id",b"bad"),(b"x-perf736-operation",b"read")],[(b"x-perf736-request-id",b"perf736-SCA-1X-1-1-0"),(b"x-perf736-operation",b"invalid")]])
+def test_invalid_or_absent_benchmark_identity_is_not_recorded(headers):
+    from gpu_marketplace.api.perf736_timing import Perf736TimingMiddleware
+    rows=[]
+    async def app(scope,receive,send): await send({"type":"http.response.body","body":b"","more_body":False})
+    async def scenario():
+        async def send(message): pass
+        await Perf736TimingMiddleware(app,rows.append)({"type":"http","headers":headers},lambda:None,send)
+        assert not rows
+    asyncio.run(scenario())
+
+def test_bounded_timing_sink_fails_closed_on_overflow():
+    from gpu_marketplace.api.perf736_timing import BoundedTimingSink
+    sink = BoundedTimingSink(1)
+    sink({'request_id': 'first'})
+    with pytest.raises(OverflowError):
+        sink({'request_id': 'second'})
+    assert sink.overflowed
+    assert sink.records == ({'request_id': 'first'},)
+
+@pytest.mark.parametrize('capacity', [0, -1, True, 1.5])
+def test_bounded_timing_sink_requires_explicit_positive_integer_capacity(capacity):
+    from gpu_marketplace.api.perf736_timing import BoundedTimingSink
+    with pytest.raises((TypeError, ValueError)):
+        BoundedTimingSink(capacity)
+
+@pytest.mark.parametrize(('method', 'path', 'claimed'), [
+    ('POST', '/api/v1/jobs', b'read'),
+    ('GET', '/api/v1/jobs', b'submit'),
+    ('DELETE', '/api/v1/jobs/1', b'write'),
+    ('POST', '/api/v1/other', b'submit'),
+])
+def test_rejects_claimed_operation_inconsistent_with_server_request(method, path, claimed):
+    from gpu_marketplace.api.perf736_timing import Perf736TimingMiddleware
+    rows = []
+    async def app(scope, receive, send):
+        await send({'type': 'http.response.body', 'more_body': False})
+    async def send(message):
+        pass
+    asyncio.run(Perf736TimingMiddleware(app, rows.append)(
+        {'type': 'http', 'method': method, 'path': path, 'headers': [
+            (b'x-perf736-request-id', b'perf736-SCA-1X-1-1-0'),
+            (b'x-perf736-operation', claimed),
+        ]}, None, send))
+    assert not rows
+
+def test_timing_includes_actual_response_status_for_success_filtering():
+    from gpu_marketplace.api.perf736_timing import Perf736TimingMiddleware
+    rows = []
+    async def app(scope, receive, send):
+        await send({'type': 'http.response.start', 'status': 503, 'headers': []})
+        await send({'type': 'http.response.body', 'body': b''})
+    async def send(message):
+        pass
+    asyncio.run(Perf736TimingMiddleware(app, rows.append)(
+        {'type': 'http', 'method': 'GET', 'path': '/api/v1/jobs', 'headers': [
+            (b'x-perf736-request-id', b'perf736-SCA-1X-1-1-0'),
+            (b'x-perf736-operation', b'read'),
+        ]}, None, send))
+    assert rows[0]['status'] == 503
+
+def test_bounded_collector_exports_only_window_and_rejects_overflow():
+    from gpu_marketplace.api.perf736_timing import BoundedTimingSink
+    sink = BoundedTimingSink(2)
+    sink({'request_id': 'r1', 'timestamp_ms': 1000})
+    sink({'request_id': 'r2', 'timestamp_ms': 2000})
+    assert sink.evidence(1000, 2000) == {
+        'schema': 'perf736.server-timing.v1', 'start_ms': 1000,
+        'end_ms': 2000, 'samples': [{'request_id': 'r1', 'timestamp_ms': 1000}],
+    }
+    with pytest.raises(OverflowError):
+        sink({'request_id': 'r3', 'timestamp_ms': 1500})
+    with pytest.raises(OverflowError):
+        sink.evidence(1000, 2000)
+
+def test_timing_wraps_real_api_router_without_modifying_app_or_leaking_headers():
+    from fastapi.testclient import TestClient
+    from gpu_marketplace.api.app import create_app
+    from gpu_marketplace.api.perf736_timing import BoundedTimingSink, Perf736TimingMiddleware
+    from gpu_marketplace.common.config import Settings
+    settings = Settings(_env_file=None,
+        jwt_secret='api-test-jwt-secret-value-at-least-32-bytes',
+        listing_cursor_secret='api-test-listing-secret-value-at-least-32-bytes',
+        jobs_cursor_secret='api-test-jobs-secret-value-at-least-32-bytes')
+    app = create_app(settings, database_probe=lambda: True)
+    sink = BoundedTimingSink(2)
+    with TestClient(Perf736TimingMiddleware(app, sink)) as client:
+        response = client.get('/api/v1/auth/me', headers={
+            'X-Perf736-Request-Id': 'perf736-SCA-1X-1-1-0',
+            'X-Perf736-Operation': 'read',
+            'Authorization': 'Bearer sensitive-invalid-test-token',
+        })
+    assert response.status_code == 401
+    assert len(sink.records) == 1
+    assert sink.records[0]['status'] == 401
+    assert sink.records[0]['operation'] == 'read'
+    assert 'sensitive-invalid-test-token' not in repr(sink.records)

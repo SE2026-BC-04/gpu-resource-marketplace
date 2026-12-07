@@ -1,5 +1,5 @@
 import { readFile, writeFile } from "node:fs/promises";
-import { PROFILE } from "./profile.mjs";
+import { ACTIONS, PROFILE } from "./profile.mjs";
 import { validateTelemetrySamples } from "./telemetry.mjs";
 
 export const GENERATOR_LIMITS = Object.freeze({
@@ -58,11 +58,16 @@ function validateAcceptanceEvidence({ plateau, startMs, endMs, serverEvidence, c
     const validWindow = serverEvidence.start_ms === startMs && serverEvidence.end_ms === endMs;
     const validRows = Array.isArray(rows) && rows.length > 0 && rows.every((row) =>
       typeof row.request_id === "string" && row.request_id && Number.isFinite(row.timestamp_ms) &&
-      row.timestamp_ms >= startMs && row.timestamp_ms < endMs && Number.isFinite(row.duration_ms) &&
+      row.timestamp_ms >= startMs && row.timestamp_ms < endMs && Number.isFinite(row.duration_ms) && row.duration_ms >= 0 && Number.isInteger(row.status) && row.status >= 100 && row.status <= 599 &&
       ["read", "submit", "write"].includes(row.operation));
     const rowIds = validRows ? rows.map((row) => row.request_id) : [];
+    const byId = new Map(validRows ? rows.map((row) => [row.request_id, row]) : []);
+    const operationKinds = new Map(Object.values(ACTIONS).flat().map((action) => [action.id, action.kind]));
     const linked = requestIds.length > 0 && rowIds.length === requestIds.length &&
-      new Set(rowIds).size === rowIds.length && requestIds.every((id) => rowIds.includes(id));
+      byId.size === rowIds.length && responsePoints.every((point) => {
+        const row = byId.get(point.tags?.request_id);
+        return row && operationKinds.get(point.tags?.operation) === row.operation;
+      });
     if (!validWindow || !validRows || !linked) reasons.push("server timing evidence is not exact-window and request-linked");
   }
   if (!cohortEvidence || cohortEvidence.schema !== "perf736.role-cohort.v1") {
@@ -99,11 +104,16 @@ export function analyzeRun({ k6Points, telemetrySamples, startMs, endMs, serverE
   const cpuP95 = nearestRank95(loadCpu);
   const memoryPeak = loadRss.length ? Math.max(...loadRss) : null;
   const errorFraction = responses ? errors5xx / responses : null;
+  const blockingReasons = validateAcceptanceEvidence({ plateau, startMs, endMs, serverEvidence, cohortEvidence });
+  const validServerSamples = !blockingReasons.includes("server timing evidence is not exact-window and request-linked") && !blockingReasons.includes("server-linked timing evidence is missing") ? serverEvidence.samples : [];
+  const serverReads = validServerSamples.filter((row) => row.operation === "read" && row.status >= 200 && row.status < 300).map((row) => row.duration_ms);
+  const serverSubmits = validServerSamples.filter((row) => row.operation === "submit" && (row.status === 200 || row.status === 201)).map((row) => row.duration_ms);
+  const serverReadP95 = nearestRank95(serverReads), serverSubmitP95 = nearestRank95(serverSubmits);
   const criteria = {
-    read_sample_count: readSamples.length >= GENERATOR_LIMITS.minimum_successful_reads,
-    read_p95: readP95 !== null && readP95 <= GENERATOR_LIMITS.read_p95_ms,
-    submit_sample_count: submitSamples.length >= GENERATOR_LIMITS.minimum_accepted_submits,
-    submit_p95: submitP95 !== null && submitP95 <= GENERATOR_LIMITS.submit_p95_ms,
+    read_sample_count: serverReads.length >= GENERATOR_LIMITS.minimum_successful_reads,
+    read_p95: serverReadP95 !== null && serverReadP95 <= GENERATOR_LIMITS.read_p95_ms,
+    submit_sample_count: serverSubmits.length >= GENERATOR_LIMITS.minimum_accepted_submits,
+    submit_p95: serverSubmitP95 !== null && serverSubmitP95 <= GENERATOR_LIMITS.submit_p95_ms,
     unexpected_5xx: errorFraction !== null && errorFraction < GENERATOR_LIMITS.maximum_unexpected_5xx_fraction,
     no_unexpected_4xx: errors4xx === 0,
     no_transport_failures: transportFailures === 0,
@@ -112,7 +122,10 @@ export function analyzeRun({ k6Points, telemetrySamples, startMs, endMs, serverE
     generator_cpu_headroom: cpuP95 !== null && cpuP95 <= GENERATOR_LIMITS.cpu_p95_percent,
     generator_memory_headroom: memoryPeak !== null && memoryPeak <= GENERATOR_LIMITS.memory_peak_bytes,
   };
-  const blockingReasons = validateAcceptanceEvidence({ plateau, startMs, endMs, serverEvidence, cohortEvidence });
+  const successfulReadIds = new Set(validServerSamples.filter((row) => row.operation === "read" && row.status >= 200 && row.status < 300).map((row) => row.request_id));
+  const coveredReads = new Set(plateau.filter((point) => point.metric === "perf736_all_responses" && successfulReadIds.has(point.tags?.request_id)).map((point) => point.tags?.operation));
+  const requiredReads = Object.values(ACTIONS).flat().filter((action) => action.kind === "read").map((action) => action.id);
+  if (requiredReads.some((action) => !coveredReads.has(action))) blockingReasons.push("successful server evidence does not cover every required read action");
   if (!timestampValidation.valid) blockingReasons.push(timestampValidation.reason);
   blockingReasons.push("B9 integrated verification is required before PERF-736 acceptance");
   return Object.freeze({
@@ -122,6 +135,10 @@ export function analyzeRun({ k6Points, telemetrySamples, startMs, endMs, serverE
     blocking_reasons: Object.freeze(blockingReasons),
     plateau: Object.freeze({ start_ms: startMs, end_ms: endMs, duration_seconds: (endMs - startMs) / 1000 }),
     observations: Object.freeze({
+      server_successful_read_samples: serverReads.length,
+      server_accepted_submit_samples: serverSubmits.length,
+      server_read_p95_nearest_rank_ms: serverReadP95,
+      server_submit_p95_nearest_rank_ms: serverSubmitP95,
       successful_read_samples: readSamples.length,
       read_p95_nearest_rank_ms: readP95,
       accepted_submit_samples: submitSamples.length,
@@ -154,12 +171,18 @@ if (process.argv[1]?.endsWith("analyze-run.mjs")) {
   const startMs = Number(arg("plateau-start-ms"));
   const endMs = Number(arg("plateau-end-ms"));
   const outputPath = arg("output");
+  const serverPath = arg("server-evidence");
+  const cohortPath = arg("cohort-evidence");
   if (!rawPath || !telemetryPath || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs || !outputPath) {
     process.stderr.write("usage: node analyze-run.mjs --k6-raw=<k6-raw.json> --telemetry=<telemetry.jsonl> --plateau-start-ms=<epoch-ms> --plateau-end-ms=<epoch-ms> --output=<new-report.json>\n");
     process.exit(2);
   }
   const [raw, telemetry] = await Promise.all([readFile(rawPath, "utf8"), readFile(telemetryPath, "utf8")]);
-  const analysis = analyzeRun({ k6Points: readK6Points(raw.split(/\r?\n/)), telemetrySamples: telemetry.split(/\r?\n/).filter(Boolean).map(JSON.parse), startMs, endMs });
+  const [serverEvidence, cohortEvidence] = await Promise.all([
+    serverPath ? readFile(serverPath, "utf8").then(JSON.parse) : null,
+    cohortPath ? readFile(cohortPath, "utf8").then(JSON.parse) : null,
+  ]);
+  const analysis = analyzeRun({ k6Points: readK6Points(raw.split(/\r?\n/)), telemetrySamples: telemetry.split(/\r?\n/).filter(Boolean).map(JSON.parse), startMs, endMs, serverEvidence, cohortEvidence });
   await writeFile(outputPath, `${JSON.stringify(analysis, null, 2)}\n`, { flag: "wx", mode: 0o600 });
   process.stdout.write(`${JSON.stringify({ schema: analysis.schema, verdict: analysis.verdict, observations: analysis.observations, output: outputPath })}\n`);
   if (analysis.verdict === "FAIL") process.exitCode = 1;

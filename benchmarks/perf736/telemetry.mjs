@@ -29,13 +29,10 @@ export function validateTelemetrySamples(samples, { startMs, endMs, expectedStep
     seen.get(sample.metric).push(sample.timestamp_ms);
   }
   for (const [metric, timestamps] of seen) {
-    if (timestamps.length < 2) throw new TypeError(`telemetry metric has insufficient samples: ${metric}`);
-    timestamps.sort((a, b) => a - b);
-    if (timestamps[0] > startMs + expectedStepMs || timestamps.at(-1) < endMs - expectedStepMs) {
-      throw new TypeError(`telemetry metric does not cover the requested window: ${metric}`);
-    }
-    for (let i = 1; i < timestamps.length; i += 1) {
-      if (timestamps[i] - timestamps[i - 1] > expectedStepMs * 2) throw new TypeError(`telemetry gap exceeds contract: ${metric}`);
+    const expected = Math.ceil((endMs - startMs) / expectedStepMs);
+    if (timestamps.length !== expected) throw new TypeError(`telemetry gap or duplicate: ${metric}`);
+    for (let i = 0; i < timestamps.length; i += 1) {
+      if (timestamps[i] !== startMs + i * expectedStepMs) throw new TypeError(`telemetry gap or duplicate: ${metric}`);
     }
   }
   return Object.freeze(Object.fromEntries([...seen].map(([metric, values]) => [metric, values.length])));

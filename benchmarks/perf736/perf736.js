@@ -73,7 +73,7 @@ function request(account, action, method, path, body = undefined, expected = (st
   const plateau = Date.now() - exec.scenario.startTime >= PROFILE.rampSeconds * 1000;
   const requestId = correlationId(dataset, repetition, exec.vu.idInTest, exec.vu.iterationInScenario);
   const tags = { ...runTag, role: account.role, operation: action.id, phase: plateau ? "plateau" : "ramp", request_id: requestId };
-  const params = { headers: { ...jsonHeaders(account, action.id), "X-Perf736-Request-Id": requestId }, tags };
+  const params = { headers: { ...jsonHeaders(account, action.id), "X-Perf736-Request-Id": requestId, "X-Perf736-Operation": action.kind }, tags };
   const response = http.request(method, `${baseUrl}${path}`, body === undefined ? null : JSON.stringify(body), params);
   completedActions.add(1, tags);
   allResponses.add(1, tags);
