@@ -22,11 +22,18 @@ the accepted checkpoint is preserved as prior evidence, while the remediation st
 exact-head Linux Compose, business E2E, and concurrency evidence before its final verdict. PR #185
 remains Draft/HOLD.
 
-## Current verification candidate
+## Current integration candidate
 
-The current source HEAD/tree, refreshed Agent C #111 base, tested merge/tree, and fresh exact-head
-CI run links will be recorded here after the final candidate is integrated and verified. The target
-landing branch is #111, not main. Manager composition and benchmark tooling remain Agent C-owned.
+Latest main is `491822ca8e55f431c6ecfbeb3e76171e9c59ca3f`, tree
+`2a00b3a9f16116a6fce5e9f95454056eb0e109c8`. Agent C's refreshed #111 base is
+`00a7ded125b182fde7c4ad065f54ab66e90f0e46`, tree
+`c85b236a38742693813dab6ef8b7b3316e1b4d11`; it has latest main as an ancestor. The local #185
+integration candidate before this handoff update is HEAD
+`3ab0b4bcc102a4ee4b63e8c7bd4a31f35b960a21`, tree
+`3d88c65e5998ceba776dcd006e91a82b277da332`, with #111 as its second parent. The final PR source
+HEAD/tree and exact tested merge/tree will be recorded in the PR description alongside fresh CI
+evidence. The target landing branch is #111, not main. Manager composition and benchmark tooling
+remain Agent C-owned.
 
 Local targeted evidence on Python 3.12.15 with the repository's locked environment:
 
@@ -40,7 +47,10 @@ The first Compose attempt at `27bf574` failed before business requests because t
 `docker compose ps --format json` as one JSON document although Compose emits JSON Lines. The
 harness was corrected to parse one service object per line and has four focused regressions. A
 separate historical `RuntimeError` failure remains **ROOT_CAUSE_UNCONFIRMED**; no fix is claimed
-without reproduction and a proven cause.
+without reproduction and a proven cause. One initial broad local run also observed the existing
+`test_d19_replay_capacity_fails_closed_without_new_producer` return 503 on its first dispatch.
+That same test passed on isolated rerun and in 10 consecutive isolated repetitions; the one-off
+failure's root cause is **UNCONFIRMED** and is not claimed fixed or waived.
 
 ## Ownership and profile boundaries
 
@@ -84,6 +94,25 @@ producer/lifecycle drain does not log a successful stop. R185 regression tests c
 capacity retention, late cleanup evidence, duplicate/missing reports, lifecycle timeout, and
 fail-closed shutdown.
 
+## R185 targeted review status
+
+- **R185-01:** Deterministic capacity/cancellation tests retain the actual worker owner until the
+  work finishes. Callback cleanup remains bound to operation identity. Focused local regressions
+  pass; fresh exact-head concurrency acceptance is still required.
+- **R185-02:** Synchronous owner-thread delivery is enforced. Missing, foreign-thread, late, and
+  duplicate cleanup reports retain the exact typed reports/outcome under the original operation;
+  the owner closes and does not authorize blind resubmission. Focused callback-owner tests pass.
+- **R185-03:** Producer, signer-proof, callback, and lifecycle shutdown tests require resolved
+  drains. Signer-proof timeout leaves its runtime lifecycle open; unresolved lifecycle shutdown
+  raises instead of logging a successful stop. Focused Simulator tests pass.
+- **R185-04:** Explicit TEST_PROFILE manifests and negative startup/profile tests pass. The profile
+  authorization flag cannot select production mode.
+- **R185-05:** Resource limits are explicit and bounded in TEST_PROFILE; production parameters stay
+  PENDING_PARAMS. Runtime object/pool isolation and integrated budget acceptance remain Agent C's
+  composition responsibility.
+- **R185-06:** This handoff preserves the exact accepted B9 evidence above and the unconfirmed
+  historical failure status. Final CI provenance will be captured in the PR description.
+
 ## E2E path and final acceptance
 
 `.github/workflows/ci-cd.yml` runs `tools/simulator_runtime_smoke.py` after the ordinary Compose
@@ -100,7 +129,7 @@ The native owner connection is read-only with respect to business progress: it s
 identity fixtures, performs approved test database setup, and observes final rows. Discovery and
 reconciliation do not issue callback HTTP.
 
-**R185 final status:** **PENDING** fresh Linux Compose/business E2E/concurrency on the final source
-HEAD stacked against the refreshed #111 base. The prior accepted B9 remains valid for its exact
-checkpoint. Passing refreshed disposable E2E does not authorize production activation or close
-Gate A/B.
+**R185 final status at this handoff revision:** **PENDING** fresh Linux Compose/business
+E2E/concurrency on the final source HEAD stacked against #111 `00a7ded`. The prior accepted B9
+remains valid for its exact checkpoint. Passing refreshed disposable E2E does not authorize
+production activation or close Gate A/B.
