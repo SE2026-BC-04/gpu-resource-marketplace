@@ -15,6 +15,32 @@ async function mine() {
 }
 
 describe("Listings UI with injected session and test API", () => {
+  it("labels quote and pricing as pending while marketplace data comes from the current API", async () => {
+    const api = fakeApi();
+    render(<ListingsPage session={{ userId: USER_ID, role: "CLIENT" }} api={api} />);
+    await screen.findByText("A100 simulated");
+    expect(api.list).toHaveBeenCalledWith(expect.objectContaining({ scope: "marketplace" }), expect.anything());
+    expect(screen.getByText(/không phải báo giá thanh toán/)).toBeInTheDocument();
+    expect(screen.getByText("Chờ tích hợp")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /quote|thanh toán/i })).not.toBeInTheDocument();
+  });
+
+  it("shows only loaded-page Provider metrics and filters only that page", async () => {
+    const api = fakeApi();
+    vi.mocked(api.list).mockResolvedValue({ items: [sample(), sample({ id: "44444444-4444-4444-8444-444444444444", gpu_model: "H100 simulated", status: "PAUSED", accepting_jobs: false, available_gpu_count: 2, allocated_gpu_count: 6 })], next_cursor: "another-page" });
+    render(<ListingsPage session={worker} api={api} />);
+    fireEvent.change(screen.getByLabelText("Phạm vi"), { target: { value: "mine" } });
+    await screen.findByText("H100 simulated");
+    const dashboard = screen.getByRole("region", { name: "Provider dashboard — trang hiện tại" });
+    expect(dashboard).toHaveTextContent("Chỉ tính 2 Listing trên trang đã tải");
+    expect(dashboard).toHaveTextContent("GPU khả dụng7");
+    fireEvent.change(screen.getByLabelText("Model GPU trên trang"), { target: { value: "h100" } });
+    expect(screen.queryByText("A100 simulated")).not.toBeInTheDocument();
+    expect(screen.getByText("H100 simulated")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Trang sau" })).toBeEnabled();
+    expect(api.list).toHaveBeenLastCalledWith(expect.objectContaining({ scope: "mine" }), expect.anything());
+  });
+
   it("requires the real shell session instead of offering a fake login", () => {
     const api = fakeApi();
     render(<ListingsPage session={null} api={api} />);
