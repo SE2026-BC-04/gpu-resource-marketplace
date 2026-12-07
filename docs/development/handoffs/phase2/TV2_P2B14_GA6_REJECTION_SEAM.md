@@ -255,8 +255,8 @@ A lost `REJECT` whose fresh verdict differs is tightened to `UNRESOLVED`, `VERDI
 | N-10 | both commit orders, registration rollback, other-Worker registration | BLOCKED; durable `UNKNOWN_KEY` cases also wait for coverage |
 | N-11 | rotation; stale bytes, context, key facts; settled row; terminal Job | BLOCKED |
 | N-12 | read, integrity, drift, key and verifier faults; registry outage; failed, refused and lost `COMMIT` | BLOCKED |
-| N-13 | the actual provisioning writer (`key_provisioning/service.py`, landed) under its own native login (`gpm_provision_app`), both orders against a real rejection | Writer half PASS (`test_ga6_provisioning_writer_postgres.py`: native identity, both orders against a rejection-shaped transaction on the native Manager login). The rejection half stays `BLOCKED` (no `reject_candidate`) |
-| N-14 | backend killed while holding the key lock; saturation; Gate B `T1`/`T2` composition | Killed writer, killed rejecter, queued writer not overtaken, lock budget and eight concurrent writers PASS with the actual writer. Gate B `T1`/`T2` composition NOT_RUN (no fenced path exists) |
+| N-13 | the actual provisioning writer (`key_provisioning/service.py`, landed) under its own native login (`gpm_provision_app`), both orders against a real rejection | Writer half PASS (`test_ga6_provisioning_writer_postgres.py`: the writer accepts `gpm_provision_app` and refuses `gpm_manager_app`; both orders against a rejection-shaped transaction on the native Manager login, each lock wait observed by backend PID, lock identity and blocker). Other identities and the lifecycle identity semantics are not claimed here. The rejection half stays `BLOCKED` (no `reject_candidate`) |
+| N-14 | backend killed while holding the key lock; saturation; Gate B `T1`/`T2` composition | Killed writer (both lock namespaces checked before and after, nothing committed), killed rejecter (Worker lock only, and both shared locks with the writer stopped at either), lock queue fairness on one Worker, lock budget, and connection cleanup of eight independent writers on `NullPool` PASS with the actual writer. This is not Manager saturation or pool acceptance: full Manager saturation, pool budget and a production pool, and Gate B `T1`/`T2` composition, are NOT_RUN |
 | N-16 | Worker-first lock order: allocation, rotation and a rejection-shaped transaction finish; Worker after key deadlocks; a same-Worker registration is met at the Worker lock and a registration under another Worker at the key try-lock; the Job worker is immutable (so the locator is a hint) | PASS (premise, raw statements) |
 | N-17 | incident fence: a held Worker yields `SecurityHeld` for each of the four codes, nothing written; Gate B `T1` of a held Worker opens no intent (housekeeping without a business effect stays allowed and is not blocked); both commit orders (hold first with the rejection queued behind the setter; rejection first with the setter queued, hold never undoes it); unreadable fence fails closed; a locator that differs under the locks aborts with no write | BLOCKED (strict expected failures; durable rejection and the fenced domain paths do not exist) |
 | N-15 | the landed provider (#136) and `assess_rejection_v1` (#141) on the native Manager login give, for each of the four codes, bytes, hash, identities, `received_at` and key facts equal to the retained rows and registry, one `CLEAN` report, nothing written | PASS (premise) |
@@ -314,6 +314,13 @@ v0.5, after the review of #140 (R140-01 to R140-05): the rejection tests follow 
 |---|---|---|
 | `test_ga6_provisioning_writer_postgres.py`, disposable PostgreSQL 16.15, Windows host, native `gpm_provision_app` and `gpm_manager_app` logins with disposable passwords | `main@fb6483d` plus this test file; no source change | 11 passed. With the writer's key lock removed 4 fail, with its Worker lock removed 4 fail (temporary edits, reverted) |
 | rejection half of `N-13`, Gate B `T1`/`T2` composition of `N-14` | | `BLOCKED` / `NOT_RUN` |
+
+After the review of #183 (R183-01 to R183-05), tests and this document only:
+
+| Check | Tree | Result |
+|---|---|---|
+| `test_ga6_provisioning_writer_postgres.py`, disposable PostgreSQL 16.15, Windows host, native logins | the branch after the ordinary merge of `main@988f9a8` (includes #177) | 13 passed. With the writer's key lock removed 5 fail, with its Worker lock removed 10 fail (temporary edits, reverted) |
+| Full Linux CI on the exact head | | recorded in the PR report |
 
 ## 11. Open items
 
