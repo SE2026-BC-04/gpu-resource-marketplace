@@ -487,6 +487,74 @@ def test_the_cluster_owner_is_refused_even_when_named_as_the_expected_role(owner
     _refused(owner.connect, name, owner, worker_id)
 
 
+# --- R180-06: the approved memberships exactly, not a list of forbidden roles ----------------
+# The login holds gpm_provision_rw and nothing else, directly or through a chain, with the options the role bootstrap
+# grants (ADMIN FALSE, INHERIT TRUE, SET TRUE). Roles are cluster-wide: whatever a case grants is taken back.
+
+UNRELATED = "gpm_t_unrelated"
+
+# (statements that drift the memberships, statements that take back what dropping the login would not)
+DRIFTS = {
+    "pg_write_all_data": ([f"GRANT pg_write_all_data TO {LOGIN}"], []),
+    "recovery_executor": ([f"GRANT gpm_recovery_executor TO {LOGIN}"], []),
+    "recovery_owner": ([f"GRANT gpm_recovery_owner TO {LOGIN}"], []),
+    "unrelated_role": ([f"GRANT {UNRELATED} TO {LOGIN}"], []),
+    "unrelated_role_without_inherit_or_set": ([f"GRANT {UNRELATED} TO {LOGIN} WITH INHERIT FALSE, SET FALSE"], []),
+    "role_inherited_through_the_group": ([f"GRANT {UNRELATED} TO {GROUP}"], [f"REVOKE {UNRELATED} FROM {GROUP}"]),
+    "pg_role_inherited_through_the_group": (
+        [f"GRANT pg_read_all_data TO {GROUP}"], [f"REVOKE pg_read_all_data FROM {GROUP}"],
+    ),
+    "intermediate_role_beside_the_group": ([f"GRANT {GROUP} TO {UNRELATED}", f"GRANT {UNRELATED} TO {LOGIN}"], []),
+    "group_only_through_an_intermediate_role": (
+        [f"REVOKE {GROUP} FROM {LOGIN}", f"GRANT {GROUP} TO {UNRELATED}", f"GRANT {UNRELATED} TO {LOGIN}"], [],
+    ),
+    "admin_option_on_the_group": ([f"GRANT {GROUP} TO {LOGIN} WITH ADMIN OPTION"], []),
+    "set_false_on_the_group": ([f"GRANT {GROUP} TO {LOGIN} WITH SET FALSE"], []),
+    # Without INHERIT the login loses what the group gave it, so it is given enough to reach the check.
+    "inherit_false_on_the_group": (
+        [
+            f"GRANT {GROUP} TO {LOGIN} WITH INHERIT FALSE",
+            f"GRANT CONNECT ON DATABASE {{database}} TO {LOGIN}",
+            f"GRANT USAGE ON SCHEMA public TO {LOGIN}",
+        ],
+        [f"REVOKE CONNECT ON DATABASE {{database}} FROM {LOGIN}", f"REVOKE USAGE ON SCHEMA public FROM {LOGIN}"],
+    ),
+}
+
+
+@pytest.mark.parametrize("drift", list(DRIFTS))
+def test_any_membership_beyond_the_approved_one_is_refused_with_nothing_written(
+    owner: Engine, test_database: TestDatabase, drift: str
+) -> None:
+    grants, revokes = (
+        [statement.format(database=f'"{test_database.database}"') for statement in part] for part in DRIFTS[drift]
+    )
+    worker_id = new_worker(owner)
+    run(owner, f"CREATE ROLE {UNRELATED} NOLOGIN")
+    try:
+        with provisioning_login(owner, test_database) as login:
+            try:
+                run(owner, *grants)
+                with pytest.raises(KeyLifecycleError) as refused:
+                    setter(login.connect).set_hold(worker_id, expected_version=0)
+            finally:
+                if revokes:
+                    run(owner, *revokes)
+        # A fixed code only: no role, membership, statement or credential is carried out.
+        assert refused.value.code == "IDENTITY_NOT_ALLOWED"
+        assert str(refused.value) == str(KeyLifecycleError("IDENTITY_NOT_ALLOWED"))
+        assert refused.value.__cause__ is None and refused.value.__context__ is None
+        assert fence(owner, worker_id) == CLEAR
+    finally:
+        run(owner, f"DROP ROLE {UNRELATED}")
+
+
+def test_the_login_as_the_bootstrap_defines_it_still_sets_the_hold(owner: Engine, test_database: TestDatabase) -> None:
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login:
+        assert setter(login.connect).set_hold(worker_id, expected_version=0).outcome == "HELD"
+
+
 # --- R180-01: the exact approved login, not whatever the operator names ----------------------
 
 

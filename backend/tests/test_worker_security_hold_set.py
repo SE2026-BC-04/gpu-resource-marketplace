@@ -78,7 +78,9 @@ class _Connection:
         sql = " ".join(str(statement).split())
         p, db = dict(parameters or {}), self.db
         db.log.append(sql)
-        if sql.startswith(("SELECT current_user = ", "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r")):
+        if sql.startswith(
+            ("SELECT current_user = ", "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r", "SELECT COALESCE(")
+        ):
             return _Result([db.identity_allowed])
         if sql.startswith(("SET ", "SELECT pg_catalog.set_config", "SELECT pg_advisory")):
             return _Result([None])

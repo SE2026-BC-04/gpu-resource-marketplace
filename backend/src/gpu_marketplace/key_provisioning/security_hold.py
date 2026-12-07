@@ -59,6 +59,20 @@ _PINNED_SEARCH_PATH = "pg_catalog, pg_temp"
 # The only identity that may set a hold: the approved reserved login (KL-05), never the NOLOGIN group and never
 # whatever name the operator passes. The operator's input must equal it; it does not choose it.
 PROVISION_LOGIN = RoleNames().provision_login
+PROVISION_GROUP = RoleNames().provision_group
+# The approved memberships exactly, as the role bootstrap defines them: every membership row of the login is its group,
+# with ADMIN FALSE, INHERIT TRUE and SET TRUE (PostgreSQL 16 keeps one row per grantor), and the group is a member of
+# nothing, so no chain leads further. An allow list: a role that does not exist yet is refused too.
+_MEMBERSHIPS = text(
+    "SELECT COALESCE(pg_catalog.bool_and(g.rolname = CAST(:group AS name) AND NOT m.admin_option "
+    "AND m.inherit_option AND m.set_option), false) "
+    "AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members above "
+    "JOIN pg_catalog.pg_roles held ON held.oid = above.member WHERE held.rolname = CAST(:group AS name)) "
+    "FROM pg_catalog.pg_auth_members m "
+    "JOIN pg_catalog.pg_roles member ON member.oid = m.member "
+    "JOIN pg_catalog.pg_roles g ON g.oid = m.roleid "
+    "WHERE member.rolname = session_user"
+)
 # The authenticated user of this backend is not changed by SET SESSION AUTHORIZATION, so a superuser acting as the
 # login is told apart from the login itself; a role that cannot log in (the group) never passes.
 _LOGIN_IDENTITY = text(
@@ -205,6 +219,8 @@ class WorkerSecurityHoldV1:
                     raise KeyLifecycleError("IDENTITY_NOT_ALLOWED")  # closing rolls back
             login = {"role": self._expected_db_role}
             if connection.execute(_LOGIN_IDENTITY, login).scalar_one() is not True:
+                raise KeyLifecycleError("IDENTITY_NOT_ALLOWED")
+            if connection.execute(_MEMBERSHIPS, {"group": PROVISION_GROUP}).scalar_one() is not True:
                 raise KeyLifecycleError("IDENTITY_NOT_ALLOWED")
             connection.execute(_LOCK_WORKER, {"worker_id": worker_id})
             value, wrote = work(connection)
