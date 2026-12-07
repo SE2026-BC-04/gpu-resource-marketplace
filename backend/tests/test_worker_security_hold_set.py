@@ -78,19 +78,19 @@ class _Connection:
         sql = " ".join(str(statement).split())
         p, db = dict(parameters or {}), self.db
         db.log.append(sql)
-        if sql.startswith(("SELECT current_user = ", "SELECT EXISTS (SELECT 1 FROM pg_roles r")):
+        if sql.startswith(("SELECT current_user = ", "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r")):
             return _Result([db.identity_allowed])
-        if sql.startswith(("SET ", "SELECT set_config", "SELECT pg_advisory")):
+        if sql.startswith(("SET ", "SELECT pg_catalog.set_config", "SELECT pg_advisory")):
             return _Result([None])
         known = db.exists and p["worker_id"] == db.worker_id
-        if sql.startswith("UPDATE workers SET security_hold"):
+        if sql.startswith("UPDATE public.workers SET security_hold"):
             held, _, version = db.row
             if not known or held or version != p["expected_version"]:
                 return _Result([])
             new = [True, AT, version + 1]
             self.pending.append(lambda: setattr(db, "row", new))
             return _Result([SimpleNamespace(security_hold_version=new[2], security_hold_at=AT)])
-        if sql.startswith("SELECT security_hold, security_hold_at, security_hold_version FROM workers"):
+        if sql.startswith("SELECT security_hold, security_hold_at, security_hold_version FROM public.workers"):
             held, at, version = db.row
             return _Result([SimpleNamespace(
                 security_hold=held, security_hold_at=at, security_hold_version=version)] if known else [])
@@ -116,7 +116,7 @@ def test_set_takes_the_exclusive_worker_lock_first_and_locks_no_row() -> None:
     assert (result.outcome, result.version, result.held_at, result.reconciled) == ("HELD", 1, AT, False)
     statements = " | ".join(db.log)
     assert statements.index("pg_advisory_xact_lock(hashtextextended('gpm:worker-key:'") < statements.index(
-        "UPDATE workers"
+        "UPDATE public.workers"
     )
     assert "READ COMMITTED" in db.log[0]
     assert "FOR UPDATE" not in statements and "FOR NO KEY UPDATE" not in statements
@@ -147,7 +147,7 @@ def test_a_refused_identity_takes_no_lock() -> None:
     db.identity_allowed = False
 
     assert _refusal(db) == "IDENTITY_NOT_ALLOWED"
-    assert not any("pg_advisory" in sql or "UPDATE workers" in sql for sql in db.log)
+    assert not any("pg_advisory" in sql or "UPDATE public.workers" in sql for sql in db.log)
 
 
 def test_unknown_commit_that_applied_reports_held_without_claiming_attribution() -> None:

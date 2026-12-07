@@ -500,6 +500,104 @@ def test_only_the_approved_login_name_is_accepted_and_nothing_is_opened_otherwis
     assert refused.value.code == "IDENTITY_NOT_ALLOWED" and opened == []
 
 
+# --- R180-02: the SQL namespace. Every name is bound to public.workers and to pg_catalog ------
+
+SHADOW_WORKERS = (
+    "CREATE TABLE shadow_ns.workers (id uuid PRIMARY KEY, security_hold boolean NOT NULL DEFAULT false, "
+    "security_hold_at timestamptz, security_hold_version bigint NOT NULL DEFAULT 0)"
+)
+
+
+def shadow_fence(owner: Engine, worker_id: UUID) -> tuple:
+    with owner.connect() as connection:
+        return tuple(connection.execute(
+            text("SELECT security_hold, security_hold_at, security_hold_version FROM shadow_ns.workers WHERE id = :w"),
+            {"w": worker_id},
+        ).one())
+
+
+def test_a_table_named_workers_first_in_the_search_path_is_never_the_relation_that_is_set(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    """A hold reported from another relation would be a false claim: the real Worker stays unheld."""
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login:
+        run(
+            owner,
+            "CREATE SCHEMA shadow_ns", SHADOW_WORKERS,
+            f"INSERT INTO shadow_ns.workers (id) VALUES ('{worker_id}')",
+            f"GRANT USAGE ON SCHEMA shadow_ns TO {LOGIN}",
+            f"GRANT SELECT, UPDATE ON shadow_ns.workers TO {LOGIN}",
+            f"ALTER ROLE {LOGIN} SET search_path = shadow_ns, public",
+        )
+        try:
+            result = setter(login.connect).set_hold(worker_id, expected_version=0)
+            held, held_at, version = fence(owner, worker_id)
+            assert (result.outcome, held, version, result.version, result.held_at) == ("HELD", True, 1, 1, held_at)
+            assert shadow_fence(owner, worker_id) == CLEAR
+        finally:
+            run(owner, "DROP SCHEMA shadow_ns CASCADE")
+
+
+def test_a_temporary_table_named_workers_is_never_the_relation_that_is_set(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    """The reserved login has no TEMPORARY privilege (0012 checks it). It is granted here only to show that, if
+    privileges ever drifted, the writer would still not read or write a temporary relation."""
+    worker_id = new_worker(owner)
+    with owner.connect() as connection:
+        database = connection.execute(text("SELECT current_database()")).scalar_one()
+    with provisioning_login(owner, test_database) as login:
+        run(owner, f'GRANT TEMPORARY ON DATABASE "{database}" TO {LOGIN}')
+
+        def connect() -> Connection:
+            connection = login.connect()
+            connection.exec_driver_sql(
+                "CREATE TEMP TABLE workers (id uuid, security_hold boolean NOT NULL DEFAULT false, "
+                "security_hold_at timestamptz, security_hold_version bigint NOT NULL DEFAULT 0)"
+            )
+            connection.exec_driver_sql(f"INSERT INTO pg_temp.workers (id) VALUES ('{worker_id}')")
+            connection.commit()
+            return connection
+
+        try:
+            result = setter(connect).set_hold(worker_id, expected_version=0)
+        finally:
+            run(owner, f'REVOKE TEMPORARY ON DATABASE "{database}" FROM {LOGIN}')
+    held, held_at, version = fence(owner, worker_id)
+    assert (result.outcome, held, version, result.held_at) == ("HELD", True, 1, held_at)
+
+
+def test_functions_of_the_search_path_never_replace_the_catalog_functions_the_writer_calls(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    """A shadow ``pg_advisory_xact_lock`` that does nothing would take the lock away; here each one raises."""
+    worker_id = new_worker(owner)
+    functions = (
+        "set_config(a text, b text, c boolean) RETURNS text",
+        "pg_advisory_xact_lock(a bigint) RETURNS void",
+        "pg_advisory_xact_lock(a integer, b integer) RETURNS void",
+        "hashtextextended(a text, b bigint) RETURNS bigint",
+        "clock_timestamp() RETURNS timestamptz",
+    )
+    with provisioning_login(owner, test_database) as login:
+        run(
+            owner,
+            "CREATE SCHEMA shadow_ns", f"GRANT USAGE ON SCHEMA shadow_ns TO {LOGIN}",
+            *(
+                f"CREATE FUNCTION shadow_ns.{signature} LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''shadow function ran''; END'"
+                for signature in functions
+            ),
+            f"ALTER ROLE {LOGIN} SET search_path = shadow_ns, pg_catalog",
+        )
+        try:
+            result = setter(login.connect).set_hold(worker_id, expected_version=0)
+            held, held_at, version = fence(owner, worker_id)
+            assert (result.outcome, held, version, result.held_at) == ("HELD", True, 1, held_at)
+        finally:
+            run(owner, "DROP SCHEMA shadow_ns CASCADE")
+
+
 # --- the operator CLI, run for real against the reserved login -------------------------------
 
 URL_VAR = "GPU_MARKETPLACE_PROVISIONING_DATABASE_URL"

@@ -28,30 +28,35 @@ from gpu_marketplace.key_provisioning.service import (
     _ISOLATION,
     _KEY_TABLE,
     _LOCK_WORKER,
-    _SET_LOCAL,
     KeyLifecycleError,
     _close,
     _failure_code,
 )
 
 _SET = text(
-    "UPDATE workers SET security_hold = true, security_hold_at = clock_timestamp(), "
+    "UPDATE public.workers SET security_hold = true, security_hold_at = pg_catalog.clock_timestamp(), "
     "security_hold_version = security_hold_version + 1 "
     "WHERE id = :worker_id AND security_hold_version = :expected_version AND NOT security_hold "
     "RETURNING security_hold_version, security_hold_at"
 )
 _READ = text(
-    "SELECT security_hold, security_hold_at, security_hold_version FROM workers WHERE id = :worker_id"
+    "SELECT security_hold, security_hold_at, security_hold_version FROM public.workers WHERE id = :worker_id"
 )
 _TABLES = (_KEY_TABLE, "public.workers")
+# Every name this writer uses is bound: the relation as ``public.workers`` and the functions of the writer's own
+# statements as ``pg_catalog``. The first statement of the transaction also pins ``search_path`` (after the
+# transaction mode, which resolves no name), so a role-level or session ``search_path``, a shadow schema or a
+# temporary relation cannot redirect the statements shared with the key writer either. ``pg_temp`` comes last.
+_SET_CONFIG = text("SELECT pg_catalog.set_config(:name, :value, true)")
+_PINNED_SEARCH_PATH = "pg_catalog, pg_temp"
 # The only identity that may set a hold: the approved reserved login (KL-05), never the NOLOGIN group and never
 # whatever name the operator passes. The operator's input must equal it; it does not choose it.
 PROVISION_LOGIN = RoleNames().provision_login
 # The authenticated user of this backend is not changed by SET SESSION AUTHORIZATION, so a superuser acting as the
 # login is told apart from the login itself; a role that cannot log in (the group) never passes.
 _LOGIN_IDENTITY = text(
-    "SELECT EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname = session_user AND r.rolcanlogin) "
-    "AND EXISTS (SELECT 1 FROM pg_stat_activity a WHERE a.pid = pg_backend_pid() "
+    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = session_user AND r.rolcanlogin) "
+    "AND EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a WHERE a.pid = pg_catalog.pg_backend_pid() "
     "AND a.usename = CAST(:role AS name))"
 )
 
@@ -157,8 +162,9 @@ class WorkerSecurityHoldV1:
             connection = self._connect()
             transaction = connection.begin()
             connection.execute(_ISOLATION)
+            connection.execute(_SET_CONFIG, {"name": "search_path", "value": _PINNED_SEARCH_PATH})
             for name, value in self._timeouts:
-                connection.execute(_SET_LOCAL, {"name": name, "value": value})
+                connection.execute(_SET_CONFIG, {"name": name, "value": value})
             for table in _TABLES:
                 identity = {"role": self._expected_db_role, "table": table}
                 if connection.execute(_IDENTITY, identity).scalar_one() is not True:
