@@ -27,18 +27,18 @@ remains Draft/HOLD.
 Latest main is `491822ca8e55f431c6ecfbeb3e76171e9c59ca3f`, tree
 `2a00b3a9f16116a6fce5e9f95454056eb0e109c8`. Agent C's refreshed #111 base is
 `00a7ded125b182fde7c4ad065f54ab66e90f0e46`, tree
-`c85b236a38742693813dab6ef8b7b3316e1b4d11`; it has latest main as an ancestor. The local #185
-integration candidate before this handoff update is HEAD
-`3ab0b4bcc102a4ee4b63e8c7bd4a31f35b960a21`, tree
-`3d88c65e5998ceba776dcd006e91a82b277da332`, with #111 as its second parent. The final PR source
-HEAD/tree and exact tested merge/tree will be recorded in the PR description alongside fresh CI
-evidence. The target landing branch is #111, not main. Manager composition and benchmark tooling
-remain Agent C-owned.
+`c85b236a38742693813dab6ef8b7b3316e1b4d11`; it has latest main as an ancestor. The published
+#185 verification candidate before the final test-contract correction was HEAD
+`bb242f6fda4cd4680caf55710b4872d26118c60c`, tree
+`cfc97b915f831db65c85e66bbaefc6012b4d1eef`, with refreshed #111 as an ancestor. The current PR
+source HEAD/tree and exact tested merge/tree after the final correction are recorded in the PR
+description. The target landing branch is #111, not main. Manager composition and benchmark
+tooling remain Agent C-owned.
 
 Local targeted evidence on Python 3.12.15 with the repository's locked environment:
 
 - Backend callback cleanup owner, disposable profile/mount, and callback route: **125 passed**.
-- Simulator signer-proof, runtime-profile, and runtime-composition suites: **109 passed**.
+- Complete Simulator test suite: **600 passed** after the final shutdown-contract test correction.
 - Local Docker Compose is unavailable; refreshed native PostgreSQL business E2E is **NOT_RUN**
   locally and must be covered by fresh Linux CI.
 - The accepted 588-test Linux Simulator checkpoint was not rerun.
@@ -51,6 +51,15 @@ without reproduction and a proven cause. One initial broad local run also observ
 `test_d19_replay_capacity_fails_closed_without_new_producer` return 503 on its first dispatch.
 That same test passed on isolated rerun and in 10 consecutive isolated repetitions; the one-off
 failure's root cause is **UNCONFIRMED** and is not claimed fixed or waived.
+
+The first refreshed PR CI run, `47885855850`, exposed one outdated shutdown assertion:
+`test_fastapi_lifespan_closes_injected_cache_on_shutdown` expected normal shutdown while its fake
+producer still held an unresolved registration. The fail-closed runtime correctly raised
+`RuntimeError: producer executor did not drain`. The regression now requires that error and checks
+that subsequent admission returns 503. RED was the exact-head CI failure (599 passed, 1 failed);
+GREEN is the corrected test plus the full local Simulator suite (600 passed). Run
+`47885855850` is retained as failed evidence and is not an acceptance run; fresh exact-head CI is
+required.
 
 ## Ownership and profile boundaries
 
