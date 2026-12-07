@@ -111,7 +111,7 @@ Not run, not claimed: the Manager's use of the port, bounded discovery and sched
 
 ## 7. Open for TV1 and TV3
 
-1. **TV1:** accept the exact matrix (section 2), including `allocations (job_id, state)`, and decide the landing of `0015`.
+1. **TV1:** the matrix structure (section 2) is accepted (PR #182 comment 7490731990). Landing `0015` stays TV1's decision, conditional on closing R182-07 and on exact-head CI.
 2. **TV1:** `0015` moves the Manager's expected head (`PHASE2_ROLLOUT_REVISION`). Applying it refuses a deployment whose purge role already holds privileges.
 3. **TV3:** fence semantics, the closed outcomes with `ALLOCATION_ACTIVE`, and role isolation.
 4. **TV1 / Agent C:** which Jobs the Manager offers to the port, a deterministic cursor, the dedicated pool inside the total budget, the timeouts, and who creates `gpm_purge_app` with which secret.
