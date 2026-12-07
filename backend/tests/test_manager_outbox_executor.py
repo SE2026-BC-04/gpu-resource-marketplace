@@ -1373,3 +1373,74 @@ def test_outbox_owned_http_dns_timeout_reaps_resolver_before_resource_release(mo
         finally:
             await _close_admission(admission)
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('expired', ['lease', 'deadline'])
+def test_queued_http_expiry_does_not_exhaust_a_still_live_job(monkeypatch, expired):
+    from dataclasses import replace
+    from gpu_marketplace.manager.outbox_http import SimulatorDispatchHttpAdapter, decide_dispatch_observation
+    from gpu_marketplace.repositories.outbox_delivery import RetryAfter
+    from test_manager_outbox_http import _claim, _config
+    async def no_http(*args):
+        pytest.fail('expired authority cannot start HTTP')
+    monkeypatch.setattr(SimulatorDispatchHttpAdapter, '__call__', no_http)
+    async def scenario():
+        admission = _managed_admission()
+        adapter = OutboxExecutorAdapter(resource_admission=admission, on_outcome=lambda _: None)
+        now = datetime.now(timezone.utc)
+        claim = replace(_claim(), lease_until=now-timedelta(seconds=1), hard_deadline_at=now+timedelta(seconds=120) if expired=='lease' else now-timedelta(seconds=1))
+        try:
+            observation = await adapter.wrap_dispatch(SimulatorDispatchHttpAdapter(base_url='http://localhost:8080', config=_config(), max_request_bytes=4096, max_response_bytes=256))(claim)
+            decision = decide_dispatch_observation(claim, observation)
+            assert type(decision) is (RetryAfter if expired=='lease' else Exhausted)
+            assert admission.snapshot().used == ManagerResourceVector(0,0,0)
+        finally:
+            await _close_admission(admission)
+    asyncio.run(scenario())
+
+
+def test_http_queued_before_cleanup_fault_cannot_send_after_gate_closes(monkeypatch):
+    from dataclasses import replace
+    from gpu_marketplace.manager.outbox_http import SimulatorDispatchHttpAdapter, DispatchObservation, DispatchObservationKind
+    from test_manager_outbox_http import _claim, _config
+    async def scenario():
+        admission = _managed_admission()
+        release = threading.Event()
+        entered = [threading.Event(), threading.Event()]
+        sent = []
+        def block(index):
+            entered[index].set()
+            release.wait(3)
+        handles = [admission.submit_non_db(ManagerResourceLane.SCHEDULER, ManagerResourceVector(1,0,1), block, index, on_outcome=lambda _: None) for index in range(2)]
+        async def dispatch(self, claim):
+            sent.append(claim)
+            return DispatchObservation(DispatchObservationKind.ACCEPTED, 202)
+        monkeypatch.setattr(SimulatorDispatchHttpAdapter, '__call__', dispatch)
+        adapter = OutboxExecutorAdapter(resource_admission=admission, on_outcome=lambda _: None)
+        now = datetime.now(timezone.utc)
+        claim = replace(_claim(), lease_until=now+timedelta(seconds=30), hard_deadline_at=now+timedelta(seconds=120))
+        task = None
+        try:
+            for _ in range(100):
+                if all(event.is_set() for event in entered): break
+                await asyncio.sleep(.002)
+            assert all(event.is_set() for event in entered)
+            task = asyncio.create_task(adapter.wrap_dispatch(SimulatorDispatchHttpAdapter(base_url='http://localhost:8080', config=_config(), max_request_bytes=4096, max_response_bytes=256))(claim))
+            await asyncio.sleep(0)
+            assert admission.snapshot().accepted_operations == 3
+            fault = admission.submit_db(ManagerResourceLane.FINALIZATION_CANDIDATE, ManagerResourceVector(1,1,1), lambda report: None, on_outcome=lambda _: None, owner_identity=('cleanup-fault', 'attempt'))
+            await fault.wait()
+            await asyncio.sleep(0)
+            assert admission.snapshot().db_admissions_closed
+            release.set()
+            with pytest.raises(ManagerResourceAdmissionClosedError):
+                await task
+            assert sent == []
+        finally:
+            release.set()
+            for handle in handles:
+                await handle.wait()
+            if task is not None and not task.done():
+                await task
+            await _close_admission(admission)
+    asyncio.run(scenario())

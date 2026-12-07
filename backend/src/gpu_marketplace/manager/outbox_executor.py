@@ -31,6 +31,7 @@ from gpu_marketplace.manager.outbox import ClaimOneCommitted, Settle
 from gpu_marketplace.manager.repair_discovery_ports import RepairDiscoveryBatch
 from gpu_marketplace.manager.resource_admission import (
     ManagerResourceAdmission,
+    ManagerResourceAdmissionClosedError,
     ManagerResourceCompletion,
     ManagerResourceLane,
     ManagerResourceOutcomeDeliveryError,
@@ -229,7 +230,9 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
         Its worker-local resolver is killable/reaped on timeout. Cancellation
         cannot release an accepted HTTP worker, or authorize another DB UoW.
         """
-        from gpu_marketplace.manager.outbox_http import SimulatorDispatchHttpAdapter
+        from gpu_marketplace.manager.outbox_http import (
+            SimulatorDispatchHttpAdapter, DispatchObservation, DispatchObservationKind,
+        )
         from gpu_marketplace.manager.outbox_runtime import DispatchDeadlineElapsed
         from gpu_marketplace.manager.signer_http import _owned_getaddrinfo
         if self._resource_admission is None or type(dispatch) is not SimulatorDispatchHttpAdapter:
@@ -238,12 +241,29 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
         async def send(claim):
             if type(claim) not in {FencedClaim, RepairClaimed}:
                 raise TypeError("dispatch requires a known committed claim")
+            manager_loop = asyncio.get_running_loop()
+
+            async def check_authority():
+                # Admission state belongs to the Manager loop. An operation
+                # accepted before a pool-wide cleanup/delivery failure cannot
+                # bypass that closed gate merely by waiting in the executor.
+                snapshot = self._resource_admission.snapshot()
+                if snapshot.db_admissions_closed or snapshot.unresolved_outcome_deliveries:
+                    raise ManagerResourceAdmissionClosedError("Outbox HTTP authority closed before execution")
+
             def operation():
                 async def exchange():
+                    permission = asyncio.run_coroutine_threadsafe(check_authority(), manager_loop)
+                    await asyncio.wrap_future(permission)
                     # Recheck after executor queueing, immediately before HTTP.
                     now = datetime.now(timezone.utc)
-                    if now >= claim.hard_deadline_at or now >= claim.lease_until:
+                    if now >= claim.hard_deadline_at:
                         return DispatchDeadlineElapsed()
+                    if now >= claim.lease_until:
+                        # A lease timeout is not the persisted Job deadline.
+                        # Let the existing fenced retry/lease recovery decide;
+                        # never exhaust a live Job or send using expired authority.
+                        return DispatchObservation(DispatchObservationKind.RETRYABLE)
                     return await dispatch(claim)
                 with asyncio.Runner() as runner:
                     runner.get_loop().getaddrinfo = _owned_getaddrinfo
