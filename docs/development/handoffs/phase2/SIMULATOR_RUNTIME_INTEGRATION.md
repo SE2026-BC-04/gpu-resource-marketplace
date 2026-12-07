@@ -3,6 +3,20 @@
 **Scope:** PR #185 disposable runtime integration. This handoff does not enable production
 runtime configuration or claim B9 until exact-head Linux Compose E2E evidence is available.
 
+**Integrated candidate:** HEAD `27bf574afdf0caff1d3004e33851b50cbe895492`, tree
+`399d7190fd294fb6348806ff38bfc2ce197d922d`. It is stacked on Agent C #111 branch
+`feat/p2a-12b-manager-composition-root` at `b74dfa2c03d11efd46d6b4907ead4b20e0c602ea`
+(tree `2750ef442a79116991f42534dc8e5f6b0589dadd`), which contains latest fetched main
+`988f9a887b24852c5da92b242dec56a6c3e7ec03`. PR #185 remains Draft/HOLD.
+
+**Local evidence on Python 3.12.15 / repository locked environment:** 156 Backend callback and
+ingress tests passed; 9 new Simulator runtime-profile tests passed. The broader existing runtime
+composition group had 94 passed and one pre-existing loopback callback timing failure: its
+`wait_for_attempt` barrier can return before the asynchronous HTTP handler receives the callback.
+That individual test passed when rerun alone. The accepted checkpoint's 588-test Linux evidence
+was not rerun. This Windows-only race remains visible for the fresh Linux CI result to resolve.
+Local Docker Compose is unavailable, so the real PostgreSQL business E2E remains NOT_RUN locally.
+
 ## Current checkpoint and ownership
 
 - The previously accepted Simulator checkpoint is `6486d4072e0a74534047f46b35c6427b05fef674`;
