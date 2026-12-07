@@ -19,6 +19,7 @@ keys.read_active_worker_keys(worker_id, report=sink)  # ActiveWorkerKeySnapshotV
 - At most two active rows are returned, which is enough to tell a rotation window apart.
 - A value that is not a `UUID` raises `TypeError` before a Session is opened and publishes no report.
 - A failed read raises the unit of work's `DependencyUnavailable` or `TransactionOwnershipLost` with `uow_cleanup`; `report` receives the single cleanup report from the unit of work.
+- On a managed read the error's `uow_cleanup` is never better than that report (`DEC-P2C-FENCE-G1-CLOSEOUT-08`, D01). A pool check-in that fails is therefore `UNRESOLVED` on both, and the gate raises `SignerKeyReadOwnershipFault` (KL-29). The same holds for a failed or refused acquisition, which the report cannot attest. Native cases are in `test_active_worker_keys_postgres.py`; `ManagerResourceAdmission.submit_db` is not part of them.
 - It uses the Manager privileges that already exist; no grant, role or migration is added.
 
 ## Evidence

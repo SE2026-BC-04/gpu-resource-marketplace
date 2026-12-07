@@ -18,11 +18,13 @@ from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEviden
 from gpu_marketplace.repositories.unit_of_work import (
     Abandon,
     Abandoned,
+    Cleanup,
     Committed,
     CommitRolledBack,
     CommitUnknown,
     DependencyUnavailable,
     Transaction,
+    attested_connection,
 )
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine, make_url
@@ -173,9 +175,10 @@ def test_a_backend_lost_before_commit_is_invalidated_even_though_cleanup_raised_
         _terminate(probe_database, tx.execute(_PID).scalar_one())
         tx.execute(_ONE)
 
-    with pytest.raises(DependencyUnavailable):
+    with pytest.raises(DependencyUnavailable) as caught:
         _unit(manager).write(lose_the_backend, report=reports.append)
 
+    assert caught.value.uow_cleanup is Cleanup.INVALIDATED
     assert reports == [INVALIDATED]
     assert seen[-1].closed
     assert _pool(manager).checkedout() == 0
@@ -296,17 +299,18 @@ def test_a_discard_whose_pool_checkin_failed_is_unresolved_although_the_driver_i
 
     event.listen(engine, "checkin", _fail)
     try:
-        with pytest.raises((DependencyUnavailable, RuntimeError)):
+        with pytest.raises((DependencyUnavailable, RuntimeError)) as caught:
             _unit(manager).write(break_rollback, report=reports.append)
     finally:
         event.remove(engine, "checkin", _fail)
 
+    assert caught.value.uow_cleanup is Cleanup.UNRESOLVED  # type: ignore[union-attr]
     assert CleanupEvidence.CHECKOUT_ENDED not in _unresolved(reports)
     assert seen[-1].closed
     assert _pool(manager).checkedout() == 1
 
 
-@pytest.mark.parametrize("path", ["abandon", "read"])
+@pytest.mark.parametrize("path", ["abandon", "read", "statement-failure", "attested"])
 def test_a_pool_checkin_fault_on_a_path_without_commit_is_unresolved(
     manager: sessionmaker[Session], path: str
 ) -> None:
@@ -315,14 +319,24 @@ def test_a_pool_checkin_fault_on_a_path_without_commit_is_unresolved(
     unit = _unit(manager)
     event.listen(engine, "checkin", _fail)
     try:
-        with pytest.raises((DependencyUnavailable, RuntimeError)):
+        with pytest.raises((DependencyUnavailable, RuntimeError)) as caught:
             if path == "read":
                 unit.read(lambda tx: tx.execute(_ONE).scalar_one(), report=reports.append)
-            else:
+            elif path == "abandon":
                 unit.write(lambda _tx: Abandon("noop"), report=reports.append)
+            elif path == "statement-failure":
+                unit.write(lambda tx: tx.execute(text("SELECT 1 / 0")), report=reports.append)
+            else:
+                attested_connection(
+                    lambda: None,
+                    engine.connect,
+                    lambda connection, _none: connection.execute(_ONE).scalar_one(),
+                    report=reports.append,
+                )
     finally:
         event.remove(engine, "checkin", _fail)
 
+    assert caught.value.uow_cleanup is Cleanup.UNRESOLVED  # type: ignore[union-attr]
     assert CleanupEvidence.CHECKOUT_ENDED not in _unresolved(reports)
     assert _pool(manager).checkedout() == 1
 
@@ -338,7 +352,7 @@ def test_a_checkin_fault_after_a_durable_commit_stays_durable_and_unresolved(
     finally:
         event.remove(engine, "checkin", _fail)
 
-    assert isinstance(result, CommitUnknown)
+    assert isinstance(result, CommitUnknown) and result.cleanup is Cleanup.UNRESOLVED
     assert CleanupEvidence.CHECKOUT_ENDED not in _unresolved(reports)
     assert _rows(probe_database) == [44]
 
