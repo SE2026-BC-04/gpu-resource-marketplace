@@ -2,6 +2,9 @@
 
 One shared TV2 read-only unit of work contains both keyset segments. A hint
 never authorizes allocation; the later allocation UoW rechecks locked state.
+Listings of a held Worker are left out, so they cannot fill every page and
+starve the others (TV1 R184-05). The keyset order and the cursor are those of
+the remaining Listings.
 """
 
 from uuid import UUID
@@ -17,18 +20,14 @@ from gpu_marketplace.repositories.unit_of_work import (
     Transaction,
 )
 
-_FIRST = text(
-    "SELECT id AS listing_id, worker_id FROM gpu_listings "
-    "ORDER BY id ASC LIMIT :limit"
+_UNHELD = (
+    "SELECT id AS listing_id, worker_id FROM gpu_listings AS listing WHERE EXISTS ("
+    "SELECT 1 FROM public.workers AS worker "
+    "WHERE worker.id = listing.worker_id AND NOT worker.security_hold) "
 )
-_AFTER = text(
-    "SELECT id AS listing_id, worker_id FROM gpu_listings "
-    "WHERE id > :cursor ORDER BY id ASC LIMIT :limit"
-)
-_WRAP = text(
-    "SELECT id AS listing_id, worker_id FROM gpu_listings "
-    "WHERE id <= :cursor ORDER BY id ASC LIMIT :limit"
-)
+_FIRST = text(_UNHELD + "ORDER BY id ASC LIMIT :limit")
+_AFTER = text(_UNHELD + "AND id > :cursor ORDER BY id ASC LIMIT :limit")
+_WRAP = text(_UNHELD + "AND id <= :cursor ORDER BY id ASC LIMIT :limit")
 
 
 class PostgresListingDiscovery:

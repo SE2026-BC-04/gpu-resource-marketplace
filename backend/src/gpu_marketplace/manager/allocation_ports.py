@@ -6,7 +6,9 @@ from typing import Literal
 from uuid import UUID
 
 
-BlockedReason = Literal["LISTING_NOT_ACTIVE", "HEAD_DOES_NOT_FIT", "SIGNER_NOT_READY"]
+BlockedReason = Literal[
+    "LISTING_NOT_ACTIVE", "HEAD_DOES_NOT_FIT", "SIGNER_NOT_READY", "WORKER_SECURITY_HOLD"
+]
 NoopReason = Literal["NO_QUEUED_HEAD", "LISTING_NOT_FOUND", "LOCK_BUSY"]
 
 
