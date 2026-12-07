@@ -417,6 +417,67 @@ def test_signer_proof_is_not_mounted_in_production_app_without_provider() -> Non
     assert response.status_code == 404
 
 
+def test_application_mounts_injected_proof_provider(signer_executor: BoundedAdmissionExecutor) -> None:
+    from gpu_marketplace_simulator.config import Settings
+
+    provider = _TestOnlyProvider()
+    settings = Settings(manager_dispatch_token=SecretStr(MANAGER_TOKEN), dispatch_max_body_bytes=4096,
+                        shutdown_drain_timeout_seconds=1)
+    app = create_app(settings, signer_proof_provider=provider, signer_proof_executor=signer_executor)
+    response = LocalASGIClient(app).post(
+        "/internal/v1/signer-proof", content=VALID_BODY,
+        headers={"Authorization": f"Bearer {MANAGER_TOKEN}", "Content-Type": "application/json"},
+    )
+    assert response.status_code == 200
+    assert response.json()["key_id"] == _VECTOR["key_id"]
+    assert provider.requested_worker_ids == [UUID(_VECTOR["worker_id"])]
+    assert provider.active_leases == 0
+
+
+def test_application_refuses_partial_proof_composition(signer_executor: BoundedAdmissionExecutor) -> None:
+    with pytest.raises(ValueError, match="both provider and owned executor"):
+        create_app(signer_proof_provider=_TestOnlyProvider())
+    with pytest.raises(ValueError, match="both provider and owned executor"):
+        create_app(signer_proof_executor=signer_executor)
+
+
+def test_application_shutdown_drains_running_proof() -> None:
+    from gpu_marketplace_simulator.config import Settings
+
+    async def exercise() -> None:
+        executor = BoundedAdmissionExecutor(workers=1, max_outstanding=1)
+        entered, release = Event(), Event()
+        app = create_app(Settings(shutdown_drain_timeout_seconds=2),
+                         signer_proof_provider=_TestOnlyProvider(), signer_proof_executor=executor)
+        async with app.router.lifespan_context(app):
+            work = asyncio.create_task(executor.run(lambda: (entered.set(), release.wait(2))))
+            assert await asyncio.to_thread(entered.wait, 1)
+            asyncio.get_running_loop().call_later(0.05, release.set)
+        assert work.done()
+
+    asyncio.run(exercise())
+
+
+def test_application_reports_proof_shutdown_timeout() -> None:
+    from gpu_marketplace_simulator.config import Settings
+
+    async def exercise() -> None:
+        executor = BoundedAdmissionExecutor(workers=1, max_outstanding=1)
+        entered, release = Event(), Event()
+        app = create_app(Settings(shutdown_drain_timeout_seconds=0),
+                         signer_proof_provider=_TestOnlyProvider(), signer_proof_executor=executor)
+        try:
+            with pytest.raises(RuntimeError, match="did not drain"):
+                async with app.router.lifespan_context(app):
+                    work = asyncio.create_task(executor.run(lambda: (entered.set(), release.wait(2))))
+                    assert await asyncio.to_thread(entered.wait, 1)
+        finally:
+            release.set()
+            await work
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("limit", [0, -1, True, 1.5])
 def test_router_rejects_invalid_injected_body_limit(limit: object) -> None:
     with pytest.raises(ValueError, match="max_request_body_bytes"):

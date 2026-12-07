@@ -324,6 +324,7 @@ def runtime_context(
     bind_execution_future=None,
     on_worker_waiting_gate=None,
     on_bind_failure=None,
+    active_signer_provider=None,
 ) -> Iterator[tuple[TestOnlyRuntimeComposition, LocalASGIClient, list[httpx.Request], FixedSigner]]:
     private_key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
     signer = signer or FixedSigner(private_key)
@@ -366,6 +367,7 @@ def runtime_context(
         worker_count=worker_count,
         max_in_flight=max_in_flight,
         shutdown_timeout_seconds=shutdown_timeout_seconds,
+        active_signer_provider=active_signer_provider,
     )
     client_type = ThreadedASGIClient if threaded_client else LocalASGIClient
     with client_type(composition.create_app(), composition) as client:
@@ -378,6 +380,81 @@ def post(client: LocalASGIClient, body: dict[str, object] | None = None, *, toke
         headers={"Authorization": f"Bearer {token}"},
         json=valid_dispatch() if body is None else body,
     )
+
+
+def test_active_worker_bundle_signs_the_producer_receipt() -> None:
+    from gpu_marketplace_simulator.committed_signer import CommittedKeyBundle, CommittedKeyBundleProvider
+
+    dispatch = valid_dispatch()
+    worker = UUID(str(dispatch["worker_id"]))
+    key_id = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    private = Ed25519PrivateKey.from_private_bytes(bytes(reversed(range(32))))
+    public = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    provider = CommittedKeyBundleProvider(
+        [CommittedKeyBundle(worker, key_id, public, bytes(reversed(range(32))))],
+        admit_public_key=lambda _: None,
+    )
+    with runtime_context(active_signer_provider=provider) as (_, client, requests, _):
+        assert post(client, dispatch).status_code == 202
+        assert client.wait_for_attempt(ATTEMPT_ID)
+        assert json.loads(requests[0].content)["payload"]["key_id"] == str(key_id)
+
+
+def test_runtime_composition_refuses_missing_settings_before_allocating_workers() -> None:
+    from gpu_marketplace_simulator.config import Settings
+    from gpu_marketplace_simulator.runtime_composition import RuntimeComposition
+
+    with pytest.raises(ValueError, match="explicit settings"):
+        RuntimeComposition(settings=Settings(), provider=object(), callback_policy=retry_policy(),
+                           worker_count=1, max_in_flight=1, proof_workers=1, proof_max_outstanding=1)
+
+
+def test_runtime_composition_sends_signed_callback_over_http() -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from pydantic import SecretStr
+    from gpu_marketplace_simulator.committed_signer import CommittedKeyBundle, CommittedKeyBundleProvider
+    from gpu_marketplace_simulator.config import Settings
+    from gpu_marketplace_simulator.runtime_composition import RuntimeComposition
+
+    captured = []
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            captured.append((self.path, self.headers.get("Authorization"), json.loads(raw)))
+            response = json.dumps({"receipt_status": "STORED", "result_id": captured[-1][2]["payload"]["result_id"]}).encode()
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    private = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+    public = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    provider = CommittedKeyBundleProvider(
+        [CommittedKeyBundle(UUID(WORKER_ID), KEY_ID, public, bytes(range(32)))], admit_public_key=lambda _: None)
+    settings = Settings(manager_dispatch_token=SecretStr(DISPATCH_TOKEN), callback_token=SecretStr(CALLBACK_TOKEN),
+        callback_url=f"http://127.0.0.1:{server.server_port}/internal/v1/results/callback",
+        dispatch_max_body_bytes=16384, attempt_cache_max_entries=16, attempt_cache_ttl_seconds=30,
+        producer_concurrency_limit=2, admission_executor_workers=1, admission_max_outstanding=2,
+        shutdown_drain_timeout_seconds=2)
+    try:
+        runtime = RuntimeComposition(settings=settings, provider=provider, callback_policy=retry_policy(),
+            worker_count=1, max_in_flight=2, proof_workers=1, proof_max_outstanding=1)
+        with LocalASGIClient(runtime.create_app(), runtime) as client:
+            assert post(client).status_code == 202
+            assert client.wait_for_attempt(ATTEMPT_ID)
+        assert captured[0][0] == "/internal/v1/results/callback"
+        assert captured[0][1] == f"Bearer {CALLBACK_TOKEN}"
+        assert captured[0][2]["payload"]["key_id"] == str(KEY_ID)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 def test_01_authenticated_dispatch_creates_and_callbacks_frozen_receipt_before_ack() -> None:
@@ -539,8 +616,15 @@ RESULT_ID = "77777777-7777-4777-8777-777777777777"
 def test_07_injected_signer_failure_is_tombstoned_after_actual_future_terminates() -> None:
     signer = FixedSigner(Ed25519PrivateKey.from_private_bytes(bytes(range(32))))
     signer.fail = True
-    with runtime_context(signer=signer) as (runtime, client, requests, _):
-        assert post(client).status_code == 202
+    release = Event()
+    def hold(_dispatch) -> None:
+        assert release.wait(2)
+
+    with runtime_context(signer=signer, before_produce=hold) as (runtime, client, requests, _):
+        try:
+            assert post(client).status_code == 202
+        finally:
+            release.set()
         assert client.wait_for_attempt(ATTEMPT_ID)
         assert client.app.state.attempt_cache.snapshot(UUID(ATTEMPT_ID)).state is AttemptState.FAILED_NO_RECEIPT
         assert requests == []
@@ -1245,18 +1329,14 @@ def test_33_registration_waits_for_authoritative_callback_task_under_guard_conte
     class ObservedLock(asyncio.Lock):
         async def acquire(self) -> bool:
             task = asyncio.current_task()
-            if task is not None and task.get_coro().__qualname__.endswith(
-                "TestOnlyRuntimeComposition._deliver_callback_owned"
-            ):
+            if task is not None and task.get_coro().cr_code is TestOnlyRuntimeComposition._deliver_callback_owned.__code__:
                 observer_started.set()
             return await super().acquire()
 
     class ObservedRegistry(dict):
         def get(self, key, default=None):
             task = asyncio.current_task()
-            if task is not None and task.get_coro().__qualname__.endswith(
-                "TestOnlyRuntimeComposition._deliver_callback_owned"
-            ):
+            if task is not None and task.get_coro().cr_code is TestOnlyRuntimeComposition._deliver_callback_owned.__code__:
                 observer_started.set()
             return super().get(key, default)
 

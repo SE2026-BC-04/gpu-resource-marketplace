@@ -6,6 +6,7 @@ from typing import Protocol
 from fastapi import FastAPI
 
 from gpu_marketplace_simulator.admission_executor import BoundedAdmissionExecutor
+from gpu_marketplace_simulator.active_signer import ActiveSignerProvider
 from gpu_marketplace_simulator.attempt_cache import AttemptCache
 from gpu_marketplace_simulator.attempt_cache_adapter import (
     AttemptCacheAdmissionAdapter,
@@ -14,6 +15,7 @@ from gpu_marketplace_simulator.attempt_cache_adapter import (
 from gpu_marketplace_simulator.config import Settings
 from gpu_marketplace_simulator.dispatch import AttemptAdmissionPort, RetainedReplayPort, create_dispatch_router
 from gpu_marketplace_simulator.logging import configure_logging
+from gpu_marketplace_simulator.signer_proof_http import create_signer_proof_router
 
 
 class RuntimeLifecycle(Protocol):
@@ -29,8 +31,14 @@ def create_app(settings: Settings | None = None, *,
                producer_registrar: ProducerRegistrationPort | None = None,
                runtime_lifecycle: RuntimeLifecycle | None = None,
                retained_replay: RetainedReplayPort | None = None,
-               attempt_cache_clock: Callable[[], float] | None = None) -> FastAPI:
+               attempt_cache_clock: Callable[[], float] | None = None,
+               signer_proof_provider: ActiveSignerProvider | None = None,
+               signer_proof_executor: BoundedAdmissionExecutor | None = None) -> FastAPI:
     resolved_settings = settings or Settings()
+    if (signer_proof_provider is None) != (signer_proof_executor is None):
+        raise ValueError("signer proof requires both provider and owned executor")
+    if signer_proof_provider is not None and resolved_settings.shutdown_drain_timeout_seconds is None:
+        raise ValueError("signer proof requires an explicit shutdown timeout")
     configure_logging(resolved_settings.log_level)
     logger = logging.getLogger(__name__)
 
@@ -79,6 +87,7 @@ def create_app(settings: Settings | None = None, *,
                 await runtime_lifecycle.startup()
             yield
         finally:
+            proof_drain_failed = False
             if admission_executor is not None:
                 timeout = resolved_settings.shutdown_drain_timeout_seconds or 0
 
@@ -94,8 +103,16 @@ def create_app(settings: Settings | None = None, *,
                 )
                 if adapter is not None and drained is not True:
                     logger.warning("simulator_producer_drain_timed_out")
+            if signer_proof_executor is not None:
+                timeout = resolved_settings.shutdown_drain_timeout_seconds or 0
+                drained = await signer_proof_executor.shutdown(lambda: True, timeout_seconds=timeout)
+                if drained is not True:
+                    logger.warning("simulator_signer_proof_drain_timed_out")
+                    proof_drain_failed = True
             if runtime_lifecycle is not None:
                 await runtime_lifecycle.shutdown()
+            if proof_drain_failed:
+                raise RuntimeError("signer proof executor did not drain")
             logger.info("simulator_stopped")
 
     app = FastAPI(
@@ -113,6 +130,13 @@ def create_app(settings: Settings | None = None, *,
         admission_executor=admission_executor,
         retained_replay=retained_replay,
     ))
+    if signer_proof_provider is not None:
+        app.include_router(create_signer_proof_router(
+            manager_token=resolved_settings.manager_dispatch_token,
+            max_request_body_bytes=resolved_settings.dispatch_max_body_bytes,
+            provider=signer_proof_provider,
+            signer_proof_executor=signer_proof_executor,
+        ))
     app.state.attempt_cache = attempt_cache
     app.state.admission_port = admission_port
     app.state.admission_executor = admission_executor
