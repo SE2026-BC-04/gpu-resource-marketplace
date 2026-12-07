@@ -2,7 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { PROFILE, ACTIONS, cohortIdentity, deterministicUnit, selectAction, selectFixtureItem, scenarioOptions, validateAccountsManifest } from "../profile.mjs";
-import { buildFixturePlan, compareBaselinePreserved } from "../fixture-plan.mjs";
+import {
+  buildFixturePlan,
+  compareBaselinePreserved,
+  fixtureGpuCountForOrdinal,
+  fixtureDurationForOrdinal,
+  gpuCountForBucket,
+  durationForBucket,
+} from "../fixture-plan.mjs";
 import { buildAccountsManifest } from "../accounts.mjs";
 import { evaluateOracleReport, REQUIRED_CHECKS, compareSnapshotCounts } from "../correctness-oracle.mjs";
 import { REQUIRED_TELEMETRY, validateTelemetryContract, validateTelemetrySamples } from "../telemetry.mjs";
@@ -146,6 +153,34 @@ test("fixture plan matches exact dataset row counts and preserves SCA-1X prefix 
   assert.equal(editListings.length, 147);
   assert.ok(editListings.every((id) => !submitListings.has(id)));
   assert.equal(one.terminal_jobs.every((job) => job.terminal_age_days >= 1 && job.terminal_age_days <= 7), true);
+});
+
+test("queued fixture job dimensions use the ADR-007 accepted 80/15/5 and 50/30/20 weights", () => {
+  const gpuBuckets = Array.from({ length: 100 }, (_, bucket) => gpuCountForBucket(bucket));
+  const durationBuckets = Array.from({ length: 100 }, (_, bucket) => durationForBucket(bucket));
+  assert.deepEqual(
+    Object.fromEntries([1, 2, 4].map((count) => [count, gpuBuckets.filter((value) => value === count).length])),
+    { 1: 80, 2: 15, 4: 5 },
+  );
+  assert.deepEqual(
+    Object.fromEntries([2, 5, 10].map((seconds) => [seconds, durationBuckets.filter((value) => value === seconds).length])),
+    { 2: 50, 5: 30, 10: 20 },
+  );
+
+  const plan = buildFixturePlan("SCA-1X", {
+    sourceRevision: "a".repeat(40),
+    fixtureEpochUtc: "2026-12-03T00:00:00.000Z",
+  });
+  assert.deepEqual(plan.queued_jobs.map((job, index) => job.gpu_count), plan.queued_jobs.map((_, index) => fixtureGpuCountForOrdinal(index)));
+  assert.deepEqual(plan.queued_jobs.map((job, index) => job.duration_seconds), plan.queued_jobs.map((_, index) => fixtureDurationForOrdinal(index)));
+  assert.deepEqual(
+    Object.fromEntries([1, 2, 4].map((count) => [count, plan.queued_jobs.filter((job) => job.gpu_count === count).length])),
+    { 1: 484, 2: 87, 4: 29 },
+  );
+  assert.deepEqual(
+    Object.fromEntries([2, 5, 10].map((seconds) => [seconds, plan.queued_jobs.filter((job) => job.duration_seconds === seconds).length])),
+    { 2: 291, 5: 187, 10: 122 },
+  );
 });
 
 test("account manifest rejects wrong identity counts, duplicates, missing tokens and wrong dataset", () => {
