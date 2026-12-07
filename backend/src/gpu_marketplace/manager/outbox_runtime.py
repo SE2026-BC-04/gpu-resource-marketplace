@@ -84,6 +84,7 @@ def create_outbox_group_runner(
     claim_one_committed: ClaimOneCommitted[ClaimT] | None,
     dispatch: Dispatch[ClaimT, TransportOutcomeT] | None,
     settle: Settle[ClaimT, TransportOutcomeT] | None,
+    repair_cycle: Callable | None = None,
     wait_for_interval: WaitForInterval | None = None,
     monotonic_clock: Callable[[], float] | None = None,
 ) -> GroupRunner:
@@ -116,8 +117,13 @@ def create_outbox_group_runner(
         if monotonic_clock is not None:
             poller_options["monotonic_clock"] = monotonic_clock
 
+        async def cycle():
+            await coordinator.run_once()
+            if repair_cycle is not None and context.claims_allowed and not context.stop_event.is_set():
+                await repair_cycle(context)
+
         poller = OutboxPoller(
-            cycle=coordinator.run_once,
+            cycle=cycle,
             stop_event=context.stop_event,
             claim_allowed=lambda: context.claims_allowed,
             on_cycle_completed=context.heartbeat,

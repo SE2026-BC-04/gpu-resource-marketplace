@@ -1242,3 +1242,134 @@ def test_d19_discovery_rejects_overfull_provider_batch(monkeypatch):
         finally:
             await _close_admission(admission)
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cleanup", ["clean", "missing"])
+def test_managed_d19_finish_reconciliation_uses_operation_bound_report(monkeypatch, cleanup):
+    from gpu_marketplace.repositories.outbox_repair import RepairFinishExpectation, RepairFinishReconciled, RepairFinishObservation
+    async def scenario():
+        admission = _managed_admission()
+        completions = []
+        adapter = OutboxExecutorAdapter(resource_admission=admission, on_outcome=completions.append)
+        provider = PostgresOutboxRepair(SimpleNamespace(), owner="manager-test", lease=timedelta(seconds=30), repair_budget=3)
+        expected = RepairFinishExpectation(uuid4(), uuid4(), "manager-test", 2, 2, datetime.now(timezone.utc))
+        result = RepairFinishReconciled(expected, RepairFinishObservation.OBSERVED_FINISHED)
+        def reconcile(value, *, report):
+            assert value is expected
+            if cleanup == "clean":
+                _clean_uow_report(report)
+            return result
+        monkeypatch.setattr(provider, "reconcile_repair_finish", reconcile)
+        try:
+            operations = adapter.wrap_repair(provider)
+            if cleanup == "missing":
+                with pytest.raises(ManagerResourceOutcomeDeliveryError):
+                    await operations.reconcile_repair_finish(expected)
+                assert not admission.snapshot().db_ownership_complete
+                assert admission.snapshot().db_admissions_closed
+            else:
+                assert await operations.reconcile_repair_finish(expected) is result
+                assert len(completions) == 1
+                assert completions[0].operation.owner_identity == ("d19-reconcile-finish", str(expected.event_id))
+                assert completions[0].operation.lane is ManagerResourceLane.OUTBOX
+                assert admission.snapshot().db_ownership_complete
+            before = admission.snapshot().accepted_operations
+            with pytest.raises(TypeError):
+                await operations.reconcile_repair_finish(object())
+            assert admission.snapshot().accepted_operations == before
+        finally:
+            await _close_admission(admission)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["cancel", "delivery_failure", "closed_db"])
+def test_outbox_http_uses_bounded_non_db_owner(monkeypatch, mode):
+    from gpu_marketplace.manager.outbox_http import SimulatorDispatchHttpAdapter, DispatchObservation, DispatchObservationKind
+    from gpu_marketplace.manager.config import ManagerPhase2Config
+    async def scenario():
+        admission = _managed_admission()
+        entered, release = threading.Event(), threading.Event()
+        seen = []
+        def observer(completion):
+            seen.append(completion)
+            if mode == "delivery_failure":
+                raise RuntimeError("consumer failed")
+        async def slow_dispatch(self, claim):
+            entered.set()
+            release.wait(2)
+            return DispatchObservation(DispatchObservationKind.ACCEPTED, 202)
+        monkeypatch.setattr(SimulatorDispatchHttpAdapter, '__call__', slow_dispatch)
+        transport = SimulatorDispatchHttpAdapter(base_url="http://localhost:8081", config=ManagerPhase2Config(dispatch_token="A"*43, database_url="postgresql+psycopg://gpm_manager_app:p@localhost/test"), max_request_bytes=100, max_response_bytes=100)
+        adapter = OutboxExecutorAdapter(resource_admission=admission, on_outcome=observer)
+        now = datetime.now(timezone.utc)
+        claim = RepairClaimed(uuid4(), uuid4(), "owner", 1, 1, now+timedelta(seconds=30), now, now+timedelta(seconds=120), '{}')
+        try:
+            dispatch = adapter.wrap_dispatch(transport)
+            if mode == "closed_db":
+                handle = admission.submit_db(ManagerResourceLane.OUTBOX, ManagerResourceVector(1,1,1), lambda report: None, on_outcome=lambda _: None)
+                await handle.wait()
+                await asyncio.sleep(0)
+                with pytest.raises(ManagerResourceAdmissionClosedError):
+                    await dispatch(claim)
+                assert not entered.is_set()
+            else:
+                task = asyncio.create_task(dispatch(claim))
+                for _ in range(100):
+                    if entered.is_set(): break
+                    await asyncio.sleep(.002)
+                assert entered.is_set()
+                assert admission.snapshot().used.database_connections == 0
+                assert admission.snapshot().used.executor_slots == 1
+                if mode == "cancel":
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError): await task
+                    assert not admission.snapshot().worker_idle
+                    release.set()
+                    await admission.wait_for_workers_idle()
+                else:
+                    release.set()
+                    with pytest.raises(RuntimeError, match="consumer failed"):
+                        await task
+                    assert not admission.snapshot().outcome_delivery_complete
+                assert len(seen) == 1
+                assert seen[0].operation.resources.database_connections == 0
+        finally:
+            release.set()
+            await _close_admission(admission)
+    asyncio.run(scenario())
+
+
+def test_outbox_owned_http_dns_timeout_reaps_resolver_before_resource_release(monkeypatch):
+    from dataclasses import replace
+    import time
+    from gpu_marketplace.manager import signer_http, outbox_http
+    from test_manager_outbox_http import _claim, _config
+    processes = []
+    original_spawn = asyncio.create_subprocess_exec
+    async def spawn(*args, **kwargs):
+        process = await original_spawn(*args, **kwargs)
+        processes.append(process)
+        return process
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
+    monkeypatch.setattr(signer_http, '_DNS_LOOKUP', 'import time;time.sleep(2)')
+    monkeypatch.setattr(outbox_http, '_TOTAL_TIMEOUT_SECONDS', .05)
+    monkeypatch.setattr(outbox_http, '_CONNECT_TIMEOUT_SECONDS', .05)
+    async def scenario():
+        admission = _managed_admission()
+        completions = []
+        adapter = OutboxExecutorAdapter(resource_admission=admission, on_outcome=completions.append)
+        http = outbox_http.SimulatorDispatchHttpAdapter(base_url='http://slow-resolver.invalid:8080', config=_config(), max_request_bytes=4096, max_response_bytes=256)
+        now = datetime.now(timezone.utc)
+        claim = replace(_claim(), lease_until=now+timedelta(seconds=30), hard_deadline_at=now+timedelta(seconds=120))
+        try:
+            started = time.monotonic()
+            outcome = await adapter.wrap_dispatch(http)(claim)
+            elapsed = time.monotonic() - started
+            assert outcome.kind is outbox_http.DispatchObservationKind.RETRYABLE
+            assert elapsed < .5
+            assert processes and all(process.returncode is not None for process in processes)
+            assert admission.snapshot().used == ManagerResourceVector(0,0,0)
+            assert len(completions) == 1 and completions[0].operation.resources.database_connections == 0
+        finally:
+            await _close_admission(admission)
+    asyncio.run(scenario())

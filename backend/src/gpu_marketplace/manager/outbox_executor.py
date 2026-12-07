@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Generic, TypeVar
 from uuid import UUID, uuid4
 
@@ -47,8 +47,11 @@ from gpu_marketplace.repositories.outbox_delivery import (
 from gpu_marketplace.repositories.outbox_repair import (
     PostgresOutboxRepair,
     RepairClaimCommitUnknown,
+    RepairClaimed,
     RepairClaimResult,
     RepairFinishResult,
+    RepairFinishExpectation,
+    RepairFinishReconciled,
     RepairReconciled,
 )
 
@@ -129,11 +132,15 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
         assert self._executor is not None
         return self._executor.submit(operation, *args)
 
-    def _submit_managed_db(
+    def _submit_managed_db(self, operation, *, owner_identity):
+        return self._submit_managed(operation, owner_identity=owner_identity, database=True)
+
+    def _submit_managed(
         self,
         operation: Callable[..., Any],
         *,
         owner_identity: tuple[str, str],
+        database: bool,
     ) -> tuple[
         OperationHandle[Any],
         asyncio.Future[tuple[ManagerResourceCompletion, BaseException | None]],
@@ -178,9 +185,11 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
                 raise
             delivered.set_result((completion, None))
 
-        handle = self._resource_admission.submit_db(
+        submit = (self._resource_admission.submit_db if database
+                  else self._resource_admission.submit_non_db)
+        handle = submit(
             ManagerResourceLane.OUTBOX,
-            _OUTBOX_RESOURCES,
+            _OUTBOX_RESOURCES if database else ManagerResourceVector(1, 0, 1),
             operation,
             on_outcome=observe,
             owner_identity=owner_identity,
@@ -213,6 +222,37 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
         if delivery_error is not None:
             raise delivery_error
         return result
+
+    def wrap_dispatch(self, dispatch):
+        """Run the trusted HTTP adapter in this owner's bounded, DB-free worker.
+
+        Its worker-local resolver is killable/reaped on timeout. Cancellation
+        cannot release an accepted HTTP worker, or authorize another DB UoW.
+        """
+        from gpu_marketplace.manager.outbox_http import SimulatorDispatchHttpAdapter
+        from gpu_marketplace.manager.outbox_runtime import DispatchDeadlineElapsed
+        from gpu_marketplace.manager.signer_http import _owned_getaddrinfo
+        if self._resource_admission is None or type(dispatch) is not SimulatorDispatchHttpAdapter:
+            raise TypeError("managed dispatch requires the trusted Simulator HTTP adapter")
+
+        async def send(claim):
+            if type(claim) not in {FencedClaim, RepairClaimed}:
+                raise TypeError("dispatch requires a known committed claim")
+            def operation():
+                async def exchange():
+                    # Recheck after executor queueing, immediately before HTTP.
+                    now = datetime.now(timezone.utc)
+                    if now >= claim.hard_deadline_at or now >= claim.lease_until:
+                        return DispatchDeadlineElapsed()
+                    return await dispatch(claim)
+                with asyncio.Runner() as runner:
+                    runner.get_loop().getaddrinfo = _owned_getaddrinfo
+                    return runner.run(exchange())
+            handle, delivered = self._submit_managed(
+                operation, owner_identity=("outbox_http", str(claim.event_id)), database=False,
+            )
+            return await self._wait_managed_db(handle, delivered)
+        return send
 
     def wrap_repair(self, repair: PostgresOutboxRepair) -> ManagedOutboxRepairOperations:
         """Bind the actual D-19 provider's UoWs to this canonical admission owner.
@@ -395,3 +435,22 @@ class ManagedOutboxRepairOperations:
             owner_identity=("d19-finish", str(event_id)),
         )
         return await self._adapter._wait_managed_db(handle, delivered)
+
+
+    async def reconcile_repair_finish(
+        self, expected: RepairFinishExpectation,
+    ) -> RepairFinishReconciled:
+        """Observe only the retained finish expectation; never resend or retry it."""
+        if type(expected) is not RepairFinishExpectation:
+            raise TypeError("expected must be an exact RepairFinishExpectation")
+
+        def operation(report):
+            return self._repair.reconcile_repair_finish(expected, report=report)
+
+        handle, delivered = self._adapter._submit_managed_db(
+            operation, owner_identity=("d19-reconcile-finish", str(expected.event_id))
+        )
+        result = await self._adapter._wait_managed_db(handle, delivered)
+        if type(result) is not RepairFinishReconciled or result.expected != expected:
+            raise TypeError("D-19 finish reconciliation returned an invalid identity")
+        return result

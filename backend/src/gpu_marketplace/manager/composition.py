@@ -439,6 +439,7 @@ class AdmissionManagerComposition:
             for drain in (
                 self.resources.finalization_outcome_owner.drain,
                 self.resources.scheduler.drain,
+                self.resources.drain_outbox_repairs,
                 outcome_owner_drain,
             ):
                 try:
@@ -515,6 +516,7 @@ class ManagerOwnedResources:
     ):
         self._admission = admission
         self._on_outcome = on_outcome
+        self.outbox_repair_owner = None
         self.finalization_outcome_owner = ManagerFinalizationOutcomeOwner(
             max_pending=admission.snapshot().capacity.outstanding_operations
         )
@@ -540,6 +542,10 @@ class ManagerOwnedResources:
             candidate_observation_seconds=candidate_seconds,
             deadline_observation_seconds=deadline_seconds,
         )
+
+    async def drain_outbox_repairs(self):
+        if self.outbox_repair_owner is not None:
+            await self.outbox_repair_owner.drain()
 
     def create_postgres_signer_readiness_provider(
         self,
@@ -581,6 +587,7 @@ class ManagerOwnedResources:
         dispatch: Dispatch[FencedClaim, TransportOutcomeT],
         decide: Callable[[FencedClaim, TransportOutcomeT], SettlementDecision],
         consume: Callable[[SettlementResult], None],
+        repair_cycle: Callable | None = None,
         wait_for_interval: WaitForInterval | None = None,
         monotonic_clock: Callable[[], float] | None = None,
     ) -> GroupRunner:
@@ -612,6 +619,7 @@ class ManagerOwnedResources:
             claim_one_committed=claim_one,
             dispatch=guarded_dispatch,
             settle=settle,
+            repair_cycle=repair_cycle,
             wait_for_interval=wait_for_interval,
             monotonic_clock=monotonic_clock,
         )
@@ -628,6 +636,7 @@ class ManagerOwnedResources:
         max_request_bytes: int,
         max_response_bytes: int,
         consume: Callable[[SettlementResult], None],
+        repair_inputs: Mapping | None = None,
         wait_for_interval: WaitForInterval | None = None,
         monotonic_clock: Callable[[], float] | None = None,
     ) -> GroupRunner:
@@ -653,11 +662,31 @@ class ManagerOwnedResources:
             max_request_bytes=max_request_bytes,
             max_response_bytes=max_response_bytes,
         )
+        managed_dispatch = self.outbox.wrap_dispatch(dispatch)
+        repair_cycle = None
+        if repair_inputs is not None:
+            from gpu_marketplace.repositories.outbox_repair import PostgresOutboxRepair
+            from gpu_marketplace.manager.outbox_repair_runtime import ManagerOutboxRepairOwner
+            if self.outbox_repair_owner is not None:
+                raise RuntimeError("D-19 outcome owner is already constructed")
+            values = dict(repair_inputs)
+            if set(values) != {"lease", "repair_budget", "max_jobs", "max_repairs_per_cycle", "max_pending", "repair_backoff"}:
+                raise ValueError("D-19 requires explicit repair inputs")
+            provider = PostgresOutboxRepair(
+                unit_of_work, owner=owner, lease=values.pop("lease"),
+                repair_budget=values.pop("repair_budget"),
+            )
+            self.outbox_repair_owner = ManagerOutboxRepairOwner(
+                operations=self.outbox.wrap_repair(provider), dispatch=managed_dispatch,
+                **values,
+            )
+            repair_cycle = self.outbox_repair_owner.run_once
         return self.create_outbox_runner(
             delivery=delivery,
-            dispatch=dispatch,
+            dispatch=managed_dispatch,
             decide=decide_dispatch_observation,
             consume=consume,
+            repair_cycle=repair_cycle,
             wait_for_interval=wait_for_interval,
             monotonic_clock=monotonic_clock,
         )
