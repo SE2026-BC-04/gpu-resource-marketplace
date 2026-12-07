@@ -6,6 +6,7 @@ import pytest
 
 from gpu_marketplace.manager import composition
 from gpu_marketplace.manager.supervisor import ManagerGroup
+from test_rollout_readiness_postgres import logins, owner, rolled_out, script  # noqa: F401
 
 
 def test_builder_requires_all_explicit_dependencies():
@@ -99,11 +100,15 @@ def test_builder_readiness_cleanup_controls_shutdown(case, monkeypatch):
             outcome_owner_drain=drain, on_outcome=lambda _: None,
             candidate_observation_seconds=1, deadline_observation_seconds=1,
         )
-        try:
-            await built.phase2_readiness_probe()
-        except Exception:
-            if case != 'duplicate':
-                raise
+        if case in {'missing', 'unresolved'}:
+            with pytest.raises(ManagerResourceOwnershipError):
+                await built.phase2_readiness_probe()
+        else:
+            try:
+                await built.phase2_readiness_probe()
+            except Exception:
+                if case != 'duplicate':
+                    raise
         assert submitted == [True]
         if case in {'clean', 'invalidated'}:
             await built.resource_lifecycle.cleanup_before_start()
@@ -621,4 +626,95 @@ def test_signer_dns_oversized_output_is_bounded_and_reaped(monkeypatch):
             with pytest.raises(socket.gaierror, match='exceeds limit'):
                 await signer_http._owned_getaddrinfo('signer.invalid', 8080)
         assert len(processes) == 1 and processes[0].returncode is not None
+    asyncio.run(scenario())
+
+
+def test_managed_readiness_does_not_turn_false_into_success():
+    import asyncio
+    from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEvidence, UowCleanupReport
+    from gpu_marketplace.manager.bounded_executor import BoundedExecutor
+    from test_manager_resource_admission import _admission, _budget
+    async def scenario():
+        owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
+        def invalid_probe(report):
+            report(UowCleanupReport(CleanupDisposition.CLEAN, frozenset({CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED})))
+            return False
+        try:
+            with pytest.raises(TypeError, match='return None'):
+                await composition.ManagerReadinessResourceAdapter(owner, invalid_probe)()
+            assert owner.snapshot().db_ownership_complete
+        finally:
+            owner.close_admission()
+            await owner.drain()
+            for executor in owner.executors:
+                await executor.shutdown()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('fail_cleanup', [False, True])
+def test_native_readiness_preserves_authoritative_cleanup_barrier(rolled_out, logins, script, monkeypatch, fail_cleanup):
+    """Real probe/report plus canonical admission: pool idle is not release proof."""
+    import asyncio
+    from sqlalchemy.engine import Connection
+    from gpu_marketplace.manager.bounded_executor import BoundedExecutor
+    from gpu_marketplace.repositories.phase2_readiness import PostgresPhase2ReadinessOperation
+    from gpu_marketplace.manager.service import run_manager, ManagerStartupProbeError
+    from gpu_marketplace.common.config import Settings
+    from test_rollout_readiness_postgres import BUDGETS
+    from test_manager_resource_admission import _admission, _budget
+    engine = logins.engine()
+    with engine.connect():
+        pass  # initialise the dialect before injecting a cleanup fault
+    async def scenario():
+        admission = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
+        async def empty_owner():
+            return None
+        def passive(_resources):
+            async def run(context):
+                await context.stop_event.wait()
+            return run
+        built = composition.AdmissionManagerComposition(admission=admission,
+            runner_factories={group: passive for group in ManagerGroup},
+            phase2_readiness_operation=PostgresPhase2ReadinessOperation(engine, script, BUDGETS),
+            outcome_owner_drain=empty_owner, on_outcome=lambda _: None,
+            candidate_observation_seconds=5, deadline_observation_seconds=5)
+        lifecycle = built.resource_lifecycle
+        stop = asyncio.Event()
+        stop.set()  # isolated preflight/lifecycle slice, no business runner activation
+        def unowned_probe():
+            raise RuntimeError('legacy unowned DB probe was called')
+        async def startup():
+            await run_manager(settings=Settings(_env_file=None), database_probe=unowned_probe, stop_event=stop, composition=built)
+        try:
+            if fail_cleanup:
+                original = Connection.close
+                def failed_close(connection):
+                    original(connection)
+                    raise RuntimeError('native cleanup failure')
+                with monkeypatch.context() as fault:
+                    fault.setattr(Connection, 'close', failed_close)
+                    # Preserve the redacted primary startup failure, even
+                    # when resource cleanup subsequently fails closed.
+                    with pytest.raises(ManagerStartupProbeError) as raised:
+                        await startup()
+                    assert raised.value.probe_name == 'phase2_schema_acl_guard'
+                    assert raised.value.cause_type == 'RolloutNotReady'
+                await admission.wait_for_workers_idle()
+                snapshot = admission.snapshot()
+                assert snapshot.worker_idle
+                assert engine.pool.checkedout() == 0
+                assert not snapshot.db_ownership_complete
+                assert snapshot.used.database_connections == 1
+                assert snapshot.db_admissions_closed
+                assert not lifecycle.engine_disposal_is_safe()
+            else:
+                await startup()
+                assert lifecycle.engine_disposal_is_safe()
+                assert admission.snapshot().used.database_connections == 0
+            assert admission.snapshot().accepted_operations == 1
+        finally:
+            admission.close_admission()
+            await admission.wait_for_workers_idle()
+            for executor in admission.executors:
+                await executor.shutdown()
     asyncio.run(scenario())

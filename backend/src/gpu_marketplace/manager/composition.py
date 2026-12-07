@@ -1739,7 +1739,21 @@ class ManagerReadinessResourceAdapter:
             self._operation,
             on_outcome=lambda _completion: None,
         )
-        await handle.wait()
+        result = await handle.wait()
+        # Worker return alone does not attest cleanup. Admission's callback
+        # accounts the operation-bound report on this loop before startup may
+        # consume a successful readiness result.
+        await asyncio.sleep(0)
+        snapshot = self._admission.snapshot()
+        if snapshot.unresolved_outcome_deliveries:
+            raise ManagerResourceOutcomeDeliveryError(
+                snapshot.unresolved_outcome_deliveries,
+                unresolved_completions=self._admission.unresolved_outcome_completions(),
+            )
+        if snapshot.db_admissions_closed:
+            raise ManagerResourceOwnershipError(snapshot.unresolved_db_ownership)
+        if result is not None:
+            raise TypeError("readiness operation must return None on success")
 
 
 class SchedulerResourceAdapter:

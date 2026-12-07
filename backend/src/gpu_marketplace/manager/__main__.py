@@ -42,7 +42,10 @@ async def run(
                         )
         await run_manager(
             settings=settings,
-            database_probe=lambda: database_is_ready(engine),
+            database_probe=(
+                None if isinstance(composition, AdmissionManagerComposition)
+                else (lambda: database_is_ready(engine))
+            ),
             stop_event=stop_event,
             composition=composition,
         )

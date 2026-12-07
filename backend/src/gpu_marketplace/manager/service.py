@@ -34,14 +34,15 @@ class ManagerStartupProbeError(RuntimeError):
 async def run_manager(
     *,
     settings: Settings | None = None,
-    database_probe: Callable[[], bool],
+    database_probe: Callable[[], bool] | None = None,
     stop_event: asyncio.Event | None = None,
     composition: ManagerRuntimeComposition | AdmissionManagerComposition | None = None,
 ) -> None:
     """Validate injected Phase 2 dependencies, probe, then start owned groups.
 
-    ``database_probe`` is the legacy Phase 1 connectivity check. It does not
-    satisfy the separate Phase 2 schema/ACL/guard probe in ``composition``.
+    ``database_probe`` is used only by the legacy isolated composition.
+    Admitted Phase 2 startup uses its report-aware probe, which checks both
+    connectivity and schema/ACL/guards through the canonical resource owner.
     The service exposes no readiness flag: successful injected test probes are
     only evidence that this composition path and its ordering were exercised.
     """
@@ -56,12 +57,18 @@ async def run_manager(
             stop_event=resolved_stop_event
         )
 
-        database_available = await _run_sync_startup_probe(
-            database_probe,
-            probe_name="database_connectivity",
-        )
-        if database_available is not True:
-            raise ManagerStartupProbeError("database_connectivity", "NotReady")
+        if not isinstance(resolved_composition, AdmissionManagerComposition):
+            if database_probe is None:
+                raise ManagerStartupProbeError("database_connectivity", "MissingProbe")
+            database_available = await _run_sync_startup_probe(
+                database_probe,
+                probe_name="database_connectivity",
+            )
+            if database_available is not True:
+                raise ManagerStartupProbeError("database_connectivity", "NotReady")
+        # The admitted readiness operation opens the real DB connection and
+        # checks its schema/ACL/guards in one report-bound UoW. A preceding raw
+        # Engine probe would create cleanup ownership outside that admission.
 
         phase2_probe = resolved_composition.phase2_readiness_probe
         if phase2_probe is None:
