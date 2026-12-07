@@ -48,11 +48,15 @@ class RoleNames:
     manager_login: str = "gpm_manager_app"
     provision_group: str = "gpm_provision_rw"
     provision_login: str = "gpm_provision_app"
+    recovery_owner: str = "gpm_recovery_owner"
+    recovery_approver: str = "gpm_recovery_approver"
+    recovery_executor: str = "gpm_recovery_executor"
 
     def __post_init__(self) -> None:
         for name in (
             self.api_group, self.manager_group, self.api_login, self.manager_login,
             self.provision_group, self.provision_login,
+            self.recovery_owner, self.recovery_approver, self.recovery_executor,
         ):
             if not ROLE_NAME_PATTERN.fullmatch(name):
                 raise ValueError("role name must match ^[a-z][a-z0-9_]{0,62}$")
@@ -135,8 +139,13 @@ def _drift(
     return problems
 
 
-def _definitions(names: RoleNames) -> tuple[tuple[str, bool, set[str], set[str]], ...]:
-    """(role, LOGIN, exact direct memberships, roles allowed to hold it directly or indirectly)."""
+def _definitions(names: RoleNames) -> tuple[tuple[str, bool, set[str], set[str] | None], ...]:
+    """(role, LOGIN, exact direct memberships, roles allowed to hold it directly or indirectly; ``None``: not judged).
+
+    The recovery owner is ``NOLOGIN`` and has no member at all. The approver and executor groups are ``NOLOGIN``;
+    their personal logins are an operator's choice and are not named here (mutual exclusion is checked by the
+    recovery functions, which see the actual caller).
+    """
     return (
         (names.api_group, False, set(), {names.api_login}),
         (names.manager_group, False, set(), {names.manager_login}),
@@ -144,6 +153,9 @@ def _definitions(names: RoleNames) -> tuple[tuple[str, bool, set[str], set[str]]
         (names.manager_login, True, {names.manager_group}, set()),
         (names.provision_group, False, set(), {names.provision_login}),
         (names.provision_login, True, {names.provision_group}, set()),
+        (names.recovery_owner, False, set(), set()),
+        (names.recovery_approver, False, set(), None),
+        (names.recovery_executor, False, set(), None),
     )
 
 
@@ -184,7 +196,8 @@ def bootstrap_roles(
 ) -> None:
     """Create missing roles, verify existing ones, optionally rotate login passwords.
 
-    The provisioning login is never created and its password never changed here.
+    The provisioning login and every recovery login are never created and no password of theirs is changed here.
+    The three recovery roles are created as ``NOLOGIN`` groups without members.
 
     Raises ``RoleDriftError`` before changing anything when an existing role differs from the approved
     definition. The caller owns the transaction.

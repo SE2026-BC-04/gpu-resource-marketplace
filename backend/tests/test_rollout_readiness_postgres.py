@@ -375,8 +375,12 @@ def test_privilege_drift_blocks(rolled_out: Engine, logins: Logins, script: Scri
 
     report = probe(logins, script)
 
-    # What PUBLIC holds, the provisioning identity holds too.
-    also = (Problem(ProblemCode.PROVISIONING_PRIVILEGES),) if statement.endswith("TO PUBLIC") else ()
+    # What PUBLIC holds, the provisioning identity and the recovery roles hold too.
+    also = (
+        (Problem(ProblemCode.PROVISIONING_PRIVILEGES), Problem(ProblemCode.RECOVERY_PRIVILEGES))
+        if statement.endswith("TO PUBLIC")
+        else ()
+    )
     assert report.problems == (Problem(ProblemCode.PRIVILEGE_MATRIX), *also)
 
 
@@ -615,8 +619,12 @@ def test_a_weakened_guard_blocks(
 
     report = probe(logins, script)
 
-    # A guard function that PUBLIC can execute is also a function the provisioning identity can call.
-    also = (Problem(ProblemCode.PROVISIONING_PRIVILEGES),) if code == "GUARD_FUNCTION_PUBLIC" else ()
+    # A guard function that PUBLIC can execute is also a function the provisioning identity and the recovery roles can call.
+    also = (
+        (Problem(ProblemCode.PROVISIONING_PRIVILEGES), Problem(ProblemCode.RECOVERY_PRIVILEGES))
+        if code == "GUARD_FUNCTION_PUBLIC"
+        else ()
+    )
     assert report.problems == (Problem(ProblemCode[code], "trg_allocations_guard_update"), *also)
 
 
@@ -963,6 +971,208 @@ def test_the_constraint_of_a_look_alike_table_in_another_schema_does_not_count(
         run(rolled_out, "DROP SCHEMA p2_key_lookalike CASCADE")
 
     assert report.problems == (Problem(ProblemCode.UNIQUE_KEY_MISSING, UNIQUE_KEY),)
+
+
+# ---------------------------------------------------------------------------------------------- settlement recovery
+
+APPROVE_SIGNATURE = "public.settlement_approve(uuid, uuid, bigint, text, bytea, text, text, uuid)"
+APPLY_SIGNATURE = "public.settlement_apply(uuid, uuid, bigint, text, bytea, uuid)"
+
+
+@pytest.mark.parametrize(
+    ("statement", "function"),
+    [
+        (f"ALTER FUNCTION {APPLY_SIGNATURE} SET search_path = public", "settlement_apply"),
+        (f"ALTER FUNCTION {APPROVE_SIGNATURE} RESET search_path", "settlement_approve"),
+        (f"ALTER FUNCTION {APPLY_SIGNATURE} SECURITY INVOKER", "settlement_apply"),
+        (f"ALTER FUNCTION {APPROVE_SIGNATURE} OWNER TO CURRENT_USER", "settlement_approve"),
+        (f"GRANT EXECUTE ON FUNCTION {APPROVE_SIGNATURE} TO PUBLIC", "settlement_approve"),
+        (f"DROP FUNCTION {APPLY_SIGNATURE}", "settlement_apply"),
+    ],
+    ids=["search-path", "no-search-path", "invoker", "owner", "public-execute", "dropped"],
+)
+def test_a_recovery_function_of_another_shape_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, statement: str, function: str
+) -> None:
+    run(rolled_out, statement)
+
+    report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.RECOVERY_FUNCTION, function)
+
+
+def test_a_recovery_function_with_another_body_blocks(rolled_out: Engine, logins: Logins, script: ScriptDirectory) -> None:
+    run(
+        rolled_out,
+        f"""
+        CREATE OR REPLACE FUNCTION public.settlement_apply(
+            p_job uuid, p_operation uuid, p_version bigint, p_decision text, p_digest bytea, p_request uuid
+        ) RETURNS jsonb
+        LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog
+        AS $$ BEGIN RETURN '{{}}'::jsonb; END; $$
+        """,
+    )
+
+    report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.RECOVERY_FUNCTION, "settlement_apply")
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "GRANT SELECT ON public.workers TO gpm_recovery_executor",
+        "GRANT UPDATE (id) ON public.jobs TO gpm_recovery_approver",
+        "GRANT SELECT (id) ON public.jobs TO gpm_recovery_owner WITH GRANT OPTION",
+        "GRANT INSERT ON public.execution_attempts TO gpm_recovery_owner",
+        "REVOKE SELECT (job_id) ON public.execution_attempts FROM gpm_recovery_approver",
+    ],
+    ids=["table-wide-read", "approver-write", "owner-grant-option", "owner-insert", "lost-read"],
+)
+def test_privilege_drift_of_the_recovery_roles_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, statement: str
+) -> None:
+    run(rolled_out, statement)
+
+    report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.RECOVERY_PRIVILEGES)
+
+
+@pytest.mark.parametrize(
+    ("statements", "cleanup"),
+    [
+        (
+            (
+                "CREATE FUNCTION public.fn_zz_other() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+                "GRANT EXECUTE ON FUNCTION public.fn_zz_other() TO gpm_recovery_executor",
+            ),
+            "DROP FUNCTION public.fn_zz_other()",
+        ),
+        (
+            (
+                "CREATE FUNCTION public.settlement_apply(p_x integer) RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+                "GRANT EXECUTE ON FUNCTION public.settlement_apply(integer) TO gpm_recovery_executor",
+            ),
+            "DROP FUNCTION public.settlement_apply(integer)",
+        ),
+        (
+            (
+                "CREATE FUNCTION public.settlement_approve(p_x integer) RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+                "GRANT EXECUTE ON FUNCTION public.settlement_approve(integer) TO gpm_recovery_approver",
+            ),
+            "DROP FUNCTION public.settlement_approve(integer)",
+        ),
+    ],
+    ids=["unrelated-fn-prefixed", "apply-overload", "approve-overload"],
+)
+def test_a_recovery_role_that_can_execute_anything_beyond_its_function_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, statements: tuple[str, ...], cleanup: str
+) -> None:
+    """The matrix is exact: role, function name, argument identity and owner. No name prefix is exempt."""
+    run(rolled_out, *statements)
+    try:
+        report = probe(logins, script)
+    finally:
+        run(rolled_out, cleanup)
+
+    blocked_with(report, ProblemCode.RECOVERY_PRIVILEGES)
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [("settlement_apply", "p_x integer"), ("settlement_approve", "p_x integer"), ("fn_settlement_recovery_bounds", "p_x integer")],
+)
+def test_an_overload_of_a_recovery_function_blocks_even_when_nobody_may_call_it(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, name: str, arguments: str
+) -> None:
+    run(rolled_out, f"CREATE FUNCTION public.{name}({arguments}) RETURNS integer LANGUAGE sql AS 'SELECT 1'")
+    try:
+        report = probe(logins, script)
+    finally:
+        run(rolled_out, f"DROP FUNCTION public.{name}(integer)")
+
+    blocked_with(report, ProblemCode.RECOVERY_FUNCTION, name)
+
+
+BOUNDS_SIGNATURE = "public.fn_settlement_recovery_bounds()"
+BOUNDS_COLUMNS = "max_entries integer, max_bytes integer, evidence_ref_max_length integer"
+
+
+def test_bounds_installed_in_the_reviewed_shape_stay_ready(rolled_out: Engine, logins: Logins, script: ScriptDirectory) -> None:
+    run(
+        rolled_out,
+        f"CREATE OR REPLACE FUNCTION {BOUNDS_SIGNATURE} RETURNS TABLE({BOUNDS_COLUMNS}) "
+        "LANGUAGE sql STABLE SET search_path = pg_catalog AS $b$ SELECT 8, 65536, 64 $b$",
+    )
+
+    assert probe(logins, script).problems == ()
+
+
+@pytest.mark.parametrize(
+    "statements",
+    [
+        (f"ALTER FUNCTION {BOUNDS_SIGNATURE} VOLATILE",),  # a volatile body may write as the recovery owner
+        (f"ALTER FUNCTION {BOUNDS_SIGNATURE} RESET search_path",),
+        (f"ALTER FUNCTION {BOUNDS_SIGNATURE} SECURITY DEFINER",),
+        (
+            f"DROP FUNCTION {BOUNDS_SIGNATURE}",
+            f"CREATE FUNCTION {BOUNDS_SIGNATURE} RETURNS TABLE({BOUNDS_COLUMNS}) LANGUAGE plpgsql STABLE "
+            "SET search_path = pg_catalog AS $b$ BEGIN RETURN; END $b$",
+            f"REVOKE ALL ON FUNCTION {BOUNDS_SIGNATURE} FROM PUBLIC",
+            f"ALTER FUNCTION {BOUNDS_SIGNATURE} OWNER TO gpm_recovery_owner",
+        ),
+        (
+            f"DROP FUNCTION {BOUNDS_SIGNATURE}",
+            f"CREATE FUNCTION {BOUNDS_SIGNATURE} RETURNS TABLE(max_entries bigint, max_bytes bigint, "
+            "evidence_ref_max_length bigint) LANGUAGE sql STABLE SET search_path = pg_catalog "
+            "AS $b$ SELECT 8::bigint, 65536::bigint, 64::bigint $b$",
+            f"REVOKE ALL ON FUNCTION {BOUNDS_SIGNATURE} FROM PUBLIC",
+            f"ALTER FUNCTION {BOUNDS_SIGNATURE} OWNER TO gpm_recovery_owner",
+        ),
+    ],
+    ids=["volatile", "no-search-path", "definer", "another-language", "another-result"],
+)
+def test_a_bounds_function_of_another_shape_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, statements: tuple[str, ...]
+) -> None:
+    run(rolled_out, *statements)
+
+    report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.RECOVERY_FUNCTION, "fn_settlement_recovery_bounds")
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        f"GRANT EXECUTE ON FUNCTION {APPLY_SIGNATURE} TO gpm_manager_rw",
+        f"GRANT EXECUTE ON FUNCTION {APPROVE_SIGNATURE} TO gpm_api_rw",
+        f"GRANT EXECUTE ON FUNCTION {BOUNDS_SIGNATURE} TO gpm_manager_rw",
+        f"GRANT EXECUTE ON FUNCTION {APPLY_SIGNATURE} TO gpm_recovery_executor WITH GRANT OPTION",
+    ],
+    ids=["apply-to-manager", "approve-to-api", "bounds-to-manager", "grant-option"],
+)
+def test_an_execute_grant_outside_the_function_acl_blocks(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, statement: str
+) -> None:
+    run(rolled_out, statement)
+
+    report = probe(logins, script)
+
+    blocked_with(report, ProblemCode.RECOVERY_PRIVILEGES)
+
+
+def test_a_recovery_group_with_a_stranger_blocks(rolled_out: Engine, logins: Logins, script: ScriptDirectory) -> None:
+    """A member of the owner role would run the SECURITY DEFINER functions' owner privileges."""
+    stranger = f"stranger_{secrets.token_hex(4)}"
+    run(rolled_out, f"CREATE ROLE {stranger} NOLOGIN", f"GRANT gpm_recovery_owner TO {stranger}")
+    try:
+        report = probe(logins, script)
+    finally:
+        run(rolled_out, f"DROP ROLE {stranger}")
+
+    blocked_with(report, ProblemCode.ROLE_DEFINITION, "gpm_recovery_owner")
 
 
 def test_an_always_enabled_guard_stays_ready(rolled_out: Engine, logins: Logins, script: ScriptDirectory) -> None:
