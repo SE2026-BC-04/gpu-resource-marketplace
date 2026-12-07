@@ -554,6 +554,13 @@ _HOLD_CHECK_QUERY = text("""
 """)
 
 
+def hold_problems(connection: Connection) -> list[Problem]:
+    """The fence columns and CHECKs of ``0013``, for a later migration's preflight."""
+    found: list[Problem] = []
+    _hold_checks(connection, found)
+    return found
+
+
 def _hold_checks(connection: Connection, found: list[Problem]) -> None:
     """Definition, nullability and default of the three fence columns and the three CHECKs of ``0013``.
 
@@ -576,16 +583,21 @@ def _hold_checks(connection: Connection, found: list[Problem]) -> None:
 
 
 # Revision 0014: the two settlement recovery functions, pinned like the guard functions. The bounds function is the one
-# object an operator changes (its body is the enabling step), so only its existence and shape are judged.
+# object an operator changes (its body is the enabling step), so its existence and shape are judged and not its body.
+_BOUNDS_RESULT = "TABLE(max_entries integer, max_bytes integer, evidence_ref_max_length integer)"
 RECOVERY_FUNCTION_FINGERPRINTS = {
-    "settlement_approve": "36004ed7b0dc00a0e093b07abad4b20ea6299621a953f43ab2d3d9e5aa8735e4",
-    "settlement_apply": "2c5e3379199d4251451aff9199a3e3e76d1b03c7f106a501884a49cfcdaa9ce6",
+    "settlement_approve": "81396c7ad70e1e5190c5d43b770160355bc0905620e3bcc7769261c65d61d126",
+    "settlement_apply": "d8fac4e01d1f6697664a6d5609eb3c4ffaf296978070d3694424976667d40dcd",
 }
 _RECOVERY_FUNCTION_QUERY = text("""
     SELECT p.proname AS name,
+           pg_catalog.pg_get_function_identity_arguments(p.oid) AS identity,
            pg_catalog.pg_get_userbyid(p.proowner) AS owner,
            p.prosecdef AS security_definer,
            p.prolang = (SELECT oid FROM pg_catalog.pg_language WHERE lanname = 'plpgsql') AS plpgsql,
+           p.prolang = (SELECT oid FROM pg_catalog.pg_language WHERE lanname = 'sql') AS sql_language,
+           p.provolatile AS volatility,
+           pg_catalog.pg_get_function_result(p.oid) AS result,
            p.proconfig AS config,
            p.prosrc AS body,
            EXISTS (
@@ -609,16 +621,16 @@ def _recovery_checks(connection: Connection, recovery: ModuleType, found: list[P
     found.extend(Problem(ProblemCode.ROLE_DEFINITION, role) for role in names if role in drifted)
     if recovery.recovery_problems(connection):
         found.append(Problem(ProblemCode.RECOVERY_PRIVILEGES))
-    rows = {
-        row["name"]: row
-        for row in connection.execute(
-            _RECOVERY_FUNCTION_QUERY, {"names": [*RECOVERY_FUNCTION_FINGERPRINTS, recovery.BOUNDS]}
-        ).mappings()
-    }
+    by_name: dict[str, list[RowMapping]] = {}
+    for row in connection.execute(_RECOVERY_FUNCTION_QUERY, {"names": [*RECOVERY_FUNCTION_FINGERPRINTS, recovery.BOUNDS]}).mappings():
+        by_name.setdefault(row["name"], []).append(row)
+    expected_identity = {"settlement_approve": recovery.APPROVE_ARGS, "settlement_apply": recovery.APPLY_ARGS, recovery.BOUNDS: ""}
     for name, fingerprint in RECOVERY_FUNCTION_FINGERPRINTS.items():
-        row = rows.get(name)
+        candidates = by_name.get(name, [])
+        row = candidates[0] if len(candidates) == 1 else None  # an overload of the same name is drift, never ignored
         if (
             row is None
+            or row["identity"] != expected_identity[name]
             or row["owner"] != recovery.OWNER
             or not row["security_definer"]
             or not row["plpgsql"]
@@ -627,8 +639,20 @@ def _recovery_checks(connection: Connection, recovery: ModuleType, found: list[P
             or hashlib.sha256(row["body"].encode("utf-8")).hexdigest() != fingerprint
         ):
             found.append(Problem(ProblemCode.RECOVERY_FUNCTION, name))
-    bounds = rows.get(recovery.BOUNDS)
-    if bounds is None or bounds["owner"] != recovery.OWNER or bounds["security_definer"] or bounds["public_execute"]:
+    candidates = by_name.get(recovery.BOUNDS, [])
+    bounds = candidates[0] if len(candidates) == 1 else None
+    if (
+        bounds is None
+        or bounds["identity"] != expected_identity[recovery.BOUNDS]
+        or bounds["owner"] != recovery.OWNER
+        or bounds["security_definer"]
+        or bounds["public_execute"]
+        # Only the body is the operator's. A SQL function that is not volatile cannot write as the recovery owner.
+        or not bounds["sql_language"]
+        or bounds["volatility"] != "s"
+        or bounds["config"] != _FUNCTION_CONFIG
+        or bounds["result"] != _BOUNDS_RESULT
+    ):
         found.append(Problem(ProblemCode.RECOVERY_FUNCTION, recovery.BOUNDS))
 
 

@@ -119,7 +119,7 @@ def personal_login(owner: Engine, test_database: TestDatabase, *groups: str, opt
         )
 
 
-def held_job(owner: Engine, kind: str = "FINALIZE", state: str = "UNRESOLVED") -> tuple[RunningJob, Candidate | None, uuid.UUID]:
+def held_job(owner: Engine, kind: str = "FALLBACK", state: str = "UNRESOLVED") -> tuple[RunningJob, Candidate | None, uuid.UUID]:
     """A RUNNING Job whose slot is held, effects absent (the Job graph of ``seed``)."""
     job, candidate = seed(owner, candidate=kind != "FALLBACK")
     with tx(owner) as c:
@@ -496,6 +496,36 @@ def test_the_byte_limit_is_measured_on_the_resulting_log(owner: Engine, test_dat
             raise AssertionError("the byte limit never refused")
 
 
+def log_bytes(owner: Engine, job: RunningJob) -> int:
+    with owner.connect() as c:
+        return c.execute(
+            text("SELECT octet_length(settlement_recovery_log::text) FROM execution_attempts WHERE attempt_id = :a"),
+            {"a": job.attempt_id},
+        ).scalar_one()
+
+
+def test_an_approval_leaves_room_for_the_larger_of_the_apply_and_a_keep_withdrawal(owner: Engine, test_database: TestDatabase) -> None:
+    """R177-05: after a non-KEEP approval the operator can still withdraw it, and a withdrawal is an approval-sized record."""
+    install_bounds(owner, entries=50, size=100000)
+    job, _, _ = held_job(owner)
+    ids = identity(owner, job)
+    long_refs = {"opref": "o" * REFERENCE, "evref": "e" * REFERENCE}
+    with personal_login(owner, test_database, APPROVER) as (_, approver):
+        call(approver, approve_sql(dec="KEEP", **long_refs), **ids)
+        used = log_bytes(owner, job)  # one record: '[' + record + ']'
+        # the log after one more record of the same shape (a RELEASE record is 3 bytes longer than a KEEP record)
+        after_next = 2 * used + 3
+        worst_withdrawal = APPROVAL_FIXED + 2 * REFERENCE
+        # room for the next approval and an apply (580) but not for an approval-sized withdrawal: refused
+        install_bounds(owner, entries=50, size=after_next + (APPLY_WORST + worst_withdrawal) // 2)
+        refused_with(owner, job, approver, approve_sql(dec="RELEASE", **long_refs), "recovery_log_full", **ids)
+        # room for both: accepted, and the withdrawal then still fits
+        install_bounds(owner, entries=50, size=after_next + worst_withdrawal + 8)
+        call(approver, approve_sql(dec="RELEASE", **long_refs), **ids)
+        call(approver, approve_sql(dec="KEEP", **long_refs), **ids)
+    assert [r["decision"] for r in log_of(owner, job)] == ["KEEP", "RELEASE", "KEEP"]
+
+
 def worst_case_records(owner: Engine, test_database: TestDatabase) -> tuple[dict[str, Any], dict[str, Any]]:
     """An approval and an apply by two 63-character logins with 64-character references, as stored text."""
     install_bounds(owner)
@@ -717,6 +747,104 @@ def test_an_approver_who_is_gone_or_changed_no_longer_backs_the_approval(owner: 
             run(owner, f"DROP ROLE IF EXISTS {name}") if change == "recreated" else None
 
 
+@contextmanager
+def recreated_login(owner: Engine, test_database: TestDatabase, name: str, *groups: str) -> Iterator[Engine]:
+    """A login with the same name as a dropped one: a different role, a different OID."""
+    password = secrets.token_hex(16)
+    run(owner, f"CREATE ROLE {name} LOGIN NOSUPERUSER INHERIT PASSWORD '{password}'", *(f"GRANT {g} TO {name}" for g in groups))
+    url = make_url(test_database.url).set(username=name, password=password)
+    engine = create_engine(url.render_as_string(hide_password=False), poolclass=NullPool)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+        run(owner, f"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '{name}'", f"DROP ROLE IF EXISTS {name}")
+
+
+def drop_login(owner: Engine, name: str) -> None:
+    run(owner, f"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '{name}'", f"DROP ROLE {name}")
+
+
+# --- R177-02: a replay belongs to the role (OID) that wrote the record, not to a name that was reused ---------------
+
+
+def test_a_replayed_approval_is_refused_for_a_login_that_only_reuses_the_name(owner: Engine, test_database: TestDatabase) -> None:
+    install_bounds(owner)
+    job, _, _ = held_job(owner)
+    ids = identity(owner, job)
+    request = str(uuid.uuid4())
+    with personal_login(owner, test_database, APPROVER) as (name, approver):
+        first = call(approver, approve_sql(req=request), **ids)
+        approver.dispose()
+        drop_login(owner, name)
+        with recreated_login(owner, test_database, name, APPROVER) as again:
+            refused_with(owner, job, again, approve_sql(req=request), "recovery_replay_conflict", **ids)
+    assert log_of(owner, job) == [first]
+
+
+def test_a_replayed_application_is_refused_for_a_login_that_only_reuses_the_name(owner: Engine, test_database: TestDatabase) -> None:
+    install_bounds(owner)
+    job, _, _ = held_job(owner)
+    ids = identity(owner, job)
+    request = str(uuid.uuid4())
+    with personal_login(owner, test_database, APPROVER) as (_, approver), personal_login(owner, test_database, EXECUTOR) as (name, executor):
+        call(approver, approve_sql(), **ids)
+        done = call(executor, apply_sql(req=request), **ids)
+        executor.dispose()
+        drop_login(owner, name)
+        with recreated_login(owner, test_database, name, EXECUTOR) as again:
+            refused_with(owner, job, again, apply_sql(req=request), "recovery_replay_conflict", **ids)
+    assert log_of(owner, job)[-1] == done
+
+
+# --- R177-03: one eligibility rule for the actor and for the approver an apply relies on ----------------------------
+
+
+@pytest.mark.parametrize("held", [APPROVER, EXECUTOR], ids=["approver", "executor"])
+@pytest.mark.parametrize("admin_of", [APPROVER, EXECUTOR, OWNER_ROLE, "gpm_api_rw"])
+def test_a_login_that_administers_a_recovery_or_runtime_role_is_refused_as_an_actor(
+    owner: Engine, test_database: TestDatabase, held: str, admin_of: str
+) -> None:
+    """ADMIN OPTION lets a login grant itself the other group: the separation of duties would be a promise, not a rule."""
+    install_bounds(owner)
+    job, _, _ = held_job(owner)
+    ids = identity(owner, job)
+    with personal_login(owner, test_database, held) as (name, person):
+        run(owner, f"GRANT {admin_of} TO {name} WITH ADMIN OPTION")
+        built = approve_sql() if held == APPROVER else apply_sql()
+        refused_with(owner, job, person, built, "recovery_actor", **ids)
+
+
+@pytest.mark.parametrize("grant", [f"{EXECUTOR} WITH ADMIN OPTION", f"{APPROVER} WITH ADMIN OPTION", "gpm_manager_rw", "gpm_provision_rw"])
+def test_an_approver_who_gained_a_forbidden_role_after_approving_no_longer_backs_the_approval(
+    owner: Engine, test_database: TestDatabase, grant: str
+) -> None:
+    install_bounds(owner)
+    job, _, _ = held_job(owner)
+    ids = identity(owner, job)
+    with personal_login(owner, test_database, APPROVER) as (name, approver), personal_login(owner, test_database, EXECUTOR) as (_, executor):
+        call(approver, approve_sql(), **ids)
+        run(owner, f"GRANT {grant.replace(' WITH ADMIN OPTION', '')} TO {name}" + (" WITH ADMIN OPTION" if "ADMIN" in grant else ""))
+        refused_with(owner, job, executor, apply_sql(), "recovery_approver", **ids)
+
+
+def test_an_approver_who_became_the_database_owner_after_approving_no_longer_backs_the_approval(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    install_bounds(owner)
+    job, _, _ = held_job(owner)
+    ids = identity(owner, job)
+    with owner.connect() as c:
+        original = c.execute(text("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = current_database()")).scalar_one()
+    with personal_login(owner, test_database, APPROVER) as (name, approver), personal_login(owner, test_database, EXECUTOR) as (_, executor):
+        call(approver, approve_sql(), **ids)
+        run(owner, f"DO $$ BEGIN EXECUTE format('ALTER DATABASE %%I OWNER TO {name}', current_database()); END $$")
+        try:
+            refused_with(owner, job, executor, apply_sql(), "recovery_approver", **ids)
+        finally:
+            run(owner, f"DO $$ BEGIN EXECUTE format('ALTER DATABASE %%I OWNER TO {original}', current_database()); END $$")
+
+
 # --- GBA-7 replay and audit ------------------------------------------------------------------
 
 
@@ -805,10 +933,10 @@ def decide(owner: Engine, test_database: TestDatabase, job: RunningJob, decision
         return call(approver, approve_sql(dec=decision), **ids)
 
 
-@pytest.mark.parametrize("kind", ["FINALIZE", "REJECT", "FALLBACK"])
-def test_effects_absent_allows_release_and_keep_only(owner: Engine, test_database: TestDatabase, kind: str) -> None:
+def test_effects_absent_allows_release_and_keep_only(owner: Engine, test_database: TestDatabase) -> None:
+    """FINALIZE and REJECT slots are KEEP-only while GB4-D05 is on hold (see the R177-01 tests below)."""
     install_bounds(owner)
-    job, _, _ = held_job(owner, kind)
+    job, _, _ = held_job(owner, "FALLBACK")
     with personal_login(owner, test_database, APPROVER) as (_, approver):
         ids = identity(owner, job)
         refused_with(owner, job, approver, approve_sql(dec="CONFIRM_SETTLED"), "recovery_graph", **ids)
@@ -816,10 +944,10 @@ def test_effects_absent_allows_release_and_keep_only(owner: Engine, test_databas
         assert call(approver, approve_sql(dec="KEEP"), **ids)["graph"] == "EFFECTS_ABSENT"
 
 
-@pytest.mark.parametrize("kind", ["FINALIZE", "FALLBACK"])
-def test_a_settled_graph_allows_confirm_settled_and_keep_only(owner: Engine, test_database: TestDatabase, kind: str) -> None:
+def test_a_settled_graph_allows_confirm_settled_and_keep_only(owner: Engine, test_database: TestDatabase) -> None:
+    kind = "FALLBACK"  # FINALIZE and REJECT slots are KEEP-only while GB4-D05 is on hold
     install_bounds(owner)
-    job, candidate = seed(owner, candidate=kind == "FINALIZE")
+    job, candidate = seed(owner, candidate=False)
     with tx(owner) as c:
         open_slot(c, job, kind, candidate)
     settle(owner, job, candidate, kind)
@@ -830,7 +958,7 @@ def test_a_settled_graph_allows_confirm_settled_and_keep_only(owner: Engine, tes
         call(approver, approve_sql(dec="KEEP"), **ids)
 
 
-def test_a_rejected_row_allows_confirm_settled_for_the_reject_kind(owner: Engine, test_database: TestDatabase) -> None:
+def test_a_rejected_row_is_classified_as_settled_reject_and_stays_keep_only(owner: Engine, test_database: TestDatabase) -> None:
     install_bounds(owner)
     job, candidate = seed(owner)
     with tx(owner) as c:
@@ -838,23 +966,33 @@ def test_a_rejected_row_allows_confirm_settled_for_the_reject_kind(owner: Engine
     settle(owner, job, candidate, "REJECT")
     with personal_login(owner, test_database, APPROVER) as (_, approver):
         ids = identity(owner, job)
-        refused_with(owner, job, approver, approve_sql(dec="RELEASE"), "recovery_graph", **ids)
-        assert call(approver, approve_sql(dec="CONFIRM_SETTLED"), **ids)["graph"] == "SETTLED_REJECT"
+        refused_with(owner, job, approver, approve_sql(dec="CONFIRM_SETTLED"), "recovery_evidence_hold", **ids)
+        assert call(approver, approve_sql(dec="KEEP"), **ids)["graph"] == "SETTLED_REJECT"
 
 
 @pytest.mark.parametrize(
-    "damage",
+    ("damage", "kind", "reason"),
     [
-        "UPDATE allocations SET state = 'RELEASED', released_at = clock_timestamp() WHERE job_id = :j",
-        "UPDATE jobs SET status = 'FAILED', failure_reason = 'SYSTEM_FAULT', terminal_at = clock_timestamp() WHERE id = :j",
-        "UPDATE result_inbox SET state = 'REJECTED', rejection_code = 'NOT_SELECTED', processed_at = clock_timestamp() "
-        "WHERE bound_job_id = :j",
+        ("UPDATE allocations SET state = 'RELEASED', released_at = clock_timestamp() WHERE job_id = :j", "FALLBACK", "recovery_graph"),
+        (
+            "UPDATE jobs SET status = 'FAILED', failure_reason = 'SYSTEM_FAULT', terminal_at = clock_timestamp() WHERE id = :j",
+            "FALLBACK",
+            "recovery_graph",
+        ),
+        (  # a FINALIZE slot is refused by the evidence hold before the graph is judged
+            "UPDATE result_inbox SET state = 'REJECTED', rejection_code = 'NOT_SELECTED', processed_at = clock_timestamp() "
+            "WHERE bound_job_id = :j",
+            "FINALIZE",
+            "recovery_evidence_hold",
+        ),
     ],
     ids=["released-allocation", "fallback-job", "other-rejection"],
 )
-def test_a_mixed_or_invalid_graph_allows_keep_only(owner: Engine, test_database: TestDatabase, damage: str) -> None:
+def test_a_mixed_or_invalid_graph_allows_keep_only(
+    owner: Engine, test_database: TestDatabase, damage: str, kind: str, reason: str
+) -> None:
     install_bounds(owner)
-    job, _, _ = held_job(owner)
+    job, _, _ = held_job(owner, kind)
     with owner.begin() as c:  # the owner is the maintenance caller: the mixed graph is built by hand
         c.execute(text("ALTER TABLE jobs DISABLE TRIGGER USER"))
         c.execute(text("ALTER TABLE allocations DISABLE TRIGGER USER"))
@@ -866,8 +1004,61 @@ def test_a_mixed_or_invalid_graph_allows_keep_only(owner: Engine, test_database:
     with personal_login(owner, test_database, APPROVER) as (_, approver):
         ids = identity(owner, job)
         for decision in ("RELEASE", "CONFIRM_SETTLED"):
-            refused_with(owner, job, approver, approve_sql(dec=decision), "recovery_graph", **ids)
+            refused_with(owner, job, approver, approve_sql(dec=decision), reason, **ids)
         assert call(approver, approve_sql(dec="KEEP"), **ids)["graph"] == "OTHER"
+
+
+# --- R177-01 / GB4-D05: the evidence access is HOLD, so a FINALIZE or REJECT slot is KEEP-only ---------------------
+
+
+@pytest.mark.parametrize("kind", ["FINALIZE", "REJECT"])
+@pytest.mark.parametrize("settled", [False, True], ids=["effects-absent", "settled"])
+def test_a_finalize_or_reject_slot_allows_keep_only_while_the_evidence_access_is_on_hold(
+    owner: Engine, test_database: TestDatabase, kind: str, settled: bool
+) -> None:
+    install_bounds(owner)
+    if settled:
+        job, candidate = seed(owner, candidate=True)
+        with tx(owner) as c:
+            open_slot(c, job, kind, candidate)
+        settle(owner, job, candidate, kind)
+    else:
+        job, _, _ = held_job(owner, kind)
+    ids = identity(owner, job)
+    with personal_login(owner, test_database, APPROVER) as (_, approver):
+        for decision in ("RELEASE", "CONFIRM_SETTLED"):
+            refused_with(owner, job, approver, approve_sql(dec=decision), "recovery_evidence_hold", **ids)
+        assert call(approver, approve_sql(dec="KEEP"), **ids)["decision"] == "KEEP"
+
+
+@pytest.mark.parametrize("kind", ["FINALIZE", "REJECT"])
+def test_an_apply_of_a_finalize_or_reject_slot_is_refused_even_with_an_older_approval_on_record(
+    owner: Engine, test_database: TestDatabase, kind: str
+) -> None:
+    """An approval written before the hold (here: by hand, as an older revision could have) never backs an apply."""
+    install_bounds(owner)
+    job, _, _ = held_job(owner, kind)
+    ids = identity(owner, job)
+    with personal_login(owner, test_database, APPROVER) as (name, _), personal_login(owner, test_database, EXECUTOR) as (_, executor):
+        approver_oid = owner_oid(owner, name)
+        record = {
+            "seq": 1, "type": "APPROVAL", "decision": "RELEASE", "request_id": str(uuid.uuid4()), "operation_id": ids["op"],
+            "version": ids["ver"], "kind": kind, "graph": "EFFECTS_ABSENT", "actor": name, "actor_oid": approver_oid,
+            "evidence_sha256": DIGEST.hex(), "operator_ref": "ticket:INC-1", "evidence_ref": "bundle:a",
+        }
+        run(
+            owner,
+            "ALTER TABLE execution_attempts DISABLE TRIGGER USER",
+            f"UPDATE execution_attempts SET settlement_recovery_log = '{json.dumps([record])}'::jsonb WHERE job_id = '{job.job_id}'",
+            "ALTER TABLE execution_attempts ENABLE TRIGGER USER",
+        )
+        refused_with(owner, job, executor, apply_sql(), "recovery_evidence_hold", **ids)
+    assert slot(owner, job)["state"] == "UNRESOLVED"
+
+
+def owner_oid(owner: Engine, name: str) -> int:
+    with owner.connect() as c:
+        return c.execute(text("SELECT oid::bigint FROM pg_roles WHERE rolname = :n"), {"n": name}).scalar_one()
 
 
 def test_a_slot_that_is_not_held_or_a_stale_identity_is_refused(owner: Engine, test_database: TestDatabase) -> None:
@@ -953,6 +1144,78 @@ def test_a_prepared_transaction_blocks_the_non_keep_calls(owner: Engine, test_da
             c.exec_driver_sql(f"ROLLBACK PREPARED '{gid}'")
 
 
+@contextmanager
+def prepared_row_locks(owner: Engine, job: RunningJob) -> Iterator[str]:
+    """A prepared transaction that still holds the Listing and Job row locks of ``job`` (a crashed settling writer)."""
+    gid = f"gb4_{secrets.token_hex(4)}"
+    with owner.connect().execution_options(isolation_level="AUTOCOMMIT") as c:
+        if not int(c.exec_driver_sql("SHOW max_prepared_transactions").scalar_one()):
+            pytest.skip("max_prepared_transactions = 0 on this cluster; NOT_RUN")
+        c.exec_driver_sql("BEGIN")
+        c.exec_driver_sql(f"SELECT id FROM gpu_listings WHERE id = '{job.listing_id}' FOR UPDATE")
+        c.exec_driver_sql(f"SELECT id FROM jobs WHERE id = '{job.job_id}' FOR UPDATE")
+        c.exec_driver_sql(f"PREPARE TRANSACTION '{gid}'")
+    try:
+        yield gid
+    finally:
+        with owner.connect().execution_options(isolation_level="AUTOCOMMIT") as c:
+            c.exec_driver_sql(f"ROLLBACK PREPARED '{gid}'")
+
+
+@pytest.mark.parametrize("built", [approve_sql(dec="RELEASE"), approve_sql(dec="KEEP")], ids=["release", "keep"])
+def test_a_prepared_writer_holding_the_job_locks_makes_the_call_time_out_and_change_nothing(
+    owner: Engine, test_database: TestDatabase, built: tuple[str, dict[str, Any]]
+) -> None:
+    """The functions wait for the Listing and Job locks like every writer; a caller that bounds the wait gets a clean timeout."""
+    install_bounds(owner)
+    job, _, _ = held_job(owner)
+    ids = identity(owner, job)
+    statement, values = built
+    before = snapshot(owner, job), slot(owner, job)
+    with prepared_row_locks(owner, job), personal_login(owner, test_database, APPROVER) as (_, approver):
+        with pytest.raises(DBAPIError) as caught, approver.begin() as c:
+            c.exec_driver_sql("SET LOCAL lock_timeout = '700ms'")
+            c.execute(text(statement), {**ids, **values})
+        assert getattr(caught.value.orig, "sqlstate", "") == "55P03", str(caught.value.orig)  # lock_not_available
+        assert (snapshot(owner, job), slot(owner, job)) == before
+        # once the prepared writer is gone (the ``finally`` above) the very same request goes through
+    with personal_login(owner, test_database, APPROVER) as (_, approver):
+        assert call(approver, built, **ids)["request_id"] == values["req"]
+
+
+def test_a_manager_queued_behind_the_recovery_makes_it_refuse_and_then_proceeds(
+    owner: Engine, test_database: TestDatabase, manager_engine: Engine
+) -> None:
+    """A Manager that connected and queued for the Listing lock is a live Manager: the non-KEEP call refuses, nothing changes."""
+    install_bounds(owner)
+    job, _, _ = held_job(owner)
+    ids = identity(owner, job)
+    before = snapshot(owner, job), slot(owner, job)
+    with personal_login(owner, test_database, APPROVER) as (approver_name, approver), ThreadPoolExecutor(max_workers=2) as pool:
+        gate = owner.connect()
+        try:
+            transaction = gate.begin()
+            gate.execute(text("SELECT id FROM gpu_listings WHERE id = :l FOR UPDATE"), {"l": job.listing_id})
+            recovery = in_thread(pool, approver, approve_sql(dec="RELEASE"), **ids)
+            waiting_on_a_lock(owner, [approver_name], 1)
+
+            def manager_write() -> str:
+                with manager_engine.begin() as m:
+                    m.execute(text("SELECT id FROM gpu_listings WHERE id = :l FOR UPDATE"), {"l": job.listing_id})
+                return "done"
+
+            manager = pool.submit(manager_write)
+            waiting_on_a_lock(owner, [make_url(str(manager_engine.url)).username or ""], 1)
+            transaction.commit()
+        finally:
+            gate.close()
+        status, detail = recovery.result(timeout=30)
+        assert manager.result(timeout=30) == "done"
+
+    assert status == "refused" and "recovery_cessation" in detail, (status, detail)
+    assert (snapshot(owner, job), slot(owner, job)) == before
+
+
 # --- GBA-7 stale owner and no business effect (W11 parts) ---------------------------------------
 
 
@@ -981,28 +1244,28 @@ def test_after_the_lift_a_new_intent_has_a_new_operation_and_the_old_one_stays_u
     owner: Engine, test_database: TestDatabase, manager_engine: Engine
 ) -> None:
     install_bounds(owner)
-    job, candidate, operation = held_job(owner)
+    job, _, operation = held_job(owner)
     approved_and_applied(owner, test_database, job, "RELEASE")
     with tx(manager_engine) as c:
         with pytest.raises(DBAPIError, match="settlement_operation_reused"):
             c.execute(
                 text(
                     "UPDATE execution_attempts SET settlement_state = 'OPEN', settlement_version = settlement_version + 1, "
-                    "settlement_operation_id = :op, settlement_kind = 'FINALIZE', settlement_inbox_id = :i, "
-                    "settlement_result_id = :r, settlement_opened_at = clock_timestamp(), "
+                    "settlement_operation_id = :op, settlement_kind = 'FALLBACK', settlement_inbox_id = NULL, "
+                    "settlement_result_id = NULL, settlement_opened_at = clock_timestamp(), "
                     "settlement_owner_instance = gen_random_uuid(), settlement_closed_as = NULL WHERE attempt_id = :a"
                 ),
-                {"op": operation, "i": candidate.inbox_id, "r": candidate.payload["result_id"], "a": job.attempt_id},
+                {"op": operation, "a": job.attempt_id},
             )
     with tx(manager_engine) as c:
         c.execute(
             text(
                 "UPDATE execution_attempts SET settlement_state = 'OPEN', settlement_version = settlement_version + 1, "
-                "settlement_operation_id = gen_random_uuid(), settlement_kind = 'FINALIZE', settlement_inbox_id = :i, "
-                "settlement_result_id = :r, settlement_opened_at = clock_timestamp(), "
+                "settlement_operation_id = gen_random_uuid(), settlement_kind = 'FALLBACK', settlement_inbox_id = NULL, "
+                "settlement_result_id = NULL, settlement_opened_at = clock_timestamp(), "
                 "settlement_owner_instance = gen_random_uuid(), settlement_closed_as = NULL WHERE attempt_id = :a"
             ),
-            {"i": candidate.inbox_id, "r": candidate.payload["result_id"], "a": job.attempt_id},
+            {"a": job.attempt_id},
         )
     assert slot(owner, job)["state"] == "OPEN"
 
@@ -1038,11 +1301,15 @@ def in_thread(pool: ThreadPoolExecutor, engine: Engine, built: tuple[str, dict[s
     return pool.submit(attempt)
 
 
-@pytest.mark.parametrize("kind", ["FINALIZE", "FALLBACK"])
 def test_an_apply_waits_for_a_settling_writer_and_then_judges_the_committed_graph(
-    owner: Engine, test_database: TestDatabase, kind: str
+    owner: Engine, test_database: TestDatabase
 ) -> None:
-    """A writer that holds Listing and Job (as every settling writer does) closes the slot with its effects first."""
+    """A writer that holds Listing and Job (as every settling writer does) closes the slot with its effects first.
+
+    FALLBACK only: a FINALIZE or REJECT slot cannot be approved for a non-``KEEP`` decision while GB4-D05 is on hold,
+    so there is no approval for an apply to wait with. The FINALIZE writer order is pinned by the source inventory.
+    """
+    kind = "FALLBACK"
     install_bounds(owner)
     job, candidate, _ = held_job(owner, kind, state="OPEN")
     ids = identity(owner, job)
@@ -1264,3 +1531,35 @@ def test_the_bounds_function_is_owned_by_the_recovery_owner_and_replaceable_only
                     "LANGUAGE sql AS 'SELECT 1, 1, 1'"
                 )
             transaction.rollback()
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "ALTER TABLE worker_public_keys DROP CONSTRAINT uq_worker_public_keys_raw",  # 0011
+        "ALTER TABLE worker_public_keys DISABLE TRIGGER trg_worker_public_keys_guard_update",  # 0012
+        "ALTER TABLE workers DISABLE TRIGGER trg_workers_security_hold_guard",  # 0013
+        "ALTER TABLE workers DROP CONSTRAINT ck_workers_security_hold_state",
+        "CREATE OR REPLACE FUNCTION public.fn_jobs_guard_delete() RETURNS trigger LANGUAGE plpgsql "
+        "SET search_path = pg_catalog AS $g$ BEGIN RETURN OLD; END $g$",
+        "ALTER TABLE execution_attempts DISABLE TRIGGER trg_execution_attempts_guard_update",  # 0010
+        "ALTER TABLE execution_attempts DISABLE TRIGGER trg_execution_attempts_settlement_closure",
+        "ALTER TABLE jobs DISABLE TRIGGER trg_jobs_settlement_effect",
+        "ALTER FUNCTION public.fn_settlement_effect_guard() RESET search_path",
+    ],
+    ids=[
+        "key-unique", "key-guard", "hold-guard", "hold-check", "delete-guard", "slot-trigger", "closure-trigger",
+        "effect-trigger", "effect-function",
+    ],
+)
+def test_upgrade_refuses_a_drifted_predecessor_before_any_change(
+    at_parent: Engine, alembic_config: Config, statement: str
+) -> None:
+    run(at_parent, statement)
+
+    with pytest.raises(RuntimeError, match="predecessor"):
+        command.upgrade(alembic_config, REVISION)
+
+    with at_parent.connect() as c:
+        assert c.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == PARENT
+        assert not c.execute(text("SELECT count(*) FROM pg_proc WHERE proname = :a"), {"a": APPROVE}).scalar_one()

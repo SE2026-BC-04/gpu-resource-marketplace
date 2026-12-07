@@ -12,10 +12,11 @@ bootstrap as ``NOLOGIN`` groups; personal logins, their appointment and every bo
 
 A call is refused, with nothing written, unless: the session is ``READ COMMITTED``; the actor is ``session_user``
 (never ``current_user``), not a superuser, database owner or holder of a privileged attribute, in exactly the
-matching recovery group and in no runtime, provisioning or owner role; the bounds are valid; the slot is held and
-named exactly (operation and version). Approval and application are different persons. An application needs the last
-log record to be an approval of the same operation, version, decision and digest by a login that still exists, still
-logs in and is still only an approver. A non-``KEEP`` approval and every application need every Manager stopped
+matching recovery group, in no runtime, provisioning or owner role and with ADMIN OPTION on none of them or on a recovery group; the bounds are valid; the slot is held and
+named exactly (operation and version). A FINALIZE or REJECT slot is KEEP-only while the offline evidence access (GB4-D05)
+is on hold. Approval and application are different persons. An application needs the last log record to be an approval
+of the same operation, version, decision and digest by the same role (name and OID) that still logs in, is not the
+database owner and is still only an approver. A replay is answered only for the role (name and OID) that wrote it. A non-``KEEP`` approval and every application need every Manager stopped
 (``pg_stat_clear_snapshot()``, no backend of a ``gpm_manager_rw`` member, no prepared transaction); that read is
 necessary, not sufficient: the offline cessation evidence is bound by the digest. The graph is judged under the
 Listing, Job and attempt locks, and no business row is written.
@@ -35,12 +36,14 @@ Revises: 0013_worker_security_hold
 Create Date: 2026-12-06
 """
 
+import hashlib
 from collections.abc import Sequence
 from typing import Union
 
 import sqlalchemy as sa
 from alembic import context, op
 
+from gpu_marketplace.common import rollout_readiness
 from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 
 revision: str = "0014_gate_b_recovery"
@@ -66,6 +69,20 @@ APPROVE = "settlement_approve"
 APPLY = "settlement_apply"
 BOUNDS = "fn_settlement_recovery_bounds"
 SLOT_GUARD = "fn_execution_attempts_guard_update"
+# SHA-256 of ``pg_proc.prosrc`` of every other guard function as revision 0013 leaves it. Frozen here: the rollout probe
+# pins the head, which a later revision may move.
+PREDECESSOR_BODIES = {
+    "fn_jobs_guard_update": "37e76fceaa2cbd40571fd73dca1ea55f49b362308a736198df161bbdf3f3cdcd",
+    "fn_jobs_guard_delete": "79163853ba732c7cda5e335aa79ce6157a5917989edc67cf8a69ed60d3cee75e",
+    "fn_workers_security_hold_guard": "89f9631445bfb2fab9e44459ba7bbc8d01e51f04c092f77f725cf906947daa16",
+    "fn_gpu_listings_guard_update": "3bde72b3c0f1e529bcf604d89fb11f53e7c77cf265a0f79610601fff690d7d36",
+    "fn_allocations_guard_update": "a0fc55897b120f4f3edb7e19e85b6b1c3c45004132d8d25eb5a3fdff33f2a05d",
+    "fn_result_inbox_guard_update": "ac094aea08d624a07ddb0351e5c7f7191d02d0ccbeb70a2fde5323a4af2d5446",
+    "fn_settlement_effect_guard": "1021fa399f671abafb95eb5a1ca8ae54a4664b53f32f251f5fa9f2623b637625",
+    "fn_settlement_closure_guard": "43e9fe417cc5b35666a587ebb8940302d9bdef7ebc82a59081cb80d66942e467",
+    "fn_execution_outbox_repair_guard": "da0649546d2ff6cfde600bb4fd5b754f76051e16e80e3ed805eba972d047078e",
+    "fn_worker_public_keys_guard_update": "d5f3894370d7d00977ea18c71d03e05d64f4e1b9e65dfc3b9a4dc5d06bb89dde",
+}
 # The bounds validation assumes these worst-case record sizes (jsonb text bytes); the tests measure the real shape.
 APPROVAL_FIXED = 600
 APPROVAL_PER_REFERENCE_BYTE = 2
@@ -202,6 +219,23 @@ COMMON_DECLARE = """
     reserve_bytes integer;
 """
 
+def _forbidden(role_oid: str) -> str:
+    """The roles a person must not hold, as one predicate for the actor and for the approver an apply relies on.
+
+    Membership in a runtime, provisioning or owner role is refused; so is ADMIN OPTION on any of them or on a recovery
+    group, because a login that may grant roles can give itself the other group and the separation of persons would
+    rest on a promise.
+    """
+    member = " OR ".join(
+        f"pg_catalog.pg_has_role({role_oid}, '{role}', 'MEMBER')" for role in ("gpm_api_rw", "gpm_manager_rw", "gpm_provision_rw", OWNER)
+    )
+    admin = " OR ".join(
+        f"pg_catalog.pg_has_role({role_oid}, '{role}', 'MEMBER WITH ADMIN OPTION')"
+        for role in ("gpm_api_rw", "gpm_manager_rw", "gpm_provision_rw", OWNER, APPROVER, EXECUTOR)
+    )
+    return f"({member} OR {admin})"
+
+
 # Steps 1 and 2: isolation, then the actor.
 ACTOR_CHECK = f"""
     isolation := pg_catalog.current_setting('transaction_isolation');
@@ -215,10 +249,7 @@ ACTOR_CHECK = f"""
        AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls
                 OR r.oid = d.datdba);
     IF actor_oid IS NULL
-       OR pg_catalog.pg_has_role(actor_oid, 'gpm_api_rw', 'MEMBER')
-       OR pg_catalog.pg_has_role(actor_oid, 'gpm_manager_rw', 'MEMBER')
-       OR pg_catalog.pg_has_role(actor_oid, 'gpm_provision_rw', 'MEMBER')
-       OR pg_catalog.pg_has_role(actor_oid, '{OWNER}', 'MEMBER')
+       OR {_forbidden("actor_oid")}
        OR (pg_catalog.pg_has_role(actor_oid, '{APPROVER}', 'MEMBER')
            AND pg_catalog.pg_has_role(actor_oid, '{EXECUTOR}', 'MEMBER')) THEN
         {_refusal("actor")}
@@ -270,6 +301,13 @@ HELD = f"""
     END IF;
     IF s_op IS DISTINCT FROM p_operation OR s_version <> p_version THEN
         {_refusal("stale")}
+    END IF;
+"""
+
+# GB4-D05 (offline evidence access) is HOLD: a recovery of a FINALIZE or REJECT slot is KEEP-only until it is decided.
+EVIDENCE_HOLD = f"""
+    IF s_kind IN ('FINALIZE', 'REJECT') THEN
+        {_refusal("evidence_hold")}
     END IF;
 """
 
@@ -351,7 +389,8 @@ APPROVE_BODY = f"""
     END IF;
 {LOCKS}
     IF prior IS NOT NULL THEN
-        IF prior ->> 'type' = 'APPROVAL' AND prior ->> 'actor' = actor AND prior ->> 'decision' = p_decision
+        IF prior ->> 'type' = 'APPROVAL' AND prior ->> 'actor' = actor AND (prior ->> 'actor_oid')::oid = actor_oid
+           AND prior ->> 'decision' = p_decision
            AND prior ->> 'operation_id' = p_operation::text AND (prior ->> 'version')::bigint = p_version
            AND prior ->> 'evidence_sha256' = pg_catalog.encode(p_digest, 'hex')
            AND prior ->> 'operator_ref' = p_operator_ref AND prior ->> 'evidence_ref' = p_evidence_ref THEN
@@ -361,6 +400,7 @@ APPROVE_BODY = f"""
     END IF;
 {HELD}
     IF p_decision <> 'KEEP' THEN
+{EVIDENCE_HOLD}
 {CESSATION}
     END IF;
 {GRAPH}
@@ -376,7 +416,10 @@ APPROVE_BODY = f"""
         'evidence_sha256', pg_catalog.encode(p_digest, 'hex'), 'operator_ref', p_operator_ref,
         'evidence_ref', p_evidence_ref);
     need_entries := CASE WHEN p_decision = 'KEEP' THEN 1 ELSE 2 END;
-    reserve_bytes := CASE WHEN p_decision = 'KEEP' THEN 0 ELSE {APPLY_WORST} END;
+    -- after a non-KEEP approval the operator must still be able to apply it or to withdraw it with a KEEP record,
+    -- and a withdrawal is an approval-sized record: reserve the larger of the two
+    reserve_bytes := CASE WHEN p_decision = 'KEEP' THEN 0
+                          ELSE GREATEST({APPLY_WORST}, {APPROVAL_FIXED} + {APPROVAL_PER_REFERENCE_BYTE} * ref_max) END;
     IF pg_catalog.jsonb_array_length(s_log) + need_entries > max_entries
        OR pg_catalog.octet_length((s_log || pg_catalog.jsonb_build_array(rec))::text) + reserve_bytes > max_bytes THEN
         {_refusal("log_full")}
@@ -404,7 +447,8 @@ APPLY_BODY = f"""
 {BOUNDS_CHECK}
 {LOCKS}
     IF prior IS NOT NULL THEN
-        IF prior ->> 'type' = 'APPLY' AND prior ->> 'actor' = actor AND prior ->> 'decision' = p_decision
+        IF prior ->> 'type' = 'APPLY' AND prior ->> 'actor' = actor AND (prior ->> 'actor_oid')::oid = actor_oid
+           AND prior ->> 'decision' = p_decision
            AND prior ->> 'operation_id' = p_operation::text AND (prior ->> 'version')::bigint = p_version
            AND prior ->> 'evidence_sha256' = pg_catalog.encode(p_digest, 'hex') THEN
             RETURN prior;
@@ -412,6 +456,7 @@ APPLY_BODY = f"""
         {_refusal("replay_conflict")}
     END IF;
 {HELD}
+{EVIDENCE_HOLD}
     last_record := s_log -> (pg_catalog.jsonb_array_length(s_log) - 1);
     IF last_record IS NULL OR last_record ->> 'type' <> 'APPROVAL' OR last_record ->> 'decision' <> p_decision
        OR last_record ->> 'operation_id' <> p_operation::text OR (last_record ->> 'version')::bigint <> p_version
@@ -419,16 +464,15 @@ APPLY_BODY = f"""
         {_refusal("binding")}
     END IF;
     SELECT true INTO approver_ok
-      FROM pg_catalog.pg_roles r
-     WHERE r.rolname = last_record ->> 'actor' AND r.oid = (last_record ->> 'actor_oid')::oid
-       AND r.rolcanlogin AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls)
+      FROM pg_catalog.pg_roles r, pg_catalog.pg_database d
+     WHERE d.datname = pg_catalog.current_database()
+       AND r.rolname = last_record ->> 'actor' AND r.oid = (last_record ->> 'actor_oid')::oid
+       AND r.rolcanlogin AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls
+                                  OR r.oid = d.datdba)
        AND r.rolname <> actor AND r.oid <> actor_oid
        AND pg_catalog.pg_has_role(r.oid, '{APPROVER}', 'MEMBER')
        AND NOT pg_catalog.pg_has_role(r.oid, '{EXECUTOR}', 'MEMBER')
-       AND NOT pg_catalog.pg_has_role(r.oid, 'gpm_api_rw', 'MEMBER')
-       AND NOT pg_catalog.pg_has_role(r.oid, 'gpm_manager_rw', 'MEMBER')
-       AND NOT pg_catalog.pg_has_role(r.oid, 'gpm_provision_rw', 'MEMBER')
-       AND NOT pg_catalog.pg_has_role(r.oid, '{OWNER}', 'MEMBER');
+       AND NOT {_forbidden("r.oid")};
     IF approver_ok IS NOT TRUE THEN
         {_refusal("approver")}
     END IF;
@@ -512,6 +556,30 @@ def bound_lock_waits(bind: sa.engine.Connection) -> None:
         bind.execute(sa.text(f"SET LOCAL lock_timeout = '{DEFAULT_LOCK_TIMEOUT}'"))
 
 
+def predecessor_problems(bind: sa.engine.Connection) -> list[str]:
+    """The invariants revisions 0010 to 0013 leave behind: guard triggers and bodies, key uniqueness, hold columns."""
+    functions = {SLOT_GUARD, *PREDECESSOR_BODIES}
+    guards = tuple(guard for guard in rollout_readiness.GUARDS if guard[2] in functions)
+    found = [
+        str(problem)
+        for problem in rollout_readiness.guard_problems(bind, guards)
+        # Bodies are judged against the pins of this revision, not against the head the probe expects.
+        if problem.code is not rollout_readiness.ProblemCode.GUARD_FUNCTION_BODY
+    ]
+    for problem in rollout_readiness.unique_key_problems(bind) + rollout_readiness.hold_problems(bind):
+        found.append(str(problem))
+    bodies = bind.execute(
+        sa.text(
+            "SELECT proname, prosrc FROM pg_proc WHERE pronamespace = 'public'::regnamespace "
+            "AND proname = ANY(CAST(:n AS text[])) AND pronargs = 0"
+        ),
+        {"n": list(PREDECESSOR_BODIES)},
+    ).all()
+    installed = {name: hashlib.sha256(source.encode("utf-8")).hexdigest() for name, source in bodies}
+    found += [f"body of {name}" for name, digest in PREDECESSOR_BODIES.items() if installed.get(name) != digest]
+    return found
+
+
 def recovery_problems(bind: sa.engine.Connection, *, installed: bool = True) -> list[str]:
     """Effective privileges of the three recovery roles against the approved set; nothing else, nothing wider."""
     problems: list[str] = []
@@ -567,22 +635,60 @@ def recovery_problems(bind: sa.engine.Connection, *, installed: bool = True) -> 
     problems += [f"{p} on {t}.{c} for {r} carries the grant option" for r, t, c, p in optioned]
     callable_rows = bind.execute(
         sa.text(
-            "SELECT r.rolname, p.proname FROM pg_roles r CROSS JOIN pg_proc p "
+            "SELECT r.rolname, p.proname, pg_get_function_identity_arguments(p.oid), pg_get_userbyid(p.proowner), p.prokind "
+            "FROM pg_roles r CROSS JOIN pg_proc p "
             "WHERE r.rolname = ANY(CAST(:roles AS text[])) AND p.pronamespace = 'public'::regnamespace "
             "AND has_function_privilege(r.oid, p.oid, 'EXECUTE')"
         ),
         {"roles": [OWNER, APPROVER, EXECUTOR]},
     ).all()
-    allowed = {(OWNER, APPROVE), (OWNER, APPLY), (OWNER, BOUNDS), (APPROVER, APPROVE), (EXECUTOR, APPLY)} if installed else set()
-    # The owner may also run the guard functions it fires and the others of schema public that PUBLIC may call.
-    problems += [f"{role} can execute public.{name}" for role, name in callable_rows if (role, name) not in allowed and not name.startswith("fn_")]
-    for _, name, _, _ in SIGNATURES + ((BOUNDS, "", "", ""),):
+    # The exact matrix: role, name, argument identity, owner and kind. No name prefix is exempt, no overload is ignored.
+    allowed = (
+        {
+            (OWNER, APPROVE, APPROVE_ARGS, OWNER, "f"),
+            (OWNER, APPLY, APPLY_ARGS, OWNER, "f"),
+            (OWNER, BOUNDS, "", OWNER, "f"),
+            (APPROVER, APPROVE, APPROVE_ARGS, OWNER, "f"),
+            (EXECUTOR, APPLY, APPLY_ARGS, OWNER, "f"),
+        }
+        if installed
+        else set()
+    )
+    problems += [
+        f"{role} can execute public.{name}({arguments}) owned by {function_owner}"
+        for role, name, arguments, function_owner, kind in callable_rows
+        if (role, name, arguments, function_owner, kind) not in allowed
+    ]
+    problems += [
+        f"{role} cannot execute public.{name}({arguments})"
+        for role, name, arguments, function_owner, kind in sorted(allowed)
+        if (role, name, arguments, function_owner, kind) not in {tuple(row) for row in callable_rows}
+    ]
+    for name in (APPROVE, APPLY, BOUNDS):
         public_can = bind.execute(
-            sa.text("SELECT has_function_privilege(0, p.oid, 'EXECUTE') FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND p.proname = :n"),
+            sa.text(
+                "SELECT coalesce(bool_or(has_function_privilege(0, p.oid, 'EXECUTE')), false) FROM pg_proc p "
+                "WHERE p.pronamespace = 'public'::regnamespace AND p.proname = :n"
+            ),
             {"n": name},
-        ).scalar()
+        ).scalar_one()
         if public_can:
             problems.append(f"PUBLIC can execute public.{name}")
+    # The ACL of each function, whoever the grantee is: its owner and its one group, never with the grant option.
+    acl = {(APPROVE, APPROVE_ARGS): {OWNER, APPROVER}, (APPLY, APPLY_ARGS): {OWNER, EXECUTOR}, (BOUNDS, ""): {OWNER}}
+    entries = bind.execute(
+        sa.text(
+            "SELECT p.proname, pg_get_function_identity_arguments(p.oid), "
+            "CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END, a.is_grantable "
+            "FROM pg_proc p CROSS JOIN aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a "
+            "WHERE p.pronamespace = 'public'::regnamespace AND p.proname = ANY(CAST(:n AS text[]))"
+        ),
+        {"n": [APPROVE, APPLY, BOUNDS]},
+    ).all()
+    for name, arguments, grantee, grantable in entries:
+        approved = acl.get((name, arguments))
+        if approved is not None and (grantee not in approved or (grantable and grantee != OWNER)):
+            problems.append(f"the ACL of public.{name} names {grantee}{' with grant option' if grantable else ''}")
     return problems
 
 
@@ -631,6 +737,9 @@ def run_preflight(bind: sa.engine.Connection, heads: Sequence[str], script) -> N
     expected = fence._guard_function(SLOT_GUARD, "", fence.SLOT_BODY).split("$fence$")[1]
     if installed != expected:
         raise refuse("fn_execution_attempts_guard_update is not the body of revision 0010")
+    drifted = predecessor_problems(bind)
+    if drifted:
+        raise refuse("a predecessor revision drifted: " + "; ".join(drifted[:5]))
 
 
 def upgrade() -> None:
