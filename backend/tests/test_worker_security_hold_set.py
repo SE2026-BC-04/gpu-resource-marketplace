@@ -82,7 +82,7 @@ class _Connection:
             ("SELECT current_user = ", "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r", "SELECT COALESCE(")
         ):
             return _Result([db.identity_allowed])
-        if sql.startswith(("SET ", "SELECT pg_catalog.set_config", "SELECT pg_advisory")):
+        if sql.startswith(("SET ", "SELECT pg_catalog.set_config", "SELECT pg_catalog.pg_advisory")):
             return _Result([None])
         known = db.exists and p["worker_id"] == db.worker_id
         if sql.startswith("UPDATE public.workers SET security_hold"):
@@ -117,7 +117,7 @@ def test_set_takes_the_exclusive_worker_lock_first_and_locks_no_row() -> None:
 
     assert (result.outcome, result.version, result.held_at, result.reconciled) == ("HELD", 1, AT, False)
     statements = " | ".join(db.log)
-    assert statements.index("pg_advisory_xact_lock(hashtextextended('gpm:worker-key:'") < statements.index(
+    assert statements.index("pg_advisory_xact_lock(pg_catalog.hashtextextended('gpm:worker-key:'") < statements.index(
         "UPDATE public.workers"
     )
     assert "READ COMMITTED" in db.log[0]

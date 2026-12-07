@@ -17,13 +17,14 @@ from uuid import UUID, uuid4
 
 import pytest
 from db_safety import TestDatabase
+from gpu_marketplace.key_provisioning.security_hold import WorkerSecurityHoldV1
 from gpu_marketplace.key_provisioning.service import (
     KeyLifecycleError,
     KeyMaterialV1,
     WorkerKeyLifecycleV1,
 )
 from key_lifecycle_fakes import material
-from key_lifecycle_roles import writer_connect
+from key_lifecycle_roles import temporary_role, writer_connect
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.engine.url import make_url
@@ -114,9 +115,14 @@ def shadow_schema(owner: Engine, search_path: str) -> Iterator[None]:
         run(owner, "DROP SCHEMA shadow CASCADE")
 
 
-def shadow_count(owner: Engine) -> int:
+def shadow_rows(owner: Engine) -> set[tuple]:
+    """Every shadow key row, so that an added row and a retirement are both visible."""
     with owner.connect() as connection:
-        return connection.execute(text("SELECT count(*) FROM shadow.worker_public_keys")).scalar_one()
+        return {
+            tuple(row) for row in connection.execute(
+                text("SELECT key_id, worker_id, retired_at FROM shadow.worker_public_keys")
+            )
+        }
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)
@@ -134,9 +140,9 @@ def test_a_shadow_schema_first_in_the_search_path_is_not_read_or_written(
                     "INSERT INTO shadow.worker_public_keys SELECT key_id, worker_id, public_key_raw, retired_at "
                     "FROM public.worker_public_keys",
                 )
-            before = shadow_count(owner)
+            before = shadow_rows(owner)
             call(writer(login.connect))
-            assert shadow_count(owner) == before
+            assert shadow_rows(owner) == before
     assert public_keys(owner, worker_id) == expected
 
 
@@ -262,7 +268,11 @@ DRIFTS = {
     ),
     "admin_option_on_the_group": ([f"GRANT {GROUP} TO {LOGIN} WITH ADMIN OPTION"], []),
     "set_false_on_the_group": ([f"GRANT {GROUP} TO {LOGIN} WITH SET FALSE"], []),
+    "inherit_false_on_the_group": ([f"GRANT {GROUP} TO {LOGIN} WITH INHERIT FALSE"], []),
+    "no_direct_membership": ([f"REVOKE {GROUP} FROM {LOGIN}"], []),
 }
+# Without the inherited membership the login cannot even reach the identity check: give it the plain access directly.
+LOSES_CONNECT = ("inherit_false_on_the_group", "no_direct_membership")
 
 
 @pytest.mark.parametrize("drift", list(DRIFTS))
@@ -270,18 +280,39 @@ def test_any_membership_beyond_the_approved_one_is_refused(
     owner: Engine, test_database: TestDatabase, drift: str
 ) -> None:
     grants, revokes = DRIFTS[drift]
-    item = material(new_worker(owner))
+    worker_id = new_worker(owner)
+    item = material(worker_id)
+    database = f'"{test_database.database}"'
+    if drift in LOSES_CONNECT:
+        direct = [f"GRANT CONNECT ON DATABASE {database} TO {{}}", "GRANT USAGE ON SCHEMA public TO {}",
+                  "GRANT SELECT (security_hold, security_hold_at, security_hold_version, id) ON workers TO {}"]
+        grants = grants + [statement.format(LOGIN) for statement in direct]
+        revokes = [statement.format(LOGIN).replace("GRANT", "REVOKE", 1).replace(" TO ", " FROM ")
+                   for statement in direct]
     run(owner, f"CREATE ROLE {UNRELATED} NOLOGIN")
     try:
         with provisioning_login(owner, test_database) as login:
             try:
                 run(owner, *grants)
                 refused_identity(login.connect, LOGIN, owner, item)
+                with pytest.raises(KeyLifecycleError) as hold:  # the set-hold writer draws the same boundary
+                    WorkerSecurityHoldV1(login.connect, expected_db_role=LOGIN, **BUDGETS).set_hold(
+                        worker_id, expected_version=0
+                    )
+                assert hold.value.code == "IDENTITY_NOT_ALLOWED"
             finally:
                 if revokes:
                     run(owner, *revokes)
     finally:
         run(owner, f"DROP ROLE {UNRELATED}")
+
+
+@pytest.mark.parametrize("named", ["itself", "the_reserved_login"])
+def test_a_nologin_role_entered_by_a_superuser_is_refused(owner: Engine, named: str) -> None:
+    """R186-01: no identity exception for a role that cannot log in, whatever grants it holds."""
+    item = material(new_worker(owner))
+    with temporary_role(owner) as role:
+        refused_identity(writer_connect(owner, role), role if named == "itself" else LOGIN, owner, item)
 
 
 def test_a_superuser_session_authorized_as_the_login_is_refused(owner: Engine, test_database: TestDatabase) -> None:

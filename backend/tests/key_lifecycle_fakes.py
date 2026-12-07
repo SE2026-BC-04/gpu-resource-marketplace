@@ -17,7 +17,7 @@ from gpu_marketplace.result_verification.verifier_v1 import key_registration_mes
 from key_fixtures_v1 import new_signer
 
 RETIRED = datetime(2026, 11, 1, tzinfo=timezone.utc)
-ROLE = "test-provisioning-role"
+ROLE = "gpm_provision_app"  # the only name the writer accepts (R186-01)
 
 
 class _Driver(Exception):
@@ -120,30 +120,32 @@ class FakeConnection:
         db = self.db
         db.log.append(sql)
         db.parameters.append(p)
-        if sql.startswith("SELECT current_user = "):
+        if sql.startswith(
+            ("SELECT current_user = ", "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r", "SELECT COALESCE(")
+        ):
             return _Result([db.identity_allowed])
-        if sql.startswith(("SET ", "SELECT set_config", "SELECT pg_advisory")):
+        if sql.startswith(("SET ", "SELECT pg_catalog.set_config", "SELECT pg_catalog.pg_advisory")):
             return _Result([None])
-        if sql.startswith("SELECT id FROM workers"):
+        if sql.startswith("SELECT id FROM public.workers"):
             return _Result([p["worker_id"]] if p["worker_id"] in db.workers else [])
-        if sql.startswith("SELECT worker_id, public_key_raw, retired_at FROM worker_public_keys"):
+        if sql.startswith("SELECT worker_id, public_key_raw, retired_at FROM public.worker_public_keys"):
             row = db.keys.get(p["key_id"])
             return _Result([] if row is None else [SimpleNamespace(
                 worker_id=row[0], public_key_raw=row[1], retired_at=row[2])])
-        if sql.startswith("SELECT key_id FROM worker_public_keys"):
+        if sql.startswith("SELECT key_id FROM public.worker_public_keys"):
             return _Result([
                 SimpleNamespace(key_id=key_id) for key_id, row in db.keys.items()
                 if row[0] == p["worker_id"] and row[2] is None
             ])
-        if sql.startswith("SELECT count(*) FROM jobs"):
+        if sql.startswith("SELECT pg_catalog.count(*) FROM public.jobs"):
             return _Result([db.running])
-        if sql.startswith("INSERT INTO worker_public_keys"):
+        if sql.startswith("INSERT INTO public.worker_public_keys"):
             if db.insert_error is not None:
                 raise db.insert_error
             self.pending.append(lambda: db.keys.__setitem__(
                 p["key_id"], [p["worker_id"], p["public_key_raw"], None]))
             return _Result([])
-        if sql.startswith("UPDATE worker_public_keys SET retired_at"):
+        if sql.startswith("UPDATE public.worker_public_keys SET retired_at"):
             self.pending.append(lambda: db.keys[p["key_id"]].__setitem__(2, RETIRED))
             return _Result([p["key_id"]])
         raise AssertionError(f"unexpected statement: {sql}")

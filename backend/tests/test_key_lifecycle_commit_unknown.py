@@ -53,7 +53,7 @@ def assert_reconciled_under_both_locks(db):
     after = reconciliation_log(db)
     worker = next(i for i, sql in enumerate(after) if "'gpm:worker-key:'" in sql)
     key = next(i for i, sql in enumerate(after) if "'gpm:worker-key-id'" in sql)
-    read = next(i for i, sql in enumerate(after) if "FROM worker_public_keys WHERE key_id" in sql)
+    read = next(i for i, sql in enumerate(after) if "FROM public.worker_public_keys WHERE key_id" in sql)
     assert after.index("BEGIN") < worker < key < read
     assert "COMMIT" not in after
 
