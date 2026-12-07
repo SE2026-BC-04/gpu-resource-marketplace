@@ -3,7 +3,8 @@
 ``TV3_INCIDENT_FENCE_DELTA.md`` sections 1.2, 2 and 3 and ``DEC-P2C-FENCE-FINAL-04``. The columns, the guard and the
 grants are migration ``0013`` (TV2); this file runs the real ``WorkerSecurityHoldV1`` and ``WorkerKeyLifecycleV1``
 through the reserved login ``gpm_provision_app`` created for one test and dropped again (roles are cluster-wide).
-It covers FEN-DB-19 and FEN-DB-20 at the level of the writer, and the identity refusals of KL-35.
+It is writer-level evidence relevant to FEN-DB-19 and FEN-DB-20, and covers the identity refusals of KL-35. It does not
+accept either of them: that needs the fenced domain paths.
 
 What this is not: no domain path reads the fence, so nothing here shows that a hold blocks any effect. It is not
 N-13 or N-14 (see the module docstring of ``test_key_provisioning_role_postgres``). Waits are observed in
@@ -303,12 +304,72 @@ def test_keys_written_before_the_hold_are_unchanged_by_it(owner: Engine, test_da
         assert active_keys(owner, worker_id) == before == {k1.key_id, k2.key_id}
 
 
-def test_a_set_waits_for_a_key_writer_that_holds_the_worker_lock_and_then_succeeds(
+# Both commit orders against the ACTUAL key writer, under the reserved login, with the writer stopped just before
+# COMMIT by a barrier (``PausedCommit``). Every wait is observed in ``pg_locks``. This is writer-level evidence: the
+# actual ``WorkerSecurityHoldV1`` against the actual ``WorkerKeyLifecycleV1``. It is not FEN-DB-19 acceptance.
+
+
+def key_operation(login: Engine, owner: Engine, worker_id: UUID, kind: str) -> tuple[Callable, Callable[[], set]]:
+    """The key writer step to run, and what the active keys must be once it has committed."""
+    if kind == "register":
+        item = material(worker_id)
+        return (lambda connect: lifecycle(connect).register(item)), (lambda: {item.key_id})
+    item = material(worker_id)  # "retire": a key that is already active, retired by the step
+    lifecycle(login.connect).register(item)
+    return (lambda connect: lifecycle(connect).retire(worker_id, item.key_id)), (lambda: set())
+
+
+@pytest.mark.parametrize("kind", ["register", "retire"])
+def test_a_set_waits_for_an_actual_key_writer_that_is_about_to_commit_and_then_holds(
+    owner: Engine, test_database: TestDatabase, kind: str
+) -> None:
+    """Order 1: the key writer commits first, the set queues behind it and commits second."""
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login, ThreadPoolExecutor(2) as pool:
+        step, keys_after = key_operation(login, owner, worker_id, kind)
+        before = active_keys(owner, worker_id)
+        paused = PausedCommit(login.connect)
+        key_writer: Future = pool.submit(step, paused)
+        assert paused.at_commit.wait(20)
+        hold: Future = pool.submit(setter(login.connect).set_hold, worker_id, expected_version=0)
+        wait_until(lambda: worker_lock_waiters(owner) == 1, "the setter to queue behind the key writer")
+        assert fence(owner, worker_id) == CLEAR and not hold.done()
+        assert active_keys(owner, worker_id) == before  # the key step is not committed yet either
+        paused.release.set()
+        assert key_writer.result(timeout=20).outcome in ("REGISTERED", "RETIRED")
+        assert hold.result(timeout=20).outcome == "HELD"
+    assert fence(owner, worker_id)[2] == 1 and active_keys(owner, worker_id) == keys_after()
+
+
+@pytest.mark.parametrize("kind", ["register", "retire"])
+def test_an_actual_key_writer_waits_for_a_set_that_has_not_committed_and_then_runs_under_the_hold(
+    owner: Engine, test_database: TestDatabase, kind: str
+) -> None:
+    """Order 2: the set commits first, the key writer queues behind it and still succeeds under the hold."""
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login, ThreadPoolExecutor(2) as pool:
+        step, keys_after = key_operation(login, owner, worker_id, kind)
+        before = active_keys(owner, worker_id)
+        paused = PausedCommit(login.connect)
+        hold: Future = pool.submit(setter(paused).set_hold, worker_id, expected_version=0)
+        assert paused.at_commit.wait(20)
+        key_writer: Future = pool.submit(step, login.connect)
+        wait_until(lambda: worker_lock_waiters(owner) == 1, "the key writer to queue behind the set")
+        assert fence(owner, worker_id) == CLEAR and active_keys(owner, worker_id) == before and not key_writer.done()
+        paused.release.set()
+        assert hold.result(timeout=20).outcome == "HELD"
+        assert key_writer.result(timeout=20).outcome in ("REGISTERED", "RETIRED")
+    assert fence(owner, worker_id)[2] == 1 and active_keys(owner, worker_id) == keys_after()
+
+
+def test_premise_a_set_queues_behind_any_holder_of_the_exclusive_worker_lock(
     owner: Engine, test_database: TestDatabase
 ) -> None:
+    """A protocol premise only: the holder is a plain transaction, not an actual writer, so this is not writer
+    evidence. The tests above are."""
     worker_id = new_worker(owner)
     with provisioning_login(owner, test_database) as login, owner.connect() as holder, ThreadPoolExecutor(1) as pool:
-        transaction = holder.begin()  # stands in for a key writer in the middle of its transaction
+        transaction = holder.begin()
         holder.execute(text(
             "SELECT pg_advisory_xact_lock(hashtextextended('gpm:worker-key:' || CAST(:w AS text), 0))"
         ), {"w": worker_id})
@@ -318,24 +379,6 @@ def test_a_set_waits_for_a_key_writer_that_holds_the_worker_lock_and_then_succee
         transaction.commit()
         assert future.result(timeout=20).outcome == "HELD"
     assert fence(owner, worker_id)[2] == 1
-
-
-def test_a_key_writer_waits_for_a_set_that_has_not_committed_and_then_registers_under_the_hold(
-    owner: Engine, test_database: TestDatabase
-) -> None:
-    worker_id = new_worker(owner)
-    item = material(worker_id)
-    with provisioning_login(owner, test_database) as login, ThreadPoolExecutor(2) as pool:
-        paused = PausedCommit(login.connect)
-        hold: Future = pool.submit(setter(paused).set_hold, worker_id, expected_version=0)
-        assert paused.at_commit.wait(20)
-        register: Future = pool.submit(lifecycle(login.connect).register, item)
-        wait_until(lambda: worker_lock_waiters(owner) == 1, "the key writer to queue on the Worker lock")
-        assert fence(owner, worker_id) == CLEAR and active_keys(owner, worker_id) == set()  # nothing is committed
-        paused.release.set()
-        assert hold.result(timeout=20).outcome == "HELD"
-        assert register.result(timeout=20).outcome == "REGISTERED"
-    assert fence(owner, worker_id)[2] == 1 and active_keys(owner, worker_id) == {item.key_id}
 
 
 # --- (d) FEN-DB-20 at the level of the writer: Worker lock exclusive, no row lock, no key lock ----
