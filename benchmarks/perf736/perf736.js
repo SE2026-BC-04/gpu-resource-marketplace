@@ -2,7 +2,7 @@ import http from "k6/http";
 import exec from "k6/execution";
 import { check, fail, sleep } from "k6";
 import { Counter, Rate, Trend } from "k6/metrics";
-import { ACTIONS, PROFILE, scenarioOptions, selectAction, selectFixtureItem, validateAccountsManifest, weightedChoice } from "./profile.mjs";
+import { ACTIONS, PROFILE, correlationId, scenarioOptions, selectAction, selectFixtureItem, validateAccountsManifest, weightedChoice } from "./profile.mjs";
 
 const plateauReadMs = new Trend("perf736_read_latency_ms", true);
 const plateauSubmitMs = new Trend("perf736_submit_latency_ms", true);
@@ -71,8 +71,9 @@ function jsonHeaders(account, operation) {
 
 function request(account, action, method, path, body = undefined, expected = (status) => status >= 200 && status < 300) {
   const plateau = Date.now() - exec.scenario.startTime >= PROFILE.rampSeconds * 1000;
-  const tags = { ...runTag, role: account.role, operation: action.id, phase: plateau ? "plateau" : "ramp" };
-  const params = { headers: jsonHeaders(account, action.id), tags };
+  const requestId = correlationId(dataset, repetition, exec.vu.idInTest, exec.vu.iterationInScenario);
+  const tags = { ...runTag, role: account.role, operation: action.id, phase: plateau ? "plateau" : "ramp", request_id: requestId };
+  const params = { headers: { ...jsonHeaders(account, action.id), "X-Perf736-Request-Id": requestId, "X-Perf736-Operation": action.kind }, tags };
   const response = http.request(method, `${baseUrl}${path}`, body === undefined ? null : JSON.stringify(body), params);
   completedActions.add(1, tags);
   allResponses.add(1, tags);

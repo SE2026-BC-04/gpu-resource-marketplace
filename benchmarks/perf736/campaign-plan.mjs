@@ -31,3 +31,9 @@ export function validateCandidateManifest(manifest, sourceRevision) {
   }
   return manifest;
 }
+
+export function requireCleanSource(porcelain) {
+  if (typeof porcelain !== "string" || porcelain.length !== 0) {
+    throw new TypeError("benchmark source worktree must be clean");
+  }
+}

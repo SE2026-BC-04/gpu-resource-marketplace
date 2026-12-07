@@ -1,7 +1,7 @@
 import { mkdir, readFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { buildCampaignPlan, K6_IMAGE, validateCandidateManifest } from "./campaign-plan.mjs";
+import { buildCampaignPlan, K6_IMAGE, validateCandidateManifest, requireCleanSource } from "./campaign-plan.mjs";
 import { validateAccountsManifest } from "./profile.mjs";
 
 function arg(name) {
@@ -28,6 +28,9 @@ const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const gitHead = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" });
 if (gitHead.status !== 0) throw new Error("could not identify source revision");
 const sourceRevision = gitHead.stdout.trim();
+const gitStatus = spawnSync("git", ["status", "--porcelain=v1", "--untracked-files=all"], { cwd: repoRoot, encoding: "utf8" });
+if (gitStatus.status !== 0) throw new Error("could not verify source worktree cleanliness");
+requireCleanSource(gitStatus.stdout);
 const [accounts, candidate, telemetry, hostManifest] = await Promise.all([
   readFile(accountsPath, "utf8").then(JSON.parse),
   readFile(candidatePath, "utf8").then(JSON.parse),

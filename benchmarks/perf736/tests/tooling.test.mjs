@@ -21,12 +21,13 @@ function completeRunEvidence({ selectedActions = 1500, completedActions = 1500, 
   })));
   const k6Points = [];
   const requests = [];
+  const reads = Object.values(ACTIONS).flat().filter((action) => action.kind === "read");
   for (let index = 0; index < 1500; index += 1) {
     const requestId = `request-${index}`;
     const timestamp_ms = startMs + (index % 600) * 1000;
     const operation = index < 1000 ? "read" : "submit";
-    requests.push({ request_id: requestId, timestamp_ms, duration_ms: 100, operation });
-    k6Points.push({ metric: "perf736_all_responses", value: 1, timestamp_ms, tags: { phase: "plateau", request_id: requestId } });
+    requests.push({ request_id: requestId, timestamp_ms, duration_ms: 100, operation, status: operation === "submit" ? 201 : 200 });
+    k6Points.push({ metric: "perf736_all_responses", value: 1, timestamp_ms, tags: { phase: "plateau", request_id: requestId, operation: operation === "read" ? reads[index % reads.length].id : "submit_job" } });
     if (operation === "read") k6Points.push({ metric: "perf736_read_latency_ms", value: 100, timestamp_ms, tags: { phase: "plateau" } });
     else k6Points.push({ metric: "perf736_submit_latency_ms", value: 200, timestamp_ms, tags: { phase: "plateau" } });
   }
@@ -38,9 +39,11 @@ function completeRunEvidence({ selectedActions = 1500, completedActions = 1500, 
     telemetrySamples,
     startMs,
     endMs,
-    serverEvidence: { schema: "perf736.server-timing.v1", start_ms: startMs, end_ms: endMs, samples: requests },
+    sourceRevision: "a".repeat(40),
+    serverEvidence: { schema: "perf736.server-timing.v1", source_revision: "a".repeat(40), start_ms: startMs, end_ms: endMs, samples: requests },
     cohortEvidence: {
       schema: "perf736.role-cohort.v1",
+      source_revision: "a".repeat(40),
       start_ms: startMs,
       end_ms: endMs,
       samples: Array.from({ length: 600 }, (_, index) => ({
@@ -180,8 +183,8 @@ test("client-only run analysis is diagnostic and cannot claim PERF acceptance", 
   assert.equal(diagnostic.verdict, "BLOCKED");
   assert.equal(diagnostic.observations.read_p95_nearest_rank_ms, 2000);
   assert.equal(diagnostic.observations.submit_p95_nearest_rank_ms, 3000);
-  assert.equal(diagnostic.criteria.read_p95, true);
-  assert.equal(diagnostic.criteria.submit_p95, true);
+  assert.equal(diagnostic.criteria.read_p95, false);
+  assert.equal(diagnostic.criteria.submit_p95, false);
   assert.equal(diagnostic.observations.unexpected_5xx_count, 4);
   assert.equal(diagnostic.observations.unexpected_4xx_count, 7);
   assert.equal(diagnostic.observations.transport_failure_count, 3);
@@ -254,4 +257,177 @@ test("acceptance JUnit summary fails closed on skips, xfails, and empty test rep
   assert.equal(xfailed.skipped, 1);
   assert.equal(summarizeJUnitXml('<testsuite tests="0" failures="0" errors="0"/>').component_status, "BLOCKED");
   assert.equal(summarizeJUnitXml('<testsuite tests="2" failures="1" errors="0" skipped="0"/>').component_status, "FAIL");
+});
+
+
+test("request correlation is unique, deterministic, and attached to HTTP and raw response metric", async () => {
+  const { correlationId } = await import("../profile.mjs");
+  const first = correlationId("SCA-1X", 1, 1, 0);
+  assert.equal(first, correlationId("SCA-1X", 1, 1, 0));
+  assert.notEqual(first, correlationId("SCA-1X", 1, 1, 1));
+  assert.notEqual(first, correlationId("SCA-1X", 1, 2, 0));
+  assert.notEqual(first, correlationId("SCA-5X", 1, 1, 0));
+  assert.throws(() => correlationId("SCA-1X", 1, 0, 0));
+  const source = await readFile(new URL("../perf736.js", import.meta.url), "utf8");
+  assert.match(source, /request_id:\s*requestId/);
+  assert.match(source, /["']X-Perf736-Request-Id["']:\s*requestId/);
+});
+
+test("server timings reject negative durations and expose server percentiles", () => {
+  const evidence = completeRunEvidence();
+  evidence.serverEvidence.samples[0].duration_ms = -1;
+  const invalid = analyzeRun(evidence);
+  assert.ok(invalid.blocking_reasons.includes("server timing evidence is not exact-window and request-linked"));
+  evidence.serverEvidence.samples[0].duration_ms = 100;
+  const valid = analyzeRun(evidence);
+  assert.equal(valid.observations.server_read_p95_nearest_rank_ms, 100);
+  assert.equal(valid.observations.server_submit_p95_nearest_rank_ms, 100);
+});
+
+test("analysis CLI accepts explicit server and cohort evidence files", async () => {
+  const source = await readFile(new URL("../analyze-run.mjs", import.meta.url), "utf8");
+  assert.match(source, /arg\("server-evidence"\)/);
+  assert.match(source, /arg\("cohort-evidence"\)/);
+});
+
+test("analysis CLI consumes actual linked evidence and keeps B9 blocked", async () => {
+  const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { spawnSync } = await import("node:child_process");
+  const dir = await mkdtemp(join(tmpdir(), "perf736-cli-"));
+  try {
+    const e = completeRunEvidence();
+    const path = (name) => join(dir, name);
+    const lines = (items) => items.map(JSON.stringify).join("\n");
+    await writeFile(path("k6.jsonl"), lines(e.k6Points.map((p) => ({ type: "Point", metric: p.metric, data: { time: new Date(p.timestamp_ms).toISOString(), value: p.value, tags: p.tags } }))));
+    await writeFile(path("telemetry.jsonl"), lines(e.telemetrySamples));
+    await writeFile(path("server.json"), JSON.stringify(e.serverEvidence));
+    await writeFile(path("cohort.json"), JSON.stringify(e.cohortEvidence));
+    const cli = new URL("../analyze-run.mjs", import.meta.url);
+    const args = [cli.pathname.replace(/^\/(\w:)/, "$1"), `--k6-raw=${path("k6.jsonl")}`, `--telemetry=${path("telemetry.jsonl")}`, `--plateau-start-ms=${e.startMs}`, `--plateau-end-ms=${e.endMs}`, `--server-evidence=${path("server.json")}`, `--cohort-evidence=${path("cohort.json")}`, `--source-revision=${e.sourceRevision}`, `--output=${path("report.json")}`];
+    const result = spawnSync(process.execPath, args, { encoding: "utf8" });
+    assert.equal(result.status, 2, result.stderr);
+    const report = JSON.parse(await readFile(path("report.json"), "utf8"));
+    assert.deepEqual(report.blocking_reasons, ["B9 integrated verification is required before PERF-736 acceptance"]);
+    assert.equal(report.observations.server_read_p95_nearest_rank_ms, 100);
+    const noOverwrite = spawnSync(process.execPath, args, { encoding: "utf8" });
+    assert.notEqual(noOverwrite.status, 0);
+    assert.match(noOverwrite.stderr, /EEXIST/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("server evidence must agree with each k6 operation identity", () => {
+  const e = completeRunEvidence();
+  e.k6Points.filter((p) => p.metric === "perf736_all_responses").forEach((p, i) => { p.tags.operation = i < 1000 ? "browse_listings" : "submit_job"; });
+  e.serverEvidence.samples[0].operation = "submit";
+  assert.ok(analyzeRun(e).blocking_reasons.includes("server timing evidence is not exact-window and request-linked"));
+});
+
+test("campaign source provenance rejects any tracked or untracked worktree changes", async () => {
+  const { requireCleanSource } = await import("../campaign-plan.mjs");
+  assert.doesNotThrow(() => requireCleanSource(""));
+  assert.throws(() => requireCleanSource(" M benchmarks/perf736/perf736.js\n"), /clean/);
+  assert.throws(() => requireCleanSource("?? extra-file\n"), /clean/);
+  assert.throws(() => requireCleanSource(null), /clean/);
+});
+
+test("telemetry requires exactly one observation per second without duplicates or gaps", () => {
+  const rows = REQUIRED_TELEMETRY.flatMap((metric) => [0, 1000, 2000].map((timestamp_ms) => ({ metric, timestamp_ms, value: 1 })));
+  assert.doesNotThrow(() => validateTelemetrySamples(rows, { startMs: 0, endMs: 3000 }));
+  assert.throws(() => validateTelemetrySamples([...rows, rows[0]], { startMs: 0, endMs: 3000 }), /duplicate|exact/);
+  assert.throws(() => validateTelemetrySamples(rows.filter((row) => !(row.metric === REQUIRED_TELEMETRY[0] && row.timestamp_ms === 1000)), { startMs: 0, endMs: 3000 }), /gap|exact/);
+});
+
+test("cohort evidence uses observed per-role values and rejects missing or duplicate seconds", async () => {
+  const { buildCohortEvidence } = await import("../cohort.mjs");
+  const samples = ["CLIENT", "WORKER", "ADMIN"].flatMap((role, i) => [0, 1000].map((timestamp_ms) => ({ role, timestamp_ms, value: i + 1 })));
+  const evidence = buildCohortEvidence(samples, 0, 2000);
+  assert.deepEqual(evidence.samples, [{ timestamp_ms: 0, CLIENT: 1, WORKER: 2, ADMIN: 3 }, { timestamp_ms: 1000, CLIENT: 1, WORKER: 2, ADMIN: 3 }]);
+  assert.throws(() => buildCohortEvidence(samples.slice(1), 0, 2000), /cohort/);
+  assert.throws(() => buildCohortEvidence([...samples, samples[0]], 0, 2000), /cohort/);
+  assert.throws(() => buildCohortEvidence(samples.map((s, i) => i ? s : { ...s, value: 1.5 }), 0, 2000), /cohort/);
+});
+
+test("cohort collector queries each role and writes observed evidence without overwriting", async () => {
+  const { createServer } = await import("node:http");
+  const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { spawn } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const queries = [];
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    queries.push(url.searchParams.get("query"));
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ status: "success", data: { resultType: "matrix", result: [{ values: [[0, "7"], [1, "8"]] }] } }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const dir = await mkdtemp(join(tmpdir(), "cohort-test-"));
+  try {
+    const contract = join(dir, "contract.json"), output = join(dir, "out.json");
+    await writeFile(contract, JSON.stringify({ schema: "perf736.cohort-contract.v1", source_revision: "a".repeat(40), queries: { CLIENT: "client_query", WORKER: "worker_query", ADMIN: "admin_query" } }));
+    const args = [fileURLToPath(new URL("../collect-cohort.mjs", import.meta.url)), `--contract=${contract}`, `--output=${output}`, "--plateau-start-ms=0", "--plateau-end-ms=2000"];
+    const run = () => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, args, { env: { ...process.env, PERF736_PROMETHEUS_URL: `http://127.0.0.1:${server.address().port}` }, stdio: "ignore" });
+      child.on("error", reject); child.on("exit", resolve);
+    });
+    assert.equal(await run(), 0);
+    assert.deepEqual(queries, ["client_query", "worker_query", "admin_query"]);
+    const evidence = JSON.parse(await readFile(output, "utf8"));
+    assert.deepEqual(evidence.samples, [{ timestamp_ms: 0, CLIENT: 7, WORKER: 7, ADMIN: 7 }, { timestamp_ms: 1000, CLIENT: 8, WORKER: 8, ADMIN: 8 }]);
+    assert.notEqual(await run(), 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("performance criteria use server timing and never pass with missing server evidence", () => {
+  const evidence = completeRunEvidence();
+  evidence.serverEvidence.samples.filter((r) => r.operation === "read").forEach((r) => { r.duration_ms = 2500; });
+  const slowServer = analyzeRun(evidence);
+  assert.equal(slowServer.criteria.read_p95, false);
+  assert.equal(slowServer.observations.server_read_p95_nearest_rank_ms, 2500);
+  const noServer = analyzeRun({ ...evidence, serverEvidence: null });
+  assert.equal(noServer.criteria.read_sample_count, false);
+  assert.equal(noServer.criteria.read_p95, false);
+  assert.equal(noServer.criteria.submit_sample_count, false);
+  assert.equal(noServer.criteria.submit_p95, false);
+});
+
+test("server read endpoint coverage cannot be inferred from a single action", () => {
+  const e = completeRunEvidence();
+  e.k6Points.filter((point) => point.metric === "perf736_all_responses" && point.tags.operation !== "submit_job").forEach((point) => { point.tags.operation = "browse_listings"; });
+  const report = analyzeRun(e);
+  assert.ok(report.blocking_reasons.includes("successful server evidence does not cover every required read action"));
+});
+
+test("two API timing streams merge only with identical windows and unique requests", async () => {
+  const { mergeServerEvidence } = await import("../merge-server.mjs");
+  const stream = (id) => ({ schema: "perf736.server-timing.v1", start_ms: 0, end_ms: 1000, source_revision: "a".repeat(40), api_unit: `unit-${id}`, samples: [{ request_id: id, timestamp_ms: 10, duration_ms: 1, operation: "read", status: 200 }] });
+  assert.deepEqual(mergeServerEvidence([stream("a"), stream("b")]).samples.map((s) => s.request_id), ["a", "b"]);
+  assert.throws(() => mergeServerEvidence([stream("a"), { ...stream("a"), api_unit: "unit-other" }]), /duplicate/);
+  assert.throws(() => mergeServerEvidence([stream("a"), { ...stream("b"), end_ms: 2000 }]), /window/);
+  assert.throws(() => mergeServerEvidence([stream("a")]), /two/);
+});
+
+test("server streams require distinct units with identical source revision", async () => {
+  const { mergeServerEvidence } = await import("../merge-server.mjs");
+  const stream = (unit, revision = "a".repeat(40)) => ({ schema: "perf736.server-timing.v1", start_ms: 0, end_ms: 1000, source_revision: revision, api_unit: unit, samples: [] });
+  assert.equal(mergeServerEvidence([stream("api-1"), stream("api-2")]).source_revision, "a".repeat(40));
+  assert.throws(() => mergeServerEvidence([stream("api-1"), stream("api-1")]), /unit/);
+  assert.throws(() => mergeServerEvidence([stream("api-1"), stream("api-2", "b".repeat(40))]), /revision/);
+  assert.throws(() => mergeServerEvidence([stream("api-1"), { ...stream("api-2"), source_revision: undefined }]), /revision/);
+});
+
+test("analysis fails closed when candidate, server and cohort revisions disagree", () => {
+  const e = completeRunEvidence();
+  e.sourceRevision = "a".repeat(40);
+  e.serverEvidence.source_revision = "a".repeat(40);
+  e.cohortEvidence.source_revision = "b".repeat(40);
+  assert.ok(analyzeRun(e).blocking_reasons.includes("candidate, server and cohort source revisions must match"));
 });
