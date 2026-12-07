@@ -6,9 +6,16 @@ expected provisioning role: the exact login ``gpm_provision_app``, never the ``N
 ``gpm_provision_rw``. Credentials and grants are not chosen here.
 Only public key material passes through this module.
 
-Each writer transaction, on its own connection and before any lock or write, requires that
+Each writer transaction first pins ``search_path`` to ``pg_catalog, public, pg_temp``, so the
+unqualified names below can only mean the objects of those schemas, temporary ones last (R180-07).
+Then, on its own connection and before any lock or write, it requires that
 ``current_user`` and ``session_user`` both equal the expected role, that the role is not
-and cannot act as a superuser, a runtime group or the owner of the key table (KL-35).
+and cannot act as a superuser, a runtime group or the owner of the key table (KL-35), and that
+it is not the provisioning group itself and holds no membership but that group with the
+bootstrap options, the group being a member of nothing. A role that can log in must be
+``gpm_provision_app``, a member of the group, authenticated as itself. A ``NOLOGIN`` role can only
+be entered by a superuser (``SET SESSION AUTHORIZATION``), which the database cannot be held
+against; the disposable test roles rely on that.
 
 Every writer step is one short ``READ COMMITTED`` transaction that takes, in this order,
 the exclusive Worker advisory lock (D-18), the exclusive ``key_id`` advisory lock
@@ -35,18 +42,37 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
+from gpu_marketplace.common.db_roles import RoleNames
 from gpu_marketplace.repositories.commit_outcome import is_definite_commit_rollback
 from gpu_marketplace.result_verification.verifier_v1 import admit_worker_public_key_v1
 
 _ISOLATION = text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
 _SET_LOCAL = text("SELECT set_config(:name, :value, true)")
+# A utility statement: nothing in it is looked up through the search path it replaces.
+_SEARCH_PATH = text("SET LOCAL search_path = pg_catalog, public, pg_temp")
+_PROVISION_LOGIN = RoleNames().provision_login
+_PROVISION_GROUP = RoleNames().provision_group
 _IDENTITY = text(
     "SELECT current_user = CAST(:role AS text) AND session_user = CAST(:role AS text) "
     "AND NOT EXISTS (SELECT 1 FROM pg_roles r WHERE (r.rolsuper OR r.rolname IN "
     "('gpm_api_rw', 'gpm_api_app', 'gpm_manager_rw', 'gpm_manager_app')) "
     "AND pg_has_role(session_user, r.oid, 'MEMBER')) "
     "AND EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = to_regclass(CAST(:table AS text)) "
-    "AND NOT pg_has_role(session_user, c.relowner, 'MEMBER'))"
+    "AND NOT pg_has_role(session_user, c.relowner, 'MEMBER')) "
+    # An allow list: never the group itself, no membership but the group (ADMIN FALSE, INHERIT TRUE, SET TRUE) ...
+    f"AND session_user <> '{_PROVISION_GROUP}' "
+    "AND NOT EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles u ON u.oid = m.member "
+    "JOIN pg_roles g ON g.oid = m.roleid WHERE u.rolname = session_user "
+    f"AND (g.rolname <> '{_PROVISION_GROUP}' OR m.admin_option OR NOT m.inherit_option OR NOT m.set_option)) "
+    # ... the group leading nowhere further ...
+    "AND NOT EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.member "
+    f"WHERE g.rolname = '{_PROVISION_GROUP}') "
+    # ... and a role that can log in being exactly the reserved login, a member, authenticated as itself.
+    "AND NOT EXISTS (SELECT 1 FROM pg_roles u WHERE u.rolname = session_user AND u.rolcanlogin AND ("
+    f"u.rolname <> '{_PROVISION_LOGIN}' "
+    "OR NOT EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid "
+    f"WHERE m.member = u.oid AND g.rolname = '{_PROVISION_GROUP}') "
+    "OR NOT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE a.pid = pg_backend_pid() AND a.usename = u.rolname)))"
 )
 _KEY_TABLE = "public.worker_public_keys"
 # The same hashing of the Worker as TX-ALLOCATE (repositories/allocation.py), exclusive.
@@ -295,6 +321,7 @@ class WorkerKeyLifecycleV1:
             connection = self._connect()
             transaction = connection.begin()
             connection.execute(_ISOLATION)
+            connection.execute(_SEARCH_PATH)
             for name, value in self._timeouts:
                 connection.execute(_SET_LOCAL, {"name": name, "value": value})
             identity = {"role": self._expected_db_role, "table": _KEY_TABLE}
