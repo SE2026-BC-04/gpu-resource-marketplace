@@ -1,7 +1,7 @@
 # TV2 Job retention purge: provider, migration and grant matrix
 
 **Owner:** TV2 · **Review:** TV3 (fence semantics, closed outcomes, role isolation) · **Acceptance, wiring and deployment:** TV1 · **Date:** 2026-12-07
-**Authorization:** `DEC-P2B-CLOSEOUT-15` (issue #159 comment 7461135961), `DEC-P2B-PURGE-PROVIDER-16` (PR #182 comment 7481912526).
+**Authorization:** `DEC-P2B-CLOSEOUT-15` (issue #159 comment 7461135961), `DEC-P2B-PURGE-PROVIDER-16` (PR #182 comment 7481912526), final targeted review (PR #182 comment 7490731990: R182-07, R182-08).
 **Status:** port, provider, migration `0015_job_purge` and native tests on a disposable PostgreSQL. Draft and on hold: **the exact grant matrix and the landing of the migration are TV1 decisions.** No production grant, login, credential, Manager wiring or activation.
 
 ## 1. What exists
@@ -65,11 +65,24 @@ Nothing releases an allocation or repairs a counter here. A Job refused with `AL
 `fn_jobs_guard_delete` now also refuses:
 
 - a Job with an allocation that is not `RELEASED`, for every caller;
-- a caller that is neither a superuser nor the database owner and does not hold the Job's Worker advisory lock (R182-05).
+- a caller that is neither a superuser nor the database owner and does not hold the Job's Worker advisory lock (R182-05);
+  for a lock found held, the guard keeps it until the end of the transaction (R182-07).
 
-**The R182-05 concern was real.** Before this change a direct `DELETE` by the purge login took no Worker lock: with the delete still open, the hold setter committed, and the delete committed after it. The guard had read the hold before it existed. The guard now reads `pg_locks` for the lock of the Job's Worker held by its own backend. It acquires nothing: taking the Worker lock after the Job row lock would invert the lock order. A caller that takes the lock inside or after taking row locks of its own can deadlock; that is a liveness fault of that caller, not a way past the fence.
+**The R182-05 concern was real.** Before this change a direct `DELETE` by the purge login took no Worker lock: with the delete still open, the hold setter committed, and the delete committed after it. The guard had read the hold before it existed. The guard now reads `pg_locks` for the lock of the Job's Worker held by its own backend, and refuses without it: waiting for that lock after the Job row lock would invert the lock order. A caller that takes the lock inside or after taking row locks of its own can deadlock; that is a liveness fault of that caller, not a way past the fence.
 
-Owner and superuser maintenance deletes need no lock and stay a controlled offline procedure.
+**R182-07: presence is not lifetime.** `pg_locks` cannot tell a session advisory lock from a transaction one. Reproduced: take the session form, `DELETE`, unlock before `COMMIT` (`pg_advisory_unlock_shared`, `pg_advisory_unlock` or `pg_advisory_unlock_all`, also after a released savepoint); the hold setter committed while the delete was still open. Correction, only for a lock already found held: `pg_try_advisory_xact_lock_shared` on the same key. A backend extending a lock it holds is granted at once, the try form never waits, and a refusal is fail closed (`job_delete_without_worker_lock`), so Worker-first order stands: no Worker lock is waited for after row locks. A transaction lock cannot be released explicitly; rolling the delete back to a savepoint releases it together with the delete.
+
+### Owner and superuser maintenance (R182-08)
+
+The lock checks do not apply to a superuser or the database owner. A delete under either identity is an **explicitly authorized offline procedure**, never a runtime path:
+
+1. authorization names the operator, the Jobs and the window before anything runs;
+2. quiescence: the API, the Manager and every purge client are stopped, and no hold setter or provisioning command runs for the whole window;
+3. drain: no open or prepared transaction of a runtime, purge or provisioning role remains, checked in `pg_stat_activity` and `pg_prepared_xacts`;
+4. `READ COMMITTED`; the retention, hold, settlement and allocation checks of the guard still bind these identities;
+5. the services restart only after the maintenance transaction has ended.
+
+This is a written procedure. Nothing in the database enforces quiescence.
 
 ## 4. Closed outcomes
 
@@ -92,7 +105,7 @@ An open dispute has no table, so nothing here can check it. **This is a Phase 3 
 
 ## 6. Evidence
 
-Commit orders with the actual provider and the native login: **A** (a purge queued behind an uncommitted setter reads the committed hold), **B** (the setter queues behind the purge's shared lock; the purge commits first), **C** (a `REPEATABLE READ` or `SERIALIZABLE` snapshot of the purge login cannot delete), **D** (a setter on one Worker does not block another Worker's purge). Also: two concurrent purges delete once; a backend killed before `COMMIT` reconciles `PRESENT`; a lost `COMMIT` answer reconciles `ABSENT` with one `DELETE` sent; a hold written without the lock is stopped by the guard; a direct `DELETE` without the lock, or with another Worker's lock, is refused; a hostile `search_path` and temporary look-alike tables change nothing; upgrade, downgrade, preflight refusals and readiness drift of `0015`.
+Commit orders with the actual provider and the native login: **A** (a purge queued behind an uncommitted setter reads the committed hold), **B** (the setter queues behind the purge's shared lock; the purge commits first), **C** (a `REPEATABLE READ` or `SERIALIZABLE` snapshot of the purge login cannot delete), **D** (a setter on one Worker does not block another Worker's purge). Also: two concurrent purges delete once; a backend killed before `COMMIT` reconciles `PRESENT`; a lost `COMMIT` answer reconciles `ABSENT` with one `DELETE` sent; a hold written without the lock is stopped by the guard; a direct `DELETE` without the lock, or with another Worker's lock, is refused; a session lock released before `COMMIT` still holds the hold setter back, the guard does not wait behind a queued setter, and a delete rolled back to a savepoint gives the lock up; a hostile `search_path` and temporary look-alike tables change nothing; upgrade, downgrade, preflight refusals and readiness drift of `0015`.
 
 Not run, not claimed: the Manager's use of the port, bounded discovery and scheduling, pool budget, a deployed smoke, production timeouts (`PENDING_PARAMS`). The Linux run on the exact head is recorded in the PR report.
 

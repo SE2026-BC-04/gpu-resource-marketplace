@@ -95,7 +95,7 @@ GUARDS = (
 # it. ``tests/test_rollout_readiness.py`` derives them from those files, never from a database.
 GUARD_FINGERPRINTS = {
     "fn_jobs_guard_update": "37e76fceaa2cbd40571fd73dca1ea55f49b362308a736198df161bbdf3f3cdcd",
-    "fn_jobs_guard_delete": "9c794756142bd1f5cef0de2260371f32c699e584df6b9e35500d7798ee0eec9e",
+    "fn_jobs_guard_delete": "5a2cb3372498a9ec8cdfffa2d3549b92a7b5df84e9df038b9622fe908e476b67",
     "fn_workers_security_hold_guard": "89f9631445bfb2fab9e44459ba7bbc8d01e51f04c092f77f725cf906947daa16",
     "fn_gpu_listings_guard_update": "3bde72b3c0f1e529bcf604d89fb11f53e7c77cf265a0f79610601fff690d7d36",
     "fn_allocations_guard_update": "a0fc55897b120f4f3edb7e19e85b6b1c3c45004132d8d25eb5a3fdff33f2a05d",

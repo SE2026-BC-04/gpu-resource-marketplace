@@ -1,7 +1,8 @@
 """Job retention purge: the purge role's grants, a stronger delete guard and a Listing write refusal.
 
-Authorization: TV1 ``DEC-P2B-CLOSEOUT-15`` (issue #159 comment 7461135961) and ``DEC-P2B-PURGE-PROVIDER-16`` (PR #182
-comment 7481912526): corrections and preparation of this migration. The exact grant matrix and landing this revision
+Authorization: TV1 ``DEC-P2B-CLOSEOUT-15`` (issue #159 comment 7461135961), ``DEC-P2B-PURGE-PROVIDER-16`` (PR #182
+comment 7481912526): corrections and preparation of this migration, and the final targeted review of PR #182
+(comment 7490731990: R182-07 and R182-08). The exact grant matrix and landing this revision
 remain TV1 decisions. Applying it to a deployment is not authorized.
 
 ``gpm_purge_rw`` (``NOLOGIN``, created by the role bootstrap) receives what the provider of
@@ -12,7 +13,12 @@ The login ``gpm_purge_app`` is not created here. No runtime privilege changes an
 
 * a Job with an allocation that is not ``RELEASED``, for every caller (nothing is released or repaired), and
 * a caller that is neither a superuser nor the database owner and does not already hold the Job's Worker advisory
-  lock. The guard only reads ``pg_locks``: acquiring that lock after the Job row lock would invert the lock order.
+  lock. The guard reads ``pg_locks`` first: waiting for that lock after the Job row lock would invert the lock order.
+  Only for a lock found held does it then take the transaction-level shared form with ``pg_try_...``, which never
+  waits, so that releasing a session lock before ``COMMIT`` does not let the hold setter in (R182-07).
+
+Owner and superuser deletes skip the lock checks. They are an explicitly authorized offline maintenance procedure that
+requires quiescence and drain: no hold setter and no runtime effect running at the same time (R182-08).
 
 ``trg_gpu_listings_refuse_purge`` refuses every ``UPDATE`` of a Listing by a member of ``gpm_purge_rw``, one that
 changes no value included. ``SELECT ... FOR UPDATE`` fires no ``UPDATE`` trigger and keeps working.
@@ -78,15 +84,23 @@ PURGE_DELETE_CHECKS = """    IF EXISTS (SELECT 1 FROM public.allocations l WHERE
     END IF;
     IF NOT EXISTS (
            SELECT 1 FROM pg_catalog.pg_roles r, pg_catalog.pg_database d
-            WHERE r.rolname = current_user AND d.datname = current_database() AND (r.rolsuper OR r.oid = d.datdba))
-       AND NOT EXISTS (
-           SELECT 1 FROM pg_catalog.pg_locks k
-             JOIN pg_catalog.pg_database d ON d.oid = k.database AND d.datname = current_database()
-            WHERE k.locktype = 'advisory' AND k.granted AND k.pid = pg_backend_pid() AND k.objsubid = 1
-              AND ((k.classid::bigint << 32) | k.objid::bigint)
-                  = hashtextextended('gpm:worker-key:' || OLD.worker_id::text, 0)) THEN
-        RAISE EXCEPTION 'job_delete_without_worker_lock'
-            USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = 'trg_jobs_guard_delete';
+            WHERE r.rolname = current_user AND d.datname = current_database() AND (r.rolsuper OR r.oid = d.datdba)) THEN
+        -- Nested on purpose: the second step may only run once the first has found the lock held.
+        IF NOT EXISTS (
+               SELECT 1 FROM pg_catalog.pg_locks k
+                 JOIN pg_catalog.pg_database d ON d.oid = k.database AND d.datname = current_database()
+                WHERE k.locktype = 'advisory' AND k.granted AND k.pid = pg_backend_pid() AND k.objsubid = 1
+                  AND ((k.classid::bigint << 32) | k.objid::bigint)
+                      = hashtextextended('gpm:worker-key:' || OLD.worker_id::text, 0)) THEN
+            RAISE EXCEPTION 'job_delete_without_worker_lock'
+                USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = 'trg_jobs_guard_delete';
+        END IF;
+        -- What is held may be a session lock the caller can drop before COMMIT. Extend it to the transaction. The try
+        -- form never waits, so the lock order is unchanged.
+        IF NOT pg_try_advisory_xact_lock_shared(hashtextextended('gpm:worker-key:' || OLD.worker_id::text, 0)) THEN
+            RAISE EXCEPTION 'job_delete_without_worker_lock'
+                USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = 'trg_jobs_guard_delete';
+        END IF;
     END IF;
     RETURN OLD;"""
 

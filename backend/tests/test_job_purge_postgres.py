@@ -787,6 +787,96 @@ def test_a_direct_delete_under_the_worker_lock_serializes_the_hold_setter(
     assert not job_exists(owner, str(job_id))
 
 
+# --- R182-07: the lock the guard saw must live until the delete ends ---------------
+
+SESSION_KEY = "hashtextextended('gpm:worker-key:' || CAST(:w AS text), 0)"
+
+
+def advisory(c: Connection, function: str, worker_id: str) -> None:
+    c.execute(text(f"SELECT {function}({SESSION_KEY})"), {"w": worker_id})
+
+
+@pytest.mark.parametrize("savepoint", [False, True], ids=["plain", "released-savepoint"])
+@pytest.mark.parametrize(
+    ("lock", "unlock"),
+    [
+        ("pg_advisory_lock_shared", "pg_advisory_unlock_shared"),
+        ("pg_advisory_lock", "pg_advisory_unlock"),
+        ("pg_advisory_lock_shared", "pg_advisory_unlock_all"),
+    ],
+    ids=["shared", "exclusive", "unlock-all"],
+)
+def test_a_session_lock_released_before_commit_does_not_let_the_hold_setter_pass(
+    owner: Engine, purge_engine: Engine, pool: list[threading.Thread], lock: str, unlock: str, savepoint: bool
+) -> None:
+    """``pg_locks`` shows that a lock is held, not for how long: the caller may drop a session lock at any time."""
+    job_id = seeded(owner)
+    worker_id = ids_of(owner, job_id)[1]
+    with purge_engine.connect() as c:  # closing the connection ends every session lock
+        transaction = c.begin()
+        advisory(c, lock, worker_id)
+        nested = c.begin_nested() if savepoint else None
+        direct_delete(c, job_id)
+        if nested is not None:
+            nested.commit()
+        if unlock == "pg_advisory_unlock_all":
+            c.execute(text("SELECT pg_advisory_unlock_all()"))
+        else:
+            advisory(c, unlock, worker_id)
+        setter, held = started(lambda: hold_worker(owner, worker_id))
+        pool.append(setter)
+        setter.join(3)
+        assert not held, "the hold setter committed while the delete was still open"
+        blocked(owner)
+        transaction.commit()
+        setter.join(15)
+    assert held == [None]
+    assert not job_exists(owner, str(job_id))
+
+
+def test_rolling_the_delete_back_gives_the_worker_lock_up_with_it(
+    owner: Engine, purge_engine: Engine, pool: list[threading.Thread]
+) -> None:
+    job_id = seeded(owner)
+    worker_id = ids_of(owner, job_id)[1]
+    with purge_engine.connect() as c:
+        transaction = c.begin()
+        advisory(c, "pg_advisory_lock_shared", worker_id)
+        nested = c.begin_nested()
+        direct_delete(c, job_id)
+        nested.rollback()
+        advisory(c, "pg_advisory_unlock_shared", worker_id)
+        setter, held = started(lambda: hold_worker(owner, worker_id))
+        pool.append(setter)
+        setter.join(15)
+        assert held == [None]
+        transaction.commit()
+    assert job_exists(owner, str(job_id))
+
+
+def test_the_guard_never_waits_behind_a_queued_hold_setter(
+    owner: Engine, purge_engine: Engine, pool: list[threading.Thread]
+) -> None:
+    """Extending a lock the session already holds is granted at once, so no new lock order arises."""
+    job_id = seeded(owner)
+    worker_id = ids_of(owner, job_id)[1]
+    with purge_engine.connect() as c:
+        transaction = c.begin()
+        advisory(c, "pg_advisory_lock_shared", worker_id)
+        setter, held = started(lambda: hold_worker(owner, worker_id))
+        pool.append(setter)
+        blocked(owner)
+        c.execute(text("SET LOCAL lock_timeout = '2s'"))
+        direct_delete(c, job_id)
+        assert not held
+        transaction.commit()
+        advisory(c, "pg_advisory_unlock_shared", worker_id)
+        c.commit()
+        setter.join(15)
+    assert held == [None]
+    assert not job_exists(owner, str(job_id))
+
+
 # --- R182-03: the managed cleanup report ------------------------------------------
 
 
