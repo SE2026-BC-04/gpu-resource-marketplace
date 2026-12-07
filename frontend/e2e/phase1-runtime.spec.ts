@@ -43,11 +43,16 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   await page.getByLabel("Tên đăng nhập").fill(clientLogin);
   await page.getByLabel("Mật khẩu").fill(password);
   await page.getByRole("button", { name: "Đăng nhập" }).click();
-  await expect(page.getByRole("heading", { name: "My Jobs" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Client Dashboard" })).toBeVisible();
+  await page.getByRole("link", { name: "Browse GPU Listings" }).click();
+  await expect(page).toHaveURL(/#\/listings$/);
   await expect(
     page.locator(".listings-grid").getByRole("heading", { name: "E2E Browser GPU" }),
   ).toBeVisible();
 
+  await page.getByRole("link", { name: "My Jobs" }).click();
+  await expect(page).toHaveURL(/#\/jobs$/);
+  await expect(page.getByRole("heading", { name: "My Jobs" })).toBeVisible();
   await page.getByLabel("Listing ID (UUIDv4)").fill(listing.id);
   await page.getByLabel("Số GPU").fill("1");
   await page.getByLabel("Thời lượng (giây)").fill("60");
@@ -61,6 +66,7 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   const job = await submitResponse.json() as { id: string; status: string; listing_id: string };
   expect(job.status).toBe("QUEUED");
   expect(job.listing_id).toBe(listing.id);
+  await expect(page).toHaveURL(/#\/jobs$/);
 
   await expect(page.getByText(new RegExp(`Đã gửi công việc ${job.id}`))).toBeVisible();
   const jobListItem = page.getByRole("button", { name: new RegExp(job.id) });
