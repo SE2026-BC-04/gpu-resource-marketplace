@@ -3,8 +3,9 @@
 **Scope:** PR #185 disposable runtime integration. This handoff does not enable production
 runtime configuration or claim B9 until exact-head Linux Compose E2E evidence is available.
 
-**Integrated candidate:** HEAD `27bf574afdf0caff1d3004e33851b50cbe895492`, tree
-`399d7190fd294fb6348806ff38bfc2ce197d922d`. It is stacked on Agent C #111 branch
+**Initial integrated candidate:** HEAD `27bf574afdf0caff1d3004e33851b50cbe895492`, tree
+`399d7190fd294fb6348806ff38bfc2ce197d922d`. The current candidate SHA/tree and final CI evidence
+are maintained in the PR description. The initial candidate was stacked on Agent C #111 branch
 `feat/p2a-12b-manager-composition-root` at `b74dfa2c03d11efd46d6b4907ead4b20e0c602ea`
 (tree `2750ef442a79116991f42534dc8e5f6b0589dadd`), which contains latest fetched main
 `988f9a887b24852c5da92b242dec56a6c3e7ec03`. PR #185 remains Draft/HOLD.
@@ -16,6 +17,12 @@ composition group had 94 passed and one pre-existing loopback callback timing fa
 That individual test passed when rerun alone. The accepted checkpoint's 588-test Linux evidence
 was not rerun. This Windows-only race remains visible for the fresh Linux CI result to resolve.
 Local Docker Compose is unavailable, so the real PostgreSQL business E2E remains NOT_RUN locally.
+
+The first Compose attempt at `27bf574` failed before business requests. Root cause was the harness
+parsing `docker compose ps --format json` as one JSON document, although Compose emits JSON Lines
+(one service object per line). The harness now parses the documented JSON Lines format, with four
+focused regression cases. A fresh exact-head Linux Compose run is required; the failed run is not
+acceptance evidence.
 
 ## Current checkpoint and ownership
 

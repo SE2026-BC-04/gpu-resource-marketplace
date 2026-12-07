@@ -63,6 +63,17 @@ def compose(
     )
 
 
+def parse_compose_ps_json_lines(output: str) -> list[dict[str, object]]:
+    """Parse Compose's documented one-object-per-line JSON output."""
+    try:
+        rows = [json.loads(line) for line in output.splitlines() if line.strip()]
+    except (ValueError, UnicodeError):
+        raise RuntimeError("Compose ps returned invalid JSON Lines") from None
+    if not rows or any(type(row) is not dict for row in rows):
+        raise RuntimeError("Compose ps returned no service objects")
+    return rows
+
+
 def docker_resource_ids(project: str) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """Return container, network and volume identities carrying a Compose project label."""
     resources: list[tuple[str, ...]] = []

@@ -27,6 +27,7 @@ from compose_smoke import (
     expect_http_status,
     http_response,
     make_smoke_env_file,
+    parse_compose_ps_json_lines,
     read_env_values,
     require_compose_success,
     sanitize_diagnostics,
@@ -485,7 +486,7 @@ def run() -> int:
             )
             if state.returncode:
                 raise RuntimeError("Could not inspect the disposable E2E stack")
-            services = json.loads(state.stdout)
+            services = parse_compose_ps_json_lines(state.stdout)
             names = {
                 str(item.get("Service") or str(item.get("Name", "")).removeprefix(f"{project}-"))
                 for item in services
