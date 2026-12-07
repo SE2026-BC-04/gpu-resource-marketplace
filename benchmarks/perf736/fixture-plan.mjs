@@ -107,6 +107,13 @@ export function buildFixturePlan(dataset, { sourceRevision, fixtureEpochUtc }) {
 }
 
 export function compareBaselinePreserved(oneX, fiveX) {
+  try {
+    validateFixturePlan(oneX);
+    validateFixturePlan(fiveX);
+  } catch {
+    return false;
+  }
+  if (oneX.dataset !== "SCA-1X" || fiveX.dataset !== "SCA-5X" || oneX.source_revision !== fiveX.source_revision) return false;
   for (const field of ["client_accounts", "admin_accounts", "workers", "listings", "terminal_jobs", "queued_jobs"]) {
     const left = oneX[field];
     const right = fiveX[field];

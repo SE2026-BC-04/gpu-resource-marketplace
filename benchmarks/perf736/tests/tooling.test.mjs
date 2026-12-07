@@ -445,3 +445,12 @@ test("fixture plan integrity rejects altered graph and digest before account bin
   const changedDigest = { ...plan, plan_sha256: "0".repeat(64) };
   assert.throws(() => validateFixturePlan(changedDigest), /fixture plan/);
 });
+
+test("paired datasets require correct sizes and the same exact source revision", () => {
+  const args = { sourceRevision: "a".repeat(40), fixtureEpochUtc: "2026-12-03T00:00:00Z" };
+  const one = buildFixturePlan("SCA-1X", args);
+  const five = buildFixturePlan("SCA-5X", args);
+  assert.equal(compareBaselinePreserved(one, five), true);
+  assert.equal(compareBaselinePreserved(one, { ...five, source_revision: "b".repeat(40) }), false);
+  assert.equal(compareBaselinePreserved(one, one), false);
+});
