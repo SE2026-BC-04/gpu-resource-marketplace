@@ -598,6 +598,98 @@ def test_functions_of_the_search_path_never_replace_the_catalog_functions_the_wr
             run(owner, "DROP SCHEMA shadow_ns CASCADE")
 
 
+# --- R180-03: a timeout before COMMIT proves nothing about the hold (delta section 4) ---------
+
+
+class WorkerLockBlocker:
+    """Another transaction that holds the exclusive Worker lock, optionally with an uncommitted hold, so that the
+    writer's lock wait really times out. ``release`` commits it."""
+
+    def __init__(self, owner: Engine, worker_id: UUID, *, sets_the_hold: bool) -> None:
+        self._connection = owner.connect()
+        self._connection.execute(text("SELECT 1"))
+        self._connection.execute(text(
+            "SELECT pg_advisory_xact_lock(hashtextextended('gpm:worker-key:' || CAST(:w AS text), 0))"
+        ), {"w": worker_id})
+        if sets_the_hold:
+            self._connection.execute(text(
+                "UPDATE workers SET security_hold = true, security_hold_version = security_hold_version + 1 "
+                "WHERE id = :w"
+            ), {"w": worker_id})
+        self._open = True
+
+    def release(self) -> None:
+        if self._open:
+            self._open = False
+            self._connection.commit()
+            self._connection.close()
+
+
+def timed_out_writer(connect: Callable) -> WorkerSecurityHoldV1:
+    return WorkerSecurityHoldV1(connect, expected_db_role=LOGIN, lock_timeout_ms=300, statement_timeout_ms=20_000)
+
+
+def blocked_then(login: Engine, blocker: WorkerLockBlocker, *, release_for_the_read_back: bool) -> tuple[Callable, list]:
+    connects: list[int] = []
+
+    def connect() -> Connection:
+        connects.append(1)
+        if len(connects) == 2 and release_for_the_read_back:
+            blocker.release()  # the second connection is the read-back
+        return login.connect()
+
+    return connect, connects
+
+
+def test_a_lock_timeout_then_a_read_back_that_finds_the_hold_reports_the_observed_state(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    """Another setter holds the Worker and has set the hold; this call changed nothing and says what it read."""
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login:
+        blocker = WorkerLockBlocker(owner, worker_id, sets_the_hold=True)
+        try:
+            connect, connects = blocked_then(login, blocker, release_for_the_read_back=True)
+            result = timed_out_writer(connect).set_hold(worker_id, expected_version=0)
+        finally:
+            blocker.release()
+    held, held_at, version = fence(owner, worker_id)
+    assert (result.outcome, result.version, result.reconciled) == ("ALREADY_HELD", 1, False)
+    assert (held, version, result.held_at) == (True, 1, held_at) and len(connects) == 2
+
+
+def test_a_lock_timeout_then_a_read_back_that_finds_no_hold_is_not_committed_and_not_retried(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login:
+        blocker = WorkerLockBlocker(owner, worker_id, sets_the_hold=False)
+        try:
+            connect, connects = blocked_then(login, blocker, release_for_the_read_back=True)
+            with pytest.raises(KeyLifecycleError) as refused:
+                timed_out_writer(connect).set_hold(worker_id, expected_version=0)
+        finally:
+            blocker.release()
+    assert refused.value.code == "HOLD_NOT_COMMITTED"
+    assert fence(owner, worker_id) == CLEAR and len(connects) == 2  # no second UPDATE was attempted
+
+
+def test_a_lock_timeout_whose_read_back_also_fails_claims_nothing_about_the_hold(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    worker_id = new_worker(owner)
+    with provisioning_login(owner, test_database) as login:
+        blocker = WorkerLockBlocker(owner, worker_id, sets_the_hold=True)
+        try:
+            connect, connects = blocked_then(login, blocker, release_for_the_read_back=False)
+            with pytest.raises(KeyLifecycleError) as unknown:
+                timed_out_writer(connect).set_hold(worker_id, expected_version=0)
+            assert fence(owner, worker_id) == CLEAR  # the other setter has not committed either
+        finally:
+            blocker.release()
+    assert unknown.value.code == "HOLD_STATE_UNKNOWN" and len(connects) == 2
+
+
 # --- the operator CLI, run for real against the reserved login -------------------------------
 
 URL_VAR = "GPU_MARKETPLACE_PROVISIONING_DATABASE_URL"

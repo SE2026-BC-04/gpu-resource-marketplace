@@ -8,7 +8,14 @@ nothing: do not claim an incident hold works.
 One short ``READ COMMITTED`` transaction on the provisioning identity: identity check,
 exclusive D-18 Worker advisory lock, then one compare-and-set ``UPDATE``. No key lock, no
 explicit row lock and no network call. The guard of ``0013`` assigns the stored time.
-An unknown COMMIT is never re-driven: the state is read again under the same lock.
+An unknown COMMIT is never re-driven: the state is read again under the same lock. A failure
+after the transaction began but before COMMIT (a lock or statement timeout, a lost connection)
+proves only that this transaction wrote nothing, not that the Worker is unheld: another setter
+may have set it. One bounded read-back then runs in a new transaction under the same exclusive
+Worker lock and reports only what it read; it never repeats the ``UPDATE``. Closed codes:
+STALE_VERSION, WORKER_NOT_FOUND, IDENTITY_NOT_ALLOWED, COMMIT_OUTCOME_UNKNOWN, HOLD_NOT_COMMITTED,
+UNEXPECTED_HOLD_STATE, DATABASE_UNAVAILABLE (no transaction began) and HOLD_STATE_UNKNOWN (nothing
+was committed by this call, but no read could tell whether the Worker is held).
 """
 
 from __future__ import annotations
@@ -80,6 +87,10 @@ class _CommitUnknown(Exception):
     pass
 
 
+class _FailedBeforeCommit(Exception):
+    """The transaction began and failed before COMMIT was sent: nothing of this call is committed."""
+
+
 class WorkerSecurityHoldV1:
     def __init__(
         self,
@@ -127,6 +138,8 @@ class WorkerSecurityHoldV1:
             return self._transaction(worker_id, work)
         except _CommitUnknown:
             pass
+        except _FailedBeforeCommit:
+            return self._observe(worker_id, expected_version)
 
         def reconcile(connection: Any) -> tuple[Any, bool]:
             return self._read(connection, worker_id), False
@@ -147,6 +160,25 @@ class WorkerSecurityHoldV1:
             raise KeyLifecycleError("HOLD_NOT_COMMITTED")
         raise KeyLifecycleError("UNEXPECTED_HOLD_STATE")  # stop and escalate
 
+    def _observe(self, worker_id: UUID, expected_version: int) -> SecurityHoldResult:
+        """One read-back after a failure before COMMIT. It reports the observed state and writes nothing."""
+        try:
+            current = self._transaction(worker_id, lambda connection: (self._read(connection, worker_id), False))
+        except KeyLifecycleError as error:
+            if error.code in ("WORKER_NOT_FOUND", "IDENTITY_NOT_ALLOWED"):
+                raise  # an authoritative answer of that read
+            raise KeyLifecycleError("HOLD_STATE_UNKNOWN") from None
+        except Exception:  # noqa: BLE001 - no read, so no claim about the hold
+            raise KeyLifecycleError("HOLD_STATE_UNKNOWN") from None
+        if current.security_hold:
+            # Not set by this call (it did not commit); another writer held the Worker.
+            return SecurityHoldResult(
+                "ALREADY_HELD", worker_id, current.security_hold_version, current.security_hold_at
+            )
+        if current.security_hold_version == expected_version:
+            raise KeyLifecycleError("HOLD_NOT_COMMITTED")  # observed unheld: a repeat is the operator's decision
+        raise KeyLifecycleError("STALE_VERSION")  # unheld at another version: the operator re-reads
+
     @staticmethod
     def _read(connection: Any, worker_id: UUID) -> Any:
         row = connection.execute(_READ, {"worker_id": worker_id}).one_or_none()
@@ -157,10 +189,12 @@ class WorkerSecurityHoldV1:
     def _transaction(self, worker_id: UUID, work: Callable) -> Any:
         connection = None
         committing = False
+        began = False
         code = None
         try:
             connection = self._connect()
             transaction = connection.begin()
+            began = True
             connection.execute(_ISOLATION)
             connection.execute(_SET_CONFIG, {"name": "search_path", "value": _PINNED_SEARCH_PATH})
             for name, value in self._timeouts:
@@ -191,4 +225,6 @@ class WorkerSecurityHoldV1:
         # Raised outside ``except`` so that no driver exception is kept as context.
         if code is None:
             raise _CommitUnknown()
+        if began:
+            raise _FailedBeforeCommit()
         raise KeyLifecycleError(code)
