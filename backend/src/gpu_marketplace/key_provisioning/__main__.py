@@ -13,8 +13,14 @@ Exit codes: 0 done, 1 refused with nothing committed by this call (or unexpected
 2 invalid invocation, 3 COMMIT outcome unknown (do not publish; do not mint a new key;
 run the same command again with the same ``key_id``).
 
-``set-hold`` only sets the incident hold (see ``security_hold``); nothing clears it. After exit
-code 3 read the Worker before repeating it.
+``set-hold`` only sets the incident hold (see ``security_hold``); nothing clears it. Its exit
+codes separate three kinds of result. Exit 1 ``REFUSED``: this call committed nothing and the
+reason is known (including ``HOLD_NOT_COMMITTED``, where a read-back showed no hold). Exit 3
+``UNKNOWN``: unresolved, either the COMMIT answer was lost and no read-back settled it, or a
+failure before COMMIT was followed by no readable state (``HOLD_STATE_UNKNOWN``); read the Worker
+before repeating, and do not claim the hold is active. Exit 4 ``ESCALATE`` (``UNEXPECTED_HOLD_STATE``):
+the read-back after a lost COMMIT showed a state this call cannot explain; stop and escalate to TV1,
+never repeat. Codes are fixed words; nothing else is printed.
 
 An unexpected failure (``ERROR``) proves nothing about the database: check before retrying.
 """
@@ -46,6 +52,9 @@ from gpu_marketplace.result_verification.verifier_v1 import PublicKeyNotAdmissib
 
 DATABASE_URL_VARIABLE = "GPU_MARKETPLACE_PROVISIONING_DATABASE_URL"
 EXPECTED_ROLE_VARIABLE = "GPU_MARKETPLACE_PROVISIONING_EXPECTED_ROLE"
+# Not a known refusal: the outcome is unresolved (3), or the state is one this call cannot explain (4).
+_UNRESOLVED = frozenset({"COMMIT_OUTCOME_UNKNOWN", "HOLD_STATE_UNKNOWN"})
+_ESCALATE = frozenset({"UNEXPECTED_HOLD_STATE"})
 _MATERIAL_MEMBERS = ("worker_id", "key_id", "public_key", "self_check_signature")
 _BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
 class _InvalidInput(Exception):
@@ -215,8 +224,10 @@ def main(argv: list[str] | None = None, *, env: Mapping[str, str] | None = None)
     except PublicKeyNotAdmissibleError as error:
         return _fail(1, "REFUSED", error.reason)
     except KeyLifecycleError as error:
-        if error.code == "COMMIT_OUTCOME_UNKNOWN":
+        if error.code in _UNRESOLVED:
             return _fail(3, "UNKNOWN", error.code)
+        if error.code in _ESCALATE:
+            return _fail(4, "ESCALATE", error.code)
         return _fail(1, "REFUSED", error.code)
     except Exception:  # noqa: BLE001 - exception text can hold the URL: print nothing of it
         return _fail(1, "ERROR", "UNEXPECTED_FAILURE")

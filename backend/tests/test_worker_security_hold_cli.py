@@ -21,7 +21,20 @@ URL = "postgresql+psycopg://u:SECRET-SENTINEL@h/d"
 
 @pytest.mark.parametrize(
     ("error", "exit_code", "label"),
-    [(None, 0, ""), ("STALE_VERSION", 1, "REFUSED"), ("COMMIT_OUTCOME_UNKNOWN", 3, "UNKNOWN")],
+    [
+        (None, 0, ""),
+        # known refusals: this call committed nothing and the state or the reason is known
+        ("STALE_VERSION", 1, "REFUSED"),
+        ("WORKER_NOT_FOUND", 1, "REFUSED"),
+        ("IDENTITY_NOT_ALLOWED", 1, "REFUSED"),
+        ("DATABASE_UNAVAILABLE", 1, "REFUSED"),
+        ("HOLD_NOT_COMMITTED", 1, "REFUSED"),
+        # unresolved: do not repeat before reading the Worker
+        ("COMMIT_OUTCOME_UNKNOWN", 3, "UNKNOWN"),
+        ("HOLD_STATE_UNKNOWN", 3, "UNKNOWN"),
+        # unexpected after a lost COMMIT: stop and escalate, never an ordinary refusal
+        ("UNEXPECTED_HOLD_STATE", 4, "ESCALATE"),
+    ],
 )
 def test_set_hold_command(monkeypatch, capsys, error, exit_code, label) -> None:
     worker_id, calls = uuid4(), []

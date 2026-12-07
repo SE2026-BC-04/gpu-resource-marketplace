@@ -759,6 +759,28 @@ def test_the_cli_refuses_a_wrong_expected_identity_without_leaking_the_credentia
     assert secret not in refused.stdout + refused.stderr and fence(owner, worker_id) == CLEAR
 
 
+def test_the_cli_says_the_state_is_unknown_when_a_lock_timeout_and_its_read_back_both_fail(
+    owner: Engine, test_database: TestDatabase
+) -> None:
+    """Exit 3, not a refusal: nothing was committed by this call, but nothing says the Worker is unheld."""
+    worker_id = new_worker(owner)
+    blocker = WorkerLockBlocker(owner, worker_id, sets_the_hold=False)
+    try:
+        with provisioning_login(owner, test_database) as login:
+            environment = {
+                key: value for key, value in os.environ.items() if key in ("PATH", "SYSTEMROOT", "TEMP", "TMP")
+            } | {URL_VAR: login_url(login), ROLE_VAR: LOGIN}
+            done = subprocess.run(
+                [sys.executable, "-m", "gpu_marketplace.key_provisioning", "set-hold", "--worker-id", str(worker_id),
+                 "--expected-version", "0", "--lock-timeout-ms", "300", "--statement-timeout-ms", "20000"],
+                capture_output=True, text=True, env=environment, timeout=60, check=False,
+            )
+    finally:
+        blocker.release()
+    assert (done.returncode, done.stdout, done.stderr) == (3, "", "UNKNOWN: HOLD_STATE_UNKNOWN\n")
+    assert fence(owner, worker_id) == CLEAR
+
+
 def test_the_cli_refuses_a_login_that_cannot_connect_and_prints_nothing_of_the_url(
     owner: Engine, test_database: TestDatabase
 ) -> None:
