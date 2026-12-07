@@ -123,6 +123,12 @@ class ManagerRuntimeOutcomeObserver:
         if type(completion) is not ManagerResourceCompletion:
             raise TypeError("invalid Manager operation completion")
         outcome = completion.outcome
+        if outcome.error is not None and hasattr(outcome.error, "outbox_outcome"):
+            # The UoW report can be CLEAN while business consumption failed.
+            # Retain the exact completion in admission's existing bounded
+            # unresolved map; observation/logging is not completed delivery.
+            from gpu_marketplace.manager.resource_admission import ManagerResourceOutcomeDeliveryError
+            raise ManagerResourceOutcomeDeliveryError(unresolved_completions=(completion,))
         logger.info("manager_operation_observed", extra={
             "operation_id": completion.operation.operation_id,
             "lane": completion.operation.lane.value,

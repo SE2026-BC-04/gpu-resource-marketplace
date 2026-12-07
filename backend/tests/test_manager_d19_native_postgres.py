@@ -129,3 +129,50 @@ def test_native_explicit_profile_runs_all_real_manager_groups(sessions):
                 resources.runtime_engine.dispose()
                 resources.probe_engine.dispose()
     asyncio.run(scenario())
+
+
+def test_native_committed_outbox_consumer_failure_blocks_clean_disposal(owner_engine, sessions):
+    from gpu_marketplace.manager.__main__ import ManagerRuntimeOutcomeObserver
+    from gpu_marketplace.repositories.outbox_delivery import OutboxDelivery, FixedTestClock, FencedUpdated
+    from gpu_marketplace.manager.outbox_http import decide_dispatch_observation
+    from gpu_marketplace.repositories.unit_of_work import PostgresUnitOfWork, MANAGER_IDENTITY
+    seeded = repair._seed_for_repair(owner_engine,state='PENDING')
+    async def scenario():
+        admission = _admission(_budget(),BoundedExecutor(max_workers=2,max_pending=1),BoundedExecutor(max_workers=1,max_pending=0))
+        observer = ManagerRuntimeOutcomeObserver(admission)
+        def passive(resources):
+            async def run(context):
+                await context.stop_event.wait()
+            return run
+        built = AdmissionManagerComposition(admission=admission,runner_factories={group:passive for group in ManagerGroup},phase2_readiness_operation=lambda report:None,outcome_owner_drain=observer.drain,on_outcome=observer.receive,candidate_observation_seconds=1,deadline_observation_seconds=1)
+        unit = PostgresUnitOfWork(sessions,identity=MANAGER_IDENTITY,lock_timeout_ms=1000,statement_timeout_ms=5000)
+        delivery = OutboxDelivery(unit,owner='native-consumer-test',lease=timedelta(seconds=30),scan_limit=1,test_clock=FixedTestClock(repair.STARTED_AT+timedelta(seconds=2)))
+        primary = RuntimeError('isolated native consumer failure')
+        def failed_consumer(outcome):
+            assert type(outcome) is FencedUpdated
+            raise primary
+        claim_port,settle_port = built.resources.outbox.wrap_delivery(delivery,decide=decide_dispatch_observation,consume=failed_consumer)
+        try:
+            claimed = await claim_port()
+            assert claimed is not None
+            assert str(claimed.event_id) == seeded.event_id
+            with pytest.raises(RuntimeError) as raised:
+                await settle_port(claimed,DispatchObservation(DispatchObservationKind.ACCEPTED,202))
+            assert raised.value is primary
+            assert primary.outbox_outcome.state == 'ACKED'
+            assert primary.outbox_outcome.request.event_id == claimed.event_id
+            assert repair._row(owner_engine,seeded.event_id)['state'] == 'ACKED'
+            with pytest.raises(ManagerResourceOutcomeDeliveryError) as failed:
+                await built.resource_lifecycle.cleanup_before_start()
+            assert failed.value.unresolved_completions[0].outcome.error is primary
+            assert admission.snapshot().db_ownership_complete
+            assert admission.snapshot().used.database_connections == 0
+            assert not built.resource_lifecycle.shutdown_status()['outcome_delivery_complete']
+            assert not built.resource_lifecycle.engine_disposal_is_safe()
+            assert sessions.kw['bind'].pool.checkedout() == 0
+        finally:
+            admission.close_admission()
+            await admission.wait_for_workers_idle()
+            for executor in admission.executors:
+                await executor.shutdown()
+    asyncio.run(scenario())

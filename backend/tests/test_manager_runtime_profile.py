@@ -224,3 +224,54 @@ def test_default_entrypoint_refuses_profile_without_disposable_authorization(mon
     monkeypatch.delenv('GPU_MARKETPLACE_MANAGER_DISPOSABLE_TEST_PROFILE', raising=False)
     with pytest.raises(ManagerRuntimeProfileError):
         asyncio.run(main.main())
+
+
+def test_production_observer_retains_failed_outbox_business_consumption():
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+    from gpu_marketplace.manager.__main__ import ManagerRuntimeOutcomeObserver
+    from gpu_marketplace.manager.composition import AdmissionManagerComposition
+    from gpu_marketplace.manager.supervisor import ManagerGroup
+    from gpu_marketplace.manager.bounded_executor import BoundedExecutor
+    from gpu_marketplace.manager.resource_admission import ManagerResourceOutcomeDeliveryError
+    from gpu_marketplace.repositories.outbox_delivery import OutboxDelivery, FencedClaim, FencedUpdated, SettlementRequest, Acknowledged, reported_settlement_operation
+    from test_manager_resource_admission import _admission, _budget
+    from test_manager_outbox_executor import _clean_uow_report
+    async def scenario():
+        admission = _admission(_budget(), BoundedExecutor(max_workers=2,max_pending=1), BoundedExecutor(max_workers=1,max_pending=0))
+        observer = ManagerRuntimeOutcomeObserver(admission)
+        def passive(resources):
+            async def run(context):
+                await context.stop_event.wait()
+            return run
+        built = AdmissionManagerComposition(admission=admission,runner_factories={group:passive for group in ManagerGroup},phase2_readiness_operation=_clean_uow_report,outcome_owner_drain=observer.drain,on_outcome=observer.receive,candidate_observation_seconds=1,deadline_observation_seconds=1)
+        now = datetime.now(timezone.utc)
+        claim = FencedClaim(uuid4(),uuid4(),'test',1,1,now+timedelta(seconds=30),now,now+timedelta(seconds=120),'{}')
+        outcome = FencedUpdated(SettlementRequest(claim.event_id,claim.attempt_id,claim.owner,claim.lease_version,Acknowledged()),'ACKED')
+        primary = RuntimeError('isolated business consumer fault')
+        delivery = object.__new__(OutboxDelivery)
+        def settle(claim, decision, *, report):
+            _clean_uow_report(report)
+            return outcome
+        delivery.settle = settle
+        def consume(value):
+            assert value is outcome
+            raise primary
+        operation = reported_settlement_operation(delivery,decide=lambda claim, observation:Acknowledged(),consume=consume)
+        try:
+            with pytest.raises(RuntimeError) as caught:
+                await built.resources.outbox.wrap_settlement(operation)(claim, object())
+            assert caught.value is primary
+            assert primary.outbox_outcome is outcome
+            with pytest.raises(ManagerResourceOutcomeDeliveryError) as failed:
+                await built.resource_lifecycle.cleanup_before_start()
+            assert failed.value.unresolved_completions[0].outcome.error is primary
+            assert admission.snapshot().db_ownership_complete
+            assert not built.resource_lifecycle.shutdown_status()['outcome_delivery_complete']
+            assert not built.resource_lifecycle.engine_disposal_is_safe()
+        finally:
+            admission.close_admission()
+            await admission.wait_for_workers_idle()
+            for executor in admission.executors:
+                await executor.shutdown()
+    asyncio.run(scenario())
