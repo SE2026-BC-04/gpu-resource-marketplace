@@ -21,8 +21,8 @@ locks. Any exception from COMMIT is unknown, whatever its type, unless it is Pos
 own answer proving a rollback; process-control exceptions propagate.
 Errors carry a fixed code only, never driver text, parameters or key bytes.
 
-Not implemented: the incident hold (KL-22..25). Nothing here holds evidence or blocks
-allocation across a restart.
+The incident hold (KL-22..25) is only partly implemented: ``security_hold`` sets it, but no
+path reads it yet. Nothing holds evidence or blocks allocation across a restart.
 """
 
 from __future__ import annotations
