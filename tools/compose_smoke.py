@@ -31,6 +31,7 @@ def compose(
     project: str,
     *args: str,
     process_env: dict[str, str] | None = None,
+    extra_overlays: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     child_env = os.environ.copy()
     # Docker Compose gives the caller's process environment precedence over --env-file.
@@ -43,11 +44,15 @@ def compose(
     child_env.setdefault("GPM_IMAGE_TAG", "local")
     if process_env:
         child_env.update(process_env)
+    overlays = (
+        *(() if project == LOCAL_PROJECT else ("compose.manager-test.yaml",)),
+        *extra_overlays,
+    )
     return subprocess.run(
         [
             "docker", "compose", "--env-file", str(env_file),
             "-p", project, "-f", "compose.yaml",
-            *(() if project == LOCAL_PROJECT else ("-f", "compose.manager-test.yaml")),
+            *(argument for overlay in overlays for argument in ("-f", overlay)),
             *args,
         ],
         cwd=ROOT,
