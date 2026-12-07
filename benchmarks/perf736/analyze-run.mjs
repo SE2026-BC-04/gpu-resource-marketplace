@@ -82,7 +82,7 @@ function validateAcceptanceEvidence({ plateau, startMs, endMs, serverEvidence, c
   return reasons;
 }
 
-export function analyzeRun({ k6Points, telemetrySamples, startMs, endMs, serverEvidence = null, cohortEvidence = null }) {
+export function analyzeRun({ k6Points, telemetrySamples, startMs, endMs, serverEvidence = null, cohortEvidence = null, sourceRevision = null }) {
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) throw new TypeError("valid plateau window is required");
   validateTelemetrySamples(telemetrySamples, { startMs, endMs, expectedStepMs: 1000 });
   const timestampValidation = validateTimestampedPlateau(k6Points, startMs, endMs);
@@ -105,7 +105,8 @@ export function analyzeRun({ k6Points, telemetrySamples, startMs, endMs, serverE
   const memoryPeak = loadRss.length ? Math.max(...loadRss) : null;
   const errorFraction = responses ? errors5xx / responses : null;
   const blockingReasons = validateAcceptanceEvidence({ plateau, startMs, endMs, serverEvidence, cohortEvidence });
-  const validServerSamples = !blockingReasons.includes("server timing evidence is not exact-window and request-linked") && !blockingReasons.includes("server-linked timing evidence is missing") ? serverEvidence.samples : [];
+  if (!/^[0-9a-f]{40}$/.test(sourceRevision || "") || serverEvidence?.source_revision !== sourceRevision || cohortEvidence?.source_revision !== sourceRevision) blockingReasons.push("candidate, server and cohort source revisions must match");
+  const validServerSamples = !blockingReasons.includes("candidate, server and cohort source revisions must match") && !blockingReasons.includes("server timing evidence is not exact-window and request-linked") && !blockingReasons.includes("server-linked timing evidence is missing") ? serverEvidence.samples : [];
   const serverReads = validServerSamples.filter((row) => row.operation === "read" && row.status >= 200 && row.status < 300).map((row) => row.duration_ms);
   const serverSubmits = validServerSamples.filter((row) => row.operation === "submit" && (row.status === 200 || row.status === 201)).map((row) => row.duration_ms);
   const serverReadP95 = nearestRank95(serverReads), serverSubmitP95 = nearestRank95(serverSubmits);
@@ -173,6 +174,7 @@ if (process.argv[1]?.endsWith("analyze-run.mjs")) {
   const outputPath = arg("output");
   const serverPath = arg("server-evidence");
   const cohortPath = arg("cohort-evidence");
+  const sourceRevision = arg("source-revision");
   if (!rawPath || !telemetryPath || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs || !outputPath) {
     process.stderr.write("usage: node analyze-run.mjs --k6-raw=<k6-raw.json> --telemetry=<telemetry.jsonl> --plateau-start-ms=<epoch-ms> --plateau-end-ms=<epoch-ms> --output=<new-report.json>\n");
     process.exit(2);
@@ -182,7 +184,7 @@ if (process.argv[1]?.endsWith("analyze-run.mjs")) {
     serverPath ? readFile(serverPath, "utf8").then(JSON.parse) : null,
     cohortPath ? readFile(cohortPath, "utf8").then(JSON.parse) : null,
   ]);
-  const analysis = analyzeRun({ k6Points: readK6Points(raw.split(/\r?\n/)), telemetrySamples: telemetry.split(/\r?\n/).filter(Boolean).map(JSON.parse), startMs, endMs, serverEvidence, cohortEvidence });
+  const analysis = analyzeRun({ k6Points: readK6Points(raw.split(/\r?\n/)), telemetrySamples: telemetry.split(/\r?\n/).filter(Boolean).map(JSON.parse), startMs, endMs, serverEvidence, cohortEvidence, sourceRevision });
   await writeFile(outputPath, `${JSON.stringify(analysis, null, 2)}\n`, { flag: "wx", mode: 0o600 });
   process.stdout.write(`${JSON.stringify({ schema: analysis.schema, verdict: analysis.verdict, observations: analysis.observations, output: outputPath })}\n`);
   if (analysis.verdict === "FAIL") process.exitCode = 1;

@@ -134,12 +134,12 @@ def test_disposable_runner_exports_only_after_clean_server_shutdown(tmp_path):
         with TestClient(wrapped) as client:
             assert client.get('/api/v1/auth/me', headers={'X-Perf736-Request-Id':'perf736-SCA-1X-1-1-0', 'X-Perf736-Operation':'read'}).status_code == 401
         assert not output.exists()
-    capture(app, serve=serve, capacity=5, start_ms=0, end_ms=4102444800000, output=output)
+    capture(app, serve=serve, capacity=5, start_ms=0, end_ms=4102444800000, output=output, source_revision='a' * 40, api_unit='api-1')
     report = json.loads(output.read_text())
     assert report['schema'] == 'perf736.server-timing.v1'
     assert len(report['samples']) == 1 and report['samples'][0]['status'] == 401
     with pytest.raises(FileExistsError):
-        capture(app, serve=lambda _app: None, capacity=5, start_ms=0, end_ms=1, output=output)
+        capture(app, serve=lambda _app: None, capacity=5, start_ms=0, end_ms=1, output=output, source_revision='a' * 40, api_unit='api-1')
 
 def test_disposable_runner_never_exports_when_server_fails(tmp_path):
     from benchmarks.perf736.capture_server import capture
@@ -147,7 +147,7 @@ def test_disposable_runner_never_exports_when_server_fails(tmp_path):
     def fail(_app):
         raise RuntimeError('server failed')
     with pytest.raises(RuntimeError, match='server failed'):
-        capture(lambda *args: None, serve=fail, capacity=1, start_ms=0, end_ms=1, output=output)
+        capture(lambda *args: None, serve=fail, capacity=1, start_ms=0, end_ms=1, output=output, source_revision='a' * 40, api_unit='api-1')
     assert not output.exists()
 
 def test_two_real_uvicorn_processes_capture_and_merge(tmp_path):
@@ -195,7 +195,7 @@ def test_two_real_uvicorn_processes_capture_and_merge(tmp_path):
             thread.join(10)
             if thread.is_alive() or errors: raise RuntimeError(f'exercise failed: {errors}')
         capture(create_app(settings, database_probe=lambda: True), serve=serve,
-            capacity=4, start_ms=0, end_ms=4102444800000, output=sys.argv[1])
+            capacity=4, start_ms=0, end_ms=4102444800000, output=sys.argv[1], source_revision='a' * 40, api_unit='api-' + sys.argv[2])
     ''')
     env = {**os.environ, 'PYTHONPATH': str(root / 'backend' / 'src') + os.pathsep + str(root)}
     outputs = [tmp_path / 'api1.json', tmp_path / 'api2.json']

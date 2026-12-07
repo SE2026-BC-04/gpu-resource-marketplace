@@ -39,9 +39,11 @@ function completeRunEvidence({ selectedActions = 1500, completedActions = 1500, 
     telemetrySamples,
     startMs,
     endMs,
-    serverEvidence: { schema: "perf736.server-timing.v1", start_ms: startMs, end_ms: endMs, samples: requests },
+    sourceRevision: "a".repeat(40),
+    serverEvidence: { schema: "perf736.server-timing.v1", source_revision: "a".repeat(40), start_ms: startMs, end_ms: endMs, samples: requests },
     cohortEvidence: {
       schema: "perf736.role-cohort.v1",
+      source_revision: "a".repeat(40),
       start_ms: startMs,
       end_ms: endMs,
       samples: Array.from({ length: 600 }, (_, index) => ({
@@ -303,7 +305,7 @@ test("analysis CLI consumes actual linked evidence and keeps B9 blocked", async 
     await writeFile(path("server.json"), JSON.stringify(e.serverEvidence));
     await writeFile(path("cohort.json"), JSON.stringify(e.cohortEvidence));
     const cli = new URL("../analyze-run.mjs", import.meta.url);
-    const args = [cli.pathname.replace(/^\/(\w:)/, "$1"), `--k6-raw=${path("k6.jsonl")}`, `--telemetry=${path("telemetry.jsonl")}`, `--plateau-start-ms=${e.startMs}`, `--plateau-end-ms=${e.endMs}`, `--server-evidence=${path("server.json")}`, `--cohort-evidence=${path("cohort.json")}`, `--output=${path("report.json")}`];
+    const args = [cli.pathname.replace(/^\/(\w:)/, "$1"), `--k6-raw=${path("k6.jsonl")}`, `--telemetry=${path("telemetry.jsonl")}`, `--plateau-start-ms=${e.startMs}`, `--plateau-end-ms=${e.endMs}`, `--server-evidence=${path("server.json")}`, `--cohort-evidence=${path("cohort.json")}`, `--source-revision=${e.sourceRevision}`, `--output=${path("report.json")}`];
     const result = spawnSync(process.execPath, args, { encoding: "utf8" });
     assert.equal(result.status, 2, result.stderr);
     const report = JSON.parse(await readFile(path("report.json"), "utf8"));
@@ -406,9 +408,26 @@ test("server read endpoint coverage cannot be inferred from a single action", ()
 
 test("two API timing streams merge only with identical windows and unique requests", async () => {
   const { mergeServerEvidence } = await import("../merge-server.mjs");
-  const stream = (id) => ({ schema: "perf736.server-timing.v1", start_ms: 0, end_ms: 1000, samples: [{ request_id: id, timestamp_ms: 10, duration_ms: 1, operation: "read", status: 200 }] });
+  const stream = (id) => ({ schema: "perf736.server-timing.v1", start_ms: 0, end_ms: 1000, source_revision: "a".repeat(40), api_unit: `unit-${id}`, samples: [{ request_id: id, timestamp_ms: 10, duration_ms: 1, operation: "read", status: 200 }] });
   assert.deepEqual(mergeServerEvidence([stream("a"), stream("b")]).samples.map((s) => s.request_id), ["a", "b"]);
-  assert.throws(() => mergeServerEvidence([stream("a"), stream("a")]), /duplicate/);
+  assert.throws(() => mergeServerEvidence([stream("a"), { ...stream("a"), api_unit: "unit-other" }]), /duplicate/);
   assert.throws(() => mergeServerEvidence([stream("a"), { ...stream("b"), end_ms: 2000 }]), /window/);
   assert.throws(() => mergeServerEvidence([stream("a")]), /two/);
+});
+
+test("server streams require distinct units with identical source revision", async () => {
+  const { mergeServerEvidence } = await import("../merge-server.mjs");
+  const stream = (unit, revision = "a".repeat(40)) => ({ schema: "perf736.server-timing.v1", start_ms: 0, end_ms: 1000, source_revision: revision, api_unit: unit, samples: [] });
+  assert.equal(mergeServerEvidence([stream("api-1"), stream("api-2")]).source_revision, "a".repeat(40));
+  assert.throws(() => mergeServerEvidence([stream("api-1"), stream("api-1")]), /unit/);
+  assert.throws(() => mergeServerEvidence([stream("api-1"), stream("api-2", "b".repeat(40))]), /revision/);
+  assert.throws(() => mergeServerEvidence([stream("api-1"), { ...stream("api-2"), source_revision: undefined }]), /revision/);
+});
+
+test("analysis fails closed when candidate, server and cohort revisions disagree", () => {
+  const e = completeRunEvidence();
+  e.sourceRevision = "a".repeat(40);
+  e.serverEvidence.source_revision = "a".repeat(40);
+  e.cohortEvidence.source_revision = "b".repeat(40);
+  assert.ok(analyzeRun(e).blocking_reasons.includes("candidate, server and cohort source revisions must match"));
 });
