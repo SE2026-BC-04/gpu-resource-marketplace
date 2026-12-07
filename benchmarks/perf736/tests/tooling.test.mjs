@@ -311,6 +311,15 @@ test("request correlation is unique, deterministic, and attached to HTTP and raw
   assert.match(source, /["']X-Perf736-Request-Id["']:\s*requestId/);
 });
 
+test("request correlation does not add per-request tags to every k6 metric", () => {
+  const metricTags = perf736Source.match(/const tags = \{([\s\S]*?)\};/)?.[1];
+  assert.ok(metricTags, "shared metric tags are defined");
+  assert.doesNotMatch(metricTags, /request_id/);
+  assert.match(perf736Source, /const responseTags = \{\s*\.\.\.tags,\s*request_id:\s*requestId\s*\};/);
+  assert.match(perf736Source, /allResponses\.add\(1,\s*responseTags\)/);
+  assert.match(perf736Source, /const params = \{ headers: \{\s*\.\.\.jsonHeaders\(account, action\.id\),\s*["']X-Perf736-Request-Id["']:\s*requestId,[\s\S]*?\}, tags \};/);
+});
+
 test("server timings reject negative durations and expose server percentiles", () => {
   const evidence = completeRunEvidence();
   evidence.serverEvidence.samples[0].duration_ms = -1;

@@ -74,11 +74,12 @@ function jsonHeaders(account, operation) {
 function request(account, action, method, path, body = undefined, expected = (status) => status >= 200 && status < 300) {
   const plateau = Date.now() - exec.scenario.startTime >= PROFILE.rampSeconds * 1000;
   const requestId = correlationId(dataset, repetition, exec.vu.idInTest, exec.vu.iterationInScenario);
-  const tags = { ...runTag, role: account.role, operation: action.id, phase: plateau ? "plateau" : "ramp", request_id: requestId };
+  const tags = { ...runTag, role: account.role, operation: action.id, phase: plateau ? "plateau" : "ramp" };
+  const responseTags = { ...tags, request_id: requestId };
   const params = { headers: { ...jsonHeaders(account, action.id), "X-Perf736-Request-Id": requestId, "X-Perf736-Operation": action.kind }, tags };
   const response = http.request(method, `${baseUrl}${path}`, body === undefined ? null : JSON.stringify(body), params);
   completedActions.add(1, tags);
-  allResponses.add(1, tags);
+  allResponses.add(1, responseTags);
   unexpected5xx.add(response.status >= 500 && response.status <= 599, tags);
   if (response.status >= 400 && response.status <= 499) unexpected4xx.add(1, tags);
   if (response.status === 0) transportFailures.add(1, tags);
