@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from datetime import timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -311,10 +313,13 @@ def test_real_finalization_factory_binds_reports_and_reconciles_unknown_commit(
         ("unknown_cancelled", 2, 2, True),
         ("deferred", 1, 2, False),
         ("unknown_exhausted", 1, 1, False),
+        ("security_held_t1", 0, 1, True),
+        ("security_held_t2", 1, 1, True),
     ],
 )
 def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_closed_on_deferred(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     ack_result: str,
     expected_attempts: int,
     retry_budget: int,
@@ -322,6 +327,29 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
 ) -> None:
     ack_started = threading.Event()
     release_ack = threading.Event()
+
+    class SecurityHeldDouble:
+        def __init__(self, job_id) -> None:
+            self.job_id = job_id
+
+    if ack_result.startswith("security_held"):
+        contract_types = getattr(
+            composition_module, "finalization_contract_types", None
+        )
+        if contract_types is None:
+            contract_types = SimpleNamespace()
+            monkeypatch.setattr(
+                composition_module,
+                "finalization_contract_types",
+                contract_types,
+                raising=False,
+            )
+        monkeypatch.setattr(
+            contract_types,
+            "SecurityHeld",
+            SecurityHeldDouble,
+            raising=False,
+        )
 
     class DiscoveryDouble:
         def __init__(self, *_args, **_kwargs) -> None:
@@ -333,6 +361,17 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
             if self.reads == 1:
                 return CandidateBatch(
                     (CandidateLocator(INBOX_ID, JOB_ID, ATTEMPT_ID, RECEIVED_AT),),
+                    False,
+                    None,
+                )
+            if ack_result == "security_held_t2" and self.reads == 2:
+                self.other_job_id = uuid4()
+                return CandidateBatch(
+                    (
+                        CandidateLocator(
+                            uuid4(), self.other_job_id, uuid4(), RECEIVED_AT + timedelta(seconds=1)
+                        ),
+                    ),
                     False,
                     None,
                 )
@@ -361,6 +400,8 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
 
         def open_intent(self, job_id, kind, operation_id, *, inbox_id, result_id, report):
             _clean(report)
+            if ack_result == "security_held_t1":
+                return SecurityHeldDouble(job_id)
             self.intent = FenceIntent(
                 job_id, ATTEMPT_ID, operation_id, kind, inbox_id, result_id, None, 7
             )
@@ -368,8 +409,14 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
 
         def finalize_one(self, job_id, _verified, intent, *, report):
             _clean(report)
+            self.finalized_jobs = getattr(self, "finalized_jobs", [])
+            self.finalized_jobs.append(job_id)
             closure = ClosedFence(intent, ClosedAs.NO_EFFECT, intent.version + 1)
             self.expected_closure = closure
+            if ack_result == "security_held_t2" and job_id == JOB_ID:
+                return NoEffectClosed(job_id, SecurityHeldDouble(job_id), closure)
+            if ack_result == "security_held_t2":
+                return Finalized(job_id)
             return NoEffectClosed(job_id, object(), closure)
 
         def acknowledge(self, closure, *, report):
@@ -380,6 +427,8 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
                 assert release_ack.wait(3)
             if ack_result == "deferred":
                 return FenceAcknowledgementDeferred(closure.intent.job_id)
+            if ack_result == "security_held_t2":
+                return FenceAcknowledged(closure.intent.job_id)
             if ack_result == "unknown_exhausted" or self.acknowledgements == 1:
                 raise CommitOutcomeUnknown(ClosureExpectation(closure), "08007")
             return FenceAcknowledged(closure.intent.job_id)
@@ -426,6 +475,14 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
             candidate_observation_seconds=1,
             deadline_observation_seconds=1,
         )
+        async def wait_for_security_progress(stop_event, _seconds):
+            if (
+                ack_result == "security_held_t2"
+                and len(getattr(finalizer_instances[-1], "finalized_jobs", ())) >= 2
+            ):
+                stop_event.set()
+            return stop_event.is_set()
+
         runner = composition.resources.create_postgres_finalization_runner(
             sessions=lambda: object(),
             lock_timeout_ms=10,
@@ -436,7 +493,11 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
             due_scan_bound=1,
             acknowledgement_capacity=3,
             acknowledgement_max_attempts=retry_budget,
-            wait_for_interval=_stop_after_cycle,
+            wait_for_interval=(
+                wait_for_security_progress
+                if ack_result == "security_held_t2"
+                else _stop_after_cycle
+            ),
         )
         context = _FinalizationContext()
         try:
@@ -450,7 +511,8 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
                 await asyncio.wait_for(ack_delivered.wait(), timeout=2)
                 await composition.resources.finalization_outcome_owner.drain()
             elif resolves:
-                await runner(context)
+                with caplog.at_level("WARNING"):
+                    await runner(context)
                 await composition.resources.finalization_outcome_owner.drain()
             else:
                 with pytest.raises(ManagerFinalizationCommitUnresolved):
@@ -489,6 +551,14 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
             )
             assert admission.snapshot().db_ownership_complete is True
             assert expected_attempts <= retry_budget
+            if ack_result.startswith("security_held"):
+                assert caplog.messages == ["manager_finalization_worker_security_hold"]
+                assert str(JOB_ID) not in caplog.text
+            if ack_result == "security_held_t2":
+                assert len(finalizer.finalized_jobs) == 2
+                assert finalizer.finalized_jobs[1] != JOB_ID
+            if ack_result == "security_held_t1":
+                assert not getattr(finalizer, "finalized_jobs", [])
             if not resolves:
                 assert composition.resources.finalization_outcome_owner.has_fatal_outcome
         finally:

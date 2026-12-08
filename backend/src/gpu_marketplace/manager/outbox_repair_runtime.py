@@ -8,6 +8,7 @@ sent. Detached candidate work is joined before the resource lifecycle closes.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
@@ -27,6 +28,8 @@ from gpu_marketplace.repositories.outbox_repair import (
 if TYPE_CHECKING:
     from gpu_marketplace.manager.outbox_executor import ManagedOutboxRepairOperations
     from gpu_marketplace.manager.supervisor import ManagerGroupContext
+
+logger = logging.getLogger(__name__)
 
 
 def _utc_now() -> datetime:
@@ -140,6 +143,11 @@ class ManagerOutboxRepairOwner:
             if type(claim) is RepairNoop:
                 if type(claim.reason) is not RepairNoopReason:
                     raise TypeError("unrecognized D-19 no-effect reason")
+                if str(claim.reason) == "SECURITY_HOLD":
+                    # #192's provider-owned reason is consumed without logging
+                    # candidate identity or retrying this held Job. The bounded
+                    # outer scan can continue to an unrelated Worker.
+                    logger.warning("manager_outbox_repair_security_hold")
                 return
             if type(claim) is RepairClaimCommitUnknown:
                 identity = (str(claim.event_id), str(claim.attempt_id))

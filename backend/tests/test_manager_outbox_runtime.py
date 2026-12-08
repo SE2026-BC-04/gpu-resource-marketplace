@@ -97,6 +97,40 @@ def test_out_runtime_01_binds_only_the_outbox_supervisor_group() -> None:
     asyncio.run(scenario())
 
 
+def test_out_runtime_context_claim_port_receives_the_live_stop_and_admission_gate() -> None:
+    async def scenario() -> None:
+        events = []
+        context = _Context()
+
+        async def claim_for_context(received_context):
+            events.append(("claim", received_context))
+            return "committed-claim"
+
+        async def dispatch(claim):
+            events.append(("dispatch", claim))
+            return "accepted"
+
+        async def settle(claim, outcome):
+            events.append(("settle", claim, outcome))
+
+        runner = create_outbox_group_runner(
+            claim_for_context=claim_for_context,
+            dispatch=dispatch,
+            settle=settle,
+        )
+        context.heartbeat = lambda: (events.append(("heartbeat",)), context.stop_event.set())
+        await runner(context)
+
+        assert events == [
+            ("claim", context),
+            ("dispatch", "committed-claim"),
+            ("settle", "committed-claim", "accepted"),
+            ("heartbeat",),
+        ]
+
+    asyncio.run(scenario())
+
+
 def test_out_runtime_02_runs_claim_dispatch_settlement_then_heartbeats() -> None:
     async def scenario() -> None:
         context = _Context()

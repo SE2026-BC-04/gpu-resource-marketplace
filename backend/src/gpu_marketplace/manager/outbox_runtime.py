@@ -19,6 +19,7 @@ from typing import TypeVar
 from gpu_marketplace.repositories.outbox_delivery import FencedClaim
 from gpu_marketplace.repositories.outbox_repair import RepairClaimed
 from gpu_marketplace.manager.outbox import (
+    ClaimForContext,
     ClaimOneCommitted,
     Dispatch,
     OutboxDispatchCoordinator,
@@ -81,7 +82,8 @@ def guard_outbox_dispatch_deadline(
 
 def create_outbox_group_runner(
     *,
-    claim_one_committed: ClaimOneCommitted[ClaimT] | None,
+    claim_one_committed: ClaimOneCommitted[ClaimT] | None = None,
+    claim_for_context: ClaimForContext[ClaimT] | None = None,
     dispatch: Dispatch[ClaimT, TransportOutcomeT] | None,
     settle: Settle[ClaimT, TransportOutcomeT] | None,
     repair_cycle: Callable | None = None,
@@ -103,6 +105,7 @@ def create_outbox_group_runner(
     """
     coordinator = OutboxDispatchCoordinator(
         claim_one_committed=claim_one_committed,
+        claim_for_context=claim_for_context,
         dispatch=dispatch,
         settle=settle,
     )
@@ -118,7 +121,7 @@ def create_outbox_group_runner(
             poller_options["monotonic_clock"] = monotonic_clock
 
         async def cycle():
-            await coordinator.run_once()
+            await coordinator.run_once(context)
             if repair_cycle is not None and context.claims_allowed and not context.stop_event.is_set():
                 await repair_cycle(context)
 

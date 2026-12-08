@@ -738,6 +738,249 @@ def test_managed_delivery_ports_forward_real_operation_bound_cleanup_reports() -
     asyncio.run(scenario())
 
 
+def test_fenced_delivery_ports_use_separate_managed_db_operations_and_sinks() -> None:
+    async def scenario() -> None:
+        admission = _managed_admission()
+        completions = []
+        reports = []
+        candidate = SimpleNamespace(event_id=uuid4(), attempt_id=uuid4())
+        batch = object()
+        claim = FencedClaim(
+            event_id=candidate.event_id,
+            attempt_id=candidate.attempt_id,
+            owner="manager-test",
+            lease_version=1,
+            delivery_attempts=1,
+            lease_until=datetime.now(timezone.utc) + timedelta(seconds=30),
+            claimed_at=datetime.now(timezone.utc),
+            hard_deadline_at=datetime.now(timezone.utc) + timedelta(minutes=2),
+            payload_json='{"workload_profile":"demo-v1"}',
+        )
+        delivery = object.__new__(OutboxDelivery)
+
+        def locate_due(report=None, *, after, bound):
+            assert after is None
+            assert bound == 3
+            reports.append(report)
+            _clean_uow_report(report)
+            return batch
+
+        def claim_candidate(received_candidate, report=None):
+            assert received_candidate is candidate
+            reports.append(report)
+            _clean_uow_report(report)
+            return claim
+
+        delivery.locate_due = locate_due
+        delivery.claim_candidate = claim_candidate
+        adapter = OutboxExecutorAdapter(
+            resource_admission=admission,
+            on_outcome=completions.append,
+        )
+        try:
+            operations = adapter.wrap_fenced_delivery(delivery)
+            located = await operations.locate_due(after=None, bound=3)
+            claimed = await operations.claim_candidate(candidate)
+            await admission.drain()
+
+            assert located is batch
+            assert claimed is claim
+            assert len(reports) == 2 and all(callable(report) for report in reports)
+            assert reports[0] is not reports[1]
+            assert len(completions) == 2
+            assert all(
+                completion.operation.lane is ManagerResourceLane.OUTBOX
+                for completion in completions
+            )
+            snapshot = admission.snapshot()
+            assert snapshot.accepted_operations == 2
+            assert snapshot.completed_operations == 2
+            assert snapshot.db_ownership_complete is True
+            assert snapshot.outcome_delivery_complete is True
+        finally:
+            await _close_admission(admission)
+
+    asyncio.run(scenario())
+
+
+def test_fenced_delivery_requires_both_provider_operations_before_wiring() -> None:
+    async def scenario() -> None:
+        delivery = object.__new__(OutboxDelivery)
+        delivery.locate_due = lambda *_args, **_kwargs: None
+        adapter = OutboxExecutorAdapter(
+            resource_admission=_managed_admission(),
+            on_outcome=lambda _completion: None,
+        )
+        try:
+            with pytest.raises(TypeError, match="claim_candidate"):
+                adapter.wrap_fenced_delivery(delivery)
+        finally:
+            await _close_admission(adapter._resource_admission)
+
+    asyncio.run(scenario())
+
+
+def test_fenced_candidate_cancellation_retains_worker_until_report_and_suppresses_http() -> None:
+    async def scenario() -> None:
+        admission = _managed_admission()
+        completions = []
+        started = threading.Event()
+        release = threading.Event()
+        candidate = SimpleNamespace(event_id=uuid4(), attempt_id=uuid4())
+        now = datetime.now(timezone.utc)
+        claim = FencedClaim(
+            event_id=candidate.event_id,
+            attempt_id=candidate.attempt_id,
+            owner="manager-test",
+            lease_version=1,
+            delivery_attempts=1,
+            lease_until=now + timedelta(seconds=30),
+            claimed_at=now,
+            hard_deadline_at=now + timedelta(minutes=2),
+            payload_json="{}",
+        )
+        delivery = object.__new__(OutboxDelivery)
+
+        def locate_due(report=None, *, after, bound):
+            _clean_uow_report(report)
+            return SimpleNamespace(
+                starting_cursor=after,
+                candidates=(candidate,),
+                last_inspected_cursor=1,
+                exhausted_prefix=True,
+                cursor_after=lambda count: 1 if count else after,
+            )
+
+        def claim_candidate(_candidate, report=None):
+            started.set()
+            try:
+                assert release.wait(3)
+                return claim
+            finally:
+                _clean_uow_report(report)
+
+        delivery.locate_due = locate_due
+        delivery.claim_candidate = claim_candidate
+        operations = OutboxExecutorAdapter(
+            resource_admission=admission,
+            on_outcome=completions.append,
+        ).wrap_fenced_delivery(delivery)
+        sends = []
+
+        async def claim_then_send():
+            authorized = await operations.claim_candidate(candidate)
+            if type(authorized) is FencedClaim:
+                sends.append(authorized)
+
+        waiter = asyncio.create_task(claim_then_send())
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            shutdown = asyncio.create_task(_close_admission(admission))
+            await asyncio.sleep(0)
+            assert not shutdown.done()
+            assert admission.snapshot().worker_idle is False
+            assert sends == []
+            release.set()
+            await shutdown
+            snapshot = admission.snapshot()
+            assert snapshot.worker_idle is True
+            assert snapshot.db_ownership_complete is True
+            assert snapshot.outcome_delivery_complete is True
+            assert snapshot.registry_complete is True
+            assert len(completions) == 1
+            assert sends == []
+        finally:
+            release.set()
+            if not waiter.done():
+                waiter.cancel()
+            await _close_admission(admission)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fault", ["locate_cleanup", "claim_cleanup", "outcome_delivery"])
+def test_fenced_claim_faults_never_reach_http(fault: str) -> None:
+    async def scenario() -> None:
+        admission = _managed_admission()
+        candidate = SimpleNamespace(event_id=uuid4(), attempt_id=uuid4())
+        now = datetime.now(timezone.utc)
+        claim = FencedClaim(
+            event_id=candidate.event_id,
+            attempt_id=candidate.attempt_id,
+            owner="manager-test",
+            lease_version=1,
+            delivery_attempts=1,
+            lease_until=now + timedelta(seconds=30),
+            claimed_at=now,
+            hard_deadline_at=now + timedelta(minutes=2),
+            payload_json="{}",
+        )
+        delivery = object.__new__(OutboxDelivery)
+        claims = []
+
+        def locate_due(report=None, *, after, bound):
+            if fault != "locate_cleanup":
+                _clean_uow_report(report)
+            return SimpleNamespace(
+                starting_cursor=after,
+                candidates=(candidate,),
+                last_inspected_cursor=1,
+                exhausted_prefix=True,
+                cursor_after=lambda count: 1 if count else after,
+            )
+
+        def claim_candidate(received_candidate, report=None):
+            claims.append(received_candidate)
+            if fault != "claim_cleanup":
+                _clean_uow_report(report)
+            return claim
+
+        delivery.locate_due = locate_due
+        delivery.claim_candidate = claim_candidate
+
+        def observe(_completion):
+            if fault == "outcome_delivery":
+                raise RuntimeError("outcome delivery failed")
+
+        operations = OutboxExecutorAdapter(
+            resource_admission=admission,
+            on_outcome=observe,
+        ).wrap_fenced_delivery(delivery)
+        sends = []
+
+        async def claim_port():
+            await operations.locate_due(after=None, bound=1)
+            return await operations.claim_candidate(candidate)
+
+        async def dispatch(received):
+            sends.append(received)
+            return "sent"
+
+        coordinator = OutboxDispatchCoordinator(
+            claim_one_committed=claim_port,
+            dispatch=dispatch,
+            settle=lambda _claim, _outcome: asyncio.sleep(0),
+        )
+        try:
+            with pytest.raises((ManagerResourceOutcomeDeliveryError, RuntimeError)):
+                await coordinator.run_once()
+            assert sends == []
+            if fault == "locate_cleanup" or fault == "outcome_delivery":
+                assert claims == []
+            else:
+                assert claims == [candidate]
+            snapshot = admission.snapshot()
+            assert snapshot.db_admissions_closed is True
+            assert snapshot.db_ownership_complete is False or fault == "outcome_delivery"
+        finally:
+            await _close_admission(admission)
+
+    asyncio.run(scenario())
+
+
 def test_managed_settlement_decide_failure_has_no_report_and_fails_closed() -> None:
     async def scenario() -> None:
         admission = _managed_admission()

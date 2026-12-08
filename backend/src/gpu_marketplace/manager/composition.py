@@ -97,6 +97,7 @@ from gpu_marketplace.repositories.candidate_discovery import (
     PostgresCandidateDiscovery,
 )
 from gpu_marketplace.repositories.finalization import FinalizationRepository
+from gpu_marketplace.repositories import finalization_contract as finalization_contract_types
 from gpu_marketplace.repositories.finalization_contract import (
     ClosedAs,
     ClosedFence,
@@ -803,12 +804,21 @@ class ManagerOwnedResources:
                     inspected += 1
                     cursor = batch.cursor_after(inspected)
                     continue
-                await self.scheduler.resolve_allocation(
+                allocation = await self.scheduler.resolve_allocation(
                     self.scheduler.submit_allocation_transaction(
                         unit_of_work, listing_id=locator.listing_id, signer=signer,
                     ),
                     unit_of_work,
                 )
+                if (
+                    type(allocation) is Blocked
+                    and allocation.reason == "WORKER_SECURITY_HOLD"
+                ):
+                    # The locked TX-ALLOCATE check can discover a hold after
+                    # Listing discovery. Report a safe, identity-free alert,
+                    # then continue the inspected prefix so another Worker
+                    # can still make progress in this cycle.
+                    logger.warning("manager_scheduler_worker_security_hold")
 
                 inspected += 1
                 cursor = batch.cursor_after(inspected)
@@ -1197,6 +1207,12 @@ class ManagerOwnedResources:
             if completion.outcome.error is not None:
                 return False
             result = completion.outcome.value
+            if report_worker_security_hold(result):
+                # The provider contract carries a T2 hold inside
+                # NoEffectClosed so its exact closure can still be ACKed. A
+                # direct T2 answer lacks that closure and is not proof that
+                # the operation registry can settle.
+                return False
             if type(result) is Finalized:
                 return result.job_id == intent.job_id
             if type(result) is NoEffectClosed:
@@ -1207,6 +1223,7 @@ class ManagerOwnedResources:
                     or closure.closed_as is not ClosedAs.NO_EFFECT
                 ):
                     return False
+                report_worker_security_hold(result.outcome)
                 return await acknowledge_closure(closure, completion)
             if type(result) is FinalizeRolledBack:
                 expected = FinalizeExpectation(
@@ -1243,6 +1260,7 @@ class ManagerOwnedResources:
                 else:
                     # T1 returned a known no-open result (for example, a held
                     # fence or proven rollback); no T2 could have been sent.
+                    report_worker_security_hold(opened)
                     return True
             elif (
                 type(error) is FinalizationCommitOutcomeUnknown
@@ -1310,6 +1328,14 @@ class ManagerOwnedResources:
                 and closed.outcome.value.closed_as is ClosedAs.ROLLED_BACK
                 and await acknowledge_closure(closed.outcome.value, closed)
             )
+
+        def report_worker_security_hold(outcome: object) -> bool:
+            """Recognize only the canonical optional provider result and alert safely."""
+            held_type = getattr(finalization_contract_types, "SecurityHeld", None)
+            if not isinstance(held_type, type) or type(outcome) is not held_type:
+                return False
+            logger.warning("manager_finalization_worker_security_hold")
+            return True
 
         owner.set_late_reconciler(reconcile_unknown_commit)
 
@@ -1461,6 +1487,7 @@ class ManagerOwnedResources:
                 else:
                     # A held slot, stale candidate, terminal graph, or rolled
                     # back T1 is not authority to send T2.
+                    report_worker_security_hold(intent_result)
                     return intent_result
 
             # Make the post-T1/pre-T2 cancellation point explicit. If canceled
@@ -1544,9 +1571,13 @@ class ManagerOwnedResources:
                     raise ManagerFinalizationCommitUnresolved()
                 return result
             if type(result) is NoEffectClosed:
+                report_worker_security_hold(result.outcome)
                 if not await acknowledge_closure(result.closure, completion):
                     raise ManagerFinalizationCommitUnresolved()
                 result = result.outcome
+            elif report_worker_security_hold(result):
+                owner.mark_unresolved(completion)
+                raise ManagerFinalizationCommitUnresolved()
             elif type(result) is FenceLost:
                 owner.mark_unresolved(completion)
                 raise ManagerFinalizationCommitUnresolved()

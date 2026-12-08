@@ -344,6 +344,22 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
         settle = self.wrap_settlement(settlement)
         return claim, settle
 
+    def wrap_fenced_delivery(self, delivery: OutboxDelivery) -> ManagedOutboxFenceOperations:
+        """Bind TV2's split due-hint and fenced-candidate UoWs to this owner.
+
+        This seam deliberately refuses the transition-era provider until both
+        operations are present. It never falls back to ``claim_one``. Each
+        method invocation gets its own admission operation and one-shot
+        cleanup sink; HTTP remains outside these DB operations.
+        """
+        if self._resource_admission is None:
+            raise ValueError(
+                "fenced Outbox delivery requires managed DB resource admission"
+            )
+        if type(delivery) is not OutboxDelivery:
+            raise TypeError("delivery must be the trusted OutboxDelivery provider")
+        return ManagedOutboxFenceOperations(self, delivery)
+
     def wrap_settlement(
         self,
         operation: Callable[..., None],
@@ -456,11 +472,10 @@ class ManagedOutboxRepairOperations:
         )
         return await self._adapter._wait_managed_db(handle, delivered)
 
-
     async def reconcile_repair_finish(
         self, expected: RepairFinishExpectation,
     ) -> RepairFinishReconciled:
-        """Observe only the retained finish expectation; never resend or retry it."""
+        """Observe only the retained finish expectation; never resend or retry."""
         if type(expected) is not RepairFinishExpectation:
             raise TypeError("expected must be an exact RepairFinishExpectation")
 
@@ -474,3 +489,52 @@ class ManagedOutboxRepairOperations:
         if type(result) is not RepairFinishReconciled or result.expected != expected:
             raise TypeError("D-19 finish reconciliation returned an invalid identity")
         return result
+
+
+class ManagedOutboxFenceOperations:
+    """The two TV2 Outbox fence operations, each with independent ownership."""
+
+    def __init__(
+        self, adapter: OutboxExecutorAdapter[Any, Any], delivery: OutboxDelivery
+    ) -> None:
+        locate_due = getattr(delivery, "locate_due", None)
+        claim_candidate = getattr(delivery, "claim_candidate", None)
+        if not callable(locate_due):
+            raise TypeError("OutboxDelivery.locate_due provider operation is required")
+        if not callable(claim_candidate):
+            raise TypeError("OutboxDelivery.claim_candidate provider operation is required")
+        self._adapter = adapter
+        self._locate_due = locate_due
+        self._claim_candidate = claim_candidate
+
+    async def locate_due(self, *, after, bound: int):
+        """Read one bounded detached hint batch with a fresh cleanup sink."""
+        if type(bound) is not int or bound < 1:
+            raise ValueError("bound must be a positive integer")
+
+        def operation(report):
+            return self._locate_due(report, after=after, bound=bound)
+
+        handle, delivered = self._adapter._submit_managed_db(
+            operation, owner_identity=("outbox-locate-due", str(uuid4()))
+        )
+        return await self._adapter._wait_managed_db(handle, delivered)
+
+    async def claim_candidate(self, candidate):
+        """Fence and claim one detached hint using a new operation-bound sink."""
+        event_id = getattr(candidate, "event_id", None)
+        attempt_id = getattr(candidate, "attempt_id", None)
+        if type(event_id) is not UUID or type(attempt_id) is not UUID:
+            raise TypeError("due candidate requires UUID event and attempt identities")
+
+        def operation(report):
+            return self._claim_candidate(candidate, report)
+
+        handle, delivered = self._adapter._submit_managed_db(
+            operation,
+            owner_identity=(
+                "outbox-claim-candidate",
+                f"{event_id}:{attempt_id}",
+            ),
+        )
+        return await self._adapter._wait_managed_db(handle, delivered)

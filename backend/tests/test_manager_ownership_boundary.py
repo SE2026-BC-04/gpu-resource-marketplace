@@ -15,7 +15,7 @@ from gpu_marketplace.common.uow_cleanup import (
 from gpu_marketplace.manager import __main__ as manager_main
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor, ExecutorLifecycle
 from gpu_marketplace.manager import composition as manager_composition
-from gpu_marketplace.manager.allocation_ports import Allocated, CommitOutcomeUnknown
+from gpu_marketplace.manager.allocation_ports import Allocated, Blocked, CommitOutcomeUnknown
 from gpu_marketplace.manager.composition import AdmissionManagerComposition
 from gpu_marketplace.manager.composition import ManagerOwnedResources
 from gpu_marketplace.manager.config import ManagerPhase2Config
@@ -745,6 +745,110 @@ def test_scheduler_skips_unready_signers_and_advances_cursor_for_other_listings(
             assert allocation_listing_ids == [ready.listing_id]
             assert len(completions) == 7  # Two scans, four proof reads, one allocate/write.
             assert all(completion.outcome.succeeded for completion in completions)
+        finally:
+            owner.close_admission()
+            await owner.drain()
+            for executor in owner.executors:
+                await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_scheduler_security_hold_alerts_and_continues_unrelated_listing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    listings = [ListingLocator(uuid4(), uuid4()) for _ in range(2)]
+    blocked_listing, independent_listing = listings
+    allocation_results = [
+        Blocked("WORKER_SECURITY_HOLD"),
+        Allocated(uuid4(), uuid4(), uuid4()),
+    ]
+    allocated_listings = []
+
+    class FakeResult:
+        def all(self):
+            return [
+                SimpleNamespace(listing_id=item.listing_id, worker_id=item.worker_id)
+                for item in listings
+            ]
+
+    class FakeTransaction:
+        def execute(self, statement, _parameters=None):
+            if "FROM gpu_listings AS listing" in str(statement):
+                return FakeResult()
+            raise AssertionError("unexpected test statement")
+
+    class FakeUnitOfWork:
+        def read(self, operation, *, report):
+            try:
+                return operation(FakeTransaction())
+            finally:
+                _report_clean(report)
+
+        def write(self, operation, *, report):
+            try:
+                return operation(FakeTransaction())
+            finally:
+                _report_clean(report)
+
+    class FakeAllocationTransaction:
+        def __init__(self, unit):
+            self._unit = unit
+
+        def allocate_one_listing(self, listing_id, _signer):
+            allocated_listings.append(listing_id)
+            result = allocation_results.pop(0)
+            return self._unit.write(lambda _transaction: result)
+
+    monkeypatch.setattr(
+        manager_composition, "PostgresAllocationTransaction", FakeAllocationTransaction
+    )
+
+    async def scenario() -> None:
+        owner = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        resources = ManagerOwnedResources(
+            owner, lambda _completion: None, 1, 1, lambda _report: None
+        )
+        runner = resources.create_postgres_scheduler_runner(
+            unit_of_work=FakeUnitOfWork(),
+            signer_readiness=_signer_readiness(
+                resources, {blocked_listing.worker_id, independent_listing.worker_id}
+            ),
+            max_listings=2,
+            initial_scan_immediately=True,
+            scan_interval_seconds=2,
+            is_transient_failure=lambda _error: False,
+        )
+        stop = asyncio.Event()
+        heartbeat_count = 0
+
+        def heartbeat() -> None:
+            nonlocal heartbeat_count
+            heartbeat_count += 1
+            stop.set()
+
+        context = SimpleNamespace(
+            group=ManagerGroup.SCHEDULING_ALLOCATION,
+            stop_event=stop,
+            claims_allowed=True,
+            heartbeat=heartbeat,
+        )
+        try:
+            with caplog.at_level(logging.WARNING):
+                await runner(context)
+                await asyncio.sleep(0)
+            assert allocated_listings == [
+                blocked_listing.listing_id,
+                independent_listing.listing_id,
+            ]
+            assert heartbeat_count == 1
+            assert caplog.messages.count("manager_scheduler_worker_security_hold") == 1
+            assert str(blocked_listing.worker_id) not in caplog.text
+            assert str(blocked_listing.listing_id) not in caplog.text
         finally:
             owner.close_admission()
             await owner.drain()

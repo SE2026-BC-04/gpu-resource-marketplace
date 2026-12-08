@@ -100,6 +100,46 @@ def test_unknown_claim_and_noop_never_authorize_http(result_kind):
         assert any(c[0] == 'reconcile_claim' for c in ports.calls) == (result_kind == 'unknown')
     asyncio.run(scenario())
 
+
+def test_security_held_repair_noop_alerts_without_retrying_or_blocking_other_work(caplog):
+    async def scenario():
+        # #192 adds this enum value on the provider-owned type. Build only the
+        # isolated value here so the Manager consumer can be prepared first.
+        security_hold = str.__new__(RepairNoopReason, "SECURITY_HOLD")
+        object.__setattr__(security_hold, "_name_", "SECURITY_HOLD")
+        object.__setattr__(security_hold, "_value_", "SECURITY_HOLD")
+        class HeldThenAvailable(Ports):
+            def __init__(self):
+                super().__init__()
+                self.jobs = (UUID(int=2), UUID(int=3))
+                self.claim_results = [RepairNoop(security_hold), self.result]
+
+            async def claim_repair_resend(self, job_id):
+                self.calls.append(("claim", job_id))
+                return self.claim_results.pop(0)
+
+        ports = HeldThenAvailable()
+        sent = []
+
+        async def dispatch(value):
+            sent.append(value)
+            return DispatchObservation(DispatchObservationKind.ACCEPTED)
+
+        managed = owner(ports, dispatch, max_repairs_per_cycle=2)
+        with caplog.at_level("WARNING"):
+            await managed.run_once(context())
+            await managed.drain()
+        assert sent == [ports.result]
+        assert [call[0] for call in ports.calls] == [
+            "discover", "claim", "claim", "finish"
+        ]
+        assert [call[1] for call in ports.calls if call[0] == "claim"] == list(ports.jobs)
+        assert caplog.messages == ["manager_outbox_repair_security_hold"]
+        assert "SECURITY_HOLD" not in caplog.text
+        assert len([call for call in ports.calls if call[0] == "finish"]) == 1
+
+    asyncio.run(scenario())
+
 @pytest.mark.parametrize('closed', ['stop', 'gate', 'deadline', 'lease'])
 def test_closed_presend_conditions_refuse_http(closed):
     async def scenario():
