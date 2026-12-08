@@ -11,7 +11,7 @@ privileges column by column, so ``table_level_problems`` adds the case it cannot
 the matrix names columns only. Fail closed: the revision needs exactly 0007 as the current revision, an approved
 head (``APPROVED_HEADS``), schema ``public``, the approved runtime roles and effective privileges equal to the 0007
 matrix before it grants, and equal to the extended matrix before it can commit. A later revision that descends from
-this one extends ``APPROVED_HEADS`` in its own reviewed change; any other head is refused.
+the D-19 descendant extends ``APPROVED_HEADS`` in its reviewed change; any other head is refused.
 
 Downgrade revokes only this grant.
 
@@ -36,7 +36,7 @@ depends_on: Union[str, Sequence[str], None] = None
 
 PARENT = "0007_phase2b_r2_grants"
 # The graphs this revision may run in, named by their single head.
-APPROVED_HEADS = (revision,)
+APPROVED_HEADS = (revision, "0009_outbox_repair_fence", "0010_settlement_fence", "0011_worker_key_raw_unique", "0012_key_provisioning_grants", "0013_worker_security_hold", "0014_gate_b_recovery", "0015_job_purge")
 # The delta to the 0007 matrix, in its shape: (group, privilege, table, columns).
 METADATA_GRANTS: tuple[tuple[str, str, str, tuple[str, ...] | None], ...] = (
     ("gpm_manager_rw", "SELECT", "alembic_version", ("version_num",)),

@@ -26,6 +26,8 @@ def unique_names() -> RoleNames:
         manager_group=f"gpm_t{suffix}_mgr_rw",
         api_login=f"gpm_t{suffix}_api_app",
         manager_login=f"gpm_t{suffix}_mgr_app",
+        provision_group=f"gpm_t{suffix}_prov_rw",
+        provision_login=f"gpm_t{suffix}_prov_app",
     )
 
 

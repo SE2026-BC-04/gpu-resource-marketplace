@@ -151,6 +151,29 @@ def test_success_posts_exact_frozen_bytes_and_uses_callback_token_only() -> None
     assert "idempotency-key" not in observed[0].headers
 
 
+def test_completed_owner_pending_cleanup_does_not_swallow_later_replay() -> None:
+    requests = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.content)
+        return success_response(request)
+
+    async def scenario() -> None:
+        client = make_client(handler)
+        # Simulate the done callback being delayed past a later redispatch.
+        client._discard_finished = lambda *_: None
+        try:
+            item = receipt()
+            deadline = START + timedelta(minutes=1)
+            await client.deliver(item, hard_deadline_at=deadline)
+            await client.deliver_retained_replay(item, hard_deadline_at=deadline)
+            assert requests == [item.raw_envelope, item.raw_envelope]
+        finally:
+            await client.aclose()
+
+    run(scenario())
+
+
 @pytest.mark.parametrize("ack_status", ["STORED", "DUPLICATE"])
 def test_approved_stored_or_duplicate_ack_stops_retries(ack_status: str) -> None:
     calls = 0

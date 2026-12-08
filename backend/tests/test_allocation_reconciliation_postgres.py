@@ -94,6 +94,30 @@ def test_native_queued_absent_and_partial_graph_fail_closed(
     assert native_engines["gpm_manager_app"].pool.checkedout() == 0
 
 
+def test_native_contradictory_running_released_graph_is_unknown(
+    r2_database: Engine, native_engines: dict[str, Engine]
+) -> None:
+    with r2_database.begin() as owner:
+        seed = seed_phase1(owner)
+        attempt_id = insert_attempt(owner, seed.job_id)
+        released_at = owner.execute(text("SELECT clock_timestamp()")).scalar_one()
+        insert_allocation(
+            owner,
+            seed.job_id,
+            seed.listing_id,
+            state="RELEASED",
+            released=released_at,
+        )
+        event_id = insert_outbox(owner, seed, attempt_id)
+
+    expected = tuple(
+        UUID(value) for value in (seed.listing_id, seed.job_id, attempt_id, event_id)
+    )
+    manager = native_engines["gpm_manager_app"]
+    assert reader(manager).reconcile_allocation(expected=expected) == AllocationUnknown()
+    assert manager.pool.checkedout() == 0
+
+
 def test_native_read_fault_is_sanitized_and_does_not_return_a_classification(
     r2_database: Engine, native_engines: dict[str, Engine]
 ) -> None:

@@ -1,0 +1,716 @@
+"""Read-only Phase 2B rollout readiness probe (``P2B-MIG-05``, TV1 ``DEC-P2B-MIG05-01``).
+
+``probe_phase2_rollout`` is the one fail-closed preflight a Manager runs, as ``gpm_manager_app``, before it admits a
+Phase 2 task. It reports why the database does not carry the complete rollout: the exact single Alembic head, the
+tables and effective privileges of the approved matrix, the runtime role definitions, the session identity and
+``session_replication_role``, and the mandatory guard triggers including a pinned fingerprint of each function body. It
+reuses the checks the migrations own (``run_privilege_check`` of revision 0007 and ``table_level_problems`` of
+revision 0008, over the 0007 matrix plus the deltas ``GRANT_DELTA_REVISION`` names, and ``role_definition_problems``), so there is one
+privilege matrix.
+
+It runs in one ``READ ONLY`` transaction with transaction-local timeouts, always rolls back and closes, repairs
+nothing and never retries. A report holds only closed codes and object names taken from reviewed constants; no
+driver, SQL or exception text reaches it. Whatever cannot be verified is a problem.
+
+Composition into Manager startup belongs to TV1; nothing calls this yet. ``repositories.phase2_readiness`` runs the
+same inspection as a Manager unit of work with a cleanup report. A report is a point-in-time observation and
+not an audit of constraints, indexes, column types or rewrite rules. It does check the provisioning identity of
+revision 0012 (group, the reserved login when it exists, exact privileges, plus the fence grants of 0013) with that
+revision's own function, the three Worker security hold columns and their checks of 0013, and the recovery roles, privileges and
+pinned functions of 0014 (targeted, not a schema audit). It does not replace
+``tools/verify_alembic_head.py``. See ``docs/development/handoffs/phase2/TV2_P2B_MIG05_READINESS.md``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, fields
+from enum import StrEnum
+from types import ModuleType
+
+from alembic.script import ScriptDirectory
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Connection, Engine, RowMapping
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
+
+# The pins change only through review, together with the migration that moves the head or the runtime grants.
+PHASE2_ROLLOUT_REVISION = "0015_job_purge"
+GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
+PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
+HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
+RECOVERY_REVISION = "0014_gate_b_recovery"  # adds the settlement recovery roles, functions and slot guard branch
+PURGE_REVISION = "0015_job_purge"  # adds the purge grants, the delete guard checks and the Listing write refusal
+MATRIX_REVISION = "0007_phase2b_r2_grants"
+WIDENED_CHECK_REVISION = "0008_manager_revision_read"  # owns table_level_problems
+PROBE_IDENTITY = RoleNames().manager_login
+SUPPORTED_SERVER_MAJOR = 16
+MAX_PROBLEMS = 20
+
+# pg_trigger.tgtype bits: ROW = 1, BEFORE = 2, INSERT = 4, DELETE = 8, UPDATE = 16.
+_TRIGGER_TYPES = {"UPDATE": 19, "DELETE": 11, "INSERT_UPDATE": 23}
+# AFTER ROW constraint triggers, DEFERRABLE INITIALLY DEFERRED: INSERT = 5, UPDATE = 17.
+_DEFERRED_TYPES = {"DEFERRED_INSERT": 5, "DEFERRED_UPDATE": 17}
+
+# The guards of revisions 0003, 0004, 0005, 0007, 0009, 0010, 0012, 0013, 0014 and 0015:
+# (table, trigger, function, event).
+GUARDS = (
+    ("jobs", "trg_jobs_guard_update", "fn_jobs_guard_update", "UPDATE"),
+    ("jobs", "trg_jobs_guard_delete", "fn_jobs_guard_delete", "DELETE"),
+    ("workers", "trg_workers_security_hold_guard", "fn_workers_security_hold_guard", "INSERT_UPDATE"),
+    ("gpu_listings", "trg_gpu_listings_guard_update", "fn_gpu_listings_guard_update", "UPDATE"),
+    ("gpu_listings", "trg_gpu_listings_refuse_purge", "fn_gpu_listings_refuse_purge", "UPDATE"),
+    ("allocations", "trg_allocations_guard_update", "fn_allocations_guard_update", "UPDATE"),
+    ("result_inbox", "trg_result_inbox_guard_update", "fn_result_inbox_guard_update", "UPDATE"),
+    ("execution_attempts", "trg_execution_attempts_guard_update", "fn_execution_attempts_guard_update", "UPDATE"),
+    (
+        "execution_attempts",
+        "trg_execution_attempts_settlement_closure",
+        "fn_settlement_closure_guard",
+        "DEFERRED_UPDATE",
+    ),
+    ("jobs", "trg_jobs_settlement_effect", "fn_settlement_effect_guard", "DEFERRED_UPDATE"),
+    ("allocations", "trg_allocations_settlement_effect", "fn_settlement_effect_guard", "DEFERRED_UPDATE"),
+    ("result_inbox", "trg_result_inbox_settlement_effect", "fn_settlement_effect_guard", "DEFERRED_UPDATE"),
+    ("signed_results", "trg_signed_results_settlement_effect", "fn_settlement_effect_guard", "DEFERRED_INSERT"),
+    (
+        "job_reputation_contributions",
+        "trg_job_reputation_contributions_settlement_effect",
+        "fn_settlement_effect_guard",
+        "DEFERRED_INSERT",
+    ),
+    ("execution_outbox", "trg_execution_outbox_repair_guard", "fn_execution_outbox_repair_guard", "UPDATE"),
+    (
+        "worker_public_keys",
+        "trg_worker_public_keys_guard_update",
+        "fn_worker_public_keys_guard_update",
+        "UPDATE",
+    ),
+)
+
+# SHA-256 of each function body (``pg_proc.prosrc``, UTF-8, no normalization) as the reviewed migration files define
+# it. ``tests/test_rollout_readiness.py`` derives them from those files, never from a database.
+GUARD_FINGERPRINTS = {
+    "fn_jobs_guard_update": "37e76fceaa2cbd40571fd73dca1ea55f49b362308a736198df161bbdf3f3cdcd",
+    "fn_jobs_guard_delete": "5a2cb3372498a9ec8cdfffa2d3549b92a7b5df84e9df038b9622fe908e476b67",
+    "fn_workers_security_hold_guard": "89f9631445bfb2fab9e44459ba7bbc8d01e51f04c092f77f725cf906947daa16",
+    "fn_gpu_listings_guard_update": "3bde72b3c0f1e529bcf604d89fb11f53e7c77cf265a0f79610601fff690d7d36",
+    "fn_allocations_guard_update": "a0fc55897b120f4f3edb7e19e85b6b1c3c45004132d8d25eb5a3fdff33f2a05d",
+    "fn_result_inbox_guard_update": "ac094aea08d624a07ddb0351e5c7f7191d02d0ccbeb70a2fde5323a4af2d5446",
+    "fn_execution_attempts_guard_update": "524bbb97d6048c4b46e56d128a02a4763b6754d457423d12e0f59732d5c5c6ed",
+    "fn_settlement_effect_guard": "1021fa399f671abafb95eb5a1ca8ae54a4664b53f32f251f5fa9f2623b637625",
+    "fn_settlement_closure_guard": "43e9fe417cc5b35666a587ebb8940302d9bdef7ebc82a59081cb80d66942e467",
+    "fn_execution_outbox_repair_guard": "da0649546d2ff6cfde600bb4fd5b754f76051e16e80e3ed805eba972d047078e",
+    "fn_worker_public_keys_guard_update": "d5f3894370d7d00977ea18c71d03e05d64f4e1b9e65dfc3b9a4dc5d06bb89dde",
+    "fn_gpu_listings_refuse_purge": "fc58c9c704b4e3facc4cf585a5a60e20f084ab301c14bcd83119294f1d8a3df5",
+}
+
+# Everything else about a guard function, as every migration that creates one does.
+_FUNCTION_ATTRIBUTES = {
+    "language": "plpgsql",
+    "volatility": "v",
+    "parallel": "u",
+    "strict": False,
+    "leakproof": False,
+    "security_definer": False,
+}
+_FUNCTION_CONFIG = ["search_path=pg_catalog"]
+
+_MAX_SECONDS = 600
+_MAX_MILLISECONDS = 600_000
+# lock_not_available and query_canceled: what lock_timeout and statement_timeout raise.
+_TIMEOUT_STATES = frozenset({"55P03", "57014"})
+
+
+class ProblemCode(StrEnum):
+    MIGRATION_GRAPH = "MIGRATION_GRAPH"
+    CONNECT_FAILED = "CONNECT_FAILED"
+    CHECKOUT_TIMEOUT = "CHECKOUT_TIMEOUT"
+    DATABASE_TIMEOUT = "DATABASE_TIMEOUT"
+    DATABASE_ERROR = "DATABASE_ERROR"
+    CLEANUP_FAILED = "CLEANUP_FAILED"
+    UNSUPPORTED_SERVER = "UNSUPPORTED_SERVER"
+    IDENTITY = "IDENTITY"
+    REVISION_TABLE_MISSING = "REVISION_TABLE_MISSING"
+    REVISION_UNREADABLE = "REVISION_UNREADABLE"
+    REVISION_MISMATCH = "REVISION_MISMATCH"
+    TABLE_MISSING = "TABLE_MISSING"
+    ROLE_MISSING = "ROLE_MISSING"
+    ROLE_DEFINITION = "ROLE_DEFINITION"
+    PRIVILEGES_NOT_EVALUATED = "PRIVILEGES_NOT_EVALUATED"
+    PRIVILEGE_MATRIX = "PRIVILEGE_MATRIX"
+    SESSION_REPLICATION_ROLE = "SESSION_REPLICATION_ROLE"
+    REPLICATION_OVERRIDE = "REPLICATION_OVERRIDE"
+    GUARD_MISSING = "GUARD_MISSING"
+    GUARD_DISABLED = "GUARD_DISABLED"
+    GUARD_SHAPE = "GUARD_SHAPE"
+    GUARD_FUNCTION = "GUARD_FUNCTION"
+    GUARD_FUNCTION_ATTRIBUTES = "GUARD_FUNCTION_ATTRIBUTES"
+    GUARD_FUNCTION_CONFIG = "GUARD_FUNCTION_CONFIG"
+    GUARD_FUNCTION_PUBLIC = "GUARD_FUNCTION_PUBLIC"
+    GUARD_FUNCTION_BODY = "GUARD_FUNCTION_BODY"
+    UNEXPECTED_TRIGGER = "UNEXPECTED_TRIGGER"
+    UNIQUE_KEY_MISSING = "UNIQUE_KEY_MISSING"
+    UNIQUE_KEY_SHAPE = "UNIQUE_KEY_SHAPE"
+    PROVISIONING_PRIVILEGES = "PROVISIONING_PRIVILEGES"
+    HOLD_COLUMN_MISSING = "HOLD_COLUMN_MISSING"
+    HOLD_COLUMN_SHAPE = "HOLD_COLUMN_SHAPE"
+    HOLD_CHECK_MISSING = "HOLD_CHECK_MISSING"
+    HOLD_CHECK_SHAPE = "HOLD_CHECK_SHAPE"
+    RECOVERY_FUNCTION = "RECOVERY_FUNCTION"
+    RECOVERY_PRIVILEGES = "RECOVERY_PRIVILEGES"
+    PURGE_PRIVILEGES = "PURGE_PRIVILEGES"
+
+
+@dataclass(frozen=True)
+class Problem:
+    """A closed code and, at most, the name of an object this module or the reviewed matrix already names."""
+
+    code: ProblemCode
+    subject: str | None = None
+
+    def __str__(self) -> str:
+        return self.code.value if self.subject is None else f"{self.code.value}:{self.subject}"
+
+
+@dataclass(frozen=True)
+class RolloutReadiness:
+    """At most ``MAX_PROBLEMS`` reasons against activation; ``omitted`` counts the ones left out."""
+
+    problems: tuple[Problem, ...]
+    omitted: int = 0
+
+    @classmethod
+    def of(cls, found: Sequence[Problem]) -> RolloutReadiness:
+        return cls(tuple(found[:MAX_PROBLEMS]), max(len(found) - MAX_PROBLEMS, 0))
+
+    @property
+    def ready(self) -> bool:
+        return not self.problems and not self.omitted
+
+    def describe(self) -> tuple[str, ...]:
+        lines = tuple(str(problem) for problem in self.problems)
+        return (*lines, f"and {self.omitted} more") if self.omitted else lines
+
+
+@dataclass(frozen=True)
+class RolloutGraph:
+    """What the inspection takes from the reviewed migrations."""
+
+    matrix: ModuleType
+    delta: tuple
+    widened: Callable[..., list[str]]
+    provisioning: ModuleType
+    provision_grants: tuple
+    recovery: ModuleType
+    purge: ModuleType
+    script: ScriptDirectory
+
+
+@dataclass(frozen=True, kw_only=True)
+class ProbeBudgets:
+    """Explicit time limits of one probe. There are no defaults: production values are not decided."""
+
+    connect_timeout_seconds: int
+    pool_timeout_seconds: int
+    statement_timeout_ms: int
+    lock_timeout_ms: int
+
+    def __post_init__(self) -> None:
+        for item in fields(self):
+            value = getattr(self, item.name)
+            limit = _MAX_MILLISECONDS if item.name.endswith("_ms") else _MAX_SECONDS
+            if type(value) is not int or not 1 <= value <= limit:
+                raise ValueError(f"{item.name} must be an integer in [1, {limit}]")
+
+
+def create_probe_engine(database_url: str, budgets: ProbeBudgets) -> Engine:
+    """A one-connection Engine whose connect, checkout and every statement from startup on are bounded."""
+    return create_engine(
+        database_url,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=budgets.pool_timeout_seconds,
+        connect_args={
+            "connect_timeout": budgets.connect_timeout_seconds,
+            "options": f"-c statement_timeout={budgets.statement_timeout_ms} -c lock_timeout={budgets.lock_timeout_ms}",
+        },
+    )
+
+
+def probe_phase2_rollout(engine: Engine, script: ScriptDirectory, budgets: ProbeBudgets) -> RolloutReadiness:
+    """Inspect the database behind ``engine``; ``script`` is the repository migration directory."""
+    graph = load_rollout_graph(script)
+    if graph is None:
+        return RolloutReadiness((Problem(ProblemCode.MIGRATION_GRAPH),))
+
+    try:
+        connection = engine.connect()
+    except Exception as error:  # noqa: BLE001 - reduced to a closed code
+        return RolloutReadiness((connect_problem(error),))
+
+    found: list[Problem] = []
+    try:
+        found = inspect_rollout(connection, graph, budgets)
+    finally:
+        if not _release(connection):
+            found.append(Problem(ProblemCode.CLEANUP_FAILED))
+    return RolloutReadiness.of(found)
+
+
+def load_rollout_graph(script: ScriptDirectory) -> RolloutGraph | None:
+    """``None`` unless ``script`` has exactly the expected head and the checks it needs."""
+    try:
+        if script.get_heads() != [PHASE2_ROLLOUT_REVISION]:
+            return None
+        matrix = script.get_revision(MATRIX_REVISION).module
+        delta = script.get_revision(GRANT_DELTA_REVISION).module.METADATA_GRANTS
+        widened = script.get_revision(WIDENED_CHECK_REVISION).module.table_level_problems
+        provisioning = script.get_revision(PROVISIONING_REVISION).module
+        hold = script.get_revision(HOLD_REVISION).module
+        grants = provisioning.PROVISION_GRANTS + hold.PROVISION_GRANTS
+        recovery = script.get_revision(RECOVERY_REVISION).module
+        purge = script.get_revision(PURGE_REVISION).module
+        return RolloutGraph(matrix, delta, widened, provisioning, grants, recovery, purge, script)
+    except Exception:
+        return None
+
+
+def connect_problem(error: Exception) -> Problem:
+    timed_out = isinstance(error, PoolTimeoutError)
+    return Problem(ProblemCode.CHECKOUT_TIMEOUT if timed_out else ProblemCode.CONNECT_FAILED)
+
+
+def inspect_rollout(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets) -> list[Problem]:
+    """Inspect over a connection with no transaction yet; the caller rolls it back and closes it."""
+    found: list[Problem] = []
+    try:
+        _inspect(connection, graph, budgets, found)
+    except DBAPIError as error:
+        timed_out = getattr(error.orig, "sqlstate", None) in _TIMEOUT_STATES
+        found.append(Problem(ProblemCode.DATABASE_TIMEOUT if timed_out else ProblemCode.DATABASE_ERROR))
+    except Exception:
+        found.append(Problem(ProblemCode.DATABASE_ERROR))
+    return found
+
+
+def _release(connection: Connection) -> bool:
+    """Roll back and close; a connection that cannot be rolled back is thrown away."""
+    clean = True
+    try:
+        connection.rollback()
+    except Exception:
+        clean = False
+        try:
+            connection.invalidate()
+        except Exception:
+            pass
+    try:
+        connection.close()
+    except Exception:
+        clean = False
+    return clean
+
+
+def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets, found: list[Problem]) -> None:
+    # An explicit isolation level also overrides an AUTOCOMMIT engine, where READ ONLY would not hold.
+    connection.execution_options(isolation_level="REPEATABLE READ")
+    connection.exec_driver_sql("SET TRANSACTION READ ONLY")
+    connection.execute(
+        text(
+            "SELECT pg_catalog.set_config('statement_timeout', :statement, true), "
+            "pg_catalog.set_config('lock_timeout', :lock, true)"
+        ),
+        {"statement": f"{budgets.statement_timeout_ms}ms", "lock": f"{budgets.lock_timeout_ms}ms"},
+    )
+    _session_checks(connection, found)
+    _revision_checks(connection, found)
+    _matrix_checks(connection, graph.matrix, graph.delta, graph.widened, found)
+    _guard_checks(connection, found)
+    _unique_key_checks(connection, found)
+    _hold_checks(connection, found)
+    _provisioning_checks(connection, graph.provisioning, graph.provision_grants, found)
+    _recovery_checks(connection, graph.recovery, found)
+    _purge_checks(connection, graph, found)
+
+
+def _session_checks(connection: Connection, found: list[Problem]) -> None:
+    version, session_user, current_user, replication = connection.execute(
+        text(
+            "SELECT pg_catalog.current_setting('server_version_num')::integer, session_user, current_user, "
+            "pg_catalog.current_setting('session_replication_role')"
+        )
+    ).one()
+    if version // 10000 != SUPPORTED_SERVER_MAJOR:
+        found.append(Problem(ProblemCode.UNSUPPORTED_SERVER))
+    if (session_user, current_user) != (PROBE_IDENTITY, PROBE_IDENTITY):
+        found.append(Problem(ProblemCode.IDENTITY))
+    if replication != "origin":
+        found.append(Problem(ProblemCode.SESSION_REPLICATION_ROLE))
+
+
+def _revision_checks(connection: Connection, found: list[Problem]) -> None:
+    exists = connection.execute(text("SELECT pg_catalog.to_regclass('public.alembic_version') IS NOT NULL")).scalar_one()
+    if not exists:
+        found.append(Problem(ProblemCode.REVISION_TABLE_MISSING))
+        return
+    # The Manager holds a column privilege only, which a table privilege check does not see.
+    readable = connection.execute(
+        text("SELECT pg_catalog.has_column_privilege('public.alembic_version', 'version_num', 'SELECT')")
+    ).scalar_one()
+    if not readable:
+        found.append(Problem(ProblemCode.REVISION_UNREADABLE))
+        return
+    versions = list(connection.execute(text("SELECT version_num FROM public.alembic_version")).scalars())
+    if versions != [PHASE2_ROLLOUT_REVISION]:
+        found.append(Problem(ProblemCode.REVISION_MISMATCH))
+
+
+def _matrix_checks(
+    connection: Connection, matrix: ModuleType, delta: tuple, widened: Callable[..., list[str]], found: list[Problem]
+) -> None:
+    grants = matrix.PHASE1_API_GRANTS + matrix.R2_GRANTS + delta
+    present = set(
+        connection.execute(
+            text(
+                "SELECT c.relname FROM pg_catalog.pg_class AS c "
+                "WHERE c.relnamespace = 'public'::pg_catalog.regnamespace AND c.relkind IN ('r', 'p')"
+            )
+        ).scalars()
+    )
+    missing = [Problem(ProblemCode.TABLE_MISSING, table) for table in sorted({g[2] for g in grants} - present)]
+    roles = set(connection.execute(text("SELECT rolname FROM pg_catalog.pg_roles")).scalars())
+    missing += [Problem(ProblemCode.ROLE_MISSING, role) for role in matrix.RUNTIME_ROLES if role not in roles]
+    found.extend(missing)
+
+    drifted = {problem.split(":", 1)[0] for problem in role_definition_problems(connection)}
+    found.extend(Problem(ProblemCode.ROLE_DEFINITION, role) for role in matrix.RUNTIME_ROLES if role in drifted)
+    if _replication_override(connection, list(matrix.RUNTIME_ROLES)):
+        found.append(Problem(ProblemCode.REPLICATION_OVERRIDE))
+
+    # The privilege self-check cannot run over a missing table or role.
+    if missing:
+        found.append(Problem(ProblemCode.PRIVILEGES_NOT_EVALUATED))
+        return
+    try:
+        matrix.run_privilege_check(connection, grants)
+    except RuntimeError:
+        # The findings are free text worded for a migration run, so only the fact is reported.
+        found.append(Problem(ProblemCode.PRIVILEGE_MATRIX))
+    else:
+        # The per-column comparison cannot see a whole-table grant where an entry names every column.
+        if widened(connection, matrix, grants):
+            found.append(Problem(ProblemCode.PRIVILEGE_MATRIX))
+
+
+def _provisioning_checks(
+    connection: Connection, provisioning: ModuleType, grants: tuple, found: list[Problem]
+) -> None:
+    """The provisioning group and, when it exists, the reserved login, against the checks of revision 0012.
+
+    A login that does not exist means provisioning is disabled and is not a problem. A login that does exist is judged
+    as strictly as the group: definition, membership and every privilege. The check reads catalogs only, so the
+    Manager needs no privilege beyond its own; the findings are free text, so only the fact is reported.
+    """
+    group, login = provisioning.GROUP, provisioning.LOGIN
+    roles = set(connection.execute(text("SELECT rolname FROM pg_catalog.pg_roles")).scalars())
+    if group not in roles:
+        found.append(Problem(ProblemCode.ROLE_MISSING, group))
+        return
+    drifted = {problem.split(":", 1)[0] for problem in role_definition_problems(connection)}
+    found.extend(Problem(ProblemCode.ROLE_DEFINITION, role) for role in (group, login) if role in drifted)
+    if provisioning.provisioning_problems(connection, grants, granted=True):
+        found.append(Problem(ProblemCode.PROVISIONING_PRIVILEGES))
+
+
+def _purge_checks(connection: Connection, graph: RolloutGraph, found: list[Problem]) -> None:
+    """The purge group and, when it exists, the reserved login, against the matrix of revision 0015."""
+    group, login = graph.purge.GROUP, graph.purge.LOGIN
+    if group not in graph.purge.existing_roles(connection):
+        found.append(Problem(ProblemCode.ROLE_MISSING, group))
+        return
+    drifted = {problem.split(":", 1)[0] for problem in role_definition_problems(connection)}
+    found.extend(Problem(ProblemCode.ROLE_DEFINITION, role) for role in (group, login) if role in drifted)
+    if graph.purge.purge_problems(connection, graph.script):
+        found.append(Problem(ProblemCode.PURGE_PRIVILEGES))
+
+
+def _replication_override(connection: Connection, runtime_roles: list[str]) -> bool:
+    """A stored role or database setting, or a privilege, that lets a runtime session skip ordinary triggers."""
+    return connection.execute(
+        text(
+            "SELECT EXISTS ("
+            " SELECT 1 FROM pg_catalog.pg_db_role_setting AS s"
+            " CROSS JOIN LATERAL pg_catalog.unnest(s.setconfig) AS entry(setting)"
+            " WHERE pg_catalog.starts_with(entry.setting, 'session_replication_role=')"
+            " AND entry.setting <> 'session_replication_role=origin'"
+            " AND s.setdatabase IN (0, (SELECT d.oid FROM pg_catalog.pg_database AS d"
+            "                           WHERE d.datname = pg_catalog.current_database()))"
+            " AND (s.setrole = 0 OR s.setrole IN (SELECT r.oid FROM pg_catalog.pg_roles AS r"
+            "                                    WHERE r.rolname = ANY(CAST(:roles AS text[]))))"
+            ") OR EXISTS ("
+            " SELECT 1 FROM pg_catalog.pg_roles AS r WHERE r.rolname = ANY(CAST(:roles AS text[]))"
+            " AND pg_catalog.has_parameter_privilege(r.oid, 'session_replication_role', 'SET'))"
+        ),
+        {"roles": runtime_roles},
+    ).scalar_one()
+
+
+_TRIGGER_QUERY = text("""
+    SELECT c.relname AS table_name,
+           t.tgname AS trigger_name,
+           t.tgenabled IN ('O', 'A') AS enabled,
+           t.tgtype AS kind,
+           t.tgqual IS NULL AND t.tgattr = ''::pg_catalog.int2vector AND t.tgnargs = 0
+               AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL AND t.tgparentid = 0 AS plain,
+           t.tgconstraint = 0 AND NOT t.tgdeferrable AND NOT t.tginitdeferred AS immediate,
+           t.tgconstraint <> 0 AND t.tgdeferrable AND t.tginitdeferred AS deferred,
+           n.nspname AS function_schema,
+           p.proname AS function_name,
+           p.pronargs = 0 AND NOT p.proretset
+               AND p.prorettype = 'pg_catalog.trigger'::pg_catalog.regtype AS trigger_signature,
+           l.lanname AS language,
+           p.provolatile AS volatility,
+           p.proparallel AS parallel,
+           p.proisstrict AS strict,
+           p.proleakproof AS leakproof,
+           p.prosecdef AS security_definer,
+           p.proconfig AS config,
+           p.prosrc AS body,
+           EXISTS (
+               SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS a
+               WHERE a.grantee = 0
+           ) AS public_execute
+    FROM pg_catalog.pg_trigger AS t
+    JOIN pg_catalog.pg_class AS c ON c.oid = t.tgrelid
+    JOIN pg_catalog.pg_proc AS p ON p.oid = t.tgfoid
+    JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+    JOIN pg_catalog.pg_language AS l ON l.oid = p.prolang
+    WHERE c.relnamespace = 'public'::pg_catalog.regnamespace AND c.relname = ANY(CAST(:tables AS text[]))
+        AND NOT t.tgisinternal
+""")
+
+
+# Revision 0011: one public key is registered once, across all Workers and retired rows.
+UNIQUE_KEY_CONSTRAINT = "uq_worker_public_keys_raw"
+
+_UNIQUE_KEY_QUERY = text("""
+    SELECT k.condeferrable AS deferrable,
+           k.condeferred AS deferred,
+           k.convalidated AS validated,
+           k.conkey = ARRAY[a.attnum] AS raw_only,
+           i.indisunique AND i.indisvalid AND i.indisready AND i.indnkeyatts = 1 AND i.indnatts = 1
+               AND i.indpred IS NULL AND i.indexprs IS NULL AS plain_unique_index
+    FROM pg_catalog.pg_constraint AS k
+    JOIN pg_catalog.pg_index AS i ON i.indexrelid = k.conindid
+    LEFT JOIN pg_catalog.pg_attribute AS a
+           ON a.attrelid = k.conrelid AND a.attname = 'public_key_raw' AND NOT a.attisdropped
+    WHERE k.conrelid = pg_catalog.to_regclass('public.worker_public_keys')
+        AND k.conname = :name AND k.contype = 'u'
+""")
+
+
+def unique_key_problems(connection: Connection) -> list[Problem]:
+    """The ``0011`` check on its own, for a migration that builds on it."""
+    found: list[Problem] = []
+    _unique_key_checks(connection, found)
+    return found
+
+
+def _unique_key_checks(connection: Connection, found: list[Problem]) -> None:
+    """The named global ``UNIQUE`` of ``0011`` on ``public.worker_public_keys``, whatever the revision pin says.
+
+    Only this constraint is judged; this is not a general constraint or index audit.
+    """
+    row = connection.execute(_UNIQUE_KEY_QUERY, {"name": UNIQUE_KEY_CONSTRAINT}).mappings().one_or_none()
+    if row is None:
+        found.append(Problem(ProblemCode.UNIQUE_KEY_MISSING, UNIQUE_KEY_CONSTRAINT))
+    elif (
+        row["deferrable"] or row["deferred"] or not row["validated"] or not row["raw_only"]
+        or not row["plain_unique_index"]
+    ):
+        found.append(Problem(ProblemCode.UNIQUE_KEY_SHAPE, UNIQUE_KEY_CONSTRAINT))
+
+
+def guard_problems(connection: Connection, guards: Sequence[tuple[str, str, str, str]] = GUARDS) -> list[Problem]:
+    """Judge ``guards`` (default: every mandatory guard); a migration passes the guards of its predecessors."""
+    found: list[Problem] = []
+    _guard_checks(connection, found, guards)
+    return found
+
+
+HOLD_TABLE = "workers"
+# (type, NOT NULL, default expression) as ``format_type``, ``attnotnull`` and ``pg_get_expr`` report them.
+HOLD_COLUMNS = {
+    "security_hold": ("boolean", True, "false"),
+    "security_hold_at": ("timestamp(6) with time zone", False, None),
+    "security_hold_version": ("bigint", True, "'0'::bigint"),
+}
+# ``pg_get_constraintdef`` text of the three CHECK constraints of revision 0013.
+HOLD_CHECKS = {
+    "ck_workers_security_hold_version": "CHECK ((security_hold_version >= 0))",
+    "ck_workers_security_hold_at": "CHECK (((security_hold_version = 0) = (security_hold_at IS NULL)))",
+    "ck_workers_security_hold_state": "CHECK (((NOT security_hold) OR (security_hold_version > 0)))",
+}
+
+_HOLD_COLUMN_QUERY = text("""
+    SELECT a.attname AS name,
+           pg_catalog.format_type(a.atttypid, a.atttypmod) AS type,
+           a.attnotnull AS not_null,
+           pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default_expression,
+           a.attgenerated = '' AND a.attidentity = '' AS plain
+    FROM pg_catalog.pg_attribute AS a
+    LEFT JOIN pg_catalog.pg_attrdef AS d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE a.attrelid = pg_catalog.to_regclass('public.workers') AND a.attnum > 0 AND NOT a.attisdropped
+      AND a.attname = ANY(CAST(:names AS pg_catalog.text[]))
+""")
+_HOLD_CHECK_QUERY = text("""
+    SELECT c.conname AS name, pg_catalog.pg_get_constraintdef(c.oid) AS definition, c.convalidated AS validated
+    FROM pg_catalog.pg_constraint AS c
+    WHERE c.conrelid = pg_catalog.to_regclass('public.workers') AND c.contype = 'c'
+      AND c.conname = ANY(CAST(:names AS pg_catalog.text[]))
+""")
+
+
+def hold_problems(connection: Connection) -> list[Problem]:
+    """The fence columns and CHECKs of ``0013``, for a later migration's preflight."""
+    found: list[Problem] = []
+    _hold_checks(connection, found)
+    return found
+
+
+def _hold_checks(connection: Connection, found: list[Problem]) -> None:
+    """Definition, nullability and default of the three fence columns and the three CHECKs of ``0013``.
+
+    Targeted security invariants of the Worker incident fence, not a general schema audit.
+    """
+    columns = {row["name"]: row for row in connection.execute(_HOLD_COLUMN_QUERY, {"names": list(HOLD_COLUMNS)}).mappings()}
+    for name, (kind, not_null, default) in HOLD_COLUMNS.items():
+        row = columns.get(name)
+        if row is None:
+            found.append(Problem(ProblemCode.HOLD_COLUMN_MISSING, name))
+        elif (row["type"], row["not_null"], row["default_expression"]) != (kind, not_null, default) or not row["plain"]:
+            found.append(Problem(ProblemCode.HOLD_COLUMN_SHAPE, name))
+    checks = {row["name"]: row for row in connection.execute(_HOLD_CHECK_QUERY, {"names": list(HOLD_CHECKS)}).mappings()}
+    for name, definition in HOLD_CHECKS.items():
+        row = checks.get(name)
+        if row is None:
+            found.append(Problem(ProblemCode.HOLD_CHECK_MISSING, name))
+        elif row["definition"] != definition or not row["validated"]:
+            found.append(Problem(ProblemCode.HOLD_CHECK_SHAPE, name))
+
+
+# Revision 0014: the two settlement recovery functions, pinned like the guard functions. The bounds function is the one
+# object an operator changes (its body is the enabling step), so its existence and shape are judged and not its body.
+_BOUNDS_RESULT = "TABLE(max_entries integer, max_bytes integer, evidence_ref_max_length integer)"
+RECOVERY_FUNCTION_FINGERPRINTS = {
+    "settlement_approve": "19a3b8fd774562b65b3c6a0fce0e76877f403423beaa08ea5ea903ffadc01f78",
+    "settlement_apply": "711c01252ddfc1642e3ae6a042b7d0dc932577cac6ffce575e6338d3c0f7095a",
+}
+_RECOVERY_FUNCTION_QUERY = text("""
+    SELECT p.proname AS name,
+           pg_catalog.pg_get_function_identity_arguments(p.oid) AS identity,
+           pg_catalog.pg_get_userbyid(p.proowner) AS owner,
+           p.prosecdef AS security_definer,
+           p.prolang = (SELECT oid FROM pg_catalog.pg_language WHERE lanname = 'plpgsql') AS plpgsql,
+           p.prolang = (SELECT oid FROM pg_catalog.pg_language WHERE lanname = 'sql') AS sql_language,
+           p.provolatile AS volatility,
+           pg_catalog.pg_get_function_result(p.oid) AS result,
+           p.proconfig AS config,
+           p.prosrc AS body,
+           EXISTS (
+               SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS a
+               WHERE a.grantee = 0
+           ) AS public_execute
+    FROM pg_catalog.pg_proc AS p
+    WHERE p.pronamespace = 'public'::pg_catalog.regnamespace AND p.proname = ANY(CAST(:names AS pg_catalog.text[]))
+""")
+
+
+def _recovery_checks(connection: Connection, recovery: ModuleType, found: list[Problem]) -> None:
+    """The recovery roles, their privileges and the pinned recovery functions of revision 0014 (catalog reads only)."""
+    roles = set(connection.execute(text("SELECT rolname FROM pg_catalog.pg_roles")).scalars())
+    names = (recovery.OWNER, recovery.APPROVER, recovery.EXECUTOR)
+    missing = [role for role in names if role not in roles]
+    found.extend(Problem(ProblemCode.ROLE_MISSING, role) for role in missing)
+    if missing:
+        return
+    drifted = {problem.split(":", 1)[0] for problem in role_definition_problems(connection)}
+    found.extend(Problem(ProblemCode.ROLE_DEFINITION, role) for role in names if role in drifted)
+    if recovery.recovery_problems(connection):
+        found.append(Problem(ProblemCode.RECOVERY_PRIVILEGES))
+    by_name: dict[str, list[RowMapping]] = {}
+    for row in connection.execute(_RECOVERY_FUNCTION_QUERY, {"names": [*RECOVERY_FUNCTION_FINGERPRINTS, recovery.BOUNDS]}).mappings():
+        by_name.setdefault(row["name"], []).append(row)
+    expected_identity = {"settlement_approve": recovery.APPROVE_ARGS, "settlement_apply": recovery.APPLY_ARGS, recovery.BOUNDS: ""}
+    for name, fingerprint in RECOVERY_FUNCTION_FINGERPRINTS.items():
+        candidates = by_name.get(name, [])
+        row = candidates[0] if len(candidates) == 1 else None  # an overload of the same name is drift, never ignored
+        if (
+            row is None
+            or row["identity"] != expected_identity[name]
+            or row["owner"] != recovery.OWNER
+            or not row["security_definer"]
+            or not row["plpgsql"]
+            or row["config"] != _FUNCTION_CONFIG
+            or row["public_execute"]
+            or hashlib.sha256(row["body"].encode("utf-8")).hexdigest() != fingerprint
+        ):
+            found.append(Problem(ProblemCode.RECOVERY_FUNCTION, name))
+    candidates = by_name.get(recovery.BOUNDS, [])
+    bounds = candidates[0] if len(candidates) == 1 else None
+    if (
+        bounds is None
+        or bounds["identity"] != expected_identity[recovery.BOUNDS]
+        or bounds["owner"] != recovery.OWNER
+        or bounds["security_definer"]
+        or bounds["public_execute"]
+        # Only the body is the operator's. A SQL function that is not volatile cannot write as the recovery owner.
+        or not bounds["sql_language"]
+        or bounds["volatility"] != "s"
+        or bounds["config"] != _FUNCTION_CONFIG
+        or bounds["result"] != _BOUNDS_RESULT
+    ):
+        found.append(Problem(ProblemCode.RECOVERY_FUNCTION, recovery.BOUNDS))
+
+
+def _guard_checks(
+    connection: Connection, found: list[Problem], guards: Sequence[tuple[str, str, str, str]] = GUARDS
+) -> None:
+    tables = sorted({table for table, _, _, _ in guards})
+    rows = {
+        (row["table_name"], row["trigger_name"]): row
+        for row in connection.execute(_TRIGGER_QUERY, {"tables": tables}).mappings()
+    }
+    for table, trigger, function, event_name in guards:
+        row = rows.pop((table, trigger), None)
+        if row is None:
+            found.append(Problem(ProblemCode.GUARD_MISSING, trigger))
+        else:
+            found.extend(Problem(code, trigger) for code in _guard_problems(row, function, event_name))
+    # Another trigger on a guarded table could rewrite a row after its guard accepted it.
+    found.extend(Problem(ProblemCode.UNEXPECTED_TRIGGER, table) for table in sorted({key[0] for key in rows}))
+
+
+def _guard_problems(row: RowMapping, function: str, event_name: str) -> list[ProblemCode]:
+    codes: list[ProblemCode] = []
+    if not row["enabled"]:
+        codes.append(ProblemCode.GUARD_DISABLED)
+    deferred = event_name in _DEFERRED_TYPES
+    kind = _DEFERRED_TYPES[event_name] if deferred else _TRIGGER_TYPES[event_name]
+    if row["kind"] != kind or not row["plain"] or not row["deferred" if deferred else "immediate"]:
+        codes.append(ProblemCode.GUARD_SHAPE)
+    if (row["function_schema"], row["function_name"]) != ("public", function) or not row["trigger_signature"]:
+        return [*codes, ProblemCode.GUARD_FUNCTION]
+    if any(row[name] != expected for name, expected in _FUNCTION_ATTRIBUTES.items()):
+        codes.append(ProblemCode.GUARD_FUNCTION_ATTRIBUTES)
+    if row["config"] != _FUNCTION_CONFIG:
+        codes.append(ProblemCode.GUARD_FUNCTION_CONFIG)
+    if row["public_execute"]:
+        codes.append(ProblemCode.GUARD_FUNCTION_PUBLIC)
+    if hashlib.sha256(row["body"].encode("utf-8")).hexdigest() != GUARD_FINGERPRINTS[function]:
+        codes.append(ProblemCode.GUARD_FUNCTION_BODY)
+    return codes

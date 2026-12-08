@@ -213,14 +213,20 @@ test("E2-01/03/06/07/08/14: Login, Bearer use, storage, console and Logout", asy
 
   // E2-01: role from the database is shown; exactly one Login, then /me confirms it.
   await expect(page.getByRole("region", { name: "Tài khoản hiện tại" })).toContainText("Client — thuê GPU");
-  await expect(page.getByRole("heading", { name: "My Jobs" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Client Dashboard" })).toBeVisible();
+  const listingsResponse = page.waitForResponse((response) =>
+    response.request().method() === "GET" && new URL(response.url()).pathname === "/api/v1/gpu-listings",
+  );
+  await page.getByRole("link", { name: "Browse GPU Listings" }).click();
+  await expect(page).toHaveURL(/#\/listings$/);
+  expect((await listingsResponse).status()).toBe(200);
   const afterLogin = await recorder.after(beforeLogin);
   expect(authOf(afterLogin, "POST", "/api/v1/auth/login")).toHaveLength(1);
   const loginIndex = afterLogin.findIndex((r) => r.path === "/api/v1/auth/login");
   const meIndex = afterLogin.findIndex((r) => r.path === "/api/v1/auth/me");
   expect(meIndex).toBeGreaterThan(loginIndex);
 
-  // E2-03: no Authorization on Login; /me, Listings and Jobs all carry this Login's token.
+  // E2-03: Login is unauthenticated; /me, Dashboard Jobs, and Listings use this Login's token.
   expect(authOf(afterLogin, "POST", "/api/v1/auth/login")[0]).toBeUndefined();
   const bearer = `Bearer ${token}`;
   const protectedCalls = afterLogin.filter((r) => r.path !== "/api/v1/auth/login");
@@ -248,6 +254,7 @@ test("E2-01/03/06/07/08/14: Login, Bearer use, storage, console and Logout", asy
   expect(logout.headers()["cache-control"]).toBe("no-store");
   await expect(page.getByRole("heading", { name: "Đăng nhập" })).toBeVisible();
   await expect(page.getByRole("status").filter({ hasText: SIGNED_OUT_NOTICE })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Client Dashboard" })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "My Jobs" })).toHaveCount(0);
   const afterLogout = await recorder.after(beforeLogout);
   // Exactly one Logout request, carrying this session's Bearer. Compared as booleans so a
@@ -357,7 +364,7 @@ test("E2-11: client-side expiry returns to Login without sending the old token",
   recorder.attach(context);
   await page.goto("/");
   await signIn(page, clientLogin, password);
-  await expect(page.getByRole("heading", { name: "My Jobs" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Client Dashboard" })).toBeVisible();
 
   const beforeExpiry = await recorder.mark();
   await page.clock.fastForward("15:01"); // 901 s, past the 900 s token lifetime
@@ -377,7 +384,7 @@ test("E2-12: switching accounts never sends the previous account's token", async
 
   const beforeClient = await recorder.mark();
   const clientToken = await signIn(page, clientLogin, password);
-  await expect(page.getByRole("heading", { name: "My Jobs" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Client Dashboard" })).toBeVisible();
   await page.waitForLoadState("networkidle");
 
   expect(clientToken === workerToken).toBe(false);
@@ -398,7 +405,7 @@ test("E2-10/02: an account disabled mid-session is signed out; failures look ide
   recorder.attach(context);
   await page.goto("/");
   const token = await signIn(page, disabledLogin, password);
-  await expect(page.getByRole("heading", { name: "My Jobs" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Client Dashboard" })).toBeVisible();
 
   // Ask the harness to set this account DISABLED in PostgreSQL (owner connection), then wait.
   writeFileSync(join(controlDir, "disable.request"), "1", "utf8");
@@ -408,7 +415,8 @@ test("E2-10/02: an account disabled mid-session is signed out; failures look ide
   const listingsResponse = page.waitForResponse((response) =>
     response.request().method() === "GET" && new URL(response.url()).pathname === "/api/v1/gpu-listings",
   );
-  await page.getByRole("button", { name: "Tải lại", exact: true }).click();
+  await page.getByRole("link", { name: "Browse GPU Listings" }).click();
+  await expect(page).toHaveURL(/#\/listings$/);
   expect((await listingsResponse).status()).toBe(401);
   await expect(page.getByRole("status").filter({ hasText: UNAUTHORIZED_NOTICE })).toBeVisible();
   await expect(page.getByRole("region", { name: "Tài khoản hiện tại" })).toHaveCount(0);
