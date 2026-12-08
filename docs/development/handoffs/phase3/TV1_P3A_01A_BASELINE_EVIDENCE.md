@@ -1,68 +1,74 @@
 # P3A-01A — TV1 Phase 2 Baseline Evidence Ledger
 
-**Snapshot date:** 2026-12-03 (Asia/Saigon)
-**Task:** A-BASE / P3A-01A — Phase 2 baseline evidence ledger
-**Owner:** TV1
-**Status:** PARTIAL — baseline revision and current-main CI are recorded; Phase 2 closure and the complete P3A-ACC-01 evidence set are not established here.
+- **Snapshot date:** 2026-12-08 (Asia/Saigon)
+- **Task:** A-BASE / P3A-01A — Phase 2 baseline evidence ledger
+- **Owner:** TV1
+- **Status:** PARTIAL — latest main and exact CI, landed provider sources, and the #111 B9 E2E subflow are recorded; full Phase 2 closure and P3A-ACC-01 are not established.
 
 ## Scope and authority
 
-This document records the available accepted-main baseline for Phase 3 preparation. It does not declare Phase 2 complete, pass Phase 3 acceptance, approve the MVP package globally, or authorize runtime activation.
+This is the TV1 L0 evidence ledger for A-BASE. It records observed source and test evidence; it does not accept Phase 2, declare P3A-ACC-01 or PERF-736-V1 passed, change an accepted contract, authorize runtime activation, or make a landing decision. The selected Phase 3 MVP plan is the merged lean package in `docs/architecture/phases/phase3-mvp/README.md`; PR #95 remains an extended reference only. PR #111 and the Phase 2 acceptance matrix remain separate integration/acceptance boundaries.
 
-This narrow A-BASE preparation is authorized by TV1's implementation instruction. The selected MVP source still labels the broader package CODE_HOLD / DO_NOT_MERGE / NO_RUNTIME_AUTHORIZATION; this ledger does not change those package statuses. No Solidity, backend, database, ABI, service topology, CI workflow, or other owner's files are changed by this task.
+Only this Markdown ledger is in the #142 diff. No application, backend, database, Solidity, ABI, dependency, CI workflow, or runtime code is changed. No public deployment or gate activation is authorized.
 
 ## Exact source revisions
 
-| Source | Revision | Tree | Evidence |
+| Source | Revision | Tree / status | Evidence |
 |---|---|---|---|
-| main baseline at snapshot | 3235775ffd314bac066f9f484d2e90b3fd0396b3 | 9fa306c3fba618010a1178bde42325ee8fb383cf | Latest observed main; merge of #135 |
-| Selected Phase 3 MVP package | docs/phase3-mvp at 3fb6bcbde5f499303be0c9bdb7eec1cef23242c8 | 4e733f70044ba27046dbf3a5472f89fbe130c01e | MVP v0.2 README and TV1–TV5 handoffs; six documentation files ahead of its merge-base |
-| Extended reference | PR #95 at 752aa307357312ae92324584cfef30d7e3f7c9e0 | Reference only | Not modified or merged for this task |
+| Latest accepted `main` | `a2bf38ce2b7efc56d5bab4f6d927af2b9f3069cc` | `6da1a26e2979a79a91034f661903eb5f541a9f81` | Includes merged #187; exact-main Compose CI is run [#48066015118](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/48066015118). |
+| Lean MVP README and handoffs | #188 merge `f780c28675357fdc6fbe059232fc697a5971f6c4` | Merged to `main` | Selected lean MVP; preserves all mandatory requirements, contracts, acceptance groups and security/release obligations. |
+| Shared Definition of Done | #190 merge `2933f9ac19be473eaab2a6ae12828f367cea762b` | Merged to `main`; document still labels itself DRAFT / TV1 REVIEW REQUIRED | Apply its evidence discipline; the merge does not mark deliveries accepted. |
+| Delivery tracker | Issue [#189](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189) | OPEN; initial snapshot 0/46 | Tracker snapshot says IN_PROGRESS / NO_RUNTIME_AUTHORIZATION. Its line saying #188 is OPEN/Draft is stale; #188 is merged. |
+| Extended reference | PR #95 at `752aa307357312ae92324584cfef30d7e3f7c9e0` | Reference only | Not modified or adopted as a competing implementation baseline. |
+| PR #142 remote tip before this reconciliation | `402a4fb85ef2ae9696d3414b062c292c062813ee` | Tree `deea36e6b3f097f24fc482ab3ac23117762915a3` | Six-commit L0 PR; its prior description used an obsolete main baseline. |
+| Ordinary merge of latest main into #142 branch | `022c12a384f1162c61bba6931ee6df9457e36a9a` | Tree `f1ab6cdc71e17e9887eef163f403c571454088ed`; parents `9d71f88375d700dfe664ba36b1f0c7fa42b91251` and `a2bf38ce2b7efc56d5bab4f6d927af2b9f3069cc` | Normal `ort` merge. Remote #142 tip was an ancestor; no rebase, reset or force-push. The subsequent ledger update remains a documentation-only commit on this branch. |
 
-Branch provenance: the implementation branch was created from main 787401cd25efcdcee6e00f95502282cf920b4899 (tree 99c4bdce1a1232f781b734d330a20cd8d9f5c8f6), incorporated #139 main ac52a359af6f83b9e8b7a3c143a19a67144d88ca via ordinary merge f92b5ae9cc13cc286522604e212adf4b5dede7c5 (parents 180f8336170fd120c5c11fadb3685127351ca9b9 and ac52a359af6f83b9e8b7a3c143a19a67144d88ca), then incorporated current main 3235775ffd314bac066f9f484d2e90b3fd0396b3 via ordinary merge 1178cd3000298acc03a2246d1f536b483c71365f (parents 8e7d4fde6da52f7a65f1ddf489555d0695705914 and 3235775ffd314bac066f9f484d2e90b3fd0396b3). The selected MVP package assigns A-BASE to TV1 as a no-code evidence ledger with no hard predecessor. TV1's user instruction authorizes only the presently independent preparation slice.
+## R142-01..06 — evidence reconciliation
 
-## Available Phase 2 evidence
-
-| Evidence | Result | Boundary |
+| Finding | Current evidence | Disposition |
 |---|---|---|
-| Compose CI/CD for exact latest-main revision | [Run #47069430426](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/47069430426) — 9 applicable jobs succeeded; 2 publish/deploy jobs skipped; backend/PostgreSQL: 4,039 passed, 5 xfailed, 812 warnings | General current-main CI evidence only; not Phase 3 acceptance and not proof that all Phase 2 tasks are closed |
-| Included job groups | Backend/PostgreSQL; Simulator; frontend test/typecheck/build; source/lock/Compose validation; PowerShell setup regression; five-service Compose smoke/image build; image restore/provenance; required technical quality gate | Main workflow job records report success. No Phase 3-specific test was added or executed by this documentation-only slice. |
-| Phase 2 completion | IN_PROGRESS / not established by this ledger | #111 remains Draft. PR #135 added P2B-MIG-05 Manager revision-read migration and PostgreSQL tests. PR #139 adds the TV2 Gate B fence design to main, but the design itself states Gate B is PROPOSED, code/activation HOLD, and focused TV1 acceptance pending. |
+| R142-01 — latest main and branch sync | `main@a2bf38c`, tree `6da1a26`; #142 branch includes it by ordinary merge `022c12a`, tree `f1ab6cd`. | PASS — history preserved; no force-push. |
+| R142-02 — current Phase 3 plan | #188 is merged (lean MVP README/handoffs); #190 is merged (shared DoD); #189 is still open. #189's initial #188 status is stale. | PASS — use README/DoD on main and #189 as tracker; #95 is reference only. No contract or business acceptance changed. |
+| R142-03 — actual latest-main CI | [Run #48066015118](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/48066015118) tested source `a2bf38c` / tree `6da1a26`: 9 jobs succeeded, including the required technical quality gate; only publish/deploy jobs were skipped. | PASS — general main regression evidence, not integrated Phase 2 acceptance. |
+| R142-04 — landed Phase 2 providers | Main contains the Outbox/Result-Ingress, readiness/finalization, allocation/reconciliation, trusted-read/deadline, cleanup and D-19 provider/test work listed below. | LANDED — provider landing is not proof of composed production behavior or acceptance. |
+| R142-05 — #111 B9 E2E | [Run #47907304101](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/47907304101) succeeded on source `2c1005886a190d50fb1cb0611fb2ff562f8a9d89`, base `b7a6fe4abe4f97271a2f36fb0dcfff182d1d0556`, tested merge `0ca6dc55619f41ee1c14c80a38a9bcc4c34e4e40`, tree `446aac5389dbd1d6067267fcc4967925db7a24b6`. The successful Five-service Compose job ran “Provisioned-signer Manager to Backend Finalization E2E.” | PASS — B9 subflow for this exact older-base trial only; it does not prove T16 or current-main integration. |
+| R142-06 — remaining acceptance gates | #111 remains OPEN / Draft / HOLD; its latest recorded source is `2c10058`, based on `b7a6fe4`, before current `main@a2bf38c`. The Phase 2 acceptance matrix still records full T16 as NOT_RUN/BLOCKED. | BLOCKED — A-BASE stays PARTIAL; no Phase 2 or Phase 3 acceptance is claimed. |
 
-PR #139 also adds an ADR-006 settlement-fence addendum marked design direction, not implemented. Its Gate B proposal authorizes no code, migration, grants, roles or trigger changes and reports all Gate B tests NOT_RUN. This ledger records that status only; it does not accept the proposal or change another owner's design. PR #135's P2B-MIG-05 migration and PostgreSQL test are part of latest main; CI #47069430426 passed the Backend/PostgreSQL suite (4,039 passed, 5 xfailed). This does not establish full Phase 2 closure or Phase 3 acceptance.
+The #111 Compose run above reports 8 applicable technical jobs successful with release/deploy jobs skipped. The separate [concurrency run #47907304176](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/47907304176) reports 370 tests in each of three rounds (1,110 total, no skip/fail/error). Those exact-PR checks do not retarget the trial to the newer `a2bf38c` main base.
 
-The Phase 3A baseline acceptance floor includes accepted Phase 2 evidence for execution, cancellation, deadlines, duplicate handling, restart, schema/grants, and operational readiness (P3A-ACC-01; requirements R02/R04/R05/R11 and A01A's R11/R13/R14 traceability). The main CI run above does not independently prove that full set. No new Phase 3-specific test was added or executed by this docs-only slice; those cases remain NOT_RUN until their exact accepted Phase 2 implementation and evidence are assembled.
+## Landed Phase 2 providers and boundary
 
-## TV1 ownership and dependency ledger
+Current main contains the previously landed Phase 2 provider and native-test sources: #121/#123 cleanup ownership; #126/#130 Outbox and Result Ingress; #127/#128 readiness and Finalization/housekeeping; #131/#132 allocation reconciliation and TX-ALLOCATE; #133/#134/#138/#141 read/ownership follow-ups; #136/#137 trusted discovery and deadline reconciliation; #144/#146/#147 closeout and native allocation-race tests; plus #166 D-19 discovery/reconciliation, #168–#177 Gate B/key/UoW work, #180/#182/#183 provider/security/purge work, #184/#186/#187 fence and key-hardening work. The relevant merges are ancestors of `main@a2bf38c`.
 
-| MVP delivery | Owner | Snapshot status | Boundary / blocker |
+Main CI #48066015118 exercised the current integrated main tree and passed. A component merge or green isolated provider suite does not establish that #111 wires all production ports, cleanup ownership, scheduler ordering, native-role behavior or restart/failure paths together. `manager_composition_incomplete` remains fail-closed until that composition is complete.
+
+## Remaining Phase 2 / A-BASE gates
+
+- **#111 / Phase 2 composition:** OPEN / Draft / HOLD. B9's provisioned-signer Manager→Backend→Finalization scenario passed in its exact CI run, but the PR's tested base predates current main. The passing subflow is not the full T16 flow.
+- **Full Phase 2 E2E:** the acceptance matrix still records TV1-T16 as NOT_RUN / BLOCKED: a current compatible five-service run must exercise Listing → Submit → Allocate → signed receipt → Finalize → Job read with required native roles and composed ports.
+- **Safety and recovery:** exact-head native PostgreSQL role/lock/race, committed restart, cleanup ownership, Gate A/B recovery and durable GA-6 rejection evidence remain required where the acceptance matrix marks them open. #111's Draft status is not waived by the B9 run.
+- **Operational readiness:** approved production parameters and the six-run PERF-736-V1 campaign remain absent; candidate values or general CI are not acceptance.
+- **Phase 3:** P3A-ACC-01 and integrated Phase 3 acceptance remain NOT_RUN. No tokenomics, ABI, settlement authority, deployment configuration or activation was inferred.
+
+## TV1 ownership and dependencies
+
+| Delivery | Owner | Status | Boundary |
 |---|---|---|---|
-| A-BASE / P3A-01A | TV1 | PARTIAL | This ledger records the current main SHA/tree and available CI; full Phase 2 closure evidence remains outstanding. |
-| A-RPC / A02A–A02C | TV1 | BLOCKED_CONTRACT | A02A requires TV3's accepted ABI/config freeze (C01A); A02B follows A02A; A02C additionally requires the TV3 deployment contract (C01B). No ABI or deployment manifest is fabricated here. |
-| A-SUP / P3A-05A | TV1 | BLOCKED_IMPLEMENTATION | Depends on the Phase 2 baseline and accepted IF12 lifecycle/capability details. Manager composition work such as #111 remains Draft. No new process or shared runtime wiring is introduced. |
-| A-RELAY / A-IDX | TV1 | BLOCKED_IMPLEMENTATION | Depend on A-RPC and TV2 financial schema/action/projection persistence plus TV3 ABI/signing or event contracts. |
-| A-RUN / A-COMP | TV1 | BLOCKED_IMPLEMENTATION | Depend on accepted A-RPC, supervisor, TV2–TV5 contracts and implementation, plus separate verification/activation gates. Production wiring remains out of scope. |
-| A-UI / A-ADMIN / A-OPS / A-ACC / A-RC | TV1 | BLOCKED_IMPLEMENTATION | Require A-RPC and/or the respective accepted projections, APIs, runtime and end-to-end components. |
-| C-ABI, C-TOKEN, C-FAUCET, C-ESCROW | TV3 | NOT_TV1_SCOPE | The MVP assigns ABI/security freeze, Foundry/token/registry, faucet, and escrow/safe exits to TV3. TV1 does not implement those contracts or set tokenomics/settlement policy. |
+| A-BASE / P3A-01A | TV1 | PARTIAL | This ledger records current main, CI, landed sources and exact #111 B9 subflow; full Phase 2 closure evidence remains outstanding. |
+| A-RPC / A02A–A02C | TV1 | BLOCKED_CONTRACT | Requires TV3 accepted C01A ABI/config freeze; A02C also requires the C01B deployment contract. No ABI, chain ID, token configuration, version or manifest is guessed. |
+| A-SUP / P3A-05A | TV1 | BLOCKED_IMPLEMENTATION | Depends on A-BASE and accepted lifecycle/capability contracts; reuse #111 only after its owner completes and acceptance gates permit integration. |
+| A-RELAY / A-IDX | TV1 | BLOCKED_IMPLEMENTATION | Depend on A-RPC and accepted persistence/action/projection/signing/event boundaries. |
+| A-RUN / A-COMP | TV1 | BLOCKED_IMPLEMENTATION | Depend on accepted A-RPC, TV2–TV5 contracts and implementations, complete Phase 2 composition and separate verification/activation gates. |
+| A-UI | TV1 | PARTIAL | #163 is a landed UI foundation; full UI delivery still depends on accepted canonical data and route/runtime integration. |
+| A-ADMIN | TV1 | BLOCKED_IMPLEMENTATION | Depends on A-IDX, A-OPS, A-UI and B-CLEAN. |
+| A-OPS | TV1 | BLOCKED_IMPLEMENTATION | Depends on A-IDX, A-RELAY, A-RPC, A-SUP, B-S3 and C-TOKEN. |
+| A-ACC / A-RC | TV1 | NOT_RUN / BLOCKED | Require integrated dependencies, complete acceptance evidence and exact RC/release gates. |
+| C-ABI, C-TOKEN, C-FAUCET, C-ESCROW | TV3 | NOT_TV1_SCOPE | ABI/security freeze, Foundry/token, faucet and escrow/safe exits remain TV3-owned. |
 
-## Local tool availability and verification
+## Next evidence needed
 
-| Check | Result |
-|---|---|
-| Foundry forge --version | ERROR — forge is not installed/available on this host |
-| Anvil anvil --version | ERROR — anvil is not installed/available on this host |
-| Foundry cast --version | ERROR — cast is not installed/available on this host |
-| Solidity/Foundry contract tests | NOT_RUN — no TV1-owned contract implementation or frozen TV3 ABI/toolchain is available |
-| Phase 3 local Anvil smoke / Sepolia | NOT_RUN — A02C deployment contract is a TV3 dependency; no network deployment was attempted |
-| P3A-ACC-01 / integrated Phase 3 acceptance | NOT_RUN |
-| PERF-736-V1 / funded workload acceptance | NOT_RUN |
+1. Agent C completes #111's missing production-port/composition work, synchronizes against compatible latest main, and supplies exact-head tests including the full required flow; do not change #111 from this ledger.
+2. TV2–TV5 complete their remaining provider, cleanup, contract and acceptance evidence; TV1 refreshes the Phase 2 matrix only from exact compatible artifacts.
+3. TV3 publishes accepted C01A and C01B before dependent A-RPC implementation. No speculative ABI/config choice is allowed.
 
-Foundry/OpenZeppelin/compiler version pinning and FXTC/faucet/escrow implementation remain with TV3's C-TOKEN/C-FAUCET/C-ESCROW scope. No dependency was installed or selected on TV3's behalf. Public-network deployment and production runtime activation were not attempted.
-
-## Next unblocking inputs
-
-1. TV3 publishes the accepted ABI/security manifest (C01A), followed by the deployment contract/manifest needed for A02C (C01B), including compatible pinned compiler, Foundry and OpenZeppelin versions.
-2. TV2/TV3 publish the accepted persistence, action, signer and event boundaries needed for A-RELAY/A-IDX; TV2–TV5 deliver the contracts required for later runtime/composition work.
-3. Phase 2 owners finish and record the relevant accepted implementation and evidence before the A-BASE ledger is treated as a complete baseline or the downstream integration gates are evaluated.
-
-**Decisions required from TV1 for this ledger:** NONE. Missing ABI, deployment, persistence and runtime definitions are owner dependencies to deliver, not values to infer.
+**Decisions required from TV1:** NONE for this evidence update. A-BASE remains PARTIAL until the Phase 2 baseline and required acceptance are actually accepted.
