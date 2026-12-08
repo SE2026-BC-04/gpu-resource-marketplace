@@ -20,6 +20,7 @@ from gpu_marketplace.repositories.allocation_discovery import PostgresListingDis
 from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
 
 from phase2_pg_support import Phase1Seed, key_raw, seed_phase1
+from fence_pg_support import at_fenced_head  # noqa: F401 - autouse
 from test_phase2_role_grants_postgres import native_engines, r1_database, r2_database  # noqa: F401
 from test_listing_allocation_races_postgres import _seed_two_job_listing
 from test_schema_constraints import add_job
