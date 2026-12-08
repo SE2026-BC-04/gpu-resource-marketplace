@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from tools.ci.route_checks import classify_run, validate_manual_target
 from tools.cd.workflow_policy import ROOT, validate_workflows
+from tools.ci.route_checks import classify_run, validate_manual_target
 
 
 @pytest.mark.parametrize(
