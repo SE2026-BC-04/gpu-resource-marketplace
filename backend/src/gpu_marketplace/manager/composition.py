@@ -46,6 +46,7 @@ from gpu_marketplace.manager.listing_discovery_ports import (
     ListingLocator,
 )
 from gpu_marketplace.manager.outbox import Dispatch
+from gpu_marketplace.manager.outbox_claim_runtime import ManagerOutboxClaimOwner
 from gpu_marketplace.manager.outbox_executor import OutboxExecutorAdapter
 from gpu_marketplace.manager.outbox_http import (
     SimulatorDispatchHttpAdapter,
@@ -79,6 +80,7 @@ from gpu_marketplace.repositories.outbox_delivery import (
     OutboxDelivery,
     SettlementDecision,
     SettlementResult,
+    reported_settlement_operation,
 )
 from gpu_marketplace.repositories.allocation import PostgresAllocationTransaction
 from gpu_marketplace.repositories.allocation_discovery import PostgresListingDiscovery
@@ -661,6 +663,58 @@ class ManagerOwnedResources:
         )
         return create_outbox_group_runner(
             claim_one_committed=claim_one,
+            dispatch=guarded_dispatch,
+            settle=settle,
+            repair_cycle=repair_cycle,
+            wait_for_interval=wait_for_interval,
+            monotonic_clock=monotonic_clock,
+        )
+
+    def create_fenced_outbox_runner(
+        self,
+        *,
+        delivery: OutboxDelivery,
+        dispatch: Dispatch[FencedClaim, TransportOutcomeT],
+        decide: Callable[[FencedClaim, TransportOutcomeT], SettlementDecision],
+        consume: Callable[[SettlementResult], None],
+        max_candidates_per_cycle: int,
+        scan_budget_seconds: float,
+        repair_cycle: Callable | None = None,
+        wait_for_interval: WaitForInterval | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+    ) -> GroupRunner:
+        """Compose the split due-locator and candidate-fence Outbox contract.
+
+        Each locate/claim/settlement UoW uses this resource owner's canonical
+        ``submit_db`` path and an independent cleanup report sink. There is no
+        fallback to transition-era ``claim_one``. The Manager-owned claim
+        scanner requires explicit candidate and elapsed-time bounds; the
+        existing poller keeps the accepted two-second cadence.
+        """
+        operations = self.outbox.wrap_fenced_delivery(delivery)
+        claim_owner = ManagerOutboxClaimOwner(
+            operations=operations,
+            max_candidates_per_cycle=max_candidates_per_cycle,
+            scan_budget_seconds=scan_budget_seconds,
+        )
+        guarded_dispatch = guard_outbox_dispatch_deadline(dispatch)
+
+        def decide_with_deadline(
+            claim: FencedClaim,
+            outcome: TransportOutcomeT | DispatchDeadlineElapsed,
+        ) -> SettlementDecision:
+            if isinstance(outcome, DispatchDeadlineElapsed):
+                return Exhausted()
+            return decide(claim, outcome)
+
+        settlement = reported_settlement_operation(
+            delivery,
+            decide=decide_with_deadline,
+            consume=consume,
+        )
+        settle = self.outbox.wrap_settlement(settlement)
+        return create_outbox_group_runner(
+            claim_for_context=claim_owner.claim_one,
             dispatch=guarded_dispatch,
             settle=settle,
             repair_cycle=repair_cycle,

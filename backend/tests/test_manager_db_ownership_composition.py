@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -36,6 +37,13 @@ from gpu_marketplace.manager.supervisor import (
     ManagerGroup,
     ManagerSupervisor,
     ManagerSupervisorError,
+)
+from gpu_marketplace.repositories.outbox_delivery import (
+    Acknowledged,
+    FencedClaim,
+    FencedUpdated,
+    OutboxDelivery,
+    SettlementRequest,
 )
 from gpu_marketplace.repositories.unit_of_work import CommitUnknown, Cleanup
 from test_manager_resource_admission import _admission, _budget
@@ -151,6 +159,148 @@ def test_all_managed_adapters_submit_report_bound_uows_and_preserve_unknown_comm
                 if item.outcome.value is unknown
             )
             assert unknown_completion.operation.lane is ManagerResourceLane.SCHEDULER
+        finally:
+            await _close_owner(owner)
+
+    asyncio.run(scenario())
+
+
+def test_fenced_outbox_factory_uses_split_reported_uows_and_canonical_admission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        owner = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        completions = []
+        composition = AdmissionManagerComposition(
+            admission=owner,
+            runner_factories={group: _factory for group in ManagerGroup},
+            phase2_readiness_operation=_readiness_operation,
+            outcome_owner_drain=_noop,
+            on_outcome=completions.append,
+            candidate_observation_seconds=1,
+            deadline_observation_seconds=1,
+        )
+        delivery = OutboxDelivery(
+            object(), owner="manager-test", lease=timedelta(seconds=30), scan_limit=2
+        )
+        now = datetime.now(timezone.utc)
+        candidate = SimpleNamespace(event_id=uuid4(), attempt_id=uuid4(), cursor=11)
+        claim = FencedClaim(
+            event_id=candidate.event_id,
+            attempt_id=candidate.attempt_id,
+            owner="manager-test",
+            lease_version=1,
+            delivery_attempts=1,
+            lease_until=now + timedelta(seconds=30),
+            claimed_at=now,
+            hard_deadline_at=now + timedelta(minutes=2),
+            payload_json='{"workload_profile":"demo-v1"}',
+        )
+        batch = SimpleNamespace(
+            starting_cursor=None,
+            candidates=(candidate,),
+            last_inspected_cursor=candidate.cursor,
+            exhausted_prefix=True,
+            cursor_after=lambda inspected: candidate.cursor if inspected else None,
+        )
+        event_order = []
+        sinks = []
+        claim_is_known = []
+        settlement_results = []
+
+        def locate_due(report, *, after, bound):
+            assert after is None and bound == 2
+            sinks.append(report)
+            _clean_report(report)
+            event_order.append("locate")
+            return batch
+
+        def claim_candidate(received, report):
+            assert received is candidate
+            sinks.append(report)
+            _clean_report(report)
+            claim_is_known.append(True)
+            event_order.append("claim")
+            return claim
+
+        def settle(received, decision, *, report):
+            assert received is claim and type(decision) is Acknowledged
+            sinks.append(report)
+            _clean_report(report)
+            event_order.append("settle")
+            return FencedUpdated(
+                SettlementRequest(
+                    claim.event_id,
+                    claim.attempt_id,
+                    claim.owner,
+                    claim.lease_version,
+                    decision,
+                ),
+                "ACKED",
+            )
+
+        delivery.locate_due = locate_due
+        delivery.claim_candidate = claim_candidate
+        delivery.settle = settle
+        delivery.claim_one = lambda *_args, **_kwargs: pytest.fail(
+            "fenced composition called transition-era claim_one"
+        )
+
+        def reject_legacy_submit(*_args, **_kwargs):
+            pytest.fail("fenced Outbox operation bypassed canonical submit_db")
+
+        monkeypatch.setattr(owner, "submit", reject_legacy_submit)
+
+        async def dispatch(received):
+            assert received is claim and claim_is_known == [True]
+            event_order.append("dispatch")
+            return "accepted"
+
+        async def wait_for_interval(stop_event, interval):
+            assert interval == 2.0
+            stop_event.set()
+            return True
+
+        runner = composition.resources.create_fenced_outbox_runner(
+            delivery=delivery,
+            dispatch=dispatch,
+            decide=lambda _claim, _outcome: Acknowledged(),
+            consume=settlement_results.append,
+            max_candidates_per_cycle=2,
+            scan_budget_seconds=1,
+            wait_for_interval=wait_for_interval,
+        )
+        stop_event = asyncio.Event()
+        heartbeats = []
+        context = SimpleNamespace(
+            group=ManagerGroup.OUTBOX_DISPATCH_RETRY,
+            claims_allowed=True,
+            stop_event=stop_event,
+            heartbeat=lambda: heartbeats.append(True),
+        )
+
+        try:
+            await runner(context)
+            assert event_order == ["locate", "claim", "dispatch", "settle"]
+            assert len(sinks) == 3 and len({id(sink) for sink in sinks}) == 3
+            assert len(completions) == 3
+            assert all(
+                completion.operation.lane is ManagerResourceLane.OUTBOX
+                for completion in completions
+            )
+            assert len({completion.operation.operation_id for completion in completions}) == 3
+            assert len(settlement_results) == 1
+            assert type(settlement_results[0]) is FencedUpdated
+            assert heartbeats == [True]
+            snapshot = owner.snapshot()
+            assert snapshot.used == ManagerResourceVector(0, 0, 0)
+            assert snapshot.worker_idle is True
+            assert snapshot.db_ownership_complete is True
+            assert snapshot.outcome_delivery_complete is True
         finally:
             await _close_owner(owner)
 
