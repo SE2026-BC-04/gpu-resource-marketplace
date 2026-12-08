@@ -23,6 +23,7 @@ from gpu_marketplace.repositories.deadline_fallback import PostgresDeadlineSettl
 from gpu_marketplace.repositories.finalization_contract import (
     AlreadyTerminalNoop,
     ClosedAs,
+    ClosedFence,
     ClosureExpectation,
     CommitOutcomeUnknown,
     FenceAcknowledged,
@@ -362,28 +363,74 @@ class _LostCommitAck(Session):
         raise ConnectionError("lost")
 
 
+class _LostBeforeCommit(Session):
+    """The COMMIT never reaches the database and the caller cannot tell."""
+
+    def commit(self) -> None:
+        super().rollback()
+        raise ConnectionError("lost")
+
+
+def _lose_the_held_closure(
+    owner: Engine, manager: Engine, arranged: Arranged, path: str, session_class: type[Session]
+) -> ClosedFence:
+    """Run the held ``T2`` once and return the closure it could not confirm. ``T2`` is never sent again."""
+    intent = _open_slot_intent(owner, arranged, FINALIZE if path == "finalize_one" else FALLBACK)
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        if path == "deadline_fallback":
+            losing = fallback_for(manager, arranged.instance, session_class=session_class)
+            losing.deadline_fallback(arranged.job_id, intent)
+        else:
+            losing = port_for(manager, arranged.instance, session_class=session_class)
+            losing.finalize_one(arranged.job_id, arranged.candidates[0].receipt(), intent)
+    expected = caught.value.expected
+    assert type(expected) is ClosureExpectation and expected.closure.closed_as is ClosedAs.NO_EFFECT
+    return expected.closure
+
+
 @pytest.mark.parametrize("path", ["finalize_one", "deadline_fallback"])
-def test_an_unknown_commit_of_a_held_closure_reports_the_closure_to_reconcile(
+def test_a_durable_held_closure_is_confirmed_in_the_slot_and_only_its_owner_acknowledges_it(
     owner: Engine, manager_engine: Engine, path: str
 ) -> None:
     arranged = arrange(owner, manager_engine, path)
     hold(owner, arranged.job.worker_id)
-    intent = _open_slot_intent(owner, arranged, FINALIZE if path == "finalize_one" else FALLBACK)
     before = snapshot(owner, arranged.job)
-
-    with pytest.raises(CommitOutcomeUnknown) as caught:
-        if path == "deadline_fallback":
-            losing = fallback_for(manager_engine, arranged.instance, session_class=_LostCommitAck)
-            losing.deadline_fallback(arranged.job_id, intent)
-        else:
-            losing = port_for(manager_engine, arranged.instance, session_class=_LostCommitAck)
-            losing.finalize_one(arranged.job_id, arranged.candidates[0].receipt(), intent)
-
-    expected = caught.value.expected
-    assert type(expected) is ClosureExpectation and expected.closure.closed_as is ClosedAs.NO_EFFECT
-    assert snapshot(owner, arranged.job) == before
+    closure = _lose_the_held_closure(owner, manager_engine, arranged, path, _LostCommitAck)
     port = port_for(manager_engine, arranged.instance)
-    assert port.acknowledge(expected.closure) == FenceAcknowledged(arranged.job_id)
+
+    seen = port.read_fence(arranged.job_id)  # the closure is known only from the durable slot
+
+    assert (seen.state, seen.operation_id, seen.version, seen.closed_as, seen.owner_instance) == (
+        FenceState.CLOSED, closure.intent.operation_id, closure.version, ClosedAs.NO_EFFECT, arranged.instance,
+    )
+    stranger = port_for(manager_engine, uuid.uuid4())
+    assert stranger.acknowledge(closure) == FenceHeld(arranged.job_id, FenceState.CLOSED)
+    assert slot(owner, arranged.job) == ("CLOSED", 2, "NO_EFFECT")
+    assert port.acknowledge(closure) == FenceAcknowledged(arranged.job_id)
+    assert slot(owner, arranged.job) == ("IDLE", 3, "NO_EFFECT")
+    assert snapshot(owner, arranged.job) == before
+
+
+@pytest.mark.parametrize("path", ["finalize_one", "deadline_fallback"])
+def test_a_held_closure_that_never_committed_is_not_acknowledged_and_is_tightened(
+    owner: Engine, manager_engine: Engine, path: str
+) -> None:
+    arranged = arrange(owner, manager_engine, path)
+    hold(owner, arranged.job.worker_id)
+    before = snapshot(owner, arranged.job)
+    closure = _lose_the_held_closure(owner, manager_engine, arranged, path, _LostBeforeCommit)
+    port = port_for(manager_engine, arranged.instance)
+
+    seen = port.read_fence(arranged.job_id)
+
+    assert (seen.state, seen.version, seen.closed_as) == (FenceState.OPEN, closure.intent.version, None)
+    assert port.acknowledge(closure) == FenceHeld(arranged.job_id, FenceState.OPEN)
+    assert slot(owner, arranged.job) == ("OPEN", 1, None)
+    # An OPEN slot is not proof of a rollback: it is tightened, never closed or settled again.
+    assert type(port.mark_unresolved(closure.intent, UnresolvedReason.COMMIT_UNKNOWN)) is FenceMarked
+    assert port.acknowledge(closure) == FenceHeld(arranged.job_id, FenceState.UNRESOLVED)
+    assert slot(owner, arranged.job) == ("UNRESOLVED", 2, None)
+    assert snapshot(owner, arranged.job) == before
 
 
 # --- statement order, locator and fail closed --------------------------------------
