@@ -3,6 +3,11 @@
 This provider never sends HTTP. Its claim result can be used only after a known
 COMMIT; an unknown COMMIT returns an identity-only outcome for read-only
 reconciliation and cannot authorize dispatch.
+
+Incident fence: the claim takes the Worker lock shared before any row lock and
+reads the hold in a later statement, before its write; a held Worker is
+``SECURITY_HOLD``. Discovery leaves held Workers out as a hint. Finishing only
+releases a claim and is not fenced, and the reconciliations are reads.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ from gpu_marketplace.repositories.unit_of_work import (
     PostgresUnitOfWork,
     Transaction,
 )
+from gpu_marketplace.repositories.worker_fence import lock_worker_shared, worker_is_held
 
 _OWNER_LIMIT = 128
 _PROBE_DELAY = timedelta(seconds=10)
@@ -46,6 +52,7 @@ class RepairNoopReason(StrEnum):
     BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED"
     LOCK_BUSY = "LOCK_BUSY"
     STALE = "STALE"
+    SECURITY_HOLD = "SECURITY_HOLD"  # the Worker is held: nothing was claimed; do not retry in a loop, alert
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,13 +225,13 @@ class _ReportDelivery:
             ) from None
 
 _LOCATE = text(
-    "SELECT j.listing_id, a.attempt_id, a.finish_due_at, a.hard_deadline_at, o.event_id "
+    "SELECT j.listing_id, j.worker_id, a.attempt_id, a.finish_due_at, a.hard_deadline_at, o.event_id "
     "FROM jobs j JOIN execution_attempts a ON a.job_id = j.id "
     "JOIN execution_outbox o ON o.attempt_id = a.attempt_id "
     "WHERE j.id = :job_id ORDER BY a.created_at DESC LIMIT 1"
 )
 _LOCK_LISTING = text("SELECT id FROM gpu_listings WHERE id = :listing_id FOR UPDATE")
-_LOCK_JOB = text("SELECT id, status, listing_id FROM jobs WHERE id = :job_id FOR UPDATE")
+_LOCK_JOB = text("SELECT id, status, listing_id, worker_id FROM jobs WHERE id = :job_id FOR UPDATE")
 _LOCK_OUTBOX = text(
     "SELECT event_id, attempt_id, state, dispatch_payload, repair_owner, repair_lease_until, "
     "repair_version, repair_count, repair_next_at FROM execution_outbox "
@@ -271,6 +278,8 @@ def _due_repairs(segment: str) -> TextClause:
         "AND o.repair_count < :budget "
         "AND (o.repair_owner IS NULL OR o.repair_lease_until <= :now) "
         "AND (o.repair_next_at IS NULL OR o.repair_next_at <= :now) "
+        # Incident fence, a hint only: held Workers are passed over so they cannot fill the pages.
+        "AND EXISTS (SELECT 1 FROM public.workers AS w WHERE w.id = j.worker_id AND NOT w.security_hold) "
         f"AND NOT ({_receipt_exists('a.attempt_id', 'a.hard_deadline_at')}) "
         f"{segment}ORDER BY j.id ASC LIMIT :limit"
     )
@@ -503,12 +512,15 @@ class PostgresOutboxRepair:
         located = tx.execute(_LOCATE, {"job_id": job_id}).one_or_none()
         if located is None:
             return Abandon(RepairNoopReason.NOT_FOUND)
+        lock_worker_shared(tx, located.worker_id)  # incident fence: before any row lock
         listing = tx.execute(_LOCK_LISTING, {"listing_id": located.listing_id}).one_or_none()
         if listing is None:
             return Abandon(RepairNoopReason.LISTING_NOT_FOUND)
         job = tx.execute(_LOCK_JOB, {"job_id": job_id}).one_or_none()
         if job is None:
             return Abandon(RepairNoopReason.NOT_FOUND)
+        if job.worker_id != located.worker_id:
+            return Abandon(RepairNoopReason.STALE)
         row = tx.execute(_LOCK_OUTBOX, {"event_id": located.event_id}).one_or_none()
         if row is None:
             return Abandon(RepairNoopReason.NOT_FOUND)
@@ -532,6 +544,8 @@ class PostgresOutboxRepair:
             return Abandon(RepairNoopReason.BACKOFF)
         if row.repair_count >= self._budget:
             return Abandon(RepairNoopReason.BUDGET_EXHAUSTED)
+        if worker_is_held(tx, job.worker_id):
+            return Abandon(RepairNoopReason.SECURITY_HOLD)
         lease_until = now + self._lease
         claimed = tx.execute(_CLAIM, {
             "event_id": row.event_id, "owner": self._owner, "lease_until": lease_until,
