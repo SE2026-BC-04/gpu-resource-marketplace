@@ -67,6 +67,36 @@ def validate_workflows(root: Path = ROOT) -> None:
         raise ValueError("changed-path router must publish the selected CI mode and subsystem outputs")
     if "needs.route.outputs.mode != 'fast'" not in str(jobs["backend-postgres"].get("if", "")):
         raise ValueError("Full backend/PostgreSQL verification must not run as a Fast lane")
+    backend = jobs["backend-postgres"]
+    matrix = (backend.get("strategy") or {}).get("matrix") or {}
+    shards = matrix.get("shard") or []
+    if shards != ["1", "2", "3", "4"] or (backend.get("strategy") or {}).get("fail-fast") != "false":
+        raise ValueError("Full backend/PostgreSQL CI must run four non-cancelling shards")
+    if (backend.get("env") or {}).get("GPM_TEST_SHARD") != "${{ strategy.job-index }}/${{ strategy.job-total }}":
+        raise ValueError("each backend shard must derive its index and total from the matrix")
+    backend_steps = backend.get("steps") or []
+    backend_names = [str(step.get("name", "")) for step in backend_steps]
+    sanitize_index = next(
+        (index for index, name in enumerate(backend_names) if "Sanitize backend test report" in name),
+        None,
+    )
+    upload_index = next(
+        (
+            index for index, step in enumerate(backend_steps)
+            if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+        ),
+        None,
+    )
+    if sanitize_index is None or upload_index is None or sanitize_index >= upload_index:
+        raise ValueError("backend JUnit reports must be sanitized before shard artifacts upload")
+    if "${{ strategy.job-index }}" not in str((backend_steps[upload_index].get("with") or {}).get("name", "")):
+        raise ValueError("backend shard artifacts must have unique names")
+    project_step = next(
+        (step for step in backend_steps if "Create per-run disposable database identity" in str(step.get("name", ""))),
+        None,
+    )
+    if not project_step or "${GPM_TEST_SHARD%%/*}" not in str(project_step.get("run", "")):
+        raise ValueError("each backend shard must own a unique disposable PostgreSQL project")
     for name, lane in (("manager-fast", "manager"), ("simulator", "simulator"), ("frontend", "frontend")):
         if f"needs.route.outputs.{lane}" not in str((jobs[name] or {}).get("if", "")):
             raise ValueError(f"draft Fast CI must route {name} through its subsystem dependency")
@@ -76,6 +106,10 @@ def validate_workflows(root: Path = ROOT) -> None:
     ).lower()
     if any(marker in manager_fast_text for marker in ("docker", "postgres", "playwright", "chromium", "npm ci")):
         raise ValueError("Manager Fast lane must not provision PostgreSQL or browser E2E dependencies")
+    if "manager_fast_test_paths" not in manager_fast_text or "pytest" not in manager_fast_text:
+        raise ValueError("Manager Fast must run only allowlisted unit test files present in this checkout")
+    if "GPM_TEST_SHARD" in manager_fast_text:
+        raise ValueError("Manager Fast must not start the Full-CI PostgreSQL shard matrix")
     route_source = (root / "tools" / "ci" / "route_checks.py").read_text(encoding="utf-8")
     if "MANAGER_FAST_TEST_PATHS" not in route_source:
         raise ValueError("focused Manager unit test selection must be explicit and shared with CI")

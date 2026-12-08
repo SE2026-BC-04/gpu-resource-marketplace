@@ -5,14 +5,17 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tools.cd.workflow_policy import ROOT, validate_workflows
 from tools.ci.route_checks import (
     FAST_JOB_BY_LANE,
     FULL_GATE_JOBS,
     LANES,
+    MANAGER_FAST_TEST_PATHS,
     checkpoint_paths,
     classify_run,
+    manager_fast_test_paths,
     quality_gate_failures,
     validate_manual_target,
 )
@@ -55,26 +58,42 @@ def test_draft_fast_routing_uses_only_safe_single_checkpoint_paths(
     assert actual_selected == selected
 
 
-def test_checkpoint_diff_uses_only_single_parent_head_commit(monkeypatch) -> None:
-    head = "a" * 40
-    parent = "b" * 40
+def test_checkpoint_diff_covers_all_commits_in_the_latest_push(monkeypatch) -> None:
+    before = "b" * 40
+    after = "a" * 40
     calls: list[list[str]] = []
+
+    def fake_run(command: list[str], *, check: bool, capture_output: bool, text: bool):
+        calls.append(command)
+        assert command == ["git", "merge-base", "--is-ancestor", before, after]
+        return subprocess.CompletedProcess(command, 0, "", "")
 
     def fake_check_output(command: list[str], *, text: bool) -> str:
         calls.append(command)
-        if command[:3] == ["git", "rev-list", "--parents"]:
-            return f"{head} {parent}\n"
-        return "backend/src/gpu_marketplace/manager/admission.py\n"
+        return "backend/src/gpu_marketplace/manager/admission.py\nbackend/tests/test_manager_fast_ci.py\n"
 
+    monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(subprocess, "check_output", fake_check_output)
-    assert checkpoint_paths(head) == ["backend/src/gpu_marketplace/manager/admission.py"]
-    assert calls[1] == ["git", "diff", "--name-only", "--no-renames", parent, head]
+    assert checkpoint_paths(before, after, expected_head_sha=after) == [
+        "backend/src/gpu_marketplace/manager/admission.py",
+        "backend/tests/test_manager_fast_ci.py",
+    ]
+    assert calls[1] == ["git", "diff", "--name-only", "--no-renames", before, after]
 
 
-@pytest.mark.parametrize("parents", ["a" * 40, f"{'a' * 40} {'b' * 40} {'c' * 40}"])
-def test_checkpoint_diff_fails_full_for_root_or_merge_commit(monkeypatch, parents: str) -> None:
-    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: parents)
-    assert checkpoint_paths("a" * 40) is None
+@pytest.mark.parametrize(
+    ("before", "after", "expected_head"),
+    [
+        ("0" * 40, "a" * 40, "a" * 40),
+        ("b" * 40, "a" * 40, "c" * 40),
+        ("not-a-sha", "a" * 40, "a" * 40),
+    ],
+)
+def test_checkpoint_diff_fails_full_when_push_bounds_are_unknown_or_mismatched(
+    monkeypatch, before: str, after: str, expected_head: str
+) -> None:
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess([], 1, "", ""))
+    assert checkpoint_paths(before, after, expected_head_sha=expected_head) is None
 
 
 def test_checkpoint_diff_fails_full_when_git_cannot_resolve_paths(monkeypatch) -> None:
@@ -82,7 +101,33 @@ def test_checkpoint_diff_fails_full_when_git_cannot_resolve_paths(monkeypatch) -
         raise subprocess.CalledProcessError(1, args[0])
 
     monkeypatch.setattr(subprocess, "check_output", fail)
-    assert checkpoint_paths("a" * 40) is None
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess([], 0, "", ""))
+    assert checkpoint_paths("b" * 40, "a" * 40, expected_head_sha="a" * 40) is None
+
+
+def test_checkpoint_diff_fails_full_when_push_range_is_not_ancestral(monkeypatch) -> None:
+    def not_ancestor(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, args[0])
+
+    monkeypatch.setattr(subprocess, "run", not_ancestor)
+    assert checkpoint_paths("b" * 40, "a" * 40, expected_head_sha="a" * 40) is None
+
+
+def test_manager_fast_allowlist_covers_current_111_outbox_consumer_tests() -> None:
+    expected = {
+        "backend/tests/test_manager_outbox_claim_runtime.py",
+        "backend/tests/test_manager_outbox_executor.py",
+        "backend/tests/test_manager_outbox_repair_runtime.py",
+        "backend/tests/test_manager_db_ownership_composition.py",
+    }
+    assert expected <= set(MANAGER_FAST_TEST_PATHS)
+
+
+def test_manager_fast_paths_select_only_files_present_in_this_checkout(tmp_path) -> None:
+    existing = MANAGER_FAST_TEST_PATHS[0]
+    (tmp_path / existing).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / existing).write_text("", encoding="utf-8")
+    assert manager_fast_test_paths(tmp_path) == (existing,)
 
 
 def _results(*, mode: str, selected: set[str]) -> dict[str, str]:
@@ -148,6 +193,22 @@ def test_manual_full_ci_requires_the_exact_checked_out_sha() -> None:
 
 def test_workflow_policy_accepts_fast_full_and_exact_sha_contracts() -> None:
     validate_workflows()
+
+
+def test_workflow_passes_exact_synchronize_push_bounds_and_shard_identity() -> None:
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci-cd.yml").read_text(encoding="utf-8"))
+    jobs = workflow["jobs"]
+    route_steps = {step.get("name"): step for step in jobs["route"]["steps"]}
+    route_env = route_steps["Route conservatively from changed paths"]["env"]
+    backend_job = jobs["backend-postgres"]
+    database_step = {step.get("name"): step for step in backend_job["steps"]}[
+        "Create per-run disposable database identity"
+    ]
+
+    assert route_env["BEFORE_SHA"] == "${{ github.event.before || '' }}"
+    assert route_env["AFTER_SHA"] == "${{ github.event.after || '' }}"
+    assert backend_job["env"]["GPM_TEST_SHARD"] == "${{ strategy.job-index }}/${{ strategy.job-total }}"
+    assert "${GPM_TEST_SHARD%%/*}" in database_step["run"]
 
 
 def _copy_workflows(root: Path) -> None:

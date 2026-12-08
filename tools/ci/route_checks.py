@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 LANES = ("manager", "simulator", "frontend")
 FAST_JOB_BY_LANE = {
@@ -38,6 +39,11 @@ MANAGER_FAST_TEST_PATHS = (
     "backend/tests/test_manager_resource_admission.py",
     "backend/tests/test_manager_supervisor.py",
     "backend/tests/test_manager_fast_ci.py",
+    # These unit-only Outbox claim/runtime regressions are part of Agent C's #111 consumer.
+    "backend/tests/test_manager_outbox_claim_runtime.py",
+    "backend/tests/test_manager_outbox_executor.py",
+    "backend/tests/test_manager_outbox_repair_runtime.py",
+    "backend/tests/test_manager_db_ownership_composition.py",
 )
 _MANAGER_TEST_SET = frozenset(MANAGER_FAST_TEST_PATHS)
 
@@ -51,19 +57,31 @@ def validate_manual_target(event: str, requested: str, actual: str) -> None:
         raise ValueError("manual full CI checkout does not match requested SHA")
 
 
-def checkpoint_paths(head_sha: str) -> list[str] | None:
-    """Return the newest single-parent commit's changed paths; uncertainty is Full CI."""
-    if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+def manager_fast_test_paths(root: Path = Path(".")) -> tuple[str, ...]:
+    """Return only allowlisted Manager tests present in this exact checkout."""
+    return tuple(path for path in MANAGER_FAST_TEST_PATHS if (root / path).is_file())
+
+
+def checkpoint_paths(
+    before_sha: str, after_sha: str, *, expected_head_sha: str
+) -> list[str] | None:
+    """Return the whole pushed commit range; uncertainty or force-push falls back to Full CI."""
+    if (
+        not re.fullmatch(r"[0-9a-f]{40}", before_sha)
+        or before_sha == "0" * 40
+        or not re.fullmatch(r"[0-9a-f]{40}", after_sha)
+        or after_sha != expected_head_sha
+    ):
         return None
     try:
-        parents = subprocess.check_output(
-            ["git", "rev-list", "--parents", "-n", "1", head_sha], text=True
-        ).split()
-        # A merge commit's first-parent diff can hide which combined scope is intended.
-        if len(parents) != 2 or parents[0] != head_sha:
-            return None
+        subprocess.run(
+            ["git", "merge-base", "--is-ancestor", before_sha, after_sha],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
         return subprocess.check_output(
-            ["git", "diff", "--name-only", "--no-renames", parents[1], head_sha],
+            ["git", "diff", "--name-only", "--no-renames", before_sha, after_sha],
             text=True,
         ).splitlines()
     except (OSError, subprocess.CalledProcessError):
@@ -161,7 +179,11 @@ def main() -> int:
         and os.environ.get("EVENT_ACTION", "") == "synchronize"
     )
     if is_draft_sync:
-        paths = checkpoint_paths(os.environ.get("HEAD_SHA", ""))
+        paths = checkpoint_paths(
+            os.environ.get("BEFORE_SHA", ""),
+            os.environ.get("AFTER_SHA", ""),
+            expected_head_sha=os.environ.get("HEAD_SHA", ""),
+        )
 
     mode, selected = classify_run(
         event,

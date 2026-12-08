@@ -31,6 +31,7 @@ from tools.cd.deploy_controller import (
     validate_policy,
 )
 from tools.cd.publisher import VerifiedImagePublisher, verify_archive
+from tools.cd import local_registry_test, publish_cli
 from tools.cd.validate_compose import validate_with_compose
 from tools.cd.workflow_policy import validate_workflows
 
@@ -304,6 +305,79 @@ def test_archive_verification_binds_checksum_source_tree_and_exact_images(tmp_pa
         verify_archive(archive, checksum, provenance_file,
                        repository="se2026-bc-04/gpu-resource-marketplace",
                        tested_sha="1" * 40, tested_tree="2" * 40, run_id="1234", run_attempt="1")
+
+
+def test_manual_archive_verification_requires_provenance_for_the_exact_requested_sha(tmp_path: Path) -> None:
+    archive, checksum, provenance_file, provenance = _archive_fixture(tmp_path, event="workflow_dispatch")
+    provenance["requested_commit_sha"] = "1" * 40
+    provenance_file.write_text(json.dumps(provenance), encoding="utf-8")
+    verified, _ = verify_archive(
+        archive, checksum, provenance_file,
+        repository="se2026-bc-04/gpu-resource-marketplace", tested_sha="1" * 40,
+        tested_tree="2" * 40, run_id="1234", run_attempt="1", event="workflow_dispatch",
+        requested_sha="1" * 40,
+    )
+    assert verified["requested_commit_sha"] == "1" * 40
+
+
+@pytest.mark.parametrize("requested_sha", [None, "3" * 40, "not-a-sha"])
+def test_manual_archive_verification_rejects_missing_or_mismatched_requested_sha(
+    tmp_path: Path, requested_sha: str | None
+) -> None:
+    archive, checksum, provenance_file, provenance = _archive_fixture(tmp_path, event="workflow_dispatch")
+    provenance["requested_commit_sha"] = "1" * 40
+    provenance_file.write_text(json.dumps(provenance), encoding="utf-8")
+    with pytest.raises(ValueError, match="requested"):
+        verify_archive(
+            archive, checksum, provenance_file,
+            repository="se2026-bc-04/gpu-resource-marketplace", tested_sha="1" * 40,
+            tested_tree="2" * 40, run_id="1234", run_attempt="1", event="workflow_dispatch",
+            requested_sha=requested_sha,
+        )
+
+
+def test_local_registry_verification_uses_requested_tested_sha_not_workflow_default_sha(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tested_sha = "1" * 40
+    monkeypatch.setenv("GPM_LOCAL_REGISTRY_PREFIX", "127.0.0.1:5000/gpm-ci/gpu-resource-marketplace")
+    monkeypatch.setenv("GITHUB_SHA", "2" * 40)
+    monkeypatch.setenv("TESTED_COMMIT_SHA", tested_sha)
+    monkeypatch.setenv("GPM_REQUESTED_COMMIT_SHA", tested_sha)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setattr(local_registry_test.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, "", ""))
+
+    def fake_publish(argv: list[str]) -> int:
+        output_index = argv.index("--output") + 1
+        Path(argv[output_index]).write_text(
+            json.dumps({
+                "images": [{}, {}, {}],
+                "tested_commit_sha": tested_sha,
+                "requested_commit_sha": tested_sha,
+            }),
+            encoding="utf-8",
+        )
+        return 0
+
+    monkeypatch.setattr(local_registry_test, "publish_main", fake_publish)
+    assert local_registry_test.main() == 0
+
+
+def test_manual_workflow_dispatch_cannot_enter_registry_publication_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("GPM_REGISTRY_PUBLISH_ENABLED", "true")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "SE2026-BC-04/gpu-resource-marketplace")
+    result = publish_cli.main([
+        "--archive", str(tmp_path / "archive.tar"),
+        "--checksum", str(tmp_path / "archive.sha256"),
+        "--provenance", str(tmp_path / "provenance.json"),
+        "--target-prefix", "ghcr.io/se2026-bc-04/gpu-resource-marketplace",
+        "--output", str(tmp_path / "release.json"),
+    ])
+    assert result == 1
 
 
 class _FakeDocker:

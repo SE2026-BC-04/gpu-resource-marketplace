@@ -46,6 +46,8 @@ jobs:
           EVENT_ACTION: ${{ github.event.action || '' }}
           DRAFT: ${{ github.event.pull_request.draft || false }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || inputs.commit_sha || github.sha }}
+          BEFORE_SHA: ${{ github.event.before || '' }}
+          AFTER_SHA: ${{ github.event.after || '' }}
           EVENT_SHA: ${{ inputs.commit_sha || github.sha }}
         run: python tools/ci/route_checks.py
 
@@ -202,6 +204,8 @@ jobs:
     needs: [route]
     if: needs.route.outputs.mode != 'fast'
     timeout-minutes: 90
+    env:
+      GPM_TEST_SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
     # Each shard is its own runner with its own disposable cluster, so cluster-wide role changes never
     # cross shards. quality-gate sees this job as success only when every shard succeeds.
     strategy:
@@ -243,7 +247,8 @@ jobs:
           set -euo pipefail
           password="$(openssl rand -hex 32)"
           token="$(openssl rand -hex 16)"
-          project="gpm-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          shard_index="${GPM_TEST_SHARD%%/*}"
+          project="gpm-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-s${shard_index}"
           api_password="$(openssl rand -hex 32)"
           manager_password="$(openssl rand -hex 32)"
           for value in "$password" "$token" "$api_password" "$manager_password"; do
@@ -392,7 +397,11 @@ jobs:
           import subprocess
           import sys
 
-          from tools.ci.route_checks import MANAGER_FAST_TEST_PATHS
+          from tools.ci.route_checks import manager_fast_test_paths
+
+          selected_paths = manager_fast_test_paths()
+          if not selected_paths:
+              raise SystemExit("the exact Manager Fast allowlist has no tests in this checkout")
 
           subprocess.run(
               [
@@ -401,10 +410,11 @@ jobs:
                   "pytest",
                   "-rs",
                   "--junitxml=artifacts/manager-fast.xml",
-                  *MANAGER_FAST_TEST_PATHS,
+                  *selected_paths,
               ],
               check=True,
           )
+          print(f"Manager Fast collected paths: {len(selected_paths)}")
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -602,6 +612,7 @@ jobs:
         env:
           SOURCE_COMMIT_SHA: ${{ github.event.pull_request.head.sha || inputs.commit_sha || github.sha }}
           BASE_COMMIT_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          REQUESTED_COMMIT_SHA: ${{ inputs.commit_sha || '' }}
         run: |
           set -euo pipefail
           mkdir -p artifacts
@@ -637,6 +648,11 @@ jobs:
               raise SystemExit("PR provenance must identify source head, base, and tested merge commits separately")
           if event != "pull_request" and (source != tested_commit or base is not None):
               raise SystemExit("main-push provenance must identify its source commit and omit PR-only SHAs")
+          requested = os.environ.get("REQUESTED_COMMIT_SHA") or None
+          if (event == "workflow_dispatch" and requested != tested_commit) or (
+              event != "workflow_dispatch" and requested is not None
+          ):
+              raise SystemExit("manual verification provenance must identify only its exact requested SHA")
           images = []
           for service, reference in zip(services, refs, strict=True):
               inspected = json.loads(
@@ -662,6 +678,7 @@ jobs:
               "event": event,
               "repository": os.environ["GITHUB_REPOSITORY"].lower(),
               "source_commit_sha": source,
+              "requested_commit_sha": requested,
               "source_tree_sha": os.environ["SOURCE_TREE_SHA"],
               "base_commit_sha": base,
               "base_tree_sha": os.environ.get("BASE_TREE_SHA") or None,
@@ -685,6 +702,7 @@ jobs:
         shell: bash
         env:
           REGISTRY_IMAGE: registry:2.8.3@sha256:46faa9a1ae6813194b53921a370f2f4f8c5e1aae228a89bceafef5847a6a3278
+          GPM_REQUESTED_COMMIT_SHA: ${{ inputs.commit_sha || '' }}
         run: |
           set -euo pipefail
           registry_name="gpm-registry-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -767,6 +785,7 @@ jobs:
           expected = {
               "event": event,
               "source_commit_sha": source,
+              "requested_commit_sha": (tested if event == "workflow_dispatch" else None),
               "base_commit_sha": base,
               "tested_merge_commit_sha": tested if event == "pull_request" else None,
               "tested_commit_sha": tested,

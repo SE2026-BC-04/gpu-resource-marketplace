@@ -46,6 +46,13 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         (kept if assignment[item.nodeid.partition("::")[0]] == index else dropped).append(item)
     config.hook.pytest_deselected(items=dropped)
+    reporter = config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        reporter.write_line(
+            "GPM shard collection: "
+            f"shard={index}/{total} files={len(weights)} "
+            f"collected={len(items)} selected={len(kept)} deselected={len(dropped)}"
+        )
     items[:] = kept
 
 
