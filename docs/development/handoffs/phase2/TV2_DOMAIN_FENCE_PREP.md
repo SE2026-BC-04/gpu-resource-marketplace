@@ -1,68 +1,88 @@
-# TV2 persistence-side Worker security fence: integration preparation
+# TV2 persistence-side Worker security fence: accepted integration plan
 
-**Owner:** TV2 · **Coordination:** TV3 (semantics, `FEN-SEC`), TV1 (runtime handling, landing), TV4 (Scheduler races) · **Date:** 2026-12-07
-**Basis:** `TV3_INCIDENT_FENCE_DELTA.md` at PR #171 head `b1c37e0` (TV1: `DESIGN_ACCEPTED_MINOR_SYNC_REQUIRED`, not yet landed), sections 3 and 5. Source read at `main` `fb6483d`.
-**Status:** preparation only. **No source changed and no test written or run.** A hold set today blocks only Job deletion; do not claim an incident hold works.
+**Owner:** TV2 · **Coordination:** TV3 (semantics, `FEN-SEC`), TV4 (Scheduler acceptance, allocation outcome mapping), Agent C (Manager consumer, ownership, wiring, integrated acceptance), TV1 (landing) · **Date:** 2026-12-08
+**Decisions:** `DEC-P2B-DOMAIN-FENCE-17` ([PR #184 comment](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/184#issuecomment-7482079985), R184-01 to -06) and `DEC-P2B-DOMAIN-FENCE-CLOSEOUT-18` ([#159 comment](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7504173416)).
+**Contract:** `TV3_INCIDENT_FENCE_DELTA.md` sections 3 and 5, as on `main` `1bf7fe9`.
 
-## 1. What is already in place
+**Status:** the plan is accepted and all four slices are authorized, test-first on disposable PostgreSQL. Slice 1 is in Draft PR [#187](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/187), not landed. Slices 2 to 4 are not landed. **A partial deployment is not an incident hold.**
 
-- `0013`: the three fence columns, the transition guard, and `SELECT (id, security_hold, security_hold_version)` on `workers` for `gpm_manager_rw`. The reads below need **no new grant and no new revision**. `jobs.worker_id` is immutable for every writer (`trg_jobs_guard_update`).
-- `allocate_one_listing` already takes the Worker lock shared and first.
+## 1. What is on `main`
 
-## 2. Shared piece
+| Change | What it gives the fence |
+|---|---|
+| `0013` | the three fence columns, the transition guard, and `SELECT (id, security_hold, security_hold_version)` on `workers` for `gpm_manager_rw` |
+| #171 | the TV3 contract and its lock matrix |
+| #177 | Gate B Step 4 offline recovery. It stays disabled and separate and takes no Worker lock |
+| #180 | the set-hold writer and CLI |
+| #182 (`0015`) | the retention purge provider, fenced in its own provider and delete guard |
 
-One helper in `repositories/`, used by every fenced path, so the lock key and the read cannot drift:
+The reads below need **no new grant and no new revision**. `jobs.worker_id` is immutable for every writer (`trg_jobs_guard_update`).
 
-1. `pg_advisory_xact_lock_shared(hashtextextended('gpm:worker-key:' || :worker_id, 0))` as the first lock of the transaction.
-2. A **separate, later** statement `SELECT security_hold FROM workers WHERE id = :worker_id`. Missing row or unreadable fence: no write.
+## 2. Rules for every fenced path (R184-01)
 
-One typed `SecurityHeld(job_id)` in `finalization_contract.py` for the settlement paths.
+- One shared helper, `repositories/worker_fence.py` (slice 1): the Worker advisory lock shared and the fence read.
+- The Worker lock is the first lock. The Worker id comes from an unlocked immutable locator and is rechecked after the row locks; a mismatch writes nothing.
+- The transaction runs `READ COMMITTED` and the fence is read in a **later statement** than the lock.
+- A missing row or an unreadable fence fails closed.
+- Transaction ownership stays in the repositories.
+- No Worker lock after a domain row lock and no try-lock. The one exception is the purge delete guard, which may only extend a lock its own backend already holds on the same key (`CLOSEOUT-18`); TV3 owns that contract text. No other path may use it.
 
-## 3. Changes per path
+## 3. Behaviour per path
 
-| Path (file) | Today | Change | When held |
+| Path (file) | Where the fence is read | When held | Slice |
 |---|---|---|---|
-| `allocate_one_listing` (`allocation.py`) | locator, Worker lock, Listing lock, FIFO head | fence read after the locks, before any write | `Blocked("WORKER_SECURITY_HOLD")`; `BlockedReason` is in `manager/allocation_ports.py` |
-| `open_intent`, `T1` (`finalization_fence.py`) | `_LOCATE_JOB` reads `listing_id`; `_lock_located` | locator also reads `worker_id`; Worker lock before `_LOCK_LISTING`; recheck `job.worker_id` under the Job lock | open no intent, `Abandon(SecurityHeld)`. `FINALIZE` and `FALLBACK`; `REJECT` stays refused (GA-6) |
-| `finalize_one`, `T2` (`finalization.py`) | `_lock_job`: Listing, Job, slot, allocation | same lock and locator; fence after the terminal check, before the candidate lock | close own `OPEN` slot `NO_EFFECT` (the existing `no_effect(...)` path); candidate stays `PENDING` |
-| `deadline_fallback`, `T2` (`deadline_fallback.py`) | its own lock statements; `_LOCK_JOB` reads only `status` | same; `_LOCK_JOB` also reads `worker_id`; fence after the terminal check, before the clock read | `no_effect(SecurityHeld)`; no `SYSTEM_FAULT`, no release, also past the deadline |
-| `settle_terminal_pending` (`finalization.py`) | `_lock_job` | same lock; fence after the terminal check | `Abandon(SecurityHeld)`; `PENDING` rows unchanged |
-| `claim_one` (`outbox_delivery.py`) | one transaction: up to `scan_limit` rows by `FOR UPDATE SKIP LOCKED`, suppressing several and claiming one | **restructure**: an unlocked candidate locator joined to `jobs.worker_id`, then one transaction per candidate (Worker lock, lock exactly that row, recheck due state, fence, claim or suppress) | row untouched: no claim, no suppression, no attempt counted |
-| `claim_repair_resend` (`outbox_repair.py`) | locator, Listing, Job, Outbox | locator also reads `worker_id`; Worker lock first; fence before the claim CAS | `RepairNoop(SECURITY_HOLD)`, new reason |
+| `allocate_one_listing` (`allocation.py`) | after the locks and locator rechecks, before any write | `Blocked("WORKER_SECURITY_HOLD")`, zero writes | 1 |
+| `open_intent`, `T1` (`finalization_fence.py`) | after the locks and the terminal check | no intent is opened; `SecurityHeld`. `REJECT` stays refused (GA-6) | 2 |
+| `finalize_one`, `T2` (`finalization.py`) | after the locks and the terminal check, before the candidate lock | close **its own** `OPEN` slot `NO_EFFECT`; candidate stays `PENDING`; allocation stays | 2 |
+| `deadline_fallback`, `T2` (`deadline_fallback.py`) | after the locks and the terminal check, before the clock read | as `finalize_one`; no `SYSTEM_FAULT` and no release, also past the hard deadline | 2 |
+| `settle_terminal_pending` (`finalization.py`) | after the locks and the terminal checks | `SecurityHeld`; `PENDING` rows untouched | 2 |
+| `claim_one`: first dispatch, retry, suppression (`outbox_delivery.py`) | per candidate, before claim or suppress | row untouched: no claim, no suppression, no attempt counted | 3 |
+| `claim_repair_resend` (`outbox_repair.py`) | before the claim CAS | `RepairNoop(SECURITY_HOLD)`; count, version and lease unchanged | 3 |
 
-Unchanged by design: ingress, Outbox `settle`, `finish_repair_resend`, Submit, cancel, Pause/Resume, every `reconcile_*` and verification read, Gate B slot housekeeping (`acknowledge`, `ROLLED_BACK` closure, tightening). `reject_candidate` writes nothing today and stays on HOLD. The retention purge is fenced in its own provider (separate change).
+**Unchanged by design:** ingress, Outbox `settle` and `finish_repair_resend` (existing committed claims and their bookkeeping keep their approved semantics), Submit, cancel, Pause/Resume, every `reconcile_*` and verification read, and Gate B slot housekeeping (`acknowledge`, `ROLLED_BACK` closure, tightening), which takes **no** Worker lock. `reject_candidate` writes nothing and stays on HOLD.
 
-### Discovery (hint only, never authority)
+### 3.1 Settlement (R184-02, R184-03)
 
-`allocation_discovery.py`, the Inbox, terminal-row and due-Job queries of `candidate_discovery.py`, the Outbox candidate locator and the repair discovery skip held Workers. Without this, rows of a held Worker stay oldest forever and can fill every page (`FEN-SEC-03`). Discovery runs as the Manager, which already may read the fence.
+- The Gate B `T1`/`T2` ownership rules are unchanged. `T2` may close only the `OPEN` slot of its own operation.
+- A held `T2` closes `NO_EFFECT`. The closure's `COMMIT` must be **known** before it is acknowledged; an unknown `COMMIT` is reconciled as today.
+- The approved `AlreadyTerminalNoop` precedence stays: a consistent terminal Job answers it, held or not.
 
-## 4. Order of delivery
+### 3.2 Outbox claims (R184-04)
 
-Each slice is test-first on disposable PostgreSQL with native logins, deterministic barriers and both commit orders.
+- One transaction per candidate: Worker lock, lock exactly that row, recheck binding and due state, fence, then claim or suppress.
+- The scan and the time are bounded. A held candidate is left untouched.
+- A claim `COMMIT` must be known before any HTTP call. No HTTP call after an unknown claim or an unsafe cleanup, and no database connection is held during HTTP.
+- **Per-checkout managed ownership is agreed with Agent C before `claim_one` is restructured.** A one-shot cleanup report is never reused across units of work. A separate Manager-owned operation per candidate is preferred if it fits the bounded executor.
 
-| Slice | Content | Tests |
-|---|---|---|
-| 1 | helper, allocation, allocation discovery | `FEN-DB-06`, `-13` (allocation) |
-| 2 | `T1`, both `T2`, terminal housekeeping, their discovery. One change: `T1` and `T2` share the outcome | `FEN-DB-07`, `-08`, `-09`, `-11`, `-15`, `-13` |
-| 3 | first, retry, suppression and repair claims, their discovery | `FEN-DB-10`, `-18`, `-13` |
-| 4 | cross-path stress and restart | `FEN-DB-14`, remaining `-12` |
+### 3.3 Discovery (R184-05)
 
-Slice 2 and slice 3 touch different files and can run in parallel once slice 1 has landed the helper.
+Discovery is a hint and never authority. Listing discovery (slice 1), the Inbox, terminal-row and due-Job reads of `candidate_discovery.py` (slice 2), and the Outbox and repair locators (slice 3) pass over held Workers, so their rows cannot fill every page (`FEN-SEC-03`). The D-19 cursor, wrap and inspected-prefix semantics are preserved. The per-Job candidate scan `iter_eligible_inbox` cannot starve another Job.
 
-**Activation condition:** protection starts only when every row of section 3 is deployed and its tests pass. A partial deployment is not an incident hold.
+## 4. Delivery
 
-## 5. Coordination needed
+Separate small Draft PRs, test-first, native logins, both commit orders, an unrelated Worker making progress, fail-closed reads, stale locator and ownership regressions.
 
-**TV1**
+| Slice | Content | Tests | State |
+|---|---|---|---|
+| 1 | helper, allocation, allocation discovery | `FEN-DB-06`, `-13` | Draft PR #187 |
+| 2 | `T1`, both `T2`, terminal housekeeping, their discovery | `FEN-DB-07`, `-08`, `-09`, `-11`, `-15`, `-13` | not landed |
+| 3 | first, retry, suppression and repair claims, their discovery | `FEN-DB-10`, `-18`, `-13` | not landed; ownership agreement first |
+| 4 | cross-path stress, restart, native evidence, with TV3, TV4, Agent C and the Manager of #111 | `FEN-DB-14`, remaining `-12` | after slices 2 and 3 |
 
-1. May TV2 start slice 1 now, or only after #171 lands? Its matrix is what the tests pin.
-2. Runtime handling (#111) of `SecurityHeld`, `Blocked("WORKER_SECURITY_HOLD")` and `RepairNoop(SECURITY_HOLD)`: no busy retry, an alert, and no fallback attempt loop on a held Job. `manager/finalization.py` currently knows none of these.
-3. Per-candidate claiming turns one claim transaction into up to `scan_limit` transactions. The connection and time budget of `claim_one` is `PENDING_PARAMS`.
-4. Quiescence at rollout: every Manager binary without the fence stopped (TV3 delta section 6). The database does not stop an old binary.
+Slices 2 and 3 run in parallel on the helper of slice 1. Scoped slice 1 does not wait for slice 4 to land.
 
-**TV3**
+## 5. Owners of the remaining items
 
-1. `FEN-SEC-07` inventory: besides the paths above, the purge provider deletes the Job graph, and the Gate B recovery functions of PR #177 write only the settlement slot. Please confirm the recovery functions need no row in matrix 3.2; they take no Worker lock.
-2. `finalize_one` when held: the matrix reads the fence after the terminal check, so a terminal Job still answers `AlreadyTerminalNoop`. Confirm.
+| Owner | Item |
+|---|---|
+| TV3 | fence semantics and `FEN-SEC` evidence; `FEN-SEC-07` inventory including the #177 recovery functions and the recovery/incident boundaries (R184-06); contract text for the purge exception; D05 offline evidence-verifier design |
+| TV4 | Scheduler acceptance and the allocation outcome mapping |
+| Agent C | Manager handling of `Blocked("WORKER_SECURITY_HOLD")`, `SecurityHeld` and `RepairNoop(SECURITY_HOLD)` (no busy retry, an alert, no fallback loop on a held Job); per-candidate claim ownership; integrated acceptance and runtime wiring |
+| TV1 | landing |
 
-**TV4:** allocation outcome mapping and the Scheduler race of slice 1.
+## 6. Held and not claimed
+
+- Production parameters, including the claim connection and time budget, are `PENDING_PARAMS`. Disposable profiles only.
+- No production credentials, grants, migration, deployment or activation; no clear or lift; no actual recovery; no durable GA-6 rejection. Recovery stays disabled and separate, and gets no Worker lock without a new decision. Affected `FINALIZE`/`REJECT` recovery is `KEEP` only.
+- The rejection half of N-13 is `BLOCKED`. Full N-14 and the integrated `FEN` evidence are `NOT_RUN`.
+- **Activation condition:** protection starts only when every row of section 3 is deployed and its tests pass, and every Manager binary without the fence is stopped (delta section 6). The database does not stop an old binary.
