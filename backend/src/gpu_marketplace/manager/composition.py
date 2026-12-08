@@ -440,6 +440,7 @@ class AdmissionManagerComposition:
                 self.resources.finalization_outcome_owner.drain,
                 self.resources.scheduler.drain,
                 self.resources.drain_outbox_repairs,
+                self.resources.drain_job_purge,
                 outcome_owner_drain,
             ):
                 try:
@@ -517,6 +518,7 @@ class ManagerOwnedResources:
         self._admission = admission
         self._on_outcome = on_outcome
         self.outbox_repair_owner = None
+        self.job_purge_owner = None
         self.finalization_outcome_owner = ManagerFinalizationOutcomeOwner(
             max_pending=admission.snapshot().capacity.outstanding_operations
         )
@@ -546,6 +548,47 @@ class ManagerOwnedResources:
     async def drain_outbox_repairs(self):
         if self.outbox_repair_owner is not None:
             await self.outbox_repair_owner.drain()
+
+    async def drain_job_purge(self):
+        if self.job_purge_owner is not None:
+            await self.job_purge_owner.drain()
+
+    def create_postgres_job_purge_owner(
+        self,
+        *,
+        manager_unit_of_work: PostgresUnitOfWork,
+        purge_provider,
+        max_scan: int,
+        max_per_cycle: int,
+    ):
+        """Bind the merged purge provider and Manager discovery to this owner."""
+        from gpu_marketplace.manager.job_purge_runtime import (
+            ManagedJobPurgeOperations,
+            ManagerJobPurgeOwner,
+            PostgresJobPurgeDiscovery,
+        )
+        from gpu_marketplace.repositories.job_purge import PostgresJobPurge
+
+        if type(manager_unit_of_work) is not PostgresUnitOfWork:
+            raise TypeError("retention discovery requires the real Manager PostgreSQL UoW")
+        if manager_unit_of_work._identity is not MANAGER_IDENTITY:
+            raise ValueError("retention discovery requires the Manager database identity")
+        if type(purge_provider) is not PostgresJobPurge:
+            raise TypeError("retention purge requires the merged native provider")
+        if self.job_purge_owner is not None:
+            raise RuntimeError("the canonical Job purge owner is already constructed")
+        operations = ManagedJobPurgeOperations(
+            scheduler=self.scheduler,
+            discovery=PostgresJobPurgeDiscovery(manager_unit_of_work),
+            provider=purge_provider,
+        )
+        self.job_purge_owner = ManagerJobPurgeOwner(
+            operations,
+            max_scan=max_scan,
+            max_per_cycle=max_per_cycle,
+            owner_capacity=self._admission.snapshot().capacity.outstanding_operations,
+        )
+        return self.job_purge_owner
 
     def create_postgres_signer_readiness_provider(
         self,
@@ -700,6 +743,7 @@ class ManagerOwnedResources:
         initial_scan_immediately: bool,
         scan_interval_seconds: float,
         is_transient_failure: Callable[[Exception], bool],
+        job_purge_owner=None,
         wait_for_interval: WaitForInterval | None = None,
         monotonic_clock: Callable[[], float] | None = None,
     ) -> GroupRunner:
@@ -723,6 +767,13 @@ class ManagerOwnedResources:
             raise TypeError(
                 "signer readiness must use this composition's canonical admission owner"
             )
+        if job_purge_owner is not None:
+            from gpu_marketplace.manager.job_purge_runtime import ManagerJobPurgeOwner
+            if (
+                type(job_purge_owner) is not ManagerJobPurgeOwner
+                or job_purge_owner.admission is not self._admission
+            ):
+                raise TypeError("Job purge owner must use this composition's canonical admission owner")
         cursor: UUID | None = None
 
         async def cycle() -> None:
@@ -761,6 +812,9 @@ class ManagerOwnedResources:
 
                 inspected += 1
                 cursor = batch.cursor_after(inspected)
+
+            if job_purge_owner is not None:
+                await job_purge_owner.run_once()
 
         return create_scheduler_group_runner(
             cycle=cycle,
@@ -1810,6 +1864,16 @@ class SchedulerResourceAdapter:
             **kwargs,
         )
 
+    def submit_owned(self, operation, /, *, owner_identity: str | tuple[str, str]):
+        """Submit a report-bound DB operation with stable redacted ownership."""
+        return self._admission.submit_db(
+            ManagerResourceLane.SCHEDULER,
+            ManagerResourceVector(1, 1, 1),
+            operation,
+            on_outcome=self._on_outcome,
+            owner_identity=owner_identity,
+        )
+
     async def observe(self, handle):
         """Do not advance the Scheduler after ownership or delivery fails."""
         result = await handle.wait()
@@ -2043,7 +2107,14 @@ def postgres_runner_factories(*, signer_inputs, scheduler_inputs, outbox_inputs,
 
     def create_scheduler(resources):
         readiness = resources.create_postgres_signer_readiness_provider(**signer)
-        return resources.create_postgres_scheduler_runner(signer_readiness=readiness, **scheduler)
+        values = dict(scheduler)
+        purge_inputs = values.pop('job_purge_owner_inputs', None)
+        if not isinstance(purge_inputs, Mapping):
+            raise ValueError('production Scheduler requires explicit retention-purge provider inputs')
+        purge_owner = resources.create_postgres_job_purge_owner(**purge_inputs)
+        return resources.create_postgres_scheduler_runner(
+            signer_readiness=readiness, job_purge_owner=purge_owner, **values
+        )
 
     def create_outbox(resources):
         return resources.create_simulator_outbox_runner(**outbox)
@@ -2085,25 +2156,45 @@ def build_production_manager(
 
 
 def build_engine_bound_manager(
-    *, runtime_engine, probe_engine, admission, migration_script, probe_budgets,
+    *, runtime_engine, probe_engine, purge_engine, admission, migration_script, probe_budgets,
     outcome_owner_drain, on_outcome, candidate_observation_seconds,
     deadline_observation_seconds, lock_timeout_ms, statement_timeout_ms,
+    purge_lock_timeout_ms, purge_statement_timeout_ms, purge_scan_bound,
+    purge_max_per_cycle,
     signer_inputs, scheduler_inputs, outbox_inputs, finalization_inputs,
 ):
-    """Bind every landed DB port to one runtime Engine and matching probe target."""
-    from sqlalchemy.engine import Engine
+    """Bind Manager/readiness ports plus retention purge's separate identity."""
+    from sqlalchemy.engine import Engine, make_url
     from sqlalchemy.orm import sessionmaker
     from gpu_marketplace.manager.signer_http import SignerProofHttpTransport
+    from gpu_marketplace.repositories.job_purge import PostgresJobPurge
 
-    if not isinstance(runtime_engine, Engine) or not isinstance(probe_engine, Engine):
-        raise TypeError("runtime and readiness require PostgreSQL engines")
+    if not all(isinstance(engine, Engine) for engine in (runtime_engine, probe_engine, purge_engine)):
+        raise TypeError("Manager, readiness, and purge require PostgreSQL engines")
     if runtime_engine.dialect.name != 'postgresql' or probe_engine.url != runtime_engine.url:
         raise ValueError("runtime and readiness must use the same database URL")
+    manager_url = make_url(runtime_engine.url)
+    purge_url = make_url(purge_engine.url)
+    if (
+        purge_engine is runtime_engine
+        or purge_engine is probe_engine
+        or purge_url.drivername != manager_url.drivername
+        or purge_url.username != 'gpm_purge_app'
+        or not purge_url.password
+        or purge_url.query != manager_url.query
+        or purge_url.username == manager_url.username
+        or (purge_url.host, purge_url.port, purge_url.database)
+        != (manager_url.host, manager_url.port, manager_url.database)
+    ):
+        raise ValueError("retention purge requires a separate gpm_purge_app engine for the same database")
+    if type(purge_scan_bound) is not int or purge_scan_bound < 1:
+        raise ValueError('purge_scan_bound must be explicitly positive')
+    if type(purge_max_per_cycle) is not int or not 1 <= purge_max_per_cycle <= purge_scan_bound:
+        raise ValueError('purge_max_per_cycle must be explicitly positive and no greater than the scan bound')
     signer = dict(signer_inputs)
     scheduler = dict(scheduler_inputs)
     outbox = dict(outbox_inputs)
     finalization = dict(finalization_inputs)
-    from sqlalchemy.engine import make_url
     config = outbox.get('config')
     if type(config) is not ManagerPhase2Config or make_url(config.database_url.get_secret_value()) != runtime_engine.url:
         raise ValueError('Manager config and runtime must use the same database URL')
@@ -2119,6 +2210,7 @@ def build_engine_bound_manager(
         base_url=outbox['base_url'], config=outbox['config']
     )
     sessions = sessionmaker(bind=runtime_engine)
+    purge_sessions = sessionmaker(bind=purge_engine)
     unit = PostgresUnitOfWork(
         sessions, identity=MANAGER_IDENTITY, lock_timeout_ms=lock_timeout_ms,
         statement_timeout_ms=statement_timeout_ms,
@@ -2126,11 +2218,24 @@ def build_engine_bound_manager(
     signer.update(sessions=sessions, lock_timeout_ms=lock_timeout_ms, statement_timeout_ms=statement_timeout_ms)
     finalization.update(sessions=sessions, lock_timeout_ms=lock_timeout_ms, statement_timeout_ms=statement_timeout_ms)
     scheduler['unit_of_work'] = unit
+    scheduler['job_purge_owner_inputs'] = {
+        'manager_unit_of_work': unit,
+        'purge_provider': PostgresJobPurge(
+            purge_sessions,
+            lock_timeout_ms=purge_lock_timeout_ms,
+            statement_timeout_ms=purge_statement_timeout_ms,
+        ),
+        'max_scan': purge_scan_bound,
+        'max_per_cycle': purge_max_per_cycle,
+    }
     outbox['unit_of_work'] = unit
-    return build_production_manager(
+    result = build_production_manager(
         admission=admission, probe_engine=probe_engine, migration_script=migration_script,
         probe_budgets=probe_budgets, outcome_owner_drain=outcome_owner_drain,
         on_outcome=on_outcome, candidate_observation_seconds=candidate_observation_seconds,
         deadline_observation_seconds=deadline_observation_seconds, signer_inputs=signer,
         scheduler_inputs=scheduler, outbox_inputs=outbox, finalization_inputs=finalization,
     )
+    if isinstance(result, AdmissionManagerComposition):
+        result.purge_engine = purge_engine
+    return result

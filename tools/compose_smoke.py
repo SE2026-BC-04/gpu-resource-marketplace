@@ -18,6 +18,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import psycopg
+from psycopg import sql
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,6 +114,7 @@ def verify_standalone_manager(used_ports: set[int]) -> None:
     owner_password = secrets.token_hex(24)
     api_password = secrets.token_hex(24)
     manager_password = secrets.token_hex(24)
+    purge_password = secrets.token_hex(32)
     database_url = (
         f"postgresql+psycopg://gpu_marketplace:{owner_password}@postgres:5432/{database_name}"
     )
@@ -131,6 +133,9 @@ def verify_standalone_manager(used_ports: set[int]) -> None:
             ),
             "GPU_MARKETPLACE_MANAGER_DATABASE_URL": (
                 f"postgresql+psycopg://gpm_manager_app:{manager_password}@postgres:5432/{database_name}"
+            ),
+            "GPU_MARKETPLACE_PURGE_DATABASE_URL": (
+                f"postgresql+psycopg://gpm_purge_app:{purge_password}@postgres:5432/{database_name}"
             ),
             "GPU_MARKETPLACE_JWT_SECRET": secrets.token_hex(32),
             "GPU_MARKETPLACE_LISTING_CURSOR_SECRET": secrets.token_hex(32),
@@ -182,6 +187,7 @@ def verify_standalone_manager(used_ports: set[int]) -> None:
                 process_env={**manager_process_env, "GPU_MARKETPLACE_DATABASE_URL": database_url}),
             "standalone disposable schema migrations",
         )
+        provision_disposable_purge_login(manager_values, manager_port, purge_password)
         require_compose_success(
             compose(
                 manager_env,
@@ -302,6 +308,45 @@ def make_smoke_env_file(values: dict[str, str | int]) -> Path:
     ) as env_file:
         env_file.write(source)
         return Path(env_file.name)
+
+
+def provision_disposable_purge_login(values: Mapping[str, str], port: int, password: str) -> None:
+    """Create only the reserved purge login in this disposable migrated database."""
+    try:
+        with psycopg.connect(
+            host="127.0.0.1",
+            port=port,
+            dbname=values["POSTGRES_DB"],
+            user=values["POSTGRES_USER"],
+            password=values["POSTGRES_PASSWORD"],
+            connect_timeout=5,
+        ) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    sql.SQL(
+                        "CREATE ROLE {} WITH LOGIN INHERIT PASSWORD {} "
+                        "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+                    ).format(sql.Identifier("gpm_purge_app"), sql.Literal(password))
+                )
+                cursor.execute(
+                    sql.SQL("GRANT {} TO {}").format(
+                        sql.Identifier("gpm_purge_rw"), sql.Identifier("gpm_purge_app")
+                    )
+                )
+        with psycopg.connect(
+            host="127.0.0.1",
+            port=port,
+            dbname=values["POSTGRES_DB"],
+            user="gpm_purge_app",
+            password=password,
+            connect_timeout=5,
+        ) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT current_user, session_user")
+                if cursor.fetchone() != ("gpm_purge_app", "gpm_purge_app"):
+                    raise RuntimeError("disposable purge login identity mismatch")
+    except Exception as exc:
+        raise RuntimeError(f"Could not provision disposable purge login ({type(exc).__name__})") from None
 
 
 def read_env_values(env_file: Path) -> dict[str, str]:
@@ -634,12 +679,16 @@ def main() -> int:
         owner_password = secrets.token_hex(24)
         api_password = secrets.token_hex(24)
         manager_password = secrets.token_hex(24)
+        purge_password = secrets.token_hex(32)
         owner_database_url = (
             f"postgresql+psycopg://gpu_marketplace:{owner_password}@postgres:5432/{database_name}"
         )
         api_database_url = f"postgresql+psycopg://gpm_api_app:{api_password}@postgres:5432/{database_name}"
         manager_database_url = (
             f"postgresql+psycopg://gpm_manager_app:{manager_password}@postgres:5432/{database_name}"
+        )
+        purge_database_url = (
+            f"postgresql+psycopg://gpm_purge_app:{purge_password}@postgres:5432/{database_name}"
         )
         runtime_api_url = f"http://127.0.0.1:{ports['API_HOST_PORT']}"
         smoke_env = make_smoke_env_file(
@@ -650,6 +699,7 @@ def main() -> int:
                 "POSTGRES_PASSWORD": owner_password,
                 "GPU_MARKETPLACE_API_DATABASE_URL": api_database_url,
                 "GPU_MARKETPLACE_MANAGER_DATABASE_URL": manager_database_url,
+                "GPU_MARKETPLACE_PURGE_DATABASE_URL": purge_database_url,
                 "GPU_MARKETPLACE_JWT_SECRET": secrets.token_hex(32),
                 "GPU_MARKETPLACE_LISTING_CURSOR_SECRET": secrets.token_hex(32),
                 "GPU_MARKETPLACE_JOBS_CURSOR_SECRET": secrets.token_hex(32),
@@ -804,6 +854,7 @@ def main() -> int:
             ),
             "disposable schema migrations",
         )
+        provision_disposable_purge_login(smoke_values, ports["POSTGRES_HOST_PORT"], purge_password)
 
         require_compose_success(
             compose(

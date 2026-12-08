@@ -7,6 +7,7 @@ services:
       GPU_MARKETPLACE_MANAGER_RUNTIME_PROFILE: /run/manager/test-profile.json
       GPU_MARKETPLACE_MANAGER_DISPOSABLE_TEST_PROFILE: "1"
       GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN: ${GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN:?Set an ephemeral Manager dispatch token for disposable verification}
+      GPU_MARKETPLACE_PURGE_DATABASE_URL: ${GPU_MARKETPLACE_PURGE_DATABASE_URL:?Set an ephemeral dedicated purge login for disposable verification}
     volumes:
       - type: bind
         source: ./docs/development/handoffs/phase2/manifests/manager.test-profile.json

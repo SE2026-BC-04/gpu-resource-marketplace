@@ -52,6 +52,18 @@
     "lock_timeout_ms": 1000,
     "statement_timeout_ms": 5000
   },
+  "purge_database": {
+    "pool_size": 1,
+    "max_overflow": 0,
+    "pool_timeout_seconds": 2,
+    "connect_timeout_seconds": 2,
+    "lock_timeout_ms": 1000,
+    "statement_timeout_ms": 5000
+  },
+  "retention_purge": {
+    "scan_bound": 2,
+    "max_per_cycle": 1
+  },
   "readiness": {
     "connect_timeout_seconds": 2,
     "pool_timeout_seconds": 2,

@@ -13,6 +13,7 @@ from gpu_marketplace.manager.bounded_executor import BoundedExecutor
 from gpu_marketplace.manager.supervisor import ManagerGroup
 from test_manager_resource_admission import _admission, _budget
 from test_outbox_delivery_postgres import native, owner_engine, sessions  # noqa: F401
+from test_job_purge_postgres import purge_engine, seeded as seed_purge_job, job_exists  # noqa: F401
 import test_outbox_repair_postgres as repair
 from test_outbox_repair_postgres import _database_aligned_fixed_clock  # noqa: F401
 
@@ -89,12 +90,13 @@ def test_native_d19_manager_reconciles_without_resend_or_false_cleanup_release(o
     asyncio.run(scenario())
 
 
-def test_native_explicit_profile_runs_all_real_manager_groups(sessions):
+def test_native_explicit_profile_runs_all_real_manager_groups(sessions, purge_engine, owner_engine):
     from gpu_marketplace.manager.runtime_profile import validate_runtime_profile, build_runtime_resources
     from gpu_marketplace.manager.__main__ import assemble_runtime_composition
     from gpu_marketplace.manager.service import run_manager
     from gpu_marketplace.common.config import Settings
     from test_manager_runtime_profile import runtime_profile_values
+    purge_job_id = seed_purge_job(owner_engine)
     async def scenario():
         values = runtime_profile_values()
         values['database']['lock_timeout_ms'] = 1000
@@ -103,17 +105,25 @@ def test_native_explicit_profile_runs_all_real_manager_groups(sessions):
         values['readiness']['statement_timeout_ms'] = 5000
         values['observation'] = {'candidate_seconds': 5, 'deadline_seconds': 5}
         url = sessions.kw['bind'].url.render_as_string(hide_password=False)
-        resources = await build_runtime_resources(validate_runtime_profile(values), database_url=url, dispatch_token='A'*43)
+        purge_url = purge_engine.url.render_as_string(hide_password=False)
+        resources = await build_runtime_resources(
+            validate_runtime_profile(values), database_url=url,
+            purge_database_url=purge_url, dispatch_token='A'*43,
+        )
         built = assemble_runtime_composition(resources)
         stop = asyncio.Event()
         task = asyncio.create_task(run_manager(settings=Settings(_env_file=None), stop_event=stop, composition=built))
         try:
             async with asyncio.timeout(15):
-                while resources.admission.snapshot().accepted_operations < 6:
+                while (
+                    job_exists(owner_engine, str(purge_job_id))
+                    or resources.admission.snapshot().accepted_operations < 6
+                ):
                     if task.done():
                         await task
-                        pytest.fail('Manager stopped before real group operations')
+                        pytest.fail('Manager stopped before real groups and retention purge completed')
                     await asyncio.sleep(.01)
+            assert not job_exists(owner_engine, str(purge_job_id))
             stop.set()
             await task
             assert built.resource_lifecycle.engine_disposal_is_safe()
@@ -122,12 +132,14 @@ def test_native_explicit_profile_runs_all_real_manager_groups(sessions):
             assert built.resources.outbox_repair_owner is not None
             assert resources.runtime_engine.pool.checkedout() == 0
             assert resources.probe_engine.pool.checkedout() == 0
+            assert resources.purge_engine.pool.checkedout() == 0
         finally:
             stop.set()
             await task
             if built.resource_lifecycle.engine_disposal_is_safe():
                 resources.runtime_engine.dispose()
                 resources.probe_engine.dispose()
+                resources.purge_engine.dispose()
     asyncio.run(scenario())
 
 

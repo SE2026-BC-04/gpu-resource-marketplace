@@ -148,6 +148,9 @@ def test_real_runner_factory_map_uses_one_resource_owner():
         def create_postgres_scheduler_runner(self, **kwargs):
             calls.append(('scheduler', self, kwargs))
             return 'scheduler-runner'
+        def create_postgres_job_purge_owner(self, **kwargs):
+            calls.append(('purge-owner', self, kwargs))
+            return 'purge-owner'
         def create_simulator_outbox_runner(self, **kwargs):
             calls.append(('outbox', self, kwargs))
             return 'outbox-runner'
@@ -156,14 +159,18 @@ def test_real_runner_factory_map_uses_one_resource_owner():
             return 'finalization-runner'
     resources = Resources()
     factories = composition.postgres_runner_factories(
-        signer_inputs={'sessions': 'sessions'}, scheduler_inputs={'max_listings': 2},
+        signer_inputs={'sessions': 'sessions'}, scheduler_inputs={
+            'max_listings': 2, 'job_purge_owner_inputs': {'max_scan': 4},
+        },
         outbox_inputs={'owner': 'test'}, finalization_inputs={'max_bytes': 8},
     )
     assert factories[ManagerGroup.SCHEDULING_ALLOCATION](resources) == 'scheduler-runner'
     assert factories[ManagerGroup.OUTBOX_DISPATCH_RETRY](resources) == 'outbox-runner'
     assert factories[ManagerGroup.INBOX_VERIFICATION_FINALIZATION_DEADLINE](resources) == 'finalization-runner'
     assert all(call[1] is resources for call in calls)
-    assert calls[1][2]['signer_readiness'] == 'signer-port'
+    scheduler_call = next(call for call in calls if call[0] == 'scheduler')
+    assert scheduler_call[2]['signer_readiness'] == 'signer-port'
+    assert scheduler_call[2]['job_purge_owner'] == 'purge-owner'
 
 
 def test_production_builder_can_assemble_landed_runner_map():
@@ -291,20 +298,24 @@ def test_partial_factory_failure_closes_canonical_owner(monkeypatch):
 
 def test_runtime_assembly_rejects_mismatched_readiness_database():
     from sqlalchemy import create_engine
-    runtime = create_engine('postgresql+psycopg://localhost/runtime')
-    probe = create_engine('postgresql+psycopg://localhost/other')
+    runtime = create_engine('postgresql+psycopg://gpm_manager_app:p@localhost/runtime')
+    probe = create_engine('postgresql+psycopg://gpm_manager_app:p@localhost/other')
+    purge = create_engine('postgresql+psycopg://gpm_purge_app:q@localhost/runtime')
     try:
         with pytest.raises(ValueError, match='database'):
             composition.build_engine_bound_manager(
-                runtime_engine=runtime, probe_engine=probe, admission=None,
+                runtime_engine=runtime, probe_engine=probe, purge_engine=purge, admission=None,
                 migration_script=None, probe_budgets=None, outcome_owner_drain=None,
                 on_outcome=None, candidate_observation_seconds=1, deadline_observation_seconds=1,
-                lock_timeout_ms=1, statement_timeout_ms=1, signer_inputs={},
+                lock_timeout_ms=1, statement_timeout_ms=1,
+                purge_lock_timeout_ms=1, purge_statement_timeout_ms=2,
+                purge_scan_bound=2, purge_max_per_cycle=1, signer_inputs={},
                 scheduler_inputs={}, outbox_inputs={}, finalization_inputs={},
             )
     finally:
         runtime.dispose()
         probe.dispose()
+        purge.dispose()
 
 
 def test_runtime_assembly_binds_all_database_ports_to_one_engine(monkeypatch):
@@ -315,12 +326,15 @@ def test_runtime_assembly_binds_all_database_ports_to_one_engine(monkeypatch):
     monkeypatch.setattr(composition, 'build_production_manager', lambda **kw: captured.update(kw) or captured)
     engine = create_engine('postgresql+psycopg://gpm_manager_app:password@localhost/test')
     probe = create_engine('postgresql+psycopg://gpm_manager_app:password@localhost/test')
+    purge = create_engine('postgresql+psycopg://gpm_purge_app:purge@localhost/test')
     try:
         composition.build_engine_bound_manager(
-            runtime_engine=engine, probe_engine=probe, admission=None,
+            runtime_engine=engine, probe_engine=probe, purge_engine=purge, admission=None,
             migration_script=None, probe_budgets=None, outcome_owner_drain=None,
             on_outcome=None, candidate_observation_seconds=1, deadline_observation_seconds=1,
-            lock_timeout_ms=1, statement_timeout_ms=1, signer_inputs={},
+            lock_timeout_ms=1, statement_timeout_ms=1,
+            purge_lock_timeout_ms=1, purge_statement_timeout_ms=2,
+            purge_scan_bound=2, purge_max_per_cycle=1, signer_inputs={},
             scheduler_inputs={}, outbox_inputs={'base_url': 'http://simulator:8080', 'config': ManagerPhase2Config(dispatch_token='A' * 43, database_url='postgresql+psycopg://gpm_manager_app:password@localhost/test')}, finalization_inputs={},
         )
         assert type(captured['signer_inputs']['transport']) is SignerProofHttpTransport
@@ -329,9 +343,13 @@ def test_runtime_assembly_binds_all_database_ports_to_one_engine(monkeypatch):
         assert sessions.kw['bind'] is engine
         assert captured['scheduler_inputs']['unit_of_work'] is captured['outbox_inputs']['unit_of_work']
         assert captured['scheduler_inputs']['unit_of_work']._sessions is sessions
+        purge_inputs = captured['scheduler_inputs']['job_purge_owner_inputs']
+        assert purge_inputs['manager_unit_of_work'] is captured['scheduler_inputs']['unit_of_work']
+        assert purge_inputs['purge_provider']._uow._sessions.kw['bind'] is purge
     finally:
         engine.dispose()
         probe.dispose()
+        purge.dispose()
 
 
 def test_engine_bound_entrypoint_passes_real_assembly_to_run(monkeypatch):
@@ -431,15 +449,18 @@ def test_engine_bound_assembly_constructs_all_landed_runners():
         owner = _admission(_budget(), BoundedExecutor(max_workers=2, max_pending=1), BoundedExecutor(max_workers=1, max_pending=0))
         url = 'postgresql+psycopg://gpm_manager_app:password@localhost/test'
         runtime, probe = create_engine(url), create_engine(url)
+        purge = create_engine('postgresql+psycopg://gpm_purge_app:purge@localhost/test')
         async def drain(): pass
         config = ManagerPhase2Config(dispatch_token='A' * 43, database_url=url)
         built = composition.build_engine_bound_manager(
-            runtime_engine=runtime, probe_engine=probe, admission=owner,
+            runtime_engine=runtime, probe_engine=probe, purge_engine=purge, admission=owner,
             migration_script=ScriptDirectory.from_config(Config(str(Path(__file__).resolve().parents[1] / 'alembic.ini'))),
             probe_budgets=ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=1, lock_timeout_ms=1),
             outcome_owner_drain=drain, on_outcome=lambda _: None,
             candidate_observation_seconds=1, deadline_observation_seconds=1,
             lock_timeout_ms=1, statement_timeout_ms=1,
+            purge_lock_timeout_ms=1, purge_statement_timeout_ms=2,
+            purge_scan_bound=2, purge_max_per_cycle=1,
             signer_inputs={'proof_ttl_seconds': 1, 'nonce_lifetime_seconds': 1, 'http_timeout_seconds': 1, 'max_response_bytes': 1024, 'retry_spacing_seconds': 1},
             scheduler_inputs={'max_listings': 1, 'initial_scan_immediately': True, 'scan_interval_seconds': 2, 'is_transient_failure': lambda _: False},
             outbox_inputs={'owner': 'disposable-test', 'lease': timedelta(seconds=30), 'scan_limit': 1, 'base_url': 'http://simulator:8080', 'config': config, 'max_request_bytes': 4096, 'max_response_bytes': 4096, 'consume': lambda _: None},
@@ -448,10 +469,14 @@ def test_engine_bound_assembly_constructs_all_landed_runners():
         supervisor = built.build_supervisor(stop_event=asyncio.Event())
         assert set(supervisor._runners) == set(ManagerGroup)
         assert built.resource_lifecycle.admission is owner
+        assert built.resources.job_purge_owner is not None
+        assert built.resources.job_purge_owner.admission is owner
+        assert built.purge_engine is purge
         await built.resource_lifecycle.cleanup_before_start()
         assert built.resource_lifecycle.engine_disposal_is_safe()
         runtime.dispose()
         probe.dispose()
+        purge.dispose()
     asyncio.run(scenario())
 
 
@@ -460,17 +485,57 @@ def test_engine_bound_assembly_rejects_manager_config_for_another_database():
     from gpu_marketplace.manager.config import ManagerPhase2Config
     url = 'postgresql+psycopg://gpm_manager_app:password@localhost/test'
     runtime, probe = create_engine(url), create_engine(url)
+    purge = create_engine('postgresql+psycopg://gpm_purge_app:purge@localhost/test')
     config = ManagerPhase2Config(dispatch_token='A' * 43, database_url='postgresql+psycopg://gpm_manager_app:password@localhost/other')
     try:
         with pytest.raises(ValueError, match='database'):
-            composition.build_engine_bound_manager(runtime_engine=runtime, probe_engine=probe,
+            composition.build_engine_bound_manager(runtime_engine=runtime, probe_engine=probe, purge_engine=purge,
                 admission=None, migration_script=None, probe_budgets=None, outcome_owner_drain=None,
                 on_outcome=None, candidate_observation_seconds=1, deadline_observation_seconds=1,
-                lock_timeout_ms=1, statement_timeout_ms=1, signer_inputs={}, scheduler_inputs={},
+                lock_timeout_ms=1, statement_timeout_ms=1,
+                purge_lock_timeout_ms=1, purge_statement_timeout_ms=2,
+                purge_scan_bound=2, purge_max_per_cycle=1, signer_inputs={}, scheduler_inputs={},
                 outbox_inputs={'base_url': 'http://simulator:8080', 'config': config}, finalization_inputs={})
     finally:
         runtime.dispose()
         probe.dispose()
+        purge.dispose()
+
+
+@pytest.mark.parametrize('purge_url', [
+    'postgresql+psycopg://gpm_purge_app@localhost/test',
+    'postgresql+psycopg://gpm_purge_app:purge@localhost/test?sslmode=verify-full',
+])
+def test_engine_bound_assembly_rejects_uncredentialed_or_mismatched_purge_connection(purge_url, monkeypatch):
+    from sqlalchemy import create_engine
+    from gpu_marketplace.manager import composition
+    from gpu_marketplace.manager.config import ManagerPhase2Config
+
+    manager_url = 'postgresql+psycopg://gpm_manager_app:manager@localhost/test'
+    runtime, probe, purge = (create_engine(url) for url in (manager_url, manager_url, purge_url))
+    monkeypatch.setattr(
+        composition, 'build_production_manager',
+        lambda **_: pytest.fail('invalid purge identity reached production composition'),
+    )
+    config = ManagerPhase2Config(dispatch_token='A' * 43, database_url=manager_url)
+    try:
+        with pytest.raises(ValueError, match='separate gpm_purge_app engine'):
+            composition.build_engine_bound_manager(
+                runtime_engine=runtime, probe_engine=probe, purge_engine=purge,
+                admission=object(), migration_script=object(), probe_budgets=object(),
+                outcome_owner_drain=lambda: None, on_outcome=lambda _: None,
+                candidate_observation_seconds=1, deadline_observation_seconds=1,
+                lock_timeout_ms=1, statement_timeout_ms=2,
+                purge_lock_timeout_ms=1, purge_statement_timeout_ms=2,
+                purge_scan_bound=2, purge_max_per_cycle=1,
+                signer_inputs={}, scheduler_inputs={},
+                outbox_inputs={'config': config, 'base_url': 'http://simulator:8080'},
+                finalization_inputs={},
+            )
+    finally:
+        runtime.dispose()
+        probe.dispose()
+        purge.dispose()
 
 
 def test_signer_http_does_not_use_ambient_proxy_settings(monkeypatch):

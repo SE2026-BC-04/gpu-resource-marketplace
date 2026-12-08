@@ -28,6 +28,7 @@ from compose_smoke import (
     http_response,
     make_smoke_env_file,
     parse_compose_ps_json_lines,
+    provision_disposable_purge_login,
     read_env_values,
     require_compose_success,
     sanitize_diagnostics,
@@ -330,11 +331,13 @@ def run() -> int:
         api_port, postgres_port = available_port(used_ports), available_port(used_ports)
         owner_password = secrets.token_hex(32)
         api_password, manager_password = secrets.token_hex(32), secrets.token_hex(32)
+        purge_password = secrets.token_hex(32)
         manager_token, callback_token = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         database = "gpu_marketplace_e2e"
         owner_url = f"postgresql+psycopg://gpu_marketplace:{owner_password}@postgres:5432/{database}"
         api_url = f"postgresql+psycopg://gpm_api_app:{api_password}@postgres:5432/{database}"
         manager_url = f"postgresql+psycopg://gpm_manager_app:{manager_password}@postgres:5432/{database}"
+        purge_url = f"postgresql+psycopg://gpm_purge_app:{purge_password}@postgres:5432/{database}"
         env_file = make_smoke_env_file(
             {
                 "API_HOST_PORT": api_port,
@@ -344,6 +347,7 @@ def run() -> int:
                 "POSTGRES_PASSWORD": owner_password,
                 "GPU_MARKETPLACE_API_DATABASE_URL": api_url,
                 "GPU_MARKETPLACE_MANAGER_DATABASE_URL": manager_url,
+                "GPU_MARKETPLACE_PURGE_DATABASE_URL": purge_url,
                 "GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN": manager_token,
                 "SIMULATOR_CALLBACK_TOKEN": callback_token,
                 "SIMULATOR_SIGNER_BUNDLE_HOST_PATH": str(bundle_path.resolve()),
@@ -431,6 +435,7 @@ def run() -> int:
                 ),
                 "native Phase 2 migrations",
             )
+            provision_disposable_purge_login(env_values, postgres_port, purge_password)
             require_compose_success(
                 compose(
                     env_file,

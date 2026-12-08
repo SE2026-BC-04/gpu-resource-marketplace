@@ -68,6 +68,11 @@ def test_standalone_provisions_real_schema_before_manager_and_uses_restricted_lo
     monkeypatch.setattr(smoke, 'docker_resource_ids', lambda _: ((), (), ()))
     calls = []
     runtime_values = {}
+    def provision_purge(values, port, password):
+        assert values['POSTGRES_DB'] == 'gpu_marketplace_manager_smoke'
+        assert port == int(values['POSTGRES_HOST_PORT'])
+        assert len(password) == 64
+        calls.append(('provision-purge-login',))
     def compose(env_file, project, *args, process_env=None):
         calls.append(args)
         runtime_values.update(smoke.read_env_values(env_file))
@@ -78,11 +83,13 @@ def test_standalone_provisions_real_schema_before_manager_and_uses_restricted_lo
             output = 'runtime_role_ok\n'
         return subprocess.CompletedProcess(args, 0, output, '')
     monkeypatch.setattr(smoke, 'compose', compose)
+    monkeypatch.setattr(smoke, 'provision_disposable_purge_login', provision_purge)
     smoke.verify_standalone_manager(set())
     bootstrap = next(index for index, args in enumerate(calls) if 'gpu_marketplace.common.db_roles' in args)
     migration = next(index for index, args in enumerate(calls) if 'alembic' in args)
+    purge_login = calls.index(('provision-purge-login',))
     startup = next(index for index, args in enumerate(calls) if args[0] == 'up' and args[-1] == 'manager')
-    assert bootstrap < migration < startup
+    assert bootstrap < migration < purge_login < startup
     assert 'gpm_manager_app:' in runtime_values['GPU_MARKETPLACE_MANAGER_DATABASE_URL']
     assert 'gpm_api_app:' in runtime_values['GPU_MARKETPLACE_API_DATABASE_URL']
     from gpu_marketplace.common.config import Settings

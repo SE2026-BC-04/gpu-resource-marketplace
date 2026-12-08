@@ -75,8 +75,14 @@ async def run(
             # attest DB ownership resolution by returning a truthy value.
             safe_to_dispose = False
         if safe_to_dispose:
-            probe_engine = getattr(composition, "probe_engine", None)
-            engines = (engine,) if probe_engine is None or probe_engine is engine else (engine, probe_engine)
+            engines = []
+            for owned_engine in (
+                engine,
+                getattr(composition, "probe_engine", None),
+                getattr(composition, "purge_engine", None),
+            ):
+                if owned_engine is not None and all(owned_engine is not item for item in engines):
+                    engines.append(owned_engine)
             disposal_failure = None
             for owned_engine in engines:
                 try:
@@ -188,6 +194,11 @@ def assemble_runtime_composition(resources):
         deadline_observation_seconds=profile.observation['deadline_seconds'],
         lock_timeout_ms=profile.database['lock_timeout_ms'],
         statement_timeout_ms=profile.database['statement_timeout_ms'],
+        purge_engine=resources.purge_engine,
+        purge_lock_timeout_ms=profile.purge_database['lock_timeout_ms'],
+        purge_statement_timeout_ms=profile.purge_database['statement_timeout_ms'],
+        purge_scan_bound=profile.retention_purge['scan_bound'],
+        purge_max_per_cycle=profile.retention_purge['max_per_cycle'],
         signer_inputs=profile.signer, scheduler_inputs=scheduler,
         outbox_inputs=outbox, finalization_inputs=profile.finalization,
     )
@@ -212,7 +223,10 @@ async def main():
     settings = Settings()
     token = os.environ.get('GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN')
     resources = await build_runtime_resources(
-        profile, database_url=settings.database_url, dispatch_token=token,
+        profile,
+        database_url=settings.database_url,
+        purge_database_url=os.environ.get('GPU_MARKETPLACE_PURGE_DATABASE_URL'),
+        dispatch_token=token,
     )
     try:
         composition = assemble_runtime_composition(resources)

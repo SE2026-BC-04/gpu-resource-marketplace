@@ -29,6 +29,9 @@ def runtime_profile_values():
             'deadline': {'max_workers': 1, 'max_pending': 0}},
         'database': {'pool_size': 4, 'max_overflow': 0, 'pool_timeout_seconds': 1,
             'connect_timeout_seconds': 1, 'lock_timeout_ms': 50, 'statement_timeout_ms': 500},
+        'purge_database': {'pool_size': 1, 'max_overflow': 0, 'pool_timeout_seconds': 1,
+            'connect_timeout_seconds': 1, 'lock_timeout_ms': 50, 'statement_timeout_ms': 500},
+        'retention_purge': {'scan_bound': 2, 'max_per_cycle': 1},
         'readiness': {'connect_timeout_seconds': 1, 'pool_timeout_seconds': 1,
             'lock_timeout_ms': 50, 'statement_timeout_ms': 500},
         'observation': {'candidate_seconds': 1, 'deadline_seconds': 1},
@@ -51,7 +54,7 @@ def test_profile_requires_every_explicit_section_and_field():
         del missing[section]
         with pytest.raises(ManagerRuntimeProfileError):
             validate_runtime_profile(missing)
-    for section in ('database', 'readiness', 'observation', 'signer', 'scheduler', 'outbox', 'repair', 'finalization'):
+    for section in ('database', 'purge_database', 'retention_purge', 'readiness', 'observation', 'signer', 'scheduler', 'outbox', 'repair', 'finalization'):
         for field in values[section]:
             missing = copy.deepcopy(values)
             del missing[section][field]
@@ -124,10 +127,13 @@ def test_resources_share_one_owner_with_real_isolated_pools_and_no_db_connect(mo
         monkeypatch.setattr(Engine, 'connect', lambda _: pytest.fail('projection must not open DB'))
         resources = await build_runtime_resources(validate_runtime_profile(runtime_profile_values()),
             database_url='postgresql+psycopg://gpm_manager_app:test-only@localhost/disposable',
+            purge_database_url='postgresql+psycopg://gpm_purge_app:test-only@localhost/disposable',
             dispatch_token='A' * 43)
         try:
             assert len(resources.admission.executors) == 3
             assert resources.runtime_engine.url == resources.probe_engine.url
+            assert resources.purge_engine.url.username == 'gpm_purge_app'
+            assert resources.purge_engine is not resources.runtime_engine
             assert resources.admission.snapshot().accepted_operations == 0
             for executor in resources.admission.executors:
                 with pytest.raises(ExecutorAdmissionOwnedError):
@@ -144,7 +150,33 @@ def test_invalid_credentials_do_not_construct_any_engine(monkeypatch):
     async def scenario():
         with pytest.raises(ManagerRuntimeProfileError):
             await build_runtime_resources(validate_runtime_profile(runtime_profile_values()),
-                database_url='postgresql+psycopg://owner:secret@localhost/db', dispatch_token='secret')
+                database_url='postgresql+psycopg://owner:secret@localhost/db',
+                purge_database_url='postgresql+psycopg://gpm_purge_app:purge@localhost/db',
+                dispatch_token='secret')
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('purge_url', [
+    'postgresql+psycopg://gpm_manager_app:secret@localhost/db',
+    'postgresql+psycopg://gpm_purge_app@localhost/db',
+    'postgresql+psycopg://gpm_purge_app:secret@localhost/other',
+])
+def test_purge_runtime_url_requires_distinct_native_login_on_same_database(monkeypatch, purge_url):
+    import gpu_marketplace.manager.runtime_profile as module
+    monkeypatch.setattr(module, 'create_engine', lambda *a, **k: pytest.fail('must validate both identities before pool construction'))
+
+    async def scenario():
+        with pytest.raises(ManagerRuntimeProfileError) as raised:
+            await build_runtime_resources(
+                validate_runtime_profile(runtime_profile_values()),
+                database_url='postgresql+psycopg://gpm_manager_app:manager@localhost/db',
+                purge_database_url=purge_url,
+                dispatch_token='A' * 43,
+            )
+        assert raised.value.path == 'assembly_inputs'
+        assert 'secret' not in str(raised.value)
+        assert raised.value.__context__ is None
+
     asyncio.run(scenario())
 
 def test_bad_migration_path_is_redacted_before_engine_creation(monkeypatch):
@@ -156,6 +188,7 @@ def test_bad_migration_path_is_redacted_before_engine_creation(monkeypatch):
         with pytest.raises(ManagerRuntimeProfileError) as raised:
             await build_runtime_resources(validate_runtime_profile(values),
                 database_url='postgresql+psycopg://gpm_manager_app:test-only@localhost/disposable',
+                purge_database_url='postgresql+psycopg://gpm_purge_app:test-only@localhost/disposable',
                 dispatch_token='A' * 43)
         assert 'never-render' not in str(raised.value)
         assert raised.value.__context__ is None
@@ -188,10 +221,11 @@ def test_partial_executor_initialization_closes_all_empty_resources(monkeypatch)
         with pytest.raises(ManagerRuntimeProfileError) as raised:
             await build_runtime_resources(validate_runtime_profile(runtime_profile_values()),
                 database_url='postgresql+psycopg://gpm_manager_app:test-only@localhost/disposable',
+                purge_database_url='postgresql+psycopg://gpm_purge_app:test-only@localhost/disposable',
                 dispatch_token='A' * 43)
         assert 'do-not-render' not in str(raised.value)
         assert raised.value.__context__ is None
-        assert len(engines) == 2 and all(value.disposed for value in engines)
+        assert len(engines) == 3 and all(value.disposed for value in engines)
         assert len(pools) == 1 and pools[0].snapshot().lifecycle is ExecutorLifecycle.CLOSED
     asyncio.run(scenario())
 
@@ -200,7 +234,7 @@ def test_runtime_entrypoint_assembles_real_factories_and_canonical_owner():
     from gpu_marketplace.manager.__main__ import assemble_runtime_composition
     from gpu_marketplace.manager.supervisor import ManagerGroup
     async def scenario():
-        resources = await build_runtime_resources(validate_runtime_profile(runtime_profile_values()), database_url='postgresql+psycopg://gpm_manager_app:p@localhost/test', dispatch_token='A'*43)
+        resources = await build_runtime_resources(validate_runtime_profile(runtime_profile_values()), database_url='postgresql+psycopg://gpm_manager_app:p@localhost/test', purge_database_url='postgresql+psycopg://gpm_purge_app:q@localhost/test', dispatch_token='A'*43)
         try:
             built = assemble_runtime_composition(resources)
             supervisor = built.build_supervisor(stop_event=asyncio.Event())
@@ -208,6 +242,7 @@ def test_runtime_entrypoint_assembles_real_factories_and_canonical_owner():
             assert built.resource_lifecycle.admission is resources.admission
             assert built.resources.readiness_probe._admission is resources.admission
             assert built.resources.outbox_repair_owner is not None
+            assert built.resources.job_purge_owner is not None
             assert set(built._runner_factories) == set(ManagerGroup)
             assert resources.admission.snapshot().accepted_operations == 0
             await built.resource_lifecycle.cleanup_before_start()
@@ -215,6 +250,7 @@ def test_runtime_entrypoint_assembles_real_factories_and_canonical_owner():
         finally:
             resources.runtime_engine.dispose()
             resources.probe_engine.dispose()
+            resources.purge_engine.dispose()
     asyncio.run(scenario())
 
 

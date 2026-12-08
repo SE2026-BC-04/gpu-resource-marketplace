@@ -532,7 +532,7 @@ def test_postgres_scheduler_runner_uses_operation_bound_cleanup_and_reconciles_u
     class FakeTransaction:
         def execute(self, statement, _parameters=None):
             sql = str(statement)
-            if "FROM gpu_listings ORDER BY id ASC" in sql:
+            if "FROM gpu_listings AS listing" in sql and "ORDER BY id ASC" in sql:
                 return FakeResult(rows=[
                     SimpleNamespace(listing_id=listing_id, worker_id=worker_id)
                 ])
@@ -655,16 +655,16 @@ def test_scheduler_skips_unready_signers_and_advances_cursor_for_other_listings(
         def execute(self, statement, parameters=None):
             sql = str(statement)
             parameters = parameters or {}
-            if "WHERE id > :cursor" in sql:
+            if "AND id > :cursor" in sql:
                 query_cursors.append(parameters["cursor"])
                 return FakeResult()
-            if "WHERE id <= :cursor" in sql:
+            if "AND id <= :cursor" in sql:
                 query_cursors.append(parameters["cursor"])
                 return FakeResult(rows=[SimpleNamespace(
                     listing_id=unavailable.listing_id,
                     worker_id=unavailable.worker_id,
                 )])
-            if "FROM gpu_listings ORDER BY id ASC" in sql:
+            if "FROM gpu_listings AS listing" in sql and "ORDER BY id ASC" in sql:
                 query_cursors.append(None)
                 return FakeResult(rows=[
                     SimpleNamespace(listing_id=item.listing_id, worker_id=item.worker_id)

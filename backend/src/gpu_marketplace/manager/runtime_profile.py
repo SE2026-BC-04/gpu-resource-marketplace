@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 
 from gpu_marketplace.common.rollout_readiness import ProbeBudgets, create_probe_engine
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor
@@ -38,6 +38,10 @@ _SECTIONS = {
     'database': {'pool_size': 'positive_int', 'max_overflow': 'nonnegative_int',
         'pool_timeout_seconds': 'positive_number', 'connect_timeout_seconds': 'positive_int',
         'lock_timeout_ms': 'positive_int', 'statement_timeout_ms': 'positive_int'},
+    'purge_database': {'pool_size': 'positive_int', 'max_overflow': 'nonnegative_int',
+        'pool_timeout_seconds': 'positive_number', 'connect_timeout_seconds': 'positive_int',
+        'lock_timeout_ms': 'positive_int', 'statement_timeout_ms': 'positive_int'},
+    'retention_purge': {'scan_bound': 'positive_int', 'max_per_cycle': 'positive_int'},
     'readiness': {name: 'positive_int' for name in ('connect_timeout_seconds', 'pool_timeout_seconds',
         'lock_timeout_ms', 'statement_timeout_ms')},
     'observation': {'candidate_seconds': 'positive_number', 'deadline_seconds': 'positive_number'},
@@ -102,6 +106,8 @@ class ManagerRuntimeProfile:
     resource_budget: ManagerResourceBudget
     executors: Mapping
     database: Mapping
+    purge_database: Mapping
+    retention_purge: Mapping
     readiness: Mapping
     observation: Mapping
     signer: Mapping
@@ -138,8 +144,13 @@ def validate_runtime_profile(values: object) -> ManagerRuntimeProfile:
     physical = sum(pool['max_workers'] + pool['max_pending'] for pool in executors.values())
     if capacity.executor_slots > physical:
         raise ManagerRuntimeProfileError('resource_budget.capacity.executor_slots')
-    if capacity.database_connections > sections['database']['pool_size'] + sections['database']['max_overflow']:
+    if capacity.database_connections > (
+        sections['database']['pool_size'] + sections['database']['max_overflow']
+        + sections['purge_database']['pool_size'] + sections['purge_database']['max_overflow']
+    ):
         raise ManagerRuntimeProfileError('resource_budget.capacity.database_connections')
+    if sections['retention_purge']['max_per_cycle'] > sections['retention_purge']['scan_bound']:
+        raise ManagerRuntimeProfileError('retention_purge.max_per_cycle')
     for group, lanes in (
         ('general', (ManagerResourceLane.SCHEDULER, ManagerResourceLane.OUTBOX)),
         ('candidate', (ManagerResourceLane.FINALIZATION_CANDIDATE,)),
@@ -149,7 +160,7 @@ def validate_runtime_profile(values: object) -> ManagerRuntimeProfile:
         if (any(reservations[lane].executor_slots > pool['max_workers'] for lane in lanes)
             or sum(reservations[lane].executor_slots for lane in lanes) > pool['max_workers'] + pool['max_pending']):
             raise ManagerRuntimeProfileError(f'executors.{group}')
-    for section in ('database', 'readiness'):
+    for section in ('database', 'purge_database', 'readiness'):
         if sections[section]['lock_timeout_ms'] >= sections[section]['statement_timeout_ms']:
             raise ManagerRuntimeProfileError(f'{section}.lock_timeout_ms')
     return ManagerRuntimeProfile('TEST_PROFILE', migration_directory, budget, executors, **sections)
@@ -185,6 +196,7 @@ class ManagerRuntimeResources:
     profile: ManagerRuntimeProfile
     runtime_engine: Engine
     probe_engine: Engine
+    purge_engine: Engine
     admission: ManagerResourceAdmission
     migration_script: ScriptDirectory
     probe_budgets: ProbeBudgets
@@ -203,7 +215,7 @@ class ManagerRuntimeResources:
         for executor in self.admission.executors:
             await executor.shutdown()
         disposal_failed = False
-        for engine in (self.probe_engine, self.runtime_engine):
+        for engine in (self.purge_engine, self.probe_engine, self.runtime_engine):
             try:
                 engine.dispose()
             except Exception:
@@ -212,13 +224,32 @@ class ManagerRuntimeResources:
             raise RuntimeError('Empty assembly Engine disposal failed')
 
 
-async def build_runtime_resources(profile: ManagerRuntimeProfile, *, database_url: str, dispatch_token: str) -> ManagerRuntimeResources:
+async def build_runtime_resources(
+    profile: ManagerRuntimeProfile,
+    *,
+    database_url: str,
+    purge_database_url: str,
+    dispatch_token: str,
+) -> ManagerRuntimeResources:
     """Construct empty, real resources; never start work or choose parameters."""
     if type(profile) is not ManagerRuntimeProfile:
         raise ManagerRuntimeProfileError('profile')
     invalid = False
     try:
         config = validate_manager_phase2_config({'database_url': database_url, 'dispatch_token': dispatch_token})
+        manager_url = make_url(config.database_url.get_secret_value())
+        purge_url = make_url(purge_database_url)
+        if (
+            manager_url.drivername != 'postgresql+psycopg'
+            or purge_url.drivername != manager_url.drivername
+            or purge_url.username != 'gpm_purge_app'
+            or not purge_url.password
+            or purge_url.query != manager_url.query
+            or (purge_url.host, purge_url.port, purge_url.database)
+            != (manager_url.host, manager_url.port, manager_url.database)
+            or purge_url.username == manager_url.username
+        ):
+            raise ValueError('purge database must be the same PostgreSQL target under gpm_purge_app')
         script = ScriptDirectory(profile.migration_directory)
     except Exception:
         invalid = True
@@ -236,6 +267,16 @@ async def build_runtime_resources(profile: ManagerRuntimeProfile, *, database_ur
         budgets = ProbeBudgets(**profile.readiness)
         probe = create_probe_engine(config.database_url.get_secret_value(), budgets)
         engines.append(probe)
+        purge = profile.purge_database
+        purge_engine = create_engine(
+            purge_url,
+            pool_size=purge['pool_size'],
+            max_overflow=purge['max_overflow'],
+            pool_timeout=purge['pool_timeout_seconds'],
+            pool_pre_ping=True,
+            connect_args={'connect_timeout': purge['connect_timeout_seconds']},
+        )
+        engines.append(purge_engine)
         pools = {}
         for name, limits in profile.executors.items():
             pool = BoundedExecutor(**limits, thread_name_prefix=f'manager-{name}')
@@ -246,7 +287,9 @@ async def build_runtime_resources(profile: ManagerRuntimeProfile, *, database_ur
             ManagerResourceLane.FINALIZATION_CANDIDATE: pools['candidate'],
             ManagerResourceLane.FINALIZATION_DEADLINE: pools['deadline'],
         })
-        return ManagerRuntimeResources(profile, runtime, probe, admission, script, budgets, config)
+        return ManagerRuntimeResources(
+            profile, runtime, probe, purge_engine, admission, script, budgets, config
+        )
     except BaseException as failure:
         construction_failure = failure
         cleanup_failures = []
