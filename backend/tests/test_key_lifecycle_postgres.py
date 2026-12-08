@@ -17,12 +17,15 @@ from time import monotonic
 from uuid import UUID, uuid4
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
 
+from db_safety import TestDatabase
 from gpu_marketplace.key_provisioning.service import KeyLifecycleError, WorkerKeyLifecycleV1
 from key_lifecycle_fakes import material
-from key_lifecycle_roles import temporary_role, writer_connect
+from test_key_provisioning_role_postgres import LOGIN, provisioning_login
 from test_phase2_role_grants_postgres import r1_database, r2_database  # noqa: F401
 from test_schema_constraints import add_job, add_listing, add_user, add_worker
 
@@ -37,21 +40,21 @@ _ROLE: list[str] = []
 
 
 @pytest.fixture(autouse=True)
-def writer_role(r2_database: Engine):
-    """The service refuses the cluster owner (KL-35), so each test writes as a temporary role."""
-    with temporary_role(r2_database) as role:
-        _ROLE.append(role)
+def writer_role(r2_database: Engine, alembic_config: Config, test_database: TestDatabase):
+    """The service accepts only the reserved login (R186-01): head grants it, with a disposable password per test."""
+    command.upgrade(alembic_config, "head")
+    with provisioning_login(r2_database, test_database) as login:
+        _ROLE.append(login)
         try:
-            yield role
+            yield login
         finally:
             _ROLE.pop()
 
 
 def service(owner: Engine, connect=None) -> WorkerKeyLifecycleV1:
     # Explicit test values, not production budgets.
-    role = _ROLE[-1]
     return WorkerKeyLifecycleV1(
-        connect or writer_connect(owner, role), expected_db_role=role,
+        connect or _ROLE[-1].connect, expected_db_role=LOGIN,
         lock_timeout_ms=15_000, statement_timeout_ms=20_000,
     )
 
@@ -154,7 +157,7 @@ def test_a_ga6_rejection_cannot_take_the_key_id_while_it_is_being_registered(r2_
     inserted, release = Event(), Event()
 
     def hold_after_insert(_connection, _cursor, statement, *_args):
-        if statement.lstrip().startswith("INSERT INTO worker_public_keys"):
+        if statement.lstrip().startswith("INSERT INTO public.worker_public_keys"):
             inserted.set()
             assert release.wait(15)
 

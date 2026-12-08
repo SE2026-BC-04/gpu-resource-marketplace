@@ -46,11 +46,11 @@ def index_of(db: FakeDatabase, prefix: str) -> int:
 
 def assert_lock_order(db: FakeDatabase) -> None:
     isolation = index_of(db, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-    worker = index_of(db, "SELECT pg_advisory_xact_lock(hashtextextended('gpm:worker-key:'")
-    key = index_of(db, "SELECT pg_advisory_xact_lock(hashtext('gpm:worker-key-id'), hashtext(")
+    worker = index_of(db, "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('gpm:worker-key:'")
+    key = index_of(db, "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('gpm:worker-key-id'), pg_catalog.hashtext(")
     domain = min(
         i for i, sql in enumerate(db.log)
-        if any(table in sql for table in ("FROM workers", "worker_public_keys", "FROM jobs"))
+        if any(table in sql for table in ("FROM public.workers", "worker_public_keys", "FROM public.jobs"))
     )
     assert isolation < worker < key < domain
     assert not any("FOR UPDATE" in sql or "FOR SHARE" in sql for sql in db.log)
@@ -260,7 +260,7 @@ def test_completing_a_rotation_retires_only_k1_by_setting_retired_at() -> None:
     assert db.keys[k2.key_id][2] is None
     assert_lock_order(db)
     (update,) = writes(db)
-    assert update.startswith("UPDATE worker_public_keys SET retired_at = clock_timestamp() WHERE")
+    assert update.startswith("UPDATE public.worker_public_keys SET retired_at = pg_catalog.clock_timestamp() WHERE")
     assert "retired_at IS NULL" in update
 
 
@@ -313,7 +313,9 @@ def test_retire_is_refused_while_the_worker_has_a_running_job(completing) -> Non
         call = lambda: lifecycle.retire(k1.worker_id, k1.key_id)  # noqa: E731
     refused("JOB_RUNNING", call)
     assert writes(db) == []
-    assert index_of(db, "SELECT pg_advisory_xact_lock(hashtextextended") < index_of(db, "SELECT count(*) FROM jobs")
+    assert index_of(db, "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended") < index_of(
+        db, "SELECT pg_catalog.count(*) FROM public.jobs"
+    )
 
 
 def test_retire_is_idempotent_and_never_rewrites_retired_at() -> None:

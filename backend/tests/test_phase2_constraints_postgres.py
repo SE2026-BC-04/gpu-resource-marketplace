@@ -823,6 +823,12 @@ def test_deleting_an_eligible_job_removes_its_whole_phase2_graph(conn: Connectio
     purged = seed_graph(conn, purged_seed)
     before = row_counts(conn)
     assert set(before.values()) == {2}
+    # Since 0015 the guard keeps a Job whose allocation is not released, for the owner too.
+    assert violated(conn, "DELETE FROM jobs WHERE id = :id", id=purged_seed.job_id) == "trg_jobs_guard_delete"
+    conn.execute(
+        text("UPDATE allocations SET state = 'RELEASED', released_at = allocated_at WHERE job_id = :job"),
+        {"job": purged_seed.job_id},
+    )
 
     conn.execute(text("DELETE FROM jobs WHERE id = :id"), {"id": purged_seed.job_id})
 

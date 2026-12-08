@@ -138,13 +138,13 @@ def test_upgrade_of_a_populated_database_leaves_every_worker_clear(at_parent: En
 def test_the_revision_is_the_single_head_and_every_earlier_one_names_it(alembic_config: Config) -> None:
     script = ScriptDirectory.from_config(alembic_config)
 
-    assert script.get_heads() == [REVISION]
+    assert script.get_heads() == ["0015_job_purge"]
     assert script.get_revision(REVISION).down_revision == PARENT
     for revision in (
         "0008_manager_revision_read", "0009_outbox_repair_fence", "0010_settlement_fence",
         "0011_worker_key_raw_unique", PARENT, REVISION,
     ):
-        assert REVISION in script.get_revision(revision).module.APPROVED_HEADS, revision
+        assert {REVISION, "0015_job_purge"} <= set(script.get_revision(revision).module.APPROVED_HEADS), revision
     module = script.get_revision(REVISION).module
     parent_grants = script.get_revision("0010_settlement_fence").module.METADATA_GRANTS
     assert module.METADATA_GRANTS == parent_grants + module.MANAGER_GRANTS
@@ -441,12 +441,13 @@ def test_a_cleanup_that_waited_behind_the_setter_deletes_nothing(owner: Engine, 
 
 ATTEMPT_READS = "SELECT (job_id, settlement_state, settlement_closed_as, settlement_kind) ON execution_attempts"
 WORKER_READS = "SELECT (id, security_hold) ON workers"
+ALLOCATION_READS = "SELECT (job_id, state) ON allocations"  # since 0015
 
 
-@pytest.mark.parametrize("missing", ["attempts", "workers", None])
-def test_a_deleting_role_needs_both_fence_reads(owner: Engine, missing: str | None) -> None:
-    """The guard is ``SECURITY INVOKER``: without either read the delete fails and removes nothing."""
-    job_id, _ = old_job(owner)
+@pytest.mark.parametrize("missing", ["attempts", "workers", "allocations", None])
+def test_a_deleting_role_needs_every_fence_read(owner: Engine, missing: str | None) -> None:
+    """The guard is ``SECURITY INVOKER``: without any one read the delete fails and removes nothing."""
+    job_id, worker_id = old_job(owner)
     role = f"gpm_t{secrets.token_hex(4)}_cleanup"
     with owner.connect() as c:
         transaction = c.begin()
@@ -458,6 +459,13 @@ def test_a_deleting_role_needs_both_fence_reads(owner: Engine, missing: str | No
                 c.exec_driver_sql(f"GRANT {ATTEMPT_READS} TO {role}")
             if missing != "workers":
                 c.exec_driver_sql(f"GRANT {WORKER_READS} TO {role}")
+            if missing != "allocations":
+                c.exec_driver_sql(f"GRANT {ALLOCATION_READS} TO {role}")
+            # Since 0015 the guard also wants the Job's Worker lock held by the deleting session.
+            c.execute(
+                text("SELECT pg_advisory_xact_lock_shared(hashtextextended('gpm:worker-key:' || CAST(:w AS text), 0))"),
+                {"w": str(worker_id)},
+            )
             c.exec_driver_sql(f"SET LOCAL ROLE {role}")
             if missing is None:
                 assert c.execute(text("DELETE FROM jobs WHERE id = :j"), {"j": job_id}).rowcount == 1
