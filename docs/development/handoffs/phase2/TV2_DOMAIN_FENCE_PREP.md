@@ -4,7 +4,7 @@
 **Decisions:** `DEC-P2B-DOMAIN-FENCE-17` ([PR #184 comment](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/184#issuecomment-7482079985), R184-01 to -06) and `DEC-P2B-DOMAIN-FENCE-CLOSEOUT-18` ([#159 comment](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7504173416)).
 **Contract:** `TV3_INCIDENT_FENCE_DELTA.md` sections 3 and 5, as on `main` `1bf7fe9`.
 
-**Status:** the plan is accepted and all four slices are authorized, test-first on disposable PostgreSQL. Slice 1 is in Draft PR [#187](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/187), not landed. Slices 2 to 4 are not landed. **A partial deployment is not an incident hold.**
+**Status:** the plan is accepted and all four slices are authorized, test-first on disposable PostgreSQL. Slice 1 is in Draft PR [#187](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/187), slice 2 in Draft PR [#191](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/191) and the repair part of slice 3 in Draft PR [#192](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/192). Nothing is landed; the Outbox dispatch claim and slice 4 are not written. **A partial deployment is not an incident hold.**
 
 ## 1. What is on `main`
 
@@ -65,8 +65,8 @@ Separate small Draft PRs, test-first, native logins, both commit orders, an unre
 | Slice | Content | Tests | State |
 |---|---|---|---|
 | 1 | helper, allocation, allocation discovery | `FEN-DB-06`, `-13` | Draft PR #187 |
-| 2 | `T1`, both `T2`, terminal housekeeping, their discovery | `FEN-DB-07`, `-08`, `-09`, `-11`, `-15`, `-13` | not landed |
-| 3 | first, retry, suppression and repair claims, their discovery | `FEN-DB-10`, `-18`, `-13` | not landed; ownership agreement first |
+| 2 | `T1`, both `T2`, terminal housekeeping, their discovery | `FEN-DB-07`, `-08`, `-09`, `-11`, `-15`, `-13` | Draft PR #191 |
+| 3 | first, retry, suppression and repair claims, their discovery | `FEN-DB-10`, `-18`, `-13` | repair claim and discovery: Draft PR #192; `claim_one`: after the ownership agreement |
 | 4 | cross-path stress, restart, native evidence, with TV3, TV4, Agent C and the Manager of #111 | `FEN-DB-14`, remaining `-12` | after slices 2 and 3 |
 
 Slices 2 and 3 run in parallel on the helper of slice 1. Scoped slice 1 does not wait for slice 4 to land.
