@@ -16,7 +16,8 @@ Composition into Manager startup belongs to TV1; nothing calls this yet. ``repos
 same inspection as a Manager unit of work with a cleanup report. A report is a point-in-time observation and
 not an audit of constraints, indexes, column types or rewrite rules. It does check the provisioning identity of
 revision 0012 (group, the reserved login when it exists, exact privileges, plus the fence grants of 0013) with that
-revision's own function, and the three Worker security hold columns and their checks of 0013 (targeted, not a schema audit). It does not replace
+revision's own function, the three Worker security hold columns and their checks of 0013, and the recovery roles, privileges and
+pinned functions of 0014 (targeted, not a schema audit). It does not replace
 ``tools/verify_alembic_head.py``. See ``docs/development/handoffs/phase2/TV2_P2B_MIG05_READINESS.md``.
 """
 
@@ -37,10 +38,12 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 
 # The pins change only through review, together with the migration that moves the head or the runtime grants.
-PHASE2_ROLLOUT_REVISION = "0013_worker_security_hold"
+PHASE2_ROLLOUT_REVISION = "0015_job_purge"
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
 HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
+RECOVERY_REVISION = "0014_gate_b_recovery"  # adds the settlement recovery roles, functions and slot guard branch
+PURGE_REVISION = "0015_job_purge"  # adds the purge grants, the delete guard checks and the Listing write refusal
 MATRIX_REVISION = "0007_phase2b_r2_grants"
 WIDENED_CHECK_REVISION = "0008_manager_revision_read"  # owns table_level_problems
 PROBE_IDENTITY = RoleNames().manager_login
@@ -52,12 +55,14 @@ _TRIGGER_TYPES = {"UPDATE": 19, "DELETE": 11, "INSERT_UPDATE": 23}
 # AFTER ROW constraint triggers, DEFERRABLE INITIALLY DEFERRED: INSERT = 5, UPDATE = 17.
 _DEFERRED_TYPES = {"DEFERRED_INSERT": 5, "DEFERRED_UPDATE": 17}
 
-# The guards of revisions 0003, 0004, 0005, 0007, 0009, 0010, 0012 and 0013: (table, trigger, function, event).
+# The guards of revisions 0003, 0004, 0005, 0007, 0009, 0010, 0012, 0013, 0014 and 0015:
+# (table, trigger, function, event).
 GUARDS = (
     ("jobs", "trg_jobs_guard_update", "fn_jobs_guard_update", "UPDATE"),
     ("jobs", "trg_jobs_guard_delete", "fn_jobs_guard_delete", "DELETE"),
     ("workers", "trg_workers_security_hold_guard", "fn_workers_security_hold_guard", "INSERT_UPDATE"),
     ("gpu_listings", "trg_gpu_listings_guard_update", "fn_gpu_listings_guard_update", "UPDATE"),
+    ("gpu_listings", "trg_gpu_listings_refuse_purge", "fn_gpu_listings_refuse_purge", "UPDATE"),
     ("allocations", "trg_allocations_guard_update", "fn_allocations_guard_update", "UPDATE"),
     ("result_inbox", "trg_result_inbox_guard_update", "fn_result_inbox_guard_update", "UPDATE"),
     ("execution_attempts", "trg_execution_attempts_guard_update", "fn_execution_attempts_guard_update", "UPDATE"),
@@ -90,16 +95,17 @@ GUARDS = (
 # it. ``tests/test_rollout_readiness.py`` derives them from those files, never from a database.
 GUARD_FINGERPRINTS = {
     "fn_jobs_guard_update": "37e76fceaa2cbd40571fd73dca1ea55f49b362308a736198df161bbdf3f3cdcd",
-    "fn_jobs_guard_delete": "79163853ba732c7cda5e335aa79ce6157a5917989edc67cf8a69ed60d3cee75e",
+    "fn_jobs_guard_delete": "5a2cb3372498a9ec8cdfffa2d3549b92a7b5df84e9df038b9622fe908e476b67",
     "fn_workers_security_hold_guard": "89f9631445bfb2fab9e44459ba7bbc8d01e51f04c092f77f725cf906947daa16",
     "fn_gpu_listings_guard_update": "3bde72b3c0f1e529bcf604d89fb11f53e7c77cf265a0f79610601fff690d7d36",
     "fn_allocations_guard_update": "a0fc55897b120f4f3edb7e19e85b6b1c3c45004132d8d25eb5a3fdff33f2a05d",
     "fn_result_inbox_guard_update": "ac094aea08d624a07ddb0351e5c7f7191d02d0ccbeb70a2fde5323a4af2d5446",
-    "fn_execution_attempts_guard_update": "218a08cc4bd19d7a5c1657c1c9b29bec4fa3b422974a14ecf1a3a0839d908b61",
+    "fn_execution_attempts_guard_update": "524bbb97d6048c4b46e56d128a02a4763b6754d457423d12e0f59732d5c5c6ed",
     "fn_settlement_effect_guard": "1021fa399f671abafb95eb5a1ca8ae54a4664b53f32f251f5fa9f2623b637625",
     "fn_settlement_closure_guard": "43e9fe417cc5b35666a587ebb8940302d9bdef7ebc82a59081cb80d66942e467",
     "fn_execution_outbox_repair_guard": "da0649546d2ff6cfde600bb4fd5b754f76051e16e80e3ed805eba972d047078e",
     "fn_worker_public_keys_guard_update": "d5f3894370d7d00977ea18c71d03e05d64f4e1b9e65dfc3b9a4dc5d06bb89dde",
+    "fn_gpu_listings_refuse_purge": "fc58c9c704b4e3facc4cf585a5a60e20f084ab301c14bcd83119294f1d8a3df5",
 }
 
 # Everything else about a guard function, as every migration that creates one does.
@@ -154,6 +160,9 @@ class ProblemCode(StrEnum):
     HOLD_COLUMN_SHAPE = "HOLD_COLUMN_SHAPE"
     HOLD_CHECK_MISSING = "HOLD_CHECK_MISSING"
     HOLD_CHECK_SHAPE = "HOLD_CHECK_SHAPE"
+    RECOVERY_FUNCTION = "RECOVERY_FUNCTION"
+    RECOVERY_PRIVILEGES = "RECOVERY_PRIVILEGES"
+    PURGE_PRIVILEGES = "PURGE_PRIVILEGES"
 
 
 @dataclass(frozen=True)
@@ -196,6 +205,9 @@ class RolloutGraph:
     widened: Callable[..., list[str]]
     provisioning: ModuleType
     provision_grants: tuple
+    recovery: ModuleType
+    purge: ModuleType
+    script: ScriptDirectory
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -260,7 +272,9 @@ def load_rollout_graph(script: ScriptDirectory) -> RolloutGraph | None:
         provisioning = script.get_revision(PROVISIONING_REVISION).module
         hold = script.get_revision(HOLD_REVISION).module
         grants = provisioning.PROVISION_GRANTS + hold.PROVISION_GRANTS
-        return RolloutGraph(matrix, delta, widened, provisioning, grants)
+        recovery = script.get_revision(RECOVERY_REVISION).module
+        purge = script.get_revision(PURGE_REVISION).module
+        return RolloutGraph(matrix, delta, widened, provisioning, grants, recovery, purge, script)
     except Exception:
         return None
 
@@ -319,6 +333,8 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     _unique_key_checks(connection, found)
     _hold_checks(connection, found)
     _provisioning_checks(connection, graph.provisioning, graph.provision_grants, found)
+    _recovery_checks(connection, graph.recovery, found)
+    _purge_checks(connection, graph, found)
 
 
 def _session_checks(connection: Connection, found: list[Problem]) -> None:
@@ -408,6 +424,18 @@ def _provisioning_checks(
     found.extend(Problem(ProblemCode.ROLE_DEFINITION, role) for role in (group, login) if role in drifted)
     if provisioning.provisioning_problems(connection, grants, granted=True):
         found.append(Problem(ProblemCode.PROVISIONING_PRIVILEGES))
+
+
+def _purge_checks(connection: Connection, graph: RolloutGraph, found: list[Problem]) -> None:
+    """The purge group and, when it exists, the reserved login, against the matrix of revision 0015."""
+    group, login = graph.purge.GROUP, graph.purge.LOGIN
+    if group not in graph.purge.existing_roles(connection):
+        found.append(Problem(ProblemCode.ROLE_MISSING, group))
+        return
+    drifted = {problem.split(":", 1)[0] for problem in role_definition_problems(connection)}
+    found.extend(Problem(ProblemCode.ROLE_DEFINITION, role) for role in (group, login) if role in drifted)
+    if graph.purge.purge_problems(connection, graph.script):
+        found.append(Problem(ProblemCode.PURGE_PRIVILEGES))
 
 
 def _replication_override(connection: Connection, runtime_roles: list[str]) -> bool:
@@ -547,6 +575,13 @@ _HOLD_CHECK_QUERY = text("""
 """)
 
 
+def hold_problems(connection: Connection) -> list[Problem]:
+    """The fence columns and CHECKs of ``0013``, for a later migration's preflight."""
+    found: list[Problem] = []
+    _hold_checks(connection, found)
+    return found
+
+
 def _hold_checks(connection: Connection, found: list[Problem]) -> None:
     """Definition, nullability and default of the three fence columns and the three CHECKs of ``0013``.
 
@@ -566,6 +601,80 @@ def _hold_checks(connection: Connection, found: list[Problem]) -> None:
             found.append(Problem(ProblemCode.HOLD_CHECK_MISSING, name))
         elif row["definition"] != definition or not row["validated"]:
             found.append(Problem(ProblemCode.HOLD_CHECK_SHAPE, name))
+
+
+# Revision 0014: the two settlement recovery functions, pinned like the guard functions. The bounds function is the one
+# object an operator changes (its body is the enabling step), so its existence and shape are judged and not its body.
+_BOUNDS_RESULT = "TABLE(max_entries integer, max_bytes integer, evidence_ref_max_length integer)"
+RECOVERY_FUNCTION_FINGERPRINTS = {
+    "settlement_approve": "19a3b8fd774562b65b3c6a0fce0e76877f403423beaa08ea5ea903ffadc01f78",
+    "settlement_apply": "711c01252ddfc1642e3ae6a042b7d0dc932577cac6ffce575e6338d3c0f7095a",
+}
+_RECOVERY_FUNCTION_QUERY = text("""
+    SELECT p.proname AS name,
+           pg_catalog.pg_get_function_identity_arguments(p.oid) AS identity,
+           pg_catalog.pg_get_userbyid(p.proowner) AS owner,
+           p.prosecdef AS security_definer,
+           p.prolang = (SELECT oid FROM pg_catalog.pg_language WHERE lanname = 'plpgsql') AS plpgsql,
+           p.prolang = (SELECT oid FROM pg_catalog.pg_language WHERE lanname = 'sql') AS sql_language,
+           p.provolatile AS volatility,
+           pg_catalog.pg_get_function_result(p.oid) AS result,
+           p.proconfig AS config,
+           p.prosrc AS body,
+           EXISTS (
+               SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS a
+               WHERE a.grantee = 0
+           ) AS public_execute
+    FROM pg_catalog.pg_proc AS p
+    WHERE p.pronamespace = 'public'::pg_catalog.regnamespace AND p.proname = ANY(CAST(:names AS pg_catalog.text[]))
+""")
+
+
+def _recovery_checks(connection: Connection, recovery: ModuleType, found: list[Problem]) -> None:
+    """The recovery roles, their privileges and the pinned recovery functions of revision 0014 (catalog reads only)."""
+    roles = set(connection.execute(text("SELECT rolname FROM pg_catalog.pg_roles")).scalars())
+    names = (recovery.OWNER, recovery.APPROVER, recovery.EXECUTOR)
+    missing = [role for role in names if role not in roles]
+    found.extend(Problem(ProblemCode.ROLE_MISSING, role) for role in missing)
+    if missing:
+        return
+    drifted = {problem.split(":", 1)[0] for problem in role_definition_problems(connection)}
+    found.extend(Problem(ProblemCode.ROLE_DEFINITION, role) for role in names if role in drifted)
+    if recovery.recovery_problems(connection):
+        found.append(Problem(ProblemCode.RECOVERY_PRIVILEGES))
+    by_name: dict[str, list[RowMapping]] = {}
+    for row in connection.execute(_RECOVERY_FUNCTION_QUERY, {"names": [*RECOVERY_FUNCTION_FINGERPRINTS, recovery.BOUNDS]}).mappings():
+        by_name.setdefault(row["name"], []).append(row)
+    expected_identity = {"settlement_approve": recovery.APPROVE_ARGS, "settlement_apply": recovery.APPLY_ARGS, recovery.BOUNDS: ""}
+    for name, fingerprint in RECOVERY_FUNCTION_FINGERPRINTS.items():
+        candidates = by_name.get(name, [])
+        row = candidates[0] if len(candidates) == 1 else None  # an overload of the same name is drift, never ignored
+        if (
+            row is None
+            or row["identity"] != expected_identity[name]
+            or row["owner"] != recovery.OWNER
+            or not row["security_definer"]
+            or not row["plpgsql"]
+            or row["config"] != _FUNCTION_CONFIG
+            or row["public_execute"]
+            or hashlib.sha256(row["body"].encode("utf-8")).hexdigest() != fingerprint
+        ):
+            found.append(Problem(ProblemCode.RECOVERY_FUNCTION, name))
+    candidates = by_name.get(recovery.BOUNDS, [])
+    bounds = candidates[0] if len(candidates) == 1 else None
+    if (
+        bounds is None
+        or bounds["identity"] != expected_identity[recovery.BOUNDS]
+        or bounds["owner"] != recovery.OWNER
+        or bounds["security_definer"]
+        or bounds["public_execute"]
+        # Only the body is the operator's. A SQL function that is not volatile cannot write as the recovery owner.
+        or not bounds["sql_language"]
+        or bounds["volatility"] != "s"
+        or bounds["config"] != _FUNCTION_CONFIG
+        or bounds["result"] != _BOUNDS_RESULT
+    ):
+        found.append(Problem(ProblemCode.RECOVERY_FUNCTION, recovery.BOUNDS))
 
 
 def _guard_checks(

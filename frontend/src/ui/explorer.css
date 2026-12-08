@@ -1,0 +1,10 @@
+.fx-explorer-pending { display: flex; align-items: flex-start; gap: 22px; padding: clamp(22px, 4vw, 36px); }
+.fx-explorer-symbol {
+  display: grid; width: 48px; height: 48px; flex: 0 0 48px; place-items: center;
+  border: 1px solid var(--fx-border); border-radius: 14px; color: var(--fx-brand);
+  background: var(--fx-surface-raised); font-size: 1.5rem;
+}
+.fx-explorer-pending h2 { margin: 18px 0 8px; color: var(--fx-text); font-size: 1.15rem; }
+.fx-explorer-pending p { margin: 7px 0; color: var(--fx-muted); line-height: 1.6; }
+.fx-explorer-pending .fx-explorer-note { color: var(--fx-subtle); font-size: 0.83rem; }
+@media (max-width: 500px) { .fx-explorer-pending { flex-direction: column; } }
