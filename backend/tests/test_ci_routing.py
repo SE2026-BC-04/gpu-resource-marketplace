@@ -8,8 +8,8 @@ import pytest
 
 from tools.cd.workflow_policy import ROOT, validate_workflows
 from tools.ci.route_checks import (
-    FULL_GATE_JOBS,
     FAST_JOB_BY_LANE,
+    FULL_GATE_JOBS,
     LANES,
     checkpoint_paths,
     classify_run,
