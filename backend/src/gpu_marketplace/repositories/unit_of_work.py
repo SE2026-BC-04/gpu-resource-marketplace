@@ -132,6 +132,7 @@ _IDENTITY_SQL = text(
     "SELECT current_user, session_user, current_setting('transaction_isolation')"
 )
 _SET_LOCAL_SQL = text("SELECT set_config(:name, :value, true)")
+_PIN_SEARCH_PATH_SQL = text("SELECT pg_catalog.set_config('search_path', :path, true)")
 _SET_MARKER_SQL = text("SELECT set_config('gpm.uow_marker', :marker, true)")
 _MARKER_SQL = text("SELECT current_setting('gpm.uow_marker', true)")
 _READ_ONLY_SQL = text("SELECT set_config('transaction_read_only', 'on', true)")
@@ -187,13 +188,19 @@ class RuntimeIdentity:
 
     login: str
     roles: frozenset[str]
+    # Set for the transaction before the identity check, so that no later name resolves through a login's own path.
+    search_path: str | None = None
 
 
 MANAGER_IDENTITY = RuntimeIdentity(
     "gpm_manager_app", frozenset({"gpm_manager_app", "gpm_manager_rw"})
 )
 API_IDENTITY = RuntimeIdentity("gpm_api_app", frozenset({"gpm_api_app", "gpm_api_rw"}))
-_APPROVED_IDENTITIES = (API_IDENTITY, MANAGER_IDENTITY)
+# DEC-P2B-CLOSEOUT-15: the retention purge only (grants of 0015). Temporary objects are searched last.
+PURGE_IDENTITY = RuntimeIdentity(
+    "gpm_purge_app", frozenset({"gpm_purge_app", "gpm_purge_rw"}), search_path="pg_catalog, pg_temp"
+)
+_APPROVED_IDENTITIES = (API_IDENTITY, MANAGER_IDENTITY, PURGE_IDENTITY)
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,7 +285,7 @@ class PostgresUnitOfWork:
     """Runs each call in a fresh restricted-role ``READ COMMITTED`` Session.
 
     ``sessions`` must connect as the native login of ``identity``, never as an owner, and
-    ``identity`` is one of ``API_IDENTITY`` or ``MANAGER_IDENTITY``. Timeouts are required:
+    ``identity`` is one of ``API_IDENTITY``, ``MANAGER_IDENTITY`` or ``PURGE_IDENTITY``. Timeouts are required:
     their values belong to the runtime budget, not to this module.
     """
 
@@ -379,6 +386,8 @@ class PostgresUnitOfWork:
             logger.error("uow_session_misconfigured")
             raise DependencyUnavailable()
         session.execute(_ISOLATION_SQL)
+        if self._identity.search_path is not None:
+            session.execute(_PIN_SEARCH_PATH_SQL, {"path": self._identity.search_path})
         role, login, isolation = session.execute(_IDENTITY_SQL).one()
         if (
             role not in self._identity.roles

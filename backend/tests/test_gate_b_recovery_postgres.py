@@ -52,6 +52,7 @@ from test_settlement_fence_migration_postgres import (
 
 PARENT = "0013_worker_security_hold"
 REVISION = "0014_gate_b_recovery"
+HEAD = "0015_job_purge"  # what the migrated fixture holds
 OWNER_ROLE = "gpm_recovery_owner"
 APPROVER = "gpm_recovery_approver"
 EXECUTOR = "gpm_recovery_executor"
@@ -218,7 +219,7 @@ def approved_and_applied(owner: Engine, test_database: TestDatabase, job: Runnin
 
 def test_the_revision_follows_the_hold_and_creates_the_functions_owned_by_the_recovery_owner(owner: Engine) -> None:
     with owner.connect() as c:
-        assert c.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == REVISION
+        assert c.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
         rows = c.execute(
             text(
                 "SELECT p.proname, r.rolname, p.prosecdef, p.proconfig, p.provolatile FROM pg_proc p "
@@ -364,7 +365,7 @@ def test_downgrade_refuses_a_log_that_holds_recovery_records_and_changes_nothing
     with pytest.raises(RuntimeError, match="recovery record"):
         command.downgrade(alembic_config, PARENT)
     with owner.connect() as c:
-        assert c.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == REVISION
+        assert c.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
     assert len(log_of(owner, job)) == 2
 
 
