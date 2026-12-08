@@ -34,12 +34,9 @@ from gpu_marketplace.repositories.unit_of_work import (
     Transaction,
     TransactionOwnershipLost,
 )
+from gpu_marketplace.repositories.worker_fence import lock_worker_shared, worker_is_held
 
 _LOCATE = text("SELECT worker_id FROM gpu_listings WHERE id = :listing_id")
-_WORKER_LOCK = text(
-    "SELECT pg_advisory_xact_lock_shared("
-    "hashtextextended('gpm:worker-key:' || CAST(:worker_id AS text), 0))"
-)
 _LISTING_LOCK = text(
     "SELECT id, worker_id, status, total_gpu_count, allocated_gpu_count "
     "FROM gpu_listings WHERE id = :listing_id FOR UPDATE OF gpu_listings"
@@ -101,7 +98,7 @@ class PostgresAllocationTransaction:
             locator = transaction.execute(_LOCATE, {"listing_id": listing_id}).scalar_one_or_none()
             if locator is None:
                 return Abandon(Noop("LISTING_NOT_FOUND"))
-            transaction.execute(_WORKER_LOCK, {"worker_id": locator}).scalar_one()
+            lock_worker_shared(transaction, locator)
             listing = transaction.execute(
                 _LISTING_LOCK, {"listing_id": listing_id}
             ).one_or_none()
@@ -125,6 +122,9 @@ class PostgresAllocationTransaction:
                 return no_write
             if head is None or head.worker_id != locator:
                 raise DependencyUnavailable()
+            # After every lock and the locator rechecks, before the first write and whatever the signer says.
+            if worker_is_held(transaction, locator):
+                return Blocked("WORKER_SECURITY_HOLD")
 
             keys = transaction.execute(_ACTIVE_KEYS, {"worker_id": locator}).all()
             now = transaction.execute(_DB_TIME).scalar_one()
