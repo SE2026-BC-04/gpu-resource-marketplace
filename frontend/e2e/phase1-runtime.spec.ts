@@ -24,9 +24,9 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
     new URL(response.url()).pathname === "/api/v1/gpu-listings",
   );
   await page.getByRole("button", { name: "Create Listing" }).click();
-  await page.getByLabel("GPU model").fill("E2E Browser GPU");
-  await page.getByLabel("VRAM (GB)").fill("80");
-  await page.getByLabel("Total GPUs").fill("4");
+  await page.getByRole("textbox", { name: "GPU model", exact: true }).fill("E2E Browser GPU");
+  await page.getByRole("textbox", { name: "VRAM (GB)", exact: true }).fill("80");
+  await page.getByRole("textbox", { name: "Total GPUs", exact: true }).fill("4");
   await page.getByRole("button", { name: "Save Listing" }).click();
 
   const listingResponse = await listingResponsePromise;
