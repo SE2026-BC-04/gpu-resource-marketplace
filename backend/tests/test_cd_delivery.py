@@ -11,6 +11,7 @@ from typing import Self
 
 import pytest
 
+from tools.cd import local_registry_test, publish_cli
 from tools.cd.compose_contract import (
     validate_deployment_env_file_scope,
     validate_effective_compose,
@@ -30,7 +31,6 @@ from tools.cd.deploy_controller import (
     validate_migration_compatibility,
     validate_policy,
 )
-from tools.cd import local_registry_test, publish_cli
 from tools.cd.publisher import VerifiedImagePublisher, verify_archive
 from tools.cd.validate_compose import validate_with_compose
 from tools.cd.workflow_policy import validate_workflows
