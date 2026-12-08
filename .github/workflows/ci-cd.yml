@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       mode: ${{ steps.route.outputs.mode }}
-      backend: ${{ steps.route.outputs.backend }}
+      manager: ${{ steps.route.outputs.manager }}
       simulator: ${{ steps.route.outputs.simulator }}
       frontend: ${{ steps.route.outputs.frontend }}
       local_setup: ${{ steps.route.outputs.local_setup }}
@@ -45,7 +45,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ github.event.action || '' }}
           DRAFT: ${{ github.event.pull_request.draft || false }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || inputs.commit_sha || github.sha }}
           EVENT_SHA: ${{ inputs.commit_sha || github.sha }}
         run: python tools/ci/route_checks.py
@@ -201,7 +200,7 @@ jobs:
     name: Backend and PostgreSQL tests
     runs-on: ubuntu-24.04
     needs: [route]
-    if: needs.route.outputs.mode != 'fast' || needs.route.outputs.backend == 'true'
+    if: needs.route.outputs.mode != 'fast'
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -356,6 +355,57 @@ jobs:
           if [[ -n "${GPM_CI_PROJECT:-}" ]]; then
             docker compose -p "$GPM_CI_PROJECT" -f compose.yaml -f compose.test.yaml down --volumes --remove-orphans
           fi
+
+  manager-fast:
+    name: Manager Fast unit regression (no database or browser)
+    runs-on: ubuntu-24.04
+    needs: [route]
+    if: needs.route.outputs.mode == 'fast' && needs.route.outputs.manager == 'true'
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit_sha || github.sha }}
+          persist-credentials: false
+      - name: Assert this job is testing the event tree
+        run: test "$(git rev-parse HEAD)" = "$TESTED_COMMIT_SHA"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.12.15
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: 0.13.4
+          enable-cache: true
+      - name: Install only the locked backend test environment
+        run: uv sync --project backend --locked --group dev
+      - name: Run the focused Manager unit suite
+        run: |
+          mkdir -p artifacts
+          uv run --project backend --locked --group dev python - <<'PY'
+          import subprocess
+          import sys
+
+          from tools.ci.route_checks import MANAGER_FAST_TEST_PATHS
+
+          subprocess.run(
+              [
+                  sys.executable,
+                  "-m",
+                  "pytest",
+                  "-rs",
+                  "--junitxml=artifacts/manager-fast.xml",
+                  *MANAGER_FAST_TEST_PATHS,
+              ],
+              check=True,
+          )
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: manager-fast-junit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/manager-fast.xml
+          if-no-files-found: error
+          retention-days: 7
 
   simulator:
     name: Simulator regression
@@ -804,36 +854,38 @@ jobs:
   quality-gate:
     name: ${{ needs.route.outputs.mode == 'fast' && 'Draft Fast CI (not merge gate)' || 'Required technical quality gate' }}
     if: always()
-    needs: [route, validate, backend-postgres, simulator, frontend, compose-integration, image-archive-roundtrip, local-setup-powershell]
+    needs: [route, validate, backend-postgres, manager-fast, simulator, frontend, compose-integration, image-archive-roundtrip, local-setup-powershell]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit_sha || github.sha }}
+          persist-credentials: false
+      - name: Assert this job is checking the event tree
+        run: test "$(git rev-parse HEAD)" = "$TESTED_COMMIT_SHA"
       - name: Fail on failure, cancellation, or unexpected skip
         env:
           RESULTS: ${{ toJSON(needs) }}
           MODE: ${{ needs.route.outputs.mode }}
-          BACKEND_SELECTED: ${{ needs.route.outputs.backend }}
+          MANAGER_SELECTED: ${{ needs.route.outputs.manager }}
           SIMULATOR_SELECTED: ${{ needs.route.outputs.simulator }}
           FRONTEND_SELECTED: ${{ needs.route.outputs.frontend }}
         run: |
           python - <<'PY'
           import json, os, sys
+          from tools.ci.route_checks import quality_gate_failures
+
           results = json.loads(os.environ["RESULTS"])
           mode = os.environ["MODE"]
-          required = ("route", "validate", "backend-postgres", "simulator", "frontend", "compose-integration", "image-archive-roundtrip", "local-setup-powershell")
-          failed = {}
-          if mode == "fast":
-              selected = {"route", "backend-postgres", "simulator", "frontend"}
-              for name, env_name in (("backend-postgres", "BACKEND_SELECTED"), ("simulator", "SIMULATOR_SELECTED"), ("frontend", "FRONTEND_SELECTED")):
-                  if os.environ[env_name] == "true":
-                      selected.add(name)
-              for name in required:
-                  result = results.get(name, {}).get("result", "missing")
-                  expected = "success" if name in selected else "skipped"
-                  if result != expected:
-                      failed[name] = {"expected": expected, "actual": result}
-          else:
-              failed = {name: results.get(name, {}).get("result", "missing") for name in required
-                        if results.get(name, {}).get("result") != "success"}
+          selected = {
+              lane for lane, env_name in (
+                  ("manager", "MANAGER_SELECTED"),
+                  ("simulator", "SIMULATOR_SELECTED"),
+                  ("frontend", "FRONTEND_SELECTED"),
+              ) if os.environ[env_name] == "true"
+          }
+          actual = {name: details.get("result", "missing") for name, details in results.items()}
+          failed = quality_gate_failures(mode, selected, actual)
           if failed:
               print("Required checks failed:", json.dumps(failed, sort_keys=True), file=sys.stderr)
               raise SystemExit(1)

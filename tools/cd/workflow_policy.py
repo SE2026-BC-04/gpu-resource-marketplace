@@ -11,7 +11,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 REQUIRED_CI = {
-    "route", "validate", "backend-postgres", "simulator", "frontend",
+    "route", "validate", "backend-postgres", "manager-fast", "simulator", "frontend",
     "compose-integration", "image-archive-roundtrip", "local-setup-powershell",
     "quality-gate", "verified-main-artifact",
 }
@@ -63,11 +63,22 @@ def validate_workflows(root: Path = ROOT) -> None:
     if set(jobs) - REQUIRED_CI != {"publish-verified-images", "deploy-and-record"}:
         raise ValueError("CI/CD must retain exactly the two separately gated CD jobs")
     route = jobs["route"]
-    if not all(name in (route.get("outputs") or {}) for name in ("mode", "backend", "simulator", "frontend")):
+    if not all(name in (route.get("outputs") or {}) for name in ("mode", "manager", "simulator", "frontend")):
         raise ValueError("changed-path router must publish the selected CI mode and subsystem outputs")
-    for name, lane in (("backend-postgres", "backend"), ("simulator", "simulator"), ("frontend", "frontend")):
+    if "needs.route.outputs.mode != 'fast'" not in str(jobs["backend-postgres"].get("if", "")):
+        raise ValueError("Full backend/PostgreSQL verification must not run as a Fast lane")
+    for name, lane in (("manager-fast", "manager"), ("simulator", "simulator"), ("frontend", "frontend")):
         if f"needs.route.outputs.{lane}" not in str((jobs[name] or {}).get("if", "")):
             raise ValueError(f"draft Fast CI must route {name} through its subsystem dependency")
+    manager_fast_text = "\n".join(
+        str(step.get("run", "")) + str(step.get("name", ""))
+        for step in jobs["manager-fast"].get("steps") or []
+    ).lower()
+    if any(marker in manager_fast_text for marker in ("docker", "postgres", "playwright", "chromium", "npm ci")):
+        raise ValueError("Manager Fast lane must not provision PostgreSQL or browser E2E dependencies")
+    route_source = (root / "tools" / "ci" / "route_checks.py").read_text(encoding="utf-8")
+    if "MANAGER_FAST_TEST_PATHS" not in route_source:
+        raise ValueError("focused Manager unit test selection must be explicit and shared with CI")
     if "needs.route.outputs.mode != 'fast'" not in str(jobs["compose-integration"].get("if", "")):
         raise ValueError("Compose integration must remain Full-CI-only")
     for job in jobs.values():
@@ -83,8 +94,7 @@ def validate_workflows(root: Path = ROOT) -> None:
     if set(gate.get("needs") or []) != expected_gate:
         raise ValueError("required quality gate dependencies changed or omit mandatory verification")
     gate_script = "\n".join(str(step.get("run", "")) for step in gate.get("steps") or [])
-    for fragment in ("if mode == \"fast\"", "expected = \"success\" if name in selected else \"skipped\"",
-                     "this check is not the merge gate", "Full CI"):
+    for fragment in ("quality_gate_failures", "this check is not the merge gate", "Full CI"):
         if fragment not in gate_script:
             raise ValueError("draft Fast CI must verify selected work while keeping Full CI as the only merge gate")
 
@@ -100,6 +110,13 @@ def validate_workflows(root: Path = ROOT) -> None:
     concurrency_text = concurrency_path.read_text(encoding="utf-8")
     if "PR_REPEAT_COUNT: ${{ github.event.pull_request.draft && '1' || '3' }}" not in concurrency_text:
         raise ValueError("draft race checks may be reduced, but Ready-for-review must retain three repetitions")
+    for fragment in (
+        "Draft risk evidence (not acceptance)",
+        "Ready three-round acceptance checkpoint",
+        "Manual exact-SHA repetition evidence",
+    ):
+        if fragment not in concurrency_text:
+            raise ValueError("concurrency summary must distinguish draft, Ready, and manual evidence")
     for job_name, job in jobs.items():
         job_permissions = job.get("permissions") or {}
         writes = {key: value for key, value in job_permissions.items() if str(value).lower() == "write"}

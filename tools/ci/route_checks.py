@@ -6,9 +6,40 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
-LANES = ("backend", "simulator", "frontend")
+LANES = ("manager", "simulator", "frontend")
+FAST_JOB_BY_LANE = {
+    "manager": "manager-fast",
+    "simulator": "simulator",
+    "frontend": "frontend",
+}
+FULL_GATE_JOBS = (
+    "route",
+    "validate",
+    "backend-postgres",
+    "simulator",
+    "frontend",
+    "compose-integration",
+    "image-archive-roundtrip",
+    "local-setup-powershell",
+)
+
+# This explicit suite stays in the locked backend environment and avoids PostgreSQL,
+# browser, and whole-repository test entry points. Unknown Manager tests route Full.
+MANAGER_FAST_TEST_PATHS = (
+    "backend/tests/test_manager_allocation_outcome_policy.py",
+    "backend/tests/test_manager_bounded_executor.py",
+    "backend/tests/test_manager_config.py",
+    "backend/tests/test_manager_executor_lifecycle.py",
+    "backend/tests/test_manager_fifo_policy.py",
+    "backend/tests/test_manager_finalization.py",
+    "backend/tests/test_manager_finalization_resource_adapter.py",
+    "backend/tests/test_manager_resource_admission.py",
+    "backend/tests/test_manager_supervisor.py",
+    "backend/tests/test_manager_fast_ci.py",
+)
+_MANAGER_TEST_SET = frozenset(MANAGER_FAST_TEST_PATHS)
 
 
 def validate_manual_target(event: str, requested: str, actual: str) -> None:
@@ -20,6 +51,47 @@ def validate_manual_target(event: str, requested: str, actual: str) -> None:
         raise ValueError("manual full CI checkout does not match requested SHA")
 
 
+def checkpoint_paths(head_sha: str) -> list[str] | None:
+    """Return the newest single-parent commit's changed paths; uncertainty is Full CI."""
+    if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        return None
+    try:
+        parents = subprocess.check_output(
+            ["git", "rev-list", "--parents", "-n", "1", head_sha], text=True
+        ).split()
+        # A merge commit's first-parent diff can hide which combined scope is intended.
+        if len(parents) != 2 or parents[0] != head_sha:
+            return None
+        return subprocess.check_output(
+            ["git", "diff", "--name-only", "--no-renames", parents[1], head_sha],
+            text=True,
+        ).splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def _lane_for_path(path: str) -> str | None:
+    normalized = path.replace("\\", "/")
+    parts = normalized.split("/")
+    if (
+        len(parts) < 2
+        or normalized.startswith("/")
+        or any(part in ("", ".", "..") for part in parts)
+        or any("lock" in part.lower() for part in parts)
+    ):
+        return None
+
+    if normalized.startswith("backend/src/gpu_marketplace/manager/"):
+        return "manager"
+    if normalized in _MANAGER_TEST_SET:
+        return "manager"
+    if normalized.startswith(("simulator/src/", "simulator/tests/")):
+        return "simulator"
+    if normalized.startswith(("frontend/src/", "frontend/tests/")):
+        return "frontend"
+    return None
+
+
 def classify_run(
     event: str,
     *,
@@ -27,23 +99,42 @@ def classify_run(
     action: str,
     paths: Sequence[str] | None,
 ) -> tuple[str, frozenset[str]]:
-    """Return full/fast and selected isolated lanes; ambiguous changes fail full."""
-    if event != "pull_request" or not draft or action == "ready_for_review":
+    """Route only a known, single-lane synchronize checkpoint to non-gating Fast CI."""
+    if event != "pull_request" or not draft or action != "synchronize":
         return "full", frozenset(LANES)
     if not paths:
         return "full", frozenset(LANES)
 
-    parts = [path.split("/") for path in paths]
-    unknown = any(
-        len(path_parts) < 2
-        or path_parts[0] not in LANES
-        or any(part in ("", ".", "..") for part in path_parts)
-        for path_parts in parts
-    )
-    selected = frozenset(path_parts[0] for path_parts in parts if path_parts and path_parts[0] in LANES)
-    if unknown or len(selected) != 1:
+    selected = frozenset(_lane_for_path(path) for path in paths)
+    if None in selected or len(selected) != 1:
         return "full", frozenset(LANES)
-    return "fast", selected
+    return "fast", frozenset(selected)  # type: ignore[arg-type]
+
+
+def quality_gate_failures(
+    mode: str,
+    selected_lanes: set[str] | frozenset[str],
+    results: Mapping[str, str],
+) -> dict[str, dict[str, str]]:
+    """Check actual job conclusions against the exact lane selected by the router."""
+    if mode == "fast":
+        expected = {name: "skipped" for name in FULL_GATE_JOBS}
+        expected["route"] = "success"
+        expected.update({job: "skipped" for job in FAST_JOB_BY_LANE.values()})
+        for lane in selected_lanes:
+            job = FAST_JOB_BY_LANE.get(lane)
+            if job is None:
+                return {"route": {"expected": "known selected lane", "actual": lane}}
+            expected[job] = "success"
+    else:
+        expected = {name: "success" for name in FULL_GATE_JOBS}
+        expected[FAST_JOB_BY_LANE["manager"]] = "skipped"
+
+    return {
+        name: {"expected": wanted, "actual": results.get(name, "missing")}
+        for name, wanted in expected.items()
+        if results.get(name, "missing") != wanted
+    }
 
 
 def _write_output(mode: str, selected: frozenset[str]) -> None:
@@ -64,16 +155,13 @@ def main() -> int:
             raise SystemExit(str(exc)) from exc
 
     paths: list[str] | None = None
-    base, head = os.environ.get("BASE_SHA", ""), os.environ.get("HEAD_SHA", "")
-    is_draft_pr = event == "pull_request" and os.environ.get("DRAFT", "false").lower() == "true"
-    valid_diff_targets = re.fullmatch(r"[0-9a-f]{40}", base) and re.fullmatch(r"[0-9a-f]{40}", head)
-    if is_draft_pr and valid_diff_targets:
-        try:
-            paths = subprocess.check_output(
-                ["git", "diff", "--name-only", f"{base}...{head}"], text=True
-            ).splitlines()
-        except subprocess.CalledProcessError:
-            paths = None
+    is_draft_sync = (
+        event == "pull_request"
+        and os.environ.get("DRAFT", "false").lower() == "true"
+        and os.environ.get("EVENT_ACTION", "") == "synchronize"
+    )
+    if is_draft_sync:
+        paths = checkpoint_paths(os.environ.get("HEAD_SHA", ""))
 
     mode, selected = classify_run(
         event,
@@ -82,7 +170,10 @@ def main() -> int:
         paths=paths,
     )
     _write_output(mode, selected)
-    print(f"CI mode: {mode}; changed paths: {len(paths) if paths is not None else 'unknown'}")
+    print(
+        f"CI mode: {mode}; checkpoint paths: "
+        f"{len(paths) if paths is not None else 'unknown'}"
+    )
     return 0
 
 
