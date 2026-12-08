@@ -11,6 +11,9 @@ the native ``gpm_manager_app`` login with the R2 grants. Nothing imports this mo
   becomes ``FAILED/SYSTEM_FAULT`` with one allocation release and one counter decrement, and with no signed
   result, contribution or aggregate change. A receipt is on time iff its stored ``received_at`` is strictly
   before the attempt's ``hard_deadline_at``.
+* Incident fence: the Worker lock comes first and the hold is read after the row locks. A held ``RUNNING`` Job
+  closes the intent ``NO_EFFECT`` with ``SecurityHeld``. ``fallback_hint`` and ``reconcile_settlement`` are reads and
+  are not fenced.
 * A terminal Job is a no-op only when its whole graph is consistent (``DEC-P2B-BATCH-CLOSEOUT-02`` C2); a
   contradictory one is an invariant fault. A signed settlement is judged by TV5's one value-based mapping.
 * ``reconcile_settlement(expected)`` is read-only and decides graph and slot from one statement, so one
@@ -67,6 +70,7 @@ from gpu_marketplace.repositories.finalization_contract import (
     PendingCursor,
     Reconciliation,
     RejectExpectation,
+    SecurityHeld,
     Settled,
     SettledOther,
     SettlementExpectation,
@@ -86,12 +90,13 @@ from gpu_marketplace.repositories.unit_of_work import (
     PostgresUnitOfWork,
     Transaction,
 )
+from gpu_marketplace.repositories.worker_fence import lock_worker_shared, worker_is_held
 
 _TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
 
-_LOCATE_JOB = text("SELECT listing_id FROM jobs WHERE id = :job")
+_LOCATE_JOB = text("SELECT listing_id, worker_id FROM jobs WHERE id = :job")
 _LOCK_LISTING = text("SELECT id FROM gpu_listings WHERE id = :listing FOR UPDATE")
-_LOCK_JOB = text("SELECT status FROM jobs WHERE id = :job AND listing_id = :listing FOR UPDATE")
+_LOCK_JOB = text("SELECT status, worker_id FROM jobs WHERE id = :job AND listing_id = :listing FOR UPDATE")
 _LOCK_ALLOCATION = text("SELECT job_id FROM allocations WHERE job_id = :job FOR UPDATE")
 # One statement, therefore one snapshot (B-IF-07A section 4). Explicit columns; stored bytes are never returned.
 _SNAPSHOT = text(
@@ -499,15 +504,20 @@ class PostgresDeadlineSettlement:
         def no_effect(outcome: object) -> NoEffectClosed:
             return NoEffectClosed(job_id, outcome, close_slot(tx, intent, ClosedAs.NO_EFFECT))
 
-        listing_id = tx.execute(_LOCATE_JOB, {"job": job_id}).scalar_one_or_none()
-        if listing_id is None:
+        located = tx.execute(_LOCATE_JOB, {"job": job_id}).one_or_none()
+        if located is None:
             raise SettlementInvariantBroken(job_id, "JOB_NOT_FOUND")
-        # Global lock order: Listing, Job, attempt slot, allocation. Inbox rows are only read: ingress and
+        listing_id = located.listing_id
+        # Global lock order: Worker, Listing, Job, attempt slot, allocation. Inbox rows are only read: ingress and
         # finalization of this Job need the Job lock held here.
+        lock_worker_shared(tx, located.worker_id)
         tx.execute(_LOCK_LISTING, {"listing": listing_id})
-        status = tx.execute(_LOCK_JOB, {"job": job_id, "listing": listing_id}).scalar_one_or_none()
-        if status is None:
+        job = tx.execute(_LOCK_JOB, {"job": job_id, "listing": listing_id}).one_or_none()
+        if job is None:
             raise SettlementInvariantBroken(job_id, "JOB_NOT_FOUND")
+        if job.worker_id != located.worker_id:
+            raise SettlementInvariantBroken(job_id, "WORKER_LOCATOR_CHANGED")
+        status = job.status
         if status != "RUNNING" and status not in _TERMINAL_STATUSES:
             raise SettlementInvariantBroken(job_id, "JOB_NOT_ALLOCATED")
         slot = tx.execute(LOCK_SLOT, {"job": job_id}).one_or_none()
@@ -522,6 +532,8 @@ class PostgresDeadlineSettlement:
         attempt_id, deadline = snapshot.attempt_id, snapshot.hard_deadline_at
         if attempt_id is None or deadline is None:
             raise SettlementInvariantBroken(job_id, "GRAPH_INVALID")
+        if worker_is_held(tx, job.worker_id):  # ahead of the clock: a hold is the answer before the deadline too
+            return no_effect(SecurityHeld(job_id))
         now = tx.execute(self._clock).scalar_one()  # trusted time, read after the locks
         if now < deadline:
             return no_effect(NotYetDue(job_id, deadline))

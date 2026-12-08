@@ -8,6 +8,10 @@ returned, and commits the effects together with the ``COMMITTED`` closure. A dec
 ``NO_EFFECT`` and returns ``NoEffectClosed``, which the caller acknowledges. A binding mismatch after the intent
 tightens the slot to ``UNRESOLVED``.
 
+**Incident fence.** The Worker lock is taken shared before any row lock and the hold is read in a later statement,
+before any write. A held ``T2`` closes only its own ``OPEN`` intent ``NO_EFFECT`` with ``SecurityHeld``; held
+housekeeping writes nothing. A consistent terminal Job keeps its no-op.
+
 It locks Listing, Job, attempt slot, allocation and the candidate Inbox row, re-parses the **locked** original
 bytes with TV3's strict parser, and refuses the call with zero change if any carried value or identity differs
 from them or from the locked rows. Everything it persists or scores comes from those bytes and rows, never from
@@ -68,6 +72,7 @@ from gpu_marketplace.repositories.finalization_contract import (
     PrecedingPending,
     RejectedCandidate,
     RejectionProvenanceBlocked,
+    SecurityHeld,
     SettlementExpectation,
     SettlementInvariantBroken,
     SettlementKind,
@@ -89,6 +94,7 @@ from gpu_marketplace.repositories.unit_of_work import (
     PostgresUnitOfWork,
     Transaction,
 )
+from gpu_marketplace.repositories.worker_fence import worker_is_held
 from gpu_marketplace.result_verification.verifier_v1 import VerifiedV1Receipt
 from gpu_marketplace.result_verification.wire_v1 import (
     SignedPayloadV1,
@@ -100,7 +106,6 @@ from gpu_marketplace.result_verification.wire_v1 import (
 _TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
 _COUNTER_DELTAS = {"SUCCESS": (1, 0), "WORKER_FAULT": (0, 1)}  # NONE issues no aggregate statement (D-11)
 
-_LOCATE_JOB = text("SELECT listing_id FROM jobs WHERE id = :job")
 _LOCK_LISTING = text("SELECT id FROM gpu_listings WHERE id = :listing FOR UPDATE")
 _LOCK_JOB = text(
     "SELECT status, failure_reason, worker_id, listing_id, requested_gpu_count FROM jobs "
@@ -314,10 +319,7 @@ class FinalizationRepository(SettlementFenceMixin):
         def broken(reason: str) -> SettlementInvariantBroken:
             return SettlementInvariantBroken(job_id, reason)
 
-        listing_id = tx.execute(_LOCATE_JOB, {"job": job_id}).scalar_one_or_none()
-        if listing_id is None:
-            raise broken("JOB_NOT_FOUND")
-        job, slot, allocation, graph = self._lock_job(tx, job_id, listing_id)
+        job, slot, allocation, graph = self._lock_located(tx, job_id, fenced=True)
         if not matches(slot, intent, FenceState.OPEN, self._owner_instance):
             return Abandon(FenceLost(job_id))
         if verified.job_id != job_id:
@@ -328,6 +330,8 @@ class FinalizationRepository(SettlementFenceMixin):
             return no_effect(AlreadyTerminalNoop(job_id))
         if not self._running_graph_is_coherent(job, allocation, graph):
             raise broken("RUNNING_GRAPH_INVALID")
+        if worker_is_held(tx, job.worker_id):  # the candidate and the allocation stay as they are
+            return no_effect(SecurityHeld(job_id))
 
         row = tx.execute(_LOCK_CANDIDATE, {"inbox": verified.inbox_id, "job": job_id}).one_or_none()
         if row is None:
@@ -393,7 +397,7 @@ class FinalizationRepository(SettlementFenceMixin):
         decision = self._decide(signed.outcome, signed.failure_reason)
         now = tx.execute(_CLOCK).scalar_one()  # one instant for every timestamp of this commit (GA-8/9)
 
-        released = tx.execute(_RELEASE_COUNTER, {"listing": listing_id, "gpus": allocation.gpu_count}).first()
+        released = tx.execute(_RELEASE_COUNTER, {"listing": job.listing_id, "gpus": allocation.gpu_count}).first()
         if released is None:
             raise broken("COUNTER_MISMATCH")
         ended = {"job": job_id, "now": now, "status": decision.job_status, "reason": decision.job_failure_reason}
@@ -409,7 +413,7 @@ class FinalizationRepository(SettlementFenceMixin):
             {
                 "inbox": verified.inbox_id,
                 "worker": job.worker_id,
-                "listing": listing_id,
+                "listing": job.listing_id,
                 "key": key_id,
                 "schema_version": signed.schema_version,
                 "outcome": signed.outcome,
@@ -455,10 +459,7 @@ class FinalizationRepository(SettlementFenceMixin):
         )
 
     def _settle_terminal(self, tx: Transaction, job_id: uuid.UUID, limit: int) -> _Batch | Abandon[HousekeepingOutcome]:
-        listing_id = tx.execute(_LOCATE_JOB, {"job": job_id}).scalar_one_or_none()
-        if listing_id is None:
-            raise SettlementInvariantBroken(job_id, "JOB_NOT_FOUND")
-        job, slot, allocation, graph = self._lock_job(tx, job_id, listing_id)
+        job, slot, allocation, graph = self._lock_located(tx, job_id, fenced=True)
         if job.status not in _TERMINAL_STATUSES:
             return Abandon(HousekeepingNotTerminal(job_id))
         if not self._terminal_graph_is_consistent(job, allocation, graph):
@@ -470,6 +471,8 @@ class FinalizationRepository(SettlementFenceMixin):
         rows = tx.execute(_LOCK_PENDING, {"job": job_id, "rows": limit + 1}).scalars().all()
         if not rows:
             return Abandon(HousekeepingNoWork(job_id))
+        if worker_is_held(tx, job.worker_id):
+            return Abandon(SecurityHeld(job_id))
         ids = list(rows[:limit])
         code = "NOT_SELECTED" if graph.has_signed else "ALREADY_TERMINAL"
         now = tx.execute(_CLOCK).scalar_one()
