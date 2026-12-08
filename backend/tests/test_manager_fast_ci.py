@@ -2,7 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tools.ci.route_checks import MANAGER_FAST_TEST_PATHS, manager_fast_test_paths
+from tools.ci.route_checks import (
+    MANAGER_FAST_TEST_PATHS,
+    classify_run,
+    manager_fast_test_paths,
+)
 
 
 def test_manager_fast_ci_suite_is_explicit_and_excludes_integration_tests() -> None:
@@ -44,3 +48,15 @@ def test_manager_fast_selector_is_stable_for_partial_checkouts(tmp_path: Path) -
     assert manager_fast_test_paths(tmp_path) == tuple(
         test_path for test_path in MANAGER_FAST_TEST_PATHS if test_path in selected
     )
+
+
+def test_manager_test_checkpoint_routes_to_manager_fast_only() -> None:
+    mode, selected_lanes = classify_run(
+        "pull_request",
+        draft=True,
+        action="synchronize",
+        paths=("backend/tests/test_manager_fast_ci.py",),
+    )
+
+    assert mode == "fast"
+    assert selected_lanes == frozenset({"manager"})
