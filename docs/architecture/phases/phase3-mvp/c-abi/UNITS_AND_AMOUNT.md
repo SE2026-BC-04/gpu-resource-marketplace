@@ -137,15 +137,14 @@ expiresAt <= block.timestamp + MAX_QUOTE_TTL
 - `bind`, `reclaimExpired` and settlement do not check it.
 - Value: PENDING_PARAMS.
 
-## 7. Payer authorization: OPEN
+## 7. Payer authorization (assumption, awaiting TV1)
 
-| Option | Shape | For | Against |
-|---|---|---|---|
-| A. approve, then `fund` | two payer transactions with an exact allowance | standard ERC-20, smaller contract surface | two confirmations; a stale non-zero allowance must be handled |
-| B. EIP-2612 `permit` with `fund` | one signature and one transaction | one confirmation fewer | token and escrow ABI grow; a second signed message with its own nonce, expiry and front-running cases |
+The payer approves the exact amount and then calls `fund`. No EIP-2612 permit is used. This follows the reference
+(#95) and is an **assumption awaiting TV1 confirmation**.
 
-The reference describes option A and says there is no hidden permit or gasless feature. Choosing B changes
-`ComputeToken`, `JobEscrow`, the vectors and the TV5 funding flow, so it must be decided before ABI freeze.
+- A stale non-zero allowance must be handled safely by the UI. No unlimited allowance by default.
+- Changing this later would change `ComputeToken`, `JobEscrow`, the vectors and the TV5 funding flow, so TV1
+  confirmation is needed before ABI freeze.
 
 ## 8. Amount vectors
 
@@ -169,4 +168,5 @@ V4 is above `2^53`, V5 equals the cap, V6 is the cap plus one, V8 uses `2^256 - 
 
 - PENDING_PARAMS: token decimals, cap, token address, chain ID, `deploymentId`, quote and admission lifetimes,
   `MAX_QUOTE_TTL`.
-- OPEN: DTO casing and error codes (TV4, TV5); database type and constraints (TV2); payer authorization (section 7).
+- OPEN: DTO casing and error codes (TV4, TV5); database type and constraints (TV2).
+- Awaiting TV1 confirmation: payer authorization (section 7).

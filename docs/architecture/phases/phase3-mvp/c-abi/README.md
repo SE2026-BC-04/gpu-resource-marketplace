@@ -45,6 +45,6 @@ No acknowledgement has been given. An entry changes only when the named owner re
 | CABI-B1 | The MVP plan lists C-ABI as a hard predecessor of D-PRICE with no conditional preparation edge. These documents do not unlock D-PRICE code. | TV1 decision, TV4 ACK |
 | CABI-B2 | Release parameters are not confirmed: token decimals, supply cap, faucet limits, quote and admission lifetimes, chain, addresses, `deploymentId`. | TV1 and affected owners |
 | CABI-B3 | `MAX_QUOTE_TTL` is a TV3 proposal that is not in the reference. | TV1 decision |
-| CABI-B4 | Payer authorization flow (approve then fund, or EIP-2612 permit) is OPEN. | TV1 decision, TV5 input |
+| CABI-B4 | Payer authorization is assumed from the reference: approve the exact amount, then `fund`, no EIP-2612 permit. | TV1 confirmation, TV5 input |
 | CABI-B5 | D15 (minimum retained fields, access and horizon) is not decided. | TV1, TV2, TV3 |
 | CABI-B6 | Freeze needs the applicable G1 to G3 gates, normative synchronization (CR-D04 in the reference), consumer ACKs and two independent reviews. | all |
