@@ -33,6 +33,7 @@ from compose_smoke import (
     sanitize_diagnostics,
 )
 from gpu_marketplace.identity.passwords import ScryptPasswordHasher
+from gpu_marketplace.jobs.reputation_policy import classify_verified_values
 from gpu_marketplace.result_verification.verifier_v1 import key_registration_message_v1
 
 
@@ -225,12 +226,14 @@ def _business_state(values: dict[str, str], port: int, job_id: str):
         SELECT j.status, j.failure_reason,
                a.settlement_state, a.settlement_closed_as,
                o.state, r.state, sr.result_id,
-               al.state
+               al.state, sr.outcome, sr.failure_reason,
+               ref.expected_outcome, ref.expected_failure_reason
           FROM jobs AS j
           LEFT JOIN execution_attempts AS a ON a.job_id = j.id
           LEFT JOIN execution_outbox AS o ON o.attempt_id = a.attempt_id
           LEFT JOIN result_inbox AS r ON r.bound_job_id = j.id
           LEFT JOIN signed_results AS sr ON sr.job_id = j.id
+          LEFT JOIN simulation_references AS ref ON ref.job_id = j.id
           LEFT JOIN allocations AS al ON al.job_id = j.id
          WHERE j.id = %s
     """
@@ -269,6 +272,21 @@ def _safe_business_state_evidence(state) -> dict[str, object]:
         "signed_result": "present" if state[6] is not None else "absent",
         "allocation": state_code(state[7]),
     }
+
+
+def _business_state_matches_reference(state) -> bool:
+    """Check that a committed signed outcome matches the protected reference and canonical mapping."""
+    if state is None or len(state) < 12 or state[6] is None:
+        return False
+    signed = (state[8], state[9])
+    reference = (state[10], state[11])
+    if signed != reference:
+        return False
+    try:
+        decision = classify_verified_values(*signed)
+    except (TypeError, ValueError):
+        return False
+    return (state[0], state[1]) == (decision.job_status, decision.job_failure_reason)
 
 
 class _BusinessStateFailure(RuntimeError):
@@ -553,8 +571,7 @@ def run() -> int:
             job_id = _create_business_request(api_base, worker_login, client_login, account_password)
             final = _wait_for_business_completion(env_values, postgres_port, job_id)
             if not (
-                final[0] == "COMPLETED"
-                and final[1] is None
+                _business_state_matches_reference(final)
                 and final[2] == "CLOSED"
                 and final[3] == "COMMITTED"
                 and final[4] == "ACKED"

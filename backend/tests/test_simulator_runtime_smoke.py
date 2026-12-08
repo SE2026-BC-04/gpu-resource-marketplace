@@ -65,3 +65,77 @@ def test_business_state_failure_evidence_is_bounded_and_does_not_expose_identifi
     assert private_detail not in repr(evidence)
     assert result_id not in repr(evidence)
     assert simulator_runtime_smoke._safe_business_state_evidence(None) == {"row": "absent"}
+
+
+@pytest.mark.parametrize(
+    ("outcome", "signed_reason", "expected_reason", "job_status", "job_reason"),
+    [
+        ("SUCCESS", None, None, "COMPLETED", None),
+        ("FAILED", "WORKER_FAULT", "WORKER_FAULT", "FAILED", "WORKER_FAULT"),
+        ("FAILED", "JOB_FAULT", "JOB_FAULT", "FAILED", "JOB_FAULT"),
+    ],
+)
+def test_business_state_accepts_only_canonical_reference_finalization_mapping(
+    outcome: str,
+    signed_reason: str | None,
+    expected_reason: str | None,
+    job_status: str,
+    job_reason: str | None,
+) -> None:
+    state = (
+        job_status,
+        job_reason,
+        "CLOSED",
+        "COMMITTED",
+        "ACKED",
+        "ACCEPTED",
+        "result-id",
+        "RELEASED",
+        outcome,
+        signed_reason,
+        outcome,
+        expected_reason,
+    )
+
+    assert simulator_runtime_smoke._business_state_matches_reference(state)
+
+    mismapped_state = (*state[:1], "WORKER_FAULT" if job_reason is None else None, *state[2:])
+    assert not simulator_runtime_smoke._business_state_matches_reference(mismapped_state)
+
+
+def test_business_state_rejects_signed_result_that_differs_from_protected_reference() -> None:
+    state = (
+        "FAILED",
+        "WORKER_FAULT",
+        "CLOSED",
+        "COMMITTED",
+        "ACKED",
+        "ACCEPTED",
+        "result-id",
+        "RELEASED",
+        "FAILED",
+        "WORKER_FAULT",
+        "SUCCESS",
+        None,
+    )
+
+    assert not simulator_runtime_smoke._business_state_matches_reference(state)
+
+
+def test_business_state_rejects_unrecognized_signed_outcome() -> None:
+    state = (
+        "COMPLETED",
+        None,
+        "CLOSED",
+        "COMMITTED",
+        "ACKED",
+        "ACCEPTED",
+        "result-id",
+        "RELEASED",
+        "UNKNOWN",
+        None,
+        "UNKNOWN",
+        None,
+    )
+
+    assert not simulator_runtime_smoke._business_state_matches_reference(state)
