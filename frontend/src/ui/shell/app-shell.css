@@ -52,7 +52,7 @@
 .fx-topbar-account .auth-account dt { color: var(--fx-subtle); font-size: 0.61rem; }
 .fx-topbar-account .auth-account dd { overflow: hidden; max-width: 170px; margin: 0; color: var(--fx-muted); font-size: 0.7rem; text-overflow: ellipsis; white-space: nowrap; }
 .fx-topbar-account .auth-account dd:nth-of-type(2) { color: var(--fx-text); }
-.fx-topbar-account .auth-account button { min-height: 38px; justify-self: auto; margin: 0; padding: 0 13px; border: 1px solid var(--fx-border); border-radius: 9px; color: var(--fx-text); background: var(--fx-surface); cursor: pointer; }
+.fx-topbar-account .auth-account button { min-height: 44px; justify-self: auto; margin: 0; padding: 0 13px; border: 1px solid var(--fx-border); border-radius: 9px; color: var(--fx-text); background: var(--fx-surface); cursor: pointer; }
 .fx-topbar-account .auth-account button:hover:not(:disabled) { border-color: var(--fx-border-strong); background: var(--fx-surface-raised); }
 .fx-topbar-account .auth-hint { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .fx-main-content { width: min(100%, 1450px); margin: 0 auto; padding: clamp(28px, 4vw, 58px); }
@@ -76,13 +76,13 @@
   .fx-sidebar { position: static; width: auto; padding: 16px 18px 0; border-right: 0; background: transparent; }
   .fx-nav-label, .fx-sidebar-foot { display: none; }
   .fx-nav { display: flex; gap: 5px; overflow-x: auto; margin: 17px -18px 0; padding: 0 18px 12px; border-bottom: 1px solid rgb(105 117 136 / 19%); }
-  .fx-nav-link { min-height: 40px; flex: 0 0 auto; gap: 7px; padding: 0 10px; font-size: 0.76rem; }
+  .fx-nav-link { min-height: 44px; flex: 0 0 auto; gap: 7px; padding: 0 10px; font-size: 0.76rem; }
   .fx-nav-icon, .fx-nav-soon { display: none; }
   .fx-main-column { min-height: auto; margin-left: 0; }
   .fx-topbar { position: static; min-height: 66px; gap: 12px; padding: 12px 18px; }
   .fx-topbar-kicker, .fx-account-avatar, .fx-topbar-account .auth-account dl { display: none; }
   .fx-topbar-account .auth-account { gap: 0; }
-  .fx-topbar-account .auth-account button { min-height: 36px; font-size: 0.77rem; }
+  .fx-topbar-account .auth-account button { min-height: 44px; font-size: 0.77rem; }
   .fx-main-content { padding: 27px 18px; }
 }
 @media (max-width: 420px) {
