@@ -49,7 +49,7 @@ from test_key_lifecycle_postgres import active_keys, new_worker
 from test_key_provisioning_role_postgres import LOGIN, provisioning_login
 
 BUDGETS = {"lock_timeout_ms": 20_000, "statement_timeout_ms": 25_000}
-WRITES = ("INSERT INTO worker_public_keys", "UPDATE worker_public_keys")
+WRITES = ("INSERT INTO public.worker_public_keys", "UPDATE public.worker_public_keys")
 
 # Every advisory lock of one backend, named by its identity: the Worker lock lives in the single-bigint space
 # (objsubid 1), the key-identity lock in the two-integer space (objsubid 2).
