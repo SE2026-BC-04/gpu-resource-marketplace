@@ -29,3 +29,18 @@ def test_manager_fast_ci_selects_the_complete_allowlist_subset_present_in_this_c
         path for path in MANAGER_FAST_TEST_PATHS if (root / path).is_file()
     )
     assert manager_fast_test_paths(root) == expected
+
+
+def test_manager_fast_selector_is_stable_for_partial_checkouts(tmp_path: Path) -> None:
+    selected = (
+        "backend/tests/test_manager_outbox_executor.py",
+        "backend/tests/test_manager_resource_admission.py",
+    )
+    for test_path in reversed(selected):
+        path = tmp_path / test_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    assert manager_fast_test_paths(tmp_path) == tuple(
+        test_path for test_path in MANAGER_FAST_TEST_PATHS if test_path in selected
+    )
