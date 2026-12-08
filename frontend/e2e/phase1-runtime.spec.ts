@@ -23,11 +23,11 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
     response.request().method() === "POST" &&
     new URL(response.url()).pathname === "/api/v1/gpu-listings",
   );
-  await page.getByRole("button", { name: "Tạo Listing" }).click();
-  await page.getByLabel("Model GPU").fill("E2E Browser GPU");
+  await page.getByRole("button", { name: "Create Listing" }).click();
+  await page.getByLabel("GPU model").fill("E2E Browser GPU");
   await page.getByLabel("VRAM (GB)").fill("80");
-  await page.getByLabel("Tổng GPU").fill("4");
-  await page.getByRole("button", { name: "Lưu Listing" }).click();
+  await page.getByLabel("Total GPUs").fill("4");
+  await page.getByRole("button", { name: "Save Listing" }).click();
 
   const listingResponse = await listingResponsePromise;
   expect(listingResponse.status()).toBe(201);

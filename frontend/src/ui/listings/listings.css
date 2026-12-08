@@ -1,7 +1,7 @@
 .listings-shell { width: min(100%, 1200px); margin: 0 auto; color: var(--fx-text); }
 .listings-shell h2, .listings-shell h3 { color: var(--fx-text); }
 .listings-shell button, .listings-shell input, .listings-shell select { font: inherit; }
-.listings-shell button { min-height: 42px; padding: 9px 15px; border: 1px solid var(--fx-border-strong); border-radius: var(--fx-radius-sm); background: var(--fx-surface-raised); color: var(--fx-text); cursor: pointer; transition: border-color .16s, background .16s, transform .16s; }
+.listings-shell button { min-height: 44px; padding: 9px 15px; border: 1px solid var(--fx-border-strong); border-radius: var(--fx-radius-sm); background: var(--fx-surface-raised); color: var(--fx-text); cursor: pointer; transition: border-color .16s, background .16s, transform .16s; }
 .listings-shell button:hover:not(:disabled) { border-color: var(--fx-brand); background: var(--fx-surface-soft); transform: translateY(-1px); }
 .listings-shell button:disabled { opacity: .55; cursor: not-allowed; }
 .listings-shell .listings-primary { border-color: var(--fx-brand); background: var(--fx-brand); color: #1d100b; font-weight: 800; }
@@ -19,7 +19,7 @@
 .listings-toolbar, .listings-actions { display: flex; align-items: end; flex-wrap: wrap; gap: var(--fx-space-3); margin: 20px 0; }
 .listings-toolbar { padding: var(--fx-space-4); background: var(--fx-surface); }
 .listings-shell label { display: flex; flex-direction: column; gap: var(--fx-space-2); font-size: .85rem; font-weight: 650; color: var(--fx-muted); }
-.listings-shell input, .listings-shell select { min-height: 42px; min-width: 0; padding: 9px 12px; border: 1px solid var(--fx-border-strong); border-radius: var(--fx-radius-sm); background: var(--fx-surface-raised); color: var(--fx-text); }
+.listings-shell input, .listings-shell select { min-height: 44px; min-width: 0; padding: 9px 12px; border: 1px solid var(--fx-border-strong); border-radius: var(--fx-radius-sm); background: var(--fx-surface-raised); color: var(--fx-text); }
 .listings-shell input::placeholder { color: var(--fx-subtle); }
 .listings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr)); gap: var(--fx-space-4); margin: var(--fx-space-6) 0; }
 .listings-card, .listings-panel { border: 1px solid var(--fx-border); border-radius: var(--fx-radius-lg); background: var(--fx-surface); padding: var(--fx-space-6); box-shadow: var(--fx-shadow-panel); }
