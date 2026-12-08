@@ -2,6 +2,9 @@
 
 **Owner:** TV2 · **Status:** `PROPOSED_FOR_ACK` (TV1 activation; TV3 + TV5 for Inbox) · **Date:** 2026-11-08
 **Basis:** `Phase_2B_v1.3.md` §2.3–2.4 (`P2B-OPEN-03`, `03A` = approved *intent* only), `0002_phase1b_grants.py`.
+
+**Scoped acceptance (2026-12-02):** TV1 `DEC-P2B-R2-SCOPED-ACK-01` ([PR #112 comment 7349305070](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/112#issuecomment-7349305070)) accepts the `result_inbox` rows of §1 (D-01 option C) and the P1 identifier columns (D-05/D-13) for revision `0007_phase2b_r2_grants`, as a lead-delegated acceptance for TV3/TV4/TV5, not as their signatures or independent reviews. The revision also checks the database and schema privileges of `0002` (all four runtime roles `CONNECT` and `USAGE ON SCHEMA public`, explicit only for the two groups, no `PUBLIC` privilege on the database) before and after granting (DB-R03). Provider statements stay unproven until their own slices.
+
 This is an inventory of intended privileges, not tested GRANT SQL. Every row must be proven with the real logins `gpm_api_app` and `gpm_manager_app` and the SQL the ORM actually emits (`P2B-DRT-02`). **No grant is widened to make a test pass**; a failing statement changes the adapter first, or goes back to review.
 
 Legend: `R(c)` column SELECT, `I(c)` column INSERT, `U(c)` column UPDATE, `—` nothing. Privileges are granted to the **groups** `gpm_api_rw` / `gpm_manager_rw`; logins inherit. `FOR UPDATE`/`FOR SHARE` need `UPDATE` on at least one column of the table, which matters for lock design (§4).
@@ -78,3 +81,7 @@ R2 repeats the shape of `0002`'s final check, with the Phase 2 matrix: after gra
 | Reads | `list_pending_candidates`, `list_due_running_jobs` and the read-only `reconcile_settlement` (`B-IF-07A`) use only privileges already listed in §1-§2 (the last also reads `allocations`, `signed_results` and `job_reputation_contributions`, all `R(all)` for the Manager): `result_inbox` `R(id, received_at, state, bound_job_id, bound_attempt_id)`, `jobs` `R(id, status)`, `execution_attempts` `R(job_id, hard_deadline_at)` |
 | Restriction that is not a grant | the Manager holds `R(all)` on `result_inbox`, including `original_envelope_raw`; the discovery statements use an explicit column list and never select it. This is a code and test property (`P2B-DRT-39/40`), not something a column grant can enforce |
 | Proof | `P2B-DRT-40` (native `gpm_manager_app` runs the three reads; `gpm_api_app` `42501`); R2 self-check inventory and the expected list do not change |
+
+## 9. Gate B settlement fence (accepted design direction; not approved SQL, nothing granted)
+
+Source: `DEC-P2B-GATE-B-MVP-ACCEPT-04` (PR #139 comment 7368885983); `../TV2_GATE_B_FENCE_LEDGER_V03_DELTA.md` sections 4 and 5. Manager group: `UPDATE` on the settlement columns of `execution_attempts` except `closed_xid` and `recovery_log` (its table `SELECT` already covers new columns). API group and `PUBLIC`: nothing. Recovery: separate approver and executor `NOLOGIN` groups with personal logins, `EXECUTE` on one function each, no table DML; a `NOLOGIN` function owner with the minimum column privileges, each justified by a native test. No login in two of these groups or in a runtime group. Once the Manager column `UPDATE` exists, section 4's first bullet no longer holds: settlement transactions lock the attempt row after Job and before the allocation; the API still reads it without a lock.

@@ -1,5 +1,5 @@
 # TV1 — System Integration & Team Coordination
-Trạng thái: kế hoạch giao việc; chưa cấp quyền code.
+Trạng thái: kế hoạch MVP đã được TV1 chọn; chỉ triển khai phạm vi được giao riêng, giữ điều kiện dependency/landing và chưa nghiệm thu tích hợp.
 
 | Đợt | Delivery | Kết quả |
 |---|---|---|

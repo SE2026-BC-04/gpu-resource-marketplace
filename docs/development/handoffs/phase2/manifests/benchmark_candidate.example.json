@@ -1,0 +1,111 @@
+{
+  "profile": "BENCHMARK_CANDIDATE",
+  "source_revision": "c64e8bf8a5df0630513932d56ca704e970bc142a",
+  "parameters": {
+    "manager.executor.max_workers": {
+      "value": 4,
+      "unit": "workers",
+      "owner": "TV1",
+      "status": "BENCHMARK_CANDIDATE",
+      "source_ref": "PHASE2_REMAINING_DECISIONS.md#A3 candidate screening grid"
+    },
+    "manager.executor.max_pending": {
+      "value": 4,
+      "unit": "operations",
+      "owner": "TV1",
+      "status": "BENCHMARK_CANDIDATE",
+      "source_ref": "PHASE2_REMAINING_DECISIONS.md#A3 candidate screening grid"
+    },
+    "manager.candidate.executor_id": {
+      "value": "benchmark-candidate-pool",
+      "unit": "pool-id",
+      "owner": "TV1",
+      "status": "BENCHMARK_CANDIDATE",
+      "source_ref": "B-IF-07A requires an isolated Candidate pool"
+    },
+    "manager.deadline.executor_id": {
+      "value": "benchmark-deadline-pool",
+      "unit": "pool-id",
+      "owner": "TV1",
+      "status": "BENCHMARK_CANDIDATE",
+      "source_ref": "B-IF-07A requires a physically distinct Deadline pool"
+    },
+    "manager.candidate.max_workers": {
+      "value": 1,
+      "unit": "workers",
+      "owner": "TV1",
+      "status": "BENCHMARK_CANDIDATE",
+      "source_ref": "TV1 A6 baseline candidate; not a production budget"
+    },
+    "manager.candidate.reserved_workers": {
+      "value": 1,
+      "unit": "workers",
+      "owner": "TV1",
+      "status": "BENCHMARK_CANDIDATE",
+      "source_ref": "B-IF-07A lane reservation; measure capacity under contention"
+    },
+    "manager.candidate.max_pending": {
+      "value": 0,
+      "unit": "operations",
+      "owner": "TV1",
+      "status": "BENCHMARK_CANDIDATE",
+      "source_ref": "TV1 A6 baseline candidate; not a production budget"
+    },
+    "manager.deadline.max_workers": {
+      "value": 1,
+      "unit": "workers",
+      "owner": "TV1",
+      "status": "BENCHMARK_CANDIDATE",
+      "source_ref": "D-20 requires an isolated Deadline worker; measure progress"
+    },
+    "manager.deadline.reserved_workers": {
+      "value": 1,
+      "unit": "workers",
+      "owner": "TV1",
+      "status": "BENCHMARK_CANDIDATE",
+      "source_ref": "D-20 lane reservation; measure capacity under contention"
+    },
+    "manager.deadline.max_pending": {
+      "value": 0,
+      "unit": "operations",
+      "owner": "TV1",
+      "status": "BENCHMARK_CANDIDATE",
+      "source_ref": "TV1 A6 baseline candidate; not a production budget"
+    },
+    "postgres.manager.pool_size": {
+      "value": 4,
+      "unit": "connections",
+      "owner": "TV1+TV2",
+      "status": "BENCHMARK_CANDIDATE",
+      "source_ref": "PHASE2_REMAINING_DECISIONS.md#A3 candidate screening grid"
+    },
+    "postgres.manager.max_overflow": {
+      "value": 0,
+      "unit": "connections",
+      "owner": "TV1+TV2",
+      "status": "BENCHMARK_CANDIDATE",
+      "source_ref": "PHASE2_REMAINING_DECISIONS.md#A3 candidate screening grid"
+    },
+    "postgres.manager.pool_timeout_seconds": {
+      "value": 0.5,
+      "unit": "seconds",
+      "owner": "TV1+TV2",
+      "status": "BENCHMARK_CANDIDATE",
+      "source_ref": "PHASE2_REMAINING_DECISIONS.md#A3 candidate screening grid"
+    },
+    "postgres.lock_timeout_ms": {
+      "value": 2000,
+      "unit": "milliseconds",
+      "owner": "TV2",
+      "status": "BENCHMARK_CANDIDATE",
+      "source_ref": "PHASE2_REMAINING_DECISIONS.md#A3 test candidate only; must be measured"
+    },
+    "postgres.statement_timeout_ms": {
+      "value": 10000,
+      "unit": "milliseconds",
+      "owner": "TV2",
+      "status": "BENCHMARK_CANDIDATE",
+      "source_ref": "PHASE2_REMAINING_DECISIONS.md#A3 test candidate only; must be measured"
+    }
+  }
+}

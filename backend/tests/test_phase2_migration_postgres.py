@@ -262,11 +262,11 @@ def parent_database(clean_database: Engine, alembic_config: Config) -> Engine:
 # -- P2B-MIG-01 / P2B-DRT-01 (R1 part) -------------------------------------------------------------
 
 
-def test_p2b_mig_01_the_r1_revision_hangs_off_the_accepted_head_and_is_the_only_head(
+def test_p2b_mig_01_the_r1_revision_hangs_off_the_accepted_head_on_a_single_head_graph(
     alembic_config: Config,
 ) -> None:
     script = ScriptDirectory.from_config(alembic_config)
-    assert script.get_heads() == [R1_REVISION]
+    assert len(script.get_heads()) == 1  # later revisions (R2 onwards) stay on one line
     revision = script.get_revision(R1_REVISION)
     assert revision.down_revision == PARENT
     assert revision.branch_labels == set() and revision.dependencies is None
@@ -277,7 +277,7 @@ def test_p2b_mig_01_fresh_upgrade_adds_exactly_six_tables_and_names_match_the_ma
 ) -> None:
     before = user_tables(parent_database)
     assert before == EXPECTED_TABLES
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
 
     after = user_tables(parent_database)
     assert after - before == PHASE2_TABLES and before < after
@@ -294,7 +294,7 @@ def test_p2b_mig_01_fresh_upgrade_adds_exactly_six_tables_and_names_match_the_ma
 
 
 def test_p2b_mig_01_column_inventory_matches_the_schema_matrix(parent_database: Engine, alembic_config: Config) -> None:
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     with parent_database.connect() as connection:
         for table, expected in EXPECTED_COLUMNS.items():
             rows = connection.execute(
@@ -309,7 +309,7 @@ def test_p2b_mig_01_column_inventory_matches_the_schema_matrix(parent_database: 
 
 
 def test_p2b_mig_01_the_load_bearing_indexes_and_foreign_key_actions(parent_database: Engine, alembic_config: Config) -> None:
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     with parent_database.connect() as connection:
         defs = dict(
             connection.execute(
@@ -377,7 +377,7 @@ def test_p2b_mig_01_r1_changes_no_phase1_object_and_creates_no_function_or_trigg
 
     with parent_database.connect() as connection:
         before = inventory(connection)
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     with parent_database.connect() as connection:
         after = inventory(connection)
     assert after == before
@@ -389,7 +389,7 @@ def test_p2b_mig_01_r1_changes_no_phase1_object_and_creates_no_function_or_trigg
 def test_p2b_mig_06_result_inbox_unique_surface_and_rejection_code_check(
     parent_database: Engine, alembic_config: Config
 ) -> None:
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     with parent_database.connect() as connection:
         unique_like = {
             row[0]
@@ -428,7 +428,7 @@ def test_null_sensitive_checks_are_wrapped_in_coalesce_and_use_no_mutable_cast(
     parent_database: Engine, alembic_config: Config
 ) -> None:
     """A CHECK accepts NULL, so the two predicates over nullable inputs must fail closed (D-05, TV3 action 1)."""
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     with parent_database.connect() as connection:
         definitions = dict(
             connection.execute(
@@ -461,7 +461,7 @@ def test_p2b_mig_02_an_injected_ddl_error_rolls_the_whole_revision_back(
         connection.execute(text("CREATE SEQUENCE ix_result_inbox_pending"))
     try:
         with pytest.raises(DBAPIError) as caught:
-            command.upgrade(alembic_config, "head")
+            command.upgrade(alembic_config, R1_REVISION)
         assert caught.value.orig.sqlstate == "42P07"  # type: ignore[attr-defined]  # duplicate_table
         assert user_tables(parent_database) == EXPECTED_TABLES
         assert alembic_version(parent_database) == [PARENT]
@@ -479,7 +479,7 @@ def test_p2b_mig_02_an_injected_ddl_error_rolls_the_whole_revision_back(
     finally:
         with parent_database.begin() as connection:
             connection.execute(text("DROP SEQUENCE IF EXISTS ix_result_inbox_pending"))
-    command.upgrade(alembic_config, "head")  # the revision is repeatable once the cause is gone
+    command.upgrade(alembic_config, R1_REVISION)  # the revision is repeatable once the cause is gone
     assert user_tables(parent_database) == EXPECTED_TABLES | PHASE2_TABLES
 
 
@@ -490,7 +490,7 @@ def test_p2b_mig_03_existing_phase1_rows_are_preserved(parent_database: Engine, 
     seed_phase1_committed(parent_database)
     before = phase1_fingerprint(parent_database)
     assert before["jobs"][0] == 3 and before["simulation_references"][0] == 1 and before["audit_events"][0] == 1
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     assert phase1_fingerprint(parent_database) == before
     with parent_database.connect() as connection:
         assert set(row_counts(connection).values()) == {0}
@@ -504,7 +504,7 @@ def test_p2b_mig_04_upgrade_downgrade_upgrade_round_trip_on_the_disposable_datab
 ) -> None:
     seed_phase1_committed(parent_database)
     phase1 = phase1_fingerprint(parent_database)
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     first = phase2_definitions(parent_database)
     assert first  # constraints and indexes exist
 
@@ -513,7 +513,7 @@ def test_p2b_mig_04_upgrade_downgrade_upgrade_round_trip_on_the_disposable_datab
     assert alembic_version(parent_database) == [PARENT]
     assert phase1_fingerprint(parent_database) == phase1
 
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     assert user_tables(parent_database) == EXPECTED_TABLES | PHASE2_TABLES
     assert phase2_definitions(parent_database) == first
     assert phase1_fingerprint(parent_database) == phase1
@@ -522,10 +522,10 @@ def test_p2b_mig_04_upgrade_downgrade_upgrade_round_trip_on_the_disposable_datab
 def test_p2b_mig_04_downgrade_drops_in_reverse_dependency_order_without_side_effects(
     parent_database: Engine, alembic_config: Config
 ) -> None:
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     command.downgrade(alembic_config, "base")  # every revision, Phase 2 first
     assert user_tables(parent_database) == set()
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     assert user_tables(parent_database) == EXPECTED_TABLES | PHASE2_TABLES
     assert PHASE2_TABLES_REVERSE == tuple(reversed(PHASE2_TABLE_ORDER))
     source = (VERSIONS / "0006_phase2b_schema.py").read_text(encoding="utf-8")
@@ -559,7 +559,7 @@ def populate_only(engine: Engine, table: str) -> dict[str, int]:
 def test_downgrade_refuses_when_any_phase2_row_exists_and_has_no_override(
     parent_database: Engine, alembic_config: Config, monkeypatch: pytest.MonkeyPatch, table: str
 ) -> None:
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     counts = populate_only(parent_database, table)
 
     # The retired flag, in every spelling, must change nothing: no environment variable can authorize a drop.
@@ -589,7 +589,7 @@ def test_downgrade_has_no_destructive_override_in_the_revision_source() -> None:
 def test_downgrade_refusal_names_every_populated_table_and_never_prints_row_content(
     parent_database: Engine, alembic_config: Config
 ) -> None:
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     with parent_database.begin() as connection:
         seed_graph(connection)
     with pytest.raises(RuntimeError) as caught:
@@ -605,7 +605,7 @@ def test_downgrade_guard_holds_access_exclusive_locks_on_all_six_tables_until_th
     parent_database: Engine, alembic_config: Config
 ) -> None:
     """After the guard returns, a concurrent writer is shut out: the empty check cannot go stale before the drop."""
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     with parent_database.begin() as connection:
         seed = seed_phase1(connection)
     guard_connection = parent_database.connect()
@@ -680,7 +680,7 @@ def test_a_concurrent_uncommitted_insert_is_waited_for_and_never_silently_droppe
     The writer holds an uncommitted insert. The downgrade must queue behind it, see the committed row afterwards and
     refuse. The row must still exist, the tables must still exist and the revision must still be R1.
     """
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     with parent_database.begin() as connection:
         seed = seed_phase1(connection)
     writer = parent_database.connect()
@@ -711,7 +711,7 @@ def test_a_concurrent_uncommitted_insert_is_waited_for_and_never_silently_droppe
 def test_a_concurrent_insert_that_rolls_back_lets_the_downgrade_of_empty_tables_finish(
     parent_database: Engine, alembic_config: Config
 ) -> None:
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     with parent_database.begin() as connection:
         seed = seed_phase1(connection)
     writer = parent_database.connect()
@@ -737,7 +737,7 @@ def test_a_blocked_downgrade_fails_closed_on_the_lock_timeout_and_loses_nothing(
     parent_database: Engine, alembic_config: Config, test_database: TestDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An operator-set (or default) lock_timeout turns an indefinitely blocked downgrade into a clean refusal."""
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     with parent_database.begin() as connection:
         seed = seed_phase1(connection)
     monkeypatch.setenv(
@@ -767,7 +767,7 @@ def test_downgrade_guard_refuses_a_stronger_isolation_level_before_requesting_an
     parent_database: Engine, alembic_config: Config, level: str
 ) -> None:
     """TV4 P1: a snapshot fixed before the locks would hide a row committed while the guard waits, so refuse first."""
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     with parent_database.connect().execution_options(isolation_level=level) as connection:
         transaction = connection.begin()
         try:
@@ -789,7 +789,7 @@ def test_downgrade_guard_refuses_a_stronger_isolation_level_before_requesting_an
 
 
 def test_downgrade_guard_accepts_the_default_read_committed_level(parent_database: Engine, alembic_config: Config) -> None:
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     with parent_database.connect() as connection:
         transaction = connection.begin()
         try:
@@ -807,7 +807,7 @@ def test_downgrade_through_alembic_under_serializable_refuses_instead_of_droppin
     The downgrade must refuse at once (it must not queue behind the writer on a stale snapshot), drop nothing, and the
     writer's committed row must survive.
     """
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     with parent_database.begin() as connection:
         seed = seed_phase1(connection)
     monkeypatch.setenv(
@@ -919,7 +919,7 @@ def test_upgrade_through_alembic_refuses_before_any_ddl_when_a_table_already_exi
     with parent_database.begin() as connection:
         connection.execute(text("CREATE TABLE result_inbox (squatter integer)"))
     with pytest.raises(RuntimeError, match="result_inbox"):
-        command.upgrade(alembic_config, "head")
+        command.upgrade(alembic_config, R1_REVISION)
     assert user_tables(parent_database) == EXPECTED_TABLES | {"result_inbox"}
     assert alembic_version(parent_database) == [PARENT]
 
@@ -928,7 +928,10 @@ def test_upgrade_through_alembic_refuses_a_second_head_before_any_ddl(
     parent_database: Engine, alembic_config: Config, tmp_path: Path
 ) -> None:
     scripts = tmp_path / "migrations"
-    shutil.copytree(BACKEND_ROOT / "migrations", scripts, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(
+        BACKEND_ROOT / "migrations", scripts,
+        ignore=shutil.ignore_patterns("__pycache__", "0007_*", "0008_*", "0009_*", "0010_*", "0011_*", "0012_*", "0013_*", "0014_*", "0015_*"),
+    )
     (scripts / "versions" / "9999_other_head.py").write_text(
         'revision = "9999_other_head"\ndown_revision = "0004_phase1b_jobs_guard_delete"\n'
         "branch_labels = None\ndepends_on = None\n\n\ndef upgrade() -> None:\n    pass\n\n\n"
@@ -954,7 +957,7 @@ COLUMN_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "REFERENCES")
 def test_r1_grants_nothing_effective_direct_inherited_or_default_to_the_runtime_roles(
     parent_database: Engine, alembic_config: Config
 ) -> None:
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     with parent_database.connect() as connection:
         for table in PHASE2_TABLES:
             relation = f"public.{table}"
@@ -991,7 +994,7 @@ def test_native_runtime_logins_cannot_touch_the_six_tables_after_r1(
     Role passwords are cluster-wide, so this runs inside ``restored_login_role_credentials``; the engines
     are disposed before the verifiers are restored (``DB_TEST_ISOLATION.md`` section 2).
     """
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     refused: dict[tuple[str, str, str], str] = {}
     with restored_login_role_credentials(parent_database):
         passwords = {role: secrets.token_hex(16) for role in ("gpm_api_app", "gpm_manager_app")}
@@ -1047,7 +1050,7 @@ def public_relations(engine: Engine) -> set[str]:
 @pytest.fixture
 def r1_applied_transaction(parent_database: Engine, alembic_config: Config) -> Connection:
     """R1 applied; everything the test does to roles and ACLs is rolled back with the connection."""
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     with parent_database.connect() as connection:
         transaction = connection.begin()
         try:
@@ -1150,7 +1153,7 @@ def test_upgrade_aborts_and_rolls_back_everything_under_an_altered_default_acl(
         connection.execute(text(f"ALTER DEFAULT PRIVILEGES {scope} GRANT {privilege} ON TABLES TO {role}"))
     try:
         with pytest.raises(RuntimeError, match="effective privilege") as caught:
-            command.upgrade(alembic_config, "head")
+            command.upgrade(alembic_config, R1_REVISION)
         message = str(caught.value)
         assert role in message
         assert "pg_default_acl" in message  # the usual cause is named for the operator
@@ -1162,7 +1165,7 @@ def test_upgrade_aborts_and_rolls_back_everything_under_an_altered_default_acl(
     finally:
         with parent_database.begin() as connection:
             connection.execute(text(f"ALTER DEFAULT PRIVILEGES {scope} REVOKE {privilege} ON TABLES FROM {role}"))
-    command.upgrade(alembic_config, "head")  # repeatable once the cause is removed
+    command.upgrade(alembic_config, R1_REVISION)  # repeatable once the cause is removed
     assert user_tables(parent_database) == EXPECTED_TABLES | PHASE2_TABLES
 
 
@@ -1180,7 +1183,7 @@ def test_upgrade_aborts_on_a_default_acl_reached_through_inherited_membership(
             connection.execute(text(statement))
     try:
         with pytest.raises(RuntimeError, match="effective privilege") as caught:
-            command.upgrade(alembic_config, "head")
+            command.upgrade(alembic_config, R1_REVISION)
         assert "gpm_manager_p2b_probe" in str(caught.value)
         assert user_tables(parent_database) == EXPECTED_TABLES
         assert public_relations(parent_database) == before_relations
@@ -1191,7 +1194,7 @@ def test_upgrade_aborts_on_a_default_acl_reached_through_inherited_membership(
             connection.execute(text("DROP OWNED BY p2b_probe_grp, gpm_manager_p2b_probe"))
             connection.execute(text("DROP ROLE gpm_manager_p2b_probe"))
             connection.execute(text("DROP ROLE p2b_probe_grp"))
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
 
 
 def test_the_privilege_check_runs_after_the_last_ddl_statement() -> None:
@@ -1273,7 +1276,7 @@ def test_upgrade_through_alembic_refuses_before_any_ddl_under_a_foreign_search_p
 ) -> None:
     monkeypatch.setenv("GPU_MARKETPLACE_DATABASE_URL", with_search_path(test_database, "p2b_scratch,public"))
     with pytest.raises(RuntimeError, match="search_path"):
-        command.upgrade(alembic_config, "head")
+        command.upgrade(alembic_config, R1_REVISION)
     assert user_tables(scratch_schema) == EXPECTED_TABLES
     assert alembic_version(scratch_schema) == [PARENT]
     with scratch_schema.connect() as connection:
@@ -1289,14 +1292,14 @@ def test_upgrade_through_alembic_works_under_an_explicit_public_search_path(
     scratch_schema: Engine, alembic_config: Config, test_database: TestDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GPU_MARKETPLACE_DATABASE_URL", with_search_path(test_database, "public"))
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     assert user_tables(scratch_schema) == EXPECTED_TABLES | PHASE2_TABLES
 
 
 def test_downgrade_through_alembic_refuses_under_a_foreign_search_path_and_drops_nothing(
     scratch_schema: Engine, alembic_config: Config, test_database: TestDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     monkeypatch.setenv("GPU_MARKETPLACE_DATABASE_URL", with_search_path(test_database, "p2b_scratch,public"))
     with pytest.raises(RuntimeError, match="search_path"):
         command.downgrade(alembic_config, PARENT)
@@ -1307,7 +1310,7 @@ def test_downgrade_through_alembic_refuses_under_a_foreign_search_path_and_drops
 def test_downgrade_guard_refuses_when_a_phase2_name_resolves_outside_public(
     scratch_schema: Engine, alembic_config: Config
 ) -> None:
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, R1_REVISION)
     with scratch_schema.connect() as connection:
         transaction = connection.begin()
         try:

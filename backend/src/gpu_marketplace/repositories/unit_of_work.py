@@ -1,0 +1,775 @@
+"""Shared Phase 2B unit of work (TV2-P2B-09 foundation).
+
+Implements the contract common to every port, ``P2B_UOW_INTERFACES.md`` section 1:
+one logical transaction is one UoW and one ``Session``, created and closed inside one
+synchronous call; the native runtime identity and ``READ COMMITTED`` are verified before
+any work; a COMMIT is classified from PostgreSQL's answer to it and is never retried here.
+
+The module holds no business statement. A port adapter passes a function that runs its
+statements on a :class:`Transaction` and maps what comes back into its own typed outcome:
+
+* :meth:`PostgresUnitOfWork.write` returns ``Committed``, ``Abandoned`` (the body asked
+  for a rollback), ``CommitRolledBack`` or ``CommitUnknown``, always after cleanup has
+  been attempted. ``CommitUnknown`` must be reconciled from database state, never resent.
+* :meth:`PostgresUnitOfWork.read` runs a read-only transaction that is never committed.
+* A failed begin or statement raises :class:`DependencyUnavailable` carrying only the
+  SQLSTATE and constraint name, so an adapter can recognise ``55P03`` (lock busy),
+  ``40001``/``40P01`` (whole-UoW retry with its own finite budget) or a named constraint.
+* Programming errors raised by the body propagate unchanged after rollback and close.
+
+Transaction ownership. The Session must be fresh: one already in a transaction, holding
+objects or bound to an external ``Connection`` is refused and left untouched, and so is a
+connection in driver autocommit. :meth:`Transaction.execute` accepts SQLAlchemy ``select``,
+``insert``, ``update`` and ``delete`` constructs and textual SQL that is a single statement
+(no ``;``) starting with ``SELECT``, ``INSERT``, ``UPDATE``, ``DELETE`` or ``WITH``;
+anything else raises :class:`StatementRefused` without being sent and poisons the unit of
+work. As a backstop a transaction-local marker is read back when the body returns: if the
+transaction was ended or replaced, :class:`TransactionOwnershipLost` is raised, nothing is
+reported as committed and what the body made durable is unknown.
+
+Consumer review checklist. This is a boundary for trusted internal adapters, not an SQL
+sandbox (``DEC-P2B-PARALLEL-DELIVERY-01``). A production adapter is acceptable only if its
+review confirms that it:
+
+* sends reviewed, parameterized data statements;
+* embeds no transaction-control fragment, including inside a construct, and calls no
+  function that changes the session or the transaction (such as ``set_config``);
+* installs no Session or engine hook that acquires a connection of its own, commits, rolls
+  back or otherwise changes who owns the transaction.
+
+Known residual. The statement boundary does not enforce that list. The marker is read after
+the body has returned, so it can detect but cannot undo an unauthorized commit made inside
+the body, and a body that raises is not checked, so the list also bounds what its error
+means. Do not try to close this gap with a general SQL parser.
+
+COMMIT outcome. Only an error PostgreSQL returned for the COMMIT itself can give
+``CommitRolledBack``. Any other failure during the COMMIT, including one carrying a
+class 23 SQLSTATE from a statement or hook, gives ``CommitUnknown``. A process-control
+exception (``KeyboardInterrupt``, ``SystemExit``) propagates after cleanup and carries the
+result as ``uow_commit``.
+
+Cleanup is reported separately, as :class:`Cleanup`: on every returned result as
+``cleanup`` and on every exception leaving an owned Session as ``uow_cleanup``. A cleanup
+fault never changes what is known about the COMMIT. A result that carries anything but
+``CLEAN`` must not be counted as a successful release by whoever owns the call.
+``INVALIDATED`` is reported when a step failed and afterwards the driver connection is
+observed closed, the Session closed and the pool proxy no longer valid; everything short of
+that is ``UNRESOLVED``. If cleanup itself is interrupted, the remaining steps still run and
+the interrupt propagates with the result (``uow_commit``) or the error already in flight
+(``uow_primary``).
+
+What cleanup values do not prove. ``Cleanup``, ``cleanup``, ``uow_cleanup`` and
+``uow_commit`` are not authoritative proof that a database reservation may be released.
+Without ``report`` the pool check-in is not observed: a failed one can leave the slot checked
+out while this module says ``INVALIDATED`` or even ``CLEAN``, and an error raised before any
+checkout reads ``CLEAN`` by default. Managed production database integration
+waits for the authoritative per-operation evidence of ``DEC-P2A-DB-OWNERSHIP-01``, which
+extends this unit of work: there is no second unit of work or ledger.
+
+Managed reporting (``DEC-P2A-DB-OWNERSHIP-01``) is optional. ``report`` is the owner-issued
+one-shot sink of one operation; it is called exactly once, after cleanup and before the result
+or exception leaves this module, with a :class:`UowCleanupReport` built only from what this unit
+of work observed about its own checkout, never from exception attributes or pool counts. CLEAN
+and INVALIDATED need the Session closed and that checkout ended; CLEAN also needs its pool
+record to have kept the open driver connection, INVALIDATED the driver connection closed.
+A checkout has ended only when the pool's own check-in of its record returned normally, on
+the first check-in of that record after this checkout: a proxy that merely forgot its record
+does not show that, and neither does a later checkout's return.
+NO_OWNERSHIP_ACQUIRED means the Session factory was never entered. Everything else, including
+a failed factory or checkout and a refused Session, is UNRESOLVED. Observing the check-in
+relies on SQLAlchemy internals (the proxy's private ``_connection_record``, and a per-checkout
+wrapper on that record's ``checkin``), verified natively for SQLAlchemy 2.1.5 only: an upgrade
+of SQLAlchemy, its pool or dialect needs the native report tests run again. Where the internals
+are missing or fail, the report is UNRESOLVED; what the call did and what is known about its
+COMMIT are unaffected. The factory is trusted to give a Session with a single bind. A sink that
+raises leaves the outcome as it was and the owner without a report; a process-control exception
+from the sink propagates like one raised during cleanup, unless one is already in flight.
+
+On a managed call no cleanup value that leaves is better than the report
+(``DEC-P2C-FENCE-G1-CLOSEOUT-08``): in the order ``CLEAN``, ``INVALIDATED``, ``UNRESOLVED``,
+a result's ``cleanup`` and an exception's ``uow_cleanup``, including what it carries as
+``uow_commit`` and ``uow_primary``, are lowered to the attestation and never raised to it,
+whether or not the sink accepts the report. Only those values change: the result type, the
+exception and the COMMIT classification stay. A returned read value and :class:`Abandoned`
+carry no cleanup value, so for them the report is the only evidence.
+
+No driver text, SQL, parameter or carried value appears in messages, logs or reprs.
+Adapters must not perform network I/O or wait on other work inside the body.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from enum import StrEnum
+from typing import Any, Generic, TypeVar
+
+from sqlalchemy import CompoundSelect, Delete, Insert, Select, TextClause, TextualSelect, Update, text
+from sqlalchemy.engine import Connection
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from gpu_marketplace.common.uow_cleanup import (
+    CleanupDisposition,
+    CleanupEvidence,
+    UowCleanupReport,
+    UowCleanupReportSink,
+)
+from gpu_marketplace.repositories.commit_outcome import is_definite_commit_rollback
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+P = TypeVar("P")
+
+_MAX_TIMEOUT_MS = 120_000
+
+_ISOLATION_SQL = text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+_IDENTITY_SQL = text(
+    "SELECT current_user, session_user, current_setting('transaction_isolation')"
+)
+_SET_LOCAL_SQL = text("SELECT set_config(:name, :value, true)")
+_PIN_SEARCH_PATH_SQL = text("SELECT pg_catalog.set_config('search_path', :path, true)")
+_SET_MARKER_SQL = text("SELECT set_config('gpm.uow_marker', :marker, true)")
+_MARKER_SQL = text("SELECT current_setting('gpm.uow_marker', true)")
+_READ_ONLY_SQL = text("SELECT set_config('transaction_read_only', 'on', true)")
+
+# With no ``;`` there is one statement, and none starting this way controls a transaction.
+_DATA_STATEMENT = re.compile(r"\s*(select|insert|update|delete|with)\b", re.IGNORECASE)
+
+
+class Cleanup(StrEnum):
+    """What is known about the Session and connection once the call has ended.
+
+    Not proof of release: see the module docstring.
+    """
+
+    CLEAN = "CLEAN"  # rollback (where needed) and close succeeded
+    INVALIDATED = "INVALIDATED"  # a step failed; driver closed, Session closed, proxy invalid
+    UNRESOLVED = "UNRESOLVED"  # a step failed and release cannot be shown
+
+
+class DependencyUnavailable(Exception):
+    """The database could not complete the unit of work; no COMMIT was attempted."""
+
+    def __init__(self, *, sqlstate: str | None = None, constraint: str | None = None) -> None:
+        super().__init__("database dependency unavailable")
+        self.sqlstate = sqlstate
+        self.constraint = constraint
+        self.uow_cleanup = Cleanup.CLEAN
+
+
+class StatementRefused(Exception):
+    """The body asked for something outside the statement boundary. It was never sent."""
+
+    def __init__(self) -> None:
+        super().__init__("statement is outside the unit-of-work boundary")
+        self.uow_cleanup = Cleanup.CLEAN
+
+
+class TransactionOwnershipLost(Exception):
+    """The body ended or replaced the owned transaction. What it made durable is unknown.
+
+    ``intended`` is only what to reconcile. Never retry on this error.
+    """
+
+    def __init__(self, intended: Any) -> None:
+        super().__init__("the unit of work no longer owns its transaction; durability is unknown")
+        self.intended = intended
+        self.uow_cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeIdentity:
+    """The native login (``session_user``) and the roles it may act as (``current_user``)."""
+
+    login: str
+    roles: frozenset[str]
+    # Set for the transaction before the identity check, so that no later name resolves through a login's own path.
+    search_path: str | None = None
+
+
+MANAGER_IDENTITY = RuntimeIdentity(
+    "gpm_manager_app", frozenset({"gpm_manager_app", "gpm_manager_rw"})
+)
+API_IDENTITY = RuntimeIdentity("gpm_api_app", frozenset({"gpm_api_app", "gpm_api_rw"}))
+# DEC-P2B-CLOSEOUT-15: the retention purge only (grants of 0015). Temporary objects are searched last.
+PURGE_IDENTITY = RuntimeIdentity(
+    "gpm_purge_app", frozenset({"gpm_purge_app", "gpm_purge_rw"}), search_path="pg_catalog, pg_temp"
+)
+_APPROVED_IDENTITIES = (API_IDENTITY, MANAGER_IDENTITY, PURGE_IDENTITY)
+
+
+@dataclass(frozen=True, slots=True)
+class Abandon(Generic[T]):
+    """Returned by a write body to roll back and still hand ``value`` to the caller."""
+
+    value: T = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class Committed(Generic[T]):
+    """The COMMIT is durable, whatever ``cleanup`` says."""
+
+    value: T = field(repr=False)
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class Abandoned(Generic[T]):
+    """Rolled back and closed without a fault; a cleanup fault raises instead."""
+
+    value: T = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class CommitRolledBack(Generic[T]):
+    """PostgreSQL proved the COMMIT failed. ``intended`` was never made durable."""
+
+    sqlstate: str
+    intended: T = field(repr=False)
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+@dataclass(frozen=True, slots=True)
+class CommitUnknown(Generic[T]):
+    """The COMMIT may or may not be durable. ``intended`` is only what to reconcile."""
+
+    sqlstate: str | None
+    intended: T = field(repr=False)
+    cleanup: Cleanup = Cleanup.CLEAN
+
+
+WriteResult = Committed[T] | Abandoned[T] | CommitRolledBack[T] | CommitUnknown[T]
+
+
+class Transaction:
+    """Data statements for one body. It cannot commit, roll back or outlive its UoW."""
+
+    def __init__(self, session: Session) -> None:
+        self._session: Session | None = session
+        self._failure: tuple[str | None, str | None] | None = None
+        self._refused = False
+
+    def execute(self, statement: Any, parameters: Mapping[str, Any] | None = None) -> Any:
+        if self._session is None:
+            raise RuntimeError("Unit of work is not active")
+        self._raise_if_failed()
+        if not _is_data_statement(statement):
+            self._refused = True
+            logger.error("uow_statement_refused")
+            raise StatementRefused()
+        try:
+            return self._session.execute(statement, parameters)
+        except SQLAlchemyError as error:
+            self._failure = (_sqlstate(error), _constraint(error))
+            raise _unavailable("uow_statement_failed", error) from None
+
+    def _raise_if_failed(self) -> None:
+        # PostgreSQL answers COMMIT of an aborted transaction with a silent rollback, so a
+        # body that swallowed a failure or a refusal must never reach COMMIT.
+        if self._refused:
+            raise StatementRefused() from None
+        if self._failure is not None:
+            sqlstate, constraint = self._failure
+            raise DependencyUnavailable(sqlstate=sqlstate, constraint=constraint) from None
+
+    def _end(self) -> None:
+        self._session = None
+
+
+class PostgresUnitOfWork:
+    """Runs each call in a fresh restricted-role ``READ COMMITTED`` Session.
+
+    ``sessions`` must connect as the native login of ``identity``, never as an owner, and
+    ``identity`` is one of ``API_IDENTITY``, ``MANAGER_IDENTITY`` or ``PURGE_IDENTITY``. Timeouts are required:
+    their values belong to the runtime budget, not to this module.
+    """
+
+    def __init__(
+        self,
+        sessions: Callable[[], Session],
+        *,
+        identity: RuntimeIdentity,
+        lock_timeout_ms: int,
+        statement_timeout_ms: int,
+    ) -> None:
+        if identity not in _APPROVED_IDENTITIES:
+            raise ValueError("identity must be an approved runtime identity")
+        for value in (lock_timeout_ms, statement_timeout_ms):
+            if type(value) is not int or not 1 <= value <= _MAX_TIMEOUT_MS:
+                raise ValueError(
+                    f"timeouts must be integer milliseconds in [1, {_MAX_TIMEOUT_MS}]"
+                )
+        self._sessions = sessions
+        self._identity = identity
+        self._timeouts = (
+            ("lock_timeout", f"{lock_timeout_ms}ms"),
+            ("statement_timeout", f"{statement_timeout_ms}ms"),
+        )
+
+    def read(self, work: Callable[[Transaction], T], *, report: UowCleanupReportSink | None = None) -> T:
+        """Run ``work`` read-only and return its value after a clean release."""
+        if report is None:
+            return self._read(work, _Ownership())
+        return _reported(report, work, lambda owned: self._read(work, owned))
+
+    def write(
+        self, work: Callable[[Transaction], T | Abandon[T]], *, report: UowCleanupReportSink | None = None
+    ) -> WriteResult[T]:
+        """Run ``work``, then COMMIT once unless it returned :class:`Abandon`."""
+        if report is None:
+            return self._write(work, _Ownership())
+        return _reported(report, work, lambda owned: self._write(work, owned))
+
+    def _read(self, work: Callable[[Transaction], T], owned: _Ownership) -> T:
+        session, held, value = self._run(work, owned, read_only=True)
+        if isinstance(value, Abandon):
+            raise _release_after(session, held, TypeError("a read has nothing to abandon"))
+        _discard(session, held)
+        return value
+
+    def _write(
+        self, work: Callable[[Transaction], T | Abandon[T]], owned: _Ownership
+    ) -> WriteResult[T]:
+        session, held, value = self._run(work, owned, read_only=False)
+        if isinstance(value, Abandon):
+            _discard(session, held)
+            return Abandoned(value.value)
+        try:
+            session.commit()
+        except BaseException as error:
+            return _failed_commit(session, held, value, error)
+        # The COMMIT is durable: a close fault is reported beside it and never hides it.
+        cleanup, failures = _release(session, held, rollback=False)
+        return _settled(Committed(value, cleanup), failures)
+
+    def _run(
+        self, work: Callable[[Transaction], Any], owned: _Ownership, *, read_only: bool
+    ) -> tuple[Session, _Held, Any]:
+        """Begin, verify and run ``work``. On any failure the Session is already released."""
+        owned.factory_entered = True
+        try:
+            session = self._sessions()
+        except SQLAlchemyError as error:
+            raise _unavailable("uow_failed", error) from None
+        _require_fresh(session)
+        held: _Held | None = None
+        transaction: Transaction | None = None
+        try:
+            held = owned.held = _check_out(session)
+            if owned.reported:
+                _observe_return(held)
+            marker = self._begin(session, held, read_only=read_only)
+            transaction = Transaction(session)
+            value = work(transaction)
+            transaction._raise_if_failed()
+            _require_ownership(session, marker, value)
+        except SQLAlchemyError as error:
+            raise _release_after(session, held, _unavailable("uow_failed", error)) from None
+        except BaseException as error:
+            raised = _release_after(session, held, error)
+            if raised is error:
+                raise
+            raise raised from None
+        finally:
+            if transaction is not None:
+                transaction._end()
+        return session, held, value
+
+    def _begin(self, session: Session, held: _Held, *, read_only: bool) -> str:
+        """Verify the transaction and mark it as this unit of work's own."""
+        if held.driver.autocommit is not False:
+            logger.error("uow_session_misconfigured")
+            raise DependencyUnavailable()
+        session.execute(_ISOLATION_SQL)
+        if self._identity.search_path is not None:
+            session.execute(_PIN_SEARCH_PATH_SQL, {"path": self._identity.search_path})
+        role, login, isolation = session.execute(_IDENTITY_SQL).one()
+        if (
+            role not in self._identity.roles
+            or login != self._identity.login
+            or isolation != "read committed"
+        ):
+            logger.error("uow_session_misconfigured")
+            raise DependencyUnavailable()
+        for name, value in self._timeouts:
+            session.execute(_SET_LOCAL_SQL, {"name": name, "value": value})
+        marker = uuid.uuid4().hex
+        session.execute(_SET_MARKER_SQL, {"marker": marker})
+        if read_only:
+            session.execute(_READ_ONLY_SQL)
+        return marker
+
+
+def attested_connection(
+    prepare: Callable[[], P],
+    connect: Callable[[], Connection],
+    work: Callable[[Connection, P], T],
+    *,
+    report: UowCleanupReportSink,
+) -> T:
+    """Run ``work`` on one checkout under its own transaction settings and report that checkout's release.
+
+    Only for a trusted read that :class:`PostgresUnitOfWork`, fixed to ``READ COMMITTED``, cannot carry: the rollout
+    readiness inspection reads under ``REPEATABLE READ``. ``prepare`` runs before anything is acquired. Nothing is
+    committed: the connection is rolled back and closed, and the one report is built from the same observations as the
+    unit of work's own. Isolation, read only mode, identity and timeouts are ``work``'s to establish; none is verified
+    here.
+    """
+
+    def run(owned: _Ownership) -> T:
+        prepared = prepare()
+        owned.factory_entered = True
+        connection = connect()
+        held: _Held | None = None
+        try:
+            checkout = connection.connection
+            held = owned.held = _Held(connection, checkout, checkout.dbapi_connection)
+            _observe_return(held)
+            value = work(connection, prepared)
+        except BaseException as error:
+            raised = _release_after(connection, held, error)
+            if raised is error:
+                raise
+            raise raised from None
+        _discard(connection, held)
+        return value
+
+    return _reported(report, work, run)
+
+
+@dataclass(slots=True)
+class _Held:
+    """The connection of one unit of work, its pool checkout and the driver connection."""
+
+    connection: Any
+    checkout: Any
+    driver: Any
+    record: Any = None  # the pool record behind the checkout, once its return is observed
+    release: Cleanup | None = None  # set once every release step has been attempted
+    session_closed: bool = False
+    returned: list[bool] = field(default_factory=list)  # filled when the pool's check-in returns
+
+
+@dataclass(slots=True)
+class _Ownership:
+    """What one invocation has acquired; the only source of its cleanup report."""
+
+    reported: bool = False
+    factory_entered: bool = False
+    held: _Held | None = None
+
+
+def _require_fresh(session: Session) -> None:
+    """Refuse a Session someone else already uses. It is not ours to roll back or close."""
+    if (
+        session.in_transaction()
+        or session.new
+        or session.identity_map
+        or isinstance(session.bind, Connection)
+    ):
+        logger.error("uow_session_not_fresh")
+        raise DependencyUnavailable()
+
+
+def _check_out(session: Session) -> _Held:
+    session.autoflush = False
+    connection = session.connection()
+    checkout = connection.connection
+    return _Held(connection, checkout, checkout.dbapi_connection)
+
+
+def _observe_return(held: _Held) -> None:
+    """Note when the pool finishes taking this checkout back.
+
+    The record is this unit of work's alone until its check-in, so only the first call after
+    this can be this checkout's own. The class method is wrapped, so wrappers never chain
+    across the checkouts of a reused record, and the wrapper left on the record holds no
+    reference to the checkout. Unknown pool internals leave the return unobserved.
+    """
+    try:
+        record = held.checkout._connection_record
+        take_back = type(record).checkin
+        returned = held.returned
+        unused = [True]
+
+        def checkin(*args: Any, **kwargs: Any) -> None:
+            own = bool(unused) and getattr(record, "in_use", False) is True
+            unused.clear()  # before the pool can hand the record to anyone else
+            take_back(record, *args, **kwargs)
+            if own:
+                returned.append(True)
+
+        record.checkin = checkin
+    except Exception as error:  # noqa: BLE001 - reported as UNRESOLVED, never an outcome
+        _log("uow_return_unobservable", error)
+        return
+    held.record = record
+
+
+def _is_data_statement(statement: Any) -> bool:
+    if isinstance(statement, TextualSelect):
+        statement = statement.element
+    if isinstance(statement, TextClause):
+        return ";" not in statement.text and _DATA_STATEMENT.match(statement.text) is not None
+    return isinstance(statement, (Select, CompoundSelect, Insert, Update, Delete))
+
+
+def _require_ownership(session: Session, marker: str, value: Any) -> None:
+    """A transaction-local setting survives only inside the transaction that set it."""
+    if session.execute(_MARKER_SQL).scalar_one() != marker:
+        logger.error("uow_transaction_ownership_lost")
+        raise TransactionOwnershipLost(value.value if isinstance(value, Abandon) else value)
+
+
+def _failed_commit(
+    session: Session, held: _Held, value: Any, error: BaseException
+) -> CommitRolledBack[Any] | CommitUnknown[Any]:
+    # SQLAlchemy raises PostgreSQL's answer to a COMMIT as a DBAPIError with no statement.
+    # Anything else may follow a durable COMMIT, whatever SQLSTATE it carries.
+    from_commit = isinstance(error, DBAPIError) and error.statement is None
+    sqlstate = _sqlstate(error) if from_commit else None
+    definite = is_definite_commit_rollback(sqlstate)
+    _log("uow_commit_aborted" if definite else "uow_commit_unknown", error)
+    cleanup, failures = _release(session, held, rollback=True)
+    result: CommitRolledBack[Any] | CommitUnknown[Any] = (
+        CommitRolledBack(sqlstate, value, cleanup)  # type: ignore[arg-type]
+        if definite
+        else CommitUnknown(sqlstate, value, cleanup)
+    )
+    if not isinstance(error, Exception):
+        error.uow_commit = result  # type: ignore[attr-defined]
+        _attach(error, cleanup)
+        raise error
+    return _settled(result, failures)
+
+
+R = TypeVar("R")
+
+_BEST_FIRST = (Cleanup.CLEAN, Cleanup.INVALIDATED, Cleanup.UNRESOLVED)
+# The best value each attestation leaves room for. Nothing acquired contradicts nothing.
+_ATTESTED = {
+    CleanupDisposition.NO_OWNERSHIP_ACQUIRED: Cleanup.CLEAN,
+    CleanupDisposition.CLEAN: Cleanup.CLEAN,
+    CleanupDisposition.INVALIDATED: Cleanup.INVALIDATED,
+    CleanupDisposition.UNRESOLVED: Cleanup.UNRESOLVED,
+}
+
+
+def _settled(result: R, failures: list[BaseException]) -> R:
+    """Return ``result``, unless cleanup was interrupted: then the interrupt carries it."""
+    interrupt = _interrupt(failures)
+    if interrupt is None:
+        return result
+    interrupt.uow_commit = result  # type: ignore[attr-defined]
+    _attach(interrupt, result.cleanup)
+    raise interrupt from None
+
+
+def _release(
+    session: Session | Connection, held: _Held | None, *, rollback: bool
+) -> tuple[Cleanup, list[BaseException]]:
+    """Roll back if asked, then close. Both are always attempted; failures are returned."""
+    steps = (session.rollback, session.close) if rollback else (session.close,)
+    failures: list[BaseException] = []
+    session_closed = False
+    for step in steps:
+        try:
+            step()
+        except BaseException as error:  # noqa: BLE001 - callers decide which error wins
+            _log("uow_cleanup_failed", error)
+            failures.append(error)
+            failures.extend(_invalidate(held))
+        else:
+            session_closed = step == session.close
+    if not failures:
+        cleanup = Cleanup.CLEAN
+    elif (
+        session_closed
+        and held is not None
+        and getattr(held.driver, "closed", False)
+        and not held.checkout.is_valid
+    ):
+        cleanup = Cleanup.INVALIDATED
+    else:
+        logger.error("uow_cleanup_unresolved")
+        cleanup = Cleanup.UNRESOLVED
+    if held is not None:
+        held.session_closed = session_closed
+        held.release = cleanup
+    return cleanup, failures
+
+
+def _invalidate(held: _Held | None) -> list[BaseException]:
+    """Discard the connection, only while this unit of work still holds it.
+
+    Returns only a process-control exception; an ordinary fault just leaves the release
+    unproven.
+    """
+    if held is None:
+        return []
+    try:
+        if not held.connection.closed and not held.connection.invalidated:
+            held.connection.invalidate()
+    except BaseException as error:  # noqa: BLE001 - reported as UNRESOLVED by the caller
+        _log("uow_invalidate_failed", error)
+        if not isinstance(error, Exception):
+            return [error]
+    return []
+
+
+def _release_after(session: Session | Connection, held: _Held | None, primary: BaseException) -> BaseException:
+    """Release with ``primary`` in flight and return the exception that must propagate."""
+    cleanup, failures = _release(session, held, rollback=True)
+    interrupt = _interrupt(failures)
+    if interrupt is not None and isinstance(primary, Exception):
+        interrupt.uow_primary = primary  # type: ignore[attr-defined]
+        primary = interrupt
+    _attach(primary, cleanup)
+    return primary
+
+
+def _discard(session: Session | Connection, held: _Held) -> None:
+    """Roll back and close a unit of work that attempted no COMMIT."""
+    cleanup, failures = _release(session, held, rollback=True)
+    if not failures:
+        return
+    error = _interrupt(failures) or next(
+        (failure for failure in failures if not isinstance(failure, SQLAlchemyError)),
+        None,
+    )
+    if error is None:
+        error = DependencyUnavailable()
+    _attach(error, cleanup)
+    raise error from None
+
+
+def _reported(
+    sink: UowCleanupReportSink, work: Callable[..., Any], operation: Callable[[_Ownership], R]
+) -> R:
+    """Run one invocation and publish its single cleanup report before anything leaves."""
+    owned = _Ownership(reported=True)
+    try:
+        if not callable(work):
+            raise TypeError("work must be callable")
+        result = operation(owned)
+    except BaseException as primary:
+        attested, interrupt = _publish(sink, owned)
+        _lower_error(primary, attested)
+        if interrupt is None or not isinstance(primary, Exception):
+            raise
+        interrupt.uow_primary = primary  # type: ignore[attr-defined]
+        cleanup = getattr(primary, "uow_cleanup", None)
+        if cleanup is not None:
+            _attach(interrupt, cleanup)
+        raise interrupt from None
+    attested, interrupt = _publish(sink, owned)
+    result = _lower_result(result, attested)
+    if interrupt is None:
+        return result
+    if isinstance(result, (Committed, Abandoned, CommitRolledBack, CommitUnknown)):
+        interrupt.uow_commit = result  # type: ignore[attr-defined]
+    if owned.held is not None and owned.held.release is not None:
+        _attach(interrupt, owned.held.release)
+    _lower_error(interrupt, attested)
+    raise interrupt from None
+
+
+def _publish(sink: UowCleanupReportSink, owned: _Ownership) -> tuple[Cleanup, BaseException | None]:
+    """Call the sink once. Hand back what was attested, and only a process-control exception."""
+    attested = Cleanup.UNRESOLVED  # stands if the attestation itself cannot be built
+    try:
+        report = _attest(owned)
+        attested = _ATTESTED[report.disposition]
+        sink(report)
+    except BaseException as error:  # noqa: BLE001 - publication never replaces an outcome
+        _log("uow_report_publish_failed", error)
+        if not isinstance(error, Exception):
+            return attested, error
+    return attested, None
+
+
+def _lower(value: Any, attested: Cleanup) -> Cleanup:
+    """The worse of the two; anything that is no cleanup value gives way to ``attested``."""
+    return max(value, attested, key=_BEST_FIRST.index) if isinstance(value, Cleanup) else attested
+
+
+def _lower_result(result: R, attested: Cleanup) -> R:
+    if attested is Cleanup.CLEAN or not isinstance(result, (Committed, CommitRolledBack, CommitUnknown)):
+        return result
+    return replace(result, cleanup=_lower(result.cleanup, attested))
+
+
+def _lower_error(error: BaseException, attested: Cleanup) -> None:
+    """Lower the cleanup values of ``error`` and of what it carries. ``CLEAN`` lowers nothing."""
+    if attested is Cleanup.CLEAN:
+        return
+    primary = getattr(error, "uow_primary", None)
+    for carrier in (error, primary):
+        if carrier is not None:
+            _attach(carrier, _lower(getattr(carrier, "uow_cleanup", None), attested))
+    if hasattr(error, "uow_commit"):
+        error.uow_commit = _lower_result(error.uow_commit, attested)
+
+
+def _attest(owned: _Ownership) -> UowCleanupReport:
+    """Build the report from observed facts; anything not shown leaves it UNRESOLVED."""
+    if not owned.factory_entered:
+        return UowCleanupReport(
+            CleanupDisposition.NO_OWNERSHIP_ACQUIRED, frozenset({CleanupEvidence.NO_ACQUISITION})
+        )
+    held = owned.held
+    if held is None:
+        return UowCleanupReport(CleanupDisposition.UNRESOLVED, frozenset())
+    ended = bool(held.returned) and not held.checkout.is_valid
+    discarded = getattr(held.driver, "closed", False) is True
+    evidence = {
+        item
+        for item, shown in (
+            (CleanupEvidence.SESSION_CLOSED, held.session_closed),
+            (CleanupEvidence.CHECKOUT_ENDED, ended),
+            (CleanupEvidence.PHYSICAL_DISCARD, discarded),
+        )
+        if shown
+    }
+    disposition = CleanupDisposition.UNRESOLVED
+    if held.session_closed and ended and held.release not in (None, Cleanup.UNRESOLVED):
+        if discarded:
+            disposition = CleanupDisposition.INVALIDATED
+        elif held.release is Cleanup.CLEAN and getattr(held.record, "dbapi_connection", None) is held.driver:
+            disposition = CleanupDisposition.CLEAN
+    return UowCleanupReport(disposition, frozenset(evidence))
+
+
+def _interrupt(failures: list[BaseException]) -> BaseException | None:
+    return next((failure for failure in failures if not isinstance(failure, Exception)), None)
+
+
+def _attach(error: BaseException, cleanup: Cleanup) -> None:
+    error.uow_cleanup = cleanup  # type: ignore[attr-defined]
+
+
+def _sqlstate(error: BaseException) -> str | None:
+    original = error.orig if isinstance(error, DBAPIError) else None
+    value = getattr(original, "sqlstate", None)
+    return value if isinstance(value, str) else None
+
+
+def _constraint(error: BaseException) -> str | None:
+    original = error.orig if isinstance(error, DBAPIError) else None
+    value = getattr(getattr(original, "diag", None), "constraint_name", None)
+    return value if isinstance(value, str) else None
+
+
+def _log(event: str, error: BaseException) -> None:
+    # Exception text can contain SQL, parameters or DSN fragments: log type only.
+    logger.error(event, extra={"error_type": type(error).__name__, "sqlstate": _sqlstate(error)})
+
+
+def _unavailable(event: str, error: SQLAlchemyError) -> DependencyUnavailable:
+    _log(event, error)
+    return DependencyUnavailable(sqlstate=_sqlstate(error), constraint=_constraint(error))

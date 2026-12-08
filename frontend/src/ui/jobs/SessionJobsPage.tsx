@@ -5,9 +5,9 @@ import type { SessionStore } from "../../api/session";
 import { JobsPage } from "./JobsPage";
 
 /** Mount Jobs against the same volatile authentication store used by App and Listings. */
-export function SessionJobsPage({ session }: { session: SessionStore }) {
+export function SessionJobsPage({ session, selectedJobId }: { session: SessionStore; selectedJobId?: string | null }) {
   const state = useSyncExternalStore(session.subscribe, session.getState);
   const api = useMemo(() => createJobsApi(session), [session]);
   if (state.status !== "signed-in") return null;
-  return <JobsPage api={api} user={state.user} allowSubmit />;
+  return <JobsPage api={api} user={state.user} allowSubmit selectedJobId={selectedJobId} />;
 }

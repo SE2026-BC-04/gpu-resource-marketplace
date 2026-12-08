@@ -1,0 +1,251 @@
+"""Phase 2B rollout readiness probe (P2B-MIG-05): fail-closed behaviour that needs no database."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import re
+from pathlib import Path
+
+import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy import event
+
+from gpu_marketplace.common import rollout_readiness as readiness
+from gpu_marketplace.common.config import Settings
+from gpu_marketplace.common.rollout_readiness import (
+    PHASE2_ROLLOUT_REVISION,
+    ProbeBudgets,
+    Problem,
+    ProblemCode,
+    RolloutReadiness,
+    create_probe_engine,
+    probe_phase2_rollout,
+)
+from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEvidence, UowCleanupReport
+from gpu_marketplace.manager.service import run_manager
+from gpu_marketplace.repositories.phase2_readiness import PostgresPhase2ReadinessOperation, RolloutNotReady
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+FAKE_SECRET = "not-a-real-password"
+# Port 1 on loopback: nothing listens there.
+UNREACHABLE_URL = f"postgresql+psycopg://probe_user:{FAKE_SECRET}@127.0.0.1:1/probe_database"
+# Explicit test values; production budgets are not decided (PENDING_PARAMS).
+BUDGETS = ProbeBudgets(
+    connect_timeout_seconds=2, pool_timeout_seconds=2, statement_timeout_ms=5_000, lock_timeout_ms=2_000
+)
+FUNCTION_BODY = re.compile(r"CREATE FUNCTION (?:public\.)?(fn_\w+)\(\).*?AS \$(\w+)\$(.*?)\$\2\$", re.DOTALL)
+
+
+def repository_script() -> ScriptDirectory:
+    return ScriptDirectory.from_config(Config(str(BACKEND_ROOT / "alembic.ini")))
+
+
+def reviewed_function_bodies() -> dict[str, str]:
+    """Function bodies as the reviewed migration files define them, never as a database reports them."""
+    bodies: dict[str, str] = {}
+    for path in sorted((BACKEND_ROOT / "migrations" / "versions").glob("*.py")):
+        for name, _, body in FUNCTION_BODY.findall(path.read_text(encoding="utf-8")):
+            assert name not in bodies, f"{name} is defined twice; the pinned fingerprint needs a review"
+            assert "\\" not in body, f"{name} holds a backslash; source text and installed body may differ"
+            bodies[name] = body
+    bodies.update(rendered_fence_bodies())
+    return bodies
+
+
+def rendered_fence_bodies() -> dict[str, str]:
+    """Revisions 0010, 0013, 0014 and 0015 render functions and replace earlier bodies: render the reviewed source."""
+    script = repository_script()
+    fence = script.get_revision("0010_settlement_fence").module
+    statements = [fence._guard_function(name, declare, body) for name, declare, body in fence.FUNCTIONS]
+    statements.append(fence.jobs_delete_function(script, fenced=True).replace("CREATE OR REPLACE", "CREATE", 1))
+    bodies = {name: body for statement in statements for name, _, body in FUNCTION_BODY.findall(statement)}
+    hold = script.get_revision("0013_worker_security_hold").module
+    replaced = hold.jobs_delete_function(script, held=True).replace("CREATE OR REPLACE", "CREATE", 1)
+    bodies.update({name: body for name, _, body in FUNCTION_BODY.findall(replaced)})
+    recovery = script.get_revision("0014_gate_b_recovery").module
+    guard = recovery.guard_function(fence, restore=False).replace("CREATE OR REPLACE", "CREATE", 1)
+    bodies.update({name: body for name, _, body in FUNCTION_BODY.findall(guard)})
+    purge = script.get_revision("0015_job_purge").module
+    for statement in (purge.jobs_delete_function(script, purge=True), purge.LISTING_GUARD):
+        rendered = statement.replace("CREATE OR REPLACE", "CREATE", 1)
+        bodies.update({name: body for name, _, body in FUNCTION_BODY.findall(rendered)})
+    return bodies
+
+
+def test_the_probe_expects_the_single_head_of_the_repository_graph() -> None:
+    assert PHASE2_ROLLOUT_REVISION == "0015_job_purge"
+    assert repository_script().get_heads() == [PHASE2_ROLLOUT_REVISION]
+
+
+def test_the_privilege_delta_is_read_from_the_last_revision_that_names_runtime_grants() -> None:
+    script = repository_script()
+    named = [
+        revision.revision
+        for revision in script.walk_revisions()  # head first
+        if hasattr(revision.module, "METADATA_GRANTS")
+    ]
+
+    assert named[0] == readiness.GRANT_DELTA_REVISION == "0013_worker_security_hold"
+    graph = readiness.load_rollout_graph(script)
+    assert graph is not None
+    assert graph.delta == script.get_revision(readiness.GRANT_DELTA_REVISION).module.METADATA_GRANTS
+
+
+def test_every_pinned_fingerprint_matches_the_reviewed_migration_definition() -> None:
+    bodies = reviewed_function_bodies()
+
+    assert set(readiness.GUARD_FINGERPRINTS) == {guard[2] for guard in readiness.GUARDS}
+    assert len(readiness.GUARDS) == 16
+    for function, fingerprint in readiness.GUARD_FINGERPRINTS.items():
+        assert fingerprint == hashlib.sha256(bodies[function].encode("utf-8")).hexdigest(), function
+
+
+def test_the_pinned_recovery_function_fingerprints_match_the_reviewed_migration() -> None:
+    recovery = repository_script().get_revision("0014_gate_b_recovery").module
+    rendered = {
+        name: re.search(r"\$recovery\$(.*?)\$recovery\$", recovery.function_sql(name, arguments, body), re.DOTALL).group(1)
+        for name, arguments, body in (
+            (recovery.APPROVE, recovery.APPROVE_ARGS, recovery.APPROVE_BODY),
+            (recovery.APPLY, recovery.APPLY_ARGS, recovery.APPLY_BODY),
+        )
+    }
+
+    assert set(readiness.RECOVERY_FUNCTION_FINGERPRINTS) == set(rendered)
+    for name, body in rendered.items():
+        assert "\\" not in body, name
+        assert readiness.RECOVERY_FUNCTION_FINGERPRINTS[name] == hashlib.sha256(body.encode("utf-8")).hexdigest(), name
+
+
+@pytest.mark.parametrize("field", ("connect_timeout_seconds", "pool_timeout_seconds", "statement_timeout_ms", "lock_timeout_ms"))
+@pytest.mark.parametrize("value", (0, -1, None, 1.5, True, 10**9))
+def test_every_budget_must_be_an_explicit_bounded_integer(field: str, value: object) -> None:
+    values = {
+        "connect_timeout_seconds": 2,
+        "pool_timeout_seconds": 2,
+        "statement_timeout_ms": 5_000,
+        "lock_timeout_ms": 2_000,
+        field: value,
+    }
+
+    with pytest.raises(ValueError, match=field):
+        ProbeBudgets(**values)
+
+
+def test_budgets_have_no_default_values() -> None:
+    with pytest.raises(TypeError):
+        ProbeBudgets()  # type: ignore[call-arg]
+
+
+def test_only_a_report_without_problems_is_ready() -> None:
+    assert RolloutReadiness(()).ready
+    assert not RolloutReadiness((Problem(ProblemCode.TABLE_MISSING, "jobs"),)).ready
+    assert not RolloutReadiness((), omitted=1).ready
+
+
+def test_a_long_list_of_problems_is_truncated_explicitly() -> None:
+    found = [Problem(ProblemCode.TABLE_MISSING, f"t{number}") for number in range(readiness.MAX_PROBLEMS + 7)]
+
+    report = RolloutReadiness.of(found)
+
+    assert report.problems == tuple(found[: readiness.MAX_PROBLEMS])
+    assert report.omitted == 7
+    assert report.describe()[-1] == "and 7 more"
+
+
+def test_an_unreachable_database_blocks_without_leaking_the_connection_string() -> None:
+    engine = create_probe_engine(UNREACHABLE_URL, BUDGETS)
+    try:
+        report = probe_phase2_rollout(engine, repository_script(), BUDGETS)
+    finally:
+        engine.dispose()
+
+    assert report.problems == (Problem(ProblemCode.CONNECT_FAILED),)
+    rendered = " ".join(report.describe()) + repr(report)
+    for secret in (FAKE_SECRET, "probe_user", "probe_database", "127.0.0.1"):
+        assert secret not in rendered
+
+
+@pytest.mark.parametrize("versions", ((), ("0007_phase2b_r2_grants",)), ids=("empty", "older-head"))
+def test_a_script_directory_without_the_expected_head_blocks_before_connecting(
+    tmp_path: Path, versions: tuple[str, ...]
+) -> None:
+    (tmp_path / "versions").mkdir()
+    for revision in versions:
+        (tmp_path / "versions" / f"{revision}.py").write_text(
+            f"revision = {revision!r}\ndown_revision = None\n", encoding="utf-8"
+        )
+    engine = create_probe_engine(UNREACHABLE_URL, BUDGETS)
+    connects: list[bool] = []
+    event.listen(engine, "do_connect", lambda *_: connects.append(True))
+    try:
+        report = probe_phase2_rollout(engine, ScriptDirectory(str(tmp_path)), BUDGETS)
+    finally:
+        engine.dispose()
+
+    assert report.problems == (Problem(ProblemCode.MIGRATION_GRAPH),)
+    assert connects == []
+
+
+def test_a_blocked_report_keeps_the_manager_from_starting() -> None:
+    """Composition over the existing ``database_probe`` seam; the production wiring belongs to TV1."""
+    engine = create_probe_engine(UNREACHABLE_URL, BUDGETS)
+
+    async def scenario() -> None:
+        with pytest.raises(RuntimeError, match="PostgreSQL readiness"):
+            # The timeout turns a probe that wrongly reports ready into a failure instead of a hang.
+            await asyncio.wait_for(
+                run_manager(
+                    settings=Settings(_env_file=None),
+                    database_probe=lambda: probe_phase2_rollout(engine, repository_script(), BUDGETS).ready,
+                ),
+                timeout=15,
+            )
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        engine.dispose()
+
+
+def test_the_readiness_operation_never_connects_for_a_wrong_graph_and_says_it_acquired_nothing(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "versions").mkdir()
+    engine = create_probe_engine(UNREACHABLE_URL, BUDGETS)
+    connects: list[bool] = []
+    event.listen(engine, "do_connect", lambda *_: connects.append(True))
+    reports: list[UowCleanupReport] = []
+    try:
+        operation = PostgresPhase2ReadinessOperation(engine, ScriptDirectory(str(tmp_path)), BUDGETS)
+        with pytest.raises(RolloutNotReady) as raised:
+            operation(reports.append)
+    finally:
+        engine.dispose()
+
+    assert raised.value.readiness.problems == (Problem(ProblemCode.MIGRATION_GRAPH),)
+    assert connects == []
+    assert reports == [
+        UowCleanupReport(
+            CleanupDisposition.NO_OWNERSHIP_ACQUIRED, frozenset({CleanupEvidence.NO_ACQUISITION})
+        )
+    ]
+
+
+def test_an_unreachable_database_leaves_the_readiness_cleanup_unresolved_and_leaks_nothing() -> None:
+    engine = create_probe_engine(UNREACHABLE_URL, BUDGETS)
+    reports: list[UowCleanupReport] = []
+    try:
+        with pytest.raises(RolloutNotReady) as raised:
+            PostgresPhase2ReadinessOperation(engine, repository_script(), BUDGETS)(reports.append)
+    finally:
+        engine.dispose()
+
+    assert raised.value.readiness.problems == (Problem(ProblemCode.CONNECT_FAILED),)
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__
+    rendered = str(raised.value) + repr(raised.value) + repr(raised.value.readiness)
+    assert "CONNECT_FAILED" in str(raised.value)
+    for secret in (FAKE_SECRET, "probe_user", "probe_database", "127.0.0.1"):
+        assert secret not in rendered
+    assert reports == [UowCleanupReport(CleanupDisposition.UNRESOLVED, frozenset())]

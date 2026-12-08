@@ -1,5 +1,6 @@
 import os
 import secrets
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -11,6 +12,10 @@ from sqlalchemy.engine import Connection, Engine
 
 from gpu_marketplace.common.db_roles import bootstrap_roles
 from db_safety import TestDatabase, UnsafeTestDatabase, resolve_test_database, verify_cluster
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+if str(REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_ROOT))
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 NOT_RUN_REASON = (
@@ -65,6 +70,13 @@ def reset_schema(engine: Engine, target: TestDatabase) -> None:
             verify_cluster(connection, target)
         except UnsafeTestDatabase as error:
             pytest.exit(f"Unsafe test cluster, aborting session: {error}", returncode=2)
+        # A runtime session leaked by an earlier test would make a later upgrade refuse (0010 allows none).
+        connection.execute(
+            text(
+                "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND usename IN ('gpm_api_app', 'gpm_manager_app')"
+            )
+        )
         connection.execute(text("DROP SCHEMA public CASCADE"))
         connection.execute(text("CREATE SCHEMA public"))
 

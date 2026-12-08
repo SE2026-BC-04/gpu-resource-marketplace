@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-import hmac
 import json
 import logging
 import re
-from typing import Annotated, Protocol
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Annotated, Literal, Protocol
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request
@@ -20,6 +21,12 @@ from pydantic import (
     ValidationError,
     field_validator,
     model_validator,
+)
+
+from gpu_marketplace_simulator.internal_auth import manager_bearer_token_matches
+from gpu_marketplace_simulator.strict_json import (
+    reject_duplicate_json_keys,
+    reject_non_json_constant,
 )
 
 
@@ -103,7 +110,29 @@ class AttemptAdmissionConflict(Exception):
 
 
 class AttemptAdmissionUnavailable(Exception):
-    """Admission is temporarily unavailable; HTTP mapping awaits owner ACK."""
+    """Admission is unavailable; scoped G2-A maps it to retryable HTTP 503."""
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptAdmissionOutcome:
+    """Internal admission result; never serialized into the dispatch response."""
+
+    attempt_id: str
+    state: Literal["IN_FLIGHT", "FINISHED"]
+    newly_admitted: bool
+    producer_registered: bool
+    receipt: object | None = field(repr=False)
+    cache_admission: object = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if self.state not in {"IN_FLIGHT", "FINISHED"}:
+            raise ValueError("unsupported attempt state")
+        if type(self.newly_admitted) is not bool or type(self.producer_registered) is not bool:
+            raise ValueError("admission flags must be booleans")
+        if self.newly_admitted and self.state != "IN_FLIGHT":
+            raise ValueError("a new admission must be IN_FLIGHT")
+        if self.state == "FINISHED" and self.receipt is None:
+            raise ValueError("a FINISHED admission requires its retained receipt")
 
 
 class DispatchBodyTooLarge(ValueError):
@@ -111,21 +140,19 @@ class DispatchBodyTooLarge(ValueError):
 
 
 class AttemptAdmissionPort(Protocol):
-    def admit(self, dispatch: DispatchRequest) -> None:
-        """Admit or coalesce this immutable request; raise typed port errors."""
+    def admit(self, dispatch: DispatchRequest) -> AttemptAdmissionOutcome:
+        """Register one bounded producer or return a valid retained duplicate."""
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate JSON key")
-        result[key] = value
-    return result
+class AdmissionExecutionPort(Protocol):
+    async def run(self, operation: Callable[..., object], *args: object) -> object:
+        """Execute one synchronous operation without blocking the event loop."""
 
 
-def _reject_non_json_constant(value: str) -> None:
-    raise ValueError(f"invalid JSON constant: {value}")
+class RetainedReplayPort(Protocol):
+    """Register a bounded replay for an authenticated, retained duplicate."""
+
+    def __call__(self, dispatch: DispatchRequest, receipt: object) -> bool: ...
 
 
 async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
@@ -171,6 +198,8 @@ def create_dispatch_router(
     manager_token: SecretStr | None,
     admission: AttemptAdmissionPort | None,
     max_request_body_bytes: int | None,
+    admission_executor: AdmissionExecutionPort | None = None,
+    retained_replay: RetainedReplayPort | None = None,
 ) -> APIRouter:
     if (max_request_body_bytes is not None
             and (type(max_request_body_bytes) is not int or max_request_body_bytes <= 0)):
@@ -195,24 +224,9 @@ def create_dispatch_router(
                 "Service temporarily unavailable.",
             )
 
-        authorization_values = request.headers.getlist("authorization")
-        if len(authorization_values) != 1:
-            return _error(
-                request_id, 401, "UNAUTHENTICATED", "Manager authentication is required.",
-                bearer_challenge=True,
-            )
-        auth = authorization_values[0]
-        scheme, separator, supplied_token = auth.partition(" ")
-        if not separator or not scheme.isascii() or scheme.lower() != "bearer":
-            return _error(
-                request_id, 401, "UNAUTHENTICATED", "Manager authentication is required.",
-                bearer_challenge=True,
-            )
-        expected_token = manager_token.get_secret_value()
-        if (not supplied_token or any(character.isspace() for character in supplied_token)
-                or not hmac.compare_digest(
-                    supplied_token.encode("utf-8"), expected_token.encode("utf-8")
-                )):
+        if not manager_bearer_token_matches(
+            request.headers.getlist("authorization"), manager_token
+        ):
             return _error(
                 request_id, 401, "UNAUTHENTICATED", "Manager authentication is required.",
                 bearer_challenge=True,
@@ -230,8 +244,8 @@ def create_dispatch_router(
             raw_body = await _read_bounded_body(request, max_request_body_bytes)
             payload = json.loads(
                 raw_body.decode("utf-8", errors="strict"),
-                object_pairs_hook=_reject_duplicate_json_keys,
-                parse_constant=_reject_non_json_constant,
+                object_pairs_hook=reject_duplicate_json_keys,
+                parse_constant=reject_non_json_constant,
             )
             dispatch = DispatchRequest.model_validate(payload, strict=True)
         except (
@@ -244,14 +258,14 @@ def create_dispatch_router(
         ):
             return _error(request_id, 422, "VALIDATION_ERROR", "Invalid dispatch payload.")
 
-        if admission is None:
+        if admission is None or admission_executor is None:
             return _error(
                 request_id, 503, "DEPENDENCY_UNAVAILABLE",
                 "Service temporarily unavailable.",
             )
 
         try:
-            admission.admit(dispatch)
+            outcome = await admission_executor.run(admission.admit, dispatch)
         except AttemptAdmissionConflict:
             return _error(
                 request_id, 409, "EXECUTION_CONFLICT",
@@ -267,6 +281,22 @@ def create_dispatch_router(
             return _error(
                 request_id, 500, "INTERNAL_ERROR", "Internal server error."
             )
+
+        if (not isinstance(outcome, AttemptAdmissionOutcome)
+                or outcome.attempt_id != dispatch.attempt_id
+                or not outcome.producer_registered):
+            return _error(
+                request_id, 503, "DEPENDENCY_UNAVAILABLE",
+                "Service temporarily unavailable.",
+            )
+
+        if outcome.state == 'FINISHED' and retained_replay is not None:
+            try:
+                registered = retained_replay(dispatch, outcome.receipt)
+            except Exception:
+                registered = False
+            if registered is not True:
+                return _error(request_id, 503, 'DEPENDENCY_UNAVAILABLE', 'Service temporarily unavailable.')
 
         accepted = DispatchAccepted(attempt_id=dispatch.attempt_id)
         return JSONResponse(

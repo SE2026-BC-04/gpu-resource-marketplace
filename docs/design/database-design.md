@@ -249,8 +249,13 @@ Additional `UQ(user_id,role_code)` supports **composite role FKs** below; PK(`us
 | `role_code` | `varchar(8)` | NN; `'WORKER'` | `CHECK(role_code='WORKER')`; composite FK (`user_id`,`role_code`) -> `user_roles` |
 | `display_name` | `varchar(160)` | NN | Worker display text |
 | `created_at` | `timestamptz(6)` | NN; DB time | Provisioning time |
+| `security_hold` | `boolean` | NN; `false` | Incident fence (`0013_worker_security_hold`) |
+| `security_hold_at` | `timestamptz(6)` | nullable; DB time | `CHECK((security_hold_version = 0) = (security_hold_at IS NULL))` |
+| `security_hold_version` | `bigint` | NN; `0` | `CHECK(security_hold_version >= 0)`; `CHECK(NOT security_hold OR security_hold_version > 0)` |
 
 Do not put private signing keys here. `UQ(id,user_id)` not needed for lookup; stable `workers.id` is referenced by listings and keys.
+
+**Incident fence (`0013_worker_security_hold`, set-hold only, `DEC-P2C-FENCE-FINAL-04`).** `trg_workers_security_hold_guard` accepts a new row only clear and one change of the fence, clear to held with the version plus one, and stores database time; the owner is not exempt. `gpm_manager_rw` reads `id`, `security_hold` and `security_hold_version`; `gpm_provision_rw` reads and updates the three fence columns, which also permits a row lock (accepted residual risk). Clear and lift are on hold. Details: Section 11.1.3.
 
 **05 — `worker_public_keys` (versioned Ed25519 verifier material)**
 
@@ -258,11 +263,13 @@ Do not put private signing keys here. `UQ(id,user_id)` not needed for lookup; st
 |---|---|---|---|
 | `key_id` | `uuid` | NN; `gen_random_uuid()` | PK; ADR-004 signed `key_id` |
 | `worker_id` | `uuid` | NN | FK -> `workers(id)` `ON DELETE RESTRICT` |
-| `public_key_raw` | `bytea` | NN | `CHECK(octet_length(public_key_raw)=32)` |
+| `public_key_raw` | `bytea` | NN | `CHECK(octet_length(public_key_raw)=32)`; `UQ` (`uq_worker_public_keys_raw`) |
 | `registered_at` | `timestamptz(6)` | NN; DB time | Key provisioning |
 | `retired_at` | `timestamptz(6)` | nullable | `CHECK(retired_at IS NULL OR retired_at>=registered_at)` |
 
-`UQ(worker_id,key_id)` is the target for signature-context FK. **Superseded by D-18/E-C3 (two-active-key quiesce):** DO NOT create a partial UNIQUE index on `(worker_id)` WHERE `retired_at IS NULL`. Under exclusive per-Worker advisory lock, rotation may temporarily retain exactly `{K1,K2}` active while fencing new allocation; allocation uses shared Worker advisory first, then Listing/Job and exactly one active key after rotation. Rollback restores K1 before lifting the fence. Historical keys stay protected. Exact role grants, lock SQL and tests are NOT_RUN. Retired keys remain until **all** retained receipts/held Disputes referencing them can be safely cleaned; DB FK `RESTRICT` on key deletion protects this.
+`UQ(worker_id,key_id)` is the target for signature-context FK. `UQ(public_key_raw)` (`0011_worker_key_raw_unique`, TV1 `KL-D04-UNIQUE-01`) registers a public key once across all Workers, retired rows included; rotation creates a new key pair. **Superseded by D-18/E-C3 (two-active-key quiesce):** DO NOT create a partial UNIQUE index on `(worker_id)` WHERE `retired_at IS NULL`. Under exclusive per-Worker advisory lock, rotation may temporarily retain exactly `{K1,K2}` active while fencing new allocation; allocation uses shared Worker advisory first, then Listing/Job and exactly one active key after rotation. Rollback restores K1 before lifting the fence. Historical keys stay protected. Rotation lock SQL in the writer and its acceptance tests are NOT_RUN here. Retired keys remain until **all** retained receipts/held Disputes referencing them can be safely cleaned; DB FK `RESTRICT` on key deletion protects this.
+
+**Provisioning identity (`0012_key_provisioning_grants`, TV1 `KL-D02` / `KL-D03`).** Only the `NOLOGIN` group `gpm_provision_rw`, acting through the reserved login `gpm_provision_app`, writes this table: `SELECT(key_id, worker_id, public_key_raw, retired_at)`, `INSERT(key_id, worker_id, public_key_raw)` and `UPDATE(retired_at)`, plus `SELECT(id)` on `workers` and `SELECT(worker_id, status)` on `jobs`. No identity holds `DELETE` or `TRUNCATE`. `trg_worker_public_keys_guard_update` lets a row change once, from active to retired, stores database time in `retired_at` and applies to the owner too. The login, its credential and any deployment are not authorized by the revision. The MVP has no key deletion (`KL-D02`).
 
 **06 — `gpu_listings` (Worker-owned simulated inventory)**
 
@@ -499,6 +506,7 @@ Insert-only operational log until expiry. `created_at + interval '23 days'` is *
 | Physical index / uniqueness | Workload / evidence |
 |---|---|
 | `UQ(user_roles.user_id,role_code)` and `UQ(worker_public_keys.worker_id,key_id)` | Role and signer composite FK binding |
+| `UQ(worker_public_keys.public_key_raw)` | One registration per public key, retired keys included (`KL-D04-UNIQUE-01`) |
 | `UQ(gpu_listings.id,worker_id)`; `UQ(jobs.id,listing_id)`; `UQ(jobs.id,worker_id)`; `UQ(jobs.id,client_id)`; `UQ(jobs.id,listing_id,worker_id)` | Prevent cross-Worker/Listing job evidence and allocation mismatch |
 | `UQ(execution_attempts.job_id)`; `UQ(execution_attempts.job_id,attempt_id)` | Stable single Job attempt, consistent bound receipts |
 | `UQ(allocations.job_id)`; `UQ(execution_outbox.attempt_id,event_type)` | Once-only allocation and logical dispatch |
@@ -574,7 +582,7 @@ The acceptance of a physical *design* does **not** mean migrations or PostgreSQL
 **Global domain lock order** (acquire only the rows actually needed). **D-18 exception:** TX-ALLOCATE acquires shared per-Worker advisory lock BEFORE Listing/Job, while key provisioning/activation/rotation uses exclusive per-Worker advisory lock; unrelated Listing-only operations do not require it:
 
 1. `gpu_listings` **Listing**, exact `id` ascending when more than one is involved (MVP operations ordinarily touch one).
-2. `jobs` **Job**, then `execution_attempts`/`allocations` for that Job; if more than one row, stable PK order.
+2. `jobs` **Job**, then `execution_attempts`, then `allocations` for that Job; if more than one row, stable PK order.
 3. `result_inbox` candidate rows, ordered `(received_at, id)`; `disputes` row if relevant.
 4. `job_reputation_contributions`, then `worker_reputation_aggregates` (Worker ID ascending if more than one).
 5. `retention_exceptions` associated with the already-locked Job; Job-linked audit inserts do not determine business state.
@@ -590,12 +598,44 @@ A transaction may **skip levels it does not need**; it must not acquire an earli
 ### 11.1.1. Phase 2 normative source reconciliation (TV1 L2; docs-only)
 
 - **D-18 Worker-first allocation:** TX-ALLOCATE takes shared per-Worker advisory lock, then Listing and FIFO-head Job. Key rotation/registration takes exclusive Worker advisory; two active keys fence new allocation. Do not create a partial active-key UNIQUE index. G1 proof outside transaction, and registered key/fingerprint/DB-time expiry rechecked under locks; failed proof returns Blocked(SIGNER_NOT_READY) with zero business mutation. No network under locks.
-- **D-01 Option C + D-17:** Inbox retains original raw envelope, SHA CHECK and trusted binding; DB stored received_at is obtained with INSERT RETURNING. SAME existing result returns 202 DUPLICATE; new COMMIT or unknown COMMIT reconciled to a new stored row returns 202 STORED; unresolved commit fails closed with 503. D-02 target-less conflict SQL remains PROPOSED_FOR_ACK. Retried transport sends the original bytes/result ID.
-- **V-OUT:** TV3 pure signature verification outside locks yields provisional typed verdict; TV2 rechecks retained Inbox evidence, identity, time, signed parts and Job/Attempt binding under Listing -> Job -> Allocation/Attempt -> Inbox -> Contribution -> Aggregate locks. Stale mismatch has zero effects; only the four definitive verifier codes settle rejection. Transient or admitted-byte parser invariants leave Inbox PENDING. PrecedingPending and deterministic (received_at,inbox_id) ordering block premature fallback. TV5 owns pure policy, not a second database UoW.
+- **D-01 Option C + D-17:** Inbox retains original raw envelope, SHA CHECK and trusted binding; DB stored received_at is obtained with INSERT RETURNING. SAME existing result returns 202 DUPLICATE; new COMMIT or unknown COMMIT reconciled to a new stored row returns 202 STORED; unresolved commit fails closed with 503. **D-02 is accepted by TV1** (#113 comment 7367742382, consistent with provider handoff 7347114987): use target-less `INSERT ... ON CONFLICT DO NOTHING RETURNING id, received_at`; if suppressed, run a fresh conflict probe in the same UoW, then roll back. Do not start a second UoW or retry. Retried transport sends the original bytes/result ID.
+- **V-OUT:** TV3 pure signature verification outside locks yields provisional typed verdict; TV2 rechecks retained Inbox evidence, identity, time, signed parts and Job/Attempt binding under Listing -> Job -> Attempt -> Allocation -> Inbox -> Contribution -> Aggregate locks. Stale mismatch has zero effects; only the four definitive verifier codes settle rejection. Transient or admitted-byte parser invariants leave Inbox PENDING. PrecedingPending and deterministic (received_at,inbox_id) ordering block premature fallback. TV5 owns pure policy, not a second database UoW.
 - **D-19/B-IF-06R:** missing-receipt repair is an unapproved separate ACKED-Outbox + RUNNING-Job proposal; the normal Outbox claim/ACK path never reclaims ACKED. No repair schema, GRANT, port or race implementation is authorized. The resilience requirement is tracked, not waived.
 - **DEC-07/D-14 oracle access:** Phase 2 Manager/Finalizer has no SELECT on simulation_references; API TX-SUBMIT still atomically inserts immutable protected reference. Phase 3 adjudication requires a separate approved privileged read path.
 
 **Gate:** See DEC-P2-L2-SOURCE-SYNC-01 in docs/architecture/decisions. Exact-head owner ACK, two independent human L2 reviews and separate lead merge authorization remain required. All Phase 2 runtime PostgreSQL/role/concurrency/crypto tests are NOT_RUN.
+
+### 11.1.2. Gate B settlement fence and GA-6 key lock (TV1 accepted design direction)
+
+`DEC-P2B-GATE-B-MVP-ACCEPT-04` (PR #139 comment 7368885983) and `DEC-P2B-GA6-SEAM-ACCEPT-03` (PR #140 comment 7368891546). **Not migrated, not implemented.** `DEC-P2B-GATE-B-MVP-CODE-AUTH-05` (PR #139 comment 7371536282) authorizes test-first development of implementation steps 1 to 3; recovery grants and enablement, production migration and activation stay on hold.
+
+**When it applies:** the attempt-before-allocation lock order and the mandatory durable intent take effect when the fence migration is in place. Existing isolated adapters without a fence stay unwired and on `HOLD`. Detail: `docs/development/handoffs/phase2/TV2_GATE_B_FENCE_LEDGER_V03_DELTA.md`.
+
+- **Storage:** one Job-level fence in `settlement_*` columns of `execution_attempts` (one attempt per Job). No new table. This extends the column list of Section 9 for that table; the exact DDL is part of the migration review.
+- **Protocol:** intent durable (`IDLE` to `OPEN`) before any settlement effect; effect and closure (`CLOSED`) in one COMMIT; owner acknowledgement returns a `RUNNING` Job to `IDLE`; uncertainty is `UNRESOLVED`. No restart, timeout or retry clears a fence; manual two-person recovery only.
+- **Order inside level 2:** `execution_attempts` before `allocations` in every settlement, housekeeping, recovery and cleanup transaction. A transaction never locks an allocation row and then its attempt row. The attempt row lock exists only once the fence migration grants it (today the Manager cannot lock that row); until then the current ports take no attempt lock. Older phase and handoff notes that write the shorter chain are superseded here.
+- **GA-6 exception:** a rejection write takes a non-waiting shared advisory lock on the signed `key_id` before Listing; a registry writer takes the exclusive one. Total order: `Worker advisory (where D-18 requires it) -> key_id advisory -> Listing -> Job -> attempt -> allocation -> Inbox -> contribution -> aggregate`. At most one key lock per transaction; never a Worker lock after a key lock, nor a key lock after a domain row lock. Durable rejection stays on hold.
+- **Registry writer order (TV1 approved, `DEC-P2C-SECURITY-CLOSEOUT-03`, issue #159 comment 7430402200):** retirement takes the exclusive Worker advisory lock, then the exclusive `key_id` advisory lock, then rechecks the active keys and `RUNNING` Jobs, then sets `retired_at`. This replaces the `DEC-P2B-GA6-SEAM-ACCEPT-03` lock matrix row in which retirement takes no key lock; the total order above is unchanged.
+- **Retention:** a terminal Job with an unfinished or unresolved fence is not purged (ADR-006 addendum).
+
+### 11.1.3. Worker incident fence, set-hold (`0013_worker_security_hold`)
+
+`DEC-P2C-FENCE-FINAL-04` (issue #159 comment 7432985035) authorizes test-first set-hold only. **Schema implemented; the writer and every fenced domain path are not implemented**, so a hold blocks no allocation, settlement or claim yet. Contract: `TV3_INCIDENT_FENCE_DELTA.md` (PR #171). Handoff: `docs/development/handoffs/phase2/TV2_WORKER_SECURITY_HOLD.md`.
+
+- **Writer:** one `READ COMMITTED` transaction that takes the exclusive Worker advisory lock and then compare-and-sets the three columns. It takes no row lock on `workers`.
+- **Readers:** a fenced path reads the fence after the shared Worker advisory lock, in the same `READ COMMITTED` transaction as its effect.
+- **Job delete:** the guard refuses a Job of a held Worker and any other isolation level. It is defence in depth: the cleanup path still takes the Worker lock first and rereads. Security Hold overrides the ADR-006 retention bound (`DEC-P2C-RETENTION-KEY-LIFECYCLE-09` D01); the ADR addendum is a separate change.
+- **Rollout:** every Manager binary without the fence stays stopped until the revision and the fenced code are deployed together.
+
+### 11.1.4. Offline settlement recovery (`0014_gate_b_recovery`)
+
+`DEC-P2B-GATEB-STEP4-10` (issue #159 comment 7441587406) authorizes test-first implementation on disposable PostgreSQL. **Implemented as a Draft change; disabled until an owner installs bounds; not deployed.**
+
+- **Objects:** `NOLOGIN` roles `gpm_recovery_owner` (no members), `gpm_recovery_approver`, `gpm_recovery_executor`; `SECURITY DEFINER` functions `settlement_approve` and `settlement_apply` owned by the recovery owner, `search_path = pg_catalog`, `EXECUTE` only for the matching group; `fn_settlement_recovery_bounds()` returns no row (disabled).
+- **Effect:** a call appends one record to `execution_attempts.settlement_recovery_log` of a held slot; an application of `RELEASE` or `CONFIRM_SETTLED` also lifts the hold (`IDLE` / `LIFTED`, version plus one). No business row, table or ledger is written. The slot guard accepts the recovery owner for exactly these two shapes.
+- **Refusals:** isolation other than `READ COMMITTED`; an actor (`session_user`) outside the exact group, privileged, or in a runtime, provisioning or owner role; invalid bounds or references; a replay with different content; a slot that is not held or does not match the operation and version; an application without a matching approval by another still-valid approver; a running Manager (except for `KEEP`); a graph class that does not allow the decision.
+- **Not implemented:** the personal logins, the bounds installation, the offline evidence access (`GB4-D05`, HOLD), the remaining `W11` combinations, and the purge-versus-hold proofs. The D04 lock-order inventory and the native races are in place. See `docs/development/handoffs/phase2/TV2_GATE_B_RECOVERY.md`.
+
 
 ### 11.2. Transaction ownership, protected decision and lock set
 
@@ -607,8 +647,8 @@ A transaction may **skip levels it does not need**; it must not acquire an earli
 | `TX-ALLOCATE` | Manager: **Worker shared advisory -> Listing -> actual FIFO-head Job**; recheck active key, two-key quiesce and fresh G1 SignerReadiness under the locks | Require `ACTIVE`, head `QUEUED` and enough free GPUs; atomically increment Listing allocated count, set Job `RUNNING`, insert **one** Allocation, stable Execution Attempt and `EXECUTE_JOB` Outbox with trusted deadline | Head cannot fit: **leave later Jobs unallocated**; any failure rolls back all four linked effects |
 | `TX-OUTBOX-CLAIM/ACK/RETRY` | Manager dispatcher: Outbox **only** | Fenced 30-second claim, due timestamp, attempts, ACK/retry schedule per ADR-005; same `attempt_id` and stable `event_id` on retransmit | Lease/version mismatch: 0 rows updated, stale worker discarded; `202` ACK is never a terminal Job result |
 | `TX-INBOX-INGRESS` | API after service auth: Listing -> Job; insert Inbox | Validate bound `RUNNING` Job/Attempt, copy original raw bytes, read trusted `received_at` **after Job lock**; admit new candidate iff `< hard_deadline_at`; duplicate `result_id`+same SHA-256 digest+trusted Job/Attempt binding under D-01 Option C is no-op | Different digest or trusted binding under same `result_id`: conflict; wrong auth, terminal Job or new receipt at/after deadline: reject; never backdate |
-| `TX-FINALIZE` | Manager: Listing -> Job -> Allocation -> Inbox candidate -> Contribution -> Aggregate | On a previously committed, on-time candidate, verify V1 signature/context; once-only accepted receipt, `COMPLETED` or signed `FAILED`, allocation release, Listing decrement, contribution/aggregate effect and Inbox processed state in one commit | Invalid candidate: mark Inbox REJECTED with reason but **do not** fail Job immediately; terminal/replay: no new effects |
-| `TX-DEADLINE-FALLBACK` | Manager: Listing -> Job -> Allocation -> Inbox candidates | At `now >= hard_deadline_at`, process **all committed, unprocessed, on-time Inbox candidates in deterministic order** before fallback; only if none valid, atomically write `FAILED/SYSTEM_FAULT`, release GPU once, create **no** contribution | If valid on-time candidate exists, finalize it even when Manager resumed after deadline; fallback cannot override it |
+| `TX-FINALIZE` | Manager: Listing -> Job -> Attempt -> Allocation -> Inbox candidate -> Contribution -> Aggregate | On a previously committed, on-time candidate, verify V1 signature/context; once-only accepted receipt, `COMPLETED` or signed `FAILED`, allocation release, Listing decrement, contribution/aggregate effect and Inbox processed state in one commit | Invalid candidate: mark Inbox REJECTED with reason but **do not** fail Job immediately; terminal/replay: no new effects |
+| `TX-DEADLINE-FALLBACK` | Manager: Listing -> Job -> Attempt -> Allocation -> Inbox candidates | At `now >= hard_deadline_at`, process **all committed, unprocessed, on-time Inbox candidates in deterministic order** before fallback; only if none valid, atomically write `FAILED/SYSTEM_FAULT`, release GPU once, create **no** contribution | If valid on-time candidate exists, finalize it even when Manager resumed after deadline; fallback cannot override it |
 | `TX-OPEN-DISPUTE` | API: Listing -> Job, then insert Dispute | After Job lock sample trusted `decision_at`; check Client owner, terminal with accepted Signed Result, retained evidence, `terminal_at <= decision_at < terminal_at+7d`; insert one `OPEN` Dispute | Exact cutoff, wrong owner, no signed result, CANCELLED, duplicate: reject with 0 additional Disputes |
 | `TX-RESOLVE-DISPUTE` | Phase 3 separately authorized dispute-adjudication path: Listing -> Job -> Dispute -> Contribution -> Aggregate -> Exception if held | Compare immutable signed evidence to protected reference; commit `UPHELD`/`REJECTED` and explanation once; if upheld, move effective classification and apply the **single net aggregate delta** without editing receipt | Oracle unavailable/DB failure: leave OPEN and retry after 15 minutes; no fabricated decision or duplicate delta |
 | `TX-RETENTION-MONITOR/CLEANUP` | Manager: unlocked candidate read -> Listing -> Job -> Dispute/Exception -> dependent children | At `terminal_at+23d`, hold evidence of OPEN dispute, repair exception marker, WARN/CRITICAL on due clocks; otherwise delete **only** eligible expired Job-linked detail as one guarded transaction | Not terminal/not expired/OPEN dispute: delete 0 Job detail; rollback on any child-delete or FK failure |

@@ -4,6 +4,7 @@ Setup/DDL use the vetted owner fixture. Adapter SQL uses the restricted role;
 one test additionally opens a real gpm_api_app TCP connection without SET ROLE.
 """
 
+import re
 import secrets
 from datetime import timedelta
 from decimal import Decimal
@@ -40,6 +41,7 @@ FUNCTION = "public.fn_gpu_listings_guard_update()"
 IDENTITY_ERROR = "ck_gpu_listings_identity_immutable"
 D7_REVISION = "0005_listing_d7"
 D7_PARENT = "0004_phase1b_jobs_guard_delete"
+BEFORE_FENCE = "0008_manager_revision_read"  # 0009 replaces the Job delete guard body
 
 
 def test_migration_graph_has_one_head_and_d7_follows_accepted_d3():
@@ -68,6 +70,16 @@ def jobs_guard_snapshot(connection):
 
 def clock(uow):
     return uow._execute(text("SELECT clock_timestamp()")).scalar_one()
+
+
+def without_provisioning(acls):
+    # 0012 grants the provisioning group, 0014 the recovery roles and 0015 the purge group CONNECT and schema USAGE, 0015
+    # also DELETE on jobs; the downgrades, passed here, take them back.
+    relations, database, schema = acls
+    group = re.compile(r",gpm_(?:provision_rw|purge_rw|recovery_\w+)=\w+/\w+")
+    assert group.search(database) and group.search(schema)
+    relations = [(name, acl if acl is None else group.sub("", acl)) for name, acl in relations]
+    return relations, group.sub("", database), group.sub("", schema)
 
 
 def migrate(config, engine, target, revision, *, downgrade=False):
@@ -410,6 +422,9 @@ def test_migration_round_trip_preserves_rows_d1_acls_and_rejects_missing_d7(
     with baseline_database.connect() as owner:
         expected_acls = acl_snapshot(owner)
         expected_jobs_guard = jobs_guard_snapshot(owner)
+    migrate(alembic_config, baseline_database, test_database, BEFORE_FENCE, downgrade=True)
+    with baseline_database.connect() as owner:
+        unfenced_jobs_guard = jobs_guard_snapshot(owner)
     migrate(
         alembic_config,
         baseline_database,
@@ -425,8 +440,8 @@ def test_migration_round_trip_preserves_rows_d1_acls_and_rejects_missing_d7(
                 ).scalar_one()
                 is None
             )
-            assert acl_snapshot(owner) == expected_acls
-            assert jobs_guard_snapshot(owner) == expected_jobs_guard
+            assert acl_snapshot(owner) == without_provisioning(expected_acls)
+            assert jobs_guard_snapshot(owner) == unfenced_jobs_guard
             assert (
                 owner.execute(
                     text("SELECT version_num FROM alembic_version")
@@ -453,10 +468,11 @@ def test_migration_round_trip_preserves_rows_d1_acls_and_rejects_missing_d7(
         assert uow.listings.get(data.listing) == before
 
 
-def test_manager_gets_no_new_privileges(baseline_database, data):
+def test_manager_may_update_only_the_listing_counter(baseline_database, data):
+    # R2 grants the Manager U(allocated_gpu_count); updated_at stays owned by the D7 trigger.
     with baseline_database.connect() as owner:
         for role in ("gpm_manager_rw", "gpm_manager_app"):
-            for column in ("allocated_gpu_count", "updated_at"):
+            for column, expected in (("allocated_gpu_count", True), ("updated_at", False)):
                 assert (
                     owner.execute(
                         text(
@@ -464,7 +480,7 @@ def test_manager_gets_no_new_privileges(baseline_database, data):
                         ),
                         {"role": role, "column": column},
                     ).scalar_one()
-                    is False
+                    is expected
                 )
 
 

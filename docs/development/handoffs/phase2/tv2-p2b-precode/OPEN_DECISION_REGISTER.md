@@ -33,6 +33,8 @@ TV2 records what is blocked and who decides. TV2 does **not** close any item tha
 
 TV2 has not edited any of these files in this branch; each needs its owner's change-controlled PR or errata.
 
+**Update 2026-12-02, items 3 and 6** (TV1 `DEC-P2B-R2-SCOPED-ACK-01` ([PR #112 comment 7349305070](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/112#issuecomment-7349305070)), DB-R01): `docs/design/api-contract.md` §13 and `docs/design/database-design.md` already carry option C and the ten-key body, `Phase_2A_v0.9.md` already states both, and `Phase_2C_v0.9.md` / `Phase_2E_v1.8.md` already state option C. `Phase_2B_v1.3.md` still required byte-identical comparison and is reconciled by a dated erratum in the `0007` pull request. Its `V-OUT` wording and items 1, 2, 4 and 5 are unchanged by that decision.
+
 ### 0.3 Normative documents outside TV2's edit scope: file, section, owner, needed change (revision request item P2-07)
 
 TV2 edited only `docs/development/handoffs/phase2/tv2-p2b-precode/`. Rows come from reading the cited HEADs on 2026-11-19 (#47 @ `001619d`, #48 @ `b8be725`, #49 @ `62bded70`, #50 @ `edb247f8`; #49 re-read at `65798a4` for TV3's rows); line numbers are approximate; no ACK is recorded for any owner.
@@ -250,3 +252,16 @@ Still open and not claimed: two independent human L2 reviews, the docs-gate deci
 ## 4. Not TV2's to decide (do not do)
 
 Key rotation/compromise, cold-restart conflict resolution, FIFO/fairness policy, Completed/Failed/Reputation classification, Simulator behavior, Phase 3 retention/disputes, widening `/health/ready`, merging.
+
+## 5. Gate B and GA-6 decisions (2026-12-03)
+
+| Decision | Content | State |
+|---|---|---|
+| `DEC-P2B-GATE-B-DIRECTION-01` (#137 comment 7367756959) | durable intent/fence direction | superseded in detail by the rows below |
+| `DEC-P2B-GATE-B-DESIGN-02` (#139 comment 7368216981) | `Q1..Q15`, `GB-R01..R06` | applies except where reduced by the next row |
+| `DEC-P2B-GATE-B-MVP-SCOPE-03` (#139 comment 7368449030) | MVP scope reduction | applied in the v0.3 delta |
+| `DEC-P2B-GATE-B-MVP-ACCEPT-04` (#139 comment 7368885983) | `B1`, `B2` accepted; `B3` bounds are an activation parameter; `GBA-1..10` accepted | design direction accepted; migration, code, activation on hold |
+| `DEC-P2B-GA6-SEAM-ACCEPT-03` (#140 comment 7368891546) | GA-6 seam, key lock and order; writer contract (option A) first | scoped acceptance; durable rejection on hold |
+| `DEC-P2B-GATE-B-MVP-CODE-AUTH-05` (#139 comment 7371536282) | steps 1 to 3 of the plan: test-first migration and implementation in existing TV2 packages, development and test databases; step 4 may only be prepared on disposable databases | recovery roles, grants, actors, bounds, lift, step 5, production migration, durable GA-6 rejection, Gate B acceptance and activation on hold |
+
+Open: audit bound values and named recovery approver (activation); writer-coverage evidence for `UNKNOWN_KEY`; key immutability evidence for present-key codes. D-18, D-20 and the rows above do not change `PENDING_PARAMS` budgets.

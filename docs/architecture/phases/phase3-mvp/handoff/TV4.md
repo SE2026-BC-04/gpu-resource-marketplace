@@ -1,5 +1,5 @@
 # TV4 — Marketplace & Resource
-Trạng thái: kế hoạch giao việc; chờ TV1 cấp quyền.
+Trạng thái: kế hoạch MVP đã được TV1 chọn; chỉ triển khai phạm vi được giao riêng, giữ điều kiện dependency/landing và chưa nghiệm thu tích hợp.
 
 | Đợt | Delivery | Kết quả |
 |---|---|---|
