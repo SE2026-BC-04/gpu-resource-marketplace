@@ -121,7 +121,8 @@ Names are candidates; casing, DTO shape and error codes are OPEN.
 - It is not the DB admission deadline. That one is persisted with the intent and checked with the database clock.
   The reference candidates are 30 minutes for `expiresAt` and 60 minutes for admission (PENDING_PARAMS).
   The two clocks are not compared with each other.
-- A signed quote can still be funded after a wallet rebind or an abandoned intent, until `expiresAt`.
+- A signed quote can still be funded after a Client wallet rebind or an abandoned intent, until `expiresAt`.
+  Other cases are listed in [SIGNING.md](SIGNING.md) section 4.
 
 ### `MAX_QUOTE_TTL` (TV3 proposal, not in the reference)
 

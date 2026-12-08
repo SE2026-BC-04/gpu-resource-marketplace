@@ -22,7 +22,7 @@ Where a document here adds something the reference does not contain, it says so.
 |---|---|---|
 | [UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md) | Base unit, money types, amount constraints, quote fields, amount vectors | PROPOSED, written |
 | [CONTRACTS.md](CONTRACTS.md) | Types, functions, events, errors, enums, invariants | PROPOSED, written |
-| `SIGNING.md` | EIP-712 Quote, SIWE wallet proof, result commitment | not written |
+| [SIGNING.md](SIGNING.md) | EIP-712 Quote, SIWE wallet proof, result commitment | PROPOSED, written |
 | `ROLES_DEPLOYMENT.md` | Threats, roles, pause and drain, deployment manifest | not written |
 | `manifest.schema.json` | Deployment manifest schema | not written |
 | `vectors/` | Quote, SIWE and anchor vectors | not written |
@@ -48,3 +48,4 @@ No acknowledgement has been given. An entry changes only when the named owner re
 | CABI-B4 | Payer authorization is assumed from the reference: approve the exact amount, then `fund`, no EIP-2612 permit. | TV1 confirmation, TV5 input |
 | CABI-B5 | D15 (minimum retained fields, access and horizon) is not decided. | TV1, TV2, TV3 |
 | CABI-B6 | Freeze needs the applicable G1 to G3 gates, normative synchronization (CR-D04 in the reference), consumer ACKs and two independent reviews. | all |
+| CABI-B7 | The MVP plan names an opaque intent ID in the EIP-712 quote; the reference `Quote` has only `escrowId`. See [SIGNING.md](SIGNING.md) section 1.4. | TV1 decision |

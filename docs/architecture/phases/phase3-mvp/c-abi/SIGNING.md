@@ -1,0 +1,196 @@
+# Signing and commitments
+
+Status: **PROPOSED. Not frozen.** Owner: TV3 (P3C-01A). Source tags as in [CONTRACTS.md](CONTRACTS.md):
+**[plan]**, **[ref]**, **[new]**. No test vector exists yet; section 6 lists what `vectors/` must contain.
+
+| Message | Signer | Scheme | Verified by |
+|---|---|---|---|
+| `Quote` | quote signer key | EIP-712 | `JobEscrow.fund` |
+| Wallet proof (bind, rebind) | Client or Provider wallet | ERC-4361 text, ERC-191 `personal_sign` | backend |
+| Result commitment | none (a hash) | SHA-256, then Keccak-256 | owner of a retained proof |
+
+The `fund` and `reclaimExpired` transactions are signed by the payer's wallet as ordinary transactions. User JWTs,
+Worker Ed25519 keys and secp256k1 keys stay separate. [ref] [plan]
+
+## 1. EIP-712 Quote
+
+### 1.1 Domain and type
+
+| Domain field | Value |
+|---|---|
+| `name` | `Foxism Job Escrow` [ref] |
+| `version` | `1` [ref] |
+| `chainId` | from the deployment manifest, equal to the chain's ID |
+| `verifyingContract` | the `JobEscrow` address |
+
+No domain `salt`. [new]
+
+```text
+EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)
+Quote(bytes32 escrowId,address payer,address payee,uint256 amount,uint64 expiresAt,bytes32 providerRef,uint64 providerVersion,bytes32 deploymentId)
+```
+
+| Constant | Keccak-256 |
+|---|---|
+| domain type hash | `0x8b73c3c69bb8fe3d512ecc4cf759cc79239f7b179b0ffacaa9a75d522b39400f` |
+| `Quote` type hash | `0x241b0d7102c2c91a1a4371d419320863f254fe4a3ad9745598bf98c0be7a52c8` |
+
+Computed from the strings above with pycryptodome 4.7.0 and `@noble/hashes` 2.5.0, same results. They change if a
+name, type or the order changes. The field list and meaning are in
+[UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md) section 5.1.
+
+```text
+digest = keccak256(0x19 0x01 || domainSeparator || hashStruct(quote))
+```
+
+### 1.2 Signature rules
+
+| Rule | Source |
+|---|---|
+| The recovered address holds `QUOTE_SIGNER_ROLE` at the time of `fund` | [ref] |
+| Canonical `s` only (`s <= secp256k1n / 2`) and a non-zero recovered address | [ref] (reviewed canonicality checks) |
+| Exactly 65 bytes `r \|\| s \|\| v` with `v` 27 or 28; the 64-byte EIP-2098 form is rejected | [new] |
+| EOA signer only; no EIP-1271 contract signature | [ref] (ECDSA recovery) |
+| `msg.sender == quote.payer` | [ref] |
+
+There is no nonce. Replay is stopped by the one-time `escrowId` in storage, the domain (chain and contract),
+`deploymentId` and `expiresAt`. The domain alone would not be enough. Signature bytes are never used as an identifier.
+[ref]
+
+A redeployment, or an Anvil reset that reuses a chain ID and address, needs a new `deploymentId`. [ref]
+
+### 1.3 Issuing
+
+The intent and quote snapshot are committed first; signing happens outside database locks; the quote is returned only
+after a fenced re-check of the snapshot. The same request returns the same quote. The signer signs terms and never
+sends a transaction for the payer. [ref]
+
+A misused quote signer key can produce arbitrary terms. It cannot move funds by itself: the payer must send `fund`,
+and `payee` must match the registry. The wallet and UI must show amount, payee and expiry, and `MAX_QUOTE_TTL` bounds
+how long an unbound deposit stays locked. [new]
+
+### 1.4 Difference between the plan and the reference
+
+The [MVP plan](../README.md) section 2 describes an EIP-712 quote with "payer/payee snapshot, expiry and opaque intent
+ID". The reference `Quote` has no intent ID field; it has a random `escrowId`, and keeps `intentId` off chain.
+
+This draft keeps the eight fields and reads `escrowId` as the opaque identifier of the intent on chain (one intent,
+one `escrowId`). That is a TV3 reading, **not confirmed**. If TV1 reads the plan as requiring a separate `intentId`
+field, the plan wins: the type string, type hash and vectors change.
+
+## 2. Wallet proof (SIWE and ERC-191)
+
+Direct EOA only. It adds a wallet link to an existing JWT account; it is not a login, an approval or consent to
+spend. [ref] [plan]
+
+### 2.1 Message
+
+The server builds the exact text and stores it with the challenge. [ref]
+
+| ERC-4361 part | Content |
+|---|---|
+| domain, URI | trusted server configuration, never from the request |
+| address | the wallet being linked, EIP-55 form |
+| statement | fixed server text naming the purpose, `BIND` or `REBIND` [new] |
+| Version | `1` |
+| Chain ID | the configured chain |
+| Nonce | at least 128 bits from a CSPRNG, alphanumeric (32 hex characters is a candidate) |
+| Issued At, Expiration Time | from the trusted clock; lifetime 5 minutes (PENDING_PARAMS) |
+| Request ID | opaque challenge ID [new use of a [ref] option] |
+
+The signature is `personal_sign` over this text:
+`keccak256("\x19Ethereum Signed Message:\n" || byte length || message)`. The account is bound by the stored challenge
+and the authenticated principal; no internal account ID is put in the message. [ref]
+
+### 2.2 Verification
+
+1. Authenticate the JWT; load the challenge of this account.
+2. Require the submitted message to equal the stored text byte for byte.
+3. Recover the address outside database locks and require it to equal the challenged address; apply the signature
+   form of section 1.2.
+4. In one transaction re-check account, purpose, chain, expiry with the database clock and unused state, consume the
+   challenge and write the binding with a new version.
+
+`BIND` and `REBIND` are not interchangeable. A reused nonce, a changed context or a concurrent proof fails closed.
+Contract wallets are not supported, and `address.code.length` is not a safe way to detect them (delegated-code EOAs).
+[ref] One active wallet per account and chain, and one account per active address and chain. [ref]
+
+A rebind needs a fresh proof from the new wallet and a valid JWT. It invalidates unadmitted quotes through the binding
+version and leaves admitted escrows unchanged. Proof from the old wallet and recovery of a compromised account are
+OPEN. [ref]
+
+## 3. Result commitment, version 1
+
+The signed result format is unchanged (ADR-004: 11 fields, RFC 8785, Ed25519). Only an accepted, verified receipt of a
+funded Job is committed. [plan] [ref]
+
+```text
+M              = "GPU-MARKETPLACE:SIGNED-RESULT:V1" || 0x0A || JCS(payload)
+evidenceDigest = SHA256("FOXISM:EVIDENCE:V1" || 0x0A || uint32_be(len(M)) || M || signature64)
+commitmentDomain = keccak256("FOXISM:RESULT-ANCHOR:V1")
+commitment     = keccak256(abi.encode(
+                     bytes32 commitmentDomain,
+                     uint16  schemeVersion,      // 1
+                     uint256 chainId,
+                     address anchorContract,
+                     bytes32 deploymentId,
+                     bytes32 anchorId,
+                     bytes32 salt,
+                     bytes32 evidenceDigest))
+```
+
+- `len(M)` is the byte length. `signature64` is the raw Ed25519 signature, not its base64url text.
+- `abi.encode`, not `encodePacked`. Keccak-256, not NIST SHA3-256.
+- `commitmentDomain` is `0x0a9baef3d3f005b25319ac120ed9de248c53a3ce907699ae8b113e4042efe563`.
+- The two domain strings are proposed by the reference and **not frozen**.
+- `anchorId` and `salt` are independent random 32-byte values; `anchorId` is not the `escrowId`. They are fixed once
+  and reused on every retry. [ref]
+- The anchor obligation, with enough material to compute the commitment, is persisted in the same transaction as the
+  accepted terminal result. No chain call there. [plan] [ref]
+- The existing helper `extract_signed_parts_v1` in `result_verification/wire_v1.py` returns `JCS(payload)` without the
+  prefix and the 64 signature bytes; the prefix is `SIGNED_RESULT_V1_PREFIX` in `verifier_v1.py`.
+
+Which fields are kept after detail purge, who may read the proof and for how long are not decided (D15). The salt and
+receipt are never public. [ref]
+
+## 4. Can an old quote still be funded?
+
+Yes, in some cases. A signed quote cannot be recalled by a database change.
+
+| Event after signing | Can `fund` still succeed before `expiresAt`? |
+|---|---|
+| Client rebinds the wallet | yes, from the old `payer` wallet |
+| Intent abandoned or aborted, listing paused or repriced | yes |
+| Provider wallet change or deactivation | only until the registry transaction takes effect on chain |
+| Funding paused | no, while paused |
+| Quote signer role revoked | no |
+
+Handling [ref]: the backend never admits a Job for a stale or aborted intent and should not bind it. It keeps watching
+until the expiry has passed with finality. An unbound deposit is reclaimed by the payer from `expiresAt`. A deposit
+already `BOUND` for an intent proven to have no Job is refunded through `settle`. Unclear or reorganized state is
+reconciled before any transfer. The `escrowId` is consumed in every case.
+
+## 5. Two clocks
+
+| Decision | Clock |
+|---|---|
+| `fund`, `bind`, `reclaimExpired`, faucet epoch and expiry | `block.timestamp` |
+| Admission deadline, wallet challenge expiry, dispute window, retention | database clock |
+| Countdown on screen | browser clock, display only |
+
+- The two authorities are not compared as if synchronized. A bind made in time can be admitted after `expiresAt`, if
+  it is finalized and still valid before the admission deadline. At the deadline or later there is no admission. [ref]
+- How the backend derives `expiresAt` is pending. Its quote lifetime must stay below `MAX_QUOTE_TTL` with a margin for
+  clock difference, or `fund` is refused. [new]
+
+## 6. Vectors required in `vectors/` (not written yet)
+
+| File | Cases |
+|---|---|
+| `quote.json` | valid digest and signature; each of the 8 fields altered; wrong domain name, version, chain ID, contract; wrong `deploymentId`; wrong signer; high `s`; wrong `v`; 64-byte signature; `block.timestamp` at `expiresAt - 1` and at `expiresAt`; `expiresAt` at the `MAX_QUOTE_TTL` limit and one second beyond |
+| `siwe.json` | valid `BIND` and `REBIND`; purpose swapped; wrong domain, URI, chain ID, address; altered text; expiry boundary; reused nonce; wrong signer; high `s` |
+| `anchor.json` | valid `M`, `evidenceDigest` and commitment; each input altered; other `salt`; missing line feed or length prefix; base64url text used as signature; SHA3-256 used instead of Keccak-256 |
+
+Values are recomputed by program with two independent libraries, names and versions recorded. Checking them in
+Solidity belongs to the later contract slices. Time and nonce cases also need stateful tests; a vector alone does not
+prove them.
