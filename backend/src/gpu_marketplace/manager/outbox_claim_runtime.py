@@ -12,6 +12,7 @@ import logging
 import math
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID
 
@@ -23,6 +24,18 @@ _CLAIM_SKIPPED_MODULE = "gpu_marketplace.repositories.outbox_delivery"
 _CLAIM_SKIPPED_REASONS = frozenset(
     {"SECURITY_HOLD", "NOT_DUE_OR_TAKEN", "SUPPRESSED"}
 )
+
+
+@dataclass
+class _PendingDuePage:
+    """One bounded detached discovery page awaiting provider revalidation."""
+
+    starting_cursor: object | None
+    candidates: tuple[object, ...]
+    cursors_after: tuple[object, ...]
+    last_inspected_cursor: object | None
+    exhausted_prefix: bool
+    next_index: int = 0
 
 
 class OutboxFencedClaimOperations(Protocol):
@@ -69,6 +82,7 @@ class ManagerOutboxClaimOwner:
         self._clock = monotonic_clock
         self._cursor = None
         self._non_exhausted_advances = 0
+        self._pending_page: _PendingDuePage | None = None
         self._last_clock: float | None = None
 
     @property
@@ -93,26 +107,75 @@ class ManagerOutboxClaimOwner:
         return float(value)
 
     def _record_prefix_progress(
-        self, *, after, exhausted: bool, fully_inspected: bool
+        self, *, after, exhausted: bool, fully_inspected: bool, advances: int = 1
     ) -> None:
         """Bound how long a moving keyset cursor can stay ahead of the head.
 
-        Each non-exhausted poll may advance one inspected prefix. After at most
-        the injected per-cycle candidate bound such advances, the next poll
-        revisits the head. This gives rows that become due behind the cursor a
-        bounded revisit without adding an inner retry or extending a poll's
-        monotonic scan deadline.
+        Once a non-exhausted page is fully claimed or skipped, count one
+        inspected page toward the revisit window. The next scheduled poll
+        revisits the head after that bounded window, without an inner retry or
+        an extension to the monotonic scan deadline.
         """
+        if type(advances) is not int or advances < 0:
+            raise ValueError("cursor progress advances must be a non-negative integer")
         if exhausted and fully_inspected:
             self._cursor = None
             self._non_exhausted_advances = 0
             return
         if exhausted or self._cursor == after:
             return
-        self._non_exhausted_advances += 1
-        if self._non_exhausted_advances >= self._max_candidates:
+        self._non_exhausted_advances += advances
+        # A one-candidate page must still allow one forward page before a
+        # revisit, otherwise a continuously busy head can be selected forever.
+        revisit_after = max(2, self._max_candidates)
+        if self._non_exhausted_advances >= revisit_after:
             self._cursor = None
             self._non_exhausted_advances = 0
+
+    def _finish_pending_page(self, page: _PendingDuePage) -> None:
+        if self._pending_page is not page or page.next_index != len(page.candidates):
+            raise RuntimeError("Outbox due page completion is inconsistent")
+        self._pending_page = None
+        if page.exhausted_prefix:
+            self._cursor = None
+            self._non_exhausted_advances = 0
+            return
+        if page.candidates:
+            self._cursor = page.cursors_after[-1]
+        elif page.last_inspected_cursor is not None:
+            self._cursor = page.last_inspected_cursor
+        self._record_prefix_progress(
+            after=page.starting_cursor,
+            exhausted=False,
+            fully_inspected=True,
+        )
+
+    def _make_pending_page(
+        self,
+        *,
+        after,
+        candidates: tuple[object, ...],
+        last_inspected,
+        exhausted: bool,
+        cursor_after: Callable[[int], object | None],
+    ) -> _PendingDuePage:
+        cursors_after = tuple(cursor_after(index + 1) for index in range(len(candidates)))
+        previous = after
+        for next_cursor in cursors_after:
+            if next_cursor is None or next_cursor == previous:
+                raise ValueError("Outbox candidate page did not advance its cursor")
+            previous = next_cursor
+        if last_inspected != cursors_after[-1]:
+            raise ValueError("Outbox last-inspected cursor does not match its page")
+        page = _PendingDuePage(
+            starting_cursor=after,
+            candidates=candidates,
+            cursors_after=cursors_after,
+            last_inspected_cursor=last_inspected,
+            exhausted_prefix=exhausted,
+        )
+        self._pending_page = page
+        return page
 
     @staticmethod
     def _batch_fields(batch, *, after, bound: int):
@@ -130,6 +193,8 @@ class ManagerOutboxClaimOwner:
             raise TypeError("Outbox due batch is missing its prefix progress contract")
         if last_inspected_cursor is missing:
             raise TypeError("Outbox due batch is missing last-inspected cursor evidence")
+        if not candidates and not exhausted_prefix:
+            raise ValueError("empty Outbox due batch must exhaust its inspected prefix")
         if candidates and not exhausted_prefix and last_inspected_cursor is None:
             raise ValueError("non-exhausted Outbox batch must retain its inspected cursor")
         return candidates, last_inspected_cursor, exhausted_prefix, cursor_after
@@ -173,67 +238,63 @@ class ManagerOutboxClaimOwner:
         after = self._cursor
         started = self._now()
         deadline = started + self._scan_budget_seconds
-        batch = await self._operations.locate_due(
-            after=after, bound=self._max_candidates
-        )
-        candidates, last_inspected, exhausted, cursor_after = self._batch_fields(
-            batch, after=after, bound=self._max_candidates
-        )
+        page = self._pending_page
+        if page is None:
+            batch = await self._operations.locate_due(
+                after=after, bound=self._max_candidates
+            )
+            candidates, last_inspected, exhausted, cursor_after = self._batch_fields(
+                batch, after=after, bound=self._max_candidates
+            )
+            if not candidates:
+                if exhausted:
+                    self._cursor = None
+                    self._non_exhausted_advances = 0
+                elif last_inspected is not None and last_inspected != after:
+                    self._cursor = last_inspected
+                    self._record_prefix_progress(
+                        after=after, exhausted=False, fully_inspected=True
+                    )
+                else:
+                    raise ValueError("non-exhausted empty Outbox prefix made no progress")
+                return None
+            page = self._make_pending_page(
+                after=after,
+                candidates=candidates,
+                last_inspected=last_inspected,
+                exhausted=exhausted,
+                cursor_after=cursor_after,
+            )
 
-        if not candidates:
-            if exhausted:
-                self._cursor = None
-                self._non_exhausted_advances = 0
-            elif last_inspected is not None and last_inspected != after:
-                self._cursor = last_inspected
-                self._record_prefix_progress(
-                    after=after, exhausted=False, fully_inspected=True
-                )
-            else:
-                raise ValueError("non-exhausted empty Outbox prefix made no progress")
-            return None
-
-        inspected = 0
-        for candidate in candidates:
+        for index in range(page.next_index, len(page.candidates)):
+            candidate = page.candidates[index]
             if not self._allowed(context):
-                self._record_prefix_progress(
-                    after=after,
-                    exhausted=exhausted,
-                    fully_inspected=inspected == len(candidates),
-                )
                 return None
             if self._now() >= deadline:
-                # If locate_due itself consumed the budget, preserve the
-                # provider-read prefix so the next scheduled poll does not
-                # repeat the same scan. If claims already ran, keep the
-                # narrower cursor after only those candidates; the remainder
-                # of the detached batch has not been considered by Manager.
-                if inspected == 0:
-                    inspected_cursor = last_inspected
-                    if inspected_cursor is None or inspected_cursor == after:
-                        inspected_cursor = cursor_after(len(candidates))
-                    if inspected_cursor is None or inspected_cursor == after:
-                        raise ValueError("Outbox due prefix expired without cursor progress")
-                    self._cursor = inspected_cursor
-                self._record_prefix_progress(
-                    after=after,
-                    exhausted=exhausted,
-                    fully_inspected=inspected == len(candidates),
-                )
+                # Keep this bounded detached page for the next scheduled poll.
+                # Claim still rechecks due state and every binding under lock.
                 return None
             # Validate identities before admitting the write UoW. The provider
             # still rechecks all bindings and due state under its own locks.
-            self._candidate_identity(candidate)
-            result = await self._operations.claim_candidate(candidate)
-            reason = self._claim_skipped_reason(result)
-            if reason is None:
-                self._validate_claim(result, candidate)
+            try:
+                self._candidate_identity(candidate)
+                result = await self._operations.claim_candidate(candidate)
+                reason = self._claim_skipped_reason(result)
+                if reason is None:
+                    self._validate_claim(result, candidate)
+            except BaseException:
+                # A fault/cancelled waiter cannot keep dispatch authority in a
+                # volatile page. The next scheduled cycle must rediscover and
+                # obtain a fresh, provider-validated outcome.
+                self._pending_page = None
+                raise
 
-            next_cursor = cursor_after(inspected + 1)
-            if next_cursor is None or next_cursor == self._cursor:
+            next_cursor = page.cursors_after[index]
+            if next_cursor == self._cursor:
+                self._pending_page = None
                 raise ValueError("Outbox claim prefix did not advance its cursor")
             self._cursor = next_cursor
-            inspected += 1
+            page.next_index = index + 1
 
             if reason == "SECURITY_HOLD":
                 # The hold is already enforced by the DB fence. Alert without
@@ -243,37 +304,17 @@ class ManagerOutboxClaimOwner:
             if reason is not None:
                 continue
 
-            if inspected == len(candidates) and exhausted:
-                self._cursor = None
-            elif inspected == len(candidates):
-                if last_inspected != self._cursor:
-                    self._cursor = last_inspected
+            page_complete = page.next_index == len(page.candidates)
+            if page_complete:
+                self._finish_pending_page(page)
 
             # Advance/reset the inspected prefix before checking dispatch
             # authority. A stopped or over-budget cycle must still leave the
             # cursor ready for the next scheduled poll; the committed lease is
             # allowed to expire, but never starts HTTP from this cycle.
             if not self._allowed(context) or self._now() >= deadline:
-                self._record_prefix_progress(
-                    after=after,
-                    exhausted=exhausted,
-                    fully_inspected=inspected == len(candidates),
-                )
                 return None
-            self._record_prefix_progress(
-                after=after,
-                exhausted=exhausted,
-                fully_inspected=inspected == len(candidates),
-            )
             return result
 
-        if inspected == len(candidates):
-            if exhausted:
-                self._cursor = None
-            else:
-                if last_inspected != self._cursor:
-                    self._cursor = last_inspected
-        self._record_prefix_progress(
-            after=after, exhausted=exhausted, fully_inspected=True
-        )
+        self._finish_pending_page(page)
         return None

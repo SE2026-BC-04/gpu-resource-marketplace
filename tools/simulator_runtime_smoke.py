@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
@@ -41,6 +42,7 @@ from gpu_marketplace.result_verification.verifier_v1 import key_registration_mes
 ROOT = Path(__file__).resolve().parents[1]
 OVERLAY = ("compose.simulator-e2e-test.yaml",)
 SERVICES = {"api", "manager", "simulator", "postgres"}
+FRONTEND = ROOT / "frontend"
 
 
 def _connect_owner(values: dict[str, str], port: int):
@@ -58,7 +60,9 @@ def _base64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
-def _seed_accounts(values: dict[str, str], port: int) -> tuple[str, str, str, str]:
+def _seed_accounts(
+    values: dict[str, str], port: int
+) -> tuple[str, str, str, str, str, str]:
     worker_user_id, worker_id, client_user_id = (str(uuid4()) for _ in range(3))
     suffix = uuid4().hex
     worker_login = f"smoke-worker-{suffix}"
@@ -89,7 +93,7 @@ def _seed_accounts(values: dict[str, str], port: int) -> tuple[str, str, str, st
                 "INSERT INTO user_roles (user_id, role_code) VALUES (%s, 'CLIENT')",
                 (client_user_id,),
             )
-    return worker_id, worker_login, client_login, password
+    return worker_id, worker_user_id, client_user_id, worker_login, client_login, password
 
 
 def _make_registration_material(
@@ -222,6 +226,104 @@ def _create_business_request(base_url: str, worker_login: str, client_login: str
     return job_id
 
 
+def _create_business_request_in_browser(
+    *,
+    frontend_url: str,
+    worker_login: str,
+    client_login: str,
+    password: str,
+    result_path: Path,
+    env_values: dict[str, str],
+) -> tuple[str, str, str, str]:
+    node = shutil.which("node")
+    playwright_cli = FRONTEND / "node_modules" / "@playwright" / "test" / "cli.js"
+    if node is None or not playwright_cli.is_file():
+        raise RuntimeError("The T16 Chromium runtime is unavailable")
+    browser_env = os.environ.copy()
+    browser_env.update(
+        {
+            "PHASE2_MANAGER_E2E_BASE_URL": frontend_url,
+            "PHASE2_MANAGER_E2E_WORKER_LOGIN": worker_login,
+            "PHASE2_MANAGER_E2E_CLIENT_LOGIN": client_login,
+            "PHASE2_MANAGER_E2E_PASSWORD": password,
+            "PHASE2_MANAGER_E2E_RESULT_PATH": str(result_path),
+        }
+    )
+    completed = subprocess.run(
+        [
+            node,
+            str(playwright_cli),
+            "test",
+            "--config=playwright.phase2-manager.config.ts",
+            "e2e/phase2-manager-runtime.spec.ts",
+        ],
+        cwd=FRONTEND,
+        env=browser_env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    if completed.returncode:
+        safe_output = sanitize_diagnostics(
+            completed.stdout + "\n" + completed.stderr,
+            {
+                **env_values,
+                "PHASE2_MANAGER_E2E_PASSWORD": password,
+            },
+        )
+        safe_output = safe_output.replace(worker_login, "[REDACTED]").replace(
+            client_login, "[REDACTED]"
+        )
+        raise RuntimeError(
+            "T16 Chromium journey failed "
+            f"(exit={completed.returncode}):\n{safe_output[-6000:]}"
+        )
+    if not result_path.is_file():
+        raise RuntimeError("T16 Chromium journey did not return its verified Job identity")
+    try:
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        raise RuntimeError("T16 Chromium journey returned invalid result evidence") from None
+    if (
+        type(result) is not dict
+        or set(result)
+        != {"listingId", "jobId", "listingRequestId", "jobRequestId", "readStatus"}
+        or type(result["listingId"]) is not str
+        or type(result["jobId"]) is not str
+        or type(result["listingRequestId"]) is not str
+        or type(result["jobRequestId"]) is not str
+        or type(result["readStatus"]) is not str
+        or result["readStatus"] != "COMPLETED"
+    ):
+        raise RuntimeError("T16 Chromium journey did not read a completed Job")
+    try:
+        listing_id, job_id, listing_request_id, job_request_id = (
+            UUID(result["listingId"]),
+            UUID(result["jobId"]),
+            UUID(result["listingRequestId"]),
+            UUID(result["jobRequestId"]),
+        )
+    except (TypeError, ValueError, AttributeError):
+        raise RuntimeError("T16 Chromium journey returned invalid resource identities") from None
+    if any(
+        str(value) != raw
+        for value, raw in (
+            (listing_id, result["listingId"]),
+            (job_id, result["jobId"]),
+            (listing_request_id, result["listingRequestId"]),
+            (job_request_id, result["jobRequestId"]),
+        )
+    ):
+        raise RuntimeError("T16 Chromium journey returned non-canonical resource identities")
+    return (
+        str(listing_id),
+        str(job_id),
+        str(listing_request_id),
+        str(job_request_id),
+    )
+
+
 def _business_state(values: dict[str, str], port: int, job_id: str):
     query = """
         SELECT j.status, j.failure_reason,
@@ -242,6 +344,78 @@ def _business_state(values: dict[str, str], port: int, job_id: str):
         with connection.cursor() as cursor:
             cursor.execute(query, (job_id,))
             return cursor.fetchone()
+
+
+def _assert_t16_postgres_invariants(
+    values: dict[str, str], port: int, job_id: str
+) -> None:
+    with _connect_owner(values, port) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT j.terminal_at IS NOT NULL, "
+                "(SELECT count(*) FROM execution_attempts a WHERE a.job_id = j.id), "
+                "(SELECT count(*) FROM allocations al WHERE al.job_id = j.id), "
+                "(SELECT count(*) FROM execution_outbox o "
+                "  JOIN execution_attempts a ON a.attempt_id = o.attempt_id WHERE a.job_id = j.id), "
+                "(SELECT count(*) FROM result_inbox i WHERE i.bound_job_id = j.id), "
+                "(SELECT count(*) FROM signed_results sr WHERE sr.job_id = j.id), "
+                "(SELECT count(*) FROM job_reputation_contributions c WHERE c.job_id = j.id) "
+                "FROM jobs j WHERE j.id = %s",
+                (job_id,),
+            )
+            invariants = cursor.fetchone()
+    if invariants != (True, 1, 1, 1, 1, 1, 1):
+        raise RuntimeError("T16 PostgreSQL terminal and exactly-once invariants failed")
+
+
+def _assert_t16_audit_events(
+    values: dict[str, str],
+    port: int,
+    *,
+    worker_user_id: str,
+    client_id: str,
+    listing_id: str,
+    job_id: str,
+    listing_request_id: str,
+    job_request_id: str,
+) -> None:
+    with _connect_owner(values, port) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT actor_kind, actor_ref, correlation_id, subject_id, event_type, outcome, "
+                "metadata_redacted FROM audit_events "
+                "WHERE subject_id = ANY(%s::uuid[]) ORDER BY created_at, id",
+                ([UUID(listing_id), UUID(job_id)],),
+            )
+            rows = cursor.fetchall()
+
+    listing_rows = [row for row in rows if row[4] == "LISTING_CREATE"]
+    job_rows = [row for row in rows if row[4] == "JOB_SUBMIT"]
+    if (
+        len(listing_rows) != 1
+        or len(job_rows) != 1
+        or listing_rows[0][0] != "USER"
+        or str(listing_rows[0][1]) != worker_user_id
+        or str(listing_rows[0][2]) != listing_request_id
+        or str(listing_rows[0][3]) != listing_id
+        or listing_rows[0][5] != "SUCCESS"
+        or listing_rows[0][6] != {"status": "ACTIVE"}
+        or job_rows[0][0] != "USER"
+        or str(job_rows[0][1]) != client_id
+        or str(job_rows[0][2]) != job_request_id
+        or str(job_rows[0][3]) != job_id
+        or job_rows[0][5] != "SUCCESS"
+        or job_rows[0][6] != {"requested_gpu_count": 1, "duration_seconds": 60}
+    ):
+        raise RuntimeError("T16 Listing/Job audit events did not match their public mutations")
+    protected_keys = {
+        "password", "token", "authorization", "dsn", "secret", "seed_value",
+        "expected_digest", "simulation_reference", "idempotency_key", "raw_body",
+    }
+    for row in (*listing_rows, *job_rows):
+        metadata = row[6]
+        if type(metadata) is not dict or protected_keys & set(metadata):
+            raise RuntimeError("T16 audit metadata contains unredacted fields")
 
 
 def _safe_business_state_evidence(state) -> dict[str, object]:
@@ -318,7 +492,9 @@ def _wait_for_business_completion(values: dict[str, str], port: int, job_id: str
     raise _BusinessStateFailure("BUSINESS_SETTLEMENT_TIMEOUT", last)
 
 
-def run() -> int:
+def run(*, browser: bool = False) -> int:
+    if type(browser) is not bool:
+        raise TypeError("browser must be an explicit boolean")
     env_file: Path | None = None
     project = f"gpu-marketplace-e2e-{uuid4().hex}"
     created = False
@@ -329,6 +505,12 @@ def run() -> int:
         bundle_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
         used_ports: set[int] = set()
         api_port, postgres_port = available_port(used_ports), available_port(used_ports)
+        frontend_port = available_port(used_ports) if browser else None
+        frontend_origin = (
+            f"http://127.0.0.1:{frontend_port}"
+            if frontend_port is not None
+            else "http://localhost:5173"
+        )
         owner_password = secrets.token_hex(32)
         api_password, manager_password = secrets.token_hex(32), secrets.token_hex(32)
         purge_password = secrets.token_hex(32)
@@ -338,25 +520,27 @@ def run() -> int:
         api_url = f"postgresql+psycopg://gpm_api_app:{api_password}@postgres:5432/{database}"
         manager_url = f"postgresql+psycopg://gpm_manager_app:{manager_password}@postgres:5432/{database}"
         purge_url = f"postgresql+psycopg://gpm_purge_app:{purge_password}@postgres:5432/{database}"
-        env_file = make_smoke_env_file(
-            {
-                "API_HOST_PORT": api_port,
-                "POSTGRES_HOST_PORT": postgres_port,
-                "POSTGRES_DB": database,
-                "POSTGRES_USER": "gpu_marketplace",
-                "POSTGRES_PASSWORD": owner_password,
-                "GPU_MARKETPLACE_API_DATABASE_URL": api_url,
-                "GPU_MARKETPLACE_MANAGER_DATABASE_URL": manager_url,
-                "GPU_MARKETPLACE_PURGE_DATABASE_URL": purge_url,
-                "GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN": manager_token,
-                "SIMULATOR_CALLBACK_TOKEN": callback_token,
-                "SIMULATOR_SIGNER_BUNDLE_HOST_PATH": str(bundle_path.resolve()),
-                "GPU_MARKETPLACE_JWT_SECRET": secrets.token_hex(32),
-                "GPU_MARKETPLACE_LISTING_CURSOR_SECRET": secrets.token_hex(32),
-                "GPU_MARKETPLACE_JOBS_CURSOR_SECRET": secrets.token_hex(32),
-                "GPU_MARKETPLACE_CORS_ORIGINS": '["http://localhost:5173"]',
-            }
-        )
+        smoke_values = {
+            "API_HOST_PORT": api_port,
+            "POSTGRES_HOST_PORT": postgres_port,
+            "POSTGRES_DB": database,
+            "POSTGRES_USER": "gpu_marketplace",
+            "POSTGRES_PASSWORD": owner_password,
+            "GPU_MARKETPLACE_API_DATABASE_URL": api_url,
+            "GPU_MARKETPLACE_MANAGER_DATABASE_URL": manager_url,
+            "GPU_MARKETPLACE_PURGE_DATABASE_URL": purge_url,
+            "GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN": manager_token,
+            "SIMULATOR_CALLBACK_TOKEN": callback_token,
+            "SIMULATOR_SIGNER_BUNDLE_HOST_PATH": str(bundle_path.resolve()),
+            "GPU_MARKETPLACE_JWT_SECRET": secrets.token_hex(32),
+            "GPU_MARKETPLACE_LISTING_CURSOR_SECRET": secrets.token_hex(32),
+            "GPU_MARKETPLACE_JOBS_CURSOR_SECRET": secrets.token_hex(32),
+            "GPU_MARKETPLACE_CORS_ORIGINS": json.dumps([frontend_origin]),
+        }
+        if frontend_port is not None:
+            smoke_values["FRONTEND_HOST_PORT"] = frontend_port
+            smoke_values["GPU_MARKETPLACE_PUBLIC_API_URL"] = f"http://127.0.0.1:{api_port}"
+        env_file = make_smoke_env_file(smoke_values)
         env_values = read_env_values(env_file)
         image_env = {"GPM_IMAGE_NAMESPACE": f"gpu-marketplace-e2e/{project}", "GPM_IMAGE_TAG": "local", "GPM_PULL_POLICY": "build"}
         try:
@@ -436,21 +620,26 @@ def run() -> int:
                 "native Phase 2 migrations",
             )
             provision_disposable_purge_login(env_values, postgres_port, purge_password)
+            build_services = ("api", "simulator", "frontend") if browser else ("api", "simulator")
             require_compose_success(
                 compose(
                     env_file,
                     project,
                     "build",
-                    "api",
-                    "simulator",
+                    *build_services,
                     extra_overlays=OVERLAY,
                     process_env=image_env,
                 ),
                 "API, Manager and Simulator container build",
             )
-            worker_id, worker_login, client_login, account_password = _seed_accounts(
-                env_values, postgres_port
-            )
+            (
+                worker_id,
+                worker_user_id,
+                client_id,
+                worker_login,
+                client_login,
+                account_password,
+            ) = _seed_accounts(env_values, postgres_port)
             # The bootstrap creates only the NOLOGIN group. A throwaway login is
             # created in this isolated DB and used by the real least-privilege CLI.
             with _connect_owner(env_values, postgres_port) as connection:
@@ -518,6 +707,9 @@ def run() -> int:
                 outcome=outcome,
             )
 
+            runtime_services = ("api", "manager", "simulator", "frontend") if browser else (
+                "api", "manager", "simulator"
+            )
             require_compose_success(
                 compose(
                     env_file,
@@ -528,9 +720,7 @@ def run() -> int:
                     "--wait",
                     "--wait-timeout",
                     "240",
-                    "api",
-                    "manager",
-                    "simulator",
+                    *runtime_services,
                     extra_overlays=OVERLAY,
                     process_env=image_env,
                 ),
@@ -552,11 +742,14 @@ def run() -> int:
                 str(item.get("Service") or str(item.get("Name", "")).removeprefix(f"{project}-"))
                 for item in services
             }
-            if names != SERVICES or any(
+            expected_services = SERVICES | ({"frontend"} if browser else set())
+            if names != expected_services or any(
                 item.get("State") != "running" or item.get("Health") != "healthy"
                 for item in services
             ):
-                raise RuntimeError("Disposable E2E did not start exactly the four healthy runtime services")
+                raise RuntimeError(
+                    "Disposable E2E did not start exactly the expected healthy runtime services"
+                )
 
             api_base = f"http://127.0.0.1:{api_port}"
             _, readiness_body = expect_http_status(api_base + "/health/ready", 200)
@@ -573,7 +766,38 @@ def run() -> int:
                 body=b"",
                 headers={"Content-Type": "application/json"},
             )
-            job_id = _create_business_request(api_base, worker_login, client_login, account_password)
+            browser_listing_id: str | None = None
+            browser_listing_request_id: str | None = None
+            browser_job_request_id: str | None = None
+            if browser:
+                assert frontend_port is not None
+                (
+                    browser_listing_id,
+                    job_id,
+                    browser_listing_request_id,
+                    browser_job_request_id,
+                ) = _create_business_request_in_browser(
+                    frontend_url=frontend_origin,
+                    worker_login=worker_login,
+                    client_login=client_login,
+                    password=account_password,
+                    result_path=directory / "phase2-browser-result.json",
+                    env_values=env_values,
+                )
+            else:
+                job_id = _create_business_request(
+                    api_base, worker_login, client_login, account_password
+                )
+            if browser_listing_id is not None:
+                with _connect_owner(env_values, postgres_port) as connection:
+                    with connection.cursor() as cursor:
+                        cursor.execute(
+                            "SELECT status FROM gpu_listings WHERE id = %s",
+                            (browser_listing_id,),
+                        )
+                        listing_state = cursor.fetchone()
+                if listing_state != ("ACTIVE",):
+                    raise RuntimeError("T16 Worker Listing did not persist as active")
             final = _wait_for_business_completion(env_values, postgres_port, job_id)
             if not (
                 _business_state_matches_reference(final)
@@ -585,6 +809,24 @@ def run() -> int:
                 and final[7] == "RELEASED"
             ):
                 raise _BusinessStateFailure("BUSINESS_SETTLEMENT_MISMATCH", final)
+            if browser:
+                if (
+                    browser_listing_id is None
+                    or browser_listing_request_id is None
+                    or browser_job_request_id is None
+                ):
+                    raise RuntimeError("T16 browser mutation evidence is incomplete")
+                _assert_t16_postgres_invariants(env_values, postgres_port, job_id)
+                _assert_t16_audit_events(
+                    env_values,
+                    postgres_port,
+                    worker_user_id=worker_user_id,
+                    client_id=client_id,
+                    listing_id=browser_listing_id,
+                    job_id=job_id,
+                    listing_request_id=browser_listing_request_id,
+                    job_request_id=browser_job_request_id,
+                )
 
             logs = compose(
                 env_file,
@@ -626,8 +868,7 @@ def run() -> int:
             if probe.returncode or "simulator_db_isolated" not in probe.stdout:
                 raise RuntimeError("Simulator DB isolation was not preserved in the E2E composition")
 
-            _write_evidence(
-                [
+            evidence = [
                     "PASS: actual key registered through gpm_provision_app and loaded by the Simulator runtime",
                     "PASS: Manager proof admitted the registered Worker key before allocation",
                     "PASS: public Worker Listing and Client Job APIs drove Manager dispatch",
@@ -636,8 +877,18 @@ def run() -> int:
                     "PASS: Manager Finalization accepted the signed result and closed settlement",
                     "PASS: outbox ACKED, inbox ACCEPTED, result persisted, allocation released, Job COMPLETED",
                     "PASS: Simulator remained unable to access PostgreSQL",
-                ]
-            )
+            ]
+            if browser:
+                evidence.append(
+                    "PASS: Chromium created the Worker Listing, submitted the Client Job, and read COMPLETED"
+                )
+                evidence.append(
+                    "PASS: PostgreSQL confirmed one terminal attempt, allocation, Outbox, Inbox, signed result, and reputation contribution"
+                )
+                evidence.append(
+                    "PASS: Listing and Job audit rows match the browser request identities and contain only allowlisted metadata"
+                )
+            _write_evidence(evidence)
             return 0
         except (OSError, psycopg.Error, subprocess.SubprocessError, RuntimeError, ValueError) as error:
             if created:

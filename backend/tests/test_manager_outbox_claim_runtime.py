@@ -148,9 +148,13 @@ def test_outbox_candidate_owner_resets_exhausted_prefix_without_busy_retry():
 
 def test_outbox_candidate_owner_wrap_reset_revisits_the_prefix_on_next_poll():
     async def scenario() -> None:
-        skipped_prefix = DueEventBatch(None, (), 17, False)
-        exhausted_tail = DueEventBatch(17, (), 17, True)
-        operations = FakeOperations([skipped_prefix, exhausted_tail], [])
+        candidate = _candidate(1)
+        inspected_prefix = DueEventBatch(None, (candidate,), candidate.cursor, False)
+        exhausted_tail = DueEventBatch(candidate.cursor, (), candidate.cursor, True)
+        operations = FakeOperations(
+            [inspected_prefix, exhausted_tail],
+            [ClaimSkipped("NOT_DUE_OR_TAKEN")],
+        )
         owner = ManagerOutboxClaimOwner(
             operations=operations,
             max_candidates_per_cycle=2,
@@ -159,10 +163,27 @@ def test_outbox_candidate_owner_wrap_reset_revisits_the_prefix_on_next_poll():
         )
 
         assert await owner.claim_one(_context()) is None
-        assert owner.cursor == 17
+        assert owner.cursor == candidate.cursor
         assert await owner.claim_one(_context()) is None
         assert owner.cursor is None
-        assert operations.locates == [(None, 2), (17, 2)]
+        assert operations.locates == [(None, 2), (candidate.cursor, 2)]
+        assert operations.claims == [candidate]
+
+    asyncio.run(scenario())
+
+
+def test_non_exhausted_empty_provider_page_is_rejected():
+    async def scenario() -> None:
+        operations = FakeOperations([DueEventBatch(None, (), None, False)], [])
+        owner = ManagerOutboxClaimOwner(
+            operations=operations,
+            max_candidates_per_cycle=2,
+            scan_budget_seconds=2,
+            monotonic_clock=lambda: 1.0,
+        )
+
+        with pytest.raises(ValueError, match="empty Outbox due batch"):
+            await owner.claim_one(_context())
 
     asyncio.run(scenario())
 
@@ -290,104 +311,104 @@ def test_outbox_candidate_owner_uses_monotonic_budget_before_new_claim():
     asyncio.run(scenario())
 
 
-def test_budget_spent_by_locate_advances_completed_prefix_before_next_poll():
+def test_budget_spent_by_locate_defers_bounded_page_for_next_poll_claim():
     async def scenario() -> None:
-        skipped_prefix = (_candidate(1), _candidate(2))
-        next_candidate = _candidate(3)
+        candidate = _candidate(1)
         operations = FakeOperations(
-            [
-                DueEventBatch(None, skipped_prefix, skipped_prefix[-1].cursor, False),
-                DueEventBatch(
-                    skipped_prefix[-1].cursor,
-                    (next_candidate,),
-                    next_candidate.cursor,
-                    True,
-                ),
-            ],
-            [_claim(next_candidate)],
+            [DueEventBatch(None, (candidate,), candidate.cursor, True)],
+            [_claim(candidate)],
         )
-        # The first read consumes the whole scan budget. The next scheduled
-        # poll gets a fresh budget and must begin after the completed prefix.
-        clock_values = iter((10.0, 12.0, 12.0, 12.0, 12.0))
+        # Discovery uses up the first poll's budget. The detached page is
+        # reused on the next scheduled poll, which gets a fresh budget for the
+        # claim instead of spending it on an identical discovery read.
+        clock_values = iter((10.0, 12.0, 12.0, 12.0, 12.5))
         owner = ManagerOutboxClaimOwner(
             operations=operations,
             max_candidates_per_cycle=2,
             scan_budget_seconds=1.0,
             monotonic_clock=lambda: next(clock_values),
         )
-
-        assert await owner.claim_one(_context()) is None
-        assert operations.claims == []
-        assert owner.cursor == skipped_prefix[-1].cursor
-
-        claim = await owner.claim_one(_context())
-        assert claim is not None and claim.event_id == next_candidate.event_id
-        assert operations.locates == [
-            (None, 2),
-            (skipped_prefix[-1].cursor, 2),
-        ]
-        assert operations.claims == [next_candidate]
-
-    asyncio.run(scenario())
-
-
-def test_repeated_budget_exhaustion_revisits_prefix_after_bounded_advances():
-    async def scenario() -> None:
-        first_page = (_candidate(1), _candidate(2))
-        next_page = (_candidate(3), _candidate(4))
-        operations = FakeOperations(
-            [
-                DueEventBatch(None, first_page, first_page[-1].cursor, False),
-                DueEventBatch(
-                    first_page[-1].cursor, next_page, next_page[-1].cursor, False
-                ),
-                DueEventBatch(None, first_page, first_page[-1].cursor, False),
-            ],
-            [_claim(first_page[0])],
-        )
-        # Two consecutive reads exhaust their per-poll time budgets. The
-        # bounded revisit window must return to the head before any candidate
-        # is lost behind a continuously non-exhausted prefix.
-        clock_values = iter((10.0, 12.0, 13.0, 15.0, 16.0, 16.0, 16.5))
-        owner = ManagerOutboxClaimOwner(
-            operations=operations,
-            max_candidates_per_cycle=2,
-            scan_budget_seconds=1.0,
-            monotonic_clock=lambda: next(clock_values),
-        )
-
-        assert await owner.claim_one(_context()) is None
-        assert operations.claims == []
-        assert owner.cursor == first_page[-1].cursor
 
         assert await owner.claim_one(_context()) is None
         assert operations.claims == []
         assert owner.cursor is None
 
         claim = await owner.claim_one(_context())
-        assert claim is not None and claim.event_id == first_page[0].event_id
+        assert claim is not None and claim.event_id == candidate.event_id
+        assert operations.locates == [(None, 2)]
+        assert operations.claims == [candidate]
+
+    asyncio.run(scenario())
+
+
+def test_repeated_discovery_budget_exhaustion_still_claims_each_detached_page():
+    async def scenario() -> None:
+        first = _candidate(1)
+        second = _candidate(2)
+        operations = FakeOperations(
+            [
+                DueEventBatch(None, (first,), first.cursor, False),
+                DueEventBatch(first.cursor, (second,), second.cursor, False),
+            ],
+            [ClaimSkipped("NOT_DUE_OR_TAKEN"), _claim(second)],
+        )
+        # Each fresh discovery read exhausts its poll budget. Candidate pages
+        # survive only in bounded volatile memory, and later polls claim them
+        # on their own budgets without an inner retry or another read.
+        clock_values = iter((10.0, 12.0, 12.0, 12.0, 13.0, 15.0, 15.0, 15.0, 15.5))
+        owner = ManagerOutboxClaimOwner(
+            operations=operations,
+            max_candidates_per_cycle=2,
+            scan_budget_seconds=1.0,
+            monotonic_clock=lambda: next(clock_values),
+        )
+
+        assert await owner.claim_one(_context()) is None
+        assert operations.claims == []
+        assert owner.cursor is None
+
+        assert await owner.claim_one(_context()) is None
+        assert operations.claims == [first]
+        assert owner.cursor == first.cursor
+
+        assert await owner.claim_one(_context()) is None
+        assert operations.claims == [first]
+        assert owner.cursor == first.cursor
+
+        claim = await owner.claim_one(_context())
+        assert claim is not None and claim.event_id == second.event_id
         assert operations.locates == [
             (None, 2),
-            (first_page[-1].cursor, 2),
-            (None, 2),
+            (first.cursor, 2),
         ]
-        assert operations.claims == [first_page[0]]
+        assert operations.claims == [first, second]
 
     asyncio.run(scenario())
 
 
 def test_cursor_revisit_prevents_a_due_candidate_behind_newer_rows_from_starving():
     async def scenario() -> None:
-        due_again = _candidate(1)
-        newer = _candidate(2)
-        newest = _candidate(3)
+        became_due_behind_cursor = _candidate(1)
+        first_page_first = _candidate(2)
+        first_page_last = _candidate(3)
+        forward_page = _candidate(4)
         operations = FakeOperations(
             [
-                DueEventBatch(None, (due_again, newer), newer.cursor, False),
-                DueEventBatch(due_again.cursor, (newest,), newest.cursor, False),
-                DueEventBatch(None, (due_again, newer), newer.cursor, False),
+                DueEventBatch(None, (first_page_first, first_page_last), first_page_last.cursor, False),
+                DueEventBatch(first_page_last.cursor, (forward_page,), forward_page.cursor, False),
+                DueEventBatch(
+                    None,
+                    (became_due_behind_cursor, first_page_first),
+                    first_page_first.cursor,
+                    False,
+                ),
             ],
-            [_claim(due_again), _claim(newest), _claim(due_again)],
+            [
+                ClaimSkipped("NOT_DUE_OR_TAKEN"),
+                ClaimSkipped("NOT_DUE_OR_TAKEN"),
+                ClaimSkipped("NOT_DUE_OR_TAKEN"),
+                _claim(became_due_behind_cursor),
+            ],
         )
         owner = ManagerOutboxClaimOwner(
             operations=operations,
@@ -396,22 +417,55 @@ def test_cursor_revisit_prevents_a_due_candidate_behind_newer_rows_from_starving
             monotonic_clock=lambda: 10.0,
         )
 
-        first = await owner.claim_one(_context())
-        assert first is not None and first.event_id == due_again.event_id
-        assert owner.cursor == due_again.cursor
+        assert await owner.claim_one(_context()) is None
+        assert owner.cursor == first_page_last.cursor
 
-        second = await owner.claim_one(_context())
-        assert second is not None and second.event_id == newest.event_id
+        assert await owner.claim_one(_context()) is None
         assert owner.cursor is None
 
         revisited = await owner.claim_one(_context())
-        assert revisited is not None and revisited.event_id == due_again.event_id
+        assert revisited is not None
+        assert revisited.event_id == became_due_behind_cursor.event_id
         assert operations.locates == [
             (None, 2),
-            (due_again.cursor, 2),
+            (first_page_last.cursor, 2),
             (None, 2),
         ]
-        assert operations.claims == [due_again, newest, due_again]
+        assert operations.claims == [
+            first_page_first,
+            first_page_last,
+            forward_page,
+            became_due_behind_cursor,
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_single_candidate_bound_allows_one_forward_page_before_cursor_revisit():
+    async def scenario() -> None:
+        busy = _candidate(1)
+        available = _candidate(2)
+        operations = FakeOperations(
+            [
+                DueEventBatch(None, (busy,), busy.cursor, False),
+                DueEventBatch(busy.cursor, (available,), available.cursor, True),
+            ],
+            [ClaimSkipped("NOT_DUE_OR_TAKEN"), _claim(available)],
+        )
+        owner = ManagerOutboxClaimOwner(
+            operations=operations,
+            max_candidates_per_cycle=1,
+            scan_budget_seconds=2.0,
+            monotonic_clock=lambda: 10.0,
+        )
+
+        assert await owner.claim_one(_context()) is None
+        assert owner.cursor == busy.cursor
+        claim = await owner.claim_one(_context())
+
+        assert claim is not None and claim.event_id == available.event_id
+        assert operations.locates == [(None, 1), (busy.cursor, 1)]
+        assert operations.claims == [busy, available]
 
     asyncio.run(scenario())
 
