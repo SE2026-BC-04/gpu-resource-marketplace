@@ -94,11 +94,12 @@ It uses `phase2a_acceptance_support.capture_committed_snapshot` (a fresh repeata
 
 ## Existing acceptance suites
 
-Print a plan for the existing component suites, TV1-T01..T16, Gate A/B, D-19, native PostgreSQL and fault/shutdown/recovery groups:
+Print a plan for the existing component suites, TV1-T01..T16, Gate A/B, D-19, retention purge, native PostgreSQL and fault/shutdown/recovery groups:
 
 ```powershell
 node benchmarks/perf736/acceptance-runner.mjs
 node benchmarks/perf736/acceptance-runner.mjs TV1-T04,TV1-T09,TV1-T10,TV1-T14
+node benchmarks/perf736/acceptance-runner.mjs RETENTION-PURGE
 ```
 
 Run selected existing tests only when their dependencies are ready:
@@ -107,7 +108,7 @@ Run selected existing tests only when their dependencies are ready:
 node benchmarks/perf736/acceptance-runner.mjs TV1-T04,TV1-T09 --run
 ```
 
-Missing suite files, unapproved Gate A/B selection, or absent exact integrated candidate fail closed. `READY_COMPONENT` describes existing tests that can be invoked; each report also says `phase2_acceptance: BLOCKED` until integrated scenarios and owner evidence exist. `--run` emits JUnit counts and exits nonzero on failures, errors, skipped/xfail tests, or an empty report; a zero exit means only that the selected component tests completed cleanly. TV1-T16 maps to a Phase 1 E2E test, D-19 to an Outbox report suite, and Gate B to role/revision checks; none establishes integrated Phase 2 acceptance. Full runtime execution remains B9 and is deferred until TV1 declares the exact integrated candidate ready.
+Missing suite files, unapproved Gate A/B selection, or absent exact integrated candidate fail closed. `READY_COMPONENT` describes existing tests that can be invoked; each report also says `phase2_acceptance: BLOCKED` until integrated scenarios and owner evidence exist. `--run` emits JUnit counts and exits nonzero on failures, errors, skipped/xfail tests, or an empty report; a zero exit means only that the selected component tests completed cleanly. TV1-T16 maps to a Phase 1 E2E test, D-19 to an Outbox report suite, `RETENTION-PURGE` to the native purge migration/provider/hold-order suites, and Gate B to role/revision checks; none establishes integrated Phase 2 acceptance. Full runtime execution remains B9 and is deferred until TV1 declares the exact integrated candidate ready.
 
 ## Local verification boundary
 

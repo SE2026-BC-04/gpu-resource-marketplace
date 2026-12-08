@@ -353,7 +353,22 @@ test("acceptance plan reuses existing paths and blocks full runtime by default",
   assert.equal(components[0].status, "READY_COMPONENT");
   const missing = planAcceptance(["TV1-T04"], () => false, {});
   assert.equal(missing[0].status, "BLOCKED");
-  for (const id of ["TV1-T16", "D-19", "GATE-B"]) {
+  const purge = planAcceptance(["RETENTION-PURGE"], () => true, {});
+  assert.equal(purge[0].status, "READY_COMPONENT");
+  assert.equal(purge[0].phase2_acceptance, "BLOCKED");
+  assert.deepEqual(purge[0].paths, [
+    "backend/tests/test_job_purge_migration_postgres.py",
+    "backend/tests/test_job_purge_postgres.py",
+    "backend/tests/test_purge_hold_order_postgres.py",
+  ]);
+  const missingPurge = planAcceptance(
+    ["RETENTION-PURGE"],
+    (path) => path !== "backend/tests/test_job_purge_postgres.py",
+    {},
+  );
+  assert.equal(missingPurge[0].status, "BLOCKED");
+  assert.deepEqual(missingPurge[0].paths, ["backend/tests/test_job_purge_postgres.py"]);
+  for (const id of ["TV1-T16", "D-19", "RETENTION-PURGE", "GATE-B"]) {
     const result = planAcceptance([id], () => true, { PHASE2_INTEGRATED_CANDIDATE: "1", PHASE2_GATE_ACCEPTANCE: "1" })[0];
     assert.equal(result.status, "READY_COMPONENT");
     assert.equal(result.phase2_acceptance, "BLOCKED");
