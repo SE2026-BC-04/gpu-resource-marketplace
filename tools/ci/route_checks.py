@@ -49,8 +49,7 @@ def classify_run(
 def _write_output(mode: str, selected: frozenset[str]) -> None:
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write(f"mode={mode}\n")
-        for lane in LANES:
-            output.write(f"{lane}={'true' if lane in selected else 'false'}\n")
+        output.writelines(f"{lane}={'true' if lane in selected else 'false'}\n" for lane in LANES)
         output.write("local_setup=false\n")
 
 
@@ -65,15 +64,16 @@ def main() -> int:
             raise SystemExit(str(exc)) from exc
 
     paths: list[str] | None = None
-    if event == "pull_request" and os.environ.get("DRAFT", "false").lower() == "true":
-        base, head = os.environ.get("BASE_SHA", ""), os.environ.get("HEAD_SHA", "")
-        if re.fullmatch(r"[0-9a-f]{40}", base) and re.fullmatch(r"[0-9a-f]{40}", head):
-            try:
-                paths = subprocess.check_output(
-                    ["git", "diff", "--name-only", f"{base}...{head}"], text=True
-                ).splitlines()
-            except subprocess.CalledProcessError:
-                paths = None
+    base, head = os.environ.get("BASE_SHA", ""), os.environ.get("HEAD_SHA", "")
+    is_draft_pr = event == "pull_request" and os.environ.get("DRAFT", "false").lower() == "true"
+    valid_diff_targets = re.fullmatch(r"[0-9a-f]{40}", base) and re.fullmatch(r"[0-9a-f]{40}", head)
+    if is_draft_pr and valid_diff_targets:
+        try:
+            paths = subprocess.check_output(
+                ["git", "diff", "--name-only", f"{base}...{head}"], text=True
+            ).splitlines()
+        except subprocess.CalledProcessError:
+            paths = None
 
     mode, selected = classify_run(
         event,

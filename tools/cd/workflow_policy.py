@@ -72,9 +72,9 @@ def validate_workflows(root: Path = ROOT) -> None:
         raise ValueError("Compose integration must remain Full-CI-only")
     for job in jobs.values():
         for step in job.get("steps") or []:
-            if str(step.get("uses", "")).startswith("actions/checkout@"):
-                if (step.get("with") or {}).get("ref") != "${{ inputs.commit_sha || github.sha }}":
-                    raise ValueError("every CI/CD checkout must use the exact manual SHA or event SHA")
+            if (str(step.get("uses", "")).startswith("actions/checkout@")
+                    and (step.get("with") or {}).get("ref") != "${{ inputs.commit_sha || github.sha }}"):
+                raise ValueError("every CI/CD checkout must use the exact manual SHA or event SHA")
     gate = jobs["quality-gate"]
     if (gate.get("name") != "${{ needs.route.outputs.mode == 'fast' && 'Draft Fast CI (not merge gate)' || 'Required technical quality gate' }}"
             or gate.get("if") != "always()"):
