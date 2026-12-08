@@ -5,7 +5,6 @@ Real PostgreSQL, the native Manager login, the reserved provisioning login for t
 
 from __future__ import annotations
 
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -24,12 +23,22 @@ from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
 from phase2_pg_support import seed_phase1
 from test_allocation_discovery_postgres import discovery
 from test_allocation_transaction_postgres import adapter, signer
+from test_ga6_provisioning_writer_postgres import (
+    WORKER_HELD,
+    WORKER_SHARED,
+    WORKER_SHARED_WANTED,
+    WORKER_WANTED,
+    advisory_locks,
+    backend_pid,
+    wait_for_locks,
+    watched,
+)
 from test_key_provisioning_role_postgres import provisioning_login, run
 from test_phase2_role_grants_postgres import native_engines, r1_database, r2_database  # noqa: F401
 from test_schema_constraints import add_job, add_listing, add_worker
 from test_worker_key_unique_postgres import started
 from test_worker_security_hold_postgres import SET_HOLD, WORKER_LOCK
-from test_worker_security_hold_writer_postgres import setter, worker_lock_waiters
+from test_worker_security_hold_writer_postgres import setter
 
 MANAGER = "gpm_manager_app"
 HELD = Blocked("WORKER_SECURITY_HOLD")
@@ -72,26 +81,24 @@ def allocate(engine: Engine, listing_id: str, proof: Any) -> Any:
     return adapter(engine).allocate_one_listing(UUID(listing_id), proof)
 
 
-def wait_for_a_worker_lock_waiter(owner: Engine) -> None:
-    until = time.monotonic() + 15
-    while not worker_lock_waiters(owner):
-        assert time.monotonic() < until, "nothing waited for the Worker lock"
-        time.sleep(0.02)
-
-
 @contextmanager
-def paused_after(engine: Engine, fragment: str) -> Iterator[tuple[Event, Event]]:
-    """Stop the engine's first statement containing ``fragment`` after it ran, inside its transaction."""
-    holding, release = Event(), Event()
+def paused_after(engine: Engine, fragment: str) -> Iterator[tuple[Event, Event, list[int]]]:
+    """Stop the engine's first statement containing ``fragment`` after it ran, inside its transaction.
 
-    def stop(_conn, _cursor, statement, *_args) -> None:  # noqa: ANN001
+    The list receives the backend PID of the stopped transaction.
+    """
+    holding, release = Event(), Event()
+    pids: list[int] = []
+
+    def stop(connection, _cursor, statement, *_args) -> None:  # noqa: ANN001
         if fragment in statement and not holding.is_set():
+            pids.append(backend_pid(connection))
             holding.set()
-            assert release.wait(15)
+            assert release.wait(30)
 
     event.listen(engine, "after_cursor_execute", stop)
     try:
-        yield holding, release
+        yield holding, release, pids
     finally:
         release.set()
         event.remove(engine, "after_cursor_execute", stop)
@@ -203,12 +210,24 @@ def test_an_allocation_queued_behind_the_uncommitted_setter_reads_the_committed_
 ) -> None:
     seed, proof = seeded(owner)
     before = graph(owner)
+    manager = native_engines[MANAGER]
+    unused_key = uuid4()  # neither side takes a key-identity lock
     with provisioning_login(owner, test_database) as login, login.connect() as setting:
         transaction = setting.begin()
         setting.execute(text(f"SELECT {WORKER_LOCK}"), {"w": seed.worker_id})
         assert setting.execute(text(SET_HOLD), {"w": seed.worker_id, "expected": 0}).one()
-        thread, result = started(lambda: allocate(native_engines[MANAGER], seed.listing_id, proof))
-        wait_for_a_worker_lock_waiter(owner)
+        setter_pid = backend_pid(setting)
+        assert advisory_locks(owner, setter_pid, worker_id=seed.worker_id, key_id=unused_key) == {WORKER_HELD}
+        with watched(manager) as allocating:
+            thread, result = started(lambda: allocate(manager, seed.listing_id, proof))
+            wait_for_locks(
+                owner,
+                allocating.wait(),
+                worker_id=seed.worker_id,
+                key_id=unused_key,
+                locks={WORKER_SHARED_WANTED},
+                blockers={setter_pid},
+            )
         assert not result
         transaction.commit()
         thread.join(15)
@@ -222,12 +241,21 @@ def test_a_setter_queued_behind_the_allocation_commits_after_it(
 ) -> None:
     seed, proof = seeded(owner)
     manager = native_engines[MANAGER]
+    unused_key = uuid4()
     with provisioning_login(owner, test_database) as login:
-        with paused_after(manager, "security_hold") as (holding, release):
+        with paused_after(manager, "security_hold") as (holding, release, pids), watched(login) as queued:
             allocating, allocated = started(lambda: allocate(manager, seed.listing_id, proof))
             assert holding.wait(15)
+            assert advisory_locks(owner, pids[0], worker_id=seed.worker_id, key_id=unused_key) == {WORKER_SHARED}
             setting, held = started(lambda: setter(login.connect).set_hold(UUID(seed.worker_id), expected_version=0))
-            wait_for_a_worker_lock_waiter(owner)
+            wait_for_locks(
+                owner,
+                queued.wait(),
+                worker_id=seed.worker_id,
+                key_id=unused_key,
+                locks={WORKER_WANTED},
+                blockers={pids[0]},
+            )
             assert not held and not allocated
             release.set()
             allocating.join(15)
@@ -301,3 +329,35 @@ def test_discovery_is_a_hint_that_neither_waits_for_nor_trusts_an_open_setter(
         assert [locator.listing_id for locator in batch.locators] == sorted(ids)
 
     assert adapter_.discover_listings(cursor=None, max_listings=5).locators == ()
+
+
+@pytest.mark.parametrize("cursor_at", ["start", "between", "past_the_last"])
+def test_discovery_stays_bounded_behind_many_held_listings(
+    owner: Engine, native_engines: dict[str, Engine], cursor_at: str  # noqa: F811
+) -> None:
+    held_worker, held = listings(owner, 300)
+    _, free = listings(owner, 5)
+    hold(owner, held_worker)
+    ordered = sorted(free)
+    cursor, expected = {
+        "start": (None, ordered[:3]),
+        "between": (ordered[3], [ordered[4], ordered[0], ordered[1]]),
+        "past_the_last": (max([*held, *free]), ordered[:3]),
+    }[cursor_at]
+    engine = native_engines[MANAGER]
+    scans: list[str] = []
+
+    def record(_conn, _cursor, statement, *_args) -> None:  # noqa: ANN001
+        if "FROM gpu_listings" in statement:
+            scans.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        batch = discovery(engine).discover_listings(cursor=cursor, max_listings=3)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    assert [locator.listing_id for locator in batch.locators] == expected
+    # One keyset segment, plus at most one wrap: the number of held Listings adds no statement and no row.
+    assert 1 <= len(scans) <= 2 and all("LIMIT" in statement for statement in scans)
+    assert engine.pool.checkedout() == 0

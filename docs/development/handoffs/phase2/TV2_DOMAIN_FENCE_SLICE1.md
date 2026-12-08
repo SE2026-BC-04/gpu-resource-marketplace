@@ -25,11 +25,15 @@ Order: unlocked locator, Worker lock shared, Listing lock and locator recheck, F
 
 A hint only (TV1 R184-05). Held Workers' Listings are filtered in the query, so they cannot fill a page. The keyset order, the wrap and the cursor are those of the remaining Listings. An uncommitted hold is not seen and nothing waits for it; the allocation transaction decides.
 
+What is bounded: a call returns at most `bound` rows and runs at most two keyset statements, also behind many held Listings (tested with 300). What is not: the database still reads past the held Listings to find the free ones, so the scan cost grows with their number. Only the unit of work's `statement_timeout` caps it. This slice adds no index and no scheduler design.
+
 ## Evidence
 
 `backend/tests/test_domain_fence_allocation_postgres.py`, native Manager login and the reserved provisioning login for the setter: held and unrelated Workers, a valid signer that does not override, precedence, statement order, unreadable fence, **FEN-DB-06** in both commit orders with the actual set-hold writer in the allocation-first order, **FEN-DB-13** for allocation and discovery, discovery paging past held Workers and an open setter. Eleven of these failed before the change.
 
 Local full suite on Windows with a disposable PostgreSQL 16: 6292 passed, 20 failed, 5 skipped, 63 xfailed. Of the 20, 2 were `test_scheduler_key_rotation_postgres.py`, which also needed the head upgrade and then passed (2 passed, rerun alone); 16 are the known Windows-only `test_cd_*`; 2 are browser E2E tests that could not run without `frontend/node_modules` (`NOT_RUN`). The Linux run on the exact head belongs in the PR.
+
+Follow-up on the same branch: the race tests wait for the exact backend PID, Worker lock identity and blocker (as #183) with the assertions kept, and discovery is checked behind 300 held Listings with the cursor at the start, in between and past the last one. After merging `main` with #182, the fence, allocation, scheduler and purge test files passed on Windows: 152 passed.
 
 Not run, not claimed: the Manager's handling of the new code, FEN-DB-14 stress, every other path of the matrix, a deployed smoke.
 
