@@ -103,16 +103,14 @@ def test_unknown_claim_and_noop_never_authorize_http(result_kind):
 
 def test_security_held_repair_noop_alerts_without_retrying_or_blocking_other_work(caplog):
     async def scenario():
-        # #192 adds this enum value on the provider-owned type. Build only the
-        # isolated value here so the Manager consumer can be prepared first.
-        security_hold = str.__new__(RepairNoopReason, "SECURITY_HOLD")
-        object.__setattr__(security_hold, "_name_", "SECURITY_HOLD")
-        object.__setattr__(security_hold, "_value_", "SECURITY_HOLD")
         class HeldThenAvailable(Ports):
             def __init__(self):
                 super().__init__()
                 self.jobs = (UUID(int=2), UUID(int=3))
-                self.claim_results = [RepairNoop(security_hold), self.result]
+                self.claim_results = [
+                    RepairNoop(RepairNoopReason.SECURITY_HOLD),
+                    self.result,
+                ]
 
             async def claim_repair_resend(self, job_id):
                 self.calls.append(("claim", job_id))

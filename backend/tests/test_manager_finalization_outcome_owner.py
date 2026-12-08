@@ -57,6 +57,7 @@ from gpu_marketplace.repositories.finalization_contract import (
     NotSettled,
     Settled,
     SettlementKind,
+    SecurityHeld,
     UnresolvedReason,
     RejectedCandidate,
 )
@@ -328,29 +329,6 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
     ack_started = threading.Event()
     release_ack = threading.Event()
 
-    class SecurityHeldDouble:
-        def __init__(self, job_id) -> None:
-            self.job_id = job_id
-
-    if ack_result.startswith("security_held"):
-        contract_types = getattr(
-            composition_module, "finalization_contract_types", None
-        )
-        if contract_types is None:
-            contract_types = SimpleNamespace()
-            monkeypatch.setattr(
-                composition_module,
-                "finalization_contract_types",
-                contract_types,
-                raising=False,
-            )
-        monkeypatch.setattr(
-            contract_types,
-            "SecurityHeld",
-            SecurityHeldDouble,
-            raising=False,
-        )
-
     class DiscoveryDouble:
         def __init__(self, *_args, **_kwargs) -> None:
             self.reads = 0
@@ -401,7 +379,7 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
         def open_intent(self, job_id, kind, operation_id, *, inbox_id, result_id, report):
             _clean(report)
             if ack_result == "security_held_t1":
-                return SecurityHeldDouble(job_id)
+                return SecurityHeld(job_id)
             self.intent = FenceIntent(
                 job_id, ATTEMPT_ID, operation_id, kind, inbox_id, result_id, None, 7
             )
@@ -414,7 +392,7 @@ def test_gate_b_acknowledgement_retries_unknown_commit_with_a_bound_and_fails_cl
             closure = ClosedFence(intent, ClosedAs.NO_EFFECT, intent.version + 1)
             self.expected_closure = closure
             if ack_result == "security_held_t2" and job_id == JOB_ID:
-                return NoEffectClosed(job_id, SecurityHeldDouble(job_id), closure)
+                return NoEffectClosed(job_id, SecurityHeld(job_id), closure)
             if ack_result == "security_held_t2":
                 return Finalized(job_id)
             return NoEffectClosed(job_id, object(), closure)
