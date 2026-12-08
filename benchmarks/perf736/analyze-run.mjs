@@ -74,8 +74,9 @@ function validateAcceptanceEvidence({ plateau, startMs, endMs, serverEvidence, c
     reasons.push("per-second role cohort evidence is missing");
   } else {
     const rows = cohortEvidence.samples;
+    const firstSampleMs = Math.ceil(startMs / 1000) * 1000;
     const valid = cohortEvidence.start_ms === startMs && cohortEvidence.end_ms === endMs && Array.isArray(rows) &&
-      rows.length === 600 && rows.every((row, index) => row.timestamp_ms === startMs + index * 1000 &&
+      rows.length === 600 && rows.every((row, index) => row.timestamp_ms === firstSampleMs + index * 1000 &&
         row.CLIENT === PROFILE.roles.CLIENT && row.WORKER === PROFILE.roles.WORKER && row.ADMIN === PROFILE.roles.ADMIN);
     if (!valid) reasons.push("per-second role cohort evidence does not cover the exact approved cohort/window");
   }

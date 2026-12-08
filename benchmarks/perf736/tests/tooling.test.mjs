@@ -302,6 +302,26 @@ test("complete-looking client metrics stay BLOCKED until B9 and dropped actions 
   assert.equal(skippedAction.observations.failed_check_count, 1);
 });
 
+test("a 600-second unaligned window accepts exactly its in-window UTC-second cohort and telemetry", () => {
+  const evidence = completeRunEvidence();
+  const originalStart = evidence.startMs;
+  evidence.startMs = originalStart + 500;
+  evidence.endMs = evidence.startMs + 600_000;
+  const firstSample = Math.ceil(evidence.startMs / 1000) * 1000;
+  for (const sample of evidence.telemetrySamples) sample.timestamp_ms = firstSample + (sample.timestamp_ms - originalStart);
+  for (const point of evidence.k6Points) point.timestamp_ms = firstSample + (point.timestamp_ms - originalStart);
+  for (const sample of evidence.serverEvidence.samples) sample.timestamp_ms = firstSample + (sample.timestamp_ms - originalStart);
+  evidence.serverEvidence.start_ms = evidence.startMs;
+  evidence.serverEvidence.end_ms = evidence.endMs;
+  evidence.cohortEvidence.start_ms = evidence.startMs;
+  evidence.cohortEvidence.end_ms = evidence.endMs;
+  for (const [index, sample] of evidence.cohortEvidence.samples.entries()) sample.timestamp_ms = firstSample + index * 1000;
+  const report = analyzeRun(evidence);
+  assert.equal(report.plateau.duration_seconds, 600);
+  assert.deepEqual(report.blocking_reasons, ["B9 integrated verification is required before PERF-736 acceptance"]);
+  assert.equal(report.verdict, "BLOCKED");
+});
+
 test("valid measurements report a measured SUT target miss as FAIL even while B9 remains a gate", () => {
   const latencyMiss = completeRunEvidence();
   for (const row of latencyMiss.serverEvidence.samples) {
@@ -446,11 +466,63 @@ test("telemetry requires exactly one observation per second without duplicates o
   assert.throws(() => validateTelemetrySamples(rows.filter((row) => !(row.metric === REQUIRED_TELEMETRY[0] && row.timestamp_ms === 1000)), { startMs: 0, endMs: 3000 }), /gap|exact/);
 });
 
+test("telemetry accepts the complete UTC-second grid inside an unaligned exact window", () => {
+  const startMs = 100_500, endMs = 103_500;
+  const rows = REQUIRED_TELEMETRY.flatMap((metric) => [101_000, 102_000, 103_000].map((timestamp_ms) => ({ metric, timestamp_ms, value: 1 })));
+  assert.doesNotThrow(() => validateTelemetrySamples(rows, { startMs, endMs }));
+  assert.throws(() => validateTelemetrySamples(rows.filter((row) => !(row.metric === REQUIRED_TELEMETRY[0] && row.timestamp_ms === 102_000)), { startMs, endMs }), /gap|exact/);
+  assert.throws(() => validateTelemetrySamples(rows.map((row, index) => index ? row : { ...row, timestamp_ms: 101_500 }), { startMs, endMs }), /grid|gap|exact/);
+});
+
+test("telemetry collector queries and records UTC-second samples for an unaligned window", async () => {
+  const { createServer } = await import("node:http");
+  const { mkdtemp, writeFile, readFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { spawn } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const queries = [];
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    queries.push({ query: url.searchParams.get("query"), start: url.searchParams.get("start"), end: url.searchParams.get("end"), step: url.searchParams.get("step") });
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ status: "success", data: { resultType: "matrix", result: [{ values: [[1, "10"], [2, "20"], [3, "30"]] }] } }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const dir = await mkdtemp(join(tmpdir(), "telemetry-test-"));
+  try {
+    const contract = join(dir, "contract.json"), output = join(dir, "out.jsonl");
+    await writeFile(contract, JSON.stringify({ schema: "perf736.telemetry-contract.v1", source_revision: "a".repeat(40), queries: Object.fromEntries(REQUIRED_TELEMETRY.map((metric) => [metric, `query:${metric}`])) }));
+    const args = [fileURLToPath(new URL("../collect-telemetry.mjs", import.meta.url)), `--contract=${contract}`, `--output=${output}`, "--plateau-start-ms=500", "--plateau-end-ms=3500"];
+    const exitCode = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, args, { env: { ...process.env, PERF736_PROMETHEUS_URL: `http://127.0.0.1:${server.address().port}` }, stdio: "ignore" });
+      child.on("error", reject); child.on("exit", resolve);
+    });
+    assert.equal(exitCode, 0);
+    assert.equal(queries.length, REQUIRED_TELEMETRY.length);
+    for (const [index, metric] of REQUIRED_TELEMETRY.entries()) {
+      assert.deepEqual(queries[index], { query: `query:${metric}`, start: "1", end: "3", step: "1" });
+    }
+    const samples = (await readFile(output, "utf8")).trim().split(/\r?\n/).map(JSON.parse);
+    assert.equal(samples.length, REQUIRED_TELEMETRY.length * 3);
+    assert.deepEqual(samples.slice(0, 3).map((sample) => sample.timestamp_ms), [1000, 2000, 3000]);
+    assert.doesNotThrow(() => validateTelemetrySamples(samples, { startMs: 500, endMs: 3500 }));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("cohort evidence uses observed per-role values and rejects missing or duplicate seconds", async () => {
   const { buildCohortEvidence } = await import("../cohort.mjs");
   const samples = ["CLIENT", "WORKER", "ADMIN"].flatMap((role, i) => [0, 1000].map((timestamp_ms) => ({ role, timestamp_ms, value: i + 1 })));
   const evidence = buildCohortEvidence(samples, 0, 2000);
   assert.deepEqual(evidence.samples, [{ timestamp_ms: 0, CLIENT: 1, WORKER: 2, ADMIN: 3 }, { timestamp_ms: 1000, CLIENT: 1, WORKER: 2, ADMIN: 3 }]);
+  const unaligned = ["CLIENT", "WORKER", "ADMIN"].flatMap((role, i) => [1000, 2000].map((timestamp_ms) => ({ role, timestamp_ms, value: i + 1 })));
+  assert.deepEqual(buildCohortEvidence(unaligned, 500, 2500).samples, [
+    { timestamp_ms: 1000, CLIENT: 1, WORKER: 2, ADMIN: 3 },
+    { timestamp_ms: 2000, CLIENT: 1, WORKER: 2, ADMIN: 3 },
+  ]);
   assert.throws(() => buildCohortEvidence(samples.slice(1), 0, 2000), /cohort/);
   assert.throws(() => buildCohortEvidence([...samples, samples[0]], 0, 2000), /cohort/);
   assert.throws(() => buildCohortEvidence(samples.map((s, i) => i ? s : { ...s, value: 1.5 }), 0, 2000), /cohort/);
@@ -466,24 +538,28 @@ test("cohort collector queries each role and writes observed evidence without ov
   const queries = [];
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://localhost");
-    queries.push(url.searchParams.get("query"));
+    queries.push({ query: url.searchParams.get("query"), start: url.searchParams.get("start"), end: url.searchParams.get("end") });
     res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ status: "success", data: { resultType: "matrix", result: [{ values: [[0, "7"], [1, "8"]] }] } }));
+    res.end(JSON.stringify({ status: "success", data: { resultType: "matrix", result: [{ values: [[1, "7"], [2, "8"]] }] } }));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const dir = await mkdtemp(join(tmpdir(), "cohort-test-"));
   try {
     const contract = join(dir, "contract.json"), output = join(dir, "out.json");
     await writeFile(contract, JSON.stringify({ schema: "perf736.cohort-contract.v1", source_revision: "a".repeat(40), queries: { CLIENT: "client_query", WORKER: "worker_query", ADMIN: "admin_query" } }));
-    const args = [fileURLToPath(new URL("../collect-cohort.mjs", import.meta.url)), `--contract=${contract}`, `--output=${output}`, "--plateau-start-ms=0", "--plateau-end-ms=2000"];
+    const args = [fileURLToPath(new URL("../collect-cohort.mjs", import.meta.url)), `--contract=${contract}`, `--output=${output}`, "--plateau-start-ms=500", "--plateau-end-ms=2500"];
     const run = () => new Promise((resolve, reject) => {
       const child = spawn(process.execPath, args, { env: { ...process.env, PERF736_PROMETHEUS_URL: `http://127.0.0.1:${server.address().port}` }, stdio: "ignore" });
       child.on("error", reject); child.on("exit", resolve);
     });
     assert.equal(await run(), 0);
-    assert.deepEqual(queries, ["client_query", "worker_query", "admin_query"]);
+    assert.deepEqual(queries, [
+      { query: "client_query", start: "1", end: "2" },
+      { query: "worker_query", start: "1", end: "2" },
+      { query: "admin_query", start: "1", end: "2" },
+    ]);
     const evidence = JSON.parse(await readFile(output, "utf8"));
-    assert.deepEqual(evidence.samples, [{ timestamp_ms: 0, CLIENT: 7, WORKER: 7, ADMIN: 7 }, { timestamp_ms: 1000, CLIENT: 8, WORKER: 8, ADMIN: 8 }]);
+    assert.deepEqual(evidence.samples, [{ timestamp_ms: 1000, CLIENT: 7, WORKER: 7, ADMIN: 7 }, { timestamp_ms: 2000, CLIENT: 8, WORKER: 8, ADMIN: 8 }]);
     assert.notEqual(await run(), 0);
   } finally {
     await new Promise((resolve) => server.close(resolve));
