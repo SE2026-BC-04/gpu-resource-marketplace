@@ -30,8 +30,8 @@ from tools.cd.deploy_controller import (
     validate_migration_compatibility,
     validate_policy,
 )
-from tools.cd.publisher import VerifiedImagePublisher, verify_archive
 from tools.cd import local_registry_test, publish_cli
+from tools.cd.publisher import VerifiedImagePublisher, verify_archive
 from tools.cd.validate_compose import validate_with_compose
 from tools.cd.workflow_policy import validate_workflows
 
