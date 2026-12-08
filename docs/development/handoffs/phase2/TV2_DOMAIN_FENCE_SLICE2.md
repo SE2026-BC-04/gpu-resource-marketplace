@@ -52,16 +52,20 @@ A `T2` whose intent was opened before the hold is covered by `test_a_held_worker
 
 `acknowledge`, `close_rolled_back` and `mark_unresolved` move only the slot. They take no Worker lock, so a setter does not make them wait. `reconcile_settlement`, `fallback_hint`, `read_fence`, `fence_report` and `iter_eligible_inbox` are reads and are unchanged.
 
-## Precedence, for TV3 to confirm
+## Precedence
 
-The hold is the answer where the call would otherwise go on. These come first and keep their codes:
+TV3 accepted it with notes (PR #191, comment 7521542695, on head `6fa9c8f`). The hold is the answer where the call would otherwise go on. These come first and keep their codes:
 
 - a consistent terminal Job: `AlreadyTerminalNoop` (`T1` and both `T2`);
 - slot answers: `FenceLost`, `FenceHeld`, `IntentAlreadyOpen`, `IntentAlreadyClosed`, `OperationIdReused`, `HousekeepingDeferred`;
 - `RejectionProvenanceBlocked`, `HousekeepingNotTerminal`, `HousekeepingNoWork`;
 - the graph invariant faults checked before the fence, and the binding check of `finalize_one` on `verified.job_id`.
 
-These are not reached for a held Worker: the candidate answers of `T1` and `finalize_one` (`RejectedCandidate`, `AlreadyDecidedNoop`, `PrecedingPending`) and, in the fallback, `NotYetDue` and `ContinueCandidateScan`.
+These are not reached for a held Worker: the candidate answers of `T1` and `finalize_one` (`RejectedCandidate`, `AlreadyDecidedNoop`, `PrecedingPending`) and, in the fallback, `NotYetDue` and `ContinueCandidateScan`. The candidate-level invariant faults of `T1` and `finalize_one` (such as `PENDING_ROW_WITHOUT_RESULT_ID`, `SETTLED_ROW_INVALID` and the signed-evidence faults) are not reached either. Terminal housekeeping checks its pending rows before the fence.
+
+The deadline fallback differs from `T1` and `finalize_one` in one place: it reads the fence before its full `RUNNING` graph check, after only requiring an attempt and a deadline. A held Worker with an incoherent `RUNNING` graph therefore gets `SecurityHeld` with a `NO_EFFECT` closure instead of `GRAPH_INVALID`. The acknowledgement rechecks the graph and tightens the slot to `UNRESOLVED` when it is incoherent; no business row is written. This follows from the code and TV3's local probe; no committed test pins it.
+
+The GA-6 `reject_candidate` row of delta section 3.2 is not part of this slice: `reject_candidate` and a `REJECT` intent still raise `RejectionProvenanceBlocked`, held or not.
 
 ## For the consumer (Agent C)
 
@@ -83,6 +87,6 @@ Not run, not claimed: the Manager's handling of the new answer, cross-path stres
 
 ## Open
 
-1. **TV3:** confirm the precedence above; `FEN-SEC` for settlement.
-2. **Agent C:** map `SecurityHeld`.
+1. **TV3:** `FEN-SEC` for settlement is partial and nothing is accepted; ingress through the Manager and cross-path stress are `NOT_RUN`.
+2. **Agent C:** map `SecurityHeld`. A nested `NoEffectClosed(SecurityHeld)` still needs its acknowledgement. The alert must not depend on `SecurityHeld` alone: an unknown `COMMIT` raises with a `ClosureExpectation` that does not say the Worker is held, and after a tightening later `T1` calls answer `FenceHeld`.
 3. Slice 3: Outbox claims, repair and suppression.
