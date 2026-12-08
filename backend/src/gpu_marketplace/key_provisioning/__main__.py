@@ -3,8 +3,8 @@
 ``DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01`` KL-D03. Takes public material only. The database URL
 comes from ``--database-url`` or ``GPU_MARKETPLACE_PROVISIONING_DATABASE_URL`` (prefer the
 variable: arguments are visible in process listings); there is no default and the API,
-Manager and migration settings are never read. API, Manager, superuser and table-owner
-identities are refused. The expected
+Manager and migration settings are never read. The writer accepts the login
+``gpm_provision_app`` with exactly its group (see ``service``); every other login is refused. The expected
 provisioning role is required (``--expected-db-role`` or
 ``GPU_MARKETPLACE_PROVISIONING_EXPECTED_ROLE``, no default); the writer connection must be
 exactly that role. Publish a signer bundle only after exit code 0.
