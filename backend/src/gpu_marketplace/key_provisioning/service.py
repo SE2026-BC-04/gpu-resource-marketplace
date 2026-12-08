@@ -6,9 +6,15 @@ expected provisioning role: the exact login ``gpm_provision_app``, never the ``N
 ``gpm_provision_rw``. Credentials and grants are not chosen here.
 Only public key material passes through this module.
 
-Each writer transaction, on its own connection and before any lock or write, requires that
-``current_user`` and ``session_user`` both equal the expected role, that the role is not
-and cannot act as a superuser, a runtime group or the owner of the key table (KL-35).
+Every relation is written as ``public.<name>`` and every catalog function as ``pg_catalog.<name>``,
+and each transaction also pins ``search_path`` to ``pg_catalog, pg_temp`` before anything else (R180-07).
+
+Both provisioning writers share one identity boundary (``_require_identity``), checked on the writer's own
+connection before any lock or write (KL-35). The expected role must be ``gpm_provision_app`` itself; it must
+be ``current_user`` and ``session_user``, able to log in and the authenticated user of the backend, so no
+``SET ROLE`` or ``SET SESSION AUTHORIZATION`` reaches it or any other role. It is not and cannot act as a
+superuser, a runtime group or the owner of a table written, its only memberships are direct ones in
+``gpm_provision_rw`` with ``ADMIN FALSE``, ``INHERIT TRUE`` and ``SET TRUE``, and that group is a member of nothing.
 
 Every writer step is one short ``READ COMMITTED`` transaction that takes, in this order,
 the exclusive Worker advisory lock (D-18), the exclusive ``key_id`` advisory lock
@@ -35,40 +41,66 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
+from gpu_marketplace.common.db_roles import RoleNames
 from gpu_marketplace.repositories.commit_outcome import is_definite_commit_rollback
 from gpu_marketplace.result_verification.verifier_v1 import admit_worker_public_key_v1
 
 _ISOLATION = text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-_SET_LOCAL = text("SELECT set_config(:name, :value, true)")
+_SET_CONFIG = text("SELECT pg_catalog.set_config(:name, :value, true)")
+_PINNED_SEARCH_PATH = "pg_catalog, pg_temp"  # ``pg_temp`` last, so a temporary object never comes first
+# The only identity that may write: the approved reserved login (KL-05), never the NOLOGIN group and never
+# whatever name the operator passes. The operator's input must equal it; it does not choose it.
+PROVISION_LOGIN = RoleNames().provision_login
+PROVISION_GROUP = RoleNames().provision_group
 _IDENTITY = text(
     "SELECT current_user = CAST(:role AS text) AND session_user = CAST(:role AS text) "
-    "AND NOT EXISTS (SELECT 1 FROM pg_roles r WHERE (r.rolsuper OR r.rolname IN "
+    "AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE (r.rolsuper OR r.rolname IN "
     "('gpm_api_rw', 'gpm_api_app', 'gpm_manager_rw', 'gpm_manager_app')) "
-    "AND pg_has_role(session_user, r.oid, 'MEMBER')) "
-    "AND EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = to_regclass(CAST(:table AS text)) "
-    "AND NOT pg_has_role(session_user, c.relowner, 'MEMBER'))"
+    "AND pg_catalog.pg_has_role(session_user, r.oid, 'MEMBER')) "
+    "AND EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass(CAST(:table AS text)) "
+    "AND NOT pg_catalog.pg_has_role(session_user, c.relowner, 'MEMBER'))"
+)
+# The approved memberships exactly, as the role bootstrap defines them: every membership row of the login is its group,
+# with ADMIN FALSE, INHERIT TRUE and SET TRUE (PostgreSQL 16 keeps one row per grantor), and the group is a member of
+# nothing, so no chain leads further. An allow list: a role that does not exist yet is refused too.
+_MEMBERSHIPS = text(
+    "SELECT COALESCE(pg_catalog.bool_and(g.rolname = CAST(:group AS name) AND NOT m.admin_option "
+    "AND m.inherit_option AND m.set_option), false) "
+    "AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members above "
+    "JOIN pg_catalog.pg_roles held ON held.oid = above.member WHERE held.rolname = CAST(:group AS name)) "
+    "FROM pg_catalog.pg_auth_members m "
+    "JOIN pg_catalog.pg_roles member ON member.oid = m.member "
+    "JOIN pg_catalog.pg_roles g ON g.oid = m.roleid "
+    "WHERE member.rolname = session_user"
+)
+# The authenticated user of this backend is not changed by SET SESSION AUTHORIZATION, so a superuser acting as the
+# login is told apart from the login itself; a role that cannot log in (the group) never passes.
+_LOGIN_IDENTITY = text(
+    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = session_user AND r.rolcanlogin) "
+    "AND EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a WHERE a.pid = pg_catalog.pg_backend_pid() "
+    "AND a.usename = CAST(:role AS name))"
 )
 _KEY_TABLE = "public.worker_public_keys"
 # The same hashing of the Worker as TX-ALLOCATE (repositories/allocation.py), exclusive.
 _LOCK_WORKER = text(
-    "SELECT pg_advisory_xact_lock("
-    "hashtextextended('gpm:worker-key:' || CAST(:worker_id AS text), 0))"
+    "SELECT pg_catalog.pg_advisory_xact_lock("
+    "pg_catalog.hashtextextended('gpm:worker-key:' || CAST(:worker_id AS text), 0))"
 )
 _LOCK_KEY = text(
-    "SELECT pg_advisory_xact_lock("
-    "hashtext('gpm:worker-key-id'), hashtext(CAST(:key_id AS text)))"
+    "SELECT pg_catalog.pg_advisory_xact_lock("
+    "pg_catalog.hashtext('gpm:worker-key-id'), pg_catalog.hashtext(CAST(:key_id AS text)))"
 )
-_WORKER = text("SELECT id FROM workers WHERE id = :worker_id")
-_KEY = text("SELECT worker_id, public_key_raw, retired_at FROM worker_public_keys WHERE key_id = :key_id")
-_ACTIVE = text("SELECT key_id FROM worker_public_keys WHERE worker_id = :worker_id AND retired_at IS NULL")
+_WORKER = text("SELECT id FROM public.workers WHERE id = :worker_id")
+_KEY = text("SELECT worker_id, public_key_raw, retired_at FROM public.worker_public_keys WHERE key_id = :key_id")
+_ACTIVE = text("SELECT key_id FROM public.worker_public_keys WHERE worker_id = :worker_id AND retired_at IS NULL")
 # Attempts do not record a key, so any RUNNING Job of the Worker counts (KL-17).
-_RUNNING = text("SELECT count(*) FROM jobs WHERE worker_id = :worker_id AND status = 'RUNNING'")
+_RUNNING = text("SELECT pg_catalog.count(*) FROM public.jobs WHERE worker_id = :worker_id AND status = 'RUNNING'")
 _INSERT = text(
-    "INSERT INTO worker_public_keys (key_id, worker_id, public_key_raw) "
+    "INSERT INTO public.worker_public_keys (key_id, worker_id, public_key_raw) "
     "VALUES (:key_id, :worker_id, :public_key_raw)"
 )
 _RETIRE = text(
-    "UPDATE worker_public_keys SET retired_at = clock_timestamp() "
+    "UPDATE public.worker_public_keys SET retired_at = pg_catalog.clock_timestamp() "
     "WHERE key_id = :key_id AND worker_id = :worker_id AND retired_at IS NULL RETURNING key_id"
 )
 
@@ -88,6 +120,17 @@ class KeyLifecycleError(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(f"KEY_LIFECYCLE: {code}")
         self.code = code
+
+
+def _require_identity(connection: Any, role: str, tables: tuple[str, ...]) -> None:
+    """The one identity boundary of both provisioning writers. Raising closes, so rolls back, the transaction."""
+    for table in tables:
+        if connection.execute(_IDENTITY, {"role": role, "table": table}).scalar_one() is not True:
+            raise KeyLifecycleError("IDENTITY_NOT_ALLOWED")
+    if connection.execute(_LOGIN_IDENTITY, {"role": role}).scalar_one() is not True:
+        raise KeyLifecycleError("IDENTITY_NOT_ALLOWED")
+    if connection.execute(_MEMBERSHIPS, {"group": PROVISION_GROUP}).scalar_one() is not True:
+        raise KeyLifecycleError("IDENTITY_NOT_ALLOWED")
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,6 +331,8 @@ class WorkerKeyLifecycleV1:
 
     def _transaction(self, worker_id: UUID, key_id: UUID, work: Callable) -> Any:
         """Lock, run ``work`` and COMMIT only if it says it wrote. Errors leave redacted."""
+        if self._expected_db_role != PROVISION_LOGIN:
+            raise KeyLifecycleError("IDENTITY_NOT_ALLOWED")  # before any connection is opened
         connection = None
         committing = False
         code = None
@@ -295,11 +340,10 @@ class WorkerKeyLifecycleV1:
             connection = self._connect()
             transaction = connection.begin()
             connection.execute(_ISOLATION)
+            connection.execute(_SET_CONFIG, {"name": "search_path", "value": _PINNED_SEARCH_PATH})
             for name, value in self._timeouts:
-                connection.execute(_SET_LOCAL, {"name": name, "value": value})
-            identity = {"role": self._expected_db_role, "table": _KEY_TABLE}
-            if connection.execute(_IDENTITY, identity).scalar_one() is not True:
-                raise KeyLifecycleError("IDENTITY_NOT_ALLOWED")  # closing rolls back
+                connection.execute(_SET_CONFIG, {"name": name, "value": value})
+            _require_identity(connection, self._expected_db_role, (_KEY_TABLE,))
             connection.execute(_LOCK_WORKER, {"worker_id": worker_id})
             connection.execute(_LOCK_KEY, {"key_id": key_id})
             value, wrote = work(connection)

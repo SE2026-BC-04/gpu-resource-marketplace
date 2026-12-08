@@ -29,15 +29,17 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from gpu_marketplace.common.db_roles import RoleNames
 from gpu_marketplace.key_provisioning.service import (
-    _IDENTITY,
     _ISOLATION,
     _KEY_TABLE,
     _LOCK_WORKER,
+    _PINNED_SEARCH_PATH,
+    _SET_CONFIG,
+    PROVISION_LOGIN,
     KeyLifecycleError,
     _close,
     _failure_code,
+    _require_identity,
 )
 
 _SET = text(
@@ -50,36 +52,10 @@ _READ = text(
     "SELECT security_hold, security_hold_at, security_hold_version FROM public.workers WHERE id = :worker_id"
 )
 _TABLES = (_KEY_TABLE, "public.workers")
-# Every name this writer uses is bound: the relation as ``public.workers`` and the functions of the writer's own
-# statements as ``pg_catalog``. The first statement of the transaction also pins ``search_path`` (after the
-# transaction mode, which resolves no name), so a role-level or session ``search_path``, a shadow schema or a
-# temporary relation cannot redirect the statements shared with the key writer either. ``pg_temp`` comes last.
-_SET_CONFIG = text("SELECT pg_catalog.set_config(:name, :value, true)")
-_PINNED_SEARCH_PATH = "pg_catalog, pg_temp"
-# The only identity that may set a hold: the approved reserved login (KL-05), never the NOLOGIN group and never
-# whatever name the operator passes. The operator's input must equal it; it does not choose it.
-PROVISION_LOGIN = RoleNames().provision_login
-PROVISION_GROUP = RoleNames().provision_group
-# The approved memberships exactly, as the role bootstrap defines them: every membership row of the login is its group,
-# with ADMIN FALSE, INHERIT TRUE and SET TRUE (PostgreSQL 16 keeps one row per grantor), and the group is a member of
-# nothing, so no chain leads further. An allow list: a role that does not exist yet is refused too.
-_MEMBERSHIPS = text(
-    "SELECT COALESCE(pg_catalog.bool_and(g.rolname = CAST(:group AS name) AND NOT m.admin_option "
-    "AND m.inherit_option AND m.set_option), false) "
-    "AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members above "
-    "JOIN pg_catalog.pg_roles held ON held.oid = above.member WHERE held.rolname = CAST(:group AS name)) "
-    "FROM pg_catalog.pg_auth_members m "
-    "JOIN pg_catalog.pg_roles member ON member.oid = m.member "
-    "JOIN pg_catalog.pg_roles g ON g.oid = m.roleid "
-    "WHERE member.rolname = session_user"
-)
-# The authenticated user of this backend is not changed by SET SESSION AUTHORIZATION, so a superuser acting as the
-# login is told apart from the login itself; a role that cannot log in (the group) never passes.
-_LOGIN_IDENTITY = text(
-    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = session_user AND r.rolcanlogin) "
-    "AND EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a WHERE a.pid = pg_catalog.pg_backend_pid() "
-    "AND a.usename = CAST(:role AS name))"
-)
+# Every name this writer uses is bound: the relation as ``public.workers`` and the functions as ``pg_catalog``. The
+# first statement of the transaction also pins ``search_path`` (after the transaction mode, which resolves no name),
+# so a role-level or session ``search_path``, a shadow schema or a temporary relation cannot redirect anything.
+# Both the pinned path and the identity boundary are those of the key writer (``service``).
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,15 +189,7 @@ class WorkerSecurityHoldV1:
             connection.execute(_SET_CONFIG, {"name": "search_path", "value": _PINNED_SEARCH_PATH})
             for name, value in self._timeouts:
                 connection.execute(_SET_CONFIG, {"name": name, "value": value})
-            for table in _TABLES:
-                identity = {"role": self._expected_db_role, "table": table}
-                if connection.execute(_IDENTITY, identity).scalar_one() is not True:
-                    raise KeyLifecycleError("IDENTITY_NOT_ALLOWED")  # closing rolls back
-            login = {"role": self._expected_db_role}
-            if connection.execute(_LOGIN_IDENTITY, login).scalar_one() is not True:
-                raise KeyLifecycleError("IDENTITY_NOT_ALLOWED")
-            if connection.execute(_MEMBERSHIPS, {"group": PROVISION_GROUP}).scalar_one() is not True:
-                raise KeyLifecycleError("IDENTITY_NOT_ALLOWED")
+            _require_identity(connection, self._expected_db_role, _TABLES)
             connection.execute(_LOCK_WORKER, {"worker_id": worker_id})
             value, wrote = work(connection)
             if wrote:
