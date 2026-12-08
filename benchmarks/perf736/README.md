@@ -55,13 +55,29 @@ node benchmarks/perf736/run-k6.mjs `
   --evidence-dir=<new-evidence-directory>
 ```
 
-Repeat exactly for the three repetitions at both dataset sizes. The command refuses missing/mismatched revisions, fixture epoch/hash, candidate profile, host separation, or image pinning. It writes raw k6 JSON and per-run summary; no smoke profile substitutes for ADR-007 acceptance.
+Use a new absolute evidence directory outside the source worktree. The runner refuses missing/mismatched revisions, fixture epoch/hash, candidate profile, host separation, or image pinning. It writes raw k6 JSON, per-run summary, and a secret-free `run-provenance.json` with source commit/tree, manifest digests, fixture snapshot, pinned image, execution state, and runner exit code. k6 exit `99` records a completed measurement with a threshold failure; the campaign analyzer classifies that run and campaign as `FAIL`. Other nonzero exits and interrupted runs remain failed executions and cannot be counted as completed. Repeat exactly for the three repetitions at both dataset sizes; no smoke profile substitutes for ADR-007 acceptance.
 
 ## Telemetry and correctness evidence
 
 The telemetry contract (`perf736.telemetry-contract.v1`) pins the source revision and supplies the exact Prometheus range query for load-host and SUT CPU/RSS, PostgreSQL pool wait/checked-out connections, Manager queue depth/oldest due age, and deadline progress. Query strings and credentials are supplied by the disposable integrated environment, not guessed by this tool. Collection requires one-second samples covering the requested plateau window and writes JSONL evidence. `PERF736_PROMETHEUS_BEARER` is read from the protected environment and never printed.
 
 Score one completed run with `node benchmarks/perf736/analyze-run.mjs --k6-raw=<k6-raw.json> --telemetry=<telemetry.jsonl> --plateau-start-ms=<epoch-ms> --plateau-end-ms=<epoch-ms> --output=<new-report.json>`. Client response timings are diagnostic only. PERF-736 acceptance is `BLOCKED` unless the window is exactly 600 seconds and request-linked SUT server timing plus all 600 per-second role-cohort records are supplied and match the k6 response IDs. The k6 workload emits a deterministic non-secret request ID in both the HTTP header and raw response metric. Server-side timing and per-second role-cohort records still require a verified collector; a client-only report cannot claim PASS. Out-of-window samples and inconsistent request counts are rejected. Preserve each run separately; campaign comparisons do not average runs into a pass.
+
+Write each run report beside its raw evidence as `run-analysis.json`. After the plateau, capture the native read-only PostgreSQL correctness report for that exact run and save it as `oracle-report.json` in the same directory. The campaign analyzer requires a passing oracle whose source revision and fixture hash match the run provenance; a synthetic oracle is rejected. After all six restored runs, compare them without averaging:
+
+```powershell
+node benchmarks/perf736/analyze-campaign.mjs `
+  --plan=<campaign-plan.json> `
+  --run-dir=<evidence-root>/SCA-1X-run-1 `
+  --run-dir=<evidence-root>/SCA-1X-run-2 `
+  --run-dir=<evidence-root>/SCA-1X-run-3 `
+  --run-dir=<evidence-root>/SCA-5X-run-1 `
+  --run-dir=<evidence-root>/SCA-5X-run-2 `
+  --run-dir=<evidence-root>/SCA-5X-run-3 `
+  --output=<new-campaign-report.json>
+```
+
+The campaign analyzer requires exactly those six completed run identities, passing native oracle evidence, common source/tree/candidate/host/config/image/telemetry provenance, and one identical restored snapshot per dataset. It emits all six run decisions plus the three repetition-paired SCA ratios. It applies only ADR-007's accepted `<=1.50` read/submit ratios and `>=0.85` throughput ratio. Missing or blocked run evidence stays `UNMEASURED`/`BLOCKED`; a failing run cannot be hidden by another run. The analyzer does not create fixture data, attest host identity, or override any blocker in `run-analysis.json`.
 
 Run the existing native PostgreSQL snapshot helper as a read-only observer, with a disposable read-only observer URL supplied out-of-band:
 
