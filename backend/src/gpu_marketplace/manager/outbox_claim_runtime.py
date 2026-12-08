@@ -194,15 +194,18 @@ class ManagerOutboxClaimOwner:
             if reason is not None:
                 continue
 
-            # If shutdown closed the gate while this accepted UoW was running,
-            # retain the cursor but let the known lease expire; never start HTTP.
-            if not self._allowed(context) or self._now() >= deadline:
-                return None
             if inspected == len(candidates) and exhausted:
                 self._cursor = None
             elif inspected == len(candidates):
                 if last_inspected != self._cursor:
                     self._cursor = last_inspected
+
+            # Advance/reset the inspected prefix before checking dispatch
+            # authority. A stopped or over-budget cycle must still leave the
+            # cursor ready for the next scheduled poll; the committed lease is
+            # allowed to expire, but never starts HTTP from this cycle.
+            if not self._allowed(context) or self._now() >= deadline:
+                return None
             return result
 
         if inspected == len(candidates):

@@ -288,3 +288,48 @@ def test_outbox_candidate_owner_uses_monotonic_budget_before_new_claim():
         assert owner.cursor == candidates[0].cursor
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("gate", ["shutdown", "budget"])
+def test_known_claim_is_not_dispatched_if_cycle_gate_closes_after_claim(gate):
+    async def scenario() -> None:
+        candidate = _candidate(1)
+        stop = asyncio.Event()
+
+        class CloseAfterKnownClaim(FakeOperations):
+            async def claim_candidate(self, received):
+                claim = await super().claim_candidate(received)
+                if gate == "shutdown":
+                    stop.set()
+                return claim
+
+        operations = CloseAfterKnownClaim(
+            [DueEventBatch(None, (candidate,), candidate.cursor, True)],
+            [_claim(candidate)],
+        )
+        clock_values = iter((10.0, 10.0, 12.0)) if gate == "budget" else None
+        monotonic_clock = (
+            (lambda: next(clock_values)) if clock_values else (lambda: 10.0)
+        )
+        owner = ManagerOutboxClaimOwner(
+            operations=operations,
+            max_candidates_per_cycle=1,
+            scan_budget_seconds=1.0,
+            monotonic_clock=monotonic_clock,
+        )
+        sends = []
+        settlements = []
+        coordinator = OutboxDispatchCoordinator(
+            claim_one_committed=lambda: owner.claim_one(_context(stop_event=stop)),
+            dispatch=lambda claim: _append(sends, claim),
+            settle=lambda claim, outcome: _append(settlements, (claim, outcome)),
+        )
+
+        await coordinator.run_once()
+
+        assert len(operations.claims) == 1
+        assert owner.cursor is None
+        assert sends == []
+        assert settlements == []
+
+    asyncio.run(scenario())

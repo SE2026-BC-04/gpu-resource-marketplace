@@ -13,7 +13,7 @@ from gpu_marketplace.manager.bounded_executor import BoundedExecutor
 from gpu_marketplace.manager.supervisor import ManagerGroup
 from test_manager_resource_admission import _admission, _budget
 from test_outbox_delivery_postgres import native, owner_engine, sessions  # noqa: F401
-from test_job_purge_postgres import purge_engine, seeded as seed_purge_job, job_exists  # noqa: F401
+from test_job_purge_postgres import owner, purge_engine, seeded as seed_purge_job, job_exists  # noqa: F401
 import test_outbox_repair_postgres as repair
 from test_outbox_repair_postgres import _database_aligned_fixed_clock  # noqa: F401
 
