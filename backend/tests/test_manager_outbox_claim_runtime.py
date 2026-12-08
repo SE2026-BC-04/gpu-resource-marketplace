@@ -290,6 +290,47 @@ def test_outbox_candidate_owner_uses_monotonic_budget_before_new_claim():
     asyncio.run(scenario())
 
 
+def test_budget_spent_by_locate_advances_completed_prefix_before_next_poll():
+    async def scenario() -> None:
+        skipped_prefix = (_candidate(1), _candidate(2))
+        next_candidate = _candidate(3)
+        operations = FakeOperations(
+            [
+                DueEventBatch(None, skipped_prefix, skipped_prefix[-1].cursor, False),
+                DueEventBatch(
+                    skipped_prefix[-1].cursor,
+                    (next_candidate,),
+                    next_candidate.cursor,
+                    True,
+                ),
+            ],
+            [_claim(next_candidate)],
+        )
+        # The first read consumes the whole scan budget. The next scheduled
+        # poll gets a fresh budget and must begin after the completed prefix.
+        clock_values = iter((10.0, 12.0, 12.0, 12.0, 12.0))
+        owner = ManagerOutboxClaimOwner(
+            operations=operations,
+            max_candidates_per_cycle=2,
+            scan_budget_seconds=1.0,
+            monotonic_clock=lambda: next(clock_values),
+        )
+
+        assert await owner.claim_one(_context()) is None
+        assert operations.claims == []
+        assert owner.cursor == skipped_prefix[-1].cursor
+
+        claim = await owner.claim_one(_context())
+        assert claim is not None and claim.event_id == next_candidate.event_id
+        assert operations.locates == [
+            (None, 2),
+            (skipped_prefix[-1].cursor, 2),
+        ]
+        assert operations.claims == [next_candidate]
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("gate", ["shutdown", "budget"])
 def test_known_claim_is_not_dispatched_if_cycle_gate_closes_after_claim(gate):
     async def scenario() -> None:

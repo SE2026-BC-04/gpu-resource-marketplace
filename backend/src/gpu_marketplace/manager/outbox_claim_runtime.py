@@ -171,6 +171,18 @@ class ManagerOutboxClaimOwner:
             if not self._allowed(context):
                 return None
             if self._now() >= deadline:
+                # If locate_due itself consumed the budget, preserve the
+                # provider-read prefix so the next scheduled poll does not
+                # repeat the same scan. If claims already ran, keep the
+                # narrower cursor after only those candidates; the remainder
+                # of the detached batch has not been considered by Manager.
+                if inspected == 0:
+                    inspected_cursor = last_inspected
+                    if inspected_cursor is None or inspected_cursor == after:
+                        inspected_cursor = cursor_after(len(candidates))
+                    if inspected_cursor is None or inspected_cursor == after:
+                        raise ValueError("Outbox due prefix expired without cursor progress")
+                    self._cursor = inspected_cursor
                 return None
             # Validate identities before admitting the write UoW. The provider
             # still rechecks all bindings and due state under its own locks.
