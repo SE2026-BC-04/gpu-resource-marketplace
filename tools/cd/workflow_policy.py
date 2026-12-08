@@ -11,7 +11,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 REQUIRED_CI = {
-    "validate", "backend-postgres", "simulator", "frontend",
+    "route", "validate", "backend-postgres", "simulator", "frontend",
     "compose-integration", "image-archive-roundtrip", "local-setup-powershell",
     "quality-gate", "verified-main-artifact",
 }
@@ -32,6 +32,19 @@ def validate_workflows(root: Path = ROOT) -> None:
     if files != ["ci-cd.yml", "test-concurrency.yml"]:
         raise ValueError("repository must retain exactly the primary and concurrency workflows")
     ci = _load(workflow_dir / "ci-cd.yml")
+    triggers = ci.get("on") or {}
+    pull_request = triggers.get("pull_request") or {}
+    if "ready_for_review" not in (pull_request.get("types") or []):
+        raise ValueError("ready-for-review must start Full CI without needing a source commit")
+    manual = (triggers.get("workflow_dispatch") or {}).get("inputs") or {}
+    commit_input = manual.get("commit_sha") or {}
+    if commit_input.get("required") != "true" or commit_input.get("type") != "string":
+        raise ValueError("manual Full CI must require an exact SHA input")
+    concurrency = ci.get("concurrency") or {}
+    if "inputs.commit_sha" not in str(concurrency.get("group", "")):
+        raise ValueError("manual exact-SHA runs must have an SHA-specific concurrency group")
+    if concurrency.get("cancel-in-progress") != "${{ github.event_name == 'pull_request' }}":
+        raise ValueError("only superseded pull-request CI runs may be cancelled")
     all_docs = {path.name: path.read_text(encoding="utf-8") for path in workflow_paths}
     for name, content in all_docs.items():
         if re.search(r"(?m)^\s*pull_request_target\s*:", content):
@@ -49,12 +62,44 @@ def validate_workflows(root: Path = ROOT) -> None:
         raise ValueError("existing mandatory CI jobs are missing: " + ", ".join(sorted(missing)))
     if set(jobs) - REQUIRED_CI != {"publish-verified-images", "deploy-and-record"}:
         raise ValueError("CI/CD must retain exactly the two separately gated CD jobs")
+    route = jobs["route"]
+    if not all(name in (route.get("outputs") or {}) for name in ("mode", "backend", "simulator", "frontend")):
+        raise ValueError("changed-path router must publish the selected CI mode and subsystem outputs")
+    for name, lane in (("backend-postgres", "backend"), ("simulator", "simulator"), ("frontend", "frontend")):
+        if f"needs.route.outputs.{lane}" not in str((jobs[name] or {}).get("if", "")):
+            raise ValueError(f"draft Fast CI must route {name} through its subsystem dependency")
+    if "needs.route.outputs.mode != 'fast'" not in str(jobs["compose-integration"].get("if", "")):
+        raise ValueError("Compose integration must remain Full-CI-only")
+    for job in jobs.values():
+        for step in job.get("steps") or []:
+            if str(step.get("uses", "")).startswith("actions/checkout@"):
+                if (step.get("with") or {}).get("ref") != "${{ inputs.commit_sha || github.sha }}":
+                    raise ValueError("every CI/CD checkout must use the exact manual SHA or event SHA")
     gate = jobs["quality-gate"]
-    if gate.get("name") != "Required technical quality gate" or gate.get("if") != "always()":
-        raise ValueError("the protected Required technical quality gate must remain unconditional")
+    if (gate.get("name") != "${{ needs.route.outputs.mode == 'fast' && 'Draft Fast CI (not merge gate)' || 'Required technical quality gate' }}"
+            or gate.get("if") != "always()"):
+        raise ValueError("Fast CI must have a distinct check name and cannot impersonate the required Full CI gate")
     expected_gate = REQUIRED_CI - {"quality-gate", "verified-main-artifact"}
     if set(gate.get("needs") or []) != expected_gate:
         raise ValueError("required quality gate dependencies changed or omit mandatory verification")
+    gate_script = "\n".join(str(step.get("run", "")) for step in gate.get("steps") or [])
+    for fragment in ("if mode == \"fast\"", "expected = \"success\" if name in selected else \"skipped\"",
+                     "this check is not the merge gate", "Full CI"):
+        if fragment not in gate_script:
+            raise ValueError("draft Fast CI must verify selected work while keeping Full CI as the only merge gate")
+
+    concurrency_path = workflow_dir / "test-concurrency.yml"
+    concurrency_workflow = _load(concurrency_path)
+    concurrency_triggers = concurrency_workflow.get("on") or {}
+    concurrency_pr = concurrency_triggers.get("pull_request") or {}
+    if "ready_for_review" not in (concurrency_pr.get("types") or []):
+        raise ValueError("acceptance concurrency repetitions must run on Ready for review")
+    concurrency_group = (concurrency_workflow.get("concurrency") or {})
+    if concurrency_group.get("cancel-in-progress") != "${{ github.event_name == 'pull_request' }}":
+        raise ValueError("manual and non-PR concurrency evidence must not be cancelled")
+    concurrency_text = concurrency_path.read_text(encoding="utf-8")
+    if "PR_REPEAT_COUNT: ${{ github.event.pull_request.draft && '1' || '3' }}" not in concurrency_text:
+        raise ValueError("draft race checks may be reduced, but Ready-for-review must retain three repetitions")
     for job_name, job in jobs.items():
         job_permissions = job.get("permissions") or {}
         writes = {key: value for key, value in job_permissions.items() if str(value).lower() == "write"}
@@ -131,7 +176,7 @@ def main() -> int:
     except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
         print(f"FAIL: workflow security policy validation ({type(exc).__name__})", file=sys.stderr)
         return 1
-    print("PASS: two-workflow structure, action SHA pins, read-only baseline, required gate, and separately gated CD jobs")
+    print("PASS: two-workflow structure, conservative Fast/Full routing, exact-SHA provenance, required gate, and separately gated CD jobs")
     return 0
 
 
