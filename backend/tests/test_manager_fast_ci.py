@@ -21,3 +21,11 @@ def test_manager_fast_ci_includes_the_current_111_outbox_unit_regressions() -> N
         "backend/tests/test_manager_db_ownership_composition.py",
     }
     assert expected <= set(MANAGER_FAST_TEST_PATHS)
+
+
+def test_manager_fast_ci_selects_the_complete_allowlist_subset_present_in_this_checkout() -> None:
+    root = Path(__file__).resolve().parents[2]
+    expected = tuple(
+        path for path in MANAGER_FAST_TEST_PATHS if (root / path).is_file()
+    )
+    assert manager_fast_test_paths(root) == expected
