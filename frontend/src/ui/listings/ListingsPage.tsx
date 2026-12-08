@@ -11,13 +11,13 @@ type Editor = { kind: "create" } | { kind: "edit"; listing: Listing };
 
 /** The GPU-003 shell supplies its real current-user state and auth-aware API. */
 export function ListingsPage({ session, api }: Props) {
-  if (!session) return <section className="listings-shell"><h1>GPU Listings</h1><p>Vui lòng đăng nhập để xem GPU Listings.</p></section>;
+  if (!session) return <section className="listings-shell"><h1>GPU Listings</h1><p>Sign in to view GPU Listings.</p></section>;
   // A different user/role must never see the preceding user's mine/details/form.
   return <Workspace key={`${session.userId}:${session.role}`} session={session} api={api} />;
 }
 
 function failureMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Không thể tải dữ liệu.";
+  return error instanceof Error ? error.message : "Unable to load listings.";
 }
 
 function Workspace({ session, api }: { session: ListingsSession; api: ListingsApi }) {
@@ -99,11 +99,11 @@ function Workspace({ session, api }: { session: ListingsSession; api: ListingsAp
   function actions(item: Listing) {
     if (session.role !== "WORKER" || scope !== "mine") return null;
     return <div className="listings-actions">
-      <button type="button" disabled={busy} onClick={() => setEditor({ kind: "edit", listing: item })}>Chỉnh sửa</button>
+      <button type="button" disabled={busy} onClick={() => setEditor({ kind: "edit", listing: item })}>Edit</button>
       <button type="button" disabled={busy} onClick={() => {
         void mutate(signal => item.status === "ACTIVE" ? api.pause(item.id, signal) : api.resume(item.id, signal))
           .catch(failure => { if (!(failure instanceof Error && failure.name === "AbortError")) setError(failureMessage(failure)); });
-      }}>{item.status === "ACTIVE" ? "Tạm dừng" : "Khôi phục"}</button>
+      }}>{item.status === "ACTIVE" ? "Pause" : "Resume"}</button>
     </div>;
   }
 
@@ -119,60 +119,60 @@ function Workspace({ session, api }: { session: ListingsSession; api: ListingsAp
       <PageIntro
         eyebrow={isProvider ? "Provider workspace" : "Explore available compute"}
         title="GPU Listings"
-        description={isProvider ? "Quản lý tài nguyên GPU mô phỏng của bạn bằng dữ liệu API hiện tại." : "Khám phá GPU mô phỏng đang nhận Job. Số GPU khả dụng là ảnh chụp tại thời điểm tải."}
-        actions={session.role === "WORKER" ? <button type="button" className="listings-primary" disabled={busy} onClick={() => setEditor({ kind: "create" })}>Tạo Listing</button> : undefined}
+        description={isProvider ? "Manage your simulated GPU resources using live Listings data." : "Explore simulated GPUs accepting jobs. Available capacity is a snapshot taken when the page loads."}
+        actions={session.role === "WORKER" ? <button type="button" className="listings-primary" disabled={busy} onClick={() => setEditor({ kind: "create" })}>Create Listing</button> : undefined}
       />
-      {isProvider && !loading && !error && <section className="listings-overview" aria-label="Provider dashboard — trang hiện tại">
-        <Surface className="listings-metric"><span>Đang hoạt động</span><strong>{activeOnPage}</strong></Surface>
-        <Surface className="listings-metric"><span>Đã tạm dừng</span><strong>{pausedOnPage}</strong></Surface>
-        <Surface className="listings-metric"><span>GPU khả dụng</span><strong>{availableOnPage}</strong></Surface>
-        <p>Chỉ tính {items.length} Listing trên trang đã tải, không phải tổng toàn bộ tài khoản.</p>
+      {isProvider && !loading && !error && <section className="listings-overview" aria-label="Provider dashboard — current page">
+        <Surface className="listings-metric"><span>Active</span><strong>{activeOnPage}</strong></Surface>
+        <Surface className="listings-metric"><span>Paused</span><strong>{pausedOnPage}</strong></Surface>
+        <Surface className="listings-metric"><span>Available GPUs</span><strong>{availableOnPage}</strong></Surface>
+        <p>Based on {items.length} Listings on this loaded page, not your account total.</p>
       </section>}
       {scope === "marketplace" && <Surface className="listings-future">
-        <div><p className="fx-eyebrow">Marketplace preview</p><h2>Pricing, readiness & quote</h2><p>Giá mô phỏng ở Listing hiện tại không phải báo giá thanh toán. Quote và Provider Readiness sẽ hoạt động sau khi API và contract được duyệt.</p></div>
-        <StatusPill tone="pending" dot>Chờ tích hợp</StatusPill>
+        <div><p className="fx-eyebrow">Marketplace preview</p><h2>Pricing, readiness & quote</h2><p>The current mock Listing price is not a payment quote. Quote and Provider Readiness will be available after their API contracts are approved.</p></div>
+        <StatusPill tone="pending" dot>Integration pending</StatusPill>
       </Surface>}
-      <Surface className="listings-toolbar" aria-label="Bộ lọc Listings">
-        <label>Phạm vi<select value={scope} disabled={busy} onChange={event => { setScope(event.target.value as ListingScope); setStatus(""); setSelectedId(null); setEditor(null); setCursors([undefined]); }}>
+      <Surface className="listings-toolbar" aria-label="Listing filters">
+        <label>Scope<select value={scope} disabled={busy} onChange={event => { setScope(event.target.value as ListingScope); setStatus(""); setSelectedId(null); setEditor(null); setCursors([undefined]); }}>
           <option value="marketplace">Marketplace</option>
-          {session.role === "WORKER" && <option value="mine">Listings của tôi</option>}
-          {session.role === "ADMIN" && <option value="all">Tất cả Listings</option>}
+          {session.role === "WORKER" && <option value="mine">My Listings</option>}
+          {session.role === "ADMIN" && <option value="all">All Listings</option>}
         </select></label>
-        {scope !== "marketplace" && <label>Trạng thái<select value={status} disabled={busy} onChange={event => { setStatus(event.target.value as ListingStatus | ""); setCursors([undefined]); }}>
-          <option value="">Tất cả trạng thái</option><option value="ACTIVE">ACTIVE</option><option value="PAUSED">PAUSED</option>
+        {scope !== "marketplace" && <label>Status<select value={status} disabled={busy} onChange={event => { setStatus(event.target.value as ListingStatus | ""); setCursors([undefined]); }}>
+          <option value="">All statuses</option><option value="ACTIVE">ACTIVE</option><option value="PAUSED">PAUSED</option>
         </select></label>}
-        <label>Model GPU trên trang<input type="search" value={modelFilter} onChange={event => setModelFilter(event.target.value)} placeholder="Tìm trong trang đã tải" /></label>
-        <button type="button" disabled={loading || busy} onClick={resetPage}>Tải lại</button>
+        <label>GPU model on this page<input type="search" value={modelFilter} onChange={event => setModelFilter(event.target.value)} placeholder="Search loaded page" /></label>
+        <button type="button" disabled={loading || busy} onClick={resetPage}>Refresh</button>
       </Surface>
       {editor && <ListingForm key={editor.kind === "edit" ? editor.listing.id : "new"} listing={editor.kind === "edit" ? editor.listing : undefined} busy={busy} onSubmit={save} onCancel={() => setEditor(null)} />}
       {error && <p role="alert" className="listings-error">{error}</p>}
-      {loading && <p role="status">Đang tải Listings…</p>}
-      {!loading && !error && items.length === 0 && <p>Chưa có Listing phù hợp.</p>}
-      {!loading && !error && items.length > 0 && visibleItems.length === 0 && <p>Không có model phù hợp trên trang này. Hãy xóa bộ lọc hoặc chuyển trang.</p>}
-      <section className="listings-grid" aria-label="Danh sách GPU" aria-busy={loading}>
+      {loading && <p role="status">Loading Listings…</p>}
+      {!loading && !error && items.length === 0 && <p>No matching Listings.</p>}
+      {!loading && !error && items.length > 0 && visibleItems.length === 0 && <p>No matching GPU model on this page. Clear the filter or switch pages.</p>}
+      <section className="listings-grid" aria-label="GPU Listings" aria-busy={loading}>
         {visibleItems.map(item => <article className="listings-card" key={item.id}>
           <div className="listings-card-heading"><h2>{item.gpu_model}</h2><StatusPill tone={item.status === "ACTIVE" ? "success" : "pending"} dot>{item.status}</StatusPill></div>
           <p className="listings-provider-name">{item.worker.display_name}</p>
-          <div className="listings-capacity" role="img" aria-label={`GPU khả dụng ${item.available_gpu_count} trên ${item.total_gpu_count}`}><span style={{ width: `${Math.min(100, item.available_gpu_count / item.total_gpu_count * 100)}%` }} /></div>
-          <dl><dt>VRAM</dt><dd>{item.vram_gb} GB</dd><dt>GPU khả dụng</dt><dd>{item.available_gpu_count} / {item.total_gpu_count}</dd><dt>Giá mô phỏng/giờ</dt><dd>{item.mock_price_per_hour ?? "Chưa đặt"}</dd></dl>
-          <button type="button" onClick={() => setSelectedId(item.id)}>Xem chi tiết</button>
+          <div className="listings-capacity" role="img" aria-label={`${item.available_gpu_count} of ${item.total_gpu_count} GPUs available`}><span style={{ width: `${Math.min(100, item.available_gpu_count / item.total_gpu_count * 100)}%` }} /></div>
+          <dl><dt>VRAM</dt><dd>{item.vram_gb} GB</dd><dt>Available GPUs</dt><dd>{item.available_gpu_count} / {item.total_gpu_count}</dd><dt>Mock price/hour</dt><dd>{item.mock_price_per_hour ?? "Not set"}</dd></dl>
+          <button type="button" onClick={() => setSelectedId(item.id)}>View details</button>
           {actions(item)}
         </article>)}
       </section>
-      <nav className="listings-actions" aria-label="Phân trang">
-        <button type="button" disabled={cursors.length === 1 || loading || busy} onClick={() => setCursors(values => values.slice(0, -1))}>Trang trước</button>
-        <span>Trang {cursors.length}</span>
-        <button type="button" disabled={!nextCursor || loading || busy} onClick={() => { if (nextCursor) setCursors(values => [...values, nextCursor]); }}>Trang sau</button>
+      <nav className="listings-actions" aria-label="Pagination">
+        <button type="button" disabled={cursors.length === 1 || loading || busy} onClick={() => setCursors(values => values.slice(0, -1))}>Previous page</button>
+        <span>Page {cursors.length}</span>
+        <button type="button" disabled={!nextCursor || loading || busy} onClick={() => { if (nextCursor) setCursors(values => [...values, nextCursor]); }}>Next page</button>
       </nav>
       {selectedId && <section className="listings-panel" aria-labelledby="listing-detail-title">
-        <div className="listings-card-heading"><h2 id="listing-detail-title">Chi tiết Listing</h2><button type="button" onClick={() => setSelectedId(null)}>Đóng chi tiết</button></div>
+        <div className="listings-card-heading"><h2 id="listing-detail-title">Listing details</h2><button type="button" onClick={() => setSelectedId(null)}>Close details</button></div>
         {detailError && <p role="alert" className="listings-error">{detailError}</p>}
-        {!detail && !detailError && <p role="status">Đang tải chi tiết…</p>}
+        {!detail && !detailError && <p role="status">Loading details…</p>}
         {detail && <>
           <h3>{detail.gpu_model}</h3><p>{detail.worker.display_name} · {detail.status}</p>
-          <dl><dt>VRAM</dt><dd>{detail.vram_gb} GB</dd><dt>Tổng GPU</dt><dd>{detail.total_gpu_count}</dd><dt>Đã cấp phát</dt><dd>{detail.allocated_gpu_count}</dd><dt>Khả dụng</dt><dd>{detail.available_gpu_count}</dd><dt>Giá mô phỏng/giờ</dt><dd>{detail.mock_price_per_hour ?? "Chưa đặt"}</dd><dt>Reputation (tỷ lệ thành công)</dt><dd>{detail.worker.reputation.success_rate ?? "N/A"}</dd></dl>
-          <p>{detail.accepting_jobs ? "Listing đang nhận yêu cầu mới." : "Listing đã tạm dừng nhận yêu cầu mới."} Khả dụng là ảnh chụp hiện tại, không phải giữ chỗ GPU.</p>
-          <p className="listings-muted">Giá chỉ dùng cho mô phỏng.</p>
+          <dl><dt>VRAM</dt><dd>{detail.vram_gb} GB</dd><dt>Total GPUs</dt><dd>{detail.total_gpu_count}</dd><dt>Allocated</dt><dd>{detail.allocated_gpu_count}</dd><dt>Available</dt><dd>{detail.available_gpu_count}</dd><dt>Mock price/hour</dt><dd>{detail.mock_price_per_hour ?? "Not set"}</dd><dt>Reputation (success rate)</dt><dd>{detail.worker.reputation.success_rate ?? "N/A"}</dd></dl>
+          <p>{detail.accepting_jobs ? "Listing is accepting new jobs." : "Listing is paused for new jobs."} Available capacity is a snapshot, not a GPU reservation.</p>
+          <p className="listings-muted">Mock price is for simulation only.</p>
         </>}
       </section>}
     </section>

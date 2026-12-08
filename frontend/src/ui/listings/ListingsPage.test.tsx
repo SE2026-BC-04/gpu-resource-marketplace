@@ -10,8 +10,8 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 const worker = { userId: USER_ID, role: "WORKER" as const };
 
 async function mine() {
-  fireEvent.change(screen.getByLabelText("Phạm vi"), { target: { value: "mine" } });
-  await screen.findByRole("button", { name: "Chỉnh sửa" });
+  fireEvent.change(screen.getByLabelText("Scope"), { target: { value: "mine" } });
+  await screen.findByRole("button", { name: "Edit" });
 }
 
 describe("Listings UI with injected session and test API", () => {
@@ -20,31 +20,31 @@ describe("Listings UI with injected session and test API", () => {
     render(<ListingsPage session={{ userId: USER_ID, role: "CLIENT" }} api={api} />);
     await screen.findByText("A100 simulated");
     expect(api.list).toHaveBeenCalledWith(expect.objectContaining({ scope: "marketplace" }), expect.anything());
-    expect(screen.getByText(/không phải báo giá thanh toán/)).toBeInTheDocument();
-    expect(screen.getByText("Chờ tích hợp")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /quote|thanh toán/i })).not.toBeInTheDocument();
+    expect(screen.getByText(/not a payment quote/)).toBeInTheDocument();
+    expect(screen.getByText("Integration pending")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /quote|payment/i })).not.toBeInTheDocument();
   });
 
   it("shows only loaded-page Provider metrics and filters only that page", async () => {
     const api = fakeApi();
     vi.mocked(api.list).mockResolvedValue({ items: [sample(), sample({ id: "44444444-4444-4444-8444-444444444444", gpu_model: "H100 simulated", status: "PAUSED", accepting_jobs: false, available_gpu_count: 2, allocated_gpu_count: 6 })], next_cursor: "another-page" });
     render(<ListingsPage session={worker} api={api} />);
-    fireEvent.change(screen.getByLabelText("Phạm vi"), { target: { value: "mine" } });
+    fireEvent.change(screen.getByLabelText("Scope"), { target: { value: "mine" } });
     await screen.findByText("H100 simulated");
-    const dashboard = screen.getByRole("region", { name: "Provider dashboard — trang hiện tại" });
-    expect(dashboard).toHaveTextContent("Chỉ tính 2 Listing trên trang đã tải");
-    expect(dashboard).toHaveTextContent("GPU khả dụng7");
-    fireEvent.change(screen.getByLabelText("Model GPU trên trang"), { target: { value: "h100" } });
+    const dashboard = screen.getByRole("region", { name: "Provider dashboard — current page" });
+    expect(dashboard).toHaveTextContent("Based on 2 Listings on this loaded page");
+    expect(dashboard).toHaveTextContent("Available GPUs7");
+    fireEvent.change(screen.getByLabelText("GPU model on this page"), { target: { value: "h100" } });
     expect(screen.queryByText("A100 simulated")).not.toBeInTheDocument();
     expect(screen.getByText("H100 simulated")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Trang sau" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Next page" })).toBeEnabled();
     expect(api.list).toHaveBeenLastCalledWith(expect.objectContaining({ scope: "mine" }), expect.anything());
   });
 
   it("requires the real shell session instead of offering a fake login", () => {
     const api = fakeApi();
     render(<ListingsPage session={null} api={api} />);
-    expect(screen.getByText(/Vui lòng đăng nhập/)).toBeInTheDocument();
+    expect(screen.getByText(/Sign in to view/)).toBeInTheDocument();
     expect(api.list).not.toHaveBeenCalled();
   });
 
@@ -52,11 +52,11 @@ describe("Listings UI with injected session and test API", () => {
     const api = fakeApi();
     render(<ListingsPage session={{ userId: USER_ID, role }} api={api} />);
     await screen.findByText("A100 simulated");
-    expect(screen.queryByRole("button", { name: "Tạo Listing" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Chỉnh sửa" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Tạm dừng" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Create Listing" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Pause" })).not.toBeInTheDocument();
     if (role === "ADMIN") {
-      fireEvent.change(screen.getByLabelText("Phạm vi"), { target: { value: "all" } });
+      fireEvent.change(screen.getByLabelText("Scope"), { target: { value: "all" } });
       await waitFor(() => expect(api.list).toHaveBeenLastCalledWith(expect.objectContaining({ scope: "all" }), expect.anything()));
     }
   });
@@ -64,35 +64,35 @@ describe("Listings UI with injected session and test API", () => {
   it("shows details, exact mock price, reputation and snapshot caveat", async () => {
     const api = fakeApi();
     render(<ListingsPage session={worker} api={api} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Xem chi tiết" }));
+    fireEvent.click(await screen.findByRole("button", { name: "View details" }));
     await screen.findByText("0.7000");
     expect(api.get).toHaveBeenCalledWith(LISTING_ID, expect.anything());
-    expect(screen.getByText(/không phải giữ chỗ GPU/)).toBeInTheDocument();
+    expect(screen.getByText(/not a GPU reservation/)).toBeInTheDocument();
     expect(screen.getAllByText("12.50")).toHaveLength(2);
   });
 
   it("creates a Listing using strict integer fields and an exact decimal string", async () => {
     const api = fakeApi();
     render(<ListingsPage session={worker} api={api} />);
-    fireEvent.click(screen.getByRole("button", { name: "Tạo Listing" }));
-    fireEvent.change(screen.getByLabelText("Model GPU"), { target: { value: " A100 " } });
+    fireEvent.click(screen.getByRole("button", { name: "Create Listing" }));
+    fireEvent.change(screen.getByLabelText("GPU model"), { target: { value: " A100 " } });
     fireEvent.change(screen.getByLabelText("VRAM (GB)"), { target: { value: "80" } });
-    fireEvent.change(screen.getByLabelText("Tổng GPU"), { target: { value: "8" } });
-    fireEvent.change(screen.getByLabelText("Giá mô phỏng mỗi giờ (tùy chọn)"), { target: { value: "12.50" } });
-    fireEvent.click(screen.getByRole("button", { name: "Lưu Listing" }));
+    fireEvent.change(screen.getByLabelText("Total GPUs"), { target: { value: "8" } });
+    fireEvent.change(screen.getByLabelText("Mock price/hour (optional)"), { target: { value: "12.50" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Listing" }));
     await waitFor(() => expect(api.create).toHaveBeenCalledWith({ gpu_model: "A100", vram_gb: 80, total_gpu_count: 8, mock_price_per_hour: "12.50" }, expect.anything()));
-    await waitFor(() => expect(screen.getByLabelText("Phạm vi")).toHaveValue("mine"));
+    await waitFor(() => expect(screen.getByLabelText("Scope")).toHaveValue("mine"));
   });
 
   it.each(["1.5", "1e2", "0", "-1", "2147483648"])("rejects invalid integer input %s before sending", async value => {
     const api = fakeApi();
     render(<ListingsPage session={worker} api={api} />);
-    fireEvent.click(screen.getByRole("button", { name: "Tạo Listing" }));
-    fireEvent.change(screen.getByLabelText("Model GPU"), { target: { value: "A100" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create Listing" }));
+    fireEvent.change(screen.getByLabelText("GPU model"), { target: { value: "A100" } });
     fireEvent.change(screen.getByLabelText("VRAM (GB)"), { target: { value } });
-    fireEvent.change(screen.getByLabelText("Tổng GPU"), { target: { value: "8" } });
-    fireEvent.click(screen.getByRole("button", { name: "Lưu Listing" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("số nguyên dương");
+    fireEvent.change(screen.getByLabelText("Total GPUs"), { target: { value: "8" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Listing" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("positive integers");
     expect(api.create).not.toHaveBeenCalled();
   });
 
@@ -100,9 +100,9 @@ describe("Listings UI with injected session and test API", () => {
     const api = fakeApi();
     render(<ListingsPage session={worker} api={api} />);
     await mine();
-    fireEvent.click(screen.getByRole("button", { name: "Chỉnh sửa" }));
-    fireEvent.change(screen.getByLabelText("Giá mô phỏng mỗi giờ (tùy chọn)"), { target: { value: "" } });
-    fireEvent.click(screen.getByRole("button", { name: "Lưu Listing" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByLabelText("Mock price/hour (optional)"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Listing" }));
     await waitFor(() => expect(api.patch).toHaveBeenCalledWith(LISTING_ID, { mock_price_per_hour: null }, expect.anything()));
   });
 
@@ -111,11 +111,11 @@ describe("Listings UI with injected session and test API", () => {
     vi.mocked(api.patch).mockRejectedValue(new ListingsApiError("LISTING_CAPACITY_BELOW_ALLOCATED", 409));
     render(<ListingsPage session={worker} api={api} />);
     await mine();
-    fireEvent.click(screen.getByRole("button", { name: "Chỉnh sửa" }));
-    fireEvent.change(screen.getByLabelText("Tổng GPU"), { target: { value: "2" } });
-    fireEvent.click(screen.getByRole("button", { name: "Lưu Listing" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("đang được cấp phát");
-    expect(screen.getByRole("heading", { name: "Chỉnh sửa Listing" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByLabelText("Total GPUs"), { target: { value: "2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Listing" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("already allocated");
+    expect(screen.getByRole("heading", { name: "Edit Listing" })).toBeInTheDocument();
     expect(screen.getByText("5 / 8")).toBeInTheDocument();
   });
 
@@ -125,13 +125,13 @@ describe("Listings UI with injected session and test API", () => {
     vi.mocked(api.pause).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
     render(<ListingsPage session={worker} api={api} />);
     await mine();
-    const pause = screen.getByRole("button", { name: "Tạm dừng" });
+    const pause = screen.getByRole("button", { name: "Pause" });
     fireEvent.click(pause);
     fireEvent.click(pause);
     expect(api.pause).toHaveBeenCalledOnce();
     expect(pause).toBeDisabled();
     finish(sample({ status: "PAUSED", accepting_jobs: false }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Tạm dừng" })).not.toBeDisabled());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Pause" })).not.toBeDisabled());
   });
 
   it("uses opaque cursors for next/previous pages", async () => {
@@ -139,10 +139,10 @@ describe("Listings UI with injected session and test API", () => {
     vi.mocked(api.list).mockResolvedValue({ items: [sample()], next_cursor: "opaque-next-page" });
     render(<ListingsPage session={worker} api={api} />);
     await screen.findByText("A100 simulated");
-    fireEvent.click(screen.getByRole("button", { name: "Trang sau" }));
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
     await waitFor(() => expect(api.list).toHaveBeenLastCalledWith(expect.objectContaining({ cursor: "opaque-next-page" }), expect.anything()));
     await screen.findByText("A100 simulated");
-    fireEvent.click(screen.getByRole("button", { name: "Trang trước" }));
+    fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
     await waitFor(() => expect(api.list).toHaveBeenLastCalledWith(expect.objectContaining({ cursor: undefined }), expect.anything()));
   });
 
@@ -152,7 +152,7 @@ describe("Listings UI with injected session and test API", () => {
     vi.mocked(api.list).mockImplementationOnce(() => new Promise(resolve => { finishFirst = resolve; }))
       .mockResolvedValue({ items: [sample({ gpu_model: "Current private Listing" })], next_cursor: null });
     const view = render(<ListingsPage session={worker} api={api} />);
-    fireEvent.change(screen.getByLabelText("Phạm vi"), { target: { value: "mine" } });
+    fireEvent.change(screen.getByLabelText("Scope"), { target: { value: "mine" } });
     await screen.findByText("Current private Listing");
     finishFirst({ items: [sample({ gpu_model: "Stale previous data" })], next_cursor: null });
     await waitFor(() => expect(screen.queryByText("Stale previous data")).not.toBeInTheDocument());
@@ -165,9 +165,9 @@ describe("Listings UI with injected session and test API", () => {
     vi.mocked(api.list).mockResolvedValueOnce({ items: [], next_cursor: null })
       .mockRejectedValueOnce(new ListingsApiError("DEPENDENCY_UNAVAILABLE", 503));
     render(<ListingsPage session={worker} api={api} />);
-    await screen.findByText("Chưa có Listing phù hợp.");
-    fireEvent.click(screen.getByRole("button", { name: "Tải lại" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("chưa sẵn sàng");
+    await screen.findByText("No matching Listings.");
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("temporarily unavailable");
     expect(screen.queryByText("A100 simulated")).not.toBeInTheDocument();
   });
 });
