@@ -21,7 +21,7 @@ Where a document here adds something the reference does not contain, it says so.
 | Document | Content | State |
 |---|---|---|
 | [UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md) | Base unit, money types, amount constraints, quote fields, amount vectors | PROPOSED, written |
-| `CONTRACTS.md` | Types, functions, events, errors, enums, invariants | not written |
+| [CONTRACTS.md](CONTRACTS.md) | Types, functions, events, errors, enums, invariants | PROPOSED, written |
 | `SIGNING.md` | EIP-712 Quote, SIWE wallet proof, result commitment | not written |
 | `ROLES_DEPLOYMENT.md` | Threats, roles, pause and drain, deployment manifest | not written |
 | `manifest.schema.json` | Deployment manifest schema | not written |
