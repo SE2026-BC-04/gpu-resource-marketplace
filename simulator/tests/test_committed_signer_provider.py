@@ -34,6 +34,7 @@ _VECTOR = json.loads(
 )
 WORKER = UUID(_VECTOR["worker_id"])
 OTHER_WORKER = UUID("22222222-2222-4222-8222-222222222222")
+THIRD_WORKER = UUID("44444444-4444-4444-8444-444444444444")
 K1 = UUID(_VECTOR["key_id"])
 K2 = UUID("11111111-1111-4111-8111-111111111111")
 K3 = UUID("33333333-3333-4333-8333-333333333333")
@@ -69,7 +70,9 @@ def _admit(public_key_raw: bytes) -> None:
 
 
 def _provider(*records: CommittedKeyBundle, admit=_admit) -> CommittedKeyBundleProvider:
-    return CommittedKeyBundleProvider(records, admit_public_key=admit)
+    return CommittedKeyBundleProvider(
+        records, admit_public_key=admit, max_records=max(1, len(records))
+    )
 
 
 def _unavailable(provider: CommittedKeyBundleProvider, worker_id: UUID = WORKER) -> Code:
@@ -85,7 +88,10 @@ def _key_id(provider: CommittedKeyBundleProvider, worker_id: UUID = WORKER) -> U
 
 
 def test_signs_a_real_signer_proof_matching_the_cross_runtime_vector() -> None:
-    proof = sign_active_signer_proof(_provider(_record()), worker_id=WORKER, nonce_raw=NONCE)
+    provider = CommittedKeyBundleProvider(
+        (_record(),), admit_public_key=_admit
+    )
+    proof = sign_active_signer_proof(provider, worker_id=WORKER, nonce_raw=NONCE)
 
     assert (proof.worker_id, proof.key_id) == (WORKER, K1)
     assert proof.signer_identity == _VECTOR["public_key_fingerprint"]
@@ -100,6 +106,82 @@ def test_each_worker_gets_only_its_own_key() -> None:
 
     assert _key_id(provider) == K1
     assert _key_id(provider, OTHER_WORKER) == K2
+
+
+def test_multi_worker_signing_is_order_independent_without_unknown_worker_fallback() -> None:
+    first = _record()
+    second = _record(worker_id=OTHER_WORKER, key_id=K2, seed=SEED2)
+    providers = [
+        CommittedKeyBundleProvider(records, admit_public_key=_admit, max_records=2)
+        for records in ((first, second), (second, first))
+    ]
+
+    for worker_id, key_id, seed in (
+        (WORKER, K1, SEED1),
+        (OTHER_WORKER, K2, SEED2),
+    ):
+        proofs = [
+            sign_active_signer_proof(provider, worker_id=worker_id, nonce_raw=NONCE)
+            for provider in providers
+        ]
+        assert all(
+            (proof.worker_id, proof.key_id) == (worker_id, key_id)
+            for proof in proofs
+        )
+        assert proofs[0].signature_raw == proofs[1].signature_raw
+        Ed25519PublicKey.from_public_bytes(_public(seed)).verify(
+            proofs[0].signature_raw,
+            signer_proof_message(str(worker_id), str(key_id), NONCE),
+        )
+
+    with pytest.raises(WorkerKeyBundleNotFound):
+        sign_active_signer_proof(
+            providers[0], worker_id=THIRD_WORKER, nonce_raw=NONCE
+        )
+
+
+def test_bounded_snapshot_rejects_over_limit_before_any_key_is_admitted() -> None:
+    records = (
+        _record(),
+        _record(worker_id=OTHER_WORKER, key_id=K2, seed=SEED2),
+        _record(worker_id=THIRD_WORKER, key_id=K3, seed=bytes(range(1, 33))),
+    )
+    consumed: list[UUID] = []
+    admitted: list[bytes] = []
+
+    def source():
+        for record in records:
+            consumed.append(record.worker_id)
+            yield record
+
+    with pytest.raises(ActiveSignerUnavailable) as caught:
+        CommittedKeyBundleProvider(
+            source(), admit_public_key=admitted.append, max_records=2
+        )
+
+    assert caught.value.code is Code.KEY_BUNDLE_UNREADABLE
+    assert consumed == [WORKER, OTHER_WORKER, THIRD_WORKER]
+    assert admitted == []
+    assert CANARY.decode() not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("max_records", "error"),
+    [
+        (True, TypeError),
+        (1.5, TypeError),
+        ("2", TypeError),
+        (0, ValueError),
+        (-1, ValueError),
+    ],
+)
+def test_record_bound_must_be_a_positive_non_boolean_integer(
+    max_records, error
+) -> None:
+    with pytest.raises(error):
+        CommittedKeyBundleProvider(
+            (_record(),), admit_public_key=_admit, max_records=max_records
+        )
 
 
 def test_admission_is_mandatory_and_sees_the_exact_public_key() -> None:
