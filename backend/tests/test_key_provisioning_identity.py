@@ -33,8 +33,8 @@ def test_kl35_identity_is_checked_on_the_writer_connection_before_locks_and_writ
     db = FakeDatabase(item.worker_id)
     service(db).register(item)
     assert db.connects == 1
-    assert db.log.index("BEGIN") < index_of(db, IDENTITY_SQL) < index_of(db, "SELECT pg_advisory_xact_lock")
-    assert {"role": "test-provisioning-role", "table": "public.worker_public_keys"} in db.parameters
+    assert db.log.index("BEGIN") < index_of(db, IDENTITY_SQL) < index_of(db, "SELECT pg_catalog.pg_advisory_xact_lock")
+    assert {"role": "gpm_provision_app", "table": "public.worker_public_keys"} in db.parameters
 
 
 @pytest.mark.parametrize("operation", ["register", "retire"])
@@ -63,7 +63,7 @@ def test_kl11_a_reconnect_under_another_identity_leaves_the_commit_unknown() -> 
             db.identity_allowed = False
         return db.connect()
 
-    lifecycle = WorkerKeyLifecycleV1(connect, expected_db_role="test-provisioning-role", **TIMEOUTS)
+    lifecycle = WorkerKeyLifecycleV1(connect, expected_db_role="gpm_provision_app", **TIMEOUTS)
     refused("COMMIT_OUTCOME_UNKNOWN", lambda: lifecycle.register(item))
 
 
@@ -88,9 +88,9 @@ def test_kl35_the_cli_takes_the_role_from_the_argument_or_the_variable(db, capsy
     db.workers.add(item.worker_id)
     argv, env = ["register", *flags(item), *CLI_TIMEOUTS], {URL_VAR: URL}
     if source == "argument":
-        argv += ["--expected-db-role", "role-from-argument"]
-        env[ROLE_VAR] = "role-from-environment"
+        argv += ["--expected-db-role", "gpm_provision_app"]
+        env[ROLE_VAR] = "role-from-environment"  # would be refused if it won
     else:
-        env[ROLE_VAR] = "role-from-environment"
+        env[ROLE_VAR] = "gpm_provision_app"
     assert cli.main(argv, env=env) == 0
-    assert any(p.get("role") == f"role-from-{source}" for p in db.parameters)
+    assert any(p.get("role") == "gpm_provision_app" for p in db.parameters)

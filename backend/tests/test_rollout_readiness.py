@@ -57,7 +57,7 @@ def reviewed_function_bodies() -> dict[str, str]:
 
 
 def rendered_fence_bodies() -> dict[str, str]:
-    """Revisions 0010, 0013 and 0014 render functions and replace one earlier body: render the reviewed source."""
+    """Revisions 0010, 0013, 0014 and 0015 render functions and replace earlier bodies: render the reviewed source."""
     script = repository_script()
     fence = script.get_revision("0010_settlement_fence").module
     statements = [fence._guard_function(name, declare, body) for name, declare, body in fence.FUNCTIONS]
@@ -69,11 +69,15 @@ def rendered_fence_bodies() -> dict[str, str]:
     recovery = script.get_revision("0014_gate_b_recovery").module
     guard = recovery.guard_function(fence, restore=False).replace("CREATE OR REPLACE", "CREATE", 1)
     bodies.update({name: body for name, _, body in FUNCTION_BODY.findall(guard)})
+    purge = script.get_revision("0015_job_purge").module
+    for statement in (purge.jobs_delete_function(script, purge=True), purge.LISTING_GUARD):
+        rendered = statement.replace("CREATE OR REPLACE", "CREATE", 1)
+        bodies.update({name: body for name, _, body in FUNCTION_BODY.findall(rendered)})
     return bodies
 
 
 def test_the_probe_expects_the_single_head_of_the_repository_graph() -> None:
-    assert PHASE2_ROLLOUT_REVISION == "0014_gate_b_recovery"
+    assert PHASE2_ROLLOUT_REVISION == "0015_job_purge"
     assert repository_script().get_heads() == [PHASE2_ROLLOUT_REVISION]
 
 
@@ -95,7 +99,7 @@ def test_every_pinned_fingerprint_matches_the_reviewed_migration_definition() ->
     bodies = reviewed_function_bodies()
 
     assert set(readiness.GUARD_FINGERPRINTS) == {guard[2] for guard in readiness.GUARDS}
-    assert len(readiness.GUARDS) == 15
+    assert len(readiness.GUARDS) == 16
     for function, fingerprint in readiness.GUARD_FINGERPRINTS.items():
         assert fingerprint == hashlib.sha256(bodies[function].encode("utf-8")).hexdigest(), function
 

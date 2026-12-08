@@ -60,11 +60,17 @@ BUDGETS = ProbeBudgets(
 )
 
 # (table, trigger, function, event) of every guard the rollout depends on.
+OTHER_IDENTITIES = (
+    ProblemCode.PROVISIONING_PRIVILEGES,
+    ProblemCode.RECOVERY_PRIVILEGES,
+    ProblemCode.PURGE_PRIVILEGES,
+)
 GUARDS = (
     ("jobs", "trg_jobs_guard_update", "fn_jobs_guard_update", "UPDATE"),
     ("jobs", "trg_jobs_guard_delete", "fn_jobs_guard_delete", "DELETE"),
     ("workers", "trg_workers_security_hold_guard", "fn_workers_security_hold_guard", "INSERT_UPDATE"),
     ("gpu_listings", "trg_gpu_listings_guard_update", "fn_gpu_listings_guard_update", "UPDATE"),
+    ("gpu_listings", "trg_gpu_listings_refuse_purge", "fn_gpu_listings_refuse_purge", "UPDATE"),
     ("allocations", "trg_allocations_guard_update", "fn_allocations_guard_update", "UPDATE"),
     ("result_inbox", "trg_result_inbox_guard_update", "fn_result_inbox_guard_update", "UPDATE"),
     ("execution_attempts", "trg_execution_attempts_guard_update", "fn_execution_attempts_guard_update", "UPDATE"),
@@ -375,9 +381,9 @@ def test_privilege_drift_blocks(rolled_out: Engine, logins: Logins, script: Scri
 
     report = probe(logins, script)
 
-    # What PUBLIC holds, the provisioning identity and the recovery roles hold too.
+    # What PUBLIC holds, the provisioning identity, the recovery roles and the purge roles hold too.
     also = (
-        (Problem(ProblemCode.PROVISIONING_PRIVILEGES), Problem(ProblemCode.RECOVERY_PRIVILEGES))
+        tuple(map(Problem, OTHER_IDENTITIES))
         if statement.endswith("TO PUBLIC")
         else ()
     )
@@ -619,9 +625,9 @@ def test_a_weakened_guard_blocks(
 
     report = probe(logins, script)
 
-    # A guard function that PUBLIC can execute is also a function the provisioning identity and the recovery roles can call.
+    # A guard function that PUBLIC can execute is also one the provisioning, recovery and purge identities can call.
     also = (
-        (Problem(ProblemCode.PROVISIONING_PRIVILEGES), Problem(ProblemCode.RECOVERY_PRIVILEGES))
+        tuple(map(Problem, OTHER_IDENTITIES))
         if code == "GUARD_FUNCTION_PUBLIC"
         else ()
     )
@@ -1236,7 +1242,7 @@ def test_the_database_refuses_a_write_from_inside_the_probe(
         "    return []\n",
         encoding="utf-8",
     )
-    # The provisioning and fence revisions only have to load; the write is stopped before their checks run.
+    # The provisioning, fence, recovery and purge revisions only have to load; the write is stopped before their checks.
     (versions / "provisioning.py").write_text(
         f"revision = {readiness.PROVISIONING_REVISION!r}\ndown_revision = {WIDENED_CHECK_REVISION!r}\n"
         "PROVISION_GRANTS = ()\n",
@@ -1247,12 +1253,14 @@ def test_the_database_refuses_a_write_from_inside_the_probe(
         "METADATA_GRANTS = ()\nPROVISION_GRANTS = ()\n",
         encoding="utf-8",
     )
-    if GRANT_DELTA_REVISION != PHASE2_ROLLOUT_REVISION:  # one file when the head also changes the grants
-        (versions / "head.py").write_text(
-            f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {GRANT_DELTA_REVISION!r}\n"
-            "PROVISION_GRANTS = ()\n",
-            encoding="utf-8",
-        )
+    (versions / "recovery.py").write_text(
+        f"revision = {readiness.RECOVERY_REVISION!r}\ndown_revision = {GRANT_DELTA_REVISION!r}\n",
+        encoding="utf-8",
+    )
+    (versions / "head.py").write_text(
+        f"revision = {PHASE2_ROLLOUT_REVISION!r}\ndown_revision = {readiness.RECOVERY_REVISION!r}\n",
+        encoding="utf-8",
+    )
     engine = create_engine(test_database.url, isolation_level=isolation)
     try:
         report = probe_phase2_rollout(engine, ScriptDirectory(str(tmp_path)), BUDGETS)

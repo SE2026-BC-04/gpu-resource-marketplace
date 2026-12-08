@@ -7,7 +7,8 @@ password, an attribute or a membership. Changing a password is a separate, expli
 
 The Worker key provisioning identity is a ``NOLOGIN`` group that holds the grants and one reserved login name. The
 bootstrap creates only the group: a login for it is a real operator credential, created under a separate deployment
-authorization. A login that exists is verified like any other.
+authorization. A login that exists is verified like any other. The retention purge identity follows the same
+rule: the ``NOLOGIN`` group is created here, its reserved login never.
 """
 
 import argparse
@@ -51,12 +52,15 @@ class RoleNames:
     recovery_owner: str = "gpm_recovery_owner"
     recovery_approver: str = "gpm_recovery_approver"
     recovery_executor: str = "gpm_recovery_executor"
+    purge_group: str = "gpm_purge_rw"
+    purge_login: str = "gpm_purge_app"
 
     def __post_init__(self) -> None:
         for name in (
             self.api_group, self.manager_group, self.api_login, self.manager_login,
             self.provision_group, self.provision_login,
             self.recovery_owner, self.recovery_approver, self.recovery_executor,
+            self.purge_group, self.purge_login,
         ):
             if not ROLE_NAME_PATTERN.fullmatch(name):
                 raise ValueError("role name must match ^[a-z][a-z0-9_]{0,62}$")
@@ -156,6 +160,8 @@ def _definitions(names: RoleNames) -> tuple[tuple[str, bool, set[str], set[str] 
         (names.recovery_owner, False, set(), set()),
         (names.recovery_approver, False, set(), None),
         (names.recovery_executor, False, set(), None),
+        (names.purge_group, False, set(), {names.purge_login}),
+        (names.purge_login, True, {names.purge_group}, set()),
     )
 
 
@@ -196,7 +202,8 @@ def bootstrap_roles(
 ) -> None:
     """Create missing roles, verify existing ones, optionally rotate login passwords.
 
-    The provisioning login and every recovery login are never created and no password of theirs is changed here.
+    The provisioning login, the purge login and every recovery login are never created and no password of theirs is
+    changed here.
     The three recovery roles are created as ``NOLOGIN`` groups without members.
 
     Raises ``RoleDriftError`` before changing anything when an existing role differs from the approved
@@ -211,7 +218,7 @@ def bootstrap_roles(
         secret = secrets.get(name)
         if _role_row(connection, name) is None:
             if login and secret is None:
-                continue  # the provisioning login: no credential is chosen here
+                continue  # the provisioning and purge logins: no credential is chosen here
             if login:
                 _execute_format(
                     connection,
