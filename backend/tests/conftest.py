@@ -11,6 +11,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, Engine
 
 from gpu_marketplace.common.db_roles import bootstrap_roles
+from ci_shard import SHARD_VAR, assign_files, item_weight, parse_shard
 from db_safety import TestDatabase, UnsafeTestDatabase, resolve_test_database, verify_cluster
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -23,6 +24,29 @@ NOT_RUN_REASON = (
     "GPU_MARKETPLACE_ALLOW_DESTRUCTIVE_DB_TESTS=1 and GPU_MARKETPLACE_TEST_CLUSTER_TOKEN "
     "for a disposable cluster (schema matrix 9.2/9.3)"
 )
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Keep only this CI shard's files when GPM_TEST_SHARD is set (see ci_shard)."""
+    try:
+        shard = parse_shard(os.environ.get(SHARD_VAR))
+    except ValueError as error:
+        raise pytest.UsageError(str(error)) from error
+    if shard is None:
+        return
+    index, total = shard
+    weights: dict[str, float] = {}
+    for item in items:
+        path = item.nodeid.partition("::")[0]
+        weights[path] = weights.get(path, 0.0) + item_weight(getattr(item, "fixturenames", ()))
+    assignment = assign_files(weights, total)
+    kept: list[pytest.Item] = []
+    dropped: list[pytest.Item] = []
+    for item in items:
+        (kept if assignment[item.nodeid.partition("::")[0]] == index else dropped).append(item)
+    config.hook.pytest_deselected(items=dropped)
+    items[:] = kept
 
 
 @pytest.fixture(scope="session")
