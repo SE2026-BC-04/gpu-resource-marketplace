@@ -202,6 +202,12 @@ jobs:
     needs: [route]
     if: needs.route.outputs.mode != 'fast'
     timeout-minutes: 90
+    # Each shard is its own runner with its own disposable cluster, so cluster-wide role changes never
+    # cross shards. quality-gate sees this job as success only when every shard succeeds.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -286,6 +292,7 @@ jobs:
       - name: Run backend, database, browser E2E, and topology suites
         env:
           GPU_MARKETPLACE_ALLOW_DESTRUCTIVE_DB_TESTS: "1"
+          GPM_TEST_SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
         run: |
           mkdir -p artifacts
           env -u GPU_MARKETPLACE_JWT_SECRET \
@@ -323,7 +330,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: backend-postgres-junit-${{ github.run_id }}-${{ github.run_attempt }}
+          name: backend-postgres-junit-${{ github.run_id }}-${{ github.run_attempt }}-shard${{ strategy.job-index }}
           path: artifacts/*.xml
           if-no-files-found: error
           retention-days: 7
