@@ -68,6 +68,7 @@ class ManagerOutboxClaimOwner:
         self._scan_budget_seconds = float(scan_budget_seconds)
         self._clock = monotonic_clock
         self._cursor = None
+        self._non_exhausted_advances = 0
         self._last_clock: float | None = None
 
     @property
@@ -90,6 +91,28 @@ class ManagerOutboxClaimOwner:
             raise ValueError("monotonic clock must be finite and nondecreasing")
         self._last_clock = float(value)
         return float(value)
+
+    def _record_prefix_progress(
+        self, *, after, exhausted: bool, fully_inspected: bool
+    ) -> None:
+        """Bound how long a moving keyset cursor can stay ahead of the head.
+
+        Each non-exhausted poll may advance one inspected prefix. After at most
+        the injected per-cycle candidate bound such advances, the next poll
+        revisits the head. This gives rows that become due behind the cursor a
+        bounded revisit without adding an inner retry or extending a poll's
+        monotonic scan deadline.
+        """
+        if exhausted and fully_inspected:
+            self._cursor = None
+            self._non_exhausted_advances = 0
+            return
+        if exhausted or self._cursor == after:
+            return
+        self._non_exhausted_advances += 1
+        if self._non_exhausted_advances >= self._max_candidates:
+            self._cursor = None
+            self._non_exhausted_advances = 0
 
     @staticmethod
     def _batch_fields(batch, *, after, bound: int):
@@ -160,8 +183,12 @@ class ManagerOutboxClaimOwner:
         if not candidates:
             if exhausted:
                 self._cursor = None
+                self._non_exhausted_advances = 0
             elif last_inspected is not None and last_inspected != after:
                 self._cursor = last_inspected
+                self._record_prefix_progress(
+                    after=after, exhausted=False, fully_inspected=True
+                )
             else:
                 raise ValueError("non-exhausted empty Outbox prefix made no progress")
             return None
@@ -169,6 +196,11 @@ class ManagerOutboxClaimOwner:
         inspected = 0
         for candidate in candidates:
             if not self._allowed(context):
+                self._record_prefix_progress(
+                    after=after,
+                    exhausted=exhausted,
+                    fully_inspected=inspected == len(candidates),
+                )
                 return None
             if self._now() >= deadline:
                 # If locate_due itself consumed the budget, preserve the
@@ -183,6 +215,11 @@ class ManagerOutboxClaimOwner:
                     if inspected_cursor is None or inspected_cursor == after:
                         raise ValueError("Outbox due prefix expired without cursor progress")
                     self._cursor = inspected_cursor
+                self._record_prefix_progress(
+                    after=after,
+                    exhausted=exhausted,
+                    fully_inspected=inspected == len(candidates),
+                )
                 return None
             # Validate identities before admitting the write UoW. The provider
             # still rechecks all bindings and due state under its own locks.
@@ -217,7 +254,17 @@ class ManagerOutboxClaimOwner:
             # cursor ready for the next scheduled poll; the committed lease is
             # allowed to expire, but never starts HTTP from this cycle.
             if not self._allowed(context) or self._now() >= deadline:
+                self._record_prefix_progress(
+                    after=after,
+                    exhausted=exhausted,
+                    fully_inspected=inspected == len(candidates),
+                )
                 return None
+            self._record_prefix_progress(
+                after=after,
+                exhausted=exhausted,
+                fully_inspected=inspected == len(candidates),
+            )
             return result
 
         if inspected == len(candidates):
@@ -226,4 +273,7 @@ class ManagerOutboxClaimOwner:
             else:
                 if last_inspected != self._cursor:
                     self._cursor = last_inspected
+        self._record_prefix_progress(
+            after=after, exhausted=exhausted, fully_inspected=True
+        )
         return None

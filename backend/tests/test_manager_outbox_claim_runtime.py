@@ -331,6 +331,91 @@ def test_budget_spent_by_locate_advances_completed_prefix_before_next_poll():
     asyncio.run(scenario())
 
 
+def test_repeated_budget_exhaustion_revisits_prefix_after_bounded_advances():
+    async def scenario() -> None:
+        first_page = (_candidate(1), _candidate(2))
+        next_page = (_candidate(3), _candidate(4))
+        operations = FakeOperations(
+            [
+                DueEventBatch(None, first_page, first_page[-1].cursor, False),
+                DueEventBatch(
+                    first_page[-1].cursor, next_page, next_page[-1].cursor, False
+                ),
+                DueEventBatch(None, first_page, first_page[-1].cursor, False),
+            ],
+            [_claim(first_page[0])],
+        )
+        # Two consecutive reads exhaust their per-poll time budgets. The
+        # bounded revisit window must return to the head before any candidate
+        # is lost behind a continuously non-exhausted prefix.
+        clock_values = iter((10.0, 12.0, 13.0, 15.0, 16.0, 16.0, 16.5))
+        owner = ManagerOutboxClaimOwner(
+            operations=operations,
+            max_candidates_per_cycle=2,
+            scan_budget_seconds=1.0,
+            monotonic_clock=lambda: next(clock_values),
+        )
+
+        assert await owner.claim_one(_context()) is None
+        assert operations.claims == []
+        assert owner.cursor == first_page[-1].cursor
+
+        assert await owner.claim_one(_context()) is None
+        assert operations.claims == []
+        assert owner.cursor is None
+
+        claim = await owner.claim_one(_context())
+        assert claim is not None and claim.event_id == first_page[0].event_id
+        assert operations.locates == [
+            (None, 2),
+            (first_page[-1].cursor, 2),
+            (None, 2),
+        ]
+        assert operations.claims == [first_page[0]]
+
+    asyncio.run(scenario())
+
+
+def test_cursor_revisit_prevents_a_due_candidate_behind_newer_rows_from_starving():
+    async def scenario() -> None:
+        due_again = _candidate(1)
+        newer = _candidate(2)
+        newest = _candidate(3)
+        operations = FakeOperations(
+            [
+                DueEventBatch(None, (due_again, newer), newer.cursor, False),
+                DueEventBatch(due_again.cursor, (newest,), newest.cursor, False),
+                DueEventBatch(None, (due_again, newer), newer.cursor, False),
+            ],
+            [_claim(due_again), _claim(newest), _claim(due_again)],
+        )
+        owner = ManagerOutboxClaimOwner(
+            operations=operations,
+            max_candidates_per_cycle=2,
+            scan_budget_seconds=2.0,
+            monotonic_clock=lambda: 10.0,
+        )
+
+        first = await owner.claim_one(_context())
+        assert first is not None and first.event_id == due_again.event_id
+        assert owner.cursor == due_again.cursor
+
+        second = await owner.claim_one(_context())
+        assert second is not None and second.event_id == newest.event_id
+        assert owner.cursor is None
+
+        revisited = await owner.claim_one(_context())
+        assert revisited is not None and revisited.event_id == due_again.event_id
+        assert operations.locates == [
+            (None, 2),
+            (due_again.cursor, 2),
+            (None, 2),
+        ]
+        assert operations.claims == [due_again, newest, due_again]
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("gate", ["shutdown", "budget"])
 def test_known_claim_is_not_dispatched_if_cycle_gate_closes_after_claim(gate):
     async def scenario() -> None:
