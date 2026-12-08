@@ -216,7 +216,7 @@ While a Worker is held, no part of any evidence graph of its Jobs is purged, ter
 - **Not retroactive:** evidence purged before the hold committed is not restored.
 - ADR-006 is **not** changed together with this delta: it gets a separate small docs PR (FINAL-04, #173). That addendum states the hold over the whole Job graph of a held Worker, independent of the OPEN-Dispute and Gate B holds and not retroactive, and it is synchronized before any retention implementation lands. ADR-006 now carries the addendum (#173), which landed before the purge provider.
 
-**Closed outcomes of the landed purge** (`jobs/purge_ports.py`, `repositories/job_purge.py`). Only `PURGED` deletes.
+**Closed outcomes of the landed purge** (`jobs/purge_ports.py`, `repositories/job_purge.py`). `PURGED` confirms a committed delete. `OUTCOME_UNKNOWN` may have committed: it requires read-only reconciliation, and the `DELETE` is never blindly resent.
 
 | Outcome | When |
 |---|---|
