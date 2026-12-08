@@ -34,6 +34,7 @@ from phase2d_job_race_support import (
     AllocationRow, AttemptRow, JobRaceSnapshot, OutboxRow,
     assert_cancel_first_snapshot, assert_head_race_snapshot,
 )
+from fence_pg_support import at_fenced_head  # noqa: F401 - autouse
 from test_phase2_role_grants_postgres import native_engines, r1_database, r2_database  # noqa: F401
 from test_schema_constraints import add_job, add_listing, add_user, add_worker
 
