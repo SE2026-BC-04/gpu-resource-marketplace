@@ -128,11 +128,34 @@ export function analyzeRun({ k6Points, telemetrySamples, startMs, endMs, serverE
   const requiredReads = Object.values(ACTIONS).flat().filter((action) => action.kind === "read").map((action) => action.id);
   if (requiredReads.some((action) => !coveredReads.has(action))) blockingReasons.push("successful server evidence does not cover every required read action");
   if (!timestampValidation.valid) blockingReasons.push(timestampValidation.reason);
+  const evidenceBlockers = blockingReasons.filter((reason) => reason !== "B9 integrated verification is required before PERF-736 acceptance");
+  const profileCriteria = [
+    "read_sample_count",
+    "submit_sample_count",
+    "no_unexpected_4xx",
+    "no_transport_failures",
+    "action_response_accounting",
+    "no_failed_checks",
+    "generator_cpu_headroom",
+    "generator_memory_headroom",
+  ];
+  const failedProfileCriteria = profileCriteria.filter((name) => criteria[name] !== true);
+  for (const name of failedProfileCriteria) blockingReasons.push(`profile validity criterion failed: ${name.replaceAll("_", " ")}`);
+
+  const targetCriteria = ["read_p95", "submit_p95", "unexpected_5xx"];
+  const failedTargetCriteria = targetCriteria.filter((name) => criteria[name] !== true);
+  for (const name of failedTargetCriteria) blockingReasons.push(`accepted SUT target failed: ${name.replaceAll("_", " ")}`);
+
   blockingReasons.push("B9 integrated verification is required before PERF-736 acceptance");
+  const verdict = evidenceBlockers.length || failedProfileCriteria.length
+    ? "BLOCKED"
+    : failedTargetCriteria.length
+      ? "FAIL"
+      : "BLOCKED";
   return Object.freeze({
     schema: "perf736.run-analysis.v1",
-    verdict: "BLOCKED",
-    analysis_scope: "all current metrics are diagnostic; PERF-736 acceptance remains BLOCKED until B9",
+    verdict,
+    analysis_scope: "valid-run SUT target misses are FAIL; profile validity and B9 evidence remain BLOCKED",
     blocking_reasons: Object.freeze(blockingReasons),
     plateau: Object.freeze({ start_ms: startMs, end_ms: endMs, duration_seconds: (endMs - startMs) / 1000 }),
     observations: Object.freeze({

@@ -302,6 +302,29 @@ test("complete-looking client metrics stay BLOCKED until B9 and dropped actions 
   assert.equal(skippedAction.observations.failed_check_count, 1);
 });
 
+test("valid measurements report a measured SUT target miss as FAIL even while B9 remains a gate", () => {
+  const latencyMiss = completeRunEvidence();
+  for (const row of latencyMiss.serverEvidence.samples) {
+    if (row.operation === "read") row.duration_ms = GENERATOR_LIMITS.read_p95_ms + 1;
+  }
+  const latencyReport = analyzeRun(latencyMiss);
+  assert.equal(latencyReport.criteria.read_p95, false);
+  assert.equal(latencyReport.verdict, "FAIL");
+  assert.ok(latencyReport.blocking_reasons.some((reason) => /read p95/i.test(reason)));
+
+  const errorRateMiss = completeRunEvidence();
+  errorRateMiss.k6Points.push({
+    metric: "perf736_unexpected_5xx",
+    value: 15,
+    timestamp_ms: errorRateMiss.startMs + 1,
+    tags: { phase: "plateau" },
+  });
+  const errorRateReport = analyzeRun(errorRateMiss);
+  assert.equal(errorRateReport.criteria.unexpected_5xx, false);
+  assert.equal(errorRateReport.verdict, "FAIL");
+  assert.ok(errorRateReport.blocking_reasons.some((reason) => /5xx/i.test(reason)));
+});
+
 test("acceptance plan reuses existing paths and blocks full runtime by default", () => {
   assert.ok(ACCEPTANCE_SUITES["TV1-T01"].length > 0);
   const integration = planAcceptance(["TV1-T16"], () => true, {});

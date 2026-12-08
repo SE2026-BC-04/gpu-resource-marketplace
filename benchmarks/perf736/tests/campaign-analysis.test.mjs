@@ -17,9 +17,20 @@ function run(dataset, repetition, overrides = {}) {
     blocking_reasons: [],
     plateau: { start_ms: 1_000, end_ms: 601_000, duration_seconds: 600 },
     observations: {
+      server_successful_read_samples: 1000,
+      server_accepted_submit_samples: 500,
       server_read_p95_nearest_rank_ms: 100 * scale,
       server_submit_p95_nearest_rank_ms: 200 * scale,
       throughput_responses_per_second: dataset === "SCA-1X" ? 100 : 85,
+      unexpected_5xx_fraction: 0,
+      unexpected_4xx_count: 0,
+      transport_failure_count: 0,
+      selected_action_count: 1500,
+      completed_action_count: 1500,
+      completed_responses: 1500,
+      failed_check_count: 0,
+      load_host_cpu_p95_percent: 50,
+      load_host_rss_peak_bytes: 1024,
     },
     criteria: {
       read_sample_count: true,
@@ -114,6 +125,18 @@ test("one failed run fails the campaign without averaging it away", () => {
   assert.equal(report.run_decisions.filter((entry) => entry.verdict === "PASS").length, 5);
 });
 
+test("a measured per-run SUT target failure fails the campaign and leaves its pair unmeasured", () => {
+  const failed = run("SCA-5X", 2);
+  failed.analysis.verdict = "FAIL";
+  failed.analysis.criteria.submit_p95 = false;
+  failed.analysis.observations.server_submit_p95_nearest_rank_ms = 3001;
+  failed.analysis.blocking_reasons = ["accepted SUT target failed: submit p95"];
+  const report = analyzeCampaign(campaign([{ run_id: failed.run_id, analysis: failed.analysis }]));
+  assert.equal(report.campaign_verdict, "FAIL");
+  assert.equal(report.run_decisions.find((entry) => entry.run_id === failed.run_id).verdict, "FAIL");
+  assert.equal(report.scaling_pairs[1].comparison_status, "UNMEASURED");
+});
+
 test("campaign fails closed on missing or duplicate run identities", () => {
   const input = campaign();
   assert.throws(() => analyzeCampaign({ ...input, runs: input.runs.slice(1) }), /exactly six|missing/);
@@ -141,6 +164,23 @@ test("blocked run keeps campaign blocked and its paired ratio unmeasured", () =>
   assert.equal(report.scaling_pairs[0].hypotheses.read_latency, "UNMEASURED");
 });
 
+test("missing server percentiles remain a BLOCKED campaign report instead of becoming a parse error", () => {
+  const blocked = run("SCA-5X", 1);
+  blocked.analysis.verdict = "BLOCKED";
+  blocked.analysis.blocking_reasons = ["server-linked timing evidence is missing", "B9 integrated verification is required before PERF-736 acceptance"];
+  blocked.analysis.observations.server_successful_read_samples = 0;
+  blocked.analysis.observations.server_accepted_submit_samples = 0;
+  blocked.analysis.observations.server_read_p95_nearest_rank_ms = null;
+  blocked.analysis.observations.server_submit_p95_nearest_rank_ms = null;
+  blocked.analysis.criteria.read_sample_count = false;
+  blocked.analysis.criteria.submit_sample_count = false;
+  blocked.analysis.criteria.read_p95 = false;
+  blocked.analysis.criteria.submit_p95 = false;
+  const report = analyzeCampaign(campaign([{ run_id: blocked.run_id, analysis: blocked.analysis }]));
+  assert.equal(report.campaign_verdict, "BLOCKED");
+  assert.equal(report.scaling_pairs[0].comparison_status, "UNMEASURED");
+});
+
 test("B9-only analysis blockers permit calibration diagnostics but never campaign acceptance", () => {
   const blocked = run("SCA-1X", 1);
   blocked.analysis.verdict = "BLOCKED";
@@ -156,6 +196,27 @@ test("campaign rejects interrupted provenance and contradictory PASS reports", (
   const report = run("SCA-1X", 1);
   report.analysis.blocking_reasons = ["B9 integrated verification is required before PERF-736 acceptance"];
   assert.throws(() => analyzeCampaign(campaign([{ run_id: report.run_id, analysis: report.analysis }])), /conflicts/);
+});
+
+test("campaign rejects PASS criteria that contradict measured SUT observations", () => {
+  const contradictory = run("SCA-5X", 3);
+  contradictory.analysis.observations.server_read_p95_nearest_rank_ms = 2001;
+  assert.throws(
+    () => analyzeCampaign(campaign([{ run_id: contradictory.run_id, analysis: contradictory.analysis }])),
+    /criteria.*observation|observation.*criteria/i,
+  );
+});
+
+test("campaign rejects a B9-only BLOCKED report that hides a measured SUT target miss", () => {
+  const hidden = run("SCA-5X", 1);
+  hidden.analysis.verdict = "BLOCKED";
+  hidden.analysis.criteria.read_p95 = false;
+  hidden.analysis.observations.server_read_p95_nearest_rank_ms = 2001;
+  hidden.analysis.blocking_reasons = ["B9 integrated verification is required before PERF-736 acceptance"];
+  assert.throws(
+    () => analyzeCampaign(campaign([{ run_id: hidden.run_id, analysis: hidden.analysis }])),
+    /target.*failure|criteria.*observation|observation.*criteria/i,
+  );
 });
 
 test("k6 threshold breach is a completed measurement that fails acceptance", () => {
@@ -215,15 +276,19 @@ test("SCA boundary values follow ADR-007 inclusive ratios exactly", () => {
 });
 
 test("campaign analysis CLI preserves all run decisions and refuses to overwrite reports", async () => {
-  const { mkdtemp, writeFile, readFile, rm } = await import("node:fs/promises");
+  const { mkdir, mkdtemp, writeFile, readFile, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { spawnSync } = await import("node:child_process");
   const dir = await mkdtemp(join(tmpdir(), "perf736-campaign-"));
   const input = join(dir, "evidence.json");
   const output = join(dir, "report.json");
+  const planPath = join(dir, "campaign-plan.json");
+  const runOutput = join(dir, "run-directory-report.json");
   try {
-    await writeFile(input, JSON.stringify(campaign()));
+    const evidence = campaign();
+    await writeFile(input, JSON.stringify(evidence));
+    await writeFile(planPath, JSON.stringify(evidence.plan));
     const cli = new URL("../analyze-campaign.mjs", import.meta.url);
     const args = [cli.pathname.replace(/^\/(\w:)/, "$1"), `--input=${input}`, `--output=${output}`];
     const result = spawnSync(process.execPath, args, { encoding: "utf8" });
@@ -234,6 +299,25 @@ test("campaign analysis CLI preserves all run decisions and refuses to overwrite
     const noOverwrite = spawnSync(process.execPath, args, { encoding: "utf8" });
     assert.notEqual(noOverwrite.status, 0);
     assert.match(noOverwrite.stderr, /EEXIST/);
+
+    const runDirs = [];
+    for (const [index, runEvidence] of evidence.runs.entries()) {
+      const runDir = join(dir, `run-${index + 1}`);
+      await mkdir(runDir);
+      runDirs.push(runDir);
+      const { analysis, oracle_report, ...provenance } = runEvidence;
+      await Promise.all([
+        writeFile(join(runDir, "run-provenance.json"), JSON.stringify(provenance)),
+        writeFile(join(runDir, "run-analysis.json"), JSON.stringify(analysis)),
+        writeFile(join(runDir, "oracle-report.json"), JSON.stringify(oracle_report)),
+      ]);
+    }
+    const runDirectoryArgs = [cli.pathname.replace(/^\/(\w:)/, "$1"), `--plan=${planPath}`, ...runDirs.map((path) => `--run-dir=${path}`), `--output=${runOutput}`];
+    const runDirectoryResult = spawnSync(process.execPath, runDirectoryArgs, { encoding: "utf8" });
+    assert.equal(runDirectoryResult.status, 0, runDirectoryResult.stderr);
+    const runDirectoryReport = JSON.parse(await readFile(runOutput, "utf8"));
+    assert.equal(runDirectoryReport.campaign_verdict, "PASS");
+    assert.equal(runDirectoryReport.run_decisions.length, 6);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

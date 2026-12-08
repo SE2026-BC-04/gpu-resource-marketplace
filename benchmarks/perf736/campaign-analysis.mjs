@@ -1,6 +1,7 @@
 import { PROFILE } from "./profile.mjs";
 import { K6_IMAGE, K6_VERSION } from "./campaign-plan.mjs";
 import { evaluateOracleReport } from "./correctness-oracle.mjs";
+import { GENERATOR_LIMITS } from "./analyze-run.mjs";
 
 const SHA256 = /^[0-9a-f]{64}$/;
 const B9_ONLY_BLOCKER = "B9 integrated verification is required before PERF-736 acceptance";
@@ -41,12 +42,54 @@ function validateRun(run, plan) {
   }
   if (analysis.plateau?.duration_seconds !== PROFILE.plateauSeconds) throw new TypeError("run analysis does not cover the exact ADR-007 plateau");
   const observations = analysis.observations;
-  for (const key of ["server_read_p95_nearest_rank_ms", "server_submit_p95_nearest_rank_ms", "throughput_responses_per_second"]) {
-    if (!finiteNonNegative(observations?.[key])) throw new TypeError(`run analysis is missing a valid ${key}`);
+  for (const key of ["server_read_p95_nearest_rank_ms", "server_submit_p95_nearest_rank_ms"]) {
+    const value = observations?.[key];
+    if (value === null && analysis.verdict === "BLOCKED") continue;
+    if (!finiteNonNegative(value)) throw new TypeError(`run analysis is missing a valid ${key}`);
+  }
+  if (!finiteNonNegative(observations?.throughput_responses_per_second)) {
+    throw new TypeError("run analysis is missing a valid throughput_responses_per_second");
+  }
+  for (const key of ["server_successful_read_samples", "server_accepted_submit_samples"]) {
+    if (!Number.isInteger(observations?.[key]) || observations[key] < 0) throw new TypeError(`run analysis is missing a valid ${key}`);
+  }
+  const countObservations = [
+    "unexpected_4xx_count",
+    "transport_failure_count",
+    "selected_action_count",
+    "completed_action_count",
+    "completed_responses",
+    "failed_check_count",
+  ];
+  for (const key of countObservations) {
+    if (!Number.isInteger(observations?.[key]) || observations[key] < 0) throw new TypeError(`run analysis is missing a valid ${key}`);
+  }
+  for (const key of ["unexpected_5xx_fraction", "load_host_cpu_p95_percent", "load_host_rss_peak_bytes"]) {
+    if (observations[key] !== null && !finiteNonNegative(observations[key])) throw new TypeError(`run analysis is missing a valid ${key}`);
   }
   const requiredCriteria = ["read_sample_count", "read_p95", "submit_sample_count", "submit_p95", "unexpected_5xx", "no_unexpected_4xx", "no_transport_failures", "action_response_accounting", "no_failed_checks", "generator_cpu_headroom", "generator_memory_headroom"];
   if (!analysis.criteria || requiredCriteria.some((key) => typeof analysis.criteria[key] !== "boolean")) throw new TypeError("run analysis criteria are incomplete");
+  const observedCriteria = {
+    read_sample_count: observations.server_successful_read_samples >= GENERATOR_LIMITS.minimum_successful_reads,
+    read_p95: finiteNonNegative(observations.server_read_p95_nearest_rank_ms) && observations.server_read_p95_nearest_rank_ms <= GENERATOR_LIMITS.read_p95_ms,
+    submit_sample_count: observations.server_accepted_submit_samples >= GENERATOR_LIMITS.minimum_accepted_submits,
+    submit_p95: finiteNonNegative(observations.server_submit_p95_nearest_rank_ms) && observations.server_submit_p95_nearest_rank_ms <= GENERATOR_LIMITS.submit_p95_ms,
+    unexpected_5xx: Number.isFinite(observations.unexpected_5xx_fraction) && observations.unexpected_5xx_fraction < GENERATOR_LIMITS.maximum_unexpected_5xx_fraction,
+    no_unexpected_4xx: observations.unexpected_4xx_count === 0,
+    no_transport_failures: observations.transport_failure_count === 0,
+    action_response_accounting: observations.selected_action_count > 0 && observations.selected_action_count === observations.completed_action_count && observations.completed_action_count === observations.completed_responses,
+    no_failed_checks: observations.failed_check_count === 0,
+    generator_cpu_headroom: observations.load_host_cpu_p95_percent !== null && observations.load_host_cpu_p95_percent <= GENERATOR_LIMITS.cpu_p95_percent,
+    generator_memory_headroom: observations.load_host_rss_peak_bytes !== null && observations.load_host_rss_peak_bytes <= GENERATOR_LIMITS.memory_peak_bytes,
+  };
+  for (const [key, expected] of Object.entries(observedCriteria)) {
+    if (analysis.criteria[key] !== expected) throw new TypeError(`run analysis criteria conflict with measured observations: ${key}`);
+  }
   if (analysis.verdict === "PASS" && requiredCriteria.some((key) => analysis.criteria[key] !== true)) throw new TypeError("PASS run has a failed acceptance criterion");
+  const b9OnlyBlocked = analysis.verdict === "BLOCKED" && analysis.blocking_reasons.length === 1 && analysis.blocking_reasons[0] === B9_ONLY_BLOCKER;
+  if (b9OnlyBlocked && ["read_p95", "submit_p95", "unexpected_5xx"].some((key) => analysis.criteria[key] === false)) {
+    throw new TypeError("B9-only BLOCKED run hides a measured SUT target failure");
+  }
   const oracle = run.oracle_report;
   const oracleVerdict = evaluateOracleReport(oracle).verdict;
   if (oracle.source_revision !== run.source_revision || oracle.fixture_sha256 !== run.fixture_snapshot_sha256) throw new TypeError("native oracle source or fixture differs from the run provenance");
