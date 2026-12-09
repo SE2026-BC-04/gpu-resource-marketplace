@@ -287,7 +287,17 @@ def test_set_key_writers_and_all_fenced_manager_paths_complete_without_deadlock(
         assert len(expected_workers) == len(paths), "each fenced path must use its own Worker identity"
         paused_workers: set[str] = set()
         paused_lock = Lock()
+        provisioning_pool_lock = Lock()
+        provisioning_pool_counts = {"checkout": 0, "checkin": 0}
         release_locks = Event()
+
+        def count_provisioning_checkout(*_args) -> None:  # noqa: ANN002
+            with provisioning_pool_lock:
+                provisioning_pool_counts["checkout"] += 1
+
+        def count_provisioning_checkin(*_args) -> None:  # noqa: ANN002
+            with provisioning_pool_lock:
+                provisioning_pool_counts["checkin"] += 1
 
         def pause_first_worker_lock(connection, _cursor, statement, parameters, *_args) -> None:  # noqa: ANN001
             if "gpm:worker-key:" not in statement or not isinstance(parameters, dict):
@@ -309,6 +319,10 @@ def test_set_key_writers_and_all_fenced_manager_paths_complete_without_deadlock(
         event.listen(manager_engine, "after_cursor_execute", pause_first_worker_lock)
         event.listen(provisioning_engine, "after_cursor_execute", pause_first_worker_lock)
         event.listen(purge_engine, "after_cursor_execute", pause_first_worker_lock)
+        # The provisioning fixture deliberately uses NullPool, which has no checkedout() API.
+        # Count its real pool checkout/checkin events during the concurrent work instead.
+        event.listen(provisioning_engine.pool, "checkout", count_provisioning_checkout)
+        event.listen(provisioning_engine.pool, "checkin", count_provisioning_checkin)
         try:
             with ThreadPoolExecutor(max_workers=len(operations)) as pool:
                 futures = [pool.submit(invoke, operation) for _, operation in operations]
@@ -350,6 +364,8 @@ def test_set_key_writers_and_all_fenced_manager_paths_complete_without_deadlock(
             event.remove(manager_engine, "after_cursor_execute", pause_first_worker_lock)
             event.remove(provisioning_engine, "after_cursor_execute", pause_first_worker_lock)
             event.remove(purge_engine, "after_cursor_execute", pause_first_worker_lock)
+            event.remove(provisioning_engine.pool, "checkout", count_provisioning_checkout)
+            event.remove(provisioning_engine.pool, "checkin", count_provisioning_checkin)
 
     by_label = dict(results)
     expected_path_names = {path.name for path in paths}
@@ -370,7 +386,8 @@ def test_set_key_writers_and_all_fenced_manager_paths_complete_without_deadlock(
             assert len(dispositions) == 1, path.name
             assert dispositions[0] in resolved_cleanup, path.name
     assert manager_engine.pool.checkedout() == 0
-    assert provisioning_engine.pool.checkedout() == 0
+    assert provisioning_pool_counts["checkout"] > 0
+    assert provisioning_pool_counts["checkout"] == provisioning_pool_counts["checkin"]
 
     # Fence finalization evidence by its own attempt. Other concurrently scheduled paths may
     # legitimately create rows for their own attempts, so a database-wide count is misleading.
