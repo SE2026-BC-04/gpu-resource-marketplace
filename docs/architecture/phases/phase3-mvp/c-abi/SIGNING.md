@@ -1,7 +1,7 @@
 # Signing and commitments
 
 Status: **PROPOSED. Not frozen.** Owner: TV3 (P3C-01A). Source tags as in [CONTRACTS.md](CONTRACTS.md):
-**[plan]**, **[ref]**, **[new]**. No test vector exists yet; section 6 lists what `vectors/` must contain.
+**[plan]**, **[ref]**, **[new]**. Vectors: `anchor.json` and `siwe.json` are written (section 6); `quote.json` comes next.
 
 | Message | Signer | Scheme | Verified by |
 |---|---|---|---|
@@ -109,7 +109,8 @@ and the authenticated principal; no internal account ID is put in the message. [
 3. Recover the address outside database locks and require it to equal the challenged address; apply the signature
    form of section 1.2.
 4. In one transaction re-check account, purpose, chain, expiry with the database clock and unused state, consume the
-   challenge and write the binding with a new version.
+   challenge and write the binding with a new version. A challenge is valid while the database clock is before
+   `Expiration Time` and is refused at or after it. [new]
 
 `BIND` and `REBIND` are not interchangeable. A reused nonce, a changed context or a concurrent proof fails closed.
 Contract wallets are not supported, and `address.code.length` is not a safe way to detect them (delegated-code EOAs).
@@ -183,14 +184,19 @@ reconciled before any transfer. The `escrowId` is consumed in every case.
 - How the backend derives `expiresAt` is pending. Its quote lifetime must stay below `MAX_QUOTE_TTL` with a margin for
   clock difference, or `fund` is refused. [new]
 
-## 6. Vectors required in `vectors/` (not written yet)
+## 6. Vectors in `vectors/`
+
+`anchor.json` and `siwe.json` are written. `quote.json` is not written yet; its row is the list it must cover.
 
 | File | Cases |
 |---|---|
-| `quote.json` | valid digest and signature; each of the 8 fields altered; wrong domain name, version, chain ID, contract; wrong `deploymentId`; wrong signer; high `s`; wrong `v`; 64-byte signature; `block.timestamp` at `expiresAt - 1` and at `expiresAt`; `expiresAt` at the `MAX_QUOTE_TTL` limit and one second beyond |
-| `siwe.json` | valid `BIND` and `REBIND`; purpose swapped; wrong domain, URI, chain ID, address; altered text; expiry boundary; reused nonce; wrong signer; high `s` |
-| `anchor.json` | valid `M`, `evidenceDigest` and commitment; each input altered; other `salt`; missing line feed or length prefix; base64url text used as signature; SHA3-256 used instead of Keccak-256 |
+| `quote.json` (next) | valid digest and signature; each of the 8 fields altered; wrong domain name, version, chain ID, contract; wrong `deploymentId`; wrong signer; high `s`; wrong `v`; 64-byte signature; `block.timestamp` at `expiresAt - 1` and at `expiresAt`; `expiresAt` at the `MAX_QUOTE_TTL` limit and one second beyond |
+| [siwe.json](vectors/siwe.json) | 13 signature cases and 4 stateful entries. S-001 valid `BIND`, S-002 valid `REBIND`, S-003 purpose swapped, S-004 to S-007 wrong domain, URI, chain ID, address, S-008 and S-009 altered text, S-010 wrong signer, S-011 high `s`, S-012 wrong `v`, S-013 64-byte signature. T-001 to T-003 expiry boundary (1 second before, at, 1 second after), T-004 reused nonce |
+| [anchor.json](vectors/anchor.json) | 18 cases. A-001 valid `M`, `evidenceDigest` and commitment; A-002 payload altered; A-003 signature altered; A-004 to A-010 `schemeVersion`, `chainId`, `anchorContract`, `deploymentId`, `anchorId`, `salt`, domain string altered; A-011 `evidenceDigest` altered; A-012 and A-013 missing line feed (evidence prefix, signed-result prefix); A-014 missing length prefix; A-015 base64url text as signature; A-016 and A-017 SHA3-256 for the commitment and for `commitmentDomain`; A-018 `abi.encodePacked` |
 
-Values are recomputed by program with two independent libraries, names and versions recorded. Checking them in
-Solidity belongs to the later contract slices. Time and nonce cases also need stateful tests; a vector alone does not
-prove them.
+Each file records, in `meta`, the formula source, the libraries and versions that generated it and the ones that
+checked it, its PROPOSED status, and the test keys (public Anvil keys, test only). Every value was computed by
+program with two independent library sets and compared byte for byte, signatures included (produced with pycryptodome
+and eth-keys, checked with ethers and @noble). The generating script is not part of the repository. Checking the vectors
+in Solidity belongs to the later contract slices. Time and nonce cases also need stateful tests; a vector alone does
+not prove them, and the `stateful` entries only restate the rule.

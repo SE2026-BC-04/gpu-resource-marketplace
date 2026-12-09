@@ -1,0 +1,481 @@
+{
+  "meta": {
+    "status": "PROPOSED, not frozen",
+    "source": "SIGNING.md section 2 (SIWE and ERC-191), section 2.2 (verification), section 1.2 (signature form)",
+    "boundTo": "The message layout of ERC-4361 as listed in SIGNING.md section 2.1. The statement wording below is an example, not the proposed server text. Domain and URI are example.test placeholders.",
+    "expiryBoundary": "PROPOSED: valid while the database clock is before Expiration Time, refused at or after it (same direction as block.timestamp < expiresAt). Added to SIGNING.md section 2.2 with this file.",
+    "generatedWith": {
+      "python": "3.13.17",
+      "pycryptodome": "4.7.0",
+      "eth-keys": "0.8.0",
+      "eth-account": "0.14.0",
+      "eth-utils": "6.0.0",
+      "rfc8785": "0.1.4"
+    },
+    "checkedWith": {
+      "node": "v24.21.0",
+      "ethers": "6.17.0",
+      "@noble/hashes": "2.5.0",
+      "@noble/curves": "1.2.0"
+    },
+    "testKeys": {
+      "note": "PUBLIC well-known Anvil/Hardhat test keys #0, #1, #2. Test only. Never use them anywhere else.",
+      "quoteSigner": {
+        "privateKey": "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+      },
+      "wallet": {
+        "privateKey": "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+        "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+      },
+      "other": {
+        "privateKey": "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",
+        "address": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+      }
+    },
+    "reasonLabels": "Reason strings are labels local to this file, not proposed API errors.",
+    "statefulNote": "`stateful` entries (expiry boundary, nonce reuse) restate the rule and use no signature of their own. A vector cannot prove them: they need a test with a clock and a challenge table.",
+    "caseCount": {
+      "signature": 13,
+      "stateful": 4
+    }
+  },
+  "cases": [
+    {
+      "id": "S-001",
+      "description": "valid BIND",
+      "storedChallenge": {
+        "purpose": "BIND",
+        "fields": {
+          "domain": "app.example.test",
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "statement": "Link this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.",
+          "uri": "https://app.example.test/wallet",
+          "chainId": 999999999,
+          "nonce": "0123456789abcdef0123456789abcdef",
+          "issuedAt": "2030-01-01T00:00:00.000Z",
+          "expirationTime": "2030-01-01T00:05:00.000Z",
+          "requestId": "challenge-0001"
+        },
+        "text": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001"
+      },
+      "submittedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "signedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "digest": "0xe8eee8b6c479fc8991fa665ee51fce55501e1aa4726d523e1756516fa494592a",
+      "signedDigest": "0xe8eee8b6c479fc8991fa665ee51fce55501e1aa4726d523e1756516fa494592a",
+      "signature": "0x026e383525a336da57acfff78ebb05454a3c62acbe323c0a25971722210ca2625febdee9f749f9428ff111ee7191e82eca9fb6729ec5e64664cd43597995c28a1c",
+      "signatureDerivation": "sign(erc191(text), wallet)",
+      "recoveredAddress": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "expect": {
+        "stateless": "accept",
+        "reason": null
+      }
+    },
+    {
+      "id": "S-002",
+      "description": "valid REBIND",
+      "storedChallenge": {
+        "purpose": "REBIND",
+        "fields": {
+          "domain": "app.example.test",
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "statement": "Link this wallet to your Foxism account. Purpose: REBIND. This signature does not approve any payment.",
+          "uri": "https://app.example.test/wallet",
+          "chainId": 999999999,
+          "nonce": "fedcba9876543210fedcba9876543210",
+          "issuedAt": "2030-01-01T00:00:00.000Z",
+          "expirationTime": "2030-01-01T00:05:00.000Z",
+          "requestId": "challenge-0002"
+        },
+        "text": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: REBIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: fedcba9876543210fedcba9876543210\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0002"
+      },
+      "submittedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: REBIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: fedcba9876543210fedcba9876543210\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0002",
+      "signedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: REBIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: fedcba9876543210fedcba9876543210\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0002",
+      "digest": "0x9be571697ec790e7a16fba7c16d9ba6350ee06b809e990d58ea93b36fb04f447",
+      "signedDigest": "0x9be571697ec790e7a16fba7c16d9ba6350ee06b809e990d58ea93b36fb04f447",
+      "signature": "0x5d90585fab9ddf99832f209bc6a2bf555709a4f187e61e9396e03ef80b20d504390df6cd209b09f0ec031810e501b8627c4c79594d92a8d8f6100ae162fa77a31c",
+      "signatureDerivation": "sign(erc191(text), wallet)",
+      "recoveredAddress": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "expect": {
+        "stateless": "accept",
+        "reason": null
+      }
+    },
+    {
+      "id": "S-003",
+      "description": "purpose swapped: the wallet signed the REBIND text, the stored challenge is BIND",
+      "storedChallenge": {
+        "purpose": "BIND",
+        "fields": {
+          "domain": "app.example.test",
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "statement": "Link this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.",
+          "uri": "https://app.example.test/wallet",
+          "chainId": 999999999,
+          "nonce": "0123456789abcdef0123456789abcdef",
+          "issuedAt": "2030-01-01T00:00:00.000Z",
+          "expirationTime": "2030-01-01T00:05:00.000Z",
+          "requestId": "challenge-0001"
+        },
+        "text": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001"
+      },
+      "submittedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: REBIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: fedcba9876543210fedcba9876543210\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0002",
+      "signedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: REBIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: fedcba9876543210fedcba9876543210\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0002",
+      "digest": "0x9be571697ec790e7a16fba7c16d9ba6350ee06b809e990d58ea93b36fb04f447",
+      "signedDigest": "0x9be571697ec790e7a16fba7c16d9ba6350ee06b809e990d58ea93b36fb04f447",
+      "signature": "0x5d90585fab9ddf99832f209bc6a2bf555709a4f187e61e9396e03ef80b20d504390df6cd209b09f0ec031810e501b8627c4c79594d92a8d8f6100ae162fa77a31c",
+      "signatureDerivation": "REBIND signature of S-002",
+      "recoveredAddress": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "expect": {
+        "stateless": "reject",
+        "reason": "MESSAGE_MISMATCH"
+      }
+    },
+    {
+      "id": "S-004",
+      "description": "wrong domain in the signed message",
+      "storedChallenge": {
+        "purpose": "BIND",
+        "fields": {
+          "domain": "app.example.test",
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "statement": "Link this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.",
+          "uri": "https://app.example.test/wallet",
+          "chainId": 999999999,
+          "nonce": "0123456789abcdef0123456789abcdef",
+          "issuedAt": "2030-01-01T00:00:00.000Z",
+          "expirationTime": "2030-01-01T00:05:00.000Z",
+          "requestId": "challenge-0001"
+        },
+        "text": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001"
+      },
+      "submittedText": "evil.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "signedText": "evil.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "digest": "0x4bc1636348150c912f0084eb83e5aae2c3384e43f718b3d5d0f7233d7bb05f92",
+      "signedDigest": "0x4bc1636348150c912f0084eb83e5aae2c3384e43f718b3d5d0f7233d7bb05f92",
+      "signature": "0x1865f88d3208ea60c99c33e24efe880073fb2c3eace8d9842dc0e598a8952bf51aa2ebe77c8cbd384d6ad5b1f71717bd89dd25e5cbfa8057e13fb6d6074eaf0a1c",
+      "signatureDerivation": "sign(erc191(altered text), wallet)",
+      "recoveredAddress": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "expect": {
+        "stateless": "reject",
+        "reason": "MESSAGE_MISMATCH"
+      }
+    },
+    {
+      "id": "S-005",
+      "description": "wrong URI in the signed message",
+      "storedChallenge": {
+        "purpose": "BIND",
+        "fields": {
+          "domain": "app.example.test",
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "statement": "Link this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.",
+          "uri": "https://app.example.test/wallet",
+          "chainId": 999999999,
+          "nonce": "0123456789abcdef0123456789abcdef",
+          "issuedAt": "2030-01-01T00:00:00.000Z",
+          "expirationTime": "2030-01-01T00:05:00.000Z",
+          "requestId": "challenge-0001"
+        },
+        "text": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001"
+      },
+      "submittedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/other\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "signedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/other\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "digest": "0xddbb1581f2da7233e59346fcce17151adcc098bb0a19ff56044237069da3f209",
+      "signedDigest": "0xddbb1581f2da7233e59346fcce17151adcc098bb0a19ff56044237069da3f209",
+      "signature": "0xb17a75ff6f776256e6f1f17c3941e0343718a621482cebcd79a40f81ea581e3a3716f7a19fffe71165841ce2750d4de42cc1c976c658e39429be998ab56aa3521c",
+      "signatureDerivation": "sign(erc191(altered text), wallet)",
+      "recoveredAddress": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "expect": {
+        "stateless": "reject",
+        "reason": "MESSAGE_MISMATCH"
+      }
+    },
+    {
+      "id": "S-006",
+      "description": "wrong chain ID in the signed message",
+      "storedChallenge": {
+        "purpose": "BIND",
+        "fields": {
+          "domain": "app.example.test",
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "statement": "Link this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.",
+          "uri": "https://app.example.test/wallet",
+          "chainId": 999999999,
+          "nonce": "0123456789abcdef0123456789abcdef",
+          "issuedAt": "2030-01-01T00:00:00.000Z",
+          "expirationTime": "2030-01-01T00:05:00.000Z",
+          "requestId": "challenge-0001"
+        },
+        "text": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001"
+      },
+      "submittedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999998\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "signedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999998\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "digest": "0x59d99059fde3b50444bc9db26146c6296eccc18cfc80fd1d6f1e9e2bdcd571f1",
+      "signedDigest": "0x59d99059fde3b50444bc9db26146c6296eccc18cfc80fd1d6f1e9e2bdcd571f1",
+      "signature": "0x3d346f0a881001a07ae5f5ad60e1bba7d6025557c956372ed4d8f5a0f3bbf30f20c6b7c35be0e015d05dbbbe597632f96dfbf22b0444014f8c00bb3dc4f929951c",
+      "signatureDerivation": "sign(erc191(altered text), wallet)",
+      "recoveredAddress": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "expect": {
+        "stateless": "reject",
+        "reason": "MESSAGE_MISMATCH"
+      }
+    },
+    {
+      "id": "S-007",
+      "description": "wrong address in the signed message",
+      "storedChallenge": {
+        "purpose": "BIND",
+        "fields": {
+          "domain": "app.example.test",
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "statement": "Link this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.",
+          "uri": "https://app.example.test/wallet",
+          "chainId": 999999999,
+          "nonce": "0123456789abcdef0123456789abcdef",
+          "issuedAt": "2030-01-01T00:00:00.000Z",
+          "expirationTime": "2030-01-01T00:05:00.000Z",
+          "requestId": "challenge-0001"
+        },
+        "text": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001"
+      },
+      "submittedText": "app.example.test wants you to sign in with your Ethereum account:\n0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "signedText": "app.example.test wants you to sign in with your Ethereum account:\n0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "digest": "0xa8b6dab5f87497ddd6e9cd72eb8f5af3efe42eac7aac45fc7b8857a59f075726",
+      "signedDigest": "0xa8b6dab5f87497ddd6e9cd72eb8f5af3efe42eac7aac45fc7b8857a59f075726",
+      "signature": "0xb8b1b56fad94a5faa80ed80d472ce75e95ea23be13a4e000ab0b206899d3ba2f598732dc35f0aa9450fb89fe1a0b67d96c3108496253fd44acb1107d4fb996841b",
+      "signatureDerivation": "sign(erc191(altered text), wallet)",
+      "recoveredAddress": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "expect": {
+        "stateless": "reject",
+        "reason": "MESSAGE_MISMATCH"
+      }
+    },
+    {
+      "id": "S-008",
+      "description": "text altered after signing: submitted text is the stored text, the signature covers an altered text",
+      "storedChallenge": {
+        "purpose": "BIND",
+        "fields": {
+          "domain": "app.example.test",
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "statement": "Link this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.",
+          "uri": "https://app.example.test/wallet",
+          "chainId": 999999999,
+          "nonce": "0123456789abcdef0123456789abcdef",
+          "issuedAt": "2030-01-01T00:00:00.000Z",
+          "expirationTime": "2030-01-01T00:05:00.000Z",
+          "requestId": "challenge-0001"
+        },
+        "text": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001"
+      },
+      "submittedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "signedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment now.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "digest": "0xe8eee8b6c479fc8991fa665ee51fce55501e1aa4726d523e1756516fa494592a",
+      "signedDigest": "0x83a07ccc2c3b5f4b2d4a6b2f8160789270990e4c7fb7f4fcd4b9b15253e3540e",
+      "signature": "0x6cf18f572a682c0adf86c9678aafcca5f7820182ea48e658787fbcc43941438b4ce3d48e11ecea51931d1f175a0359c1c7385e1e7443d5f8b73c65b15654421b1b",
+      "signatureDerivation": "sign(erc191(altered text), wallet)",
+      "recoveredAddress": "0x602c17fe2CE5bEf075d8F43e94D47659037b5184",
+      "expect": {
+        "stateless": "reject",
+        "reason": "SIGNER_MISMATCH"
+      }
+    },
+    {
+      "id": "S-009",
+      "description": "text altered after signing: submitted text differs from the stored text",
+      "storedChallenge": {
+        "purpose": "BIND",
+        "fields": {
+          "domain": "app.example.test",
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "statement": "Link this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.",
+          "uri": "https://app.example.test/wallet",
+          "chainId": 999999999,
+          "nonce": "0123456789abcdef0123456789abcdef",
+          "issuedAt": "2030-01-01T00:00:00.000Z",
+          "expirationTime": "2030-01-01T00:05:00.000Z",
+          "requestId": "challenge-0001"
+        },
+        "text": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001"
+      },
+      "submittedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment now.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "signedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "digest": "0x83a07ccc2c3b5f4b2d4a6b2f8160789270990e4c7fb7f4fcd4b9b15253e3540e",
+      "signedDigest": "0xe8eee8b6c479fc8991fa665ee51fce55501e1aa4726d523e1756516fa494592a",
+      "signature": "0x026e383525a336da57acfff78ebb05454a3c62acbe323c0a25971722210ca2625febdee9f749f9428ff111ee7191e82eca9fb6729ec5e64664cd43597995c28a1c",
+      "signatureDerivation": "same as S-001",
+      "recoveredAddress": "0x5522689db4577aa940BF54a1102DdacfEf4bcf89",
+      "expect": {
+        "stateless": "reject",
+        "reason": "MESSAGE_MISMATCH"
+      }
+    },
+    {
+      "id": "S-010",
+      "description": "signed by another key",
+      "storedChallenge": {
+        "purpose": "BIND",
+        "fields": {
+          "domain": "app.example.test",
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "statement": "Link this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.",
+          "uri": "https://app.example.test/wallet",
+          "chainId": 999999999,
+          "nonce": "0123456789abcdef0123456789abcdef",
+          "issuedAt": "2030-01-01T00:00:00.000Z",
+          "expirationTime": "2030-01-01T00:05:00.000Z",
+          "requestId": "challenge-0001"
+        },
+        "text": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001"
+      },
+      "submittedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "signedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "digest": "0xe8eee8b6c479fc8991fa665ee51fce55501e1aa4726d523e1756516fa494592a",
+      "signedDigest": "0xe8eee8b6c479fc8991fa665ee51fce55501e1aa4726d523e1756516fa494592a",
+      "signature": "0x2b512830e0eb76184699b6e4ca592c8eccb87f93eae504ccf3507e1f531676e248dfb70c2ceb7ee5e22a361a55ad7469a12e6e39d15815cd725e44b7bd53bf291b",
+      "signatureDerivation": "sign(erc191(text), other)",
+      "recoveredAddress": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+      "expect": {
+        "stateless": "reject",
+        "reason": "SIGNER_MISMATCH"
+      }
+    },
+    {
+      "id": "S-011",
+      "description": "high s",
+      "storedChallenge": {
+        "purpose": "BIND",
+        "fields": {
+          "domain": "app.example.test",
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "statement": "Link this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.",
+          "uri": "https://app.example.test/wallet",
+          "chainId": 999999999,
+          "nonce": "0123456789abcdef0123456789abcdef",
+          "issuedAt": "2030-01-01T00:00:00.000Z",
+          "expirationTime": "2030-01-01T00:05:00.000Z",
+          "requestId": "challenge-0001"
+        },
+        "text": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001"
+      },
+      "submittedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "signedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "digest": "0xe8eee8b6c479fc8991fa665ee51fce55501e1aa4726d523e1756516fa494592a",
+      "signedDigest": "0xe8eee8b6c479fc8991fa665ee51fce55501e1aa4726d523e1756516fa494592a",
+      "signature": "0x026e383525a336da57acfff78ebb05454a3c62acbe323c0a25971722210ca262a014211608b606bd700eee118e6e17cff00f26741082b9f55b051b3356a07eb71b",
+      "signatureDerivation": "high-s form of S-001",
+      "recoveredAddress": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "expect": {
+        "stateless": "reject",
+        "reason": "SIGNATURE_HIGH_S"
+      }
+    },
+    {
+      "id": "S-012",
+      "description": "v = 0",
+      "storedChallenge": {
+        "purpose": "BIND",
+        "fields": {
+          "domain": "app.example.test",
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "statement": "Link this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.",
+          "uri": "https://app.example.test/wallet",
+          "chainId": 999999999,
+          "nonce": "0123456789abcdef0123456789abcdef",
+          "issuedAt": "2030-01-01T00:00:00.000Z",
+          "expirationTime": "2030-01-01T00:05:00.000Z",
+          "requestId": "challenge-0001"
+        },
+        "text": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001"
+      },
+      "submittedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "signedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "digest": "0xe8eee8b6c479fc8991fa665ee51fce55501e1aa4726d523e1756516fa494592a",
+      "signedDigest": "0xe8eee8b6c479fc8991fa665ee51fce55501e1aa4726d523e1756516fa494592a",
+      "signature": "0x026e383525a336da57acfff78ebb05454a3c62acbe323c0a25971722210ca2625febdee9f749f9428ff111ee7191e82eca9fb6729ec5e64664cd43597995c28a00",
+      "signatureDerivation": "S-001 with v = 0",
+      "recoveredAddress": null,
+      "expect": {
+        "stateless": "reject",
+        "reason": "SIGNATURE_V"
+      }
+    },
+    {
+      "id": "S-013",
+      "description": "64-byte EIP-2098 compact signature",
+      "storedChallenge": {
+        "purpose": "BIND",
+        "fields": {
+          "domain": "app.example.test",
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "statement": "Link this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.",
+          "uri": "https://app.example.test/wallet",
+          "chainId": 999999999,
+          "nonce": "0123456789abcdef0123456789abcdef",
+          "issuedAt": "2030-01-01T00:00:00.000Z",
+          "expirationTime": "2030-01-01T00:05:00.000Z",
+          "requestId": "challenge-0001"
+        },
+        "text": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001"
+      },
+      "submittedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "signedText": "app.example.test wants you to sign in with your Ethereum account:\n0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n\nLink this wallet to your Foxism account. Purpose: BIND. This signature does not approve any payment.\n\nURI: https://app.example.test/wallet\nVersion: 1\nChain ID: 999999999\nNonce: 0123456789abcdef0123456789abcdef\nIssued At: 2030-01-01T00:00:00.000Z\nExpiration Time: 2030-01-01T00:05:00.000Z\nRequest ID: challenge-0001",
+      "digest": "0xe8eee8b6c479fc8991fa665ee51fce55501e1aa4726d523e1756516fa494592a",
+      "signedDigest": "0xe8eee8b6c479fc8991fa665ee51fce55501e1aa4726d523e1756516fa494592a",
+      "signature": "0x026e383525a336da57acfff78ebb05454a3c62acbe323c0a25971722210ca262dfebdee9f749f9428ff111ee7191e82eca9fb6729ec5e64664cd43597995c28a",
+      "signatureDerivation": "compact form of S-001",
+      "recoveredAddress": null,
+      "expect": {
+        "stateless": "reject",
+        "reason": "SIGNATURE_LENGTH"
+      }
+    }
+  ],
+  "stateful": [
+    {
+      "id": "T-001",
+      "description": "database clock = Expiration Time - 1 second",
+      "caseRef": "S-001",
+      "expirationTimeUnix": 1893456300,
+      "now": 1893456299,
+      "result": "accept",
+      "reason": null
+    },
+    {
+      "id": "T-002",
+      "description": "database clock = Expiration Time",
+      "caseRef": "S-001",
+      "expirationTimeUnix": 1893456300,
+      "now": 1893456300,
+      "result": "reject",
+      "reason": "CHALLENGE_EXPIRED"
+    },
+    {
+      "id": "T-003",
+      "description": "database clock = Expiration Time + 1 second",
+      "caseRef": "S-001",
+      "expirationTimeUnix": 1893456300,
+      "now": 1893456301,
+      "result": "reject",
+      "reason": "CHALLENGE_EXPIRED"
+    },
+    {
+      "id": "T-004",
+      "description": "same valid proof submitted twice: the first consumes the challenge, the second is refused",
+      "caseRef": "S-001",
+      "sequence": [
+        {
+          "submission": 1,
+          "result": "accept",
+          "reason": null
+        },
+        {
+          "submission": 2,
+          "result": "reject",
+          "reason": "NONCE_ALREADY_USED"
+        }
+      ]
+    }
+  ]
+}
