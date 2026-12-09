@@ -6,10 +6,14 @@ fake Session; native per-checkout evidence is in ``test_unit_of_work_report_post
 
 from __future__ import annotations
 
+import sqlite3
 from typing import Any
 
 import pytest
 import sqlalchemy
+from sqlalchemy import create_engine
+from sqlalchemy.pool import QueuePool
+
 from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEvidence, UowCleanupReport
 from gpu_marketplace.repositories.unit_of_work import (
     Abandon,
@@ -19,6 +23,10 @@ from gpu_marketplace.repositories.unit_of_work import (
     CommitRolledBack,
     CommitUnknown,
     DependencyUnavailable,
+    _Held,
+    _Ownership,
+    _attest,
+    _observe_return,
     TransactionOwnershipLost,
     attested_connection,
 )
@@ -41,19 +49,29 @@ NOTHING = UowCleanupReport(CleanupDisposition.NO_OWNERSHIP_ACQUIRED, frozenset({
 class _Record:
     """A fake pool record: ``checkin`` returning normally is the pool taking the checkout back."""
 
-    def __init__(self, driver: Any) -> None:
+    class _CheckoutRef:
+        def __init__(self, checkout: Any) -> None:
+            self.checkout = checkout
+
+        def __call__(self) -> Any:
+            return self.checkout
+
+    def __init__(self, driver: Any, checkout: Any) -> None:
         self.dbapi_connection = driver
         self.in_use = True
+        self.fairy_ref = self._CheckoutRef(checkout)
         self.fault: BaseException | None = None
         self.invalidated = False
 
     def checkin(self) -> None:
         self.in_use = False
+        self.fairy_ref = None
         if self.fault is not None:
             raise self.fault
 
     def checkout(self) -> None:
         self.in_use = True
+        self.fairy_ref = self._CheckoutRef(object())
 
     def invalidate(self) -> None:
         self.invalidated = True
@@ -65,7 +83,7 @@ class _PooledConnection(_FakeConnection):
     def __init__(self, session: _FakeSession) -> None:
         super().__init__(session)
         proxy = self.connection
-        proxy._connection_record = _Record(proxy.dbapi_connection)  # type: ignore[attr-defined]
+        proxy._connection_record = _Record(proxy.dbapi_connection, proxy)  # type: ignore[attr-defined]
 
     def end(self) -> None:
         self.closed = True
@@ -361,7 +379,8 @@ def test_a_later_check_in_of_the_record_never_proves_an_earlier_failed_return() 
     class ReusedSession(_PooledSession):
         def rollback(self) -> None:
             record = self.held.connection._connection_record  # type: ignore[attr-defined]
-            record.in_use, record.fault = True, None
+            record.checkout()
+            record.fault = None
             record.checkin()  # a later checkout of the record, returned normally
             super().rollback()
 
@@ -397,6 +416,62 @@ def test_later_checkout_invalidation_cannot_contaminate_an_earlier_report() -> N
     assert session.reused_record.invalidated
     assert result.cleanup is Cleanup.CLEAN
     assert reports == [CLEAN]
+
+
+def test_real_queuepool_reuse_attributes_invalidation_to_the_later_checkout() -> None:
+    class TrackingSQLiteConnection(sqlite3.Connection):
+        @property
+        def closed(self) -> bool:
+            try:
+                self.execute("SELECT 1")
+            except sqlite3.ProgrammingError:
+                return True
+            return False
+
+    class ReentrantQueuePool(QueuePool):
+        after_return: Any = None
+
+        def _return_conn(self, record: Any) -> None:
+            super()._return_conn(record)
+            callback, self.after_return = self.after_return, None
+            if callback is not None:
+                callback(record)
+
+    engine = create_engine(
+        "sqlite://",
+        creator=lambda: sqlite3.connect(":memory:", factory=TrackingSQLiteConnection),
+        poolclass=ReentrantQueuePool,
+        pool_size=1,
+        max_overflow=0,
+    )
+    first = engine.connect()
+    checkout = first.connection
+    record = checkout._connection_record
+    driver = checkout.dbapi_connection
+    held = _Held(first, checkout, driver)
+    owned = _Ownership(factory_entered=True, held=held)
+    _observe_return(held)
+
+    def invalidate_reused_checkout(returned_record: Any) -> None:
+        assert returned_record is record
+        with engine.connect() as later:
+            assert later.connection._connection_record is record
+            later.invalidate()
+
+    engine.pool.after_return = invalidate_reused_checkout
+    try:
+        first.close()
+        held.session_closed = True
+        held.release = Cleanup.CLEAN
+
+        assert record.dbapi_connection is None
+        assert driver.closed
+        assert held.returned == [True]
+        assert held.invalidated == []
+        assert _attest(owned) == CLEAN
+    finally:
+        first.close()
+        engine.dispose()
 
 
 class _ClosedToWrappers:

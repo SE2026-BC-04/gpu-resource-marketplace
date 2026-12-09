@@ -491,47 +491,42 @@ def _check_out(session: Session) -> _Held:
 def _observe_return(held: _Held) -> None:
     """Observe this checkout's normal return and any explicit record invalidation.
 
-    The record is this unit of work's alone until its check-in, so only the first call after
-    this can be this checkout's own. The class methods are wrapped, so wrappers never chain
-    across checkouts of a reused record. A later checkout disables this observer before its
-    record can be invalidated. Unknown pool internals leave the return unobserved.
+    SQLAlchemy reuses a ConnectionRecord across checkouts, and its checkout entry point is a
+    classmethod. Bind observations to the exact fairy reference installed for this checkout;
+    ``in_use`` alone can describe a later owner while this check-in wrapper is still returning.
+    Unknown pool internals leave the return unobserved.
     """
     try:
         record = held.checkout._connection_record
         take_back = type(record).checkin
-        take_checkout = type(record).checkout
         invalidate_record = type(record).invalidate
+        checkout_ref = record.fairy_ref
+        if checkout_ref is None or checkout_ref() is not held.checkout:
+            raise RuntimeError("pool checkout identity is unavailable")
         returned = held.returned
         invalidated = held.invalidated
-        active = [True]
         checkin_attempted = [False]
+
+        def owns_checkout() -> bool:
+            return record.fairy_ref is checkout_ref and checkout_ref() is held.checkout
 
         def checkin(*args: Any, **kwargs: Any) -> None:
             own = (
-                bool(active)
+                owns_checkout()
                 and not checkin_attempted[0]
-                and getattr(record, "in_use", False) is True
             )
             if own:
                 checkin_attempted[0] = True
             take_back(record, *args, **kwargs)
             if own:
                 returned.append(True)
-                active.clear()
-
-        def checkout(*args: Any, **kwargs: Any) -> None:
-            # This hook is installed only after the current checkout exists. Any later call
-            # starts a new owner before the record can be used or invalidated again.
-            active.clear()
-            take_checkout(record, *args, **kwargs)
 
         def invalidate(*args: Any, **kwargs: Any) -> None:
-            if active and getattr(record, "in_use", False) is True:
+            if owns_checkout():
                 invalidated.append(True)
             invalidate_record(record, *args, **kwargs)
 
         record.checkin = checkin
-        record.checkout = checkout
         record.invalidate = invalidate
     except Exception as error:  # noqa: BLE001 - reported as UNRESOLVED, never an outcome
         _log("uow_return_unobservable", error)
