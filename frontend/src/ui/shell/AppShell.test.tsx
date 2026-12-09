@@ -1,5 +1,5 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { AuthApi, AuthUser } from "../../api/auth";
 import { createSessionStore } from "../../api/session";
@@ -16,6 +16,8 @@ const USER: AuthUser = {
 beforeEach(() => {
   window.location.hash = "";
 });
+
+afterEach(cleanup);
 
 function signIn() {
   const api: AuthApi = {
@@ -54,8 +56,9 @@ describe("Foxism route foundation", () => {
   });
 
   it("shows the App Shell and truthful Explorer setup state, then navigates locally", async () => {
-    window.location.hash = "#/explorer";
     signIn();
+    await screen.findByRole("heading", { name: "Client Dashboard" });
+    fireEvent.click(screen.getByRole("link", { name: "Explorer" }));
 
     expect(await screen.findByRole("heading", { name: "Blockchain Explorer" })).toBeInTheDocument();
     expect(screen.getByText("Network connection is not configured")).toBeInTheDocument();
@@ -70,5 +73,36 @@ describe("Foxism route foundation", () => {
     fireEvent.click(screen.getByRole("link", { name: "My Jobs" }));
     expect(await screen.findByRole("heading", { name: "My Jobs" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "My Jobs" })).toHaveAttribute("aria-current", "page");
+  });
+
+  it("exposes the truthful public Explorer route without creating an authenticated session", async () => {
+    window.location.hash = "#/explorer";
+    const api: AuthApi = {
+      login: async () => ({ accessToken: TOKEN, expiresInSeconds: 900, user: USER }),
+      me: async () => USER,
+      logout: async () => undefined,
+    };
+    const session = createSessionStore(api);
+    render(<App session={session} />);
+
+    expect(await screen.findByRole("heading", { name: "Blockchain Explorer" })).toBeInTheDocument();
+    expect(screen.getByText("Network connection is not configured")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Foxism home" })).toHaveAttribute("href", "#/");
+    expect(screen.queryByRole("button", { name: "Đăng nhập" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Tài khoản hiện tại" })).not.toBeInTheDocument();
+    expect(session.getState().status).toBe("signed-out");
+  });
+
+  it("links the public landing page to Explorer and gives the sign-in form a named landmark", () => {
+    const api: AuthApi = {
+      login: async () => ({ accessToken: TOKEN, expiresInSeconds: 900, user: USER }),
+      me: async () => USER,
+      logout: async () => undefined,
+    };
+    render(<App session={createSessionStore(api)} />);
+
+    expect(screen.getByRole("heading", { name: "GPU Resource Marketplace" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Sign in to the marketplace" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Public Explorer" })).toHaveAttribute("href", "#/explorer");
   });
 });

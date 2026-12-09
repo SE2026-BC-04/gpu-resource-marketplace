@@ -1,20 +1,38 @@
 import type { SessionStore, SignedOutReason } from "../../api/session";
 import { LoginForm } from "../auth/LoginForm";
 import { StatusPill } from "../design-system/components";
+import type { MouseEvent, ReactNode } from "react";
 import "./landing.css";
+
+function FoxismBrand() {
+  return (
+    <a className="fx-brand" href="#/" aria-label="Foxism home">
+      <span className="fx-brand-mark" aria-hidden="true">F</span>
+      <span className="fx-brand-copy"><strong>Foxism</strong><small>GPU MARKETPLACE</small></span>
+    </a>
+  );
+}
+
+function focusLandingTarget(event: MouseEvent<HTMLAnchorElement>, id: string) {
+  event.preventDefault();
+  document.getElementById(id)?.focus();
+}
 
 export function LandingPage({ session, reason }: { session: SessionStore; reason?: SignedOutReason }) {
   return (
     <main className="fx-landing">
+      <a className="fx-landing-skip" href="#landing-content" onClick={(event) => focusLandingTarget(event, "landing-content")}>
+        Skip to sign in
+      </a>
       <header className="fx-landing-top">
-        <a className="fx-brand" href="#/" aria-label="Foxism home">
-          <span className="fx-brand-mark" aria-hidden="true">F</span>
-          <span className="fx-brand-copy"><strong>Foxism</strong><small>GPU MARKETPLACE</small></span>
-        </a>
+        <FoxismBrand />
+        <nav className="fx-public-navigation" aria-label="Public navigation">
+          <a className="fx-public-link" href="#/explorer">Public Explorer</a>
+        </nav>
         <StatusPill className="status" tone="success" dot>Development preview</StatusPill>
       </header>
 
-      <div className="fx-landing-grid">
+      <div id="landing-content" className="fx-landing-grid" tabIndex={-1}>
         <section className="fx-landing-story" aria-labelledby="welcome-title">
           <p className="fx-eyebrow">A shared computing workspace</p>
           <h1 id="welcome-title">GPU Resource Marketplace</h1>
@@ -41,6 +59,29 @@ export function LandingPage({ session, reason }: { session: SessionStore; reason
       <footer className="fx-landing-footer">
         <span>GPU Resource Marketplace</span>
         <span>Workspace preview</span>
+      </footer>
+    </main>
+  );
+}
+
+export function PublicExplorerPage({ children }: { children: ReactNode }) {
+  return (
+    <main className="fx-landing fx-public-explorer">
+      <a className="fx-landing-skip" href="#public-explorer-content" onClick={(event) => focusLandingTarget(event, "public-explorer-content")}>
+        Skip to content
+      </a>
+      <header className="fx-landing-top">
+        <FoxismBrand />
+        <nav className="fx-public-navigation" aria-label="Public navigation">
+          <a className="fx-public-link" href="#/">Back to landing</a>
+        </nav>
+      </header>
+      <div id="public-explorer-content" className="fx-public-explorer-content" tabIndex={-1}>
+        {children}
+      </div>
+      <footer className="fx-landing-footer">
+        <span>GPU Resource Marketplace</span>
+        <span>Public network preview</span>
       </footer>
     </main>
   );
