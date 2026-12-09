@@ -45,11 +45,15 @@ class _Record:
         self.dbapi_connection = driver
         self.in_use = True
         self.fault: BaseException | None = None
+        self.invalidated = False
 
     def checkin(self) -> None:
         self.in_use = False
         if self.fault is not None:
             raise self.fault
+
+    def invalidate(self) -> None:
+        self.invalidated = True
 
 
 class _PooledConnection(_FakeConnection):
