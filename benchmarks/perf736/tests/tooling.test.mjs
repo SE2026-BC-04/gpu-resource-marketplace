@@ -9,6 +9,7 @@ import {
   fixtureDurationForOrdinal,
   gpuCountForBucket,
   durationForBucket,
+  validateFixturePlan,
 } from "../fixture-plan.mjs";
 import { buildAccountsManifest } from "../accounts.mjs";
 import { evaluateOracleReport, REQUIRED_CHECKS, compareSnapshotCounts } from "../correctness-oracle.mjs";
@@ -629,7 +630,6 @@ test("analysis fails closed when candidate, server and cohort revisions disagree
 });
 
 test("fixture plan integrity rejects altered graph and digest before account binding", async () => {
-  const { validateFixturePlan } = await import("../fixture-plan.mjs");
   const plan = buildFixturePlan("SCA-1X", { sourceRevision: "a".repeat(40), fixtureEpochUtc: "2026-12-03T00:00:00Z" });
   assert.doesNotThrow(() => validateFixturePlan(plan));
   const changed = structuredClone(plan);
@@ -637,6 +637,26 @@ test("fixture plan integrity rejects altered graph and digest before account bin
   assert.throws(() => validateFixturePlan(changed), /fixture plan/);
   const changedDigest = { ...plan, plan_sha256: "0".repeat(64) };
   assert.throws(() => validateFixturePlan(changedDigest), /fixture plan/);
+});
+
+test("Simulator PERF-736 identity manifest is the exact active Worker projection of a validated plan", async () => {
+  const manifest = JSON.parse(await readFile(new URL(
+    "../../../docs/development/handoffs/phase2/manifests/perf736-active-test-workers.test-profile.json",
+    import.meta.url,
+  ), "utf8"));
+  const plan = buildFixturePlan(manifest.dataset, {
+    sourceRevision: manifest.source_revision,
+    fixtureEpochUtc: manifest.fixture_epoch_utc,
+  });
+  validateFixturePlan(plan);
+  const expected = plan.workers
+    .filter((worker) => worker.active_test_worker === true)
+    .map((worker) => worker.id);
+
+  assert.equal(manifest.schema, "perf736.active-test-workers.v1");
+  assert.equal(manifest.fixture_plan_sha256, plan.plan_sha256);
+  assert.equal(expected.length, 147);
+  assert.deepEqual(manifest.worker_ids, expected);
 });
 
 test("paired datasets require correct sizes and the same exact source revision", () => {

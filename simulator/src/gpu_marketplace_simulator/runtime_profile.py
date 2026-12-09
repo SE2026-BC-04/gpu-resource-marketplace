@@ -10,6 +10,7 @@ import math
 from pathlib import PureWindowsPath
 import os
 from pathlib import Path
+import re
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -20,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from gpu_marketplace_simulator.callback_client import CALLBACK_PATH, CallbackRetryPolicy
 from gpu_marketplace_simulator.committed_signer import CommittedKeyBundle, CommittedKeyBundleProvider
 from gpu_marketplace_simulator.config import Settings
+from gpu_marketplace_simulator.disposable_signer_source import load_disposable_signer_source
 from gpu_marketplace_simulator.runtime_composition import RuntimeComposition
 
 
@@ -32,7 +34,11 @@ class SimulatorRuntimeProfileError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class SimulatorRuntimeProfile:
-    signer_bundle_path: str
+    signer_source_mode: str
+    signer_bundle_path: str | None
+    signer_source_path: str | None
+    worker_identity_manifest_path: str | None
+    expected_worker_ids: tuple[UUID, ...] | None
     callback_url: str
     host: str
     port: int
@@ -77,6 +83,61 @@ def _positive_number(value: object) -> float:
     return float(value)
 
 
+def _absolute_path(value: object) -> str:
+    if type(value) is not str or not (
+        value.startswith("/")
+        or Path(value).is_absolute()
+        or PureWindowsPath(value).is_absolute()
+    ):
+        raise ValueError("path")
+    return value
+
+
+def _load_perf736_worker_ids(path: str) -> tuple[UUID, ...]:
+    """Read only the validated plan's active Worker identity projection."""
+    with Path(path).open("rb") as source:
+        payload = source.read(16 * 1024 + 1)
+    if len(payload) > 16 * 1024:
+        raise ValueError("worker identity manifest too large")
+    manifest = json.loads(payload, object_pairs_hook=_unique_object)
+    manifest = _shape(
+        manifest,
+        {
+            "schema",
+            "source_revision",
+            "dataset",
+            "fixture_epoch_utc",
+            "fixture_plan_sha256",
+            "worker_ids",
+        },
+    )
+    if (
+        manifest["schema"] != "perf736.active-test-workers.v1"
+        or manifest["dataset"] != "SCA-1X"
+        or type(manifest["source_revision"]) is not str
+        or re.fullmatch(r"[0-9a-f]{40}", manifest["source_revision"]) is None
+        or type(manifest["fixture_epoch_utc"]) is not str
+        or not manifest["fixture_epoch_utc"].endswith("Z")
+        or type(manifest["fixture_plan_sha256"]) is not str
+        or re.fullmatch(r"[0-9a-f]{64}", manifest["fixture_plan_sha256"]) is None
+    ):
+        raise ValueError("worker identity manifest metadata")
+    raw_worker_ids = manifest["worker_ids"]
+    if type(raw_worker_ids) is not list or len(raw_worker_ids) != 147:
+        raise ValueError("worker identity count")
+    worker_ids: list[UUID] = []
+    for raw_worker_id in raw_worker_ids:
+        if type(raw_worker_id) is not str:
+            raise ValueError("worker identity")
+        worker_id = UUID(raw_worker_id)
+        if worker_id.version != 4 or str(worker_id) != raw_worker_id:
+            raise ValueError("worker identity")
+        worker_ids.append(worker_id)
+    if len(set(worker_ids)) != 147:
+        raise ValueError("duplicate worker identity")
+    return tuple(worker_ids)
+
+
 def load_runtime_profile(path: str | Path) -> SimulatorRuntimeProfile:
     """Read one bounded exact TEST_PROFILE; every bound is required and explicit."""
     try:
@@ -85,24 +146,33 @@ def load_runtime_profile(path: str | Path) -> SimulatorRuntimeProfile:
         if len(payload) > 64 * 1024:
             raise ValueError("profile too large")
         root = json.loads(payload, object_pairs_hook=_unique_object)
-        root = _shape(
-            root,
-            {"profile", "signer_bundle_path", "callback_url", "host", "port", "execution", "settings", "callback_policy"},
-        )
+        common_fields = {
+            "profile", "callback_url", "host", "port", "execution", "settings", "callback_policy"
+        }
+        b9_fields = common_fields | {"signer_bundle_path"}
+        perf736_fields = common_fields | {
+            "signer_source_mode", "signer_source_path", "worker_identity_manifest_path"
+        }
+        if type(root) is not dict or set(root) not in (b9_fields, perf736_fields):
+            raise ValueError("profile shape")
         if root["profile"] != "TEST_PROFILE":
             raise ValueError("profile kind")
-        bundle_path = root["signer_bundle_path"]
+        if set(root) == b9_fields:
+            signer_source_mode = "B9_SINGLE_KEY"
+            bundle_path: str | None = _absolute_path(root["signer_bundle_path"])
+            signer_source_path = None
+            worker_identity_manifest_path = None
+            expected_worker_ids = None
+        else:
+            if root["signer_source_mode"] != "PERF736_MULTI_KEY":
+                raise ValueError("signer source mode")
+            signer_source_mode = "PERF736_MULTI_KEY"
+            bundle_path = None
+            signer_source_path = _absolute_path(root["signer_source_path"])
+            worker_identity_manifest_path = _absolute_path(root["worker_identity_manifest_path"])
+            expected_worker_ids = _load_perf736_worker_ids(worker_identity_manifest_path)
         callback_url = root["callback_url"]
         host = root["host"]
-        if (
-            type(bundle_path) is not str
-            or not (
-                bundle_path.startswith("/")
-                or Path(bundle_path).is_absolute()
-                or PureWindowsPath(bundle_path).is_absolute()
-            )
-        ):
-            raise ValueError("bundle path")
         if type(host) is not str or not host:
             raise ValueError("host")
         if type(callback_url) is not str:
@@ -166,7 +236,11 @@ def load_runtime_profile(path: str | Path) -> SimulatorRuntimeProfile:
             max_attempts=_positive_int(callback["max_attempts"]),
         )
         return SimulatorRuntimeProfile(
+            signer_source_mode=signer_source_mode,
             signer_bundle_path=bundle_path,
+            signer_source_path=signer_source_path,
+            worker_identity_manifest_path=worker_identity_manifest_path,
+            expected_worker_ids=expected_worker_ids,
             callback_url=callback_url,
             host=host,
             port=port,
@@ -241,7 +315,34 @@ def build_runtime(profile: SimulatorRuntimeProfile, *, env: Mapping[str, str] | 
     callback = values.get("SIMULATOR_CALLBACK_TOKEN")
     if not dispatch or not callback or dispatch == callback:
         raise SimulatorRuntimeProfileError()
-    provider = load_provisioned_signer_provider(profile.signer_bundle_path)
+    if profile.signer_source_mode == "B9_SINGLE_KEY":
+        if profile.signer_bundle_path is None:
+            raise SimulatorRuntimeProfileError()
+        provider = load_provisioned_signer_provider(profile.signer_bundle_path)
+    elif profile.signer_source_mode == "PERF736_MULTI_KEY":
+        if profile.signer_source_path is None or profile.expected_worker_ids is None:
+            raise SimulatorRuntimeProfileError()
+        try:
+            records = load_disposable_signer_source(
+                profile.signer_source_path,
+                expected_worker_ids=profile.expected_worker_ids,
+            )
+            allowed_public_keys = frozenset(record.public_key_raw for record in records)
+
+            def admit_public_key(candidate: bytes) -> None:
+                if type(candidate) is not bytes or candidate not in allowed_public_keys:
+                    raise ValueError("disposable signer identity mismatch")
+
+            provider = CommittedKeyBundleProvider(
+                records,
+                admit_public_key=admit_public_key,
+                max_records=147,
+            )
+        except Exception:
+            # Parser and provider errors can contain source paths or key details.
+            raise SimulatorRuntimeProfileError() from None
+    else:
+        raise SimulatorRuntimeProfileError()
     settings = Settings(
         host=profile.host,
         port=profile.port,
