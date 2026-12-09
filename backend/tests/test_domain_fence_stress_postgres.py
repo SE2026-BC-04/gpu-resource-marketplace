@@ -139,7 +139,7 @@ def build(owner: Engine, sessions: sessionmaker[Session], path: str) -> Scenario
             candidate.worker_id,
             lambda: outbox_claim.claim(sessions, candidate),
             lambda result: result == outbox_claim.HELD,
-            lambda: outbox_claim.state(owner, seeded),
+            lambda: _without_global_counts(outbox_claim.state(owner, seeded)),
         )
     assert path == "repair_claim", path
     seeded = repair._acked(owner)
@@ -149,6 +149,12 @@ def build(owner: Engine, sessions: sessionmaker[Session], path: str) -> Scenario
         lambda result: result == repair_claim.held_noop(),
         lambda: repair_claim.state(owner, seeded),
     )
+
+
+def _without_global_counts(state: tuple[Any, Any]) -> tuple[Any, Any]:
+    """``results`` counts every signed result of the database; another path's finalization changes it."""
+    row, execution = state
+    return row, {name: value for name, value in execution.items() if name != "results"}
 
 
 def _slot(owner: Engine, arranged: Any) -> Any:
