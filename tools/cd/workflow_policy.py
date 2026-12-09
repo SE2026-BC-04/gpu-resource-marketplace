@@ -136,6 +136,74 @@ def validate_workflows(root: Path = ROOT) -> None:
         raise ValueError("focused Manager unit test selection must be explicit and shared with CI")
     if "needs.route.outputs.mode != 'fast'" not in str(jobs["compose-integration"].get("if", "")):
         raise ValueError("Compose integration must remain Full-CI-only")
+    validate_source = next(
+        (step for step in jobs["validate"].get("steps") or [] if step.get("id") == "source"),
+        None,
+    )
+    if not validate_source:
+        raise ValueError("Full CI must record source provenance from the tested merge commit")
+    validate_source_text = str(validate_source.get("run", ""))
+    if (
+        "PR_BASE_SHA" in (validate_source.get("env") or {})
+        or "github.event.pull_request.base.sha" in validate_source_text
+    ):
+        raise ValueError("PR provenance base must come from the actual tested merge parent")
+    for fragment in (
+        'git cat-file -p "$tested_merge_sha"',
+        'test "${#merge_parents[@]}" -eq 2',
+        'base_sha="${merge_parents[0]}"',
+        'source_sha="${merge_parents[1]}"',
+        'test "$source_sha" = "$PR_HEAD_SHA"',
+        'git fetch --no-tags --depth=1 origin "$base_sha"',
+        'source_tree_sha="$(git rev-parse "${source_sha}^{tree}")"',
+        'base_tree_sha="$(git rev-parse "${base_sha}^{tree}")"',
+        '"tested_merge_tree_sha": tested_merge_tree_sha or None',
+    ):
+        if fragment not in validate_source_text:
+            raise ValueError("PR source context must verify the exact synthetic merge parents and their trees")
+    compose_source = next(
+        (
+            step
+            for step in jobs["compose-integration"].get("steps") or []
+            if step.get("id") == "image-source"
+        ),
+        None,
+    )
+    if not compose_source:
+        raise ValueError("Compose provenance must record source and base commit identities")
+    compose_source_text = str(compose_source.get("run", ""))
+    if (
+        "BASE_COMMIT_SHA" in (compose_source.get("env") or {})
+        or "github.event.pull_request.base.sha" in compose_source_text
+    ):
+        raise ValueError("Compose provenance base must come from the actual tested merge parent")
+    for fragment in (
+        'git cat-file -p "$TESTED_COMMIT_SHA"',
+        'base_commit_sha="${merge_parents[0]}"',
+        'source_commit_sha="${merge_parents[1]}"',
+        'test "$source_commit_sha" = "$SOURCE_COMMIT_SHA"',
+        'git fetch --no-tags --depth=1 origin "$base_commit_sha"',
+        'source_tree_sha="$(git rev-parse "$source_commit_sha^{tree}")"',
+        'base_tree_sha="$(git rev-parse "$base_commit_sha^{tree}")"',
+    ):
+        if fragment not in compose_source_text:
+            raise ValueError("Compose provenance must bind image evidence to the synthetic merge parents")
+    compose_outputs = jobs["compose-integration"].get("outputs") or {}
+    if not all(name in compose_outputs for name in ("source_commit_sha", "base_commit_sha")):
+        raise ValueError("Compose must expose exact source and base commit identities to archive verification")
+    archive_steps = jobs["image-archive-roundtrip"].get("steps") or []
+    archive_verify = next(
+        (step for step in archive_steps if "Verify archive transfer, provenance" in str(step.get("name", ""))),
+        None,
+    )
+    archive_env = (archive_verify or {}).get("env") or {}
+    if (
+        archive_env.get("SOURCE_COMMIT_SHA")
+        != "${{ needs.compose-integration.outputs.source_commit_sha }}"
+        or archive_env.get("BASE_COMMIT_SHA")
+        != "${{ needs.compose-integration.outputs.base_commit_sha }}"
+    ):
+        raise ValueError("image archive verification must consume parent identities from Compose provenance")
     for job in jobs.values():
         for step in job.get("steps") or []:
             if (str(step.get("uses", "")).startswith("actions/checkout@")

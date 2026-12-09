@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -168,6 +170,96 @@ def test_ci_workflow_embedded_python_steps_compile() -> None:
             compile(snippet, f"{job_name}-heredoc-{index}", "exec")
 
 
+def test_pr_source_context_uses_actual_synthetic_merge_parents(tmp_path) -> None:
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci-cd.yml").read_text())
+    validate_steps = workflow["jobs"]["validate"]["steps"]
+    source_step = next(step for step in validate_steps if step.get("id") == "source")
+    repository = tmp_path / "repo"
+    repository.mkdir()
+
+    def git(*args: str) -> str:
+        result = subprocess.run(
+            ["git", "-C", str(repository), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout.strip()
+
+    git("init", "--quiet")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    (repository / "base.txt").write_text("base\n", encoding="utf-8")
+    git("add", "base.txt")
+    git("commit", "--quiet", "-m", "base")
+    base_sha = git("rev-parse", "HEAD")
+
+    git("checkout", "--quiet", "-b", "stale-base")
+    (repository / "stale.txt").write_text("stale event ref\n", encoding="utf-8")
+    git("add", "stale.txt")
+    git("commit", "--quiet", "-m", "stale base")
+    stale_base_sha = git("rev-parse", "HEAD")
+
+    git("checkout", "--quiet", base_sha)
+    (repository / "source.txt").write_text("pull request source\n", encoding="utf-8")
+    git("add", "source.txt")
+    git("commit", "--quiet", "-m", "source")
+    source_sha = git("rev-parse", "HEAD")
+    merge_tree = git("rev-parse", f"{source_sha}^{{tree}}")
+    merge_sha = git("commit-tree", merge_tree, "-p", base_sha, "-p", source_sha)
+    git("update-ref", "refs/heads/merge", merge_sha)
+    git("update-ref", "refs/pull/1/head", source_sha)
+
+    shallow_repository = tmp_path / "shallow-repo"
+    subprocess.run(
+        [
+            "git",
+            "clone",
+            "--quiet",
+            "--depth=1",
+            "--branch",
+            "merge",
+            f"file://{repository}",
+            str(shallow_repository),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    output_path = tmp_path / "github-output"
+    summary_path = tmp_path / "github-summary"
+    env = {
+        **os.environ,
+        "EVENT_NAME": "pull_request",
+        "EVENT_SHA": merge_sha,
+        "PR_HEAD_SHA": source_sha,
+        "PR_BASE_SHA": stale_base_sha,
+        "PR_NUMBER": "1",
+        "GITHUB_OUTPUT": str(output_path),
+        "GITHUB_STEP_SUMMARY": str(summary_path),
+    }
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", source_step["run"]],
+        cwd=shallow_repository,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    context = json.loads(
+        (shallow_repository / "artifacts" / "source-context.json").read_text(encoding="utf-8")
+    )
+    assert context["source_commit_sha"] == source_sha
+    assert context["source_tree_sha"] == merge_tree
+    assert context["base_commit_sha"] == base_sha
+    assert context["base_tree_sha"] == git("rev-parse", f"{base_sha}^{{tree}}")
+    assert context["tested_merge_commit_sha"] == merge_sha
+    assert context["tested_tree_sha"] == merge_tree
+    assert context["tested_merge_tree_sha"] == merge_tree
+
+
 def test_backend_fast_selector_is_stable_for_partial_checkouts(tmp_path) -> None:
     selected = ("backend/tests/test_jobs_foundation.py", "backend/tests/test_identity_tokens.py")
     for test_path in reversed(selected):
@@ -271,6 +363,21 @@ def test_manual_full_ci_requires_the_exact_checked_out_sha() -> None:
 
 def test_workflow_policy_accepts_fast_full_and_exact_sha_contracts() -> None:
     validate_workflows()
+
+
+def test_workflow_policy_rejects_event_base_sha_for_pr_provenance(tmp_path) -> None:
+    _copy_workflows(tmp_path)
+    workflow = tmp_path / ".github" / "workflows" / "ci-cd.yml"
+    content = workflow.read_text(encoding="utf-8")
+    content = content.replace(
+        "          PR_NUMBER: ${{ github.event.pull_request.number || '' }}\n",
+        "          PR_NUMBER: ${{ github.event.pull_request.number || '' }}\n"
+        "          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}\n",
+        1,
+    )
+    workflow.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="actual tested merge parent"):
+        validate_workflows(tmp_path)
 
 
 def test_workflow_passes_exact_synchronize_push_bounds_and_shard_identity() -> None:

@@ -72,33 +72,56 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_SHA: ${{ inputs.commit_sha || github.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || inputs.commit_sha || '' }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
         run: |
           set -euo pipefail
           tested_commit_sha="$(git rev-parse HEAD)"
           test "$tested_commit_sha" = "$EVENT_SHA"
           tested_tree_sha="$(git rev-parse 'HEAD^{tree}')"
-          source_sha="${PR_HEAD_SHA:-$EVENT_SHA}"
-          base_sha="${PR_BASE_SHA:-}"
+          source_sha="$EVENT_SHA"
+          base_sha=""
+          source_tree_sha="$tested_tree_sha"
+          base_tree_sha=""
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             tested_merge_sha="$EVENT_SHA"
+            test -n "$PR_NUMBER"
+            mapfile -t merge_parents < <(
+              git cat-file -p "$tested_merge_sha" | sed -n 's/^parent //p'
+            )
+            test "${#merge_parents[@]}" -eq 2
+            base_sha="${merge_parents[0]}"
+            source_sha="${merge_parents[1]}"
+            test "$source_sha" = "$PR_HEAD_SHA"
+            git fetch --no-tags --depth=1 origin "$base_sha"
+            git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/head"
+            fetched_source_sha="$(git rev-parse FETCH_HEAD)"
+            test "$fetched_source_sha" = "$source_sha"
+            source_tree_sha="$(git rev-parse "${source_sha}^{tree}")"
+            base_tree_sha="$(git rev-parse "${base_sha}^{tree}")"
+            tested_merge_tree_sha="$tested_tree_sha"
           else
             tested_merge_sha=""
+            tested_merge_tree_sha=""
           fi
           mkdir -p artifacts
-          python - "$EVENT_NAME" "$source_sha" "$base_sha" "$tested_merge_sha" "$tested_commit_sha" "$tested_tree_sha" <<'PY'
+          python - "$EVENT_NAME" "$source_sha" "$source_tree_sha" "$base_sha" "$base_tree_sha" "$tested_merge_sha" "$tested_commit_sha" "$tested_tree_sha" "$tested_merge_tree_sha" <<'PY'
           import json
           import sys
           from pathlib import Path
 
-          event, source_sha, base_sha, tested_merge_sha, tested_commit_sha, tested_tree_sha = sys.argv[1:]
+          (event, source_sha, source_tree_sha, base_sha, base_tree_sha,
+           tested_merge_sha, tested_commit_sha, tested_tree_sha,
+           tested_merge_tree_sha) = sys.argv[1:]
           record = {
               "event": event,
               "source_commit_sha": source_sha,
+              "source_tree_sha": source_tree_sha,
               "base_commit_sha": base_sha or None,
+              "base_tree_sha": base_tree_sha or None,
               "tested_merge_commit_sha": tested_merge_sha or None,
               "tested_commit_sha": tested_commit_sha,
               "tested_tree_sha": tested_tree_sha,
+              "tested_merge_tree_sha": tested_merge_tree_sha or None,
           }
           Path("artifacts/source-context.json").write_text(
               json.dumps(record, indent=2) + "\n", encoding="utf-8"
@@ -110,10 +133,13 @@ jobs:
             echo "### Source under test"
             echo "- Event: \`$EVENT_NAME\`"
             echo "- Source commit SHA: \`$source_sha\`"
+            echo "- Source tree SHA: \`$source_tree_sha\`"
             echo "- Base commit SHA: \`${base_sha:-not-applicable}\`"
+            echo "- Base tree SHA: \`${base_tree_sha:-not-applicable}\`"
             echo "- Tested merge commit SHA: \`${tested_merge_sha:-not-applicable}\`"
             echo "- Tested commit SHA: \`$tested_commit_sha\`"
             echo "- Tested tree SHA: \`$tested_tree_sha\`"
+            echo "- Tested merge tree SHA: \`${tested_merge_tree_sha:-not-applicable}\`"
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -561,7 +587,9 @@ jobs:
     timeout-minutes: 60
     outputs:
       tested_tree_sha: ${{ steps.image-source.outputs.tested_tree_sha }}
+      source_commit_sha: ${{ steps.image-source.outputs.source_commit_sha }}
       source_tree_sha: ${{ steps.image-source.outputs.source_tree_sha }}
+      base_commit_sha: ${{ steps.image-source.outputs.base_commit_sha }}
       base_tree_sha: ${{ steps.image-source.outputs.base_tree_sha }}
       archive_artifact_id: ${{ steps.transport.outputs.artifact-id }}
     steps:
@@ -586,7 +614,6 @@ jobs:
         shell: bash
         env:
           SOURCE_COMMIT_SHA: ${{ github.event.pull_request.head.sha || inputs.commit_sha || github.sha }}
-          BASE_COMMIT_SHA: ${{ github.event.pull_request.base.sha || '' }}
           PR_NUMBER: ${{ github.event.pull_request.number || '' }}
         run: |
           set -euo pipefail
@@ -594,19 +621,30 @@ jobs:
           tested_tree_sha="$(git rev-parse 'HEAD^{tree}')"
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
             test -n "$PR_NUMBER"
+            mapfile -t merge_parents < <(
+              git cat-file -p "$TESTED_COMMIT_SHA" | sed -n 's/^parent //p'
+            )
+            test "${#merge_parents[@]}" -eq 2
+            base_commit_sha="${merge_parents[0]}"
+            source_commit_sha="${merge_parents[1]}"
+            test "$source_commit_sha" = "$SOURCE_COMMIT_SHA"
+            git fetch --no-tags --depth=1 origin "$base_commit_sha"
             git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/head"
             fetched_source_sha="$(git rev-parse FETCH_HEAD)"
-            test "$fetched_source_sha" = "$SOURCE_COMMIT_SHA"
-            git fetch --no-tags --depth=1 origin "$BASE_COMMIT_SHA"
-            source_tree_sha="$(git rev-parse "$SOURCE_COMMIT_SHA^{tree}")"
-            base_tree_sha="$(git rev-parse "$BASE_COMMIT_SHA^{tree}")"
+            test "$fetched_source_sha" = "$source_commit_sha"
+            source_tree_sha="$(git rev-parse "$source_commit_sha^{tree}")"
+            base_tree_sha="$(git rev-parse "$base_commit_sha^{tree}")"
           else
+            source_commit_sha="$SOURCE_COMMIT_SHA"
+            base_commit_sha=""
             source_tree_sha="$tested_tree_sha"
             base_tree_sha=""
           fi
           {
             printf 'tested_tree_sha=%s\n' "$tested_tree_sha"
+            printf 'source_commit_sha=%s\n' "$source_commit_sha"
             printf 'source_tree_sha=%s\n' "$source_tree_sha"
+            printf 'base_commit_sha=%s\n' "$base_commit_sha"
             printf 'base_tree_sha=%s\n' "$base_tree_sha"
           } >> "$GITHUB_OUTPUT"
           repository="${GITHUB_REPOSITORY,,}"
@@ -665,8 +703,8 @@ jobs:
       - name: Archive the exact images exercised by Compose
         shell: bash
         env:
-          SOURCE_COMMIT_SHA: ${{ github.event.pull_request.head.sha || inputs.commit_sha || github.sha }}
-          BASE_COMMIT_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          SOURCE_COMMIT_SHA: ${{ steps.image-source.outputs.source_commit_sha }}
+          BASE_COMMIT_SHA: ${{ steps.image-source.outputs.base_commit_sha }}
           REQUESTED_COMMIT_SHA: ${{ inputs.commit_sha || '' }}
         run: |
           set -euo pipefail
@@ -810,8 +848,8 @@ jobs:
       - name: Verify archive transfer, provenance, and restored image identity
         shell: bash
         env:
-          SOURCE_COMMIT_SHA: ${{ github.event.pull_request.head.sha || inputs.commit_sha || github.sha }}
-          BASE_COMMIT_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          SOURCE_COMMIT_SHA: ${{ needs.compose-integration.outputs.source_commit_sha }}
+          BASE_COMMIT_SHA: ${{ needs.compose-integration.outputs.base_commit_sha }}
           EVENT_NAME: ${{ github.event_name }}
           TESTED_COMMIT_SHA: ${{ inputs.commit_sha || github.sha }}
           IMAGE_NAMESPACE: ghcr.io/${{ github.repository }}
