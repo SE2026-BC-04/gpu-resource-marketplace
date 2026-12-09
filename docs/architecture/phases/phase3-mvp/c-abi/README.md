@@ -23,7 +23,7 @@ Where a document here adds something the reference does not contain, it says so.
 | [UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md) | Base unit, money types, amount constraints, quote fields, amount vectors | PROPOSED, written |
 | [CONTRACTS.md](CONTRACTS.md) | Types, functions, events, errors, enums, invariants | PROPOSED, written |
 | [SIGNING.md](SIGNING.md) | EIP-712 Quote, SIWE wallet proof, result commitment | PROPOSED, written |
-| `ROLES_DEPLOYMENT.md` | Threats, roles, pause and drain, deployment manifest | not written |
+| [ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) | Roles, misuse limits, pause and drain, deployment order, runbook | PROPOSED, written |
 | `manifest.schema.json` | Deployment manifest schema | not written |
 | `vectors/` | Quote, SIWE and anchor vectors | not written |
 

@@ -183,7 +183,7 @@ The contract cannot read the database and cannot tell whether a settlement decis
 storage, so it cannot send funds to a third party or change an amount, and it cannot touch an escrow that is
 `FUNDED` or terminal. There is no dispute or appeal window on chain: a wrong decision is final once it is finalized.
 Pausing does not stop it. The response is to revoke the role, quarantine unclear actions and reconcile (section 7 and
-`ROLES_DEPLOYMENT.md`). The assumption is explicit: the backend settlement authority is trusted, and nothing here
+[ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md)). The assumption is explicit: the backend settlement authority is trusted, and nothing here
 claims a trustless result. [ref]
 
 ## 6. ResultAnchor
