@@ -74,9 +74,21 @@ def rendered_fence_bodies() -> dict[str, str]:
     return bodies
 
 
-def test_the_probe_expects_the_single_head_of_the_repository_graph() -> None:
+def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant() -> None:
+    script = repository_script()
     assert PHASE2_ROLLOUT_REVISION == "0015_job_purge"
-    assert repository_script().get_heads() == [PHASE2_ROLLOUT_REVISION]
+    assert readiness.APPROVED_DESCENDANT_REVISIONS == ("0016_dispute_schema",)
+    assert script.get_heads() == ["0016_dispute_schema"]
+    graph = readiness.load_rollout_graph(script)
+    assert graph is not None
+    assert graph.descendants == {"0016_dispute_schema": script.get_revision("0016_dispute_schema").module.RUNTIME_GRANTS}
+    assert script.get_revision("0016_dispute_schema").down_revision == PHASE2_ROLLOUT_REVISION
+
+
+def test_a_head_that_is_not_approved_by_name_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(readiness, "APPROVED_DESCENDANT_REVISIONS", ())
+
+    assert readiness.load_rollout_graph(repository_script()) is None
 
 
 def test_the_privilege_delta_is_read_from_the_last_revision_that_names_runtime_grants() -> None:

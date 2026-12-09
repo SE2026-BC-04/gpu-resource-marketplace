@@ -24,8 +24,8 @@ pinned functions of 0014 (targeted, not a schema audit). It does not replace
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, fields
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, fields
 from enum import StrEnum
 from types import ModuleType
 
@@ -39,6 +39,10 @@ from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 
 # The pins change only through review, together with the migration that moves the head or the runtime grants.
 PHASE2_ROLLOUT_REVISION = "0015_job_purge"
+# Approved descendants of the Phase 2 pin. The pin and the Phase 2 matrix stay as they are: a descendant is accepted
+# only by its exact id, directly after the pin, and then adds the ``RUNTIME_GRANTS`` its own revision names (TV2 owner
+# decision for B-DIS-SCHEMA, 2026-12-09). Nothing here lets a later revision in without review.
+APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema",)
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
 HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
@@ -208,6 +212,8 @@ class RolloutGraph:
     recovery: ModuleType
     purge: ModuleType
     script: ScriptDirectory
+    # revision id -> the runtime grants the revision adds to the Phase 2 matrix
+    descendants: Mapping[str, tuple] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -264,8 +270,15 @@ def probe_phase2_rollout(engine: Engine, script: ScriptDirectory, budgets: Probe
 def load_rollout_graph(script: ScriptDirectory) -> RolloutGraph | None:
     """``None`` unless ``script`` has exactly the expected head and the checks it needs."""
     try:
-        if script.get_heads() != [PHASE2_ROLLOUT_REVISION]:
-            return None
+        heads = script.get_heads()
+        descendants: dict[str, tuple] = {}
+        if heads != [PHASE2_ROLLOUT_REVISION]:
+            if len(heads) != 1 or heads[0] not in APPROVED_DESCENDANT_REVISIONS:
+                return None
+            descendant = script.get_revision(heads[0])
+            if descendant.down_revision != PHASE2_ROLLOUT_REVISION:
+                return None
+            descendants[heads[0]] = tuple(descendant.module.RUNTIME_GRANTS)
         matrix = script.get_revision(MATRIX_REVISION).module
         delta = script.get_revision(GRANT_DELTA_REVISION).module.METADATA_GRANTS
         widened = script.get_revision(WIDENED_CHECK_REVISION).module.table_level_problems
@@ -274,7 +287,7 @@ def load_rollout_graph(script: ScriptDirectory) -> RolloutGraph | None:
         grants = provisioning.PROVISION_GRANTS + hold.PROVISION_GRANTS
         recovery = script.get_revision(RECOVERY_REVISION).module
         purge = script.get_revision(PURGE_REVISION).module
-        return RolloutGraph(matrix, delta, widened, provisioning, grants, recovery, purge, script)
+        return RolloutGraph(matrix, delta, widened, provisioning, grants, recovery, purge, script, descendants)
     except Exception:
         return None
 
@@ -327,8 +340,10 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
         {"statement": f"{budgets.statement_timeout_ms}ms", "lock": f"{budgets.lock_timeout_ms}ms"},
     )
     _session_checks(connection, found)
-    _revision_checks(connection, found)
-    _matrix_checks(connection, graph.matrix, graph.delta, graph.widened, found)
+    deployed = _revision_checks(connection, graph, found)
+    # Only the deployed revision's own additions count: the descendant's grants on a Phase 2 database are drift.
+    added = graph.descendants.get(deployed, ()) if deployed is not None else ()
+    _matrix_checks(connection, graph.matrix, graph.delta + added, graph.widened, found)
     _guard_checks(connection, found)
     _unique_key_checks(connection, found)
     _hold_checks(connection, found)
@@ -352,21 +367,24 @@ def _session_checks(connection: Connection, found: list[Problem]) -> None:
         found.append(Problem(ProblemCode.SESSION_REPLICATION_ROLE))
 
 
-def _revision_checks(connection: Connection, found: list[Problem]) -> None:
+def _revision_checks(connection: Connection, graph: RolloutGraph, found: list[Problem]) -> str | None:
+    """The deployed revision when it is the pin or an approved descendant; otherwise a problem and ``None``."""
     exists = connection.execute(text("SELECT pg_catalog.to_regclass('public.alembic_version') IS NOT NULL")).scalar_one()
     if not exists:
         found.append(Problem(ProblemCode.REVISION_TABLE_MISSING))
-        return
+        return None
     # The Manager holds a column privilege only, which a table privilege check does not see.
     readable = connection.execute(
         text("SELECT pg_catalog.has_column_privilege('public.alembic_version', 'version_num', 'SELECT')")
     ).scalar_one()
     if not readable:
         found.append(Problem(ProblemCode.REVISION_UNREADABLE))
-        return
+        return None
     versions = list(connection.execute(text("SELECT version_num FROM public.alembic_version")).scalars())
-    if versions != [PHASE2_ROLLOUT_REVISION]:
-        found.append(Problem(ProblemCode.REVISION_MISMATCH))
+    if versions == [PHASE2_ROLLOUT_REVISION] or (len(versions) == 1 and versions[0] in graph.descendants):
+        return versions[0]
+    found.append(Problem(ProblemCode.REVISION_MISMATCH))
+    return None
 
 
 def _matrix_checks(
