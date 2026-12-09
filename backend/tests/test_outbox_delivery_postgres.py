@@ -133,10 +133,14 @@ def _delivery(
     owner: str = "manager-a",
     scan_limit: int = 1,
     lock_timeout_ms: int = 5_000,
+    statement_timeout_ms: int = 10_000,
     identity: RuntimeIdentity = MANAGER_IDENTITY,
 ) -> OutboxDelivery:
     unit = PostgresUnitOfWork(
-        sessions, identity=identity, lock_timeout_ms=lock_timeout_ms, statement_timeout_ms=10_000
+        sessions,
+        identity=identity,
+        lock_timeout_ms=lock_timeout_ms,
+        statement_timeout_ms=statement_timeout_ms,
     )
     options: dict[str, Any] = {} if at is None else {"test_clock": FixedTestClock(at)}
     return OutboxDelivery(unit, owner=owner, lease=LEASE, scan_limit=scan_limit, **options)

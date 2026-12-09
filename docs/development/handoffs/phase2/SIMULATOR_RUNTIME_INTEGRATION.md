@@ -137,11 +137,28 @@ fail-closed shutdown.
 smoke on the tested Linux PR merge tree. The harness creates a unique Compose project and fresh
 PostgreSQL volume, runs role bootstrap and Alembic migrations, registers a real disposable Ed25519
 key through the least-privilege `gpm_provision_app` login, and drives public Worker Listing and
-Client Job APIs. It then requires Job `COMPLETED`, settlement `CLOSED/COMMITTED`, Outbox `ACKED`,
+Client Job APIs. It then requires the canonical terminal Job status mapped from the committed signed
+outcome and protected simulation reference, settlement `CLOSED/COMMITTED`, Outbox `ACKED`,
 Inbox `ACCEPTED`, a persisted Signed Result, and Allocation `RELEASED`. It also checks safe
 operation-bound cleanup evidence and that Simulator cannot reach PostgreSQL. It uses the real API,
 Manager, Simulator, shared PostgreSQL providers, and production-route behavior under disposable
 configuration; no fake production signer or callback shortcut is used.
+
+**T16 terminal oracle correction:** the browser journey requires the persisted signed outcome to
+match the protected simulation reference and the canonical finalization mapping. `SUCCESS` maps to
+Job `COMPLETED` with no failure reason; `WORKER_FAULT` and `JOB_FAULT` map to Job `FAILED` with the
+matching reason. The browser must read that same authoritative terminal status. A `FAILED` Job is
+not accepted unless its signed result, protected reference, canonical mapping, settlement, and
+other exactly-once invariants all agree; arbitrary or mismapped failures remain rejected.
+
+This reference-mapped T16 oracle does not remove P2A-ACC-07's deterministic happy-path requirement.
+The approved deterministic `SUCCESS` vector is retained in
+`backend/tests/test_jobs_reference.py::test_reference_matches_approved_fixed_vectors`, and the
+production-runtime result-to-terminal mapping is covered in
+`backend/tests/test_simulator_runtime_smoke.py::test_business_state_accepts_only_canonical_reference_finalization_mapping`
+and `test_browser_terminal_status_is_bound_to_signed_and_protected_reference`. Full Phase 2
+acceptance still records the explicit deterministic Signed `SUCCESS` integration evidence
+separately; a reference-mapped fault outcome in one T16 run is not counted as that evidence.
 
 The native owner connection is read-only with respect to business progress: it seeds isolated
 identity fixtures, performs approved test database setup, and observes final rows. Discovery and
