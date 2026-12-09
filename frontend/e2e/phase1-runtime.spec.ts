@@ -86,7 +86,10 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   await page.getByRole("button", { name: "Đăng nhập" }).click();
   await expect(page.getByRole("heading", { name: "Client Dashboard" })).toBeVisible();
   await expect(page.getByRole("navigation", { name: "Main navigation" })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Workspace" })).toHaveAttribute("aria-current", "page");
+  await expect(page.getByRole("link", { name: "Workspace", exact: true })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
   await page.keyboard.press("Tab");
   await expect(page.getByRole("link", { name: "Skip to content" })).toBeFocused();
   await page.keyboard.press("Enter");
