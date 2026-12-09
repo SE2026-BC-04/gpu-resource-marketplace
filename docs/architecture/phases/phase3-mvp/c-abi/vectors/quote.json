@@ -1,0 +1,886 @@
+{
+  "meta": {
+    "status": "PROPOSED, not frozen",
+    "source": "SIGNING.md section 1 (EIP-712 Quote), section 1.2 (signature rules), section 5 (clocks); CONTRACTS.md section 5 (fund, bind, reclaimExpired), INV-13",
+    "boundTo": "The Quote type hash below, which covers exactly the 8 fields now in SIGNING.md section 1.1. If TV1 changes the Quote (for example adds an intentId), regenerate this file.",
+    "domainTypeHash": "0x8b73c3c69bb8fe3d512ecc4cf759cc79239f7b179b0ffacaa9a75d522b39400f",
+    "quoteTypeHash": "0x241b0d7102c2c91a1a4371d419320863f254fe4a3ad9745598bf98c0be7a52c8",
+    "generatedWith": {
+      "python": "3.13.17",
+      "pycryptodome": "4.7.0",
+      "eth-keys": "0.8.0",
+      "eth-account": "0.14.0",
+      "eth-utils": "6.0.0",
+      "rfc8785": "0.1.4"
+    },
+    "digestAlsoChecked": "eth-account encode_typed_data (same digest for every case)",
+    "checkedWith": {
+      "node": "v24.21.0",
+      "ethers": "6.17.0",
+      "@noble/hashes": "2.5.0",
+      "@noble/curves": "1.2.0"
+    },
+    "testKeys": {
+      "note": "PUBLIC well-known Anvil/Hardhat test keys #0, #1, #2. Test only. Never use them anywhere else.",
+      "quoteSigner": {
+        "privateKey": "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+      },
+      "wallet": {
+        "privateKey": "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+        "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+      },
+      "other": {
+        "privateKey": "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",
+        "address": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+      }
+    },
+    "placeholders": {
+      "chainId": 999999999,
+      "verifyingContract": "0x3333...3333 (the JobEscrow placeholder of ROLES_DEPLOYMENT.md section 8)",
+      "deploymentId": "0xdddd...dddd",
+      "maxQuoteTtlSeconds": "3600, a placeholder; the real value is PENDING_PARAMS"
+    },
+    "signatureLayerMeaning": "accept = canonical 65-byte signature, v 27 or 28, low s, and the recovered address is the quote signer test key. The on-chain role check is stateful and not shown by a vector.",
+    "statefulNote": "Entries under `stateful` are pure arithmetic on block.timestamp, expiresAt and MAX_QUOTE_TTL. They do not prove the contract state, the registry check, pause, the one-time escrowId or finality; those need stateful tests.",
+    "caseCount": {
+      "signature": 22,
+      "stateful": 5
+    }
+  },
+  "types": {
+    "EIP712Domain": [
+      {
+        "name": "name",
+        "type": "string"
+      },
+      {
+        "name": "version",
+        "type": "string"
+      },
+      {
+        "name": "chainId",
+        "type": "uint256"
+      },
+      {
+        "name": "verifyingContract",
+        "type": "address"
+      }
+    ],
+    "Quote": [
+      {
+        "name": "escrowId",
+        "type": "bytes32"
+      },
+      {
+        "name": "payer",
+        "type": "address"
+      },
+      {
+        "name": "payee",
+        "type": "address"
+      },
+      {
+        "name": "amount",
+        "type": "uint256"
+      },
+      {
+        "name": "expiresAt",
+        "type": "uint64"
+      },
+      {
+        "name": "providerRef",
+        "type": "bytes32"
+      },
+      {
+        "name": "providerVersion",
+        "type": "uint64"
+      },
+      {
+        "name": "deploymentId",
+        "type": "bytes32"
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "Q-001",
+      "description": "valid quote, signed by the quote signer test key",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0x72171548be6bdc2efa8344eb201ae962a0ac251ef8b0dd9bae461627075152cb",
+      "digest": "0xe7aca85e90b63034a5d02676936cc982fb434ae84fffbe503185b20a696af85e",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c31b",
+      "signatureDerivation": "sign(digest, quoteSigner)",
+      "recoveredAddress": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+      "expect": {
+        "signatureLayer": "accept",
+        "reason": null,
+        "proposedError": null
+      }
+    },
+    {
+      "id": "Q-002",
+      "description": "field `escrowId` altered after signing",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1212121212121212121212121212121212121212121212121212121212121212",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0xf5b8fdd1d1dfba2213c10f9267a0e07b3d468f74aded7f5406ac08c56ce97399",
+      "digest": "0xbc4d8bd86b74a682de5866877fcc7b06d941db7f1f120e95240098d6c6bc49f9",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c31b",
+      "signatureDerivation": "same as Q-001",
+      "recoveredAddress": "0xEBa38933833ea34f6Cbd23c543977785098dA7CF",
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "RECOVERED_NOT_QUOTE_SIGNER",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-003",
+      "description": "field `payer` altered after signing",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0xb2d3d2db4e9d55ce200995a896fcc7e8dba65f44c126128216eb2e56d01797ee",
+      "digest": "0x7f4eb0e8156b7b0d9c05876ab3955ae136dcd4e4e77cf2193317ac4a664ceff7",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c31b",
+      "signatureDerivation": "same as Q-001",
+      "recoveredAddress": "0xa9EDd069d146569b7C938cAE61801AE1402704AC",
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "RECOVERED_NOT_QUOTE_SIGNER",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-004",
+      "description": "field `payee` altered after signing",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0x101cf90c63b15ea0fbb6965106978b4a1ae7261dd9dcf40d005b493611b65639",
+      "digest": "0x26d29856cebdb11d09e7a8381aad2f078ba8aadc407dcfbce55dcb2e38b49117",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c31b",
+      "signatureDerivation": "same as Q-001",
+      "recoveredAddress": "0xB6981Cba1b3d75051A2e614BD5Db044168d33905",
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "RECOVERED_NOT_QUOTE_SIGNER",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-005",
+      "description": "field `amount` altered after signing",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000001",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0x82485afbddffdb7d6520f553e4e42b8a987c6b66fa00d21df22dda0c3a46c492",
+      "digest": "0x40b7475f5d6dcfe76ca20bfa3c89e015d9465698989de09964458b4262910bc7",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c31b",
+      "signatureDerivation": "same as Q-001",
+      "recoveredAddress": "0x6257be5f1a85E9Cb5183483F21ed68615E9F12Fd",
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "RECOVERED_NOT_QUOTE_SIGNER",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-006",
+      "description": "field `expiresAt` altered after signing",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456001,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0x91444d57029c2c4b5ce6a88627e49a4823edfa937389b6e5827ef79ebe87eec0",
+      "digest": "0x9046bffdb8b2d1fa9b6caec76c713d7f0eb5ebb0349beb98efa09fdb2a58ca14",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c31b",
+      "signatureDerivation": "same as Q-001",
+      "recoveredAddress": "0xf798b929b744FA78aef59632265080CA03A82785",
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "RECOVERED_NOT_QUOTE_SIGNER",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-007",
+      "description": "field `providerRef` altered after signing",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2323232323232323232323232323232323232323232323232323232323232323",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0xe2b3f701ccd87c876033bebda912dbd26a5b232addd9cbefac7a4512605ac154",
+      "digest": "0xf6996d063a26048b34757a514ed646ca3cf20fc2f2649b40839c5edfff621437",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c31b",
+      "signatureDerivation": "same as Q-001",
+      "recoveredAddress": "0xBEd5Cc8bC043a32E80DA7d1750B516154Af291CB",
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "RECOVERED_NOT_QUOTE_SIGNER",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-008",
+      "description": "field `providerVersion` altered after signing",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 4,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0x9b91b18fa159f50728bf1709900c0e275e39d66faafb5dd9874c35ba79a3e51d",
+      "digest": "0xc8a8bbc4a664252752b92f3657881002bd1f6bdc6730f6cfbfe28270671be8b8",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c31b",
+      "signatureDerivation": "same as Q-001",
+      "recoveredAddress": "0xa5c0938ed0596b65b82Ae3A469d4256019b45055",
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "RECOVERED_NOT_QUOTE_SIGNER",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-009",
+      "description": "field `deploymentId` altered after signing",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdededededededededededededededededededededededededededededededede"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0x2a0065cfb6f83dfcafec7e0a1bcd7122ff249be29b30ee4b4d4472fc466a033a",
+      "digest": "0xebe950578b79f19a7d6718f9853460318d6aa7170f7a12926a69ed0b684e8d72",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c31b",
+      "signatureDerivation": "same as Q-001",
+      "recoveredAddress": "0x253e78741b08a03971ae88DCC632D5628cE4A4e3",
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "RECOVERED_NOT_QUOTE_SIGNER",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-010",
+      "description": "domain name changed (case)",
+      "domain": {
+        "name": "foxism job escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0x6e8536f5ba75358fca6a9be9f28aafacda02ccaeb3a7190d162bb3ea21dd62f4",
+      "structHash": "0x72171548be6bdc2efa8344eb201ae962a0ac251ef8b0dd9bae461627075152cb",
+      "digest": "0xaeb68b3ec93fa71d814271dd02eec2fca05babf36809c685cef7d647adfc902a",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c31b",
+      "signatureDerivation": "same as Q-001",
+      "recoveredAddress": "0x6DCdeCe6D350F6A7D8841210940cC86014e887Ab",
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "RECOVERED_NOT_QUOTE_SIGNER",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-011",
+      "description": "domain version changed",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "2",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0x31daabb02b41dbfc196cfc13e1426473683419347908caaef967f92c8ed128d2",
+      "structHash": "0x72171548be6bdc2efa8344eb201ae962a0ac251ef8b0dd9bae461627075152cb",
+      "digest": "0x74a7482e551c9a42ce908924a94411ce89117c62fdce3989a8bc908d6e61eb51",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c31b",
+      "signatureDerivation": "same as Q-001",
+      "recoveredAddress": "0x7C549EC8Dcb551071417A4480CE3f74572142B29",
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "RECOVERED_NOT_QUOTE_SIGNER",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-012",
+      "description": "chain ID changed",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999998,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0x45eec961e9fd95b06a31f283f4b94309c8ae3d2eb495c41d0c57e2c15ddeb167",
+      "structHash": "0x72171548be6bdc2efa8344eb201ae962a0ac251ef8b0dd9bae461627075152cb",
+      "digest": "0x11176c35b13084a51854523b015fc35cc5e4b4b6048899fc65f4126ffc4ba943",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c31b",
+      "signatureDerivation": "same as Q-001",
+      "recoveredAddress": "0x59073A9763f6FAFD176cCA093634c8f55Fd6b636",
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "RECOVERED_NOT_QUOTE_SIGNER",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-013",
+      "description": "verifying contract changed",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x9999999999999999999999999999999999999999"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0x4ae8eb87f5110766fbe8d8f7031363b64ececb3d42f32191d319c24c2be8b5e8",
+      "structHash": "0x72171548be6bdc2efa8344eb201ae962a0ac251ef8b0dd9bae461627075152cb",
+      "digest": "0x2142c1575044c725a66dcf051925cab2b39e5b19e26ce8b8acef9eeaf2f2e88c",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c31b",
+      "signatureDerivation": "same as Q-001",
+      "recoveredAddress": "0x65e369cA76264D9351173fE75D7B2B1303E8B2b3",
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "RECOVERED_NOT_QUOTE_SIGNER",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-014",
+      "description": "signed by another key (not the quote signer)",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0x72171548be6bdc2efa8344eb201ae962a0ac251ef8b0dd9bae461627075152cb",
+      "digest": "0xe7aca85e90b63034a5d02676936cc982fb434ae84fffbe503185b20a696af85e",
+      "signature": "0x359ff3838b20b5b2c2d4cb32fc9b0e4d0fd416e13d84396287f785b38273778b0ec419ec56c5bcf8f37b211ecbdcb87be011733dcdc111e2cd7de0838c7ab3e71c",
+      "signatureDerivation": "sign(digest, other)",
+      "recoveredAddress": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "RECOVERED_NOT_QUOTE_SIGNER",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-015",
+      "description": "high s (s' = n - s, v flipped): recovers the same signer but is not canonical",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0x72171548be6bdc2efa8344eb201ae962a0ac251ef8b0dd9bae461627075152cb",
+      "digest": "0xe7aca85e90b63034a5d02676936cc982fb434ae84fffbe503185b20a696af85e",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751fddad6e7f06a8a492cd15c012d7fa84573aebbffdfdb6a4f99f9c57ff6b7ee7e1c",
+      "signatureDerivation": "high-s form of Q-001",
+      "recoveredAddress": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "SIGNATURE_HIGH_S",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-016",
+      "description": "v = 0 instead of 27 or 28",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0x72171548be6bdc2efa8344eb201ae962a0ac251ef8b0dd9bae461627075152cb",
+      "digest": "0xe7aca85e90b63034a5d02676936cc982fb434ae84fffbe503185b20a696af85e",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c300",
+      "signatureDerivation": "Q-001 with v set to 0",
+      "recoveredAddress": null,
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "SIGNATURE_V",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-017",
+      "description": "v = 1 instead of 27 or 28",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0x72171548be6bdc2efa8344eb201ae962a0ac251ef8b0dd9bae461627075152cb",
+      "digest": "0xe7aca85e90b63034a5d02676936cc982fb434ae84fffbe503185b20a696af85e",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c301",
+      "signatureDerivation": "Q-001 with v set to 1",
+      "recoveredAddress": null,
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "SIGNATURE_V",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-018",
+      "description": "v = 26 instead of 27 or 28",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0x72171548be6bdc2efa8344eb201ae962a0ac251ef8b0dd9bae461627075152cb",
+      "digest": "0xe7aca85e90b63034a5d02676936cc982fb434ae84fffbe503185b20a696af85e",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c31a",
+      "signatureDerivation": "Q-001 with v set to 26",
+      "recoveredAddress": null,
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "SIGNATURE_V",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-019",
+      "description": "v = 29 instead of 27 or 28",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0x72171548be6bdc2efa8344eb201ae962a0ac251ef8b0dd9bae461627075152cb",
+      "digest": "0xe7aca85e90b63034a5d02676936cc982fb434ae84fffbe503185b20a696af85e",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c31d",
+      "signatureDerivation": "Q-001 with v set to 29",
+      "recoveredAddress": null,
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "SIGNATURE_V",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-020",
+      "description": "64-byte EIP-2098 compact signature (r || yParityAndS)",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0x72171548be6bdc2efa8344eb201ae962a0ac251ef8b0dd9bae461627075152cb",
+      "digest": "0xe7aca85e90b63034a5d02676936cc982fb434ae84fffbe503185b20a696af85e",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c3",
+      "signatureDerivation": "EIP-2098 compact form of Q-001",
+      "recoveredAddress": null,
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "SIGNATURE_LENGTH",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-021",
+      "description": "signature truncated to 64 raw bytes (r || s)",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0x72171548be6bdc2efa8344eb201ae962a0ac251ef8b0dd9bae461627075152cb",
+      "digest": "0xe7aca85e90b63034a5d02676936cc982fb434ae84fffbe503185b20a696af85e",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c3",
+      "signatureDerivation": "Q-001 without v",
+      "recoveredAddress": null,
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "SIGNATURE_LENGTH",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    },
+    {
+      "id": "Q-022",
+      "description": "signature with one extra byte (66 bytes)",
+      "domain": {
+        "name": "Foxism Job Escrow",
+        "version": "1",
+        "chainId": 999999999,
+        "verifyingContract": "0x3333333333333333333333333333333333333333"
+      },
+      "quote": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "payer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "payee": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "amount": "1500000000000000000",
+        "expiresAt": 1893456000,
+        "providerRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "providerVersion": 3,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "domainSeparator": "0xa212b6424aeab14c76bfa103754ac71bf2e554ce0d237929065a51ae20e39884",
+      "structHash": "0x72171548be6bdc2efa8344eb201ae962a0ac251ef8b0dd9bae461627075152cb",
+      "digest": "0xe7aca85e90b63034a5d02676936cc982fb434ae84fffbe503185b20a696af85e",
+      "signature": "0xd8fe4aefac335946879a025740a85e677cf5261ca2f9c51abda4998928328751022529180f9575b6d32ea3fed28057b9470020e6cf6d35ec25d8990cd97e52c31b00",
+      "signatureDerivation": "Q-001 plus a zero byte",
+      "recoveredAddress": null,
+      "expect": {
+        "signatureLayer": "reject",
+        "reason": "SIGNATURE_LENGTH",
+        "proposedError": "InvalidQuoteSignature"
+      }
+    }
+  ],
+  "stateful": [
+    {
+      "id": "T-001",
+      "description": "block.timestamp = expiresAt - 1",
+      "blockTimestamp": 1893455999,
+      "expiresAt": 1893456000,
+      "maxQuoteTtl": 3600,
+      "fund": {
+        "result": "accept",
+        "proposedError": null
+      },
+      "bind": {
+        "result": "accept",
+        "proposedError": null
+      },
+      "reclaimExpired": {
+        "result": "reject",
+        "proposedError": "NotYetExpired"
+      }
+    },
+    {
+      "id": "T-002",
+      "description": "block.timestamp = expiresAt",
+      "blockTimestamp": 1893456000,
+      "expiresAt": 1893456000,
+      "maxQuoteTtl": 3600,
+      "fund": {
+        "result": "reject",
+        "proposedError": "QuoteExpired"
+      },
+      "bind": {
+        "result": "reject",
+        "proposedError": "QuoteExpired"
+      },
+      "reclaimExpired": {
+        "result": "accept",
+        "proposedError": null
+      }
+    },
+    {
+      "id": "T-003",
+      "description": "block.timestamp = expiresAt + 1",
+      "blockTimestamp": 1893456001,
+      "expiresAt": 1893456000,
+      "maxQuoteTtl": 3600,
+      "fund": {
+        "result": "reject",
+        "proposedError": "QuoteExpired"
+      },
+      "bind": {
+        "result": "reject",
+        "proposedError": "QuoteExpired"
+      },
+      "reclaimExpired": {
+        "result": "accept",
+        "proposedError": null
+      }
+    },
+    {
+      "id": "T-004",
+      "description": "expiresAt = block.timestamp + MAX_QUOTE_TTL (at the limit)",
+      "blockTimestamp": 1893452400,
+      "expiresAt": 1893456000,
+      "maxQuoteTtl": 3600,
+      "fund": {
+        "result": "accept",
+        "proposedError": null
+      },
+      "bind": {
+        "result": "accept",
+        "proposedError": null
+      },
+      "reclaimExpired": {
+        "result": "reject",
+        "proposedError": "NotYetExpired"
+      }
+    },
+    {
+      "id": "T-005",
+      "description": "expiresAt = block.timestamp + MAX_QUOTE_TTL + 1 (one second beyond)",
+      "blockTimestamp": 1893452399,
+      "expiresAt": 1893456000,
+      "maxQuoteTtl": 3600,
+      "fund": {
+        "result": "reject",
+        "proposedError": "QuoteTtlTooLong"
+      },
+      "bind": {
+        "result": "accept",
+        "proposedError": null
+      },
+      "reclaimExpired": {
+        "result": "reject",
+        "proposedError": "NotYetExpired"
+      }
+    }
+  ]
+}

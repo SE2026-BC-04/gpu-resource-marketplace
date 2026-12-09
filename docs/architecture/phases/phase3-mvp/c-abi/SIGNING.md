@@ -1,7 +1,7 @@
 # Signing and commitments
 
 Status: **PROPOSED. Not frozen.** Owner: TV3 (P3C-01A). Source tags as in [CONTRACTS.md](CONTRACTS.md):
-**[plan]**, **[ref]**, **[new]**. Vectors: `anchor.json` and `siwe.json` are written (section 6); `quote.json` comes next.
+**[plan]**, **[ref]**, **[new]**. Vectors: `quote.json`, `siwe.json` and `anchor.json` are written (section 6).
 
 | Message | Signer | Scheme | Verified by |
 |---|---|---|---|
@@ -186,11 +186,9 @@ reconciled before any transfer. The `escrowId` is consumed in every case.
 
 ## 6. Vectors in `vectors/`
 
-`anchor.json` and `siwe.json` are written. `quote.json` is not written yet; its row is the list it must cover.
-
 | File | Cases |
 |---|---|
-| `quote.json` (next) | valid digest and signature; each of the 8 fields altered; wrong domain name, version, chain ID, contract; wrong `deploymentId`; wrong signer; high `s`; wrong `v`; 64-byte signature; `block.timestamp` at `expiresAt - 1` and at `expiresAt`; `expiresAt` at the `MAX_QUOTE_TTL` limit and one second beyond |
+| [quote.json](vectors/quote.json) | 22 signature cases and 5 stateful entries, bound to the 8-field type hash of section 1.1 (regenerate if TV1 changes the Quote). Q-001 valid digest and signature; Q-002 to Q-009 each of the 8 fields altered (`deploymentId` is Q-009); Q-010 to Q-013 wrong domain name, version, chain ID, contract; Q-014 wrong signer; Q-015 high `s`; Q-016 to Q-019 `v` = 0, 1, 26, 29; Q-020 64-byte EIP-2098 form; Q-021 64 raw bytes (`r \|\| s`); Q-022 66 bytes. T-001 `block.timestamp` = `expiresAt - 1`; T-002 at `expiresAt`; T-003 one second after; T-004 `expiresAt` at the `MAX_QUOTE_TTL` limit; T-005 one second beyond. `MAX_QUOTE_TTL` there is the placeholder 3600, not a candidate |
 | [siwe.json](vectors/siwe.json) | 13 signature cases and 4 stateful entries. S-001 valid `BIND`, S-002 valid `REBIND`, S-003 purpose swapped, S-004 to S-007 wrong domain, URI, chain ID, address, S-008 and S-009 altered text, S-010 wrong signer, S-011 high `s`, S-012 wrong `v`, S-013 64-byte signature. T-001 to T-003 expiry boundary (1 second before, at, 1 second after), T-004 reused nonce |
 | [anchor.json](vectors/anchor.json) | 18 cases. A-001 valid `M`, `evidenceDigest` and commitment; A-002 payload altered; A-003 signature altered; A-004 to A-010 `schemeVersion`, `chainId`, `anchorContract`, `deploymentId`, `anchorId`, `salt`, domain string altered; A-011 `evidenceDigest` altered; A-012 and A-013 missing line feed (evidence prefix, signed-result prefix); A-014 missing length prefix; A-015 base64url text as signature; A-016 and A-017 SHA3-256 for the commitment and for `commitmentDomain`; A-018 `abi.encodePacked` |
 

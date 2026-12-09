@@ -25,8 +25,7 @@ Where a document here adds something the reference does not contain, it says so.
 | [SIGNING.md](SIGNING.md) | EIP-712 Quote, SIWE wallet proof, result commitment | PROPOSED, written |
 | [ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) | Roles, misuse limits, pause and drain, deployment order, runbook | PROPOSED, written |
 | [manifest.schema.json](manifest.schema.json) | Deployment manifest schema (example in ROLES_DEPLOYMENT.md section 8) | PROPOSED, written |
-| [vectors/anchor.json](vectors/anchor.json), [vectors/siwe.json](vectors/siwe.json) | Anchor commitment and wallet proof vectors | PROPOSED, written |
-| `vectors/quote.json` | Quote vectors | not written |
+| [vectors/quote.json](vectors/quote.json), [vectors/siwe.json](vectors/siwe.json), [vectors/anchor.json](vectors/anchor.json) | Quote, wallet proof and anchor commitment vectors | PROPOSED, written |
 
 ## Acknowledgements
 
