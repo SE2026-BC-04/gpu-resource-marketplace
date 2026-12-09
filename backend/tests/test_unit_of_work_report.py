@@ -52,6 +52,9 @@ class _Record:
         if self.fault is not None:
             raise self.fault
 
+    def checkout(self) -> None:
+        self.in_use = True
+
     def invalidate(self) -> None:
         self.invalidated = True
 
@@ -369,6 +372,31 @@ def test_a_later_check_in_of_the_record_never_proves_an_earlier_failed_return() 
     assert isinstance(_run(session, "write", reports), CommitUnknown)
     assert reports[0].disposition is CleanupDisposition.UNRESOLVED
     assert CleanupEvidence.CHECKOUT_ENDED not in reports[0].evidence
+
+
+def test_later_checkout_invalidation_cannot_contaminate_an_earlier_report() -> None:
+    class ReusedSession(_PooledSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.reused_record = self.held.connection._connection_record  # type: ignore[attr-defined]
+            self.reused_driver = self.held.connection.dbapi_connection
+
+        def close(self) -> None:
+            super().close()
+            # Reuse the record after this UoW's check-in, then invalidate only that later
+            # checkout before the earlier operation reaches _attest().
+            self.reused_record.checkout()
+            self.reused_record.invalidate()
+            self.reused_driver.closed = True
+
+    session = ReusedSession()
+    reports: list[UowCleanupReport] = []
+
+    result = _run(session, "write", reports)
+
+    assert session.reused_record.invalidated
+    assert result.cleanup is Cleanup.CLEAN
+    assert reports == [CLEAN]
 
 
 class _ClosedToWrappers:

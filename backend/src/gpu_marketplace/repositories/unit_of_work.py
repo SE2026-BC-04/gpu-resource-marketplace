@@ -492,31 +492,46 @@ def _observe_return(held: _Held) -> None:
     """Observe this checkout's normal return and any explicit record invalidation.
 
     The record is this unit of work's alone until its check-in, so only the first call after
-    this can be this checkout's own. The class method is wrapped, so wrappers never chain
-    across the checkouts of a reused record, and the wrapper left on the record holds no
-    reference to the checkout. Unknown pool internals leave the return unobserved.
+    this can be this checkout's own. The class methods are wrapped, so wrappers never chain
+    across checkouts of a reused record. A later checkout disables this observer before its
+    record can be invalidated. Unknown pool internals leave the return unobserved.
     """
     try:
         record = held.checkout._connection_record
         take_back = type(record).checkin
+        take_checkout = type(record).checkout
         invalidate_record = type(record).invalidate
         returned = held.returned
         invalidated = held.invalidated
-        unused = [True]
+        active = [True]
+        checkin_attempted = [False]
 
         def checkin(*args: Any, **kwargs: Any) -> None:
-            own = bool(unused) and getattr(record, "in_use", False) is True
-            unused.clear()  # before the pool can hand the record to anyone else
+            own = (
+                bool(active)
+                and not checkin_attempted[0]
+                and getattr(record, "in_use", False) is True
+            )
+            if own:
+                checkin_attempted[0] = True
             take_back(record, *args, **kwargs)
             if own:
                 returned.append(True)
+                active.clear()
+
+        def checkout(*args: Any, **kwargs: Any) -> None:
+            # This hook is installed only after the current checkout exists. Any later call
+            # starts a new owner before the record can be used or invalidated again.
+            active.clear()
+            take_checkout(record, *args, **kwargs)
 
         def invalidate(*args: Any, **kwargs: Any) -> None:
-            if getattr(record, "in_use", False) is True:
+            if active and getattr(record, "in_use", False) is True:
                 invalidated.append(True)
             invalidate_record(record, *args, **kwargs)
 
         record.checkin = checkin
+        record.checkout = checkout
         record.invalidate = invalidate
     except Exception as error:  # noqa: BLE001 - reported as UNRESOLVED, never an outcome
         _log("uow_return_unobservable", error)
