@@ -152,6 +152,11 @@ Functions and conditions [ref], except the `MAX_QUOTE_TTL` condition and the cho
 - A token sent directly to the contract is not a deposit and cannot be recovered. [ref]
 - If the payer loses the key, an unbound deposit cannot be recovered by anyone else. [ref]
 - A `BOUND` escrow has no timeout exit. [ref]
+- `bind` repeats the provider check of `fund` against the stored terms. If the registry changes the wallet or the
+  version after `fund`, `bind` reverts; the deposit then waits until `expiresAt` and the payer reclaims it. The
+  double check is in the reference; the consequence is spelled out here. Whether `bind` should check only at `fund`
+  is OPEN-6. [new]
+- No condition relates `payer` to `payee` (OPEN-7). [new]
 
 ### 5.3 Events and errors
 
@@ -170,6 +175,16 @@ action ID; `EscrowReclaimed` is the TV3 way to do that.
 Errors [new]: `FundingIsPaused`, `EscrowAlreadyUsed`, `WrongEscrowState`, `ZeroValue`, `PayerMismatch`,
 `WrongDeployment`, `InvalidQuoteSignature`, `ProviderMismatch`, `QuoteExpired`, `QuoteTtlTooLong`,
 `NotYetExpired`, `InvalidDecision`, `TransferAmountMismatch`.
+
+### 5.4 Trust limit of settlement
+
+The contract cannot read the database and cannot tell whether a settlement decision is correct. [ref] A misused
+`SETTLEMENT_ROLE` key can choose `PAID` or `REFUNDED` for every escrow that is `BOUND`. Recipient and amount come from
+storage, so it cannot send funds to a third party or change an amount, and it cannot touch an escrow that is
+`FUNDED` or terminal. There is no dispute or appeal window on chain: a wrong decision is final once it is finalized.
+Pausing does not stop it. The response is to revoke the role, quarantine unclear actions and reconcile (section 7 and
+`ROLES_DEPLOYMENT.md`). The assumption is explicit: the backend settlement authority is trusted, and nothing here
+claims a trustless result. [ref]
 
 ## 6. ResultAnchor
 
@@ -191,7 +206,7 @@ value was recorded, not that the result is true. [ref] Anchoring and settlement 
   anchors continue. [ref]
 - No pause is proposed for the token, the registry or the anchor; the response to a misused key there is revoking the
   role. [new]
-- Pausing does not stop a misused settlement key. Revoke it, quarantine unclear actions and reconcile before restart.
+- Pausing does not stop a misused settlement key (section 5.4). Revoke it, quarantine unclear actions and reconcile before restart.
   Revocation does not undo finalized effects. [ref]
 
 ## 8. Invariants
@@ -223,5 +238,7 @@ The IDs are those of reference Phase 3C section 10. All are NOT_RUN.
 | OPEN-3 | Publishing the same anchor with the same values again: no-op or revert. A different value always reverts. | revert, the publisher reconciles with `getAnchor` |
 | OPEN-4 | Faucet cooldown on chain per wallet, or backend only; format of `claimEpoch` and issue time. | backend only, with the trust limit of section 3 |
 | OPEN-5 | Does each contract store used `actionId` values, and does a replay revert or no-op. | store and revert, the relayer reconciles from state |
+| OPEN-6 | Keep the provider check at `bind` (a registry change after `fund` makes `bind` revert and the deposit waits until `expiresAt`), or check only at `fund`. | keep the check at both: safer for the payee side, at the cost of a later reclaim |
+| OPEN-7 | Allow `payer == payee` or reject it. | allow: no value goes to a third party; any rule against self-dealing belongs to the backend |
 
 Assumption awaiting TV1: the payer approves the exact amount and then calls `fund`; no permit.
