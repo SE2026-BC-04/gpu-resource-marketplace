@@ -294,18 +294,19 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
     ) -> ClaimOneCommitted[ClaimT]:
         """Return one committed claim as detached immutable data.
 
-        With managed admission the operation must accept the operation-bound
-        cleanup sink as its first positional argument. The zero-argument form
-        is available only through the explicit isolated-test adapter.
+        This transition-era one-operation adapter is restricted to an
+        explicitly isolated-test instance. Managed runtime must use the
+        split ``locate_due``/``claim_candidate`` provider through
+        ``wrap_fenced_delivery`` so a claim cannot bypass the Worker fence.
         """
 
+        if self._resource_admission is not None:
+            raise TypeError(
+                "managed Outbox claims require locate_due and claim_candidate "
+                "through wrap_fenced_delivery"
+            )
+
         async def claim_one_committed() -> ClaimT | None:
-            if self._resource_admission is not None:
-                identity = ("outbox_claim", str(uuid4()))
-                handle, delivered = self._submit_managed_db(
-                    operation, owner_identity=identity
-                )
-                return await self._wait_managed_db(handle, delivered)
             handle = self._submit(operation)
             return await handle.wait()
 

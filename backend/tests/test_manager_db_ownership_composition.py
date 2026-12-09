@@ -122,11 +122,6 @@ def test_all_managed_adapters_submit_report_bound_uows_and_preserve_unknown_comm
             )
             assert await handle.wait() is unknown
 
-            claim = composition.resources.outbox.wrap_claim(
-                lambda sink: publish_result(sink, "detached-claim")
-            )
-            assert await claim() == "detached-claim"
-
             settle = composition.resources.outbox.wrap_settlement(
                 lambda sink, _claim, _outcome: publish_result(sink, None)
             )
@@ -148,8 +143,8 @@ def test_all_managed_adapters_submit_report_bound_uows_and_preserve_unknown_comm
             await composition.phase2_readiness_probe()
 
             snapshot = owner.snapshot()
-            assert len(published) == 5
-            assert len(completions) == 4
+            assert len(published) == 4
+            assert len(completions) == 3
             assert snapshot.worker_idle is True
             assert snapshot.db_ownership_complete is True
             assert snapshot.registry_complete is True
