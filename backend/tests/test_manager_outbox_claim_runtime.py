@@ -112,11 +112,21 @@ def test_outbox_candidate_owner_bounds_scan_alerts_hold_and_stops_at_first_claim
             scan_budget_seconds=4,
             monotonic_clock=lambda: 10.0,
         )
+        sent = []
+        settled = []
+        coordinator = OutboxDispatchCoordinator(
+            claim_one_committed=lambda: owner.claim_one(_context()),
+            dispatch=lambda claim: _append(sent, claim),
+            settle=lambda claim, outcome: _append(settled, (claim, outcome)),
+        )
 
         with caplog.at_level("WARNING"):
-            claim = await owner.claim_one(_context())
+            await coordinator.run_once()
 
-        assert type(claim) is FencedClaim
+        assert len(sent) == 1
+        assert type(sent[0]) is FencedClaim
+        assert sent[0].event_id == candidates[2].event_id
+        assert len(settled) == 1
         assert operations.locates == [(None, 3)]
         assert operations.claims == list(candidates[:3])
         assert owner.cursor == candidates[2].cursor
@@ -437,6 +447,63 @@ def test_cursor_revisit_prevents_a_due_candidate_behind_newer_rows_from_starving
             forward_page,
             became_due_behind_cursor,
         ]
+
+    asyncio.run(scenario())
+
+
+def test_repeated_discovery_budget_exhaustion_still_revisits_and_claims_behind_cursor():
+    async def scenario() -> None:
+        first_forward = _candidate(1)
+        second_forward = _candidate(2)
+        became_due_behind_cursor = _candidate(0)
+        operations = FakeOperations(
+            [
+                DueEventBatch(None, (first_forward,), first_forward.cursor, False),
+                DueEventBatch(first_forward.cursor, (second_forward,), second_forward.cursor, False),
+                DueEventBatch(
+                    None,
+                    (became_due_behind_cursor,),
+                    became_due_behind_cursor.cursor,
+                    False,
+                ),
+            ],
+            [
+                ClaimSkipped("NOT_DUE_OR_TAKEN"),
+                ClaimSkipped("NOT_DUE_OR_TAKEN"),
+                _claim(became_due_behind_cursor),
+            ],
+        )
+        # Every locate consumes the whole poll budget. Each detached page is
+        # claimed only on the next scheduled poll; two completed forward pages
+        # trigger a bounded head revisit before the newly due older row can
+        # starve. No poll performs an inner locate/claim retry.
+        clock_values = iter(
+            (
+                10.0, 11.0,  # locate first page exhausts poll one
+                11.0, 11.0,  # claim first page on poll two
+                12.0, 13.0,  # locate second page exhausts poll three
+                13.0, 13.0,  # claim second page on poll four; reset cursor
+                14.0, 15.0,  # revisit head, discovery exhausts poll five
+                15.0, 15.0, 15.0,  # claim older candidate on poll six
+            )
+        )
+        owner = ManagerOutboxClaimOwner(
+            operations=operations,
+            max_candidates_per_cycle=1,
+            scan_budget_seconds=1.0,
+            monotonic_clock=lambda: next(clock_values),
+        )
+
+        for _ in range(5):
+            assert await owner.claim_one(_context()) is None
+        assert owner.cursor is None
+
+        claim = await owner.claim_one(_context())
+
+        assert claim is not None
+        assert claim.event_id == became_due_behind_cursor.event_id
+        assert operations.locates == [(None, 1), (1, 1), (None, 1)]
+        assert operations.claims == [first_forward, second_forward, became_due_behind_cursor]
 
     asyncio.run(scenario())
 
