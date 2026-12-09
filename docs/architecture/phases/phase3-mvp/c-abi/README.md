@@ -24,7 +24,7 @@ Where a document here adds something the reference does not contain, it says so.
 | [CONTRACTS.md](CONTRACTS.md) | Types, functions, events, errors, enums, invariants | PROPOSED, written |
 | [SIGNING.md](SIGNING.md) | EIP-712 Quote, SIWE wallet proof, result commitment | PROPOSED, written |
 | [ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) | Roles, misuse limits, pause and drain, deployment order, runbook | PROPOSED, written |
-| `manifest.schema.json` | Deployment manifest schema | not written |
+| [manifest.schema.json](manifest.schema.json) | Deployment manifest schema (example in ROLES_DEPLOYMENT.md section 8) | PROPOSED, written |
 | `vectors/` | Quote, SIWE and anchor vectors | not written |
 
 ## Acknowledgements

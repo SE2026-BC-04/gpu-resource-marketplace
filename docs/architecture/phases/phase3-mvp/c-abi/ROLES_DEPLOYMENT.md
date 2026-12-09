@@ -79,7 +79,7 @@ The deployer is a throwaway account on each environment.
 6. The deployer renounces every role it holds; read `hasRole` on every contract to confirm none is left.
 7. Write the manifest and compare each contract's deployed code with the build: the manifest records `chainId`, each
    address, the ABI hash, the runtime bytecode hash, the compiler and settings, `deploymentId` and the role holders.
-   Its schema (`manifest.schema.json`) comes next.
+   Its schema is [manifest.schema.json](manifest.schema.json), with an example in section 8.
 
 Rules:
 
@@ -132,3 +132,176 @@ All of this is from the reference, section 3 (candidate values are PENDING_PARAM
 | RD-OPEN-3 | Who holds `PAUSER_ROLE`: a hot key or a multisig signer. | a dedicated key that can act quickly |
 | RD-OPEN-4 | Admin transfer delay (for example OpenZeppelin `AccessControlDefaultAdminRules`) and the role-admin graph. | needs review |
 | RD-OPEN-5 | How Sepolia keys are provisioned and who may read them. | protected injection, governed access |
+
+## 8. Example manifest
+
+Every value below is a placeholder: the addresses and hashes are repeated digits, the chain ID, dates, versions and
+commits are invented, and `maxQuoteTtlSeconds` is the smallest allowed value. `decimals` and `supplyCapBaseUnits` repeat
+the PENDING_PARAMS candidates of [UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md). `quoteTypeHash` and `commitment.domain`
+are the constants of [SIGNING.md](SIGNING.md). The schema forbids chain ID 1 and any environment other than `anvil`
+and `sepolia`; `sepolia` also requires `approval`. A consumer must in addition check that no `roles` holder is the
+deployer and that each hash matches the build and the chain, which a schema cannot express.
+
+```json
+{
+  "manifestVersion": 1,
+  "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "previousDeploymentId": null,
+  "environment": "anvil",
+  "chainId": 999999999,
+  "createdAt": "2000-01-01T00:00:00Z",
+  "deployer": {
+    "address": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "rolesRenounced": true
+  },
+  "build": {
+    "sourceCommit": "0123456789abcdef0123456789abcdef01234567",
+    "compiler": {
+      "name": "solc",
+      "version": "0.0.0-placeholder",
+      "evmVersion": "placeholder",
+      "optimizer": {
+        "enabled": true,
+        "runs": 0
+      }
+    },
+    "dependencies": [
+      {
+        "name": "openzeppelin-contracts",
+        "version": "0.0.0-placeholder",
+        "commit": "89abcdef0123456789abcdef0123456789abcdef"
+      }
+    ]
+  },
+  "contracts": {
+    "ComputeToken": {
+      "address": "0x1111111111111111111111111111111111111111",
+      "version": "placeholder-1",
+      "deployTxHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "deployBlock": 1,
+      "abiSha256": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "runtimeBytecodeKeccak256": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "reused": false
+    },
+    "GPURegistry": {
+      "address": "0x2222222222222222222222222222222222222222",
+      "version": "placeholder-1",
+      "deployTxHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "deployBlock": 2,
+      "abiSha256": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "runtimeBytecodeKeccak256": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    "JobEscrow": {
+      "address": "0x3333333333333333333333333333333333333333",
+      "version": "placeholder-1",
+      "deployTxHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "deployBlock": 3,
+      "abiSha256": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "runtimeBytecodeKeccak256": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    "ResultAnchor": {
+      "address": "0x4444444444444444444444444444444444444444",
+      "version": "placeholder-1",
+      "deployTxHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "deployBlock": 4,
+      "abiSha256": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "runtimeBytecodeKeccak256": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    }
+  },
+  "config": {
+    "token": {
+      "name": "Foxism Test Credit",
+      "symbol": "FXTC",
+      "decimals": 18,
+      "supplyCapBaseUnits": "1000000000000000000000000"
+    },
+    "escrow": {
+      "maxQuoteTtlSeconds": 1
+    }
+  },
+  "eip712": {
+    "name": "Foxism Job Escrow",
+    "version": "1",
+    "domainSeparator": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "quoteTypeHash": "0x241b0d7102c2c91a1a4371d419320863f254fe4a3ad9745598bf98c0be7a52c8"
+  },
+  "commitment": {
+    "domain": "0x0a9baef3d3f005b25319ac120ed9de248c53a3ce907699ae8b113e4042efe563",
+    "schemeVersion": 1
+  },
+  "roles": [
+    {
+      "role": "DEFAULT_ADMIN_ROLE",
+      "contract": "ComputeToken",
+      "holder": "0x7777777777777777777777777777777777777777",
+      "holderKind": "multisig"
+    },
+    {
+      "role": "DEFAULT_ADMIN_ROLE",
+      "contract": "GPURegistry",
+      "holder": "0x7777777777777777777777777777777777777777",
+      "holderKind": "multisig"
+    },
+    {
+      "role": "DEFAULT_ADMIN_ROLE",
+      "contract": "JobEscrow",
+      "holder": "0x7777777777777777777777777777777777777777",
+      "holderKind": "multisig"
+    },
+    {
+      "role": "DEFAULT_ADMIN_ROLE",
+      "contract": "ResultAnchor",
+      "holder": "0x7777777777777777777777777777777777777777",
+      "holderKind": "multisig"
+    },
+    {
+      "role": "FAUCET_MINTER_ROLE",
+      "contract": "ComputeToken",
+      "holder": "0x8888888888888888888888888888888888888888",
+      "holderKind": "eoa",
+      "lane": "faucet-lane"
+    },
+    {
+      "role": "REGISTRAR_ROLE",
+      "contract": "GPURegistry",
+      "holder": "0x9999999999999999999999999999999999999999",
+      "holderKind": "eoa",
+      "lane": "registry-lane"
+    },
+    {
+      "role": "QUOTE_SIGNER_ROLE",
+      "contract": "JobEscrow",
+      "holder": "0x5555555555555555555555555555555555555555",
+      "holderKind": "eoa"
+    },
+    {
+      "role": "BINDER_ROLE",
+      "contract": "JobEscrow",
+      "holder": "0x6666666666666666666666666666666666666666",
+      "holderKind": "eoa",
+      "lane": "binder-lane"
+    },
+    {
+      "role": "SETTLEMENT_ROLE",
+      "contract": "JobEscrow",
+      "holder": "0x4444444444444444444444444444444444444444",
+      "holderKind": "eoa",
+      "lane": "settlement-lane"
+    },
+    {
+      "role": "PAUSER_ROLE",
+      "contract": "JobEscrow",
+      "holder": "0x3333333333333333333333333333333333333333",
+      "holderKind": "eoa",
+      "lane": "pauser-key"
+    },
+    {
+      "role": "ANCHOR_PUBLISHER_ROLE",
+      "contract": "ResultAnchor",
+      "holder": "0x2222222222222222222222222222222222222222",
+      "holderKind": "eoa",
+      "lane": "anchor-lane"
+    }
+  ]
+}
+```
