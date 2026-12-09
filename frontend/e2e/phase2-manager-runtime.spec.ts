@@ -70,6 +70,21 @@ test("T16: browser Worker listing reaches Manager completion and Client reads th
   expect(submitted.status).toBe("QUEUED");
   expect(submitted.listing_id).toBe(listing.id);
 
+  const writeProgress = (readStatus: string) => writeFileSync(
+    resultPath,
+    JSON.stringify({
+      listingId: listing.id,
+      jobId: submitted.id,
+      listingRequestId,
+      jobRequestId,
+      readStatus,
+    }),
+    "utf8",
+  );
+  // The Python harness uses this private temp file only if the browser journey
+  // fails, so it can report allowlisted DB state without logging identifiers.
+  writeProgress(submitted.status);
+
   const readJobDetail = async () => {
     await page.getByRole("link", { name: "GPU Listings", exact: true }).click();
     await page.getByRole("link", { name: "My Jobs", exact: true }).click();
@@ -91,19 +106,9 @@ test("T16: browser Worker listing reaches Manager completion and Client reads th
   let readStatus = "QUEUED";
   while (readStatus !== "COMPLETED" && Date.now() < deadline) {
     readStatus = await readJobDetail();
+    writeProgress(readStatus);
     if (readStatus !== "COMPLETED") await page.waitForTimeout(1_000);
   }
   expect(readStatus).toBe("COMPLETED");
 
-  writeFileSync(
-    resultPath,
-    JSON.stringify({
-      listingId: listing.id,
-      jobId: submitted.id,
-      listingRequestId,
-      jobRequestId,
-      readStatus,
-    }),
-    "utf8",
-  );
 });

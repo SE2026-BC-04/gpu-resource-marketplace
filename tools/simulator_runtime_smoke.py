@@ -35,6 +35,7 @@ from compose_smoke import (
     sanitize_diagnostics,
 )
 from gpu_marketplace.identity.passwords import ScryptPasswordHasher
+from gpu_marketplace.jobs.models import JobStatus
 from gpu_marketplace.jobs.reputation_policy import classify_verified_values
 from gpu_marketplace.result_verification.verifier_v1 import key_registration_message_v1
 
@@ -43,6 +44,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OVERLAY = ("compose.simulator-e2e-test.yaml",)
 SERVICES = {"api", "manager", "simulator", "postgres"}
 FRONTEND = ROOT / "frontend"
+_T16_JOB_STATUS_CODES = frozenset(status.value for status in JobStatus)
 
 
 def _connect_owner(values: dict[str, str], port: int):
@@ -449,6 +451,55 @@ def _safe_business_state_evidence(state) -> dict[str, object]:
     }
 
 
+def _read_browser_progress(path: Path) -> dict[str, str] | None:
+    """Read private, bounded browser progress for failure diagnosis only."""
+    try:
+        if path.stat().st_size > 4096:
+            return None
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None
+    expected = {"listingId", "jobId", "listingRequestId", "jobRequestId", "readStatus"}
+    if type(value) is not dict or set(value) != expected:
+        return None
+    for field in expected - {"readStatus"}:
+        raw = value.get(field)
+        if type(raw) is not str:
+            return None
+        try:
+            parsed = UUID(raw)
+        except (TypeError, ValueError, AttributeError):
+            return None
+        if str(parsed) != raw:
+            return None
+    status = value.get("readStatus")
+    if type(status) is not str or status not in _T16_JOB_STATUS_CODES:
+        return None
+    return value
+
+
+def _safe_browser_progress_evidence(progress: object) -> dict[str, object]:
+    """Return only allowlisted status and identity-presence evidence."""
+    if type(progress) is not dict:
+        return {}
+    status = progress.get("readStatus")
+    raw_job_id = progress.get("jobId")
+    if type(status) is not str or status not in _T16_JOB_STATUS_CODES:
+        return {}
+    if type(raw_job_id) is not str:
+        return {}
+    try:
+        job_id = UUID(raw_job_id)
+    except (TypeError, ValueError, AttributeError):
+        return {}
+    if str(job_id) != raw_job_id:
+        return {}
+    return {
+        "browser_read_status": status,
+        "browser_job_identity_present": True,
+    }
+
+
 def _business_state_matches_reference(state) -> bool:
     """Check that a committed signed outcome matches the protected reference and canonical mapping."""
     if state is None or len(state) < 12 or state[6] is None:
@@ -465,10 +516,13 @@ def _business_state_matches_reference(state) -> bool:
 
 
 class _BusinessStateFailure(RuntimeError):
-    def __init__(self, code: str, state) -> None:
+    def __init__(self, code: str, state, *, browser_progress: object = None) -> None:
         super().__init__()
         self.code = code
-        self.evidence = _safe_business_state_evidence(state)
+        self.evidence = {
+            **_safe_business_state_evidence(state),
+            **_safe_browser_progress_evidence(browser_progress),
+        }
 
 
 def _write_evidence(lines: list[str]) -> None:
@@ -771,19 +825,33 @@ def run(*, browser: bool = False) -> int:
             browser_job_request_id: str | None = None
             if browser:
                 assert frontend_port is not None
-                (
-                    browser_listing_id,
-                    job_id,
-                    browser_listing_request_id,
-                    browser_job_request_id,
-                ) = _create_business_request_in_browser(
-                    frontend_url=frontend_origin,
-                    worker_login=worker_login,
-                    client_login=client_login,
-                    password=account_password,
-                    result_path=directory / "phase2-browser-result.json",
-                    env_values=env_values,
-                )
+                browser_result_path = directory / "phase2-browser-result.json"
+                try:
+                    (
+                        browser_listing_id,
+                        job_id,
+                        browser_listing_request_id,
+                        browser_job_request_id,
+                    ) = _create_business_request_in_browser(
+                        frontend_url=frontend_origin,
+                        worker_login=worker_login,
+                        client_login=client_login,
+                        password=account_password,
+                        result_path=browser_result_path,
+                        env_values=env_values,
+                    )
+                except RuntimeError:
+                    browser_progress = _read_browser_progress(browser_result_path)
+                    if browser_progress is None:
+                        raise
+                    browser_state = _business_state(
+                        env_values, postgres_port, browser_progress["jobId"]
+                    )
+                    raise _BusinessStateFailure(
+                        "T16_BROWSER_JOURNEY_FAILED",
+                        browser_state,
+                        browser_progress=browser_progress,
+                    ) from None
             else:
                 job_id = _create_business_request(
                     api_base, worker_login, client_login, account_password

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import pytest
 import sys
@@ -65,6 +66,90 @@ def test_business_state_failure_evidence_is_bounded_and_does_not_expose_identifi
     assert private_detail not in repr(evidence)
     assert result_id not in repr(evidence)
     assert simulator_runtime_smoke._safe_business_state_evidence(None) == {"row": "absent"}
+
+
+def test_browser_progress_reader_accepts_canonical_job_identity_and_redacts_it(tmp_path: Path) -> None:
+    progress_path = tmp_path / "browser-progress.json"
+    job_id = "1f0f7ce2-2c29-4c01-8fbb-803c267e8055"
+    progress_path.write_text(
+        json.dumps(
+            {
+                "listingId": "d7e09823-36ec-4a57-9e9c-d4fa0cb9480a",
+                "jobId": job_id,
+                "listingRequestId": "90acbc1d-9c77-420a-84b4-4d31512fe43a",
+                "jobRequestId": "786e9e2b-f587-4c77-a5ae-3c494492a5f4",
+                "readStatus": "QUEUED",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    progress = simulator_runtime_smoke._read_browser_progress(progress_path)
+    evidence = simulator_runtime_smoke._safe_browser_progress_evidence(progress)
+
+    assert progress is not None and progress["jobId"] == job_id
+    assert evidence == {"browser_read_status": "QUEUED", "browser_job_identity_present": True}
+    assert job_id not in repr(evidence)
+
+
+@pytest.mark.parametrize(
+    "read_status",
+    ["secret-value", "completed", "QUEUED\nprivate detail", "ALLOCATED"],
+)
+def test_browser_progress_reader_rejects_unrecognized_status_without_exposing_values(
+    tmp_path: Path, read_status: str
+) -> None:
+    progress_path = tmp_path / "browser-progress.json"
+    progress_path.write_text(
+        json.dumps(
+            {
+                "listingId": "d7e09823-36ec-4a57-9e9c-d4fa0cb9480a",
+                "jobId": "1f0f7ce2-2c29-4c01-8fbb-803c267e8055",
+                "listingRequestId": "90acbc1d-9c77-420a-84b4-4d31512fe43a",
+                "jobRequestId": "786e9e2b-f587-4c77-a5ae-3c494492a5f4",
+                "readStatus": read_status,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert simulator_runtime_smoke._read_browser_progress(progress_path) is None
+
+
+def test_browser_journey_failure_reports_allowlisted_state_only() -> None:
+    job_id = "1f0f7ce2-2c29-4c01-8fbb-803c267e8055"
+    state = (
+        "QUEUED",
+        "private failure detail",
+        "IDLE",
+        None,
+        "PENDING",
+        None,
+        None,
+        None,
+    )
+    browser_progress = {"jobId": job_id, "readStatus": "QUEUED"}
+
+    failure = simulator_runtime_smoke._BusinessStateFailure(
+        "T16_BROWSER_JOURNEY_FAILED",
+        state,
+        browser_progress=browser_progress,
+    )
+
+    assert failure.evidence == {
+        "job": "QUEUED",
+        "failure_reason_present": True,
+        "settlement": "IDLE",
+        "settlement_closed_as": "OTHER",
+        "outbox": "PENDING",
+        "inbox": "OTHER",
+        "signed_result": "absent",
+        "allocation": "OTHER",
+        "browser_read_status": "QUEUED",
+        "browser_job_identity_present": True,
+    }
+    assert job_id not in repr(failure.evidence)
+    assert "private failure detail" not in repr(failure.evidence)
 
 
 @pytest.mark.parametrize(
