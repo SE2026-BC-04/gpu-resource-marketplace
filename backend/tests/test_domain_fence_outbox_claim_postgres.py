@@ -539,6 +539,49 @@ def test_a_claim_that_cannot_get_the_worker_lock_in_time_is_skipped_and_writes_n
     assert reports.dispositions() == [CleanupDisposition.CLEAN]
 
 
+def test_a_55p03_during_outbox_update_is_not_a_worker_lock_skip(
+    owner_engine: Engine, sessions: sessionmaker[Session]
+) -> None:
+    seeded = seed(owner_engine)
+    candidate = hint(owner_engine, seeded)
+    before = state(owner_engine, seeded)
+    lock_key = uuid.uuid4().int & 0x7FFF_FFFF_FFFF_FFFF
+    suffix = uuid.uuid4().hex
+    function_name = f"r201_outbox_update_lock_{suffix}"
+    trigger_name = f"r201_outbox_update_lock_{suffix}"
+    reports = Reports()
+
+    with owner_engine.begin() as setup:
+        setup.execute(
+            text(
+                f"CREATE FUNCTION public.{function_name}() RETURNS trigger "
+                f"LANGUAGE plpgsql AS $trigger$ BEGIN "
+                f"PERFORM pg_advisory_xact_lock({lock_key}); RETURN NEW; END $trigger$"
+            )
+        )
+        setup.execute(
+            text(
+                f"CREATE TRIGGER {trigger_name} BEFORE UPDATE ON public.execution_outbox "
+                f"FOR EACH ROW EXECUTE FUNCTION public.{function_name}()"
+            )
+        )
+
+    try:
+        with owner_engine.connect() as blocker, blocker.begin():
+            blocker.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": lock_key})
+            with pytest.raises(DependencyUnavailable) as caught:
+                _delivery(sessions, T10, lock_timeout_ms=200).claim_candidate(candidate, reports)
+    finally:
+        with owner_engine.begin() as setup:
+            setup.execute(text(f"DROP TRIGGER IF EXISTS {trigger_name} ON public.execution_outbox"))
+            setup.execute(text(f"DROP FUNCTION IF EXISTS public.{function_name}()"))
+
+    assert caught.value.sqlstate == "55P03"
+    assert caught.value.uow_cleanup is Cleanup.CLEAN
+    assert reports.dispositions() == [CleanupDisposition.CLEAN]
+    assert state(owner_engine, seeded) == before
+
+
 @pytest.mark.parametrize("path", ["claim", "held", "suppression", "busy-lock", "hint"])
 def test_a_report_its_sink_does_not_accept_gives_no_answer(
     owner_engine: Engine, sessions: sessionmaker[Session], path: str

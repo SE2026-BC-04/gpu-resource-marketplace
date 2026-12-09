@@ -79,6 +79,11 @@ from gpu_marketplace.repositories.worker_fence import lock_worker_shared, worker
 _OWNER_MAX_LENGTH = 128  # execution_outbox.lease_owner
 _LOCK_NOT_AVAILABLE = "55P03"
 
+
+class _WorkerLockUnavailable(Exception):
+    """The Worker advisory lock alone was unavailable; cleanup is attached by the UoW."""
+
+
 _Observation = TypeVar("_Observation")
 
 _FENCE = (
@@ -493,12 +498,11 @@ class OutboxDelivery:
             result = self._unit.write(
                 lambda tx: self._claim_candidate_body(tx, candidate), report=acceptance.sink
             )
-        except DependencyUnavailable as error:
-            if error.sqlstate != _LOCK_NOT_AVAILABLE:
-                raise
+        except _WorkerLockUnavailable as error:
             acceptance.require()
-            if error.uow_cleanup is not Cleanup.CLEAN:
-                raise ClaimCleanupFault(cleanup=error.uow_cleanup) from None
+            cleanup = getattr(error, "uow_cleanup", Cleanup.UNRESOLVED)
+            if cleanup is not Cleanup.CLEAN:
+                raise ClaimCleanupFault(cleanup=cleanup) from None
             return ClaimSkipped(ClaimSkipReason.NOT_DUE_OR_TAKEN)
         _require_committed_claim(result)
         acceptance.require()
@@ -577,7 +581,12 @@ class OutboxDelivery:
         self, tx: Transaction, candidate: DueEvent
     ) -> FencedClaim | ClaimSkipped | Abandon[ClaimSkipped]:
         not_due = Abandon(ClaimSkipped(ClaimSkipReason.NOT_DUE_OR_TAKEN))
-        lock_worker_shared(tx, candidate.worker_id)  # before any row lock
+        try:
+            lock_worker_shared(tx, candidate.worker_id)  # before any row lock
+        except DependencyUnavailable as error:
+            if error.sqlstate != _LOCK_NOT_AVAILABLE:
+                raise
+            raise _WorkerLockUnavailable() from None
         row = tx.execute(self._lock_hinted, {"event_id": candidate.event_id}).one_or_none()
         if row is None or row.attempt_id != candidate.attempt_id:
             return not_due
