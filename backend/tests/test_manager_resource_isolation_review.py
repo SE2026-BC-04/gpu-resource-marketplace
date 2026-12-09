@@ -363,7 +363,7 @@ def test_owned_executors_reject_direct_submit_and_second_admission_owner() -> No
     asyncio.run(scenario())
 
 
-def test_outbox_adapter_uses_managed_lane_and_never_falls_back_to_raw_submit() -> None:
+def test_managed_outbox_rejects_unfenced_claim_and_keeps_settlement_managed() -> None:
     async def scenario() -> None:
         general = BoundedExecutor(max_workers=3, max_pending=1)
         deadline = BoundedExecutor(max_workers=1, max_pending=0)
@@ -381,23 +381,26 @@ def test_outbox_adapter_uses_managed_lane_and_never_falls_back_to_raw_submit() -
             with pytest.raises(ExecutorAdmissionOwnedError):
                 await bypass_outbox.wrap_claim(lambda: "bypass")()
 
-            assert await managed_outbox.wrap_claim(lambda sink: _publish_clean(sink, "claim-1"))() == "claim-1"
+            with pytest.raises(TypeError, match="require locate_due and claim_candidate"):
+                managed_outbox.wrap_claim(
+                    lambda sink: _publish_clean(sink, "unfenced-claim")
+                )
+            assert admission.snapshot().accepted_operations == 0
             settled = []
             await managed_outbox.wrap_settlement(
                 lambda sink, claim, outcome: _publish_clean(sink, settled.append((claim, outcome)))
-            )("claim-1", "accepted")
+            )("fenced-claim", "accepted")
 
             admission.close_admission()
             snapshot = await admission.drain()
-            assert snapshot.accepted_operations == 2
-            assert snapshot.completed_operations == 2
-            assert snapshot.outcome_deliveries == 2
+            assert snapshot.accepted_operations == 1
+            assert snapshot.completed_operations == 1
+            assert snapshot.outcome_deliveries == 1
             assert snapshot.used == ManagerResourceVector(0, 0, 0)
             assert snapshot.by_lane[ManagerResourceLane.OUTBOX] == ManagerResourceVector(0, 0, 0)
-            assert len(outcomes) == 2
-            assert outcomes[0].outcome.value == "claim-1"
-            assert outcomes[1].outcome.succeeded
-            assert settled == [("claim-1", "accepted")]
+            assert len(outcomes) == 1
+            assert outcomes[0].outcome.succeeded
+            assert settled == [("fenced-claim", "accepted")]
         finally:
             admission.close_admission()
             await admission.drain()
