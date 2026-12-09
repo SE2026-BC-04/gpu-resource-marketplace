@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 LANES = ("backend", "manager", "simulator", "frontend")
+FAST_ONLY_JOBS = ("backend-fast", "manager-fast")
 FAST_JOB_BY_LANE = {
     "backend": "backend-fast",
     "manager": "manager-fast",
@@ -169,7 +170,7 @@ def quality_gate_failures(
     if mode == "fast":
         expected = {name: "skipped" for name in FULL_GATE_JOBS}
         expected["route"] = "success"
-        expected.update({job: "skipped" for job in FAST_JOB_BY_LANE.values()})
+        expected.update({job: "skipped" for job in FAST_ONLY_JOBS})
         for lane in selected_lanes:
             job = FAST_JOB_BY_LANE.get(lane)
             if job is None:
@@ -177,7 +178,7 @@ def quality_gate_failures(
             expected[job] = "success"
     else:
         expected = {name: "success" for name in FULL_GATE_JOBS}
-        expected.update({job: "skipped" for job in FAST_JOB_BY_LANE.values()})
+        expected.update({job: "skipped" for job in FAST_ONLY_JOBS})
 
     return {
         name: {"expected": wanted, "actual": results.get(name, "missing")}

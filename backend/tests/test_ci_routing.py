@@ -12,6 +12,7 @@ from tools.cd.workflow_policy import ROOT, validate_workflows
 from tools.ci.route_checks import (
     BACKEND_FAST_TEST_PATHS,
     FAST_JOB_BY_LANE,
+    FAST_ONLY_JOBS,
     FULL_GATE_JOBS,
     LANES,
     MANAGER_FAST_TEST_PATHS,
@@ -180,10 +181,10 @@ def test_backend_fast_selector_is_stable_for_partial_checkouts(tmp_path) -> None
 
 def _results(*, mode: str, selected: set[str]) -> dict[str, str]:
     results = {job: "success" for job in FULL_GATE_JOBS}
-    results.update({job: "skipped" for job in FAST_JOB_BY_LANE.values()})
+    results.update({job: "skipped" for job in FAST_ONLY_JOBS})
     if mode == "fast":
         results = {job: "skipped" for job in FULL_GATE_JOBS}
-        results.update({job: "skipped" for job in FAST_JOB_BY_LANE.values()})
+        results.update({job: "skipped" for job in FAST_ONLY_JOBS})
         results["route"] = "success"
         for lane in selected:
             results[FAST_JOB_BY_LANE[lane]] = "success"
@@ -220,7 +221,7 @@ def test_fast_gate_rejects_failure_cancellation_and_missing_result(bad_result: s
     assert quality_gate_failures("fast", {"manager"}, results)["manager-fast"]["actual"] == bad_result
 
 
-def test_full_gate_requires_every_full_job_and_skips_manager_fast_job() -> None:
+def test_full_gate_requires_every_full_job_and_skips_fast_only_jobs() -> None:
     results = _results(mode="full", selected=set())
     assert quality_gate_failures("full", set(), results) == {}
     results["backend-postgres"] = "skipped"
@@ -249,10 +250,11 @@ def test_full_gate_rejects_a_missing_required_job_result() -> None:
     }
 
 
-def test_full_gate_requires_all_fast_only_jobs_to_be_skipped() -> None:
+@pytest.mark.parametrize("fast_only_job", FAST_ONLY_JOBS)
+def test_full_gate_requires_fast_only_jobs_to_be_skipped(fast_only_job: str) -> None:
     results = _results(mode="full", selected=set())
-    results["backend-fast"] = "success"
-    assert quality_gate_failures("full", set(), results)["backend-fast"] == {
+    results[fast_only_job] = "success"
+    assert quality_gate_failures("full", set(), results)[fast_only_job] == {
         "expected": "skipped",
         "actual": "success",
     }
