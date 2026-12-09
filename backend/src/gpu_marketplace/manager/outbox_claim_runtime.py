@@ -309,10 +309,10 @@ class ManagerOutboxClaimOwner:
                 self._finish_pending_page(page)
 
             # Advance/reset the inspected prefix before checking dispatch
-            # authority. A stopped or over-budget cycle must still leave the
-            # cursor ready for the next scheduled poll; the committed lease is
-            # allowed to expire, but never starts HTTP from this cycle.
-            if not self._allowed(context) or self._now() >= deadline:
+            # authority. The scan budget only gates starting another claim;
+            # once this claim operation commits, a slow UoW must not strand its
+            # valid lease. Stop/admission closure still prevents dispatch.
+            if not self._allowed(context):
                 return None
             return result
 

@@ -537,8 +537,7 @@ def test_single_candidate_bound_allows_one_forward_page_before_cursor_revisit():
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("gate", ["shutdown", "budget"])
-def test_known_claim_is_not_dispatched_if_cycle_gate_closes_after_claim(gate):
+def test_known_claim_is_not_dispatched_if_stop_closes_after_claim():
     async def scenario() -> None:
         candidate = _candidate(1)
         stop = asyncio.Event()
@@ -546,23 +545,18 @@ def test_known_claim_is_not_dispatched_if_cycle_gate_closes_after_claim(gate):
         class CloseAfterKnownClaim(FakeOperations):
             async def claim_candidate(self, received):
                 claim = await super().claim_candidate(received)
-                if gate == "shutdown":
-                    stop.set()
+                stop.set()
                 return claim
 
         operations = CloseAfterKnownClaim(
             [DueEventBatch(None, (candidate,), candidate.cursor, True)],
             [_claim(candidate)],
         )
-        clock_values = iter((10.0, 10.0, 12.0)) if gate == "budget" else None
-        monotonic_clock = (
-            (lambda: next(clock_values)) if clock_values else (lambda: 10.0)
-        )
         owner = ManagerOutboxClaimOwner(
             operations=operations,
             max_candidates_per_cycle=1,
             scan_budget_seconds=1.0,
-            monotonic_clock=monotonic_clock,
+            monotonic_clock=lambda: 10.0,
         )
         sends = []
         settlements = []
@@ -578,5 +572,56 @@ def test_known_claim_is_not_dispatched_if_cycle_gate_closes_after_claim(gate):
         assert owner.cursor is None
         assert sends == []
         assert settlements == []
+
+    asyncio.run(scenario())
+
+
+def test_slow_known_claim_is_forwarded_after_scan_budget_expires():
+    async def scenario() -> None:
+        candidate = _candidate(1)
+        monotonic = {"now": 10.0, "reads": 0}
+
+        def clock() -> float:
+            monotonic["reads"] += 1
+            return monotonic["now"]
+
+        class SlowCommittedClaim(FakeOperations):
+            async def claim_candidate(self, received):
+                claim = await super().claim_candidate(received)
+                # Simulate a claim UoW that commits after the scan budget.
+                # Once admitted, the committed result must reach the executor;
+                # the persisted lease/deadline and live stop/admission guards
+                # still decide whether HTTP may begin.
+                monotonic["now"] = 12.0
+                return claim
+
+        operations = SlowCommittedClaim(
+            [DueEventBatch(None, (candidate,), candidate.cursor, True)],
+            [_claim(candidate)],
+        )
+        owner = ManagerOutboxClaimOwner(
+            operations=operations,
+            max_candidates_per_cycle=1,
+            scan_budget_seconds=1.0,
+            monotonic_clock=clock,
+        )
+        sends = []
+        settlements = []
+        coordinator = OutboxDispatchCoordinator(
+            claim_for_context=lambda context: owner.claim_one(context),
+            dispatch=lambda claim: _append(sends, claim),
+            settle=lambda claim, outcome: _append(settlements, (claim, outcome)),
+        )
+
+        await coordinator.run_once(_context())
+
+        assert len(operations.claims) == 1
+        assert len(sends) == 1
+        assert type(sends[0]) is FencedClaim
+        assert sends[0].event_id == candidate.event_id
+        assert len(settlements) == 1
+        # The scan budget is checked before starting a new claim only.
+        assert monotonic["reads"] == 2
+        assert owner.cursor is None
 
     asyncio.run(scenario())
