@@ -60,7 +60,6 @@ jobs:
           REQUESTED_SHA: ${{ inputs.commit_sha || github.sha }}
           REPEAT_COUNT: ${{ inputs.repeat_count || 1 }}
           SOURCE_COMMIT_SHA: ${{ github.event.pull_request.head.sha || inputs.commit_sha || github.sha }}
-          BASE_COMMIT_SHA: ${{ github.event.pull_request.base.sha || '' }}
           EVENT_SHA: ${{ github.sha }}
           PR_REPEAT_COUNT: ${{ github.event.pull_request.draft && '1' || '3' }}
           PR_DRAFT: ${{ github.event.pull_request.draft || false }}
@@ -82,6 +81,16 @@ jobs:
           actual="$(git rev-parse HEAD)"
           [[ "$actual" == "$REQUESTED_SHA" ]]
           tested_tree="$(git rev-parse 'HEAD^{tree}')"
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            mapfile -t merge_parents < <(git cat-file -p "$actual" | sed -n 's/^parent //p')
+            [[ "${#merge_parents[@]}" -eq 2 ]] || { echo "PR test target must have two merge parents" >&2; exit 1; }
+            BASE_COMMIT_SHA="${merge_parents[0]}"
+            [[ "${merge_parents[1]}" == "$SOURCE_COMMIT_SHA" ]] || {
+              echo "PR test source SHA does not match merge parent" >&2; exit 1;
+            }
+          else
+            BASE_COMMIT_SHA=""
+          fi
           echo "sha=$actual" >> "$GITHUB_OUTPUT"
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             REPEAT_COUNT="$PR_REPEAT_COUNT"
