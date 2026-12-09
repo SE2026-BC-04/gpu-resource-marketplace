@@ -205,6 +205,11 @@ def test_business_state_rejects_signed_result_that_differs_from_protected_refere
     )
 
     assert not simulator_runtime_smoke._business_state_matches_reference(state)
+    evidence = simulator_runtime_smoke._safe_business_state_evidence(state)
+    assert evidence["signed_matches_reference"] is False
+    assert evidence["canonical_mapping_matches"] is False
+    assert evidence["signed_outcome"] == "FAILED"
+    assert evidence["signed_failure_reason"] == "WORKER_FAULT"
 
 
 def test_business_state_rejects_unrecognized_signed_outcome() -> None:
@@ -224,3 +229,93 @@ def test_business_state_rejects_unrecognized_signed_outcome() -> None:
     )
 
     assert not simulator_runtime_smoke._business_state_matches_reference(state)
+
+
+@pytest.mark.parametrize(
+    ("job_status", "job_reason", "outcome", "signed_reason", "reference_outcome", "reference_reason"),
+    [
+        ("COMPLETED", None, "SUCCESS", None, "SUCCESS", None),
+        ("FAILED", "WORKER_FAULT", "FAILED", "WORKER_FAULT", "FAILED", "WORKER_FAULT"),
+        ("FAILED", "JOB_FAULT", "FAILED", "JOB_FAULT", "FAILED", "JOB_FAULT"),
+    ],
+)
+def test_browser_terminal_status_is_bound_to_signed_and_protected_reference(
+    job_status: str,
+    job_reason: str | None,
+    outcome: str,
+    signed_reason: str | None,
+    reference_outcome: str,
+    reference_reason: str | None,
+) -> None:
+    state = (
+        job_status,
+        job_reason,
+        "CLOSED",
+        "COMMITTED",
+        "ACKED",
+        "ACCEPTED",
+        "result-id",
+        "RELEASED",
+        outcome,
+        signed_reason,
+        reference_outcome,
+        reference_reason,
+    )
+
+    assert simulator_runtime_smoke._browser_terminal_status_matches_reference(
+        state, job_status
+    )
+
+
+def test_browser_terminal_status_rejects_untrusted_or_mismapped_failure() -> None:
+    state = (
+        "FAILED",
+        "WORKER_FAULT",
+        "CLOSED",
+        "COMMITTED",
+        "ACKED",
+        "ACCEPTED",
+        "result-id",
+        "RELEASED",
+        "FAILED",
+        "WORKER_FAULT",
+        "SUCCESS",
+        None,
+    )
+
+    assert not simulator_runtime_smoke._browser_terminal_status_matches_reference(
+        state, "FAILED"
+    )
+    assert not simulator_runtime_smoke._browser_terminal_status_matches_reference(
+        state, "COMPLETED"
+    )
+    assert not simulator_runtime_smoke._browser_terminal_status_matches_reference(
+        state, "CANCELLED"
+    )
+
+
+def test_business_failure_evidence_reports_signed_codes_and_reference_match_only() -> None:
+    state = (
+        "FAILED",
+        "WORKER_FAULT",
+        "CLOSED",
+        "COMMITTED",
+        "ACKED",
+        "ACCEPTED",
+        "result-id-private",
+        "RELEASED",
+        "FAILED",
+        "WORKER_FAULT",
+        "FAILED",
+        "WORKER_FAULT",
+    )
+
+    evidence = simulator_runtime_smoke._safe_business_state_evidence(state)
+
+    assert evidence["signed_outcome"] == "FAILED"
+    assert evidence["signed_failure_reason"] == "WORKER_FAULT"
+    assert evidence["signed_matches_reference"] is True
+    assert evidence["canonical_mapping_matches"] is True
+    assert "reference_expected_outcome" not in evidence
+    assert "reference_expected_failure_reason" not in evidence
+    assert "result-id-private" not in repr(evidence)

@@ -26,7 +26,11 @@ import test_domain_fence_outbox_claim_postgres as outbox_claim
 import test_domain_fence_repair_postgres as repair_claim
 import test_domain_fence_settlement_postgres as settlement
 import test_job_purge_postgres as purge
-from gpu_marketplace.common.uow_cleanup import CleanupDisposition
+from gpu_marketplace.common.uow_cleanup import (
+    CleanupDisposition,
+    CleanupEvidence,
+    UowCleanupReport,
+)
 from gpu_marketplace.key_provisioning.service import WorkerKeyLifecycleV1
 from key_lifecycle_fakes import material
 from test_key_provisioning_role_postgres import LOGIN, provisioning_login
@@ -44,7 +48,7 @@ class _Path:
     run: Callable[[], Any]
     accepts: Callable[[Any], bool]
     attempt_id: UUID | None = None
-    cleanup_dispositions: Callable[[], list[CleanupDisposition]] | None = None
+    cleanup_reports: Callable[[], list[UowCleanupReport]] | None = None
 
 
 @pytest.fixture
@@ -120,7 +124,7 @@ def _paths(owner: Engine, manager: Engine, purge_engine: Engine) -> list[_Path]:
                     outbox_claim.ClaimSkipReason.NOT_DUE_OR_TAKEN,
                 },
             ),
-            cleanup_dispositions=first_reports.dispositions,
+            cleanup_reports=lambda: first_reports.rows,
         )
     )
 
@@ -145,7 +149,7 @@ def _paths(owner: Engine, manager: Engine, purge_engine: Engine) -> list[_Path]:
                     outbox_claim.ClaimSkipReason.NOT_DUE_OR_TAKEN,
                 },
             ),
-            cleanup_dispositions=retry_reports.dispositions,
+            cleanup_reports=lambda: retry_reports.rows,
         )
     )
 
@@ -166,7 +170,7 @@ def _paths(owner: Engine, manager: Engine, purge_engine: Engine) -> list[_Path]:
                 outbox_claim.ClaimSkipReason.NOT_DUE_OR_TAKEN,
                 outbox_claim.ClaimSkipReason.SUPPRESSED,
             },
-            cleanup_dispositions=suppressed_reports.dispositions,
+            cleanup_reports=lambda: suppressed_reports.rows,
         )
     )
 
@@ -189,13 +193,13 @@ def _paths(owner: Engine, manager: Engine, purge_engine: Engine) -> list[_Path]:
                     repair_claim.repair.RepairNoopReason.LOCK_BUSY,
                 }
             ),
-            cleanup_dispositions=lambda: [row.disposition for row in repair_reports.rows],
+            cleanup_reports=lambda: repair_reports.rows,
         )
     )
 
     purge_job = purge.seeded(owner)
     _, purge_worker = purge.ids_of(owner, purge_job)
-    purge_reports: list[Any] = []
+    purge_reports: list[UowCleanupReport] = []
     paths.append(
         _Path(
             "retention_purge",
@@ -205,9 +209,9 @@ def _paths(owner: Engine, manager: Engine, purge_engine: Engine) -> list[_Path]:
             and (
                 result == purge.PurgeOutcome.purged()
                 or result == purge.refused(purge.PurgeRefusal.SECURITY_HELD)
-                or result.status is purge.PurgeStatus.BUSY
+                or result == purge.PurgeOutcome.busy()
             ),
-            cleanup_dispositions=lambda: [row.disposition for row in purge_reports],
+            cleanup_reports=lambda: purge_reports,
         )
     )
 
@@ -287,17 +291,19 @@ def test_set_key_writers_and_all_fenced_manager_paths_complete_without_deadlock(
         assert len(expected_workers) == len(paths), "each fenced path must use its own Worker identity"
         paused_workers: set[str] = set()
         paused_lock = Lock()
-        provisioning_pool_lock = Lock()
-        provisioning_pool_counts = {"checkout": 0, "checkin": 0}
+        pool_event_lock = Lock()
+        pool_event_counts = {
+            "provisioning": {"checkout": 0, "checkin": 0},
+            "purge": {"checkout": 0, "checkin": 0},
+        }
         release_locks = Event()
 
-        def count_provisioning_checkout(*_args) -> None:  # noqa: ANN002
-            with provisioning_pool_lock:
-                provisioning_pool_counts["checkout"] += 1
+        def pool_event_handler(pool_name: str, event_name: str) -> Callable[..., None]:
+            def count_event(*_args: Any) -> None:
+                with pool_event_lock:
+                    pool_event_counts[pool_name][event_name] += 1
 
-        def count_provisioning_checkin(*_args) -> None:  # noqa: ANN002
-            with provisioning_pool_lock:
-                provisioning_pool_counts["checkin"] += 1
+            return count_event
 
         def pause_first_worker_lock(connection, _cursor, statement, parameters, *_args) -> None:  # noqa: ANN001
             if "gpm:worker-key:" not in statement or not isinstance(parameters, dict):
@@ -319,53 +325,72 @@ def test_set_key_writers_and_all_fenced_manager_paths_complete_without_deadlock(
         event.listen(manager_engine, "after_cursor_execute", pause_first_worker_lock)
         event.listen(provisioning_engine, "after_cursor_execute", pause_first_worker_lock)
         event.listen(purge_engine, "after_cursor_execute", pause_first_worker_lock)
-        # The provisioning fixture deliberately uses NullPool, which has no checkedout() API.
-        # Count its real pool checkout/checkin events during the concurrent work instead.
-        event.listen(provisioning_engine.pool, "checkout", count_provisioning_checkout)
-        event.listen(provisioning_engine.pool, "checkin", count_provisioning_checkin)
+        # Both fixtures deliberately use NullPool, which exposes no checkedout() API.
+        # Count their actual checkout/checkin events instead of relying on QueuePool-only APIs.
+        pool_event_handlers: list[tuple[Any, str, Callable[..., None]]] = []
+        for pool_name, engine in (
+            ("provisioning", provisioning_engine),
+            ("purge", purge_engine),
+        ):
+            for event_name in ("checkout", "checkin"):
+                handler = pool_event_handler(pool_name, event_name)
+                pool_event_handlers.append((engine.pool, event_name, handler))
+                event.listen(engine.pool, event_name, handler)
         try:
             with ThreadPoolExecutor(max_workers=len(operations)) as pool:
-                futures = [pool.submit(invoke, operation) for _, operation in operations]
-                future_by_label = dict(zip((label for label, _ in operations), futures, strict=True))
-                start.wait(timeout=20)
-                deadline = monotonic() + 30
-                while True:
-                    with paused_lock:
-                        paused_count = len(paused_workers)
-                    with owner.connect() as observer:
-                        queued = observer.execute(
-                            text(
-                                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
-                                "AND objsubid = 1 AND database = "
-                                "(SELECT oid FROM pg_database WHERE datname = current_database())"
+                try:
+                    futures = [pool.submit(invoke, operation) for _, operation in operations]
+                    future_by_label = dict(zip((label for label, _ in operations), futures, strict=True))
+                    start.wait(timeout=20)
+                    deadline = monotonic() + 30
+                    while True:
+                        with paused_lock:
+                            paused_count = len(paused_workers)
+                        with owner.connect() as observer:
+                            queued = observer.execute(
+                                text(
+                                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
+                                    "AND objsubid = 1 AND database = "
+                                    "(SELECT oid FROM pg_database WHERE datname = current_database())"
+                                )
+                            ).scalar_one()
+                        if paused_count == len(expected_workers) and queued >= len(expected_workers):
+                            break
+                        assert monotonic() < deadline, (
+                            f"cross-path barrier timed out: paused={paused_count}, queued={queued}"
+                        )
+                        sleep(0.01)  # cadence only; pg_locks is the completion evidence
+
+                    # This independent allocation must finish while every fenced Worker still has a
+                    # transaction paused at its shared Worker lock and competing writers are queued.
+                    unrelated = future_by_label["unrelated_allocation"].result(timeout=10)
+                    assert type(unrelated) is allocation.Allocated
+
+                    results = []
+                    for (label, _), future in zip(operations, futures, strict=True):
+                        try:
+                            results.append((label, future.result(timeout=45)))
+                        except Exception as error:  # any DBAPIError, including 40P01, fails the stress
+                            sqlstate = getattr(getattr(error, "orig", None), "sqlstate", None)
+                            if type(sqlstate) is not str or len(sqlstate) != 5:
+                                sqlstate = "unavailable"
+                            pytest.fail(
+                                f"{label} failed during cross-path stress: "
+                                f"{type(error).__name__} sqlstate={sqlstate}",
+                                pytrace=True,
                             )
-                        ).scalar_one()
-                    if paused_count == len(expected_workers) and queued >= len(expected_workers):
-                        break
-                    assert monotonic() < deadline, (
-                        f"cross-path barrier timed out: paused={paused_count}, queued={queued}"
-                    )
-                    sleep(0.01)  # cadence only; pg_locks is the completion evidence
-
-                # This independent allocation must finish while every fenced Worker still has a
-                # transaction paused at its shared Worker lock and competing writers are queued.
-                unrelated = future_by_label["unrelated_allocation"].result(timeout=10)
-                assert type(unrelated) is allocation.Allocated
-
-                results = []
-                release_locks.set()
-                for (label, _), future in zip(operations, futures, strict=True):
-                    try:
-                        results.append((label, future.result(timeout=45)))
-                    except Exception as error:  # any DBAPIError, including 40P01, fails the stress
-                        pytest.fail(f"{label} failed during cross-path stress: {type(error).__name__}", pytrace=True)
+                finally:
+                    # Release blocked DB transactions and barrier waiters even if setup, polling,
+                    # unrelated-worker progress, or a path assertion fails.
+                    release_locks.set()
+                    start.abort()
         finally:
             release_locks.set()
             event.remove(manager_engine, "after_cursor_execute", pause_first_worker_lock)
             event.remove(provisioning_engine, "after_cursor_execute", pause_first_worker_lock)
             event.remove(purge_engine, "after_cursor_execute", pause_first_worker_lock)
-            event.remove(provisioning_engine.pool, "checkout", count_provisioning_checkout)
-            event.remove(provisioning_engine.pool, "checkin", count_provisioning_checkin)
+            for pool, event_name, handler in pool_event_handlers:
+                event.remove(pool, event_name, handler)
 
     by_label = dict(results)
     expected_path_names = {path.name for path in paths}
@@ -376,18 +401,38 @@ def test_set_key_writers_and_all_fenced_manager_paths_complete_without_deadlock(
         assert path_completed[path.name] is result
         assert path.accepts(result), f"{path.name} returned an unaccepted {type(result).__name__} outcome"
 
-    # Each provider's one-shot sink must attest resolved cleanup for the operation that ran.
-    # INVALIDATED is resolved only when the authoritative report confirms Session closure,
-    # checkout return, and physical discard; UNRESOLVED and missing reports remain failures.
-    resolved_cleanup = {CleanupDisposition.CLEAN, CleanupDisposition.INVALIDATED}
+    # Each provider's one-shot sink must attest the exact accepted cleanup evidence for its
+    # operation. UNRESOLVED, missing reports, and partial/contradictory evidence remain failures.
+    accepted_cleanup_evidence = {
+        CleanupDisposition.CLEAN: frozenset(
+            {CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED}
+        ),
+        CleanupDisposition.INVALIDATED: frozenset(
+            {
+                CleanupEvidence.SESSION_CLOSED,
+                CleanupEvidence.CHECKOUT_ENDED,
+                CleanupEvidence.PHYSICAL_DISCARD,
+            }
+        ),
+    }
     for path in paths:
-        if path.cleanup_dispositions is not None:
-            dispositions = path.cleanup_dispositions()
-            assert len(dispositions) == 1, path.name
-            assert dispositions[0] in resolved_cleanup, path.name
+        if path.cleanup_reports is not None:
+            reports = path.cleanup_reports()
+            assert len(reports) == 1, path.name
+            report = reports[0]
+            assert report.disposition in accepted_cleanup_evidence, path.name
+            assert report.evidence == accepted_cleanup_evidence[report.disposition], path.name
+    assert {path.name for path in paths if path.cleanup_reports is not None} == {
+        "outbox_first_claim",
+        "outbox_retry_claim",
+        "outbox_suppression",
+        "repair_claim",
+        "retention_purge",
+    }
     assert manager_engine.pool.checkedout() == 0
-    assert provisioning_pool_counts["checkout"] > 0
-    assert provisioning_pool_counts["checkout"] == provisioning_pool_counts["checkin"]
+    for pool_name in ("provisioning", "purge"):
+        assert pool_event_counts[pool_name]["checkout"] > 0, pool_name
+        assert pool_event_counts[pool_name]["checkout"] == pool_event_counts[pool_name]["checkin"], pool_name
 
     # Fence finalization evidence by its own attempt. Other concurrently scheduled paths may
     # legitimately create rows for their own attempts, so a database-wide count is misleading.

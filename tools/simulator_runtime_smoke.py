@@ -45,6 +45,9 @@ OVERLAY = ("compose.simulator-e2e-test.yaml",)
 SERVICES = {"api", "manager", "simulator", "postgres"}
 FRONTEND = ROOT / "frontend"
 _T16_JOB_STATUS_CODES = frozenset(status.value for status in JobStatus)
+_T16_ACCEPTED_TERMINAL_JOB_STATUS_CODES = frozenset(
+    {JobStatus.COMPLETED.value, JobStatus.FAILED.value}
+)
 
 
 def _connect_owner(values: dict[str, str], port: int):
@@ -236,7 +239,7 @@ def _create_business_request_in_browser(
     password: str,
     result_path: Path,
     env_values: dict[str, str],
-) -> tuple[str, str, str, str]:
+) -> tuple[str, str, str, str, str]:
     node = shutil.which("node")
     playwright_cli = FRONTEND / "node_modules" / "@playwright" / "test" / "cli.js"
     if node is None or not playwright_cli.is_file():
@@ -296,9 +299,9 @@ def _create_business_request_in_browser(
         or type(result["listingRequestId"]) is not str
         or type(result["jobRequestId"]) is not str
         or type(result["readStatus"]) is not str
-        or result["readStatus"] != "COMPLETED"
+        or result["readStatus"] not in _T16_ACCEPTED_TERMINAL_JOB_STATUS_CODES
     ):
-        raise RuntimeError("T16 Chromium journey did not read a completed Job")
+        raise RuntimeError("T16 Chromium journey did not read a supported terminal Job")
     try:
         listing_id, job_id, listing_request_id, job_request_id = (
             UUID(result["listingId"]),
@@ -323,6 +326,7 @@ def _create_business_request_in_browser(
         str(job_id),
         str(listing_request_id),
         str(job_request_id),
+        result["readStatus"],
     )
 
 
@@ -421,7 +425,7 @@ def _assert_t16_audit_events(
 
 
 def _safe_business_state_evidence(state) -> dict[str, object]:
-    """Expose bounded state enums and presence bits without IDs or failure text."""
+    """Expose bounded state enums and presence bits without IDs or protected reference bytes."""
     if state is None:
         return {"row": "absent"}
 
@@ -439,7 +443,7 @@ def _safe_business_state_evidence(state) -> dict[str, object]:
             return value
         return "OTHER"
 
-    return {
+    evidence: dict[str, object] = {
         "job": state_code(state[0]),
         "failure_reason_present": state[1] is not None,
         "settlement": state_code(state[2]),
@@ -449,6 +453,19 @@ def _safe_business_state_evidence(state) -> dict[str, object]:
         "signed_result": "present" if state[6] is not None else "absent",
         "allocation": state_code(state[7]),
     }
+    if len(state) >= 12:
+        def optional_state_code(value: object) -> str:
+            return "NONE" if value is None else state_code(value)
+
+        evidence.update(
+            {
+                "signed_outcome": state_code(state[8]),
+                "signed_failure_reason": optional_state_code(state[9]),
+                "signed_matches_reference": (state[8], state[9]) == (state[10], state[11]),
+                "canonical_mapping_matches": _business_state_matches_reference(state),
+            }
+        )
+    return evidence
 
 
 def _read_browser_progress(path: Path) -> dict[str, str] | None:
@@ -513,6 +530,17 @@ def _business_state_matches_reference(state) -> bool:
     except (TypeError, ValueError):
         return False
     return (state[0], state[1]) == (decision.job_status, decision.job_failure_reason)
+
+
+def _browser_terminal_status_matches_reference(state, browser_status: object) -> bool:
+    """Accept only the browser's status when the signed claim and protected reference map to it."""
+    return (
+        type(browser_status) is str
+        and browser_status in _T16_ACCEPTED_TERMINAL_JOB_STATUS_CODES
+        and state is not None
+        and state[0] == browser_status
+        and _business_state_matches_reference(state)
+    )
 
 
 class _BusinessStateFailure(RuntimeError):
@@ -823,6 +851,7 @@ def run(*, browser: bool = False) -> int:
             browser_listing_id: str | None = None
             browser_listing_request_id: str | None = None
             browser_job_request_id: str | None = None
+            browser_read_status: str | None = None
             if browser:
                 assert frontend_port is not None
                 browser_result_path = directory / "phase2-browser-result.json"
@@ -832,6 +861,7 @@ def run(*, browser: bool = False) -> int:
                         job_id,
                         browser_listing_request_id,
                         browser_job_request_id,
+                        browser_read_status,
                     ) = _create_business_request_in_browser(
                         frontend_url=frontend_origin,
                         worker_login=worker_login,
@@ -869,6 +899,10 @@ def run(*, browser: bool = False) -> int:
             final = _wait_for_business_completion(env_values, postgres_port, job_id)
             if not (
                 _business_state_matches_reference(final)
+                and (
+                    not browser
+                    or _browser_terminal_status_matches_reference(final, browser_read_status)
+                )
                 and final[2] == "CLOSED"
                 and final[3] == "COMMITTED"
                 and final[4] == "ACKED"
@@ -876,7 +910,15 @@ def run(*, browser: bool = False) -> int:
                 and final[6] is not None
                 and final[7] == "RELEASED"
             ):
-                raise _BusinessStateFailure("BUSINESS_SETTLEMENT_MISMATCH", final)
+                raise _BusinessStateFailure(
+                    "BUSINESS_SETTLEMENT_MISMATCH",
+                    final,
+                    browser_progress=(
+                        {"jobId": job_id, "readStatus": browser_read_status}
+                        if browser
+                        else None
+                    ),
+                )
             if browser:
                 if (
                     browser_listing_id is None
@@ -943,12 +985,16 @@ def run(*, browser: bool = False) -> int:
                     "PASS: Simulator signed the result and delivered it to the authenticated Backend callback",
                     "PASS: API returned STORED only after operation-bound PostgreSQL cleanup evidence",
                     "PASS: Manager Finalization accepted the signed result and closed settlement",
-                    "PASS: outbox ACKED, inbox ACCEPTED, result persisted, allocation released, Job COMPLETED",
+                    "PASS: outbox ACKED, inbox ACCEPTED, result persisted, allocation released, canonical terminal Job outcome",
+                    "PASS: signed outcome="
+                    f"{_safe_business_state_evidence(final)['signed_outcome']} "
+                    f"failure_reason={_safe_business_state_evidence(final)['signed_failure_reason']} "
+                    "protected_reference_match=true canonical_mapping_match=true",
                     "PASS: Simulator remained unable to access PostgreSQL",
             ]
             if browser:
                 evidence.append(
-                    "PASS: Chromium created the Worker Listing, submitted the Client Job, and read COMPLETED"
+                    "PASS: Chromium created the Worker Listing, submitted the Client Job, and read the reference-mapped terminal status"
                 )
                 evidence.append(
                     "PASS: PostgreSQL confirmed one terminal attempt, allocation, Outbox, Inbox, signed result, and reputation contribution"
