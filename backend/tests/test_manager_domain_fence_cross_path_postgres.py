@@ -44,6 +44,7 @@ class _Path:
     run: Callable[[], Any]
     accepts: Callable[[Any], bool]
     attempt_id: UUID | None = None
+    cleanup_dispositions: Callable[[], list[CleanupDisposition]] | None = None
 
 
 @pytest.fixture
@@ -119,6 +120,7 @@ def _paths(owner: Engine, manager: Engine, purge_engine: Engine) -> list[_Path]:
                     outbox_claim.ClaimSkipReason.NOT_DUE_OR_TAKEN,
                 },
             ),
+            cleanup_dispositions=first_reports.dispositions,
         )
     )
 
@@ -143,6 +145,7 @@ def _paths(owner: Engine, manager: Engine, purge_engine: Engine) -> list[_Path]:
                     outbox_claim.ClaimSkipReason.NOT_DUE_OR_TAKEN,
                 },
             ),
+            cleanup_dispositions=retry_reports.dispositions,
         )
     )
 
@@ -163,6 +166,7 @@ def _paths(owner: Engine, manager: Engine, purge_engine: Engine) -> list[_Path]:
                 outbox_claim.ClaimSkipReason.NOT_DUE_OR_TAKEN,
                 outbox_claim.ClaimSkipReason.SUPPRESSED,
             },
+            cleanup_dispositions=suppressed_reports.dispositions,
         )
     )
 
@@ -185,6 +189,7 @@ def _paths(owner: Engine, manager: Engine, purge_engine: Engine) -> list[_Path]:
                     repair_claim.repair.RepairNoopReason.LOCK_BUSY,
                 }
             ),
+            cleanup_dispositions=lambda: [row.disposition for row in repair_reports.rows],
         )
     )
 
@@ -202,6 +207,7 @@ def _paths(owner: Engine, manager: Engine, purge_engine: Engine) -> list[_Path]:
                 or result == purge.refused(purge.PurgeRefusal.SECURITY_HELD)
                 or result.status is purge.PurgeStatus.BUSY
             ),
+            cleanup_dispositions=lambda: [row.disposition for row in purge_reports],
         )
     )
 
@@ -355,11 +361,9 @@ def test_set_key_writers_and_all_fenced_manager_paths_complete_without_deadlock(
         assert path.accepts(result), f"{path.name} returned an unaccepted {type(result).__name__} outcome"
 
     # Each provider's one-shot sink must attest cleanup for the operation that actually ran.
-    assert first_reports.dispositions() == [CleanupDisposition.CLEAN]
-    assert retry_reports.dispositions() == [CleanupDisposition.CLEAN]
-    assert suppressed_reports.dispositions() == [CleanupDisposition.CLEAN]
-    assert [row.disposition for row in repair_reports.rows] == [CleanupDisposition.CLEAN]
-    assert [row.disposition for row in purge_reports] == [CleanupDisposition.CLEAN]
+    for path in paths:
+        if path.cleanup_dispositions is not None:
+            assert path.cleanup_dispositions() == [CleanupDisposition.CLEAN], path.name
     assert manager_engine.pool.checkedout() == 0
     assert provisioning_engine.pool.checkedout() == 0
 
