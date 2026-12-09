@@ -56,4 +56,4 @@ Not run, not claimed: the Manager's loop under load, `FEN-DB-10` as a whole, cro
 
 1. **Agent C:** confirm the `55P03` answer; switch to the two calls; map `SECURITY_HOLD` (alert, no busy retry). The two consumer observations in PR #111 comment 7527464311 are open.
 2. **TV3:** confirm the precedence above; `FEN-SEC` for the claim.
-3. **TV2:** remove `claim_one` after the switch; slice 4.
+3. **TV2:** ~~remove `claim_one` after the switch; slice 4.~~ Slice 4 merged (#202). `claim_one` removed in a follow-up PR.

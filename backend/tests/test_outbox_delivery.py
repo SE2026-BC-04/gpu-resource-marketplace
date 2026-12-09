@@ -17,7 +17,10 @@ from gpu_marketplace.repositories.outbox_delivery import (
     Acknowledged,
     ClaimCleanupFault,
     ClaimCommitUnknown,
+    ClaimSkipped,
+    ClaimSkipReason,
     CommitOutcomeUnknown,
+    DueEvent,
     Exhausted,
     FencedClaim,
     FixedTestClock,
@@ -48,6 +51,16 @@ _CLAIM = FencedClaim(
     hard_deadline_at=datetime(2026, 11, 27, 10, 3, 0, tzinfo=UTC),
     payload_json='{"gpu_count": 1, "simulation_input": {"workload_profile": "demo-v1"}}',
 )
+
+
+_CANDIDATE = DueEvent(
+    _CLAIM.event_id,
+    _CLAIM.attempt_id,
+    uuid.UUID("33333333-3333-4333-8333-333333333333"),
+    uuid.UUID("44444444-4444-4444-8444-444444444444"),
+    datetime(2026, 11, 27, 10, 0, 0, tzinfo=UTC),
+)
+_SUPPRESSED = ClaimSkipped(ClaimSkipReason.SUPPRESSED)
 
 
 class _Unit:
@@ -141,7 +154,7 @@ def test_an_unknown_claim_commit_raises_and_returns_no_handle() -> None:
     unit = _Unit(CommitUnknown("08006", _CLAIM, Cleanup.INVALIDATED))
 
     with pytest.raises(ClaimCommitUnknown) as caught:
-        _delivery(unit).claim_one()
+        _delivery(unit).claim_candidate(_CANDIDATE)
 
     assert caught.value.sqlstate == "08006"
     assert caught.value.uow_cleanup is Cleanup.INVALIDATED
@@ -153,7 +166,7 @@ def test_a_rolled_back_claim_commit_is_a_dependency_failure() -> None:
     unit = _Unit(CommitRolledBack("40001", _CLAIM, Cleanup.CLEAN))
 
     with pytest.raises(DependencyUnavailable) as caught:
-        _delivery(unit).claim_one()
+        _delivery(unit).claim_candidate(_CANDIDATE)
 
     assert caught.value.sqlstate == "40001"
     assert unit.calls == 1
@@ -194,10 +207,11 @@ def test_an_unknown_decision_is_refused_before_any_unit_of_work() -> None:
 
 
 def test_a_suppression_only_claim_does_not_swallow_an_unclean_release() -> None:
-    assert _delivery(_Unit(Committed(None))).claim_one() is None
+    clean = _delivery(_Unit(Committed(_SUPPRESSED))).claim_candidate(_CANDIDATE)
+    assert clean == _SUPPRESSED
 
     with pytest.raises(ClaimCleanupFault) as caught:
-        _delivery(_Unit(Committed(None, Cleanup.UNRESOLVED))).claim_one()
+        _delivery(_Unit(Committed(_SUPPRESSED, Cleanup.UNRESOLVED))).claim_candidate(_CANDIDATE)
 
     assert caught.value.uow_cleanup is Cleanup.UNRESOLVED
 
@@ -288,19 +302,18 @@ def test_the_settlement_operation_requires_both_owners(missing: str) -> None:
 
 
 def test_the_claim_takes_the_sink_as_the_argument_submit_db_supplies() -> None:
-    first = next(iter(inspect.signature(OutboxDelivery.claim_one).parameters.values()))
-    second = list(inspect.signature(OutboxDelivery.claim_one).parameters.values())[1:]
+    parameters = list(inspect.signature(OutboxDelivery.claim_candidate).parameters.values())
 
-    assert (first.name, [p.name for p in second]) == ("self", ["report"])
-    assert second[0].default is None
+    assert [p.name for p in parameters] == ["self", "candidate", "report"]
+    assert parameters[2].default is None
 
 
-def test_claim_and_settlement_hand_the_sink_to_the_unit_of_work_unchanged() -> None:
+def test_claim_and_settlement_hand_the_sink_to_the_unit_of_work() -> None:
     def sink(_report: Any) -> None:
         raise AssertionError("only the unit of work may call the sink")
 
-    claiming = _Unit(Committed(None))
-    _delivery(claiming).claim_one(sink)
+    claiming = _Unit(Committed(_SUPPRESSED))
+    _delivery(claiming).claim_candidate(_CANDIDATE, sink)
     settling = _Unit(_FAULTS[0])
     delivery = _delivery(settling)
     delivery.settle(_CLAIM, Acknowledged(), report=sink)
@@ -309,7 +322,8 @@ def test_claim_and_settlement_hand_the_sink_to_the_unit_of_work_unchanged() -> N
     )(sink, _CLAIM, 202)
     delivery.settle(_CLAIM, Acknowledged())
 
-    assert claiming.reports == [sink]
+    [forwarded] = claiming.reports  # the claim wraps the sink to notice a refusal; it only forwards
+    assert callable(forwarded) and forwarded is not sink
     assert settling.reports == [sink, sink, None]
 
 

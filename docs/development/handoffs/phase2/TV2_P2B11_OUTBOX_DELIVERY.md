@@ -36,9 +36,12 @@ authorized, landing preparation. Section 5 records both responses; the second ha
 `lease` (positive) and `scan_limit` (positive integer) are validated and have no default. `test_clock` accepts only
 a `FixedTestClock` holding a timezone-aware instant; otherwise time is PostgreSQL's `clock_timestamp()`.
 
+`claim_one` (one transaction scanning several rows) was removed after the Manager switched to `locate_due` and `claim_candidate`; `scan_limit` is still validated but no claim reads it.
+
 | Call | Returns | Raises |
 |---|---|---|
-| `claim_one(report=None)` | committed `FencedClaim`, or `None` | `ClaimCommitUnknown`, `ClaimCleanupFault`, `DependencyUnavailable` |
+| `locate_due(report=None, *, after, bound)` | `DueEventBatch` of unlocked hints (held Workers left out) | `ClaimCleanupFault`, `DependencyUnavailable` |
+| `claim_candidate(candidate, report=None)` | committed `FencedClaim`, or `ClaimSkipped` | `ClaimCommitUnknown`, `ClaimCleanupFault`, `DependencyUnavailable` |
 | `settle(claim, Acknowledged() \| RetryAfter(delay) \| Exhausted(), report=None)` | `FencedUpdated`, `StaleClaimNoop`, `SettlementRolledBack`, `CommitOutcomeUnknown` | `ClaimIdentityMismatch`, `DependencyUnavailable` (including `55P03`) |
 | `settlement_operation(delivery, decide=, consume=)` | the `(claim, observation) -> None` operation for `wrap_settlement` | `TypeError` without both owners |
 | `reported_settlement_operation(delivery, decide=, consume=)` | the `(report, claim, observation) -> None` operation for `submit_db` | `TypeError` without both owners |
@@ -50,8 +53,8 @@ stored body.
 Every settlement outcome carries `request` (`event_id`, `attempt_id`, `owner`, `lease_version`, `decision`).
 `SettlementRolledBack` and `CommitOutcomeUnknown` also carry `intended` (`state`, `recorded_at`, `next_retry_at`).
 
-All are complete blocking calls. `claim_one` and `settlement_operation` fit
-`OutboxExecutorAdapter.wrap_claim` / `wrap_settlement`; `claim_one` and `reported_settlement_operation` fit
+All are complete blocking calls. `claim_candidate` and `settlement_operation` fit
+`OutboxExecutorAdapter.wrap_claim` / `wrap_settlement`; `claim_candidate` and `reported_settlement_operation` fit
 `ManagerResourceAdmission.submit_db`.
 
 ## 4. Behaviour
@@ -96,7 +99,7 @@ of this task.
 
 ### 5.1 Cleanup report sink (OB-R03, after #123)
 
-`claim_one(report)` and `settle(..., report=)` hand the sink to `PostgresUnitOfWork.write` and never call it.
+`locate_due`, `claim_candidate` and `settle(..., report=)` hand the sink to `PostgresUnitOfWork.write` and never call it.
 Native tests on the Manager login, through the real `submit_db` on the `OUTBOX` lane:
 
 | Case | Report | Admission owner | Result seen |

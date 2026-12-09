@@ -12,6 +12,7 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
+from outbox_claim_helper import claimer
 from gpu_marketplace.common.uow_cleanup import CleanupDisposition, UowCleanupReport
 from gpu_marketplace.manager.resource_admission import (
     ManagerResourceAdmission,
@@ -89,6 +90,24 @@ async def _admit(
     return await _finish(admission, handle)
 
 
+def _claim_op(delivery: Any, hint: Any) -> Callable[..., Any]:
+    """One reported claim: ``hint`` finds the candidate unreported, ``delivery`` claims it.
+
+    With nothing due, the report is the one of the empty read. A suppression has no handle, so
+    the answer is ``None`` as the single-transaction claim used to give.
+    """
+
+    def operation(report: Callable[[UowCleanupReport], None]) -> Any:
+        batch = hint.locate_due(after=None, bound=1)
+        if not batch.candidates:
+            hint.locate_due(report, after=None, bound=1)
+            return None
+        result = delivery.claim_candidate(batch.candidates[0], report)
+        return result if isinstance(result, FencedClaim) else None
+
+    return operation
+
+
 def _settle(delivery: Any, consumed: list[Any], **overrides: Any) -> Callable[..., None]:
     parts: dict[str, Any] = {"decide": lambda _claim, _status: Acknowledged()}
     parts.update(overrides)
@@ -106,7 +125,7 @@ def test_claim_and_settlement_are_native_submit_db_operations(
         claimed = admission.submit_db(
             ManagerResourceLane.OUTBOX,
             _VECTOR,
-            _delivery(sessions, T10).claim_one,
+            claimer(_delivery(sessions, T10)),
             on_outcome=lambda _completion: None,
         )
         claim, error = await _finish(admission, claimed)
@@ -136,7 +155,8 @@ def test_a_claim_with_no_handle_releases_its_reservation(
     reports: list[UowCleanupReport] = []
 
     async def scenario(admission: ManagerResourceAdmission) -> None:
-        assert await _admit(admission, reports, _delivery(sessions, T10).claim_one) == (None, None)
+        operation = _claim_op(_delivery(sessions, T10), _delivery(sessions, T10))
+        assert await _admit(admission, reports, operation) == (None, None)
         _assert_released(admission)
 
     _drive(scenario)
@@ -241,7 +261,8 @@ def test_a_suppression_with_an_unclean_release_is_retained_without_a_handle(
 
     async def scenario(admission: ManagerResourceAdmission) -> None:
         delivery = _delivery(_broken(sessions), T10)
-        value, error = await _admit(admission, reports, delivery.claim_one)
+        operation = _claim_op(delivery, _delivery(sessions, T10))
+        value, error = await _admit(admission, reports, operation)
         assert value is None
         assert type(error) is ClaimCleanupFault and error.uow_cleanup is Cleanup.UNRESOLVED
         _assert_retained(admission)
@@ -300,7 +321,7 @@ def test_a_durable_settlement_with_a_failed_check_in_is_retained_with_its_outcom
 
 @pytest.mark.parametrize("durable", [True, False], ids=["committed", "lost"])
 def test_an_unknown_claim_follows_its_report_and_hands_out_nothing(
-    owner_engine: Engine, native: Callable[..., sessionmaker[Session]], durable: bool
+    owner_engine: Engine, sessions: sessionmaker[Session], native: Callable[..., sessionmaker[Session]], durable: bool
 ) -> None:
     _seed(owner_engine)
     faulty = native()
@@ -310,7 +331,8 @@ def test_an_unknown_claim_follows_its_report_and_hands_out_nothing(
         delivery = _delivery(faulty, T10)
         restore = _fault_next_commit(faulty, durable=durable)
         try:
-            value, error = await _admit(admission, reports, delivery.claim_one)
+            operation = _claim_op(delivery, _delivery(sessions, T10))
+            value, error = await _admit(admission, reports, operation)
         finally:
             restore()
         assert value is None and type(error) is ClaimCommitUnknown
@@ -330,7 +352,7 @@ def test_an_unreachable_database_publishes_its_report_before_the_failure(
         delivery = _delivery(sessions, T10, lock_timeout_ms=100)
         with owner_engine.connect() as blocker, blocker.begin():
             blocker.exec_driver_sql("LOCK TABLE execution_outbox IN ACCESS EXCLUSIVE MODE")
-            _, error = await _admit(admission, reports, delivery.claim_one)
+            _, error = await _admit(admission, reports, claimer(delivery))
         assert type(error) is DependencyUnavailable
         _assert_released(admission)
 

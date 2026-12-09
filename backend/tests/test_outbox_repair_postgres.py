@@ -42,6 +42,7 @@ from gpu_marketplace.repositories.unit_of_work import (
     DependencyUnavailable,
     PostgresUnitOfWork,
 )
+from outbox_claim_helper import claim_next
 from phase2_pg_support import (
     ENVELOPE,
     FINISH_DUE_AT as _FIXED_FINISH_DUE_AT,
@@ -541,7 +542,7 @@ def test_normal_outbox_ports_and_repair_leave_each_others_fences_untouched(
 ) -> None:
     seeded = _seed_for_repair(owner_engine)
     delivery = _delivery(sessions, FINISH_DUE_AT)
-    claim = delivery.claim_one()
+    claim = claim_next(delivery)
     assert claim is not None
     original_wire = _wire_bytes(claim)
     delivery.settle(claim, Acknowledged())
@@ -549,7 +550,7 @@ def test_normal_outbox_ports_and_repair_leave_each_others_fences_untouched(
     assert isinstance(repair, RepairClaimed)
     assert json.dumps(repair.payload(), sort_keys=True, separators=(",", ":")).encode("utf-8") == original_wire
     before = _row(owner_engine, seeded.event_id)
-    assert delivery.claim_one() is None
+    assert claim_next(delivery) is None
     assert delivery.settle(claim, Acknowledged()).__class__.__name__ == "StaleClaimNoop"
     assert _row(owner_engine, seeded.event_id) == before
 
@@ -558,7 +559,7 @@ def test_normal_pending_claim_cannot_be_repaired_before_it_is_acked(
     owner_engine: Engine, sessions: sessionmaker[Session]
 ) -> None:
     seeded = _seed_for_repair(owner_engine)
-    normal = _delivery(sessions, FINISH_DUE_AT).claim_one()
+    normal = claim_next(_delivery(sessions, FINISH_DUE_AT))
     assert normal is not None and normal.event_id.hex == seeded.event_id.replace("-", "")
     result = _provider(sessions, PROBE_AT).claim_repair_resend(seeded.job_id, report=_Reports())
     assert result == RepairNoop(RepairNoopReason.OUTBOX_NOT_ACKED)
