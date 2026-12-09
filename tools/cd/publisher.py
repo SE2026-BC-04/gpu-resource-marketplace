@@ -74,11 +74,17 @@ def _archive_references(path: Path) -> set[str]:
 
 def verify_archive(archive: Path, checksum_file: Path, provenance_file: Path,
                    *, repository: str, tested_sha: str, tested_tree: str,
-                   run_id: str, run_attempt: str, event: str = "push") -> tuple[dict, str]:
+                   run_id: str, run_attempt: str, event: str = "push",
+                   requested_sha: str | None = None) -> tuple[dict, str]:
     if not _SHA.fullmatch(tested_sha) or not re.fullmatch(r"[0-9a-f]{40}", tested_tree):
         raise ValueError("tested commit and tree must be full Git object IDs")
-    if event not in {"push", "pull_request"} or not repository or not run_id or not run_attempt:
+    if event not in {"push", "pull_request", "workflow_dispatch"} or not repository or not run_id or not run_attempt:
         raise ValueError("image verification requires a supported event and exact workflow identity")
+    if event == "workflow_dispatch":
+        if not _SHA.fullmatch(str(requested_sha or "")) or requested_sha != tested_sha:
+            raise ValueError("manual verification requires the exact requested commit SHA")
+    elif requested_sha is not None:
+        raise ValueError("a requested commit SHA is only valid for manual workflow verification")
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     expected_checksum = checksum_file.read_text(encoding="utf-8").split()[0]
     if digest != expected_checksum:
@@ -92,6 +98,7 @@ def verify_archive(archive: Path, checksum_file: Path, provenance_file: Path,
         "workflow_run_attempt": str(run_attempt),
         "repository": repository.lower(),
         "provenance_schema_version": 2,
+        "requested_commit_sha": requested_sha,
     }
     for key, value in required.items():
         if provenance.get(key) != value:
@@ -99,14 +106,14 @@ def verify_archive(archive: Path, checksum_file: Path, provenance_file: Path,
     for key in ("source_tree_sha", "tested_tree_sha"):
         if not _SHA.fullmatch(str(provenance.get(key, ""))):
             raise ValueError(f"provenance field {key} is not a full Git tree SHA")
-    if event == "push":
+    if event in {"push", "workflow_dispatch"}:
         if (provenance.get("source_commit_sha") != tested_sha
                 or provenance.get("base_commit_sha") is not None
                 or provenance.get("base_tree_sha") is not None
                 or provenance.get("tested_merge_commit_sha") is not None
                 or provenance.get("tested_merge_tree_sha") is not None
                 or provenance.get("source_tree_sha") != provenance.get("tested_tree_sha")):
-            raise ValueError("main-push provenance must identify its tested source without PR-only SHAs")
+            raise ValueError("push/manual provenance must identify its tested source without PR-only SHAs")
     else:
         if (not _SHA.fullmatch(str(provenance.get("source_commit_sha", "")))
                 or not _SHA.fullmatch(str(provenance.get("base_commit_sha", "")))
@@ -238,6 +245,7 @@ class VerifiedImagePublisher:
             "event": provenance["event"],
             "repository": provenance["repository"],
             "source_commit_sha": source_context["source_commit_sha"],
+            "requested_commit_sha": provenance.get("requested_commit_sha"),
             "source_tree_sha": source_context["source_tree_sha"],
             "base_commit_sha": source_context.get("base_commit_sha"),
             "base_tree_sha": source_context.get("base_tree_sha"),
