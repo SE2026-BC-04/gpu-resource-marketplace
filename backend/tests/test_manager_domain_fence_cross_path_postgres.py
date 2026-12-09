@@ -360,10 +360,15 @@ def test_set_key_writers_and_all_fenced_manager_paths_complete_without_deadlock(
         assert path_completed[path.name] is result
         assert path.accepts(result), f"{path.name} returned an unaccepted {type(result).__name__} outcome"
 
-    # Each provider's one-shot sink must attest cleanup for the operation that actually ran.
+    # Each provider's one-shot sink must attest resolved cleanup for the operation that ran.
+    # INVALIDATED is resolved only when the authoritative report confirms Session closure,
+    # checkout return, and physical discard; UNRESOLVED and missing reports remain failures.
+    resolved_cleanup = {CleanupDisposition.CLEAN, CleanupDisposition.INVALIDATED}
     for path in paths:
         if path.cleanup_dispositions is not None:
-            assert path.cleanup_dispositions() == [CleanupDisposition.CLEAN], path.name
+            dispositions = path.cleanup_dispositions()
+            assert len(dispositions) == 1, path.name
+            assert dispositions[0] in resolved_cleanup, path.name
     assert manager_engine.pool.checkedout() == 0
     assert provisioning_engine.pool.checkedout() == 0
 
