@@ -260,6 +260,87 @@ def test_pr_source_context_uses_actual_synthetic_merge_parents(tmp_path) -> None
     assert context["tested_merge_tree_sha"] == merge_tree
 
 
+
+@pytest.mark.parametrize("mismatched_source", [False, True])
+def test_concurrency_provenance_uses_tested_merge_parents(
+    tmp_path, mismatched_source: bool
+) -> None:
+    workflow = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "test-concurrency.yml").read_text()
+    )
+    steps = workflow["jobs"]["repeated-races"]["steps"]
+    script = next(step["run"] for step in steps if step.get("id") == "input")
+
+    repository = tmp_path / "repo"
+    repository.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(repository), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git("init", "--quiet")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    (repository / "base").write_text("base\\n")
+    git("add", "base")
+    git("commit", "--quiet", "-m", "base")
+    actual_base = git("rev-parse", "HEAD")
+
+    git("checkout", "--quiet", "-b", "stale-base")
+    (repository / "old").write_text("outdated metadata\\n")
+    git("add", "old")
+    git("commit", "--quiet", "-m", "stale metadata base")
+    stale_base = git("rev-parse", "HEAD")
+
+    git("checkout", "--quiet", actual_base)
+    (repository / "source").write_text("source\\n")
+    git("add", "source")
+    git("commit", "--quiet", "-m", "source")
+    source_sha = git("rev-parse", "HEAD")
+
+    merge_tree = git("rev-parse", "HEAD^{tree}")
+    merge_sha = git("commit-tree", merge_tree, "-p", actual_base, "-p", source_sha)
+    git("checkout", "--quiet", "--detach", merge_sha)
+
+    summary = tmp_path / "summary"
+    output = tmp_path / "output"
+    env = {
+        **os.environ,
+        "EVENT_NAME": "pull_request",
+        "REQUESTED_SHA": merge_sha,
+        "EVENT_SHA": merge_sha,
+        "SOURCE_COMMIT_SHA": stale_base if mismatched_source else source_sha,
+        "BASE_COMMIT_SHA": stale_base,
+        "REPEAT_COUNT": "1",
+        "PR_REPEAT_COUNT": "3",
+        "PR_DRAFT": "false",
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }
+    run = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=repository,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if mismatched_source:
+        assert run.returncode != 0
+        assert "source SHA does not match merge parent" in run.stderr
+    else:
+        assert run.returncode == 0, run.stderr
+        evidence = summary.read_text(encoding="utf-8")
+        assert f"Base commit SHA: {actual_base}" in evidence
+        assert f"Source commit SHA: {source_sha}" in evidence
+        assert f"Tested merge commit SHA: {merge_sha}" in evidence
+        assert f"Base commit SHA: {stale_base}" not in evidence
+        assert "repeat_count=3" in output.read_text(encoding="utf-8")
+
+
 def test_backend_fast_selector_is_stable_for_partial_checkouts(tmp_path) -> None:
     selected = ("backend/tests/test_jobs_foundation.py", "backend/tests/test_identity_tokens.py")
     for test_path in reversed(selected):
