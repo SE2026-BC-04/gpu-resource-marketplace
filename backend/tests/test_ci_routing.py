@@ -323,6 +323,7 @@ def test_concurrency_provenance_uses_tested_merge_parents(
     }
     run = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", script],
+        check=False,  # The negative case intentionally expects a nonzero exit.
         cwd=repository,
         env=env,
         capture_output=True,
