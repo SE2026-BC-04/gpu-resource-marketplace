@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import threading
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -21,12 +21,14 @@ from gpu_marketplace.manager.composition import ManagerOwnedResources
 from gpu_marketplace.manager.config import ManagerPhase2Config
 from gpu_marketplace.manager.composition import ManagerCompositionError, ManagerRuntimeComposition
 from gpu_marketplace.manager.executor_lifecycle import SupervisorExecutorLifecycle
+from gpu_marketplace.manager.outbox_claim_runtime import ManagerOutboxClaimOwner
 from gpu_marketplace.manager.resource_admission import ManagerResourceLane
 from gpu_marketplace.manager.service import _cleanup_before_start
 from gpu_marketplace.manager.service import run_manager
 from gpu_marketplace.manager.supervisor import ManagerGroup, ManagerSupervisor
 from gpu_marketplace.manager.listing_discovery_ports import ListingLocator
 from gpu_marketplace.repositories.allocation_reconciliation import AllocationCommitted
+from gpu_marketplace.repositories.outbox_delivery import FencedClaim, OutboxDelivery
 from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
 from gpu_marketplace.manager.signer_readiness import ActiveWorkerKeySnapshotV1
 from gpu_marketplace.manager.composition import ManagerSignerReadinessResourceAdapter
@@ -388,8 +390,55 @@ def test_concrete_adapters_submit_and_deadline_runs_during_candidate_block() -> 
         try:
             scheduler = resources.scheduler.submit(_with_clean_report(lambda: "scheduler"))
             assert await scheduler.wait() == "scheduler"
-            claim = resources.outbox.wrap_claim(_with_clean_report(lambda: "outbox"))
-            assert await claim() == "outbox"
+            delivery = OutboxDelivery(
+                object(), owner="manager-test", lease=timedelta(seconds=30), scan_limit=1
+            )
+            due_candidate = SimpleNamespace(event_id=uuid4(), attempt_id=uuid4(), cursor=11)
+            now = datetime.now(timezone.utc)
+            fenced_claim = FencedClaim(
+                event_id=due_candidate.event_id,
+                attempt_id=due_candidate.attempt_id,
+                owner="manager-test",
+                lease_version=1,
+                delivery_attempts=1,
+                lease_until=now + timedelta(seconds=30),
+                claimed_at=now,
+                hard_deadline_at=now + timedelta(minutes=2),
+                payload_json='{"workload_profile":"demo-v1"}',
+            )
+            due_batch = SimpleNamespace(
+                starting_cursor=None,
+                candidates=(due_candidate,),
+                last_inspected_cursor=due_candidate.cursor,
+                exhausted_prefix=True,
+                cursor_after=lambda inspected: due_candidate.cursor if inspected else None,
+            )
+
+            def locate_due(report, *, after, bound):
+                assert after is None and bound == 1
+                _report_clean(report)
+                return due_batch
+
+            def claim_candidate(candidate, report):
+                assert candidate is due_candidate
+                _report_clean(report)
+                return fenced_claim
+
+            delivery.locate_due = locate_due
+            delivery.claim_candidate = claim_candidate
+            fenced_operations = resources.outbox.wrap_fenced_delivery(delivery)
+            claim_owner = ManagerOutboxClaimOwner(
+                operations=fenced_operations,
+                max_candidates_per_cycle=1,
+                scan_budget_seconds=1.0,
+                monotonic_clock=lambda: 10.0,
+            )
+            claim_context = SimpleNamespace(
+                group=ManagerGroup.OUTBOX_DISPATCH_RETRY,
+                claims_allowed=True,
+                stop_event=asyncio.Event(),
+            )
+            assert await claim_owner.claim_one(claim_context) == fenced_claim
             candidate_ticket = resources.finalization_outcome_owner.register(
                 "candidate_isolation_test"
             )
