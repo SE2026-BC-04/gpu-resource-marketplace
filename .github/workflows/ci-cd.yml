@@ -29,6 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       mode: ${{ steps.route.outputs.mode }}
+      backend: ${{ steps.route.outputs.backend }}
       manager: ${{ steps.route.outputs.manager }}
       simulator: ${{ steps.route.outputs.simulator }}
       frontend: ${{ steps.route.outputs.frontend }}
@@ -197,6 +198,60 @@ jobs:
           docker compose --env-file .env.example -f compose.yaml config --quiet
           docker compose --env-file .env.example -f compose.yaml -f compose.test.yaml config --quiet
           uv run --project backend --locked python -m tools.cd.validate_compose
+
+  backend-fast:
+    name: Backend Fast unit regression (no database or browser)
+    runs-on: ubuntu-24.04
+    needs: [route]
+    if: needs.route.outputs.mode == 'fast' && needs.route.outputs.backend == 'true'
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit_sha || github.sha }}
+          persist-credentials: false
+      - name: Assert this job is testing the event tree
+        run: test "$(git rev-parse HEAD)" = "$TESTED_COMMIT_SHA"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.12.15
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: 0.13.4
+          enable-cache: true
+      - name: Install only the locked backend test environment
+        run: uv sync --project backend --locked --group dev
+      - name: Run the focused Backend unit suite
+        run: |
+          mkdir -p artifacts
+          uv run --project backend --locked --group dev python - <<'PY'
+          import subprocess
+          import sys
+
+          from tools.ci.route_checks import backend_fast_test_paths
+
+          selected_paths = backend_fast_test_paths()
+          if not selected_paths:
+              raise SystemExit("the exact Backend Fast allowlist has no tests in this checkout")
+
+          report = "artifacts/backend-fast.xml"
+          subprocess.run(
+              [sys.executable, "-m", "pytest", "-rs", f"--junitxml={report}", *selected_paths],
+              check=True,
+          )
+          subprocess.run(
+              [sys.executable, "tools/verify_junit_evidence.py", report, "focused Backend unit suite"],
+              check=True,
+          )
+          print(f"Backend Fast collected paths: {len(selected_paths)}")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: backend-fast-junit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/backend-fast.xml
+          if-no-files-found: error
+          retention-days: 7
 
   backend-postgres:
     name: Backend and PostgreSQL tests
@@ -880,7 +935,7 @@ jobs:
   quality-gate:
     name: ${{ needs.route.outputs.mode == 'fast' && 'Draft Fast CI (not merge gate)' || 'Required technical quality gate' }}
     if: always()
-    needs: [route, validate, backend-postgres, manager-fast, simulator, frontend, compose-integration, image-archive-roundtrip, local-setup-powershell]
+    needs: [route, validate, backend-fast, backend-postgres, manager-fast, simulator, frontend, compose-integration, image-archive-roundtrip, local-setup-powershell]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -893,6 +948,7 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
           MODE: ${{ needs.route.outputs.mode }}
+          BACKEND_SELECTED: ${{ needs.route.outputs.backend }}
           MANAGER_SELECTED: ${{ needs.route.outputs.manager }}
           SIMULATOR_SELECTED: ${{ needs.route.outputs.simulator }}
           FRONTEND_SELECTED: ${{ needs.route.outputs.frontend }}
@@ -906,6 +962,7 @@ jobs:
           selected = {
               lane for lane, env_name in (
                   ("manager", "MANAGER_SELECTED"),
+                  ("backend", "BACKEND_SELECTED"),
                   ("simulator", "SIMULATOR_SELECTED"),
                   ("frontend", "FRONTEND_SELECTED"),
               ) if os.environ[env_name] == "true"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -9,10 +10,12 @@ import yaml
 
 from tools.cd.workflow_policy import ROOT, validate_workflows
 from tools.ci.route_checks import (
+    BACKEND_FAST_TEST_PATHS,
     FAST_JOB_BY_LANE,
     FULL_GATE_JOBS,
     LANES,
     MANAGER_FAST_TEST_PATHS,
+    backend_fast_test_paths,
     checkpoint_paths,
     classify_run,
     manager_fast_test_paths,
@@ -26,10 +29,14 @@ from tools.ci.route_checks import (
     [
         ("synchronize", ["backend/src/gpu_marketplace/manager/admission.py"], "fast", {"manager"}),
         ("synchronize", ["backend/tests/test_manager_resource_admission.py"], "fast", {"manager"}),
+        ("synchronize", ["backend/src/gpu_marketplace/jobs/models.py"], "fast", {"backend"}),
+        ("synchronize", ["backend/tests/test_jobs_foundation.py"], "fast", {"backend"}),
         ("synchronize", ["simulator/src/dispatch.py"], "fast", {"simulator"}),
         ("synchronize", ["frontend/src/App.tsx"], "fast", {"frontend"}),
         ("synchronize", ["backend/src/gpu_marketplace/manager/a.py", "frontend/src/App.tsx"], "full", set(LANES)),
         ("synchronize", ["backend/src/gpu_marketplace/common/db.py"], "full", set(LANES)),
+        ("synchronize", ["backend/src/gpu_marketplace/api/app.py"], "full", set(LANES)),
+        ("synchronize", ["backend/src/gpu_marketplace/listings/service.py"], "full", set(LANES)),
         ("synchronize", ["backend/pyproject.toml"], "full", set(LANES)),
         ("synchronize", ["backend/uv.lock"], "full", set(LANES)),
         ("synchronize", ["frontend/package-lock.json"], "full", set(LANES)),
@@ -130,12 +137,53 @@ def test_manager_fast_paths_select_only_files_present_in_this_checkout(tmp_path)
     assert manager_fast_test_paths(tmp_path) == (existing,)
 
 
+def test_backend_fast_suite_is_explicit_and_excludes_database_and_browser_tests() -> None:
+    root = Path(__file__).resolve().parents[2]
+    assert BACKEND_FAST_TEST_PATHS
+    assert all(path.startswith("backend/tests/") for path in BACKEND_FAST_TEST_PATHS)
+    assert all(
+        "postgres" not in path.lower() and "e2e" not in path.lower()
+        for path in BACKEND_FAST_TEST_PATHS
+    )
+    assert all(
+        "TestClient" not in (root / path).read_text(encoding="utf-8")
+        for path in BACKEND_FAST_TEST_PATHS
+    )
+    assert all((root / path).is_file() for path in backend_fast_test_paths(root))
+
+
+def test_ci_workflow_embedded_python_steps_compile() -> None:
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci-cd.yml").read_text())
+    for job_name in ("backend-fast", "quality-gate"):
+        steps = workflow["jobs"][job_name]["steps"]
+        scripts = [str(step.get("run", "")) for step in steps]
+        matching_scripts = [
+            re.search(r"python - <<'PY'\n(.*?)\nPY(?:\n|$)", script, re.DOTALL)
+            for script in scripts
+        ]
+        snippets = [match.group(1) for match in matching_scripts if match]
+        assert snippets, f"{job_name} must contain a Python heredoc"
+        for index, snippet in enumerate(snippets):
+            compile(snippet, f"{job_name}-heredoc-{index}", "exec")
+
+
+def test_backend_fast_selector_is_stable_for_partial_checkouts(tmp_path) -> None:
+    selected = ("backend/tests/test_jobs_foundation.py", "backend/tests/test_identity_tokens.py")
+    for test_path in reversed(selected):
+        path = tmp_path / test_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    assert backend_fast_test_paths(tmp_path) == tuple(
+        test_path for test_path in BACKEND_FAST_TEST_PATHS if test_path in selected
+    )
+
+
 def _results(*, mode: str, selected: set[str]) -> dict[str, str]:
     results = {job: "success" for job in FULL_GATE_JOBS}
-    results["manager-fast"] = "skipped"
+    results.update({job: "skipped" for job in FAST_JOB_BY_LANE.values()})
     if mode == "fast":
         results = {job: "skipped" for job in FULL_GATE_JOBS}
-        results["manager-fast"] = "skipped"
+        results.update({job: "skipped" for job in FAST_JOB_BY_LANE.values()})
         results["route"] = "success"
         for lane in selected:
             results[FAST_JOB_BY_LANE[lane]] = "success"
@@ -179,6 +227,34 @@ def test_full_gate_requires_every_full_job_and_skips_manager_fast_job() -> None:
     assert quality_gate_failures("full", set(), results)["backend-postgres"] == {
         "expected": "success",
         "actual": "skipped",
+    }
+
+
+@pytest.mark.parametrize("bad_result", ["failure", "cancelled", "timed_out", "skipped", "missing"])
+def test_full_gate_rejects_every_non_success_required_job_result(bad_result: str) -> None:
+    results = _results(mode="full", selected=set())
+    results["compose-integration"] = bad_result
+    assert quality_gate_failures("full", set(), results)["compose-integration"] == {
+        "expected": "success",
+        "actual": bad_result,
+    }
+
+
+def test_full_gate_rejects_a_missing_required_job_result() -> None:
+    results = _results(mode="full", selected=set())
+    del results["compose-integration"]
+    assert quality_gate_failures("full", set(), results)["compose-integration"] == {
+        "expected": "success",
+        "actual": "missing",
+    }
+
+
+def test_full_gate_requires_all_fast_only_jobs_to_be_skipped() -> None:
+    results = _results(mode="full", selected=set())
+    results["backend-fast"] = "success"
+    assert quality_gate_failures("full", set(), results)["backend-fast"] == {
+        "expected": "skipped",
+        "actual": "success",
     }
 
 
@@ -252,4 +328,18 @@ def test_workflow_policy_requires_every_checkout_to_follow_exact_manual_sha(tmp_
     content = content.replace("ref: ${{ inputs.commit_sha || github.sha }}", "ref: ${{ github.sha }}", 1)
     workflow.write_text(content, encoding="utf-8")
     with pytest.raises(ValueError, match="every CI/CD checkout"):
+        validate_workflows(tmp_path)
+
+
+def test_workflow_policy_rejects_backend_fast_provisioning_postgres(tmp_path) -> None:
+    _copy_workflows(tmp_path)
+    workflow = tmp_path / ".github" / "workflows" / "ci-cd.yml"
+    content = workflow.read_text(encoding="utf-8")
+    content = content.replace(
+        "      - name: Install only the locked backend test environment",
+        "      - name: Start PostgreSQL\n        run: docker compose up -d\n      - name: Install only the locked backend test environment",
+        1,
+    )
+    workflow.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="must not provision PostgreSQL"):
         validate_workflows(tmp_path)

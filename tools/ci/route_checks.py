@@ -9,8 +9,9 @@ import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-LANES = ("manager", "simulator", "frontend")
+LANES = ("backend", "manager", "simulator", "frontend")
 FAST_JOB_BY_LANE = {
+    "backend": "backend-fast",
     "manager": "manager-fast",
     "simulator": "simulator",
     "frontend": "frontend",
@@ -47,6 +48,29 @@ MANAGER_FAST_TEST_PATHS = (
 )
 _MANAGER_TEST_SET = frozenset(MANAGER_FAST_TEST_PATHS)
 
+# A small DB/browser-free backend regression suite for Draft Fast CI. Only the
+# Jobs and Identity source areas have matching focused coverage here. Changes to
+# API composition, Listings, persistence, verifier/key custody, migrations, or
+# tests outside this explicit allowlist conservatively fall through to Full CI.
+BACKEND_FAST_TEST_PATHS = (
+    "backend/tests/test_identity_normalization.py",
+    "backend/tests/test_identity_passwords.py",
+    "backend/tests/test_identity_service.py",
+    "backend/tests/test_identity_tokens.py",
+    "backend/tests/test_jobs_cancel_foundation.py",
+    "backend/tests/test_jobs_foundation.py",
+    "backend/tests/test_jobs_reference.py",
+    "backend/tests/test_jobs_submit_service.py",
+    "backend/tests/test_signed_v1_redaction.py",
+    "backend/tests/test_signed_v1_wire.py",
+)
+_BACKEND_TEST_SET = frozenset(BACKEND_FAST_TEST_PATHS)
+
+_BACKEND_FAST_SOURCE_PREFIXES = (
+    "backend/src/gpu_marketplace/identity/",
+    "backend/src/gpu_marketplace/jobs/",
+)
+
 
 def validate_manual_target(event: str, requested: str, actual: str) -> None:
     if event != "workflow_dispatch":
@@ -60,6 +84,11 @@ def validate_manual_target(event: str, requested: str, actual: str) -> None:
 def manager_fast_test_paths(root: Path = Path(".")) -> tuple[str, ...]:
     """Return only allowlisted Manager tests present in this exact checkout."""
     return tuple(path for path in MANAGER_FAST_TEST_PATHS if (root / path).is_file())
+
+
+def backend_fast_test_paths(root: Path = Path(".")) -> tuple[str, ...]:
+    """Return only the explicit DB/browser-free Backend tests in this checkout."""
+    return tuple(path for path in BACKEND_FAST_TEST_PATHS if (root / path).is_file())
 
 
 def checkpoint_paths(
@@ -103,6 +132,8 @@ def _lane_for_path(path: str) -> str | None:
         return "manager"
     if normalized in _MANAGER_TEST_SET:
         return "manager"
+    if normalized.startswith(_BACKEND_FAST_SOURCE_PREFIXES) or normalized in _BACKEND_TEST_SET:
+        return "backend"
     if normalized.startswith(("simulator/src/", "simulator/tests/")):
         return "simulator"
     if normalized.startswith(("frontend/src/", "frontend/tests/")):
@@ -146,7 +177,7 @@ def quality_gate_failures(
             expected[job] = "success"
     else:
         expected = {name: "success" for name in FULL_GATE_JOBS}
-        expected[FAST_JOB_BY_LANE["manager"]] = "skipped"
+        expected.update({job: "skipped" for job in FAST_JOB_BY_LANE.values()})
 
     return {
         name: {"expected": wanted, "actual": results.get(name, "missing")}

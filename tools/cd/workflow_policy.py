@@ -11,7 +11,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 REQUIRED_CI = {
-    "route", "validate", "backend-postgres", "manager-fast", "simulator", "frontend",
+    "route", "validate", "backend-fast", "backend-postgres", "manager-fast", "simulator", "frontend",
     "compose-integration", "image-archive-roundtrip", "local-setup-powershell",
     "quality-gate", "verified-main-artifact",
 }
@@ -63,7 +63,7 @@ def validate_workflows(root: Path = ROOT) -> None:
     if set(jobs) - REQUIRED_CI != {"publish-verified-images", "deploy-and-record"}:
         raise ValueError("CI/CD must retain exactly the two separately gated CD jobs")
     route = jobs["route"]
-    if not all(name in (route.get("outputs") or {}) for name in ("mode", "manager", "simulator", "frontend")):
+    if not all(name in (route.get("outputs") or {}) for name in ("mode", "backend", "manager", "simulator", "frontend")):
         raise ValueError("changed-path router must publish the selected CI mode and subsystem outputs")
     if "needs.route.outputs.mode != 'fast'" not in str(jobs["backend-postgres"].get("if", "")):
         raise ValueError("Full backend/PostgreSQL verification must not run as a Fast lane")
@@ -97,9 +97,30 @@ def validate_workflows(root: Path = ROOT) -> None:
     )
     if not project_step or "${GPM_TEST_SHARD%%/*}" not in str(project_step.get("run", "")):
         raise ValueError("each backend shard must own a unique disposable PostgreSQL project")
-    for name, lane in (("manager-fast", "manager"), ("simulator", "simulator"), ("frontend", "frontend")):
+    for name, lane in (
+        ("backend-fast", "backend"),
+        ("manager-fast", "manager"),
+        ("simulator", "simulator"),
+        ("frontend", "frontend"),
+    ):
         if f"needs.route.outputs.{lane}" not in str((jobs[name] or {}).get("if", "")):
             raise ValueError(f"draft Fast CI must route {name} through its subsystem dependency")
+    backend_fast_text = "\n".join(
+        str(step.get("run", "")) + str(step.get("name", ""))
+        for step in jobs["backend-fast"].get("steps") or []
+    ).lower()
+    if any(marker in backend_fast_text for marker in ("docker", "postgres", "playwright", "chromium", "npm ci")):
+        raise ValueError("Backend Fast lane must not provision PostgreSQL or browser E2E dependencies")
+    if "backend_fast_test_paths" not in backend_fast_text or "verify_junit_evidence.py" not in backend_fast_text:
+        raise ValueError("Backend Fast must run the explicit unit allowlist and verify non-empty test evidence")
+    backend_fast_uploads = [
+        step for step in jobs["backend-fast"].get("steps") or []
+        if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+    ]
+    if len(backend_fast_uploads) != 1 or (
+        (backend_fast_uploads[0].get("with") or {}).get("if-no-files-found") != "error"
+    ):
+        raise ValueError("Backend Fast must fail if its required JUnit artifact is missing")
     manager_fast_text = "\n".join(
         str(step.get("run", "")) + str(step.get("name", ""))
         for step in jobs["manager-fast"].get("steps") or []
