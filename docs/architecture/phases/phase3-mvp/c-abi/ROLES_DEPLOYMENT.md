@@ -138,9 +138,16 @@ All of this is from the reference, section 3 (candidate values are PENDING_PARAM
 Every value below is a placeholder: the addresses and hashes are repeated digits, the chain ID, dates, versions and
 commits are invented, and `maxQuoteTtlSeconds` is the smallest allowed value. `decimals` and `supplyCapBaseUnits` repeat
 the PENDING_PARAMS candidates of [UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md). `quoteTypeHash` and `commitment.domain`
-are the constants of [SIGNING.md](SIGNING.md). The schema forbids chain ID 1 and any environment other than `anvil`
-and `sepolia`; `sepolia` also requires `approval`. A consumer must in addition check that no `roles` holder is the
-deployer and that each hash matches the build and the chain, which a schema cannot express.
+are the constants of [SIGNING.md](SIGNING.md). No address is used twice: the four contracts, the deployer and each
+holder are different. The one exception is the admin multisig, which is listed once per contract because it holds
+`DEFAULT_ADMIN_ROLE` on all four. Hashes are distinct too.
+
+The schema forbids chain ID 1 and any environment other than `anvil` and `sepolia`; `sepolia` also requires
+`approval`. A schema cannot express the following, so a consumer must check them as well:
+
+- no `roles` holder is the deployer, and no holder is a contract address of the manifest;
+- no two entries share the same (`role`, `contract`) pair, so no role has two holders;
+- each hash matches the build and the chain.
 
 ```json
 {
@@ -177,34 +184,34 @@ deployer and that each hash matches the build and the chain, which a schema cann
     "ComputeToken": {
       "address": "0x1111111111111111111111111111111111111111",
       "version": "placeholder-1",
-      "deployTxHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "deployTxHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
       "deployBlock": 1,
-      "abiSha256": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "runtimeBytecodeKeccak256": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "abiSha256": "0x5555555555555555555555555555555555555555555555555555555555555555",
+      "runtimeBytecodeKeccak256": "0x9999999999999999999999999999999999999999999999999999999999999999",
       "reused": false
     },
     "GPURegistry": {
       "address": "0x2222222222222222222222222222222222222222",
       "version": "placeholder-1",
-      "deployTxHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "deployTxHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
       "deployBlock": 2,
-      "abiSha256": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "runtimeBytecodeKeccak256": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      "abiSha256": "0x6666666666666666666666666666666666666666666666666666666666666666",
+      "runtimeBytecodeKeccak256": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     },
     "JobEscrow": {
       "address": "0x3333333333333333333333333333333333333333",
       "version": "placeholder-1",
-      "deployTxHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "deployTxHash": "0x3333333333333333333333333333333333333333333333333333333333333333",
       "deployBlock": 3,
-      "abiSha256": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "runtimeBytecodeKeccak256": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      "abiSha256": "0x7777777777777777777777777777777777777777777777777777777777777777",
+      "runtimeBytecodeKeccak256": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     },
     "ResultAnchor": {
       "address": "0x4444444444444444444444444444444444444444",
       "version": "placeholder-1",
-      "deployTxHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "deployTxHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
       "deployBlock": 4,
-      "abiSha256": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "abiSha256": "0x8888888888888888888888888888888888888888888888888888888888888888",
       "runtimeBytecodeKeccak256": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
     }
   },
@@ -284,21 +291,21 @@ deployer and that each hash matches the build and the chain, which a schema cann
     {
       "role": "SETTLEMENT_ROLE",
       "contract": "JobEscrow",
-      "holder": "0x4444444444444444444444444444444444444444",
+      "holder": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "holderKind": "eoa",
       "lane": "settlement-lane"
     },
     {
       "role": "PAUSER_ROLE",
       "contract": "JobEscrow",
-      "holder": "0x3333333333333333333333333333333333333333",
+      "holder": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       "holderKind": "eoa",
       "lane": "pauser-key"
     },
     {
       "role": "ANCHOR_PUBLISHER_ROLE",
       "contract": "ResultAnchor",
-      "holder": "0x2222222222222222222222222222222222222222",
+      "holder": "0xcccccccccccccccccccccccccccccccccccccccc",
       "holderKind": "eoa",
       "lane": "anchor-lane"
     }
