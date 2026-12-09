@@ -889,6 +889,7 @@ def test_simulator_outbox_factory_builds_real_provider_and_transport_on_shared_o
             owner="manager-test-owner",
             lease=timedelta(seconds=30),
             scan_limit=1,
+            scan_budget_seconds=1,
             base_url="http://simulator:8080",
             config=config,
             max_request_bytes=4096,

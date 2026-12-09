@@ -463,7 +463,7 @@ def test_engine_bound_assembly_constructs_all_landed_runners():
             purge_scan_bound=2, purge_max_per_cycle=1,
             signer_inputs={'proof_ttl_seconds': 1, 'nonce_lifetime_seconds': 1, 'http_timeout_seconds': 1, 'max_response_bytes': 1024, 'retry_spacing_seconds': 1},
             scheduler_inputs={'max_listings': 1, 'initial_scan_immediately': True, 'scan_interval_seconds': 2, 'is_transient_failure': lambda _: False},
-            outbox_inputs={'owner': 'disposable-test', 'lease': timedelta(seconds=30), 'scan_limit': 1, 'base_url': 'http://simulator:8080', 'config': config, 'max_request_bytes': 4096, 'max_response_bytes': 4096, 'consume': lambda _: None},
+            outbox_inputs={'owner': 'disposable-test', 'lease': timedelta(seconds=30), 'scan_limit': 1, 'scan_budget_seconds': 1, 'base_url': 'http://simulator:8080', 'config': config, 'max_request_bytes': 4096, 'max_response_bytes': 4096, 'consume': lambda _: None},
             finalization_inputs={'max_bytes': 4096, 'max_depth': 8, 'candidate_scan_bound': 1, 'due_scan_bound': 1, 'acknowledgement_capacity': 1, 'acknowledgement_max_attempts': 1},
         )
         supervisor = built.build_supervisor(stop_event=asyncio.Event())

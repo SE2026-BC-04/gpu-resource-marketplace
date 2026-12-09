@@ -807,6 +807,7 @@ def test_fenced_delivery_requires_both_provider_operations_before_wiring() -> No
     async def scenario() -> None:
         delivery = object.__new__(OutboxDelivery)
         delivery.locate_due = lambda *_args, **_kwargs: None
+        delivery.claim_candidate = None
         adapter = OutboxExecutorAdapter(
             resource_admission=_managed_admission(),
             on_outcome=lambda _completion: None,
@@ -1072,8 +1073,26 @@ def test_composed_outbox_runner_skips_send_at_deadline_and_fences_exhausted_sett
         dispatched = []
         heartbeat = []
         delivery = object.__new__(OutboxDelivery)
+        candidate = SimpleNamespace(
+            event_id=claim.event_id,
+            attempt_id=claim.attempt_id,
+            cursor=SimpleNamespace(key=1),
+        )
 
-        def claim_one(report):
+        def locate_due(report, *, after, bound):
+            assert after is None and bound == 1
+            reports.append(report)
+            _clean_uow_report(report)
+            return SimpleNamespace(
+                starting_cursor=None,
+                candidates=(candidate,),
+                last_inspected_cursor=candidate.cursor,
+                exhausted_prefix=True,
+                cursor_after=lambda inspected: candidate.cursor if inspected else None,
+            )
+
+        def claim_candidate(received, report):
+            assert received is candidate
             reports.append(report)
             _clean_uow_report(report)
             return claim
@@ -1085,7 +1104,8 @@ def test_composed_outbox_runner_skips_send_at_deadline_and_fences_exhausted_sett
             _clean_uow_report(report)
             return result
 
-        delivery.claim_one = claim_one
+        delivery.locate_due = locate_due
+        delivery.claim_candidate = claim_candidate
         delivery.settle = settle
         resources = ManagerOwnedResources(
             admission,
@@ -1107,11 +1127,13 @@ def test_composed_outbox_runner_skips_send_at_deadline_and_fences_exhausted_sett
             return True
 
         stop_event = asyncio.Event()
-        runner = resources.create_outbox_runner(
+        runner = resources.create_fenced_outbox_runner(
             delivery=delivery,
             dispatch=dispatch,
             decide=decide,
             consume=consumed.append,
+            max_candidates_per_cycle=1,
+            scan_budget_seconds=1,
             wait_for_interval=stop_after_cycle,
         )
         context = SimpleNamespace(
@@ -1126,7 +1148,7 @@ def test_composed_outbox_runner_skips_send_at_deadline_and_fences_exhausted_sett
             await admission.drain()
 
             assert dispatched == []
-            assert reports and len(reports) == 2
+            assert reports and len(reports) == 3
             assert all(callable(report) for report in reports)
             assert consumed == [result]
             assert heartbeat == [True]

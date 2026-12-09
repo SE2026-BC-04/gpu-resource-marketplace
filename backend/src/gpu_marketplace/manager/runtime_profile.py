@@ -51,6 +51,7 @@ _SECTIONS = {
     'scheduler': {'max_listings': 'positive_int', 'initial_scan_immediately': 'bool',
         'scan_interval_seconds': 'positive_number'},
     'outbox': {'owner': 'text', 'lease_seconds': 'positive_number', 'scan_limit': 'positive_int',
+        'scan_budget_seconds': 'positive_number',
         'base_url': 'origin', 'max_request_bytes': 'positive_int', 'max_response_bytes': 'positive_int'},
     'repair': {'max_jobs': 'positive_int', 'max_repairs': 'positive_int', 'max_pending': 'positive_int',
         'lease_seconds': 'positive_number',

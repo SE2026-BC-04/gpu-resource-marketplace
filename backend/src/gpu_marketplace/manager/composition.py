@@ -626,50 +626,6 @@ class ManagerOwnedResources:
             self._admission, verifier, self._deliver_outcome
         )
 
-    def create_outbox_runner(
-        self,
-        *,
-        delivery: OutboxDelivery,
-        dispatch: Dispatch[FencedClaim, TransportOutcomeT],
-        decide: Callable[[FencedClaim, TransportOutcomeT], SettlementDecision],
-        consume: Callable[[SettlementResult], None],
-        repair_cycle: Callable | None = None,
-        wait_for_interval: WaitForInterval | None = None,
-        monotonic_clock: Callable[[], float] | None = None,
-    ) -> GroupRunner:
-        """Wire TV2's committed Outbox adapter through this composition owner.
-
-        Trusted production factories supply the configured delivery and
-        dispatch ports. The claim and settlement UoWs use this owner's
-        ``submit_db`` adapter; the pre-send deadline guard suppresses transport
-        at equality and settles it as ``Exhausted``. No lease, scan or retry
-        parameters are selected here.
-        """
-
-        guarded_dispatch = guard_outbox_dispatch_deadline(dispatch)
-
-        def decide_with_deadline(
-            claim: FencedClaim,
-            outcome: TransportOutcomeT | DispatchDeadlineElapsed,
-        ) -> SettlementDecision:
-            if isinstance(outcome, DispatchDeadlineElapsed):
-                return Exhausted()
-            return decide(claim, outcome)
-
-        claim_one, settle = self.outbox.wrap_delivery(
-            delivery,
-            decide=decide_with_deadline,
-            consume=consume,
-        )
-        return create_outbox_group_runner(
-            claim_one_committed=claim_one,
-            dispatch=guarded_dispatch,
-            settle=settle,
-            repair_cycle=repair_cycle,
-            wait_for_interval=wait_for_interval,
-            monotonic_clock=monotonic_clock,
-        )
-
     def create_fenced_outbox_runner(
         self,
         *,
@@ -729,6 +685,7 @@ class ManagerOwnedResources:
         owner: str,
         lease: timedelta,
         scan_limit: int,
+        scan_budget_seconds: float,
         base_url: str,
         config: ManagerPhase2Config,
         max_request_bytes: int,
@@ -746,6 +703,9 @@ class ManagerOwnedResources:
         claim result. ``consume`` is the settlement business-outcome path; the
         composition-wide observer also receives the typed completion and must
         not repeat settlement work (or must deduplicate by operation_id).
+        Discovery and candidate fencing use separate ``submit_db`` operations;
+        ``scan_limit`` is the explicit detached candidate bound and the monotonic
+        cycle budget is separately required. No ``claim_one`` fallback exists.
         """
 
         delivery = OutboxDelivery(
@@ -779,11 +739,13 @@ class ManagerOwnedResources:
                 **values,
             )
             repair_cycle = self.outbox_repair_owner.run_once
-        return self.create_outbox_runner(
+        return self.create_fenced_outbox_runner(
             delivery=delivery,
             dispatch=managed_dispatch,
             decide=decide_dispatch_observation,
             consume=consume,
+            max_candidates_per_cycle=scan_limit,
+            scan_budget_seconds=scan_budget_seconds,
             repair_cycle=repair_cycle,
             wait_for_interval=wait_for_interval,
             monotonic_clock=monotonic_clock,

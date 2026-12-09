@@ -307,6 +307,61 @@ def test_fenced_outbox_factory_uses_split_reported_uows_and_canonical_admission(
     asyncio.run(scenario())
 
 
+def test_simulator_outbox_factory_uses_fenced_provider_without_legacy_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        from gpu_marketplace.manager.config import ManagerPhase2Config
+
+        owner = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        resources = ManagerOwnedResources(
+            owner,
+            lambda _completion: None,
+            1,
+            1,
+            lambda _report: None,
+        )
+        config = ManagerPhase2Config(
+            dispatch_token="A" * 43,
+            database_url="postgresql+psycopg://gpm_manager_app:test@localhost/marketplace",
+        )
+        captured = {}
+
+        def fenced(**kwargs):
+            captured.update(kwargs)
+            return "fenced-runner"
+
+        monkeypatch.setattr(resources, "create_fenced_outbox_runner", fenced)
+        assert not hasattr(resources, "create_outbox_runner")
+        try:
+            result = resources.create_simulator_outbox_runner(
+                unit_of_work=object(),
+                owner="manager-test-owner",
+                lease=timedelta(seconds=30),
+                scan_limit=2,
+                scan_budget_seconds=0.75,
+                base_url="http://simulator:8080",
+                config=config,
+                max_request_bytes=4096,
+                max_response_bytes=256,
+                consume=lambda _result: None,
+            )
+
+            assert result == "fenced-runner"
+            assert captured["max_candidates_per_cycle"] == 2
+            assert captured["scan_budget_seconds"] == 0.75
+            assert type(captured["delivery"]) is OutboxDelivery
+            assert captured["dispatch"].__name__ == "send"
+        finally:
+            await _close_owner(owner)
+
+    asyncio.run(scenario())
+
+
 def test_worker_idle_does_not_imply_db_ownership_or_registry_settled() -> None:
     async def scenario() -> None:
         owner = _admission(

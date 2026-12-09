@@ -90,6 +90,7 @@
     "owner": "disposable-compose-manager",
     "lease_seconds": 30,
     "scan_limit": 2,
+    "scan_budget_seconds": 1,
     "base_url": "http://simulator:8080",
     "max_request_bytes": 4096,
     "max_response_bytes": 4096

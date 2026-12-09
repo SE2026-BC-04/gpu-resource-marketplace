@@ -39,6 +39,7 @@ def runtime_profile_values():
             'max_response_bytes': 4096, 'retry_spacing_seconds': 1},
         'scheduler': {'max_listings': 2, 'initial_scan_immediately': True, 'scan_interval_seconds': 2},
         'outbox': {'owner': 'isolated-manager', 'lease_seconds': 30, 'scan_limit': 2,
+            'scan_budget_seconds': 1,
             'base_url': 'http://simulator:8080', 'max_request_bytes': 4096, 'max_response_bytes': 4096},
         'repair': {'max_jobs': 2, 'max_repairs': 2, 'max_pending': 2,
             'lease_seconds': 30, 'repair_budget': 2, 'backoff_seconds': 2},
