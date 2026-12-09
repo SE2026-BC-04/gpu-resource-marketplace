@@ -20,7 +20,6 @@ from gpu_marketplace.repositories.outbox_delivery import FencedClaim
 from gpu_marketplace.repositories.outbox_repair import RepairClaimed
 from gpu_marketplace.manager.outbox import (
     ClaimForContext,
-    ClaimOneCommitted,
     Dispatch,
     OutboxDispatchCoordinator,
     OutboxPoller,
@@ -82,7 +81,6 @@ def guard_outbox_dispatch_deadline(
 
 def create_outbox_group_runner(
     *,
-    claim_one_committed: ClaimOneCommitted[ClaimT] | None = None,
     claim_for_context: ClaimForContext[ClaimT] | None = None,
     dispatch: Dispatch[ClaimT, TransportOutcomeT] | None,
     settle: Settle[ClaimT, TransportOutcomeT] | None,
@@ -104,7 +102,6 @@ def create_outbox_group_runner(
     dispatch, settlement, and Supervisor lifecycle behavior remain injected.
     """
     coordinator = OutboxDispatchCoordinator(
-        claim_one_committed=claim_one_committed,
         claim_for_context=claim_for_context,
         dispatch=dispatch,
         settle=settle,

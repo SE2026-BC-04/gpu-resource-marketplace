@@ -115,13 +115,13 @@ def test_outbox_candidate_owner_bounds_scan_alerts_hold_and_stops_at_first_claim
         sent = []
         settled = []
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=lambda: owner.claim_one(_context()),
+            claim_for_context=lambda context: owner.claim_one(context),
             dispatch=lambda claim: _append(sent, claim),
             settle=lambda claim, outcome: _append(settled, (claim, outcome)),
         )
 
         with caplog.at_level("WARNING"):
-            await coordinator.run_once()
+            await coordinator.run_once(_context())
 
         assert len(sent) == 1
         assert type(sent[0]) is FencedClaim
@@ -213,13 +213,13 @@ def test_outbox_candidate_owner_rejects_stale_claim_binding_before_http():
         )
         sends = []
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=lambda: owner.claim_one(_context()),
+            claim_for_context=lambda context: owner.claim_one(context),
             dispatch=lambda claim: _append(sends, claim),
             settle=lambda _claim, _outcome: _no_settlement(),
         )
 
         with pytest.raises(TypeError, match="does not match"):
-            await coordinator.run_once()
+            await coordinator.run_once(_context())
         assert sends == []
         assert owner.cursor is None
 
@@ -248,13 +248,13 @@ def test_outbox_candidate_owner_never_returns_http_authority_for_claim_faults(fa
         )
         sends = []
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=lambda: owner.claim_one(_context()),
+            claim_for_context=lambda context: owner.claim_one(context),
             dispatch=lambda claim: _append(sends, claim),
             settle=lambda _claim, _outcome: _no_settlement(),
         )
 
         with pytest.raises(type(failure)):
-            await coordinator.run_once()
+            await coordinator.run_once(_context())
         assert sends == []
         assert owner.cursor is None
 
@@ -567,12 +567,12 @@ def test_known_claim_is_not_dispatched_if_cycle_gate_closes_after_claim(gate):
         sends = []
         settlements = []
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=lambda: owner.claim_one(_context(stop_event=stop)),
+            claim_for_context=lambda context: owner.claim_one(context),
             dispatch=lambda claim: _append(sends, claim),
             settle=lambda claim, outcome: _append(settlements, (claim, outcome)),
         )
 
-        await coordinator.run_once()
+        await coordinator.run_once(_context(stop_event=stop))
 
         assert len(operations.claims) == 1
         assert owner.cursor is None

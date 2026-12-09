@@ -35,6 +35,7 @@ from gpu_marketplace.repositories.outbox_delivery import (
     FencedUpdated,
     OutboxDelivery,
     SettlementRequest,
+    reported_settlement_operation,
 )
 from gpu_marketplace.repositories.outbox_repair import (
     PostgresOutboxRepair,
@@ -125,11 +126,11 @@ def test_sync_claim_and_settlement_preserve_typed_results_and_async_dispatch() -
             settled.append((received_claim, received_outcome))
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=adapter.wrap_claim(sync_claim),
+            claim_for_context=lambda _context: adapter.wrap_claim(sync_claim)(),
             dispatch=dispatch,
             settle=adapter.wrap_settlement(sync_settle),
         )
-        await coordinator.run_once()
+        await coordinator.run_once(object())
         await executor.shutdown()
 
         assert worker_threads
@@ -239,12 +240,12 @@ def test_capacity_exhaustion_does_not_start_claim_dispatch_or_settlement() -> No
                 calls.append("settle")
 
             coordinator = OutboxDispatchCoordinator(
-                claim_one_committed=adapter.wrap_claim(sync_claim),
+                claim_for_context=lambda _context: adapter.wrap_claim(sync_claim)(),
                 dispatch=dispatch,
                 settle=adapter.wrap_settlement(settle),
             )
             with pytest.raises(ExecutorCapacityError):
-                await coordinator.run_once()
+                await coordinator.run_once(object())
 
             assert calls == []
             assert executor.snapshot().accepted == 1
@@ -278,13 +279,13 @@ def test_closed_executor_admission_propagates_without_outbox_side_effects() -> N
             calls.append("settle")
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=adapter.wrap_claim(sync_claim),
+            claim_for_context=lambda _context: adapter.wrap_claim(sync_claim)(),
             dispatch=dispatch,
             settle=settle,
         )
         try:
             with pytest.raises(ExecutorClosedError):
-                await coordinator.run_once()
+                await coordinator.run_once(object())
             assert calls == []
             assert executor.snapshot().accepted == 0
         finally:
@@ -430,11 +431,11 @@ def test_cancelled_claim_that_commits_late_is_not_dispatched() -> None:
             calls.append("settle")
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=adapter.wrap_claim(slow_committed_claim),
+            claim_for_context=lambda _context: adapter.wrap_claim(slow_committed_claim)(),
             dispatch=dispatch,
             settle=settle,
         )
-        task = asyncio.create_task(coordinator.run_once())
+        task = asyncio.create_task(coordinator.run_once(object()))
         try:
             await asyncio.wait_for(claim_started.wait(), timeout=2)
             task.cancel()
@@ -523,12 +524,12 @@ def test_capacity_rejection_during_settlement_is_not_reported_as_success() -> No
                 calls.append("settle")
 
             coordinator = OutboxDispatchCoordinator(
-                claim_one_committed=claim_one_committed,
+                claim_for_context=lambda _context: claim_one_committed(),
                 dispatch=dispatch,
                 settle=adapter.wrap_settlement(sync_settle),
             )
             with pytest.raises(ExecutorCapacityError):
-                await coordinator.run_once()
+                await coordinator.run_once(object())
 
             assert calls == ["claim", "dispatch"]
             assert coordinator._running is False
@@ -569,11 +570,11 @@ def test_cancellation_during_settlement_is_not_reported_as_success_or_retried() 
             settlement_done.set()
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_one_committed,
+            claim_for_context=lambda _context: claim_one_committed(),
             dispatch=dispatch,
             settle=adapter.wrap_settlement(sync_settle),
         )
-        task = asyncio.create_task(coordinator.run_once())
+        task = asyncio.create_task(coordinator.run_once(object()))
         try:
             await asyncio.wait_for(settle_started.wait(), timeout=2)
             task.cancel()
@@ -646,13 +647,13 @@ def test_unknown_claim_commit_propagates_without_dispatch_or_resubmission() -> N
             calls.append("settle")
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=adapter.wrap_claim(uncertain_claim),
+            claim_for_context=lambda _context: adapter.wrap_claim(uncertain_claim)(),
             dispatch=dispatch,
             settle=settle,
         )
         try:
             with pytest.raises(CommitOutcomeUnknown) as caught:
-                await coordinator.run_once()
+                await coordinator.run_once(object())
         finally:
             await executor.shutdown()
 
@@ -692,8 +693,18 @@ def test_managed_delivery_ports_forward_real_operation_bound_cleanup_reports() -
         )
         outcome = FencedUpdated(request, "ACKED")
         delivery = object.__new__(OutboxDelivery)
+        candidate = SimpleNamespace(event_id=claim.event_id, attempt_id=claim.attempt_id)
+        batch = SimpleNamespace(candidates=(candidate,))
 
-        def claim_one(report):
+        def locate_due(report=None, *, after, bound):
+            assert after is None
+            assert bound == 1
+            reports.append(report)
+            _clean_uow_report(report)
+            return batch
+
+        def claim_candidate(received, report=None):
+            assert received is candidate
             reports.append(report)
             _clean_uow_report(report)
             return claim
@@ -705,28 +716,32 @@ def test_managed_delivery_ports_forward_real_operation_bound_cleanup_reports() -
             _clean_uow_report(report)
             return outcome
 
-        delivery.claim_one = claim_one
+        delivery.locate_due = locate_due
+        delivery.claim_candidate = claim_candidate
         delivery.settle = settle
         adapter = OutboxExecutorAdapter(
             resource_admission=admission,
             on_outcome=completions.append,
         )
         try:
-            claim_port, settle_port = adapter.wrap_delivery(
+            operations = adapter.wrap_fenced_delivery(delivery)
+            settlement = reported_settlement_operation(
                 delivery,
                 decide=lambda _claim, _observation: Acknowledged(),
                 consume=consumed.append,
             )
+            settle_port = adapter.wrap_settlement(settlement)
 
-            returned_claim = await claim_port()
+            await operations.locate_due(after=None, bound=1)
+            returned_claim = await operations.claim_candidate(candidate)
             await settle_port(returned_claim, object())
             await admission.drain()
 
             assert returned_claim is claim
             assert reports and all(callable(report) for report in reports)
-            assert len(reports) == 2
+            assert len(reports) == 3
             assert consumed == [outcome]
-            assert len(completions) == 2
+            assert len(completions) == 3
             snapshot = admission.snapshot()
             assert snapshot.worker_idle is True
             assert snapshot.db_ownership_complete is True
@@ -817,6 +832,31 @@ def test_fenced_delivery_requires_both_provider_operations_before_wiring() -> No
                 adapter.wrap_fenced_delivery(delivery)
         finally:
             await _close_admission(adapter._resource_admission)
+
+    asyncio.run(scenario())
+
+
+def test_transition_era_claim_one_delivery_adapter_is_rejected() -> None:
+    async def scenario() -> None:
+        admission = _managed_admission()
+        delivery = object.__new__(OutboxDelivery)
+        delivery.claim_one = lambda *_args, **_kwargs: pytest.fail(
+            "legacy claim_one must never be invoked"
+        )
+        delivery.settle = lambda *_args, **_kwargs: None
+        adapter = OutboxExecutorAdapter(
+            resource_admission=admission,
+            on_outcome=lambda _completion: None,
+        )
+        try:
+            with pytest.raises(TypeError, match="locate_due.*claim_candidate"):
+                adapter.wrap_delivery(
+                    delivery,
+                    decide=lambda _claim, _observation: Acknowledged(),
+                    consume=lambda _outcome: None,
+                )
+        finally:
+            await _close_admission(admission)
 
     asyncio.run(scenario())
 
@@ -961,13 +1001,13 @@ def test_fenced_claim_faults_never_reach_http(fault: str) -> None:
             return "sent"
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_port,
+            claim_for_context=lambda _context: claim_port(),
             dispatch=dispatch,
             settle=lambda _claim, _outcome: asyncio.sleep(0),
         )
         try:
             with pytest.raises((ManagerResourceOutcomeDeliveryError, RuntimeError)):
-                await coordinator.run_once()
+                await coordinator.run_once(object())
             assert sends == []
             if fault == "locate_cleanup" or fault == "outcome_delivery":
                 assert claims == []
@@ -1013,11 +1053,12 @@ def test_managed_settlement_decide_failure_has_no_report_and_fails_closed() -> N
             on_outcome=lambda _completion: None,
         )
         try:
-            _claim_port, settle_port = adapter.wrap_delivery(
+            settlement = reported_settlement_operation(
                 delivery,
                 decide=lambda _claim, _observation: (_ for _ in ()).throw(primary),
                 consume=lambda _outcome: pytest.fail("there is no settlement outcome"),
             )
+            settle_port = adapter.wrap_settlement(settlement)
 
             with pytest.raises(RuntimeError) as caught:
                 await settle_port(claim, object())

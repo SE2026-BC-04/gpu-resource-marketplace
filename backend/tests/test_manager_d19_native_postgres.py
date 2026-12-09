@@ -145,7 +145,12 @@ def test_native_explicit_profile_runs_all_real_manager_groups(sessions, purge_en
 
 def test_native_committed_outbox_consumer_failure_blocks_clean_disposal(owner_engine, sessions):
     from gpu_marketplace.manager.__main__ import ManagerRuntimeOutcomeObserver
-    from gpu_marketplace.repositories.outbox_delivery import OutboxDelivery, FixedTestClock, FencedUpdated
+    from gpu_marketplace.repositories.outbox_delivery import (
+        FencedUpdated,
+        FixedTestClock,
+        OutboxDelivery,
+        reported_settlement_operation,
+    )
     from gpu_marketplace.manager.outbox_http import decide_dispatch_observation
     from gpu_marketplace.repositories.unit_of_work import PostgresUnitOfWork, MANAGER_IDENTITY
     seeded = repair._seed_for_repair(owner_engine,state='PENDING')
@@ -163,9 +168,15 @@ def test_native_committed_outbox_consumer_failure_blocks_clean_disposal(owner_en
         def failed_consumer(outcome):
             assert type(outcome) is FencedUpdated
             raise primary
-        claim_port,settle_port = built.resources.outbox.wrap_delivery(delivery,decide=decide_dispatch_observation,consume=failed_consumer)
+        fenced = built.resources.outbox.wrap_fenced_delivery(delivery)
+        settle_operation = reported_settlement_operation(
+            delivery, decide=decide_dispatch_observation, consume=failed_consumer
+        )
+        settle_port = built.resources.outbox.wrap_settlement(settle_operation)
         try:
-            claimed = await claim_port()
+            due = await fenced.locate_due(after=None, bound=1)
+            assert due.candidates
+            claimed = await fenced.claim_candidate(due.candidates[0])
             assert claimed is not None
             assert str(claimed.event_id) == seeded.event_id
             with pytest.raises(RuntimeError) as raised:

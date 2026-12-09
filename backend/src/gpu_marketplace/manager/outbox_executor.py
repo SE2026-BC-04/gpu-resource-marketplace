@@ -42,7 +42,6 @@ from gpu_marketplace.repositories.outbox_delivery import (
     OutboxDelivery,
     SettlementDecision,
     SettlementResult,
-    reported_settlement_operation,
 )
 
 from gpu_marketplace.repositories.outbox_repair import (
@@ -319,30 +318,18 @@ class OutboxExecutorAdapter(Generic[ClaimT, TransportOutcomeT]):
         decide: Callable[[FencedClaim, TransportOutcomeT], SettlementDecision],
         consume: Callable[[SettlementResult], None],
     ) -> tuple[ClaimOneCommitted[FencedClaim], Settle[FencedClaim, TransportOutcomeT]]:
-        """Bind TV2's actual claim and report-aware settlement operations.
+        """Reject the transition-era single-operation claim adapter.
 
-        This production wiring is available only through the canonical
-        ``submit_db`` owner. Claim cleanup is reported by
-        ``delivery.claim_one(report)``; settlement uses TV2's
-        ``reported_settlement_operation`` so the same operation-bound sink is
-        passed into ``delivery.settle(..., report=report)``. The typed result
-        is consumed once inside the accepted worker operation.
+        Manager dispatch must obtain a detached due hint, fence that exact
+        candidate in a separate reported UoW, and use a third operation for
+        settlement. Keeping this explicit failure makes stale callers fail
+        closed instead of silently restoring the unfenced ``claim_one`` path.
         """
-
-        if self._resource_admission is None:
-            raise ValueError(
-                "OutboxDelivery operations require managed DB resource admission"
-            )
-        if not isinstance(delivery, OutboxDelivery):
-            raise TypeError("delivery must be the managed OutboxDelivery adapter")
-        claim = self.wrap_claim(delivery.claim_one)
-        settlement = reported_settlement_operation(
-            delivery,
-            decide=decide,
-            consume=consume,
+        del delivery, decide, consume
+        raise TypeError(
+            "transition-era Outbox claim is disabled; require locate_due and "
+            "claim_candidate through wrap_fenced_delivery"
         )
-        settle = self.wrap_settlement(settlement)
-        return claim, settle
 
     def wrap_fenced_delivery(self, delivery: OutboxDelivery) -> ManagedOutboxFenceOperations:
         """Bind TV2's split due-hint and fenced-candidate UoWs to this owner.

@@ -56,7 +56,7 @@ def _runner(
     **options,
 ):
     return create_outbox_group_runner(
-        claim_one_committed=claim,
+        claim_for_context=lambda _context: claim(),
         dispatch=dispatch,
         settle=settle,
         **options,
@@ -724,7 +724,7 @@ def test_outbox_polls_normal_and_repairs_in_one_supervisor_cycle():
             assert context.stop_event is stop
             stop.set()
         context = SimpleNamespace(group=ManagerGroup.OUTBOX_DISPATCH_RETRY, stop_event=stop, claims_allowed=True, heartbeat=lambda: calls.append('heartbeat'))
-        runner = create_outbox_group_runner(claim_one_committed=claim, dispatch=dispatch, settle=settle, repair_cycle=repair)
+        runner = create_outbox_group_runner(claim_for_context=lambda _context: claim(), dispatch=dispatch, settle=settle, repair_cycle=repair)
         await runner(context)
         assert calls == ['normal', 'repair', 'heartbeat']
     asyncio.run(scenario())
