@@ -1,17 +1,18 @@
 # Durable Worker-level incident fence, v3 final delta (KL-D01 option C, set-hold only)
 
-**Status:** the direction of this final delta is **accepted by TV1**: `DEC-P2C-FENCE-FINAL-04` ([#159 comment 7432985035](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7432985035)), on top of the Q1..Q10 answers and with the amendments of TV2. Test-first implementation of **set-hold only** is authorized in this scope. TV2 still synchronizes the exact SQL, grants, matrix and test inventory. Nothing is implemented by this document. On `main` (section 6): the `0013` schema (#176), the set-hold writer and `set-hold` CLI (#180), the Job retention purge provider with `0015` (#182) and slice 1 of the domain fence, allocation and Listing discovery (#187, merge `a2bf38c`, scoped native evidence only). Nothing wires the purge provider, and the Manager's handling of `WORKER_SECURITY_HOLD` is `NOT_RUN`. Settlement (slice 2, #191) and the repair claim (slice 3a, #192) are Draft and `claim_one` is not fenced: a hold set today blocks no finalization, fallback or Outbox effect, and there is no complete incident hold. Every FEN acceptance stays `NOT_RUN` (section 5). Change class L2. **Clear, lift and recovery are on HOLD**, as are durable GA-6 rejection, Gate A/B acceptance, production credentials and parameters, mounting and activation. No new table, service or ledger. `DEC-P2C-FENCE-G1-CLOSEOUT-08` ([#159 comment 7437824914](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7437824914)): direction accepted, document synchronization required. `DEC-P2C-RETENTION-KEY-LIFECYCLE-09` ([#159 comment 7439095721](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7439095721)): DOC-01..05 accepted at source level at `56349f4`; D01..D05 are synchronized here, TV2 cross-owner review applied (R1..R5). Landing is a TV1 action; no FEN acceptance follows from it.
+**Status:** the direction of this final delta is **accepted by TV1**: `DEC-P2C-FENCE-FINAL-04` ([#159 comment 7432985035](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7432985035)), on top of the Q1..Q10 answers and with the amendments of TV2. Test-first implementation of **set-hold only** is authorized in this scope. TV2 still synchronizes the exact SQL, grants, matrix and test inventory. Nothing is implemented by this document. **Current state (2026-12-10, `main` `3ea983c`), landed in source** (section 6): the `0013` schema (#176), the set-hold writer and `set-hold` CLI (#180), the Job retention purge provider with `0015` (#182), the fence read of allocation and Listing discovery (#187), of settlement `T1`/`T2`, terminal housekeeping, deadline fallback and their discovery (#191), of the repair claim and its discovery (#192) and of the split Outbox claim and suppression (#201), bounded stress and killed-holder tests (#202) and the Manager composition (#111). The composed Manager claims through the fenced Outbox operations and calls the purge provider; it mounts no deadline fallback or terminal housekeeping write (section 3.2.2). The legacy repository method `OutboxDelivery.claim_one` is still unfenced in source; its removal (#203) is Draft and not landed. One finding on the Manager's finalization path is open (section 9). Source on `main` is not a deployment: no authorized runtime, real login provisioning, production parameter or activation follows, and **no FEN ID is accepted** (section 5). Change class L2. **Clear, lift and recovery are on HOLD**, as are durable GA-6 rejection, Gate A/B acceptance, production credentials and parameters, mounting and activation. No new table, service or ledger. `DEC-P2C-FENCE-G1-CLOSEOUT-08` ([#159 comment 7437824914](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7437824914)): direction accepted, document synchronization required. `DEC-P2C-RETENTION-KEY-LIFECYCLE-09` ([#159 comment 7439095721](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7439095721)): DOC-01..05 accepted at source level at `56349f4`; D01..D05 are synchronized here, TV2 cross-owner review applied (R1..R5). Landing is a TV1 action; no FEN acceptance follows from it.
 
 **Authority:** `DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-01` ([#167 comment 7429273789](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429273789)); `DEC-P2C-KEY-LIFECYCLE-CLOSEOUT-02` ([#167 comment 7429321476](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7429321476)); `DEC-P2C-SECURITY-CLOSEOUT-03` ([#159 comment 7430402200](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7430402200)), which approves the three-column direction, Worker-first serialization and the retire lock order, and answers Q1..Q10. Supersedes v1 ([#167 comment 7430156402](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7430156402)) and v2 ([#167 comment 7430578555](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/167#issuecomment-7430578555)). "TV2" below means comment 7432540223. `DEC-P2C-FENCE-FINAL-04` ([#159 comment 7432985035](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7432985035), "FINAL-04") is the latest TV1 decision and wins over earlier text.
 **Read at (TV3, v2):** `main` `3705c44b9a2ea6acc36a96e25d21c9701fe99ca3` (migrations 0001-0009); PR #167 `84a38fad1509e34858c651674da0b83f7e171aa1`; Database Design §11.1-11.3; ADR-006; Gate B v0.3 delta (#139). **Read at (TV2, as stated):** the same `main`; PR #168 `dd45645` (migration `0010`); PR #167 `edfcb55`. TV3 did not re-read #168 or #169 for v3.
-**Synchronized on 2026-12-07** with `main` `fb6483d` (merge of #140), which includes #173. **Landed** on `main`: migrations 0001-0013 (Gate B steps 1 to 3 `0010`, #168; `0011` #169; `0012` #172, merge `cc6f0a0`; `0013` #176, merge `a5a1e12`), the key provisioning writer and CLI (#167), the 0009 downgrade guard (#165), the active Worker key read provider (#170), the G1 provider integration test (#174), the unit-of-work cleanup fix (#175), D-19 discovery (#166), the ADR-006 retention-hold addendum (#173, merge `0537add`) and the GA-6 rejection design and test baseline (#140, merge `fb6483d`; durable rejection itself stays on `HOLD`). TV3 read the landed `0013` migration, readiness probe and tests for sections 1, 2 and 6. At that date the set-hold writer, every fenced domain path and the retention cleanup were not landed.
-**Synchronized on 2026-12-08** with `main` `a2bf38c`: `0014_gate_b_recovery`, the set-hold writer and `set-hold` CLI (#180, merge `a578663`), native tests of the provisioning writer (#183, merge `491822c`), the Job retention purge provider and `0015_job_purge` (#182, merge `1bf7fe9`) the provisioning identity boundary (#186, merge `3dfc02c`) and the fence read of allocation and Listing discovery (#187, merge `a2bf38c`) are landed. TV3 read the `0015` delete guard and grants, the purge provider, the set-hold writer and the identity checks for this synchronization and re-ran no test. **Not landed:** the fence read of settlement (#191, Draft), of the repair claim (#192, Draft), of `claim_one` and of every other remaining domain path, the Manager's handling of `WORKER_SECURITY_HOLD`, and any Manager use of the purge provider.
+**Historical snapshot, 2026-12-07:** synchronized with `main` `fb6483d` (merge of #140), which includes #173. **Landed** on `main`: migrations 0001-0013 (Gate B steps 1 to 3 `0010`, #168; `0011` #169; `0012` #172, merge `cc6f0a0`; `0013` #176, merge `a5a1e12`), the key provisioning writer and CLI (#167), the 0009 downgrade guard (#165), the active Worker key read provider (#170), the G1 provider integration test (#174), the unit-of-work cleanup fix (#175), D-19 discovery (#166), the ADR-006 retention-hold addendum (#173, merge `0537add`) and the GA-6 rejection design and test baseline (#140, merge `fb6483d`; durable rejection itself stays on `HOLD`). TV3 read the landed `0013` migration, readiness probe and tests for sections 1, 2 and 6. At that date the set-hold writer, every fenced domain path and the retention cleanup were not landed.
+**Historical snapshot, 2026-12-08:** synchronized with `main` `a2bf38c`: `0014_gate_b_recovery`, the set-hold writer and `set-hold` CLI (#180, merge `a578663`), native tests of the provisioning writer (#183, merge `491822c`), the Job retention purge provider and `0015_job_purge` (#182, merge `1bf7fe9`) the provisioning identity boundary (#186, merge `3dfc02c`) and the fence read of allocation and Listing discovery (#187, merge `a2bf38c`) are landed. TV3 read the `0015` delete guard and grants, the purge provider, the set-hold writer and the identity checks for that synchronization and re-ran no test. **Not landed at that date** (superseded by the next line): the fence read of settlement (#191, Draft), of the repair claim (#192, Draft), of `claim_one` and of every other remaining domain path, the Manager's handling of `WORKER_SECURITY_HOLD`, and any Manager use of the purge provider.
+**Synchronized on 2026-12-10** with `main` `3ea983c`: #191 (merge `145fbdd`), #192 (`ef68470`), #201 (`a6a9672`), #202 (`5edc728`) and #111 (`3ea983c`) are landed; none adds a migration, so the head is still `0015_job_purge`. TV3 read the Manager composition, runtime profile, purge, Outbox claim and repair runtimes and the fenced repositories, and the log of the post-merge CI run. TV3 ran no test for this synchronization.
 
 ## 0. Summary
 
 - Three columns on `workers`. No new table, service, queue or ledger.
 - Set-hold takes the D-18 Worker advisory lock **exclusive**. Every path that can create a business effect, change or purge held evidence, or claim a send takes it **shared**, before any domain lock, and reads the fence in a later statement of the same transaction.
-- On `main` `a2bf38c` only allocation and the retention purge take the Worker lock on the domain side, and both read the fence; Listing discovery filters held Workers as a hint without the lock. Finalization, fallback, outbox delivery and outbox repair take none.
+- In source on `main` `3ea983c`, allocation, settlement `T1` and `T2`, terminal housekeeping, deadline fallback, the split Outbox claim and suppression, the repair claim and the retention purge take the Worker lock shared and read the fence; discovery filters held Workers as a hint without the lock. The legacy `OutboxDelivery.claim_one` does neither, and the composed Manager does not call it. GA-6 rejection writes nothing (HOLD) and `TX-RESOLVE-DISPUTE` is design only.
 - The columns give a durable **current block**. Incident history is a controlled operator record outside the database.
 
 ## 1. Schema delta
@@ -73,7 +74,7 @@ One boolean is not an incident history: it names no key, window, evidence or rem
 - A column `UPDATE` privilege also allows an explicit row lock on `workers`, and `FOR UPDATE` would block foreign-key checks. The writer therefore takes **no explicit row lock** (no `FOR UPDATE`) on `workers`; FEN-DB-20 pins the foreign-key compatibility. **Residual risk (FINAL-04):** grants do not prevent row locks.
 - Manager (`gpm_manager_rw`): exactly `SELECT (id, security_hold, security_hold_version)` on `workers`, **landed in `0013`** (#176, `MANAGER_GRANTS` in `0013_worker_security_hold.py`, read by TV3). No `UPDATE`, hence no row lock on `workers`.
 - API: keeps its existing table-level `SELECT` (Q6). No DTO or public route exposes the fence columns.
-- Retention cleanup identity (CLOSEOUT-15, `DEC-P2B-CLOSEOUT-15` ([#159 comment 7461135961](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7461135961))): a **dedicated, least-privilege PostgreSQL purge identity** for the Manager-coordinated cleanup. `gpm_manager_rw` gets no broad `DELETE`, the cluster owner is not a runtime login, and there is no new service. This identity is decided; **its exact grant matrix and implementation are owned by TV2 and need TV1 acceptance before a migration that grants it lands.** TV3 reviews fence semantics, closed codes and role isolation. **Landed in `0015` (#182):** the group `gpm_purge_rw` (`NOLOGIN`) with the matrix of `TV2_PURGE_PROVIDER.md` section 2, which includes `SELECT (id, security_hold)` on `workers` and no write on it; the login `gpm_purge_app` is a reserved name that neither the role bootstrap nor a migration creates. TV1 accepted the matrix structure ([#182 comment 7490731990](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/182#issuecomment-7490731990)). No production login, credential, grant, Manager wiring or activation is authorized.
+- Retention cleanup identity (CLOSEOUT-15, `DEC-P2B-CLOSEOUT-15` ([#159 comment 7461135961](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7461135961))): a **dedicated, least-privilege PostgreSQL purge identity** for the Manager-coordinated cleanup. `gpm_manager_rw` gets no broad `DELETE`, the cluster owner is not a runtime login, and there is no new service. This identity is decided; **its exact grant matrix and implementation are owned by TV2 and need TV1 acceptance before a migration that grants it lands.** TV3 reviews fence semantics, closed codes and role isolation. **Landed in `0015` (#182):** the group `gpm_purge_rw` (`NOLOGIN`) with the matrix of `TV2_PURGE_PROVIDER.md` section 2, which includes `SELECT (id, security_hold)` on `workers` and no write on it; the login `gpm_purge_app` is a reserved name that neither the role bootstrap nor a migration creates. TV1 accepted the matrix structure ([#182 comment 7490731990](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/182#issuecomment-7490731990)). No production login, credential, grant or activation is authorized. #111 has since landed the Manager wiring in source (section 3.4); that provisions no login and deploys nothing.
 
 ### 2.2 Transaction
 
@@ -126,22 +127,23 @@ No key lock, no domain lock, no network call. It waits for in-flight shared hold
 7. The fence is the **Job's** Worker (Q8). Trusted key-ownership verification is unchanged; a hold is never turned into a rejection and does not bypass the GA-6 HOLD.
 8. Every transaction that reads the fence runs `READ COMMITTED`. Under `REPEATABLE READ` or `SERIALIZABLE` the snapshot is taken before the lock wait, so a read after the lock can miss a committed hold (TV2 probe, [#171 TV2 review](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/171) of `56349f4`). This binds every cleanup path and manual deletes. **Approved** (`DEC-P2B-GATEB-STEP4-10` ([#159 comment 7441587406](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7441587406)), #176 R1): Job deletion requires `READ COMMITTED` and refuses stronger isolation. The Worker lock shared and first, then the authoritative read in a later statement, is mandatory; the delete guard is defense in depth only; a missing or unreadable fence fails closed. **Landed in #176:** the guard refuses any other isolation first and then a Job whose Worker is held or cannot be read (`job_delete_needs_read_committed`, `job_delete_security_hold`); TV2 reports native tests of the guard (FEN-DB-17 in part). **Landed in #182:** the purge provider runs in `READ COMMITTED` and takes the Worker lock shared before any row lock; its evidence is in section 3.4.
 
-Intended lock-order property, not a proven result: domain paths take the Worker lock shared and first; the setter and key writers take it exclusive and no domain row lock, so this order is meant to introduce no lock cycle. The native evidence, FEN-DB-14 and FEN-DB-20, is `NOT_RUN`. A hash collision is expected to cause only false waiting.
+Intended lock-order property, not a proven result: domain paths take the Worker lock shared and first; the setter and key writers take it exclusive and no domain row lock, so this order is meant to introduce no lock cycle. The native evidence is bounded (section 5, FEN-DB-14 and FEN-DB-20, both `PARTIAL`): it is not proof of absence of deadlock. A hash collision is expected to cause only false waiting.
 
 ### 3.2 Matrix
 
 | Path | Worker lock | Fence read | Other locks | When held |
 |---|---|---|---|---|
-| Set-hold (new) | exclusive | CAS | Worker row via `UPDATE` | no-op |
+| Set-hold (landed, #180) | exclusive | CAS | Worker row via `UPDATE` | no-op |
 | Key register / K2 rotate | exclusive | none | key exclusive | **allowed** (replacement) |
 | Key retire | exclusive, first | none | key exclusive, second | Refused with a `RUNNING` Job (`JOB_RUNNING`, predicate order in 3.2.1; approved retire order; recheck active keys and `RUNNING`, then `retired_at`). Emergency exception needs its own TV1 decision |
-| `allocate_one_listing` | shared (exists) | after Worker lock, before any write | Listing, FIFO head | `Blocked` (new code `WORKER_SECURITY_HOLD`), zero writes |
-| `finalize_one` | shared (new) | after Listing, Job, attempt, allocation locks and the terminal check | Listing, Job, attempt, allocation, Inbox | New typed `SecurityHeld`; candidate stays `PENDING` |
-| `settle_terminal_pending` | shared (new) | same | same | `SecurityHeld`; `PENDING` rows not rewritten |
-| `deadline_fallback` | shared (new) | same | Listing, Job, attempt, allocation | `SecurityHeld`; no `SYSTEM_FAULT`, no release, also past the hard deadline |
-| GA-6 `reject_candidate` (writes nothing today) | shared (new), before the key try-lock | after locks | key try-lock, Listing, Job, attempt, Inbox | `SecurityHeld`; durable rejection stays on HOLD |
-| First dispatch and retry claim, and suppression (`claim_one`) | shared (new), 3.3 | before claim or suppress | exact Outbox row | Row untouched: no claim, no suppression, no attempt counted |
-| Repair claim (`claim_repair_resend`) | shared (new), 3.3 | before the claim CAS | Listing, Job, Outbox | `RepairNoop(SECURITY_HOLD)`; count, version, lease unchanged |
+| `allocate_one_listing` | shared (landed, #187) | after Worker lock, before any write | Listing, FIFO head | `Blocked(WORKER_SECURITY_HOLD)`, zero writes |
+| Settlement `T1` (`open_intent`) | shared (landed, #191) | after the row locks and graph checks, before any write | Listing, Job, attempt, allocation | `SecurityHeld`; no intent, zero writes |
+| `finalize_one` | shared (landed, #191) | after Listing, Job, attempt, allocation locks, the terminal and graph checks | Listing, Job, attempt, allocation, Inbox | `NoEffectClosed(SecurityHeld)`: only its own intent is closed `NO_EFFECT`; candidate stays `PENDING` |
+| `settle_terminal_pending` | shared (landed, #191) | after the row locks, the terminal check and the pending-row locks | same | `SecurityHeld`; `PENDING` rows not rewritten |
+| `deadline_fallback` | shared (landed, #191) | after the row locks, before the clock and the full `RUNNING` graph check | Listing, Job, attempt, allocation | `NoEffectClosed(SecurityHeld)`, also before the deadline; no `SYSTEM_FAULT`, no release, also past the hard deadline |
+| GA-6 `reject_candidate` (HOLD: raises `RejectionProvenanceBlocked`, touches no database) | design only: shared, before the key try-lock | design only: after locks | key try-lock, Listing, Job, attempt, Inbox | Design: `SecurityHeld`; durable rejection stays on HOLD |
+| First dispatch and retry claim, and suppression (`claim_candidate`) | shared (landed, #201), 3.3 | before claim or suppress | exact Outbox row | `ClaimSkipped(SECURITY_HOLD)`; row untouched: no claim, no suppression, no attempt counted |
+| Repair claim (`claim_repair_resend`) | shared (landed, #192), 3.3 | before the claim CAS | Listing, Job, Outbox | `RepairNoop(SECURITY_HOLD)`; count, version, lease unchanged |
 | ACK / retry settlement (`settle`), repair finish (`finish_repair_resend`) | none | none | as today | **Still recorded**: bookkeeping without business effect |
 | Ingress (`ingest_signed_result`) | none | none | Listing, Job | Unchanged. On time: stored `PENDING` and held. Late: refused; the deadline is not extended (Q3) |
 | Submit | none | none | as today | **Allowed**: the Job is `QUEUED` and not allocated while held (Q4) |
@@ -150,7 +152,7 @@ Intended lock-order property, not a proven result: domain paths take the Worker 
 | `TX-RESOLVE-DISPUTE` (Phase 3, design only) | shared, first | in a statement after the lock | domain locks, immutable locator rechecked | Resolution deferred: `OPEN` stays `OPEN` (3.4.1) |
 | Verification read, `reconcile_*` | none | none | read only | Unchanged. `NotSettled` is not permission to write |
 | Gate B slot housekeeping: acknowledgement, `ROLLED_BACK` closure, tightening to `UNRESOLVED` | none | none | as in Gate B | **Allowed**: no business row is written. Never takes a Worker lock after its domain locks (TV2) |
-| Candidate, due-Job, Listing discovery | none | hint filter only | none | Skip or page past held Workers so others do not starve |
+| Discovery: Listing (#187), candidate, terminal-pending and due-Job (#191), repair (#192), Outbox due (#201) | none | hint filter only | none | Skip or page past held Workers so others do not starve |
 
 The `attempt` lock before `allocation` is the Gate B order of `0010` (#168). TV1 accepted this matrix (FINAL-04); the TV3 contract KL-15 follows it. Retirement stays Worker `EXCLUSIVE`, then `key_id` `EXCLUSIVE`.
 
@@ -176,6 +178,26 @@ The self-check input is an explicit operator attestation for the exact kept key,
 
 No lifecycle step and no G1 proof clears the hold or changes the fence columns.
 
+### 3.2.2 Providers and the composed Manager (`main` `3ea983c`, read from source)
+
+A fenced provider and a Manager caller are separate facts. Callers below are in `manager/composition.py` unless another file is named.
+
+| Provider call | Caller in the composed Manager | Manager handling of a held answer |
+|---|---|---|
+| Allocation | Scheduler cycle (`create_postgres_scheduler_runner`) | `Blocked(WORKER_SECURITY_HOLD)`: warning `manager_scheduler_worker_security_hold`, next Listing |
+| `open_intent` (`T1`) | finalization runner | `SecurityHeld`: warning `manager_finalization_worker_security_hold`, no `T2` |
+| `finalize_one` (`T2`) | finalization runner | `NoEffectClosed(SecurityHeld)`: same warning, then the closure is acknowledged. A bare `SecurityHeld`, which the provider contract does not give for `T2`, is warned and kept unresolved |
+| Outbox `locate_due`, `claim_candidate` | `ManagerOutboxClaimOwner` (`outbox_claim_runtime.py`) over `wrap_fenced_delivery`, each unit of work with its own admission operation and cleanup report | `SECURITY_HOLD`: warning `manager_outbox_worker_security_hold`, no send, next candidate |
+| Repair claim | `ManagerOutboxRepairOwner` (`outbox_repair_runtime.py`), when repair inputs are given | `SECURITY_HOLD`: warning `manager_outbox_repair_security_hold`, no send |
+| Retention purge | `ManagerJobPurgeOwner.run_once()` at the end of each Scheduler cycle (`job_purge_runtime.py`) | `REFUSED SECURITY_HELD`: nothing deleted, no warning |
+| `deadline_fallback` | **none**: the deadline step only reads due Jobs and logs `manager_finalization_deadline_fallback_held` | - |
+| `settle_terminal_pending` | **none** | - |
+| GA-6 rejection | **none**: a rejected verdict is logged `manager_finalization_rejection_held_ga6`, nothing written | - |
+
+Because discovery hides held Workers, these warnings fire when a hold lands between a hint and the locked check; they are not a complete list of held Jobs.
+
+**Source wiring only.** `manager/__main__.py` mounts this composition only with an explicit runtime profile and `GPU_MARKETPLACE_MANAGER_DISPOSABLE_TEST_PROFILE=1`, and the loader accepts a `TEST_PROFILE`. An authorized deployed runtime, provisioning of real logins and credentials, alert routing, timings and SLOs, integrated acceptance and production activation are separate and none is claimed.
+
 ### 3.3 Outbox claims: per candidate
 
 For first dispatch, retry, repair and suppression:
@@ -191,7 +213,8 @@ For first dispatch, retry, repair and suppression:
 4. only then HTTP
 ```
 
-- Bounded per candidate: one call examines at most the configured scan limit, each candidate in its own transaction. `claim_one` today suppresses several rows in one transaction (confirmed by TV2), so this section changes that adapter.
+- Bounded per candidate: the caller examines at most its configured bound, each candidate in its own transaction. **Landed in #201** as `OutboxDelivery.locate_due` (unlocked hints) and `claim_candidate` (one hint, one transaction), in the order above; #111 composes them. A Worker lock not had within `lock_timeout_ms` gives `ClaimSkipped(NOT_DUE_OR_TAKEN)` with nothing written (Agent C [confirmed](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/201#issuecomment-7532772699)).
+- Two methods are named `claim_one`. The repository method `OutboxDelivery.claim_one` is the legacy claim: it handles several rows in one transaction and reads no fence. It is still in source on `main`; the composed Manager has no fallback to it (`wrap_delivery` raises, `wrap_claim` refuses managed admission). `ManagerOutboxClaimOwner.claim_one` is the Manager's bounded scanner over `locate_due` and `claim_candidate`, and is legitimate. [#203](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/203) removes the repository method; on 2026-12-10 it is Draft, in remediation after [TV1 review](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/203#issuecomment-7579531603) (head `101d45b`), and **not landed**.
 - `settle` writing `EXHAUSTED` while recording an observed send is **outside the fence** (TV2): it changes only the Outbox row and settles, releases or fails nothing. Consequence: such a row is never selected again, so the held-evidence disposition required before any lift (section 2.3) has to cover it.
 - Repair keeps `Listing -> Job -> Outbox` after the Worker lock.
 - Unknown claim `COMMIT`: no HTTP, as today.
@@ -205,10 +228,11 @@ While a Worker is held, no part of any evidence graph of its Jobs is purged, ter
 - Cleanup runs `READ COMMITTED` and refuses a stronger isolation. It locates `jobs.worker_id` without a lock and takes the Worker advisory lock **shared first**. After the lock returns it reads the fence in a later statement, as the authoritative check, **inside the same transaction that deletes**. It then takes the domain locks in the order Listing, Job, attempt and the other domain rows, the Dispute included once it exists (Gate B: attempt before allocation; the landed provider locks no allocation row, see below), and rechecks the immutable locator and the 552-hour retention. Held: delete zero rows of the Job's graph (Inbox, signed result, protected reference, attempt, Outbox, allocation, contribution, Dispute data, Job).
 - The check belongs inside the same transaction, or the guarded cleanup function, that deletes. A scan result never authorizes a delete.
 - The deleting identity is the dedicated purge identity of section 2.1 (`DEC-P2B-CLOSEOUT-15` ([#159 comment 7461135961](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7461135961))): least privilege, no broad `DELETE` for `gpm_manager_rw`, no cluster owner as runtime login, no new service. `fn_jobs_guard_delete` (section 1.2) is defense in depth and replaces none of the checks above. An unknown `COMMIT` of a delete is settled by **read-only reconciliation**, never by a blind retry of the `DELETE`.
-- **Landed in #182** (`repositories/job_purge.py`, `0015_job_purge`): one `READ COMMITTED` unit of work on the native login `gpm_purge_app`: unlocked locator, Worker lock shared, fence read, Listing `FOR UPDATE`, Job `FOR UPDATE`, locator recheck, attempts `FOR UPDATE`, then terminal status, settlement slot, no allocation that is not `RELEASED` and the 552 hours, then `DELETE` of the Job. The closed outcomes are in the table below. No Manager code calls the provider: discovery, pool and scheduling are Agent C's.
+- **Landed in #182** (`repositories/job_purge.py`, `0015_job_purge`): one `READ COMMITTED` unit of work on the native login `gpm_purge_app`: unlocked locator, Worker lock shared, fence read, Listing `FOR UPDATE`, Job `FOR UPDATE`, locator recheck, attempts `FOR UPDATE`, then terminal status, settlement slot, no allocation that is not `RELEASED` and the 552 hours, then `DELETE` of the Job. The closed outcomes are in the table below.
+- **Manager wiring in source, landed in #111.** `build_engine_bound_manager` builds `PostgresJobPurge` on a separate engine that must log in as `gpm_purge_app` on the same database as the Manager. `runtime_profile.py` gives that engine its own bounded pool (`purge_database`) and the sweep its bounds (`retention_purge.scan_bound`, `max_per_cycle`); no value is a production value. `create_postgres_job_purge_owner` binds the provider to read-only discovery under the Manager identity, and each Scheduler cycle ends with `run_once()`. `OUTCOME_UNKNOWN` is reconciled by a read; an unresolved result stops later sweeps and fails the drain; a Job read as `PRESENT` may be tried again by a later sweep, which repeats every check. No migration or role bootstrap creates `gpm_purge_app`; the disposable Compose smoke (`tools/compose_smoke.py`) creates a temporary one.
 - **Unreleased allocation (R182-01).** What keeps such a Job is a check, not a row lock on `allocations`: `fn_jobs_guard_delete` (`0015`) refuses the delete for every caller (`job_delete_active_allocation`). The provider reads the same condition earlier, also without a row lock, to answer `ALLOCATION_ACTIVE`; the purge login holds no lock privilege on `allocations`. `TV2_PURGE_PROVIDER.md` section 3 states why that read stays true.
 - **Owner and superuser maintenance (R182-08).** The lock checks of `fn_jobs_guard_delete` do not apply to a superuser or the database owner. A delete under either identity is an **explicitly authorized offline procedure**, never a runtime path: authorization names the operator, the Jobs and the window beforehand; the API, the Manager and every purge client are stopped and no hold setter or provisioning command runs for the whole window; no open or prepared transaction of a runtime, purge or provisioning role remains; the delete runs in `READ COMMITTED` and the retention, hold, settlement and allocation checks of the guard still bind; services restart only after the maintenance transaction has ended. Nothing in the database enforces this quiescence.
-- **Retention evidence.** `test_job_purge_postgres.py` runs the actual provider under the native login: both commit orders against a hold (the hold is set by the `0013` statement as test SQL on the owner connection, not by the set-hold writer), a stronger isolation refused, an unrelated Worker not blocked, a hold written without the lock stopped by the guard, direct deletes without the lock or with another Worker's lock refused, a session lock released before `COMMIT`, and the guard not waiting behind a queued setter. TV2 reported Linux CI 47895583249 on `fe5e76d` with these tests ([#182 comment 7493579212](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/182#issuecomment-7493579212)); TV3 did not re-run them. This is not FEN-DB-17 acceptance. The post-hold 3600 s obligation, the Manager's use of the port and a deployed smoke are `NOT_RUN`.
+- **Retention evidence.** `test_job_purge_postgres.py` runs the actual provider under the native login: both commit orders against a hold (the hold is set by the `0013` statement as test SQL on the owner connection, not by the set-hold writer), a stronger isolation refused, an unrelated Worker not blocked, a hold written without the lock stopped by the guard, direct deletes without the lock or with another Worker's lock refused, a session lock released before `COMMIT`, and the guard not waiting behind a queued setter. TV2 reported Linux CI 47895583249 on `fe5e76d` with these tests ([#182 comment 7493579212](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/182#issuecomment-7493579212)); TV3 did not re-run them. This is not FEN-DB-17 acceptance. The Manager's use of the port has unit tests without PostgreSQL (`test_manager_job_purge_runtime.py`, #111); integrated acceptance of it, the post-hold 3600 s obligation and a deployed smoke are `NOT_RUN`.
 - **Dispute hold (R182-04):** no Dispute table exists, so neither the provider nor the guard checks one. Both must be extended before Disputes are activated (Phase 3 gate).
 - Monitoring that only adds information (OPEN-Dispute exception marker, warnings) continues.
 - Keys are unaffected: there is no `DELETE` on `worker_public_keys`.
@@ -247,7 +271,8 @@ Resolution is deferred while the Worker is held: an `OPEN` Dispute stays `OPEN`,
 - Per TV2, the `0010` slot guard accepts `OPEN -> CLOSED` with `NO_EFFECT` for every kind (`FINALIZE`, `FALLBACK`, `REJECT`) when the identity is unchanged, the version steps by one and the intent was committed by an earlier transaction. It sets no condition on Job status or time. `CLOSED`, `UNRESOLVED` or another operation's slot cannot become `NO_EFFECT`. Own-slot (`owner_instance`) is enforced by the adapters; the database cannot prove it. Native tests on `0010` use the fallback path; the held case is FEN-DB-15.
 - A closure counts only when its `COMMIT` is **known**. Only then may the owner acknowledge. Unknown `T2` `COMMIT`: follow Gate B §3.3 (locked read: `CLOSED` with this id is durable; `OPEN` is not proof of rollback, so tighten). Never assume `NO_EFFECT`.
 - Acknowledgement, the `ROLLED_BACK` closure and tightening to `UNRESOLVED` take no Worker lock and stay allowed (section 3.2). If the owner dies before it, Gate B holds the slot (W13); the incident fence neither lifts nor recovers it, and a Gate B recovery does not clear the incident fence. Nothing lifts automatically.
-- Acknowledgement bound (#168, accepted as an unwired internal contract, [#159 comment 7437786650](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7437786650)): `FinalizationRepository` requires a positive `acknowledgement_capacity` with no default (`PENDING_PARAMS`). With the capacity full of unanswered acknowledgements, a new one returns `FenceAcknowledgementDeferred`, writes nothing and leaves the slot `CLOSED`. An unanswered one is never evicted; tightening a contradiction is not deferred; a restart has no evidence.
+- Landed: the fence in `T1` and both `T2` calls (#191). The composed Manager (#111) sends only the `FINALIZE` kind; it mounts no fallback `T2`. A `finalize_one` failure before `COMMIT` is not handled there (section 9).
+- Acknowledgement bound (#168, accepted then as an unwired internal contract, [#159 comment 7437786650](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7437786650); composed by #111 with the value still injected): `FinalizationRepository` requires a positive `acknowledgement_capacity` with no default (`PENDING_PARAMS`). With the capacity full of unanswered acknowledgements, a new one returns `FenceAcknowledgementDeferred`, writes nothing and leaves the slot `CLOSED`. An unanswered one is never evicted; tightening a contradiction is not deferred; a restart has no evidence.
 - Caller obligation: keep the exact unanswered closures in bounded ownership and reconcile them before the deferred work; no busy retry, no unbounded queue; `FenceLost` does not mean the acknowledgement was applied.
 
 ## 4. Commit orders and failures
@@ -271,38 +296,62 @@ Resolution is deferred while the Worker is held: an `OPEN` Dispute stays `OPEN`,
 | Unknown `COMMIT` of a domain operation racing the hold | Read-only reconciliation decides what committed. Nothing committed and held: no re-drive. Committed: it preceded the hold; escalate |
 | Setter times out before `COMMIT` is sent | Proves only that **this** transaction did not set the hold, not that the Worker is not held: another setter may have set it. In a new transaction take the same exclusive Worker lock, then read, and report only what was read. Until that read succeeds the state is unknown to the operator. No unbounded automatic retry; a repeat is an operator decision after the read. If no read succeeds the landed writer reports `HOLD_STATE_UNKNOWN`. A timeout at or after `COMMIT` is an unknown `COMMIT` (section 2.2) |
 
-**Availability (Q10):** non-terminal Jobs of a held Worker stay `RUNNING` and their GPUs stay allocated until authorized remediation, including Jobs outside the suspect window. Alert and escalate to TV1; nothing releases them automatically. Alert wiring and timings are TV1's and `PENDING_PARAMS`.
+**Availability (Q10):** non-terminal Jobs of a held Worker stay `RUNNING` and their GPUs stay allocated until authorized remediation, including Jobs outside the suspect window. Alert and escalate to TV1; nothing releases them automatically. The Manager source logs the warnings of section 3.2.2; routing them to an alert, and the timings, are TV1's and `PENDING_PARAMS`.
 
-## 5. Native tests (acceptance: all `NOT_RUN`)
+## 5. Native tests and evidence (no FEN ID accepted)
 
-TV2's landed file `backend/tests/test_worker_security_hold_postgres.py` carries `FEN-DB-01` to `-04` and `-20` and parts of `-05` and `-17`; TV2 reports its native results in #176 and TV3 has not re-run them. This table is the acceptance scope, and nothing below is claimed as passed by TV3. Since then, landed files give evidence that accepts none of these IDs: `test_job_purge_postgres.py` (#182, relevant to FEN-DB-17), `test_worker_security_hold_writer_postgres.py` (#180, writer-level, relevant to FEN-DB-19 and -20) and `test_domain_fence_allocation_postgres.py` (#187, allocation and Listing discovery only, relevant to FEN-DB-06 and -13 and to FEN-SEC-01, -03 and -04). Every test that needs a fenced domain path that is not on `main` is `NOT_RUN`.
+This section is the acceptance scope. A status stays `NOT_RUN`, `PARTIAL` or `BLOCKED` until TV1 records an acceptance; a green CI run or a source reading is not one.
+
+- `PARTIAL`: a landed test covers part or all of the text of the ID. It is evidence, not acceptance.
+- `NOT_RUN`: TV3 found no landed test for what the ID asks.
+- `BLOCKED`: needs something on HOLD.
 
 Two sessions, real PostgreSQL, native runtime logins, deterministic barriers, no sleeps as proof.
 
+### 5.0 Landed evidence by revision
+
+Counts in the third column are the authors' own reports. The last column is what the post-merge CI of `main` `3ea983c` ([run 48447721068](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/48447721068), SUCCESS) shows for those files in its log, read by TV3.
+
+| Source (PR head, merge) | Test files and scope | Author's record | On `3ea983c` |
+|---|---|---|---|
+| #176 (merge `a5a1e12`) | `test_worker_security_hold_postgres.py`: schema, guard, grants, downgrade | TV2, in #176 | 76 passed |
+| #180 (merge `a578663`) | `test_worker_security_hold_writer_postgres.py`: set-hold writer and key writer | writer-level | 63 passed |
+| #182 (merge `1bf7fe9`) | `test_job_purge_postgres.py`: purge provider under its native login | TV2, section 3.4 | 89 passed |
+| #187 (merge `a2bf38c`) | `test_domain_fence_allocation_postgres.py`: allocation and Listing discovery | TV2, `TV2_DOMAIN_FENCE_SLICE1.md` | 16 passed |
+| #191 (`bf2040e`, `145fbdd`; [CI](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/48122059803)) | `test_domain_fence_settlement_postgres.py`, `test_domain_fence_ingress_postgres.py`: `T1`, `T2`, housekeeping, fallback, discovery, ingress at provider level | TV2, `TV2_DOMAIN_FENCE_SLICE2.md` | 50 and 4 passed |
+| #192 (`d8043fb`, `ef68470`; [CI](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/48122074597)) | `test_domain_fence_repair_postgres.py`: repair claim and discovery | TV2: 178 with related files | 16 passed |
+| #201 (`822f234`, `a6a9672`; [CI](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/48198779102)) | `test_domain_fence_outbox_claim_postgres.py`: split claim and suppression | TV2: 134 focused and regression | 55 passed |
+| #202 (`a8450b8`, `5edc728`; [CI](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/48251247029)) | `test_domain_fence_stress_postgres.py`: seven fenced paths, each against the hold setter and `rotate` on one Worker, in a bounded number of rounds; a killed setter; a killed shared holder on allocation, `open_intent`, Outbox claim, repair claim | TV2: 13 passed in 7 runs; its 20-file regression had 1 failure in this new file, fixed, and was not rerun in full | 13 passed |
+| #111 (`a576450`, `3ea983c`) | `test_manager_domain_fence_cross_path_postgres.py`: one bounded round that also includes retention purge, Outbox retry and suppression, one Worker per path; it calls the providers, not the Manager owners. Consumer unit tests: `test_manager_job_purge_runtime.py`, `test_manager_outbox_claim_runtime.py`, `test_manager_outbox_repair_runtime.py`, `test_manager_finalization_outcome_owner.py`, `test_manager_ownership_boundary.py` | Agent C / TV1, in #111 | cross-path 5 passed, purge runtime 12 passed; other files not counted here |
+
+**Limits.** #202 is a bounded search: it is not proof of absence of deadlock and not full FEN-DB-12 or FEN-DB-14; it excludes the retention purge, key operations against GA-6 rejection, readiness and production parameters. The #111 round adds the purge but proves no absence of deadlock either. Nothing here shows end-to-end behaviour across API, Manager, Simulator and database under a hold.
+
+**Independent re-execution by TV3** exists only for earlier heads: #191 at `6fa9c8f` merged with `a2bf38c` ([48 passed in the fence file](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/191#issuecomment-7521542695)) and #192 at `160cd07` merged with `a2bf38c` ([178 passed](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/192#issuecomment-7521543712)). Neither is the landed head. TV3 did not re-run #201, #202 or the native tests of #111 ([its #111 review](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/111#issuecomment-7561292801) at `e777eae` relied on CI for PostgreSQL).
+
 ### 5.1 TV2
 
-| ID | Test |
-|---|---|
-| FEN-DB-01 | Upgrade from fresh and populated databases; defaults; single Alembic head |
-| FEN-DB-02 | Guard: `INSERT` accepts only false/NULL/0; on `UPDATE` only the set edge succeeds; `true -> false`, version skip or decrease, re-stamping refused |
-| FEN-DB-03 | Least privilege, the exact column matrix: API `INSERT` and `UPDATE` and Manager writes `42501`; provisioning login limited to the three columns; Manager cannot lock the Worker row |
-| FEN-DB-04 | Downgrade refuses while any `security_hold_version > 0`, also against a concurrent set |
-| FEN-DB-05 | Set vs set; stale version |
-| FEN-DB-06 | Set vs allocation, both orders |
-| FEN-DB-07 | Set vs `finalize_one`, both orders, including the aggregate insert |
-| FEN-DB-08 | Set vs `deadline_fallback`, both orders, at and after the deadline |
-| FEN-DB-09 | Set vs terminal housekeeping and the GA-6 seam (no durable rejection), both orders |
-| FEN-DB-10 | Set vs first claim, retry claim, suppression and repair claim, both orders; counters unchanged when held; ACK and finish still recorded |
-| FEN-DB-11 | Ingress around set: on time stored and never settled; late refused |
-| FEN-DB-12 | Unknown `COMMIT` of set, both durable results; killed setter and killed shared holder |
-| FEN-DB-13 | Restart: new engine and process see the hold on every path |
-| FEN-DB-14 | Concurrency stress of set, key writers and all domain paths: no `40P01` |
-| FEN-DB-15 | Gate B: set before `T1`, between `T1` and `T2`, after `T2`; refused `NO_EFFECT`; unknown `T2` `COMMIT` |
-| FEN-DB-16 | Readiness expects the new revision and privilege matrix and fails closed on a lagging database |
-| FEN-DB-17 | Set vs retention purge, both orders, including the delete guard; held Worker keeps the whole graph; another Worker is still purged; a cleanup that is not `READ COMMITTED` is refused |
-| FEN-DB-18 | Outbox per candidate: no HTTP before a known claim `COMMIT`; unknown `COMMIT` sends nothing; scan stays bounded |
-| FEN-DB-19 | Set vs key register, rotate, complete/abort and retire, both orders, with the outcomes of section 3.2.1; the fence columns are unchanged by every key operation |
-| FEN-DB-20 | The uncommitted `UPDATE` of the setter does not block the foreign-key checks of finalization; the writer holds no `FOR UPDATE` row lock |
+| ID | Test | Status | Evidence and gap |
+|---|---|---|---|
+| FEN-DB-01 | Upgrade from fresh and populated databases; defaults; single Alembic head | `PARTIAL` | #176 |
+| FEN-DB-02 | Guard: `INSERT` accepts only false/NULL/0; on `UPDATE` only the set edge succeeds; `true -> false`, version skip or decrease, re-stamping refused | `PARTIAL` | #176 |
+| FEN-DB-03 | Least privilege, the exact column matrix: API `INSERT` and `UPDATE` and Manager writes `42501`; provisioning login limited to the three columns; Manager cannot lock the Worker row | `PARTIAL` | #176 |
+| FEN-DB-04 | Downgrade refuses while any `security_hold_version > 0`, also against a concurrent set | `PARTIAL` | #176 |
+| FEN-DB-05 | Set vs set; stale version | `PARTIAL` | #176 (statement), #180 (writer) |
+| FEN-DB-06 | Set vs allocation, both orders | `PARTIAL` | #187 |
+| FEN-DB-07 | Set vs `finalize_one`, both orders, including the aggregate insert | `PARTIAL` | #191, provider level |
+| FEN-DB-08 | Set vs `deadline_fallback`, both orders, at and after the deadline | `PARTIAL` | #191, provider level; no Manager caller |
+| FEN-DB-09 | Set vs terminal housekeeping and the GA-6 seam (no durable rejection), both orders | `PARTIAL` | housekeeping: #191. GA-6 seam half `BLOCKED` (HOLD, no fence in `reject_candidate`) |
+| FEN-DB-10 | Set vs first claim, retry claim, suppression and repair claim, both orders; counters unchanged when held; ACK and finish still recorded | `PARTIAL` | #201, #192 |
+| FEN-DB-11 | Ingress around set: on time stored and never settled; late refused | `PARTIAL` | #191 ingress file; the HTTP callback route is not exercised |
+| FEN-DB-12 | Unknown `COMMIT` of set, both durable results; killed setter and killed shared holder | `PARTIAL` | #202 (not durable, killed setter, four holder paths); durable result in the writer tests. Other holder paths not killed |
+| FEN-DB-13 | Restart: new engine and process see the hold on every path | `PARTIAL` | new engine in #187, #191, #192, #201; no restart of a Manager process |
+| FEN-DB-14 | Concurrency stress of set, key writers and all domain paths: no `40P01` | `PARTIAL` | #202, #111, with the limits of 5.0 |
+| FEN-DB-15 | Gate B: set before `T1`, between `T1` and `T2`, after `T2`; refused `NO_EFFECT`; unknown `T2` `COMMIT` | `PARTIAL` | #191, provider level |
+| FEN-DB-16 | Readiness expects the new revision and privilege matrix and fails closed on a lagging database | `NOT_RUN` | #176 landed the readiness checks; TV3 mapped no test to this ID |
+| FEN-DB-17 | Set vs retention purge, both orders, including the delete guard; held Worker keeps the whole graph; another Worker is still purged; a cleanup that is not `READ COMMITTED` is refused | `PARTIAL` | #176 (guard), #182 (provider), #111 (round) |
+| FEN-DB-18 | Outbox per candidate: no HTTP before a known claim `COMMIT`; unknown `COMMIT` sends nothing; scan stays bounded | `PARTIAL` | #201 (provider), #111 (consumer unit tests) |
+| FEN-DB-19 | Set vs key register, rotate, complete/abort and retire, both orders, with the outcomes of section 3.2.1; the fence columns are unchanged by every key operation | `PARTIAL` | #180 writer tests, which state they are not acceptance of this ID |
+| FEN-DB-20 | The uncommitted `UPDATE` of the setter does not block the foreign-key checks of finalization; the writer holds no `FOR UPDATE` row lock | `PARTIAL` | #176, #180 |
 
 FEN-DB-01 and -04 also cover the refusals of section 6 (wrong parent, extra head, drifted privileges, connected Manager, shadowed `search_path`, lock timeout), each with no partial change.
 
@@ -310,17 +359,17 @@ TV2 owns FEN-DB-01 to -20 (FINAL-04).
 
 ### 5.2 TV3
 
-| ID | Test |
-|---|---|
-| FEN-SEC-01 | On every effect path a held Worker leaves Job, attempt, Allocation, Listing counter, Inbox row and bytes, signed results, keys, contribution and aggregate unchanged |
-| FEN-SEC-02 | A valid signature on an on-time held receipt is not accepted; no rejection, penalty or `WORKER_FAULT` |
-| FEN-SEC-03 | Another Worker proceeds normally; no discovery starvation |
-| FEN-SEC-04 | A fresh valid G1 `SignerReadiness` does not override the hold |
-| FEN-SEC-05 | K2 registration allowed while held; K1 retirement refused with a `RUNNING` Job |
-| FEN-SEC-06 | Typed outcomes, logs and DTOs expose no key, signature, envelope, credential or fence column |
-| FEN-SEC-07 | Inventory: every path that writes or deletes Job, Allocation or Inbox state is in the matrix |
+| ID | Test | Status | Evidence and gap |
+|---|---|---|---|
+| FEN-SEC-01 | On every effect path a held Worker leaves Job, attempt, Allocation, Listing counter, Inbox row and bytes, signed results, keys, contribution and aggregate unchanged | `PARTIAL` | per-path assertions in #187, #191, #192, #201; not every listed item on every path |
+| FEN-SEC-02 | A valid signature on an on-time held receipt is not accepted; no rejection, penalty or `WORKER_FAULT` | `PARTIAL` | #191 at persistence level; through ingress and the Manager together `NOT_RUN` |
+| FEN-SEC-03 | Another Worker proceeds normally; no discovery starvation | `PARTIAL` | #187, #191, #192, #201; #111 round |
+| FEN-SEC-04 | A fresh valid G1 `SignerReadiness` does not override the hold | `PARTIAL` | #187, allocation |
+| FEN-SEC-05 | K2 registration allowed while held; K1 retirement refused with a `RUNNING` Job | `PARTIAL` | #180 writer tests |
+| FEN-SEC-06 | Typed outcomes, logs and DTOs expose no key, signature, envelope, credential or fence column | `NOT_RUN` | #111 unit tests check some fixed warning texts only |
+| FEN-SEC-07 | Inventory: every path that writes or deletes Job, Allocation or Inbox state is in the matrix | `NOT_RUN` | - |
 
-TV4: race and acceptance with the real Scheduler. TV5: signer quiesce compatibility. TV1: runtime handling of `SecurityHeld` (#111).
+TV4: race and acceptance with the real Scheduler. TV5: signer quiesce compatibility. TV1: runtime handling of `SecurityHeld` (landed in source in #111, section 3.2.2; acceptance not recorded).
 
 ## 6. Delivery constraints
 
@@ -328,7 +377,8 @@ TV4: race and acceptance with the real Scheduler. TV5: signer quiesce compatibil
   1. `0011_worker_key_raw_unique` (`KL-D04-UNIQUE-01`; #169, landed `2e13170`);
   2. `0012`: provisioning role grants and key guard (#172, landed `cc6f0a0`);
   3. `0013_worker_security_hold` (#176, landed `a5a1e12`, schema only), which moves the readiness grant delta and adds the new guard to the mandatory list of the probe;
-  4. `0014_gate_b_recovery` and then `0015_job_purge` (#182), the single head on `main` `a2bf38c`.
+  4. `0014_gate_b_recovery` and then `0015_job_purge` (#182), still the single head on `main` `3ea983c`.
+- Fenced code landed on `main`, in order, with no further migration or grant: #187 (`a2bf38c`, allocation and Listing discovery), #191 (`145fbdd`, settlement, housekeeping, fallback and discovery), #192 (`ef68470`, repair claim and discovery), #201 (`a6a9672`, split Outbox claim), #202 (`5edc728`, tests only), #111 (`3ea983c`, Manager composition). Not landed: #203 (Draft).
 - Numbering `0010` to `0013` with a single head, and readiness and downgrade guards, are accepted (FINAL-04).
 - Upgrade preconditions, **landed in #176** (TV2; the migration refuses, with no partial change): live connection only; exact parent `0012`; one approved head; `search_path` resolving to `public`, temporary shadowing included; every lock wait bounded (the session `lock_timeout`, or `10s`); exact roles, runtime and provisioning privileges, the provisioning ones also as ACL entries; the global `UNIQUE` of `0011` and the key guard of `0012` by the rollout probe's own checks; the `fn_jobs_guard_delete` body of `0010`; no connected `gpm_manager_app`; privileges read back before commit.
 - Downgrade, **landed in #176**: `READ COMMITTED`; same `search_path` and lock bounds; `ACCESS EXCLUSIVE` on `workers` before any hold is read; refuses while a `gpm_manager_app` login is connected and while any `security_hold_version > 0`; restores the `0010` delete guard and removes the grants, trigger, checks and columns. A setter queued behind the downgrade finds the columns gone. With lift on HOLD, one set hold ends downgrade.
@@ -339,7 +389,7 @@ TV4: race and acceptance with the real Scheduler. TV5: signer quiesce compatibil
   - R176-04: upgrade and downgrade exclude a connected Manager login, bound lock waits and take `ACCESS EXCLUSIVE` before any hold history is read; downgrade is refused once any hold exists. `pg_stat_activity` is a point-in-time check, never proof against a reconnect.
 - `0013` is schema only: the migration alone is not claimed to prevent any allocation, finalization, fallback or Outbox business effect.
 - The retention purge identity of `DEC-P2B-CLOSEOUT-15` ([#159 comment 7461135961](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7461135961)) is **not** part of `0010` to `0013`: its grants are `0015` (#182). Applying `0015` to a deployment is not authorized.
-- Protection starts only when schema **and** fenced code are both deployed. Older binaries ignore the fence. Do not claim an incident hold works before every effect path is fenced and the native tests pass.
+- Protection starts only when schema **and** fenced code are both deployed. Older binaries ignore the fence. Do not claim an incident hold works before every effect path is fenced and the native tests pass. Landed source meets neither the deployment condition nor acceptance.
 - The change of `0013` updated `rollout_readiness`, the ORM model, Database Design §9 and §11, and the TV3 contract KL-15 and KL-25 (read as landed). The ADR-006 retention addendum landed separately in #173 and precedes any retention implementation (FINAL-04). Older binaries must not run once the fence is applied.
 
 ## 7. Resolved by TV1 7430402200
@@ -361,7 +411,23 @@ TV4: race and acceptance with the real Scheduler. TV5: signer quiesce compatibil
 
 FINAL-04 decided the former questions on the `INSERT` guard, row locks, FEN-DB-19, ADR-006, KL-15 and `fn_jobs_guard_delete`. Still open:
 
-1. **TV2:** slice 1 (allocation and Listing discovery, #187) is on `main`; settlement (slice 2, #191) and the repair claim (slice 3a, #192) are Draft, and `claim_one` is not fenced. The Manager's handling of `WORKER_SECURITY_HOLD` (Agent C / TV4) is `NOT_RUN` (`DEC-P2B-DOMAIN-FENCE-CLOSEOUT-18` ([#159 comment 7504173416](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/159#issuecomment-7504173416))).
-2. **TV3:** the set-hold writer and `set-hold` CLI are on `main` (#180). `N-13` is `BLOCKED` in its rejection half and full `N-14` is `NOT_RUN`: they need the GA-6 reject path (HOLD), not a fixture.
-3. **TV1 / Agent C:** the purge provider has no Manager consumer; discovery, pool, scheduling, timeouts (`PENDING_PARAMS`) and the creation of `gpm_purge_app` are open.
+1. **TV2:** slices 1, 2, 3a, 3b and 4 (#187, #191, #192, #201, #202) are landed. Open: removal of the legacy `OutboxDelivery.claim_one` (#203, Draft); the `PARTIAL` and `NOT_RUN` items of section 5.1.
+2. **TV3:** the set-hold writer and `set-hold` CLI are on `main` (#180). `N-13` is `BLOCKED` in its rejection half and full `N-14` is `NOT_RUN`: they need the GA-6 reject path (HOLD), not a fixture. FEN-SEC is not accepted and -06 and -07 are `NOT_RUN` (section 5.2); no TV3 record yet confirms the claim precedence of #201 or the reading of the #202 results.
+3. **TV1 / Agent C:** the finding of section 9; no Manager caller for deadline fallback or terminal housekeeping (section 3.2.2); real provisioning of `gpm_purge_app` and other logins, timeouts and bounds (`PENDING_PARAMS`), alert routing, an authorized deployed runtime, integrated acceptance and activation.
 4. Retention scope: FINAL-04 holds the whole Job graph of a held Worker. A Job of another Worker naming a held Worker's key is not held. Unbound rejected Inbox rows and audit events keep their own TTL.
+
+## 9. Open findings after #111
+
+### 9.1 P1: a `finalize_one` failure before `COMMIT` leaves the `FINALIZE` intent `OPEN`
+
+**State on 2026-12-10: open, not fixed.** `main` is the #111 merge `3ea983c` (PR head `a576450`); TV3 found no later commit or open PR that changes this path, and no reply from TV1 or TV2. Raised by Codex ([thread](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/111#discussion_r4865312907)) and analysed by TV3 ([#111 comment 7577742346](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/111#issuecomment-7577742346)). **Code reading only: not reproduced, no test run.**
+
+Line numbers are those of `manager/composition.py` at `3ea983c`.
+
+1. `T1` commits the intent `OPEN`. In `finalize`, `finalize_one` (`T2`) runs next. A failed begin or statement, a lock timeout `55P03` included, raises `DependencyUnavailable`; only a failure of the `COMMIT` itself becomes `CommitRolledBack` or `CommitUnknown`.
+2. Lines 1543-1544 re-raise every error other than `FinalizationCommitOutcomeUnknown`. `close_rolled_back` is reached only from a returned result, so the intent is not closed.
+3. The transient classifier (lines 1644-1650) lists `DependencyUnavailable`, but `InboxFinalizationCoordinator.run_once` (`manager/finalization.py`) calls `finalize` outside the `try` that uses it. The error leaves the poller.
+4. A later `open_intent` carries a new `operation_id` and gets `FenceHeld` for the `OPEN` slot (`finalization_fence.py`). By this reading the valid receipt does not finalize and the allocation stays reserved; with recovery and lift on HOLD, TV3 found nothing that clears it.
+5. The detached path (`reconcile_detached_finalization`, lines 1223-1224) returns `False` for such an error: the outcome stays unresolved and the intent is not closed.
+
+Suggested direction, **not decided** (TV1 / TV2): treat `DependencyUnavailable` from `finalize_one` as no `COMMIT` attempted, close that exact intent with `close_rolled_back` and acknowledge it, keep an unresolved owner if the close cannot complete, then raise as today; with a native test that holds the Listing lock past `lock_timeout`. This document authorizes no code change, recovery or lift.
