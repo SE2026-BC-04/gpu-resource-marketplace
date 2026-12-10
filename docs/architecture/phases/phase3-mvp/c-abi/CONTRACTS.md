@@ -155,6 +155,7 @@ NONE --fund--> FUNDED --bind--> BOUND --settle--> PAID
 | `getEscrow(bytes32 escrowId)` | anyone | none | state and terms |
 | `totalHeld() returns (uint256)` | anyone | none | sum held in `FUNDED` and `BOUND` |
 | `actionDigestOf(bytes32 actionId) returns (bytes32)` | anyone | none | digest of a `bind` or `settle`, zero if unused |
+| `isRetiredQuoteSigner(address account) returns (bool)` | anyone | none | read (section 5.5) |
 | `pauseFunding()` | `PAUSER_ROLE` | none | blocks `fund` and `bind` |
 | `resumeFunding()` | governance only | none | unblocks them |
 
@@ -168,7 +169,8 @@ Settlement decision codes: `1` = `PAY`, `2` = `REFUND`. Every other value, `0` i
 age of a quote, and it does not limit how long an escrow stays `BOUND`. [TV1]
 
 - The signature rules are in `SIGNING.md`. The signer role is checked at `fund` only. Revoking it stops unfunded
-  quotes; it does not change a `FUNDED` escrow, so `BINDER_ROLE` must not bind one that the backend rejects. [new]
+  quotes of that address for as long as it does not hold the role (section 5.5); it does not change a `FUNDED` escrow, so
+  `BINDER_ROLE` must not bind one that the backend rejects. [new]
 - State and `totalHeld` are updated before the external token call, with reentrancy protection and `SafeERC20`; the
   received balance is checked against `amount`. [ref]
 - A token sent directly to the contract is not a deposit and cannot be recovered. [ref]
@@ -196,7 +198,7 @@ action ID; `EscrowReclaimed` is the TV3 way to do that.
 
 Errors [new]: `FundingIsPaused`, `EscrowAlreadyUsed`, `WrongEscrowState`, `ZeroValue`, `PayerMismatch`,
 `WrongDeployment`, `InvalidQuoteSignature`, `ProviderMismatch`, `QuoteExpired`, `QuoteTtlTooLong`,
-`NotYetExpired`, `InvalidDecision`, `TransferAmountMismatch`, `ActionIdUsed`.
+`NotYetExpired`, `InvalidDecision`, `TransferAmountMismatch`, `ActionIdUsed`, `QuoteSignerRetired`.
 
 ### 5.4 Trust limit of settlement
 
@@ -207,6 +209,25 @@ storage, so it cannot send funds to a third party or change an amount, and it ca
 Pausing does not stop it. The response is to revoke the role, quarantine unclear actions and reconcile (section 7 and
 [ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md)). The assumption is explicit: the backend settlement authority is trusted, and nothing here
 claims a trustless result. [ref]
+
+### 5.5 Retired quote signers
+
+[new], a TV3 proposal for R198-03.
+
+- When an account that holds `QUOTE_SIGNER_ROLE` loses it, by `revokeRole` or `renounceRole`, `JobEscrow` marks the
+  account as retired in the same transaction.
+- Granting `QUOTE_SIGNER_ROLE` to a retired account reverts with `QuoteSignerRetired`. The mark cannot be cleared.
+- Implementation point: the internal `_revokeRole` and `_grantRole` of the access control library. No new event;
+  `RoleGranted` and `RoleRevoked` are the history.
+
+Why on chain: the rule "never reuse a retired signer" matters exactly when someone makes a mistake, for example by
+restoring an old configuration, and off-chain records can be lost with it. An attacker's pre-signed quotes can carry any
+future `expiresAt`, so no waiting period makes a regrant safe. The cost is one mapping, one getter and one error, and a
+signer revoked by mistake has to be replaced by a new key.
+
+Limits: it does not protect against a hostile governance, which can grant a new address that it controls, and it covers
+one contract only. The durable off-chain history of retired keys is still required
+([ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) section 5.1).
 
 ## 6. ResultAnchor
 
@@ -260,6 +281,7 @@ The IDs are those of reference Phase 3C section 10. All are NOT_RUN.
 | INV-14 | a provider `ref` is registered once and its version only increases | [ref] [TV1] |
 | INV-15 | once `actionDigestOf(id)` is non-zero on a contract it never changes, and every later call with that ID reverts | [TV1] [new] |
 | INV-16 | a successful action stores exactly the digest of its own function and arguments (section 10); a reverted call stores nothing | [TV1] [new] |
+| INV-17 | an account that lost `QUOTE_SIGNER_ROLE` on a `JobEscrow` never holds it again there | [new] |
 
 ## 9. Decided questions
 

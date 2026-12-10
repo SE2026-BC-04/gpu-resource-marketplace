@@ -84,7 +84,7 @@ Exact signatures and selectors belong to the ABI artifact (R198-05, not written 
 | Governance | grant roles to anyone, including itself; resume funding | withdraw tokens directly, change the cap, upgrade a contract (none is upgradeable) | granting itself a role is the way to act, so the multisig and its rotation are the control |
 | `FAUCET_MINTER_ROLE` | mint to any recipient with fresh claim IDs: the fixed amount per claim, until the daily cap and the supply cap stop it | mint a different amount, reuse a claim ID, exceed either cap | revoke; account eligibility and cooldown were never enforced on chain; section 6 |
 | `REGISTRAR_ROLE` | register providers with any wallet, change a wallet, deactivate a provider (blocks new `fund` and `bind` for it) | move tokens, change an existing escrow's payee | revoke; reconcile registry events against the database |
-| `QUOTE_SIGNER_ROLE` | sign any terms for any registered active provider and any amount | fund anything: the payer must send `fund` and `payee` must match the registry | revoke (section 5); `MAX_QUOTE_TTL` bounds only the remaining lock time of an unbound deposit, not the age of a quote or a `BOUND` escrow |
+| `QUOTE_SIGNER_ROLE` | sign any terms for any registered active provider and any amount | fund anything: the payer must send `fund` and `payee` must match the registry | revoke and rotate to a never-used address (section 5.1). Revocation stops its quotes only while the address lacks the role, so it is never granted again. `MAX_QUOTE_TTL` bounds only the remaining lock time of an unbound deposit, not the age of a quote or a `BOUND` escrow |
 | `BINDER_ROLE` | bind any `FUNDED` escrow before its expiry, which removes the payer's own reclaim until a settlement refunds it | choose recipient or amount, bind after expiry | revoke; this is a liveness harm, not a theft; refund through `settle` |
 | `SETTLEMENT_ROLE` | choose `PAID` or `REFUNDED` for any `BOUND` escrow, with no on-chain appeal | pay a third party, change an amount, touch a `FUNDED` or terminal escrow | revoke, quarantine, reconcile (section 5); pause does not help |
 | `PAUSER_ROLE` | block `fund` and `bind` | resume, block `reclaimExpired`, settlement, transfers or anchors | governance resumes |
@@ -162,11 +162,58 @@ Order matters; none of these steps undoes an effect that is already finalized. [
    `getProvider` alone do not prove which call ran. A used ID with an unexpected digest is a conflict.
 5. For a settlement key, compare every escrow settled since the suspected start with the database decisions. A wrong
    final settlement is handled outside the chain.
-6. Create a new key and nonce lane, grant the role, and record the change in the manifest history.
+6. Create a new key at an address that has never been used, with a new nonce lane where the role sends transactions,
+   grant the role, and record the change in the manifest history.
 7. Resume funding only by a governance decision.
 
 If a safe recovery cannot be shown, the affected operation stays on hold. [ref] The incident response for the separate
 Phase 2 Ed25519 keys is unchanged. [ref]
+
+### 5.1 Quote signer rotation
+
+Why a revoked address is never granted again: [SIGNING.md](SIGNING.md) section 1.5. A new address is checked against the
+retired-key history and, on every known deployment, against `RoleGranted` events and `isRetiredQuoteSigner`.
+
+**Planned rotation** (no compromise suspected):
+
+1. Generate the new key; grant it the role; wait until the grant is finalized. Both addresses now hold the role.
+2. The API signs with the new key only. The old key signs nothing more.
+3. Wait until a finalized block is at or after the latest `expiresAt` ever issued with the old key. Until then its issued
+   quotes remain fundable, as intended.
+4. Revoke the old address. Destroy the old key and record it as retired.
+
+Any doubt about the old key during these steps turns it into the compromise case: do not wait.
+
+**Compromise or suspected compromise:**
+
+1. Stop signing with the key. Pause funding.
+2. Governance revokes the role at once, without delay, on every affected contract. Until the revocation is included, a
+   quote signed with the key can still be funded.
+3. Wait until the revocation is finalized and note that block.
+4. Grant the role to a new, never-used address.
+5. Reconcile every quote the backend issued with the old key, and every `EscrowFunded` from the suspected start up to the
+   revocation block, reading `getEscrow` at a finalized block at or after it:
+
+   | State of the `escrowId` | Handling |
+   |---|---|
+   | `NONE` | the old quote can no longer be funded; close the intent as superseded |
+   | `FUNDED`, every term equal to a quote the backend persisted | genuine terms; the normal checks decide whether to bind |
+   | `FUNDED`, unknown or different terms | never bind; the payer reclaims at `expiresAt` |
+   | `BOUND`, matching | normal settlement |
+   | `BOUND`, unknown or different terms | quarantine; operator decision |
+   | `PAID` or `REFUNDED` | record it; the chain effect cannot be undone |
+
+6. **Replacement.** A Client who still wants the purchase gets a new intent, a new `escrowId` and a new quote from the
+   new key, and only after the old `escrowId` is shown to be `NONE` at that finalized block. An old `escrowId` is never
+   signed again and an issued quote is never edited.
+7. Resume funding by a governance decision.
+
+An escrow that is already `BOUND` is not affected by the rotation, and `MAX_QUOTE_TTL` puts no limit on how long it
+stays bound.
+
+**Retired-key history.** Kept in the manifest history and in the operations record, never deleted: address, chain ID,
+`deploymentId`, contract, grant and revocation transactions and blocks, reason (planned or compromise), suspected start,
+and the latest `expiresAt` issued. The manifest schema has no field for it yet (R198-01).
 
 ## 6. Faucet
 

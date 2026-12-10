@@ -88,6 +88,31 @@ That identifier is `escrowId`:
   a new intent with a new `escrowId`;
 - the `Quote` keeps its eight fields, domain and type hash.
 
+### 1.5 What revoking the signer does, and rotation
+
+The contract accepts a quote when the **recovered address holds the role at the time of `fund`**. A signature itself
+never expires with the key: revoking the role stops it only while that address does not hold the role. If the same
+address were granted the role again, every unfunded quote it ever signed, including quotes signed by an attacker, would
+verify again.
+
+Waiting does not remove that risk. Whoever holds the key chooses `expiresAt`, and `MAX_QUOTE_TTL` does not limit the age
+of a quote: a quote prepared today with a far `expiresAt` becomes fundable when that time comes near.
+
+Therefore [TV1]:
+
+- after a suspected compromise the new signer is a **new address that has never been used**;
+- every retired signer address is recorded durably and is never used again, on this or a later deployment.
+
+TV3 additionally proposes that `JobEscrow` enforce this for itself: an address that has lost `QUOTE_SIGNER_ROLE` can
+never receive it again on that contract ([CONTRACTS.md](CONTRACTS.md) section 5.5). [new] Only with that guard is
+revocation permanent on the contract. Without it, it holds only as long as governance never grants the address again.
+
+A later deployment has another `verifyingContract` and `deploymentId`, so old signatures do not verify there. A reused
+compromised key could still sign **new** quotes for it, which is why the rule also covers later deployments.
+
+No ninth `Quote` field is added: the rule is about which address may sign, and the role and the guard express it without
+a key epoch in the message. The procedure is in [ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) section 5.1.
+
 ## 2. Wallet proof (SIWE and ERC-191)
 
 Direct EOA only. It adds a wallet link to an existing JWT account; it is not a login, an approval or consent to
@@ -174,12 +199,14 @@ Yes, in some cases. A signed quote cannot be recalled by a database change.
 | Intent abandoned or aborted, listing paused or repriced | yes |
 | Provider wallet change or deactivation | only until the registry transaction takes effect on chain |
 | Funding paused | no, while paused |
-| Quote signer role revoked | no |
+| Quote signer role revoked | no, while that address does not hold the role; with the guard of section 1.5 it never holds it again on this contract |
+| Quote signer rotated as planned, old role not yet revoked | yes |
 
 Handling [ref]: the backend never admits a Job for a stale or aborted intent and should not bind it. It keeps watching
 until the expiry has passed with finality. An unbound deposit is reclaimed by the payer from `expiresAt`. A deposit
 already `BOUND` for an intent proven to have no Job is refunded through `settle`. Unclear or reorganized state is
-reconciled before any transfer. The `escrowId` is consumed in every case.
+reconciled before any transfer. The intent never gets a second `escrowId` or a second quote: new terms are a new intent.
+A funded `escrowId` is consumed for good.
 
 ## 5. Two clocks
 
