@@ -310,7 +310,7 @@ of what was executed. [TV1] [new]
 
 | Contract | Function | Action ID | Arguments in the digest, in this order |
 |---|---|---|---|
-| `ComputeToken` | `mintClaim(bytes32,address,uint64,uint64)` | `claimId` | `address recipient`, `uint64 claimEpoch`, `uint64 expiresAt` |
+| `ComputeToken` | `mintClaim(bytes32,address,uint64,uint64)` | `claimId`: it **is** the action ID of this call; there is no second `actionId` | `address recipient`, `uint64 claimEpoch`, `uint64 expiresAt` |
 | `GPURegistry` | `registerProvider(bytes32,address,bytes32)` | `actionId` | `bytes32 ref`, `address wallet` |
 | `GPURegistry` | `updateProvider(bytes32,address,uint64,bytes32)` | `actionId` | `bytes32 ref`, `address wallet`, `uint64 expectedVersion` |
 | `GPURegistry` | `deactivateProvider(bytes32,uint64,bytes32)` | `actionId` | `bytes32 ref`, `uint64 expectedVersion` |

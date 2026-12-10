@@ -2,13 +2,21 @@
 
 Status: **PROPOSED**, like the documents they follow. What each case is: [SIGNING.md](../SIGNING.md) section 6.
 
+| File | Cases |
+|---|---|
+| `quote.json` | 22 signature, 5 stateful |
+| `siwe.json` | 13 signature, 6 stateful |
+| `anchor.json` | 20 |
+| `action_digest.json` | 8 positive, 43 negative |
+| `manifest_negative.json` | 65 (60 negative, 5 positive), see the last section |
+
 The two scripts in `tools/` are **documentation tools**. The application does not import them, no test or CI job runs
 them, and they must not be used as runtime code. They use public Anvil test keys and a fixed test seed only.
 
 | Script | Does | Library set (pinned) |
 |---|---|---|
-| [tools/generate_vectors.py](tools/generate_vectors.py) | writes `quote.json`, `siwe.json`, `anchor.json` | Python 3.13: `pycryptodome==3.23.0`, `eth-keys==0.8.0`, `eth-account==0.14.0` (second check of the EIP-712 digest), `eth-utils==6.0.0`, `rfc8785==0.1.4`, `cryptography==50.0.2` |
-| [tools/verify_vectors.mjs](tools/verify_vectors.mjs) | recomputes every value independently and compares | Node 24: `ethers@6.17.0`, `@noble/hashes@2.5.0`, `@noble/curves@1.2.0` |
+| [tools/generate_vectors.py](tools/generate_vectors.py) | writes `quote.json`, `siwe.json`, `anchor.json`, `action_digest.json` | Python 3.13: `pycryptodome==3.23.0`, `eth-keys==0.8.0`, `eth-account==0.14.0` (second check of the EIP-712 digest), `eth-utils==6.0.0`, `rfc8785==0.1.4`, `cryptography==50.0.2` |
+| [tools/verify_vectors.mjs](tools/verify_vectors.mjs) | recomputes every value independently and compares; also checks the selectors of `action_digest.json` against `../abi/signatures.json` | Node 24: `ethers@6.17.0`, `@noble/hashes@2.5.0`, `@noble/curves@1.2.0` |
 
 The generator also imports `extract_signed_parts_v1` and `SIGNED_RESULT_V1_PREFIX` from `backend/src`, and reads the
 ADR-004 sample (public key and signature only) for cases A-019 and A-020. If the repository helper and the vectors
@@ -52,4 +60,4 @@ PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 \
   python docs/architecture/phases/phase3-mvp/c-abi/vectors/tools/validate_manifest.py   # must report mismatched=0
 ```
 
-Not covered: nothing here runs Solidity, a contract, a database or a chain. There is no vector for the action digest.
+Not covered: nothing here runs Solidity, a contract, a database or a chain.

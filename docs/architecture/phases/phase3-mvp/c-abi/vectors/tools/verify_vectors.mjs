@@ -177,5 +177,39 @@ const save = (f, o) => writeFileSync(`${dir}/${f}`, JSON.stringify(o, null, 2) +
   if (mode === "write") { a.meta.checkedWith = CHECKED; save("anchor.json", a); }
   else eq("anchor checkedWith", JSON.stringify(a.meta.checkedWith), JSON.stringify(CHECKED));
 }
+// ------------------------------------------------------------------ action digest
+{
+  const a = load("action_digest.json"), coder = AbiCoder.defaultAbiCoder();
+  const abi = JSON.parse(readFileSync(`${dir}/../abi/signatures.json`, "utf8"));
+  const domain = kk(utf(a.meta.actionDomainString));
+  eq("actionDomain", xh(domain), a.meta.actionDomain);
+  const byId = {};
+  for (const c of [...a.cases, ...a.negativeCases]) {
+    byId[c.id] = c;
+    const sel = xh(kk(utf(c.function)).slice(0, 4));
+    eq(`${c.id} functionSelector(noble)`, sel, c.functionSelector);
+    const entry = abi.contracts[c.contract].functions.find((f) => f.signature === c.function);
+    eq(`${c.id} functionSelector(ABI artifact)`, entry?.selector, c.functionSelector);
+    // arguments of the digest = the function inputs without the action ID, in order
+    eq(`${c.id} arguments follow the ABI`, c.arguments.map((x) => `${x.type} ${x.name}`).join(","),
+      (entry?.inputs ?? []).filter((i) => !i.endsWith(` ${c.actionIdParameter}`)).join(","));
+    if (c.changed !== "selector") eq(`${c.id} selector in preimage`, c.selector, c.functionSelector);
+    const enc = coder.encode(["bytes32", "bytes32", "address", "bytes4", ...c.arguments.map((x) => x.type)],
+      [xh(domain), c.deploymentId, c.target, c.selector, ...c.arguments.map((x) => x.value)]);
+    eq(`${c.id} preimage(ethers abi.encode)`, enc, c.preimage);
+    eq(`${c.id} actionDigest(noble)`, xh(kk(hx(enc))), c.actionDigest);
+    if (c.baseCase) {
+      const b = byId[c.baseCase];
+      const parts = (x) => [x.function, x.deploymentId, x.target, x.selector, ...x.arguments.map((y) => String(y.value))];
+      eq(`${c.id} changes one input`, parts(c).filter((v, i) => v !== parts(b)[i]).length, 1);
+      eq(`${c.id} differsFromBase`, c.actionDigest !== b.actionDigest, c.differsFromBase);
+      eq(`${c.id} must differ`, c.differsFromBase, true);
+    }
+  }
+  eq("one positive case per function", new Set(a.cases.map((c) => c.function)).size, 8);
+  eq("positive digests distinct", new Set(a.cases.map((c) => c.actionDigest)).size, a.cases.length);
+  if (mode === "write") { a.meta.checkedWith = CHECKED; save("action_digest.json", a); }
+  else eq("action_digest checkedWith", JSON.stringify(a.meta.checkedWith), JSON.stringify(CHECKED));
+}
 console.log(`checks=${total} mismatches=${bad}`, JSON.stringify(CHECKED));
 process.exit(bad ? 1 : 0);

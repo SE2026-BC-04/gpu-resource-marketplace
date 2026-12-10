@@ -282,8 +282,12 @@ A funded `escrowId` is consumed for good.
 Every value was computed by program with two independent library sets and compared byte for byte, signatures included.
 How to reproduce them, with pinned versions: [vectors/README.md](vectors/README.md). Checking the vectors in Solidity
 belongs to the later contract slices. Time, nonce and binding version cases also need stateful tests; a vector alone does
-not prove them, and the `stateful` entries only restate the rule. There is no vector for the action digest of section 8
-yet.
+not prove them, and the `stateful` entries only restate the rule.
+
+[action_digest.json](vectors/action_digest.json) covers the digest of section 8: 8 cases, one per function of
+[CONTRACTS.md](CONTRACTS.md) section 10.1 (AD-001 is `mintClaim`), and 43 negative cases that change one argument,
+`deploymentId`, the target or the selector and must give another digest. Its Keccak-256 is computed with `pycryptodome`
+and checked with `@noble/hashes`.
 
 ## 7. D15 proposal: minimal durable obligation fields
 
@@ -327,5 +331,6 @@ actionDigest  = keccak256(abi.encode(
 - The arguments are the typed values as the contract receives them. There is no JSON or string form.
 - The chain is bound through `deploymentId`, which is random per deployment and pinned together with the chain ID in the
   manifest.
-- The domain string is **[new]** and not frozen. No vector file covers this digest yet; selectors and vectors come with
-  the ABI artifact (R198-05) and the contract slices.
+- For `mintClaim` the action ID is `claimId`.
+- The domain string is **[new]** and not frozen. Vectors: [vectors/action_digest.json](vectors/action_digest.json);
+  selectors: [abi/signatures.json](abi/signatures.json).

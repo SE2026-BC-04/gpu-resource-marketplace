@@ -1,4 +1,4 @@
-"""Documentation tool: regenerates ../quote.json, ../siwe.json and ../anchor.json. See ../README.md.
+"""Documentation tool: regenerates ../quote.json, ../siwe.json, ../anchor.json and ../action_digest.json. See ../README.md.
 
 Not part of the application: nothing imports it, no test or CI job runs it, and it uses public test keys only.
 Generator library set: pycryptodome + eth-keys (eth-account as a third check of the EIP-712 digest).
@@ -293,3 +293,76 @@ anchor = {"meta": {"status": STATUS, "source": "SIGNING.md section 3 (result com
                    "caseCount": {"cases": len(ac)}}, "cases": ac}
 (OUT / "anchor.json").write_text(json.dumps(anchor, indent=2) + "\n", encoding="utf-8", newline="\n")
 print("generated", len(cases), len(stateful), len(sc), len(sst), len(ac), LIBS)
+
+# ---------------------------------------------------------------- action_digest.json
+ACTION_DOMAIN = K(b"FOXISM:ACTION:V1")
+DEPLOYMENT, OTHER_DEPLOYMENT = "0x" + "dd" * 32, "0x" + "de" * 32
+TARGET = {"ComputeToken": "0x" + "11" * 20, "GPURegistry": "0x" + "22" * 20, "JobEscrow": "0x" + "33" * 20, "ResultAnchor": "0x" + "44" * 20}
+OTHER_TARGET = "0x" + "5a" * 20
+REF, ESCROW, ANCHOR = ("ref", "bytes32", "0x" + "22" * 32), ("escrowId", "bytes32", "0x" + "11" * 32), ("anchorId", "bytes32", "0x" + "ab" * 32)
+WALLET = ("wallet", "address", ADDR["other"])
+VERSION = ("expectedVersion", "uint64", 3)
+# (contract, canonical signature, name of the action ID parameter, arguments in the digest: CONTRACTS.md section 10.1)
+ACTIONS = [
+    ("ComputeToken", "mintClaim(bytes32,address,uint64,uint64)", "claimId",
+     [("recipient", "address", ADDR["wallet"]), ("claimEpoch", "uint64", 21915), ("expiresAt", "uint64", 1893456000)]),
+    ("GPURegistry", "registerProvider(bytes32,address,bytes32)", "actionId", [REF, WALLET]),
+    ("GPURegistry", "updateProvider(bytes32,address,uint64,bytes32)", "actionId", [REF, WALLET, VERSION]),
+    ("GPURegistry", "deactivateProvider(bytes32,uint64,bytes32)", "actionId", [REF, VERSION]),
+    ("GPURegistry", "reactivateProvider(bytes32,address,uint64,bytes32)", "actionId", [REF, WALLET, VERSION]),
+    ("JobEscrow", "bind(bytes32,bytes32)", "actionId", [ESCROW]),
+    ("JobEscrow", "settle(bytes32,uint8,bytes32)", "actionId", [ESCROW, ("decision", "uint8", 1)]),
+    ("ResultAnchor", "publish(bytes32,bytes32,uint16,bytes32)", "actionId",
+     [ANCHOR, ("commitment", "bytes32", "0x" + "cd" * 32), ("schemeVersion", "uint16", 1)]),
+]
+CHANGED = {"recipient": ADDR["other"], "claimEpoch": 21916, "expiresAt": 1893456001, "ref": "0x" + "23" * 32, "wallet": ADDR["wallet"],
+           "expectedVersion": 4, "escrowId": "0x" + "12" * 32, "decision": 2, "anchorId": "0x" + "ac" * 32,
+           "commitment": "0x" + "ce" * 32, "schemeVersion": 2}
+# the selector of another function; update and reactivate take the same types, so only the selector separates them
+OTHER_SELECTOR = [1, 2, 4, 1, 2, 6, 5, 6]
+
+def selector_of(signature): return H(K(signature.encode())[:4])
+
+def word(kind, value):
+    if kind == "bytes32": return B(value)
+    if kind == "address": return A(value)
+    assert 0 <= value < 2 ** int(kind[4:])
+    return U(value)
+
+def action_case(cid, spec, deployment, target, selector, args, changed=None, base=None):
+    contract, signature, id_name, _ = spec
+    pre = ACTION_DOMAIN + B(deployment) + A(target) + B(selector) + bytes(28) + b"".join(word(k, v) for _, k, v in args)
+    case = {"id": cid, "contract": contract, "function": signature, "functionSelector": selector_of(signature),
+            "actionIdParameter": id_name, "deploymentId": deployment, "target": target, "selector": selector,
+            "arguments": [{"name": n, "type": k, "value": v} for n, k, v in args], "preimage": H(pre), "actionDigest": H(K(pre))}
+    if base:
+        case.update({"changed": changed, "baseCase": base["id"], "differsFromBase": H(K(pre)) != base["actionDigest"]})
+        assert case["differsFromBase"], cid
+    return case
+
+positive, negative = [], []
+for i, spec in enumerate(ACTIONS):
+    contract, signature, _, args = spec
+    sel = selector_of(signature)
+    base = action_case(f"AD-{i + 1:03d}", spec, DEPLOYMENT, TARGET[contract], sel, args)
+    positive.append(base)
+    variants = [(f"argument {n}", DEPLOYMENT, TARGET[contract], sel, args[:j] + [(n, k, CHANGED[n])] + args[j + 1:]) for j, (n, k, _) in enumerate(args)]
+    variants += [("deploymentId", OTHER_DEPLOYMENT, TARGET[contract], sel, args),
+                 ("target", DEPLOYMENT, OTHER_TARGET, sel, args),
+                 ("selector", DEPLOYMENT, TARGET[contract], selector_of(ACTIONS[OTHER_SELECTOR[i]][1]), args)]
+    for what, dep, target, selector, a in variants:
+        negative.append(action_case(f"AD-N{len(negative) + 1:03d}", spec, dep, target, selector, a, what, base))
+# not all negatives are distinct from every positive: updateProvider with the reactivateProvider selector IS that call's digest
+assert len({c["actionDigest"] for c in positive}) == len(positive)
+action = {"meta": {"status": STATUS, "source": "SIGNING.md section 8 (action digest); CONTRACTS.md section 10.1",
+                   "actionDomainString": "FOXISM:ACTION:V1", "actionDomain": H(ACTION_DOMAIN),
+                   "encoding": "keccak256(abi.encode(bytes32 ACTION_DOMAIN, bytes32 deploymentId, address target, bytes4 selector, ...arguments))",
+                   "actionIdNote": "The action ID is the storage key and is not hashed. For mintClaim the action ID is claimId; there is no second actionId.",
+                   "negativeNote": "Each negative case changes one input of its base case and must give another digest.",
+                   "placeholders": "targets, deploymentId, IDs and numbers are samples; the two wallets are public test addresses",
+                   "generatedWith": {"python": LIBS["python"], "pycryptodome": LIBS["pycryptodome"]},
+                   "checkedWith": "see checkedWith (written by the checker)",
+                   "caseCount": {"positive": len(positive), "negative": len(negative)}},
+          "cases": positive, "negativeCases": negative}
+(OUT / "action_digest.json").write_text(json.dumps(action, indent=2) + "\n", encoding="utf-8", newline="\n")
+print("action digest", len(positive), len(negative))
