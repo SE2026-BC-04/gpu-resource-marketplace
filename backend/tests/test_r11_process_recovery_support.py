@@ -6,6 +6,7 @@ import hashlib
 import json
 import socket
 import stat
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -17,7 +18,10 @@ import pytest
 from tools.r11_fault_proxy import R11FaultProxy
 from tools.r11_process_recovery import (
     _MANAGER_SIGNER_PROBE,
+    _PROXY_CONTROL_PROBE,
     _make_container_readable_profile,
+    _R11Runtime,
+    _RemoteProxyState,
 )
 
 
@@ -59,15 +63,71 @@ def test_r11_fault_proxy_is_reachable_inside_the_disposable_compose_network():
     assert "R11_HOST_GATEWAY" not in harness
 
 
-def test_r11_proxy_control_is_loopback_published_and_token_protected():
+def test_r11_proxy_control_stays_internal_and_is_token_protected():
     root = Path(__file__).resolve().parents[2]
     overlay = (root / "compose.r11-process-recovery-test.yaml").read_text(encoding="utf-8")
     harness = (root / "tools/r11_process_recovery.py").read_text(encoding="utf-8")
+    proxy = (root / "tools/r11_fault_proxy.py").read_text(encoding="utf-8")
 
-    assert '"127.0.0.1:${R11_PROXY_CONTROL_HOST_PORT:?Set an ephemeral proxy control port}:8081"' in overlay
+    assert "ports:" not in overlay
+    assert "127.0.0.1:8081" in harness
+    assert "control_port: int = 8081" in proxy
     assert "R11_PROXY_CONTROL_TOKEN" in overlay
     assert '"R11_PROXY_CONTROL_TOKEN": proxy_control_token' in harness
+    assert '"R11_PROXY_CONTROL_URL"' in harness
+    assert '"r11-proxy", "python", "-c", _PROXY_CONTROL_PROBE' in harness
     assert "_RemoteProxyState" in harness
+    compile(_PROXY_CONTROL_PROBE, "<r11-proxy-control-probe>", "exec")
+
+
+def test_remote_proxy_state_uses_scoped_control_callback():
+    calls = []
+
+    def control(channel, method, action, token, payload):
+        calls.append((channel, method, action, token, payload))
+        if action == "wait-reached":
+            return {"reached": True}
+        if action == "state":
+            return {"observations": [{"body_bytes": 12}]}
+        return {"ok": True}
+
+    state = _RemoteProxyState("dispatch", control)
+    state.configure("synthetic-r11-token")
+    state.arm("hold-dispatch-ack")
+    state.wait_reached()
+    state.release.set()
+
+    assert state.snapshot() == [{"body_bytes": 12}]
+    assert calls == [
+        ("dispatch", "POST", "arm", "synthetic-r11-token", {"mode": "hold-dispatch-ack"}),
+        ("dispatch", "POST", "wait-reached", "synthetic-r11-token", {"timeout": 30.0}),
+        ("dispatch", "POST", "release", "synthetic-r11-token", {}),
+        ("dispatch", "GET", "state", "synthetic-r11-token", {}),
+    ]
+
+
+def test_proxy_control_exec_keeps_token_out_of_docker_arguments():
+    runtime = object.__new__(_R11Runtime)
+    captured = {}
+
+    def compose(*args, process_env=None):
+        captured["args"] = args
+        captured["env"] = process_env
+        return subprocess.CompletedProcess(args, 0, stdout='{"status":200,"body":{"armed":true}}', stderr="")
+
+    runtime._compose = compose
+    runtime._require = lambda result, _label: result
+
+    response = runtime._proxy_control_request(
+        "dispatch", "POST", "arm", "synthetic-r11-control-token", {"mode": "hold-dispatch-ack"}
+    )
+
+    assert response == {"armed": True}
+    assert "r11-proxy" in captured["args"]
+    assert "R11_PROXY_CONTROL_TOKEN" in captured["args"]
+    assert "synthetic-r11-control-token" not in captured["args"]
+    assert captured["env"]["R11_PROXY_CONTROL_URL"].startswith("http://127.0.0.1:8081/")
+    assert captured["env"]["R11_PROXY_CONTROL_TOKEN"] == "synthetic-r11-control-token"
 
 
 def test_r11_simulator_receives_only_the_generated_manager_dispatch_credential():

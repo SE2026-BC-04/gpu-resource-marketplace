@@ -1,8 +1,8 @@
 """Test-only Compose-network fault proxy for the R11 recovery E2E.
 
 This process runs only in the uniquely labelled disposable R11 Compose project.
-It forwards the two approved service directions and exposes a token-protected,
-loopback-published control listener to the pytest harness.
+It forwards the two approved service directions and exposes a token-protected
+control listener only on that project's private Compose network.
 """
 
 from __future__ import annotations

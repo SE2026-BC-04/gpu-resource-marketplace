@@ -1,6 +1,5 @@
-# Test-only overlay for R11 process recovery. The fault proxy stays inside the
-# uniquely labelled Compose app network; only its token-protected control port
-# is published to host loopback for pytest.
+# Test-only overlay for R11 process recovery. Both the data and token-protected
+# control listeners stay inside the uniquely labelled Compose app network.
 services:
   r11-proxy:
     image: ${GPM_IMAGE_NAMESPACE:-gpu-resource-marketplace}/backend:${GPM_IMAGE_TAG:-local}
@@ -10,8 +9,6 @@ services:
       R11_PROXY_CONTROL_TOKEN: ${R11_PROXY_CONTROL_TOKEN:?Set an ephemeral R11 control token}
       R11_PROXY_SIMULATOR_ORIGIN: http://simulator:8080
       R11_PROXY_API_ORIGIN: http://api:8000
-    ports:
-      - "127.0.0.1:${R11_PROXY_CONTROL_HOST_PORT:?Set an ephemeral proxy control port}:8081"
     networks: [app]
     volumes:
       - type: bind

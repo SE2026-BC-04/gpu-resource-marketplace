@@ -21,10 +21,11 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError, URLError
+from urllib.error import URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -65,6 +66,36 @@ OVERLAYS = (
 SERVICES = {"api", "manager", "simulator", "postgres"}
 _MAX_PROXY_BODY = 32 * 1024
 _RECOVERY_LIMIT_SECONDS = 120.0
+_PROXY_CONTROL_PROBE = """\
+import json, os
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+url = os.environ['R11_PROXY_CONTROL_URL']
+method = os.environ['R11_PROXY_CONTROL_METHOD']
+payload = json.loads(os.environ['R11_PROXY_CONTROL_PAYLOAD'])
+body = None if method == 'GET' else json.dumps(payload, separators=(',', ':')).encode('utf-8')
+request = Request(url, data=body, method=method, headers={
+    'Authorization': 'Bearer ' + os.environ['R11_PROXY_CONTROL_TOKEN'],
+    'Accept': 'application/json',
+    'Content-Type': 'application/json',
+})
+try:
+    with urlopen(request, timeout=35) as response:
+        status, raw = response.status, response.read(4097)
+except HTTPError as error:
+    status, raw = error.code, error.read(4097)
+except Exception:
+    status, raw = 599, b'{}'
+if len(raw) > 4096:
+    status, value = 502, {'error': 'control response exceeded bound'}
+else:
+    try:
+        value = json.loads(raw or b'{}')
+    except (ValueError, UnicodeError):
+        status, value = 502, {'error': 'control response was not JSON'}
+print(json.dumps({'status': status, 'body': value}, separators=(',', ':')))
+"""
 _CONTAINER_READABLE_PROFILE_MODE = (
     stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH
 )
@@ -354,51 +385,27 @@ class _RemoteRelease:
 
 
 class _RemoteProxyState:
-    """Host-side control for the test-only proxy inside the Compose network."""
+    """Test control routed through docker exec, never through a host port."""
 
-    def __init__(self, channel: str) -> None:
+    def __init__(
+        self,
+        channel: str,
+        control_request: Callable[[str, str, str, str, dict[str, Any]], dict[str, Any]],
+    ) -> None:
         if channel not in {"dispatch", "callback"}:
             raise ValueError("unsupported R11 proxy channel")
         self.channel = channel
-        self.base_url = ""
         self.token = ""
+        self.control_request = control_request
         self.release = _RemoteRelease(self)
 
-    def configure(self, base_url: str, token: str) -> None:
-        self.base_url = base_url.rstrip("/")
+    def configure(self, token: str) -> None:
         self.token = token
 
     def _request(self, method: str, action: str, payload: dict[str, Any] | None = None):
-        if not self.base_url or not self.token:
+        if not self.token:
             raise RuntimeError("R11 proxy control is not configured")
-        raw = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        request = Request(
-            f"{self.base_url}/__r11/control/v1/{self.channel}/{action}",
-            data=raw,
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            method=method,
-        )
-        try:
-            with urlopen(request, timeout=35) as response:
-                status = response.status
-                body = response.read(4096)
-        except HTTPError as error:
-            status, body = error.code, error.read(4096)
-        except (URLError, OSError, TimeoutError):
-            raise RuntimeError("R11 proxy control request failed") from None
-        try:
-            value = json.loads(body or b"{}")
-        except (ValueError, UnicodeError):
-            raise RuntimeError("R11 proxy control returned invalid JSON") from None
-        if status < 200 or status >= 300:
-            raise RuntimeError(f"R11 proxy control returned HTTP {status}")
-        if type(value) is not dict:
-            raise RuntimeError("R11 proxy control returned an invalid response")
-        return value
+        return self.control_request(self.channel, method, action, self.token, payload or {})
 
     def arm(self, mode: str) -> None:
         self._request("POST", "arm", {"mode": mode})
@@ -489,9 +496,9 @@ class _R11Runtime:
         self.worker_login = self.client_login = self.password = ""
         self.worker_token = self.client_token = ""
         self.api_port = self.postgres_port = 0
-        self.proxy_control_port = self.submit_proxy_port = 0
-        self.dispatch_state = _RemoteProxyState("dispatch")
-        self.callback_state = _RemoteProxyState("callback")
+        self.submit_proxy_port = 0
+        self.dispatch_state = _RemoteProxyState("dispatch", self._proxy_control_request)
+        self.callback_state = _RemoteProxyState("callback", self._proxy_control_request)
         self.submit_state = _ProxyState()
         self.proxies: list[_FaultProxy] = []
         self.private_seed_b64 = ""
@@ -501,7 +508,6 @@ class _R11Runtime:
         used: set[int] = set()
         self.api_port = available_port(used)
         self.postgres_port = available_port(used)
-        self.proxy_control_port = available_port(used)
         self.submit_proxy_port = available_port(used)
         proxy_control_token = secrets.token_urlsafe(32)
 
@@ -551,7 +557,6 @@ class _R11Runtime:
             "GPU_MARKETPLACE_JOBS_CURSOR_SECRET": secrets.token_hex(32),
             "GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN": manager_token,
             "SIMULATOR_CALLBACK_TOKEN": callback_token,
-            "R11_PROXY_CONTROL_HOST_PORT": self.proxy_control_port,
             "R11_PROXY_CONTROL_TOKEN": proxy_control_token,
             "SIMULATOR_SIGNER_BUNDLE_HOST_PATH": str(bundle),
             "GPU_MARKETPLACE_CORS_ORIGINS": '["http://localhost:5173"]',
@@ -574,9 +579,8 @@ class _R11Runtime:
             "R11_PROXY_CONTROL_TOKEN": proxy_control_token,
         })
 
-        control_url = f"http://127.0.0.1:{self.proxy_control_port}"
-        self.dispatch_state.configure(control_url, proxy_control_token)
-        self.callback_state.configure(control_url, proxy_control_token)
+        self.dispatch_state.configure(proxy_control_token)
+        self.callback_state.configure(proxy_control_token)
         self.proxies = [
             _FaultProxy(port=self.submit_proxy_port, upstream_port=self.api_port,
                         state=self.submit_state, bind_host="127.0.0.1"),
@@ -687,6 +691,41 @@ class _R11Runtime:
         assert self.env_file is not None
         merged = {**self.image_env, **(process_env or {})}
         return compose(self.env_file, self.project, *args, extra_overlays=OVERLAYS, process_env=merged)
+
+    def _proxy_control_request(
+        self, channel: str, method: str, action: str, token: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        if channel not in {"dispatch", "callback"} or action not in {
+            "arm", "release", "wait-reached", "state"
+        }:
+            raise RuntimeError("unsupported R11 proxy control operation")
+        url = f"http://127.0.0.1:8081/__r11/control/v1/{channel}/{action}"
+        result = self._compose(
+            "exec", "--no-TTY",
+            "--env", "R11_PROXY_CONTROL_URL",
+            "--env", "R11_PROXY_CONTROL_TOKEN",
+            "--env", "R11_PROXY_CONTROL_METHOD",
+            "--env", "R11_PROXY_CONTROL_PAYLOAD",
+            "r11-proxy", "python", "-c", _PROXY_CONTROL_PROBE,
+            process_env={
+                "R11_PROXY_CONTROL_URL": url,
+                "R11_PROXY_CONTROL_TOKEN": token,
+                "R11_PROXY_CONTROL_METHOD": method,
+                "R11_PROXY_CONTROL_PAYLOAD": json.dumps(payload, separators=(",", ":")),
+            },
+        )
+        self._require(result, "isolated R11 proxy control command")
+        try:
+            value = json.loads(result.stdout.splitlines()[-1])
+            status = value["status"]
+            body = value["body"]
+        except (IndexError, KeyError, TypeError, ValueError):
+            raise RuntimeError("R11 proxy control command returned invalid output") from None
+        if type(status) is not int or status < 200 or status >= 300:
+            raise RuntimeError("R11 proxy control command failed")
+        if type(body) is not dict:
+            raise RuntimeError("R11 proxy control returned an invalid response")
+        return body
 
     def _require(self, result: subprocess.CompletedProcess[str], label: str):
         if result.returncode:
