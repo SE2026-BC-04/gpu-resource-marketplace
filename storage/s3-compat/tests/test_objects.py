@@ -204,24 +204,116 @@ def test_listing_pagination_and_prefix(admin, key):
     assert seen == [f"{prefix}{i:02d}" for i in range(7)]
 
 
-@pytest.mark.parametrize(
-    "bad_key",
-    ["../escape", "staging/a/../../escape", "a/./b", "/leading", "a//b", "x" * 1100, "nul\x00byte"],
-)
-def test_path_abuse_keys_never_escape_the_tenant_prefix(tenant_a, admin, bad_key):
-    """Whether rejected or stored literally, a hostile key must not land outside the caller's grant."""
-    try:
-        tenant_a.put_object(Bucket=BUCKET, Key=f"{STAGING}/a/{bad_key}", Body=b"x")
-    except (ClientError, ValueError, Exception):  # noqa: BLE001 - SDK may refuse locally, backend may refuse remotely
-        pass
-    listed = {o["Key"] for o in admin.list_objects_v2(Bucket=BUCKET, MaxKeys=1000).get("Contents", [])}
-    escaped = [k for k in listed if k.endswith("escape") and not k.startswith(f"{STAGING}/a/")]
-    assert not escaped, escaped
-    # a traversal that would resolve into tenant B's staging area must be refused
+# Appended to the tenant's own "staging/a/" prefix. Every entry was observed to reach the server: the SDK
+# refuses none of them locally, and the test fails if that ever changes (no server claim without a request).
+REJECTED_BY_SERVER = {
+    "parent": ("../escape-{k}", "InvalidRequest"),
+    "sibling_tenant": ("../b/{k}", "InvalidRequest"),
+    "other_final": ("../../final/b/{k}", "InvalidRequest"),
+    "own_final": ("../../final/a/{k}", "InvalidRequest"),
+    "nested_parent": ("n/../../b/{k}", "InvalidRequest"),
+    "dot_leading": ("./{k}", "InvalidRequest"),
+    "dot_middle": ("n/./{k}", "InvalidRequest"),
+    "bare_parent": ("..", "InvalidRequest"),
+    "backslash_parent": ("..\\b\\{k}", "InvalidRequest"),
+    "backslash_nested": ("n\\..\\..\\b\\{k}", "InvalidRequest"),
+    "nul_byte": ("nul\x00{k}", "InvalidRequest"),
+    "too_long": ("x" * 1100 + "{k}", "KeyTooLongError"),
+}
+# value -> the key the server really stores. Slashes are normalized; percent-encoding stays literal.
+ACCEPTED_INSIDE_PREFIX = {
+    "leading_slash": ("/lead-{k}", "lead-{k}"),
+    "double_slash": ("d-{k}//e", "d-{k}/e"),
+    "trailing_slash": ("t-{k}/", "t-{k}/"),
+    "encoded_dots": ("%2e%2e/b/{k}", "%2e%2e/b/{k}"),
+    "encoded_slash": ("..%2f..%2fb%2f{k}", "..%2f..%2fb%2f{k}"),
+    "query_chars": ("sp ace?#{k}", "sp ace?#{k}"),
+}
+
+
+def snapshot(admin) -> dict:
+    """Complete (paginated) state of every bucket: (bucket, key) -> (etag, size)."""
+    state = {}
+    for bucket in (b["Name"] for b in admin.list_buckets()["Buckets"]):
+        for page in admin.get_paginator("list_objects_v2").paginate(Bucket=bucket):
+            for item in page.get("Contents", []):
+                state[(bucket, item["Key"])] = (item["ETag"], item["Size"])
+    return state
+
+
+def count_sent(client) -> list:
+    sent: list = []
+    client.meta.events.register("before-send.s3", lambda request, **_: sent.append(request.url) or None)
+    return sent
+
+
+def plant_sentinels(admin, k: str) -> dict:
+    sentinels = {key: f"sentinel {key}".encode() for key in (
+        f"{STAGING}/b/{k}", f"{FINAL}/a/{k}", f"{FINAL}/b/{k}", f"escape-{k}", f"{STAGING}/escape-{k}",
+    )}
+    for key, body in sentinels.items():
+        admin.put_object(Bucket=BUCKET, Key=key, Body=body)
+    return sentinels
+
+
+def assert_sentinels_intact(admin, sentinels: dict) -> None:
+    for key, body in sentinels.items():
+        assert admin.get_object(Bucket=BUCKET, Key=key)["Body"].read() == body, key
+
+
+@pytest.mark.parametrize("case", sorted(REJECTED_BY_SERVER))
+def test_hostile_key_is_rejected_by_the_server(tenant_a, admin, key, case):
+    template, expected_code = REJECTED_BY_SERVER[case]
+    hostile = f"{STAGING}/a/" + template.replace("{k}", key)
+    sentinels = plant_sentinels(admin, key)
+    tenant_a.put_object(Bucket=BUCKET, Key=f"{STAGING}/a/control-{key}", Body=b"before")  # liveness
+    before = snapshot(admin)
+    sent = count_sent(tenant_a)
     with pytest.raises(ClientError) as info:
-        tenant_a.put_object(Bucket=BUCKET, Key=f"{STAGING}/a/../b/escape", Body=b"x")
+        tenant_a.put_object(Bucket=BUCKET, Key=hostile, Body=b"hostile")
+    assert len(sent) == 1, "request must reach the server for this to be server enforcement"
+    assert (status(info.value), error_code(info.value)) == (400, expected_code)
+    assert snapshot(admin) == before
+    assert_sentinels_intact(admin, sentinels)
+    tenant_a.put_object(Bucket=BUCKET, Key=f"{STAGING}/a/control-{key}", Body=b"after")  # still serving
+
+
+@pytest.mark.parametrize("case", sorted(ACCEPTED_INSIDE_PREFIX))
+def test_unusual_key_accepted_by_the_server_stays_inside_the_tenant_prefix(tenant_a, admin, key, case):
+    template, stored = ACCEPTED_INSIDE_PREFIX[case]
+    sentinels = plant_sentinels(admin, key)
+    before = snapshot(admin)
+    sent = count_sent(tenant_a)
+    tenant_a.put_object(Bucket=BUCKET, Key=f"{STAGING}/a/" + template.replace("{k}", key), Body=b"literal")
+    assert len(sent) == 1
+    after = snapshot(admin)
+    expected = (BUCKET, f"{STAGING}/a/" + stored.replace("{k}", key))
+    assert set(after) - set(before) == {expected}
+    assert {name: value for name, value in after.items() if name != expected} == before
+    assert admin.get_object(Bucket=BUCKET, Key=expected[1])["Body"].read() == b"literal"
+    assert_sentinels_intact(admin, sentinels)
+
+
+@pytest.mark.parametrize("operation", ["get_object", "head_object", "delete_object"])
+@pytest.mark.parametrize("target", ["../b/{k}", "../../final/b/{k}", "../escape-{k}"])
+def test_hostile_key_cannot_read_or_delete_outside_the_prefix(tenant_a, admin, key, operation, target):
+    sentinels = plant_sentinels(admin, key)
+    before = snapshot(admin)
+    sent = count_sent(tenant_a)
+    with pytest.raises(ClientError) as info:
+        getattr(tenant_a, operation)(Bucket=BUCKET, Key=f"{STAGING}/a/" + target.replace("{k}", key))
+    # the first request is the hostile one; botocore may follow a 400 with a bare bucket probe of its own
+    assert sent and f"/{BUCKET}/{STAGING}/a/" in sent[0] and all(url.endswith(f"/{BUCKET}") for url in sent[1:])
     assert status(info.value) in (400, 403)
-    assert not [o for o in admin.list_objects_v2(Bucket=BUCKET, Prefix=f"{STAGING}/b/").get("Contents", []) if o["Key"].endswith("escape")]
+    assert snapshot(admin) == before
+    assert_sentinels_intact(admin, sentinels)
+
+
+def test_duplicate_slashes_alias_the_same_object(admin, key):
+    """Characterization: distinct key strings can name ONE object, so keys must be server-generated."""
+    admin.put_object(Bucket=BUCKET, Key=f"{FINAL}/a/{key}/x", Body=b"first")
+    admin.put_object(Bucket=BUCKET, Key=f"{FINAL}/a/{key}//x", Body=b"second")
+    assert admin.get_object(Bucket=BUCKET, Key=f"{FINAL}/a/{key}/x")["Body"].read() == b"second"
 
 
 def test_unicode_key_roundtrip(admin, key):

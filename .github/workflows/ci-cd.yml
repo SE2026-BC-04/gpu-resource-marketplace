@@ -511,6 +511,8 @@ jobs:
     needs: [route]
     if: needs.route.outputs.mode != 'fast'
     timeout-minutes: 25
+    env:
+      GPM_S3_COMPAT_PROJECT: gpm-s3-compat-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -536,12 +538,16 @@ jobs:
       - name: Require a complete, unskipped real-backend report
         if: always()
         run: python tools/verify_junit_evidence.py artifacts/storage-s3-compat.xml "SeaweedFS S3 compatibility gate"
-      - name: Remove any leftover disposable S3 compat project
+      - name: Require the pinned test inventory
+        if: always()
+        run: python storage/s3-compat/check_inventory.py artifacts/storage-s3-compat.xml
+      - name: Remove only this run's disposable S3 compat project
         if: always()
         run: |
-          docker ps -aq --filter label=com.gpu-marketplace.environment=disposable-s3-compat | xargs -r docker rm -f
-          docker volume ls -q --filter name=gpm-s3-compat- | xargs -r docker volume rm -f
-          docker network ls -q --filter name=gpm-s3-compat- | xargs -r docker network rm
+          label="label=com.docker.compose.project=$GPM_S3_COMPAT_PROJECT"
+          docker ps -aq --filter "$label" | xargs -r docker rm -f
+          docker volume ls -q --filter "$label" | xargs -r docker volume rm -f
+          docker network ls -q --filter "$label" | xargs -r docker network rm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

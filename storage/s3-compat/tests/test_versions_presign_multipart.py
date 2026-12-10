@@ -14,7 +14,7 @@ from conftest import BUCKET, FINAL, LOCK_BUCKET, STAGING, VERSIONED_BUCKET, erro
 MIB = 1024 * 1024
 
 
-def test_exact_version_delete_physically_removes_that_version(admin, key):
+def test_exact_version_delete_makes_that_version_unreadable_through_s3(admin, key):
     obj = f"v-{key}"
     v1 = admin.put_object(Bucket=VERSIONED_BUCKET, Key=obj, Body=b"one")["VersionId"]
     v2 = admin.put_object(Bucket=VERSIONED_BUCKET, Key=obj, Body=b"two")["VersionId"]
@@ -39,7 +39,7 @@ def test_plain_delete_only_adds_a_marker_and_keeps_versions(admin, key):
     listed = admin.list_object_versions(Bucket=VERSIONED_BUCKET, Prefix=obj)
     assert listed.get("DeleteMarkers"), "plain delete must create a delete marker"
     assert admin.get_object(Bucket=VERSIONED_BUCKET, Key=obj, VersionId=v1)["Body"].read() == b"keep"
-    # storage is only reclaimed after versions AND markers are deleted by exact id
+    # versions AND markers disappear from the S3 view only when deleted by exact id (disk reclaim unmeasured)
     for item in listed["Versions"] + listed["DeleteMarkers"]:
         admin.delete_object(Bucket=VERSIONED_BUCKET, Key=obj, VersionId=item["VersionId"])
     after = admin.list_object_versions(Bucket=VERSIONED_BUCKET, Prefix=obj)
@@ -129,8 +129,8 @@ def test_presigned_ttl_is_enforced_within_a_bounded_grace(admin, key):
     assert dead_after <= ttl + 12, f"grace beyond TTL too large: {dead_after:.1f}s for ttl={ttl}s"
 
 
-def test_expired_upload_url_cannot_overwrite_final_object(admin, key):
-    """Stale upload URL: after expiry a PUT must not change the already-final object."""
+def test_expired_presigned_put_is_refused(admin, key):
+    """Expiry evidence only. Staging-to-final immutability is proven in test_promotion.py."""
     obj = f"{FINAL}/a/{key}"
     admin.put_object(Bucket=BUCKET, Key=obj, Body=b"final-bytes")
     url = admin.generate_presigned_url("put_object", Params={"Bucket": BUCKET, "Key": obj}, ExpiresIn=1)

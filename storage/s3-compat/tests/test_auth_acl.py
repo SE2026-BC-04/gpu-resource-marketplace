@@ -147,7 +147,9 @@ def test_admin_identity_can_publish_objects_so_it_must_stay_backend_only(backend
     admin.put_object(Bucket=SCRATCH_BUCKET, Key=obj, Body=b"x")
     url = f"{backend.endpoint}/{SCRATCH_BUCKET}/{obj}"
     assert http("GET", url) == 403
-    admin.put_object_acl(Bucket=SCRATCH_BUCKET, Key=obj, ACL="public-read")
-    assert http("GET", url) == 200
-    admin.put_object_acl(Bucket=SCRATCH_BUCKET, Key=obj, ACL="private")
+    try:
+        admin.put_object_acl(Bucket=SCRATCH_BUCKET, Key=obj, ACL="public-read")
+        assert http("GET", url) == 200
+    finally:
+        admin.put_object_acl(Bucket=SCRATCH_BUCKET, Key=obj, ACL="private")
     assert http("GET", url) == 403

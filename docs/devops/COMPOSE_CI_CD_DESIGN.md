@@ -73,7 +73,7 @@ The foundation workflow stayed enabled during the transition. The post-merge Com
 | Smoke cleanup leaves an already-running local project untouched | `compose-integration` starts the conventional project on isolated ports before smoke and stops it afterward without deleting its volume | Preserved; directly exercised in CI |
 | Windows local-setup PowerShell regression | `local-setup-powershell` runs on `windows-2022` | Preserved |
 | SeaweedFS S3 compatibility (B-S3) | `storage-s3-compat` runs the real pinned SeaweedFS gate from `storage/s3-compat` in Full CI only | Added; required by `quality-gate` |
-| Independent mandatory jobs fail the workflow on any failure | `quality-gate` requires all seven jobs to report exactly `success`, including no skips/cancellations | Preserved and made explicit |
+| Independent mandatory jobs fail the workflow on any failure | `quality-gate` requires every job in `FULL_GATE_JOBS` (`tools/ci/route_checks.py`) to report exactly `success` in Full CI, including no skips/cancellations | Preserved and made explicit |
 | — | Source/base/tested-merge/tested-commit/tree identity, lock checks, action SHA pin scan, actionlint, dependency audits, compile and source-context artifact | Added |
 | — | Save, transfer, checksum, restore and inspect exactly the Compose-tested image set; main retention only after the quality gate | Added |
 | — | Manual repeated DB/Manager/Simulator race suite in `test-concurrency.yml` | Added; opt-in and outside PR required gate |

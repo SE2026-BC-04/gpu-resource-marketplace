@@ -45,14 +45,21 @@ def _render_s3_config(identities: dict[str, Identity]) -> dict:
             "actions": actions,
         }
 
-    scoped = lambda who: [  # noqa: E731
-        f"{verb}:{BUCKET}/{STAGING}/{who}/*" for verb in ("Read", "Write", "List", "Tagging")
-    ] + [f"Read:{BUCKET}/{FINAL}/{who}/*", f"List:{BUCKET}/{FINAL}/{who}/*"]
+    def scoped(who: str) -> list[str]:
+        actions = []
+        for bucket in (BUCKET, VERSIONED_BUCKET):
+            actions += [f"{verb}:{bucket}/{STAGING}/{who}/*" for verb in ("Read", "Write", "List", "Tagging")]
+            actions += [f"Read:{bucket}/{FINAL}/{who}/*", f"List:{bucket}/{FINAL}/{who}/*"]
+        return actions
+
     return {
         "identities": [
             entry(identities["backend"], ["Admin", "Read", "Write", "List", "Tagging"]),
             entry(identities["tenant_a"], scoped("a")),
             entry(identities["tenant_b"], scoped("b")),
+            # Candidate runtime credential: object verbs on the two data buckets, no Admin.
+            entry(identities["service"], [f"{verb}:{b}" for b in (BUCKET, VERSIONED_BUCKET, LOCK_BUCKET)
+                                          for verb in ("Read", "Write", "List", "Tagging")]),
             entry(identities["reader"], [f"Read:{BUCKET}", f"List:{BUCKET}"]),
         ]
     }
@@ -122,10 +129,17 @@ class Backend:
 
 @pytest.fixture(scope="session")
 def backend():
-    project = f"gpm-s3-compat-{secrets.token_hex(4)}"
-    identities = {n: _identity(n) for n in ("backend", "tenant_a", "tenant_b", "reader")}
+    # CI pins the project name so its cleanup step can remove exactly this run's resources and nothing else.
+    project = os.environ.get("GPM_S3_COMPAT_PROJECT") or f"gpm-s3-compat-{secrets.token_hex(4)}"
+    if not project.startswith("gpm-s3-compat-"):
+        raise RuntimeError("GPM_S3_COMPAT_PROJECT must start with gpm-s3-compat-")
+    identities = {n: _identity(n) for n in ("backend", "service", "tenant_a", "tenant_b", "reader")}
     with tempfile.TemporaryDirectory(prefix="gpm-s3-cfg-") as tmp:
-        cfg = Path(tmp)
+        # The 0700 parent keeps other host users out. The bind-mounted child stays readable because the
+        # container user differs from the host user; the per-run credentials are disposable fixtures.
+        os.chmod(tmp, 0o700)
+        cfg = Path(tmp) / "config"
+        cfg.mkdir()
         (cfg / "s3.json").write_text(json.dumps(_render_s3_config(identities)), encoding="utf-8")
         os.chmod(cfg, 0o755)
         os.chmod(cfg / "s3.json", 0o644)  # container user must read it; secrets are per-run and disposable
@@ -146,6 +160,12 @@ def backend():
 @pytest.fixture()
 def admin(backend):
     return backend.client("backend")
+
+
+@pytest.fixture()
+def service(backend):
+    """Non-Admin object credential: the candidate runtime identity."""
+    return backend.client("service")
 
 
 @pytest.fixture()
