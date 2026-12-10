@@ -29,6 +29,7 @@ from gpu_marketplace.repositories.finalization import FinalizationRepository
 from gpu_marketplace.repositories.finalization_contract import (
     ClosedAs,
     ClosedFence,
+    FenceAcknowledgementDeferred,
     FenceAcknowledged,
     IntentOpened,
 )
@@ -46,16 +47,19 @@ from test_trusted_snapshot_v1 import LIMITS
         "cleanup_fault_phase",
         "cancel_during_close",
         "cancel_after_close_before_ack",
+        "defer_ack_after_cancel",
     ),
     [
-        (False, None, False, False),
-        (True, None, False, False),
-        (False, "t2", False, False),
-        (True, "t2", False, False),
-        (False, "close", False, False),
-        (True, "close", False, False),
-        (False, None, True, False),
-        (False, None, False, True),
+        (False, None, False, False, False),
+        (True, None, False, False, False),
+        (False, "t2", False, False, False),
+        (True, "t2", False, False, False),
+        (False, "close", False, False, False),
+        (True, "close", False, False, False),
+        (False, None, True, False, False),
+        (False, None, False, True, False),
+        (False, None, True, False, True),
+        (True, None, False, False, True),
     ],
     ids=[
         "attached-cleanup-resolved",
@@ -66,6 +70,8 @@ from test_trusted_snapshot_v1 import LIMITS
         "detached-after-cancel-close-cleanup-unresolved",
         "attached-cancel-during-close-operation",
         "attached-cancel-after-close-before-ack-lock",
+        "attached-cancel-close-ack-deferred",
+        "detached-cancel-close-ack-deferred",
     ],
 )
 def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
@@ -75,6 +81,7 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
     cleanup_fault_phase: str | None,
     cancel_during_close: bool,
     cancel_after_close_before_ack: bool,
+    defer_ack_after_cancel: bool,
 ) -> None:
     """T1 commits, T2 times out before COMMIT, then exact close and ACK are durable."""
     job, _ = native_world.seed()
@@ -88,6 +95,7 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
     closure_committed = threading.Event()
     close_completion_delivered = threading.Event()
     release_ack = threading.Event()
+    acknowledgement_deferred = threading.Event()
     intents = []
     closures = []
     close_attempts = []
@@ -125,6 +133,9 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
 
         def acknowledge(self, closure, *, report=None):
             acknowledgement_inputs.append(closure)
+            if defer_ack_after_cancel:
+                acknowledgement_deferred.set()
+                return FenceAcknowledgementDeferred(closure.intent.job_id)
             return super().acknowledge(closure, report=report)
 
     class ObservedSession(Session):
@@ -405,6 +416,48 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
                         {"job": job.job_id},
                     ).one()
                 assert tuple(closed_fence) == (
+                    "CLOSED",
+                    intent.operation_id,
+                    "ROLLED_BACK",
+                )
+                assert native_world.state(job) == before
+                return
+
+            if defer_ack_after_cancel:
+                assert detached or cancel_during_close
+                release_ack.set()
+                assert await asyncio.wait_for(
+                    asyncio.to_thread(close_completion_delivered.wait, 5), timeout=6
+                )
+                assert await asyncio.wait_for(
+                    asyncio.to_thread(acknowledgement_deferred.wait, 5), timeout=6
+                )
+                close_completion = next(
+                    item
+                    for item in delivered
+                    if item.operation.owner_identity[0]
+                    in {
+                        "finalization_precommit_close",
+                        "detached_finalize_precommit_close",
+                    }
+                )
+                if detached_drain_task is not None:
+                    with pytest.raises(ManagerResourceOutcomeDeliveryError) as failed_drain:
+                        await asyncio.wait_for(detached_drain_task, timeout=10)
+                else:
+                    with pytest.raises(ManagerResourceOutcomeDeliveryError) as failed_drain:
+                        await composition.resources.finalization_outcome_owner.drain()
+                assert close_completion in failed_drain.value.unresolved_completions
+                assert acknowledgement_inputs == [closure], "deferred ACK must not be retried blindly"
+                with native_world.owner.connect() as connection:
+                    deferred_fence = connection.execute(
+                        text(
+                            "SELECT settlement_state, settlement_operation_id, settlement_closed_as "
+                            "FROM execution_attempts WHERE job_id = :job"
+                        ),
+                        {"job": job.job_id},
+                    ).one()
+                assert tuple(deferred_fence) == (
                     "CLOSED",
                     intent.operation_id,
                     "ROLLED_BACK",

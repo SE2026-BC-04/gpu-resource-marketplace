@@ -1253,7 +1253,7 @@ class ManagerOwnedResources:
                 # ACK itself is a tracked owner operation. If its outcome is
                 # uncertain/deferred, acknowledge_closure retains the exact
                 # source completion (or exact ACK completion) as unresolved.
-                await acknowledge_closure(closure, source_completion)
+                await acknowledge_closure(closure, detached)
                 return True
 
             closed = await observe_uow(
