@@ -1,0 +1,1498 @@
+{
+  "meta": {
+    "status": "PROPOSED, not frozen",
+    "source": "SIGNING.md section 8 (action digest); CONTRACTS.md section 10.1",
+    "actionDomainString": "FOXISM:ACTION:V1",
+    "actionDomain": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4",
+    "encoding": "keccak256(abi.encode(bytes32 ACTION_DOMAIN, bytes32 deploymentId, address target, bytes4 selector, ...arguments))",
+    "actionIdNote": "The action ID is the storage key and is not hashed. For mintClaim the action ID is claimId; there is no second actionId.",
+    "negativeNote": "Each negative case changes one input of its base case and must give another digest.",
+    "placeholders": "targets, deploymentId, IDs and numbers are samples; the two wallets are public test addresses",
+    "generatedWith": {
+      "python": "3.13.17",
+      "pycryptodome": "3.23.0"
+    },
+    "checkedWith": {
+      "node": "v24.21.0",
+      "ethers": "6.17.0",
+      "@noble/hashes": "2.5.0",
+      "@noble/curves": "1.2.0"
+    },
+    "caseCount": {
+      "positive": 8,
+      "negative": 43
+    }
+  },
+  "cases": [
+    {
+      "id": "AD-001",
+      "contract": "ComputeToken",
+      "function": "mintClaim(bytes32,address,uint64,uint64)",
+      "functionSelector": "0x99586938",
+      "actionIdParameter": "claimId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x1111111111111111111111111111111111111111",
+      "selector": "0x99586938",
+      "arguments": [
+        {
+          "name": "recipient",
+          "type": "address",
+          "value": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+        },
+        {
+          "name": "claimEpoch",
+          "type": "uint64",
+          "value": 21915
+        },
+        {
+          "name": "expiresAt",
+          "type": "uint64",
+          "value": 1893456000
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000001111111111111111111111111111111111111111995869380000000000000000000000000000000000000000000000000000000000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8000000000000000000000000000000000000000000000000000000000000559b0000000000000000000000000000000000000000000000000000000070dbd880",
+      "actionDigest": "0x9642aed96fc2248a2bf4e0f59764b6c7ec1d1cc85e0298880ba35d935d0b1261"
+    },
+    {
+      "id": "AD-002",
+      "contract": "GPURegistry",
+      "function": "registerProvider(bytes32,address,bytes32)",
+      "functionSelector": "0xca027f5d",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0xca027f5d",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000002222222222222222222222222222222222222222ca027f5d0000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+      "actionDigest": "0x246daeab38d2842096cf299be85610ada66c7973c6dceeb0cfda978bbb42d4a3"
+    },
+    {
+      "id": "AD-003",
+      "contract": "GPURegistry",
+      "function": "updateProvider(bytes32,address,uint64,bytes32)",
+      "functionSelector": "0x43f716d4",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0x43f716d4",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd000000000000000000000000222222222222222222222222222222222222222243f716d40000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0x6f295fe476d05827232db1cbc94f153edb57b67fccd3d60f9207dc0ce8b7b136"
+    },
+    {
+      "id": "AD-004",
+      "contract": "GPURegistry",
+      "function": "deactivateProvider(bytes32,uint64,bytes32)",
+      "functionSelector": "0xbfaf3972",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0xbfaf3972",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000002222222222222222222222222222222222222222bfaf39720000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0x7603bdcb682ec2fd506ce15c544a288f3bfc02863486e1a5454e7c4e953b717b"
+    },
+    {
+      "id": "AD-005",
+      "contract": "GPURegistry",
+      "function": "reactivateProvider(bytes32,address,uint64,bytes32)",
+      "functionSelector": "0x609f33fb",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0x609f33fb",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000002222222222222222222222222222222222222222609f33fb0000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0x0e22b95b4542cc4f24bc659df1bc626372ced2043f08cf7fa1663d900c02ae72"
+    },
+    {
+      "id": "AD-006",
+      "contract": "JobEscrow",
+      "function": "bind(bytes32,bytes32)",
+      "functionSelector": "0x6d5de9f0",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x3333333333333333333333333333333333333333",
+      "selector": "0x6d5de9f0",
+      "arguments": [
+        {
+          "name": "escrowId",
+          "type": "bytes32",
+          "value": "0x1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd00000000000000000000000033333333333333333333333333333333333333336d5de9f0000000000000000000000000000000000000000000000000000000001111111111111111111111111111111111111111111111111111111111111111",
+      "actionDigest": "0xc52b5120b640bab4bed8a11af1ff15a1c4ea5c227194d0cc027cf8b944c4310e"
+    },
+    {
+      "id": "AD-007",
+      "contract": "JobEscrow",
+      "function": "settle(bytes32,uint8,bytes32)",
+      "functionSelector": "0x30488661",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x3333333333333333333333333333333333333333",
+      "selector": "0x30488661",
+      "arguments": [
+        {
+          "name": "escrowId",
+          "type": "bytes32",
+          "value": "0x1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "name": "decision",
+          "type": "uint8",
+          "value": 1
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000003333333333333333333333333333333333333333304886610000000000000000000000000000000000000000000000000000000011111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000001",
+      "actionDigest": "0x17882b7123a31023cd6e07b057ff02ebdce576d6065785a7746da1df67b99a91"
+    },
+    {
+      "id": "AD-008",
+      "contract": "ResultAnchor",
+      "function": "publish(bytes32,bytes32,uint16,bytes32)",
+      "functionSelector": "0x29f774be",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x4444444444444444444444444444444444444444",
+      "selector": "0x29f774be",
+      "arguments": [
+        {
+          "name": "anchorId",
+          "type": "bytes32",
+          "value": "0xabababababababababababababababababababababababababababababababab"
+        },
+        {
+          "name": "commitment",
+          "type": "bytes32",
+          "value": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        },
+        {
+          "name": "schemeVersion",
+          "type": "uint16",
+          "value": 1
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd000000000000000000000000444444444444444444444444444444444444444429f774be00000000000000000000000000000000000000000000000000000000ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0000000000000000000000000000000000000000000000000000000000000001",
+      "actionDigest": "0xe9ae9aae2f3aa1aef219e545373c86355f291cbb42ee51a2fcbfa1d9df0cdf6e"
+    }
+  ],
+  "negativeCases": [
+    {
+      "id": "AD-N001",
+      "contract": "ComputeToken",
+      "function": "mintClaim(bytes32,address,uint64,uint64)",
+      "functionSelector": "0x99586938",
+      "actionIdParameter": "claimId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x1111111111111111111111111111111111111111",
+      "selector": "0x99586938",
+      "arguments": [
+        {
+          "name": "recipient",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        },
+        {
+          "name": "claimEpoch",
+          "type": "uint64",
+          "value": 21915
+        },
+        {
+          "name": "expiresAt",
+          "type": "uint64",
+          "value": 1893456000
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd000000000000000000000000111111111111111111111111111111111111111199586938000000000000000000000000000000000000000000000000000000000000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc000000000000000000000000000000000000000000000000000000000000559b0000000000000000000000000000000000000000000000000000000070dbd880",
+      "actionDigest": "0x6c3e84f34d883b5e65833c6b9ba5142208861b0c860f541ae7675e3eded02d97",
+      "changed": "argument recipient",
+      "baseCase": "AD-001",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N002",
+      "contract": "ComputeToken",
+      "function": "mintClaim(bytes32,address,uint64,uint64)",
+      "functionSelector": "0x99586938",
+      "actionIdParameter": "claimId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x1111111111111111111111111111111111111111",
+      "selector": "0x99586938",
+      "arguments": [
+        {
+          "name": "recipient",
+          "type": "address",
+          "value": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+        },
+        {
+          "name": "claimEpoch",
+          "type": "uint64",
+          "value": 21916
+        },
+        {
+          "name": "expiresAt",
+          "type": "uint64",
+          "value": 1893456000
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000001111111111111111111111111111111111111111995869380000000000000000000000000000000000000000000000000000000000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8000000000000000000000000000000000000000000000000000000000000559c0000000000000000000000000000000000000000000000000000000070dbd880",
+      "actionDigest": "0x8cbd7661cbcac7c6168fd8edd2a837b4ad7295421dcb0410f823fbff66d937f7",
+      "changed": "argument claimEpoch",
+      "baseCase": "AD-001",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N003",
+      "contract": "ComputeToken",
+      "function": "mintClaim(bytes32,address,uint64,uint64)",
+      "functionSelector": "0x99586938",
+      "actionIdParameter": "claimId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x1111111111111111111111111111111111111111",
+      "selector": "0x99586938",
+      "arguments": [
+        {
+          "name": "recipient",
+          "type": "address",
+          "value": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+        },
+        {
+          "name": "claimEpoch",
+          "type": "uint64",
+          "value": 21915
+        },
+        {
+          "name": "expiresAt",
+          "type": "uint64",
+          "value": 1893456001
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000001111111111111111111111111111111111111111995869380000000000000000000000000000000000000000000000000000000000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8000000000000000000000000000000000000000000000000000000000000559b0000000000000000000000000000000000000000000000000000000070dbd881",
+      "actionDigest": "0x9d0487f007822f55e80962f10537fca13bd4c25d6ba490944675ea61e0c65e96",
+      "changed": "argument expiresAt",
+      "baseCase": "AD-001",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N004",
+      "contract": "ComputeToken",
+      "function": "mintClaim(bytes32,address,uint64,uint64)",
+      "functionSelector": "0x99586938",
+      "actionIdParameter": "claimId",
+      "deploymentId": "0xdededededededededededededededededededededededededededededededede",
+      "target": "0x1111111111111111111111111111111111111111",
+      "selector": "0x99586938",
+      "arguments": [
+        {
+          "name": "recipient",
+          "type": "address",
+          "value": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+        },
+        {
+          "name": "claimEpoch",
+          "type": "uint64",
+          "value": 21915
+        },
+        {
+          "name": "expiresAt",
+          "type": "uint64",
+          "value": 1893456000
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dededededededededededededededededededededededededededededededede0000000000000000000000001111111111111111111111111111111111111111995869380000000000000000000000000000000000000000000000000000000000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8000000000000000000000000000000000000000000000000000000000000559b0000000000000000000000000000000000000000000000000000000070dbd880",
+      "actionDigest": "0x4caad78cc49d811fc21179ff81c97137bf87c96b2bbeb6a14e157c4301946b99",
+      "changed": "deploymentId",
+      "baseCase": "AD-001",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N005",
+      "contract": "ComputeToken",
+      "function": "mintClaim(bytes32,address,uint64,uint64)",
+      "functionSelector": "0x99586938",
+      "actionIdParameter": "claimId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "selector": "0x99586938",
+      "arguments": [
+        {
+          "name": "recipient",
+          "type": "address",
+          "value": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+        },
+        {
+          "name": "claimEpoch",
+          "type": "uint64",
+          "value": 21915
+        },
+        {
+          "name": "expiresAt",
+          "type": "uint64",
+          "value": 1893456000
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a995869380000000000000000000000000000000000000000000000000000000000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8000000000000000000000000000000000000000000000000000000000000559b0000000000000000000000000000000000000000000000000000000070dbd880",
+      "actionDigest": "0x6f45ad84abb9a087b4d6bd5b5e183329ea639aba7d875b21c5b9c0aaae0def9f",
+      "changed": "target",
+      "baseCase": "AD-001",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N006",
+      "contract": "ComputeToken",
+      "function": "mintClaim(bytes32,address,uint64,uint64)",
+      "functionSelector": "0x99586938",
+      "actionIdParameter": "claimId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x1111111111111111111111111111111111111111",
+      "selector": "0xca027f5d",
+      "arguments": [
+        {
+          "name": "recipient",
+          "type": "address",
+          "value": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+        },
+        {
+          "name": "claimEpoch",
+          "type": "uint64",
+          "value": 21915
+        },
+        {
+          "name": "expiresAt",
+          "type": "uint64",
+          "value": 1893456000
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000001111111111111111111111111111111111111111ca027f5d0000000000000000000000000000000000000000000000000000000000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8000000000000000000000000000000000000000000000000000000000000559b0000000000000000000000000000000000000000000000000000000070dbd880",
+      "actionDigest": "0xa92ebf79ff89402b2be7a2f08d7b34b042b8bd4b5b379b89c140a4dbfef2136b",
+      "changed": "selector",
+      "baseCase": "AD-001",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N007",
+      "contract": "GPURegistry",
+      "function": "registerProvider(bytes32,address,bytes32)",
+      "functionSelector": "0xca027f5d",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0xca027f5d",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2323232323232323232323232323232323232323232323232323232323232323"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000002222222222222222222222222222222222222222ca027f5d0000000000000000000000000000000000000000000000000000000023232323232323232323232323232323232323232323232323232323232323230000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+      "actionDigest": "0x346327892e2ce2ec0b234d9fc12f82dcd41d6ab27dbff307897a4f9147283a30",
+      "changed": "argument ref",
+      "baseCase": "AD-002",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N008",
+      "contract": "GPURegistry",
+      "function": "registerProvider(bytes32,address,bytes32)",
+      "functionSelector": "0xca027f5d",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0xca027f5d",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000002222222222222222222222222222222222222222ca027f5d00000000000000000000000000000000000000000000000000000000222222222222222222222222222222222222222222222222222222222222222200000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8",
+      "actionDigest": "0xeae6d44a05a3cd1567294f24eb2fd890b5cd87d0f5a0488caabec7fe8a3d9daa",
+      "changed": "argument wallet",
+      "baseCase": "AD-002",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N009",
+      "contract": "GPURegistry",
+      "function": "registerProvider(bytes32,address,bytes32)",
+      "functionSelector": "0xca027f5d",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdededededededededededededededededededededededededededededededede",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0xca027f5d",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dededededededededededededededededededededededededededededededede0000000000000000000000002222222222222222222222222222222222222222ca027f5d0000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+      "actionDigest": "0x0479c671aa82cbfd505e8e854fce68a4317fd4f7671ba2c69c9673e33ea5fc00",
+      "changed": "deploymentId",
+      "baseCase": "AD-002",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N010",
+      "contract": "GPURegistry",
+      "function": "registerProvider(bytes32,address,bytes32)",
+      "functionSelector": "0xca027f5d",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "selector": "0xca027f5d",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aca027f5d0000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+      "actionDigest": "0xfe8c319d14cc166cf6d76cc9f20f150facf22477204b224007e38b7981783d17",
+      "changed": "target",
+      "baseCase": "AD-002",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N011",
+      "contract": "GPURegistry",
+      "function": "registerProvider(bytes32,address,bytes32)",
+      "functionSelector": "0xca027f5d",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0x43f716d4",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd000000000000000000000000222222222222222222222222222222222222222243f716d40000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+      "actionDigest": "0xa888ada04a6dbbc75a70cf66babeded7f5e8a21cdbb73ee0364c2c5b8860a82c",
+      "changed": "selector",
+      "baseCase": "AD-002",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N012",
+      "contract": "GPURegistry",
+      "function": "updateProvider(bytes32,address,uint64,bytes32)",
+      "functionSelector": "0x43f716d4",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0x43f716d4",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2323232323232323232323232323232323232323232323232323232323232323"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd000000000000000000000000222222222222222222222222222222222222222243f716d40000000000000000000000000000000000000000000000000000000023232323232323232323232323232323232323232323232323232323232323230000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0x8dc44ba6528be2143b7346d5b279cdf571c20d236d39ace37591341869e4cec5",
+      "changed": "argument ref",
+      "baseCase": "AD-003",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N013",
+      "contract": "GPURegistry",
+      "function": "updateProvider(bytes32,address,uint64,bytes32)",
+      "functionSelector": "0x43f716d4",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0x43f716d4",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd000000000000000000000000222222222222222222222222222222222222222243f716d400000000000000000000000000000000000000000000000000000000222222222222222222222222222222222222222222222222222222222222222200000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c80000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0xb4cecc55936944cef3d2e74e68dbb8be8b4986070fb0e0e8e48e03488067715a",
+      "changed": "argument wallet",
+      "baseCase": "AD-003",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N014",
+      "contract": "GPURegistry",
+      "function": "updateProvider(bytes32,address,uint64,bytes32)",
+      "functionSelector": "0x43f716d4",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0x43f716d4",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 4
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd000000000000000000000000222222222222222222222222222222222222222243f716d40000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000004",
+      "actionDigest": "0x508d6984527d6abe5b900b6c9effcf6cc21aadff4d41185d8aa3b90e5e66682d",
+      "changed": "argument expectedVersion",
+      "baseCase": "AD-003",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N015",
+      "contract": "GPURegistry",
+      "function": "updateProvider(bytes32,address,uint64,bytes32)",
+      "functionSelector": "0x43f716d4",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdededededededededededededededededededededededededededededededede",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0x43f716d4",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dededededededededededededededededededededededededededededededede000000000000000000000000222222222222222222222222222222222222222243f716d40000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0x5c7f0925cdf2bebddef634967d332cc75060fabe6362d05e216badde3d6de334",
+      "changed": "deploymentId",
+      "baseCase": "AD-003",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N016",
+      "contract": "GPURegistry",
+      "function": "updateProvider(bytes32,address,uint64,bytes32)",
+      "functionSelector": "0x43f716d4",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "selector": "0x43f716d4",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a43f716d40000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0x25412ba8a2d3ed1523d3d7b1dca8c08e0cbf9d4ce5bbbfd90ff3a9dde7da20c2",
+      "changed": "target",
+      "baseCase": "AD-003",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N017",
+      "contract": "GPURegistry",
+      "function": "updateProvider(bytes32,address,uint64,bytes32)",
+      "functionSelector": "0x43f716d4",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0x609f33fb",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000002222222222222222222222222222222222222222609f33fb0000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0x0e22b95b4542cc4f24bc659df1bc626372ced2043f08cf7fa1663d900c02ae72",
+      "changed": "selector",
+      "baseCase": "AD-003",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N018",
+      "contract": "GPURegistry",
+      "function": "deactivateProvider(bytes32,uint64,bytes32)",
+      "functionSelector": "0xbfaf3972",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0xbfaf3972",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2323232323232323232323232323232323232323232323232323232323232323"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000002222222222222222222222222222222222222222bfaf39720000000000000000000000000000000000000000000000000000000023232323232323232323232323232323232323232323232323232323232323230000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0xd15625d0d0aeccddfdb16d55a48fcef0782d44367ecc49bad9bafefb8e3b9d2a",
+      "changed": "argument ref",
+      "baseCase": "AD-004",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N019",
+      "contract": "GPURegistry",
+      "function": "deactivateProvider(bytes32,uint64,bytes32)",
+      "functionSelector": "0xbfaf3972",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0xbfaf3972",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 4
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000002222222222222222222222222222222222222222bfaf39720000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000000000000000000000000000000000000000000004",
+      "actionDigest": "0x571412dccc90eb242c7080ba73c9e1c6b015f5cef71af7d2a953b9376d8c1d6c",
+      "changed": "argument expectedVersion",
+      "baseCase": "AD-004",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N020",
+      "contract": "GPURegistry",
+      "function": "deactivateProvider(bytes32,uint64,bytes32)",
+      "functionSelector": "0xbfaf3972",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdededededededededededededededededededededededededededededededede",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0xbfaf3972",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dededededededededededededededededededededededededededededededede0000000000000000000000002222222222222222222222222222222222222222bfaf39720000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0x3dc6b82f7ee55746d0b2e8a2c32653ce5eb4fc862097ba3281840ae3da9afbdc",
+      "changed": "deploymentId",
+      "baseCase": "AD-004",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N021",
+      "contract": "GPURegistry",
+      "function": "deactivateProvider(bytes32,uint64,bytes32)",
+      "functionSelector": "0xbfaf3972",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "selector": "0xbfaf3972",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5abfaf39720000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0x11350275ac469c527b0ae79a3de7442aa19d546ac5207bcd48819d74b6f4cfad",
+      "changed": "target",
+      "baseCase": "AD-004",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N022",
+      "contract": "GPURegistry",
+      "function": "deactivateProvider(bytes32,uint64,bytes32)",
+      "functionSelector": "0xbfaf3972",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0xca027f5d",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000002222222222222222222222222222222222222222ca027f5d0000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0xd119ae7f8637a992c5d64205090bcf30db9c43bd212f0f32d0b0e0a4b4b3dfb6",
+      "changed": "selector",
+      "baseCase": "AD-004",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N023",
+      "contract": "GPURegistry",
+      "function": "reactivateProvider(bytes32,address,uint64,bytes32)",
+      "functionSelector": "0x609f33fb",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0x609f33fb",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2323232323232323232323232323232323232323232323232323232323232323"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000002222222222222222222222222222222222222222609f33fb0000000000000000000000000000000000000000000000000000000023232323232323232323232323232323232323232323232323232323232323230000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0x37d681966414725fb5683587f17a12ff3b0ceeb811faf2c0e83150f969deb906",
+      "changed": "argument ref",
+      "baseCase": "AD-005",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N024",
+      "contract": "GPURegistry",
+      "function": "reactivateProvider(bytes32,address,uint64,bytes32)",
+      "functionSelector": "0x609f33fb",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0x609f33fb",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000002222222222222222222222222222222222222222609f33fb00000000000000000000000000000000000000000000000000000000222222222222222222222222222222222222222222222222222222222222222200000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c80000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0xa5bb365636445e5134a9138e6bcf70ac72e844e6d940958548ca52538860273e",
+      "changed": "argument wallet",
+      "baseCase": "AD-005",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N025",
+      "contract": "GPURegistry",
+      "function": "reactivateProvider(bytes32,address,uint64,bytes32)",
+      "functionSelector": "0x609f33fb",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0x609f33fb",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 4
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000002222222222222222222222222222222222222222609f33fb0000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000004",
+      "actionDigest": "0xc928de66f1125323155e22086a673dda1f89192bfce84014af783647dea419ad",
+      "changed": "argument expectedVersion",
+      "baseCase": "AD-005",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N026",
+      "contract": "GPURegistry",
+      "function": "reactivateProvider(bytes32,address,uint64,bytes32)",
+      "functionSelector": "0x609f33fb",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdededededededededededededededededededededededededededededededede",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0x609f33fb",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dededededededededededededededededededededededededededededededede0000000000000000000000002222222222222222222222222222222222222222609f33fb0000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0x4a5c79a1bf7d0afabcad2c7a7687aaed90f6be9806ff152f678b041b2754653d",
+      "changed": "deploymentId",
+      "baseCase": "AD-005",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N027",
+      "contract": "GPURegistry",
+      "function": "reactivateProvider(bytes32,address,uint64,bytes32)",
+      "functionSelector": "0x609f33fb",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "selector": "0x609f33fb",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a609f33fb0000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0xd66f377644b04057a060f47c627a0ea50e1f9ace0d65720e5fdd1d5e8d40b4f3",
+      "changed": "target",
+      "baseCase": "AD-005",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N028",
+      "contract": "GPURegistry",
+      "function": "reactivateProvider(bytes32,address,uint64,bytes32)",
+      "functionSelector": "0x609f33fb",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x2222222222222222222222222222222222222222",
+      "selector": "0x43f716d4",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32",
+          "value": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "name": "wallet",
+          "type": "address",
+          "value": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64",
+          "value": 3
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd000000000000000000000000222222222222222222222222222222222222222243f716d40000000000000000000000000000000000000000000000000000000022222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000003",
+      "actionDigest": "0x6f295fe476d05827232db1cbc94f153edb57b67fccd3d60f9207dc0ce8b7b136",
+      "changed": "selector",
+      "baseCase": "AD-005",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N029",
+      "contract": "JobEscrow",
+      "function": "bind(bytes32,bytes32)",
+      "functionSelector": "0x6d5de9f0",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x3333333333333333333333333333333333333333",
+      "selector": "0x6d5de9f0",
+      "arguments": [
+        {
+          "name": "escrowId",
+          "type": "bytes32",
+          "value": "0x1212121212121212121212121212121212121212121212121212121212121212"
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd00000000000000000000000033333333333333333333333333333333333333336d5de9f0000000000000000000000000000000000000000000000000000000001212121212121212121212121212121212121212121212121212121212121212",
+      "actionDigest": "0xbe71af1e3a8137fac94262d866f8bb47d6ce6399fb6b24c397239ec113266d8f",
+      "changed": "argument escrowId",
+      "baseCase": "AD-006",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N030",
+      "contract": "JobEscrow",
+      "function": "bind(bytes32,bytes32)",
+      "functionSelector": "0x6d5de9f0",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdededededededededededededededededededededededededededededededede",
+      "target": "0x3333333333333333333333333333333333333333",
+      "selector": "0x6d5de9f0",
+      "arguments": [
+        {
+          "name": "escrowId",
+          "type": "bytes32",
+          "value": "0x1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dededededededededededededededededededededededededededededededede00000000000000000000000033333333333333333333333333333333333333336d5de9f0000000000000000000000000000000000000000000000000000000001111111111111111111111111111111111111111111111111111111111111111",
+      "actionDigest": "0x19b0d4cd9ec66cc0a02954f02e19384b40a0dc35deccce3a0b00b662a1e23643",
+      "changed": "deploymentId",
+      "baseCase": "AD-006",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N031",
+      "contract": "JobEscrow",
+      "function": "bind(bytes32,bytes32)",
+      "functionSelector": "0x6d5de9f0",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "selector": "0x6d5de9f0",
+      "arguments": [
+        {
+          "name": "escrowId",
+          "type": "bytes32",
+          "value": "0x1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a6d5de9f0000000000000000000000000000000000000000000000000000000001111111111111111111111111111111111111111111111111111111111111111",
+      "actionDigest": "0xc3a64bedec38f40f45b169ef64b5ecaaf7df166dfa83ea5dba15031a899e134d",
+      "changed": "target",
+      "baseCase": "AD-006",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N032",
+      "contract": "JobEscrow",
+      "function": "bind(bytes32,bytes32)",
+      "functionSelector": "0x6d5de9f0",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x3333333333333333333333333333333333333333",
+      "selector": "0x30488661",
+      "arguments": [
+        {
+          "name": "escrowId",
+          "type": "bytes32",
+          "value": "0x1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd000000000000000000000000333333333333333333333333333333333333333330488661000000000000000000000000000000000000000000000000000000001111111111111111111111111111111111111111111111111111111111111111",
+      "actionDigest": "0x23a5aa7930d2da84dbc657dded5b75a2b539eeffb0326ad124dd74cb30d1df65",
+      "changed": "selector",
+      "baseCase": "AD-006",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N033",
+      "contract": "JobEscrow",
+      "function": "settle(bytes32,uint8,bytes32)",
+      "functionSelector": "0x30488661",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x3333333333333333333333333333333333333333",
+      "selector": "0x30488661",
+      "arguments": [
+        {
+          "name": "escrowId",
+          "type": "bytes32",
+          "value": "0x1212121212121212121212121212121212121212121212121212121212121212"
+        },
+        {
+          "name": "decision",
+          "type": "uint8",
+          "value": 1
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000003333333333333333333333333333333333333333304886610000000000000000000000000000000000000000000000000000000012121212121212121212121212121212121212121212121212121212121212120000000000000000000000000000000000000000000000000000000000000001",
+      "actionDigest": "0x33851a9d12661ae2a1ef76b24f76da48c85b59d3dfef6531df3d268d8823bb72",
+      "changed": "argument escrowId",
+      "baseCase": "AD-007",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N034",
+      "contract": "JobEscrow",
+      "function": "settle(bytes32,uint8,bytes32)",
+      "functionSelector": "0x30488661",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x3333333333333333333333333333333333333333",
+      "selector": "0x30488661",
+      "arguments": [
+        {
+          "name": "escrowId",
+          "type": "bytes32",
+          "value": "0x1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "name": "decision",
+          "type": "uint8",
+          "value": 2
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000003333333333333333333333333333333333333333304886610000000000000000000000000000000000000000000000000000000011111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000002",
+      "actionDigest": "0xbf01bed9b6000d96b8c501e515ae7f3be91f3d377555e3782a44307c857a57a3",
+      "changed": "argument decision",
+      "baseCase": "AD-007",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N035",
+      "contract": "JobEscrow",
+      "function": "settle(bytes32,uint8,bytes32)",
+      "functionSelector": "0x30488661",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdededededededededededededededededededededededededededededededede",
+      "target": "0x3333333333333333333333333333333333333333",
+      "selector": "0x30488661",
+      "arguments": [
+        {
+          "name": "escrowId",
+          "type": "bytes32",
+          "value": "0x1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "name": "decision",
+          "type": "uint8",
+          "value": 1
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dededededededededededededededededededededededededededededededede0000000000000000000000003333333333333333333333333333333333333333304886610000000000000000000000000000000000000000000000000000000011111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000001",
+      "actionDigest": "0xafc897b726da25969e52552bc0488ab96eca8098099794cb956fd7e0236083ad",
+      "changed": "deploymentId",
+      "baseCase": "AD-007",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N036",
+      "contract": "JobEscrow",
+      "function": "settle(bytes32,uint8,bytes32)",
+      "functionSelector": "0x30488661",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "selector": "0x30488661",
+      "arguments": [
+        {
+          "name": "escrowId",
+          "type": "bytes32",
+          "value": "0x1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "name": "decision",
+          "type": "uint8",
+          "value": 1
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a304886610000000000000000000000000000000000000000000000000000000011111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000001",
+      "actionDigest": "0xe60889c042fee4f06ea0a15961bd65284ca5bc7f44e2936cf0b4f8180dc49910",
+      "changed": "target",
+      "baseCase": "AD-007",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N037",
+      "contract": "JobEscrow",
+      "function": "settle(bytes32,uint8,bytes32)",
+      "functionSelector": "0x30488661",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x3333333333333333333333333333333333333333",
+      "selector": "0x6d5de9f0",
+      "arguments": [
+        {
+          "name": "escrowId",
+          "type": "bytes32",
+          "value": "0x1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "name": "decision",
+          "type": "uint8",
+          "value": 1
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd00000000000000000000000033333333333333333333333333333333333333336d5de9f00000000000000000000000000000000000000000000000000000000011111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000001",
+      "actionDigest": "0x32af9f81c49af59f570900125eb180dd8e0fa40af534fc1a036ef66367db3bac",
+      "changed": "selector",
+      "baseCase": "AD-007",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N038",
+      "contract": "ResultAnchor",
+      "function": "publish(bytes32,bytes32,uint16,bytes32)",
+      "functionSelector": "0x29f774be",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x4444444444444444444444444444444444444444",
+      "selector": "0x29f774be",
+      "arguments": [
+        {
+          "name": "anchorId",
+          "type": "bytes32",
+          "value": "0xacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacac"
+        },
+        {
+          "name": "commitment",
+          "type": "bytes32",
+          "value": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        },
+        {
+          "name": "schemeVersion",
+          "type": "uint16",
+          "value": 1
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd000000000000000000000000444444444444444444444444444444444444444429f774be00000000000000000000000000000000000000000000000000000000acacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacaccdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0000000000000000000000000000000000000000000000000000000000000001",
+      "actionDigest": "0xf6149af2e902e17b6c0a6f63e69828a523f60ea64fed7a73e9cbfb2319f00baa",
+      "changed": "argument anchorId",
+      "baseCase": "AD-008",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N039",
+      "contract": "ResultAnchor",
+      "function": "publish(bytes32,bytes32,uint16,bytes32)",
+      "functionSelector": "0x29f774be",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x4444444444444444444444444444444444444444",
+      "selector": "0x29f774be",
+      "arguments": [
+        {
+          "name": "anchorId",
+          "type": "bytes32",
+          "value": "0xabababababababababababababababababababababababababababababababab"
+        },
+        {
+          "name": "commitment",
+          "type": "bytes32",
+          "value": "0xcececececececececececececececececececececececececececececececece"
+        },
+        {
+          "name": "schemeVersion",
+          "type": "uint16",
+          "value": 1
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd000000000000000000000000444444444444444444444444444444444444444429f774be00000000000000000000000000000000000000000000000000000000ababababababababababababababababababababababababababababababababcececececececececececececececececececececececececececececececece0000000000000000000000000000000000000000000000000000000000000001",
+      "actionDigest": "0xc786b6bd8ab2aa38b61df080202f42f15f9afb5fbc1356b816707ef26f1ac9e1",
+      "changed": "argument commitment",
+      "baseCase": "AD-008",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N040",
+      "contract": "ResultAnchor",
+      "function": "publish(bytes32,bytes32,uint16,bytes32)",
+      "functionSelector": "0x29f774be",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x4444444444444444444444444444444444444444",
+      "selector": "0x29f774be",
+      "arguments": [
+        {
+          "name": "anchorId",
+          "type": "bytes32",
+          "value": "0xabababababababababababababababababababababababababababababababab"
+        },
+        {
+          "name": "commitment",
+          "type": "bytes32",
+          "value": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        },
+        {
+          "name": "schemeVersion",
+          "type": "uint16",
+          "value": 2
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd000000000000000000000000444444444444444444444444444444444444444429f774be00000000000000000000000000000000000000000000000000000000ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0000000000000000000000000000000000000000000000000000000000000002",
+      "actionDigest": "0x4c1e2d4dacab91c126d1c95f222b9bd9f40ae49ef9f093fdd37e18d7ee2e9c8b",
+      "changed": "argument schemeVersion",
+      "baseCase": "AD-008",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N041",
+      "contract": "ResultAnchor",
+      "function": "publish(bytes32,bytes32,uint16,bytes32)",
+      "functionSelector": "0x29f774be",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdededededededededededededededededededededededededededededededede",
+      "target": "0x4444444444444444444444444444444444444444",
+      "selector": "0x29f774be",
+      "arguments": [
+        {
+          "name": "anchorId",
+          "type": "bytes32",
+          "value": "0xabababababababababababababababababababababababababababababababab"
+        },
+        {
+          "name": "commitment",
+          "type": "bytes32",
+          "value": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        },
+        {
+          "name": "schemeVersion",
+          "type": "uint16",
+          "value": 1
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dededededededededededededededededededededededededededededededede000000000000000000000000444444444444444444444444444444444444444429f774be00000000000000000000000000000000000000000000000000000000ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0000000000000000000000000000000000000000000000000000000000000001",
+      "actionDigest": "0x9d872bbd5eb4ef1dc4fada90cd8302cd33c134074280d7c3d0a892b7ec425b48",
+      "changed": "deploymentId",
+      "baseCase": "AD-008",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N042",
+      "contract": "ResultAnchor",
+      "function": "publish(bytes32,bytes32,uint16,bytes32)",
+      "functionSelector": "0x29f774be",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "selector": "0x29f774be",
+      "arguments": [
+        {
+          "name": "anchorId",
+          "type": "bytes32",
+          "value": "0xabababababababababababababababababababababababababababababababab"
+        },
+        {
+          "name": "commitment",
+          "type": "bytes32",
+          "value": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        },
+        {
+          "name": "schemeVersion",
+          "type": "uint16",
+          "value": 1
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000000000000005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a29f774be00000000000000000000000000000000000000000000000000000000ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0000000000000000000000000000000000000000000000000000000000000001",
+      "actionDigest": "0x3dfbce3eb31292bb02c2ec923d33d040a74cd613b2e42101a74f8d4ff75336f2",
+      "changed": "target",
+      "baseCase": "AD-008",
+      "differsFromBase": true
+    },
+    {
+      "id": "AD-N043",
+      "contract": "ResultAnchor",
+      "function": "publish(bytes32,bytes32,uint16,bytes32)",
+      "functionSelector": "0x29f774be",
+      "actionIdParameter": "actionId",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x4444444444444444444444444444444444444444",
+      "selector": "0x30488661",
+      "arguments": [
+        {
+          "name": "anchorId",
+          "type": "bytes32",
+          "value": "0xabababababababababababababababababababababababababababababababab"
+        },
+        {
+          "name": "commitment",
+          "type": "bytes32",
+          "value": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        },
+        {
+          "name": "schemeVersion",
+          "type": "uint16",
+          "value": 1
+        }
+      ],
+      "preimage": "0x1b598ba0524e1d4f0675c40a0f7baf7f23b841b10b8047ff24d11ccf84108ca4dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd00000000000000000000000044444444444444444444444444444444444444443048866100000000000000000000000000000000000000000000000000000000ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0000000000000000000000000000000000000000000000000000000000000001",
+      "actionDigest": "0xe85093f13c62466842759d365c1ee2ce4134cb06ac51e202996f2b1c3649ebe5",
+      "changed": "selector",
+      "baseCase": "AD-008",
+      "differsFromBase": true
+    }
+  ]
+}
