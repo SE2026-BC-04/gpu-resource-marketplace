@@ -1,10 +1,14 @@
 # C-ABI (P3C-01A): ABI and security contract
 
 Status: **PROPOSED. Not frozen.** Owner: TV3. Review class: L3 (two independent human reviewers).
-Baseline: `main@3ea983c` (merged into this branch).
+Baseline: `main@22b11da` (merged into this branch).
 Assignment: [#189, TV1 comment](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7514587459) (preparation only).
 Design decisions: [TV1, DEC-P3-CABI-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7579484558), given on revision `bccd636`. Its verdict is design direction accepted,
 revision required before freeze. It is not an ABI freeze, an independent approval or a landing authorization.
+Then [TV1, DEC-P3-CABI-02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7587544882), given on revision `d0df70c`: core design accepted, targeted remediation
+required (R198-06 to R198-09). It accepts DEC-02A (a retired quote signer is never granted again on that `JobEscrow`),
+DEC-02B (`claimId` is the action ID of `mintClaim`) and DEC-02C (stored action digest with finalized event evidence;
+`deploymentId()` on all four contracts, no `deploymentId` event field). It is not an ABI freeze or an L3 approval.
 
 These documents authorize no implementation, deployment, key provisioning or release parameter.
 Candidate values are marked `PENDING_PARAMS`. No test of any contract behavior has been run.
@@ -37,16 +41,16 @@ An entry changes only when the named owner records it with an exact revision.
 
 | Consumer | Needs from C-ABI | Deliveries that use it | ACK |
 |---|---|---|---|
-| TV1 | ABI, events, manifest, `actionId` semantics, role lanes, decisions below | A-RPC | ACK_WITH_ACTIONS on the proposal at `bccd636` only; not an ACK of a frozen ABI |
+| TV1 | ABI, events, manifest, `actionId` semantics, role lanes, decisions below | A-RPC | core design accepted on `d0df70c` ([DEC-P3-CABI-02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7587544882)); ACK of the revision with R198-06 to R198-09 PENDING |
 | TV2 | Column types and bounds, enums, event keys, intent mapping, anchor obligation fields, D15 | B-FIN-SCHEMA, C-COMPARE inputs | PENDING |
-| TV4 | Base unit, amount constraints, vectors, quote fields, provider reference and version | D-PRICE, D-QUOTE | PENDING (must name the revision of `UNITS_AND_AMOUNT.md`) |
-| TV5 | Quote fields, wallet proof, allowance flow, escrow states and errors, deadlines | E-INTENT, E-JOB, E-UI | PENDING |
+| TV4 | Base unit, amount constraints, vectors, quote fields, provider reference and version | D-PRICE, D-QUOTE | [ACK_WITH_ACTIONS](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7585022498) of `UNITS_AND_AMOUNT.md` at `1e32efd` (file unchanged since, blob `7506a5a6`), pricing consumer rules only |
+| TV5 | Quote fields, wallet proof, allowance flow, escrow states and errors, deadlines | E-INTENT, E-JOB, E-UI | [ACK_WITH_ACTIONS](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7584048133) on `d0df70c`, scoped to `UNITS_AND_AMOUNT.md` §§5.1-5.2, 6-7 and `SIGNING.md` §§1.1-1.5, 2.1-2.3, 4-5; both files unchanged since |
 
 ## Decisions and blockers
 
 | ID | Subject | State | What it says, and what is still needed |
 |---|---|---|---|
-| CABI-B1 | Early D-PRICE preparation | DECIDED (DEC-P3-CABI-01), in principle | Only a pure integer pricing function with isolated vectors and tests. No quote signing, database schema, live pricing cutover or funding. Before any code: TV4 ACKs the exact revision of [UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md), naming its commit hash, with paths and scope; then TV1 records a scoped G3 against that revision. C-ABI stays a landing predecessor of D-PRICE. |
+| CABI-B1 | Early D-PRICE preparation | DECIDED; scoped G3 granted (DEC-P3-G3-DPRICE-01, in [DEC-P3-CABI-02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7587544882)) | Only a pure integer pricing function with isolated vectors and tests, in the three files named there, against `UNITS_AND_AMOUNT.md` at `1e32efd9718a7b8f572241c737e62ee5599d7402`. No quote signing, database schema, live pricing cutover or funding. TV4 re-ACKs on a relevant change. C-ABI stays a landing predecessor of D-PRICE. |
 | CABI-B2 | Release parameters | DECIDED (DEC-P3-CABI-01) | FXTC 18 decimals, cap 1,000,000, faucet 100 FXTC per claim and 24 h cooldown are design targets, read from the manifest. Daily cap, quote and admission lifetimes, wallet challenge lifetime, `MAX_QUOTE_TTL` and admin delay stay PENDING_PARAMS. No release value, address or key is approved. Explicit disposable test values are allowed in isolated fixtures only. |
 | CABI-B3 | `MAX_QUOTE_TTL` | DECIDED (DEC-P3-CABI-01) | Immutable and positive, checked at `fund` by subtraction. It bounds only the remaining lock time of an unbound deposit ([UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md) section 6). |
 | CABI-B4 | Payer authorization | DECIDED (DEC-P3-CABI-01) | Exact allowance, then `fund`, no permit. TV5 ACK required. |
@@ -54,17 +58,19 @@ An entry changes only when the named owner records it with an exact revision.
 | CABI-B6 | Freeze conditions | DECIDED (DEC-P3-CABI-01): all kept | Normative synchronization, applicable G1 to G3 gates, ACK of each affected owner and independent L3 reviews. None is satisfied yet. |
 | CABI-B7 | Intent ID in the quote | DECIDED (DEC-P3-CABI-01) | `escrowId` is the only on-chain identifier of the intent; the eight-field `Quote` is unchanged ([SIGNING.md](SIGNING.md) section 1.4). |
 
-Revision of `UNITS_AND_AMOUNT.md` offered to TV4 for ACK: commit `1e32efd9718a7b8f572241c737e62ee5599d7402`.
-
 The decisions on the questions that [CONTRACTS.md](CONTRACTS.md) section 9 and
 [ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) section 7 had left open are recorded in those sections.
 
-## Review findings of DEC-P3-CABI-01
+## Review findings of DEC-P3-CABI-01 and DEC-P3-CABI-02
 
 | ID | Finding | State | Where |
 |---|---|---|---|
-| R198-01 | Manifest schema and semantic validator (blocks freeze) | ADDRESSED, waiting for review; the runtime validator (A-RPC) is not written | [MANIFEST_SEMANTICS.md](MANIFEST_SEMANTICS.md), [manifest.schema.json](manifest.schema.json), [vectors/manifest_negative.json](vectors/manifest_negative.json) |
-| R198-02 | Binding an action ID to function, target and payload (blocks freeze) | ADDRESSED, waiting for review | [CONTRACTS.md](CONTRACTS.md) section 10, [SIGNING.md](SIGNING.md) section 8, [vectors/action_digest.json](vectors/action_digest.json) |
-| R198-03 | Quote signer rotation and regrant (blocks freeze) | ADDRESSED, waiting for review; the on-chain guard is a TV3 proposal | [SIGNING.md](SIGNING.md) section 1.5, [CONTRACTS.md](CONTRACTS.md) section 5.5, [ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) section 5.1 |
-| R198-04 | Wallet rebind and anchor binding (blocks the affected contract slice) | ADDRESSED, waiting for review; D15 stays open | [SIGNING.md](SIGNING.md) sections 2.3 and 3.1, [vectors/README.md](vectors/README.md) |
-| R198-05 | Exact ABI JSON, getters and safe exits (blocks freeze) | ADDRESSED, waiting for review; no implementation, so no behaviour is shown | [abi/](abi/README.md), [CONTRACTS.md](CONTRACTS.md) section 11 |
+| R198-01 | Manifest schema and semantic validator (blocks freeze) | remediation accepted (DEC-P3-CABI-02) subject to R198-07 and R198-08; the runtime validator (A-RPC) is not written | [MANIFEST_SEMANTICS.md](MANIFEST_SEMANTICS.md), [manifest.schema.json](manifest.schema.json), [vectors/manifest_negative.json](vectors/manifest_negative.json) |
+| R198-02 | Binding an action ID to function, target and payload (blocks freeze) | design direction accepted (DEC-P3-CABI-02) | [CONTRACTS.md](CONTRACTS.md) section 10, [SIGNING.md](SIGNING.md) section 8, [vectors/action_digest.json](vectors/action_digest.json) |
+| R198-03 | Quote signer rotation and regrant (blocks freeze) | design direction accepted, on-chain guard included (DEC-02A) | [SIGNING.md](SIGNING.md) section 1.5, [CONTRACTS.md](CONTRACTS.md) section 5.5, [ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) section 5.1 |
+| R198-04 | Wallet rebind and anchor binding (blocks the affected contract slice) | design direction accepted (DEC-P3-CABI-02); D15 stays open | [SIGNING.md](SIGNING.md) sections 2.3 and 3.1, [vectors/README.md](vectors/README.md) |
+| R198-05 | Exact ABI JSON, getters and safe exits (blocks freeze) | remediation accepted (DEC-P3-CABI-02) subject to R198-06; no implementation, so no behaviour is shown | [abi/](abi/README.md), [CONTRACTS.md](CONTRACTS.md) section 11 |
+| R198-06 | One canonical ABI hash for declarations and implementations; constructor pinned separately | ADDRESSED, waiting for review; compared on a sample, no implementation of the four contracts exists | [abi/README.md](abi/README.md), [abi/tools/compare/](abi/tools/compare/cases.json) |
+| R198-07 | Original provenance of a reused token versus current governance | ADDRESSED, waiting for review; no chain was read | [MANIFEST_SEMANTICS.md](MANIFEST_SEMANTICS.md) section 5 |
+| R198-08 | Placeholder, Anvil verification-only and release manifests | ADDRESSED, waiting for review; no Anvil deployment was made or verified | [MANIFEST_SEMANTICS.md](MANIFEST_SEMANTICS.md) section 1 |
+| R198-09 | Faucet claim reconciliation | ADDRESSED, waiting for review; behaviour not tested | [ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) section 6, [CONTRACTS.md](CONTRACTS.md) section 10.3 |
