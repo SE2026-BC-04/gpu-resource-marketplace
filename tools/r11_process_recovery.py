@@ -373,7 +373,7 @@ class _R11Runtime:
             "GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN": manager_token,
             "SIMULATOR_CALLBACK_TOKEN": callback_token,
             "SIMULATOR_SIGNER_BUNDLE_HOST_PATH": str(bundle),
-            "GPU_MARKETPLACE_CORS_ORIGINS": "[]",
+            "GPU_MARKETPLACE_CORS_ORIGINS": '["http://localhost:5173"]',
             "R11_SIMULATOR_HOST_PORT": self.simulator_port,
             "R11_MANAGER_PROFILE": str(manager_path),
             "R11_SIMULATOR_PROFILE": str(simulator_path),
