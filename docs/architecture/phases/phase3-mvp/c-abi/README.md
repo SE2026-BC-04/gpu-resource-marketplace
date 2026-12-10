@@ -1,8 +1,10 @@
 # C-ABI (P3C-01A): ABI and security contract
 
 Status: **PROPOSED. Not frozen.** Owner: TV3. Review class: L3 (two independent human reviewers).
-Baseline: `main@a2bf38ce2b7efc56d5bab4f6d927af2b9f3069cc`.
+Baseline: `main@3ea983c` (merged into this branch).
 Assignment: [#189, TV1 comment](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7514587459) (preparation only).
+Design decisions: [TV1, DEC-P3-CABI-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7579484558), given on revision `bccd636`. Its verdict is design direction accepted,
+revision required before freeze. It is not an ABI freeze, an independent approval or a landing authorization.
 
 These documents authorize no implementation, deployment, key provisioning or release parameter.
 Candidate values are marked `PENDING_PARAMS`. No test of any contract behavior has been run.
@@ -29,23 +31,36 @@ Where a document here adds something the reference does not contain, it says so.
 
 ## Acknowledgements
 
-No acknowledgement has been given. An entry changes only when the named owner records it with an exact revision.
+An entry changes only when the named owner records it with an exact revision.
 
 | Consumer | Needs from C-ABI | Deliveries that use it | ACK |
 |---|---|---|---|
-| TV1 | ABI, events, manifest, `actionId` semantics, role lanes, open decisions below | A-RPC | PENDING |
-| TV2 | Column types and bounds, enums, event keys, anchor obligation fields | B-FIN-SCHEMA, C-COMPARE inputs | PENDING |
-| TV4 | Base unit, amount constraints, vectors, quote fields, provider reference and version | D-PRICE, D-QUOTE | PENDING |
-| TV5 | Quote fields, wallet proof, escrow states and errors, deadlines | E-INTENT, E-JOB, E-UI | PENDING |
+| TV1 | ABI, events, manifest, `actionId` semantics, role lanes, decisions below | A-RPC | ACK_WITH_ACTIONS on the proposal at `bccd636` only; not an ACK of a frozen ABI |
+| TV2 | Column types and bounds, enums, event keys, intent mapping, anchor obligation fields, D15 | B-FIN-SCHEMA, C-COMPARE inputs | PENDING |
+| TV4 | Base unit, amount constraints, vectors, quote fields, provider reference and version | D-PRICE, D-QUOTE | PENDING (must name the revision of `UNITS_AND_AMOUNT.md`) |
+| TV5 | Quote fields, wallet proof, allowance flow, escrow states and errors, deadlines | E-INTENT, E-JOB, E-UI | PENDING |
 
-## Blockers
+## Decisions and blockers
 
-| ID | Blocker | Needs |
-|---|---|---|
-| CABI-B1 | The MVP plan lists C-ABI as a hard predecessor of D-PRICE with no conditional preparation edge. These documents do not unlock D-PRICE code. | TV1 decision, TV4 ACK |
-| CABI-B2 | Release parameters are not confirmed: token decimals, supply cap, faucet limits, quote and admission lifetimes, chain, addresses, `deploymentId`. | TV1 and affected owners |
-| CABI-B3 | `MAX_QUOTE_TTL` is a TV3 proposal that is not in the reference. | TV1 decision |
-| CABI-B4 | Payer authorization is assumed from the reference: approve the exact amount, then `fund`, no EIP-2612 permit. | TV1 confirmation, TV5 input |
-| CABI-B5 | D15 (minimum retained fields, access and horizon) is not decided. | TV1, TV2, TV3 |
-| CABI-B6 | Freeze needs the applicable G1 to G3 gates, normative synchronization (CR-D04 in the reference), consumer ACKs and two independent reviews. | all |
-| CABI-B7 | The MVP plan names an opaque intent ID in the EIP-712 quote; the reference `Quote` has only `escrowId`. See [SIGNING.md](SIGNING.md) section 1.4. | TV1 decision |
+| ID | Subject | State | What it says, and what is still needed |
+|---|---|---|---|
+| CABI-B1 | Early D-PRICE preparation | DECIDED (DEC-P3-CABI-01), in principle | Only a pure integer pricing function with isolated vectors and tests. No quote signing, database schema, live pricing cutover or funding. Before any code: TV4 ACKs the exact revision of [UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md), naming its commit hash, with paths and scope; then TV1 records a scoped G3 against that revision. C-ABI stays a landing predecessor of D-PRICE. |
+| CABI-B2 | Release parameters | DECIDED (DEC-P3-CABI-01) | FXTC 18 decimals, cap 1,000,000, faucet 100 FXTC per claim and 24 h cooldown are design targets, read from the manifest. Daily cap, quote and admission lifetimes, wallet challenge lifetime, `MAX_QUOTE_TTL` and admin delay stay PENDING_PARAMS. No release value, address or key is approved. Explicit disposable test values are allowed in isolated fixtures only. |
+| CABI-B3 | `MAX_QUOTE_TTL` | DECIDED (DEC-P3-CABI-01) | Immutable and positive, checked at `fund` by subtraction. It bounds only the remaining lock time of an unbound deposit ([UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md) section 6). |
+| CABI-B4 | Payer authorization | DECIDED (DEC-P3-CABI-01) | Exact allowance, then `fund`, no permit. TV5 ACK required. |
+| CABI-B5 | Content on chain; D15 | DECIDED (DEC-P3-CABI-01) for the chain; **D15 OPEN** | On chain only the necessary public addresses, amounts, opaque random IDs, expiry, role and event fields and commitments. D15 proposal: [SIGNING.md](SIGNING.md) section 7, waiting for TV2 and TV1. |
+| CABI-B6 | Freeze conditions | DECIDED (DEC-P3-CABI-01): all kept | Normative synchronization, applicable G1 to G3 gates, ACK of each affected owner and independent L3 reviews. None is satisfied yet. |
+| CABI-B7 | Intent ID in the quote | DECIDED (DEC-P3-CABI-01) | `escrowId` is the only on-chain identifier of the intent; the eight-field `Quote` is unchanged ([SIGNING.md](SIGNING.md) section 1.4). |
+
+The decisions on the questions that [CONTRACTS.md](CONTRACTS.md) section 9 and
+[ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) section 7 had left open are recorded in those sections.
+
+## Review findings of DEC-P3-CABI-01
+
+| ID | Finding | State | Where |
+|---|---|---|---|
+| R198-01 | Manifest schema and semantic validator (blocks freeze) | PENDING | |
+| R198-02 | Binding an action ID to function, target and payload (blocks freeze) | PENDING | |
+| R198-03 | Quote signer rotation and regrant (blocks freeze) | PENDING | |
+| R198-04 | Wallet rebind and anchor binding (blocks the affected contract slice) | PENDING | |
+| R198-05 | Exact ABI JSON, getters and safe exits (blocks freeze) | PENDING | |

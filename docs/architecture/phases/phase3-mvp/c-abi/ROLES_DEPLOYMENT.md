@@ -1,29 +1,79 @@
 # Roles, threats and deployment
 
 Status: **PROPOSED. Not frozen.** Owner: TV3 (P3C-01A). Source tags as in [CONTRACTS.md](CONTRACTS.md): **[plan]**,
-**[ref]**, **[new]**. This document describes; it deploys nothing, holds no key and sets no production value.
-Values marked PENDING_PARAMS are candidates.
+**[ref]**, **[new]**, **[TV1]** ([DEC-P3-CABI-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7579484558)). This document describes; it deploys nothing, holds no
+key and sets no production value. Values marked PENDING_PARAMS are candidates.
 
 ## 1. Roles and holders
 
-| Role | Contract | Holder (proposal) | Key and lane |
+| Role | Contract | Holder | Key and lane |
 |---|---|---|---|
-| Governance (`DEFAULT_ADMIN_ROLE`) | all four | Sepolia: 2-of-3 multisig; Anvil: one test account | not a service key; never given to the relayer or the application Admin |
+| Governance (`DEFAULT_ADMIN_ROLE`) | all four | Sepolia: 2-of-3 multisig; Anvil: one disposable EOA | one holder per contract; not a service key; never given to the relayer or the application Admin |
 | `FAUCET_MINTER_ROLE` | `ComputeToken` | Gateway signer | own account, own nonce lane |
 | `REGISTRAR_ROLE` | `GPURegistry` | Gateway signer | own account, own nonce lane |
 | `BINDER_ROLE` | `JobEscrow` | Gateway signer | own account, own nonce lane |
 | `SETTLEMENT_ROLE` | `JobEscrow` | Gateway signer | own account, own nonce lane |
 | `ANCHOR_PUBLISHER_ROLE` | `ResultAnchor` | Gateway signer | own account, own nonce lane |
-| `QUOTE_SIGNER_ROLE` | `JobEscrow` | API process | signing key only, never sends a transaction, separate from every lane above |
-| `PAUSER_ROLE` | `JobEscrow` | a dedicated key | not the lane of any role above; holder is RD-OPEN-3 |
+| `QUOTE_SIGNER_ROLE` | `JobEscrow` | API process | dedicated key that only signs quotes, never sends a transaction, separate from every lane above |
+| `PAUSER_ROLE` | `JobEscrow` | a dedicated pause-only operator | own key, no other role; not the application Admin |
 
 - One unresolved transaction per signer account at a time. A signer account is used for one role. [ref]
 - A process that holds several keys is not isolation against compromise. Document who can reach each key and what it
   may sign; check that a privileged call cannot choose an arbitrary recipient, ABI or contract. [ref]
 - The application Admin (read-only in the database) has no role on any contract. [plan] [ref]
-- Local test keys are disposable. For Sepolia, secrets come from protected injection with governed access; no key,
-  mnemonic, JWT or signed transaction bytes in Git, logs, UI or artifacts. No mainnet credential exists. [ref]
+- The pause operator can only pause. It cannot resume, settle or use any other service role; only governance resumes.
+  [TV1]
 - The user wallet, the Worker Ed25519 key and the secp256k1 service keys are different keys. [plan]
+
+### 1.1 Quote signer custody
+
+- The API process holds one key that is used for nothing but `Quote` signatures. No new service. [TV1]
+- Its code exposes one typed operation: sign this `Quote`. The domain comes from pinned configuration. There is no
+  operation that signs a caller-chosen digest, personal message or transaction. [TV1]
+- The address is not a relayer account, holds no other role, and needs no gas or tokens. [TV1] [new]
+- The key reaches the process by protected injection and is not written to the database, logs or artifacts.
+- **Compromise boundary.** The typed operation limits what the application can be asked to sign; it does not protect the
+  key. Whoever controls the API process, or reads the key, can sign any `Quote`, and with the raw key anything else for
+  that address. The on-chain limits are then those of section 2.
+
+### 1.2 Admin graph
+
+Each of the four contracts uses OpenZeppelin `AccessControlDefaultAdminRules`, with a pinned release. [TV1] The
+interface below was read from tag `v5.7.0` (`cab1993`); the pinned version is fixed with the build (C-TOKEN).
+
+```text
+DEFAULT_ADMIN_ROLE (one governance account per contract, its own admin)
+  ComputeToken : FAUCET_MINTER_ROLE
+  GPURegistry  : REGISTRAR_ROLE
+  JobEscrow    : QUOTE_SIGNER_ROLE, BINDER_ROLE, SETTLEMENT_ROLE, PAUSER_ROLE
+  ResultAnchor : ANCHOR_PUBLISHER_ROLE
+```
+
+No other role is the admin of a role (`_setRoleAdmin` is never called).
+
+- Constructor: each contract passes `(uint48 initialAdminDelay, address initialGovernance)` to the library, next to its
+  own parameters. `initialGovernance` is not zero. The delay is PENDING_PARAMS.
+- Admin handover has two steps: `beginDefaultAdminTransfer(newAdmin)`, then, after the delay,
+  `acceptDefaultAdminTransfer()` by the new account. `grantRole` and `revokeRole` revert for `DEFAULT_ADMIN_ROLE`.
+- Granting and revoking a **service** role is immediate. The delay never applies to an emergency revocation. [TV1]
+- The library also allows the admin to be renounced after the delay, which leaves a contract with no admin. The runbook
+  never does that.
+
+| Inherited | Names |
+|---|---|
+| `AccessControl` functions | `hasRole`, `getRoleAdmin`, `grantRole`, `revokeRole`, `renounceRole`, `supportsInterface`, `DEFAULT_ADMIN_ROLE` |
+| Admin rules functions | `owner`, `defaultAdmin`, `pendingDefaultAdmin`, `defaultAdminDelay`, `pendingDefaultAdminDelay`, `defaultAdminDelayIncreaseWait`, `beginDefaultAdminTransfer`, `cancelDefaultAdminTransfer`, `acceptDefaultAdminTransfer`, `changeDefaultAdminDelay`, `rollbackDefaultAdminDelay` |
+| Events | `RoleAdminChanged`, `RoleGranted`, `RoleRevoked`, `DefaultAdminTransferScheduled`, `DefaultAdminTransferCanceled`, `DefaultAdminDelayChangeScheduled`, `DefaultAdminDelayChangeCanceled` |
+| Errors | `AccessControlUnauthorizedAccount`, `AccessControlBadConfirmation`, `AccessControlInvalidDefaultAdmin`, `AccessControlEnforcedDefaultAdminRules`, `AccessControlEnforcedDefaultAdminDelay` |
+
+Exact signatures and selectors belong to the ABI artifact (R198-05, not written yet).
+
+### 1.3 Secrets
+
+- Secrets reach a process by protected injection. Each process gets only the credential of its own role. [TV1]
+- No key, mnemonic, JWT or signed transaction bytes in Git, logs, UI or artifacts. [ref] [TV1]
+- Local keys are disposable. No mainnet credential exists. [ref] [TV1]
+- Naming real custodians, provisioning real keys and deploying to Sepolia each need a separate authorization. [TV1]
 
 ## 2. What a misused key can and cannot do
 
@@ -34,7 +84,7 @@ Values marked PENDING_PARAMS are candidates.
 | Governance | grant roles to anyone, including itself; resume funding | withdraw tokens directly, change the cap, upgrade a contract (none is upgradeable) | granting itself a role is the way to act, so the multisig and its rotation are the control |
 | `FAUCET_MINTER_ROLE` | mint to any recipient with fresh claim IDs: the fixed amount per claim, until the daily cap and the supply cap stop it | mint a different amount, reuse a claim ID, exceed either cap | revoke; account eligibility and cooldown were never enforced on chain; section 6 |
 | `REGISTRAR_ROLE` | register providers with any wallet, change a wallet, deactivate a provider (blocks new `fund` and `bind` for it) | move tokens, change an existing escrow's payee | revoke; reconcile registry events against the database |
-| `QUOTE_SIGNER_ROLE` | sign any terms for any registered active provider and any amount | fund anything: the payer must send `fund` and `payee` must match the registry | revoke (this voids every unfunded quote); `MAX_QUOTE_TTL` bounds the lock time |
+| `QUOTE_SIGNER_ROLE` | sign any terms for any registered active provider and any amount | fund anything: the payer must send `fund` and `payee` must match the registry | revoke (section 5); `MAX_QUOTE_TTL` bounds only the remaining lock time of an unbound deposit, not the age of a quote or a `BOUND` escrow |
 | `BINDER_ROLE` | bind any `FUNDED` escrow before its expiry, which removes the payer's own reclaim until a settlement refunds it | choose recipient or amount, bind after expiry | revoke; this is a liveness harm, not a theft; refund through `settle` |
 | `SETTLEMENT_ROLE` | choose `PAID` or `REFUNDED` for any `BOUND` escrow, with no on-chain appeal | pay a third party, change an amount, touch a `FUNDED` or terminal escrow | revoke, quarantine, reconcile (section 5); pause does not help |
 | `PAUSER_ROLE` | block `fund` and `bind` | resume, block `reclaimExpired`, settlement, transfers or anchors | governance resumes |
@@ -50,8 +100,8 @@ anything finalized before a role was revoked. [ref]
 
 ## 3. Pause, exits and version drain
 
-- `pauseFunding` blocks only `fund` and `bind`. Transfers, `reclaimExpired`, `settle` and anchoring continue. A
-  separately authorized `resumeFunding` lifts it. [ref]
+- `pauseFunding` blocks only `fund` and `bind`. Transfers, `reclaimExpired`, `settle` and anchoring continue. Only
+  governance can lift it with `resumeFunding`. [ref] [TV1]
 - There is no pause for settlement. A misused settlement key is answered by revoking the role. [ref]
 - The contracts are not upgradeable. A new version is deployed, a new manifest and `deploymentId` are pinned, and the
   old one is drained. Old ABI, address, roles, signer lanes and the minimum records that prevent replay are kept; old
@@ -69,14 +119,21 @@ anything finalized before a role was revoked. [ref]
 
 ## 4. Deployment order (description only)
 
-The deployer is a throwaway account on each environment.
+The deployer is a throwaway account on each environment. It never receives a role: every constructor is given the
+governance account as `initialGovernance` and the admin delay (section 1.2). [new]
 
-1. `ComputeToken` (name, symbol, decimals, cap: PENDING_PARAMS), or reuse of the existing one.
+Before a Sepolia rehearsal, which needs its own approval, the external multisig is pinned (product, version, address,
+code hash) and its threshold (2) and three owners are read from the chain and checked. It is a dependency, not a fifth
+contract of this project. [TV1]
+
+1. `ComputeToken` (name, symbol, decimals, cap, claim amount, daily cap), or reuse of the existing one.
 2. `GPURegistry`.
-3. `JobEscrow` with the token, the registry, a random non-zero `deploymentId` and `MAX_QUOTE_TTL` (PENDING_PARAMS).
+3. `JobEscrow` with the token, the registry, a random non-zero `deploymentId` and a positive `MAX_QUOTE_TTL`
+   (PENDING_PARAMS).
 4. `ResultAnchor`.
-5. Grant each role to its holder (section 1).
-6. The deployer renounces every role it holds; read `hasRole` on every contract to confirm none is left.
+5. Governance grants each service role to its holder (section 1).
+6. Read `defaultAdmin` and `hasRole` on every contract to confirm that governance is the admin, that each service role
+   has exactly its intended holder and that the deployer has none.
 7. Write the manifest and compare each contract's deployed code with the build: the manifest records `chainId`, each
    address, the ABI hash, the runtime bytecode hash, the compiler and settings, `deploymentId` and the role holders.
    Its schema is [manifest.schema.json](manifest.schema.json), with an example in section 8.
@@ -110,37 +167,41 @@ Phase 2 Ed25519 keys is unchanged. [ref]
 
 ## 6. Faucet
 
-All of this is from the reference, section 3 (candidate values are PENDING_PARAMS).
+From the reference, section 3, and DEC-P3-CABI-01. The claim amount (100 FXTC) and the 24 h cooldown are design targets;
+the daily cap and the claim lifetime are PENDING_PARAMS.
 
 - On chain, `mintClaim` enforces: the minter role, non-zero recipient and claim ID, one use per claim ID, a fixed
   amount, the UTC epoch of the chain clock, an expiry inside that epoch, a daily cap and the supply cap.
 - Backend only: account eligibility, cooldown per account and per wallet, pending reservations, the lifetime of a
-  claim from issue. The contract knows no account.
-- Risk: if the minter key is misused, the on-chain limits are the fixed amount per claim, one use per claim ID, the
-  daily cap and the supply cap. The cooldown is not one of them. With the candidate values the key can mint up to 1,000
-  claims a day, and the supply cap is reached in 10 days, until the role is revoked. That also exhausts the
-  faucet for honest users. FXTC has no financial value.
+  claim from issue. The contract knows no account. [TV1]
+- Risk: if the minter key is compromised, the on-chain limits are the fixed amount per claim, one use per claim ID, the
+  daily cap and the supply cap. The cooldown is not one of them. With the target amount and cap and the candidate daily
+  cap, the key can mint up to 1,000 claims a day, and the supply cap is reached in 10 days, until the role is revoked.
+  That also exhausts the faucet for honest users. FXTC has no financial value.
 - An expired claim is reconciled with `isClaimMinted` before its reservation is released; no blind second mint.
 - The cap belongs to one token deployment, so a new token resets it. [ref]
 
-## 7. Open
+## 7. Decided questions
 
-| ID | Question | TV3 leaning |
-|---|---|---|
-| RD-OPEN-1 | Where the quote signer runs: the API process with its own key, or a separate service. | the API process, no new service; revoking the role voids all unfunded quotes |
-| RD-OPEN-2 | Sepolia governance: EOA or 2-of-3 multisig, and the compatible external multisig dependency. | 2-of-3, since settlement cannot be paused |
-| RD-OPEN-3 | Who holds `PAUSER_ROLE`: a hot key or a multisig signer. | a dedicated key that can act quickly |
-| RD-OPEN-4 | Admin transfer delay (for example OpenZeppelin `AccessControlDefaultAdminRules`) and the role-admin graph. | needs review |
-| RD-OPEN-5 | How Sepolia keys are provisioned and who may read them. | protected injection, governed access |
+All five were open in revision `bccd636`.
+
+| ID | Question | State | Decision |
+|---|---|---|---|
+| RD-OPEN-1 | Where the quote signer runs | DECIDED (DEC-P3-CABI-01) | the API process with a dedicated quote-signing-only key, separate from relayer accounts, narrow typed signing (section 1.1) |
+| RD-OPEN-2 | Governance account | DECIDED (DEC-P3-CABI-01) | Sepolia: 2-of-3 multisig, pinned and checked before a separately approved rehearsal; Anvil: disposable EOA; no fifth project contract (sections 1 and 4) |
+| RD-OPEN-3 | Holder of `PAUSER_ROLE` | DECIDED (DEC-P3-CABI-01) | a dedicated pause-only operator key; only governance resumes (section 1) |
+| RD-OPEN-4 | Admin transfer delay and role graph | DECIDED (DEC-P3-CABI-01) | pinned OpenZeppelin `AccessControlDefaultAdminRules`, delayed two-step transfer, no delay on service role revocation; delay PENDING_PARAMS (section 1.2) |
+| RD-OPEN-5 | Key provisioning and access | DECIDED (DEC-P3-CABI-01) | protected injection, least access per role, no secret in repository, logs or artifacts (section 1.3) |
 
 ## 8. Example manifest
 
 Every value below is a placeholder: the addresses and hashes are repeated digits, the chain ID, dates, versions and
 commits are invented, and `maxQuoteTtlSeconds` is the smallest allowed value. `decimals` and `supplyCapBaseUnits` repeat
-the PENDING_PARAMS candidates of [UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md). `quoteTypeHash` and `commitment.domain`
+the design targets of [UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md). `quoteTypeHash` and `commitment.domain`
 are the constants of [SIGNING.md](SIGNING.md). No address is used twice: the four contracts, the deployer and each
-holder are different. The one exception is the admin multisig, which is listed once per contract because it holds
-`DEFAULT_ADMIN_ROLE` on all four. Hashes are distinct too.
+holder are different. The one exception is the governance account (a disposable EOA here, because the environment is
+`anvil`), which is listed once per contract because it holds `DEFAULT_ADMIN_ROLE` on all four. Hashes are distinct too.
+The schema does not yet carry the admin delay or the faucet settings; completing it is R198-01, not done.
 
 The schema forbids chain ID 1 and any environment other than `anvil` and `sepolia`; `sepolia` also requires
 `approval`. A schema cannot express the following, so a consumer must check them as well:
@@ -241,25 +302,25 @@ The schema forbids chain ID 1 and any environment other than `anvil` and `sepoli
       "role": "DEFAULT_ADMIN_ROLE",
       "contract": "ComputeToken",
       "holder": "0x7777777777777777777777777777777777777777",
-      "holderKind": "multisig"
+      "holderKind": "eoa"
     },
     {
       "role": "DEFAULT_ADMIN_ROLE",
       "contract": "GPURegistry",
       "holder": "0x7777777777777777777777777777777777777777",
-      "holderKind": "multisig"
+      "holderKind": "eoa"
     },
     {
       "role": "DEFAULT_ADMIN_ROLE",
       "contract": "JobEscrow",
       "holder": "0x7777777777777777777777777777777777777777",
-      "holderKind": "multisig"
+      "holderKind": "eoa"
     },
     {
       "role": "DEFAULT_ADMIN_ROLE",
       "contract": "ResultAnchor",
       "holder": "0x7777777777777777777777777777777777777777",
-      "holderKind": "multisig"
+      "holderKind": "eoa"
     },
     {
       "role": "FAUCET_MINTER_ROLE",

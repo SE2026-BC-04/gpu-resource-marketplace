@@ -9,30 +9,34 @@ Source tags:
 - **[ref]** the #95 reference at `752aa30` (Phase 3C sections 3 to 10 and related files). Not merged, not normative.
 - **[new]** a TV3 proposal that the reference does not contain. Error names, and indexed fields not tagged **[ref]**,
   are all **[new]**.
+- **[TV1]** decided by TV1 in [DEC-P3-CABI-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7579484558). A design decision, not an ABI freeze.
 
 ## 1. Common rules
 
 - Exactly four non-upgradeable contracts: `ComputeToken`, `GPURegistry`, `JobEscrow`, `ResultAnchor`. A new version is
   a new deployment; old ones are drained. No proxy and no fifth contract. [plan] [ref]
 - No arbitrary withdrawal, sweep or admin drain. [plan] [ref]
-- No secret, personal data, raw receipt or internal ID on chain. [plan]
-- Access control per role (OpenZeppelin `AccessControl` family, version to be pinned). No `tx.origin`. [ref]
+- On chain only the necessary public addresses, amounts, opaque random IDs, expiry, role and event fields and
+  commitments. Never an internal identifier, raw receipt, salt, personal data or dispute reason. [plan] [TV1]
+- Access control per role, with the pinned OpenZeppelin `AccessControlDefaultAdminRules` on each contract
+  ([ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) section 1.2). No `tx.origin`. [ref] [TV1]
 - Random identifiers (`claimId`, `providerRef`, `escrowId`, `anchorId`, `actionId`, `deploymentId`) are non-zero
   `bytes32`. They carry no internal ID. [ref]
-- A privileged action carries an `actionId`. Repeating it has no second effect; reuse with a different payload fails.
-  [ref] How the contract detects this is OPEN-5.
+- A privileged service action carries a non-zero `actionId`. Each contract stores the IDs it has used; any reuse
+  reverts, with the same payload or a different one, so there is no second effect. An ID is consumed only by a successful
+  transaction. [ref] [TV1]
 
 ## 2. Roles
 
 | Role | Contract | May do | May not do | Source |
 |---|---|---|---|---|
-| Governance (`DEFAULT_ADMIN_ROLE`) | all four | grant and revoke roles, resume funding | move or withdraw tokens | [ref] |
+| Governance (`DEFAULT_ADMIN_ROLE`) | all four, one holder per contract | grant and revoke roles, resume funding, hand over the admin in two delayed steps | move or withdraw tokens | [ref] [TV1] |
 | `FAUCET_MINTER_ROLE` | `ComputeToken` | `mintClaim` | any other mint or burn | [ref] |
-| `REGISTRAR_ROLE` | `GPURegistry` | register, update, deactivate | capacity, price, reputation | [ref] |
+| `REGISTRAR_ROLE` | `GPURegistry` | register, update, deactivate, reactivate | capacity, price, reputation | [ref] [TV1] |
 | `QUOTE_SIGNER_ROLE` | `JobEscrow` | be the recovered signer of a `Quote` | send a privileged transaction | [ref] |
 | `BINDER_ROLE` | `JobEscrow` | `bind` | choose recipient or amount | [ref] |
 | `SETTLEMENT_ROLE` | `JobEscrow` | `settle` a `BOUND` escrow | choose recipient or amount | [ref] |
-| `PAUSER_ROLE` | `JobEscrow` | `pauseFunding` | resume, transfer | [ref] |
+| `PAUSER_ROLE` | `JobEscrow` | `pauseFunding` only | resume, settle, transfer, hold any other service role | [ref] [TV1] |
 | `ANCHOR_PUBLISHER_ROLE` | `ResultAnchor` | `publish` | overwrite an anchor | [ref] |
 
 Each service role has its own key and nonce lane. The application Admin holds no role. [ref] [plan]
@@ -40,10 +44,10 @@ Each service role has its own key and nonce lane. The application Admin holds no
 ## 3. ComputeToken
 
 A capped ERC-20 test credit with no public burn, fee, redemption or cap setter. Initial supply is zero. [ref]
-Name, symbol, decimals and cap: see [UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md) section 2 (PENDING_PARAMS).
+Name, symbol, decimals and cap: see [UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md) section 2.
 
 Standard ERC-20 functions and events (`transfer`, `approve`, `transferFrom`, `balanceOf`, `allowance`, `Transfer`,
-`Approval`, `decimals`, `totalSupply`) plus `cap`. No EIP-2612 `permit` (assumption awaiting TV1).
+`Approval`, `decimals`, `totalSupply`) plus `cap`. No EIP-2612 `permit`. [TV1]
 
 | Function | Caller | Effect | Source |
 |---|---|---|---|
@@ -63,21 +67,24 @@ Conditions of `mintClaim`, all enforced on chain [ref]:
 The reference also proposes `expiresAt <= block.timestamp + 1800` at mint (PENDING_PARAMS). It is not proof of the
 claim's age; the backend enforces the lifetime from issue.
 
-| Candidate value | Status |
+| Value | Status |
 |---|---|
-| claim amount 100 FXTC | PENDING_PARAMS ([plan] states it, to be confirmed) |
-| cooldown 24 h per account and per wallet, backend | PENDING_PARAMS ([plan] states 24 h) |
+| claim amount 100 FXTC | design target, DECIDED (DEC-P3-CABI-01), manifest-driven |
+| cooldown 24 h per account and per wallet, backend | design target, DECIDED (DEC-P3-CABI-01) |
 | daily cap 100,000 FXTC per UTC day | PENDING_PARAMS ([ref] only) |
 | claim expiry at most 30 min | PENDING_PARAMS ([ref] only) |
+
+The cooldown is enforced by the backend, per account and per wallet. On chain there is no cooldown: only the fixed
+amount, the one-time `claimId`, the daily cap, the supply cap, the epoch and the expiry. [TV1]
 
 Event: `FaucetClaimMinted(bytes32 indexed claimId, address indexed recipient, uint256 amount)` [ref].
 
 Errors [new]: `ZeroValue`, `ClaimAlreadyMinted`, `WrongClaimEpoch`, `ClaimExpired`, `ClaimExpiryTooLate`,
 `DailyCapExceeded`; the supply cap and missing role use the library errors.
 
-**Trust limit.** The contract knows no account. If the minter key is misused, the on-chain limits are the fixed amount
-per claim, one use per claim ID, the daily cap and the supply cap; eligibility and cooldown are then not enforced,
-until the role is revoked. [ref]
+**Trust limit (compromised minter).** The contract knows no account. If the minter key is misused, it can mint to any
+recipient with fresh claim IDs. The only on-chain limits are the fixed amount per claim, one use per claim ID, the daily
+cap and the supply cap; eligibility and cooldown are then not enforced, until the role is revoked. [ref] [TV1]
 
 ## 4. GPURegistry
 
@@ -87,25 +94,28 @@ internal Worker ID. [ref]
 | Function | Caller | Conditions | Effect | Source |
 |---|---|---|---|---|
 | `registerProvider(bytes32 ref, address wallet, bytes32 actionId)` | `REGISTRAR_ROLE` | new `ref`, non-zero wallet | version 1 (candidate), active | [ref] |
-| `updateProvider(bytes32 ref, address wallet, uint64 expectedVersion, bytes32 actionId)` | `REGISTRAR_ROLE` | exists, version matches | new wallet, version + 1 | [ref] |
+| `updateProvider(bytes32 ref, address wallet, uint64 expectedVersion, bytes32 actionId)` | `REGISTRAR_ROLE` | active, version matches, non-zero wallet | new wallet, version + 1 | [ref] [TV1] |
 | `deactivateProvider(bytes32 ref, uint64 expectedVersion, bytes32 actionId)` | `REGISTRAR_ROLE` | active, version matches | inactive, version + 1 | [ref] |
+| `reactivateProvider(bytes32 ref, address wallet, uint64 expectedVersion, bytes32 actionId)` | `REGISTRAR_ROLE` | exists, **inactive**, version matches, non-zero wallet | active with `wallet`, version + 1 | [TV1] |
 | `getProvider(bytes32 ref) returns (address wallet, uint64 version, bool active)` | anyone | none | read | [ref] |
 
 Events: `ProviderRegistered(bytes32 indexed ref, address indexed wallet, uint64 version, bytes32 indexed actionId)`,
-`ProviderUpdated` with the same fields, `ProviderDeactivated(bytes32 indexed ref, uint64 version, bytes32 indexed actionId)`.
-Names and fields [ref], indexing [new].
+`ProviderUpdated` and `ProviderReactivated` with the same fields,
+`ProviderDeactivated(bytes32 indexed ref, uint64 version, bytes32 indexed actionId)`. Names and fields [ref] except
+`ProviderReactivated` [new], indexing [new].
 
-Errors [new]: `ZeroValue`, `ProviderExists`, `ProviderUnknown`, `ProviderInactive`, `StaleProviderVersion`.
+Errors [new]: `ZeroValue`, `ProviderExists`, `ProviderUnknown`, `ProviderInactive`, `ProviderAlreadyActive`,
+`StaleProviderVersion`.
 
-Whether `updateProvider` is allowed on an inactive record, and how a record is reactivated, is OPEN-2. A deactivated
-`ref` is never registered again and its version never resets. [ref]
+`updateProvider` works only on an active record. An inactive record comes back only through `reactivateProvider`. A
+`ref` is never registered again, and its version only increases and never resets. [ref] [TV1]
 
 Registry changes do not alter or block the exits of existing escrows. [ref]
 
 ## 5. JobEscrow
 
-Immutable configuration: the token, the registry, `deploymentId` [ref] and `MAX_QUOTE_TTL` [new, see
-UNITS_AND_AMOUNT.md section 6].
+Immutable configuration: the token, the registry, `deploymentId` [ref] and a positive `MAX_QUOTE_TTL` [TV1, see
+[UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md) section 6].
 
 Stored per `escrowId`: state, `payer`, `payee`, `amount`, `expiresAt`, `providerRef`, `providerVersion`. All terms are
 immutable after `fund`. [ref]
@@ -133,17 +143,23 @@ NONE --fund--> FUNDED --bind--> BOUND --settle--> PAID
 
 | Function | Caller | Conditions | Effect |
 |---|---|---|---|
-| `fund(Quote quote, bytes signature)` | `quote.payer` | not paused; `escrowId` is `NONE`; `amount > 0`; `deploymentId` matches; signature by a current `QUOTE_SIGNER_ROLE`; provider active with `version == providerVersion` and `wallet == payee`; `block.timestamp < expiresAt`; `expiresAt <= block.timestamp + MAX_QUOTE_TTL` [new] | `NONE` to `FUNDED`, exact token transfer in |
+| `fund(Quote quote, bytes signature)` | `quote.payer` | not paused; `escrowId` is `NONE`; `amount > 0`; `deploymentId` matches; signature by a current `QUOTE_SIGNER_ROLE`; provider active with `version == providerVersion` and `wallet == payee`; `block.timestamp < expiresAt`, and then `expiresAt - block.timestamp <= MAX_QUOTE_TTL` | `NONE` to `FUNDED`, exact token transfer in |
 | `bind(bytes32 escrowId, bytes32 actionId)` | `BINDER_ROLE` | not paused; `FUNDED`; `block.timestamp < expiresAt`; same provider check as `fund` | `FUNDED` to `BOUND` |
 | `reclaimExpired(bytes32 escrowId)` | stored `payer` | `FUNDED`; `block.timestamp >= expiresAt`; allowed while paused | `FUNDED` to `REFUNDED`, return `amount` |
-| `settle(bytes32 escrowId, uint8 decision, bytes32 actionId)` | `SETTLEMENT_ROLE` | `BOUND`; valid decision (OPEN-1); allowed while paused | `BOUND` to `PAID` or `REFUNDED`, recipient and amount from storage |
+| `settle(bytes32 escrowId, uint8 decision, bytes32 actionId)` | `SETTLEMENT_ROLE` | `BOUND`; `decision` is `1` (pay) or `2` (refund); allowed while paused | `BOUND` to `PAID` or `REFUNDED`, recipient and amount from storage |
 | `getEscrow(bytes32 escrowId)` | anyone | none | state and terms |
 | `totalHeld() returns (uint256)` | anyone | none | sum held in `FUNDED` and `BOUND` |
 | `pauseFunding()` | `PAUSER_ROLE` | none | blocks `fund` and `bind` |
-| `resumeFunding()` | governance | none | unblocks them |
+| `resumeFunding()` | governance only | none | unblocks them |
 
-Functions and conditions [ref], except the `MAX_QUOTE_TTL` condition and the choice of governance for
-`resumeFunding` (the reference says a separately authorized capability).
+Functions and conditions [ref], except the `MAX_QUOTE_TTL` condition [TV1] and governance as the only caller of
+`resumeFunding` [TV1] (the reference says a separately authorized capability).
+
+Settlement decision codes: `1` = `PAY`, `2` = `REFUND`. Every other value, `0` included, reverts with
+`InvalidDecision`. The reason for a decision (fault, cancel, abort, dispute) stays off chain. [TV1]
+
+`MAX_QUOTE_TTL` bounds only the remaining lock time of an unbound deposit, counted from `fund`. It does not limit the
+age of a quote, and it does not limit how long an escrow stays `BOUND`. [TV1]
 
 - The signature rules are in `SIGNING.md`. The signer role is checked at `fund` only. Revoking it stops unfunded
   quotes; it does not change a `FUNDED` escrow, so `BINDER_ROLE` must not bind one that the backend rejects. [new]
@@ -152,11 +168,11 @@ Functions and conditions [ref], except the `MAX_QUOTE_TTL` condition and the cho
 - A token sent directly to the contract is not a deposit and cannot be recovered. [ref]
 - If the payer loses the key, an unbound deposit cannot be recovered by anyone else. [ref]
 - A `BOUND` escrow has no timeout exit. [ref]
-- `bind` repeats the provider check of `fund` against the stored terms. If the registry changes the wallet or the
-  version after `fund`, `bind` reverts; the deposit then waits until `expiresAt` and the payer reclaims it. The
-  double check is in the reference; the consequence is spelled out here. Whether `bind` should check only at `fund`
-  is OPEN-6. [new]
-- No condition relates `payer` to `payee` (OPEN-7). [new]
+- The provider check (active, version, wallet) runs at both `fund` and `bind`, the second time against the stored
+  terms. If the registry changes after `fund`, `bind` reverts with `ProviderMismatch`; the deposit then waits until
+  `expiresAt` and the payer reclaims it. Once an escrow is `BOUND`, its exits do not depend on the registry. [ref] [TV1]
+- `payer == payee` is allowed by the contract. Off-chain ownership, eligibility and anti-abuse rules are unchanged by
+  this. [TV1]
 
 ### 5.3 Events and errors
 
@@ -190,12 +206,17 @@ claims a trustless result. [ref]
 
 | Function | Caller | Conditions | Effect | Source |
 |---|---|---|---|---|
-| `publish(bytes32 anchorId, bytes32 commitment, uint16 schemeVersion, bytes32 actionId)` | `ANCHOR_PUBLISHER_ROLE` | non-zero IDs and commitment; supported version; no conflicting record | store once | [ref] |
+| `publish(bytes32 anchorId, bytes32 commitment, uint16 schemeVersion, bytes32 actionId)` | `ANCHOR_PUBLISHER_ROLE` | non-zero IDs and commitment; supported version; `anchorId` has no record | store once | [ref] [TV1] |
 | `getAnchor(bytes32 anchorId) returns (bytes32 commitment, uint16 schemeVersion)` | anyone | none | read | [ref] |
 
 Event: `ResultAnchored(bytes32 indexed anchorId, bytes32 commitment, uint16 schemeVersion, bytes32 indexed actionId)` [ref].
 
 Errors [new]: `ZeroValue`, `UnsupportedScheme`, `AnchorConflict`.
+
+A second `publish` for an `anchorId` always reverts, with `AnchorConflict` when the record exists: the same values
+again are not a silent success, and a different value never replaces the first one. After an unknown outcome the
+publisher reconciles from **finalized** data: `getAnchor` must return exactly its commitment and scheme version, and the
+`ResultAnchored` event of the pinned contract must show where that record came from. [TV1]
 
 The contract does not verify the Job, the receipt or the commitment; it trusts the publisher. An anchor shows that a
 value was recorded, not that the result is true. [ref] Anchoring and settlement do not depend on each other. [plan]
@@ -227,18 +248,21 @@ The IDs are those of reference Phase 3C section 10. All are NOT_RUN.
 | INV-10 | an unauthorized actor causes no privileged effect | [ref] |
 | INV-11 | a funding pause keeps eligible exits open | [ref] |
 | INV-12 | a registry update does not retarget an existing escrow | [ref] |
-| INV-13 | at the moment of `fund`, `expiresAt - block.timestamp <= MAX_QUOTE_TTL` | [new] |
+| INV-13 | at the moment of `fund`, `block.timestamp < expiresAt` and `expiresAt - block.timestamp <= MAX_QUOTE_TTL`. This says nothing about the age of the quote or the duration of a `BOUND` escrow | [TV1] |
+| INV-14 | a provider `ref` is registered once and its version only increases | [ref] [TV1] |
 
-## 9. OPEN
+## 9. Decided questions
 
-| ID | Question | TV3 leaning, not decided |
-|---|---|---|
-| OPEN-1 | Numeric codes of `settle` `decision`, and whether they carry a reason (fault, cancel, abort). | two codes only, `1` pay and `2` refund, `0` invalid; no reason on chain |
-| OPEN-2 | Reactivation in `GPURegistry`, and `updateProvider` on an inactive record. | explicit `reactivateProvider(ref, wallet, expectedVersion, actionId)`; no update while inactive |
-| OPEN-3 | Publishing the same anchor with the same values again: no-op or revert. A different value always reverts. | revert, the publisher reconciles with `getAnchor` |
-| OPEN-4 | Faucet cooldown on chain per wallet, or backend only; format of `claimEpoch` and issue time. | backend only, with the trust limit of section 3 |
-| OPEN-5 | Does each contract store used `actionId` values, and does a replay revert or no-op. | store and revert, the relayer reconciles from state |
-| OPEN-6 | Keep the provider check at `bind` (a registry change after `fund` makes `bind` revert and the deposit waits until `expiresAt`), or check only at `fund`. | keep the check at both: safer for the payee side, at the cost of a later reclaim |
-| OPEN-7 | Allow `payer == payee` or reject it. | allow: no value goes to a third party; any rule against self-dealing belongs to the backend |
+All seven were open in revision `bccd636`.
 
-Assumption awaiting TV1: the payer approves the exact amount and then calls `fund`; no permit.
+| ID | Question | State | Decision |
+|---|---|---|---|
+| OPEN-1 | Codes of `settle` `decision` | DECIDED (DEC-P3-CABI-01) | `1` pay, `2` refund, every other value invalid; reasons stay off chain (section 5.2) |
+| OPEN-2 | Reactivation of a provider | DECIDED (DEC-P3-CABI-01) | `reactivateProvider`, inactive records only, version increases; `updateProvider` active records only (section 4) |
+| OPEN-3 | Publishing an anchor again | DECIDED (DEC-P3-CABI-01) | always reverts; reconcile from finalized state and event (section 6) |
+| OPEN-4 | Faucet cooldown on chain or backend | DECIDED (DEC-P3-CABI-01) | cooldown in the backend, per account and wallet; fixed amount, one-time claim, daily and total cap, epoch and expiry on chain (section 3) |
+| OPEN-5 | Used `actionId` values | DECIDED (DEC-P3-CABI-01) | stored per deployment and contract; reuse reverts; a failed transaction consumes nothing (section 1) |
+| OPEN-6 | Provider check at `bind` | DECIDED (DEC-P3-CABI-01) | kept at both `fund` and `bind`; `BOUND` exits do not depend on the registry (section 5.2) |
+| OPEN-7 | `payer == payee` | DECIDED (DEC-P3-CABI-01) | allowed at contract level (section 5.2) |
+
+Payer authorization (approve the exact amount, then `fund`, no permit) is DECIDED (DEC-P3-CABI-01); TV5 ACK required.

@@ -1,6 +1,14 @@
 # Units, amount and quote fields
 
 Status: **PROPOSED. Not frozen.** Owner: TV3 (P3C-01A). Consumers: TV4 (D-PRICE, D-QUOTE), TV5, TV2, TV1.
+Decisions marked DEC-P3-CABI-01 are [TV1's](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7579484558).
+
+**Early D-PRICE preparation (CABI-B1, DECIDED (DEC-P3-CABI-01), in principle).** TV4 may prepare a pure integer pricing
+function with isolated vectors and tests, and nothing else: no quote signing, database schema, live pricing cutover or
+funding. Before any code, TV4 must ACK the exact revision of this file, naming the commit hash
+(`git log -1 --format=%H -- docs/architecture/phases/phase3-mvp/c-abi/UNITS_AND_AMOUNT.md`), with the paths and scope,
+and TV1 must record a scoped G3 against that revision. A later change to this file needs a new ACK. C-ABI remains a
+landing predecessor of D-PRICE.
 
 ## 1. Ownership split
 
@@ -16,11 +24,15 @@ for one second. This document does not implement it.
 
 ## 2. Token and base unit
 
-| Parameter | Candidate | Status |
+| Parameter | Value | Status |
 |---|---|---|
-| Name and symbol | Foxism Test Credit, `FXTC` | PENDING_PARAMS |
-| `token_decimals` | 18 | PENDING_PARAMS |
-| `token_supply_cap_base_units` | `"1000000000000000000000000"` (1,000,000 FXTC, 10^24) | PENDING_PARAMS |
+| Symbol | `FXTC` | design target, DECIDED (DEC-P3-CABI-01), manifest-driven |
+| `token_decimals` | 18 | design target, DECIDED (DEC-P3-CABI-01), manifest-driven |
+| `token_supply_cap_base_units` | `"1000000000000000000000000"` (1,000,000 FXTC, 10^24) | design target, DECIDED (DEC-P3-CABI-01), manifest-driven |
+| Name | Foxism Test Credit | PENDING_PARAMS |
+
+A design target is not an approved release parameter. No release value, token address or key is approved here.
+Explicit disposable test values are allowed in isolated fixtures only.
 
 - A base unit is the smallest ERC-20 unit. One FXTC is `10^token_decimals` base units.
 - `token_symbol`, `token_decimals` and `token_supply_cap_base_units` come from the deployment manifest.
@@ -75,7 +87,7 @@ signing. An issued quote is never repriced. A quote or a deposit reserves no GPU
 
 | # | Field | Type | Meaning |
 |---|---|---|---|
-| 1 | `escrowId` | `bytes32` | random, non-zero, used once |
+| 1 | `escrowId` | `bytes32` | random, non-zero, used once; the only on-chain identifier of the intent |
 | 2 | `payer` | `address` | the Client wallet; must equal the caller of `fund` |
 | 3 | `payee` | `address` | the Provider wallet snapshot |
 | 4 | `amount` | `uint256` | `amount_base_units` of section 4 |
@@ -86,6 +98,10 @@ signing. An issued quote is never repriced. A quote or a deposit reserves no GPU
 
 The domain, type hash and signature rules belong to `SIGNING.md`. There is no nonce field; replay is prevented by
 the one-time `escrowId`. Price, GPU count, duration, listing identity and versions are not signed and stay off chain.
+
+CABI-B7, DECIDED (DEC-P3-CABI-01): the eight fields are unchanged and no internal intent ID goes on chain. The backend
+keeps a durable one-to-one mapping between `intent_id` and `escrowId`. An `escrowId` is never reused for a different
+intent, and an issued quote is never repriced.
 
 ### 5.2 Off-chain fields a consumer needs next to the signed terms
 
@@ -124,32 +140,48 @@ Names are candidates; casing, DTO shape and error codes are OPEN.
 - A signed quote can still be funded after a Client wallet rebind or an abandoned intent, until `expiresAt`.
   Other cases are listed in [SIGNING.md](SIGNING.md) section 4.
 
-### `MAX_QUOTE_TTL` (TV3 proposal, not in the reference)
+### `MAX_QUOTE_TTL`
 
-An immutable value on `JobEscrow`, checked **only at `fund`**:
+CABI-B3, DECIDED (DEC-P3-CABI-01). An immutable, strictly positive value on `JobEscrow` (the constructor refuses zero),
+checked **only at `fund`**, in this order:
 
 ```text
-expiresAt <= block.timestamp + MAX_QUOTE_TTL
+require(block.timestamp < expiresAt)
+require(expiresAt - block.timestamp <= MAX_QUOTE_TTL)
 ```
 
-- It bounds how long an unbound deposit can stay locked after funding, even if the quote signer key is misused.
-- It is not an age limit on the quote: `Quote` has no issue time. A quote with a far `expiresAt` is refused now and
+The subtraction runs only after the first check, so it cannot underflow. No addition is used, so no large value can
+overflow.
+
+- It bounds only **how much longer an unbound deposit can stay locked, counted from `fund`**, even if the quote signer
+  key is misused.
+- It does **not** limit the age of a quote: `Quote` has no issue time. A quote with a far `expiresAt` is refused now and
   becomes fundable once it falls inside the window. The issue-time lifetime stays a backend rule.
-- `bind`, `reclaimExpired` and settlement do not check it.
+- It does **not** limit how long an escrow stays locked after `BOUND`. `bind`, `reclaimExpired` and settlement do not
+  check it.
 - Value: PENDING_PARAMS.
 
-## 7. Payer authorization (assumption, awaiting TV1)
+## 7. Payer authorization
 
-The payer approves the exact amount and then calls `fund`. No EIP-2612 permit is used. This follows the reference
-(#95) and is an **assumption awaiting TV1 confirmation**.
+CABI-B4, DECIDED (DEC-P3-CABI-01): the payer approves the exact amount to `JobEscrow` and then calls `fund`. No
+EIP-2612 permit is used. **TV5 ACK required.**
 
-- A stale non-zero allowance must be handled safely by the UI. No unlimited allowance by default.
-- Changing this later would change `ComputeToken`, `JobEscrow`, the vectors and the TV5 funding flow, so TV1
-  confirmation is needed before ABI freeze.
+The UI behavior below is the TV3 proposal for handling the allowance safely:
+
+1. Read `allowance(payer, escrow)` before asking for any signature.
+2. If it equals the quote amount, call `fund`; no new approval is needed.
+3. If it is zero, send `approve(escrow, amount)`.
+4. If it is any other non-zero value, send `approve(escrow, 0)`, wait until it is included, read the allowance again,
+   then send `approve(escrow, amount)`.
+5. Never request an unlimited allowance, and never more than the quote amount.
+6. If `fund` is not sent or fails, show the remaining allowance and offer to set it to zero.
+
+`JobEscrow` pulls tokens only inside `fund`, from the caller. Each step is a separate transaction that needs the payer's
+confirmation and gas; the quote can expire between them, so the UI re-checks `expiresAt` before `fund`.
 
 ## 8. Amount vectors
 
-Cap used: `1000000000000000000000000` (candidate). Reason codes are descriptive, not an API contract.
+Cap used: `1000000000000000000000000` (design target). Reason codes are descriptive, not an API contract.
 Every vector assumes `total_gpu_count >= gpu_count`.
 
 | ID | price_per_gpu_second_base_units | gpu_count | duration_seconds | Expected |
@@ -167,7 +199,7 @@ V4 is above `2^53`, V5 equals the cap, V6 is the cap plus one, V8 uses `2^256 - 
 
 ## 9. Not decided
 
-- PENDING_PARAMS: token decimals, cap, token address, chain ID, `deploymentId`, quote and admission lifetimes,
-  `MAX_QUOTE_TTL`.
+- PENDING_PARAMS: token name, token address, chain ID, `deploymentId`, quote and admission lifetimes,
+  `MAX_QUOTE_TTL`, admin delay, faucet daily cap and claim lifetime, wallet challenge lifetime.
 - OPEN: DTO casing and error codes (TV4, TV5); database type and constraints (TV2).
-- Awaiting TV1 confirmation: payer authorization (section 7).
+- ACK required: TV4 on this revision (see the note at the top); TV5 on the allowance flow of section 7.

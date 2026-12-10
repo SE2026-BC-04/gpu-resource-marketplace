@@ -1,7 +1,8 @@
 # Signing and commitments
 
 Status: **PROPOSED. Not frozen.** Owner: TV3 (P3C-01A). Source tags as in [CONTRACTS.md](CONTRACTS.md):
-**[plan]**, **[ref]**, **[new]**. Vectors: `quote.json`, `siwe.json` and `anchor.json` are written (section 6).
+**[plan]**, **[ref]**, **[new]**, **[TV1]** ([DEC-P3-CABI-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7579484558)). Vectors: `quote.json`, `siwe.json` and
+`anchor.json` are written (section 6).
 
 | Message | Signer | Scheme | Verified by |
 |---|---|---|---|
@@ -62,21 +63,29 @@ A redeployment, or an Anvil reset that reuses a chain ID and address, needs a ne
 ### 1.3 Issuing
 
 The intent and quote snapshot are committed first; signing happens outside database locks; the quote is returned only
-after a fenced re-check of the snapshot. The same request returns the same quote. The signer signs terms and never
-sends a transaction for the payer. [ref]
+after a fenced re-check of the snapshot. The same request returns the same quote, and an issued quote is never
+repriced. The signer signs terms and never sends a transaction for the payer. [ref] [TV1]
+
+The quote signer is the API process with a dedicated key that only signs quotes, separate from every relayer account;
+no new service. The signing code takes the typed `Quote` fields and builds the domain from pinned configuration: it
+offers no way to sign a caller-chosen digest, message or transaction. Custody and the limit of this boundary are in
+[ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) section 1.1. [TV1]
 
 A misused quote signer key can produce arbitrary terms. It cannot move funds by itself: the payer must send `fund`,
-and `payee` must match the registry. The wallet and UI must show amount, payee and expiry, and `MAX_QUOTE_TTL` bounds
-how long an unbound deposit stays locked. [new]
+and `payee` must match the registry. The wallet and UI must show amount, payee and expiry. `MAX_QUOTE_TTL` bounds only
+how much longer an unbound deposit stays locked after `fund`; it does not limit how old a signed quote can be, and it
+does not limit a `BOUND` escrow. [new]
 
-### 1.4 Difference between the plan and the reference
+### 1.4 The intent identifier
 
-The [MVP plan](../README.md) section 2 describes an EIP-712 quote with "payer/payee snapshot, expiry and opaque intent
-ID". The reference `Quote` has no intent ID field; it has a random `escrowId`, and keeps `intentId` off chain.
+CABI-B7, DECIDED (DEC-P3-CABI-01). The [MVP plan](../README.md) section 2 asks for an "opaque intent ID" in the quote.
+That identifier is `escrowId`:
 
-This draft keeps the eight fields and reads `escrowId` as the opaque identifier of the intent on chain (one intent,
-one `escrowId`). That is a TV3 reading, **not confirmed**. If TV1 reads the plan as requiring a separate `intentId`
-field, the plan wins: the type string, type hash and vectors change.
+- random and non-zero, and the **only** identifier of the intent on chain; the internal `intent_id` never goes on chain;
+- the backend keeps a durable one-to-one mapping `intent_id` - `escrowId` (persistence: TV2);
+- an `escrowId` is never reused for a different intent, and an issued quote is never silently repriced: new terms need
+  a new intent with a new `escrowId`;
+- the `Quote` keeps its eight fields, domain and type hash.
 
 ## 2. Wallet proof (SIWE and ERC-191)
 
@@ -181,14 +190,17 @@ reconciled before any transfer. The `escrowId` is consumed in every case.
 
 - The two authorities are not compared as if synchronized. A bind made in time can be admitted after `expiresAt`, if
   it is finalized and still valid before the admission deadline. At the deadline or later there is no admission. [ref]
-- How the backend derives `expiresAt` is pending. Its quote lifetime must stay below `MAX_QUOTE_TTL` with a margin for
-  clock difference, or `fund` is refused. [new]
+- How the backend derives `expiresAt` is pending. At the time of `fund`, `expiresAt - block.timestamp` must not exceed
+  `MAX_QUOTE_TTL`, so the issued lifetime needs a margin below it for the difference between the clocks, or `fund` is
+  refused. [new]
+- `MAX_QUOTE_TTL` is checked only against the chain clock at `fund`. It is not the age of the quote, and nothing limits
+  the time an escrow stays `BOUND`. [TV1]
 
 ## 6. Vectors in `vectors/`
 
 | File | Cases |
 |---|---|
-| [quote.json](vectors/quote.json) | 22 signature cases and 5 stateful entries, bound to the 8-field type hash of section 1.1 (regenerate if TV1 changes the Quote). Q-001 valid digest and signature; Q-002 to Q-009 each of the 8 fields altered (`deploymentId` is Q-009); Q-010 to Q-013 wrong domain name, version, chain ID, contract; Q-014 wrong signer; Q-015 high `s`; Q-016 to Q-019 `v` = 0, 1, 26, 29; Q-020 64-byte EIP-2098 form; Q-021 64 raw bytes (`r \|\| s`); Q-022 66 bytes. T-001 `block.timestamp` = `expiresAt - 1`; T-002 at `expiresAt`; T-003 one second after; T-004 `expiresAt` at the `MAX_QUOTE_TTL` limit; T-005 one second beyond. `MAX_QUOTE_TTL` there is the placeholder 3600, not a candidate |
+| [quote.json](vectors/quote.json) | 22 signature cases and 5 stateful entries, bound to the 8-field type hash of section 1.1. Q-001 valid digest and signature; Q-002 to Q-009 each of the 8 fields altered (`deploymentId` is Q-009); Q-010 to Q-013 wrong domain name, version, chain ID, contract; Q-014 wrong signer; Q-015 high `s`; Q-016 to Q-019 `v` = 0, 1, 26, 29; Q-020 64-byte EIP-2098 form; Q-021 64 raw bytes (`r \|\| s`); Q-022 66 bytes. T-001 `block.timestamp` = `expiresAt - 1`; T-002 at `expiresAt`; T-003 one second after; T-004 `expiresAt` at the `MAX_QUOTE_TTL` limit; T-005 one second beyond. `MAX_QUOTE_TTL` there is the placeholder 3600, not a candidate |
 | [siwe.json](vectors/siwe.json) | 13 signature cases and 4 stateful entries. S-001 valid `BIND`, S-002 valid `REBIND`, S-003 purpose swapped, S-004 to S-007 wrong domain, URI, chain ID, address, S-008 and S-009 altered text, S-010 wrong signer, S-011 high `s`, S-012 wrong `v`, S-013 64-byte signature. T-001 to T-003 expiry boundary (1 second before, at, 1 second after), T-004 reused nonce |
 | [anchor.json](vectors/anchor.json) | 18 cases. A-001 valid `M`, `evidenceDigest` and commitment; A-002 payload altered; A-003 signature altered; A-004 to A-010 `schemeVersion`, `chainId`, `anchorContract`, `deploymentId`, `anchorId`, `salt`, domain string altered; A-011 `evidenceDigest` altered; A-012 and A-013 missing line feed (evidence prefix, signed-result prefix); A-014 missing length prefix; A-015 base64url text as signature; A-016 and A-017 SHA3-256 for the commitment and for `commitmentDomain`; A-018 `abi.encodePacked` |
 
@@ -198,3 +210,24 @@ program with two independent library sets and compared byte for byte, signatures
 and eth-keys, checked with ethers and @noble). The generating script is not part of the repository. Checking the vectors
 in Solidity belongs to the later contract slices. Time and nonce cases also need stateful tests; a vector alone does
 not prove them, and the `stateful` entries only restate the rule.
+
+## 7. D15 proposal: minimal durable obligation fields
+
+**OPEN, waiting for TV2 and TV1.** This is a TV3 draft for the question that CABI-B5 left open. It grants no access to
+evidence and creates no retention exception: until it is accepted, the existing retention rules apply unchanged.
+
+| Obligation | Minimal fields | Purpose |
+|---|---|---|
+| Escrow | internal intent ID, `escrowId`, `deploymentId`, chain ID, contract, `payer`, `payee`, `amount`, `expiresAt`, `providerRef`, `providerVersion`, state; per action `actionId`, digest, transaction hash, finality | finish or prove the one payout or refund; refuse a replay |
+| Anchor | `anchorId`, `salt`, `evidenceDigest`, `schemeVersion`, chain ID, contract, `deploymentId`, `commitment`, `actionId`, digest, transaction hash, finality | publish once, retry with the same values, recompute the commitment |
+
+Not part of an obligation: the receipt bytes, the signature, the simulated output, a dispute reason, or any personal
+data. With these fields alone the backend can recompute `commitment`, but linking it to a receipt still needs the receipt
+from whoever lawfully holds it.
+
+| Topic | Proposal | Status |
+|---|---|---|
+| Access | only the settlement, anchoring and reconciliation paths; `salt` readable only by the anchoring path; no Admin screen, public API or log | OPEN |
+| Retention | at least while the obligation is not finalized and reconciled; the horizon after that is a number nobody has approved | OPEN, PENDING_PARAMS |
+| Deletion | after the horizon, delete `salt` and `evidenceDigest` and the internal link; keep what is needed to refuse a replay | OPEN |
+| Backup | same protection as the database; deleted data disappears with the normal backup rotation; a restore must not resend an action without reconciling it first | OPEN |
