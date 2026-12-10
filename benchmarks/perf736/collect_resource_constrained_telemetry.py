@@ -7,14 +7,18 @@ labels its output RESOURCE_CONSTRAINED_BENCHMARK / NOT_EVALUATED.
 from __future__ import annotations
 
 import argparse
+import atexit
 import ctypes
 import json
+import math
 import os
 import platform
 import re
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -46,6 +50,11 @@ _SIZE_FACTORS = {
     "GiB": 1024**3,
     "TiB": 1024**4,
 }
+_WINDOWS_CPU_LOCK = threading.Lock()
+_WINDOWS_CPU_PREVIOUS: tuple[int, int, int] | None = None
+_WINDOWS_PDH_LOCK = threading.Lock()
+_WINDOWS_PDH_STATE: tuple[Any, Any, Any] | bool | None = None
+_MAX_PARALLEL_CONTAINER_PROBES = 8
 
 
 class TelemetryCollectionError(RuntimeError):
@@ -289,20 +298,9 @@ def _capture_host() -> dict[str, Any]:
             }
         except (OSError, ValueError):
             raise TelemetryCollectionError("host memory observation failed") from None
-    script = r"""
-$cpu = (Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0').ProcessorNameString
-$counter = Get-Counter '\Processor(_Total)\% Processor Time'
-$page = Get-Counter '\Paging File(_Total)\% Usage'
-[pscustomobject]@{
-  identity = $env:COMPUTERNAME
-  physical_cpu_model = $cpu.Trim()
-  physical_logical_cpu_count = [int][Environment]::ProcessorCount
-  cpu_percent = [double]$counter.CounterSamples[0].CookedValue
-  host_pagefile_percent_used = [double]$page.CounterSamples[0].CookedValue
-} | ConvertTo-Json -Compress
-"""
     try:
-        data = json.loads(_run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script]))
+        import winreg
+
         class MemoryStatus(ctypes.Structure):
             _fields_ = [
                 ("dwLength", ctypes.c_ulong),
@@ -320,14 +318,124 @@ $page = Get-Counter '\Paging File(_Total)\% Usage'
         memory.dwLength = ctypes.sizeof(MemoryStatus)
         if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(memory)):
             raise OSError("GlobalMemoryStatusEx failed")
-        data["physical_memory_total_bytes"] = int(memory.ullTotalPhys)
-        data["physical_memory_available_bytes"] = int(memory.ullAvailPhys)
-        # Windows exposes committed pagefile usage as a percentage counter. Do not
-        # derive an absolute byte count from the system commit limit.
-        data["host_pagefile_used_bytes"] = None
-        return data
-    except (json.JSONDecodeError, TelemetryCollectionError):
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+        ) as key:
+            cpu_model = str(winreg.QueryValueEx(key, "ProcessorNameString")[0]).strip()
+        return {
+            "identity": os.environ.get("COMPUTERNAME") or platform.node(),
+            "physical_cpu_model": cpu_model or "unknown",
+            "physical_logical_cpu_count": os.cpu_count(),
+            "physical_memory_total_bytes": int(memory.ullTotalPhys),
+            "physical_memory_available_bytes": int(memory.ullAvailPhys),
+            "cpu_percent": _capture_windows_cpu_percent(),
+            "host_pagefile_percent_used": _capture_windows_pagefile_percent(),
+            # Do not derive an absolute pagefile byte count from system commit data.
+            "host_pagefile_used_bytes": None,
+        }
+    except (OSError, ValueError, AttributeError):
         raise TelemetryCollectionError("Windows host resource observation failed") from None
+
+
+def _filetime_value(value: Any) -> int:
+    return (int(value.dwHighDateTime) << 32) | int(value.dwLowDateTime)
+
+
+def _system_cpu_times() -> tuple[int, int, int]:
+    class FileTime(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", ctypes.c_ulong), ("dwHighDateTime", ctypes.c_ulong)]
+
+    idle, kernel, user = FileTime(), FileTime(), FileTime()
+    if not ctypes.windll.kernel32.GetSystemTimes(
+        ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)
+    ):
+        raise TelemetryCollectionError("Windows CPU observation failed")
+    return _filetime_value(idle), _filetime_value(kernel), _filetime_value(user)
+
+
+def _cpu_percent(previous: tuple[int, int, int], current: tuple[int, int, int]) -> float | None:
+    idle_delta = current[0] - previous[0]
+    total_delta = (current[1] - previous[1]) + (current[2] - previous[2])
+    if total_delta <= 0 or idle_delta < 0 or idle_delta > total_delta:
+        return None
+    return round(max(0.0, min(100.0, (total_delta - idle_delta) * 100.0 / total_delta)), 3)
+
+
+def _capture_windows_cpu_percent() -> float | None:
+    global _WINDOWS_CPU_PREVIOUS
+    current = _system_cpu_times()
+    with _WINDOWS_CPU_LOCK:
+        previous = _WINDOWS_CPU_PREVIOUS
+        if previous is not None:
+            _WINDOWS_CPU_PREVIOUS = current
+    if previous is None:
+        # Establish a real short baseline for the first observed sample.
+        time.sleep(0.1)
+        measured = _system_cpu_times()
+        with _WINDOWS_CPU_LOCK:
+            _WINDOWS_CPU_PREVIOUS = measured
+        return _cpu_percent(current, measured)
+    return _cpu_percent(previous, current)
+
+
+def _close_windows_pdh() -> None:
+    state = _WINDOWS_PDH_STATE
+    if isinstance(state, tuple):
+        try:
+            state[0].PdhCloseQuery(state[1])
+        except Exception:
+            pass
+
+
+def _capture_windows_pagefile_percent() -> float | None:
+    global _WINDOWS_PDH_STATE
+    with _WINDOWS_PDH_LOCK:
+        if _WINDOWS_PDH_STATE is False:
+            return None
+        if _WINDOWS_PDH_STATE is None:
+            try:
+                pdh = ctypes.WinDLL("pdh", use_last_error=True)
+                query = ctypes.c_void_p()
+                if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) != 0:
+                    _WINDOWS_PDH_STATE = False
+                    return None
+                counter = ctypes.c_void_p()
+                if pdh.PdhAddEnglishCounterW(
+                    query, r"\Paging File(_Total)\% Usage", 0, ctypes.byref(counter)
+                ) != 0:
+                    pdh.PdhCloseQuery(query)
+                    _WINDOWS_PDH_STATE = False
+                    return None
+                _WINDOWS_PDH_STATE = (pdh, query, counter)
+                atexit.register(_close_windows_pdh)
+            except (AttributeError, OSError):
+                _WINDOWS_PDH_STATE = False
+                return None
+        pdh, query, counter = _WINDOWS_PDH_STATE
+        if pdh.PdhCollectQueryData(query) != 0:
+            return None
+
+        class CounterValueUnion(ctypes.Union):
+            _fields_ = [
+                ("long_value", ctypes.c_long),
+                ("double_value", ctypes.c_double),
+                ("large_value", ctypes.c_longlong),
+                ("ansi_string", ctypes.c_char_p),
+                ("wide_string", ctypes.c_wchar_p),
+            ]
+
+        class CounterValue(ctypes.Structure):
+            _fields_ = [("status", ctypes.c_ulong), ("value", CounterValueUnion)]
+
+        counter_type = ctypes.c_ulong()
+        measured = CounterValue()
+        if pdh.PdhGetFormattedCounterValue(
+            counter, 0x00000200, ctypes.byref(counter_type), ctypes.byref(measured)
+        ) != 0 or measured.status not in {0, 1}:
+            return None
+        value = float(measured.value.double_value)
+        return round(value, 3) if math.isfinite(value) and 0.0 <= value <= 100.0 else None
 
 
 def _capture_docker_host() -> dict[str, Any]:
@@ -363,12 +471,37 @@ def _capture_containers(names: list[str]) -> list[dict[str, Any]]:
     if not names or any(not name.strip() for name in names) or len(set(names)) != len(names):
         raise TelemetryCollectionError("at least one unique Docker container name is required")
     try:
-        output = _run(["docker", "stats", "--no-stream", "--format", "{{json .}}", *names])
+        max_workers = min(_MAX_PARALLEL_CONTAINER_PROBES, len(names) + 2)
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="perf736-docker-observer") as pool:
+            stats_future = pool.submit(_run, ["docker", "stats", "--no-stream", "--format", "{{json .}}", *names])
+            inspect_future = pool.submit(
+                _run,
+                ["docker", "inspect", "--format", "{{.Name}}|{{.RestartCount}}|{{.State.OOMKilled}}|{{.State.Status}}", *names],
+            )
+            cgroup_futures = {
+                name: pool.submit(
+                    _run,
+                    [
+                        "docker", "exec", name, "sh", "-c",
+                        "for f in memory.current memory.max memory.swap.current memory.swap.max; do "
+                        "printf '%s=' \"$f\"; cat \"/sys/fs/cgroup/$f\" 2>/dev/null || true; printf '\\n'; done; "
+                        "printf 'memory.events\\n'; cat /sys/fs/cgroup/memory.events 2>/dev/null || true",
+                    ],
+                )
+                for name in names
+            }
+            output = stats_future.result()
+            inspected = inspect_future.result()
+            raw_cgroups: dict[str, str | None] = {}
+            for name, future in cgroup_futures.items():
+                try:
+                    raw_cgroups[name] = future.result()
+                except TelemetryCollectionError:
+                    raw_cgroups[name] = None
         stats = [parse_docker_stats(line) for line in output.splitlines() if line.strip()]
         by_name = {item["name"]: item for item in stats}
         if set(by_name) != set(name.lstrip("/") for name in names):
             raise ValueError
-        inspected = _run(["docker", "inspect", "--format", "{{.Name}}|{{.RestartCount}}|{{.State.OOMKilled}}|{{.State.Status}}", *names])
         states: dict[str, dict[str, Any]] = {}
         for line in inspected.splitlines():
             name, restart_count, oom_killed, status = line.strip().lstrip("/").split("|", 3)
@@ -377,31 +510,26 @@ def _capture_containers(names: list[str]) -> list[dict[str, Any]]:
             raise ValueError
         for name, item in by_name.items():
             item.update(states[name])
-            try:
-                raw = _run([
-                    "docker", "exec", name, "sh", "-c",
-                    "for f in memory.current memory.max memory.swap.current memory.swap.max; do "
-                    "printf '%s=' \"$f\"; cat \"/sys/fs/cgroup/$f\" 2>/dev/null || true; printf '\\n'; done; "
-                    "printf 'memory.events\\n'; cat /sys/fs/cgroup/memory.events 2>/dev/null || true",
-                ])
-                scalars: dict[str, str] = {}
-                event_text = ""
-                reading_events = False
-                for line in raw.splitlines():
-                    if line.strip() == "memory.events":
-                        reading_events = True
-                    elif reading_events:
-                        event_text += line + "\n"
-                    elif "=" in line:
-                        key, value = line.split("=", 1)
-                        scalars[key.strip()] = value.strip()
-                scalars["memory.events"] = event_text
-                cgroup_metrics = parse_cgroup_memory(scalars)
-                for key, value in cgroup_metrics.items():
-                    if value is not None or key not in item:
-                        item[key] = value
-            except TelemetryCollectionError:
+            raw = raw_cgroups[name]
+            if raw is None:
                 item.update(parse_cgroup_memory({}))
+                continue
+            scalars: dict[str, str] = {}
+            event_text = ""
+            reading_events = False
+            for line in raw.splitlines():
+                if line.strip() == "memory.events":
+                    reading_events = True
+                elif reading_events:
+                    event_text += line + "\n"
+                elif "=" in line:
+                    key, value = line.split("=", 1)
+                    scalars[key.strip()] = value.strip()
+            scalars["memory.events"] = event_text
+            cgroup_metrics = parse_cgroup_memory(scalars)
+            for key, value in cgroup_metrics.items():
+                if value is not None or key not in item:
+                    item[key] = value
         return [by_name[name.lstrip("/")] for name in names]
     except (ValueError, TelemetryCollectionError, KeyError):
         raise TelemetryCollectionError("Docker container observation was incomplete") from None
@@ -504,11 +632,16 @@ def collect_window(
     next_at = start
     while clock() - start < duration_seconds:
         timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-        last_host = host_provider()
-        last_docker = docker_provider()
-        containers_now = container_provider(containers)
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="perf736-telemetry") as pool:
+            host_future = pool.submit(host_provider)
+            docker_future = pool.submit(docker_provider)
+            containers_future = pool.submit(container_provider, containers)
+            postgres_future = pool.submit(postgres_provider, database_url, expected_database, expected_role)
+            last_host = host_future.result()
+            last_docker = docker_future.result()
+            containers_now = containers_future.result()
+            postgres = postgres_future.result()
         last_containers = containers_now
-        postgres = postgres_provider(database_url, expected_database, expected_role)
         samples.append(build_sample_record(
             timestamp_utc=timestamp,
             host=last_host,

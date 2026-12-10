@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 
@@ -225,6 +226,56 @@ def test_window_marks_sampling_undercoverage_partial() -> None:
     assert evidence["sampling"]["sample_count"] == 1
     assert evidence["completeness"] == "PARTIAL"
     assert "sampling_grid_incomplete" in evidence["unavailable_signals"]
+
+
+def test_window_runs_independent_observers_concurrently() -> None:
+    barrier = threading.Barrier(4)
+
+    def meet(value):
+        barrier.wait(timeout=0.5)
+        return value
+
+    evidence = collect_window(
+        source_revision="a" * 40,
+        source_tree="b" * 40,
+        fixture_sha256="c" * 64,
+        stage_label="baseline",
+        stage_target_vus=0,
+        database_url="unused",
+        expected_database="disposable_db",
+        expected_role="readonly_observer",
+        containers=["api"],
+        interval_seconds=1,
+        duration_seconds=1,
+        host_provider=lambda: meet({"identity": "host"}),
+        docker_provider=lambda: meet({"memory_limit_bytes": 8_000}),
+        container_provider=lambda _names: meet([{"name": "api", "memory_current_bytes": 1}]),
+        postgres_provider=lambda *_args: meet({}),
+    )
+
+    assert evidence["sampling"]["sample_count"] == 1
+
+
+def test_container_stats_inspect_and_cgroup_probes_overlap(monkeypatch) -> None:
+    from benchmarks.perf736 import collect_resource_constrained_telemetry as telemetry
+
+    barrier = threading.Barrier(3)
+
+    def fake_run(command, *, timeout=10.0):
+        barrier.wait(timeout=0.5)
+        if command[1] == "stats":
+            return json.dumps({"Name": "api", "CPUPerc": "1%", "MemUsage": "100B / 200B", "MemPerc": "50%", "PIDs": "1"})
+        if command[1] == "inspect":
+            return "/api|0|false|running"
+        return "memory.current=100\nmemory.max=200\nmemory.swap.current=0\nmemory.swap.max=100\nmemory.events\nlow 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n"
+
+    monkeypatch.setattr(telemetry, "_run", fake_run)
+
+    result = telemetry._capture_containers(["api"])
+
+    assert result[0]["memory_current_bytes"] == 100
+    assert result[0]["restart_count"] == 0
+    assert result[0]["oom_kills"] == 0
 
 
 def test_docker_stats_rejects_missing_measurements() -> None:
