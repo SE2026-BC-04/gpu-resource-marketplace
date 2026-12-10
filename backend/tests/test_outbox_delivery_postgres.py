@@ -21,7 +21,7 @@ from typing import Any
 
 import psycopg
 import pytest
-from outbox_claim_helper import claim_next, claimer
+from outbox_claim_helper import claim_next
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor
 from gpu_marketplace.manager.outbox_claim_runtime import ManagerOutboxClaimOwner
 from gpu_marketplace.manager.outbox import OutboxDispatchCoordinator
@@ -372,7 +372,7 @@ def test_two_dispatchers_cannot_claim_the_same_row(
     pause = _Pause(first)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        running = pool.submit(claimer(_delivery(first, T10)))
+        running = pool.submit(claim_next, _delivery(first, T10))
         try:
             assert pause.reached.wait(BARRIER_SECONDS)
             loser = claim_next(_delivery(second, T10, owner="manager-b", lock_timeout_ms=200))
@@ -766,7 +766,7 @@ def test_a_takeover_committing_first_turns_the_waiting_ack_stale(
     expired = T10 + LEASE
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        taking = pool.submit(claimer(_delivery(b, expired, owner="manager-b")))
+        taking = pool.submit(claim_next, _delivery(b, expired, owner="manager-b"))
         try:
             assert pause.reached.wait(BARRIER_SECONDS)
             acking = pool.submit(

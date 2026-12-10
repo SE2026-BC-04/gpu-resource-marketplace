@@ -36,7 +36,9 @@ authorized, landing preparation. Section 5 records both responses; the second ha
 `lease` (positive) and `scan_limit` (positive integer) are validated and have no default. `test_clock` accepts only
 a `FixedTestClock` holding a timezone-aware instant; otherwise time is PostgreSQL's `clock_timestamp()`.
 
-`claim_one` (one transaction scanning several rows) was removed after the Manager switched to `locate_due` and `claim_candidate`; `scan_limit` is still validated but no claim reads it.
+The adapter's `claim_one` (one transaction scanning several rows) was removed after the Manager switched to `locate_due` and
+`claim_candidate`. `scan_limit` is kept only so that the constructor contract does not change; it is validated and no
+claim reads it. `ManagerOutboxClaimOwner.claim_one` is a different thing, the Manager scanner over these two calls, and stays.
 
 | Call | Returns | Raises |
 |---|---|---|
@@ -53,9 +55,19 @@ stored body.
 Every settlement outcome carries `request` (`event_id`, `attempt_id`, `owner`, `lease_version`, `decision`).
 `SettlementRolledBack` and `CommitOutcomeUnknown` also carry `intended` (`state`, `recorded_at`, `next_retry_at`).
 
-All are complete blocking calls. `claim_candidate` and `settlement_operation` fit
-`OutboxExecutorAdapter.wrap_claim` / `wrap_settlement`; `claim_candidate` and `reported_settlement_operation` fit
-`ManagerResourceAdmission.submit_db`.
+All are complete blocking calls, each one unit of work. The managed runtime binds the two claim calls with
+`OutboxExecutorAdapter.wrap_fenced_delivery(delivery)`, whose `locate_due` and `claim_candidate` ports admit separate
+operations, each with its own report. `wrap_claim` is for isolated tests only and refuses a managed adapter.
+
+`submit_db` passes the sink as the first positional argument, while both claim calls take `candidate` or keywords there,
+so a direct submission needs a report-first closure, one per unit of work:
+
+```python
+lambda report: delivery.locate_due(report, after=after, bound=bound)
+lambda report: delivery.claim_candidate(candidate, report)
+```
+
+`reported_settlement_operation` is already report-first. `settlement_operation` fits the unmanaged `wrap_settlement`.
 
 ## 4. Behaviour
 
@@ -105,11 +117,12 @@ Native tests on the Manager login, through the real `submit_db` on the `OUTBOX` 
 | Case | Report | Admission owner | Result seen |
 |---|---|---|---|
 | Claim, then settlement | | released | `FencedClaim`; `FencedUpdated` consumed |
-| No handle: nothing due; suppression only | `CLEAN` | released | `None` |
+| Discovery with nothing due | `CLEAN` | released | empty `DueEventBatch` |
+| Suppression only | `CLEAN` | released | `ClaimSkipped(SUPPRESSED)` |
 | Stale settlement | `CLEAN` | released | `StaleClaimNoop` consumed |
 | Mismatched attempt | `CLEAN` | released | `ClaimIdentityMismatch`, nothing consumed |
 | Consumer raises | `CLEAN` | released | error carries `outbox_outcome` |
-| Lock timeout on claim | `CLEAN` | released | `DependencyUnavailable` |
+| Lock timeout on discovery | `CLEAN` | released | `DependencyUnavailable` |
 | Claim `COMMIT` answer lost, durable or not | `CLEAN` | released | `ClaimCommitUnknown` |
 | Suppression only, Session close fails | `UNRESOLVED` | retained, DB admissions closed | `ClaimCleanupFault` |
 | Stale settlement, Session close fails | `UNRESOLVED` | retained, DB admissions closed | error with `uow_cleanup`, nothing consumed |
@@ -117,9 +130,8 @@ Native tests on the Manager login, through the real `submit_db` on the `OUTBOX` 
 | `decide` raises before the unit of work | none | retained, DB admissions closed | the `decide` error |
 
 For TV1:
-- `manager/outbox_executor.py` (blob `17347b7` on `main@6077fba`) submits with `resource_admission.submit` at line 89,
-  not `submit_db`, so `wrap_claim` / `wrap_settlement` supply no sink. Using these operations in the managed
-  composition needs that file changed, or a composition that calls `submit_db` itself. Not edited here.
+- The managed composition (#111) submits through `submit_db`: `wrap_fenced_delivery` for the two claim calls and a
+  report-first operation for settlement.
 - A failure before the unit of work publishes no report, so a faulty `decide` closes every DB admission of the owner.
   The adapter does not attest on the unit of work's behalf. Confirm this is wanted.
 - `on_outcome` also sees every completion; it must not reconcile an outcome that `consume` already received.

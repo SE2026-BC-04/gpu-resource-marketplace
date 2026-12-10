@@ -7,12 +7,12 @@ unit of work publishes. Nothing here proves runtime composition or engine dispos
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
 import pytest
-from outbox_claim_helper import claimer
 from gpu_marketplace.common.uow_cleanup import CleanupDisposition, UowCleanupReport
 from gpu_marketplace.manager.resource_admission import (
     ManagerResourceAdmission,
@@ -23,6 +23,8 @@ from gpu_marketplace.repositories.outbox_delivery import (
     ClaimCleanupFault,
     ClaimCommitUnknown,
     ClaimIdentityMismatch,
+    ClaimSkipped,
+    ClaimSkipReason,
     CommitOutcomeUnknown,
     FencedClaim,
     FencedUpdated,
@@ -74,38 +76,65 @@ async def _admit(
     reports: list[UowCleanupReport],
     operation: Callable[..., Any],
     *args: Any,
+    owner_identity: tuple[str, str] | None = None,
 ) -> tuple[Any, Any]:
-    """``submit_db`` with the capability copied on its way to the operation."""
+    """``submit_db`` with the capability copied on its way to the operation.
+
+    One admitted operation is at most one unit of work, and every unit of work it runs is the one
+    its report speaks for.
+    """
+    begun: list[int] = []
+    workers: list[int] = []
+    before = len(reports)
+
+    def begin(_connection: Any) -> None:
+        begun.append(threading.get_ident())
 
     def recorded(capability: Callable[[UowCleanupReport], None], *forwarded: Any) -> Any:
         def publish(report: UowCleanupReport) -> None:
             reports.append(report)
             capability(report)
 
+        workers.append(threading.get_ident())
         return operation(publish, *forwarded)
 
-    handle = admission.submit_db(
-        ManagerResourceLane.OUTBOX, _VECTOR, recorded, *args, on_outcome=lambda _completion: None
-    )
-    return await _finish(admission, handle)
+    event.listen(Engine, "begin", begin)
+    try:
+        handle = admission.submit_db(
+            ManagerResourceLane.OUTBOX,
+            _VECTOR,
+            recorded,
+            *args,
+            on_outcome=lambda _completion: None,
+            owner_identity=owner_identity,
+        )
+        outcome = await _finish(admission, handle)
+    finally:
+        event.remove(Engine, "begin", begin)
+    units = sum(1 for ident in begun if ident in workers)
+    assert units == len(reports) - before <= 1, f"{units} units of work under one admission"
+    return outcome
+
+
+def _locate_op(delivery: Any) -> Callable[..., Any]:
+    """The reported discovery: one unit of work, as the managed ``locate_due`` port submits it."""
+    return lambda report: delivery.locate_due(report, after=None, bound=1)
 
 
 def _claim_op(delivery: Any, hint: Any) -> Callable[..., Any]:
-    """One reported claim: ``hint`` finds the candidate unreported, ``delivery`` claims it.
+    """The reported claim of one detached ``hint``: one unit of work."""
+    return lambda report: delivery.claim_candidate(hint, report)
 
-    With nothing due, the report is the one of the empty read. A suppression has no handle, so
-    the answer is ``None`` as the single-transaction claim used to give.
-    """
 
-    def operation(report: Callable[[UowCleanupReport], None]) -> Any:
-        batch = hint.locate_due(after=None, bound=1)
-        if not batch.candidates:
-            hint.locate_due(report, after=None, bound=1)
-            return None
-        result = delivery.claim_candidate(batch.candidates[0], report)
-        return result if isinstance(result, FencedClaim) else None
+def _hint(sessions: sessionmaker[Session]) -> Any:
+    """A detached hint, from a discovery of its own outside the claim under test."""
+    [candidate] = _delivery(sessions, T10).locate_due(after=None, bound=1).candidates
+    return candidate
 
-    return operation
+
+def _claim_identity(hint: Any) -> tuple[str, str]:
+    """The owner identity the managed ``claim_candidate`` port submits under."""
+    return ("outbox-claim-candidate", f"{hint.event_id}:{hint.attempt_id}")
 
 
 def _settle(delivery: Any, consumed: list[Any], **overrides: Any) -> Callable[..., None]:
@@ -120,49 +149,64 @@ def test_claim_and_settlement_are_native_submit_db_operations(
 ) -> None:
     seeded = _seed(owner_engine)
     consumed: list[Any] = []
+    discovery: list[UowCleanupReport] = []
+    claiming: list[UowCleanupReport] = []
+    settlement: list[UowCleanupReport] = []
 
     async def scenario(admission: ManagerResourceAdmission) -> None:
-        claimed = admission.submit_db(
-            ManagerResourceLane.OUTBOX,
-            _VECTOR,
-            claimer(_delivery(sessions, T10)),
-            on_outcome=lambda _completion: None,
+        delivery = _delivery(sessions, T10)
+        batch, error = await _admit(admission, discovery, _locate_op(delivery))
+        assert error is None
+        _assert_released(admission)
+        [hint] = batch.candidates
+        claim, error = await _admit(
+            admission, claiming, _claim_op(delivery, hint), owner_identity=_claim_identity(hint)
         )
-        claim, error = await _finish(admission, claimed)
         assert isinstance(claim, FencedClaim) and error is None
         _assert_released(admission)
-        settled = admission.submit_db(
-            ManagerResourceLane.OUTBOX,
-            _VECTOR,
-            _settle(_delivery(sessions, T11), consumed),
-            claim,
-            202,
-            on_outcome=lambda _completion: None,
-        )
-        assert await _finish(admission, settled) == (None, None)
+        operation = _settle(_delivery(sessions, T11), consumed)
+        assert await _admit(admission, settlement, operation, claim, 202) == (None, None)
         _assert_released(admission)
 
     _drive(scenario)
+    for reports in (discovery, claiming, settlement):
+        assert _dispositions(reports) == [CleanupDisposition.CLEAN]
     assert [type(outcome) for outcome in consumed] == [FencedUpdated]
     assert _row(owner_engine, seeded.event_id)["state"] == "ACKED"
 
 
-@pytest.mark.parametrize("suppressed", [False, True], ids=["nothing-due", "suppression-only"])
-def test_a_claim_with_no_handle_releases_its_reservation(
-    owner_engine: Engine, sessions: sessionmaker[Session], suppressed: bool
+def test_an_empty_discovery_releases_its_reservation(
+    owner_engine: Engine, sessions: sessionmaker[Session]
 ) -> None:
-    seeded = _seed(owner_engine, job_status="FAILED") if suppressed else None
     reports: list[UowCleanupReport] = []
 
     async def scenario(admission: ManagerResourceAdmission) -> None:
-        operation = _claim_op(_delivery(sessions, T10), _delivery(sessions, T10))
-        assert await _admit(admission, reports, operation) == (None, None)
+        batch, error = await _admit(admission, reports, _locate_op(_delivery(sessions, T10)))
+        assert batch.candidates == () and error is None
         _assert_released(admission)
 
     _drive(scenario)
     assert _dispositions(reports) == [CleanupDisposition.CLEAN]
-    if seeded is not None:
-        assert _row(owner_engine, seeded.event_id)["state"] == "EXHAUSTED"
+
+
+def test_a_suppression_only_claim_releases_its_reservation(
+    owner_engine: Engine, sessions: sessionmaker[Session]
+) -> None:
+    seeded = _seed(owner_engine, job_status="FAILED")
+    hint = _hint(sessions)
+    reports: list[UowCleanupReport] = []
+
+    async def scenario(admission: ManagerResourceAdmission) -> None:
+        operation = _claim_op(_delivery(sessions, T10), hint)
+        assert await _admit(admission, reports, operation) == (
+            ClaimSkipped(ClaimSkipReason.SUPPRESSED),
+            None,
+        )
+        _assert_released(admission)
+
+    _drive(scenario)
+    assert _dispositions(reports) == [CleanupDisposition.CLEAN]
+    assert _row(owner_engine, seeded.event_id)["state"] == "EXHAUSTED"
 
 
 def test_a_stale_settlement_releases_its_reservation(
@@ -257,11 +301,11 @@ def test_a_suppression_with_an_unclean_release_is_retained_without_a_handle(
     owner_engine: Engine, sessions: sessionmaker[Session]
 ) -> None:
     seeded = _seed(owner_engine, job_status="FAILED")
+    hint = _hint(sessions)
     reports: list[UowCleanupReport] = []
 
     async def scenario(admission: ManagerResourceAdmission) -> None:
-        delivery = _delivery(_broken(sessions), T10)
-        operation = _claim_op(delivery, _delivery(sessions, T10))
+        operation = _claim_op(_delivery(_broken(sessions), T10), hint)
         value, error = await _admit(admission, reports, operation)
         assert value is None
         assert type(error) is ClaimCleanupFault and error.uow_cleanup is Cleanup.UNRESOLVED
@@ -324,6 +368,7 @@ def test_an_unknown_claim_follows_its_report_and_hands_out_nothing(
     owner_engine: Engine, sessions: sessionmaker[Session], native: Callable[..., sessionmaker[Session]], durable: bool
 ) -> None:
     _seed(owner_engine)
+    hint = _hint(sessions)
     faulty = native()
     reports: list[UowCleanupReport] = []
 
@@ -331,7 +376,7 @@ def test_an_unknown_claim_follows_its_report_and_hands_out_nothing(
         delivery = _delivery(faulty, T10)
         restore = _fault_next_commit(faulty, durable=durable)
         try:
-            operation = _claim_op(delivery, _delivery(sessions, T10))
+            operation = _claim_op(delivery, hint)
             value, error = await _admit(admission, reports, operation)
         finally:
             restore()
@@ -342,7 +387,7 @@ def test_an_unknown_claim_follows_its_report_and_hands_out_nothing(
     assert _dispositions(reports) == [CleanupDisposition.CLEAN]
 
 
-def test_an_unreachable_database_publishes_its_report_before_the_failure(
+def test_an_unreachable_database_publishes_its_discovery_report_before_the_failure(
     owner_engine: Engine, sessions: sessionmaker[Session]
 ) -> None:
     _seed(owner_engine)
@@ -352,7 +397,7 @@ def test_an_unreachable_database_publishes_its_report_before_the_failure(
         delivery = _delivery(sessions, T10, lock_timeout_ms=100)
         with owner_engine.connect() as blocker, blocker.begin():
             blocker.exec_driver_sql("LOCK TABLE execution_outbox IN ACCESS EXCLUSIVE MODE")
-            _, error = await _admit(admission, reports, claimer(delivery))
+            _, error = await _admit(admission, reports, _locate_op(delivery))
         assert type(error) is DependencyUnavailable
         _assert_released(admission)
 

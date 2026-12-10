@@ -314,8 +314,6 @@ def test_claim_and_settlement_hand_the_sink_to_the_unit_of_work() -> None:
     def sink(_report: Any) -> None:
         raise AssertionError("only the unit of work may call the sink")
 
-    claiming = _Unit(Committed(_SUPPRESSED))
-    _delivery(claiming).claim_candidate(_CANDIDATE, sink)
     settling = _Unit(_FAULTS[0])
     delivery = _delivery(settling)
     delivery.settle(_CLAIM, Acknowledged(), report=sink)
@@ -324,9 +322,37 @@ def test_claim_and_settlement_hand_the_sink_to_the_unit_of_work() -> None:
     )(sink, _CLAIM, 202)
     delivery.settle(_CLAIM, Acknowledged())
 
-    [forwarded] = claiming.reports  # the claim wraps the sink to notice a refusal; it only forwards
-    assert callable(forwarded) and forwarded is not sink
     assert settling.reports == [sink, sink, None]
+
+
+class _PublishingUnit(_Unit):
+    """Publishes one report from inside the write, as the unit of work does after cleanup."""
+
+    def write(self, work: Callable[[Any], Any], *, report: Any = None) -> Any:
+        try:
+            report("published")
+        except RuntimeError:  # the shared unit of work only logs a refusing sink
+            pass
+        return super().write(work, report=report)
+
+
+def test_the_claim_forwards_the_report_to_its_sink() -> None:
+    received: list[Any] = []
+    unit = _PublishingUnit(Committed(_SUPPRESSED))
+
+    assert _delivery(unit).claim_candidate(_CANDIDATE, received.append) == _SUPPRESSED
+    assert received == ["published"] and unit.calls == 1
+
+
+def test_a_claim_whose_sink_refuses_the_report_answers_with_a_fault() -> None:
+    def refuse(_report: Any) -> None:
+        raise RuntimeError("sink unavailable")
+
+    unit = _PublishingUnit(Committed(_SUPPRESSED))
+    with pytest.raises(ClaimCleanupFault):
+        _delivery(unit).claim_candidate(_CANDIDATE, refuse)
+
+    assert unit.calls == 1
 
 
 @pytest.mark.parametrize("missing", ["decide", "consume"])
