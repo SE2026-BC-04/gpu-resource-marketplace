@@ -16,8 +16,28 @@ import { evaluateOracleReport, REQUIRED_CHECKS, compareSnapshotCounts } from "..
 import { REQUIRED_TELEMETRY, validateTelemetryContract, validateTelemetrySamples } from "../telemetry.mjs";
 import { ACCEPTANCE_SUITES, planAcceptance, summarizeJUnitXml } from "../acceptance.mjs";
 import { analyzeRun, GENERATOR_LIMITS } from "../analyze-run.mjs";
+import { buildResourceConstrainedProfile, CONTROLLED_STAGE_TARGETS, RESOURCE_CONSTRAINED_PROFILE, stageScenarioOptions, validateResourceConstrainedProfile } from "../resource-constrained-profile.mjs";
+import { pinBenchmarkCandidate } from "../candidate-manifest.mjs";
 
 const perf736Source = await readFile(new URL("../perf736.js", import.meta.url), "utf8");
+
+function constrainedHost(identity = "docker-host-local") {
+  return {
+    profile: RESOURCE_CONSTRAINED_PROFILE,
+    sut_host_identity: identity,
+    load_host_identity: identity,
+    physical_cpu_model: "explicit test CPU",
+    physical_logical_cpu_count: 12,
+    physical_memory_bytes: 16 * 1024 ** 3,
+    physical_available_memory_bytes: 8 * 1024 ** 3,
+    docker_version: "29.10.1",
+    docker_memory_limit_bytes: 8 * 1024 ** 3,
+    docker_swap_limit_bytes: 8 * 1024 ** 3,
+    docker_swap_used_bytes: 0,
+    container_memory_limit_bytes: 8 * 1024 ** 3,
+    container_memory_current_bytes: 1024 ** 3,
+  };
+}
 
 function completeRunEvidence({ selectedActions = 1500, completedActions = 1500, failedChecks = 0 } = {}) {
   const startMs = 100_000;
@@ -666,4 +686,101 @@ test("paired datasets require correct sizes and the same exact source revision",
   assert.equal(compareBaselinePreserved(one, five), true);
   assert.equal(compareBaselinePreserved(one, { ...five, source_revision: "b".repeat(40) }), false);
   assert.equal(compareBaselinePreserved(one, one), false);
+});
+
+test("resource-constrained profile is explicitly non-normative and pins exact source and measured host", () => {
+  const profile = buildResourceConstrainedProfile({
+    sourceRevision: "a".repeat(40), sourceTree: "b".repeat(40), dataset: "SCA-1X",
+    fixtureSha256: "c".repeat(64), fixtureEpochUtc: "2026-12-10T00:00:00.000Z",
+    rampSeconds: 120, holdSeconds: 600,
+    hostObservation: constrainedHost(),
+  });
+  assert.equal(profile.classification, "RESOURCE_CONSTRAINED_BENCHMARK");
+  assert.equal(profile.normative_acceptance, "NOT_EVALUATED");
+  assert.deepEqual(profile.stage_policy.targets_vus, [50, 100, 200, 400, 736]);
+  assert.equal(profile.measured_profile.read_p95_ms, PROFILE.targets.readP95Ms);
+  assert.equal(profile.measured_profile.submit_p95_ms, PROFILE.targets.submitP95Ms);
+  assert.equal(profile.measured_profile.unexpected_5xx_rate, PROFILE.targets.unexpected5xxRate);
+  assert.equal(validateResourceConstrainedProfile(profile), profile);
+});
+
+test("resource-constrained stages preserve the approved sequence and thresholds", () => {
+  const profile = buildResourceConstrainedProfile({
+    sourceRevision: "d".repeat(40), sourceTree: "e".repeat(40), dataset: "SCA-1X",
+    fixtureSha256: "f".repeat(64), fixtureEpochUtc: "2026-12-10T00:00:00Z", rampSeconds: 30, holdSeconds: 60,
+    hostObservation: constrainedHost("same"),
+  });
+  assert.deepEqual(CONTROLLED_STAGE_TARGETS, [50, 100, 200, 400, 736]);
+  for (const target of CONTROLLED_STAGE_TARGETS) {
+    const options = stageScenarioOptions(profile, target);
+    assert.deepEqual(options.scenarios.mixed.stages.map(({ target: vus }) => vus), [target, target]);
+    assert.deepEqual(options.thresholds.perf736_read_latency_ms, [`p(95)<=${PROFILE.targets.readP95Ms}`]);
+    assert.deepEqual(options.thresholds.perf736_submit_latency_ms, [`p(95)<=${PROFILE.targets.submitP95Ms}`]);
+    assert.deepEqual(options.thresholds.perf736_unexpected_5xx, [`rate<${PROFILE.targets.unexpected5xxRate}`]);
+  }
+  assert.throws(() => stageScenarioOptions(profile, 300), /approved ramp sequence/);
+});
+
+test("resource-constrained classification rejects separated hosts or normative reclassification", () => {
+  const valid = buildResourceConstrainedProfile({
+    sourceRevision: "1".repeat(40), sourceTree: "2".repeat(40), dataset: "SCA-1X",
+    fixtureSha256: "3".repeat(64), fixtureEpochUtc: "2026-12-10T00:00:00Z", rampSeconds: 1, holdSeconds: 1,
+    hostObservation: constrainedHost("same"),
+  });
+  assert.throws(() => validateResourceConstrainedProfile({ ...valid, host_observation: { ...valid.host_observation, load_host_identity: "separate" } }), /shared host/);
+  assert.throws(() => validateResourceConstrainedProfile({ ...valid, normative_acceptance: "ACCEPTED" }), /incomplete or misclassified/);
+  assert.throws(() => validateResourceConstrainedProfile({ ...valid, measured_profile: { ...valid.measured_profile, read_p95_ms: 1 } }), /retain normative/);
+  const missing = constrainedHost("same");
+  delete missing.physical_available_memory_bytes;
+  assert.throws(() => buildResourceConstrainedProfile({
+    sourceRevision: "1".repeat(40), sourceTree: "2".repeat(40), dataset: "SCA-1X",
+    fixtureSha256: "3".repeat(64), fixtureEpochUtc: "2026-12-10T00:00:00Z", rampSeconds: 1, holdSeconds: 1,
+    hostObservation: missing,
+  }), /complete measured resource observation/);
+});
+
+test("resource-constrained profile CLI writes a separate exact-source non-normative manifest", async () => {
+  const { mkdtemp, writeFile, readFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const dir = await mkdtemp(join(tmpdir(), "perf736-constrained-profile-"));
+  try {
+    const hostPath = join(dir, "host.json");
+    const outputPath = join(dir, "resource-constrained-profile.json");
+    await writeFile(hostPath, JSON.stringify(constrainedHost("measured-shared-host")), { flag: "wx" });
+    const cli = fileURLToPath(new URL("../build-resource-constrained-profile.mjs", import.meta.url));
+    const result = spawnSync(process.execPath, [
+      cli,
+      `--source-revision=${"a".repeat(40)}`,
+      `--source-tree=${"b".repeat(40)}`,
+      "--dataset=SCA-1X",
+      `--fixture-sha256=${"c".repeat(64)}`,
+      "--fixture-epoch-utc=2026-12-10T00:00:00Z",
+      "--ramp-seconds=30",
+      "--hold-seconds=60",
+      `--host-observation=${hostPath}`,
+      `--output=${outputPath}`,
+    ], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    const profile = JSON.parse(await readFile(outputPath, "utf8"));
+    assert.equal(profile.classification, RESOURCE_CONSTRAINED_PROFILE);
+    assert.equal(profile.normative_acceptance, "NOT_EVALUATED");
+    assert.equal(profile.source_revision, "a".repeat(40));
+    assert.equal(profile.source_tree, "b".repeat(40));
+    assert.deepEqual(profile.stage_policy.targets_vus, [50, 100, 200, 400, 736]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("exact-source candidate pin preserves only the existing BENCHMARK_CANDIDATE parameter values", async () => {
+  const template = JSON.parse(await readFile(new URL("../../../docs/development/handoffs/phase2/manifests/benchmark_candidate.example.json", import.meta.url), "utf8"));
+  const pinned = pinBenchmarkCandidate(template, { sourceRevision: "a".repeat(40), sourceTree: "b".repeat(40) });
+  assert.equal(pinned.profile, "BENCHMARK_CANDIDATE");
+  assert.equal(pinned.source_revision, "a".repeat(40));
+  assert.equal(pinned.source_tree, "b".repeat(40));
+  assert.deepEqual(pinned.parameters, template.parameters);
+  assert.throws(() => pinBenchmarkCandidate(template, { sourceRevision: "bad", sourceTree: "b".repeat(40) }), /exact source/);
 });

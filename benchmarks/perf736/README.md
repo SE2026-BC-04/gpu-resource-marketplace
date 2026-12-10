@@ -20,6 +20,8 @@ node benchmarks/perf736/generate-fixture.mjs `
 
 The plan has deterministic test identities and IDs, role-correct job/listing references, fixed counts, supported submit dimensions, and an SCA-1X prefix preserved in SCA-5X. It is a seed input artifact, not a database mutator. Load it only through the integrated candidate's approved disposable-database fixture provisioning path. Native account provisioning/login is an external prerequisite; then bind only test actor tokens:
 
+The disposable native provisioner implements that path for a fresh TEST_PROFILE database. It refuses any deterministic identity/Job collision and does not delete retained terminal history; restore each repetition into a new disposable database. Run `provision_fixture.py --help` for the explicit inputs. The identities phase requires a disposable owner URL, exact DB/role confirmation, Alembic revision, bounded lock/statement timeouts, an explicit shared test-password environment variable, and an external active-Worker manifest path. After the real key-provisioning CLI registers the active Worker keys, the jobs phase materializes committed terminal graphs and queued Jobs using the owner-bound test signer source and an approved callback verification profile. It writes the normalized snapshot to a new external file. The fixture path was exercised on native PostgreSQL for SCA-1X; SCA-5X has not yet been materialized or measured.
+
 ```powershell
 node benchmarks/perf736/bind-accounts.mjs `
   --plan=<fixture-plan.json> `
@@ -28,7 +30,52 @@ node benchmarks/perf736/bind-accounts.mjs `
   --output=<new-private-accounts.json>
 ```
 
+Acquire that native token inventory through the actual API, not by creating tokens in the fixture seeder:
+
+```powershell
+uv run --project backend --locked python -m benchmarks.perf736.disposable_api_replicas `
+  --host=127.0.0.1 `
+  --first-port=<explicit-loopback-port> `
+  --replica-count=<explicit-bounded-test-only-count> `
+  --startup-timeout-seconds=<explicit-bounded-timeout>
+```
+
+This helper starts multiple real API app instances against the same TEST_PROFILE disposable database, inherits the explicit secret environment, varies only loopback ports, requires each `/auth/me` route to challenge an unauthenticated request, and terminates all child processes on shutdown. It exists only to provision authenticated tokens before the 900-second token lifetime; it is not the measured five-service runtime and must not be used to claim application scaling. Start it only after configuring the disposable API database/JWT/cursor secrets, then pass every emitted loopback URL as a repeated `--api-base-url` to the inventory command below. The login concurrency is a separate explicit bounded input shared across those real instances.
+
+```powershell
+uv run --project backend --locked python -m benchmarks.perf736.actor_token_inventory `
+  --profile=TEST_PROFILE `
+  --plan=<fixture-plan.json> `
+  --snapshot=<native-fixture-snapshot.json> `
+  --api-base-url=http://127.0.0.1:<first-disposable-api-port> `
+  --api-base-url=http://127.0.0.1:<additional-real-api-replica-port> `
+  --password-env=<shared-test-password-env-name> `
+  --timeout-seconds=<explicit-request-timeout> `
+  --login-concurrency=<explicit-value-from-1-through-32> `
+  --minimum-token-runway-seconds=720 `
+  --output=<new-private-actor-token-inventory.json>
+```
+
+The password is not written to the token inventory. Every planned Client, active Worker and Admin must pass real Login and `/auth/me`; the tool also checks existing role-scoped Listing/Job reads. It verifies that every JWT retains the explicit requested runway; `720` seconds is the existing 120-second ramp plus 600-second measurement window. Generate a fresh inventory immediately before each measurement. The token inventory deliberately has no generated `review_targets`: the current API does not expose signed-result, Worker-reputation, Admin-dashboard or dispute reads needed by the entire approved PERF-736 mix. Do not substitute a different route. The remaining workload actions are blocked until their real API capabilities and corresponding truthful fixtures are available.
+
 The token inventory schema is `perf736.actor-tokens.v1`, contains `source_revision` and `accounts.CLIENT|WORKER|ADMIN` entries with `profile_id` and `access_token`; each Admin also supplies `review_targets` for existing seeded `{kind: "dispute", job_id}` and/or `{kind: "reputation", worker_id}` reads. The inventory must come from disposable test identities and existing fixture graph. Files are created exclusively with owner-only permissions. Never use production credentials or commit generated manifests.
+
+## Disposable 147-Worker signer source
+
+After the disposable Worker identities exist, `provision_signer_source.py` uses the existing `gpu_marketplace.key_provisioning register` CLI once per Worker. It receives only public key material; private seeds remain in process memory until all 147 registrations return the accepted `REGISTERED` or `ALREADY_REGISTERED` result. It validates the completed artifact with the merged Simulator parser and creates a new file with owner-only permissions. The output path must be absolute and outside this repository; Windows output is created with an owner-only ACL and POSIX output with mode `0600`. The existing PERF-736 Compose overlay mounts that file read-only; never commit or log it.
+
+Run it only from a disposable provisioning environment, with the dedicated `gpm_provision_app` credentials supplied through `GPU_MARKETPLACE_PROVISIONING_DATABASE_URL` and `GPU_MARKETPLACE_PROVISIONING_EXPECTED_ROLE`. The lock and statement timeouts are required command inputs; use explicit disposable-test values from the environment owner and do not infer production settings:
+
+```text
+uv run --project backend python benchmarks/perf736/provision_signer_source.py \
+  --profile=TEST_PROFILE \
+  --worker-manifest=<perf736-active-test-workers.json> \
+  --output=<new-absolute-path-outside-repository/perf736-signer-source.json> \
+  --lock-timeout-ms=<explicit-disposable-test-value> \
+  --statement-timeout-ms=<explicit-disposable-test-value>
+```
+
+No source is emitted on refusal, invalid outcome or unknown COMMIT. The existing writer performs its exact-key read-back reconciliation and the emitter does not retry. Since each Worker registration is an independent committed operation, a failed run may leave some disposable registry rows without a published bundle; restore the disposable database fixture before retrying. Do not delete registry rows or reuse a key with different public facts. This tool does not establish G1 readiness or PERF-736 acceptance.
 
 ## Campaign and one run
 
@@ -60,6 +107,47 @@ Use a new absolute evidence directory outside the source worktree. The runner re
 ## Telemetry and correctness evidence
 
 The telemetry contract (`perf736.telemetry-contract.v1`) pins the source revision and supplies the exact Prometheus range query for load-host and SUT CPU/RSS, PostgreSQL pool wait/checked-out connections, Manager queue depth/oldest due age, and deadline progress. Query strings and credentials are supplied by the disposable integrated environment, not guessed by this tool. Collection requires one-second samples covering the requested plateau window and writes JSONL evidence. `PERF736_PROMETHEUS_BEARER` is read from the protected environment and never printed.
+
+### Exploratory RESOURCE_CONSTRAINED_BENCHMARK observations
+
+The separately labeled `RESOURCE_CONSTRAINED_BENCHMARK` collector is for the explicitly authorized shared-host experiment only. It does not feed `analyze-run.mjs` and always emits `normative_acceptance: NOT_EVALUATED`. It leaves the ADR-007 host-separation checks and normative runner unchanged. Run one explicit stage at a time, with telemetry saved outside the repository:
+
+Create the separately versioned stage manifest from an exact source/tree, fixture snapshot and measured host observation; every duration and path is explicit:
+
+```powershell
+node benchmarks/perf736/build-resource-constrained-profile.mjs `
+  --source-revision=<exact-source-SHA> `
+  --source-tree=<exact-source-tree-SHA> `
+  --dataset=SCA-1X `
+  --fixture-sha256=<native-fixture-snapshot-SHA256> `
+  --fixture-epoch-utc=<fixed-UTC-ISO-timestamp> `
+  --ramp-seconds=<explicit-stage-ramp> `
+  --hold-seconds=<explicit-stage-hold> `
+  --host-observation=<measured-host-observation.json> `
+  --output=<new-profile-outside-repository.json>
+```
+
+```powershell
+uv run --project backend --locked python -m benchmarks.perf736.collect_resource_constrained_telemetry `
+  --source-revision=<exact-source-SHA> `
+  --source-tree=<exact-source-tree-SHA> `
+  --fixture-sha256=<normalized-fixture-snapshot-SHA256> `
+  --stage-label=<unique-safe-stage-label> `
+  --stage-target-vus=50 `
+  --database-url-env=PERF736_ORACLE_DATABASE_URL `
+  --expected-database=<disposable-database-name> `
+  --expected-role=<read-only-observer-role> `
+  --docker-container=<explicit-api-container> `
+  --docker-container=<explicit-manager-container> `
+  --docker-container=<explicit-postgres-container> `
+  --interval-seconds=<explicit-sample-interval> `
+  --duration-seconds=<explicit-bounded-window> `
+  --output=<new-private-file-outside-repository.json>
+```
+
+On Windows the collector reads physical RAM through `GlobalMemoryStatusEx`, CPU identity from the local processor registry entry, and CPU/pagefile utilization through Performance Counters. It reads Docker daemon CPU/memory limit and Docker container CPU/RSS/restart/OOM/cgroup-v2 counters, plus read-only PostgreSQL connection, transaction, Job/Outbox state and overdue-deadline observations. The observer connection is included in visible DB connection counts. If cgroup swap or OOM counters are not exposed, they are marked unavailable rather than recorded as zero. Absolute Windows pagefile bytes are not inferred from commit limits; only the actual pagefile percentage counter is recorded. SQLAlchemy pool wait/checked-out counts, Manager admission queue/oldest-age, request-correlated server latency and per-role active VUs are unavailable without the integrated runtime exporter; the collector marks the evidence `PARTIAL` and does not synthesize those signals. A missed sampling grid also marks evidence `PARTIAL`. A missing DB observer or Docker observation is an error, not a zero-valued sample. Use the exact source/fixture/candidate stage profile alongside this output; this local telemetry is not normative PERF-736 acceptance.
+
+The real-auth token inventory tool logs into the existing API for every disposable fixture Client, active Worker and Admin. It issues bounded concurrent logins and checks `/auth/me` plus the existing role read routes using each role's first freshly issued token. Supply the shared test password through a private environment variable, use an explicit bounded `--login-concurrency`, and write the generated private token file outside the repository. Tokens expire under the approved 900-second user-token contract, so generate a fresh inventory immediately before each controlled stage or measurement run. The tool currently does not invent or substitute signed-result, Worker-reputation, Admin-dashboard or dispute endpoints; actions that require an unmounted route remain blocked.
 
 Score one completed run with `node benchmarks/perf736/analyze-run.mjs --k6-raw=<k6-raw.json> --telemetry=<telemetry.jsonl> --plateau-start-ms=<epoch-ms> --plateau-end-ms=<epoch-ms> --output=<new-report.json>`. Client response timings are diagnostic only. PERF-736 acceptance is `BLOCKED` unless the window is exactly 600 seconds and request-linked SUT server timing plus all 600 per-second role-cohort records are supplied and match the k6 response IDs. The k6 workload emits a deterministic non-secret request ID in both the HTTP header and raw response metric. Server-side timing and per-second role-cohort records still require a verified collector; a client-only report cannot claim PASS. Out-of-window samples and inconsistent request counts are rejected. A valid, fully evidenced run that misses the accepted read/submit p95 or 5xx target is `FAIL`; invalid profile evidence (including missing samples, unexpected 4xx, transport failures, dropped actions or generator headroom failure) remains `BLOCKED`. B9 integration is still an independent blocker to campaign acceptance. Preserve each run separately; campaign comparisons do not average runs into a pass.
 

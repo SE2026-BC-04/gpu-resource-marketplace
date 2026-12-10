@@ -3,7 +3,7 @@
   "source_revision": "78666eaaa0c0a88214a29c2be9506fdc8baee51b",
   "dataset": "SCA-1X",
   "fixture_epoch_utc": "2026-12-09T00:00:00.000Z",
-  "fixture_plan_sha256": "719d3ca2648ab78488a538d2aa2ffa00f20235c81e7f2134a7edfaf6e9802f2f",
+  "fixture_plan_sha256": "f8693966ba130331b825bd1207663a4072f7fd20761d36c78f7536708870f3a7",
   "worker_ids": [
     "3ec82700-f07f-4997-a541-fb820bce7da1",
     "3fc82893-ef7f-4804-a641-fd150ace7c0e",
