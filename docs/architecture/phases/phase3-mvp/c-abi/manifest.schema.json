@@ -6,25 +6,30 @@
   "additionalProperties": false,
   "required": [
     "manifestVersion",
+    "revision",
     "manifestKind",
     "deploymentId",
     "previousDeploymentId",
     "environment",
     "chainId",
     "createdAt",
-    "deployer",
-    "build",
     "governance",
     "contracts",
     "config",
     "eip712",
     "commitment",
     "roles",
-    "quoteSigners"
+    "quoteSigners",
+    "governanceChanges"
   ],
   "properties": {
     "manifestVersion": {
       "const": 1
+    },
+    "revision": {
+      "description": "Revision of the manifest of this deployment, from 1. An authorized governance change is published as the next revision; earlier ones are kept.",
+      "type": "integer",
+      "minimum": 1
     },
     "deploymentId": {
       "$ref": "#/$defs/nonZeroBytes32"
@@ -74,116 +79,6 @@
         "approvedAt": {
           "type": "string",
           "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
-        }
-      }
-    },
-    "deployer": {
-      "description": "The throwaway deployer. It never receives a role.",
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "address",
-        "rolesRenounced"
-      ],
-      "properties": {
-        "address": {
-          "$ref": "#/$defs/address"
-        },
-        "rolesRenounced": {
-          "const": true
-        }
-      }
-    },
-    "build": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "sourceCommit",
-        "compiler",
-        "dependencies"
-      ],
-      "properties": {
-        "sourceCommit": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{40}$"
-        },
-        "compiler": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "name",
-            "version",
-            "evmVersion",
-            "optimizer",
-            "viaIR",
-            "metadataBytecodeHash"
-          ],
-          "properties": {
-            "name": {
-              "const": "solc"
-            },
-            "version": {
-              "type": "string",
-              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+\\+commit\\.[0-9a-f]{8}$"
-            },
-            "evmVersion": {
-              "type": "string",
-              "minLength": 1
-            },
-            "optimizer": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "enabled",
-                "runs"
-              ],
-              "properties": {
-                "enabled": {
-                  "type": "boolean"
-                },
-                "runs": {
-                  "type": "integer",
-                  "minimum": 0
-                }
-              }
-            },
-            "viaIR": {
-              "type": "boolean"
-            },
-            "metadataBytecodeHash": {
-              "enum": [
-                "ipfs",
-                "bzzr1",
-                "none"
-              ]
-            }
-          }
-        },
-        "dependencies": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "name",
-              "version",
-              "commit"
-            ],
-            "properties": {
-              "name": {
-                "type": "string",
-                "minLength": 1
-              },
-              "version": {
-                "type": "string",
-                "minLength": 1
-              },
-              "commit": {
-                "type": "string",
-                "pattern": "^[0-9a-f]{40}$"
-              }
-            }
-          }
         }
       }
     },
@@ -407,8 +302,7 @@
       "additionalProperties": false,
       "required": [
         "kind",
-        "address",
-        "adminDelaySeconds"
+        "address"
       ],
       "properties": {
         "kind": {
@@ -419,11 +313,6 @@
         },
         "address": {
           "$ref": "#/$defs/address"
-        },
-        "adminDelaySeconds": {
-          "description": "initialAdminDelay of all four constructors (uint48).",
-          "type": "integer",
-          "minimum": 0
         },
         "multisig": {
           "type": "object",
@@ -459,7 +348,8 @@
             }
           }
         }
-      }
+      },
+      "description": "The current governance account."
     },
     "quoteSigners": {
       "type": "object",
@@ -520,6 +410,42 @@
                 "$ref": "#/$defs/bytes32"
               }
             }
+          }
+        }
+      }
+    },
+    "governanceChanges": {
+      "description": "Every authorized change of the governance state of a contract, oldest first. Never removed.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "contract",
+          "reference",
+          "approvedAt",
+          "resultingState"
+        ],
+        "properties": {
+          "contract": {
+            "enum": [
+              "ComputeToken",
+              "GPURegistry",
+              "JobEscrow",
+              "ResultAnchor"
+            ]
+          },
+          "reference": {
+            "description": "The authorization of the change; checked by a person.",
+            "type": "string",
+            "minLength": 1
+          },
+          "approvedAt": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+          },
+          "resultingState": {
+            "$ref": "#/$defs/governanceState"
           }
         }
       }
@@ -616,12 +542,9 @@
       "additionalProperties": false,
       "required": [
         "address",
-        "deploymentId",
         "version",
-        "deployTxHash",
-        "deployBlock",
-        "abiSha256",
-        "runtimeBytecodeKeccak256"
+        "provenance",
+        "governanceState"
       ],
       "properties": {
         "address": {
@@ -631,24 +554,11 @@
           "type": "string",
           "minLength": 1
         },
-        "deployTxHash": {
-          "$ref": "#/$defs/bytes32"
+        "provenance": {
+          "$ref": "#/$defs/provenance"
         },
-        "deployBlock": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "abiSha256": {
-          "description": "SHA-256 of abi/<Contract>.abi.json (canonical form, abi/README.md).",
-          "$ref": "#/$defs/bytes32"
-        },
-        "runtimeBytecodeKeccak256": {
-          "description": "Keccak-256 of the runtime code, comparable with the code read from the chain.",
-          "$ref": "#/$defs/bytes32"
-        },
-        "deploymentId": {
-          "description": "deploymentId_ given to this contract's constructor.",
-          "$ref": "#/$defs/nonZeroBytes32"
+        "governanceState": {
+          "$ref": "#/$defs/governanceState"
         }
       }
     },
@@ -657,12 +567,9 @@
       "additionalProperties": false,
       "required": [
         "address",
-        "deploymentId",
         "version",
-        "deployTxHash",
-        "deployBlock",
-        "abiSha256",
-        "runtimeBytecodeKeccak256",
+        "provenance",
+        "governanceState",
         "reused"
       ],
       "properties": {
@@ -673,26 +580,283 @@
           "type": "string",
           "minLength": 1
         },
+        "provenance": {
+          "$ref": "#/$defs/provenance"
+        },
+        "governanceState": {
+          "$ref": "#/$defs/governanceState"
+        },
+        "reused": {
+          "description": "true when the token of an earlier deployment is reused, so its supply cap does not reset.",
+          "type": "boolean"
+        },
+        "priorManifest": {
+          "$ref": "#/$defs/priorManifest"
+        }
+      }
+    },
+    "deployer": {
+      "description": "The throwaway deployer of the run that created the contract. It never receives a role.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "address",
+        "rolesRenounced"
+      ],
+      "properties": {
+        "address": {
+          "$ref": "#/$defs/address"
+        },
+        "rolesRenounced": {
+          "const": true
+        }
+      }
+    },
+    "provenance": {
+      "description": "Original provenance: the deployment that created this contract. It never changes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sourceCommit",
+        "build",
+        "deployer",
+        "constructorArgs",
+        "deployTxHash",
+        "deployBlock"
+      ],
+      "properties": {
+        "sourceCommit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "build": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "compiler",
+            "dependencies",
+            "abiSha256",
+            "runtimeBytecodeKeccak256"
+          ],
+          "properties": {
+            "compiler": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "version",
+                "evmVersion",
+                "optimizer",
+                "viaIR",
+                "metadataBytecodeHash"
+              ],
+              "properties": {
+                "name": {
+                  "const": "solc"
+                },
+                "version": {
+                  "type": "string",
+                  "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+\\+commit\\.[0-9a-f]{8}$"
+                },
+                "evmVersion": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "optimizer": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "enabled",
+                    "runs"
+                  ],
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "runs": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                },
+                "viaIR": {
+                  "type": "boolean"
+                },
+                "metadataBytecodeHash": {
+                  "enum": [
+                    "ipfs",
+                    "bzzr1",
+                    "none"
+                  ]
+                }
+              }
+            },
+            "dependencies": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "version",
+                  "commit"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "version": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "commit": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$"
+                  }
+                }
+              }
+            },
+            "abiSha256": {
+              "description": "SHA-256 of the canonical callable ABI (abi/README.md).",
+              "$ref": "#/$defs/bytes32"
+            },
+            "runtimeBytecodeKeccak256": {
+              "description": "Keccak-256 of the runtime code, comparable with the code read from the chain.",
+              "$ref": "#/$defs/bytes32"
+            }
+          }
+        },
+        "deployer": {
+          "$ref": "#/$defs/deployer"
+        },
+        "constructorArgs": {
+          "description": "The constructor arguments every contract takes. Its other arguments are in `config`.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "deploymentId_",
+            "initialAdminDelay",
+            "initialGovernance"
+          ],
+          "properties": {
+            "deploymentId_": {
+              "$ref": "#/$defs/nonZeroBytes32"
+            },
+            "initialAdminDelay": {
+              "description": "uint48. The delay at construction, not the current one.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "initialGovernance": {
+              "description": "The admin at construction, not the current one.",
+              "$ref": "#/$defs/address"
+            }
+          }
+        },
         "deployTxHash": {
           "$ref": "#/$defs/bytes32"
         },
         "deployBlock": {
           "type": "integer",
           "minimum": 0
+        }
+      }
+    },
+    "governanceState": {
+      "description": "Current governance state of one contract. It can change.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "defaultAdmin",
+        "pendingDefaultAdmin",
+        "defaultAdminDelaySeconds",
+        "pendingDefaultAdminDelay"
+      ],
+      "properties": {
+        "defaultAdmin": {
+          "description": "defaultAdmin()",
+          "$ref": "#/$defs/address"
         },
-        "abiSha256": {
-          "$ref": "#/$defs/bytes32"
+        "pendingDefaultAdmin": {
+          "description": "pendingDefaultAdmin(); null when its schedule is 0.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "newAdmin",
+                "acceptSchedule"
+              ],
+              "properties": {
+                "newAdmin": {
+                  "$ref": "#/$defs/address"
+                },
+                "acceptSchedule": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          ]
         },
-        "runtimeBytecodeKeccak256": {
-          "$ref": "#/$defs/bytes32"
+        "defaultAdminDelaySeconds": {
+          "description": "defaultAdminDelay()",
+          "type": "integer",
+          "minimum": 0
         },
-        "reused": {
-          "description": "true when the token of an earlier deployment is reused, so its supply cap does not reset.",
-          "type": "boolean"
-        },
+        "pendingDefaultAdminDelay": {
+          "description": "pendingDefaultAdminDelay(); null when its schedule is 0.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "newDelaySeconds",
+                "effectSchedule"
+              ],
+              "properties": {
+                "newDelaySeconds": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "effectSchedule": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "priorManifest": {
+      "description": "The earlier, pinned manifest that a reused contract's original provenance comes from.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "deploymentId",
+        "manifestSha256",
+        "repositoryCommit"
+      ],
+      "properties": {
         "deploymentId": {
-          "description": "deploymentId_ given to this contract's constructor.",
           "$ref": "#/$defs/nonZeroBytes32"
+        },
+        "manifestSha256": {
+          "description": "SHA-256 of the canonical serialization of that manifest (MANIFEST_SEMANTICS.md section 5).",
+          "$ref": "#/$defs/bytes32"
+        },
+        "repositoryCommit": {
+          "description": "Commit at which that manifest is pinned.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
         }
       }
     }

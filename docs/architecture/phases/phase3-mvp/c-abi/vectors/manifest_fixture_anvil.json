@@ -1,78 +1,201 @@
 {
   "manifestVersion": 1,
+  "revision": 1,
   "manifestKind": "fixture",
   "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
   "previousDeploymentId": null,
   "environment": "anvil",
   "chainId": 31337,
   "createdAt": "2000-01-01T00:00:00Z",
-  "deployer": {
-    "address": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-    "rolesRenounced": true
-  },
-  "build": {
-    "sourceCommit": "0123456789abcdef0123456789abcdef01234567",
-    "compiler": {
-      "name": "solc",
-      "version": "0.8.34+commit.80d5c536",
-      "evmVersion": "cancun",
-      "optimizer": {
-        "enabled": true,
-        "runs": 200
-      },
-      "viaIR": false,
-      "metadataBytecodeHash": "ipfs"
-    },
-    "dependencies": [
-      {
-        "name": "openzeppelin-contracts",
-        "version": "5.6.1",
-        "commit": "5fd1781b1454fd1ef8e722282f86f9293cacf256"
-      }
-    ]
-  },
   "governance": {
     "kind": "eoa",
-    "address": "0x7777777777777777777777777777777777777777",
-    "adminDelaySeconds": 1
+    "address": "0x7777777777777777777777777777777777777777"
   },
   "contracts": {
     "ComputeToken": {
       "address": "0x1111111111111111111111111111111111111111",
-      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
       "version": "placeholder-1",
-      "deployTxHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
-      "deployBlock": 1,
-      "abiSha256": "0xab6af90f7170a2fe26a966f828351ff7d5c5d6ac95e058ce62518e80caad79c1",
-      "runtimeBytecodeKeccak256": "0x9999999999999999999999999999999999999999999999999999999999999999",
-      "reused": false
+      "reused": false,
+      "provenance": {
+        "sourceCommit": "0123456789abcdef0123456789abcdef01234567",
+        "build": {
+          "compiler": {
+            "name": "solc",
+            "version": "0.8.34+commit.80d5c536",
+            "evmVersion": "cancun",
+            "optimizer": {
+              "enabled": true,
+              "runs": 200
+            },
+            "viaIR": false,
+            "metadataBytecodeHash": "ipfs"
+          },
+          "dependencies": [
+            {
+              "name": "openzeppelin-contracts",
+              "version": "5.6.1",
+              "commit": "5fd1781b1454fd1ef8e722282f86f9293cacf256"
+            }
+          ],
+          "abiSha256": "0xab6af90f7170a2fe26a966f828351ff7d5c5d6ac95e058ce62518e80caad79c1",
+          "runtimeBytecodeKeccak256": "0x9999999999999999999999999999999999999999999999999999999999999999"
+        },
+        "deployer": {
+          "address": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "rolesRenounced": true
+        },
+        "constructorArgs": {
+          "deploymentId_": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "initialAdminDelay": 1,
+          "initialGovernance": "0x7777777777777777777777777777777777777777"
+        },
+        "deployTxHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "deployBlock": 1
+      },
+      "governanceState": {
+        "defaultAdmin": "0x7777777777777777777777777777777777777777",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      }
     },
     "GPURegistry": {
       "address": "0x2222222222222222222222222222222222222222",
-      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
       "version": "placeholder-1",
-      "deployTxHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
-      "deployBlock": 2,
-      "abiSha256": "0x6fd013c232a0aeb37ebb3deaaff93e68c63b6d6e319d72a163c9f88047c7d64d",
-      "runtimeBytecodeKeccak256": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "provenance": {
+        "sourceCommit": "0123456789abcdef0123456789abcdef01234567",
+        "build": {
+          "compiler": {
+            "name": "solc",
+            "version": "0.8.34+commit.80d5c536",
+            "evmVersion": "cancun",
+            "optimizer": {
+              "enabled": true,
+              "runs": 200
+            },
+            "viaIR": false,
+            "metadataBytecodeHash": "ipfs"
+          },
+          "dependencies": [
+            {
+              "name": "openzeppelin-contracts",
+              "version": "5.6.1",
+              "commit": "5fd1781b1454fd1ef8e722282f86f9293cacf256"
+            }
+          ],
+          "abiSha256": "0x6fd013c232a0aeb37ebb3deaaff93e68c63b6d6e319d72a163c9f88047c7d64d",
+          "runtimeBytecodeKeccak256": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "deployer": {
+          "address": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "rolesRenounced": true
+        },
+        "constructorArgs": {
+          "deploymentId_": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "initialAdminDelay": 1,
+          "initialGovernance": "0x7777777777777777777777777777777777777777"
+        },
+        "deployTxHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "deployBlock": 2
+      },
+      "governanceState": {
+        "defaultAdmin": "0x7777777777777777777777777777777777777777",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      }
     },
     "JobEscrow": {
       "address": "0x3333333333333333333333333333333333333333",
-      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
       "version": "placeholder-1",
-      "deployTxHash": "0x3333333333333333333333333333333333333333333333333333333333333333",
-      "deployBlock": 3,
-      "abiSha256": "0x3dd77bd5b1f3d65c11f0f8a641ea2d453d12540b6d3a9eff809f714654902660",
-      "runtimeBytecodeKeccak256": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      "provenance": {
+        "sourceCommit": "0123456789abcdef0123456789abcdef01234567",
+        "build": {
+          "compiler": {
+            "name": "solc",
+            "version": "0.8.34+commit.80d5c536",
+            "evmVersion": "cancun",
+            "optimizer": {
+              "enabled": true,
+              "runs": 200
+            },
+            "viaIR": false,
+            "metadataBytecodeHash": "ipfs"
+          },
+          "dependencies": [
+            {
+              "name": "openzeppelin-contracts",
+              "version": "5.6.1",
+              "commit": "5fd1781b1454fd1ef8e722282f86f9293cacf256"
+            }
+          ],
+          "abiSha256": "0x3dd77bd5b1f3d65c11f0f8a641ea2d453d12540b6d3a9eff809f714654902660",
+          "runtimeBytecodeKeccak256": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "deployer": {
+          "address": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "rolesRenounced": true
+        },
+        "constructorArgs": {
+          "deploymentId_": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "initialAdminDelay": 1,
+          "initialGovernance": "0x7777777777777777777777777777777777777777"
+        },
+        "deployTxHash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+        "deployBlock": 3
+      },
+      "governanceState": {
+        "defaultAdmin": "0x7777777777777777777777777777777777777777",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      }
     },
     "ResultAnchor": {
       "address": "0x4444444444444444444444444444444444444444",
-      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
       "version": "placeholder-1",
-      "deployTxHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
-      "deployBlock": 4,
-      "abiSha256": "0xe7489cf5f43360fef153e07c0191d026d4a4d1980c1be401a4a802a0da59f76b",
-      "runtimeBytecodeKeccak256": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      "provenance": {
+        "sourceCommit": "0123456789abcdef0123456789abcdef01234567",
+        "build": {
+          "compiler": {
+            "name": "solc",
+            "version": "0.8.34+commit.80d5c536",
+            "evmVersion": "cancun",
+            "optimizer": {
+              "enabled": true,
+              "runs": 200
+            },
+            "viaIR": false,
+            "metadataBytecodeHash": "ipfs"
+          },
+          "dependencies": [
+            {
+              "name": "openzeppelin-contracts",
+              "version": "5.6.1",
+              "commit": "5fd1781b1454fd1ef8e722282f86f9293cacf256"
+            }
+          ],
+          "abiSha256": "0xe7489cf5f43360fef153e07c0191d026d4a4d1980c1be401a4a802a0da59f76b",
+          "runtimeBytecodeKeccak256": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        },
+        "deployer": {
+          "address": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "rolesRenounced": true
+        },
+        "constructorArgs": {
+          "deploymentId_": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "initialAdminDelay": 1,
+          "initialGovernance": "0x7777777777777777777777777777777777777777"
+        },
+        "deployTxHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+        "deployBlock": 4
+      },
+      "governanceState": {
+        "defaultAdmin": "0x7777777777777777777777777777777777777777",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      }
     }
   },
   "config": {
@@ -182,5 +305,6 @@
   "quoteSigners": {
     "outgoing": [],
     "retired": []
-  }
+  },
+  "governanceChanges": []
 }

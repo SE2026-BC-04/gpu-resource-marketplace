@@ -2,7 +2,7 @@
   "meta": {
     "status": "PROPOSED, not frozen",
     "rules": "MANIFEST_SEMANTICS.md",
-    "format": "Each case applies the patch (JSON pointer operations) to a base manifest, or reads `file`, and runs the validator in `mode`. A negative case breaks one rule and expects exactly that one code. With `observationPatch` the patched manifest must pass first, then the patched observation is compared with it.",
+    "format": "Each case applies the patch (JSON pointer operations) to a base manifest, or reads `file`, and runs the validator in `mode`. A negative case breaks one rule and expects exactly that one code. With `observationPatch` the patched manifest must pass first, then the patched observation is compared with it. The base `reusedToken` is `reusedTokenPatch` applied to the Anvil fixture, which is the earlier manifest its token refers to; the validator is given that fixture as the only pinned earlier manifest.",
     "anvilFixture": "manifest_fixture_anvil.json",
     "values": "All addresses, hashes and numbers are samples for isolated tests. None is a release parameter. The observation is synthetic: nothing was read from a chain."
   },
@@ -71,6 +71,82 @@
       "value": "0x1c70f5fefa385b1d2c74c4963d09efc50f892197e92185462c9977f857cf5351"
     }
   ],
+  "reusedTokenPatch": [
+    {
+      "op": "replace",
+      "path": "/deploymentId",
+      "value": "0xedededededededededededededededededededededededededededededededed"
+    },
+    {
+      "op": "replace",
+      "path": "/previousDeploymentId",
+      "value": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    {
+      "op": "replace",
+      "path": "/commitment/deploymentId",
+      "value": "0xedededededededededededededededededededededededededededededededed"
+    },
+    {
+      "op": "replace",
+      "path": "/contracts/ComputeToken/reused",
+      "value": true
+    },
+    {
+      "op": "add",
+      "path": "/contracts/ComputeToken/priorManifest",
+      "value": {
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "manifestSha256": "0xa3b60da071e1a087e09243f1dc58ef361b13ac6ce8b5d08808f9983f26b8828e",
+        "repositoryCommit": "abababababababababababababababababababab"
+      }
+    },
+    {
+      "op": "replace",
+      "path": "/contracts/GPURegistry/provenance/constructorArgs/deploymentId_",
+      "value": "0xedededededededededededededededededededededededededededededededed"
+    },
+    {
+      "op": "replace",
+      "path": "/contracts/GPURegistry/provenance/sourceCommit",
+      "value": "fedcba9876543210fedcba9876543210fedcba98"
+    },
+    {
+      "op": "replace",
+      "path": "/contracts/GPURegistry/provenance/deployer/address",
+      "value": "0xefefefefefefefefefefefefefefefefefefefef"
+    },
+    {
+      "op": "replace",
+      "path": "/contracts/JobEscrow/provenance/constructorArgs/deploymentId_",
+      "value": "0xedededededededededededededededededededededededededededededededed"
+    },
+    {
+      "op": "replace",
+      "path": "/contracts/JobEscrow/provenance/sourceCommit",
+      "value": "fedcba9876543210fedcba9876543210fedcba98"
+    },
+    {
+      "op": "replace",
+      "path": "/contracts/JobEscrow/provenance/deployer/address",
+      "value": "0xefefefefefefefefefefefefefefefefefefefef"
+    },
+    {
+      "op": "replace",
+      "path": "/contracts/ResultAnchor/provenance/constructorArgs/deploymentId_",
+      "value": "0xedededededededededededededededededededededededededededededededed"
+    },
+    {
+      "op": "replace",
+      "path": "/contracts/ResultAnchor/provenance/sourceCommit",
+      "value": "fedcba9876543210fedcba9876543210fedcba98"
+    },
+    {
+      "op": "replace",
+      "path": "/contracts/ResultAnchor/provenance/deployer/address",
+      "value": "0xefefefefefefefefefefefefefefefefefefefef"
+    }
+  ],
   "observation": {
     "chainId": 31337,
     "codeHashes": {
@@ -82,8 +158,6 @@
     "getters": {
       "ComputeToken": {
         "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-        "defaultAdmin": "0x7777777777777777777777777777777777777777",
-        "defaultAdminDelay": 1,
         "name": "Foxism Test Credit",
         "symbol": "FXTC",
         "decimals": 18,
@@ -92,14 +166,10 @@
         "dailyCap": "500000000000000000000"
       },
       "GPURegistry": {
-        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-        "defaultAdmin": "0x7777777777777777777777777777777777777777",
-        "defaultAdminDelay": 1
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
       },
       "JobEscrow": {
         "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-        "defaultAdmin": "0x7777777777777777777777777777777777777777",
-        "defaultAdminDelay": 1,
         "token": "0x1111111111111111111111111111111111111111",
         "registry": "0x2222222222222222222222222222222222222222",
         "maxQuoteTtl": 3600,
@@ -108,8 +178,6 @@
       },
       "ResultAnchor": {
         "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-        "defaultAdmin": "0x7777777777777777777777777777777777777777",
-        "defaultAdminDelay": 1,
         "supportedSchemeVersion": 1
       }
     },
@@ -154,6 +222,32 @@
         "ANCHOR_PUBLISHER_ROLE": [
           "0xcccccccccccccccccccccccccccccccccccccccc"
         ]
+      }
+    },
+    "governanceState": {
+      "ComputeToken": {
+        "defaultAdmin": "0x7777777777777777777777777777777777777777",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      },
+      "GPURegistry": {
+        "defaultAdmin": "0x7777777777777777777777777777777777777777",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      },
+      "JobEscrow": {
+        "defaultAdmin": "0x7777777777777777777777777777777777777777",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      },
+      "ResultAnchor": {
+        "defaultAdmin": "0x7777777777777777777777777777777777777777",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
       }
     }
   },
@@ -209,27 +303,57 @@
     },
     {
       "id": "P-05",
-      "description": "ComputeToken reused from an earlier deployment",
+      "description": "ComputeToken reused from an earlier deployment: its original provenance equals the pinned earlier manifest, with another source commit and deployer than the contracts of this run",
+      "base": "reusedToken",
+      "mode": "fixture",
+      "patch": [],
+      "expect": []
+    },
+    {
+      "id": "P-06",
+      "description": "authorized change of one admin delay: next revision with its record, and the chain shows the new state",
       "base": "anvil",
       "mode": "fixture",
       "patch": [
         {
           "op": "replace",
-          "path": "/previousDeploymentId",
-          "value": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+          "path": "/revision",
+          "value": 2
         },
         {
           "op": "replace",
-          "path": "/contracts/ComputeToken/deploymentId",
-          "value": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+          "path": "/contracts/ResultAnchor/governanceState",
+          "value": {
+            "defaultAdmin": "0x7777777777777777777777777777777777777777",
+            "pendingDefaultAdmin": null,
+            "defaultAdminDelaySeconds": 2,
+            "pendingDefaultAdminDelay": null
+          }
         },
         {
-          "op": "replace",
-          "path": "/contracts/ComputeToken/reused",
-          "value": true
+          "op": "add",
+          "path": "/governanceChanges/-",
+          "value": {
+            "contract": "ResultAnchor",
+            "reference": "FIXTURE ONLY: no authorization exists",
+            "approvedAt": "2000-01-02T00:00:00Z",
+            "resultingState": {
+              "defaultAdmin": "0x7777777777777777777777777777777777777777",
+              "pendingDefaultAdmin": null,
+              "defaultAdminDelaySeconds": 2,
+              "pendingDefaultAdminDelay": null
+            }
+          }
         }
       ],
-      "expect": []
+      "expect": [],
+      "observationPatch": [
+        {
+          "op": "replace",
+          "path": "/governanceState/ResultAnchor/defaultAdminDelaySeconds",
+          "value": 2
+        }
+      ]
     },
     {
       "id": "N-01",
@@ -526,7 +650,12 @@
       "patch": [
         {
           "op": "replace",
-          "path": "/governance/adminDelaySeconds",
+          "path": "/contracts/GPURegistry/provenance/constructorArgs/initialAdminDelay",
+          "value": 0
+        },
+        {
+          "op": "replace",
+          "path": "/contracts/GPURegistry/governanceState/defaultAdminDelaySeconds",
           "value": 0
         }
       ],
@@ -740,7 +869,7 @@
       "patch": [
         {
           "op": "remove",
-          "path": "/governance/adminDelaySeconds"
+          "path": "/contracts/GPURegistry/provenance/constructorArgs/initialAdminDelay"
         }
       ],
       "expect": [
@@ -785,7 +914,7 @@
       "patch": [
         {
           "op": "remove",
-          "path": "/contracts/GPURegistry/deploymentId"
+          "path": "/contracts/GPURegistry/provenance/constructorArgs/deploymentId_"
         }
       ],
       "expect": [
@@ -847,7 +976,12 @@
       "patch": [
         {
           "op": "replace",
-          "path": "/governance/adminDelaySeconds",
+          "path": "/contracts/GPURegistry/provenance/constructorArgs/initialAdminDelay",
+          "value": 281474976710656
+        },
+        {
+          "op": "replace",
+          "path": "/contracts/GPURegistry/governanceState/defaultAdminDelaySeconds",
           "value": 281474976710656
         }
       ],
@@ -916,7 +1050,7 @@
       "patch": [
         {
           "op": "replace",
-          "path": "/contracts/GPURegistry/deploymentId",
+          "path": "/contracts/GPURegistry/provenance/constructorArgs/deploymentId_",
           "value": "0xdededededededededededededededededededededededededededededededede"
         }
       ],
@@ -939,6 +1073,15 @@
           "op": "replace",
           "path": "/previousDeploymentId",
           "value": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        },
+        {
+          "op": "add",
+          "path": "/contracts/ComputeToken/priorManifest",
+          "value": {
+            "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "manifestSha256": "0xa3b60da071e1a087e09243f1dc58ef361b13ac6ce8b5d08808f9983f26b8828e",
+            "repositoryCommit": "abababababababababababababababababababab"
+          }
         }
       ],
       "expect": [
@@ -1033,7 +1176,7 @@
       "patch": [
         {
           "op": "replace",
-          "path": "/contracts/JobEscrow/abiSha256",
+          "path": "/contracts/JobEscrow/provenance/build/abiSha256",
           "value": "0xdededededededededededededededededededededededededededededededede"
         }
       ],
@@ -1049,7 +1192,7 @@
       "patch": [
         {
           "op": "replace",
-          "path": "/build/compiler/optimizer/runs",
+          "path": "/contracts/GPURegistry/provenance/build/compiler/optimizer/runs",
           "value": 1
         }
       ],
@@ -1108,6 +1251,74 @@
       ],
       "expect": [
         "E_PLACEHOLDER_VALUE"
+      ]
+    },
+    {
+      "id": "N-54",
+      "description": "original source commit of the reused token differs from the referenced manifest",
+      "base": "reusedToken",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/contracts/ComputeToken/provenance/sourceCommit",
+          "value": "fedcba9876543210fedcba9876543210fedcba98"
+        }
+      ],
+      "expect": [
+        "E_PROVENANCE_MISMATCH"
+      ]
+    },
+    {
+      "id": "N-55",
+      "description": "reused token without a reference to an earlier manifest",
+      "base": "reusedToken",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "remove",
+          "path": "/contracts/ComputeToken/priorManifest"
+        }
+      ],
+      "expect": [
+        "E_PRIOR_MANIFEST_MISSING"
+      ]
+    },
+    {
+      "id": "N-56",
+      "description": "the manifest states another admin delay with no record of an authorized change",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/contracts/ResultAnchor/governanceState/defaultAdminDelaySeconds",
+          "value": 2
+        }
+      ],
+      "expect": [
+        "E_GOVERNANCE_UNRECORDED"
+      ]
+    },
+    {
+      "id": "N-57",
+      "description": "the current admin and delay declared as constructor arguments",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "add",
+          "path": "/contracts/ComputeToken/provenance/constructorArgs/defaultAdmin",
+          "value": "0x7777777777777777777777777777777777777777"
+        },
+        {
+          "op": "add",
+          "path": "/contracts/ComputeToken/provenance/constructorArgs/defaultAdminDelay",
+          "value": 1
+        }
+      ],
+      "expect": [
+        "E_GOVERNANCE_AS_CONSTRUCTOR"
       ]
     },
     {
@@ -1225,6 +1436,60 @@
           "op": "add",
           "path": "/roleMembers/GPURegistry/REGISTRAR_ROLE/-",
           "value": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        }
+      ]
+    },
+    {
+      "id": "O-08",
+      "description": "the chain shows another default admin than the manifest",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [],
+      "expect": [
+        "E_OBSERVED_GOVERNANCE"
+      ],
+      "observationPatch": [
+        {
+          "op": "replace",
+          "path": "/governanceState/JobEscrow/defaultAdmin",
+          "value": "0x7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a"
+        }
+      ]
+    },
+    {
+      "id": "O-09",
+      "description": "the chain shows another admin delay than the manifest",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [],
+      "expect": [
+        "E_OBSERVED_GOVERNANCE"
+      ],
+      "observationPatch": [
+        {
+          "op": "replace",
+          "path": "/governanceState/GPURegistry/defaultAdminDelaySeconds",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "id": "O-10",
+      "description": "the chain shows a pending admin transfer that the manifest does not have",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [],
+      "expect": [
+        "E_OBSERVED_GOVERNANCE"
+      ],
+      "observationPatch": [
+        {
+          "op": "replace",
+          "path": "/governanceState/ComputeToken/pendingDefaultAdmin",
+          "value": {
+            "newAdmin": "0x7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+            "acceptSchedule": 1
+          }
         }
       ]
     }

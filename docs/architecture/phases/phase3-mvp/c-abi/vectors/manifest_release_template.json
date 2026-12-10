@@ -1,40 +1,15 @@
 {
   "manifestVersion": 1,
+  "revision": "PENDING_PARAMS",
   "manifestKind": "release",
   "deploymentId": "PENDING_PARAMS",
   "previousDeploymentId": "PENDING_PARAMS",
   "environment": "sepolia",
   "chainId": 11155111,
   "createdAt": "PENDING_PARAMS",
-  "deployer": {
-    "address": "PENDING_PARAMS",
-    "rolesRenounced": "PENDING_PARAMS"
-  },
-  "build": {
-    "sourceCommit": "PENDING_PARAMS",
-    "compiler": {
-      "name": "PENDING_PARAMS",
-      "version": "PENDING_PARAMS",
-      "evmVersion": "PENDING_PARAMS",
-      "optimizer": {
-        "enabled": "PENDING_PARAMS",
-        "runs": "PENDING_PARAMS"
-      },
-      "viaIR": "PENDING_PARAMS",
-      "metadataBytecodeHash": "PENDING_PARAMS"
-    },
-    "dependencies": [
-      {
-        "name": "PENDING_PARAMS",
-        "version": "PENDING_PARAMS",
-        "commit": "PENDING_PARAMS"
-      }
-    ]
-  },
   "governance": {
     "kind": "multisig",
     "address": "PENDING_PARAMS",
-    "adminDelaySeconds": "PENDING_PARAMS",
     "multisig": {
       "product": "PENDING_PARAMS",
       "version": "PENDING_PARAMS",
@@ -50,40 +25,188 @@
   "contracts": {
     "ComputeToken": {
       "address": "PENDING_PARAMS",
-      "deploymentId": "PENDING_PARAMS",
       "version": "PENDING_PARAMS",
-      "deployTxHash": "PENDING_PARAMS",
-      "deployBlock": "PENDING_PARAMS",
-      "abiSha256": "PENDING_PARAMS",
-      "runtimeBytecodeKeccak256": "PENDING_PARAMS",
-      "reused": "PENDING_PARAMS"
+      "reused": "PENDING_PARAMS",
+      "provenance": {
+        "sourceCommit": "PENDING_PARAMS",
+        "build": {
+          "compiler": {
+            "name": "PENDING_PARAMS",
+            "version": "PENDING_PARAMS",
+            "evmVersion": "PENDING_PARAMS",
+            "optimizer": {
+              "enabled": "PENDING_PARAMS",
+              "runs": "PENDING_PARAMS"
+            },
+            "viaIR": "PENDING_PARAMS",
+            "metadataBytecodeHash": "PENDING_PARAMS"
+          },
+          "dependencies": [
+            {
+              "name": "PENDING_PARAMS",
+              "version": "PENDING_PARAMS",
+              "commit": "PENDING_PARAMS"
+            }
+          ],
+          "abiSha256": "PENDING_PARAMS",
+          "runtimeBytecodeKeccak256": "PENDING_PARAMS"
+        },
+        "deployer": {
+          "address": "PENDING_PARAMS",
+          "rolesRenounced": "PENDING_PARAMS"
+        },
+        "constructorArgs": {
+          "deploymentId_": "PENDING_PARAMS",
+          "initialAdminDelay": "PENDING_PARAMS",
+          "initialGovernance": "PENDING_PARAMS"
+        },
+        "deployTxHash": "PENDING_PARAMS",
+        "deployBlock": "PENDING_PARAMS"
+      },
+      "governanceState": {
+        "defaultAdmin": "PENDING_PARAMS",
+        "pendingDefaultAdmin": "PENDING_PARAMS",
+        "defaultAdminDelaySeconds": "PENDING_PARAMS",
+        "pendingDefaultAdminDelay": "PENDING_PARAMS"
+      }
     },
     "GPURegistry": {
       "address": "PENDING_PARAMS",
-      "deploymentId": "PENDING_PARAMS",
       "version": "PENDING_PARAMS",
-      "deployTxHash": "PENDING_PARAMS",
-      "deployBlock": "PENDING_PARAMS",
-      "abiSha256": "PENDING_PARAMS",
-      "runtimeBytecodeKeccak256": "PENDING_PARAMS"
+      "provenance": {
+        "sourceCommit": "PENDING_PARAMS",
+        "build": {
+          "compiler": {
+            "name": "PENDING_PARAMS",
+            "version": "PENDING_PARAMS",
+            "evmVersion": "PENDING_PARAMS",
+            "optimizer": {
+              "enabled": "PENDING_PARAMS",
+              "runs": "PENDING_PARAMS"
+            },
+            "viaIR": "PENDING_PARAMS",
+            "metadataBytecodeHash": "PENDING_PARAMS"
+          },
+          "dependencies": [
+            {
+              "name": "PENDING_PARAMS",
+              "version": "PENDING_PARAMS",
+              "commit": "PENDING_PARAMS"
+            }
+          ],
+          "abiSha256": "PENDING_PARAMS",
+          "runtimeBytecodeKeccak256": "PENDING_PARAMS"
+        },
+        "deployer": {
+          "address": "PENDING_PARAMS",
+          "rolesRenounced": "PENDING_PARAMS"
+        },
+        "constructorArgs": {
+          "deploymentId_": "PENDING_PARAMS",
+          "initialAdminDelay": "PENDING_PARAMS",
+          "initialGovernance": "PENDING_PARAMS"
+        },
+        "deployTxHash": "PENDING_PARAMS",
+        "deployBlock": "PENDING_PARAMS"
+      },
+      "governanceState": {
+        "defaultAdmin": "PENDING_PARAMS",
+        "pendingDefaultAdmin": "PENDING_PARAMS",
+        "defaultAdminDelaySeconds": "PENDING_PARAMS",
+        "pendingDefaultAdminDelay": "PENDING_PARAMS"
+      }
     },
     "JobEscrow": {
       "address": "PENDING_PARAMS",
-      "deploymentId": "PENDING_PARAMS",
       "version": "PENDING_PARAMS",
-      "deployTxHash": "PENDING_PARAMS",
-      "deployBlock": "PENDING_PARAMS",
-      "abiSha256": "PENDING_PARAMS",
-      "runtimeBytecodeKeccak256": "PENDING_PARAMS"
+      "provenance": {
+        "sourceCommit": "PENDING_PARAMS",
+        "build": {
+          "compiler": {
+            "name": "PENDING_PARAMS",
+            "version": "PENDING_PARAMS",
+            "evmVersion": "PENDING_PARAMS",
+            "optimizer": {
+              "enabled": "PENDING_PARAMS",
+              "runs": "PENDING_PARAMS"
+            },
+            "viaIR": "PENDING_PARAMS",
+            "metadataBytecodeHash": "PENDING_PARAMS"
+          },
+          "dependencies": [
+            {
+              "name": "PENDING_PARAMS",
+              "version": "PENDING_PARAMS",
+              "commit": "PENDING_PARAMS"
+            }
+          ],
+          "abiSha256": "PENDING_PARAMS",
+          "runtimeBytecodeKeccak256": "PENDING_PARAMS"
+        },
+        "deployer": {
+          "address": "PENDING_PARAMS",
+          "rolesRenounced": "PENDING_PARAMS"
+        },
+        "constructorArgs": {
+          "deploymentId_": "PENDING_PARAMS",
+          "initialAdminDelay": "PENDING_PARAMS",
+          "initialGovernance": "PENDING_PARAMS"
+        },
+        "deployTxHash": "PENDING_PARAMS",
+        "deployBlock": "PENDING_PARAMS"
+      },
+      "governanceState": {
+        "defaultAdmin": "PENDING_PARAMS",
+        "pendingDefaultAdmin": "PENDING_PARAMS",
+        "defaultAdminDelaySeconds": "PENDING_PARAMS",
+        "pendingDefaultAdminDelay": "PENDING_PARAMS"
+      }
     },
     "ResultAnchor": {
       "address": "PENDING_PARAMS",
-      "deploymentId": "PENDING_PARAMS",
       "version": "PENDING_PARAMS",
-      "deployTxHash": "PENDING_PARAMS",
-      "deployBlock": "PENDING_PARAMS",
-      "abiSha256": "PENDING_PARAMS",
-      "runtimeBytecodeKeccak256": "PENDING_PARAMS"
+      "provenance": {
+        "sourceCommit": "PENDING_PARAMS",
+        "build": {
+          "compiler": {
+            "name": "PENDING_PARAMS",
+            "version": "PENDING_PARAMS",
+            "evmVersion": "PENDING_PARAMS",
+            "optimizer": {
+              "enabled": "PENDING_PARAMS",
+              "runs": "PENDING_PARAMS"
+            },
+            "viaIR": "PENDING_PARAMS",
+            "metadataBytecodeHash": "PENDING_PARAMS"
+          },
+          "dependencies": [
+            {
+              "name": "PENDING_PARAMS",
+              "version": "PENDING_PARAMS",
+              "commit": "PENDING_PARAMS"
+            }
+          ],
+          "abiSha256": "PENDING_PARAMS",
+          "runtimeBytecodeKeccak256": "PENDING_PARAMS"
+        },
+        "deployer": {
+          "address": "PENDING_PARAMS",
+          "rolesRenounced": "PENDING_PARAMS"
+        },
+        "constructorArgs": {
+          "deploymentId_": "PENDING_PARAMS",
+          "initialAdminDelay": "PENDING_PARAMS",
+          "initialGovernance": "PENDING_PARAMS"
+        },
+        "deployTxHash": "PENDING_PARAMS",
+        "deployBlock": "PENDING_PARAMS"
+      },
+      "governanceState": {
+        "defaultAdmin": "PENDING_PARAMS",
+        "pendingDefaultAdmin": "PENDING_PARAMS",
+        "defaultAdminDelaySeconds": "PENDING_PARAMS",
+        "pendingDefaultAdminDelay": "PENDING_PARAMS"
+      }
     }
   },
   "config": {
@@ -197,5 +320,6 @@
   "approval": {
     "reference": "PENDING_PARAMS",
     "approvedAt": "PENDING_PARAMS"
-  }
+  },
+  "governanceChanges": []
 }

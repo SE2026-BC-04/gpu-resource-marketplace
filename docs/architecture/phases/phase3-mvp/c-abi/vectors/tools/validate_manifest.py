@@ -4,9 +4,12 @@ Not part of the application (the runtime validator is A-RPC's) and not run by CI
 files of this directory tree. It never says that a deployment is ready; it reports which offline rules fail.
 
   python validate_manifest.py                                    run every case of ../manifest_negative.json
-  python validate_manifest.py <manifest.json> fixture|release    check one manifest
+  python validate_manifest.py <manifest.json> fixture|release [earlier.json ...]
+                                                                 check one manifest; the earlier ones are the pinned
+                                                                 manifests a reused token may refer to
 """
 import copy
+import hashlib
 import json
 import pathlib
 import re
@@ -39,16 +42,20 @@ PLACEHOLDER = re.compile(r"0x([0-9a-fA-F]{2})(?:\1{19}|\1{31})")
 NO_LANE = {ADMIN, QUOTE_SIGNER}  # every other holder sends transactions and needs its own lane
 
 # constructor parameter -> manifest path
-COMMON = {"initialAdminDelay": "governance/adminDelaySeconds", "initialGovernance": "governance/address"}
+COMMON = ("deploymentId_", "initialAdminDelay", "initialGovernance")  # contracts/<name>/provenance/constructorArgs
 CONSTRUCTORS = {
     "ComputeToken": {"name_": "config/token/name", "symbol_": "config/token/symbol", "decimals_": "config/token/decimals",
                      "cap_": "config/token/supplyCapBaseUnits", "claimAmount_": "config/faucet/claimAmountBaseUnits",
-                     "dailyCap_": "config/faucet/dailyCapBaseUnits", "deploymentId_": "contracts/ComputeToken/deploymentId", **COMMON},
-    "GPURegistry": {"deploymentId_": "contracts/GPURegistry/deploymentId", **COMMON},
+                     "dailyCap_": "config/faucet/dailyCapBaseUnits"},
+    "GPURegistry": {},
     "JobEscrow": {"token_": "config/escrow/token", "registry_": "config/escrow/registry",
-                  "deploymentId_": "contracts/JobEscrow/deploymentId", "maxQuoteTtl_": "config/escrow/maxQuoteTtlSeconds", **COMMON},
-    "ResultAnchor": {"deploymentId_": "contracts/ResultAnchor/deploymentId", **COMMON},
+                  "maxQuoteTtl_": "config/escrow/maxQuoteTtlSeconds"},
+    "ResultAnchor": {},
 }
+for _name, _paths in CONSTRUCTORS.items():
+    _paths.update({p: f"contracts/{_name}/provenance/constructorArgs/{p}" for p in COMMON})
+# mutable on chain, so never a constructor argument of the provenance
+CURRENT_ONLY = {"defaultAdmin", "pendingDefaultAdmin", "defaultAdminDelay", "defaultAdminDelaySeconds", "pendingDefaultAdminDelay"}
 BACKEND_REQUIRED = ["config/faucet/backendCooldownSeconds"]
 AMOUNTS = ["config/token/supplyCapBaseUnits", "config/faucet/claimAmountBaseUnits", "config/faucet/dailyCapBaseUnits"]
 
@@ -101,7 +108,43 @@ def role_holders(m):
     return out
 
 
-def check_manifest(m, mode):
+def manifest_sha256(m) -> str:
+    """Canonical serialization: object members sorted by name, no whitespace, UTF-8."""
+    return "0x" + hashlib.sha256(json.dumps(m, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+def lowered(value):
+    """Addresses compare without their EIP-55 case."""
+    if isinstance(value, dict):
+        return {k: lowered(v) for k, v in value.items()}
+    return value.lower() if isinstance(value, str) and re.fullmatch(r"0x[0-9a-fA-F]{40}", value) else value
+
+
+def initial_state(contract):
+    args = contract["provenance"]["constructorArgs"]
+    return {"defaultAdmin": args["initialGovernance"], "pendingDefaultAdmin": None,
+            "defaultAdminDelaySeconds": args["initialAdminDelay"], "pendingDefaultAdminDelay": None}
+
+
+def check_reused_token(m, earlier):
+    """The original provenance of a reused token is the one in the earlier manifest it names."""
+    token = m["contracts"]["ComputeToken"]
+    ref = token.get("priorManifest")
+    if not token["reused"]:
+        return ["E_PROVENANCE_MISMATCH"] if ref else []
+    prior = next((p for p in earlier if ref and manifest_sha256(p) == ref["manifestSha256"]), None)
+    if prior is None:
+        return ["E_PRIOR_MANIFEST_MISSING"]
+    original = prior["contracts"]["ComputeToken"]
+    same = (prior["deploymentId"] == ref["deploymentId"] and prior["chainId"] == m["chainId"]
+            and lowered(original["address"]) == lowered(token["address"]) and original["version"] == token["version"]
+            and lowered(original["provenance"]) == lowered(token["provenance"])
+            and prior["config"]["token"] == m["config"]["token"]
+            and all(prior["config"]["faucet"][k] == m["config"]["faucet"][k] for k in ("claimAmountBaseUnits", "dailyCapBaseUnits")))
+    return [] if same else ["E_PROVENANCE_MISMATCH"]
+
+
+def check_manifest(m, mode, earlier=()):
     """Returns the sorted error codes. Stages run in order; a failing stage stops the later ones."""
     assert mode in ("fixture", "release")
     # 1. nothing is left to be decided
@@ -127,6 +170,8 @@ def check_manifest(m, mode):
     if CHAINS.get(m.get("environment")) != m.get("chainId"):
         return ["E_CHAIN_ENVIRONMENT_MISMATCH"]
     # 5. structure
+    if any(CURRENT_ONLY & set(get(m, f"contracts/{c}/provenance/constructorArgs") or {}) for c in CONTRACTS):
+        return ["E_GOVERNANCE_AS_CONSTRUCTOR"]
     if list(jsonschema.Draft202012Validator(SCHEMA).iter_errors(m)):
         return ["E_SCHEMA"]
     # 6. semantics
@@ -140,7 +185,8 @@ def check_manifest(m, mode):
     addresses = {c: contracts[c]["address"].lower() for c in CONTRACTS}
     if len(set(addresses.values())) != 4:
         err("E_CONTRACT_ADDRESS_DUPLICATE")
-    deployer = m["deployer"]["address"].lower()
+    provenance = {c: contracts[c]["provenance"] for c in CONTRACTS}
+    deployers = {provenance[c]["deployer"]["address"].lower() for c in CONTRACTS}
     gov = m["governance"]
     gov_addr = gov["address"].lower()
 
@@ -155,7 +201,7 @@ def check_manifest(m, mode):
     service = [r for r in m["roles"] if r["role"] != ADMIN]
     holders = [r["holder"].lower() for r in service]
     everyone = holders + [r["holder"].lower() for r in m["roles"] if r["role"] == ADMIN]
-    if deployer in everyone or deployer == gov_addr:
+    if deployers & (set(everyone) | {gov_addr}):
         err("E_DEPLOYER_HOLDS_ROLE")
     if set(everyone) & set(addresses.values()):
         err("E_HOLDER_IS_CONTRACT")
@@ -185,17 +231,28 @@ def check_manifest(m, mode):
     elif gov["kind"] == "multisig":
         ms = gov.get("multisig")
         owners = [o.lower() for o in ms["owners"]] if ms else []
-        if not ms or ms["threshold"] != 2 or len(owners) != 3 or len(set(owners)) != 3 or set(owners) & (set(holders) | {deployer}):
+        if not ms or ms["threshold"] != 2 or len(owners) != 3 or len(set(owners)) != 3 or set(owners) & (set(holders) | deployers):
             err("E_MULTISIG_CONFIG")
-    delay = gov["adminDelaySeconds"]
-    if delay == 0:
+    states = {c: contracts[c]["governanceState"] for c in CONTRACTS}
+    initial_delays = [provenance[c]["constructorArgs"]["initialAdminDelay"] for c in CONTRACTS]
+    delays = initial_delays + [states[c]["defaultAdminDelaySeconds"] for c in CONTRACTS]
+    if 0 in delays:
         err("E_ADMIN_DELAY_ZERO")
+    for c in CONTRACTS:
+        if states[c]["defaultAdmin"].lower() != gov_addr:
+            err("E_ADMIN_MISMATCH")
+        recorded = [x["resultingState"] for x in m["governanceChanges"] if x["contract"] == c]
+        if lowered(states[c]) != lowered(recorded[-1] if recorded else initial_state(contracts[c])):
+            err("E_GOVERNANCE_UNRECORDED")
+        pending, pending_delay = states[c]["pendingDefaultAdmin"], states[c]["pendingDefaultAdminDelay"]
+        delays += [pending["acceptSchedule"]] if pending else []
+        delays += [pending_delay["newDelaySeconds"], pending_delay["effectSchedule"]] if pending_delay else []
 
     config = m["config"]
     ttl = config["escrow"]["maxQuoteTtlSeconds"]
     if ttl == 0 or config["faucet"]["backendCooldownSeconds"] == 0:
         err("E_ZERO_PARAMETER")
-    if delay >= 2**48 or ttl >= 2**64 or config["token"]["decimals"] > 255:
+    if max(delays) >= 2**48 or ttl >= 2**64 or config["token"]["decimals"] > 255:
         err("E_UINT_RANGE")
     claim, daily, cap = (int(config["faucet"]["claimAmountBaseUnits"]), int(config["faucet"]["dailyCapBaseUnits"]),
                          int(config["token"]["supplyCapBaseUnits"]))
@@ -208,9 +265,10 @@ def check_manifest(m, mode):
 
     dep = m["deploymentId"]
     reused = contracts["ComputeToken"]["reused"]
+    ids = {c: provenance[c]["constructorArgs"]["deploymentId_"] for c in CONTRACTS}
     if (m["previousDeploymentId"] == dep
-            or any(contracts[c]["deploymentId"] != dep for c in CONTRACTS[1:])
-            or (contracts["ComputeToken"]["deploymentId"] == dep) == reused
+            or any(ids[c] != dep for c in CONTRACTS[1:])
+            or (ids["ComputeToken"] == dep) == reused
             or (reused and m["previousDeploymentId"] is None)):
         err("E_DEPLOYMENT_ID")
     commitment = m["commitment"]
@@ -223,31 +281,35 @@ def check_manifest(m, mode):
     if m["eip712"]["quoteTypeHash"] != QUOTE_TYPE_HASH:
         err("E_QUOTE_TYPE_HASH")
 
-    if any(contracts[c]["abiSha256"] != SIGNATURES["contracts"][c]["abiSha256"] for c in CONTRACTS):
+    if any(provenance[c]["build"]["abiSha256"] != SIGNATURES["contracts"][c]["abiSha256"] for c in CONTRACTS):
         err("E_ABI_HASH")
-    compiler, pinned = m["build"]["compiler"], PIN["compiler"]
+    pinned = PIN["compiler"]
     settings = pinned["settings"]
-    oz = [d for d in m["build"]["dependencies"] if d["name"] == "openzeppelin-contracts"]
-    if (compiler["version"] != pinned["longVersion"] or compiler["evmVersion"] != settings["evmVersion"]
-            or compiler["optimizer"] != settings["optimizer"] or compiler["viaIR"] != settings["viaIR"]
-            or compiler["metadataBytecodeHash"] != settings["metadata"]["bytecodeHash"]
-            or len(oz) != 1 or oz[0]["version"] != PIN["openzeppelin"]["version"] or oz[0]["commit"] != PIN["openzeppelin"]["gitCommit"]):
-        err("E_BUILD_PIN")
+    for c in CONTRACTS:
+        if c == "ComputeToken" and reused:
+            continue  # its build is the original one, checked against the earlier manifest
+        compiler = provenance[c]["build"]["compiler"]
+        oz = [d for d in provenance[c]["build"]["dependencies"] if d["name"] == "openzeppelin-contracts"]
+        if (compiler["version"] != pinned["longVersion"] or compiler["evmVersion"] != settings["evmVersion"]
+                or compiler["optimizer"] != settings["optimizer"] or compiler["viaIR"] != settings["viaIR"]
+                or compiler["metadataBytecodeHash"] != settings["metadata"]["bytecodeHash"]
+                or len(oz) != 1 or oz[0]["version"] != PIN["openzeppelin"]["version"] or oz[0]["commit"] != PIN["openzeppelin"]["gitCommit"]):
+            err("E_BUILD_PIN")
+    errors.update(check_reused_token(m, earlier))
 
     signers = {r["holder"].lower() for r in m["roles"] if r["role"] == QUOTE_SIGNER}
     outgoing = {o["address"].lower() for o in m["quoteSigners"]["outgoing"]}
     retired = {o["address"].lower() for o in m["quoteSigners"]["retired"]}
     if (signers | outgoing) & retired:
         err("E_RETIRED_SIGNER")
-    if signers & outgoing or outgoing & ((set(holders) - signers) | {deployer, gov_addr}):
+    if signers & outgoing or outgoing & ((set(holders) - signers) | deployers | {gov_addr}):
         err("E_ROLE_HOLDER_REUSED")
     return sorted(errors)
 
 
 def expected_getters(m):
-    c, config, gov = m["contracts"], m["config"], m["governance"]
-    admin = {"defaultAdmin": gov["address"].lower(), "defaultAdminDelay": gov["adminDelaySeconds"]}
-    own = lambda name: {"deploymentId": c[name]["deploymentId"], **admin}
+    c, config = m["contracts"], m["config"]
+    own = lambda name: {"deploymentId": c[name]["provenance"]["constructorArgs"]["deploymentId_"]}
     return {
         "ComputeToken": {**own("ComputeToken"), "name": config["token"]["name"], "symbol": config["token"]["symbol"],
                          "decimals": config["token"]["decimals"], "cap": config["token"]["supplyCapBaseUnits"],
@@ -265,16 +327,18 @@ def check_observation(m, seen):
     errors = set()
     if seen["chainId"] != m["chainId"]:
         errors.add("E_OBSERVED_CHAIN_ID")
-    if any(seen["codeHashes"].get(c) != m["contracts"][c]["runtimeBytecodeKeccak256"] for c in CONTRACTS):
+    if any(seen["codeHashes"].get(c) != m["contracts"][c]["provenance"]["build"]["runtimeBytecodeKeccak256"] for c in CONTRACTS):
         errors.add("E_OBSERVED_CODE_HASH")
     lower = lambda v: v.lower() if isinstance(v, str) and re.fullmatch(r"0x[0-9a-fA-F]{40}", v) else v
     for contract, getters in expected_getters(m).items():
         if any(lower(seen["getters"].get(contract, {}).get(k)) != v for k, v in getters.items()):
             errors.add("E_OBSERVED_GETTER")
+    if any(lowered(seen["governanceState"].get(c)) != lowered(m["contracts"][c]["governanceState"]) for c in CONTRACTS):
+        errors.add("E_OBSERVED_GOVERNANCE")
     expected = role_holders(m)
-    deployer = m["deployer"]["address"].lower()
+    deployers = {m["contracts"][c]["provenance"]["deployer"]["address"].lower() for c in CONTRACTS}
     actual = {(c, role): {a.lower() for a in members} for c, roles in seen["roleMembers"].items() for role, members in roles.items() if members}
-    if any(deployer in members for members in actual.values()):
+    if any(deployers & members for members in actual.values()):
         errors.add("E_DEPLOYER_HOLDS_ROLE")
     elif actual != expected:
         errors.add("E_OBSERVED_ROLE_MEMBERSHIP")
@@ -303,12 +367,14 @@ def run_vectors():
     v = load(VECTORS / "manifest_negative.json")
     bases = {"anvil": load(VECTORS / v["meta"]["anvilFixture"])}
     bases["sepoliaShape"] = apply_patch(bases["anvil"], v["sepoliaShapePatch"])
+    bases["reusedToken"] = apply_patch(bases["anvil"], v["reusedTokenPatch"])
+    earlier = [bases["anvil"]]
     matched = mismatched = 0
     for case in v["cases"]:
         manifest = apply_patch(bases[case["base"]], case.get("patch", []))
         if "file" in case:
             manifest = load(VECTORS / case["file"])
-        got = check_manifest(manifest, case["mode"])
+        got = check_manifest(manifest, case["mode"], earlier)
         if "observationPatch" in case:
             assert not got, (case["id"], got)
             got = check_observation(manifest, apply_patch(v["observation"], case["observationPatch"]))
@@ -325,6 +391,6 @@ def run_vectors():
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         sys.exit(run_vectors())
-    found = check_manifest(load(pathlib.Path(sys.argv[1])), sys.argv[2])
+    found = check_manifest(load(pathlib.Path(sys.argv[1])), sys.argv[2], [load(pathlib.Path(p)) for p in sys.argv[3:]])
     print("offline rules passed (chain checks not run)" if not found else " ".join(found))
     sys.exit(1 if found else 0)

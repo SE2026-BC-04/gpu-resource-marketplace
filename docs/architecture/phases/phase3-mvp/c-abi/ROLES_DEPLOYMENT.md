@@ -115,7 +115,9 @@ anything finalized before a role was revoked. [ref]
   6. keep the old anchor and settlement lanes until everything is reconciled;
   7. retire only after proof that no obligation is open.
 - `ComputeToken` is reused when compatible, so the supply cap and the daily cap do not reset. A new token needs its
-  own review of supply, caps, allowances and escrows; it is not proposed here. [ref]
+  own review of supply, caps, allowances and escrows; it is not proposed here. [ref] The new manifest then refers to the
+  earlier one for the token's original provenance
+  ([MANIFEST_SEMANTICS.md](MANIFEST_SEMANTICS.md) section 5).
 
 ## 4. Deployment order (description only)
 
@@ -134,11 +136,13 @@ A random non-zero `deploymentId` is generated first and passed to every contract
 3. `JobEscrow` with the token, the registry and a positive `MAX_QUOTE_TTL` (PENDING_PARAMS).
 4. `ResultAnchor`.
 5. Governance grants each service role to its holder (section 1).
-6. Read `defaultAdmin` and `hasRole` on every contract to confirm that governance is the admin, that each service role
+6. Read `defaultAdmin`, `pendingDefaultAdmin`, `defaultAdminDelay`, `pendingDefaultAdminDelay` and `hasRole` on every
+   contract to confirm that governance is the admin, that each service role
    has exactly its intended holder and that the deployer has none.
-7. Write the manifest and compare each contract's deployed code with the build: the manifest records `chainId`, each
-   address, the ABI hash, the runtime bytecode hash, the compiler and settings, `deploymentId`, every constructor value
-   and the role holders. Its schema is [manifest.schema.json](manifest.schema.json); the rules a consumer must check are
+7. Write the manifest and compare each contract's deployed code with the build: the manifest records `chainId`; for
+   each contract its address, its original provenance (source commit, compiler and settings, ABI hash, runtime bytecode
+   hash, deployer, constructor values, deployment transaction and block) and its current governance state; and the role
+   holders. Its schema is [manifest.schema.json](manifest.schema.json); the rules a consumer must check are
    in [MANIFEST_SEMANTICS.md](MANIFEST_SEMANTICS.md); a sample is in section 8.
 
 Rules:
@@ -164,7 +168,8 @@ Order matters; none of these steps undoes an effect that is already finalized. [
 5. For a settlement key, compare every escrow settled since the suspected start with the database decisions. A wrong
    final settlement is handled outside the chain.
 6. Create a new key at an address that has never been used, with a new nonce lane where the role sends transactions,
-   grant the role, and record the change in the manifest history.
+   grant the role, and record the change in the manifest history. A change of the admin or of its delay needs a new
+   manifest revision with its authorization ([MANIFEST_SEMANTICS.md](MANIFEST_SEMANTICS.md) section 5).
 7. Resume funding only by a governance decision.
 
 If a safe recovery cannot be shown, the affected operation stays on hold. [ref] The incident response for the separate
