@@ -1,0 +1,336 @@
+"""Test-only Compose-network fault proxy for the R11 recovery E2E.
+
+This process runs only in the uniquely labelled disposable R11 Compose project.
+It forwards the two approved service directions and exposes a token-protected,
+loopback-published control listener to the pytest harness.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import urlsplit
+
+MAX_BODY_BYTES = 32 * 1024
+CALLBACK_PATH = "/internal/v1/results/callback"
+SIMULATOR_PATHS = frozenset({
+    "/internal/v1/signer-proof",
+    "/internal/v1/executions",
+})
+CHANNEL_MODES = {
+    "dispatch": frozenset({"hold-dispatch-ack"}),
+    "callback": frozenset({"drop-before-forward", "hold-callback-ack"}),
+}
+
+
+class _Barrier:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.mode: str | None = None
+        self.used = False
+        self.reached = threading.Event()
+        self.release = threading.Event()
+        self.observations: list[dict[str, Any]] = []
+
+    def arm(self, mode: str) -> bool:
+        with self.lock:
+            self.mode = mode
+            self.used = False
+            self.reached.clear()
+            self.release.clear()
+            self.observations.clear()
+        return True
+
+    def claim_mode(self) -> str | None:
+        with self.lock:
+            if self.mode is None or self.used:
+                return None
+            self.used = True
+            return self.mode
+
+    def observe(self, **value: Any) -> None:
+        with self.lock:
+            self.observations.append(value)
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        with self.lock:
+            return [dict(item) for item in self.observations]
+
+    def release_barrier(self) -> None:
+        self.release.set()
+
+
+class R11FaultProxy:
+    """Fixed-route bounded proxy and private test-control endpoint."""
+
+    def __init__(
+        self,
+        *,
+        control_token: str,
+        simulator_origin: str,
+        api_origin: str,
+        data_port: int = 8080,
+        control_port: int = 8081,
+        listen_host: str = "0.0.0.0",
+    ) -> None:
+        if not control_token or not simulator_origin or not api_origin:
+            raise ValueError("R11 proxy configuration is incomplete")
+        simulator = urlsplit(simulator_origin)
+        api = urlsplit(api_origin)
+        if simulator.scheme != "http" or api.scheme != "http" or not simulator.hostname or not api.hostname:
+            raise ValueError("R11 proxy upstreams must be fixed HTTP origins")
+        if (simulator.path or simulator.query or simulator.fragment or simulator.username or simulator.password
+                or api.path or api.query or api.fragment or api.username or api.password):
+            raise ValueError("R11 proxy upstreams must not contain paths")
+        self._token = control_token.encode("utf-8")
+        self._upstreams = {
+            "dispatch": (simulator.hostname, simulator.port or 80),
+            "callback": (api.hostname, api.port or 80),
+        }
+        self._states = {name: _Barrier() for name in self._upstreams}
+        self._data_server = self._server(listen_host, data_port, self._data_handler())
+        self._control_server = self._server(listen_host, control_port, self._control_handler())
+        self._threads: list[threading.Thread] = []
+
+    @staticmethod
+    def _server(host: str, port: int, handler: type[BaseHTTPRequestHandler]) -> ThreadingHTTPServer:
+        server = ThreadingHTTPServer((host, port), handler)
+        server.daemon_threads = True
+        return server
+
+    @staticmethod
+    def _json_response(handler: BaseHTTPRequestHandler, status: int, value: Any) -> None:
+        body = json.dumps(value, separators=(",", ":")).encode("utf-8")
+        handler.send_response(status)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.wfile.write(body)
+        handler.close_connection = True
+
+    @staticmethod
+    def _empty_response(handler: BaseHTTPRequestHandler, status: int) -> None:
+        handler.send_response(status)
+        handler.send_header("Content-Length", "0")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.close_connection = True
+
+    def _data_handler(self) -> type[BaseHTTPRequestHandler]:
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/health":
+                    owner._empty_response(self, 200)
+                else:
+                    owner._empty_response(self, 404)
+
+            def do_POST(self) -> None:
+                if self.path == CALLBACK_PATH:
+                    channel = "callback"
+                elif self.path in SIMULATOR_PATHS:
+                    channel = "dispatch"
+                else:
+                    owner._empty_response(self, 404)
+                    return
+
+                raw_length = self.headers.get("Content-Length")
+                if raw_length is None or not raw_length.isdecimal():
+                    owner._empty_response(self, 400)
+                    return
+                length = int(raw_length)
+                if length > MAX_BODY_BYTES:
+                    owner._empty_response(self, 413)
+                    return
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    owner._empty_response(self, 400)
+                    return
+                state = owner._states[channel]
+                mode = state.claim_mode()
+                digest = hashlib.sha256(body).hexdigest()
+
+                if mode == "drop-before-forward":
+                    state.observe(body_sha256=digest, body_bytes=len(body), phase="held-before-upstream")
+                    state.reached.set()
+                    if not state.release.wait(45):
+                        owner._empty_response(self, 503)
+                    else:
+                        owner._empty_response(self, 502)
+                    return
+
+                try:
+                    status, headers, response_body = owner._forward(channel, self.path, body, self.headers)
+                except (OSError, http.client.HTTPException, TimeoutError):
+                    state.observe(body_sha256=digest, body_bytes=len(body), phase="upstream-error")
+                    owner._empty_response(self, 502)
+                    return
+
+                state.observe(
+                    body_sha256=digest,
+                    body_bytes=len(body),
+                    phase="upstream-response",
+                    upstream_status=status,
+                )
+                if mode in {"hold-dispatch-ack", "hold-callback-ack"}:
+                    state.reached.set()
+                    if not state.release.wait(45):
+                        owner._empty_response(self, 503)
+                    else:
+                        owner._empty_response(self, 502)
+                    return
+                owner._respond_upstream(self, status, response_body, headers)
+
+        return Handler
+
+    def _forward(self, channel: str, path: str, body: bytes, incoming_headers):
+        host, port = self._upstreams[channel]
+        connection = http.client.HTTPConnection(host, port, timeout=10)
+        headers = {
+            name: incoming_headers[name]
+            for name in ("Authorization", "Content-Type", "Accept", "Idempotency-Key")
+            if incoming_headers.get(name) is not None
+        }
+        headers["Content-Length"] = str(len(body))
+        try:
+            connection.request("POST", path, body=body, headers=headers)
+            response = connection.getresponse()
+            response_body = response.read(MAX_BODY_BYTES + 1)
+            if len(response_body) > MAX_BODY_BYTES:
+                raise OSError("R11 proxy upstream response exceeded bound")
+            safe_headers = {
+                name: value for name, value in response.getheaders()
+                if name.lower() == "content-type"
+            }
+            return response.status, safe_headers, response_body
+        finally:
+            connection.close()
+
+    def _respond_upstream(self, handler: BaseHTTPRequestHandler, status: int, body: bytes, headers) -> None:
+        handler.send_response(status)
+        for name, value in headers.items():
+            handler.send_header(name, value)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        if body:
+            handler.wfile.write(body)
+        handler.close_connection = True
+
+    def _control_handler(self) -> type[BaseHTTPRequestHandler]:
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                return
+
+            def _authorized(self) -> bool:
+                supplied = self.headers.get("Authorization", "")
+                expected = "Bearer " + owner._token.decode("utf-8")
+                return hmac.compare_digest(supplied, expected)
+
+            def _channel(self):
+                pieces = self.path.split("/")
+                if len(pieces) != 6 or pieces[:4] != ["", "__r11", "control", "v1"]:
+                    return None, None
+                name = pieces[4]
+                if name not in owner._states:
+                    return None, None
+                action = pieces[5] if len(pieces) > 5 else ""
+                return name, action
+
+            def do_GET(self) -> None:
+                if not self._authorized():
+                    owner._empty_response(self, 401)
+                    return
+                name, action = self._channel()
+                if name is None or action != "state":
+                    owner._empty_response(self, 404)
+                    return
+                owner._json_response(self, 200, {"observations": owner._states[name].snapshot()})
+
+            def do_POST(self) -> None:
+                if not self._authorized():
+                    owner._empty_response(self, 401)
+                    return
+                name, action = self._channel()
+                if name is None or action not in {"arm", "release", "wait-reached"}:
+                    owner._empty_response(self, 404)
+                    return
+                raw_length = self.headers.get("Content-Length", "0")
+                if not raw_length.isdecimal() or int(raw_length) > 1024:
+                    owner._empty_response(self, 400)
+                    return
+                try:
+                    payload = json.loads(self.rfile.read(int(raw_length)) or b"{}")
+                except (ValueError, UnicodeError):
+                    owner._empty_response(self, 400)
+                    return
+                if type(payload) is not dict:
+                    owner._empty_response(self, 400)
+                    return
+                state = owner._states[name]
+                if action == "arm":
+                    mode = payload.get("mode")
+                    if type(mode) is not str or mode not in CHANNEL_MODES[name]:
+                        owner._empty_response(self, 400)
+                        return
+                    state.arm(mode)
+                    owner._json_response(self, 200, {"armed": True})
+                elif action == "release":
+                    state.release_barrier()
+                    owner._json_response(self, 200, {"released": True})
+                else:
+                    timeout = payload.get("timeout")
+                    if type(timeout) not in {int, float} or not 0 < timeout <= 60:
+                        owner._empty_response(self, 400)
+                        return
+                    reached = state.reached.wait(timeout)
+                    owner._json_response(self, 200 if reached else 408, {"reached": reached})
+
+        return Handler
+
+    def start(self) -> None:
+        for server in (self._data_server, self._control_server):
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self._threads.append(thread)
+
+    def close(self) -> None:
+        for server in (self._data_server, self._control_server):
+            server.shutdown()
+            server.server_close()
+        for thread in self._threads:
+            thread.join(timeout=5)
+
+
+def main() -> None:
+    proxy = R11FaultProxy(
+        control_token=os.environ["R11_PROXY_CONTROL_TOKEN"],
+        simulator_origin=os.environ.get("R11_PROXY_SIMULATOR_ORIGIN", "http://simulator:8080"),
+        api_origin=os.environ.get("R11_PROXY_API_ORIGIN", "http://api:8000"),
+    )
+    proxy.start()
+    try:
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        proxy.close()
+
+
+if __name__ == "__main__":
+    main()

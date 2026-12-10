@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import socket
 import stat
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
+import pytest
+
+from tools.r11_fault_proxy import R11FaultProxy
 from tools.r11_process_recovery import (
     _MANAGER_SIGNER_PROBE,
     _make_container_readable_profile,
@@ -37,14 +47,27 @@ def test_manager_signer_probe_uses_production_readiness_path():
     assert "print(error)" not in _MANAGER_SIGNER_PROBE
 
 
-def test_r11_host_proxies_bind_the_exact_gateway_used_by_containers():
+def test_r11_fault_proxy_is_reachable_inside_the_disposable_compose_network():
     root = Path(__file__).resolve().parents[2]
     overlay = (root / "compose.r11-process-recovery-test.yaml").read_text(encoding="utf-8")
     harness = (root / "tools/r11_process_recovery.py").read_text(encoding="utf-8")
 
-    assert overlay.count("host.docker.internal:${R11_HOST_GATEWAY:") == 2
-    assert '"R11_HOST_GATEWAY": gateway_ip' in harness
-    assert '"host.docker.internal:host-gateway"' not in overlay
+    assert "  r11-proxy:" in overlay
+    assert "networks: [app]" in overlay
+    assert "http://r11-proxy:8080" in harness
+    assert "host.docker.internal" not in overlay
+    assert "R11_HOST_GATEWAY" not in harness
+
+
+def test_r11_proxy_control_is_loopback_published_and_token_protected():
+    root = Path(__file__).resolve().parents[2]
+    overlay = (root / "compose.r11-process-recovery-test.yaml").read_text(encoding="utf-8")
+    harness = (root / "tools/r11_process_recovery.py").read_text(encoding="utf-8")
+
+    assert '"127.0.0.1:${R11_PROXY_CONTROL_HOST_PORT:?Set an ephemeral proxy control port}:8081"' in overlay
+    assert "R11_PROXY_CONTROL_TOKEN" in overlay
+    assert '"R11_PROXY_CONTROL_TOKEN": proxy_control_token' in harness
+    assert "_RemoteProxyState" in harness
 
 
 def test_r11_simulator_receives_only_the_generated_manager_dispatch_credential():
@@ -53,3 +76,178 @@ def test_r11_simulator_receives_only_the_generated_manager_dispatch_credential()
 
     assert "SIMULATOR_MANAGER_DISPATCH_TOKEN:" in overlay
     assert "${GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN:?" in overlay
+
+
+def _free_port() -> int:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
+def test_r11_proxy_control_is_authenticated_and_routes_to_fixed_upstreams():
+    received = {"simulator": [], "api": []}
+
+    def upstream(name):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, _format, *_args):
+                return
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                received[name].append((self.path, body))
+                response = json.dumps({"upstream": name}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread
+
+    simulator, simulator_thread = upstream("simulator")
+    api, api_thread = upstream("api")
+    proxy = R11FaultProxy(
+        control_token="r11-test-control-token",
+        simulator_origin=f"http://127.0.0.1:{simulator.server_port}",
+        api_origin=f"http://127.0.0.1:{api.server_port}",
+        data_port=_free_port(),
+        control_port=_free_port(),
+        listen_host="127.0.0.1",
+    )
+    proxy.start()
+    data_url = f"http://127.0.0.1:{proxy._data_server.server_port}"
+    control_url = f"http://127.0.0.1:{proxy._control_server.server_port}"
+    try:
+        with pytest.raises(HTTPError) as unauthorized:
+            urlopen(control_url + "/__r11/control/v1/dispatch/state", timeout=2)
+        assert unauthorized.value.code == 401
+
+        for path, expected in (
+            ("/internal/v1/executions", "simulator"),
+            ("/internal/v1/signer-proof", "simulator"),
+            ("/internal/v1/results/callback", "api"),
+        ):
+            body = b'{"r11":"body"}'
+            request = Request(
+                data_url + path,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(request, timeout=2) as response:
+                assert response.status == 200
+                assert json.loads(response.read()) == {"upstream": expected}
+            assert received[expected][-1] == (path, body)
+
+        unknown = Request(data_url + "/internal/v1/not-approved", data=b"{}", method="POST")
+        with pytest.raises(HTTPError) as rejected:
+            urlopen(unknown, timeout=2)
+        assert rejected.value.code == 404
+        assert len(received["simulator"]) == 2
+        assert len(received["api"]) == 1
+    finally:
+        proxy.close()
+        for server, thread in ((simulator, simulator_thread), (api, api_thread)):
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
+def test_r11_proxy_fault_barrier_records_hash_and_waits_for_release():
+    reached_upstream = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, _format, *_args):
+            return
+
+        def do_POST(self):
+            reached_upstream.set()
+            response = b'{"accepted":true}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    proxy = R11FaultProxy(
+        control_token="r11-test-control-token",
+        simulator_origin=f"http://127.0.0.1:{upstream.server_port}",
+        api_origin=f"http://127.0.0.1:{upstream.server_port}",
+        data_port=_free_port(),
+        control_port=_free_port(),
+        listen_host="127.0.0.1",
+    )
+    proxy.start()
+    data_url = f"http://127.0.0.1:{proxy._data_server.server_port}"
+    control_url = f"http://127.0.0.1:{proxy._control_server.server_port}"
+    token = "Bearer r11-test-control-token"
+    body = b'{"receipt":"opaque"}'
+    outcome: list[int] = []
+    try:
+        arm = Request(
+            control_url + "/__r11/control/v1/callback/arm",
+            data=b'{"mode":"drop-before-forward"}',
+            headers={"Authorization": token, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(arm, timeout=2) as response:
+            assert json.loads(response.read()) == {"armed": True}
+
+        def send_callback():
+            request = Request(
+                data_url + "/internal/v1/results/callback",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urlopen(request, timeout=5)
+            except HTTPError as error:
+                outcome.append(error.code)
+
+        sender = threading.Thread(target=send_callback, daemon=True)
+        sender.start()
+        wait = Request(
+            control_url + "/__r11/control/v1/callback/wait-reached",
+            data=b'{"timeout":3}',
+            headers={"Authorization": token, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(wait, timeout=4) as response:
+            assert json.loads(response.read()) == {"reached": True}
+        assert not reached_upstream.is_set()
+
+        release = Request(
+            control_url + "/__r11/control/v1/callback/release",
+            data=b"{}",
+            headers={"Authorization": token, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(release, timeout=2) as response:
+            assert json.loads(response.read()) == {"released": True}
+        sender.join(timeout=3)
+        assert not sender.is_alive()
+        assert outcome == [502]
+        assert not reached_upstream.is_set()
+
+        state = Request(
+            control_url + "/__r11/control/v1/callback/state",
+            headers={"Authorization": token},
+        )
+        with urlopen(state, timeout=2) as response:
+            observations = json.loads(response.read())["observations"]
+        assert observations == [{
+            "body_sha256": hashlib.sha256(body).hexdigest(),
+            "body_bytes": len(body),
+            "phase": "held-before-upstream",
+        }]
+    finally:
+        proxy.close()
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=2)

@@ -11,7 +11,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.client
-import ipaddress
 import json
 import os
 import platform
@@ -25,6 +24,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -345,6 +345,77 @@ class _FaultProxy:
         self._thread.join(timeout=5)
 
 
+class _RemoteRelease:
+    def __init__(self, state: _RemoteProxyState) -> None:
+        self._state = state
+
+    def set(self) -> None:
+        self._state._request("POST", "release", {})
+
+
+class _RemoteProxyState:
+    """Host-side control for the test-only proxy inside the Compose network."""
+
+    def __init__(self, channel: str) -> None:
+        if channel not in {"dispatch", "callback"}:
+            raise ValueError("unsupported R11 proxy channel")
+        self.channel = channel
+        self.base_url = ""
+        self.token = ""
+        self.release = _RemoteRelease(self)
+
+    def configure(self, base_url: str, token: str) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+
+    def _request(self, method: str, action: str, payload: dict[str, Any] | None = None):
+        if not self.base_url or not self.token:
+            raise RuntimeError("R11 proxy control is not configured")
+        raw = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        request = Request(
+            f"{self.base_url}/__r11/control/v1/{self.channel}/{action}",
+            data=raw,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method=method,
+        )
+        try:
+            with urlopen(request, timeout=35) as response:
+                status = response.status
+                body = response.read(4096)
+        except HTTPError as error:
+            status, body = error.code, error.read(4096)
+        except (URLError, OSError, TimeoutError):
+            raise RuntimeError("R11 proxy control request failed") from None
+        try:
+            value = json.loads(body or b"{}")
+        except (ValueError, UnicodeError):
+            raise RuntimeError("R11 proxy control returned invalid JSON") from None
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"R11 proxy control returned HTTP {status}")
+        if type(value) is not dict:
+            raise RuntimeError("R11 proxy control returned an invalid response")
+        return value
+
+    def arm(self, mode: str) -> None:
+        self._request("POST", "arm", {"mode": mode})
+
+    def wait_reached(self, timeout: float = 30.0) -> None:
+        result = self._request("POST", "wait-reached", {"timeout": timeout})
+        if result.get("reached") is not True:
+            raise AssertionError("R11 fault barrier was not reached within 30 seconds")
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        result = self._request("GET", "state")
+        observations = result.get("observations")
+        if type(observations) is not list or any(type(item) is not dict for item in observations):
+            raise RuntimeError("R11 proxy control returned invalid observations")
+        return [dict(item) for item in observations]
+
+
 def _post_json(url: str, *, token: str, key: str, body: dict[str, Any]) -> dict[str, Any]:
     raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
     request = Request(
@@ -417,10 +488,10 @@ class _R11Runtime:
         self.worker_id = self.worker_user_id = self.client_id = ""
         self.worker_login = self.client_login = self.password = ""
         self.worker_token = self.client_token = ""
-        self.api_port = self.postgres_port = self.simulator_port = 0
-        self.dispatch_proxy_port = self.callback_proxy_port = self.submit_proxy_port = 0
-        self.dispatch_state = _ProxyState()
-        self.callback_state = _ProxyState()
+        self.api_port = self.postgres_port = 0
+        self.proxy_control_port = self.submit_proxy_port = 0
+        self.dispatch_state = _RemoteProxyState("dispatch")
+        self.callback_state = _RemoteProxyState("callback")
         self.submit_state = _ProxyState()
         self.proxies: list[_FaultProxy] = []
         self.private_seed_b64 = ""
@@ -430,10 +501,9 @@ class _R11Runtime:
         used: set[int] = set()
         self.api_port = available_port(used)
         self.postgres_port = available_port(used)
-        self.simulator_port = available_port(used)
-        self.dispatch_proxy_port = available_port(used)
-        self.callback_proxy_port = available_port(used)
+        self.proxy_control_port = available_port(used)
         self.submit_proxy_port = available_port(used)
+        proxy_control_token = secrets.token_urlsafe(32)
 
         bundle = self.directory / "signer-bundle.json"
         bundle.write_text("{}", encoding="utf-8")
@@ -442,15 +512,12 @@ class _R11Runtime:
             (ROOT / "docs/development/handoffs/phase2/manifests/manager.test-profile.json")
             .read_text(encoding="utf-8")
         )
-        manager_profile["outbox"]["base_url"] = f"http://host.docker.internal:{self.dispatch_proxy_port}"
+        manager_profile["outbox"]["base_url"] = "http://r11-proxy:8080"
         simulator_profile = json.loads(
             (ROOT / "docs/development/handoffs/phase2/manifests/simulator-runtime.test-profile.json")
             .read_text(encoding="utf-8")
         )
-        simulator_profile["callback_url"] = (
-            f"http://host.docker.internal:{self.callback_proxy_port}"
-            "/internal/v1/results/callback"
-        )
+        simulator_profile["callback_url"] = "http://r11-proxy:8080/internal/v1/results/callback"
         manager_path = self.directory / "manager.test-profile.json"
         simulator_path = self.directory / "simulator.test-profile.json"
         manager_path.write_text(json.dumps(manager_profile), encoding="utf-8")
@@ -470,17 +537,6 @@ class _R11Runtime:
         api_url = f"postgresql+psycopg://gpm_api_app:{api_password}@postgres:5432/{database}"
         manager_url = f"postgresql+psycopg://gpm_manager_app:{manager_password}@postgres:5432/{database}"
         purge_url = f"postgresql+psycopg://gpm_purge_app:{purge_password}@postgres:5432/{database}"
-        gateway = subprocess.run(
-            ["docker", "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"],
-            cwd=ROOT, text=True, capture_output=True, check=False,
-        )
-        gateway_ip = gateway.stdout.strip()
-        try:
-            gateway_address = ipaddress.ip_address(gateway_ip)
-        except ValueError:
-            gateway_address = None
-        if gateway.returncode or gateway_address is None or not gateway_address.is_private:
-            raise RuntimeError("Could not prove a private Docker host-gateway address for R11 fault proxies")
         self.env_file = make_smoke_env_file({
             "API_HOST_PORT": self.api_port,
             "POSTGRES_HOST_PORT": self.postgres_port,
@@ -495,10 +551,10 @@ class _R11Runtime:
             "GPU_MARKETPLACE_JOBS_CURSOR_SECRET": secrets.token_hex(32),
             "GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN": manager_token,
             "SIMULATOR_CALLBACK_TOKEN": callback_token,
-            "R11_HOST_GATEWAY": gateway_ip,
+            "R11_PROXY_CONTROL_HOST_PORT": self.proxy_control_port,
+            "R11_PROXY_CONTROL_TOKEN": proxy_control_token,
             "SIMULATOR_SIGNER_BUNDLE_HOST_PATH": str(bundle),
             "GPU_MARKETPLACE_CORS_ORIGINS": '["http://localhost:5173"]',
-            "R11_SIMULATOR_HOST_PORT": self.simulator_port,
             "R11_MANAGER_PROFILE": str(manager_path),
             "R11_SIMULATOR_PROFILE": str(simulator_path),
         })
@@ -515,13 +571,13 @@ class _R11Runtime:
             "R11_PROVISION_PASSWORD": provision_password,
             "R11_MANAGER_TOKEN": manager_token,
             "R11_CALLBACK_TOKEN": callback_token,
+            "R11_PROXY_CONTROL_TOKEN": proxy_control_token,
         })
 
+        control_url = f"http://127.0.0.1:{self.proxy_control_port}"
+        self.dispatch_state.configure(control_url, proxy_control_token)
+        self.callback_state.configure(control_url, proxy_control_token)
         self.proxies = [
-            _FaultProxy(port=self.dispatch_proxy_port, upstream_port=self.simulator_port,
-                        state=self.dispatch_state, bind_host=gateway_ip),
-            _FaultProxy(port=self.callback_proxy_port, upstream_port=self.api_port,
-                        state=self.callback_state, bind_host=gateway_ip),
             _FaultProxy(port=self.submit_proxy_port, upstream_port=self.api_port,
                         state=self.submit_state, bind_host="127.0.0.1"),
         ]
@@ -530,7 +586,7 @@ class _R11Runtime:
         rendered = self._compose("config", "--format", "json")
         self._require(rendered, "isolated R11 Compose configuration")
         config = json.loads(rendered.stdout)
-        if set(config.get("services", {})) != SERVICES | {"frontend"}:
+        if set(config.get("services", {})) != SERVICES | {"r11-proxy", "frontend"}:
             raise RuntimeError("R11 Compose project has an unexpected service set")
         simulator_env = config["services"]["simulator"].get("environment", {})
         if any("DATABASE_URL" in str(name) for name in simulator_env):
@@ -601,8 +657,8 @@ class _R11Runtime:
             str(item.get("Service") or str(item.get("Name", "")).removeprefix(f"{self.project}-"))
             for item in services
         }
-        if names != SERVICES or any(item.get("State") != "running" for item in services):
-            raise RuntimeError("R11 project does not contain exactly its four running services")
+        if names != SERVICES | {"r11-proxy"} or any(item.get("State") != "running" for item in services):
+            raise RuntimeError("R11 project does not contain exactly its five running services")
         self._assert_isolated_resource_labels()
         self._require(self._compose(
             "exec", "--no-TTY", "--env", "R11_PROBE_WORKER_ID",
@@ -1048,6 +1104,17 @@ class _R11Runtime:
 
     def close(self) -> None:
         cleanup_errors: list[str] = []
+        fault_observations: dict[str, list[dict[str, Any]]] = {}
+        for name, state in (
+            ("dispatch", self.dispatch_state),
+            ("callback", self.callback_state),
+            ("submit", self.submit_state),
+        ):
+            try:
+                fault_observations[name] = state.snapshot()
+            except (OSError, RuntimeError, ValueError, URLError):
+                cleanup_errors.append(f"{name}_proxy_snapshot_unavailable")
+                fault_observations[name] = []
         for proxy in self.proxies:
             try:
                 proxy.close()
@@ -1098,11 +1165,7 @@ class _R11Runtime:
             "runner": "GitHub-hosted Linux; GITHUB_ACTIONS=true",
             "compose_project": self.project,
             "database": "unique PostgreSQL service and volume in this project",
-            "fault_proxy_observations": {
-                "dispatch": self.dispatch_state.snapshot(),
-                "callback": self.callback_state.snapshot(),
-                "submit": self.submit_state.snapshot(),
-            },
+            "fault_proxy_observations": fault_observations,
             "scoped_cleanup": "PASS" if not cleanup_errors and self.created else "FAIL",
             "cleanup_error_types": cleanup_errors,
             "cases": self.results,
