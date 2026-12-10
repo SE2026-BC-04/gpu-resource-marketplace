@@ -28,6 +28,7 @@ ClaimT = TypeVar("ClaimT")
 TransportOutcomeT = TypeVar("TransportOutcomeT")
 
 ClaimOneCommitted = Callable[[], Awaitable[ClaimT | None]]
+ClaimForContext = Callable[[object], Awaitable[ClaimT | None]]
 Dispatch = Callable[[ClaimT], Awaitable[TransportOutcomeT]]
 Settle = Callable[[ClaimT, TransportOutcomeT], Awaitable[None]]
 
@@ -78,30 +79,32 @@ class OutboxDispatchCoordinator(Generic[ClaimT, TransportOutcomeT]):
     def __init__(
         self,
         *,
-        claim_one_committed: ClaimOneCommitted[ClaimT] | None,
+        claim_for_context: ClaimForContext[ClaimT] | None = None,
         dispatch: Dispatch[ClaimT, TransportOutcomeT] | None,
         settle: Settle[ClaimT, TransportOutcomeT] | None,
     ) -> None:
-        if claim_one_committed is None:
-            raise ValueError("An Outbox committed-claim port is required")
+        if claim_for_context is None:
+            raise ValueError("An Outbox context-aware claim port is required")
         if dispatch is None:
             raise ValueError("An Outbox dispatch port is required")
         if settle is None:
             raise ValueError("An Outbox settlement port is required")
 
-        self._claim_one_committed = claim_one_committed
+        self._claim_for_context = claim_for_context
         self._dispatch = dispatch
         self._settle = settle
         self._running = False
 
-    async def run_once(self) -> None:
+    async def run_once(self, context) -> None:
         """Process at most one returned claim; never retry a failed port here."""
         if self._running:
             raise RuntimeError("OutboxDispatchCoordinator is already running")
 
         self._running = True
         try:
-            claim = await self._claim_one_committed()
+            if context is None:
+                raise ValueError("context-aware Outbox claim requires group context")
+            claim = await self._claim_for_context(context)
             if claim is None:
                 return
 

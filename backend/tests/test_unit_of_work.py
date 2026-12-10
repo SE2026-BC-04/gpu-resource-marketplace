@@ -92,6 +92,9 @@ class _FakeConnection:
     def invalidate(self) -> None:
         assert not self.closed, "a connection already returned to the pool must not be touched"
         self._session._step("invalidate")
+        record = getattr(self.connection, "_connection_record", None)
+        if record is not None:
+            record.invalidate()
         self.invalidated = True
         self.connection.dbapi_connection.closed = True
 

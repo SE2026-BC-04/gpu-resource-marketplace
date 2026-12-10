@@ -7,6 +7,47 @@ const clientLogin = process.env.PHASE1_E2E_CLIENT_LOGIN;
 const password = process.env.PHASE1_E2E_PASSWORD;
 const resultPath = process.env.PHASE1_E2E_RESULT_PATH;
 
+test("Public landing and Explorer are reachable without authentication at mobile widths", async ({ page }) => {
+  const apiRequests: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname.startsWith("/api/")) apiRequests.push(request.url());
+  });
+
+  for (const width of [1440, 768, 390, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/");
+    await expect(page.getByRole("heading", { name: "GPU Resource Marketplace" })).toBeVisible();
+    await expect(page.getByRole("main")).toBeVisible();
+    await expect(page.getByRole("region", { name: "Sign in to the marketplace" })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    const landingTargets = await page.evaluate(() => [
+      document.querySelector<HTMLElement>(".fx-public-link")?.getBoundingClientRect().height ?? 0,
+      ...Array.from(document.querySelectorAll<HTMLElement>(".fx-login-panel input, .fx-login-panel button"))
+        .map((control) => control.getBoundingClientRect().height),
+    ]);
+    expect(landingTargets.every((height) => height >= 44)).toBe(true);
+
+    if (width === 320) {
+      await page.keyboard.press("Tab");
+      await expect(page.getByRole("link", { name: "Skip to sign in" })).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(page.locator("#landing-content")).toBeFocused();
+      expect(await page.locator("#landing-content").evaluate((element) => getComputedStyle(element).outlineWidth)).toBe("3px");
+    }
+
+    await page.getByRole("link", { name: "Public Explorer" }).click();
+    await expect(page).toHaveURL(/#\/explorer$/);
+    await expect(page.getByRole("heading", { name: "Blockchain Explorer" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Foxism home" })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    expect(await page.getByRole("link", { name: "Back to landing" }).evaluate((element) => element.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
+    await page.getByRole("link", { name: "Foxism home" }).click();
+    await expect(page).toHaveURL(/#\/$/);
+  }
+
+  expect(apiRequests).toHaveLength(0);
+});
+
 test("Worker creates a Listing and Client submits, views, and cancels a Job", async ({ page }) => {
   if (!workerLogin || !clientLogin || !password || !resultPath) {
     throw new Error("The PostgreSQL E2E harness must provide the seeded accounts and result path.");
@@ -44,6 +85,32 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   await page.getByLabel("Mật khẩu").fill(password);
   await page.getByRole("button", { name: "Đăng nhập" }).click();
   await expect(page.getByRole("heading", { name: "Client Dashboard" })).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "Main navigation" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Workspace", exact: true })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("link", { name: "Skip to content" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#main-content")).toBeFocused();
+  expect(await page.locator("#main-content").evaluate((element) => getComputedStyle(element).outlineWidth)).toBe("3px");
+
+  for (const width of [1440, 768, 390, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    const shell = await page.evaluate(() => ({
+      documentWidth: document.documentElement.scrollWidth,
+      navTargets: Array.from(document.querySelectorAll<HTMLElement>(".fx-nav-link"))
+        .map((link) => link.getBoundingClientRect().height),
+      logoutTarget: document.querySelector<HTMLElement>(".fx-topbar-account button")
+        ?.getBoundingClientRect().height ?? 0,
+    }));
+    expect(shell.documentWidth).toBeLessThanOrEqual(width);
+    expect(shell.navTargets).toHaveLength(5);
+    expect(shell.navTargets.every((height) => height >= 44)).toBe(true);
+    expect(shell.logoutTarget).toBeGreaterThanOrEqual(44);
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
   await page.getByRole("link", { name: "Browse GPU Listings" }).click();
   await expect(page).toHaveURL(/#\/listings$/);
   await expect(

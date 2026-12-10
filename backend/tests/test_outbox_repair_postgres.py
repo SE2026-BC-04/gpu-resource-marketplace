@@ -93,14 +93,17 @@ class _Reports:
 
 def _provider(
     sessions: sessionmaker[Session], at: Any, *, owner: str = "repair-a", budget: int = 3,
-    lease: timedelta = LEASE, lock_timeout_ms: int = 5_000,
+    lease: timedelta = LEASE, lock_timeout_ms: int = 5_000, statement_timeout_ms: int = 10_000,
 ) -> PostgresOutboxRepair:
     # Parametrize values are evaluated at import time from the historical seed
     # fixture. Translate only those values; runtime DB timestamps are already aligned.
     if at is not None and at <= _FIXED_HARD_DEADLINE_AT:
         at = at + _TEST_CLOCK_SHIFT
     unit = PostgresUnitOfWork(
-        sessions, identity=MANAGER_IDENTITY, lock_timeout_ms=lock_timeout_ms, statement_timeout_ms=10_000
+        sessions,
+        identity=MANAGER_IDENTITY,
+        lock_timeout_ms=lock_timeout_ms,
+        statement_timeout_ms=statement_timeout_ms,
     )
     return PostgresOutboxRepair(
         unit, owner=owner, lease=lease, repair_budget=budget,

@@ -1,4 +1,7 @@
-"""``POST /internal/v1/results/callback`` handler (TV3-P2C-10), not mounted anywhere.
+"""Authenticated ``POST /internal/v1/results/callback`` handler (TV3-P2C-10).
+
+The router is mounted only by an explicit runtime composition. This PR's composition is
+limited to an authorized disposable ``TEST_PROFILE``; normal API startup leaves it absent.
 
 The handler authenticates the Simulator service token first, then reads the body with a hard
 size bound while it streams, requires JSON, strictly parses the V1 envelope (#68) and hands

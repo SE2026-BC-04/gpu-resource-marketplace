@@ -8,7 +8,9 @@ accounting.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Iterator
+from threading import Event
 from typing import Any
 
 import psycopg
@@ -216,18 +218,91 @@ def test_a_reset_fault_swallowed_by_the_pool_is_never_attested_clean(
     assert seen[-1].closed
 
 
-def test_a_pool_that_closes_every_connection_is_attested_as_a_physical_discard(
+def test_a_null_pool_normal_retirement_is_attested_clean(
     manager: sessionmaker[Session], test_database: Any
 ) -> None:
     url = manager.kw["bind"].url.render_as_string(hide_password=False)
     engine = create_engine(url, poolclass=NullPool)
+    sessions = sessionmaker(engine)
+    seen = _watch_checkouts(sessions)
     reports: list[UowCleanupReport] = []
     try:
-        _unit(sessionmaker(engine)).read(lambda tx: tx.execute(_ONE).scalar_one(), report=reports.append)
+        assert _unit(sessions).read(lambda tx: tx.execute(_ONE).scalar_one(), report=reports.append) == 1
     finally:
         engine.dispose()
 
-    assert reports == [INVALIDATED]
+    assert reports == [CLEAN]
+    assert seen[-1].closed  # NullPool closes only after the normal check-in returned.
+
+
+def test_a_normal_queuepool_overflow_retirement_is_not_reported_as_cleanup_failure(
+    manager: sessionmaker[Session],
+) -> None:
+    """A successful check-in may retire its DBAPI connection when the base pool is full."""
+    source = manager.kw["bind"]
+    engine = create_engine(source.url, pool_size=1, max_overflow=1)
+    sessions = sessionmaker(engine)
+    base_checkout = engine.connect()
+    base_driver = base_checkout.connection.dbapi_connection
+    overflow: dict[str, Any] = {}
+    events: list[tuple[str, bool]] = []
+    operation_started = Event()
+    release_operation = Event()
+
+    def checkout(dbapi_connection: Any, record: Any, _proxy: Any) -> None:
+        if dbapi_connection is not base_driver:
+            overflow["driver"] = dbapi_connection
+            overflow["record"] = record
+
+    def checkin(dbapi_connection: Any, _record: Any) -> None:
+        if dbapi_connection is overflow.get("driver"):
+            events.append(("checkin", bool(dbapi_connection.closed)))
+
+    def close(dbapi_connection: Any, _record: Any) -> None:
+        if dbapi_connection is overflow.get("driver"):
+            events.append(("close", bool(dbapi_connection.closed)))
+
+    def invalidate(dbapi_connection: Any, _record: Any, *_: Any) -> None:
+        if dbapi_connection is overflow.get("driver"):
+            events.append(("invalidate", bool(dbapi_connection.closed)))
+
+    event.listen(engine, "checkout", checkout)
+    event.listen(engine, "checkin", checkin)
+    event.listen(engine, "close", close)
+    event.listen(engine, "invalidate", invalidate)
+    reports: list[UowCleanupReport] = []
+    try:
+        def operation(tx: Transaction) -> int:
+            result = tx.execute(_ONE).scalar_one()
+            operation_started.set()
+            assert release_operation.wait(timeout=5)
+            return result
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(_unit(sessions).write, operation, report=reports.append)
+            assert operation_started.wait(timeout=5)
+            # Return the base checkout first. The queued pool is now full when the overflow
+            # record checks in, forcing QueuePool's normal overflow retirement path.
+            base_checkout.close()
+            release_operation.set()
+            result = future.result(timeout=10)
+
+        assert events == [("checkin", False), ("close", False)]
+        assert overflow["driver"].closed
+        assert overflow["record"].dbapi_connection is None
+        assert overflow["record"].in_use is False
+        assert engine.pool.checkedout() == 0
+        assert type(result) is Committed and result.value == 1
+        assert result.cleanup is Cleanup.CLEAN
+        assert reports == [CLEAN], f"reports={reports!r}; result_cleanup={result.cleanup!r}"
+    finally:
+        release_operation.set()
+        event.remove(engine, "checkout", checkout)
+        event.remove(engine, "checkin", checkin)
+        event.remove(engine, "close", close)
+        event.remove(engine, "invalidate", invalidate)
+        base_checkout.close()
+        engine.dispose()
 
 
 # -- release cannot be shown ----------------------------------------------------------

@@ -30,6 +30,7 @@ from gpu_marketplace_simulator.active_signer import (
 )
 from gpu_marketplace_simulator.admission_executor import BoundedAdmissionExecutor
 from gpu_marketplace_simulator.app import create_app
+from gpu_marketplace_simulator.dispatch import AttemptAdmissionUnavailable
 from gpu_marketplace_simulator.signer_proof_http import create_signer_proof_router
 
 
@@ -415,6 +416,174 @@ def test_signer_proof_is_not_mounted_in_production_app_without_provider() -> Non
     )
 
     assert response.status_code == 404
+
+
+def test_application_mounts_injected_proof_provider(signer_executor: BoundedAdmissionExecutor) -> None:
+    from gpu_marketplace_simulator.config import Settings
+
+    provider = _TestOnlyProvider()
+    settings = Settings(manager_dispatch_token=SecretStr(MANAGER_TOKEN), dispatch_max_body_bytes=4096,
+                        shutdown_drain_timeout_seconds=1)
+    app = create_app(settings, signer_proof_provider=provider, signer_proof_executor=signer_executor)
+    response = LocalASGIClient(app).post(
+        "/internal/v1/signer-proof", content=VALID_BODY,
+        headers={"Authorization": f"Bearer {MANAGER_TOKEN}", "Content-Type": "application/json"},
+    )
+    assert response.status_code == 200
+    assert response.json()["key_id"] == _VECTOR["key_id"]
+    assert provider.requested_worker_ids == [UUID(_VECTOR["worker_id"])]
+    assert provider.active_leases == 0
+
+
+def test_application_refuses_partial_proof_composition(signer_executor: BoundedAdmissionExecutor) -> None:
+    with pytest.raises(ValueError, match="both provider and owned executor"):
+        create_app(signer_proof_provider=_TestOnlyProvider())
+    with pytest.raises(ValueError, match="both provider and owned executor"):
+        create_app(signer_proof_executor=signer_executor)
+
+
+def test_application_shutdown_drains_running_proof() -> None:
+    from gpu_marketplace_simulator.config import Settings
+
+    async def exercise() -> None:
+        executor = BoundedAdmissionExecutor(workers=1, max_outstanding=1)
+        entered, release = Event(), Event()
+        app = create_app(Settings(shutdown_drain_timeout_seconds=2),
+                         signer_proof_provider=_TestOnlyProvider(), signer_proof_executor=executor)
+        async with app.router.lifespan_context(app):
+            work = asyncio.create_task(executor.run(lambda: (entered.set(), release.wait(2))))
+            assert await asyncio.to_thread(entered.wait, 1)
+            asyncio.get_running_loop().call_later(0.05, release.set)
+        assert work.done()
+
+    asyncio.run(exercise())
+
+
+def test_cancelled_proof_waiter_keeps_capacity_until_signer_lease_finishes() -> None:
+    async def exercise() -> None:
+        executor = BoundedAdmissionExecutor(workers=1, max_outstanding=1)
+        entered, release = Event(), Event()
+        request = asyncio.create_task(
+            executor.run(lambda: (entered.set(), release.wait(2)))
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 1)
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+
+            with pytest.raises(AttemptAdmissionUnavailable):
+                await executor.run(lambda: "must remain bounded")
+
+            release.set()
+            deadline = asyncio.get_running_loop().time() + 2
+            while True:
+                with executor._lock:
+                    completed = not executor._futures
+                if completed:
+                    break
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0.005)
+            assert await asyncio.wait_for(executor.run(lambda: "next owner"), timeout=2) == "next owner"
+        finally:
+            release.set()
+            await executor.shutdown(None, timeout_seconds=2)
+
+    asyncio.run(exercise())
+
+
+def test_application_reports_proof_shutdown_timeout() -> None:
+    from gpu_marketplace_simulator.config import Settings
+
+    async def exercise() -> None:
+        executor = BoundedAdmissionExecutor(workers=1, max_outstanding=1)
+        entered, release = Event(), Event()
+        lifecycle_shutdowns: list[str] = []
+
+        class Lifecycle:
+            async def startup(self) -> None:
+                return None
+
+            async def shutdown(self) -> None:
+                lifecycle_shutdowns.append("closed")
+
+            @property
+            def shutdown_drained(self) -> bool | None:
+                return None
+
+        app = create_app(Settings(shutdown_drain_timeout_seconds=0),
+                         signer_proof_provider=_TestOnlyProvider(), signer_proof_executor=executor,
+                         runtime_lifecycle=Lifecycle())
+        try:
+            with pytest.raises(RuntimeError, match="did not drain"):
+                async with app.router.lifespan_context(app):
+                    work = asyncio.create_task(executor.run(lambda: (entered.set(), release.wait(2))))
+                    assert await asyncio.to_thread(entered.wait, 1)
+            assert lifecycle_shutdowns == []
+        finally:
+            release.set()
+            await work
+            await executor.shutdown(None, timeout_seconds=2)
+
+    asyncio.run(exercise())
+
+
+def test_application_fails_closed_before_runtime_shutdown_when_producer_drain_fails(monkeypatch) -> None:
+    from gpu_marketplace_simulator.attempt_cache_adapter import AttemptCacheAdmissionAdapter
+    from gpu_marketplace_simulator.config import Settings
+
+    async def exercise() -> None:
+        class Registrar:
+            def register(self, dispatch, admission, lifecycle) -> bool:
+                raise AssertionError("no request should be registered")
+
+        monkeypatch.setattr(AttemptCacheAdmissionAdapter, "drain", lambda _self, _timeout: False)
+        settings = Settings(
+            manager_dispatch_token=SecretStr(MANAGER_TOKEN),
+            dispatch_max_body_bytes=4096,
+            attempt_cache_max_entries=4,
+            attempt_cache_ttl_seconds=30,
+            producer_concurrency_limit=1,
+            admission_executor_workers=1,
+            admission_max_outstanding=1,
+            shutdown_drain_timeout_seconds=1,
+        )
+        app = create_app(settings, producer_registrar=Registrar())
+
+        with pytest.raises(RuntimeError, match="producer executor did not drain"):
+            async with app.router.lifespan_context(app):
+                pass
+
+    asyncio.run(exercise())
+
+
+def test_application_fails_closed_when_runtime_lifecycle_reports_unresolved_drain() -> None:
+    from gpu_marketplace_simulator.config import Settings
+
+    class Lifecycle:
+        async def startup(self) -> None:
+            return None
+
+        async def shutdown(self) -> None:
+            self.shutdown_calls += 1
+
+        @property
+        def shutdown_drained(self) -> bool | None:
+            return False
+
+        def __init__(self) -> None:
+            self.shutdown_calls = 0
+
+    lifecycle = Lifecycle()
+    app = create_app(Settings(), runtime_lifecycle=lifecycle)
+
+    async def exercise() -> None:
+        with pytest.raises(RuntimeError, match="runtime lifecycle did not drain"):
+            async with app.router.lifespan_context(app):
+                pass
+        assert lifecycle.shutdown_calls == 1
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("limit", [0, -1, True, 1.5])

@@ -1,6 +1,7 @@
 """Committed key-bundle ActiveSignerProvider. All keys here are synthetic."""
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import traceback
@@ -47,6 +48,22 @@ NONCE = bytes.fromhex(_VECTOR["nonce_raw_hex"])
 def _public(seed: bytes) -> bytes:
     return Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(
         serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+
+
+def _perf736_fixture_id(kind: str, ordinal: int) -> UUID:
+    """Match PERF-736-V1 fixture-plan.mjs IDs for test-only identities."""
+    source = f"20261017|{kind}|{ordinal}"
+    words = []
+    for salt in range(4):
+        value = (0x811C9DC5 ^ salt) & 0xFFFFFFFF
+        for character in source:
+            value ^= ord(character)
+            value = (value * 0x01000193) & 0xFFFFFFFF
+        words.append(f"{value:08x}")
+    raw = "".join(words)
+    return UUID(
+        f"{raw[:8]}-{raw[8:12]}-4{raw[13:16]}-a{raw[17:20]}-{raw[20:32]}"
     )
 
 
@@ -137,6 +154,83 @@ def test_multi_worker_signing_is_order_independent_without_unknown_worker_fallba
     with pytest.raises(WorkerKeyBundleNotFound):
         sign_active_signer_proof(
             providers[0], worker_id=THIRD_WORKER, nonce_raw=NONCE
+        )
+
+
+def test_perf736_active_worker_fixture_resolves_and_signs_all_147_workers() -> None:
+    assert _perf736_fixture_id("worker", 0) == UUID(
+        "3ec82700-f07f-4997-a541-fb820bce7da1"
+    )
+    assert _perf736_fixture_id("worker", 146) == UUID(
+        "95c62629-4895-4e52-a5f4-441f9458d9e8"
+    )
+    assert _perf736_fixture_id("worker", 147) == UUID(
+        "94c62496-4995-4fe5-a4f4-428c9558db7b"
+    )
+    records: list[CommittedKeyBundle] = []
+    expected: dict[UUID, tuple[UUID, bytes, bytes]] = {}
+    for ordinal in range(147):
+        worker_id = _perf736_fixture_id("worker", ordinal)
+        key_id = _perf736_fixture_id("signer-key", ordinal)
+        seed = hashlib.sha256(
+            b"PERF-736-V1 synthetic signer seed only\x00"
+            + ordinal.to_bytes(4, "big")
+        ).digest()
+        public_key = _public(seed)
+        records.append(
+            CommittedKeyBundle(worker_id, key_id, public_key, seed)
+        )
+        expected[worker_id] = (key_id, seed, public_key)
+
+    assert len(expected) == 147
+    assert all(worker_id.version == 4 for worker_id in expected)
+    admitted: list[bytes] = []
+    provider = CommittedKeyBundleProvider(
+        reversed(records),
+        admit_public_key=admitted.append,
+        max_records=147,
+    )
+    assert len(admitted) == 147
+    assert set(admitted) == {record.public_key_raw for record in records}
+
+    overflow_ordinal = 147
+    overflow_seed = hashlib.sha256(
+        b"PERF-736-V1 synthetic signer seed only\x00"
+        + overflow_ordinal.to_bytes(4, "big")
+    ).digest()
+    overflow_record = CommittedKeyBundle(
+        _perf736_fixture_id("worker", overflow_ordinal),
+        _perf736_fixture_id("signer-key", overflow_ordinal),
+        _public(overflow_seed),
+        overflow_seed,
+    )
+    overflow_admitted: list[bytes] = []
+    with pytest.raises(ActiveSignerUnavailable) as overflow_error:
+        CommittedKeyBundleProvider(
+            (*records, overflow_record),
+            admit_public_key=overflow_admitted.append,
+            max_records=147,
+        )
+    assert overflow_error.value.code is Code.KEY_BUNDLE_UNREADABLE
+    assert overflow_admitted == []
+
+    for worker_id, (key_id, seed, public_key) in expected.items():
+        proof = sign_active_signer_proof(
+            provider, worker_id=worker_id, nonce_raw=NONCE
+        )
+        assert proof.worker_id == worker_id
+        assert proof.key_id == key_id
+        Ed25519PublicKey.from_public_bytes(public_key).verify(
+            proof.signature_raw,
+            signer_proof_message(str(worker_id), str(key_id), NONCE),
+        )
+        assert public_key == _public(seed)
+
+    with pytest.raises(WorkerKeyBundleNotFound):
+        sign_active_signer_proof(
+            provider,
+            worker_id=_perf736_fixture_id("worker", 147),
+            nonce_raw=NONCE,
         )
 
 

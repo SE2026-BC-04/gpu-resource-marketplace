@@ -64,7 +64,9 @@ def main(argv: list[str] | None = None) -> int:
             if not login_user or not login_token:
                 raise ValueError("scoped workflow registry credentials are unavailable")
         repository = env.get("GITHUB_REPOSITORY", "SE2026-BC-04/gpu-resource-marketplace").lower()
-        sha = env.get("GITHUB_SHA")
+        # Actions uses GITHUB_SHA as the event's default ref; manual verification must
+        # instead bind to the SHA that every checkout was required to test.
+        sha = env.get("TESTED_COMMIT_SHA")
         tree = env.get("GPM_TESTED_TREE_SHA")
         run_id = env.get("GITHUB_RUN_ID")
         attempt = env.get("GITHUB_RUN_ATTEMPT")
@@ -72,6 +74,7 @@ def main(argv: list[str] | None = None) -> int:
             args.archive, args.checksum, args.provenance, repository=repository,
             tested_sha=sha or "", tested_tree=tree or "", run_id=run_id or "",
             run_attempt=attempt or "", event=env.get("GITHUB_EVENT_NAME", "push"),
+            requested_sha=env.get("GPM_REQUESTED_COMMIT_SHA") or None,
         )
         provenance["archive_artifact_id"] = env.get("GPM_ARCHIVE_ARTIFACT_ID")
         provenance["provenance_sha256"] = hashlib.sha256(
