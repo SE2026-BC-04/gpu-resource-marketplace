@@ -5,20 +5,7 @@ import {ComputeToken} from "../src/ComputeToken.sol";
 import {GPURegistry} from "../src/GPURegistry.sol";
 import {BaseTest} from "./utils/BaseTest.sol";
 
-/// Exposes the internal digest, only for the one vector that no real call can reproduce (AD-001).
-contract ComputeTokenDigestHarness is ComputeToken {
-    constructor(bytes32 deploymentId_, address governance)
-        ComputeToken(
-            "Test Credit (test only)", "TFXTC", 18, 1_000e18, 100e18, 300e18, deploymentId_, 1 days, governance
-        )
-    {}
-
-    function mintClaimDigest(address recipient, uint64 claimEpoch, uint64 expiresAt) external view returns (bytes32) {
-        return _mintClaimDigest(recipient, claimEpoch, expiresAt);
-    }
-}
-
-/// Golden vectors of C-ABI vectors/action_digest.json (copy in fixtures/c-abi, PR #198 at f51d3b6).
+/// Golden vectors of C-ABI vectors/action_digest.json (copy in fixtures/c-abi, PR #198 at 1a041f6).
 /// Each contract is built at the vector's target address with the vector's deploymentId.
 contract ActionDigestVectorsTest is BaseTest {
     address internal constant GOVERNANCE = address(0xA11CE);
@@ -31,30 +18,13 @@ contract ActionDigestVectorsTest is BaseTest {
         json = vm.readFile("test/fixtures/c-abi/action_digest.json");
     }
 
-    /// AD-001 has expiresAt == claimEpoch * 86400, so no block satisfies both "current epoch" and "not expired".
-    /// The digest function is therefore compared directly.
-    function test_AD001_mintClaim_digest() public {
-        ComputeTokenDigestHarness token = _tokenAt(".cases[0]");
+    function test_AD001_mintClaim() public {
+        ComputeToken token = _tokenAt(".cases[0]");
         (address recipient, uint64 epoch, uint64 expiresAt) = _claimArguments(".cases[0]");
-        assertEq(token.mintClaimDigest(recipient, epoch, expiresAt), _expected(".cases[0]"), "AD-001");
-    }
-
-    /// The nearest executable form of AD-001: the same call with expiresAt one second later, through mintClaim and
-    /// actionDigestOf, against the vector's preimage with that one word changed.
-    function test_AD001_mintClaim_call_with_expiry_moved_one_second() public {
-        ComputeTokenDigestHarness token = _tokenAt(".cases[0]");
-        (address recipient, uint64 epoch, uint64 expiresAt) = _claimArguments(".cases[0]");
-        bytes memory preimage = vm.parseJsonBytes(json, ".cases[0].preimage");
-        assertEq(keccak256(preimage), _expected(".cases[0]"), "preimage");
-        preimage[preimage.length - 1] = bytes1(uint8(preimage[preimage.length - 1]) + 1);
-
-        bytes32 role = token.FAUCET_MINTER_ROLE();
-        vm.prank(GOVERNANCE);
-        token.grantRole(role, OPERATOR);
         vm.warp(uint256(epoch) * 1 days);
         vm.prank(OPERATOR);
-        token.mintClaim(keccak256("claim"), recipient, epoch, expiresAt + 1);
-        assertEq(token.actionDigestOf(keccak256("claim")), keccak256(preimage), "AD-001 moved");
+        token.mintClaim(keccak256("claim"), recipient, epoch, expiresAt);
+        assertEq(token.actionDigestOf(keccak256("claim")), _expected(".cases[0]"), "AD-001");
     }
 
     function test_AD002_registerProvider() public {
@@ -152,11 +122,17 @@ contract ActionDigestVectorsTest is BaseTest {
         return vm.parseJsonAddress(json, string.concat(at, ".arguments[1].value"));
     }
 
-    function _tokenAt(string memory at) internal returns (ComputeTokenDigestHarness) {
+    function _tokenAt(string memory at) internal returns (ComputeToken token) {
         address target = vm.parseJsonAddress(json, string.concat(at, ".target"));
         bytes32 id = vm.parseJsonBytes32(json, string.concat(at, ".deploymentId"));
-        _deployAt(target, abi.encodePacked(type(ComputeTokenDigestHarness).creationCode, abi.encode(id, GOVERNANCE)));
-        return ComputeTokenDigestHarness(target);
+        bytes memory arguments = abi.encode(
+            "Test Credit (test only)", "TFXTC", uint8(18), 1_000e18, 100e18, 300e18, id, uint48(1 days), GOVERNANCE
+        );
+        _deployAt(target, abi.encodePacked(type(ComputeToken).creationCode, arguments));
+        token = ComputeToken(target);
+        bytes32 role = token.FAUCET_MINTER_ROLE();
+        vm.prank(GOVERNANCE);
+        token.grantRole(role, OPERATOR);
     }
 
     function _registryAt(string memory at) internal returns (GPURegistry registry) {
