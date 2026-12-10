@@ -20,6 +20,36 @@ function ratioBucket(seed, identity, count) {
   return Number.parseInt(hash32(`${seed}|${identity}`, 0x736), 16) % count;
 }
 
+function requireBucket(bucket) {
+  if (!Number.isInteger(bucket) || bucket < 0 || bucket >= 100) {
+    throw new TypeError("fixture bucket must be an integer from 0 through 99");
+  }
+}
+
+export function gpuCountForBucket(bucket) {
+  requireBucket(bucket);
+  if (bucket < 80) return 1;
+  if (bucket < 95) return 2;
+  return 4;
+}
+
+export function durationForBucket(bucket) {
+  requireBucket(bucket);
+  if (bucket < 50) return 2;
+  if (bucket < 80) return 5;
+  return 10;
+}
+
+export function fixtureGpuCountForOrdinal(ordinal) {
+  if (!Number.isInteger(ordinal) || ordinal < 0) throw new TypeError("fixture ordinal must be a non-negative integer");
+  return gpuCountForBucket(ratioBucket(PROFILE.seed, `gpu|${ordinal}`, 100));
+}
+
+export function fixtureDurationForOrdinal(ordinal) {
+  if (!Number.isInteger(ordinal) || ordinal < 0) throw new TypeError("fixture ordinal must be a non-negative integer");
+  return durationForBucket(ratioBucket(PROFILE.seed, `duration|${ordinal}`, 100));
+}
+
 export function buildFixturePlan(dataset, { sourceRevision, fixtureEpochUtc }) {
   const counts = PROFILE.datasets[dataset];
   if (!counts) throw new TypeError("dataset must be SCA-1X or SCA-5X");
@@ -68,8 +98,8 @@ export function buildFixturePlan(dataset, { sourceRevision, fixtureEpochUtc }) {
     worker_id: activeWorkerIds[i % activeWorkerIds.length],
     listing_id: listings[(i % activeWorkerIds.length) * 3].id,
     status: "QUEUED",
-    gpu_count: [1, 1, 1, 1, 1, 1, 1, 1, 2, 4][ratioBucket(PROFILE.seed, `gpu|${i}`, 10)],
-    duration_seconds: [2, 2, 2, 2, 2, 5, 5, 5, 10, 10][ratioBucket(PROFILE.seed, `duration|${i}`, 10)],
+    gpu_count: fixtureGpuCountForOrdinal(i),
+    duration_seconds: fixtureDurationForOrdinal(i),
     allocated_gpu_count: 0,
   }));
   const manifest = {
@@ -107,6 +137,13 @@ export function buildFixturePlan(dataset, { sourceRevision, fixtureEpochUtc }) {
 }
 
 export function compareBaselinePreserved(oneX, fiveX) {
+  try {
+    validateFixturePlan(oneX);
+    validateFixturePlan(fiveX);
+  } catch {
+    return false;
+  }
+  if (oneX.dataset !== "SCA-1X" || fiveX.dataset !== "SCA-5X" || oneX.source_revision !== fiveX.source_revision) return false;
   for (const field of ["client_accounts", "admin_accounts", "workers", "listings", "terminal_jobs", "queued_jobs"]) {
     const left = oneX[field];
     const right = fiveX[field];
@@ -116,4 +153,16 @@ export function compareBaselinePreserved(oneX, fiveX) {
     }
   }
   return oneX.seed === fiveX.seed && oneX.fixture_epoch_utc === fiveX.fixture_epoch_utc;
+}
+
+export function validateFixturePlan(plan) {
+  if (!plan || typeof plan !== "object") throw new TypeError("fixture plan is required");
+  let expected;
+  try {
+    expected = buildFixturePlan(plan.dataset, { sourceRevision: plan.source_revision, fixtureEpochUtc: plan.fixture_epoch_utc });
+  } catch {
+    throw new TypeError("fixture plan metadata is invalid");
+  }
+  if (JSON.stringify(plan) !== JSON.stringify(expected)) throw new TypeError("fixture plan differs from deterministic approved graph");
+  return plan;
 }

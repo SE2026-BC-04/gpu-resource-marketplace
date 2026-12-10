@@ -1,0 +1,2288 @@
+"""Fail-closed dependency composition for the Manager Phase 2 runtime.
+
+This module defines the fail-closed composition boundary and concrete Scheduler,
+Outbox, and PostgreSQL Finalization runner wiring. Runtime sizes, signer proof,
+readiness operations, and process activation remain injected. The composition
+constructs one Finalization outcome owner beside the shared admission provider;
+the merged UoW reporter supplies operation-bound cleanup evidence. Test probes
+are not Phase 2 readiness.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import Protocol, TypeVar
+from uuid import UUID, uuid4
+
+from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
+from gpu_marketplace.manager.allocation_ports import (
+    Allocated,
+    AllocationOutcome,
+    Blocked,
+    CommitOutcomeUnknown,
+    Noop,
+    SignerReadiness,
+)
+from gpu_marketplace.manager.bounded_executor import BoundedExecutor, OperationHandle
+from gpu_marketplace.manager.config import ManagerPhase2Config
+from gpu_marketplace.manager.executor_lifecycle import SupervisorExecutorLifecycle
+from gpu_marketplace.manager.finalization_resource_adapter import (
+    FinalizationResourceAdapter,
+    FinalizationResourceState,
+)
+from gpu_marketplace.manager.finalization_outcome_owner import (
+    ManagerFinalizationOutcomeOwner,
+)
+from gpu_marketplace.manager.finalization import (
+    InboxFinalizationCoordinator,
+    InboxFinalizationPoller,
+)
+from gpu_marketplace.manager.listing_discovery_ports import (
+    ListingDiscoveryBatch,
+    ListingLocator,
+)
+from gpu_marketplace.manager.outbox import Dispatch
+from gpu_marketplace.manager.outbox_claim_runtime import ManagerOutboxClaimOwner
+from gpu_marketplace.manager.outbox_executor import OutboxExecutorAdapter
+from gpu_marketplace.manager.outbox_http import (
+    SimulatorDispatchHttpAdapter,
+    decide_dispatch_observation,
+)
+from gpu_marketplace.manager.scheduler import WaitForInterval
+from gpu_marketplace.manager.scheduler_runtime import create_scheduler_group_runner
+from gpu_marketplace.manager.outbox_runtime import (
+    DispatchDeadlineElapsed,
+    create_outbox_group_runner,
+    guard_outbox_dispatch_deadline,
+)
+from gpu_marketplace.manager.resource_admission import (
+    ManagerResourceAdmission,
+    ManagerResourceAdmissionState,
+    ManagerResourceCompletion,
+    ManagerResourceLane,
+    ManagerResourceVector,
+    ManagerResourceOutcomeDeliveryError,
+    ManagerResourceOwnershipError,
+)
+from gpu_marketplace.manager.signer_readiness import (
+    SignerKeyReadV1,
+    SignerNotReady,
+    SignerProofTransport,
+    SignerReadinessVerifier,
+)
+from gpu_marketplace.repositories.outbox_delivery import (
+    Exhausted,
+    FencedClaim,
+    OutboxDelivery,
+    SettlementDecision,
+    SettlementResult,
+    reported_settlement_operation,
+)
+from gpu_marketplace.repositories.allocation import PostgresAllocationTransaction
+from gpu_marketplace.repositories.allocation_discovery import PostgresListingDiscovery
+from gpu_marketplace.repositories.allocation_reconciliation import (
+    AllocationCommitted,
+    AllocationNotCommitted,
+    AllocationUnknown,
+    AllocationReconciliation,
+    PostgresAllocationReconciliation,
+)
+from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
+from gpu_marketplace.repositories.candidate_discovery import (
+    CandidateBatch,
+    CandidateLocator,
+    DueBatch,
+    PostgresCandidateDiscovery,
+)
+from gpu_marketplace.repositories.finalization import FinalizationRepository
+from gpu_marketplace.repositories import finalization_contract as finalization_contract_types
+from gpu_marketplace.repositories.finalization_contract import (
+    ClosedAs,
+    ClosedFence,
+    ClosureExpectation,
+    CommitOutcomeUnknown as FinalizationCommitOutcomeUnknown,
+    FenceAcknowledged,
+    FenceAcknowledgementDeferred,
+    FenceAction,
+    FenceIntent,
+    FenceMarked,
+    FenceLost,
+    FenceState,
+    FenceWriteRolledBack,
+    FencedReconciliation,
+    Finalized,
+    FinalizeRolledBack,
+    FinalizeExpectation,
+    IntentAlreadyOpen,
+    IntentExpectation,
+    IntentOpened,
+    GraphClass,
+    NoEffectClosed,
+    NotSettled,
+    PendingCursor,
+    PrecedingPending,
+    RejectedCandidate,
+    Settled,
+    SettlementKind,
+    UnresolvedReason,
+)
+from gpu_marketplace.repositories.deadline_fallback import PostgresDeadlineSettlement
+from gpu_marketplace.repositories.active_worker_keys import PostgresActiveWorkerKeyReadV1
+from gpu_marketplace.repositories.trusted_verification_read import (
+    PostgresTrustedVerificationReadV1,
+)
+from gpu_marketplace.repositories.unit_of_work import (
+    DependencyUnavailable,
+)
+from gpu_marketplace.result_verification.trusted_snapshot_v1 import (
+    TrustedReadUnavailableV1,
+    VerificationSnapshotV1,
+    verify_snapshot_v1,
+)
+from gpu_marketplace.result_verification.verifier_v1 import (
+    RejectedV1Receipt,
+    VerifiedV1Receipt,
+)
+from gpu_marketplace.manager.supervisor import (
+    GroupRunner,
+    ManagerGroup,
+    ManagerSupervisor,
+)
+
+TransportOutcomeT = TypeVar("TransportOutcomeT")
+logger = logging.getLogger(__name__)
+
+
+class ManagerPhase2ReadinessProbe(Protocol):
+    """Legacy direct readiness callable for isolated prebuilt-runner tests.
+
+    This callable shape is accepted only by ManagerRuntimeComposition when
+    isolated_test_only is true. Production readiness is a synchronous
+    ManagerPhase2ReadinessOperation passed to ManagerReadinessResourceAdapter,
+    which submits it through the canonical DB-ownership admission port.
+    """
+
+    def __call__(self) -> Awaitable[None]: ...
+
+
+
+class ManagerPhase2ReadinessOperation(Protocol):
+    """Trusted synchronous readiness UoW that publishes its cleanup report."""
+
+    def __call__(self, report_sink: UowCleanupReportSink, /) -> None: ...
+
+
+class ManagerRuntimeLifecycle(Protocol):
+    """Own resource cleanup before startup or around a drained Supervisor."""
+
+    async def run(self, supervisor: ManagerSupervisor) -> None: ...
+
+    async def cleanup_before_start(self) -> None: ...
+
+
+class ManagerCompositionError(RuntimeError):
+    """Safe diagnostic for incomplete or invalid Manager wiring."""
+
+    def __init__(
+        self,
+        *,
+        missing_dependencies: tuple[str, ...] = (),
+        invalid_dependencies: tuple[str, ...] = (),
+    ) -> None:
+        self.missing_dependencies = missing_dependencies
+        self.invalid_dependencies = invalid_dependencies
+        details: list[str] = []
+        if missing_dependencies:
+            details.append("missing: " + ", ".join(missing_dependencies))
+        if invalid_dependencies:
+            details.append("invalid: " + ", ".join(invalid_dependencies))
+        super().__init__(
+            "Manager Phase 2 composition is incomplete ("
+            + "; ".join(details)
+            + ")"
+        )
+
+
+class FinalizationObservationPending(RuntimeError):
+    """The bounded caller observation ended while the owner retained the UoW."""
+
+
+class ManagerFinalizationCommitUnresolved(RuntimeError):
+    """The finalize COMMIT could not be proven from the authoritative graph."""
+
+
+@dataclass(frozen=True, slots=True)
+class _FinalizationCommitReconciled:
+    job_id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class ManagerRuntimeComposition:
+    """Legacy prebuilt-runner path reserved for isolated tests.
+
+    Production-capable runners are constructed by ``AdmissionManagerComposition``
+    through trusted factories bound to its canonical resource owner. Callable
+    validation does not attest that injected ports implement the accepted native
+    database contract; production activation remains gated.
+    """
+
+    group_runners: Mapping[ManagerGroup, GroupRunner] | None = None
+    phase2_readiness_probe: ManagerPhase2ReadinessProbe | None = None
+    resource_lifecycle: ManagerRuntimeLifecycle | None = None
+    isolated_test_only: bool = False
+
+    def build_supervisor(
+        self,
+        *,
+        stop_event: asyncio.Event,
+    ) -> ManagerSupervisor:
+        missing: list[str] = []
+        invalid: list[str] = []
+        normalized: dict[ManagerGroup, GroupRunner] = {}
+
+        if isinstance(self.group_runners, Mapping):
+            for key in self.group_runners:
+                if not isinstance(key, ManagerGroup):
+                    invalid.append("group_runners")
+                    break
+            for group in ManagerGroup:
+                runner = self.group_runners.get(group)
+                if runner is None:
+                    missing.append(group.value)
+                elif not callable(runner):
+                    invalid.append(group.value)
+                else:
+                    normalized[group] = runner
+        else:
+            missing.extend(group.value for group in ManagerGroup)
+
+        if self.phase2_readiness_probe is None:
+            missing.append("phase2_readiness_probe")
+        elif not callable(self.phase2_readiness_probe):
+            invalid.append("phase2_readiness_probe")
+
+        lifecycle = self.resource_lifecycle
+        if lifecycle is None:
+            missing.append("resource_lifecycle")
+        elif not callable(getattr(lifecycle, "run", None)) or not callable(
+            getattr(lifecycle, "cleanup_before_start", None)
+        ):
+            invalid.append("resource_lifecycle")
+
+        if missing or invalid:
+            raise ManagerCompositionError(
+                missing_dependencies=tuple(sorted(set(missing))),
+                invalid_dependencies=tuple(sorted(set(invalid))),
+            )
+
+        if self.isolated_test_only is not True:
+            raise ManagerCompositionError(invalid_dependencies=("prebuilt_runners_test_only",))
+
+        return ManagerSupervisor(runners=normalized, stop_event=stop_event)
+
+
+class SharedExecutorManagerLifecycle:
+    """Adapt Agent B's injected bounded executor to Manager lifecycle ownership.
+
+    The executor is constructed and sized by its owner. This adapter reuses
+    the existing SupervisorExecutorLifecycle and never creates a second pool.
+    It provides lifecycle ordering only: no per-group admission, deadline
+    reservation, or bypass prevention. Production runners need Agent B's
+    lane-aware resource provider before this adapter can be part of a
+    production composition.
+    """
+
+    def __init__(self, executor: BoundedExecutor) -> None:
+        self._executor = executor
+        self._used = False
+
+    def _claim(self) -> None:
+        if self._used:
+            raise RuntimeError("Manager resource lifecycle is one-shot")
+        self._used = True
+
+    async def run(self, supervisor: ManagerSupervisor) -> None:
+        self._claim()
+        await SupervisorExecutorLifecycle(supervisor, self._executor).run()
+
+    async def cleanup_before_start(self) -> None:
+        """Close an injected executor when composition or preflight fails."""
+        self._claim()
+        stop_event = asyncio.Event()
+        stop_event.set()
+        supervisor = ManagerSupervisor(runners={}, stop_event=stop_event)
+        await SupervisorExecutorLifecycle(supervisor, self._executor).run()
+
+
+class AdmissionManagerLifecycle:
+    """Own the existing admission provider and its outcome-owner drain.
+
+    Worker drain is not DB-cleanup evidence. Engine disposal is authorized
+    only when separate provider and owner barriers prove worker idle, DB
+    ownership, outcome delivery, owner termination, registry settlement,
+    closed admission, and closed executors. Production operations must publish
+    through the merged ``PostgresUnitOfWork`` reporter; this owner never
+    manufactures cleanup evidence.
+    """
+
+    def __init__(
+        self,
+        admission: ManagerResourceAdmission,
+        outcome_owner_drain: Callable[[], Awaitable[None]],
+    ) -> None:
+        if not isinstance(admission, ManagerResourceAdmission):
+            raise TypeError("admission must be a ManagerResourceAdmission")
+        if not callable(outcome_owner_drain):
+            raise TypeError("outcome owner drain is required")
+        self.admission = admission
+        self._outcome_owner_drain = outcome_owner_drain
+        self._used = False
+        self._lifecycle: SupervisorExecutorLifecycle | None = None
+        self._outcome_owner_drain_complete = False
+        self._outcome_owner_terminated = False
+
+    def engine_disposal_is_safe(self) -> bool:
+        if self._lifecycle is None or not self._lifecycle.cleanup_complete:
+            return False
+        status = self.shutdown_status()
+        return all(
+            status[key] is True
+            for key in (
+                "workers_idle",
+                "db_ownership_complete",
+                "outcome_delivery_complete",
+                "outcome_owner_terminated",
+                "registry_settled",
+                "admission_closed",
+                "executors_closed",
+            )
+        )
+
+    def shutdown_status(self) -> Mapping[str, bool]:
+        """Report independent barriers from existing owners, without a new ledger."""
+        snapshot = self.admission.snapshot()
+        return {
+            "workers_idle": snapshot.worker_idle,
+            "db_ownership_complete": snapshot.db_ownership_complete,
+            "outcome_delivery_complete": (
+                snapshot.outcome_delivery_complete
+                and self._outcome_owner_drain_complete
+            ),
+            "outcome_owner_terminated": self._outcome_owner_terminated,
+            "registry_settled": snapshot.registry_complete,
+            "admission_closed": (
+                snapshot.db_admissions_closed
+                and snapshot.lifecycle is not ManagerResourceAdmissionState.ACCEPTING
+            ),
+            "executors_closed": all(
+                executor.snapshot().lifecycle.value == "closed"
+                for executor in self.admission.executors
+            ),
+        }
+
+    async def run(self, supervisor: ManagerSupervisor) -> None:
+        if self._used:
+            raise RuntimeError("Manager resource lifecycle is one-shot")
+        self._used = True
+        async def drain_owner() -> None:
+            self._outcome_owner_drain_complete = False
+            self._outcome_owner_terminated = False
+            await self._outcome_owner_drain()
+            # The trusted owner contract requires it to join all child work.
+            # Keep delivery and termination as separate lifecycle evidence.
+            self._outcome_owner_drain_complete = True
+            self._outcome_owner_terminated = True
+
+        self._lifecycle = SupervisorExecutorLifecycle(
+            supervisor,
+            resource_admission=self.admission,
+            outcome_owner_drain=drain_owner,
+        )
+        await self._lifecycle.run()
+
+    async def cleanup_before_start(self) -> None:
+        stop_event = asyncio.Event()
+        stop_event.set()
+        await self.run(ManagerSupervisor(runners={}, stop_event=stop_event))
+
+
+class AdmissionManagerComposition:
+    """Construct each group with the same owner used by lifecycle cleanup.
+
+    Factories must use the supplied owner for every managed DB operation;
+    arbitrary closures cannot be inspected to prove that contract. The
+    production factories must construct real UoW-backed ports; isolated tests
+    may supply synthetic cleanup reports only.
+    """
+
+    def __init__(
+        self,
+        *,
+        admission: ManagerResourceAdmission,
+        runner_factories: Mapping[
+            ManagerGroup, Callable[[ManagerOwnedResources], GroupRunner]
+        ],
+        phase2_readiness_operation: ManagerPhase2ReadinessOperation,
+        outcome_owner_drain: Callable[[], Awaitable[None]],
+        on_outcome: Callable,
+        candidate_observation_seconds: float,
+        deadline_observation_seconds: float,
+    ) -> None:
+        self._runner_factories = runner_factories
+        self.resources = ManagerOwnedResources(
+            admission, on_outcome, candidate_observation_seconds,
+            deadline_observation_seconds, phase2_readiness_operation,
+        )
+        async def drain_outcome_owners() -> None:
+            failures: list[BaseException] = []
+            for drain in (
+                self.resources.finalization_outcome_owner.drain,
+                self.resources.scheduler.drain,
+                self.resources.drain_outbox_repairs,
+                self.resources.drain_job_purge,
+                outcome_owner_drain,
+            ):
+                try:
+                    await drain()
+                except BaseException as error:
+                    failures.append(error)
+            if failures:
+                completions = {
+                    completion.operation.operation_id: completion
+                    for error in failures
+                    for completion in getattr(error, "unresolved_completions", ())
+                }
+                operations = {
+                    operation.operation_id: operation
+                    for error in failures
+                    for operation in getattr(error, "unresolved_operations", ())
+                }
+                owner_identities = tuple(
+                    identity
+                    for error in failures
+                    for identity in getattr(error, "unresolved_owner_identities", ())
+                )
+                raise ManagerResourceOutcomeDeliveryError(
+                    tuple(operations[key] for key in sorted(operations)),
+                    unresolved_completions=tuple(
+                        completions[key] for key in sorted(completions)
+                    ),
+                    unresolved_owner_identities=owner_identities,
+                    owner_drain_error=failures[0],
+                ) from None
+
+        self.resource_lifecycle = AdmissionManagerLifecycle(
+            admission, drain_outcome_owners
+        )
+        self.phase2_readiness_probe = self.resources.readiness_probe
+
+    def build_supervisor(self, *, stop_event: asyncio.Event) -> ManagerSupervisor:
+        if not isinstance(self._runner_factories, Mapping):
+            raise ManagerCompositionError(
+                missing_dependencies=tuple(group.value for group in ManagerGroup)
+            )
+        missing = tuple(
+            group.value for group in ManagerGroup
+            if not callable(self._runner_factories.get(group))
+        )
+        if missing:
+            raise ManagerCompositionError(missing_dependencies=missing)
+        if set(self._runner_factories) != set(ManagerGroup):
+            raise ManagerCompositionError(invalid_dependencies=("runner_factories",))
+        runners = {
+            group: self._runner_factories[group](self.resources)
+            for group in ManagerGroup
+        }
+        invalid_runners = tuple(
+            group.value for group, runner in runners.items() if not callable(runner)
+        )
+        if invalid_runners:
+            raise ManagerCompositionError(invalid_dependencies=invalid_runners)
+        # This is the trusted-factory production seam. Do not route it through
+        # ManagerRuntimeComposition's explicitly test-only prebuilt-runner path.
+        return ManagerSupervisor(runners=runners, stop_event=stop_event)
+
+
+class ManagerOwnedResources:
+    """Adapters constructed together against one owner for trusted factories.
+
+    Factory code can ignore its inputs; Python cannot prove otherwise. This
+    object binds the provided ports but does not attest that a factory uses them.
+    """
+
+    def __init__(
+        self, admission, on_outcome, candidate_seconds, deadline_seconds,
+        phase2_readiness_operation: ManagerPhase2ReadinessOperation,
+    ):
+        self._admission = admission
+        self._on_outcome = on_outcome
+        self.outbox_repair_owner = None
+        self.job_purge_owner = None
+        self.finalization_outcome_owner = ManagerFinalizationOutcomeOwner(
+            max_pending=admission.snapshot().capacity.outstanding_operations
+        )
+
+        def deliver_outcome(completion) -> None:
+            on_outcome(completion)
+            if completion.operation.lane in {
+                ManagerResourceLane.FINALIZATION_CANDIDATE,
+                ManagerResourceLane.FINALIZATION_DEADLINE,
+            }:
+                self.finalization_outcome_owner.receive(completion)
+
+        self.readiness_probe = ManagerReadinessResourceAdapter(
+            admission, phase2_readiness_operation
+        )
+        self._deliver_outcome = deliver_outcome
+        self.scheduler = SchedulerResourceAdapter(admission, deliver_outcome)
+        self.outbox = OutboxExecutorAdapter(
+            resource_admission=admission, on_outcome=deliver_outcome,
+        )
+        self.finalization = FinalizationResourceAdapter(
+            admission=admission, on_completion=deliver_outcome,
+            candidate_observation_seconds=candidate_seconds,
+            deadline_observation_seconds=deadline_seconds,
+        )
+
+    async def drain_outbox_repairs(self):
+        if self.outbox_repair_owner is not None:
+            await self.outbox_repair_owner.drain()
+
+    async def drain_job_purge(self):
+        if self.job_purge_owner is not None:
+            await self.job_purge_owner.drain()
+
+    def create_postgres_job_purge_owner(
+        self,
+        *,
+        manager_unit_of_work: PostgresUnitOfWork,
+        purge_provider,
+        max_scan: int,
+        max_per_cycle: int,
+    ):
+        """Bind the merged purge provider and Manager discovery to this owner."""
+        from gpu_marketplace.manager.job_purge_runtime import (
+            ManagedJobPurgeOperations,
+            ManagerJobPurgeOwner,
+            PostgresJobPurgeDiscovery,
+        )
+        from gpu_marketplace.repositories.job_purge import PostgresJobPurge
+
+        if type(manager_unit_of_work) is not PostgresUnitOfWork:
+            raise TypeError("retention discovery requires the real Manager PostgreSQL UoW")
+        if manager_unit_of_work._identity is not MANAGER_IDENTITY:
+            raise ValueError("retention discovery requires the Manager database identity")
+        if type(purge_provider) is not PostgresJobPurge:
+            raise TypeError("retention purge requires the merged native provider")
+        if self.job_purge_owner is not None:
+            raise RuntimeError("the canonical Job purge owner is already constructed")
+        operations = ManagedJobPurgeOperations(
+            scheduler=self.scheduler,
+            discovery=PostgresJobPurgeDiscovery(manager_unit_of_work),
+            provider=purge_provider,
+        )
+        self.job_purge_owner = ManagerJobPurgeOwner(
+            operations,
+            max_scan=max_scan,
+            max_per_cycle=max_per_cycle,
+            owner_capacity=self._admission.snapshot().capacity.outstanding_operations,
+        )
+        return self.job_purge_owner
+
+    def create_postgres_signer_readiness_provider(
+        self,
+        *,
+        sessions: Callable,
+        transport: SignerProofTransport,
+        lock_timeout_ms: int,
+        statement_timeout_ms: int,
+        proof_ttl_seconds: float,
+        nonce_lifetime_seconds: float,
+        http_timeout_seconds: float,
+        max_response_bytes: int,
+        retry_spacing_seconds: float,
+    ) -> ManagerSignerReadinessResourceAdapter:
+        """Bind the real active-key PostgreSQL provider and injected G1 budgets."""
+
+        keys = PostgresActiveWorkerKeyReadV1(
+            sessions,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=statement_timeout_ms,
+        )
+        verifier = SignerReadinessVerifier(
+            keys=keys,
+            transport=transport,
+            proof_ttl_seconds=proof_ttl_seconds,
+            nonce_lifetime_seconds=nonce_lifetime_seconds,
+            http_timeout_seconds=http_timeout_seconds,
+            max_response_bytes=max_response_bytes,
+            retry_spacing_seconds=retry_spacing_seconds,
+        )
+        return ManagerSignerReadinessResourceAdapter(
+            self._admission, verifier, self._deliver_outcome
+        )
+
+    def create_fenced_outbox_runner(
+        self,
+        *,
+        delivery: OutboxDelivery,
+        dispatch: Dispatch[FencedClaim, TransportOutcomeT],
+        decide: Callable[[FencedClaim, TransportOutcomeT], SettlementDecision],
+        consume: Callable[[SettlementResult], None],
+        max_candidates_per_cycle: int,
+        scan_budget_seconds: float,
+        repair_cycle: Callable | None = None,
+        wait_for_interval: WaitForInterval | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+    ) -> GroupRunner:
+        """Compose the split due-locator and candidate-fence Outbox contract.
+
+        Each locate/claim/settlement UoW uses this resource owner's canonical
+        ``submit_db`` path and an independent cleanup report sink. There is no
+        fallback to transition-era ``claim_one``. The Manager-owned claim
+        scanner requires explicit candidate and elapsed-time bounds; the
+        existing poller keeps the accepted two-second cadence.
+        """
+        operations = self.outbox.wrap_fenced_delivery(delivery)
+        claim_owner = ManagerOutboxClaimOwner(
+            operations=operations,
+            max_candidates_per_cycle=max_candidates_per_cycle,
+            scan_budget_seconds=scan_budget_seconds,
+        )
+        guarded_dispatch = guard_outbox_dispatch_deadline(dispatch)
+
+        def decide_with_deadline(
+            claim: FencedClaim,
+            outcome: TransportOutcomeT | DispatchDeadlineElapsed,
+        ) -> SettlementDecision:
+            if isinstance(outcome, DispatchDeadlineElapsed):
+                return Exhausted()
+            return decide(claim, outcome)
+
+        settlement = reported_settlement_operation(
+            delivery,
+            decide=decide_with_deadline,
+            consume=consume,
+        )
+        settle = self.outbox.wrap_settlement(settlement)
+        return create_outbox_group_runner(
+            claim_for_context=claim_owner.claim_one,
+            dispatch=guarded_dispatch,
+            settle=settle,
+            repair_cycle=repair_cycle,
+            wait_for_interval=wait_for_interval,
+            monotonic_clock=monotonic_clock,
+        )
+
+    def create_simulator_outbox_runner(
+        self,
+        *,
+        unit_of_work: PostgresUnitOfWork,
+        owner: str,
+        lease: timedelta,
+        scan_limit: int,
+        scan_budget_seconds: float,
+        base_url: str,
+        config: ManagerPhase2Config,
+        max_request_bytes: int,
+        max_response_bytes: int,
+        consume: Callable[[SettlementResult], None],
+        repair_inputs: Mapping | None = None,
+        wait_for_interval: WaitForInterval | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+    ) -> GroupRunner:
+        """Compose TV2's real Outbox provider with the authenticated HTTP port.
+
+        Byte limits are explicit runtime inputs. The operation owner must
+        consume settlement results and preserve CommitOutcomeUnknown; this
+        composition does not manufacture a settlement decision from a missing
+        claim result. ``consume`` is the settlement business-outcome path; the
+        composition-wide observer also receives the typed completion and must
+        not repeat settlement work (or must deduplicate by operation_id).
+        Discovery and candidate fencing use separate ``submit_db`` operations;
+        ``scan_limit`` is the explicit detached candidate bound and the monotonic
+        cycle budget is separately required. No ``claim_one`` fallback exists.
+        """
+
+        delivery = OutboxDelivery(
+            unit_of_work,
+            owner=owner,
+            lease=lease,
+            scan_limit=scan_limit,
+        )
+        dispatch = SimulatorDispatchHttpAdapter(
+            base_url=base_url,
+            config=config,
+            max_request_bytes=max_request_bytes,
+            max_response_bytes=max_response_bytes,
+        )
+        managed_dispatch = self.outbox.wrap_dispatch(dispatch)
+        repair_cycle = None
+        if repair_inputs is not None:
+            from gpu_marketplace.repositories.outbox_repair import PostgresOutboxRepair
+            from gpu_marketplace.manager.outbox_repair_runtime import ManagerOutboxRepairOwner
+            if self.outbox_repair_owner is not None:
+                raise RuntimeError("D-19 outcome owner is already constructed")
+            values = dict(repair_inputs)
+            if set(values) != {"lease", "repair_budget", "max_jobs", "max_repairs_per_cycle", "max_pending", "repair_backoff"}:
+                raise ValueError("D-19 requires explicit repair inputs")
+            provider = PostgresOutboxRepair(
+                unit_of_work, owner=owner, lease=values.pop("lease"),
+                repair_budget=values.pop("repair_budget"),
+            )
+            self.outbox_repair_owner = ManagerOutboxRepairOwner(
+                operations=self.outbox.wrap_repair(provider), dispatch=managed_dispatch,
+                **values,
+            )
+            repair_cycle = self.outbox_repair_owner.run_once
+        return self.create_fenced_outbox_runner(
+            delivery=delivery,
+            dispatch=managed_dispatch,
+            decide=decide_dispatch_observation,
+            consume=consume,
+            max_candidates_per_cycle=scan_limit,
+            scan_budget_seconds=scan_budget_seconds,
+            repair_cycle=repair_cycle,
+            wait_for_interval=wait_for_interval,
+            monotonic_clock=monotonic_clock,
+        )
+
+    def create_postgres_scheduler_runner(
+        self,
+        *,
+        unit_of_work: PostgresUnitOfWork,
+        signer_readiness: ManagerSignerReadinessResourceAdapter,
+        max_listings: int,
+        initial_scan_immediately: bool,
+        scan_interval_seconds: float,
+        is_transient_failure: Callable[[Exception], bool],
+        job_purge_owner=None,
+        wait_for_interval: WaitForInterval | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+    ) -> GroupRunner:
+        """Build the production Scheduler runner from the landed PostgreSQL ports.
+
+        Runtime bounds, startup timing, transient classification and signer proof
+        are explicit dependencies. Missing, malformed, or mismatched readiness
+        skips only that Listing and advances the bounded cursor; it never fabricates
+        G1 readiness. TX-ALLOCATE's unknown COMMIT is reconciled with its original
+        four identities before the cursor advances.
+        The runner consumes its handle result; the composition-wide completion
+        observer must not repeat allocation reconciliation (or must deduplicate
+        by operation_id).
+        """
+        if type(max_listings) is not int or max_listings < 1:
+            raise ValueError("max_listings must be a positive integer")
+        if (
+            type(signer_readiness) is not ManagerSignerReadinessResourceAdapter
+            or signer_readiness._admission is not self._admission
+        ):
+            raise TypeError(
+                "signer readiness must use this composition's canonical admission owner"
+            )
+        if job_purge_owner is not None:
+            from gpu_marketplace.manager.job_purge_runtime import ManagerJobPurgeOwner
+            if (
+                type(job_purge_owner) is not ManagerJobPurgeOwner
+                or job_purge_owner.admission is not self._admission
+            ):
+                raise TypeError("Job purge owner must use this composition's canonical admission owner")
+        cursor: UUID | None = None
+
+        async def cycle() -> None:
+            nonlocal cursor
+            batch = await self.scheduler.observe(self.scheduler.submit_listing_discovery(
+                unit_of_work,
+                cursor=cursor,
+                max_listings=max_listings,
+            ))
+            if type(batch) is not ListingDiscoveryBatch:
+                raise TypeError("Listing discovery returned an invalid batch")
+            if batch.starting_cursor != cursor:
+                raise ValueError("Listing discovery returned a mismatched cursor")
+            if len(batch.locators) > max_listings:
+                raise ValueError("Listing discovery exceeded its injected bound")
+
+            inspected = 0
+            for locator in batch.locators:
+                if type(locator) is not ListingLocator:
+                    raise TypeError("Listing discovery returned an invalid locator")
+                signer = await signer_readiness.for_worker(locator.worker_id)
+                if (
+                    type(signer) is not SignerReadiness
+                    or signer.worker_id != locator.worker_id
+                ):
+                    logger.info("manager_scheduler_signer_readiness_unavailable")
+                    inspected += 1
+                    cursor = batch.cursor_after(inspected)
+                    continue
+                allocation = await self.scheduler.resolve_allocation(
+                    self.scheduler.submit_allocation_transaction(
+                        unit_of_work, listing_id=locator.listing_id, signer=signer,
+                    ),
+                    unit_of_work,
+                )
+                if (
+                    type(allocation) is Blocked
+                    and allocation.reason == "WORKER_SECURITY_HOLD"
+                ):
+                    # The locked TX-ALLOCATE check can discover a hold after
+                    # Listing discovery. Report a safe, identity-free alert,
+                    # then continue the inspected prefix so another Worker
+                    # can still make progress in this cycle.
+                    logger.warning("manager_scheduler_worker_security_hold")
+
+                inspected += 1
+                cursor = batch.cursor_after(inspected)
+
+            if job_purge_owner is not None:
+                await job_purge_owner.run_once()
+
+        return create_scheduler_group_runner(
+            cycle=cycle,
+            initial_scan_immediately=initial_scan_immediately,
+            scan_interval_seconds=scan_interval_seconds,
+            is_transient_failure=is_transient_failure,
+            wait_for_interval=wait_for_interval,
+            monotonic_clock=monotonic_clock,
+        )
+
+    def create_postgres_finalization_runner(
+        self,
+        *,
+        sessions: Callable,
+        lock_timeout_ms: int,
+        statement_timeout_ms: int,
+        max_bytes: int,
+        max_depth: int,
+        candidate_scan_bound: int,
+        due_scan_bound: int,
+        acknowledgement_capacity: int,
+        acknowledgement_max_attempts: int,
+        wait_for_interval: Callable[[asyncio.Event, float], Awaitable[bool]] | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+    ) -> GroupRunner:
+        """Create the real PostgreSQL Inbox verifier/finalizer runner.
+
+        Every database operation is one report-bound UoW submitted through this
+        composition's canonical admission owner. Finalization uses Gate B's
+        T1/T2 fence; unknown T2 commits use the read-only #137 provider and
+        required acknowledgements run on the reserved deadline lane. GA-6
+        rejection and deadline fallback writes remain unmounted.
+        Runtime limits are required inputs; no pool, timeout, parser or scan
+        parameter is selected here.
+
+        ``acknowledgement_capacity`` bounds the repository's in-memory
+        issued-ACK evidence. ``acknowledgement_max_attempts`` separately
+        bounds exact same-closure ACK attempts. Both remain PENDING_PARAMS
+        for production and must be explicitly injected; admission capacity is
+        not a substitute for the repository evidence bound.
+        """
+        for name, value in (
+            ("lock_timeout_ms", lock_timeout_ms),
+            ("statement_timeout_ms", statement_timeout_ms),
+            ("max_bytes", max_bytes),
+            ("max_depth", max_depth),
+            ("candidate_scan_bound", candidate_scan_bound),
+            ("due_scan_bound", due_scan_bound),
+            ("acknowledgement_capacity", acknowledgement_capacity),
+            ("acknowledgement_max_attempts", acknowledgement_max_attempts),
+        ):
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if not callable(sessions):
+            raise TypeError("a trusted PostgreSQL Session factory is required")
+
+        discovery = PostgresCandidateDiscovery(
+            sessions,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=statement_timeout_ms,
+        )
+        trusted_read = PostgresTrustedVerificationReadV1(
+            sessions,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=statement_timeout_ms,
+            max_bytes=max_bytes,
+            max_depth=max_depth,
+        )
+        unit_of_work = PostgresUnitOfWork(
+            sessions,
+            identity=MANAGER_IDENTITY,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=statement_timeout_ms,
+        )
+        owner_instance = uuid4()
+        finalizer = FinalizationRepository(
+            unit_of_work,
+            max_bytes=max_bytes,
+            max_depth=max_depth,
+            owner_instance=owner_instance,
+            acknowledgement_capacity=acknowledgement_capacity,
+        )
+        settlement = PostgresDeadlineSettlement(
+            sessions,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=statement_timeout_ms,
+            owner_instance=owner_instance,
+        )
+        owner = self.finalization_outcome_owner
+        acknowledgement_lock = asyncio.Lock()
+
+        async def observe_uow(
+            *,
+            kind: str,
+            lane: ManagerResourceLane,
+            operation: Callable[..., object],
+            wait_after_observation: bool = False,
+            detached_reconciler: Callable[
+                [ManagerResourceCompletion], Awaitable[bool]
+            ] | None = None,
+        ) -> ManagerResourceCompletion | None:
+            ticket = owner.register(kind, detached_reconciler=detached_reconciler)
+            try:
+                if lane is ManagerResourceLane.FINALIZATION_CANDIDATE:
+                    observation = await self.finalization.candidate_uow(
+                        ticket.owner_identity, operation
+                    )
+                else:
+                    observation = await self.finalization.deadline_uow(
+                        ticket.owner_identity, operation
+                    )
+            except BaseException:
+                owner.detach(ticket)
+                raise
+
+            if observation.state is FinalizationResourceState.SATURATED:
+                owner.discard_unsubmitted(ticket)
+                return None
+            if observation.state is FinalizationResourceState.OUTSTANDING:
+                if not wait_after_observation:
+                    owner.detach(ticket)
+                    return None
+            try:
+                return await owner.take(ticket)
+            except BaseException:
+                owner.detach(ticket)
+                raise
+
+        async def acknowledge_closure(
+            closure: ClosedFence,
+            source_completion: ManagerResourceCompletion,
+            *,
+            attempts_used: int = 0,
+        ) -> bool:
+            """Repeat only this closure's ACK within its explicit attempt budget."""
+            last_completion: ManagerResourceCompletion | None = None
+            async with acknowledgement_lock:
+                while attempts_used < acknowledgement_max_attempts:
+                    attempts_used += 1
+
+                    async def reconcile_detached_ack(
+                        detached: ManagerResourceCompletion,
+                    ) -> bool:
+                        error = detached.outcome.error
+                        if (
+                            type(error) is FinalizationCommitOutcomeUnknown
+                            and type(error.expected) is ClosureExpectation
+                            and error.expected.closure == closure
+                        ):
+                            if attempts_used < acknowledgement_max_attempts:
+                                return await acknowledge_closure(
+                                    closure,
+                                    source_completion,
+                                    attempts_used=attempts_used,
+                                )
+                            owner.mark_unresolved(detached)
+                            return True
+                        if error is None:
+                            result = detached.outcome.value
+                            if (
+                                type(result) is FenceAcknowledged
+                                and result.job_id == closure.intent.job_id
+                            ):
+                                return True
+                            if (
+                                type(result) is FenceWriteRolledBack
+                                and result.job_id == closure.intent.job_id
+                                and attempts_used < acknowledgement_max_attempts
+                            ):
+                                return await acknowledge_closure(
+                                    closure,
+                                    source_completion,
+                                    attempts_used=attempts_used,
+                                )
+                        # Deferred, mismatched, failed, or unrecognized outcomes
+                        # retain the exact source closure and block lifecycle.
+                        owner.mark_unresolved(source_completion)
+                        return True
+
+                    def acknowledge(report_sink: UowCleanupReportSink):
+                        return finalizer.acknowledge(closure, report=report_sink)
+
+                    completion = await observe_uow(
+                        kind="fence_acknowledgement",
+                        lane=ManagerResourceLane.FINALIZATION_DEADLINE,
+                        operation=acknowledge,
+                        wait_after_observation=True,
+                        detached_reconciler=reconcile_detached_ack,
+                    )
+                    if completion is None:
+                        break
+                    last_completion = completion
+                    if completion.outcome.error is not None:
+                        error = completion.outcome.error
+                        if (
+                            type(error) is FinalizationCommitOutcomeUnknown
+                            and type(error.expected) is ClosureExpectation
+                            and error.expected.closure == closure
+                        ):
+                            if attempts_used < acknowledgement_max_attempts:
+                                continue
+                        break
+                    result = completion.outcome.value
+                    if (
+                        type(result) is FenceAcknowledged
+                        and result.job_id == closure.intent.job_id
+                    ):
+                        return True
+                    if (
+                        type(result) is FenceWriteRolledBack
+                        and result.job_id == closure.intent.job_id
+                        and attempts_used < acknowledgement_max_attempts
+                    ):
+                        continue
+                    # Deferred is a no-write capacity signal. The exact source
+                    # outcome remains unresolved; never turn it into success.
+                    if (
+                        type(result) is FenceAcknowledgementDeferred
+                        and result.job_id == closure.intent.job_id
+                    ):
+                        break
+                    break
+            if (
+                last_completion is not None
+                and type(last_completion.outcome.error)
+                is FinalizationCommitOutcomeUnknown
+                and type(last_completion.outcome.error.expected)
+                is ClosureExpectation
+                and last_completion.outcome.error.expected.closure == closure
+            ):
+                # This completion carries the exact closure even when the
+                # accepted ACK COMMIT answer remains unknown.
+                owner.mark_unresolved(last_completion)
+            else:
+                # Deferred/no-effect ACK outcomes do not carry the closure;
+                # retain the exact source completion that does.
+                owner.mark_unresolved(source_completion)
+            return False
+
+        async def reconcile_unknown_commit(
+            completion: ManagerResourceCompletion,
+        ) -> bool:
+            owner_identity = completion.operation.owner_identity
+            if (
+                type(owner_identity) is tuple
+                and len(owner_identity) == 2
+                and owner_identity[0] == "finalization_intent"
+            ):
+                return await reconcile_abandoned_intent(completion)
+            error = completion.outcome.error
+            if type(error) is not FinalizationCommitOutcomeUnknown:
+                return False
+            expected = error.expected
+            if type(expected) is not FinalizeExpectation:
+                return False
+
+            def closure_matches_expectation(closure: ClosedFence) -> bool:
+                intent = closure.intent
+                return (
+                    intent.job_id == expected.job_id
+                    and intent.attempt_id == expected.attempt_id
+                    and intent.operation_id == expected.operation_id
+                    and intent.kind is SettlementKind.FINALIZE
+                    and intent.inbox_id == expected.inbox_id
+                    and intent.result_id == expected.result_id
+                    and intent.version == expected.version
+                )
+
+            def reconcile(report_sink: UowCleanupReportSink):
+                return settlement.reconcile_settlement(expected, report=report_sink)
+
+            reconciled = await observe_uow(
+                kind="reconcile",
+                lane=ManagerResourceLane.FINALIZATION_DEADLINE,
+                operation=reconcile,
+                wait_after_observation=True,
+            )
+            if reconciled is None or reconciled.outcome.error is not None:
+                return False
+            result = reconciled.outcome.value
+            if type(result) is not FencedReconciliation:
+                return False
+            if (
+                result.action is FenceAction.FINISHED
+                and type(result.answer) is Settled
+                and result.answer.graph is GraphClass.FINALIZED
+            ):
+                return True
+            if result.action is FenceAction.DONE and type(result.answer) in {
+                Settled,
+                NotSettled,
+            }:
+                # DONE means this exact operation's ACK is already known. Only
+                # the two coherent FINALIZE graphs are accepted here.
+                return result.answer.graph in {
+                    GraphClass.FINALIZED,
+                    GraphClass.RUNNING,
+                }
+            if (
+                result.action is FenceAction.ACKNOWLEDGE
+                and type(result.closure) is ClosedFence
+                and result.closure.closed_as in {ClosedAs.NO_EFFECT, ClosedAs.ROLLED_BACK}
+                and closure_matches_expectation(result.closure)
+            ):
+                return await acknowledge_closure(result.closure, reconciled)
+            if (
+                result.action is FenceAction.TIGHTEN
+                and type(result.reason) is UnresolvedReason
+            ):
+                intent = FenceIntent(
+                    expected.job_id,
+                    expected.attempt_id,
+                    expected.operation_id,
+                    SettlementKind.FINALIZE,
+                    expected.inbox_id,
+                    expected.result_id,
+                    None,
+                    expected.version,
+                )
+
+                def tighten(report_sink: UowCleanupReportSink):
+                    return finalizer.mark_unresolved(
+                        intent, result.reason, report=report_sink
+                    )
+
+                tightened = await observe_uow(
+                    kind="fence_unresolved",
+                    lane=ManagerResourceLane.FINALIZATION_DEADLINE,
+                    operation=tighten,
+                    wait_after_observation=True,
+                )
+                if tightened is not None and type(tightened.outcome.value) is FenceMarked:
+                    owner.mark_unresolved(completion)
+                return False
+            return False
+
+        async def close_rolled_back_and_acknowledge(
+            intent: FenceIntent,
+            *,
+            kind: str,
+        ) -> bool:
+            def close_rolled_back(report_sink: UowCleanupReportSink):
+                return finalizer.close_rolled_back(intent, report=report_sink)
+
+            closed = await observe_uow(
+                kind=kind,
+                lane=ManagerResourceLane.FINALIZATION_DEADLINE,
+                operation=close_rolled_back,
+                wait_after_observation=True,
+            )
+            if closed is None:
+                return False
+            if closed.outcome.error is not None:
+                expected = getattr(closed.outcome.error, "expected", None)
+                closure = (
+                    expected.closure
+                    if type(closed.outcome.error) is FinalizationCommitOutcomeUnknown
+                    and type(expected) is ClosureExpectation
+                    else None
+                )
+            else:
+                closure = closed.outcome.value
+            if (
+                type(closure) is not ClosedFence
+                or closure.intent != intent
+                or closure.closed_as is not ClosedAs.ROLLED_BACK
+            ):
+                return False
+            # Retain the close completion because it carries the exact closure
+            # if the following ACK is deferred or has an unknown answer.
+            return await acknowledge_closure(closure, closed)
+
+        async def reconcile_detached_finalization(
+            completion: ManagerResourceCompletion,
+            intent: FenceIntent,
+        ) -> bool:
+            """Handle the exact T2 result when its runner detached."""
+            if type(completion.outcome.error) is FinalizationCommitOutcomeUnknown:
+                return await reconcile_unknown_commit(completion)
+            if completion.outcome.error is not None:
+                return False
+            result = completion.outcome.value
+            if report_worker_security_hold(result):
+                # The provider contract carries a T2 hold inside
+                # NoEffectClosed so its exact closure can still be ACKed. A
+                # direct T2 answer lacks that closure and is not proof that
+                # the operation registry can settle.
+                return False
+            if type(result) is Finalized:
+                return result.job_id == intent.job_id
+            if type(result) is NoEffectClosed:
+                closure = result.closure
+                if (
+                    type(closure) is not ClosedFence
+                    or closure.intent != intent
+                    or closure.closed_as is not ClosedAs.NO_EFFECT
+                ):
+                    return False
+                report_worker_security_hold(result.outcome)
+                return await acknowledge_closure(closure, completion)
+            if type(result) is FinalizeRolledBack:
+                expected = FinalizeExpectation(
+                    intent.job_id,
+                    intent.attempt_id,
+                    intent.inbox_id,
+                    intent.result_id,
+                    intent.operation_id,
+                    intent.version,
+                )
+                if type(result.expected) is not FinalizeExpectation or result.expected != expected:
+                    return False
+                return await close_rolled_back_and_acknowledge(
+                    intent, kind="detached_finalize_rollback_close"
+                )
+            if type(result) is FenceWriteRolledBack:
+                if result.job_id != intent.job_id:
+                    return False
+                return await close_rolled_back_and_acknowledge(
+                    intent, kind="detached_finalize_no_effect_close"
+                )
+            # Unknown and contradictory result types are never positive proof.
+            return False
+
+        async def reconcile_abandoned_intent(
+            completion: ManagerResourceCompletion,
+        ) -> bool:
+            """An unobserved T1 may be closed only because its caller never sent T2."""
+            error = completion.outcome.error
+            if error is None:
+                opened = completion.outcome.value
+                if type(opened) in {IntentOpened, IntentAlreadyOpen}:
+                    intent = opened.intent
+                else:
+                    # T1 returned a known no-open result (for example, a held
+                    # fence or proven rollback); no T2 could have been sent.
+                    report_worker_security_hold(opened)
+                    return True
+            elif (
+                type(error) is FinalizationCommitOutcomeUnknown
+                and type(error.expected) is IntentExpectation
+            ):
+                intent = error.expected.intent
+                if type(intent) is not FenceIntent:
+                    return False
+
+                def read_intent(report_sink: UowCleanupReportSink):
+                    return finalizer.read_fence(intent.job_id, report=report_sink)
+
+                readback = await observe_uow(
+                    kind="late_finalization_intent_readback",
+                    lane=ManagerResourceLane.FINALIZATION_DEADLINE,
+                    operation=read_intent,
+                    wait_after_observation=True,
+                )
+                snapshot = (
+                    readback.outcome.value
+                    if readback is not None and readback.outcome.error is None
+                    else None
+                )
+                if not (
+                    snapshot is not None
+                    and snapshot.state is FenceState.OPEN
+                    and snapshot.operation_id == intent.operation_id
+                    and snapshot.kind is SettlementKind.FINALIZE
+                    and snapshot.version == intent.version
+                    and snapshot.owner_instance == owner_instance
+                ):
+                    return False
+            else:
+                return False
+
+            def close_rolled_back(report_sink: UowCleanupReportSink):
+                return finalizer.close_rolled_back(intent, report=report_sink)
+
+            closed = await observe_uow(
+                kind="late_finalization_intent_close",
+                lane=ManagerResourceLane.FINALIZATION_DEADLINE,
+                operation=close_rolled_back,
+                wait_after_observation=True,
+            )
+            if closed is None:
+                return False
+            if closed.outcome.error is not None:
+                error = closed.outcome.error
+                expected = getattr(error, "expected", None)
+                closure = (
+                    expected.closure
+                    if type(error) is FinalizationCommitOutcomeUnknown
+                    and type(expected) is ClosureExpectation
+                    else None
+                )
+                return (
+                    type(closure) is ClosedFence
+                    and closure.intent == intent
+                    and closure.closed_as is ClosedAs.ROLLED_BACK
+                    and await acknowledge_closure(closure, closed)
+                )
+            return (
+                type(closed.outcome.value) is ClosedFence
+                and closed.outcome.value.intent == intent
+                and closed.outcome.value.closed_as is ClosedAs.ROLLED_BACK
+                and await acknowledge_closure(closed.outcome.value, closed)
+            )
+
+        def report_worker_security_hold(outcome: object) -> bool:
+            """Recognize only the canonical optional provider result and alert safely."""
+            held_type = getattr(finalization_contract_types, "SecurityHeld", None)
+            if not isinstance(held_type, type) or type(outcome) is not held_type:
+                return False
+            logger.warning("manager_finalization_worker_security_hold")
+            return True
+
+        owner.set_late_reconciler(reconcile_unknown_commit)
+
+        candidate_cursor: PendingCursor | None = None
+        due_cursor = None
+
+        async def locate_candidate() -> CandidateLocator | None:
+            nonlocal candidate_cursor
+            requested_cursor = candidate_cursor
+
+            def discover(report_sink: UowCleanupReportSink) -> CandidateBatch:
+                return discovery.list_pending_candidates(
+                    requested_cursor,
+                    candidate_scan_bound,
+                    report=report_sink,
+                )
+
+            try:
+                completion = await observe_uow(
+                    kind="candidate_discovery",
+                    lane=ManagerResourceLane.FINALIZATION_CANDIDATE,
+                    operation=discover,
+                )
+            except DependencyUnavailable:
+                logger.info("manager_finalization_candidate_discovery_unavailable")
+                return None
+            if completion is None:
+                return None
+            if completion.outcome.error is not None:
+                raise completion.outcome.error
+            batch = completion.outcome.value
+            if type(batch) is not CandidateBatch:
+                raise TypeError("candidate discovery returned an invalid batch")
+            if not batch.candidates:
+                candidate_cursor = None
+                return None
+            candidate = batch.candidates[0]
+            if type(candidate) is not CandidateLocator:
+                raise TypeError("candidate discovery returned an invalid locator")
+            candidate_cursor = PendingCursor(candidate.received_at, candidate.inbox_id)
+            return candidate
+
+        async def load_evidence(
+            candidate: CandidateLocator,
+        ) -> VerificationSnapshotV1:
+            def read(report_sink: UowCleanupReportSink) -> VerificationSnapshotV1:
+                return trusted_read.read_verification_snapshot(
+                    candidate.inbox_id,
+                    report=report_sink,
+                )
+
+            completion = await observe_uow(
+                kind="trusted_read",
+                lane=ManagerResourceLane.FINALIZATION_CANDIDATE,
+                operation=read,
+            )
+            if completion is None:
+                raise FinalizationObservationPending()
+            if completion.outcome.error is not None:
+                raise completion.outcome.error
+            snapshot = completion.outcome.value
+            if type(snapshot) is not VerificationSnapshotV1:
+                raise TypeError("trusted verification read returned an invalid snapshot")
+            return snapshot
+
+        async def verify(evidence: VerificationSnapshotV1):
+            return verify_snapshot_v1(
+                evidence,
+                max_bytes=max_bytes,
+                max_depth=max_depth,
+            )
+
+        async def finalize(
+            candidate: CandidateLocator,
+            _evidence: VerificationSnapshotV1,
+            verdict: VerifiedV1Receipt | RejectedV1Receipt,
+        ) -> object:
+            if type(verdict) is RejectedV1Receipt:
+                # GA-6 is held. Do not call reject_candidate or mutate durable
+                # state from an unapproved rejection-provenance path.
+                logger.info("manager_finalization_rejection_held_ga6")
+                return None
+            if type(verdict) is not VerifiedV1Receipt:
+                raise TypeError("verifier returned an invalid typed verdict")
+
+            operation_id = uuid4()
+
+            def open_intent(report_sink: UowCleanupReportSink):
+                return finalizer.open_intent(
+                    candidate.job_id,
+                    SettlementKind.FINALIZE,
+                    operation_id,
+                    inbox_id=verdict.inbox_id,
+                    result_id=verdict.result_id,
+                    report=report_sink,
+                )
+
+            opened = await observe_uow(
+                kind="finalization_intent",
+                lane=ManagerResourceLane.FINALIZATION_CANDIDATE,
+                operation=open_intent,
+                wait_after_observation=True,
+            )
+            if opened is None:
+                return None
+            if opened.outcome.error is not None:
+                error = opened.outcome.error
+                if (
+                    type(error) is not FinalizationCommitOutcomeUnknown
+                    or type(error.expected) is not IntentExpectation
+                ):
+                    raise error
+                intent = error.expected.intent
+
+                def read_intent(report_sink: UowCleanupReportSink):
+                    return finalizer.read_fence(candidate.job_id, report=report_sink)
+
+                readback = await observe_uow(
+                    kind="finalization_intent_reconciliation",
+                    lane=ManagerResourceLane.FINALIZATION_CANDIDATE,
+                    operation=read_intent,
+                    wait_after_observation=True,
+                )
+                snapshot = (
+                    readback.outcome.value
+                    if readback is not None and readback.outcome.error is None
+                    else None
+                )
+                if not (
+                    type(intent) is FenceIntent
+                    and snapshot is not None
+                    and snapshot.state is FenceState.OPEN
+                    and snapshot.operation_id == intent.operation_id
+                    and snapshot.kind is SettlementKind.FINALIZE
+                    and snapshot.version == intent.version
+                    and snapshot.owner_instance == owner_instance
+                    and intent.operation_id == operation_id
+                    and intent.inbox_id == verdict.inbox_id
+                    and intent.result_id == verdict.result_id
+                ):
+                    owner.mark_unresolved(opened)
+                    raise ManagerFinalizationCommitUnresolved()
+            else:
+                intent_result = opened.outcome.value
+                if type(intent_result) is IntentOpened:
+                    intent = intent_result.intent
+                elif type(intent_result) is IntentAlreadyOpen:
+                    intent = intent_result.intent
+                else:
+                    # A held slot, stale candidate, terminal graph, or rolled
+                    # back T1 is not authority to send T2.
+                    report_worker_security_hold(intent_result)
+                    return intent_result
+
+            # Make the post-T1/pre-T2 cancellation point explicit. If canceled
+            # here, the already-completed T1 is handed to the outcome owner,
+            # which readbacks and closes only that exact unused intent.
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                await owner.reconcile_observed(opened)
+                raise
+
+            def commit(report_sink: UowCleanupReportSink):
+                return finalizer.finalize_one(
+                    candidate.job_id,
+                    verdict,
+                    intent,
+                    report=report_sink,
+                )
+
+            async def reconcile_detached(
+                detached: ManagerResourceCompletion,
+            ) -> bool:
+                return await reconcile_detached_finalization(detached, intent)
+
+            completion = await observe_uow(
+                kind="finalize",
+                lane=ManagerResourceLane.FINALIZATION_CANDIDATE,
+                operation=commit,
+                detached_reconciler=reconcile_detached,
+            )
+            if completion is None:
+                return None
+            if type(completion.outcome.error) is FinalizationCommitOutcomeUnknown:
+                if await owner.reconcile_observed(completion):
+                    return _FinalizationCommitReconciled(candidate.job_id)
+                raise ManagerFinalizationCommitUnresolved()
+            if completion.outcome.error is not None:
+                raise completion.outcome.error
+            result = completion.outcome.value
+            if type(result) in {
+                FinalizeRolledBack,
+                FenceWriteRolledBack,
+                RejectedCandidate,
+            }:
+                # This result proves T2 did not commit (or abandoned before a
+                # COMMIT). Close only that exact OPEN intent as ROLLED_BACK.
+                def close_rolled_back(report_sink: UowCleanupReportSink):
+                    return finalizer.close_rolled_back(intent, report=report_sink)
+
+                closed = await observe_uow(
+                    kind="finalization_rolled_back_close",
+                    lane=ManagerResourceLane.FINALIZATION_CANDIDATE,
+                    operation=close_rolled_back,
+                    wait_after_observation=True,
+                )
+                if closed is None:
+                    owner.mark_unresolved(completion)
+                    raise ManagerFinalizationCommitUnresolved()
+                if closed.outcome.error is not None:
+                    error = closed.outcome.error
+                    expected = getattr(error, "expected", None)
+                    closure = (
+                        expected.closure
+                        if type(error) is FinalizationCommitOutcomeUnknown
+                        and type(expected) is ClosureExpectation
+                        else None
+                    )
+                    if (
+                        type(closure) is not ClosedFence
+                        or closure.intent != intent
+                        or closure.closed_as is not ClosedAs.ROLLED_BACK
+                        or not await acknowledge_closure(closure, closed)
+                    ):
+                        owner.mark_unresolved(completion)
+                        raise ManagerFinalizationCommitUnresolved()
+                elif (
+                    type(closed.outcome.value) is not ClosedFence
+                    or not await acknowledge_closure(closed.outcome.value, closed)
+                ):
+                    owner.mark_unresolved(completion)
+                    raise ManagerFinalizationCommitUnresolved()
+                return result
+            if type(result) is NoEffectClosed:
+                report_worker_security_hold(result.outcome)
+                if not await acknowledge_closure(result.closure, completion):
+                    raise ManagerFinalizationCommitUnresolved()
+                result = result.outcome
+            elif report_worker_security_hold(result):
+                owner.mark_unresolved(completion)
+                raise ManagerFinalizationCommitUnresolved()
+            elif type(result) is FenceLost:
+                owner.mark_unresolved(completion)
+                raise ManagerFinalizationCommitUnresolved()
+            if type(result) is PrecedingPending:
+                # The provider's cursor is authoritative only within its scan;
+                # restart the next candidate pass from the head.
+                nonlocal candidate_cursor
+                candidate_cursor = None
+            return result
+
+        async def evaluate_deadlines() -> DueBatch | None:
+            nonlocal due_cursor
+            requested_cursor = due_cursor
+
+            def scan_due(report_sink: UowCleanupReportSink) -> DueBatch:
+                return discovery.list_due_running_jobs(
+                    requested_cursor,
+                    due_scan_bound,
+                    report=report_sink,
+                )
+
+            try:
+                completion = await observe_uow(
+                    kind="deadline_scan",
+                    lane=ManagerResourceLane.FINALIZATION_DEADLINE,
+                    operation=scan_due,
+                )
+            except DependencyUnavailable:
+                logger.info("manager_finalization_deadline_discovery_unavailable")
+                return None
+            if completion is None:
+                return None
+            if completion.outcome.error is not None:
+                raise completion.outcome.error
+            batch = completion.outcome.value
+            if type(batch) is not DueBatch:
+                raise TypeError("deadline discovery returned an invalid batch")
+            due_cursor = batch.next_after if batch.has_more else None
+            if batch.jobs:
+                # Gate B remains HOLD. Discovery is read-only and no fallback
+                # write is issued from the composition root.
+                logger.info(
+                    "manager_finalization_deadline_fallback_held",
+                    extra={"due_job_count": len(batch.jobs)},
+                )
+            return batch
+
+        def transient(error: Exception) -> bool:
+            return type(error) in {
+                FinalizationObservationPending,
+                DependencyUnavailable,
+                TrustedReadUnavailableV1,
+            }
+
+        def report_transient(
+            _candidate: CandidateLocator,
+            category: str,
+        ) -> None:
+            logger.info(
+                "manager_finalization_dependency_unavailable",
+                extra={"failure_category": category},
+            )
+
+        coordinator = InboxFinalizationCoordinator(
+            locate_candidate=locate_candidate,
+            load_evidence=load_evidence,
+            verify=verify,
+            finalize=finalize,
+            evaluate_deadlines=evaluate_deadlines,
+            is_transient_dependency_failure=transient,
+            report_transient_dependency_failure=report_transient,
+        )
+
+        async def wait_for_stop_or_owner_failure(
+            stop_event: asyncio.Event,
+            seconds: float,
+        ) -> bool:
+            wait = wait_for_interval
+            if wait is None:
+                async def wait(stop: asyncio.Event, delay: float) -> bool:
+                    try:
+                        await asyncio.wait_for(stop.wait(), timeout=delay)
+                    except TimeoutError:
+                        return stop.is_set()
+                    return True
+
+            interval_task = asyncio.create_task(wait(stop_event, seconds))
+            fatal_task = asyncio.create_task(owner.fatal_event.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    (interval_task, fatal_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if fatal_task in done and owner.has_fatal_outcome:
+                    return True
+                return interval_task.result()
+            finally:
+                for task in (interval_task, fatal_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(interval_task, fatal_task, return_exceptions=True)
+
+        async def run(context) -> None:
+            if context.group is not ManagerGroup.INBOX_VERIFICATION_FINALIZATION_DEADLINE:
+                raise ValueError("Finalization runner requires its dedicated Manager group")
+
+            async def cycle() -> None:
+                await coordinator.run_once()
+                if owner.has_fatal_outcome:
+                    raise ManagerFinalizationCommitUnresolved()
+
+            poller_options: dict[str, object] = {
+                "cycle": cycle,
+                "stop_event": context.stop_event,
+                "claim_allowed": lambda: context.claims_allowed,
+                "on_cycle_completed": context.heartbeat,
+                "wait_for_interval": wait_for_stop_or_owner_failure,
+            }
+            if monotonic_clock is not None:
+                poller_options["monotonic_clock"] = monotonic_clock
+            await InboxFinalizationPoller(**poller_options).run()  # type: ignore[arg-type]
+            if owner.has_fatal_outcome:
+                raise ManagerFinalizationCommitUnresolved()
+
+        return run
+
+
+
+class ManagerSignerReadinessResourceAdapter:
+    """Run G1 key read and proof through bounded ownership in two phases.
+
+    The active-key read is a whole UoW submitted through ``submit_db`` with
+    this operation's cleanup capability. The proof is attempted only after its
+    exact completion callback ran and the same operation has no unresolved DB
+    ownership or outcome delivery. The proof runs through this same admission
+    owner's bounded executor and outcome registry with zero DB connections;
+    only the DB connection and DB reservation are released before HTTP. The
+    adapter submits only the canonical verifier's ``prove`` method with its
+    typed read result; the admission owner does not prove arbitrary callables
+    are DB-free.
+    """
+
+    def __init__(
+        self,
+        admission: ManagerResourceAdmission,
+        verifier: SignerReadinessVerifier,
+        on_outcome: Callable[[ManagerResourceCompletion], Any],
+    ) -> None:
+        if not isinstance(admission, ManagerResourceAdmission):
+            raise TypeError("admission must be a ManagerResourceAdmission")
+        if type(verifier) is not SignerReadinessVerifier:
+            raise TypeError("verifier must be the canonical SignerReadinessVerifier")
+        if not callable(on_outcome):
+            raise TypeError("on_outcome must be callable")
+        self._admission = admission
+        self._verifier = verifier
+        self._on_outcome = on_outcome
+
+    async def for_worker(self, worker_id: UUID) -> SignerReadiness | SignerNotReady:
+        """Read one trusted key snapshot, then prove it only after DB cleanup."""
+
+        read_completion = await self._submit_and_observe(
+            lambda on_outcome: self._admission.submit_db(
+                ManagerResourceLane.SCHEDULER,
+                ManagerResourceVector(1, 1, 1),
+                self._verifier.read_key_snapshot,
+                worker_id,
+                on_outcome=on_outcome,
+            )
+        )
+        if read_completion.outcome.error is not None:
+            raise read_completion.outcome.error
+
+        read = read_completion.outcome.value
+        if type(read) is SignerNotReady:
+            return read
+        if type(read) is not SignerKeyReadV1:
+            raise TypeError("G1 key read returned an invalid typed outcome")
+
+        # submit_db's synchronous observer has consumed the operation-bound
+        # report and released this operation's executor/DB reservations before
+        # this coroutine resumes. Submit the blocking HTTP/verification step
+        # through the same owner with an executor slot and registry entry but
+        # zero DB connections. It cannot run via verify(), which would reacquire
+        # keys outside the canonical owner.
+        proof_completion = await self._submit_and_observe(
+            lambda on_outcome: self._admission.submit_non_db(
+                ManagerResourceLane.SCHEDULER,
+                ManagerResourceVector(1, 0, 1),
+                self._verifier.prove,
+                read,
+                on_outcome=on_outcome,
+            ),
+            deliver_to_manager_owner=False,
+        )
+        if proof_completion.outcome.error is not None:
+            raise proof_completion.outcome.error
+        proof = proof_completion.outcome.value
+        if type(proof) not in {SignerReadiness, SignerNotReady}:
+            raise TypeError("G1 proof returned an invalid typed outcome")
+        return proof
+
+    async def _submit_and_observe(
+        self, submit, *, deliver_to_manager_owner: bool = True
+    ) -> ManagerResourceCompletion:
+        loop = asyncio.get_running_loop()
+        delivered = asyncio.Event()
+        completions: list[ManagerResourceCompletion] = []
+
+        def observe(completion: ManagerResourceCompletion) -> None:
+            try:
+                if deliver_to_manager_owner:
+                    self._on_outcome(completion)
+            finally:
+                completions.append(completion)
+                # Wake only after ManagerResourceAdmission has finished its
+                # cleanup, callback accounting, and per-operation release.
+                loop.call_soon(delivered.set)
+
+        submit(observe)
+        await delivered.wait()
+        if len(completions) != 1:
+            raise RuntimeError("Manager G1 operation completion was not unique")
+        completion = completions[0]
+        operation_id = completion.operation.operation_id
+        snapshot = self._admission.snapshot()
+
+        unresolved_db = tuple(
+            ownership
+            for ownership in snapshot.unresolved_db_ownership
+            if ownership.operation.operation_id == operation_id
+        )
+        if unresolved_db:
+            raise ManagerResourceOwnershipError(unresolved_db)
+
+        unresolved_operations = tuple(
+            operation
+            for operation in snapshot.unresolved_operations
+            if operation.operation_id == operation_id
+        )
+        if unresolved_operations:
+            unresolved_completions = tuple(
+                item
+                for item in self._admission.unresolved_outcome_completions()
+                if item.operation.operation_id == operation_id
+            )
+            raise ManagerResourceOutcomeDeliveryError(
+                unresolved_operations,
+                unresolved_completions=unresolved_completions,
+            )
+        return completion
+
+
+class ManagerReadinessResourceAdapter:
+    """Run the readiness UoW through the same owner before starting runners."""
+
+    def __init__(
+        self,
+        admission: ManagerResourceAdmission,
+        operation: ManagerPhase2ReadinessOperation,
+    ) -> None:
+        if not isinstance(admission, ManagerResourceAdmission):
+            raise TypeError("admission must be a ManagerResourceAdmission")
+        if not callable(operation):
+            raise TypeError("phase 2 readiness operation must be callable")
+        self._admission = admission
+        self._operation = operation
+
+    async def __call__(self) -> None:
+        handle = self._admission.submit_db(
+            ManagerResourceLane.SCHEDULER,
+            ManagerResourceVector(1, 1, 1),
+            self._operation,
+            on_outcome=lambda _completion: None,
+        )
+        result = await handle.wait()
+        # Worker return alone does not attest cleanup. Admission's callback
+        # accounts the operation-bound report on this loop before startup may
+        # consume a successful readiness result.
+        await asyncio.sleep(0)
+        snapshot = self._admission.snapshot()
+        if snapshot.unresolved_outcome_deliveries:
+            raise ManagerResourceOutcomeDeliveryError(
+                snapshot.unresolved_outcome_deliveries,
+                unresolved_completions=self._admission.unresolved_outcome_completions(),
+            )
+        if snapshot.db_admissions_closed:
+            raise ManagerResourceOwnershipError(snapshot.unresolved_db_ownership)
+        if result is not None:
+            raise TypeError("readiness operation must return None on success")
+
+
+class SchedulerResourceAdapter:
+    """Scheduler UoW submit port bound to the composition's admission owner."""
+
+    def __init__(self, admission: ManagerResourceAdmission, on_outcome: Callable) -> None:
+        if not isinstance(admission, ManagerResourceAdmission):
+            raise TypeError("admission must be a ManagerResourceAdmission")
+        if not callable(on_outcome):
+            raise TypeError("on_outcome must be callable")
+        self._admission = admission
+        self._on_outcome = on_outcome
+        self._allocation_tasks = set()
+        self._allocation_failures = []
+        self._allocation_overflow = False
+
+
+    def submit(self, operation, /, *args, **kwargs):
+        return self._admission.submit_db(
+            ManagerResourceLane.SCHEDULER,
+            ManagerResourceVector(1, 1, 1),
+            operation,
+            *args,
+            on_outcome=self._on_outcome,
+            **kwargs,
+        )
+
+    def submit_owned(self, operation, /, *, owner_identity: str | tuple[str, str]):
+        """Submit a report-bound DB operation with stable redacted ownership."""
+        return self._admission.submit_db(
+            ManagerResourceLane.SCHEDULER,
+            ManagerResourceVector(1, 1, 1),
+            operation,
+            on_outcome=self._on_outcome,
+            owner_identity=owner_identity,
+        )
+
+    async def observe(self, handle):
+        """Do not advance the Scheduler after ownership or delivery fails."""
+        result = await handle.wait()
+        # Admission's completion observer runs on this loop; give its callback
+        # an event-loop turn before reading the shared fail-closed barriers.
+        await asyncio.sleep(0)
+        snapshot = self._admission.snapshot()
+        if snapshot.unresolved_outcome_deliveries:
+            raise ManagerResourceOutcomeDeliveryError(
+                snapshot.unresolved_outcome_deliveries,
+                unresolved_completions=self._admission.unresolved_outcome_completions(),
+            )
+        if snapshot.db_admissions_closed:
+            raise ManagerResourceOwnershipError(snapshot.unresolved_db_ownership)
+        return result
+
+    async def resolve_allocation(self, handle, unit_of_work):
+        """Own accepted allocation and its read-only reconciliation past cancellation."""
+        async def resolve():
+            identity = ("allocation", "pending")
+            try:
+                result = await self.observe(handle)
+                if type(result) is CommitOutcomeUnknown:
+                    expected = (result.listing_id, result.job_id, result.attempt_id, result.event_id)
+                    identity = (str(result.job_id), str(result.attempt_id))
+                    reconciled = await self.observe(self.submit_allocation_reconciliation(
+                        unit_of_work, expected=expected
+                    ))
+                    if type(reconciled) is AllocationNotCommitted:
+                        return result
+                    if type(reconciled) is not AllocationCommitted or (
+                        reconciled.job_id, reconciled.attempt_id, reconciled.event_id
+                    ) != expected[1:]:
+                        raise RuntimeError("allocation durable state remains unresolved")
+                    return result
+                if type(result) not in {Allocated, Blocked, Noop}:
+                    raise TypeError("invalid allocation outcome")
+                return result
+            except BaseException:
+                outcome = handle.outcome().value
+                if type(outcome) in {CommitOutcomeUnknown, Allocated}:
+                    identity = (str(outcome.job_id), str(outcome.attempt_id))
+                self._allocation_failures.append(identity)
+                if type(outcome) is CommitOutcomeUnknown:
+                    # Preserve all four original UUIDs in the existing redacted
+                    # owner-identity envelope; these are transient outcomes only.
+                    self._allocation_failures.append((str(outcome.listing_id), str(outcome.event_id)))
+                raise
+        # A runner submits only one allocation at a time. Retained work and
+        # failures share the existing admission registry's explicit bound.
+        bound = self._admission.snapshot().capacity.outstanding_operations
+        if len(self._allocation_tasks) + len(self._allocation_failures) >= bound:
+            self._allocation_overflow = True
+            raise ManagerResourceOutcomeDeliveryError(unresolved_owner_identities=tuple(self._allocation_failures) + (("allocation", "owner_capacity"),))
+        task = asyncio.create_task(resolve(), name="manager:allocation-reconciliation")
+        self._allocation_tasks.add(task)
+        def finished(done):
+            self._allocation_tasks.discard(done)
+            if not done.cancelled():
+                done.exception()
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
+    async def drain(self):
+        cancellation = None
+        while self._allocation_tasks:
+            joined = asyncio.gather(*tuple(self._allocation_tasks), return_exceptions=True)
+            while not joined.done():
+                try:
+                    await asyncio.shield(joined)
+                except asyncio.CancelledError as error:
+                    if cancellation is None:
+                        cancellation = error
+            await joined
+        failure = None
+        if self._allocation_failures or self._allocation_overflow:
+            failure = ManagerResourceOutcomeDeliveryError(
+                unresolved_owner_identities=tuple(self._allocation_failures) + ((("allocation", "owner_capacity"),) if self._allocation_overflow else ())
+            )
+        if cancellation is not None:
+            if failure is not None:
+                cancellation.outcome_delivery_error = failure
+                cancellation.add_note("Allocation reconciliation remains unresolved after owner drain.")
+            raise cancellation
+        if failure is not None:
+            raise failure
+
+    def submit_listing_discovery(
+        self,
+        unit_of_work: PostgresUnitOfWork,
+        *,
+        cursor: UUID | None,
+        max_listings: int,
+    ) -> OperationHandle[ListingDiscoveryBatch]:
+        """Run the landed Listing discovery adapter with this operation's sink."""
+
+        def discover(report_sink: UowCleanupReportSink) -> ListingDiscoveryBatch:
+            read_uow = _OperationBoundReadUnitOfWork(unit_of_work, report_sink)
+            return PostgresListingDiscovery(read_uow).discover_listings(
+                cursor=cursor,
+                max_listings=max_listings,
+            )
+
+        return self.submit(discover)
+
+    def submit_allocation_transaction(
+        self,
+        unit_of_work: PostgresUnitOfWork,
+        *,
+        listing_id: UUID,
+        signer: SignerReadiness,
+    ) -> OperationHandle[AllocationOutcome]:
+        """Run the real TX-ALLOCATE provider with this operation's report sink.
+
+        The provider's current API does not expose a report keyword. The
+        operation-bound UoW wrapper forwards the admission owner's sink to its
+        write call without changing TV2's transaction contract.
+        """
+
+        def allocate(report_sink: UowCleanupReportSink) -> AllocationOutcome:
+            operation_uow = _OperationBoundReadUnitOfWork(
+                unit_of_work, report_sink
+            )
+            return PostgresAllocationTransaction(
+                operation_uow
+            ).allocate_one_listing(listing_id, signer)
+
+        return self.submit(allocate)
+
+    def submit_allocation_reconciliation(
+        self,
+        unit_of_work: PostgresUnitOfWork,
+        *,
+        expected: tuple[UUID, UUID, UUID, UUID],
+    ) -> OperationHandle[AllocationReconciliation]:
+        """Run the landed read-only allocation graph adapter with its sink."""
+
+        def reconcile(
+            report_sink: UowCleanupReportSink,
+        ) -> AllocationReconciliation:
+            read_uow = _OperationBoundReadUnitOfWork(unit_of_work, report_sink)
+            return PostgresAllocationReconciliation(read_uow).reconcile_allocation(
+                expected=expected,
+            )
+
+        return self.submit(reconcile)
+
+
+class _OperationBoundReadUnitOfWork:
+    """Forward one operation-bound sink into the shared UoW read or write."""
+
+    def __init__(
+        self,
+        unit_of_work: PostgresUnitOfWork,
+        report_sink: UowCleanupReportSink,
+    ) -> None:
+        self._unit_of_work = unit_of_work
+        self._report_sink = report_sink
+
+    def read(self, operation, *, report=None):
+        if report is not None:
+            raise ValueError("the operation-bound cleanup report cannot be replaced")
+        return self._unit_of_work.read(operation, report=self._report_sink)
+
+    def write(self, operation, *, report=None):
+        if report is not None:
+            raise ValueError("the operation-bound cleanup report cannot be replaced")
+        return self._unit_of_work.write(operation, report=self._report_sink)
+
+
+def build_postgres_manager_composition(
+    *,
+    admission,
+    runner_factories,
+    probe_engine,
+    migration_script,
+    probe_budgets,
+    outcome_owner_drain,
+    on_outcome,
+    candidate_observation_seconds,
+    deadline_observation_seconds,
+):
+    """Build the managed boundary from explicit, externally owned dependencies."""
+    from alembic.script import ScriptDirectory
+    from sqlalchemy.engine import Engine
+    from gpu_marketplace.common.rollout_readiness import ProbeBudgets
+    from gpu_marketplace.repositories.phase2_readiness import PostgresPhase2ReadinessOperation
+
+    if not isinstance(runner_factories, Mapping):
+        raise ManagerCompositionError(missing_dependencies=tuple(group.value for group in ManagerGroup))
+    missing = tuple(group.value for group in ManagerGroup if not callable(runner_factories.get(group)))
+    if missing:
+        raise ManagerCompositionError(missing_dependencies=missing)
+    if set(runner_factories) != set(ManagerGroup):
+        raise ManagerCompositionError(invalid_dependencies=("runner_factories",))
+    if not isinstance(admission, ManagerResourceAdmission):
+        raise TypeError("admission must be a ManagerResourceAdmission")
+    if not isinstance(probe_engine, Engine) or not isinstance(migration_script, ScriptDirectory):
+        raise TypeError("a PostgreSQL probe engine and migration script directory are required")
+    if probe_engine.dialect.name != "postgresql" or not isinstance(probe_budgets, ProbeBudgets):
+        raise TypeError("a PostgreSQL probe engine and explicit probe budgets are required")
+    if not callable(outcome_owner_drain) or not callable(on_outcome):
+        raise TypeError("outcome owner drain and observer must be callable")
+    result = AdmissionManagerComposition(
+        admission=admission,
+        runner_factories=runner_factories,
+        phase2_readiness_operation=PostgresPhase2ReadinessOperation(
+            probe_engine, migration_script, probe_budgets
+        ),
+        outcome_owner_drain=outcome_owner_drain,
+        on_outcome=on_outcome,
+        candidate_observation_seconds=candidate_observation_seconds,
+        deadline_observation_seconds=deadline_observation_seconds,
+    )
+    result.probe_engine = probe_engine
+    return result
+
+
+def postgres_runner_factories(*, signer_inputs, scheduler_inputs, outbox_inputs, finalization_inputs):
+    """Bind landed runner constructors to the composition's single resource owner.
+
+    All constructor arguments are supplied by the caller. The signer port is
+    constructed from the same owner and cannot be overridden by the caller.
+    """
+    signer = dict(signer_inputs)
+    scheduler = dict(scheduler_inputs)
+    outbox = dict(outbox_inputs)
+    finalization = dict(finalization_inputs)
+    if 'signer_readiness' in scheduler:
+        raise ValueError('signer readiness is bound by the canonical resource owner')
+
+    def create_scheduler(resources):
+        readiness = resources.create_postgres_signer_readiness_provider(**signer)
+        values = dict(scheduler)
+        purge_inputs = values.pop('job_purge_owner_inputs', None)
+        if not isinstance(purge_inputs, Mapping):
+            raise ValueError('production Scheduler requires explicit retention-purge provider inputs')
+        purge_owner = resources.create_postgres_job_purge_owner(**purge_inputs)
+        return resources.create_postgres_scheduler_runner(
+            signer_readiness=readiness, job_purge_owner=purge_owner, **values
+        )
+
+    def create_outbox(resources):
+        return resources.create_simulator_outbox_runner(**outbox)
+
+    def create_finalization(resources):
+        return resources.create_postgres_finalization_runner(**finalization)
+
+    return {
+        ManagerGroup.SCHEDULING_ALLOCATION: create_scheduler,
+        ManagerGroup.OUTBOX_DISPATCH_RETRY: create_outbox,
+        ManagerGroup.INBOX_VERIFICATION_FINALIZATION_DEADLINE: create_finalization,
+    }
+
+
+def build_production_manager(
+    *, admission, probe_engine, migration_script, probe_budgets,
+    outcome_owner_drain, on_outcome, candidate_observation_seconds,
+    deadline_observation_seconds, signer_inputs, scheduler_inputs,
+    outbox_inputs, finalization_inputs,
+):
+    """Assemble the landed runners with one admission owner and real readiness."""
+    factories = postgres_runner_factories(
+        signer_inputs=signer_inputs,
+        scheduler_inputs=scheduler_inputs,
+        outbox_inputs=outbox_inputs,
+        finalization_inputs=finalization_inputs,
+    )
+    return build_postgres_manager_composition(
+        admission=admission,
+        runner_factories=factories,
+        probe_engine=probe_engine,
+        migration_script=migration_script,
+        probe_budgets=probe_budgets,
+        outcome_owner_drain=outcome_owner_drain,
+        on_outcome=on_outcome,
+        candidate_observation_seconds=candidate_observation_seconds,
+        deadline_observation_seconds=deadline_observation_seconds,
+    )
+
+
+def build_engine_bound_manager(
+    *, runtime_engine, probe_engine, purge_engine, admission, migration_script, probe_budgets,
+    outcome_owner_drain, on_outcome, candidate_observation_seconds,
+    deadline_observation_seconds, lock_timeout_ms, statement_timeout_ms,
+    purge_lock_timeout_ms, purge_statement_timeout_ms, purge_scan_bound,
+    purge_max_per_cycle,
+    signer_inputs, scheduler_inputs, outbox_inputs, finalization_inputs,
+):
+    """Bind Manager/readiness ports plus retention purge's separate identity."""
+    from sqlalchemy.engine import Engine, make_url
+    from sqlalchemy.orm import sessionmaker
+    from gpu_marketplace.manager.signer_http import SignerProofHttpTransport
+    from gpu_marketplace.repositories.job_purge import PostgresJobPurge
+
+    if not all(isinstance(engine, Engine) for engine in (runtime_engine, probe_engine, purge_engine)):
+        raise TypeError("Manager, readiness, and purge require PostgreSQL engines")
+    if runtime_engine.dialect.name != 'postgresql' or probe_engine.url != runtime_engine.url:
+        raise ValueError("runtime and readiness must use the same database URL")
+    manager_url = make_url(runtime_engine.url)
+    purge_url = make_url(purge_engine.url)
+    if (
+        purge_engine is runtime_engine
+        or purge_engine is probe_engine
+        or purge_url.drivername != manager_url.drivername
+        or purge_url.username != 'gpm_purge_app'
+        or not purge_url.password
+        or purge_url.query != manager_url.query
+        or purge_url.username == manager_url.username
+        or (purge_url.host, purge_url.port, purge_url.database)
+        != (manager_url.host, manager_url.port, manager_url.database)
+    ):
+        raise ValueError("retention purge requires a separate gpm_purge_app engine for the same database")
+    if type(purge_scan_bound) is not int or purge_scan_bound < 1:
+        raise ValueError('purge_scan_bound must be explicitly positive')
+    if type(purge_max_per_cycle) is not int or not 1 <= purge_max_per_cycle <= purge_scan_bound:
+        raise ValueError('purge_max_per_cycle must be explicitly positive and no greater than the scan bound')
+    signer = dict(signer_inputs)
+    scheduler = dict(scheduler_inputs)
+    outbox = dict(outbox_inputs)
+    finalization = dict(finalization_inputs)
+    config = outbox.get('config')
+    if type(config) is not ManagerPhase2Config or make_url(config.database_url.get_secret_value()) != runtime_engine.url:
+        raise ValueError('Manager config and runtime must use the same database URL')
+    for values, forbidden in (
+        (signer, {'sessions', 'lock_timeout_ms', 'statement_timeout_ms', 'transport'}),
+        (scheduler, {'unit_of_work'}),
+        (outbox, {'unit_of_work'}),
+        (finalization, {'sessions', 'lock_timeout_ms', 'statement_timeout_ms'}),
+    ):
+        if forbidden.intersection(values):
+            raise ValueError("database ownership inputs are bound by the composition")
+    signer['transport'] = SignerProofHttpTransport(
+        base_url=outbox['base_url'], config=outbox['config']
+    )
+    sessions = sessionmaker(bind=runtime_engine)
+    purge_sessions = sessionmaker(bind=purge_engine)
+    unit = PostgresUnitOfWork(
+        sessions, identity=MANAGER_IDENTITY, lock_timeout_ms=lock_timeout_ms,
+        statement_timeout_ms=statement_timeout_ms,
+    )
+    signer.update(sessions=sessions, lock_timeout_ms=lock_timeout_ms, statement_timeout_ms=statement_timeout_ms)
+    finalization.update(sessions=sessions, lock_timeout_ms=lock_timeout_ms, statement_timeout_ms=statement_timeout_ms)
+    scheduler['unit_of_work'] = unit
+    scheduler['job_purge_owner_inputs'] = {
+        'manager_unit_of_work': unit,
+        'purge_provider': PostgresJobPurge(
+            purge_sessions,
+            lock_timeout_ms=purge_lock_timeout_ms,
+            statement_timeout_ms=purge_statement_timeout_ms,
+        ),
+        'max_scan': purge_scan_bound,
+        'max_per_cycle': purge_max_per_cycle,
+    }
+    outbox['unit_of_work'] = unit
+    result = build_production_manager(
+        admission=admission, probe_engine=probe_engine, migration_script=migration_script,
+        probe_budgets=probe_budgets, outcome_owner_drain=outcome_owner_drain,
+        on_outcome=on_outcome, candidate_observation_seconds=candidate_observation_seconds,
+        deadline_observation_seconds=deadline_observation_seconds, signer_inputs=signer,
+        scheduler_inputs=scheduler, outbox_inputs=outbox, finalization_inputs=finalization,
+    )
+    if isinstance(result, AdmissionManagerComposition):
+        result.purge_engine = purge_engine
+    return result

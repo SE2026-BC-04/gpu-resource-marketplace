@@ -37,6 +37,10 @@ from gpu_marketplace.repositories.jobs import (
 )
 from gpu_marketplace.repositories.job_submit import PostgresJobSubmissionStore
 from gpu_marketplace.repositories.listings import PostgresListingUnitOfWork
+from gpu_marketplace.api.callback_cleanup_owner import CallbackCleanupOwner
+from gpu_marketplace.api.disposable_callback_profile import DisposableCallbackProfile
+from gpu_marketplace.repositories.result_ingress import PostgresResultIngress
+from gpu_marketplace.result_ingress.callback_router import make_callback_router
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +51,7 @@ def create_app(
     database_probe: Callable[[], bool] | None = None,
     auth_schema_probe: Callable[[], bool] | None = None,
     account_sessions: sessionmaker[Session] | None = None,
+    disposable_callback_profile: DisposableCallbackProfile | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     if resolved_settings.jwt_secret is None:
@@ -80,6 +85,22 @@ def create_app(
             (lambda: authentication_schema_is_ready(engine)) if engine is not None else (lambda: True)
         )
     assert account_sessions is not None
+
+    callback_owner: CallbackCleanupOwner | None = None
+    if disposable_callback_profile is not None:
+        if type(disposable_callback_profile) is not DisposableCallbackProfile:
+            raise TypeError("disposable_callback_profile must be a validated TEST_PROFILE")
+        if resolved_settings.simulator_callback_token is None:
+            raise ValueError("disposable callback TEST_PROFILE requires the Simulator callback token")
+        callback_provider = PostgresResultIngress(
+            account_sessions,
+            lock_timeout_ms=disposable_callback_profile.lock_timeout_ms,
+            statement_timeout_ms=disposable_callback_profile.statement_timeout_ms,
+        )
+        callback_owner = CallbackCleanupOwner(
+            callback_provider,
+            max_in_flight=disposable_callback_profile.max_in_flight,
+        )
 
     auth_service = AuthService(
         PostgresAccountReader(account_sessions),
@@ -122,6 +143,13 @@ def create_app(
             yield
         finally:
             logger.info("api_stopped")
+            if callback_owner is not None:
+                clean = await callback_owner.close_and_drain(
+                    disposable_callback_profile.shutdown_timeout_seconds
+                )
+                if not clean:
+                    logger.error("api_callback_cleanup_unresolved")
+                    raise RuntimeError("API callback cleanup ownership is unresolved")
             if engine is not None:
                 engine.dispose()
 
@@ -138,6 +166,7 @@ def create_app(
     app.state.jobs_read_service = jobs_read_service
     app.state.jobs_cancel_service = jobs_cancel_service
     app.state.jobs_submit_service = jobs_submit_service
+    app.state.callback_cleanup_owner = callback_owner
     app.include_router(create_auth_router(service=auth_service))
     app.include_router(
         create_listing_router(
@@ -153,6 +182,15 @@ def create_app(
             principal_provider=principal_dependency,
         )
     )
+    if disposable_callback_profile is not None:
+        app.include_router(
+            make_callback_router(
+                callback_owner,
+                callback_token=resolved_settings.simulator_callback_token,
+                max_bytes=disposable_callback_profile.max_bytes,
+                max_depth=disposable_callback_profile.max_depth,
+            )
+        )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=resolved_settings.cors_origins,
@@ -191,7 +229,15 @@ def create_app(
                 status_code=503,
                 content={"status": "not_ready", "components": {"database": "ok", "auth_schema": "unavailable"}},
             )
-        return {"status": "ready", "components": {"database": "ok"}}
+        if callback_owner is not None and not callback_owner.is_ready():
+            return JSONResponse(
+                status_code=503,
+                content={"status": "not_ready", "components": {"database": "ok", "callback_cleanup": "unresolved"}},
+            )
+        components = {"database": "ok"}
+        if callback_owner is not None:
+            components["callback_cleanup"] = "ok"
+        return {"status": "ready", "components": components}
 
     @app.exception_handler(Exception)
     async def unexpected_error_handler(request: Request, exc: Exception) -> JSONResponse:
