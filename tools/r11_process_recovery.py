@@ -82,6 +82,24 @@ from gpu_marketplace.manager.signer_readiness import (
 )
 from gpu_marketplace.repositories.active_worker_keys import PostgresActiveWorkerKeyReadV1
 
+class DiagnosticTransport:
+    def __init__(self, wrapped):
+        self.wrapped = wrapped
+
+    def post_signer_proof(self, **kwargs):
+        try:
+            return self.wrapped.post_signer_proof(**kwargs)
+        except Exception as error:
+            chain = []
+            seen = set()
+            current = error
+            while current is not None and id(current) not in seen and len(chain) < 5:
+                seen.add(id(current))
+                chain.append(type(current).__name__)
+                current = current.__cause__ or current.__context__
+            print('R11 signer HTTP transport exception types: ' + '>'.join(chain))
+            raise
+
 worker_id = UUID(os.environ['R11_PROBE_WORKER_ID'])
 expected_key_id = UUID(os.environ['R11_PROBE_KEY_ID'])
 settings = Settings()
@@ -109,7 +127,7 @@ try:
     )
     verifier = SignerReadinessVerifier(
         keys=keys,
-        transport=transport,
+        transport=DiagnosticTransport(transport),
         proof_ttl_seconds=profile.signer['proof_ttl_seconds'],
         nonce_lifetime_seconds=profile.signer['nonce_lifetime_seconds'],
         http_timeout_seconds=profile.signer['http_timeout_seconds'],

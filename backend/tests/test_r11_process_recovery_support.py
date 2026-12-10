@@ -29,4 +29,5 @@ def test_manager_signer_probe_uses_production_readiness_path():
     assert "SignerProofHttpTransport" in _MANAGER_SIGNER_PROBE
     assert "SignerReadinessVerifier" in _MANAGER_SIGNER_PROBE
     assert "type(error).__name__" in _MANAGER_SIGNER_PROBE
+    assert "type(current).__name__" in _MANAGER_SIGNER_PROBE
     assert "print(error)" not in _MANAGER_SIGNER_PROBE
