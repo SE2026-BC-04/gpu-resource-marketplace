@@ -276,9 +276,10 @@ class _R11Runtime:
             ["git", "rev-parse", f"{self.source_sha}^{{tree}}"], cwd=ROOT, text=True
         ).strip()
         if self.source_sha != self.tested_sha:
-            parents = subprocess.check_output(
-                ["git", "show", "-s", "--format=%P", self.tested_sha], cwd=ROOT, text=True
-            ).strip().split()
+            commit_object = subprocess.check_output(
+                ["git", "cat-file", "-p", self.tested_sha], cwd=ROOT, text=True
+            )
+            parents = [line[7:] for line in commit_object.splitlines() if line.startswith("parent ")]
             if len(parents) != 2 or parents[1] != self.source_sha:
                 raise RuntimeError(
                     "R11 source provenance mismatch: "
