@@ -1,0 +1,31 @@
+# Test-only overlay for R11 process recovery. It is never used by the default
+# or production Compose stack. All containers remain in the unique test project.
+services:
+  manager:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes: !override
+      - type: bind
+        source: ${R11_MANAGER_PROFILE:?Set the generated R11 Manager test profile}
+        target: /run/manager/test-profile.json
+        read_only: true
+        bind:
+          create_host_path: false
+  simulator:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${R11_SIMULATOR_HOST_PORT:?Set an ephemeral Simulator port}:8080"
+    volumes: !override
+      - type: bind
+        source: ${R11_SIMULATOR_PROFILE:?Set the generated R11 Simulator test profile}
+        target: /run/simulator/runtime.test-profile.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SIMULATOR_SIGNER_BUNDLE_HOST_PATH:?Set an ephemeral registered signer bundle path}
+        target: /run/simulator/signer-bundle.json
+        read_only: true
+        bind:
+          create_host_path: false

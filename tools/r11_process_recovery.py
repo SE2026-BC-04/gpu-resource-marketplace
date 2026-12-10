@@ -1,0 +1,1029 @@
+"""Real, test-owned Phase 3 R11 process-recovery E2E.
+
+This module is intentionally executable only on a disposable GitHub-hosted
+Linux runner. It starts its own Compose project and PostgreSQL volume, kills
+only containers carrying that project's Compose label, and removes only that
+project in fixture teardown. No Manager/Simulator/API behavior is mocked.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+import platform
+import secrets
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS_DIR = str(ROOT / "tools")
+if TOOLS_DIR not in sys.path:
+    # Existing tools are script-oriented and import siblings by module name.
+    sys.path.insert(0, TOOLS_DIR)
+
+import pytest
+from compose_smoke import (
+    available_port,
+    compose,
+    docker_resource_ids,
+    expect_http_status,
+    make_smoke_env_file,
+    parse_compose_ps_json_lines,
+    provision_disposable_purge_login,
+    read_env_values,
+    sanitize_diagnostics,
+)
+from psycopg import sql
+from simulator_runtime_smoke import (
+    _assert_t16_postgres_invariants,
+    _business_state_matches_reference,
+    _connect_owner,
+    _login,
+    _make_registration_material,
+    _request_json,
+    _seed_accounts,
+    _write_signer_bundle,
+)
+
+OVERLAYS = (
+    "compose.simulator-e2e-test.yaml",
+    "compose.r11-process-recovery-test.yaml",
+)
+SERVICES = {"api", "manager", "simulator", "postgres"}
+_MAX_PROXY_BODY = 32 * 1024
+_RECOVERY_LIMIT_SECONDS = 120.0
+
+
+class _ProxyState:
+    """One-shot deterministic fault barrier with hash-only request evidence."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.mode: str | None = None
+        self.used = False
+        self.reached = threading.Event()
+        self.release = threading.Event()
+        self.observations: list[dict[str, Any]] = []
+
+    def arm(self, mode: str) -> None:
+        with self.lock:
+            self.mode = mode
+            self.used = False
+            self.reached.clear()
+            self.release.clear()
+            self.observations.clear()
+
+    def claim_mode(self) -> str | None:
+        with self.lock:
+            if self.mode is None or self.used:
+                return None
+            self.used = True
+            return self.mode
+
+    def observe(self, **value: Any) -> None:
+        with self.lock:
+            self.observations.append(value)
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        with self.lock:
+            return [dict(item) for item in self.observations]
+
+    def amend_last(self, **value: Any) -> None:
+        with self.lock:
+            if self.observations:
+                self.observations[-1].update(value)
+
+    def wait_reached(self, timeout: float = 30.0) -> None:
+        if not self.reached.wait(timeout):
+            raise AssertionError("R11 fault barrier was not reached within 30 seconds")
+
+
+class _FaultProxy:
+    """Loopback-controlled forwarding proxy used only by the isolated runner."""
+
+    def __init__(self, *, port: int, upstream_port: int, state: _ProxyState, bind_host: str) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.state = state
+        upstream = upstream_port
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                # Request targets, credentials and bodies do not enter logs.
+                return
+
+            def do_POST(self) -> None:
+                raw_length = self.headers.get("Content-Length")
+                if raw_length is None or not raw_length.isdecimal():
+                    self._respond(400, b"")
+                    return
+                length = int(raw_length)
+                if length > _MAX_PROXY_BODY:
+                    self._respond(413, b"")
+                    return
+                body = self.rfile.read(length)
+                digest = hashlib.sha256(body).hexdigest()
+                mode = state.claim_mode()
+
+                if mode == "drop-before-forward":
+                    state.observe(body_sha256=digest, body_bytes=len(body), phase="held-before-upstream")
+                    state.reached.set()
+                    if not state.release.wait(45):
+                        self._respond(503, b"")
+                    else:
+                        self._respond(502, b"")
+                    return
+
+                try:
+                    status, headers, response_body = self._forward(upstream, self.path, body)
+                except (OSError, http.client.HTTPException, TimeoutError):
+                    state.observe(body_sha256=digest, body_bytes=len(body), phase="upstream-error")
+                    self._respond(502, b"")
+                    return
+
+                state.observe(
+                    body_sha256=digest,
+                    body_bytes=len(body),
+                    phase="upstream-response",
+                    upstream_status=status,
+                )
+                if mode == "hold-submit-ack" and status in {200, 201}:
+                    try:
+                        decoded = json.loads(response_body)
+                    except (ValueError, UnicodeError):
+                        decoded = None
+                    if type(decoded) is dict and type(decoded.get("id")) is str:
+                        state.amend_last(committed_job_id=decoded["id"])
+                if mode in {"hold-dispatch-ack", "hold-callback-ack", "hold-submit-ack"}:
+                    state.reached.set()
+                    if not state.release.wait(45):
+                        self._respond(503, b"")
+                        return
+                    if mode in {"hold-callback-ack", "hold-dispatch-ack"}:
+                        self._respond(502, b"")
+                        return
+                    # The API committed and responded. Closing this client socket
+                    # models the response lost between commit and client ACK.
+                    self.close_connection = True
+                    return
+                self._respond(status, response_body, headers)
+
+            def _forward(self, target_port: int, path: str, body: bytes):
+                connection = http.client.HTTPConnection("127.0.0.1", target_port, timeout=10)
+                headers = {
+                    name: self.headers[name]
+                    for name in ("Authorization", "Content-Type", "Accept", "Idempotency-Key")
+                    if self.headers.get(name) is not None
+                }
+                headers["Content-Length"] = str(len(body))
+                connection.request("POST", path, body=body, headers=headers)
+                response = connection.getresponse()
+                response_body = response.read(_MAX_PROXY_BODY + 1)
+                if len(response_body) > _MAX_PROXY_BODY:
+                    connection.close()
+                    raise OSError("upstream response exceeded proxy bound")
+                result = response.status, dict(response.getheaders()), response_body
+                connection.close()
+                return result
+
+            def _respond(self, status: int, body: bytes, headers: dict[str, str] | None = None) -> None:
+                try:
+                    self.send_response(status)
+                    content_type = None
+                    if headers:
+                        content_type = next(
+                            (v for k, v in headers.items() if k.lower() == "content-type"), None
+                        )
+                    if content_type:
+                        self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    if body:
+                        self.wfile.write(body)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    self.close_connection = True
+
+        self._server = ThreadingHTTPServer((bind_host, port), Handler)
+        self._server.daemon_threads = True
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
+def _post_json(url: str, *, token: str, key: str, body: dict[str, Any]) -> dict[str, Any]:
+    raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
+    request = Request(
+        url,
+        data=raw,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Idempotency-Key": key,
+        },
+        method="POST",
+    )
+    with urlopen(request, timeout=20) as response:
+        value = json.loads(response.read(_MAX_PROXY_BODY + 1))
+        if type(value) is not dict:
+            raise AssertionError("Jobs API response was not an object")
+        value["_http_status"] = response.status
+        return value
+
+
+class _R11Runtime:
+    def __init__(self) -> None:
+        if os.environ.get("GITHUB_ACTIONS") != "true":
+            raise RuntimeError("R11 process-kill tests are restricted to GitHub-hosted CI")
+        if platform.system() != "Linux":
+            raise RuntimeError("R11 process-kill tests require the approved Linux runner")
+        self.tested_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+        ).strip()
+        self.tested_tree = subprocess.check_output(
+            ["git", "rev-parse", "HEAD^{tree}"], cwd=ROOT, text=True
+        ).strip()
+        expected_checkout = os.environ.get("R11_EXPECTED_CHECKOUT_SHA")
+        if expected_checkout != self.tested_sha:
+            raise RuntimeError("R11 runner checkout does not match the exact tested commit SHA")
+        self.source_sha = os.environ.get("R11_EXPECTED_SOURCE_SHA", "")
+        if not self.source_sha:
+            raise RuntimeError("R11 source commit SHA was not supplied by the CI event")
+        self.source_tree = subprocess.check_output(
+            ["git", "rev-parse", f"{self.source_sha}^{{tree}}"], cwd=ROOT, text=True
+        ).strip()
+        if self.source_sha != self.tested_sha:
+            parents = subprocess.check_output(
+                ["git", "show", "-s", "--format=%P", self.tested_sha], cwd=ROOT, text=True
+            ).strip().split()
+            if len(parents) != 2 or parents[1] != self.source_sha:
+                raise RuntimeError("R11 tested merge commit does not include the exact PR source SHA")
+        if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip():
+            raise RuntimeError("R11 runner checkout must be clean")
+
+        self.project = f"gpm-r11-{uuid4().hex}"
+        self.directory = Path(tempfile.mkdtemp(prefix="gpm-r11-")).resolve()
+        self.evidence_dir = Path(os.environ["R11_EVIDENCE_DIR"]).resolve()
+        self.evidence_dir.mkdir(parents=True, exist_ok=True)
+        self.env_file: Path | None = None
+        self.created = False
+        self.env_values: dict[str, str] = {}
+        self.image_env = {
+            "GPM_IMAGE_NAMESPACE": f"gpu-marketplace-r11/{self.project}",
+            "GPM_IMAGE_TAG": "local",
+            "GPM_PULL_POLICY": "build",
+            "GPM_SOURCE_SHA": self.source_sha,
+        }
+        self.safe_values: dict[str, str] = {}
+        self.worker_id = self.worker_user_id = self.client_id = ""
+        self.worker_login = self.client_login = self.password = ""
+        self.worker_token = self.client_token = ""
+        self.api_port = self.postgres_port = self.simulator_port = 0
+        self.dispatch_proxy_port = self.callback_proxy_port = self.submit_proxy_port = 0
+        self.dispatch_state = _ProxyState()
+        self.callback_state = _ProxyState()
+        self.submit_state = _ProxyState()
+        self.proxies: list[_FaultProxy] = []
+        self.private_seed_b64 = ""
+        self.results: list[dict[str, Any]] = []
+
+    def start(self) -> None:
+        used: set[int] = set()
+        self.api_port = available_port(used)
+        self.postgres_port = available_port(used)
+        self.simulator_port = available_port(used)
+        self.dispatch_proxy_port = available_port(used)
+        self.callback_proxy_port = available_port(used)
+        self.submit_proxy_port = available_port(used)
+
+        bundle = self.directory / "signer-bundle.json"
+        bundle.write_text("{}", encoding="utf-8")
+        bundle.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        manager_profile = json.loads(
+            (ROOT / "docs/development/handoffs/phase2/manifests/manager.test-profile.json")
+            .read_text(encoding="utf-8")
+        )
+        manager_profile["outbox"]["base_url"] = f"http://host.docker.internal:{self.dispatch_proxy_port}"
+        simulator_profile = json.loads(
+            (ROOT / "docs/development/handoffs/phase2/manifests/simulator-runtime.test-profile.json")
+            .read_text(encoding="utf-8")
+        )
+        simulator_profile["callback_url"] = (
+            f"http://host.docker.internal:{self.callback_proxy_port}"
+            "/internal/v1/results/callback"
+        )
+        manager_path = self.directory / "manager.test-profile.json"
+        simulator_path = self.directory / "simulator.test-profile.json"
+        manager_path.write_text(json.dumps(manager_profile), encoding="utf-8")
+        simulator_path.write_text(json.dumps(simulator_profile), encoding="utf-8")
+        manager_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        simulator_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+
+        owner_password = secrets.token_hex(32)
+        api_password = secrets.token_hex(32)
+        manager_password = secrets.token_hex(32)
+        purge_password = secrets.token_hex(32)
+        provision_password = secrets.token_urlsafe(32)
+        manager_token = secrets.token_urlsafe(32)
+        callback_token = secrets.token_urlsafe(32)
+        database = "gpu_marketplace_r11"
+        owner_url = f"postgresql+psycopg://gpu_marketplace:{owner_password}@postgres:5432/{database}"
+        api_url = f"postgresql+psycopg://gpm_api_app:{api_password}@postgres:5432/{database}"
+        manager_url = f"postgresql+psycopg://gpm_manager_app:{manager_password}@postgres:5432/{database}"
+        purge_url = f"postgresql+psycopg://gpm_purge_app:{purge_password}@postgres:5432/{database}"
+        self.env_file = make_smoke_env_file({
+            "API_HOST_PORT": self.api_port,
+            "POSTGRES_HOST_PORT": self.postgres_port,
+            "POSTGRES_DB": database,
+            "POSTGRES_USER": "gpu_marketplace",
+            "POSTGRES_PASSWORD": owner_password,
+            "GPU_MARKETPLACE_API_DATABASE_URL": api_url,
+            "GPU_MARKETPLACE_MANAGER_DATABASE_URL": manager_url,
+            "GPU_MARKETPLACE_PURGE_DATABASE_URL": purge_url,
+            "GPU_MARKETPLACE_JWT_SECRET": secrets.token_hex(32),
+            "GPU_MARKETPLACE_LISTING_CURSOR_SECRET": secrets.token_hex(32),
+            "GPU_MARKETPLACE_JOBS_CURSOR_SECRET": secrets.token_hex(32),
+            "GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN": manager_token,
+            "SIMULATOR_CALLBACK_TOKEN": callback_token,
+            "SIMULATOR_SIGNER_BUNDLE_HOST_PATH": str(bundle),
+            "GPU_MARKETPLACE_CORS_ORIGINS": "[]",
+            "R11_SIMULATOR_HOST_PORT": self.simulator_port,
+            "R11_MANAGER_PROFILE": str(manager_path),
+            "R11_SIMULATOR_PROFILE": str(simulator_path),
+        })
+        self.env_values = read_env_values(self.env_file)
+        self.safe_values = dict(self.env_values)
+        self.safe_values.update({
+            "GPU_MARKETPLACE_MIGRATION_DATABASE_URL": owner_url,
+            "GPU_MARKETPLACE_PROVISIONING_DATABASE_URL":
+                f"postgresql+psycopg://gpm_provision_app:{provision_password}@postgres:5432/{database}",
+            "R11_OWNER_PASSWORD": owner_password,
+            "R11_API_PASSWORD": api_password,
+            "R11_MANAGER_PASSWORD": manager_password,
+            "R11_PURGE_PASSWORD": purge_password,
+            "R11_PROVISION_PASSWORD": provision_password,
+            "R11_MANAGER_TOKEN": manager_token,
+            "R11_CALLBACK_TOKEN": callback_token,
+        })
+
+        gateway = subprocess.run(
+            ["docker", "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"],
+            cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+        gateway_ip = gateway.stdout.strip()
+        try:
+            gateway_address = ipaddress.ip_address(gateway_ip)
+        except ValueError:
+            gateway_address = None
+        if gateway.returncode or gateway_address is None or not gateway_address.is_private:
+            raise RuntimeError("Could not prove a private Docker host-gateway address for R11 fault proxies")
+        self.proxies = [
+            _FaultProxy(port=self.dispatch_proxy_port, upstream_port=self.simulator_port,
+                        state=self.dispatch_state, bind_host=gateway_ip),
+            _FaultProxy(port=self.callback_proxy_port, upstream_port=self.api_port,
+                        state=self.callback_state, bind_host=gateway_ip),
+            _FaultProxy(port=self.submit_proxy_port, upstream_port=self.api_port,
+                        state=self.submit_state, bind_host="127.0.0.1"),
+        ]
+        if any(docker_resource_ids(self.project)):
+            raise RuntimeError("Refusing to use an existing Docker resource with the unique R11 project label")
+        rendered = self._compose("config", "--format", "json")
+        self._require(rendered, "isolated R11 Compose configuration")
+        config = json.loads(rendered.stdout)
+        if set(config.get("services", {})) != SERVICES | {"frontend"}:
+            raise RuntimeError("R11 Compose project has an unexpected service set")
+        simulator_env = config["services"]["simulator"].get("environment", {})
+        if any("DATABASE_URL" in str(name) for name in simulator_env):
+            raise RuntimeError("Simulator Compose service must not receive database credentials")
+        self.created = True
+
+        self._require(self._compose("up", "--detach", "--wait", "--wait-timeout", "120", "postgres"),
+                      "unique disposable PostgreSQL startup")
+        self._require(self._compose(
+            "run", "--rm", "--no-deps", "--env", "GPU_MARKETPLACE_MIGRATION_DATABASE_URL",
+            "--env", "GPU_MARKETPLACE_API_DB_PASSWORD", "--env", "GPU_MARKETPLACE_MANAGER_DB_PASSWORD",
+            "api", "python", "-m", "gpu_marketplace.common.db_roles",
+            process_env={
+                "GPU_MARKETPLACE_MIGRATION_DATABASE_URL": owner_url,
+                "GPU_MARKETPLACE_API_DB_PASSWORD": api_password,
+                "GPU_MARKETPLACE_MANAGER_DB_PASSWORD": manager_password,
+            },
+        ), "disposable PostgreSQL runtime-role bootstrap")
+        self._require(self._compose(
+            "run", "--rm", "--no-deps", "--env", "GPU_MARKETPLACE_DATABASE_URL",
+            "api", "python", "-m", "alembic", "upgrade", "head",
+            process_env={"GPU_MARKETPLACE_DATABASE_URL": owner_url},
+        ), "disposable PostgreSQL migrations")
+        provision_disposable_purge_login(self.env_values, self.postgres_port, purge_password)
+        self._require(self._compose("build", "api", "simulator"), "R11 API and Simulator image build")
+
+        (self.worker_id, self.worker_user_id, self.client_id, self.worker_login,
+         self.client_login, self.password) = _seed_accounts(self.env_values, self.postgres_port)
+        with _connect_owner(self.env_values, self.postgres_port) as connection, connection.cursor() as cursor:
+                cursor.execute(sql.SQL(
+                    "CREATE ROLE {} WITH LOGIN INHERIT PASSWORD {} "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+                ).format(sql.Identifier("gpm_provision_app"), sql.Literal(provision_password)))
+                cursor.execute("GRANT gpm_provision_rw TO gpm_provision_app")
+        material, private_seed, public_key, key_id = _make_registration_material(self.directory, self.worker_id)
+        self.private_seed_b64 = base64.urlsafe_b64encode(private_seed).rstrip(b"=").decode("ascii")
+        registration_url = (
+            f"postgresql+psycopg://gpm_provision_app:{provision_password}@postgres:5432/{database}"
+        )
+        register = self._compose(
+            "run", "--rm", "--no-deps", "--volume", f"{material}:/run/key/registration.json:ro",
+            "--env", "GPU_MARKETPLACE_PROVISIONING_DATABASE_URL",
+            "--env", "GPU_MARKETPLACE_PROVISIONING_EXPECTED_ROLE",
+            "api", "python", "-m", "gpu_marketplace.key_provisioning", "register",
+            "--lock-timeout-ms", "1000", "--statement-timeout-ms", "5000",
+            "--bundle", "/run/key/registration.json",
+            process_env={
+                "GPU_MARKETPLACE_PROVISIONING_DATABASE_URL": registration_url,
+                "GPU_MARKETPLACE_PROVISIONING_EXPECTED_ROLE": "gpm_provision_app",
+            },
+        )
+        self._require(register, "test-only signer registration")
+        outcome = json.loads(register.stdout.strip().splitlines()[-1]).get("outcome")
+        if outcome not in {"REGISTERED", "ALREADY_REGISTERED"}:
+            raise RuntimeError("Disposable signer registration did not commit")
+        _write_signer_bundle(
+            bundle, worker_id=self.worker_id, key_id=key_id, public_key=public_key,
+            seed=private_seed, outcome=outcome,
+        )
+        self._require(self._compose(
+            "up", "--no-build", "--detach", "--wait", "--wait-timeout", "240",
+            "api", "manager", "simulator",
+        ), "isolated API, Manager, Simulator and PostgreSQL startup")
+        services = parse_compose_ps_json_lines(
+            self._require(self._compose("ps", "--format", "json"), "R11 service inventory").stdout
+        )
+        names = {
+            str(item.get("Service") or str(item.get("Name", "")).removeprefix(f"{self.project}-"))
+            for item in services
+        }
+        if names != SERVICES or any(item.get("State") != "running" for item in services):
+            raise RuntimeError("R11 project does not contain exactly its four running services")
+        self._assert_isolated_resource_labels()
+        api_base = self.api_base
+        expect_http_status(api_base + "/health/ready", 200)
+        self.worker_token = _login(api_base, self.worker_login, self.password)
+        self.client_token = _login(api_base, self.client_login, self.password)
+        self.safe_values.update({
+            "R11_WORKER_TOKEN": self.worker_token,
+            "R11_CLIENT_TOKEN": self.client_token,
+            "R11_PRIVATE_SEED_HEX": private_seed.hex(),
+        })
+
+    @property
+    def api_base(self) -> str:
+        return f"http://127.0.0.1:{self.api_port}"
+
+    def _compose(self, *args: str, process_env: dict[str, str] | None = None):
+        assert self.env_file is not None
+        merged = {**self.image_env, **(process_env or {})}
+        return compose(self.env_file, self.project, *args, extra_overlays=OVERLAYS, process_env=merged)
+
+    def _require(self, result: subprocess.CompletedProcess[str], label: str):
+        if result.returncode:
+            output = sanitize_diagnostics(result.stdout + result.stderr, self.safe_values)
+            raise RuntimeError(f"{label} failed with exit {result.returncode}: {output[-4000:]}")
+        return result
+
+    def _assert_isolated_resource_labels(self) -> None:
+        containers, networks, volumes = docker_resource_ids(self.project)
+        if not containers or not networks or not volumes:
+            raise AssertionError("R11 disposable project resources lack expected Compose labels")
+        inspected = subprocess.run(
+            ["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={self.project}"],
+            cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+        if inspected.returncode or set(inspected.stdout.split()) != set(containers):
+            raise AssertionError("R11 container inventory escaped its unique Compose project label")
+
+    def _listing_and_job(self, *, duration: int = 5) -> tuple[str, str, dict[str, Any]]:
+        listing_id = self.create_listing()
+        key = f"r11-{uuid4()}"
+        payload = {"listing_id": listing_id, "gpu_count": 1, "duration_seconds": duration}
+        response = _post_json(
+            self.api_base + "/api/v1/jobs", token=self.client_token, key=key, body=payload
+        )
+        job_id = response.get("id")
+        if type(job_id) is not str or response.get("_http_status") != 201:
+            raise AssertionError("R11 Job admission did not create one Job")
+        return listing_id, job_id, {"key": key, "payload": payload}
+
+    def _job_state(self, job_id: str) -> dict[str, Any] | None:
+        query = """
+            SELECT j.status, j.failure_reason, j.started_at, a.attempt_id, a.finish_due_at,
+                   a.hard_deadline_at, o.event_id, o.state, o.repair_count,
+                   (SELECT count(*) FROM execution_attempts x WHERE x.job_id=j.id),
+                   (SELECT count(*) FROM allocations x WHERE x.job_id=j.id),
+                   (SELECT count(*) FROM execution_outbox x JOIN execution_attempts y
+                     ON y.attempt_id=x.attempt_id WHERE y.job_id=j.id),
+                   (SELECT count(*) FROM result_inbox x WHERE x.bound_job_id=j.id),
+                   (SELECT count(*) FROM signed_results x WHERE x.job_id=j.id),
+                   (SELECT count(*) FROM job_reputation_contributions x WHERE x.job_id=j.id),
+                   (SELECT count(*) FROM simulation_references x WHERE x.job_id=j.id),
+                   (SELECT max(x.state) FROM allocations x WHERE x.job_id=j.id),
+                   (SELECT max(x.state) FROM result_inbox x WHERE x.bound_job_id=j.id)
+              FROM jobs j
+              LEFT JOIN execution_attempts a ON a.job_id=j.id
+              LEFT JOIN execution_outbox o ON o.attempt_id=a.attempt_id
+             WHERE j.id=%s
+        """
+        with _connect_owner(self.env_values, self.postgres_port) as connection, connection.cursor() as cursor:
+            cursor.execute(query, (job_id,))
+            row = cursor.fetchone()
+        if row is None:
+            return None
+        keys = (
+            "job_status", "job_failure_reason", "started_at", "attempt_id", "finish_due_at", "hard_deadline_at",
+            "event_id", "outbox_state", "repair_count", "attempt_count", "allocation_count",
+            "outbox_count", "inbox_count", "signed_result_count", "reputation_count", "reference_count",
+            "allocation_state", "inbox_state",
+        )
+        return dict(zip(keys, row, strict=True))
+
+    def _submission_count(self, idempotency_key: str) -> int:
+        with _connect_owner(self.env_values, self.postgres_port) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT count(*) FROM jobs WHERE client_id=%s AND idempotency_key=%s",
+                (self.client_id, idempotency_key),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            raise AssertionError("R11 idempotency count query returned no result")
+        return row[0]
+
+    def _wait_for(self, job_id: str, predicate, *, timeout: float, description: str) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        last = None
+        while time.monotonic() < deadline:
+            last = self._job_state(job_id)
+            if last is not None and predicate(last):
+                return last
+            threading.Event().wait(0.2)
+        self._write_case({"case": description, "status": "FAIL", "last_state": self._json_state(last)})
+        raise AssertionError(f"Timed out waiting for authoritative PostgreSQL state: {description}")
+
+    @staticmethod
+    def _json_state(state: dict[str, Any] | None) -> dict[str, Any] | None:
+        if state is None:
+            return None
+        return {
+            key: value.isoformat() if isinstance(value, datetime) else str(value) if hasattr(value, "hex") else value
+            for key, value in state.items()
+        }
+
+    def _wait_terminal(self, job_id: str, *, timeout: float = 150) -> dict[str, Any]:
+        state = self._wait_for(
+            job_id,
+            lambda row: row["job_status"] in {"COMPLETED", "FAILED", "CANCELLED"},
+            timeout=timeout,
+            description=f"terminal:{job_id}",
+        )
+        if state["job_status"] == "CANCELLED":
+            raise AssertionError("R11 demo execution was unexpectedly cancelled")
+        if state["attempt_count"] != 1 or state["allocation_count"] != 1 or state["outbox_count"] != 1:
+            raise AssertionError("R11 duplicated durable attempt, allocation, or Outbox effect")
+        if (state["inbox_count"] != 1 or state["signed_result_count"] != 1
+                or state["reputation_count"] != 1 or state["reference_count"] != 1):
+            raise AssertionError("R11 duplicated or omitted receipt, terminal result, or reputation effect")
+        _assert_t16_postgres_invariants(self.env_values, self.postgres_port, job_id)
+        business = __import__("simulator_runtime_smoke")._business_state(
+            self.env_values, self.postgres_port, job_id
+        )
+        if not _business_state_matches_reference(business):
+            raise AssertionError("R11 final signed result did not match its protected deterministic reference")
+        return state
+
+    def _service_pid(self, service: str) -> tuple[str, str]:
+        if service not in {"api", "manager", "simulator"}:
+            raise ValueError("R11 may terminate only its API, Manager, or Simulator service")
+        result = self._require(self._compose("ps", "--format", "json", service), f"inspect {service}")
+        rows = parse_compose_ps_json_lines(result.stdout)
+        if len(rows) != 1 or rows[0].get("Service") != service:
+            raise AssertionError(f"R11 could not identify exactly one owned {service} container")
+        container_id = rows[0].get("ID") or rows[0].get("ContainerID")
+        if type(container_id) is not str:
+            # Docker Compose v2 JSON uses ID; verify through a project-labelled query otherwise.
+            ids = docker_resource_ids(self.project)[0]
+            matching = [cid for cid in ids if cid.startswith(str(rows[0].get("ID", "")))]
+            if len(matching) != 1:
+                raise AssertionError("R11 container identity was not attributable to the unique project")
+            container_id = matching[0]
+        inspect = subprocess.run(
+            ["docker", "inspect", "--format", "{{.State.Pid}} {{.State.Status}}", container_id],
+            cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+        if inspect.returncode or not inspect.stdout.strip():
+            raise AssertionError(f"R11 could not inspect owned {service} process")
+        return container_id, inspect.stdout.strip()
+
+    def _kill(self, service: str) -> dict[str, Any]:
+        before_id, before_process = self._service_pid(service)
+        kill_started = time.monotonic()
+        wall = datetime.now(UTC).isoformat()
+        result = self._require(
+            self._compose("kill", "--signal", "SIGKILL", service),
+            f"SIGKILL only the R11-owned {service} container",
+        )
+        if result.returncode:
+            raise AssertionError("R11 scoped process termination failed")
+        stopped = subprocess.run(
+            ["docker", "inspect", "--format", "{{.State.Pid}} {{.State.Status}}", before_id],
+            cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+        if stopped.returncode or not stopped.stdout.strip() or stopped.stdout.strip().endswith(" running"):
+            raise AssertionError(f"R11 {service} process was not confirmed stopped after SIGKILL")
+        kill_completed = time.monotonic()
+        return {
+            "service": service,
+            "container_id": before_id,
+            "process_before": before_process,
+            "process_after_kill": stopped.stdout.strip(),
+            "kill_wall_utc": wall,
+            "kill_started_monotonic": kill_started,
+            "kill_monotonic": kill_completed,
+        }
+
+    def _restart(self, service: str) -> tuple[str, str]:
+        self._require(
+            self._compose("up", "--no-build", "--detach", "--wait", "--wait-timeout", "120", service),
+            f"restart R11-owned {service} against the same disposable database",
+        )
+        if service == "api":
+            self._wait_api_ready()
+        return self._service_pid(service)
+
+    def _wait_api_ready(self, *, timeout: float = 30.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                with urlopen(self.api_base + "/health/ready", timeout=2) as response:
+                    if response.status == 200:
+                        return
+            except (OSError, http.client.HTTPException, TimeoutError):
+                pass
+            threading.Event().wait(0.2)
+        raise AssertionError("R11 API did not become ready after restart within 30 seconds")
+
+    def _pause(self, service: str) -> None:
+        self._require(self._compose("pause", service), f"pause R11-owned {service}")
+
+    def _unpause(self, service: str) -> None:
+        self._require(self._compose("unpause", service), f"unpause R11-owned {service}")
+
+    def _write_case(self, record: dict[str, Any]) -> None:
+        self.results.append(record)
+        path = self.evidence_dir / f"{record.get('case', 'r11-case').lower()}.json"
+        path.write_text(json.dumps(record, indent=2, default=str) + "\n", encoding="utf-8")
+
+    def _case_start(self, name: str, job_id: str, listing_id: str) -> dict[str, Any]:
+        state = self._job_state(job_id)
+        return {
+            "case": name,
+            "source_sha": self.source_sha,
+            "source_tree": self.source_tree,
+            "tested_commit_sha": self.tested_sha,
+            "tested_tree": self.tested_tree,
+            "compose_project": self.project,
+            "job_id": job_id,
+            "listing_id": listing_id,
+            "attempt_id_before": self._json_state(state).get("attempt_id") if state else None,
+            "event_id_before": self._json_state(state).get("event_id") if state else None,
+            "state_before": self._json_state(state),
+        }
+
+    def case_f01(self) -> None:
+        self._pause("manager")
+        listing_id, job_id, _ = self._listing_and_job()
+        # The persisted QUEUED row is established while the test-owned Manager
+        # is paused; SIGKILL occurs only after that state is observed in PG.
+        state = self._wait_for(job_id, lambda row: row["job_status"] == "QUEUED" and row["attempt_count"] == 0,
+                               timeout=10, description="F01 queued before kill")
+        record = self._case_start("R11-F01", job_id, listing_id)
+        record["state_before"] = self._json_state(state)
+        killed = self._kill("manager")
+        restarted_id, restarted_process = self._restart("manager")
+        runnable = self._wait_for(
+            job_id, lambda row: row["started_at"] is not None and row["attempt_count"] == 1,
+            timeout=_RECOVERY_LIMIT_SECONDS, description="F01 original queued Job becomes runnable",
+        )
+        elapsed = time.monotonic() - killed["kill_monotonic"]
+        record.update(kill=killed, restarted_container_id=restarted_id,
+                      restarted_process=restarted_process, recovery_monotonic_seconds=elapsed,
+                      state_runnable=self._json_state(runnable))
+        if elapsed > _RECOVERY_LIMIT_SECONDS:
+            raise AssertionError("R11-F01 recovery exceeded 120 seconds")
+        final = self._wait_terminal(job_id)
+        record.update(status="PASS", attempt_id_after=str(final["attempt_id"]),
+                      event_id_after=str(final["event_id"]), state_final=self._json_state(final))
+        self._write_case(record)
+
+    def case_f02(self) -> None:
+        self.dispatch_state.arm("hold-dispatch-ack")
+        self.callback_state.arm("drop-before-forward")
+        listing_id, job_id, _ = self._listing_and_job()
+        self._wait_for(job_id, lambda row: row["started_at"] is not None and row["allocation_count"] == 1,
+                       timeout=20, description="F02 committed allocation and RUNNING state")
+        self.dispatch_state.wait_reached()
+        self.callback_state.wait_reached()
+        before = self._job_state(job_id)
+        if before is None or before["attempt_count"] != 1 or before["outbox_count"] != 1:
+            raise AssertionError("F02 did not establish one committed Attempt and Outbox")
+        if before["inbox_count"] != 0:
+            raise AssertionError("F02 callback was committed before Manager termination")
+        record = self._case_start("R11-F02", job_id, listing_id)
+        record["state_before"] = self._json_state(before)
+        killed = self._kill("manager")
+        self.dispatch_state.release.set()
+        self.callback_state.release.set()
+        restarted_id, restarted_process = self._restart("manager")
+        final = self._wait_terminal(job_id, timeout=_RECOVERY_LIMIT_SECONDS)
+        elapsed = time.monotonic() - killed["kill_monotonic"]
+        if elapsed > _RECOVERY_LIMIT_SECONDS:
+            raise AssertionError("R11-F02 durable dispatch recovery exceeded 120 seconds")
+        record.update(kill=killed, recovery_monotonic_seconds=elapsed,
+                      manager_after_restart={"container_id": restarted_id, "process": restarted_process},
+                      attempt_id_after=str(final["attempt_id"]), event_id_after=str(final["event_id"]),
+                      state_final=self._json_state(final), status="PASS")
+        if str(final["attempt_id"]) != str(before["attempt_id"]) or str(final["event_id"]) != str(before["event_id"]):
+            raise AssertionError("F02 recovery changed the durable Attempt or Event identity")
+        self._write_case(record)
+
+    def case_f03(self) -> None:
+        self.callback_state.arm("drop-before-forward")
+        listing_id, job_id, _ = self._listing_and_job(duration=1)
+        before = self._wait_for(job_id, lambda row: row["started_at"] is not None and row["attempt_count"] == 1,
+                                timeout=20, description="F03 RUNNING Attempt before Simulator kill")
+        self.callback_state.wait_reached()
+        if before["inbox_count"] != 0:
+            raise AssertionError("F03 callback fault barrier was reached after a durable receipt already existed")
+        record = self._case_start("R11-F03", job_id, listing_id)
+        record["state_before"] = self._json_state(before)
+        killed = self._kill("simulator")
+        self.callback_state.release.set()
+        restarted_id, restarted_process = self._restart("simulator")
+        receipt = self._wait_for(job_id, lambda row: row["inbox_count"] == 1 and row["inbox_state"] == "ACCEPTED",
+                                 timeout=_RECOVERY_LIMIT_SECONDS,
+                                 description="F03 same Attempt recovers to accepted durable receipt")
+        elapsed = time.monotonic() - killed["kill_monotonic"]
+        if elapsed > _RECOVERY_LIMIT_SECONDS:
+            raise AssertionError("R11-F03 recovery exceeded 120 seconds")
+        final = self._wait_terminal(job_id)
+        if str(final["attempt_id"]) != str(before["attempt_id"]) or str(final["event_id"]) != str(before["event_id"]):
+            raise AssertionError("F03 redispatch changed the durable Attempt or Event identity")
+        record.update(kill=killed, restarted_container_id=restarted_id,
+                      restarted_process=restarted_process, recovery_monotonic_seconds=elapsed,
+                      state_receipt=self._json_state(receipt), state_final=self._json_state(final),
+                      callback_request_hashes=[x["body_sha256"] for x in self.callback_state.snapshot()],
+                      status="PASS")
+        self._write_case(record)
+
+    def case_f04(self) -> None:
+        self.callback_state.arm("hold-callback-ack")
+        listing_id, job_id, _ = self._listing_and_job()
+        self.callback_state.wait_reached()
+        committed = self._job_state(job_id)
+        if (committed is None or committed["inbox_count"] != 1
+                or committed["attempt_count"] != 1 or committed["outbox_count"] != 1):
+            raise AssertionError("F04 proxy did not observe a callback after durable receiver state")
+        observations = self.callback_state.snapshot()
+        if not observations or observations[0].get("upstream_status") != 202:
+            raise AssertionError("F04 did not observe a successful receiver ACK before dropping it")
+        record = self._case_start("R11-F04", job_id, listing_id)
+        record["state_before"] = self._json_state(committed)
+        killed = self._kill("api")
+        restarted_id, restarted_process = self._restart("api")
+        self.callback_state.release.set()
+        final = self._wait_terminal(job_id, timeout=_RECOVERY_LIMIT_SECONDS)
+        if (str(final["attempt_id"]) != str(committed["attempt_id"])
+                or str(final["event_id"]) != str(committed["event_id"])):
+            raise AssertionError("F04 callback retry changed the durable Attempt or Event identity")
+        elapsed = time.monotonic() - killed["kill_monotonic"]
+        hashes = [x["body_sha256"] for x in self.callback_state.snapshot()]
+        if len(hashes) < 2 or len(set(hashes)) != 1:
+            raise AssertionError("F04 callback retry did not preserve the exact original request bytes")
+        if elapsed > _RECOVERY_LIMIT_SECONDS:
+            raise AssertionError("R11-F04 callback recovery exceeded 120 seconds")
+        record.update(kill=killed, restarted_container_id=restarted_id,
+                      restarted_process=restarted_process, recovery_monotonic_seconds=elapsed,
+                      callback_request_hashes=hashes, state_final=self._json_state(final), status="PASS")
+        self._write_case(record)
+
+    def case_f05(self) -> None:
+        self._pause("manager")
+        listing_id = self.create_listing()
+        key = f"r11-{uuid4()}"
+        payload = {"listing_id": listing_id, "gpu_count": 1, "duration_seconds": 5}
+        proxy_url = f"http://127.0.0.1:{self.submit_proxy_port}/api/v1/jobs"
+        self.submit_state.arm("hold-submit-ack")
+        response_box: list[object] = []
+
+        def submit_before_lost_ack() -> None:
+            try:
+                response_box.append(_post_json(proxy_url, token=self.client_token, key=key, body=payload))
+            except (OSError, http.client.HTTPException, TimeoutError, ValueError) as error:
+                response_box.append(error)
+
+        client_thread = threading.Thread(target=submit_before_lost_ack, daemon=True)
+        client_thread.start()
+        self.submit_state.wait_reached()
+        observations = self.submit_state.snapshot()
+        job_id = observations[-1].get("committed_job_id") if observations else None
+        if type(job_id) is not str:
+            self.submit_state.release.set()
+            raise AssertionError("F05 proxy did not observe the committed API response")
+        before = self._wait_for(
+            job_id,
+            lambda row: row["job_status"] == "QUEUED" and row["attempt_count"] == 0
+            and row["reference_count"] == 1,
+            timeout=10,
+            description="F05 committed Job and reference before client ACK",
+        )
+        if self._submission_count(key) != 1:
+            raise AssertionError("F05 admission commit did not retain exactly one idempotency row")
+        record = self._case_start("R11-F05", job_id, listing_id)
+        record["state_before"] = self._json_state(before)
+        killed = self._kill("api")
+        self.submit_state.release.set()
+        client_thread.join(timeout=10)
+        if client_thread.is_alive():
+            raise AssertionError("F05 client request remained pending after its lost response")
+        if not response_box or not isinstance(response_box[0], Exception):
+            raise AssertionError("F05 client unexpectedly received a response for committed admission")
+        restarted_id, restarted_process = self._restart("api")
+        replay = _post_json(self.api_base + "/api/v1/jobs", token=self.client_token, key=key, body=payload)
+        if replay.get("_http_status") != 200 or replay.get("id") != job_id:
+            raise AssertionError("F05 retry did not return the original durable Job identity")
+        after_replay = self._job_state(job_id)
+        if (after_replay is None or after_replay["reference_count"] != 1
+                or after_replay["attempt_count"] != 0 or self._submission_count(key) != 1):
+            raise AssertionError("F05 idempotent replay duplicated durable admission state")
+        self._unpause("manager")
+        runnable = self._wait_for(
+            job_id,
+            lambda row: row["started_at"] is not None and row["attempt_count"] == 1,
+            timeout=_RECOVERY_LIMIT_SECONDS,
+            description="F05 original Job becomes runnable after API recovery",
+        )
+        elapsed = time.monotonic() - killed["kill_monotonic"]
+        if elapsed > _RECOVERY_LIMIT_SECONDS:
+            raise AssertionError("R11-F05 recovery exceeded 120 seconds")
+        final = self._wait_terminal(job_id)
+        if self._submission_count(key) != 1:
+            raise AssertionError("F05 execution after replay duplicated the idempotent Job admission")
+        record.update(kill=killed, restarted_container_id=restarted_id,
+                      restarted_process=restarted_process, idempotent_replay_status=replay["_http_status"],
+                      same_job_id=True, recovery_monotonic_seconds=elapsed,
+                      state_runnable=self._json_state(runnable), state_final=self._json_state(final),
+                      lost_response_observed=True, status="PASS")
+        self._write_case(record)
+
+    def create_listing(self) -> str:
+        listing = _request_json(
+            self.api_base, "/api/v1/gpu-listings", expected=(201,), method="POST",
+            token=self.worker_token,
+            body={"gpu_model": "R11 disposable test GPU", "vram_gb": 16, "total_gpu_count": 1},
+        )
+        listing_id = listing.get("id")
+        if type(listing_id) is not str:
+            raise AssertionError("R11 Listing API returned no identity")
+        if listing.get("status") != "ACTIVE":
+            listing = _request_json(self.api_base, f"/api/v1/gpu-listings/{listing_id}/resume",
+                                    expected=(200,), method="POST", token=self.worker_token)
+            if listing.get("status") != "ACTIVE":
+                raise AssertionError("R11 Listing did not become active")
+        return listing_id
+
+    def close(self) -> None:
+        cleanup_errors: list[str] = []
+        for proxy in self.proxies:
+            try:
+                proxy.close()
+            except (OSError, RuntimeError) as exc:
+                cleanup_errors.append(type(exc).__name__)
+        logs = ""
+        if self.created:
+            try:
+                result = self._compose("logs", "--no-color", "--tail", "250")
+                logs = sanitize_diagnostics(
+                    result.stdout + result.stderr,
+                    {**self.safe_values, "R11_PRIVATE_SEED": self.private_seed_b64},
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                cleanup_errors.append(type(exc).__name__)
+        if logs:
+            (self.evidence_dir / "compose-sanitized.log").write_text(logs[-100_000:], encoding="utf-8")
+        if self.created:
+            try:
+                resources_before = docker_resource_ids(self.project)
+                result = self._compose("down", "--volumes", "--remove-orphans")
+                self._require(result, "scoped R11 disposable project cleanup")
+                if any(docker_resource_ids(self.project)):
+                    raise AssertionError("R11 cleanup left project-owned containers, networks, or volumes")
+                if not any(resources_before):
+                    raise AssertionError("R11 teardown did not observe the disposable resources it owned")
+                for service in ("backend", "simulator"):
+                    image = f"{self.image_env['GPM_IMAGE_NAMESPACE']}/{service}:local"
+                    inspected = subprocess.run(
+                        ["docker", "image", "inspect", image], cwd=ROOT,
+                        text=True, capture_output=True, check=False,
+                    )
+                    if inspected.returncode == 0:
+                        removed = subprocess.run(
+                            ["docker", "image", "rm", image], cwd=ROOT,
+                            text=True, capture_output=True, check=False,
+                        )
+                        if removed.returncode:
+                            raise AssertionError("R11 cleanup could not remove its uniquely tagged image")
+            except (OSError, RuntimeError, AssertionError, ValueError) as exc:
+                cleanup_errors.append(type(exc).__name__)
+        manifest = {
+            "source_sha": self.source_sha,
+            "source_tree": self.source_tree,
+            "tested_commit_sha": self.tested_sha,
+            "tested_tree": self.tested_tree,
+            "python": platform.python_version(),
+            "runner": "GitHub-hosted Linux; GITHUB_ACTIONS=true",
+            "compose_project": self.project,
+            "database": "unique PostgreSQL service and volume in this project",
+            "scoped_cleanup": "PASS" if not cleanup_errors and self.created else "FAIL",
+            "cleanup_error_types": cleanup_errors,
+            "cases": self.results,
+        }
+        (self.evidence_dir / "r11-manifest.json").write_text(
+            json.dumps(manifest, indent=2, default=str) + "\n", encoding="utf-8"
+        )
+        try:
+            if self.env_file is not None:
+                self.env_file.unlink(missing_ok=True)
+            for child in self.directory.iterdir():
+                child.unlink(missing_ok=True)
+            self.directory.rmdir()
+        except OSError as exc:
+            cleanup_errors.append(type(exc).__name__)
+        if cleanup_errors:
+            raise AssertionError(f"R11 scoped cleanup failed ({', '.join(cleanup_errors)})")
+
+
+@pytest.fixture(scope="module")
+def r11_runtime():
+    runtime = _R11Runtime()
+    try:
+        runtime.start()
+        yield runtime
+    finally:
+        runtime.close()
+
+
+def test_r11_f01_manager_restart_recovers_queued_job(r11_runtime: _R11Runtime) -> None:
+    _execute_case(r11_runtime, "R11-F01", r11_runtime.case_f01)
+
+
+def test_r11_f02_manager_restart_preserves_post_allocation_identity(r11_runtime: _R11Runtime) -> None:
+    _execute_case(r11_runtime, "R11-F02", r11_runtime.case_f02)
+
+
+def test_r11_f03_simulator_restart_recovers_running_attempt(r11_runtime: _R11Runtime) -> None:
+    _execute_case(r11_runtime, "R11-F03", r11_runtime.case_f03)
+
+
+def test_r11_f04_callback_ack_loss_retries_identical_bytes_after_api_restart(r11_runtime: _R11Runtime) -> None:
+    _execute_case(r11_runtime, "R11-F04", r11_runtime.case_f04)
+
+
+def test_r11_f05_api_restart_replays_committed_idempotent_admission(r11_runtime: _R11Runtime) -> None:
+    _execute_case(r11_runtime, "R11-F05", r11_runtime.case_f05)
+
+
+def _execute_case(runtime: _R11Runtime, case: str, operation) -> None:
+    try:
+        operation()
+    except Exception as error:
+        runtime._write_case({"case": case, "status": "FAIL", "error_type": type(error).__name__})
+        raise
