@@ -20,6 +20,7 @@ from tools.r11_process_recovery import (
     _MANAGER_SIGNER_PROBE,
     _PROXY_CONTROL_PROBE,
     _make_container_readable_profile,
+    _safe_callback_observations,
     _R11Runtime,
     _RemoteProxyState,
 )
@@ -95,8 +96,8 @@ def test_remote_proxy_state_uses_scoped_control_callback():
         calls.append((channel, method, action, token, payload))
         if action == "wait-reached":
             return {"reached": True}
-        if action == "wait-observations":
-            return {"reached": True, "observation_count": 2}
+        if action == "wait-callback-duplicate":
+            return {"matched": True, "observation_count": 2}
         if action == "state":
             return {
                 "observations": [{"body_bytes": 12}],
@@ -111,7 +112,7 @@ def test_remote_proxy_state_uses_scoped_control_callback():
     state.configure("synthetic-r11-token")
     state.arm("hold-callback-ack")
     state.wait_reached()
-    state.wait_for_observation_count(2, timeout=10.0)
+    state.wait_for_duplicate_response("33333333-3333-4333-8333-333333333333", timeout=10.0)
     state.release.set()
 
     assert state.snapshot() == {
@@ -124,8 +125,8 @@ def test_remote_proxy_state_uses_scoped_control_callback():
     assert calls == [
         ("callback", "POST", "arm", "synthetic-r11-token", {"mode": "hold-callback-ack"}),
         ("callback", "POST", "wait-reached", "synthetic-r11-token", {"timeout": 30.0}),
-        ("callback", "POST", "wait-observations", "synthetic-r11-token",
-         {"minimum": 2, "timeout": 10.0}),
+        ("callback", "POST", "wait-callback-duplicate", "synthetic-r11-token",
+         {"result_id": "33333333-3333-4333-8333-333333333333", "timeout": 10.0}),
         ("callback", "POST", "release", "synthetic-r11-token", {}),
         ("callback", "GET", "state", "synthetic-r11-token", {}),
     ]
@@ -171,27 +172,60 @@ def test_proxy_observation_snapshot_is_bounded_and_tracks_all_request_hashes():
     assert state.snapshot()["body_sha256_consistent"] is False
 
 
-def test_proxy_waits_until_the_requested_observation_count_is_reached():
+def test_proxy_waits_until_the_exact_duplicate_callback_response_is_observed():
     state = _Barrier()
-    state.observe(body_sha256="first", body_bytes=10, phase="upstream-response")
-    assert state.wait_for_observation_count(2, timeout=0.01) is False
+    result_id = "33333333-3333-4333-8333-333333333333"
+    state.observe(
+        body_sha256="same", body_bytes=10, phase="upstream-response", upstream_status=202,
+        upstream_content_type="application/json", response_receipt_status="STORED",
+        response_result_id=result_id,
+    )
+    assert state.wait_for_callback_duplicate(result_id, timeout=0.01) is False
 
     observed = []
     waiter_started = threading.Event()
 
     def wait_for_second_observation():
         waiter_started.set()
-        observed.append(state.wait_for_observation_count(2, timeout=2.0))
+        observed.append(state.wait_for_callback_duplicate(result_id, timeout=2.0))
 
     waiter = threading.Thread(target=wait_for_second_observation)
     waiter.start()
     assert waiter_started.wait(timeout=1.0)
-    state.observe(body_sha256="second", body_bytes=11, phase="upstream-response")
+    state.observe(
+        body_sha256="same", body_bytes=11, phase="upstream-response", upstream_status=503,
+        upstream_content_type="application/json",
+    )
+    state.observe(
+        body_sha256="same", body_bytes=12, phase="upstream-response", upstream_status=202,
+        upstream_content_type="application/json; charset=utf-8",
+        response_receipt_status="DUPLICATE", response_result_id=result_id,
+    )
     waiter.join(timeout=1.0)
 
     assert not waiter.is_alive()
     assert observed == [True]
-    assert state.snapshot()["observation_count"] == 2
+    assert state.snapshot()["observation_count"] == 3
+
+
+def test_callback_failure_observations_exclude_raw_or_secret_fields():
+    safe = _safe_callback_observations([{
+        "body_sha256": "digest",
+        "response_receipt_status": "DUPLICATE",
+        "response_result_id": "33333333-3333-4333-8333-333333333333",
+        "Authorization": "Bearer synthetic-secret",
+        "raw_body": "signed-envelope-bytes",
+        "private_key": "synthetic-private-key",
+    }])
+
+    assert safe == [{
+        "body_sha256": "digest",
+        "response_receipt_status": "DUPLICATE",
+        "response_result_id": "33333333-3333-4333-8333-333333333333",
+    }]
+    assert "synthetic-secret" not in json.dumps(safe)
+    assert "signed-envelope-bytes" not in json.dumps(safe)
+    assert "synthetic-private-key" not in json.dumps(safe)
 
 
 def test_callback_response_observation_records_contract_fields_without_raw_body():

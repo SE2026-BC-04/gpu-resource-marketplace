@@ -83,10 +83,17 @@ class _Barrier:
                 self.observations[-1] = value
             self.observation_condition.notify_all()
 
-    def wait_for_observation_count(self, minimum: int, timeout: float) -> bool:
+    def wait_for_callback_duplicate(self, result_id: str, timeout: float) -> bool:
         deadline = time.monotonic() + timeout
         with self.observation_condition:
-            while self.observation_count < minimum:
+            while not any(
+                item.get("upstream_status") == 202
+                and type(item.get("upstream_content_type")) is str
+                and item["upstream_content_type"].split(";", 1)[0].lower() == "application/json"
+                and item.get("response_receipt_status") == "DUPLICATE"
+                and item.get("response_result_id") == result_id
+                for item in self.observations
+            ):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
@@ -357,14 +364,14 @@ class R11FaultProxy:
                     return
                 name, action = self._channel()
                 if name is None or action not in {
-                    "arm", "release", "wait-reached", "wait-observations", "enter"
+                    "arm", "release", "wait-reached", "wait-callback-duplicate", "enter"
                 }:
                     owner._empty_response(self, 404)
                     return
                 if action == "enter" and name != "execution":
                     owner._empty_response(self, 404)
                     return
-                if action == "wait-observations" and name != "callback":
+                if action == "wait-callback-duplicate" and name != "callback":
                     owner._empty_response(self, 404)
                     return
                 raw_length = self.headers.get("Content-Length", "0")
@@ -411,16 +418,21 @@ class R11FaultProxy:
                         return
                     state.arm(mode)
                     owner._json_response(self, 200, {"armed": True})
-                elif action == "wait-observations":
-                    minimum = payload.get("minimum")
+                elif action == "wait-callback-duplicate":
+                    result_id = payload.get("result_id")
                     timeout = payload.get("timeout")
-                    if (type(minimum) is not int or minimum < 1 or minimum > MAX_OBSERVATIONS
+                    try:
+                        parsed_result_id = UUID(result_id) if type(result_id) is str else None
+                    except ValueError:
+                        parsed_result_id = None
+                    if (parsed_result_id is None or parsed_result_id.version != 4
+                            or str(parsed_result_id) != result_id
                             or type(timeout) not in {int, float} or not 0 < timeout <= 60):
                         owner._empty_response(self, 400)
                         return
-                    reached = state.wait_for_observation_count(minimum, timeout)
+                    matched = state.wait_for_callback_duplicate(result_id, timeout)
                     owner._json_response(self, 200, {
-                        "reached": reached,
+                        "matched": matched,
                         "observation_count": state.snapshot()["observation_count"],
                     })
                 elif action == "release":

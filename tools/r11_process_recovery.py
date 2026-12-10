@@ -73,6 +73,21 @@ OVERLAYS = (
 SERVICES = {"api", "manager", "simulator", "postgres"}
 _MAX_PROXY_BODY = 32 * 1024
 _RECOVERY_LIMIT_SECONDS = 120.0
+_SAFE_CALLBACK_OBSERVATION_FIELDS = (
+    "body_bytes", "body_sha256", "phase", "upstream_status", "upstream_content_type",
+    "upstream_response_bytes", "upstream_response_sha256", "response_receipt_status",
+    "response_result_id", "client_response_status",
+)
+
+
+def _safe_callback_observations(observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep failure evidence to non-secret callback metadata and digests."""
+    return [
+        {key: item[key] for key in _SAFE_CALLBACK_OBSERVATION_FIELDS if key in item}
+        for item in observations
+    ]
+
+
 _PROXY_CONTROL_PROBE = """\
 import json, os
 from urllib.error import HTTPError
@@ -88,7 +103,7 @@ request = Request(url, data=body, method=method, headers={
     'Content-Type': 'application/json',
 })
 try:
-    # A wait-observations control request may hold for at most 60 seconds.
+    # A wait-callback-duplicate control request may hold for at most 60 seconds.
     with urlopen(request, timeout=65) as response:
         status, raw = response.status, response.read(16385)
 except HTTPError as error:
@@ -423,12 +438,16 @@ class _RemoteProxyState:
         if result.get("reached") is not True:
             raise AssertionError("R11 fault barrier was not reached within 30 seconds")
 
-    def wait_for_observation_count(self, minimum: int, timeout: float) -> None:
+    def wait_for_duplicate_response(self, result_id: str, timeout: float) -> None:
         result = self._request(
-            "POST", "wait-observations", {"minimum": minimum, "timeout": timeout}
+            "POST", "wait-callback-duplicate", {"result_id": result_id, "timeout": timeout}
         )
-        if result.get("reached") is not True or result.get("observation_count", 0) < minimum:
-            raise AssertionError("R11 callback retry was not observed before the bounded deadline")
+        if result.get("matched") is not True:
+            safe = _safe_callback_observations(self.snapshot()["observations"])
+            raise AssertionError(
+                "R11 exact callback duplicate was not observed before the bounded deadline; "
+                f"safe_observations={safe!r}"
+            )
 
     def snapshot(self) -> dict[str, Any]:
         result = self._request("GET", "state")
@@ -728,7 +747,7 @@ class _R11Runtime:
         self, channel: str, method: str, action: str, token: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
         if channel not in {"dispatch", "callback", "execution"} or action not in {
-            "arm", "release", "wait-reached", "wait-observations", "state"
+            "arm", "release", "wait-reached", "wait-callback-duplicate", "state"
         }:
             raise RuntimeError("unsupported R11 proxy control operation")
         url = f"http://127.0.0.1:8081/__r11/control/v1/{channel}/{action}"
@@ -1360,7 +1379,9 @@ class _R11Runtime:
         remaining = _RECOVERY_LIMIT_SECONDS - elapsed_before_retry_observation
         if remaining <= 0:
             raise AssertionError("R11-F04 exceeded 120 seconds before callback retry observation")
-        self.callback_state.wait_for_observation_count(2, min(60.0, remaining))
+        self.callback_state.wait_for_duplicate_response(
+            str(committed["result_id"]), min(60.0, remaining)
+        )
         remaining = _RECOVERY_LIMIT_SECONDS - (time.monotonic() - killed["kill_monotonic"])
         if remaining <= 0:
             raise AssertionError("R11-F04 callback retry exhausted the 120-second recovery window")
