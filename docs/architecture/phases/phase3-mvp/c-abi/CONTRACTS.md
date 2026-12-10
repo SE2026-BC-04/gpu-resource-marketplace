@@ -343,12 +343,16 @@ Reconciliation reads the pinned contract at a **finalized** block:
 
 | `actionDigestOf(id)` there | Further fact | Meaning and next step |
 |---|---|---|
-| equals the expected digest | | **Done.** The intended call succeeded exactly once. Take the matching event (same contract, ID and digest) for its block and transaction. |
+| equals the expected digest | the matching finalized event is found: pinned chain, emitting contract of the pinned manifest, same ID and `actionDigest` | **Done.** The intended call succeeded exactly once. Record the event's block and transaction. |
+| equals the expected digest | that event is not found, or does not match | **Unresolved, not reconciled.** Do not advance the obligation and do not send again: the ID is used. Read again; if it persists, quarantine for an operator. |
 | non-zero, not equal | | **CONFLICT, never success.** Quarantine the action, alert, do not send it again under this ID. It means a defect or a misused key. |
 | zero | the account nonce at that block is not past the record's nonce | **Unknown or pending.** The transaction can still be mined. Only rebroadcast the same persisted bytes, or a replacement allowed by the relayer: same nonce, same target and same calldata, persisted before sending. |
 | zero | the nonce is used, and a finalized receipt shows that our transaction reverted | **Failed, nothing consumed.** Re-check the preconditions; a new attempt keeps the same ID and arguments and takes a new nonce. |
 | zero | the nonce is used by a transaction the record does not know | **Quarantine the lane** and reconcile before anything else is sent. |
 
+- **Provenance is required.** A matching digest without the required finalized provenance must not advance an
+  obligation as successfully reconciled. The chain ID and the emitting contract are checked against the pinned manifest.
+  [TV1]
 - **Older actions.** The check does not look at current state, so it still works after the same provider has been updated
   again, or after any later change.
 - **Unknown database COMMIT** of the record: read it back first. Bytes are sent only when the committed record is seen.
@@ -361,8 +365,9 @@ Reconciliation reads the pinned contract at a **finalized** block:
 ### 10.4 Why a stored digest and not event plus transaction input
 
 DEC-P3-CABI-01 allows either. The stored digest was chosen because the used ID needs a storage slot anyway, so the digest
-costs the same slot as a flag; one read at a finalized block answers the question even when the relayer does not know
-which replacement was mined; and it does not depend on a complete event history or on decoding transaction input.
+costs the same slot as a flag; one read at a finalized block shows whether the stored action is the intended one, even
+when the relayer does not know which replacement was mined; and the event that proves its provenance is found by contract
+and ID, without decoding transaction input.
 
 ## 11. Reads and safe exits (R198-05)
 

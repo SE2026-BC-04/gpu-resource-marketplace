@@ -163,8 +163,9 @@ Order matters; none of these steps undoes an effect that is already finalized. [
    transaction already in the mempool; test it.
 3. For a quote or binder key, pause funding too.
 4. Quarantine the actions of that lane whose outcome is unknown. Reconcile each one by `actionDigestOf` at a finalized
-   block ([CONTRACTS.md](CONTRACTS.md) section 10.3) before anything is sent again; `getEscrow`, `getAnchor` and
-   `getProvider` alone do not prove which call ran. A used ID with an unexpected digest is a conflict.
+   block and the matching finalized event ([CONTRACTS.md](CONTRACTS.md) section 10.3) before anything is sent again;
+   `getEscrow`, `getAnchor` and `getProvider` alone do not prove which call ran. A used ID with an unexpected digest is a
+   conflict; an expected digest without its event stays unresolved.
 5. For a settlement key, compare every escrow settled since the suspected start with the database decisions. A wrong
    final settlement is handled outside the chain.
 6. Create a new key at an address that has never been used, with a new nonce lane where the role sends transactions,
@@ -235,8 +236,23 @@ the daily cap and the claim lifetime are PENDING_PARAMS.
   daily cap and the supply cap. The cooldown is not one of them. With the target amount and cap and the candidate daily
   cap, the key can mint up to 1,000 claims a day, and the supply cap is reached in 10 days, until the role is revoked.
   That also exhausts the faucet for honest users. FXTC has no financial value.
-- An expired claim is reconciled with `isClaimMinted` before its reservation is released; no blind second mint.
 - The cap belongs to one token deployment, so a new token resets it. [ref]
+
+**Reconciling an expired claim** (R198-09). Before anything is done with its reservation, read
+`actionDigestOf(claimId)` at a finalized block and compare it with the expected digest persisted before the first send,
+as in [CONTRACTS.md](CONTRACTS.md) section 10.3. `isClaimMinted` is not enough: a boolean does not show that the
+intended mint ran. [TV1]
+
+| Finding | Reservation |
+|---|---|
+| the expected digest, and a finalized `FaucetClaimMinted` with this `claimId` and `actionDigest`, from the `ComputeToken` of the pinned manifest on the pinned chain | the claim was minted: record it as used, never release it |
+| the expected digest, but no such event | unresolved: keep |
+| another non-zero digest | conflict: keep, quarantine, alert |
+| zero, and the earlier transaction can still be executed: its nonce is not passed, it is pending, or its lane is unresolved | keep. Expiry of the claim alone does not release it |
+| zero, the nonce is used by a transaction the record does not know | keep; quarantine the lane |
+| zero, and a finalized receipt shows that our transaction, the only one that can carry this claim, reverted | nothing was minted: the reservation may be released |
+
+No blind second mint: a new claim ID is not issued for a reservation that is still kept.
 
 ## 7. Decided questions
 
