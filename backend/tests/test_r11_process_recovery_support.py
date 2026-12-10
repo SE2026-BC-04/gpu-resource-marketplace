@@ -78,6 +78,7 @@ def test_r11_proxy_control_stays_internal_and_is_token_protected():
 
     assert "ports:" not in overlay
     assert "127.0.0.1:8081" in harness
+    assert "self.execution_state.configure(proxy_control_token)" in harness
     assert "control_port: int = 8081" in proxy
     assert "R11_PROXY_CONTROL_TOKEN" in overlay
     assert '"R11_PROXY_CONTROL_TOKEN": proxy_control_token' in harness

@@ -604,6 +604,7 @@ class _R11Runtime:
 
         self.dispatch_state.configure(proxy_control_token)
         self.callback_state.configure(proxy_control_token)
+        self.execution_state.configure(proxy_control_token)
         self.proxies = [
             _FaultProxy(port=self.submit_proxy_port, upstream_port=self.api_port,
                         state=self.submit_state, bind_host="127.0.0.1"),
