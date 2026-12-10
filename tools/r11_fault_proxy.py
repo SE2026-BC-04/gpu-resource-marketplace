@@ -18,6 +18,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 MAX_BODY_BYTES = 32 * 1024
+MAX_OBSERVATIONS = 32
 CALLBACK_PATH = "/internal/v1/results/callback"
 SIMULATOR_PATHS = frozenset({
     "/internal/v1/signer-proof",
@@ -37,6 +38,10 @@ class _Barrier:
         self.reached = threading.Event()
         self.release = threading.Event()
         self.observations: list[dict[str, Any]] = []
+        self.observation_count = 0
+        self.observations_truncated = False
+        self.body_sha256_first: str | None = None
+        self.body_sha256_consistent = True
 
     def arm(self, mode: str) -> bool:
         with self.lock:
@@ -45,6 +50,10 @@ class _Barrier:
             self.reached.clear()
             self.release.clear()
             self.observations.clear()
+            self.observation_count = 0
+            self.observations_truncated = False
+            self.body_sha256_first = None
+            self.body_sha256_consistent = True
         return True
 
     def claim_mode(self) -> str | None:
@@ -56,11 +65,28 @@ class _Barrier:
 
     def observe(self, **value: Any) -> None:
         with self.lock:
-            self.observations.append(value)
+            self.observation_count += 1
+            digest = value.get("body_sha256")
+            if type(digest) is str:
+                if self.body_sha256_first is None:
+                    self.body_sha256_first = digest
+                elif digest != self.body_sha256_first:
+                    self.body_sha256_consistent = False
+            if len(self.observations) < MAX_OBSERVATIONS:
+                self.observations.append(value)
+            else:
+                self.observations_truncated = True
+                self.observations[-1] = value
 
-    def snapshot(self) -> list[dict[str, Any]]:
+    def snapshot(self) -> dict[str, Any]:
         with self.lock:
-            return [dict(item) for item in self.observations]
+            return {
+                "observations": [dict(item) for item in self.observations],
+                "observation_count": self.observation_count,
+                "observations_truncated": self.observations_truncated,
+                "body_sha256_first": self.body_sha256_first,
+                "body_sha256_consistent": self.body_sha256_consistent,
+            }
 
     def release_barrier(self) -> None:
         self.release.set()
@@ -262,7 +288,7 @@ class R11FaultProxy:
                 if name is None or action != "state":
                     owner._empty_response(self, 404)
                     return
-                owner._json_response(self, 200, {"observations": owner._states[name].snapshot()})
+                owner._json_response(self, 200, owner._states[name].snapshot())
 
             def do_POST(self) -> None:
                 if not self._authorized():

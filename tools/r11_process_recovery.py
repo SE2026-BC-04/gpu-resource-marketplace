@@ -82,12 +82,12 @@ request = Request(url, data=body, method=method, headers={
 })
 try:
     with urlopen(request, timeout=35) as response:
-        status, raw = response.status, response.read(4097)
+        status, raw = response.status, response.read(16385)
 except HTTPError as error:
-    status, raw = error.code, error.read(4097)
+    status, raw = error.code, error.read(16385)
 except Exception:
     status, raw = 599, b'{}'
-if len(raw) > 4096:
+if len(raw) > 16384:
     status, value = 502, {'error': 'control response exceeded bound'}
 else:
     try:
@@ -415,12 +415,27 @@ class _RemoteProxyState:
         if result.get("reached") is not True:
             raise AssertionError("R11 fault barrier was not reached within 30 seconds")
 
-    def snapshot(self) -> list[dict[str, Any]]:
+    def snapshot(self) -> dict[str, Any]:
         result = self._request("GET", "state")
         observations = result.get("observations")
         if type(observations) is not list or any(type(item) is not dict for item in observations):
             raise RuntimeError("R11 proxy control returned invalid observations")
-        return [dict(item) for item in observations]
+        observation_count = result.get("observation_count")
+        truncated = result.get("observations_truncated")
+        first_hash = result.get("body_sha256_first")
+        hashes_consistent = result.get("body_sha256_consistent")
+        if (type(observation_count) is not int or observation_count < len(observations)
+                or type(truncated) is not bool or type(hashes_consistent) is not bool
+                or truncated != (observation_count > len(observations))
+                or (first_hash is not None and type(first_hash) is not str)):
+            raise RuntimeError("R11 proxy control returned invalid observation summary")
+        return {
+            "observations": [dict(item) for item in observations],
+            "observation_count": observation_count,
+            "observations_truncated": truncated,
+            "body_sha256_first": first_hash,
+            "body_sha256_consistent": hashes_consistent,
+        }
 
 
 def _post_json(url: str, *, token: str, key: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -1018,10 +1033,14 @@ class _R11Runtime:
         final = self._wait_terminal(job_id)
         if str(final["attempt_id"]) != str(before["attempt_id"]) or str(final["event_id"]) != str(before["event_id"]):
             raise AssertionError("F03 redispatch changed the durable Attempt or Event identity")
+        callback_snapshot = self.callback_state.snapshot()
         record.update(kill=killed, restarted_container_id=restarted_id,
                       restarted_process=restarted_process, recovery_monotonic_seconds=elapsed,
                       state_receipt=self._json_state(receipt), state_final=self._json_state(final),
-                      callback_request_hashes=[x["body_sha256"] for x in self.callback_state.snapshot()],
+                      callback_request_hashes=[x["body_sha256"] for x in callback_snapshot["observations"]],
+                      callback_observation_count=callback_snapshot["observation_count"],
+                      callback_hashes_consistent=callback_snapshot["body_sha256_consistent"],
+                      callback_observations_truncated=callback_snapshot["observations_truncated"],
                       status="PASS")
         self._write_case(record)
 
@@ -1033,7 +1052,8 @@ class _R11Runtime:
         if (committed is None or committed["inbox_count"] != 1
                 or committed["attempt_count"] != 1 or committed["outbox_count"] != 1):
             raise AssertionError("F04 proxy did not observe a callback after durable receiver state")
-        observations = self.callback_state.snapshot()
+        callback_snapshot = self.callback_state.snapshot()
+        observations = callback_snapshot["observations"]
         if not observations or observations[0].get("upstream_status") != 202:
             raise AssertionError("F04 did not observe a successful receiver ACK before dropping it")
         record = self._case_start("R11-F04", job_id, listing_id)
@@ -1046,14 +1066,21 @@ class _R11Runtime:
                 or str(final["event_id"]) != str(committed["event_id"])):
             raise AssertionError("F04 callback retry changed the durable Attempt or Event identity")
         elapsed = time.monotonic() - killed["kill_monotonic"]
-        hashes = [x["body_sha256"] for x in self.callback_state.snapshot()]
-        if len(hashes) < 2 or len(set(hashes)) != 1:
+        callback_snapshot = self.callback_state.snapshot()
+        hashes = [x["body_sha256"] for x in callback_snapshot["observations"]]
+        if (callback_snapshot["observation_count"] < 2
+                or len(hashes) < 2 or len(set(hashes)) != 1
+                or not callback_snapshot["body_sha256_consistent"]):
             raise AssertionError("F04 callback retry did not preserve the exact original request bytes")
         if elapsed > _RECOVERY_LIMIT_SECONDS:
             raise AssertionError("R11-F04 callback recovery exceeded 120 seconds")
         record.update(kill=killed, restarted_container_id=restarted_id,
                       restarted_process=restarted_process, recovery_monotonic_seconds=elapsed,
-                      callback_request_hashes=hashes, state_final=self._json_state(final), status="PASS")
+                      callback_request_hashes=hashes,
+                      callback_observation_count=callback_snapshot["observation_count"],
+                      callback_hashes_consistent=callback_snapshot["body_sha256_consistent"],
+                      callback_observations_truncated=callback_snapshot["observations_truncated"],
+                      state_final=self._json_state(final), status="PASS")
         self._write_case(record)
 
     def case_f05(self) -> None:
@@ -1143,7 +1170,7 @@ class _R11Runtime:
 
     def close(self) -> None:
         cleanup_errors: list[str] = []
-        fault_observations: dict[str, list[dict[str, Any]]] = {}
+        fault_observations: dict[str, Any] = {}
         for name, state in (
             ("dispatch", self.dispatch_state),
             ("callback", self.callback_state),
@@ -1151,9 +1178,14 @@ class _R11Runtime:
         ):
             try:
                 fault_observations[name] = state.snapshot()
-            except (OSError, RuntimeError, ValueError, URLError):
+            except (OSError, RuntimeError, ValueError, URLError) as exc:
                 cleanup_errors.append(f"{name}_proxy_snapshot_unavailable")
-                fault_observations[name] = []
+                detail = sanitize_diagnostics(str(exc), self.safe_values)
+                fault_observations[name] = {
+                    "status": "UNAVAILABLE",
+                    "error_type": type(exc).__name__,
+                    "detail": detail[:240],
+                }
         for proxy in self.proxies:
             try:
                 proxy.close()

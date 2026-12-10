@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from tools.r11_fault_proxy import R11FaultProxy
+from tools.r11_fault_proxy import R11FaultProxy, _Barrier
 from tools.r11_process_recovery import (
     _MANAGER_SIGNER_PROBE,
     _PROXY_CONTROL_PROBE,
@@ -88,7 +88,13 @@ def test_remote_proxy_state_uses_scoped_control_callback():
         if action == "wait-reached":
             return {"reached": True}
         if action == "state":
-            return {"observations": [{"body_bytes": 12}]}
+            return {
+                "observations": [{"body_bytes": 12}],
+                "observation_count": 1,
+                "observations_truncated": False,
+                "body_sha256_first": None,
+                "body_sha256_consistent": True,
+            }
         return {"ok": True}
 
     state = _RemoteProxyState("dispatch", control)
@@ -97,7 +103,13 @@ def test_remote_proxy_state_uses_scoped_control_callback():
     state.wait_reached()
     state.release.set()
 
-    assert state.snapshot() == [{"body_bytes": 12}]
+    assert state.snapshot() == {
+        "observations": [{"body_bytes": 12}],
+        "observation_count": 1,
+        "observations_truncated": False,
+        "body_sha256_first": None,
+        "body_sha256_consistent": True,
+    }
     assert calls == [
         ("dispatch", "POST", "arm", "synthetic-r11-token", {"mode": "hold-dispatch-ack"}),
         ("dispatch", "POST", "wait-reached", "synthetic-r11-token", {"timeout": 30.0}),
@@ -128,6 +140,22 @@ def test_proxy_control_exec_keeps_token_out_of_docker_arguments():
     assert "synthetic-r11-control-token" not in captured["args"]
     assert captured["env"]["R11_PROXY_CONTROL_URL"].startswith("http://127.0.0.1:8081/")
     assert captured["env"]["R11_PROXY_CONTROL_TOKEN"] == "synthetic-r11-control-token"
+
+
+def test_proxy_observation_snapshot_is_bounded_and_tracks_all_request_hashes():
+    state = _Barrier()
+    for index in range(40):
+        state.observe(body_sha256="same-digest", body_bytes=512, phase="upstream-response", index=index)
+
+    snapshot = state.snapshot()
+
+    assert snapshot["observation_count"] == 40
+    assert snapshot["observations_truncated"] is True
+    assert len(snapshot["observations"]) <= 32
+    assert snapshot["body_sha256_consistent"] is True
+
+    state.observe(body_sha256="different-digest", body_bytes=512, phase="upstream-response")
+    assert state.snapshot()["body_sha256_consistent"] is False
 
 
 def test_r11_simulator_receives_only_the_generated_manager_dispatch_credential():
@@ -300,12 +328,18 @@ def test_r11_proxy_fault_barrier_records_hash_and_waits_for_release():
             headers={"Authorization": token},
         )
         with urlopen(state, timeout=2) as response:
-            observations = json.loads(response.read())["observations"]
-        assert observations == [{
-            "body_sha256": hashlib.sha256(body).hexdigest(),
-            "body_bytes": len(body),
-            "phase": "held-before-upstream",
-        }]
+            snapshot = json.loads(response.read())
+        assert snapshot == {
+            "observations": [{
+                "body_sha256": hashlib.sha256(body).hexdigest(),
+                "body_bytes": len(body),
+                "phase": "held-before-upstream",
+            }],
+            "observation_count": 1,
+            "observations_truncated": False,
+            "body_sha256_first": hashlib.sha256(body).hexdigest(),
+            "body_sha256_consistent": True,
+        }
     finally:
         proxy.close()
         upstream.shutdown()
