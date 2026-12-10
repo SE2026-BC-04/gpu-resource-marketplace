@@ -63,7 +63,7 @@ reported. The codes are labels of this reference, not an API contract.
 | 6 | `E_DEPLOYMENT_ID` | registry, escrow and anchor carry the manifest's `deploymentId`; so does the token unless `reused`, in which case it carries an earlier one and `previousDeploymentId` is set; `previousDeploymentId` differs from `deploymentId` |
 | 6 | `E_ANCHOR_BINDING` | `commitment.anchorContract` is the `ResultAnchor` address and `commitment.deploymentId` the manifest's |
 | 6 | `E_COMMITMENT_DOMAIN`, `E_QUOTE_TYPE_HASH`, `E_EIP712_DOMAIN_SEPARATOR` | the constants of [SIGNING.md](SIGNING.md), and the separator computed from this chain ID and escrow address |
-| 6 | `E_ABI_HASH` | each `abiSha256` is that of the [ABI artifact](abi/README.md) |
+| 6 | `E_ABI_HASH` | each `abiSha256` is that of the [ABI artifact](abi/README.md): SHA-256 of the canonical callable ABI (functions, events and errors; no constructor; `receive` and `fallback` forbidden) |
 | 6 | `E_BUILD_PIN` | compiler version and settings and the OpenZeppelin release and commit equal [abi/pin.json](abi/pin.json) |
 | 6 | `E_RETIRED_SIGNER` | neither the current nor the outgoing quote signer is in `quoteSigners.retired` |
 
@@ -106,7 +106,9 @@ Not constructor parameters:
   constructor parameter, a manifest field and a getter.
 - `JobEscrow` fixes its EIP-712 name and version in code.
 
-ABI serialization and hashing: [abi/README.md](abi/README.md). Compiler settings recorded in `build.compiler`: version
+ABI serialization and hashing: [abi/README.md](abi/README.md). `abiSha256` covers the callable ABI only, so it is the
+same for the declarations and for a matching build; the constructor of a build artifact is compared separately with the
+parameter types, names and order pinned in `abi/signatures.json`. Compiler settings recorded in `build.compiler`: version
 with commit, EVM version, optimizer, `viaIR` and metadata hash type, with the source commit and dependency commits.
 
 ## 5. Chain checks (runtime, A-RPC)
@@ -126,7 +128,8 @@ observation in the vectors; nothing has been read from a chain.
 from its `deployBlock`, then confirms the result with `hasRole`.
 
 Also required and not covered by the reference: the deployment transaction exists, was sent by the deployer and created
-that address at that block; the runtime code corresponds to a build of `sourceCommit`; on Sepolia the multisig's code
+that address at that block; the runtime code corresponds to a build of `sourceCommit`; the callable ABI of that build has
+the recorded `abiSha256` and its constructor equals the pinned one; on Sepolia the multisig's code
 hash, threshold and owners match `governance.multisig`, and the approval reference is checked by a person.
 
 ## 6. Vectors

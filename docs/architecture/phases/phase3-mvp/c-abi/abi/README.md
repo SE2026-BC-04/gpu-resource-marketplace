@@ -16,7 +16,8 @@ no bytecode is built and nothing is deployed.
 | [signatures.json](signatures.json) | for every function, event and error: canonical signature, selector or `topic0`, parameter and return shapes with tuple order and `indexed`, and where it is declared (`declared`, an OpenZeppelin contract or a library); constructor parameters; role IDs; enum values; `abiSha256` per contract |
 | [pin.json](pin.json) | proposed compiler, settings and OpenZeppelin release |
 | `declarations/` | the compiler input |
-| [tools/build_abi.mjs](tools/build_abi.mjs) | documentation tool that writes or checks the files above |
+| [tools/build_abi.mjs](tools/build_abi.mjs) | documentation tool that writes or checks the files above, and runs the comparison vector |
+| [tools/compare/](tools/compare/cases.json) | comparison vector for the hash rule (R198-06): a small declaration, a matching implementation with a constructor and bodies, and 6 cases. Test input of the tool only, not contracts of this project |
 
 ## Pinned versions
 
@@ -38,6 +39,7 @@ WORK="$(mktemp -d)"
 cp "$ABI/tools/build_abi.mjs" "$WORK/"
 (cd "$WORK" && npm install --no-save solc@0.8.34 @openzeppelin/contracts@5.6.1 ethers@6.17.0 @noble/hashes@2.5.0)
 node "$WORK/build_abi.mjs" "$ABI" check    # must report filesDifferent=0
+node "$WORK/build_abi.mjs" "$ABI" compare  # must report mismatched=0
 ```
 
 Use `write` instead of `check` after changing a declaration. On Windows with Git Bash pass `"$(cygpath -m "$ABI")"`.
@@ -46,17 +48,31 @@ The tool refuses a compiler or library version other than the pinned one. It com
 
 ## Canonical serialization and hash
 
-`<Contract>.abi.json` is the ABI array of the compiler with:
+One rule, for a declaration-only source and for the build artifact of a real implementation. [new]
 
-1. every `internalType` member removed;
-2. object members sorted by name, no whitespace, no trailing newline;
-3. array entries ordered by `type`, a space and the canonical signature, compared as plain strings. Parameter order
+The **callable ABI** is the ABI array of the compiler reduced and normalized as follows:
+
+1. keep only the entries of type `function`, `event` and `error`;
+2. the `constructor` entry is left out and checked separately (below);
+3. `receive` and `fallback` are **forbidden**: an ABI that has either, or any other entry type, is refused and gets no
+   hash. None of the four contracts has one;
+4. every `internalType` member removed;
+5. object members sorted by name, no whitespace, no trailing newline;
+6. array entries ordered by `type`, a space and the canonical signature, compared as plain strings. Parameter order
    inside an entry is never changed.
 
-`abiSha256` in the deployment manifest is the SHA-256 of those bytes.
+`<Contract>.abi.json` is that array. `abiSha256` in the deployment manifest is the SHA-256 of those bytes. Parameter
+names, tuple components, `indexed` and `stateMutability` are members of the entries, so they are part of the hash.
 
-Solidity leaves the constructor of a declaration-only (abstract) contract out of the ABI, so constructor parameters are
-listed in `signatures.json`, taken from the compiler's syntax tree, and are not part of the hash.
+**Constructor, pinned and checked separately.** `signatures.json` lists the parameter types and names of each
+constructor in order. Solidity leaves the constructor of a declaration-only (abstract) contract out of the ABI, so the
+list is taken from the compiler's syntax tree. The artifact of an implementation does have a `constructor` entry: its
+inputs must equal that list, with the same types and names in the same order. A matching `abiSha256` says nothing about
+the constructor, so a consumer of a build artifact needs both checks.
+
+`tools/compare/` shows this: the declaration and the implementation give the same hash although only the implementation's
+ABI has a constructor entry; a changed constructor type or order fails the constructor check with the hash unchanged; an
+added function changes the hash; `receive` and `fallback` are refused.
 
 ## Reading a record that does not exist
 
@@ -99,6 +115,8 @@ These are not fixed by `CONTRACTS.md` before this artifact and are all [new]:
 
 - A revert raised inside the token or the registry reaches the caller with that contract's error, so a consumer decodes
   a failed `fund` with the `JobEscrow` and `ComputeToken` ABIs.
-- Inherited items are listed because the declarations inherit them. An implementation that overrides or adds anything
-  changes the ABI and its hash, and this artifact must then be regenerated and reviewed again.
+- Inherited items are listed because the declarations inherit them. An implementation whose functions, events or errors
+  differ from them, names of parameters included, has another hash, and this artifact must then be regenerated and
+  reviewed again.
+- The comparison vector uses a sample, not one of the four contracts: no implementation of those exists to compare.
 - No behaviour is shown or tested here.
