@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import stat
+from pathlib import Path
 
 from tools.r11_process_recovery import (
     _MANAGER_SIGNER_PROBE,
@@ -31,3 +32,21 @@ def test_manager_signer_probe_uses_production_readiness_path():
     assert "type(error).__name__" in _MANAGER_SIGNER_PROBE
     assert "type(current).__name__" in _MANAGER_SIGNER_PROBE
     assert "print(error)" not in _MANAGER_SIGNER_PROBE
+
+
+def test_r11_host_proxies_bind_the_exact_gateway_used_by_containers():
+    root = Path(__file__).resolve().parents[2]
+    overlay = (root / "compose.r11-process-recovery-test.yaml").read_text(encoding="utf-8")
+    harness = (root / "tools/r11_process_recovery.py").read_text(encoding="utf-8")
+
+    assert overlay.count("host.docker.internal:${R11_HOST_GATEWAY:") == 2
+    assert '"R11_HOST_GATEWAY": gateway_ip' in harness
+    assert '"host.docker.internal:host-gateway"' not in overlay
+
+
+def test_r11_simulator_receives_only_the_generated_manager_dispatch_credential():
+    root = Path(__file__).resolve().parents[2]
+    overlay = (root / "compose.r11-process-recovery-test.yaml").read_text(encoding="utf-8")
+
+    assert "SIMULATOR_MANAGER_DISPATCH_TOKEN:" in overlay
+    assert "${GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN:?" in overlay

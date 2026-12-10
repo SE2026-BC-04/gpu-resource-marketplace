@@ -3,7 +3,7 @@
 services:
   manager:
     extra_hosts:
-      - "host.docker.internal:host-gateway"
+      - "host.docker.internal:${R11_HOST_GATEWAY:?Set the verified private Docker gateway}"
     volumes: !override
       - type: bind
         source: ${R11_MANAGER_PROFILE:?Set the generated R11 Manager test profile}
@@ -12,8 +12,10 @@ services:
         bind:
           create_host_path: false
   simulator:
+    environment:
+      SIMULATOR_MANAGER_DISPATCH_TOKEN: ${GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN:?Set an ephemeral Manager dispatch token}
     extra_hosts:
-      - "host.docker.internal:host-gateway"
+      - "host.docker.internal:${R11_HOST_GATEWAY:?Set the verified private Docker gateway}"
     ports:
       - "127.0.0.1:${R11_SIMULATOR_HOST_PORT:?Set an ephemeral Simulator port}:8080"
     volumes: !override

@@ -456,6 +456,17 @@ class _R11Runtime:
         api_url = f"postgresql+psycopg://gpm_api_app:{api_password}@postgres:5432/{database}"
         manager_url = f"postgresql+psycopg://gpm_manager_app:{manager_password}@postgres:5432/{database}"
         purge_url = f"postgresql+psycopg://gpm_purge_app:{purge_password}@postgres:5432/{database}"
+        gateway = subprocess.run(
+            ["docker", "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"],
+            cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+        gateway_ip = gateway.stdout.strip()
+        try:
+            gateway_address = ipaddress.ip_address(gateway_ip)
+        except ValueError:
+            gateway_address = None
+        if gateway.returncode or gateway_address is None or not gateway_address.is_private:
+            raise RuntimeError("Could not prove a private Docker host-gateway address for R11 fault proxies")
         self.env_file = make_smoke_env_file({
             "API_HOST_PORT": self.api_port,
             "POSTGRES_HOST_PORT": self.postgres_port,
@@ -470,6 +481,7 @@ class _R11Runtime:
             "GPU_MARKETPLACE_JOBS_CURSOR_SECRET": secrets.token_hex(32),
             "GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN": manager_token,
             "SIMULATOR_CALLBACK_TOKEN": callback_token,
+            "R11_HOST_GATEWAY": gateway_ip,
             "SIMULATOR_SIGNER_BUNDLE_HOST_PATH": str(bundle),
             "GPU_MARKETPLACE_CORS_ORIGINS": '["http://localhost:5173"]',
             "R11_SIMULATOR_HOST_PORT": self.simulator_port,
@@ -491,17 +503,6 @@ class _R11Runtime:
             "R11_CALLBACK_TOKEN": callback_token,
         })
 
-        gateway = subprocess.run(
-            ["docker", "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"],
-            cwd=ROOT, text=True, capture_output=True, check=False,
-        )
-        gateway_ip = gateway.stdout.strip()
-        try:
-            gateway_address = ipaddress.ip_address(gateway_ip)
-        except ValueError:
-            gateway_address = None
-        if gateway.returncode or gateway_address is None or not gateway_address.is_private:
-            raise RuntimeError("Could not prove a private Docker host-gateway address for R11 fault proxies")
         self.proxies = [
             _FaultProxy(port=self.dispatch_proxy_port, upstream_port=self.simulator_port,
                         state=self.dispatch_state, bind_host=gateway_ip),
