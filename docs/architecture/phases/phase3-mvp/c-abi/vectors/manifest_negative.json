@@ -1,0 +1,1232 @@
+{
+  "meta": {
+    "status": "PROPOSED, not frozen",
+    "rules": "MANIFEST_SEMANTICS.md",
+    "format": "Each case applies the patch (JSON pointer operations) to a base manifest, or reads `file`, and runs the validator in `mode`. A negative case breaks one rule and expects exactly that one code. With `observationPatch` the patched manifest must pass first, then the patched observation is compared with it.",
+    "anvilFixture": "manifest_fixture_anvil.json",
+    "values": "All addresses, hashes and numbers are samples for isolated tests. None is a release parameter. The observation is synthetic: nothing was read from a chain."
+  },
+  "sepoliaShapePatch": [
+    {
+      "op": "replace",
+      "path": "/environment",
+      "value": "sepolia"
+    },
+    {
+      "op": "replace",
+      "path": "/chainId",
+      "value": 11155111
+    },
+    {
+      "op": "add",
+      "path": "/approval",
+      "value": {
+        "reference": "FIXTURE ONLY: no approval exists",
+        "approvedAt": "2000-01-01T00:00:00Z"
+      }
+    },
+    {
+      "op": "replace",
+      "path": "/governance/kind",
+      "value": "multisig"
+    },
+    {
+      "op": "add",
+      "path": "/governance/multisig",
+      "value": {
+        "product": "fixture-multisig",
+        "version": "0.0.0",
+        "runtimeBytecodeKeccak256": "0xabababababababababababababababababababababababababababababababab",
+        "threshold": 2,
+        "owners": [
+          "0x0101010101010101010101010101010101010101",
+          "0x0202020202020202020202020202020202020202",
+          "0x0303030303030303030303030303030303030303"
+        ]
+      }
+    },
+    {
+      "op": "replace",
+      "path": "/roles/0/holderKind",
+      "value": "multisig"
+    },
+    {
+      "op": "replace",
+      "path": "/roles/1/holderKind",
+      "value": "multisig"
+    },
+    {
+      "op": "replace",
+      "path": "/roles/2/holderKind",
+      "value": "multisig"
+    },
+    {
+      "op": "replace",
+      "path": "/roles/3/holderKind",
+      "value": "multisig"
+    },
+    {
+      "op": "replace",
+      "path": "/eip712/domainSeparator",
+      "value": "0x1c70f5fefa385b1d2c74c4963d09efc50f892197e92185462c9977f857cf5351"
+    }
+  ],
+  "observation": {
+    "chainId": 31337,
+    "codeHashes": {
+      "ComputeToken": "0x9999999999999999999999999999999999999999999999999999999999999999",
+      "GPURegistry": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "JobEscrow": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "ResultAnchor": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    "getters": {
+      "ComputeToken": {
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "defaultAdmin": "0x7777777777777777777777777777777777777777",
+        "defaultAdminDelay": 1,
+        "name": "Foxism Test Credit",
+        "symbol": "FXTC",
+        "decimals": 18,
+        "cap": "1000000000000000000000000",
+        "claimAmount": "100000000000000000000",
+        "dailyCap": "500000000000000000000"
+      },
+      "GPURegistry": {
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "defaultAdmin": "0x7777777777777777777777777777777777777777",
+        "defaultAdminDelay": 1
+      },
+      "JobEscrow": {
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "defaultAdmin": "0x7777777777777777777777777777777777777777",
+        "defaultAdminDelay": 1,
+        "token": "0x1111111111111111111111111111111111111111",
+        "registry": "0x2222222222222222222222222222222222222222",
+        "maxQuoteTtl": 3600,
+        "quoteTypeHash": "0x241b0d7102c2c91a1a4371d419320863f254fe4a3ad9745598bf98c0be7a52c8",
+        "domainSeparator": "0x10b7e24e7b36f27f7e73f49b87cce78da48bbc662616e91aa0f6479d28a25d01"
+      },
+      "ResultAnchor": {
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "defaultAdmin": "0x7777777777777777777777777777777777777777",
+        "defaultAdminDelay": 1,
+        "supportedSchemeVersion": 1
+      }
+    },
+    "roleMembers": {
+      "ComputeToken": {
+        "DEFAULT_ADMIN_ROLE": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "FAUCET_MINTER_ROLE": [
+          "0x8888888888888888888888888888888888888888"
+        ]
+      },
+      "GPURegistry": {
+        "DEFAULT_ADMIN_ROLE": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "REGISTRAR_ROLE": [
+          "0x9999999999999999999999999999999999999999"
+        ]
+      },
+      "JobEscrow": {
+        "DEFAULT_ADMIN_ROLE": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "QUOTE_SIGNER_ROLE": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "BINDER_ROLE": [
+          "0x6666666666666666666666666666666666666666"
+        ],
+        "SETTLEMENT_ROLE": [
+          "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "PAUSER_ROLE": [
+          "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ]
+      },
+      "ResultAnchor": {
+        "DEFAULT_ADMIN_ROLE": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "ANCHOR_PUBLISHER_ROLE": [
+          "0xcccccccccccccccccccccccccccccccccccccccc"
+        ]
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "P-01",
+      "description": "the Anvil fixture",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [],
+      "expect": []
+    },
+    {
+      "id": "P-02",
+      "description": "the Sepolia-shaped fixture (multisig governance)",
+      "base": "sepoliaShape",
+      "mode": "fixture",
+      "patch": [],
+      "expect": []
+    },
+    {
+      "id": "P-03",
+      "description": "chain observation equal to the manifest",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [],
+      "expect": [],
+      "observationPatch": []
+    },
+    {
+      "id": "P-04",
+      "description": "planned signer rotation: the outgoing signer still holds the role",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "add",
+          "path": "/quoteSigners/outgoing/-",
+          "value": {
+            "address": "0x5656565656565656565656565656565656565656",
+            "latestIssuedExpiresAt": 1
+          }
+        }
+      ],
+      "expect": [],
+      "observationPatch": [
+        {
+          "op": "add",
+          "path": "/roleMembers/JobEscrow/QUOTE_SIGNER_ROLE/-",
+          "value": "0x5656565656565656565656565656565656565656"
+        }
+      ]
+    },
+    {
+      "id": "P-05",
+      "description": "ComputeToken reused from an earlier deployment",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/previousDeploymentId",
+          "value": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        },
+        {
+          "op": "replace",
+          "path": "/contracts/ComputeToken/deploymentId",
+          "value": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        },
+        {
+          "op": "replace",
+          "path": "/contracts/ComputeToken/reused",
+          "value": true
+        }
+      ],
+      "expect": []
+    },
+    {
+      "id": "N-01",
+      "description": "mainnet chain ID",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/chainId",
+          "value": 1
+        }
+      ],
+      "expect": [
+        "E_CHAIN_NOT_ALLOWED"
+      ]
+    },
+    {
+      "id": "N-02",
+      "description": "chain ID outside the allowlist",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/chainId",
+          "value": 999999999
+        }
+      ],
+      "expect": [
+        "E_CHAIN_NOT_ALLOWED"
+      ]
+    },
+    {
+      "id": "N-03",
+      "description": "environment sepolia with the Anvil chain ID",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/environment",
+          "value": "sepolia"
+        }
+      ],
+      "expect": [
+        "E_CHAIN_ENVIRONMENT_MISMATCH"
+      ]
+    },
+    {
+      "id": "N-04",
+      "description": "quote signer entry missing",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "remove",
+          "path": "/roles/6"
+        }
+      ],
+      "expect": [
+        "E_ROLE_MISSING"
+      ]
+    },
+    {
+      "id": "N-05",
+      "description": "two holders for the binder role",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "add",
+          "path": "/roles/-",
+          "value": {
+            "role": "BINDER_ROLE",
+            "contract": "JobEscrow",
+            "holder": "0x6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a",
+            "holderKind": "eoa",
+            "lane": "binder-2"
+          }
+        }
+      ],
+      "expect": [
+        "E_ROLE_DUPLICATE"
+      ]
+    },
+    {
+      "id": "N-06",
+      "description": "role granted on the wrong contract",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "add",
+          "path": "/roles/-",
+          "value": {
+            "role": "REGISTRAR_ROLE",
+            "contract": "JobEscrow",
+            "holder": "0x6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b",
+            "holderKind": "eoa",
+            "lane": "extra"
+          }
+        }
+      ],
+      "expect": [
+        "E_ROLE_UNEXPECTED"
+      ]
+    },
+    {
+      "id": "N-07",
+      "description": "anchor publisher is the settlement account",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/roles/10/holder",
+          "value": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ],
+      "expect": [
+        "E_ROLE_HOLDER_REUSED"
+      ]
+    },
+    {
+      "id": "N-08",
+      "description": "pauser is the quote signer",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/roles/9/holder",
+          "value": "0x5555555555555555555555555555555555555555"
+        }
+      ],
+      "expect": [
+        "E_ROLE_HOLDER_REUSED"
+      ]
+    },
+    {
+      "id": "N-09",
+      "description": "quote signer is the governance account",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/roles/6/holder",
+          "value": "0x7777777777777777777777777777777777777777"
+        }
+      ],
+      "expect": [
+        "E_ROLE_HOLDER_REUSED"
+      ]
+    },
+    {
+      "id": "N-10",
+      "description": "the deployer holds a role",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/roles/9/holder",
+          "value": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        }
+      ],
+      "expect": [
+        "E_DEPLOYER_HOLDS_ROLE"
+      ]
+    },
+    {
+      "id": "N-11",
+      "description": "one contract has another admin",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/roles/3/holder",
+          "value": "0x7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a"
+        }
+      ],
+      "expect": [
+        "E_ADMIN_MISMATCH"
+      ]
+    },
+    {
+      "id": "N-12",
+      "description": "a contract holds a role",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/roles/7/holder",
+          "value": "0x3333333333333333333333333333333333333333"
+        }
+      ],
+      "expect": [
+        "E_HOLDER_IS_CONTRACT"
+      ]
+    },
+    {
+      "id": "N-13",
+      "description": "a service role held by a multisig",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/roles/7/holderKind",
+          "value": "multisig"
+        }
+      ],
+      "expect": [
+        "E_HOLDER_KIND"
+      ]
+    },
+    {
+      "id": "N-14",
+      "description": "two roles share a nonce lane",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/roles/8/lane",
+          "value": "binder-lane"
+        }
+      ],
+      "expect": [
+        "E_LANE_REUSED"
+      ]
+    },
+    {
+      "id": "N-15",
+      "description": "a sending role without a lane",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "remove",
+          "path": "/roles/8/lane"
+        }
+      ],
+      "expect": [
+        "E_LANE_MISSING"
+      ]
+    },
+    {
+      "id": "N-16",
+      "description": "the quote signer has a transaction lane",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "add",
+          "path": "/roles/6/lane",
+          "value": "quote-lane"
+        }
+      ],
+      "expect": [
+        "E_LANE_NOT_ALLOWED"
+      ]
+    },
+    {
+      "id": "N-17",
+      "description": "a retired signer is the current signer",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "add",
+          "path": "/quoteSigners/retired/-",
+          "value": {
+            "address": "0x5555555555555555555555555555555555555555",
+            "deploymentId": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+            "reason": "COMPROMISE",
+            "revokedTxHash": "0xdededededededededededededededededededededededededededededededede"
+          }
+        }
+      ],
+      "expect": [
+        "E_RETIRED_SIGNER"
+      ]
+    },
+    {
+      "id": "N-18",
+      "description": "admin delay zero",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/governance/adminDelaySeconds",
+          "value": 0
+        }
+      ],
+      "expect": [
+        "E_ADMIN_DELAY_ZERO"
+      ]
+    },
+    {
+      "id": "N-19",
+      "description": "Sepolia governed by a single account",
+      "base": "sepoliaShape",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/governance/kind",
+          "value": "eoa"
+        },
+        {
+          "op": "remove",
+          "path": "/governance/multisig"
+        },
+        {
+          "op": "replace",
+          "path": "/roles/0/holderKind",
+          "value": "eoa"
+        },
+        {
+          "op": "replace",
+          "path": "/roles/1/holderKind",
+          "value": "eoa"
+        },
+        {
+          "op": "replace",
+          "path": "/roles/2/holderKind",
+          "value": "eoa"
+        },
+        {
+          "op": "replace",
+          "path": "/roles/3/holderKind",
+          "value": "eoa"
+        }
+      ],
+      "expect": [
+        "E_GOVERNANCE_KIND"
+      ]
+    },
+    {
+      "id": "N-20",
+      "description": "multisig threshold 1",
+      "base": "sepoliaShape",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/governance/multisig/threshold",
+          "value": 1
+        }
+      ],
+      "expect": [
+        "E_MULTISIG_CONFIG"
+      ]
+    },
+    {
+      "id": "N-21",
+      "description": "a multisig owner is a service account",
+      "base": "sepoliaShape",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/governance/multisig/owners/0",
+          "value": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ],
+      "expect": [
+        "E_MULTISIG_CONFIG"
+      ]
+    },
+    {
+      "id": "N-22",
+      "description": "amount with a leading zero",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/config/faucet/claimAmountBaseUnits",
+          "value": "0100"
+        }
+      ],
+      "expect": [
+        "E_AMOUNT_NOT_CANONICAL"
+      ]
+    },
+    {
+      "id": "N-23",
+      "description": "amount as a JSON number",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/config/faucet/claimAmountBaseUnits",
+          "value": 100
+        }
+      ],
+      "expect": [
+        "E_AMOUNT_NOT_CANONICAL"
+      ]
+    },
+    {
+      "id": "N-24",
+      "description": "amount in exponent notation",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/config/token/supplyCapBaseUnits",
+          "value": "1e24"
+        }
+      ],
+      "expect": [
+        "E_AMOUNT_NOT_CANONICAL"
+      ]
+    },
+    {
+      "id": "N-25",
+      "description": "amount 2^256",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/config/token/supplyCapBaseUnits",
+          "value": "115792089237316195423570985008687907853269984665640564039457584007913129639936"
+        }
+      ],
+      "expect": [
+        "E_AMOUNT_UINT256_OVERFLOW"
+      ]
+    },
+    {
+      "id": "N-26",
+      "description": "claim amount above the daily cap",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/config/faucet/claimAmountBaseUnits",
+          "value": "501000000000000000000"
+        }
+      ],
+      "expect": [
+        "E_AMOUNT_COHERENCE"
+      ]
+    },
+    {
+      "id": "N-27",
+      "description": "daily cap above the supply cap",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/config/faucet/dailyCapBaseUnits",
+          "value": "1000001000000000000000000"
+        }
+      ],
+      "expect": [
+        "E_AMOUNT_COHERENCE"
+      ]
+    },
+    {
+      "id": "N-28",
+      "description": "faucet claim amount missing",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "remove",
+          "path": "/config/faucet/claimAmountBaseUnits"
+        }
+      ],
+      "expect": [
+        "E_MISSING_IMMUTABLE"
+      ]
+    },
+    {
+      "id": "N-29",
+      "description": "daily cap missing",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "remove",
+          "path": "/config/faucet/dailyCapBaseUnits"
+        }
+      ],
+      "expect": [
+        "E_MISSING_IMMUTABLE"
+      ]
+    },
+    {
+      "id": "N-30",
+      "description": "admin delay missing",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "remove",
+          "path": "/governance/adminDelaySeconds"
+        }
+      ],
+      "expect": [
+        "E_MISSING_IMMUTABLE"
+      ]
+    },
+    {
+      "id": "N-31",
+      "description": "registry binding missing",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "remove",
+          "path": "/config/escrow/registry"
+        }
+      ],
+      "expect": [
+        "E_MISSING_IMMUTABLE"
+      ]
+    },
+    {
+      "id": "N-32",
+      "description": "MAX_QUOTE_TTL missing",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "remove",
+          "path": "/config/escrow/maxQuoteTtlSeconds"
+        }
+      ],
+      "expect": [
+        "E_MISSING_IMMUTABLE"
+      ]
+    },
+    {
+      "id": "N-33",
+      "description": "deploymentId of one contract missing",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "remove",
+          "path": "/contracts/GPURegistry/deploymentId"
+        }
+      ],
+      "expect": [
+        "E_MISSING_IMMUTABLE"
+      ]
+    },
+    {
+      "id": "N-34",
+      "description": "backend cooldown missing",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "remove",
+          "path": "/config/faucet/backendCooldownSeconds"
+        }
+      ],
+      "expect": [
+        "E_MISSING_IMMUTABLE"
+      ]
+    },
+    {
+      "id": "N-35",
+      "description": "MAX_QUOTE_TTL zero",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/config/escrow/maxQuoteTtlSeconds",
+          "value": 0
+        }
+      ],
+      "expect": [
+        "E_ZERO_PARAMETER"
+      ]
+    },
+    {
+      "id": "N-36",
+      "description": "MAX_QUOTE_TTL above uint64",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/config/escrow/maxQuoteTtlSeconds",
+          "value": 18446744073709551616
+        }
+      ],
+      "expect": [
+        "E_UINT_RANGE"
+      ]
+    },
+    {
+      "id": "N-37",
+      "description": "admin delay above uint48",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/governance/adminDelaySeconds",
+          "value": 281474976710656
+        }
+      ],
+      "expect": [
+        "E_UINT_RANGE"
+      ]
+    },
+    {
+      "id": "N-38",
+      "description": "escrow bound to another token",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/config/escrow/token",
+          "value": "0x1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a"
+        }
+      ],
+      "expect": [
+        "E_TOKEN_BINDING"
+      ]
+    },
+    {
+      "id": "N-39",
+      "description": "escrow bound to another registry",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/config/escrow/registry",
+          "value": "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"
+        }
+      ],
+      "expect": [
+        "E_REGISTRY_BINDING"
+      ]
+    },
+    {
+      "id": "N-40",
+      "description": "two contracts at one address",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/contracts/ResultAnchor/address",
+          "value": "0x2222222222222222222222222222222222222222"
+        },
+        {
+          "op": "replace",
+          "path": "/commitment/anchorContract",
+          "value": "0x2222222222222222222222222222222222222222"
+        }
+      ],
+      "expect": [
+        "E_CONTRACT_ADDRESS_DUPLICATE"
+      ]
+    },
+    {
+      "id": "N-41",
+      "description": "a contract of this run has another deploymentId",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/contracts/GPURegistry/deploymentId",
+          "value": "0xdededededededededededededededededededededededededededededededede"
+        }
+      ],
+      "expect": [
+        "E_DEPLOYMENT_ID"
+      ]
+    },
+    {
+      "id": "N-42",
+      "description": "token marked reused but carrying the new deploymentId",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/contracts/ComputeToken/reused",
+          "value": true
+        },
+        {
+          "op": "replace",
+          "path": "/previousDeploymentId",
+          "value": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        }
+      ],
+      "expect": [
+        "E_DEPLOYMENT_ID"
+      ]
+    },
+    {
+      "id": "N-43",
+      "description": "commitment bound to another anchor contract",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/commitment/anchorContract",
+          "value": "0x4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a"
+        }
+      ],
+      "expect": [
+        "E_ANCHOR_BINDING"
+      ]
+    },
+    {
+      "id": "N-44",
+      "description": "commitment bound to another deployment",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/commitment/deploymentId",
+          "value": "0xdededededededededededededededededededededededededededededededede"
+        }
+      ],
+      "expect": [
+        "E_ANCHOR_BINDING"
+      ]
+    },
+    {
+      "id": "N-45",
+      "description": "commitment domain changed",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/commitment/domain",
+          "value": "0xdededededededededededededededededededededededededededededededede"
+        }
+      ],
+      "expect": [
+        "E_COMMITMENT_DOMAIN"
+      ]
+    },
+    {
+      "id": "N-46",
+      "description": "domain separator of another chain",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/eip712/domainSeparator",
+          "value": "0x1c70f5fefa385b1d2c74c4963d09efc50f892197e92185462c9977f857cf5351"
+        }
+      ],
+      "expect": [
+        "E_EIP712_DOMAIN_SEPARATOR"
+      ]
+    },
+    {
+      "id": "N-47",
+      "description": "wrong Quote type hash",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/eip712/quoteTypeHash",
+          "value": "0xdededededededededededededededededededededededededededededededede"
+        }
+      ],
+      "expect": [
+        "E_QUOTE_TYPE_HASH"
+      ]
+    },
+    {
+      "id": "N-48",
+      "description": "ABI hash differs from the artifact",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/contracts/JobEscrow/abiSha256",
+          "value": "0xdededededededededededededededededededededededededededededededede"
+        }
+      ],
+      "expect": [
+        "E_ABI_HASH"
+      ]
+    },
+    {
+      "id": "N-49",
+      "description": "compiler settings differ from the pin",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/build/compiler/optimizer/runs",
+          "value": 1
+        }
+      ],
+      "expect": [
+        "E_BUILD_PIN"
+      ]
+    },
+    {
+      "id": "N-50",
+      "description": "unknown property",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "add",
+          "path": "/note",
+          "value": "x"
+        }
+      ],
+      "expect": [
+        "E_SCHEMA"
+      ]
+    },
+    {
+      "id": "N-51",
+      "description": "the release template with nothing decided",
+      "base": "anvil",
+      "mode": "release",
+      "patch": [],
+      "expect": [
+        "E_PENDING_PARAMS"
+      ],
+      "file": "manifest_release_template.json"
+    },
+    {
+      "id": "N-52",
+      "description": "a fixture offered as a release",
+      "base": "anvil",
+      "mode": "release",
+      "patch": [],
+      "expect": [
+        "E_FIXTURE_NOT_RELEASE"
+      ]
+    },
+    {
+      "id": "N-53",
+      "description": "a fixture relabelled as a release",
+      "base": "anvil",
+      "mode": "release",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/manifestKind",
+          "value": "release"
+        }
+      ],
+      "expect": [
+        "E_PLACEHOLDER_VALUE"
+      ]
+    },
+    {
+      "id": "O-01",
+      "description": "RPC answers with another chain ID",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [],
+      "expect": [
+        "E_OBSERVED_CHAIN_ID"
+      ],
+      "observationPatch": [
+        {
+          "op": "replace",
+          "path": "/chainId",
+          "value": 11155111
+        }
+      ]
+    },
+    {
+      "id": "O-02",
+      "description": "code at an address differs",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [],
+      "expect": [
+        "E_OBSERVED_CODE_HASH"
+      ],
+      "observationPatch": [
+        {
+          "op": "replace",
+          "path": "/codeHashes/JobEscrow",
+          "value": "0xdededededededededededededededededededededededededededededededede"
+        }
+      ]
+    },
+    {
+      "id": "O-03",
+      "description": "immutable getter differs (maxQuoteTtl)",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [],
+      "expect": [
+        "E_OBSERVED_GETTER"
+      ],
+      "observationPatch": [
+        {
+          "op": "replace",
+          "path": "/getters/JobEscrow/maxQuoteTtl",
+          "value": 7200
+        }
+      ]
+    },
+    {
+      "id": "O-04",
+      "description": "immutable getter differs (claimAmount)",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [],
+      "expect": [
+        "E_OBSERVED_GETTER"
+      ],
+      "observationPatch": [
+        {
+          "op": "replace",
+          "path": "/getters/ComputeToken/claimAmount",
+          "value": "1"
+        }
+      ]
+    },
+    {
+      "id": "O-05",
+      "description": "an unexpected extra grant",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [],
+      "expect": [
+        "E_OBSERVED_ROLE_MEMBERSHIP"
+      ],
+      "observationPatch": [
+        {
+          "op": "add",
+          "path": "/roleMembers/JobEscrow/SETTLEMENT_ROLE/-",
+          "value": "0x6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c"
+        }
+      ]
+    },
+    {
+      "id": "O-06",
+      "description": "an expected grant is missing",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [],
+      "expect": [
+        "E_OBSERVED_ROLE_MEMBERSHIP"
+      ],
+      "observationPatch": [
+        {
+          "op": "remove",
+          "path": "/roleMembers/ResultAnchor/ANCHOR_PUBLISHER_ROLE"
+        }
+      ]
+    },
+    {
+      "id": "O-07",
+      "description": "the deployer still holds a role on chain",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [],
+      "expect": [
+        "E_DEPLOYER_HOLDS_ROLE"
+      ],
+      "observationPatch": [
+        {
+          "op": "add",
+          "path": "/roleMembers/GPURegistry/REGISTRAR_ROLE/-",
+          "value": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        }
+      ]
+    }
+  ]
+}

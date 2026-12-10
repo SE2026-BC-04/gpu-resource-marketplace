@@ -1,0 +1,201 @@
+{
+  "manifestVersion": 1,
+  "manifestKind": "release",
+  "deploymentId": "PENDING_PARAMS",
+  "previousDeploymentId": "PENDING_PARAMS",
+  "environment": "sepolia",
+  "chainId": 11155111,
+  "createdAt": "PENDING_PARAMS",
+  "deployer": {
+    "address": "PENDING_PARAMS",
+    "rolesRenounced": "PENDING_PARAMS"
+  },
+  "build": {
+    "sourceCommit": "PENDING_PARAMS",
+    "compiler": {
+      "name": "PENDING_PARAMS",
+      "version": "PENDING_PARAMS",
+      "evmVersion": "PENDING_PARAMS",
+      "optimizer": {
+        "enabled": "PENDING_PARAMS",
+        "runs": "PENDING_PARAMS"
+      },
+      "viaIR": "PENDING_PARAMS",
+      "metadataBytecodeHash": "PENDING_PARAMS"
+    },
+    "dependencies": [
+      {
+        "name": "PENDING_PARAMS",
+        "version": "PENDING_PARAMS",
+        "commit": "PENDING_PARAMS"
+      }
+    ]
+  },
+  "governance": {
+    "kind": "multisig",
+    "address": "PENDING_PARAMS",
+    "adminDelaySeconds": "PENDING_PARAMS",
+    "multisig": {
+      "product": "PENDING_PARAMS",
+      "version": "PENDING_PARAMS",
+      "runtimeBytecodeKeccak256": "PENDING_PARAMS",
+      "threshold": 2,
+      "owners": [
+        "PENDING_PARAMS",
+        "PENDING_PARAMS",
+        "PENDING_PARAMS"
+      ]
+    }
+  },
+  "contracts": {
+    "ComputeToken": {
+      "address": "PENDING_PARAMS",
+      "deploymentId": "PENDING_PARAMS",
+      "version": "PENDING_PARAMS",
+      "deployTxHash": "PENDING_PARAMS",
+      "deployBlock": "PENDING_PARAMS",
+      "abiSha256": "PENDING_PARAMS",
+      "runtimeBytecodeKeccak256": "PENDING_PARAMS",
+      "reused": "PENDING_PARAMS"
+    },
+    "GPURegistry": {
+      "address": "PENDING_PARAMS",
+      "deploymentId": "PENDING_PARAMS",
+      "version": "PENDING_PARAMS",
+      "deployTxHash": "PENDING_PARAMS",
+      "deployBlock": "PENDING_PARAMS",
+      "abiSha256": "PENDING_PARAMS",
+      "runtimeBytecodeKeccak256": "PENDING_PARAMS"
+    },
+    "JobEscrow": {
+      "address": "PENDING_PARAMS",
+      "deploymentId": "PENDING_PARAMS",
+      "version": "PENDING_PARAMS",
+      "deployTxHash": "PENDING_PARAMS",
+      "deployBlock": "PENDING_PARAMS",
+      "abiSha256": "PENDING_PARAMS",
+      "runtimeBytecodeKeccak256": "PENDING_PARAMS"
+    },
+    "ResultAnchor": {
+      "address": "PENDING_PARAMS",
+      "deploymentId": "PENDING_PARAMS",
+      "version": "PENDING_PARAMS",
+      "deployTxHash": "PENDING_PARAMS",
+      "deployBlock": "PENDING_PARAMS",
+      "abiSha256": "PENDING_PARAMS",
+      "runtimeBytecodeKeccak256": "PENDING_PARAMS"
+    }
+  },
+  "config": {
+    "token": {
+      "name": "PENDING_PARAMS",
+      "symbol": "PENDING_PARAMS",
+      "decimals": "PENDING_PARAMS",
+      "supplyCapBaseUnits": "PENDING_PARAMS"
+    },
+    "faucet": {
+      "claimAmountBaseUnits": "PENDING_PARAMS",
+      "dailyCapBaseUnits": "PENDING_PARAMS",
+      "backendCooldownSeconds": "PENDING_PARAMS"
+    },
+    "escrow": {
+      "token": "PENDING_PARAMS",
+      "registry": "PENDING_PARAMS",
+      "maxQuoteTtlSeconds": "PENDING_PARAMS"
+    }
+  },
+  "eip712": {
+    "name": "Foxism Job Escrow",
+    "version": "1",
+    "domainSeparator": "PENDING_PARAMS",
+    "quoteTypeHash": "0x241b0d7102c2c91a1a4371d419320863f254fe4a3ad9745598bf98c0be7a52c8"
+  },
+  "commitment": {
+    "domain": "0x0a9baef3d3f005b25319ac120ed9de248c53a3ce907699ae8b113e4042efe563",
+    "schemeVersion": 1,
+    "anchorContract": "PENDING_PARAMS",
+    "deploymentId": "PENDING_PARAMS"
+  },
+  "roles": [
+    {
+      "role": "DEFAULT_ADMIN_ROLE",
+      "contract": "ComputeToken",
+      "holder": "PENDING_PARAMS",
+      "holderKind": "multisig"
+    },
+    {
+      "role": "DEFAULT_ADMIN_ROLE",
+      "contract": "GPURegistry",
+      "holder": "PENDING_PARAMS",
+      "holderKind": "multisig"
+    },
+    {
+      "role": "DEFAULT_ADMIN_ROLE",
+      "contract": "JobEscrow",
+      "holder": "PENDING_PARAMS",
+      "holderKind": "multisig"
+    },
+    {
+      "role": "DEFAULT_ADMIN_ROLE",
+      "contract": "ResultAnchor",
+      "holder": "PENDING_PARAMS",
+      "holderKind": "multisig"
+    },
+    {
+      "role": "FAUCET_MINTER_ROLE",
+      "contract": "ComputeToken",
+      "holder": "PENDING_PARAMS",
+      "holderKind": "eoa",
+      "lane": "faucet-lane"
+    },
+    {
+      "role": "REGISTRAR_ROLE",
+      "contract": "GPURegistry",
+      "holder": "PENDING_PARAMS",
+      "holderKind": "eoa",
+      "lane": "registry-lane"
+    },
+    {
+      "role": "QUOTE_SIGNER_ROLE",
+      "contract": "JobEscrow",
+      "holder": "PENDING_PARAMS",
+      "holderKind": "eoa"
+    },
+    {
+      "role": "BINDER_ROLE",
+      "contract": "JobEscrow",
+      "holder": "PENDING_PARAMS",
+      "holderKind": "eoa",
+      "lane": "binder-lane"
+    },
+    {
+      "role": "SETTLEMENT_ROLE",
+      "contract": "JobEscrow",
+      "holder": "PENDING_PARAMS",
+      "holderKind": "eoa",
+      "lane": "settlement-lane"
+    },
+    {
+      "role": "PAUSER_ROLE",
+      "contract": "JobEscrow",
+      "holder": "PENDING_PARAMS",
+      "holderKind": "eoa",
+      "lane": "pauser-key"
+    },
+    {
+      "role": "ANCHOR_PUBLISHER_ROLE",
+      "contract": "ResultAnchor",
+      "holder": "PENDING_PARAMS",
+      "holderKind": "eoa",
+      "lane": "anchor-lane"
+    }
+  ],
+  "quoteSigners": {
+    "outgoing": [],
+    "retired": []
+  },
+  "approval": {
+    "reference": "PENDING_PARAMS",
+    "approvedAt": "PENDING_PARAMS"
+  }
+}

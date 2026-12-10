@@ -137,8 +137,9 @@ A random non-zero `deploymentId` is generated first and passed to every contract
 6. Read `defaultAdmin` and `hasRole` on every contract to confirm that governance is the admin, that each service role
    has exactly its intended holder and that the deployer has none.
 7. Write the manifest and compare each contract's deployed code with the build: the manifest records `chainId`, each
-   address, the ABI hash, the runtime bytecode hash, the compiler and settings, `deploymentId` and the role holders.
-   Its schema is [manifest.schema.json](manifest.schema.json), with an example in section 8.
+   address, the ABI hash, the runtime bytecode hash, the compiler and settings, `deploymentId`, every constructor value
+   and the role holders. Its schema is [manifest.schema.json](manifest.schema.json); the rules a consumer must check are
+   in [MANIFEST_SEMANTICS.md](MANIFEST_SEMANTICS.md); a sample is in section 8.
 
 Rules:
 
@@ -213,7 +214,8 @@ stays bound.
 
 **Retired-key history.** Kept in the manifest history and in the operations record, never deleted: address, chain ID,
 `deploymentId`, contract, grant and revocation transactions and blocks, reason (planned or compromise), suspected start,
-and the latest `expiresAt` issued. The manifest schema has no field for it yet (R198-01).
+and the latest `expiresAt` issued. In the manifest this is `quoteSigners.retired`; during a planned rotation the old
+signer is listed in `quoteSigners.outgoing`.
 
 ## 6. Faucet
 
@@ -243,183 +245,12 @@ All five were open in revision `bccd636`.
 | RD-OPEN-4 | Admin transfer delay and role graph | DECIDED (DEC-P3-CABI-01) | pinned OpenZeppelin `AccessControlDefaultAdminRules`, delayed two-step transfer, no delay on service role revocation; delay PENDING_PARAMS (section 1.2) |
 | RD-OPEN-5 | Key provisioning and access | DECIDED (DEC-P3-CABI-01) | protected injection, least access per role, no secret in repository, logs or artifacts (section 1.3) |
 
-## 8. Example manifest
+## 8. Sample manifests
 
-Every value below is a placeholder: the addresses and hashes are repeated digits, the chain ID, dates, versions and
-commits are invented, and `maxQuoteTtlSeconds` is the smallest allowed value. `decimals` and `supplyCapBaseUnits` repeat
-the design targets of [UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md). `quoteTypeHash` and `commitment.domain`
-are the constants of [SIGNING.md](SIGNING.md). No address is used twice: the four contracts, the deployer and each
-holder are different. The one exception is the governance account (a disposable EOA here, because the environment is
-`anvil`), which is listed once per contract because it holds `DEFAULT_ADMIN_ROLE` on all four. Hashes are distinct too.
-The schema does not yet carry the admin delay or the faucet settings; completing it is R198-01, not done.
+| File | What it is |
+|---|---|
+| [vectors/manifest_fixture_anvil.json](vectors/manifest_fixture_anvil.json) | a fixture for isolated tests on local Anvil. Addresses and hashes are repeated digits, dates and versions of contracts are invented, and its numbers are samples. It never passes runtime readiness |
+| [vectors/manifest_release_template.json](vectors/manifest_release_template.json) | the shape of a Sepolia release with every undecided value written as `PENDING_PARAMS`. It is refused by design |
 
-The schema forbids chain ID 1 and any environment other than `anvil` and `sepolia`; `sepolia` also requires
-`approval`. A schema cannot express the following, so a consumer must check them as well:
-
-- no `roles` holder is the deployer, and no holder is a contract address of the manifest;
-- no two entries share the same (`role`, `contract`) pair, so no role has two holders;
-- each hash matches the build and the chain.
-
-```json
-{
-  "manifestVersion": 1,
-  "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-  "previousDeploymentId": null,
-  "environment": "anvil",
-  "chainId": 999999999,
-  "createdAt": "2000-01-01T00:00:00Z",
-  "deployer": {
-    "address": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-    "rolesRenounced": true
-  },
-  "build": {
-    "sourceCommit": "0123456789abcdef0123456789abcdef01234567",
-    "compiler": {
-      "name": "solc",
-      "version": "0.0.0-placeholder",
-      "evmVersion": "placeholder",
-      "optimizer": {
-        "enabled": true,
-        "runs": 0
-      }
-    },
-    "dependencies": [
-      {
-        "name": "openzeppelin-contracts",
-        "version": "0.0.0-placeholder",
-        "commit": "89abcdef0123456789abcdef0123456789abcdef"
-      }
-    ]
-  },
-  "contracts": {
-    "ComputeToken": {
-      "address": "0x1111111111111111111111111111111111111111",
-      "version": "placeholder-1",
-      "deployTxHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
-      "deployBlock": 1,
-      "abiSha256": "0x5555555555555555555555555555555555555555555555555555555555555555",
-      "runtimeBytecodeKeccak256": "0x9999999999999999999999999999999999999999999999999999999999999999",
-      "reused": false
-    },
-    "GPURegistry": {
-      "address": "0x2222222222222222222222222222222222222222",
-      "version": "placeholder-1",
-      "deployTxHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
-      "deployBlock": 2,
-      "abiSha256": "0x6666666666666666666666666666666666666666666666666666666666666666",
-      "runtimeBytecodeKeccak256": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    },
-    "JobEscrow": {
-      "address": "0x3333333333333333333333333333333333333333",
-      "version": "placeholder-1",
-      "deployTxHash": "0x3333333333333333333333333333333333333333333333333333333333333333",
-      "deployBlock": 3,
-      "abiSha256": "0x7777777777777777777777777777777777777777777777777777777777777777",
-      "runtimeBytecodeKeccak256": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    },
-    "ResultAnchor": {
-      "address": "0x4444444444444444444444444444444444444444",
-      "version": "placeholder-1",
-      "deployTxHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
-      "deployBlock": 4,
-      "abiSha256": "0x8888888888888888888888888888888888888888888888888888888888888888",
-      "runtimeBytecodeKeccak256": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-    }
-  },
-  "config": {
-    "token": {
-      "name": "Foxism Test Credit",
-      "symbol": "FXTC",
-      "decimals": 18,
-      "supplyCapBaseUnits": "1000000000000000000000000"
-    },
-    "escrow": {
-      "maxQuoteTtlSeconds": 1
-    }
-  },
-  "eip712": {
-    "name": "Foxism Job Escrow",
-    "version": "1",
-    "domainSeparator": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-    "quoteTypeHash": "0x241b0d7102c2c91a1a4371d419320863f254fe4a3ad9745598bf98c0be7a52c8"
-  },
-  "commitment": {
-    "domain": "0x0a9baef3d3f005b25319ac120ed9de248c53a3ce907699ae8b113e4042efe563",
-    "schemeVersion": 1
-  },
-  "roles": [
-    {
-      "role": "DEFAULT_ADMIN_ROLE",
-      "contract": "ComputeToken",
-      "holder": "0x7777777777777777777777777777777777777777",
-      "holderKind": "eoa"
-    },
-    {
-      "role": "DEFAULT_ADMIN_ROLE",
-      "contract": "GPURegistry",
-      "holder": "0x7777777777777777777777777777777777777777",
-      "holderKind": "eoa"
-    },
-    {
-      "role": "DEFAULT_ADMIN_ROLE",
-      "contract": "JobEscrow",
-      "holder": "0x7777777777777777777777777777777777777777",
-      "holderKind": "eoa"
-    },
-    {
-      "role": "DEFAULT_ADMIN_ROLE",
-      "contract": "ResultAnchor",
-      "holder": "0x7777777777777777777777777777777777777777",
-      "holderKind": "eoa"
-    },
-    {
-      "role": "FAUCET_MINTER_ROLE",
-      "contract": "ComputeToken",
-      "holder": "0x8888888888888888888888888888888888888888",
-      "holderKind": "eoa",
-      "lane": "faucet-lane"
-    },
-    {
-      "role": "REGISTRAR_ROLE",
-      "contract": "GPURegistry",
-      "holder": "0x9999999999999999999999999999999999999999",
-      "holderKind": "eoa",
-      "lane": "registry-lane"
-    },
-    {
-      "role": "QUOTE_SIGNER_ROLE",
-      "contract": "JobEscrow",
-      "holder": "0x5555555555555555555555555555555555555555",
-      "holderKind": "eoa"
-    },
-    {
-      "role": "BINDER_ROLE",
-      "contract": "JobEscrow",
-      "holder": "0x6666666666666666666666666666666666666666",
-      "holderKind": "eoa",
-      "lane": "binder-lane"
-    },
-    {
-      "role": "SETTLEMENT_ROLE",
-      "contract": "JobEscrow",
-      "holder": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "holderKind": "eoa",
-      "lane": "settlement-lane"
-    },
-    {
-      "role": "PAUSER_ROLE",
-      "contract": "JobEscrow",
-      "holder": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "holderKind": "eoa",
-      "lane": "pauser-key"
-    },
-    {
-      "role": "ANCHOR_PUBLISHER_ROLE",
-      "contract": "ResultAnchor",
-      "holder": "0xcccccccccccccccccccccccccccccccccccccccc",
-      "holderKind": "eoa",
-      "lane": "anchor-lane"
-    }
-  ]
-}
-```
+The rules, including the exact chain IDs and the role matrix, are in
+[MANIFEST_SEMANTICS.md](MANIFEST_SEMANTICS.md).

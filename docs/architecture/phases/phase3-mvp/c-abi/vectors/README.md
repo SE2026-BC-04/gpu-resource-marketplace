@@ -39,4 +39,17 @@ git diff --exit-code -- "$VECTORS"
 On Windows with Git Bash, pass `"$(cygpath -m "$VECTORS")"` to `node`, and use `py -3.13 -m uv` if `uv` is not on the
 path. `meta.generatedWith` records the exact Python patch version, so another patch version changes that line only.
 
+## Manifest cases
+
+`manifest_negative.json` is hand-written data (65 cases) over `manifest_fixture_anvil.json`, run by
+[tools/validate_manifest.py](tools/validate_manifest.py), the reference validator of
+[MANIFEST_SEMANTICS.md](../MANIFEST_SEMANTICS.md). It needs no network once the two packages are present, and reads no
+chain.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 \
+  --with jsonschema==4.26.0 --with pycryptodome==3.23.0 \
+  python docs/architecture/phases/phase3-mvp/c-abi/vectors/tools/validate_manifest.py   # must report mismatched=0
+```
+
 Not covered: nothing here runs Solidity, a contract, a database or a chain. There is no vector for the action digest.
