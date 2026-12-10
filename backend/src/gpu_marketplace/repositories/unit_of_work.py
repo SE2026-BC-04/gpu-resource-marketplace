@@ -52,10 +52,12 @@ Cleanup is reported separately, as :class:`Cleanup`: on every returned result as
 ``cleanup`` and on every exception leaving an owned Session as ``uow_cleanup``. A cleanup
 fault never changes what is known about the COMMIT. A result that carries anything but
 ``CLEAN`` must not be counted as a successful release by whoever owns the call.
-``INVALIDATED`` is reported when a step failed and afterwards the driver connection is
-observed closed, the Session closed and the pool proxy no longer valid; everything short of
-that is ``UNRESOLVED``. If cleanup itself is interrupted, the remaining steps still run and
-the interrupt propagates with the result (``uow_commit``) or the error already in flight
+``INVALIDATED`` is reported only when the pool record was explicitly invalidated and the
+driver connection is observed closed, with the Session closed and checkout returned;
+everything short of that is ``UNRESOLVED`` unless the checkout returned normally. A normal
+check-in is ``CLEAN`` even when the pool then closes an overflow or NullPool connection as
+ordinary retirement. If cleanup itself is interrupted, the remaining steps still run and the
+interrupt propagates with the result (``uow_commit``) or the error already in flight
 (``uow_primary``).
 
 What cleanup values do not prove. ``Cleanup``, ``cleanup``, ``uow_cleanup`` and
@@ -70,8 +72,10 @@ Managed reporting (``DEC-P2A-DB-OWNERSHIP-01``) is optional. ``report`` is the o
 one-shot sink of one operation; it is called exactly once, after cleanup and before the result
 or exception leaves this module, with a :class:`UowCleanupReport` built only from what this unit
 of work observed about its own checkout, never from exception attributes or pool counts. CLEAN
-and INVALIDATED need the Session closed and that checkout ended; CLEAN also needs its pool
-record to have kept the open driver connection, INVALIDATED the driver connection closed.
+and INVALIDATED need the Session closed and that checkout ended. CLEAN requires a successful
+normal check-in with no explicit pool invalidation; a pool may then retire that connection by
+policy (for example, QueuePool overflow or NullPool). INVALIDATED requires explicit
+invalidation and a closed driver connection.
 A checkout has ended only when the pool's own check-in of its record returned normally, on
 the first check-in of that record after this checkout: a proxy that merely forgot its record
 does not show that, and neither does a later checkout's return.
@@ -147,8 +151,8 @@ class Cleanup(StrEnum):
     Not proof of release: see the module docstring.
     """
 
-    CLEAN = "CLEAN"  # rollback (where needed) and close succeeded
-    INVALIDATED = "INVALIDATED"  # a step failed; driver closed, Session closed, proxy invalid
+    CLEAN = "CLEAN"  # release and normal check-in succeeded; pool retirement may close the driver
+    INVALIDATED = "INVALIDATED"  # record invalidated and driver closed; Session closed, proxy invalid
     UNRESOLVED = "UNRESOLVED"  # a step failed and release cannot be shown
 
 
@@ -453,6 +457,7 @@ class _Held:
     release: Cleanup | None = None  # set once every release step has been attempted
     session_closed: bool = False
     returned: list[bool] = field(default_factory=list)  # filled when the pool's check-in returns
+    invalidated: list[bool] = field(default_factory=list)  # true only for this checkout's pool invalidation
 
 
 @dataclass(slots=True)
@@ -484,27 +489,45 @@ def _check_out(session: Session) -> _Held:
 
 
 def _observe_return(held: _Held) -> None:
-    """Note when the pool finishes taking this checkout back.
+    """Observe this checkout's normal return and any explicit record invalidation.
 
-    The record is this unit of work's alone until its check-in, so only the first call after
-    this can be this checkout's own. The class method is wrapped, so wrappers never chain
-    across the checkouts of a reused record, and the wrapper left on the record holds no
-    reference to the checkout. Unknown pool internals leave the return unobserved.
+    SQLAlchemy reuses a ConnectionRecord across checkouts, and its checkout entry point is a
+    classmethod. Bind observations to the exact fairy reference installed for this checkout;
+    ``in_use`` alone can describe a later owner while this check-in wrapper is still returning.
+    Unknown pool internals leave the return unobserved.
     """
     try:
         record = held.checkout._connection_record
         take_back = type(record).checkin
+        invalidate_record = type(record).invalidate
+        checkout_ref = record.fairy_ref
+        if checkout_ref is None or checkout_ref() is not held.checkout:
+            raise RuntimeError("pool checkout identity is unavailable")
         returned = held.returned
-        unused = [True]
+        invalidated = held.invalidated
+        checkin_attempted = [False]
+
+        def owns_checkout() -> bool:
+            return record.fairy_ref is checkout_ref and checkout_ref() is held.checkout
 
         def checkin(*args: Any, **kwargs: Any) -> None:
-            own = bool(unused) and getattr(record, "in_use", False) is True
-            unused.clear()  # before the pool can hand the record to anyone else
+            own = (
+                owns_checkout()
+                and not checkin_attempted[0]
+            )
+            if own:
+                checkin_attempted[0] = True
             take_back(record, *args, **kwargs)
             if own:
                 returned.append(True)
 
+        def invalidate(*args: Any, **kwargs: Any) -> None:
+            if owns_checkout():
+                invalidated.append(True)
+            invalidate_record(record, *args, **kwargs)
+
         record.checkin = checkin
+        record.invalidate = invalidate
     except Exception as error:  # noqa: BLE001 - reported as UNRESOLVED, never an outcome
         _log("uow_return_unobservable", error)
         return
@@ -726,21 +749,31 @@ def _attest(owned: _Ownership) -> UowCleanupReport:
     if held is None:
         return UowCleanupReport(CleanupDisposition.UNRESOLVED, frozenset())
     ended = bool(held.returned) and not held.checkout.is_valid
-    discarded = getattr(held.driver, "closed", False) is True
+    driver_closed = getattr(held.driver, "closed", False) is True
+    invalidated = bool(held.invalidated)
     evidence = {
         item
         for item, shown in (
             (CleanupEvidence.SESSION_CLOSED, held.session_closed),
             (CleanupEvidence.CHECKOUT_ENDED, ended),
-            (CleanupEvidence.PHYSICAL_DISCARD, discarded),
+            (CleanupEvidence.PHYSICAL_DISCARD, invalidated and driver_closed),
         )
         if shown
     }
     disposition = CleanupDisposition.UNRESOLVED
-    if held.session_closed and ended and held.release not in (None, Cleanup.UNRESOLVED):
-        if discarded:
+    missing = object()
+    record_driver = getattr(held.record, "dbapi_connection", missing)
+    retained_or_normally_retired = (
+        record_driver is held.driver or (record_driver is None and driver_closed)
+    )
+    if held.session_closed and ended:
+        if invalidated and driver_closed:
             disposition = CleanupDisposition.INVALIDATED
-        elif held.release is Cleanup.CLEAN and getattr(held.record, "dbapi_connection", None) is held.driver:
+        elif (
+            not invalidated
+            and held.release is Cleanup.CLEAN
+            and retained_or_normally_retired
+        ):
             disposition = CleanupDisposition.CLEAN
     return UowCleanupReport(disposition, frozenset(evidence))
 

@@ -31,9 +31,10 @@ for (const [metric, query] of Object.entries(contract.queries)) {
     throw new Error(`telemetry query did not return exactly one time series for ${metric}`);
   }
   for (const [seconds, raw] of body.data.result[0].values) {
+    const timestampSeconds = Number(seconds);
     const value = Number(raw);
-    if (!Number.isFinite(value)) throw new Error(`telemetry query returned a non-finite value for ${metric}`);
-    samples.push({ metric, timestamp_ms: Math.round(Number(seconds) * 1000), value });
+    if (!Number.isSafeInteger(timestampSeconds) || !Number.isFinite(value)) throw new Error(`telemetry query returned an invalid timestamp or value for ${metric}`);
+    samples.push({ metric, timestamp_ms: timestampSeconds * 1000, value });
   }
 }
 validateTelemetrySamples(samples, { startMs, endMs, expectedStepMs: 1000 });

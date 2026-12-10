@@ -110,9 +110,17 @@ def pool() -> Iterator[list[threading.Thread]]:
         thread.join(15)
 
 
-def provider(engine: Engine, *, lock_timeout_ms: int = 10_000, session_class: type[Session] = Session) -> PostgresJobPurge:
+def provider(
+    engine: Engine,
+    *,
+    lock_timeout_ms: int = 10_000,
+    statement_timeout_ms: int = 15_000,
+    session_class: type[Session] = Session,
+) -> PostgresJobPurge:
     return PostgresJobPurge(
-        sessionmaker(engine, class_=session_class), lock_timeout_ms=lock_timeout_ms, statement_timeout_ms=15_000
+        sessionmaker(engine, class_=session_class),
+        lock_timeout_ms=lock_timeout_ms,
+        statement_timeout_ms=statement_timeout_ms,
     )
 
 
