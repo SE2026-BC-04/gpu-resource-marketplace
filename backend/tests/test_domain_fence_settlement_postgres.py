@@ -85,16 +85,35 @@ def owner(migrated_database_with_teardown: Engine) -> Engine:
     return migrated_database_with_teardown
 
 
-def port_for(engine: Engine, instance: UUID, *, session_class: type[Session] = Session) -> Any:
-    unit = manager_uow(engine, session_class=session_class, lock_timeout_ms=LOCK_WAIT_MS)
+def port_for(
+    engine: Engine,
+    instance: UUID,
+    *,
+    session_class: type[Session] = Session,
+    lock_timeout_ms: int = LOCK_WAIT_MS,
+    statement_timeout_ms: int = 15_000,
+) -> Any:
+    unit = manager_uow(
+        engine,
+        session_class=session_class,
+        lock_timeout_ms=lock_timeout_ms,
+        statement_timeout_ms=statement_timeout_ms,
+    )
     return build_port(unit, owner_instance=instance)
 
 
-def fallback_for(engine: Engine, instance: UUID, *, session_class: type[Session] = Session) -> Any:
+def fallback_for(
+    engine: Engine,
+    instance: UUID,
+    *,
+    session_class: type[Session] = Session,
+    lock_timeout_ms: int = LOCK_WAIT_MS,
+    statement_timeout_ms: int = 25_000,
+) -> Any:
     return PostgresDeadlineSettlement(
         sessionmaker(engine, class_=session_class),
-        lock_timeout_ms=LOCK_WAIT_MS,
-        statement_timeout_ms=25_000,
+        lock_timeout_ms=lock_timeout_ms,
+        statement_timeout_ms=statement_timeout_ms,
         owner_instance=instance,
     )
 
@@ -132,7 +151,14 @@ class Arranged:
         return result == SecurityHeld(self.job_id)
 
 
-def arrange(owner: Engine, manager: Engine, path: str) -> Arranged:
+def arrange(
+    owner: Engine,
+    manager: Engine,
+    path: str,
+    *,
+    lock_timeout_ms: int = LOCK_WAIT_MS,
+    statement_timeout_ms: int | None = None,
+) -> Arranged:
     """The Job and, for a ``T2``, the intent that ``T1`` opened before any hold."""
     with owner.begin() as c:
         job = seed_running_job(c)
@@ -143,14 +169,26 @@ def arrange(owner: Engine, manager: Engine, path: str) -> Arranged:
     if path == "settle_terminal_pending":
         return Arranged(
             job, candidates, instance,
-            lambda e: port_for(e, instance).settle_terminal_pending(job_id, limit=10),
+            lambda e: port_for(
+                e, instance,
+                lock_timeout_ms=lock_timeout_ms,
+                statement_timeout_ms=15_000 if statement_timeout_ms is None else statement_timeout_ms,
+            ).settle_terminal_pending(job_id, limit=10),
             HousekeepingSettled,
         )
     if path == "deadline_fallback":
-        intent = port_for(manager, instance).open_intent(job_id, FALLBACK, uuid.uuid4()).intent
+        intent = port_for(
+            manager, instance,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=15_000 if statement_timeout_ms is None else statement_timeout_ms,
+        ).open_intent(job_id, FALLBACK, uuid.uuid4()).intent
         return Arranged(
             job, candidates, instance,
-            lambda e: fallback_for(e, instance).deadline_fallback(job_id, intent),
+            lambda e: fallback_for(
+                e, instance,
+                lock_timeout_ms=lock_timeout_ms,
+                statement_timeout_ms=25_000 if statement_timeout_ms is None else statement_timeout_ms,
+            ).deadline_fallback(job_id, intent),
             SystemFaultFinalized,
         )
     receipt = candidates[0].receipt()
@@ -158,7 +196,11 @@ def arrange(owner: Engine, manager: Engine, path: str) -> Arranged:
     operation = uuid.uuid4()
 
     def open_intent(e: Engine) -> Any:
-        return port_for(e, instance).open_intent(job_id, FINALIZE, operation, **identity)
+        return port_for(
+            e, instance,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=15_000 if statement_timeout_ms is None else statement_timeout_ms,
+        ).open_intent(job_id, FINALIZE, operation, **identity)
 
     if path == "open_intent":
         return Arranged(job, candidates, instance, open_intent, IntentOpened)
@@ -166,7 +208,11 @@ def arrange(owner: Engine, manager: Engine, path: str) -> Arranged:
     assert type(first) is IntentOpened, first
     return Arranged(
         job, candidates, instance,
-        lambda e: port_for(e, instance).finalize_one(job_id, receipt, first.intent),
+        lambda e: port_for(
+            e, instance,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=15_000 if statement_timeout_ms is None else statement_timeout_ms,
+        ).finalize_one(job_id, receipt, first.intent),
         Finalized,
     )
 

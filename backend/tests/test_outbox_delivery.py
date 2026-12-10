@@ -249,7 +249,9 @@ def test_the_typed_outcome_reaches_its_consumer_exactly_once(fault: Any, late: b
     async def run() -> None:
         executor = BoundedExecutor(max_workers=1, max_pending=0)
         try:
-            settle = OutboxExecutorAdapter(executor).wrap_settlement(operation)
+            settle = OutboxExecutorAdapter(
+                executor, isolated_test_only=True
+            ).wrap_settlement(operation)
             waiter = asyncio.ensure_future(settle(_CLAIM, 202))
             assert await asyncio.to_thread(unit.entered.wait, 20)
             if late:

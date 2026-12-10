@@ -1,0 +1,20 @@
+# Disposable verification only. Never included by the default production stack.
+# Values are explicit TEST_PROFILE fixtures; health checks and topology inherit
+# unchanged from compose.yaml. Credentials come from a temporary smoke env file.
+services:
+  manager:
+    environment:
+      GPU_MARKETPLACE_MANAGER_RUNTIME_PROFILE: /run/manager/test-profile.json
+      GPU_MARKETPLACE_MANAGER_DISPOSABLE_TEST_PROFILE: "1"
+      GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN: ${GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN:?Set an ephemeral Manager dispatch token for disposable verification}
+      GPU_MARKETPLACE_PURGE_DATABASE_URL: ${GPU_MARKETPLACE_PURGE_DATABASE_URL:?Set an ephemeral dedicated purge login for disposable verification}
+    volumes:
+      - type: bind
+        source: ./docs/development/handoffs/phase2/manifests/manager.test-profile.json
+        target: /run/manager/test-profile.json
+        read_only: true
+        bind:
+          create_host_path: false
+  simulator:
+    environment:
+      SIMULATOR_MANAGER_DISPATCH_TOKEN: ${GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN:?Set an ephemeral Manager dispatch token for disposable verification}

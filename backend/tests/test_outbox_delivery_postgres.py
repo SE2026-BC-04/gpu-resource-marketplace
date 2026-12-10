@@ -2,7 +2,8 @@
 
 ``P2B-DRT-08`` and ``RT-02`` / ``RT-05`` at the adapter level. Business time is controlled with the
 T-D1 ``clock_sql`` seam; lease, retry delay and scan bound are explicit test parameters, not runtime
-defaults. No HTTP transport, repair resend (D-19) or runtime wiring is exercised.
+defaults. The final test exercises Manager's fenced locate/claim consumer over PostgreSQL; its dispatch
+callback is a test observation, not an HTTP transport. Repair resend (D-19) is outside this module.
 """
 
 from __future__ import annotations
@@ -22,8 +23,10 @@ import psycopg
 import pytest
 from outbox_claim_helper import claim_next, claimer
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor
+from gpu_marketplace.manager.outbox_claim_runtime import ManagerOutboxClaimOwner
 from gpu_marketplace.manager.outbox import OutboxDispatchCoordinator
 from gpu_marketplace.manager.outbox_executor import OutboxExecutorAdapter
+from gpu_marketplace.manager.supervisor import ManagerGroup
 from gpu_marketplace.repositories.outbox_delivery import (
     Acknowledged,
     ClaimCommitUnknown,
@@ -39,6 +42,7 @@ from gpu_marketplace.repositories.outbox_delivery import (
     SettlementDecision,
     SettlementRequest,
     StaleClaimNoop,
+    reported_settlement_operation,
     settlement_operation,
 )
 from gpu_marketplace.repositories.unit_of_work import (
@@ -130,10 +134,14 @@ def _delivery(
     owner: str = "manager-a",
     scan_limit: int = 1,
     lock_timeout_ms: int = 5_000,
+    statement_timeout_ms: int = 10_000,
     identity: RuntimeIdentity = MANAGER_IDENTITY,
 ) -> OutboxDelivery:
     unit = PostgresUnitOfWork(
-        sessions, identity=identity, lock_timeout_ms=lock_timeout_ms, statement_timeout_ms=10_000
+        sessions,
+        identity=identity,
+        lock_timeout_ms=lock_timeout_ms,
+        statement_timeout_ms=statement_timeout_ms,
     )
     options: dict[str, Any] = {} if at is None else {"test_clock": FixedTestClock(at)}
     return OutboxDelivery(unit, owner=owner, lease=LEASE, scan_limit=scan_limit, **options)
@@ -919,40 +927,84 @@ def test_an_unknown_settlement_is_reported_and_not_repeated(
 def test_the_coordinator_dispatches_with_no_open_transaction_or_row_lock(
     owner_engine: Engine, sessions: sessionmaker[Session]
 ) -> None:
+    from types import SimpleNamespace
+
+    from test_manager_resource_admission import _admission, _budget
+
     seeded = _seed(owner_engine)
     delivery = _delivery(sessions, T10)
     observed: list[tuple[int, str]] = []
-
-    async def dispatch(claim: FencedClaim) -> int:
-        with owner_engine.connect() as connection, connection.begin():
-            state = connection.execute(
-                text("SELECT state FROM execution_outbox WHERE event_id = :id FOR UPDATE NOWAIT"),
-                {"id": claim.event_id},
-            ).scalar_one()
-        observed.append((sessions.kw["bind"].pool.checkedout(), state))
-        return 202
+    completions: list[Any] = []
 
     consumed: list[Any] = []
-    settle = settlement_operation(
+    settle = reported_settlement_operation(
         delivery, decide=lambda _claim, _status: Acknowledged(), consume=consumed.append
     )
 
     async def run() -> None:
-        executor = BoundedExecutor(max_workers=1, max_pending=0)
+        admission = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        adapter = OutboxExecutorAdapter(
+            resource_admission=admission,
+            on_outcome=completions.append,
+        )
+
+        async def dispatch(claim: FencedClaim) -> int:
+            snapshot = admission.snapshot()
+            assert snapshot.used.database_connections == 0
+            assert snapshot.db_ownership_complete
+            assert snapshot.outcome_delivery_complete
+            with owner_engine.connect() as connection, connection.begin():
+                state = connection.execute(
+                    text("SELECT state FROM execution_outbox WHERE event_id = :id FOR UPDATE NOWAIT"),
+                    {"id": claim.event_id},
+                ).scalar_one()
+            observed.append((sessions.kw["bind"].pool.checkedout(), state))
+            return 202
+
+        claim_owner = ManagerOutboxClaimOwner(
+            operations=adapter.wrap_fenced_delivery(delivery),
+            max_candidates_per_cycle=1,
+            scan_budget_seconds=1.0,
+            monotonic_clock=lambda: 10.0,
+        )
+        context = SimpleNamespace(
+            group=ManagerGroup.OUTBOX_DISPATCH_RETRY,
+            claims_allowed=True,
+            stop_event=asyncio.Event(),
+        )
         try:
-            adapter: OutboxExecutorAdapter[FencedClaim, int] = OutboxExecutorAdapter(executor)
             coordinator = OutboxDispatchCoordinator(
-                claim_one_committed=adapter.wrap_claim(claimer(delivery)),
+                claim_for_context=claim_owner.claim_one,
                 dispatch=dispatch,
                 settle=adapter.wrap_settlement(settle),
             )
-            await coordinator.run_once()
-            await coordinator.run_once()
+            await coordinator.run_once(context)
+            await coordinator.run_once(context)
+            snapshot = await admission.drain()
+            assert snapshot.accepted_operations == 4
+            assert snapshot.completed_operations == 4
+            assert snapshot.outcome_deliveries == 4
+            assert snapshot.worker_idle
+            assert snapshot.db_ownership_complete
+            assert snapshot.outcome_delivery_complete
+            assert snapshot.registry_complete
+            assert snapshot.used.executor_slots == 0
+            assert snapshot.used.database_connections == 0
+            assert snapshot.used.outstanding_operations == 0
         finally:
-            await executor.shutdown()
+            admission.close_admission()
+            await admission.wait_for_workers_idle()
+            for executor in admission.executors:
+                await executor.shutdown()
 
     asyncio.run(run())
 
     assert observed == [(0, "CLAIMED")]
     assert [_updated(outcome) for outcome in consumed] == ["ACKED"]
     assert _row(owner_engine, seeded.event_id)["state"] == "ACKED"
+    assert len(completions) == 4
+    assert all(completion.operation.lane.value == "outbox" for completion in completions)

@@ -19,9 +19,13 @@ def main() -> int:
     if not re.fullmatch(r"(?:localhost|127\.0\.0\.1):[0-9]+/gpm-ci/[a-z0-9-]+", prefix):
         print("FAIL: test registry reference is not a loopback target", file=sys.stderr)
         return 1
-    sha = os.environ.get("GITHUB_SHA", "")
+    sha = os.environ.get("TESTED_COMMIT_SHA", "")
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         print("FAIL: exact tested commit SHA is unavailable", file=sys.stderr)
+        return 1
+    requested_sha = os.environ.get("GPM_REQUESTED_COMMIT_SHA") or None
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and requested_sha != sha:
+        print("FAIL: manual registry verification is not bound to the exact requested SHA", file=sys.stderr)
         return 1
     temp_dir = Path(tempfile.mkdtemp(prefix="gpm-local-release-"))
     output = temp_dir / "release.json"
@@ -41,6 +45,8 @@ def main() -> int:
             raise ValueError("local registry did not verify exactly three images")
         if release.get("tested_commit_sha") != sha:
             raise ValueError("local registry manifest lost source commit identity")
+        if release.get("requested_commit_sha") != requested_sha:
+            raise ValueError("local registry manifest lost requested-SHA provenance")
         print("PASS: loopback registry accepted and returned all three exact tested images by digest")
         return 0
     except Exception as exc:  # noqa: BLE001 - keep disposable registry diagnostics sanitized.

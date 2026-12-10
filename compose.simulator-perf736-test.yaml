@@ -1,0 +1,39 @@
+# Disposable multi-key signer wiring only. Combine with the Manager/API test
+# profiles; never include this overlay in the default or production stack.
+services:
+  api:
+    environment:
+      GPU_MARKETPLACE_SIMULATOR_CALLBACK_TOKEN: ${SIMULATOR_CALLBACK_TOKEN:?Set an ephemeral Simulator callback token}
+      GPU_MARKETPLACE_API_CALLBACK_PROFILE: /run/api/callback.test-profile.json
+      GPU_MARKETPLACE_API_DISPOSABLE_TEST_PROFILE: "1"
+    volumes:
+      - type: bind
+        source: ./docs/development/handoffs/phase2/manifests/api-callback.test-profile.json
+        target: /run/api/callback.test-profile.json
+        read_only: true
+        bind:
+          create_host_path: false
+  simulator:
+    environment:
+      SIMULATOR_RUNTIME_PROFILE: /run/simulator/runtime.perf736.test-profile.json
+      SIMULATOR_DISPOSABLE_TEST_PROFILE: "1"
+      SIMULATOR_CALLBACK_TOKEN: ${SIMULATOR_CALLBACK_TOKEN:?Set an ephemeral Simulator callback token}
+    volumes:
+      - type: bind
+        source: ./docs/development/handoffs/phase2/manifests/simulator-runtime.perf736.test-profile.json
+        target: /run/simulator/runtime.perf736.test-profile.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./docs/development/handoffs/phase2/manifests/perf736-active-test-workers.test-profile.json
+        target: /run/simulator/perf736-active-test-workers.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SIMULATOR_PERF736_SIGNER_SOURCE_HOST_PATH:?Set an ephemeral registered PERF-736 signer source}
+        target: /run/simulator/perf736-signer-source.json
+        read_only: true
+        bind:
+          create_host_path: false

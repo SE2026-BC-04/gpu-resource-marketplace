@@ -6,6 +6,12 @@ import pytest
 
 from gpu_marketplace.common.config import Settings
 from gpu_marketplace.manager import __main__ as manager_main
+from gpu_marketplace.manager.bounded_executor import BoundedExecutor, ExecutorLifecycle
+from gpu_marketplace.manager.composition import (
+    ManagerCompositionError,
+    ManagerRuntimeComposition,
+    SharedExecutorManagerLifecycle,
+)
 from gpu_marketplace.manager.service import run_manager
 from gpu_marketplace.manager.supervisor import (
     DrainOutcome,
@@ -33,6 +39,33 @@ def _with_required_groups(
     complete = {group: _wait_for_stop for group in ManagerGroup}
     complete.update(runners)
     return complete
+
+
+class _TestRuntimeLifecycle:
+    def engine_disposal_is_safe(self) -> bool:
+        # Isolated fixture: no managed DB UoWs are submitted by these runners.
+        return True
+
+    async def run(self, supervisor: ManagerSupervisor) -> None:
+        await supervisor.run()
+
+    async def cleanup_before_start(self) -> None:
+        return None
+
+
+def _manager_composition(
+    runners: dict[ManagerGroup, GroupRunner] | None = None,
+    lifecycle=None,
+) -> ManagerRuntimeComposition:
+    async def readiness_probe() -> None:
+        return None
+
+    return ManagerRuntimeComposition(
+        isolated_test_only=True,
+        group_runners=_with_required_groups(runners or {}),
+        phase2_readiness_probe=readiness_probe,
+        resource_lifecycle=lifecycle or _TestRuntimeLifecycle(),
+    )
 
 
 def test_supervisor_runs_three_groups_independently_and_drains_them() -> None:
@@ -510,10 +543,19 @@ def test_manager_engine_is_disposed_only_after_supervised_tasks_finish(
         runner_cleanup_started = asyncio.Event()
         release_cleanup = asyncio.Event()
         runner_finished = asyncio.Event()
+        executor = BoundedExecutor(max_workers=1, max_pending=0)
+
+        class TestLifecycle(SharedExecutorManagerLifecycle):
+            def engine_disposal_is_safe(self) -> bool:
+                # This fixture's runner does not use a database session.
+                return runner_finished.is_set() and (
+                    executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED
+                )
 
         class Engine:
             def dispose(self) -> None:
                 assert runner_finished.is_set()
+                assert executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED
 
         engine = Engine()
         settings = Settings(_env_file=None)
@@ -532,15 +574,14 @@ def test_manager_engine_is_disposed_only_after_supervised_tasks_finish(
             settings: Settings,
             database_probe,
             stop_event: asyncio.Event,
+            composition: ManagerRuntimeComposition,
         ) -> None:
             task = asyncio.create_task(
                 run_manager(
                     settings=settings,
                     database_probe=database_probe,
                     stop_event=stop_event,
-                    group_runners=_with_required_groups(
-                        {ManagerGroup.SCHEDULING_ALLOCATION: runner}
-                    ),
+                    composition=composition,
                 )
             )
             await asyncio.wait_for(runner_started.wait(), timeout=2)
@@ -561,8 +602,51 @@ def test_manager_engine_is_disposed_only_after_supervised_tasks_finish(
             SimpleNamespace(SIGINT=None, SIGTERM=None),
         )
 
-        await manager_main.run()
+        await manager_main.run(
+            composition=_manager_composition(
+                {ManagerGroup.SCHEDULING_ALLOCATION: runner},
+                TestLifecycle(executor),
+            )
+        )
         assert runner_finished.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_entrypoint_without_real_phase2_dependencies_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Engine:
+        disposed = False
+
+        def dispose(self) -> None:
+            self.disposed = True
+
+    async def scenario() -> None:
+        engine = Engine()
+        database_probe_calls: list[bool] = []
+        monkeypatch.setattr(manager_main, "Settings", lambda: Settings(_env_file=None))
+        monkeypatch.setattr(manager_main, "configure_logging", lambda _level: None)
+        monkeypatch.setattr(manager_main, "create_engine", lambda _url: engine)
+        monkeypatch.setattr(
+            manager_main,
+            "database_is_ready",
+            lambda _engine: database_probe_calls.append(True) or True,
+        )
+        monkeypatch.setattr(
+            manager_main,
+            "signal",
+            SimpleNamespace(SIGINT=None, SIGTERM=None),
+        )
+
+        with pytest.raises(ManagerCompositionError) as raised:
+            await manager_main.run()
+
+        assert ManagerGroup.INBOX_VERIFICATION_FINALIZATION_DEADLINE.value in (
+            raised.value.missing_dependencies
+        )
+        assert not database_probe_calls
+        assert engine.disposed
 
     asyncio.run(scenario())
 
@@ -572,7 +656,7 @@ def test_manager_engine_is_disposed_only_after_supervised_tasks_finish(
     [True, False, "raise"],
     ids=["true", "false", "exception"],
 )
-def test_cancelled_database_probe_preserves_cancellation_and_engine_order(
+def test_cancelled_database_probe_preserves_cancellation_without_cleanup_attestation(
     probe_outcome: bool | str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -611,7 +695,9 @@ def test_cancelled_database_probe_preserves_cancellation_and_engine_order(
                 SimpleNamespace(SIGINT=None, SIGTERM=None),
             )
 
-            task = asyncio.create_task(manager_main.run())
+            task = asyncio.create_task(
+                manager_main.run(composition=_manager_composition())
+            )
             assert await asyncio.wait_for(
                 asyncio.to_thread(probe_started.wait, 2), timeout=3
             )
@@ -628,9 +714,12 @@ def test_cancelled_database_probe_preserves_cancellation_and_engine_order(
                 await asyncio.wait_for(task, timeout=2)
 
             assert probe_finished.is_set()
-            assert engine.disposed
+            # The isolated legacy lifecycle cannot attest the shared DB
+            # ownership barriers, even though the connectivity worker ended.
+            assert not engine.disposed
             assert not any(
-                active.get_name() == "manager:db-probe" and not active.done()
+                active.get_name() == "manager:database_connectivity-probe"
+                and not active.done()
                 for active in asyncio.all_tasks()
             )
         finally:
@@ -644,13 +733,15 @@ def test_uncancelled_database_probe_exception_is_propagated() -> None:
         raise RuntimeError("database readiness failure")
 
     async def scenario() -> None:
-        with pytest.raises(RuntimeError, match="database readiness failure"):
+        with pytest.raises(RuntimeError, match="database_connectivity"):
             await run_manager(
                 settings=Settings(_env_file=None),
                 database_probe=broken_probe,
+                composition=_manager_composition(),
             )
         assert not any(
-            active.get_name() == "manager:db-probe" and not active.done()
+            active.get_name() == "manager:database_connectivity-probe"
+            and not active.done()
             for active in asyncio.all_tasks()
         )
 
