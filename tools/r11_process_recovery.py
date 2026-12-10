@@ -280,7 +280,10 @@ class _R11Runtime:
                 ["git", "show", "-s", "--format=%P", self.tested_sha], cwd=ROOT, text=True
             ).strip().split()
             if len(parents) != 2 or parents[1] != self.source_sha:
-                raise RuntimeError("R11 tested merge commit does not include the exact PR source SHA")
+                raise RuntimeError(
+                    "R11 source provenance mismatch: "
+                    f"source={self.source_sha}; tested={self.tested_sha}; parents={','.join(parents)}"
+                )
         if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip():
             raise RuntimeError("R11 runner checkout must be clean")
 
@@ -993,7 +996,16 @@ class _R11Runtime:
 
 @pytest.fixture(scope="module")
 def r11_runtime():
-    runtime = _R11Runtime()
+    try:
+        runtime = _R11Runtime()
+    except Exception as error:
+        evidence_dir = Path(os.environ.get("R11_EVIDENCE_DIR", ".")).resolve()
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        (evidence_dir / "r11-preflight-failure.json").write_text(
+            json.dumps({"status": "FAIL", "error_type": type(error).__name__}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        raise
     try:
         runtime.start()
         yield runtime

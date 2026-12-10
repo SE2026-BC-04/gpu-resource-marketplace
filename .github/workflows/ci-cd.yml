@@ -695,7 +695,7 @@ jobs:
         env:
           R11_EVIDENCE_DIR: ${{ runner.temp }}/r11-evidence
           R11_EXPECTED_CHECKOUT_SHA: ${{ inputs.commit_sha || github.sha }}
-          R11_EXPECTED_SOURCE_SHA: ${{ github.event.pull_request.head.sha || inputs.commit_sha || github.sha }}
+          R11_EXPECTED_SOURCE_SHA: ${{ steps.image-source.outputs.source_commit_sha }}
         run: |
           mkdir -p "$RUNNER_TEMP/r11-evidence"
           uv run --project backend --locked --group dev pytest tools/r11_process_recovery.py \
