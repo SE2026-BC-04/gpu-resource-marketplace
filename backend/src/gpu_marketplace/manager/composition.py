@@ -932,6 +932,38 @@ class ManagerOwnedResources:
         owner = self.finalization_outcome_owner
         acknowledgement_lock = asyncio.Lock()
 
+        def db_cleanup_is_resolved(
+            completion: ManagerResourceCompletion,
+        ) -> bool:
+            """Trust only this operation's report as consumed by the canonical admission owner."""
+            try:
+                # The admission owner removes an operation only after a
+                # non-conflicting CLEAN, INVALIDATED, or NO_OWNERSHIP report
+                # and synchronous outcome delivery. Missing/UNRESOLVED reports
+                # remain listed and therefore cannot authorize a fence write.
+                return all(
+                    item.operation.operation_id
+                    != completion.operation.operation_id
+                    for item in self._admission.snapshot().unresolved_db_ownership
+                )
+            except Exception:
+                # Failure to inspect ownership is not evidence that cleanup was safe.
+                return False
+
+        def is_proven_t2_precommit_failure(
+            completion: ManagerResourceCompletion,
+        ) -> bool:
+            """The exact T2 UoW type guarantees no COMMIT was attempted."""
+            identity = completion.operation.owner_identity
+            return (
+                type(completion.outcome.error) is DependencyUnavailable
+                and completion.operation.lane
+                is ManagerResourceLane.FINALIZATION_CANDIDATE
+                and type(identity) is tuple
+                and len(identity) == 2
+                and identity[0] == "finalize"
+            )
+
         async def observe_uow(
             *,
             kind: str,
@@ -1191,7 +1223,7 @@ class ManagerOwnedResources:
                 operation=close_rolled_back,
                 wait_after_observation=True,
             )
-            if closed is None:
+            if closed is None or not db_cleanup_is_resolved(closed):
                 return False
             if closed.outcome.error is not None:
                 expected = getattr(closed.outcome.error, "expected", None)
@@ -1221,6 +1253,14 @@ class ManagerOwnedResources:
             if type(completion.outcome.error) is FinalizationCommitOutcomeUnknown:
                 return await reconcile_unknown_commit(completion)
             if completion.outcome.error is not None:
+                if (
+                    is_proven_t2_precommit_failure(completion)
+                    and db_cleanup_is_resolved(completion)
+                ):
+                    return await close_rolled_back_and_acknowledge(
+                        intent,
+                        kind="detached_finalize_precommit_close",
+                    )
                 return False
             result = completion.outcome.value
             if report_worker_security_hold(result):
@@ -1541,6 +1581,18 @@ class ManagerOwnedResources:
                     return _FinalizationCommitReconciled(candidate.job_id)
                 raise ManagerFinalizationCommitUnresolved()
             if completion.outcome.error is not None:
+                if is_proven_t2_precommit_failure(completion):
+                    if (
+                        db_cleanup_is_resolved(completion)
+                        and await close_rolled_back_and_acknowledge(
+                            intent,
+                            kind="finalization_precommit_close",
+                        )
+                    ):
+                        logger.info("manager_finalization_precommit_failure_closed")
+                        return None
+                    owner.mark_unresolved(completion)
+                    raise ManagerFinalizationCommitUnresolved() from None
                 raise completion.outcome.error
             result = completion.outcome.value
             if type(result) in {

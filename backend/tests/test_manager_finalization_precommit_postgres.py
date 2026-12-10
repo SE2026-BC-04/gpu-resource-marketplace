@@ -1,0 +1,399 @@
+"""Native regression for known pre-COMMIT Finalization failures (TV3 P1)."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy import event, text
+from sqlalchemy.orm import Session, sessionmaker
+
+from gpu_marketplace.common.rollout_readiness import ProbeBudgets
+from gpu_marketplace.common.uow_cleanup import CleanupDisposition
+from gpu_marketplace.manager.bounded_executor import BoundedExecutor
+from gpu_marketplace.manager import composition as composition_module
+from gpu_marketplace.manager.composition import (
+    AdmissionManagerComposition,
+    ManagerFinalizationCommitUnresolved,
+)
+from gpu_marketplace.manager.resource_admission import (
+    ManagerResourceOutcomeDeliveryError,
+)
+from gpu_marketplace.manager.supervisor import ManagerGroup
+from gpu_marketplace.repositories.finalization import FinalizationRepository
+from gpu_marketplace.repositories.finalization_contract import (
+    ClosedAs,
+    ClosedFence,
+    FenceAcknowledged,
+    IntentOpened,
+)
+from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
+from gpu_marketplace.repositories.phase2_readiness import PostgresPhase2ReadinessOperation
+from test_finalization_repository_contract_postgres import world as native_world  # noqa: F401
+from test_manager_resource_admission import _admission, _budget
+from test_finalization_repository_support import manager_engine  # noqa: F401
+from test_trusted_snapshot_v1 import LIMITS
+
+
+@pytest.mark.parametrize("detached", [False, True], ids=["attached", "detached-after-cancel"])
+@pytest.mark.parametrize(
+    "cleanup_fault_phase",
+    [None, "t2", "close"],
+    ids=["cleanup-resolved", "t2-cleanup-unresolved", "close-cleanup-unresolved"],
+)
+def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
+    native_world,
+    monkeypatch: pytest.MonkeyPatch,
+    detached: bool,
+    cleanup_fault_phase: str | None,
+) -> None:
+    """T1 commits, T2 times out before COMMIT, then exact close and ACK are durable."""
+    job, _ = native_world.seed()
+    before = native_world.state(job)
+
+    t1_committed = threading.Event()
+    release_t1 = threading.Event()
+    t2_lock_attempted = threading.Event()
+    t2_failed = threading.Event()
+    close_operation_active = threading.Event()
+    closure_committed = threading.Event()
+    release_ack = threading.Event()
+    intents = []
+    closures = []
+    close_attempts = []
+    acknowledgement_inputs = []
+    t2_completions = []
+    finalizers = []
+
+    class ControlledFinalizer(FinalizationRepository):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            finalizers.append(self)
+
+        def open_intent(self, *args, **kwargs):
+            opened = super().open_intent(*args, **kwargs)
+            if type(opened) is IntentOpened:
+                intents.append(opened.intent)
+                t1_committed.set()
+                if not release_t1.wait(10):
+                    raise TimeoutError("test did not release committed T1")
+            return opened
+
+        def close_rolled_back(self, intent, *, report=None):
+            close_attempts.append(intent)
+            close_operation_active.set()
+            try:
+                closure = super().close_rolled_back(intent, report=report)
+            finally:
+                close_operation_active.clear()
+            if type(closure) is ClosedFence:
+                closures.append(closure)
+                closure_committed.set()
+                if not release_ack.wait(10):
+                    raise TimeoutError("test did not release the ACK gate")
+            return closure
+
+        def acknowledge(self, closure, *, report=None):
+            acknowledgement_inputs.append(closure)
+            return super().acknowledge(closure, report=report)
+
+    class ObservedSession(Session):
+        def close(self):
+            inject_failure = self.info.pop("fail_close_after_t2", False)
+            super().close()
+            if inject_failure:
+                raise RuntimeError("controlled post-close attestation failure")
+
+    @event.listens_for(ObservedSession, "do_orm_execute")
+    def observe_t2_listing_lock(state):
+        sql = str(state.statement).lower()
+        if release_t1.is_set() and "gpu_listings" in sql and "for update" in sql:
+            if cleanup_fault_phase == "t2":
+                state.session.info["fail_close_after_t2"] = True
+            t2_lock_attempted.set()
+        if cleanup_fault_phase == "close" and close_operation_active.is_set():
+            state.session.info["fail_close_after_t2"] = True
+
+    monkeypatch.setattr(composition_module, "FinalizationRepository", ControlledFinalizer)
+
+    async def scenario() -> None:
+        admission = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        delivered = []
+        context = SimpleNamespace(
+            group=ManagerGroup.INBOX_VERIFICATION_FINALIZATION_DEADLINE,
+            claims_allowed=True,
+            stop_event=asyncio.Event(),
+            heartbeat=lambda: None,
+        )
+
+        def on_outcome(completion):
+            delivered.append(completion)
+            if (
+                completion.operation.owner_identity[0] == "finalize"
+                and type(completion.outcome.error) is DependencyUnavailable
+            ):
+                t2_completions.append(completion)
+                t2_failed.set()
+
+        async def stop_after_cycle(stop_event, _seconds):
+            stop_event.set()
+            return True
+
+        def passive(_resources):
+            async def run(_context):
+                return None
+
+            return run
+
+        readiness = PostgresPhase2ReadinessOperation(
+            native_world.manager,
+            ScriptDirectory.from_config(
+                Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+            ),
+            ProbeBudgets(
+                connect_timeout_seconds=1,
+                pool_timeout_seconds=1,
+                statement_timeout_ms=5000,
+                lock_timeout_ms=1000,
+            ),
+        )
+        composition = AdmissionManagerComposition(
+            admission=admission,
+            runner_factories={group: passive for group in ManagerGroup},
+            phase2_readiness_operation=readiness,
+            outcome_owner_drain=_empty_owner,
+            on_outcome=on_outcome,
+            candidate_observation_seconds=5,
+            deadline_observation_seconds=5,
+        )
+        runner = composition.resources.create_postgres_finalization_runner(
+            sessions=sessionmaker(bind=native_world.manager, class_=ObservedSession),
+            lock_timeout_ms=400,
+            statement_timeout_ms=5000,
+            max_bytes=LIMITS["max_bytes"],
+            max_depth=LIMITS["max_depth"],
+            candidate_scan_bound=1,
+            due_scan_bound=1,
+            acknowledgement_capacity=3,
+            acknowledgement_max_attempts=2,
+            wait_for_interval=stop_after_cycle,
+        )
+        runner_task = asyncio.create_task(runner(context))
+        holder = None
+        transaction = None
+        try:
+            assert await asyncio.wait_for(asyncio.to_thread(t1_committed.wait, 5), timeout=6)
+            assert len(intents) == 1
+            intent = intents[0]
+
+            holder = native_world.owner.connect()
+            transaction = holder.begin()
+            holder.execute(
+                text("SELECT id FROM gpu_listings WHERE id = :listing FOR UPDATE"),
+                {"listing": job.listing_id},
+            )
+            release_t1.set()
+            assert await asyncio.wait_for(asyncio.to_thread(t2_lock_attempted.wait, 5), timeout=6)
+
+            if detached:
+                runner_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await runner_task
+
+            assert await asyncio.wait_for(asyncio.to_thread(t2_failed.wait, 5), timeout=6)
+            assert len(t2_completions) == 1
+            t2_completion = t2_completions[0]
+            assert type(t2_completion.outcome.error) is DependencyUnavailable
+            assert t2_completion.outcome.error.sqlstate == "55P03"
+            unresolved_reports = [
+                owner
+                for owner in admission.snapshot().unresolved_db_ownership
+                if owner.operation.operation_id == t2_completion.operation.operation_id
+            ]
+            if cleanup_fault_phase == "t2":
+                assert len(unresolved_reports) == 1
+                assert unresolved_reports[0].disposition is CleanupDisposition.UNRESOLVED
+                assert t2_completion.outcome.error.uow_cleanup.value == "UNRESOLVED"
+            else:
+                assert not unresolved_reports, (
+                    "the exact T2 cleanup report must be resolved before its failure can close the fence"
+                )
+
+            # T2 did not change the durable intent or any business row.
+            locked_state = holder.execute(
+                text(
+                    "SELECT settlement_state, settlement_operation_id, settlement_closed_as "
+                    "FROM execution_attempts WHERE job_id = :job"
+                ),
+                {"job": job.job_id},
+            ).one()
+            assert tuple(locked_state) == ("OPEN", intent.operation_id, None)
+            assert native_world.state(job) == before
+            transaction.commit()
+            transaction = None
+            holder.close()
+            holder = None
+
+            if cleanup_fault_phase == "t2":
+                if detached:
+                    with pytest.raises(ManagerResourceOutcomeDeliveryError) as failed_drain:
+                        await composition.resources.finalization_outcome_owner.drain()
+                    assert failed_drain.value.unresolved_completions[0] is t2_completion
+                else:
+                    with pytest.raises(ManagerFinalizationCommitUnresolved):
+                        await runner_task
+                assert close_attempts == []
+                assert acknowledgement_inputs == []
+                assert admission.snapshot().db_admissions_closed
+                assert not admission.snapshot().db_ownership_complete
+                with native_world.owner.connect() as connection:
+                    open_fence = connection.execute(
+                        text(
+                            "SELECT settlement_state, settlement_operation_id, settlement_closed_as "
+                            "FROM execution_attempts WHERE job_id = :job"
+                        ),
+                        {"job": job.job_id},
+                    ).one()
+                assert tuple(open_fence) == ("OPEN", intent.operation_id, None)
+                assert native_world.state(job) == before
+                return
+
+            assert await asyncio.wait_for(asyncio.to_thread(closure_committed.wait, 5), timeout=6), (
+                "known pre-COMMIT T2 failure left its exact OPEN intent without a durable ROLLED_BACK closure"
+            )
+            assert len(closures) == 1
+            closure = closures[0]
+            assert closure.intent == intent
+            assert closure.closed_as is ClosedAs.ROLLED_BACK
+            with native_world.owner.connect() as connection:
+                fence = connection.execute(
+                    text(
+                        "SELECT settlement_state, settlement_version, settlement_operation_id, "
+                        "settlement_kind, settlement_inbox_id, settlement_result_id, "
+                        "settlement_owner_instance, settlement_closed_as "
+                        "FROM execution_attempts WHERE job_id = :job"
+                    ),
+                    {"job": job.job_id},
+                ).one()
+            assert tuple(fence) == (
+                "CLOSED",
+                closure.version,
+                intent.operation_id,
+                intent.kind.value,
+                intent.inbox_id,
+                intent.result_id,
+                finalizers[0]._owner_instance,
+                "ROLLED_BACK",
+            )
+            assert native_world.state(job) == before
+
+            if cleanup_fault_phase == "close":
+                release_ack.set()
+                if detached:
+                    with pytest.raises(ManagerResourceOutcomeDeliveryError) as failed_drain:
+                        await composition.resources.finalization_outcome_owner.drain()
+                    assert failed_drain.value.unresolved_completions[0] is t2_completion
+                else:
+                    with pytest.raises(ManagerFinalizationCommitUnresolved):
+                        await runner_task
+                assert len(close_attempts) == 1 and close_attempts[0] == intent
+                assert acknowledgement_inputs == []
+                close_completion = next(
+                    item
+                    for item in delivered
+                    if item.operation.owner_identity[0]
+                    in {
+                        "finalization_precommit_close",
+                        "detached_finalize_precommit_close",
+                    }
+                )
+                unresolved_close = [
+                    owner
+                    for owner in admission.snapshot().unresolved_db_ownership
+                    if owner.operation.operation_id
+                    == close_completion.operation.operation_id
+                ]
+                assert len(unresolved_close) == 1
+                assert unresolved_close[0].disposition is CleanupDisposition.UNRESOLVED
+                assert admission.snapshot().db_admissions_closed
+                assert not admission.snapshot().db_ownership_complete
+                with native_world.owner.connect() as connection:
+                    closed_fence = connection.execute(
+                        text(
+                            "SELECT settlement_state, settlement_operation_id, settlement_closed_as "
+                            "FROM execution_attempts WHERE job_id = :job"
+                        ),
+                        {"job": job.job_id},
+                    ).one()
+                assert tuple(closed_fence) == (
+                    "CLOSED",
+                    intent.operation_id,
+                    "ROLLED_BACK",
+                )
+                assert native_world.state(job) == before
+                return
+
+            release_ack.set()
+            if not detached:
+                await asyncio.wait_for(runner_task, timeout=10)
+            await asyncio.wait_for(
+                composition.resources.finalization_outcome_owner.drain(), timeout=10
+            )
+            assert acknowledgement_inputs == [closure]
+            assert any(
+                type(item.outcome.value) is FenceAcknowledged
+                and item.operation.owner_identity[0] == "fence_acknowledgement"
+                for item in delivered
+            )
+            assert admission.snapshot().db_ownership_complete
+            assert native_world.state(job) == before
+            with native_world.owner.connect() as connection:
+                acknowledged = connection.execute(
+                    text(
+                        "SELECT settlement_state, settlement_version, settlement_operation_id, "
+                        "settlement_closed_as FROM execution_attempts WHERE job_id = :job"
+                    ),
+                    {"job": job.job_id},
+                ).one()
+            assert tuple(acknowledged) == (
+                "IDLE",
+                closure.version + 1,
+                intent.operation_id,
+                "ROLLED_BACK",
+            )
+            assert len([item for item in delivered if item.operation.owner_identity[0] == "finalize"]) == 1
+        finally:
+            release_t1.set()
+            release_ack.set()
+            if transaction is not None:
+                transaction.rollback()
+            if holder is not None:
+                holder.close()
+            if not runner_task.done():
+                runner_task.cancel()
+                await asyncio.gather(runner_task, return_exceptions=True)
+            try:
+                await composition.resources.finalization_outcome_owner.drain()
+            except BaseException:
+                pass
+            admission.close_admission()
+            try:
+                await admission.drain()
+            except BaseException:
+                pass
+            for executor in admission.executors:
+                await executor.shutdown()
+
+    async def _empty_owner() -> None:
+        return None
+
+    asyncio.run(scenario())
