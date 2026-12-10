@@ -18,6 +18,7 @@ export const ACCEPTANCE_SUITES = Object.freeze({
   "GATE-A": ["backend/tests/test_trusted_verification_read_postgres.py", "backend/tests/test_finalization_repository_terminal_postgres.py", "backend/tests/test_phase2_role_grants_postgres.py"],
   "GATE-B": ["backend/tests/test_phase2_role_grants_postgres.py", "backend/tests/test_manager_revision_read_postgres.py"],
   "D-19": ["backend/tests/test_outbox_delivery_report_postgres.py"],
+  "RETENTION-PURGE": ["backend/tests/test_job_purge_migration_postgres.py", "backend/tests/test_job_purge_postgres.py", "backend/tests/test_purge_hold_order_postgres.py"],
   "NATIVE-POSTGRES": ["backend/tests/test_phase2_role_grants_postgres.py", "backend/tests/test_unit_of_work_postgres.py", "backend/tests/test_phase2d_acceptance_support.py"],
   "FAULT-SHUTDOWN-RECOVERY": ["backend/tests/test_manager_executor_lifecycle.py", "backend/tests/test_manager_supervisor.py", "backend/tests/test_unit_of_work_report_postgres.py"],
 });

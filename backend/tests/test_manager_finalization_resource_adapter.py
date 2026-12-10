@@ -7,6 +7,11 @@ import threading
 
 import pytest
 
+from gpu_marketplace.common.uow_cleanup import (
+    CleanupDisposition,
+    CleanupEvidence,
+    UowCleanupReport,
+)
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor, ExecutorLifecycle
 from gpu_marketplace.manager.executor_lifecycle import SupervisorExecutorLifecycle
 from gpu_marketplace.manager.finalization_resource_adapter import (
@@ -29,6 +34,22 @@ from gpu_marketplace.manager.supervisor import (
     ManagerGroupContext,
     ManagerSupervisor,
 )
+
+
+def _with_clean_report(operation):
+    def invoke(report_sink, *args, **kwargs):
+        try:
+            return operation(*args, **kwargs)
+        finally:
+            report_sink(
+                UowCleanupReport(
+                    CleanupDisposition.CLEAN,
+                    frozenset(
+                        {CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED}
+                    ),
+                )
+            )
+    return invoke
 
 
 def _vector(value: int = 1) -> ManagerResourceVector:
@@ -98,7 +119,7 @@ def test_candidate_saturation_keeps_deadline_worker_progress_independent() -> No
 
         try:
             candidate_task = asyncio.create_task(
-                adapter.candidate_uow("inbox-1", blocked_candidate_uow)
+                adapter.candidate_uow("inbox-1", _with_clean_report(blocked_candidate_uow))
             )
             assert await asyncio.to_thread(candidate_started.wait, 1)
             candidate_observation = await candidate_task
@@ -106,7 +127,7 @@ def test_candidate_saturation_keeps_deadline_worker_progress_independent() -> No
             assert not candidate_cleanup.is_set()
 
             saturated = await adapter.candidate_uow(
-                "inbox-2", lambda: "must-not-run"
+                "inbox-2", _with_clean_report(lambda: "must-not-run")
             )
             assert saturated.state is FinalizationResourceState.SATURATED
             assert (
@@ -126,7 +147,7 @@ def test_candidate_saturation_keeps_deadline_worker_progress_independent() -> No
                 return "deadline-progressed"
 
             deadline_observation = await adapter.deadline_uow(
-                ("job-1", "attempt-1"), deadline_uow
+                ("job-1", "attempt-1"), _with_clean_report(deadline_uow)
             )
             assert deadline_observation.state is FinalizationResourceState.OBSERVED
             assert deadline_started.is_set()
@@ -210,7 +231,7 @@ def test_owner_failure_preserves_typed_outcome_and_closes_admission(
             resource_admission=admission, outcome_owner_drain=drain_owner,
         )
         try:
-            observation = await adapter.candidate_uow("inbox-failed", operation)
+            observation = await adapter.candidate_uow("inbox-failed", _with_clean_report(operation))
             assert observation.state is FinalizationResourceState.OUTSTANDING
             await admission.wait_for_idle()
             assert worker_threads and worker_threads[0] != loop_thread
@@ -219,7 +240,7 @@ def test_owner_failure_preserves_typed_outcome_and_closes_admission(
             assert seen[0].outcome.error is expected
             assert admission.snapshot().lifecycle is ManagerResourceAdmissionState.CLOSING
             with pytest.raises(ManagerResourceAdmissionClosedError):
-                await adapter.candidate_uow("inbox-failed", operation)
+                await adapter.candidate_uow("inbox-failed", _with_clean_report(operation))
             task = asyncio.create_task(lifecycle.run())
             lifecycle.request_stop()
             with pytest.raises(ManagerResourceOutcomeDeliveryError) as raised:
@@ -267,7 +288,7 @@ def test_caller_cancellation_does_not_release_candidate_before_cleanup() -> None
 
         try:
             waiter = asyncio.create_task(
-                adapter.candidate_uow("inbox-cancel", uow_with_cleanup)
+                adapter.candidate_uow("inbox-cancel", _with_clean_report(uow_with_cleanup))
             )
             assert await asyncio.to_thread(worker_started.wait, 1)
             waiter.cancel()
@@ -330,7 +351,7 @@ def test_unknown_commit_reaches_one_canonical_owner_after_uow_cleanup() -> None:
                 cleanup_finished.set()
 
         try:
-            observation = await adapter.candidate_uow("inbox-unknown", uncertain_uow)
+            observation = await adapter.candidate_uow("inbox-unknown", _with_clean_report(uncertain_uow))
             assert observation.state is FinalizationResourceState.OBSERVED
             assert await asyncio.wait_for(owner_received.wait(), timeout=1)
             assert cleanup_finished.is_set()
@@ -397,7 +418,7 @@ def test_lifecycle_waits_for_late_completion_owner_before_closing_pools() -> Non
         )
 
         try:
-            observation = await adapter.candidate_uow("inbox-shutdown", slow_uow)
+            observation = await adapter.candidate_uow("inbox-shutdown", _with_clean_report(slow_uow))
             assert observation.state is FinalizationResourceState.OUTSTANDING
             assert await asyncio.to_thread(worker_started.wait, 1)
 

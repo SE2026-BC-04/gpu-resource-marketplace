@@ -1,0 +1,11 @@
+{
+  "profile": "TEST_PROFILE",
+  "callback": {
+    "max_bytes": 16384,
+    "max_depth": 8,
+    "lock_timeout_ms": 1000,
+    "statement_timeout_ms": 5000,
+    "max_in_flight": 4,
+    "shutdown_timeout_seconds": 10.0
+  }
+}

@@ -82,23 +82,47 @@ export function selectFixtureItem(items, iterationIndex) {
   return items[iterationIndex % items.length];
 }
 
+function buildCohortIdentities() {
+  const roles = Object.entries(PROFILE.roles);
+  const total = roles.reduce((sum, [, count]) => sum + count, 0);
+  const scores = roles.map(() => 0);
+  const roleIndices = roles.map(() => 0);
+  const identities = [];
+  for (let slot = 0; slot < total; slot += 1) {
+    for (let index = 0; index < roles.length; index += 1) scores[index] += roles[index][1];
+    let selected = 0;
+    for (let index = 1; index < roles.length; index += 1) {
+      if (scores[index] > scores[selected]) selected = index;
+    }
+    scores[selected] -= total;
+    identities.push(Object.freeze({ role: roles[selected][0], index: roleIndices[selected] }));
+    roleIndices[selected] += 1;
+  }
+  return Object.freeze(identities);
+}
+
+const COHORT_IDENTITIES = buildCohortIdentities();
+
+/** Map global k6 VU identity to one role-correct account slot without ramp collisions. */
+export function cohortIdentity(vuId) {
+  if (!Number.isSafeInteger(vuId) || vuId < 1 || vuId > COHORT_IDENTITIES.length) {
+    throw new TypeError("VU identity outside approved cohort");
+  }
+  return COHORT_IDENTITIES[vuId - 1];
+}
+
 export function scenarioOptions() {
-  const stages = [
-    { duration: `${PROFILE.rampSeconds}s`, target: null },
-    { duration: `${PROFILE.plateauSeconds}s`, target: null },
-  ];
-  return Object.fromEntries(Object.entries(PROFILE.roles).map(([role, count]) => [
-    role.toLowerCase(), {
+  return {
+    mixed: {
       executor: "ramping-vus",
       startVUs: 0,
-      stages: stages.map((stage, index) => ({
-        duration: stage.duration,
-        target: index === 0 ? count : count,
-      })),
-      exec: `run${role[0]}${role.slice(1).toLowerCase()}`,
-      tags: { role },
+      stages: [
+        { duration: `${PROFILE.rampSeconds}s`, target: COHORT_IDENTITIES.length },
+        { duration: `${PROFILE.plateauSeconds}s`, target: COHORT_IDENTITIES.length },
+      ],
+      exec: "runMixed",
     },
-  ]));
+  };
 }
 
 export function validateAccountsManifest(value, dataset) {
@@ -126,4 +150,11 @@ export function validateAccountsManifest(value, dataset) {
     }
   }
   return value;
+}
+
+
+/** Stable, non-secret correlation for one exact workload action. */
+export function correlationId(dataset, repetition, vuId, iteration) {
+  if (!["SCA-1X", "SCA-5X"].includes(dataset) || !Number.isInteger(repetition) || repetition < 1 || repetition > 3 || !Number.isSafeInteger(vuId) || vuId < 1 || !Number.isSafeInteger(iteration) || iteration < 0) throw new TypeError("invalid correlation inputs");
+  return `perf736-${dataset}-${repetition}-${vuId}-${iteration}`;
 }

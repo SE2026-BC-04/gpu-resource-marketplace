@@ -349,11 +349,12 @@ class ManagerResourceAdmission:
     """Atomically reserve shared Manager resources before executor submission.
 
     Public methods are bound to one asyncio event loop, like
-    ``BoundedExecutor``. Every accepted call represents one complete database
-    UoW and therefore accounts independently for one executor admission slot,
-    one database connection, and one bounded ownership-registry entry. Managed
-    ``submit_db`` calls release those dimensions only from worker completion
-    and the operation-scoped trusted cleanup report.
+    ``BoundedExecutor``. Every accepted call accounts for one executor
+    admission slot and one bounded ownership-registry entry. ``submit_db``
+    additionally reserves a database connection and requires operation-scoped
+    trusted cleanup evidence. ``submit_non_db`` explicitly reserves no database
+    connection and is for blocking work such as signer HTTP proof; it still
+    participates in outcome delivery and worker shutdown barriers.
     """
 
     def __init__(
@@ -515,6 +516,81 @@ class ManagerResourceAdmission:
         try:
             executor = self._lane_executors[lane]
             handle = executor._submit_for_admission(
+                self, operation, *args, **kwargs
+            )
+        except BaseException:
+            self._release(operation_id, completed=False)
+            raise
+
+        self._accepted_operations += 1
+        try:
+            handle.add_done_callback(
+                lambda completed_handle, current_id=operation_id, observer=on_outcome: self._observe_completion(
+                    current_id, completed_handle, observer
+                )
+            )
+        except BaseException:
+            # An accepted worker without a completion observer must remain
+            # accounted and must prevent clean shutdown.
+            self.close_admission()
+            raise
+        return handle
+
+    def submit_non_db(
+        self,
+        lane: ManagerResourceLane,
+        resources: ManagerResourceVector,
+        operation: Callable[..., T],
+        /,
+        *args: Any,
+        on_outcome: Callable[[ManagerResourceCompletion], Any],
+        owner_identity: str | tuple[str, str] | None = None,
+        **kwargs: Any,
+    ) -> OperationHandle[T]:
+        """Submit bounded synchronous work that owns no DB connection.
+
+        This uses the lane's already managed bounded executor and remains in
+        the same worker, registry, outcome-delivery, and shutdown barriers as
+        DB work. It requires exactly one executor slot, zero DB connections,
+        and one registry entry; it does not create a cleanup-report capability
+        and must not be used for DB access. This owner accounts the callable;
+        it cannot prove that arbitrary Python code avoids the database, so
+        production composition must pass only its fixed trusted DB-free adapter
+        operation. A closed DB-admission gate also rejects this work so
+        unresolved cleanup cannot be followed by HTTP.
+        """
+
+        self._bind_loop()
+        if self._db_admissions_closed:
+            raise ManagerResourceAdmissionClosedError(
+                "Manager DB admissions sharing this owner are closed"
+            )
+        if self._state is not ManagerResourceAdmissionState.ACCEPTING:
+            raise ManagerResourceAdmissionClosedError(
+                "Manager resource admission is not accepting work"
+            )
+        if not isinstance(lane, ManagerResourceLane):
+            raise TypeError("lane must be a ManagerResourceLane")
+        if not isinstance(resources, ManagerResourceVector):
+            raise TypeError("resources must be a ManagerResourceVector")
+        if not callable(operation):
+            raise TypeError("operation must be callable")
+        if not callable(on_outcome):
+            raise TypeError("on_outcome must be callable")
+        _validate_owner_identity(lane, owner_identity)
+        if (
+            resources.executor_slots != 1
+            or resources.database_connections != 0
+            or resources.outstanding_operations != 1
+        ):
+            raise ValueError(
+                "one non-DB Manager operation must reserve exactly one executor "
+                "slot, zero database connections, and one outstanding-operation entry"
+            )
+
+        operation_id = self._reserve(lane, resources, owner_identity)
+        try:
+            handle = self._lane_executors[lane]._submit_for_admission(
                 self, operation, *args, **kwargs
             )
         except BaseException:
