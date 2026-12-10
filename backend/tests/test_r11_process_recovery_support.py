@@ -61,6 +61,13 @@ def test_r11_fault_proxy_is_reachable_inside_the_disposable_compose_network():
     assert "http://r11-proxy:8080" in harness
     assert "host.docker.internal" not in overlay
     assert "R11_HOST_GATEWAY" not in harness
+    assert "r11_simulator_entry.py" in overlay
+    shim = (root / "tools/r11_simulator_entry.py").read_text(encoding="utf-8")
+    assert "runtime_composition.simulate = _r11_observed_simulate" in shim
+    assert "frame.f_code is _production_simulate.__code__" in shim
+    assert "sys.settrace(_r11_simulation_trace)" in shim
+    compile((root / "tools/r11_simulator_entry.py").read_text(encoding="utf-8"),
+            "<r11-simulator-entry>", "exec")
 
 
 def test_r11_proxy_control_stays_internal_and_is_token_protected():
@@ -156,6 +163,25 @@ def test_proxy_observation_snapshot_is_bounded_and_tracks_all_request_hashes():
 
     state.observe(body_sha256="different-digest", body_bytes=512, phase="upstream-response")
     assert state.snapshot()["body_sha256_consistent"] is False
+
+
+def test_callback_response_observation_records_contract_fields_without_raw_body():
+    result_id = "33333333-3333-4333-8333-333333333333"
+    body = json.dumps({"receipt_status": "DUPLICATE", "result_id": result_id}).encode()
+
+    observation = R11FaultProxy._response_observation(
+        202, {"Content-Type": "application/json"}, body
+    )
+
+    assert observation == {
+        "upstream_status": 202,
+        "upstream_content_type": "application/json",
+        "upstream_response_bytes": len(body),
+        "upstream_response_sha256": hashlib.sha256(body).hexdigest(),
+        "response_receipt_status": "DUPLICATE",
+        "response_result_id": result_id,
+    }
+    assert body.decode() not in json.dumps(observation)
 
 
 def test_r11_simulator_receives_only_the_generated_manager_dispatch_credential():
@@ -334,6 +360,7 @@ def test_r11_proxy_fault_barrier_records_hash_and_waits_for_release():
                 "body_sha256": hashlib.sha256(body).hexdigest(),
                 "body_bytes": len(body),
                 "phase": "held-before-upstream",
+                "client_response_status": 502,
             }],
             "observation_count": 1,
             "observations_truncated": False,
@@ -345,3 +372,72 @@ def test_r11_proxy_fault_barrier_records_hash_and_waits_for_release():
         upstream.shutdown()
         upstream.server_close()
         upstream_thread.join(timeout=2)
+
+
+def test_r11_execution_barrier_proves_original_job_entered_simulation_before_release():
+    proxy = R11FaultProxy(
+        control_token="r11-test-control-token",
+        simulator_origin="http://127.0.0.1:9",
+        api_origin="http://127.0.0.1:9",
+        data_port=_free_port(),
+        control_port=_free_port(),
+        listen_host="127.0.0.1",
+    )
+    proxy.start()
+    control_url = f"http://127.0.0.1:{proxy._control_server.server_port}"
+    token = "Bearer r11-test-control-token"
+    job_id = "33333333-3333-4333-8333-333333333333"
+    response_box = []
+    try:
+        arm = Request(
+            control_url + "/__r11/control/v1/execution/arm",
+            data=b'{"mode":"hold-simulation"}',
+            headers={"Authorization": token, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(arm, timeout=2) as response:
+            assert json.loads(response.read()) == {"armed": True}
+
+        def enter_simulation():
+            request = Request(
+                control_url + "/__r11/control/v1/execution/enter",
+                data=json.dumps({"job_id": job_id}).encode(),
+                headers={"Authorization": token, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(request, timeout=5) as response:
+                response_box.append(json.loads(response.read()))
+
+        sender = threading.Thread(target=enter_simulation, daemon=True)
+        sender.start()
+        wait = Request(
+            control_url + "/__r11/control/v1/execution/wait-reached",
+            data=b'{"timeout":2}',
+            headers={"Authorization": token, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(wait, timeout=3) as response:
+            assert json.loads(response.read()) == {"reached": True}
+
+        state = Request(control_url + "/__r11/control/v1/execution/state", headers={"Authorization": token})
+        with urlopen(state, timeout=2) as response:
+            snapshot = json.loads(response.read())
+        assert snapshot["observation_count"] == 1
+        assert snapshot["observations"] == [{
+            "phase": "production-simulate-entered",
+            "job_id": job_id,
+        }]
+
+        release = Request(
+            control_url + "/__r11/control/v1/execution/release",
+            data=b"{}",
+            headers={"Authorization": token, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(release, timeout=2) as response:
+            assert json.loads(response.read()) == {"released": True}
+        sender.join(timeout=2)
+        assert not sender.is_alive()
+        assert response_box == [{"held": True}]
+    finally:
+        proxy.close()

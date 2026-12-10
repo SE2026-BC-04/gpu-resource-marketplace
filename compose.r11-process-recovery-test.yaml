@@ -37,8 +37,10 @@ services:
           create_host_path: false
 
   simulator:
+    command: ["python", "/run/r11/r11_simulator_entry.py"]
     environment:
       SIMULATOR_MANAGER_DISPATCH_TOKEN: ${GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN:?Set an ephemeral Manager dispatch token}
+      R11_PROXY_CONTROL_TOKEN: ${R11_PROXY_CONTROL_TOKEN:?Set an ephemeral R11 control token}
     depends_on:
       r11-proxy:
         condition: service_healthy
@@ -52,6 +54,12 @@ services:
       - type: bind
         source: ${SIMULATOR_SIGNER_BUNDLE_HOST_PATH:?Set an ephemeral registered signer bundle path}
         target: /run/simulator/signer-bundle.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./tools/r11_simulator_entry.py
+        target: /run/r11/r11_simulator_entry.py
         read_only: true
         bind:
           create_host_path: false

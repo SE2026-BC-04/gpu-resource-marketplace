@@ -16,6 +16,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import UUID
 
 MAX_BODY_BYTES = 32 * 1024
 MAX_OBSERVATIONS = 32
@@ -27,6 +28,7 @@ SIMULATOR_PATHS = frozenset({
 CHANNEL_MODES = {
     "dispatch": frozenset({"hold-dispatch-ack"}),
     "callback": frozenset({"drop-before-forward", "hold-callback-ack"}),
+    "execution": frozenset({"hold-simulation"}),
 }
 
 
@@ -88,6 +90,11 @@ class _Barrier:
                 "body_sha256_consistent": self.body_sha256_consistent,
             }
 
+    def update_last(self, **value: Any) -> None:
+        with self.lock:
+            if self.observations:
+                self.observations[-1].update(value)
+
     def release_barrier(self) -> None:
         self.release.set()
 
@@ -119,7 +126,7 @@ class R11FaultProxy:
             "dispatch": (simulator.hostname, simulator.port or 80),
             "callback": (api.hostname, api.port or 80),
         }
-        self._states = {name: _Barrier() for name in self._upstreams}
+        self._states = {name: _Barrier() for name in (*self._upstreams, "execution")}
         self._data_server = self._server(listen_host, data_port, self._data_handler())
         self._control_server = self._server(listen_host, control_port, self._control_handler())
         self._threads: list[threading.Thread] = []
@@ -138,7 +145,10 @@ class R11FaultProxy:
         handler.send_header("Content-Length", str(len(body)))
         handler.send_header("Connection", "close")
         handler.end_headers()
-        handler.wfile.write(body)
+        try:
+            handler.wfile.write(body)
+        except OSError:
+            return
         handler.close_connection = True
 
     @staticmethod
@@ -195,6 +205,7 @@ class R11FaultProxy:
                     if not state.release.wait(45):
                         owner._empty_response(self, 503)
                     else:
+                        state.update_last(client_response_status=502)
                         owner._empty_response(self, 502)
                     return
 
@@ -205,17 +216,19 @@ class R11FaultProxy:
                     owner._empty_response(self, 502)
                     return
 
+                response_observation = owner._response_observation(status, headers, response_body)
                 state.observe(
                     body_sha256=digest,
                     body_bytes=len(body),
                     phase="upstream-response",
-                    upstream_status=status,
+                    **response_observation,
                 )
                 if mode in {"hold-dispatch-ack", "hold-callback-ack"}:
                     state.reached.set()
                     if not state.release.wait(45):
                         owner._empty_response(self, 503)
                     else:
+                        state.update_last(client_response_status=502)
                         owner._empty_response(self, 502)
                     return
                 owner._respond_upstream(self, status, response_body, headers)
@@ -245,6 +258,38 @@ class R11FaultProxy:
         finally:
             connection.close()
 
+    @staticmethod
+    def _response_observation(status: int, headers: dict[str, str], body: bytes) -> dict[str, Any]:
+        content_type = next(
+            (value for name, value in headers.items() if name.lower() == "content-type"), None
+        )
+        observation: dict[str, Any] = {
+            "upstream_status": status,
+            "upstream_content_type": content_type,
+            "upstream_response_bytes": len(body),
+            "upstream_response_sha256": hashlib.sha256(body).hexdigest(),
+        }
+        if status != 202 or type(content_type) is not str or not content_type.lower().startswith("application/json"):
+            return observation
+        try:
+            value = json.loads(body)
+        except (ValueError, UnicodeError):
+            return observation
+        if type(value) is not dict or set(value) != {"receipt_status", "result_id"}:
+            return observation
+        receipt_status, result_id = value["receipt_status"], value["result_id"]
+        if receipt_status not in {"STORED", "DUPLICATE"} or type(result_id) is not str:
+            return observation
+        try:
+            parsed = UUID(result_id)
+        except ValueError:
+            return observation
+        if parsed.version != 4 or str(parsed) != result_id:
+            return observation
+        observation["response_receipt_status"] = receipt_status
+        observation["response_result_id"] = result_id
+        return observation
+
     def _respond_upstream(self, handler: BaseHTTPRequestHandler, status: int, body: bytes, headers) -> None:
         handler.send_response(status)
         for name, value in headers.items():
@@ -253,7 +298,10 @@ class R11FaultProxy:
         handler.send_header("Connection", "close")
         handler.end_headers()
         if body:
-            handler.wfile.write(body)
+            try:
+                handler.wfile.write(body)
+            except OSError:
+                return
         handler.close_connection = True
 
     def _control_handler(self) -> type[BaseHTTPRequestHandler]:
@@ -295,7 +343,10 @@ class R11FaultProxy:
                     owner._empty_response(self, 401)
                     return
                 name, action = self._channel()
-                if name is None or action not in {"arm", "release", "wait-reached"}:
+                if name is None or action not in {"arm", "release", "wait-reached", "enter"}:
+                    owner._empty_response(self, 404)
+                    return
+                if action == "enter" and name != "execution":
                     owner._empty_response(self, 404)
                     return
                 raw_length = self.headers.get("Content-Length", "0")
@@ -311,6 +362,30 @@ class R11FaultProxy:
                     owner._empty_response(self, 400)
                     return
                 state = owner._states[name]
+                if action == "enter":
+                    job_id = payload.get("job_id")
+                    if type(job_id) is not str:
+                        owner._empty_response(self, 400)
+                        return
+                    try:
+                        parsed_job_id = UUID(job_id)
+                    except ValueError:
+                        owner._empty_response(self, 400)
+                        return
+                    if parsed_job_id.version != 4 or str(parsed_job_id) != job_id:
+                        owner._empty_response(self, 400)
+                        return
+                    mode = state.claim_mode()
+                    if mode is None:
+                        owner._json_response(self, 200, {"held": False})
+                        return
+                    state.observe(phase="production-simulate-entered", job_id=job_id)
+                    state.reached.set()
+                    if not state.release.wait(90):
+                        owner._json_response(self, 503, {"held": True, "released": False})
+                    else:
+                        owner._json_response(self, 200, {"held": True})
+                    return
                 if action == "arm":
                     mode = payload.get("mode")
                     if type(mode) is not str or mode not in CHANNEL_MODES[name]:
