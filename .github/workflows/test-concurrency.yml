@@ -2,6 +2,7 @@ name: PostgreSQL and manager concurrency
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
     paths:
       - .github/workflows/test-concurrency.yml
       - .github/workflows/ci-cd.yml
@@ -16,6 +17,10 @@ on:
       - backend/tests/test_manager_db_ownership.py
       - backend/tests/test_manager_supervisor.py
       - backend/tests/test_manager_outbox.py
+      - backend/tests/test_manager_fast_ci.py
+      - backend/tests/test_ci_routing.py
+      - tools/ci/route_checks.py
+      - tools/cd/workflow_policy.py
       - simulator/tests/test_attempt_cache.py
       - simulator/tests/test_dispatch.py
       - tools/verify_junit_evidence.py
@@ -35,8 +40,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: concurrency-${{ inputs.commit_sha || github.ref }}
-  cancel-in-progress: false
+  group: concurrency-${{ inputs.commit_sha || github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   repeated-races:
@@ -54,10 +59,10 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REQUESTED_SHA: ${{ inputs.commit_sha || github.sha }}
           REPEAT_COUNT: ${{ inputs.repeat_count || 1 }}
-          SOURCE_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          BASE_COMMIT_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          SOURCE_COMMIT_SHA: ${{ github.event.pull_request.head.sha || inputs.commit_sha || github.sha }}
           EVENT_SHA: ${{ github.sha }}
-          PR_REPEAT_COUNT: "3"
+          PR_REPEAT_COUNT: ${{ github.event.pull_request.draft && '1' || '3' }}
+          PR_DRAFT: ${{ github.event.pull_request.draft || false }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -76,6 +81,16 @@ jobs:
           actual="$(git rev-parse HEAD)"
           [[ "$actual" == "$REQUESTED_SHA" ]]
           tested_tree="$(git rev-parse 'HEAD^{tree}')"
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            mapfile -t merge_parents < <(git cat-file -p "$actual" | sed -n 's/^parent //p')
+            [[ "${#merge_parents[@]}" -eq 2 ]] || { echo "PR test target must have two merge parents" >&2; exit 1; }
+            BASE_COMMIT_SHA="${merge_parents[0]}"
+            [[ "${merge_parents[1]}" == "$SOURCE_COMMIT_SHA" ]] || {
+              echo "PR test source SHA does not match merge parent" >&2; exit 1;
+            }
+          else
+            BASE_COMMIT_SHA=""
+          fi
           echo "sha=$actual" >> "$GITHUB_OUTPUT"
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             REPEAT_COUNT="$PR_REPEAT_COUNT"
@@ -93,6 +108,13 @@ jobs:
             echo "- Tested commit SHA: $actual"
             echo "- Tested tree SHA: $tested_tree"
             echo "- Repeat count: \`$REPEAT_COUNT\`"
+            if [[ "$EVENT_NAME" == "pull_request" && "$PR_DRAFT" == "true" ]]; then
+              echo "- Evidence class: Draft risk evidence (not acceptance)"
+            elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+              echo "- Evidence class: Ready three-round acceptance checkpoint"
+            else
+              echo "- Evidence class: Manual exact-SHA repetition evidence"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
         with:

@@ -24,6 +24,9 @@ from fastapi import FastAPI
 from pydantic import SecretStr
 
 from gpu_marketplace_simulator.app import create_app
+from gpu_marketplace_simulator.admission_executor import BoundedAdmissionExecutor
+from gpu_marketplace_simulator.active_result_signing import sign_active_result
+from gpu_marketplace_simulator.active_signer import ActiveSignerProvider
 from gpu_marketplace_simulator.attempt_cache import Admission, Receipt
 from gpu_marketplace_simulator.attempt_cache_adapter import (
     ProducerLifecycle,
@@ -117,8 +120,8 @@ def _canonical_service_token(value: str) -> bool:
     return len(decoded) == 32 and base64.urlsafe_b64encode(decoded).rstrip(b"=").decode() == value
 
 
-class TestOnlyRuntimeComposition(ProducerRegistrationPort):
-    """Compose real local components behind synthetic credentials and fakes."""
+class _RuntimeCompositionCore(ProducerRegistrationPort):
+    """Shared producer and callback ownership machinery."""
 
     __test__ = False
 
@@ -127,10 +130,10 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
         *,
         dispatch_token: str,
         callback_token: str,
-        signer: SignerProvider,
-        test_public_key: bytes,
-        key_id: UUID,
-        callback_transport: httpx.MockTransport,
+        signer: SignerProvider | None,
+        test_public_key: bytes | None,
+        key_id: UUID | None,
+        callback_transport: httpx.AsyncBaseTransport | None,
         callback_policy: CallbackRetryPolicy,
         clock: Callable[[], datetime] | None = None,
         result_id_factory: Callable[[], UUID] = uuid4,
@@ -148,6 +151,8 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
         worker_count: int = 2,
         max_in_flight: int = 8,
         shutdown_timeout_seconds: float = 2.0,
+        active_signer_provider: ActiveSignerProvider | None = None,
+        callback_url: str = "http://backend.test/internal/v1/results/callback",
     ) -> None:
         if not _canonical_service_token(dispatch_token):
             raise ValueError("test dispatch token must use canonical 32-byte base64url")
@@ -155,12 +160,11 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
             raise ValueError("test callback token must use canonical 32-byte base64url")
         if dispatch_token == callback_token:
             raise ValueError("dispatch and callback credentials must be distinct")
-        if type(callback_transport) is not httpx.MockTransport:
-            raise ValueError("Stage A callback transport must be an injected HTTPX MockTransport")
-        if type(test_public_key) is not bytes or len(test_public_key) != 32:
-            raise ValueError("an injected 32-byte test Ed25519 public key is required")
-        if type(key_id) is not UUID or key_id.version != 4:
-            raise ValueError("injected test key_id must be UUIDv4")
+        if active_signer_provider is None:
+            if signer is None or type(test_public_key) is not bytes or len(test_public_key) != 32:
+                raise ValueError("an injected signer and 32-byte public key are required")
+            if type(key_id) is not UUID or key_id.version != 4:
+                raise ValueError("injected key_id must be UUIDv4")
         if type(worker_count) is not int or worker_count < 1:
             raise ValueError("worker_count must be a positive integer")
         if type(max_in_flight) is not int or max_in_flight < worker_count:
@@ -174,8 +178,11 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
 
         self._dispatch_token = dispatch_token
         self._callback_token = callback_token
+        self._application_settings: Settings | None = None
+        self._signer_proof_executor = None
         self._signer = signer
-        self._public_key = Ed25519PublicKey.from_public_bytes(test_public_key)
+        self._active_signer_provider = active_signer_provider
+        self._public_key = Ed25519PublicKey.from_public_bytes(test_public_key) if test_public_key is not None else None
         self._key_id = key_id
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._new_result_id = result_id_factory
@@ -196,7 +203,7 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
         self._shutdown_timeout = float(shutdown_timeout_seconds)
         self._callback_policy = callback_policy
         self._callback_client = SimulatorCallbackClient(
-            callback_url="http://backend.test/internal/v1/results/callback",
+            callback_url=callback_url,
             callback_token=SecretStr(callback_token),
             policy=callback_policy,
             transport=callback_transport,
@@ -546,21 +553,30 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
         finished_at = self._clock().astimezone(timezone.utc).isoformat(timespec="microseconds")
         finished_at = finished_at.replace("+00:00", "Z")
         output = simulated.output
-        payload = SignedResultV1Payload(
-            schema_version="1",
-            result_id=str(result_id),
-            job_id=dispatch.job_id,
-            attempt_id=dispatch.attempt_id,
-            worker_id=dispatch.worker_id,
-            listing_id=dispatch.listing_id,
-            outcome=output["outcome"],
-            failure_reason=output["failure_reason"],
-            result_digest=simulated.result_digest,
-            finished_at=finished_at,
-            key_id=str(self._key_id),
-        )
-        signed = sign_payload(payload, self._signer)
-        self._public_key.verify(signed.signature_bytes, signed.signing_message)
+        def make_payload(key_id: UUID) -> SignedResultV1Payload:
+            return SignedResultV1Payload(
+                schema_version="1",
+                result_id=str(result_id),
+                job_id=dispatch.job_id,
+                attempt_id=dispatch.attempt_id,
+                worker_id=dispatch.worker_id,
+                listing_id=dispatch.listing_id,
+                outcome=output["outcome"],
+                failure_reason=output["failure_reason"],
+                result_digest=simulated.result_digest,
+                finished_at=finished_at,
+                key_id=str(key_id),
+            )
+        if self._active_signer_provider is None:
+            assert self._key_id is not None and self._signer is not None and self._public_key is not None
+            signed = sign_payload(make_payload(self._key_id), self._signer)
+            self._public_key.verify(signed.signature_bytes, signed.signing_message)
+        else:
+            signed = sign_active_result(
+                self._active_signer_provider,
+                worker_id=UUID(dispatch.worker_id),
+                make_payload=make_payload,
+            )
 
         # This is the one and only outer-envelope serialization. Validation and
         # every callback retry retain these exact immutable bytes.
@@ -799,7 +815,7 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
             registration.done.set()
 
     def create_app(self) -> FastAPI:
-        settings = Settings(
+        settings = self._application_settings or Settings(
             manager_dispatch_token=SecretStr(self._dispatch_token),
             callback_token=SecretStr(self._callback_token),
             callback_url="http://backend.test/internal/v1/results/callback",
@@ -817,6 +833,8 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
             runtime_lifecycle=self,
             retained_replay=self._register_retained_replay,
             attempt_cache_clock=self._cache_clock,
+            signer_proof_provider=self._active_signer_provider if self._signer_proof_executor else None,
+            signer_proof_executor=self._signer_proof_executor,
         )
         admission_executor = app.state.admission_executor
         if admission_executor is not None:
@@ -992,3 +1010,55 @@ class TestOnlyRuntimeComposition(ProducerRegistrationPort):
         # Includes original callback reservations before signing begins and
         # retained replay owners until the real transport task is terminal.
         return self._callback_capacity._value
+
+
+class TestOnlyRuntimeComposition(_RuntimeCompositionCore):
+    """Compose Stage A behind synthetic credentials and a mock callback."""
+
+    __test__ = False
+
+    def __init__(self, **kwargs: object) -> None:
+        if type(kwargs.get("callback_transport")) is not httpx.MockTransport:
+            raise ValueError("Stage A callback transport must be an injected HTTPX MockTransport")
+        if "callback_url" in kwargs:
+            raise ValueError("Stage A callback URL is fixed")
+        super().__init__(**kwargs)
+
+
+class RuntimeComposition(_RuntimeCompositionCore):
+    """Explicitly configured runtime with one active signer provider."""
+
+    def __init__(self, *, settings: Settings, provider: ActiveSignerProvider,
+                 callback_policy: CallbackRetryPolicy, worker_count: int,
+                 max_in_flight: int, proof_workers: int, proof_max_outstanding: int) -> None:
+        required = (settings.manager_dispatch_token, settings.callback_token, settings.callback_url,
+                    settings.dispatch_max_body_bytes, settings.attempt_cache_max_entries,
+                    settings.attempt_cache_ttl_seconds, settings.producer_concurrency_limit,
+                    settings.admission_executor_workers, settings.admission_max_outstanding,
+                    settings.shutdown_drain_timeout_seconds)
+        if any(value is None for value in required) or not callable(getattr(provider, "acquire_active", None)):
+            raise ValueError("runtime requires explicit settings and an active signer provider")
+        if settings.admission_max_outstanding < settings.admission_executor_workers:
+            raise ValueError("admission capacity must cover workers")
+        if settings.shutdown_drain_timeout_seconds <= 0:
+            raise ValueError("runtime shutdown timeout must be positive")
+        if (type(proof_workers) is not int or proof_workers < 1
+                or type(proof_max_outstanding) is not int or proof_max_outstanding < proof_workers):
+            raise ValueError("invalid signer proof executor capacity")
+        super().__init__(
+            dispatch_token=settings.manager_dispatch_token.get_secret_value(),
+            callback_token=settings.callback_token.get_secret_value(),
+            signer=None, test_public_key=None, key_id=None, callback_transport=None,
+            callback_policy=callback_policy, active_signer_provider=provider,
+            callback_url=settings.callback_url, cache_max_entries=settings.attempt_cache_max_entries,
+            cache_ttl_seconds=settings.attempt_cache_ttl_seconds,
+            producer_concurrency_limit=settings.producer_concurrency_limit,
+            admission_workers=settings.admission_executor_workers,
+            admission_max_outstanding=settings.admission_max_outstanding,
+            worker_count=worker_count, max_in_flight=max_in_flight,
+            shutdown_timeout_seconds=settings.shutdown_drain_timeout_seconds,
+        )
+        self._application_settings = settings
+        self._signer_proof_executor = BoundedAdmissionExecutor(
+            workers=proof_workers, max_outstanding=proof_max_outstanding
+        )

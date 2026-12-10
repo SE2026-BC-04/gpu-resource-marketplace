@@ -5,6 +5,9 @@ the Job's ``execution_attempts`` row, locked after Listing and Job and before th
 of work with its own one-shot cleanup ``report``. No call retries, no edge is driven by time or restart, and no call
 leaves ``UNRESOLVED``.
 
+**Incident fence.** ``T1`` opens nothing for a held Worker (``SecurityHeld``). Acknowledgement, ``ROLLED_BACK``
+closure and tightening move only the slot: they take no Worker lock and are not fenced.
+
 **Trust residual.** The database login is shared, so ``owner_instance`` separates conforming processes only. An
 acknowledgement that finds the slot already moved on is accepted only for one this instance actually sent.
 
@@ -48,11 +51,13 @@ from gpu_marketplace.repositories.finalization_contract import (
     OperationIdReused,
     RejectedCandidate,
     RejectionProvenanceBlocked,
+    SecurityHeld,
     SettlementInvariantBroken,
     SettlementKind,
     UnresolvedReason,
 )
 from gpu_marketplace.repositories.unit_of_work import Abandon, Abandoned, CommitRolledBack, CommitUnknown, Transaction
+from gpu_marketplace.repositories.worker_fence import lock_worker_shared, worker_is_held
 
 _COLUMNS = (
     "attempt_id, settlement_state, settlement_version, settlement_operation_id, settlement_kind, "
@@ -90,7 +95,7 @@ _REPORT = text(
     "FROM execution_attempts a LEFT JOIN allocations al ON al.job_id = a.job_id "
     "WHERE a.settlement_state <> 'IDLE'"
 )
-_LOCATE_JOB = text("SELECT listing_id FROM jobs WHERE id = :job")
+_LOCATE_JOB = text("SELECT listing_id, worker_id FROM jobs WHERE id = :job")
 _ROW = text(
     "SELECT result_id, bound_attempt_id, received_at, state, rejection_code FROM result_inbox "
     "WHERE id = :inbox AND bound_job_id = :job FOR UPDATE"
@@ -289,7 +294,7 @@ class SettlementFenceMixin:
         inbox_id: uuid.UUID | None,
         result_id: uuid.UUID | None,
     ) -> FenceIntent | Abandon[IntentOutcome]:
-        job, slot, allocation, graph = self._lock_located(tx, job_id)
+        job, slot, allocation, graph = self._lock_located(tx, job_id, fenced=True)
         if slot is not None:
             same_id = slot.settlement_operation_id == operation_id
             same = same_id and (slot.settlement_kind, slot.settlement_inbox_id, slot.settlement_result_id) == (
@@ -319,6 +324,8 @@ class SettlementFenceMixin:
         # A terminal closure on a RUNNING Job cannot be true: open nothing over it.
         if slot.settlement_closed_as == "COMMITTED" and slot.settlement_kind != "REJECT":
             raise SettlementInvariantBroken(job_id, "FENCE_CLOSURE_CONTRADICTION")
+        if worker_is_held(tx, job.worker_id):
+            return Abandon(SecurityHeld(job_id))
         if kind is SettlementKind.FINALIZE:
             row = tx.execute(_ROW, {"inbox": inbox_id, "job": job_id}).one_or_none()
             if row is not None and row.state == "PENDING" and row.result_id is None:
@@ -494,11 +501,21 @@ class SettlementFenceMixin:
         row = self._unit.read(lambda tx: tx.execute(_REPORT).one(), report=report)
         return FenceReport(*(int(value) for value in row))
 
-    def _lock_located(self, tx: Transaction, job_id: uuid.UUID) -> tuple[Any, Any, Any, Any]:
-        listing_id = tx.execute(_LOCATE_JOB, {"job": job_id}).scalar_one_or_none()
-        if listing_id is None:
+    def _lock_located(self, tx: Transaction, job_id: uuid.UUID, *, fenced: bool = False) -> tuple[Any, Any, Any, Any]:
+        """Locate without a lock, then lock the rows.
+
+        ``fenced`` is for the calls that can settle: the Worker lock comes before any row lock and the immutable
+        ``worker_id`` locator is rechecked under the rows. Slot housekeeping takes no Worker lock.
+        """
+        located = tx.execute(_LOCATE_JOB, {"job": job_id}).one_or_none()
+        if located is None:
             raise SettlementInvariantBroken(job_id, "JOB_NOT_FOUND")
-        return self._lock_job(tx, job_id, listing_id)  # type: ignore[attr-defined]
+        if fenced:
+            lock_worker_shared(tx, located.worker_id)
+        locked = self._lock_job(tx, job_id, located.listing_id)  # type: ignore[attr-defined]
+        if fenced and locked[0].worker_id != located.worker_id:
+            raise SettlementInvariantBroken(job_id, "WORKER_LOCATOR_CHANGED")
+        return locked
 
 
 def _lost(expected: Any, result: CommitUnknown[Any]) -> CommitOutcomeUnknown:

@@ -1,6 +1,7 @@
 """Committed key-bundle ActiveSignerProvider. All keys here are synthetic."""
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import traceback
@@ -34,6 +35,7 @@ _VECTOR = json.loads(
 )
 WORKER = UUID(_VECTOR["worker_id"])
 OTHER_WORKER = UUID("22222222-2222-4222-8222-222222222222")
+THIRD_WORKER = UUID("44444444-4444-4444-8444-444444444444")
 K1 = UUID(_VECTOR["key_id"])
 K2 = UUID("11111111-1111-4111-8111-111111111111")
 K3 = UUID("33333333-3333-4333-8333-333333333333")
@@ -46,6 +48,22 @@ NONCE = bytes.fromhex(_VECTOR["nonce_raw_hex"])
 def _public(seed: bytes) -> bytes:
     return Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(
         serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+
+
+def _perf736_fixture_id(kind: str, ordinal: int) -> UUID:
+    """Match PERF-736-V1 fixture-plan.mjs IDs for test-only identities."""
+    source = f"20261017|{kind}|{ordinal}"
+    words = []
+    for salt in range(4):
+        value = (0x811C9DC5 ^ salt) & 0xFFFFFFFF
+        for character in source:
+            value ^= ord(character)
+            value = (value * 0x01000193) & 0xFFFFFFFF
+        words.append(f"{value:08x}")
+    raw = "".join(words)
+    return UUID(
+        f"{raw[:8]}-{raw[8:12]}-4{raw[13:16]}-a{raw[17:20]}-{raw[20:32]}"
     )
 
 
@@ -69,7 +87,9 @@ def _admit(public_key_raw: bytes) -> None:
 
 
 def _provider(*records: CommittedKeyBundle, admit=_admit) -> CommittedKeyBundleProvider:
-    return CommittedKeyBundleProvider(records, admit_public_key=admit)
+    return CommittedKeyBundleProvider(
+        records, admit_public_key=admit, max_records=max(1, len(records))
+    )
 
 
 def _unavailable(provider: CommittedKeyBundleProvider, worker_id: UUID = WORKER) -> Code:
@@ -85,7 +105,10 @@ def _key_id(provider: CommittedKeyBundleProvider, worker_id: UUID = WORKER) -> U
 
 
 def test_signs_a_real_signer_proof_matching_the_cross_runtime_vector() -> None:
-    proof = sign_active_signer_proof(_provider(_record()), worker_id=WORKER, nonce_raw=NONCE)
+    provider = CommittedKeyBundleProvider(
+        (_record(),), admit_public_key=_admit
+    )
+    proof = sign_active_signer_proof(provider, worker_id=WORKER, nonce_raw=NONCE)
 
     assert (proof.worker_id, proof.key_id) == (WORKER, K1)
     assert proof.signer_identity == _VECTOR["public_key_fingerprint"]
@@ -100,6 +123,159 @@ def test_each_worker_gets_only_its_own_key() -> None:
 
     assert _key_id(provider) == K1
     assert _key_id(provider, OTHER_WORKER) == K2
+
+
+def test_multi_worker_signing_is_order_independent_without_unknown_worker_fallback() -> None:
+    first = _record()
+    second = _record(worker_id=OTHER_WORKER, key_id=K2, seed=SEED2)
+    providers = [
+        CommittedKeyBundleProvider(records, admit_public_key=_admit, max_records=2)
+        for records in ((first, second), (second, first))
+    ]
+
+    for worker_id, key_id, seed in (
+        (WORKER, K1, SEED1),
+        (OTHER_WORKER, K2, SEED2),
+    ):
+        proofs = [
+            sign_active_signer_proof(provider, worker_id=worker_id, nonce_raw=NONCE)
+            for provider in providers
+        ]
+        assert all(
+            (proof.worker_id, proof.key_id) == (worker_id, key_id)
+            for proof in proofs
+        )
+        assert proofs[0].signature_raw == proofs[1].signature_raw
+        Ed25519PublicKey.from_public_bytes(_public(seed)).verify(
+            proofs[0].signature_raw,
+            signer_proof_message(str(worker_id), str(key_id), NONCE),
+        )
+
+    with pytest.raises(WorkerKeyBundleNotFound):
+        sign_active_signer_proof(
+            providers[0], worker_id=THIRD_WORKER, nonce_raw=NONCE
+        )
+
+
+def test_perf736_active_worker_fixture_resolves_and_signs_all_147_workers() -> None:
+    assert _perf736_fixture_id("worker", 0) == UUID(
+        "3ec82700-f07f-4997-a541-fb820bce7da1"
+    )
+    assert _perf736_fixture_id("worker", 146) == UUID(
+        "95c62629-4895-4e52-a5f4-441f9458d9e8"
+    )
+    assert _perf736_fixture_id("worker", 147) == UUID(
+        "94c62496-4995-4fe5-a4f4-428c9558db7b"
+    )
+    records: list[CommittedKeyBundle] = []
+    expected: dict[UUID, tuple[UUID, bytes, bytes]] = {}
+    for ordinal in range(147):
+        worker_id = _perf736_fixture_id("worker", ordinal)
+        key_id = _perf736_fixture_id("signer-key", ordinal)
+        seed = hashlib.sha256(
+            b"PERF-736-V1 synthetic signer seed only\x00"
+            + ordinal.to_bytes(4, "big")
+        ).digest()
+        public_key = _public(seed)
+        records.append(
+            CommittedKeyBundle(worker_id, key_id, public_key, seed)
+        )
+        expected[worker_id] = (key_id, seed, public_key)
+
+    assert len(expected) == 147
+    assert all(worker_id.version == 4 for worker_id in expected)
+    admitted: list[bytes] = []
+    provider = CommittedKeyBundleProvider(
+        reversed(records),
+        admit_public_key=admitted.append,
+        max_records=147,
+    )
+    assert len(admitted) == 147
+    assert set(admitted) == {record.public_key_raw for record in records}
+
+    overflow_ordinal = 147
+    overflow_seed = hashlib.sha256(
+        b"PERF-736-V1 synthetic signer seed only\x00"
+        + overflow_ordinal.to_bytes(4, "big")
+    ).digest()
+    overflow_record = CommittedKeyBundle(
+        _perf736_fixture_id("worker", overflow_ordinal),
+        _perf736_fixture_id("signer-key", overflow_ordinal),
+        _public(overflow_seed),
+        overflow_seed,
+    )
+    overflow_admitted: list[bytes] = []
+    with pytest.raises(ActiveSignerUnavailable) as overflow_error:
+        CommittedKeyBundleProvider(
+            (*records, overflow_record),
+            admit_public_key=overflow_admitted.append,
+            max_records=147,
+        )
+    assert overflow_error.value.code is Code.KEY_BUNDLE_UNREADABLE
+    assert overflow_admitted == []
+
+    for worker_id, (key_id, seed, public_key) in expected.items():
+        proof = sign_active_signer_proof(
+            provider, worker_id=worker_id, nonce_raw=NONCE
+        )
+        assert proof.worker_id == worker_id
+        assert proof.key_id == key_id
+        Ed25519PublicKey.from_public_bytes(public_key).verify(
+            proof.signature_raw,
+            signer_proof_message(str(worker_id), str(key_id), NONCE),
+        )
+        assert public_key == _public(seed)
+
+    with pytest.raises(WorkerKeyBundleNotFound):
+        sign_active_signer_proof(
+            provider,
+            worker_id=_perf736_fixture_id("worker", 147),
+            nonce_raw=NONCE,
+        )
+
+
+def test_bounded_snapshot_rejects_over_limit_before_any_key_is_admitted() -> None:
+    records = (
+        _record(),
+        _record(worker_id=OTHER_WORKER, key_id=K2, seed=SEED2),
+        _record(worker_id=THIRD_WORKER, key_id=K3, seed=bytes(range(1, 33))),
+    )
+    consumed: list[UUID] = []
+    admitted: list[bytes] = []
+
+    def source():
+        for record in records:
+            consumed.append(record.worker_id)
+            yield record
+
+    with pytest.raises(ActiveSignerUnavailable) as caught:
+        CommittedKeyBundleProvider(
+            source(), admit_public_key=admitted.append, max_records=2
+        )
+
+    assert caught.value.code is Code.KEY_BUNDLE_UNREADABLE
+    assert consumed == [WORKER, OTHER_WORKER, THIRD_WORKER]
+    assert admitted == []
+    assert CANARY.decode() not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("max_records", "error"),
+    [
+        (True, TypeError),
+        (1.5, TypeError),
+        ("2", TypeError),
+        (0, ValueError),
+        (-1, ValueError),
+    ],
+)
+def test_record_bound_must_be_a_positive_non_boolean_integer(
+    max_records, error
+) -> None:
+    with pytest.raises(error):
+        CommittedKeyBundleProvider(
+            (_record(),), admit_public_key=_admit, max_records=max_records
+        )
 
 
 def test_admission_is_mandatory_and_sees_the_exact_public_key() -> None:
