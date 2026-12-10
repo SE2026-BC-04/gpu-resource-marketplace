@@ -352,7 +352,7 @@ Reconciliation reads the pinned contract at a **finalized** block:
 | equals the expected digest | that event is not found, or does not match | **Unresolved, not reconciled.** Do not advance the obligation and do not send again: the ID is used. Read again; if it persists, quarantine for an operator. |
 | non-zero, not equal | | **CONFLICT, never success.** Quarantine the action, alert, do not send it again under this ID. It means a defect or a misused key. |
 | zero | the account nonce at that block is not past the record's nonce | **Unknown or pending.** The transaction can still be mined. Only rebroadcast the same persisted bytes, or a replacement allowed by the relayer: same nonce, same target and same calldata, persisted before sending. |
-| zero | the nonce is used, and a finalized receipt shows that our transaction reverted | **Failed, nothing consumed.** Re-check the preconditions; a new attempt keeps the same ID and arguments and takes a new nonce. |
+| zero | the nonce is used, and a finalized receipt shows that our transaction reverted | **Failed, nothing consumed.** Re-check the preconditions; a new attempt keeps the same ID and arguments and takes a new nonce. If they can never hold again, see `NOT_APPLICABLE` below. |
 | zero | the nonce is used by a transaction the record does not know | **Quarantine the lane** and reconcile before anything else is sent. |
 
 - **Provenance is required.** A matching digest without the required finalized provenance must not advance an
@@ -366,6 +366,27 @@ Reconciliation reads the pinned contract at a **finalized** block:
   again. A change below a finalized block is quarantined for an operator.
 - One nonce lane per account and one unresolved transaction per account. No blind retry, and never a new action ID for an
   effect whose first transaction can still be mined: that is the only way to get the effect twice.
+
+**Closing an action that can no longer succeed: `NOT_APPLICABLE`.** Some actions can never succeed: a `bind` is pending,
+the payer reclaims after `expiresAt`, and the `bind` can only revert. Such an action ends with the off-chain terminal
+outcome `NOT_APPLICABLE`, which is neither Done nor a business success (TV2 aligns the enum name). [TV1,
+[DEC-P3-CABI-03](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7593063902) D15-02]
+
+It is set only when all of these hold:
+
+1. exact finalized state proves that a precondition of this immutable action can never be true again;
+2. its digest has not been consumed: `actionDigestOf(id)` is zero at that finalized block;
+3. every related attempt is reconciled, or finalized evidence proves that it can no longer take effect.
+
+In the example: the escrow is `REFUNDED` at a finalized block, and every `bind` attempt is verified to have had no
+effect.
+
+A pending or unknown attempt, an expected digest without its finalized event, a conflict, an unexplained nonce or a
+reorganization does not qualify: the action stays unresolved or quarantined as above.
+
+A closed action is not sent again and gets no new action ID; there is no endless retry. Closing it removes no other
+obligation, marks nothing as paid or refunded and releases no reservation just because something expired. Refund and
+settlement obligations and the exits of section 11.2 remain separate.
 
 ### 10.4 Why a stored digest and not event plus transaction input
 

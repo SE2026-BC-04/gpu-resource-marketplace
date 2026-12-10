@@ -254,6 +254,19 @@ intended mint ran. [TV1]
 
 No blind second mint: a new claim ID is not issued for a reservation that is still kept.
 
+**Faucet and registry action records.** [TV1,
+[DEC-P3-CABI-03](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7593063902) D15-05]
+`mintClaim`, `registerProvider`, `updateProvider`, `deactivateProvider` and `reactivateProvider` follow the same rules as
+other relayed actions: action and attempt records, finalized reconciliation, `NOT_APPLICABLE`, conflict, quarantine and
+the minimal replay tombstone ([SIGNING.md](SIGNING.md) section 7, [CONTRACTS.md](CONTRACTS.md) section 10.3).
+
+- Faucet: `claimId` is the only action ID. The reservation and the cooldown are kept until there is a valid conclusion
+  as above. Expiry alone neither releases them nor allows a second mint.
+- Registry: the record keeps `expectedVersion` and the provenance of the matching event. Success is never inferred from
+  what `getProvider` returns now.
+- Records needed for the cooldown or an active wallet binding have their own lifecycle. These rules do not extend the
+  retention of other personal data or audit logs; retention periods are PENDING_PARAMS.
+
 ## 7. Decided questions
 
 All five were open in revision `bccd636`.

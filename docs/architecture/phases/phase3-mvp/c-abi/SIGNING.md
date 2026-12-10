@@ -289,26 +289,92 @@ not prove them, and the `stateful` entries only restate the rule.
 `deploymentId`, the target or the selector and must give another digest. Its Keccak-256 is computed with `pycryptodome`
 and checked with `@noble/hashes`.
 
-## 7. D15 proposal: minimal durable obligation fields
+## 7. D15: durable actions, replay protection and access
 
-**OPEN, waiting for TV2 and TV1.** This is a TV3 draft for the question that CABI-B5 left open. It grants no access to
-evidence and creates no retention exception: until it is accepted, the existing retention rules apply unchanged.
+D15-01 to D15-05 are **accepted design decisions** of TV1
+([DEC-P3-CABI-03](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7593063902)). They set
+semantics, fields and the direction of access. They are not a schema, a grant or a freeze: TV2 fixes the exact DDL,
+constraints, ports and access rules. They grant no access to evidence and create no retention exception. Retention
+numbers are **not** decided (end of this section).
+
+### D15-01 Action and attempt records
+
+One immutable action for each intended effect, identified by chain ID, target contract, `deploymentId` and `actionId`.
+
+| Record | Keeps |
+|---|---|
+| Action | function and selector, typed arguments (the `decision` of `settle` included), expected digest, reference to the domain obligation |
+| Each transaction attempt | signer account, nonce, exact signed bytes, transaction hash, which attempt it replaces; outcome and finality provenance: block number and hash, receipt status, and transaction hash and log index of the matching event when there is one |
+
+- A record is committed before its bytes are sent. After an unknown database COMMIT it is read back first.
+- One unresolved nonce lane per chain and signer account, across all target contracts.
+- A replacement has the same nonce, target and calldata. A retry with a new nonce happens only as
+  [CONTRACTS.md](CONTRACTS.md) section 10.3 allows. Neither creates a new `actionId`.
+- Everything needed to reconcile is kept until all related attempts are resolved. Signed bytes may be deleted only after
+  that, and as the approved retention and hold policy allows.
+- Signed bytes and private data are never logged. No private key is stored. No RPC call runs under a domain database lock.
+
+### D15-02 An action that can no longer succeed
+
+It closes as `NOT_APPLICABLE`, under the conditions of [CONTRACTS.md](CONTRACTS.md) section 10.3.
+
+### D15-03 Replay tombstone
+
+After reconciliation, and once the approved policy allows deletion, only this minimum remains:
+
+- chain ID, target contract, `deploymentId`, `actionId`, expected digest;
+- the opaque business ID if needed: `escrowId`, `anchorId`, `claimId` or `providerRef`;
+- the terminal disposition and the minimal provenance of the finalized reconciliation.
+
+`salt`, `evidenceDigest`, the detailed internal links and the signed bytes are deleted as that policy says. Identifiers
+stay unique and are not reused, across restores and deployments. A tombstone is not used to rebuild a link to a person or
+to Job detail. The used digest on chain is permanent; the off-chain tombstone is not kept forever by default. Expired
+data also disappears with the approved backup rotation. After a restore, canonical chain state is reconciled before
+anything is sent again.
+
+### D15-04 Access to `salt`
+
+Least privilege **enforced by the database**, not only by code.
+
+- The anchoring path has its own database role or capability, and only that path reads `salt`, within its scope.
+- The writer of the accepted terminal result writes the anchor obligation and `salt` atomically, with no `SELECT` on
+  `salt` (`RETURNING` included).
+- The API, the Admin, public projections, logs and unrelated runtime roles cannot read it. The generic relayer and
+  reconciliation work from the prepared commitment, calldata, digest and metadata.
+- TV2 designs the role, the exact grants (inherited and `PUBLIC` grants checked) and negative tests with real logins. No
+  new service or user actor is needed. The role, its login and access list and the migration still need change control,
+  source and consumer ACK and L3 review. **No production grant is given here**, and no new proof access or recovery
+  right.
+
+### D15-05 Faucet and registry actions
+
+D15-01 to D15-03 apply, with the same reconciliation, conflict and quarantine rules, to `mintClaim` and to
+`registerProvider`, `updateProvider`, `deactivateProvider` and `reactivateProvider`
+([ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) section 6). Records needed for a cooldown or an active wallet binding have
+their own lifecycle; D15 does not extend the retention of personal data or audit logs.
+
+### Domain obligations
+
+The records that an action refers to. A TV3 field list [new]; TV2 fixes the schema.
 
 | Obligation | Minimal fields | Purpose |
 |---|---|---|
-| Escrow | internal intent ID, `escrowId`, `deploymentId`, chain ID, contract, `payer`, `payee`, `amount`, `expiresAt`, `providerRef`, `providerVersion`, state; per action `actionId`, digest, transaction hash, finality | finish or prove the one payout or refund; refuse a replay |
-| Anchor | `anchorId`, `salt`, `evidenceDigest`, `schemeVersion`, chain ID, contract, `deploymentId`, `commitment`, `actionId`, digest, transaction hash, finality | publish once, retry with the same values, recompute the commitment |
+| Escrow | internal intent ID, `escrowId`, `deploymentId`, chain ID, contract, `payer`, `payee`, `amount`, `expiresAt`, `providerRef`, `providerVersion`, state | finish or prove the one payout or refund |
+| Anchor | `anchorId`, `salt`, `evidenceDigest`, `schemeVersion`, chain ID, contract, `deploymentId`, `commitment` | publish once, retry with the same values, recompute the commitment |
 
 Not part of an obligation: the receipt bytes, the signature, the simulated output, a dispute reason, or any personal
 data. With these fields alone the backend can recompute `commitment`, but linking it to a receipt still needs the receipt
 from whoever lawfully holds it.
 
-| Topic | Proposal | Status |
-|---|---|---|
-| Access | only the settlement, anchoring and reconciliation paths; `salt` readable only by the anchoring path; no Admin screen, public API or log | OPEN |
-| Retention | at least while the obligation is not finalized and reconciled; the horizon after that is a number nobody has approved | OPEN, PENDING_PARAMS |
-| Deletion | after the horizon, delete `salt` and `evidenceDigest` and the internal link; keep what is needed to refuse a replay | OPEN |
-| Backup | same protection as the database; deleted data disappears with the normal backup rotation; a restore must not resend an action without reconciling it first | OPEN |
+### Not decided: retention
+
+**PENDING_PARAMS, not set by this document:** the retention horizon, how long a tombstone is kept, backup coverage for
+unresolved obligations and any exception that keeps data past its time. They need stakeholder and normative approval.
+The existing rules apply unchanged: the 23-day Job detail policy, the independent holds of ADR-006, signed result and
+evidence access, and the D05 hold. An action record is no reason to keep or to delete a raw receipt, a signature, the
+simulation reference data or the Job records. If an unresolved obligation needs data beyond the approved horizon, that
+is reported as a blocker and decided before the affected function is activated; retention is not extended, and the means
+to reconcile are not deleted, without that decision.
 
 ## 8. Action digest
 
