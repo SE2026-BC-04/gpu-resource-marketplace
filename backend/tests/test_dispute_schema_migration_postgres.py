@@ -15,6 +15,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from gpu_marketplace.common import rollout_readiness as readiness
 from gpu_marketplace.common.rollout_readiness import ProblemCode
 from test_key_provisioning_role_postgres import privileges, run
 from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins, rolled_out and script are fixtures
@@ -281,3 +282,130 @@ def test_an_unknown_revision_is_still_a_mismatch(
     run(rolled_out, "UPDATE public.alembic_version SET version_num = '0099_unknown'")
 
     blocked_with(probe(logins, script), ProblemCode.REVISION_MISMATCH)
+
+
+# -- readiness attests the dispute boundary itself, not only the grants (review R206-02) ------------------------------
+
+_RENAMED_BODY = "LANGUAGE plpgsql SET search_path = pg_catalog AS 'BEGIN RETURN OLD; END'"
+
+
+@pytest.mark.parametrize(
+    ("statements", "code"),
+    [
+        (["DROP TRIGGER trg_disputes_guard_delete ON public.disputes"], ProblemCode.GUARD_MISSING),
+        (["DROP TRIGGER trg_disputes_guard_update ON public.disputes"], ProblemCode.GUARD_MISSING),
+        (
+            ["DROP TRIGGER trg_retention_exceptions_guard_update ON public.retention_exceptions"],
+            ProblemCode.GUARD_MISSING,
+        ),
+        (["ALTER TABLE public.disputes DISABLE TRIGGER trg_disputes_guard_delete"], ProblemCode.GUARD_DISABLED),
+        (
+            [f"CREATE OR REPLACE FUNCTION public.fn_disputes_guard_delete() RETURNS trigger {_RENAMED_BODY}"],
+            ProblemCode.GUARD_FUNCTION_BODY,
+        ),
+        (["ALTER FUNCTION public.fn_disputes_guard_delete() SECURITY DEFINER"], ProblemCode.GUARD_FUNCTION_ATTRIBUTES),
+        (["ALTER FUNCTION public.fn_disputes_guard_update() RESET search_path"], ProblemCode.GUARD_FUNCTION_CONFIG),
+        (
+            ["GRANT EXECUTE ON FUNCTION public.fn_retention_exceptions_guard_update() TO PUBLIC"],
+            ProblemCode.GUARD_FUNCTION_PUBLIC,
+        ),
+        (
+            [
+                "DROP TRIGGER trg_disputes_guard_delete ON public.disputes",
+                "CREATE TRIGGER trg_disputes_guard_delete BEFORE UPDATE ON public.disputes FOR EACH ROW "
+                "EXECUTE FUNCTION public.fn_disputes_guard_delete()",
+            ],
+            ProblemCode.GUARD_SHAPE,
+        ),
+        (
+            [
+                "CREATE TRIGGER trg_disputes_zz BEFORE UPDATE ON public.disputes FOR EACH ROW "
+                "EXECUTE FUNCTION public.fn_disputes_guard_update()"
+            ],
+            ProblemCode.UNEXPECTED_TRIGGER,
+        ),
+        (["ALTER TABLE public.disputes DROP CONSTRAINT fk_disputes_signed_result"], ProblemCode.DISPUTE_CONSTRAINT_MISSING),
+        (
+            ["ALTER TABLE public.job_reputation_contributions DROP CONSTRAINT fk_job_reputation_contributions_dispute"],
+            ProblemCode.DISPUTE_CONSTRAINT_MISSING,
+        ),
+        (
+            [
+                "ALTER TABLE public.job_reputation_contributions DROP CONSTRAINT ck_job_reputation_contributions_correction",
+                "ALTER TABLE public.job_reputation_contributions ADD CONSTRAINT "
+                "ck_job_reputation_contributions_correction CHECK (correction_version >= 0)",
+            ],
+            ProblemCode.DISPUTE_CONSTRAINT_SHAPE,
+        ),
+        (
+            [
+                "ALTER TABLE public.disputes DROP CONSTRAINT ck_disputes_state",
+                "ALTER TABLE public.disputes ADD CONSTRAINT ck_disputes_state CHECK (true) NOT VALID",
+            ],
+            ProblemCode.DISPUTE_CONSTRAINT_SHAPE,
+        ),
+        (
+            [
+                "ALTER TABLE public.retention_exceptions DROP CONSTRAINT fk_retention_exceptions_dispute",
+                "ALTER TABLE public.retention_exceptions ADD CONSTRAINT fk_retention_exceptions_dispute "
+                "FOREIGN KEY (job_id, dispute_id) REFERENCES public.disputes (job_id, id)",
+            ],
+            ProblemCode.DISPUTE_CONSTRAINT_SHAPE,
+        ),
+    ],
+)
+def test_readiness_reports_a_weakened_dispute_boundary(
+    rolled_out: Engine, logins: Logins, script: ScriptDirectory, alembic_config: Config,  # noqa: F811
+    statements: list[str], code: ProblemCode,
+) -> None:
+    command.upgrade(alembic_config, REVISION)
+    assert probe(logins, script).ready
+    run(rolled_out, *statements)
+
+    report = probe(logins, script)
+
+    assert code in {problem.code for problem in report.problems}, report.describe()
+
+
+def test_the_readback_rolls_the_revision_back_when_the_boundary_is_not_attested(
+    owner: Engine, alembic_config: Config, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    command.upgrade(alembic_config, PARENT)
+    monkeypatch.setattr(
+        readiness, "dispute_problems", lambda bind: [readiness.Problem(ProblemCode.GUARD_MISSING, "x")]
+    )
+
+    with pytest.raises(RuntimeError, match="refused"):
+        command.upgrade(alembic_config, REVISION)
+
+    assert version(owner) == PARENT
+    assert not exists(owner, "disputes")
+
+
+# -- the historical Phase 2 invariant, still true at the Phase 2 revision (review R206-03) ----------------------------
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"version": 1},
+        {"version": 1, "dispute": "00000000-0000-4000-8000-000000000001"},
+        {"dispute": "00000000-0000-4000-8000-000000000001"},
+        {"effective": "WORKER_FAULT"},
+        {"initial": "WORKER_FAULT", "effective": "SUCCESS"},
+        {"initial": "SUCCESS", "effective": "NONE"},
+    ],
+)
+def test_the_phase2_revision_still_refuses_every_correction(
+    owner: Engine, alembic_config: Config, overrides: dict  # noqa: F811
+) -> None:
+    from phase2_pg_support import CONTRIBUTION_INSERT, contribution_params, seed_phase1
+    from test_schema_constraints import violated
+
+    command.upgrade(alembic_config, PARENT)
+    with owner.connect() as c, c.begin() as transaction:
+        seed = seed_phase1(c)
+        refused_by = violated(c, CONTRIBUTION_INSERT, **contribution_params(seed, **overrides))
+        transaction.rollback()
+
+    assert refused_by == "ck_job_reputation_contributions_phase2_no_correction"

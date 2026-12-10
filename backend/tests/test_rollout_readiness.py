@@ -291,3 +291,16 @@ def test_an_unreachable_database_leaves_the_readiness_cleanup_unresolved_and_lea
     for secret in (FAKE_SECRET, "probe_user", "probe_database", "127.0.0.1"):
         assert secret not in rendered
     assert reports == [UowCleanupReport(CleanupDisposition.UNRESOLVED, frozenset())]
+
+
+def test_the_dispute_guard_fingerprints_are_those_of_revision_0016() -> None:
+    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    module = ScriptDirectory.from_config(config).get_revision(readiness.DISPUTE_REVISION).module
+
+    rendered = {name: module._guard(name, body).split("$dispute$")[1] for name, body in module.GUARD_FUNCTIONS}
+
+    assert {n: hashlib.sha256(b.encode("utf-8")).hexdigest() for n, b in rendered.items()} == (
+        readiness.DISPUTE_GUARD_FINGERPRINTS
+    )
+    assert {guard[2] for guard in readiness.DISPUTE_GUARDS} == set(rendered)
+    assert {guard[:3] for guard in readiness.DISPUTE_GUARDS} == {trigger[:3] for trigger in module.GUARD_TRIGGERS}

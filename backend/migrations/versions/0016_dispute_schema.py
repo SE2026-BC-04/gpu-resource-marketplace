@@ -36,7 +36,7 @@ approved descendant and then expects ``RUNTIME_GRANTS`` in addition.
 Preconditions, all fail closed: ``search_path`` resolving to schema ``public``, exact parent revision, one approved head,
 approved roles, the exact runtime, provisioning, recovery and purge privileges, the guards, key uniqueness and fence
 columns the earlier revisions leave behind, neither new table nor guard function present, and no contribution that
-already names a Dispute. Privileges are read back before commit.
+already names a Dispute. Privileges, guards and the constraints of this revision are read back before commit.
 
 Downgrade refuses while either table holds a row (those rows are evidence and holds; there is no override), locks both
 tables first, then restores the transitional CHECK, drops the foreign key, the guards and the tables and revokes the
@@ -373,6 +373,7 @@ def readback(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
     keys.check_provisioning(bind, matrix, keys.PROVISION_GRANTS + hold.PROVISION_GRANTS, granted=True)
     problems = predecessor_findings(bind, script)
     problems += script.get_revision(PARENT).module.purge_problems(bind, script, granted=True)
+    problems += [str(problem) for problem in rollout_readiness.dispute_problems(bind)]
     if problems:
         raise refuse("privileges or guards differ from the matrix: " + matrix.report(problems))
 
