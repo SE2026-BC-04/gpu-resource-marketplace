@@ -38,8 +38,8 @@ key and sets no production value. Values marked PENDING_PARAMS are candidates.
 
 ### 1.2 Admin graph
 
-Each of the four contracts uses OpenZeppelin `AccessControlDefaultAdminRules`, with a pinned release. [TV1] The
-interface below was read from tag `v5.7.0` (`cab1993`); the pinned version is fixed with the build (C-TOKEN).
+Each of the four contracts uses OpenZeppelin `AccessControlDefaultAdminRules`, with a pinned release. [TV1] The proposed
+release is `5.6.1` ([abi/pin.json](abi/pin.json)) [new]; the final pin is fixed with the build (C-TOKEN).
 
 ```text
 DEFAULT_ADMIN_ROLE (one governance account per contract, its own admin)
@@ -66,7 +66,7 @@ No other role is the admin of a role (`_setRoleAdmin` is never called).
 | Events | `RoleAdminChanged`, `RoleGranted`, `RoleRevoked`, `DefaultAdminTransferScheduled`, `DefaultAdminTransferCanceled`, `DefaultAdminDelayChangeScheduled`, `DefaultAdminDelayChangeCanceled` |
 | Errors | `AccessControlUnauthorizedAccount`, `AccessControlBadConfirmation`, `AccessControlInvalidDefaultAdmin`, `AccessControlEnforcedDefaultAdminRules`, `AccessControlEnforcedDefaultAdminDelay` |
 
-Exact signatures and selectors belong to the ABI artifact (R198-05, not written yet).
+Exact signatures, selectors and topics are in [abi/signatures.json](abi/signatures.json).
 
 ### 1.3 Secrets
 

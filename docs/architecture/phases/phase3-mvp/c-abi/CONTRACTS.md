@@ -1,7 +1,7 @@
 # Contract interfaces
 
-Status: **PROPOSED. Not frozen.** Owner: TV3 (P3C-01A). This is an interface description, not Solidity and not an ABI
-artifact: no selector, topic hash, storage layout or bytecode is fixed here.
+Status: **PROPOSED. Not frozen.** Owner: TV3 (P3C-01A). This is an interface description, not Solidity: no storage
+layout or bytecode is fixed here. The ABI JSON, selectors and topics derived from it are in [abi/](abi/README.md).
 
 Source tags:
 
@@ -97,7 +97,7 @@ internal Worker ID. [ref]
 
 | Function | Caller | Conditions | Effect | Source |
 |---|---|---|---|---|
-| `registerProvider(bytes32 ref, address wallet, bytes32 actionId)` | `REGISTRAR_ROLE` | new `ref`, non-zero wallet | version 1 (candidate), active | [ref] |
+| `registerProvider(bytes32 ref, address wallet, bytes32 actionId)` | `REGISTRAR_ROLE` | new `ref`, non-zero wallet | version 1, active | [ref], version number [new] |
 | `updateProvider(bytes32 ref, address wallet, uint64 expectedVersion, bytes32 actionId)` | `REGISTRAR_ROLE` | active, version matches, non-zero wallet | new wallet, version + 1 | [ref] [TV1] |
 | `deactivateProvider(bytes32 ref, uint64 expectedVersion, bytes32 actionId)` | `REGISTRAR_ROLE` | active, version matches | inactive, version + 1 | [ref] |
 | `reactivateProvider(bytes32 ref, address wallet, uint64 expectedVersion, bytes32 actionId)` | `REGISTRAR_ROLE` | exists, **inactive**, version matches, non-zero wallet | active with `wallet`, version + 1 | [TV1] |
@@ -152,7 +152,7 @@ NONE --fund--> FUNDED --bind--> BOUND --settle--> PAID
 | `bind(bytes32 escrowId, bytes32 actionId)` | `BINDER_ROLE` | not paused; `FUNDED`; `block.timestamp < expiresAt`; same provider check as `fund` | `FUNDED` to `BOUND` |
 | `reclaimExpired(bytes32 escrowId)` | stored `payer` | `FUNDED`; `block.timestamp >= expiresAt`; allowed while paused | `FUNDED` to `REFUNDED`, return `amount` |
 | `settle(bytes32 escrowId, uint8 decision, bytes32 actionId)` | `SETTLEMENT_ROLE` | `BOUND`; `decision` is `1` (pay) or `2` (refund); allowed while paused | `BOUND` to `PAID` or `REFUNDED`, recipient and amount from storage |
-| `getEscrow(bytes32 escrowId)` | anyone | none | state and terms |
+| `getEscrow(bytes32 escrowId)` | anyone | none | state and terms; an unused ID returns state `NONE` (section 11.1) |
 | `totalHeld() returns (uint256)` | anyone | none | sum held in `FUNDED` and `BOUND` |
 | `actionDigestOf(bytes32 actionId) returns (bytes32)` | anyone | none | digest of a `bind` or `settle`, zero if unused |
 | `isRetiredQuoteSigner(address account) returns (bool)` | anyone | none | read (section 5.5) |
@@ -363,3 +363,41 @@ Reconciliation reads the pinned contract at a **finalized** block:
 DEC-P3-CABI-01 allows either. The stored digest was chosen because the used ID needs a storage slot anyway, so the digest
 costs the same slot as a flag; one read at a finalized block answers the question even when the relayer does not know
 which replacement was mined; and it does not depend on a complete event history or on decoding transaction input.
+
+## 11. Reads and safe exits (R198-05)
+
+### 11.1 Unknown records and getters
+
+A read of something that does not exist **does not revert**: `getEscrow` returns state `NONE` with every other field
+zero, `getProvider` returns `(address(0), 0, false)` (version 0 means unknown, a registered record starts at 1),
+`getAnchor` returns `(0, 0)` and `actionDigestOf` returns zero. [new]
+
+Beyond the functions of sections 3 to 6, the ABI has read-only getters for the immutable configuration, the supported
+commitment scheme (`supportedSchemeVersion`), the quote type hash and the pause state. The list is in
+[abi/README.md](abi/README.md). [new]
+
+### 11.2 Exits
+
+| Escrow | Exit | Caller | Event | While funding is paused |
+|---|---|---|---|---|
+| `FUNDED`, `block.timestamp >= expiresAt` | `reclaimExpired` | stored `payer` | `EscrowReclaimed` | open |
+| `FUNDED`, not expired | none until `expiresAt` | | | |
+| `BOUND`, payout | `settle(.., 1, ..)` | `SETTLEMENT_ROLE` | `EscrowPaid` | open |
+| `BOUND`, service refund (fault, cancel, dispute) | `settle(.., 2, ..)` | `SETTLEMENT_ROLE` | `EscrowRefunded` | open |
+| `BOUND`, abort with finalized proof that no Job exists | `settle(.., 2, ..)`, the only way | `SETTLEMENT_ROLE` | `EscrowRefunded` | open |
+
+An expired unbound reclaim and a service refund are different functions and different events. A `BOUND` escrow has no
+timeout, and no role can sweep or drain the contract. [plan] [ref] [TV1]
+
+### 11.3 Normal drain and incident
+
+| | Normal drain (replacing a version) | Incident (misused key or defect) |
+|---|---|---|
+| New quotes | stop issuing; wait until every issued quote has expired | stop at once |
+| Funding | pause after bindings in progress are finalized | pause at once |
+| Roles | keep the binder lane until bindings finish, and the settlement and anchor lanes until everything is reconciled | revoke the affected role at once; the replacement is a new address |
+| Exits | reclaim and settle stay open | reclaim stays open; settlement needs a holder of the role, so a revoked key is replaced before `BOUND` escrows can finish |
+| End | retire only after proof that no obligation is open | resume only by governance, after reconciliation |
+
+In both cases every old obligation, its address, ABI, roles and records are kept until it is reconciled. The steps are in
+[ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) sections 3 and 5. [ref] [TV1]
