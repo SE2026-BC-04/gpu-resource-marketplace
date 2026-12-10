@@ -1,8 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { PROFILE, ACTIONS, deterministicUnit, selectAction, selectFixtureItem, scenarioOptions, validateAccountsManifest } from "../profile.mjs";
-import { buildFixturePlan, compareBaselinePreserved } from "../fixture-plan.mjs";
+import { PROFILE, ACTIONS, cohortIdentity, deterministicUnit, selectAction, selectFixtureItem, scenarioOptions, validateAccountsManifest } from "../profile.mjs";
+import {
+  buildFixturePlan,
+  compareBaselinePreserved,
+  fixtureGpuCountForOrdinal,
+  fixtureDurationForOrdinal,
+  gpuCountForBucket,
+  durationForBucket,
+  validateFixturePlan,
+} from "../fixture-plan.mjs";
 import { buildAccountsManifest } from "../accounts.mjs";
 import { evaluateOracleReport, REQUIRED_CHECKS, compareSnapshotCounts } from "../correctness-oracle.mjs";
 import { REQUIRED_TELEMETRY, validateTelemetryContract, validateTelemetrySamples } from "../telemetry.mjs";
@@ -21,12 +29,13 @@ function completeRunEvidence({ selectedActions = 1500, completedActions = 1500, 
   })));
   const k6Points = [];
   const requests = [];
+  const reads = Object.values(ACTIONS).flat().filter((action) => action.kind === "read");
   for (let index = 0; index < 1500; index += 1) {
     const requestId = `request-${index}`;
     const timestamp_ms = startMs + (index % 600) * 1000;
     const operation = index < 1000 ? "read" : "submit";
-    requests.push({ request_id: requestId, timestamp_ms, duration_ms: 100, operation });
-    k6Points.push({ metric: "perf736_all_responses", value: 1, timestamp_ms, tags: { phase: "plateau", request_id: requestId } });
+    requests.push({ request_id: requestId, timestamp_ms, duration_ms: 100, operation, status: operation === "submit" ? 201 : 200 });
+    k6Points.push({ metric: "perf736_all_responses", value: 1, timestamp_ms, tags: { phase: "plateau", request_id: requestId, operation: operation === "read" ? reads[index % reads.length].id : "submit_job" } });
     if (operation === "read") k6Points.push({ metric: "perf736_read_latency_ms", value: 100, timestamp_ms, tags: { phase: "plateau" } });
     else k6Points.push({ metric: "perf736_submit_latency_ms", value: 200, timestamp_ms, tags: { phase: "plateau" } });
   }
@@ -38,9 +47,11 @@ function completeRunEvidence({ selectedActions = 1500, completedActions = 1500, 
     telemetrySamples,
     startMs,
     endMs,
-    serverEvidence: { schema: "perf736.server-timing.v1", start_ms: startMs, end_ms: endMs, samples: requests },
+    sourceRevision: "a".repeat(40),
+    serverEvidence: { schema: "perf736.server-timing.v1", source_revision: "a".repeat(40), start_ms: startMs, end_ms: endMs, samples: requests },
     cohortEvidence: {
       schema: "perf736.role-cohort.v1",
+      source_revision: "a".repeat(40),
       start_ms: startMs,
       end_ms: endMs,
       samples: Array.from({ length: 600 }, (_, index) => ({
@@ -58,9 +69,44 @@ test("PERF-736-V1 profile is fixed to the approved cohort and schedule", () => {
   assert.deepEqual([PROFILE.rampSeconds, PROFILE.plateauSeconds, PROFILE.seed, PROFILE.repetitions], [120, 600, 20261017, 3]);
   assert.deepEqual(Object.fromEntries(Object.entries(ACTIONS).map(([role, actions]) => [role, actions.reduce((sum, action) => sum + action.weight, 0)])), { CLIENT: 100, WORKER: 100, ADMIN: 100 });
   const scenarios = scenarioOptions();
-  assert.equal(scenarios.client.stages[0].duration, "120s");
-  assert.equal(scenarios.client.stages[1].duration, "600s");
-  assert.equal(scenarios.worker.stages[0].target, 147);
+  assert.deepEqual(Object.keys(scenarios), ["mixed"]);
+  assert.equal(scenarios.mixed.stages[0].duration, "120s");
+  assert.equal(scenarios.mixed.stages[0].target, 736);
+  assert.equal(scenarios.mixed.stages[1].duration, "600s");
+  assert.equal(scenarios.mixed.stages[1].target, 736);
+});
+
+test("global VU identities map uniquely and preserve the approved role split throughout the ramp", async () => {
+  const scenarios = scenarioOptions();
+  assert.deepEqual(Object.keys(scenarios), ["mixed"]);
+  assert.equal(scenarios.mixed.stages[0].duration, "120s");
+  assert.equal(scenarios.mixed.stages[0].target, 736);
+  assert.equal(scenarios.mixed.stages[1].duration, "600s");
+  assert.equal(scenarios.mixed.stages[1].target, 736);
+
+  const identities = Array.from({ length: 736 }, (_, index) => cohortIdentity(index + 1));
+  assert.match(perf736Source, /cohortIdentity\(exec\.vu\.idInTest\)/);
+  assert.match(perf736Source, /export function runMixed\(\)/);
+  const counts = Object.fromEntries(Object.keys(PROFILE.roles).map((role) => [role, 0]));
+  const seen = Object.fromEntries(Object.keys(PROFILE.roles).map((role) => [role, new Set()]));
+  for (let index = 0; index < identities.length; index += 1) {
+    const identity = identities[index];
+    counts[identity.role] += 1;
+    assert.ok(!seen[identity.role].has(identity.index), `${identity.role} account index is reused`);
+    seen[identity.role].add(identity.index);
+    for (const [role, target] of Object.entries(PROFILE.roles)) {
+      assert.ok(
+        Math.abs(counts[role] - ((index + 1) * target) / 736) <= 1,
+        `${role} prefix count deviates from the approved split at ${index + 1} VUs`,
+      );
+    }
+  }
+  assert.deepEqual(counts, PROFILE.roles);
+  for (const [role, target] of Object.entries(PROFILE.roles)) {
+    assert.deepEqual([...seen[role]].sort((left, right) => left - right), Array.from({ length: target }, (_, index) => index));
+  }
+  assert.throws(() => cohortIdentity(0));
+  assert.throws(() => cohortIdentity(737));
 });
 
 test("workload choices are deterministic and reproduce the approved weighted mix", () => {
@@ -110,6 +156,34 @@ test("fixture plan matches exact dataset row counts and preserves SCA-1X prefix 
   assert.equal(one.terminal_jobs.every((job) => job.terminal_age_days >= 1 && job.terminal_age_days <= 7), true);
 });
 
+test("queued fixture job dimensions use the ADR-007 accepted 80/15/5 and 50/30/20 weights", () => {
+  const gpuBuckets = Array.from({ length: 100 }, (_, bucket) => gpuCountForBucket(bucket));
+  const durationBuckets = Array.from({ length: 100 }, (_, bucket) => durationForBucket(bucket));
+  assert.deepEqual(
+    Object.fromEntries([1, 2, 4].map((count) => [count, gpuBuckets.filter((value) => value === count).length])),
+    { 1: 80, 2: 15, 4: 5 },
+  );
+  assert.deepEqual(
+    Object.fromEntries([2, 5, 10].map((seconds) => [seconds, durationBuckets.filter((value) => value === seconds).length])),
+    { 2: 50, 5: 30, 10: 20 },
+  );
+
+  const plan = buildFixturePlan("SCA-1X", {
+    sourceRevision: "a".repeat(40),
+    fixtureEpochUtc: "2026-12-03T00:00:00.000Z",
+  });
+  assert.deepEqual(plan.queued_jobs.map((job, index) => job.gpu_count), plan.queued_jobs.map((_, index) => fixtureGpuCountForOrdinal(index)));
+  assert.deepEqual(plan.queued_jobs.map((job, index) => job.duration_seconds), plan.queued_jobs.map((_, index) => fixtureDurationForOrdinal(index)));
+  assert.deepEqual(
+    Object.fromEntries([1, 2, 4].map((count) => [count, plan.queued_jobs.filter((job) => job.gpu_count === count).length])),
+    { 1: 484, 2: 87, 4: 29 },
+  );
+  assert.deepEqual(
+    Object.fromEntries([2, 5, 10].map((seconds) => [seconds, plan.queued_jobs.filter((job) => job.duration_seconds === seconds).length])),
+    { 2: 291, 5: 187, 10: 122 },
+  );
+});
+
 test("account manifest rejects wrong identity counts, duplicates, missing tokens and wrong dataset", () => {
   const accounts = Object.fromEntries(Object.entries(PROFILE.roles).map(([role, count]) => [role, Array.from({ length: count }, (_, i) => ({ profile_id: `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`, access_token: `test-only-account-token-${role}-${i}-not-a-credential` }))]));
   const valid = { schema: "perf736.accounts.v1", dataset: "SCA-1X", source_revision: "b".repeat(40), fixture_sha256: "c".repeat(64), accounts };
@@ -141,6 +215,9 @@ test("account binding is identity-exact and retains only the fixture's authorize
   assert.deepEqual(manifest.accounts.ADMIN[0].review_targets.map((target) => target.kind), ["reputation", "dispute"]);
   assert.throws(() => buildAccountsManifest(plan, { ...actors, accounts: { ...actors.accounts, ADMIN: [] } }, "b".repeat(64)), /count differ/);
   assert.throws(() => buildAccountsManifest(plan, actors, "bad-hash"), /SHA-256/);
+  const tampered = structuredClone(plan);
+  tampered.listings[0].worker_id = tampered.workers[1].id;
+  assert.throws(() => buildAccountsManifest(tampered, actors, "b".repeat(64)), /fixture plan/);
 });
 
 test("acceptance oracle requires native evidence and every correctness check", () => {
@@ -180,8 +257,8 @@ test("client-only run analysis is diagnostic and cannot claim PERF acceptance", 
   assert.equal(diagnostic.verdict, "BLOCKED");
   assert.equal(diagnostic.observations.read_p95_nearest_rank_ms, 2000);
   assert.equal(diagnostic.observations.submit_p95_nearest_rank_ms, 3000);
-  assert.equal(diagnostic.criteria.read_p95, true);
-  assert.equal(diagnostic.criteria.submit_p95, true);
+  assert.equal(diagnostic.criteria.read_p95, false);
+  assert.equal(diagnostic.criteria.submit_p95, false);
   assert.equal(diagnostic.observations.unexpected_5xx_count, 4);
   assert.equal(diagnostic.observations.unexpected_4xx_count, 7);
   assert.equal(diagnostic.observations.transport_failure_count, 3);
@@ -226,6 +303,49 @@ test("complete-looking client metrics stay BLOCKED until B9 and dropped actions 
   assert.equal(skippedAction.observations.failed_check_count, 1);
 });
 
+test("a 600-second unaligned window accepts exactly its in-window UTC-second cohort and telemetry", () => {
+  const evidence = completeRunEvidence();
+  const originalStart = evidence.startMs;
+  evidence.startMs = originalStart + 500;
+  evidence.endMs = evidence.startMs + 600_000;
+  const firstSample = Math.ceil(evidence.startMs / 1000) * 1000;
+  for (const sample of evidence.telemetrySamples) sample.timestamp_ms = firstSample + (sample.timestamp_ms - originalStart);
+  for (const point of evidence.k6Points) point.timestamp_ms = firstSample + (point.timestamp_ms - originalStart);
+  for (const sample of evidence.serverEvidence.samples) sample.timestamp_ms = firstSample + (sample.timestamp_ms - originalStart);
+  evidence.serverEvidence.start_ms = evidence.startMs;
+  evidence.serverEvidence.end_ms = evidence.endMs;
+  evidence.cohortEvidence.start_ms = evidence.startMs;
+  evidence.cohortEvidence.end_ms = evidence.endMs;
+  for (const [index, sample] of evidence.cohortEvidence.samples.entries()) sample.timestamp_ms = firstSample + index * 1000;
+  const report = analyzeRun(evidence);
+  assert.equal(report.plateau.duration_seconds, 600);
+  assert.deepEqual(report.blocking_reasons, ["B9 integrated verification is required before PERF-736 acceptance"]);
+  assert.equal(report.verdict, "BLOCKED");
+});
+
+test("valid measurements report a measured SUT target miss as FAIL even while B9 remains a gate", () => {
+  const latencyMiss = completeRunEvidence();
+  for (const row of latencyMiss.serverEvidence.samples) {
+    if (row.operation === "read") row.duration_ms = GENERATOR_LIMITS.read_p95_ms + 1;
+  }
+  const latencyReport = analyzeRun(latencyMiss);
+  assert.equal(latencyReport.criteria.read_p95, false);
+  assert.equal(latencyReport.verdict, "FAIL");
+  assert.ok(latencyReport.blocking_reasons.some((reason) => /read p95/i.test(reason)));
+
+  const errorRateMiss = completeRunEvidence();
+  errorRateMiss.k6Points.push({
+    metric: "perf736_unexpected_5xx",
+    value: 15,
+    timestamp_ms: errorRateMiss.startMs + 1,
+    tags: { phase: "plateau" },
+  });
+  const errorRateReport = analyzeRun(errorRateMiss);
+  assert.equal(errorRateReport.criteria.unexpected_5xx, false);
+  assert.equal(errorRateReport.verdict, "FAIL");
+  assert.ok(errorRateReport.blocking_reasons.some((reason) => /5xx/i.test(reason)));
+});
+
 test("acceptance plan reuses existing paths and blocks full runtime by default", () => {
   assert.ok(ACCEPTANCE_SUITES["TV1-T01"].length > 0);
   const integration = planAcceptance(["TV1-T16"], () => true, {});
@@ -234,7 +354,22 @@ test("acceptance plan reuses existing paths and blocks full runtime by default",
   assert.equal(components[0].status, "READY_COMPONENT");
   const missing = planAcceptance(["TV1-T04"], () => false, {});
   assert.equal(missing[0].status, "BLOCKED");
-  for (const id of ["TV1-T16", "D-19", "GATE-B"]) {
+  const purge = planAcceptance(["RETENTION-PURGE"], () => true, {});
+  assert.equal(purge[0].status, "READY_COMPONENT");
+  assert.equal(purge[0].phase2_acceptance, "BLOCKED");
+  assert.deepEqual(purge[0].paths, [
+    "backend/tests/test_job_purge_migration_postgres.py",
+    "backend/tests/test_job_purge_postgres.py",
+    "backend/tests/test_purge_hold_order_postgres.py",
+  ]);
+  const missingPurge = planAcceptance(
+    ["RETENTION-PURGE"],
+    (path) => path !== "backend/tests/test_job_purge_postgres.py",
+    {},
+  );
+  assert.equal(missingPurge[0].status, "BLOCKED");
+  assert.deepEqual(missingPurge[0].paths, ["backend/tests/test_job_purge_postgres.py"]);
+  for (const id of ["TV1-T16", "D-19", "RETENTION-PURGE", "GATE-B"]) {
     const result = planAcceptance([id], () => true, { PHASE2_INTEGRATED_CANDIDATE: "1", PHASE2_GATE_ACCEPTANCE: "1" })[0];
     assert.equal(result.status, "READY_COMPONENT");
     assert.equal(result.phase2_acceptance, "BLOCKED");
@@ -254,4 +389,281 @@ test("acceptance JUnit summary fails closed on skips, xfails, and empty test rep
   assert.equal(xfailed.skipped, 1);
   assert.equal(summarizeJUnitXml('<testsuite tests="0" failures="0" errors="0"/>').component_status, "BLOCKED");
   assert.equal(summarizeJUnitXml('<testsuite tests="2" failures="1" errors="0" skipped="0"/>').component_status, "FAIL");
+});
+
+
+test("request correlation is unique, deterministic, and attached to HTTP and raw response metric", async () => {
+  const { correlationId } = await import("../profile.mjs");
+  const first = correlationId("SCA-1X", 1, 1, 0);
+  assert.equal(first, correlationId("SCA-1X", 1, 1, 0));
+  assert.notEqual(first, correlationId("SCA-1X", 1, 1, 1));
+  assert.notEqual(first, correlationId("SCA-1X", 1, 2, 0));
+  assert.notEqual(first, correlationId("SCA-5X", 1, 1, 0));
+  assert.throws(() => correlationId("SCA-1X", 1, 0, 0));
+  const source = await readFile(new URL("../perf736.js", import.meta.url), "utf8");
+  assert.match(source, /request_id:\s*requestId/);
+  assert.match(source, /["']X-Perf736-Request-Id["']:\s*requestId/);
+});
+
+test("request correlation does not add per-request tags to every k6 metric", () => {
+  const metricTags = perf736Source.match(/const tags = \{([\s\S]*?)\};/)?.[1];
+  assert.ok(metricTags, "shared metric tags are defined");
+  assert.doesNotMatch(metricTags, /request_id/);
+  assert.match(perf736Source, /const responseTags = \{\s*\.\.\.tags,\s*request_id:\s*requestId\s*\};/);
+  assert.match(perf736Source, /allResponses\.add\(1,\s*responseTags\)/);
+  assert.match(perf736Source, /const params = \{ headers: \{\s*\.\.\.jsonHeaders\(account, action\.id\),\s*["']X-Perf736-Request-Id["']:\s*requestId,[\s\S]*?\}, tags \};/);
+});
+
+test("server timings reject negative durations and expose server percentiles", () => {
+  const evidence = completeRunEvidence();
+  evidence.serverEvidence.samples[0].duration_ms = -1;
+  const invalid = analyzeRun(evidence);
+  assert.ok(invalid.blocking_reasons.includes("server timing evidence is not exact-window and request-linked"));
+  evidence.serverEvidence.samples[0].duration_ms = 100;
+  const valid = analyzeRun(evidence);
+  assert.equal(valid.observations.server_read_p95_nearest_rank_ms, 100);
+  assert.equal(valid.observations.server_submit_p95_nearest_rank_ms, 100);
+});
+
+test("analysis CLI accepts explicit server and cohort evidence files", async () => {
+  const source = await readFile(new URL("../analyze-run.mjs", import.meta.url), "utf8");
+  assert.match(source, /arg\("server-evidence"\)/);
+  assert.match(source, /arg\("cohort-evidence"\)/);
+});
+
+test("analysis CLI consumes actual linked evidence and keeps B9 blocked", async () => {
+  const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { spawnSync } = await import("node:child_process");
+  const dir = await mkdtemp(join(tmpdir(), "perf736-cli-"));
+  try {
+    const e = completeRunEvidence();
+    const path = (name) => join(dir, name);
+    const lines = (items) => items.map(JSON.stringify).join("\n");
+    await writeFile(path("k6.jsonl"), lines(e.k6Points.map((p) => ({ type: "Point", metric: p.metric, data: { time: new Date(p.timestamp_ms).toISOString(), value: p.value, tags: p.tags } }))));
+    await writeFile(path("telemetry.jsonl"), lines(e.telemetrySamples));
+    await writeFile(path("server.json"), JSON.stringify(e.serverEvidence));
+    await writeFile(path("cohort.json"), JSON.stringify(e.cohortEvidence));
+    const cli = new URL("../analyze-run.mjs", import.meta.url);
+    const args = [cli.pathname.replace(/^\/(\w:)/, "$1"), `--k6-raw=${path("k6.jsonl")}`, `--telemetry=${path("telemetry.jsonl")}`, `--plateau-start-ms=${e.startMs}`, `--plateau-end-ms=${e.endMs}`, `--server-evidence=${path("server.json")}`, `--cohort-evidence=${path("cohort.json")}`, `--source-revision=${e.sourceRevision}`, `--output=${path("report.json")}`];
+    const result = spawnSync(process.execPath, args, { encoding: "utf8" });
+    assert.equal(result.status, 2, result.stderr);
+    const report = JSON.parse(await readFile(path("report.json"), "utf8"));
+    assert.deepEqual(report.blocking_reasons, ["B9 integrated verification is required before PERF-736 acceptance"]);
+    assert.equal(report.observations.server_read_p95_nearest_rank_ms, 100);
+    const noOverwrite = spawnSync(process.execPath, args, { encoding: "utf8" });
+    assert.notEqual(noOverwrite.status, 0);
+    assert.match(noOverwrite.stderr, /EEXIST/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("server evidence must agree with each k6 operation identity", () => {
+  const e = completeRunEvidence();
+  e.k6Points.filter((p) => p.metric === "perf736_all_responses").forEach((p, i) => { p.tags.operation = i < 1000 ? "browse_listings" : "submit_job"; });
+  e.serverEvidence.samples[0].operation = "submit";
+  assert.ok(analyzeRun(e).blocking_reasons.includes("server timing evidence is not exact-window and request-linked"));
+});
+
+test("campaign source provenance rejects any tracked or untracked worktree changes", async () => {
+  const { requireCleanSource } = await import("../campaign-plan.mjs");
+  assert.doesNotThrow(() => requireCleanSource(""));
+  assert.throws(() => requireCleanSource(" M benchmarks/perf736/perf736.js\n"), /clean/);
+  assert.throws(() => requireCleanSource("?? extra-file\n"), /clean/);
+  assert.throws(() => requireCleanSource(null), /clean/);
+});
+
+test("telemetry requires exactly one observation per second without duplicates or gaps", () => {
+  const rows = REQUIRED_TELEMETRY.flatMap((metric) => [0, 1000, 2000].map((timestamp_ms) => ({ metric, timestamp_ms, value: 1 })));
+  assert.doesNotThrow(() => validateTelemetrySamples(rows, { startMs: 0, endMs: 3000 }));
+  assert.throws(() => validateTelemetrySamples([...rows, rows[0]], { startMs: 0, endMs: 3000 }), /duplicate|exact/);
+  assert.throws(() => validateTelemetrySamples(rows.filter((row) => !(row.metric === REQUIRED_TELEMETRY[0] && row.timestamp_ms === 1000)), { startMs: 0, endMs: 3000 }), /gap|exact/);
+});
+
+test("telemetry accepts the complete UTC-second grid inside an unaligned exact window", () => {
+  const startMs = 100_500, endMs = 103_500;
+  const rows = REQUIRED_TELEMETRY.flatMap((metric) => [101_000, 102_000, 103_000].map((timestamp_ms) => ({ metric, timestamp_ms, value: 1 })));
+  assert.doesNotThrow(() => validateTelemetrySamples(rows, { startMs, endMs }));
+  assert.throws(() => validateTelemetrySamples(rows.filter((row) => !(row.metric === REQUIRED_TELEMETRY[0] && row.timestamp_ms === 102_000)), { startMs, endMs }), /gap|exact/);
+  assert.throws(() => validateTelemetrySamples(rows.map((row, index) => index ? row : { ...row, timestamp_ms: 101_500 }), { startMs, endMs }), /grid|gap|exact/);
+});
+
+test("telemetry collector queries and records UTC-second samples for an unaligned window", async () => {
+  const { createServer } = await import("node:http");
+  const { mkdtemp, writeFile, readFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { spawn } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const queries = [];
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    queries.push({ query: url.searchParams.get("query"), start: url.searchParams.get("start"), end: url.searchParams.get("end"), step: url.searchParams.get("step") });
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ status: "success", data: { resultType: "matrix", result: [{ values: [[1, "10"], [2, "20"], [3, "30"]] }] } }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const dir = await mkdtemp(join(tmpdir(), "telemetry-test-"));
+  try {
+    const contract = join(dir, "contract.json"), output = join(dir, "out.jsonl");
+    await writeFile(contract, JSON.stringify({ schema: "perf736.telemetry-contract.v1", source_revision: "a".repeat(40), queries: Object.fromEntries(REQUIRED_TELEMETRY.map((metric) => [metric, `query:${metric}`])) }));
+    const args = [fileURLToPath(new URL("../collect-telemetry.mjs", import.meta.url)), `--contract=${contract}`, `--output=${output}`, "--plateau-start-ms=500", "--plateau-end-ms=3500"];
+    const exitCode = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, args, { env: { ...process.env, PERF736_PROMETHEUS_URL: `http://127.0.0.1:${server.address().port}` }, stdio: "ignore" });
+      child.on("error", reject); child.on("exit", resolve);
+    });
+    assert.equal(exitCode, 0);
+    assert.equal(queries.length, REQUIRED_TELEMETRY.length);
+    for (const [index, metric] of REQUIRED_TELEMETRY.entries()) {
+      assert.deepEqual(queries[index], { query: `query:${metric}`, start: "1", end: "3", step: "1" });
+    }
+    const samples = (await readFile(output, "utf8")).trim().split(/\r?\n/).map(JSON.parse);
+    assert.equal(samples.length, REQUIRED_TELEMETRY.length * 3);
+    assert.deepEqual(samples.slice(0, 3).map((sample) => sample.timestamp_ms), [1000, 2000, 3000]);
+    assert.doesNotThrow(() => validateTelemetrySamples(samples, { startMs: 500, endMs: 3500 }));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("cohort evidence uses observed per-role values and rejects missing or duplicate seconds", async () => {
+  const { buildCohortEvidence } = await import("../cohort.mjs");
+  const samples = ["CLIENT", "WORKER", "ADMIN"].flatMap((role, i) => [0, 1000].map((timestamp_ms) => ({ role, timestamp_ms, value: i + 1 })));
+  const evidence = buildCohortEvidence(samples, 0, 2000);
+  assert.deepEqual(evidence.samples, [{ timestamp_ms: 0, CLIENT: 1, WORKER: 2, ADMIN: 3 }, { timestamp_ms: 1000, CLIENT: 1, WORKER: 2, ADMIN: 3 }]);
+  const unaligned = ["CLIENT", "WORKER", "ADMIN"].flatMap((role, i) => [1000, 2000].map((timestamp_ms) => ({ role, timestamp_ms, value: i + 1 })));
+  assert.deepEqual(buildCohortEvidence(unaligned, 500, 2500).samples, [
+    { timestamp_ms: 1000, CLIENT: 1, WORKER: 2, ADMIN: 3 },
+    { timestamp_ms: 2000, CLIENT: 1, WORKER: 2, ADMIN: 3 },
+  ]);
+  assert.throws(() => buildCohortEvidence(samples.slice(1), 0, 2000), /cohort/);
+  assert.throws(() => buildCohortEvidence([...samples, samples[0]], 0, 2000), /cohort/);
+  assert.throws(() => buildCohortEvidence(samples.map((s, i) => i ? s : { ...s, value: 1.5 }), 0, 2000), /cohort/);
+});
+
+test("cohort collector queries each role and writes observed evidence without overwriting", async () => {
+  const { createServer } = await import("node:http");
+  const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { spawn } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const queries = [];
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    queries.push({ query: url.searchParams.get("query"), start: url.searchParams.get("start"), end: url.searchParams.get("end") });
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ status: "success", data: { resultType: "matrix", result: [{ values: [[1, "7"], [2, "8"]] }] } }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const dir = await mkdtemp(join(tmpdir(), "cohort-test-"));
+  try {
+    const contract = join(dir, "contract.json"), output = join(dir, "out.json");
+    await writeFile(contract, JSON.stringify({ schema: "perf736.cohort-contract.v1", source_revision: "a".repeat(40), queries: { CLIENT: "client_query", WORKER: "worker_query", ADMIN: "admin_query" } }));
+    const args = [fileURLToPath(new URL("../collect-cohort.mjs", import.meta.url)), `--contract=${contract}`, `--output=${output}`, "--plateau-start-ms=500", "--plateau-end-ms=2500"];
+    const run = () => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, args, { env: { ...process.env, PERF736_PROMETHEUS_URL: `http://127.0.0.1:${server.address().port}` }, stdio: "ignore" });
+      child.on("error", reject); child.on("exit", resolve);
+    });
+    assert.equal(await run(), 0);
+    assert.deepEqual(queries, [
+      { query: "client_query", start: "1", end: "2" },
+      { query: "worker_query", start: "1", end: "2" },
+      { query: "admin_query", start: "1", end: "2" },
+    ]);
+    const evidence = JSON.parse(await readFile(output, "utf8"));
+    assert.deepEqual(evidence.samples, [{ timestamp_ms: 1000, CLIENT: 7, WORKER: 7, ADMIN: 7 }, { timestamp_ms: 2000, CLIENT: 8, WORKER: 8, ADMIN: 8 }]);
+    assert.notEqual(await run(), 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("performance criteria use server timing and never pass with missing server evidence", () => {
+  const evidence = completeRunEvidence();
+  evidence.serverEvidence.samples.filter((r) => r.operation === "read").forEach((r) => { r.duration_ms = 2500; });
+  const slowServer = analyzeRun(evidence);
+  assert.equal(slowServer.criteria.read_p95, false);
+  assert.equal(slowServer.observations.server_read_p95_nearest_rank_ms, 2500);
+  const noServer = analyzeRun({ ...evidence, serverEvidence: null });
+  assert.equal(noServer.criteria.read_sample_count, false);
+  assert.equal(noServer.criteria.read_p95, false);
+  assert.equal(noServer.criteria.submit_sample_count, false);
+  assert.equal(noServer.criteria.submit_p95, false);
+});
+
+test("server read endpoint coverage cannot be inferred from a single action", () => {
+  const e = completeRunEvidence();
+  e.k6Points.filter((point) => point.metric === "perf736_all_responses" && point.tags.operation !== "submit_job").forEach((point) => { point.tags.operation = "browse_listings"; });
+  const report = analyzeRun(e);
+  assert.ok(report.blocking_reasons.includes("successful server evidence does not cover every required read action"));
+});
+
+test("two API timing streams merge only with identical windows and unique requests", async () => {
+  const { mergeServerEvidence } = await import("../merge-server.mjs");
+  const stream = (id) => ({ schema: "perf736.server-timing.v1", start_ms: 0, end_ms: 1000, source_revision: "a".repeat(40), api_unit: `unit-${id}`, samples: [{ request_id: id, timestamp_ms: 10, duration_ms: 1, operation: "read", status: 200 }] });
+  assert.deepEqual(mergeServerEvidence([stream("a"), stream("b")]).samples.map((s) => s.request_id), ["a", "b"]);
+  assert.throws(() => mergeServerEvidence([stream("a"), { ...stream("a"), api_unit: "unit-other" }]), /duplicate/);
+  assert.throws(() => mergeServerEvidence([stream("a"), { ...stream("b"), end_ms: 2000 }]), /window/);
+  assert.throws(() => mergeServerEvidence([stream("a")]), /two/);
+});
+
+test("server streams require distinct units with identical source revision", async () => {
+  const { mergeServerEvidence } = await import("../merge-server.mjs");
+  const stream = (unit, revision = "a".repeat(40)) => ({ schema: "perf736.server-timing.v1", start_ms: 0, end_ms: 1000, source_revision: revision, api_unit: unit, samples: [] });
+  assert.equal(mergeServerEvidence([stream("api-1"), stream("api-2")]).source_revision, "a".repeat(40));
+  assert.throws(() => mergeServerEvidence([stream("api-1"), stream("api-1")]), /unit/);
+  assert.throws(() => mergeServerEvidence([stream("api-1"), stream("api-2", "b".repeat(40))]), /revision/);
+  assert.throws(() => mergeServerEvidence([stream("api-1"), { ...stream("api-2"), source_revision: undefined }]), /revision/);
+});
+
+test("analysis fails closed when candidate, server and cohort revisions disagree", () => {
+  const e = completeRunEvidence();
+  e.sourceRevision = "a".repeat(40);
+  e.serverEvidence.source_revision = "a".repeat(40);
+  e.cohortEvidence.source_revision = "b".repeat(40);
+  assert.ok(analyzeRun(e).blocking_reasons.includes("candidate, server and cohort source revisions must match"));
+});
+
+test("fixture plan integrity rejects altered graph and digest before account binding", async () => {
+  const plan = buildFixturePlan("SCA-1X", { sourceRevision: "a".repeat(40), fixtureEpochUtc: "2026-12-03T00:00:00Z" });
+  assert.doesNotThrow(() => validateFixturePlan(plan));
+  const changed = structuredClone(plan);
+  changed.listings[0].worker_id = changed.workers[1].id;
+  assert.throws(() => validateFixturePlan(changed), /fixture plan/);
+  const changedDigest = { ...plan, plan_sha256: "0".repeat(64) };
+  assert.throws(() => validateFixturePlan(changedDigest), /fixture plan/);
+});
+
+test("Simulator PERF-736 identity manifest is the exact active Worker projection of a validated plan", async () => {
+  const manifest = JSON.parse(await readFile(new URL(
+    "../../../docs/development/handoffs/phase2/manifests/perf736-active-test-workers.test-profile.json",
+    import.meta.url,
+  ), "utf8"));
+  const plan = buildFixturePlan(manifest.dataset, {
+    sourceRevision: manifest.source_revision,
+    fixtureEpochUtc: manifest.fixture_epoch_utc,
+  });
+  validateFixturePlan(plan);
+  const expected = plan.workers
+    .filter((worker) => worker.active_test_worker === true)
+    .map((worker) => worker.id);
+
+  assert.equal(manifest.schema, "perf736.active-test-workers.v1");
+  assert.equal(manifest.fixture_plan_sha256, plan.plan_sha256);
+  assert.equal(expected.length, 147);
+  assert.deepEqual(manifest.worker_ids, expected);
+});
+
+test("paired datasets require correct sizes and the same exact source revision", () => {
+  const args = { sourceRevision: "a".repeat(40), fixtureEpochUtc: "2026-12-03T00:00:00Z" };
+  const one = buildFixturePlan("SCA-1X", args);
+  const five = buildFixturePlan("SCA-5X", args);
+  assert.equal(compareBaselinePreserved(one, five), true);
+  assert.equal(compareBaselinePreserved(one, { ...five, source_revision: "b".repeat(40) }), false);
+  assert.equal(compareBaselinePreserved(one, one), false);
 });

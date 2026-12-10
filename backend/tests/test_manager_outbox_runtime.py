@@ -56,7 +56,7 @@ def _runner(
     **options,
 ):
     return create_outbox_group_runner(
-        claim_one_committed=claim,
+        claim_for_context=lambda _context: claim(),
         dispatch=dispatch,
         settle=settle,
         **options,
@@ -93,6 +93,40 @@ def test_out_runtime_01_binds_only_the_outbox_supervisor_group() -> None:
         with pytest.raises(ValueError, match="Outbox group"):
             await runner(_Context(group=ManagerGroup.SCHEDULING_ALLOCATION))
         assert calls == []
+
+    asyncio.run(scenario())
+
+
+def test_out_runtime_context_claim_port_receives_the_live_stop_and_admission_gate() -> None:
+    async def scenario() -> None:
+        events = []
+        context = _Context()
+
+        async def claim_for_context(received_context):
+            events.append(("claim", received_context))
+            return "committed-claim"
+
+        async def dispatch(claim):
+            events.append(("dispatch", claim))
+            return "accepted"
+
+        async def settle(claim, outcome):
+            events.append(("settle", claim, outcome))
+
+        runner = create_outbox_group_runner(
+            claim_for_context=claim_for_context,
+            dispatch=dispatch,
+            settle=settle,
+        )
+        context.heartbeat = lambda: (events.append(("heartbeat",)), context.stop_event.set())
+        await runner(context)
+
+        assert events == [
+            ("claim", context),
+            ("dispatch", "committed-claim"),
+            ("settle", "committed-claim", "accepted"),
+            ("heartbeat",),
+        ]
 
     asyncio.run(scenario())
 
@@ -670,4 +704,27 @@ def test_out_runtime_18_fatal_port_failure_reaches_supervisor() -> None:
         assert claim_count == 1
         assert supervisor.active_task_count == 0
 
+    asyncio.run(scenario())
+
+
+def test_outbox_polls_normal_and_repairs_in_one_supervisor_cycle():
+    from types import SimpleNamespace
+    async def scenario():
+        stop = asyncio.Event()
+        calls = []
+        async def claim():
+            calls.append('normal')
+            return None
+        async def dispatch(claim):
+            pytest.fail('empty normal claim cannot dispatch')
+        async def settle(claim, outcome):
+            pytest.fail('empty normal claim cannot settle')
+        async def repair(context):
+            calls.append('repair')
+            assert context.stop_event is stop
+            stop.set()
+        context = SimpleNamespace(group=ManagerGroup.OUTBOX_DISPATCH_RETRY, stop_event=stop, claims_allowed=True, heartbeat=lambda: calls.append('heartbeat'))
+        runner = create_outbox_group_runner(claim_for_context=lambda _context: claim(), dispatch=dispatch, settle=settle, repair_cycle=repair)
+        await runner(context)
+        assert calls == ['normal', 'repair', 'heartbeat']
     asyncio.run(scenario())

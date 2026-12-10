@@ -18,6 +18,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import psycopg
+from psycopg import sql
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +32,7 @@ def compose(
     project: str,
     *args: str,
     process_env: dict[str, str] | None = None,
+    extra_overlays: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     child_env = os.environ.copy()
     # Docker Compose gives the caller's process environment precedence over --env-file.
@@ -43,10 +45,16 @@ def compose(
     child_env.setdefault("GPM_IMAGE_TAG", "local")
     if process_env:
         child_env.update(process_env)
+    overlays = (
+        *(() if project == LOCAL_PROJECT else ("compose.manager-test.yaml",)),
+        *extra_overlays,
+    )
     return subprocess.run(
         [
             "docker", "compose", "--env-file", str(env_file),
-            "-p", project, "-f", "compose.yaml", *args,
+            "-p", project, "-f", "compose.yaml",
+            *(argument for overlay in overlays for argument in ("-f", overlay)),
+            *args,
         ],
         cwd=ROOT,
         text=True,
@@ -54,6 +62,17 @@ def compose(
         check=False,
         env=child_env,
     )
+
+
+def parse_compose_ps_json_lines(output: str) -> list[dict[str, object]]:
+    """Parse Compose's documented one-object-per-line JSON output."""
+    try:
+        rows = [json.loads(line) for line in output.splitlines() if line.strip()]
+    except (ValueError, UnicodeError):
+        raise RuntimeError("Compose ps returned invalid JSON Lines") from None
+    if not rows or any(type(row) is not dict for row in rows):
+        raise RuntimeError("Compose ps returned no service objects")
+    return rows
 
 
 def docker_resource_ids(project: str) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
@@ -93,25 +112,36 @@ def verify_standalone_manager(used_ports: set[int]) -> None:
     backend_image = f"{image_namespace}/backend:{image_tag}"
     database_name = "gpu_marketplace_manager_smoke"
     owner_password = secrets.token_hex(24)
+    api_password = secrets.token_hex(24)
+    manager_password = secrets.token_hex(24)
+    purge_password = secrets.token_hex(32)
     database_url = (
         f"postgresql+psycopg://gpu_marketplace:{owner_password}@postgres:5432/{database_name}"
     )
     manager_port = available_port(used_ports)
+    frontend_port = available_port(used_ports)
     manager_env = make_smoke_env_file(
         {
-            "FRONTEND_HOST_PORT": available_port(used_ports),
+            "FRONTEND_HOST_PORT": frontend_port,
             "API_HOST_PORT": available_port(used_ports),
             "POSTGRES_HOST_PORT": manager_port,
             "POSTGRES_DB": database_name,
             "POSTGRES_USER": "gpu_marketplace",
             "POSTGRES_PASSWORD": owner_password,
-            "GPU_MARKETPLACE_API_DATABASE_URL": database_url,
-            "GPU_MARKETPLACE_MANAGER_DATABASE_URL": database_url,
+            "GPU_MARKETPLACE_API_DATABASE_URL": (
+                f"postgresql+psycopg://gpm_api_app:{api_password}@postgres:5432/{database_name}"
+            ),
+            "GPU_MARKETPLACE_MANAGER_DATABASE_URL": (
+                f"postgresql+psycopg://gpm_manager_app:{manager_password}@postgres:5432/{database_name}"
+            ),
+            "GPU_MARKETPLACE_PURGE_DATABASE_URL": (
+                f"postgresql+psycopg://gpm_purge_app:{purge_password}@postgres:5432/{database_name}"
+            ),
             "GPU_MARKETPLACE_JWT_SECRET": secrets.token_hex(32),
             "GPU_MARKETPLACE_LISTING_CURSOR_SECRET": secrets.token_hex(32),
             "GPU_MARKETPLACE_JOBS_CURSOR_SECRET": secrets.token_hex(32),
             "GPU_MARKETPLACE_PUBLIC_API_URL": "",
-            "GPU_MARKETPLACE_CORS_ORIGINS": "[]",
+            "GPU_MARKETPLACE_CORS_ORIGINS": f'["http://localhost:{frontend_port}"]',
         }
     )
     manager_values = read_env_values(manager_env)
@@ -130,6 +160,34 @@ def verify_standalone_manager(used_ports: set[int]) -> None:
             compose(manager_env, project, "build", "api", process_env=manager_process_env),
             "standalone Manager prerequisite Backend image build",
         )
+        # The standalone slice still ends with only Manager and PostgreSQL.
+        # Real Phase 2 readiness requires the accepted schema and restricted
+        # runtime login, so disposable provisioning precedes Manager startup.
+        require_compose_success(
+            compose(manager_env, project, "up", "--detach", "--wait",
+                "--wait-timeout", "120", "postgres", process_env=manager_process_env),
+            "standalone disposable PostgreSQL startup",
+        )
+        require_compose_success(
+            compose(manager_env, project, "run", "--rm", "--no-deps",
+                "--env", "GPU_MARKETPLACE_MIGRATION_DATABASE_URL",
+                "--env", "GPU_MARKETPLACE_API_DB_PASSWORD",
+                "--env", "GPU_MARKETPLACE_MANAGER_DB_PASSWORD",
+                "api", "python", "-m", "gpu_marketplace.common.db_roles",
+                process_env={**manager_process_env,
+                    "GPU_MARKETPLACE_MIGRATION_DATABASE_URL": database_url,
+                    "GPU_MARKETPLACE_API_DB_PASSWORD": api_password,
+                    "GPU_MARKETPLACE_MANAGER_DB_PASSWORD": manager_password}),
+            "standalone disposable runtime-role bootstrap",
+        )
+        require_compose_success(
+            compose(manager_env, project, "run", "--rm", "--no-deps",
+                "--env", "GPU_MARKETPLACE_DATABASE_URL", "api", "python", "-m",
+                "alembic", "upgrade", "head",
+                process_env={**manager_process_env, "GPU_MARKETPLACE_DATABASE_URL": database_url}),
+            "standalone disposable schema migrations",
+        )
+        provision_disposable_purge_login(manager_values, manager_port, purge_password)
         require_compose_success(
             compose(
                 manager_env,
@@ -160,6 +218,8 @@ def verify_standalone_manager(used_ports: set[int]) -> None:
             for service in state
         ):
             raise RuntimeError("Standalone Manager startup did not produce only healthy Manager and PostgreSQL services")
+        verify_runtime_role(manager_env, "manager", "gpm_manager_app",
+            project=project, process_env=manager_process_env)
         require_compose_success(
             compose(
                 manager_env,
@@ -231,6 +291,9 @@ def available_port(used: set[int]) -> int:
 
 
 def make_smoke_env_file(values: dict[str, str | int]) -> Path:
+    # This temporary test-only file never promotes a parameter or credential
+    # into compose.yaml. The token is fresh and canonical for each project.
+    values = {"GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN": secrets.token_urlsafe(32), **values}
     source = (ROOT / ".env.example").read_text(encoding="utf-8")
     for name, value in values.items():
         pattern = re.compile(rf"(?m)^{re.escape(name)}=.*$")
@@ -245,6 +308,45 @@ def make_smoke_env_file(values: dict[str, str | int]) -> Path:
     ) as env_file:
         env_file.write(source)
         return Path(env_file.name)
+
+
+def provision_disposable_purge_login(values: Mapping[str, str], port: int, password: str) -> None:
+    """Create only the reserved purge login in this disposable migrated database."""
+    try:
+        with psycopg.connect(
+            host="127.0.0.1",
+            port=port,
+            dbname=values["POSTGRES_DB"],
+            user=values["POSTGRES_USER"],
+            password=values["POSTGRES_PASSWORD"],
+            connect_timeout=5,
+        ) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    sql.SQL(
+                        "CREATE ROLE {} WITH LOGIN INHERIT PASSWORD {} "
+                        "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+                    ).format(sql.Identifier("gpm_purge_app"), sql.Literal(password))
+                )
+                cursor.execute(
+                    sql.SQL("GRANT {} TO {}").format(
+                        sql.Identifier("gpm_purge_rw"), sql.Identifier("gpm_purge_app")
+                    )
+                )
+        with psycopg.connect(
+            host="127.0.0.1",
+            port=port,
+            dbname=values["POSTGRES_DB"],
+            user="gpm_purge_app",
+            password=password,
+            connect_timeout=5,
+        ) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT current_user, session_user")
+                if cursor.fetchone() != ("gpm_purge_app", "gpm_purge_app"):
+                    raise RuntimeError("disposable purge login identity mismatch")
+    except Exception as exc:
+        raise RuntimeError(f"Could not provision disposable purge login ({type(exc).__name__})") from None
 
 
 def read_env_values(env_file: Path) -> dict[str, str]:
@@ -361,7 +463,10 @@ def require_compose_success(result: subprocess.CompletedProcess[str], action: st
         raise RuntimeError(f"Smoke-only {action} failed (exit {result.returncode})")
 
 
-def verify_runtime_role(env_file: Path, service: str, expected_role: str) -> None:
+def verify_runtime_role(
+    env_file: Path, service: str, expected_role: str, *, project: str = PROJECT,
+    process_env: dict[str, str] | None = None,
+) -> None:
     probe = (
         "import os; from sqlalchemy import create_engine, text; "
         "engine=create_engine(os.environ['GPU_MARKETPLACE_DATABASE_URL']); "
@@ -377,7 +482,8 @@ def verify_runtime_role(env_file: Path, service: str, expected_role: str) -> Non
         "row[2] != row[0] and not any(row[3:]), 'runtime role privilege check failed'; "
         "print('runtime_role_ok')"
     )
-    result = compose(env_file, PROJECT, "exec", "--no-TTY", service, "python", "-c", probe)
+    result = compose(env_file, project, "exec", "--no-TTY", service, "python", "-c", probe,
+        process_env=process_env)
     if result.returncode or result.stdout.strip() != "runtime_role_ok":
         raise RuntimeError(f"{service} runtime database-role verification failed")
 
@@ -573,12 +679,16 @@ def main() -> int:
         owner_password = secrets.token_hex(24)
         api_password = secrets.token_hex(24)
         manager_password = secrets.token_hex(24)
+        purge_password = secrets.token_hex(32)
         owner_database_url = (
             f"postgresql+psycopg://gpu_marketplace:{owner_password}@postgres:5432/{database_name}"
         )
         api_database_url = f"postgresql+psycopg://gpm_api_app:{api_password}@postgres:5432/{database_name}"
         manager_database_url = (
             f"postgresql+psycopg://gpm_manager_app:{manager_password}@postgres:5432/{database_name}"
+        )
+        purge_database_url = (
+            f"postgresql+psycopg://gpm_purge_app:{purge_password}@postgres:5432/{database_name}"
         )
         runtime_api_url = f"http://127.0.0.1:{ports['API_HOST_PORT']}"
         smoke_env = make_smoke_env_file(
@@ -589,6 +699,7 @@ def main() -> int:
                 "POSTGRES_PASSWORD": owner_password,
                 "GPU_MARKETPLACE_API_DATABASE_URL": api_database_url,
                 "GPU_MARKETPLACE_MANAGER_DATABASE_URL": manager_database_url,
+                "GPU_MARKETPLACE_PURGE_DATABASE_URL": purge_database_url,
                 "GPU_MARKETPLACE_JWT_SECRET": secrets.token_hex(32),
                 "GPU_MARKETPLACE_LISTING_CURSOR_SECRET": secrets.token_hex(32),
                 "GPU_MARKETPLACE_JOBS_CURSOR_SECRET": secrets.token_hex(32),
@@ -743,6 +854,7 @@ def main() -> int:
             ),
             "disposable schema migrations",
         )
+        provision_disposable_purge_login(smoke_values, ports["POSTGRES_HOST_PORT"], purge_password)
 
         require_compose_success(
             compose(

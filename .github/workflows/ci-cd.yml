@@ -734,6 +734,8 @@ jobs:
         run: docker compose --env-file .env.example -p gpu-resource-marketplace up --build --detach
       - name: Run Compose health, HTTP, PostgreSQL-role, isolation, and cleanup smoke
         run: uv run --project backend --locked python tools/compose_smoke.py
+      - name: Run provisioned-signer Manager to Backend Finalization E2E
+        run: uv run --project backend --locked python tools/simulator_runtime_smoke.py
       - name: Stop the pre-existing local stack without deleting its volume
         if: always()
         env:
@@ -870,7 +872,9 @@ jobs:
         if: always()
         with:
           name: compose-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/compose-evidence/compose-smoke.log
+          path: |
+            ${{ runner.temp }}/compose-evidence/compose-smoke.log
+            ${{ runner.temp }}/compose-evidence/simulator-runtime-e2e.log
           if-no-files-found: ignore
           retention-days: 7
   image-archive-roundtrip:

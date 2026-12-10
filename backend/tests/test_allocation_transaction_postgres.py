@@ -26,13 +26,15 @@ from phase2_pg_support import key_raw, seed_phase1
 from test_schema_constraints import add_job
 
 
-def adapter(engine: Engine) -> PostgresAllocationTransaction:
+def adapter(
+    engine: Engine, *, lock_timeout_ms: int = 1_500, statement_timeout_ms: int = 7_000
+) -> PostgresAllocationTransaction:
     return PostgresAllocationTransaction(
         PostgresUnitOfWork(
             sessionmaker(engine),
             identity=MANAGER_IDENTITY,
-            lock_timeout_ms=1_500,
-            statement_timeout_ms=7_000,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=statement_timeout_ms,
         )
     )
 
