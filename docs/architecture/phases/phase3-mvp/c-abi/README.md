@@ -52,6 +52,8 @@ An entry changes only when the named owner records it with an exact revision.
 | CABI-B6 | Freeze conditions | DECIDED (DEC-P3-CABI-01): all kept | Normative synchronization, applicable G1 to G3 gates, ACK of each affected owner and independent L3 reviews. None is satisfied yet. |
 | CABI-B7 | Intent ID in the quote | DECIDED (DEC-P3-CABI-01) | `escrowId` is the only on-chain identifier of the intent; the eight-field `Quote` is unchanged ([SIGNING.md](SIGNING.md) section 1.4). |
 
+Revision of `UNITS_AND_AMOUNT.md` offered to TV4 for ACK: commit `1e32efd9718a7b8f572241c737e62ee5599d7402`.
+
 The decisions on the questions that [CONTRACTS.md](CONTRACTS.md) section 9 and
 [ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) section 7 had left open are recorded in those sections.
 
@@ -60,7 +62,7 @@ The decisions on the questions that [CONTRACTS.md](CONTRACTS.md) section 9 and
 | ID | Finding | State | Where |
 |---|---|---|---|
 | R198-01 | Manifest schema and semantic validator (blocks freeze) | PENDING | |
-| R198-02 | Binding an action ID to function, target and payload (blocks freeze) | PENDING | |
+| R198-02 | Binding an action ID to function, target and payload (blocks freeze) | ADDRESSED, waiting for review | [CONTRACTS.md](CONTRACTS.md) section 10, [SIGNING.md](SIGNING.md) section 8 |
 | R198-03 | Quote signer rotation and regrant (blocks freeze) | PENDING | |
 | R198-04 | Wallet rebind and anchor binding (blocks the affected contract slice) | PENDING | |
 | R198-05 | Exact ABI JSON, getters and safe exits (blocks freeze) | PENDING | |

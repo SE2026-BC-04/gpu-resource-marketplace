@@ -9,6 +9,7 @@ Status: **PROPOSED. Not frozen.** Owner: TV3 (P3C-01A). Source tags as in [CONTR
 | `Quote` | quote signer key | EIP-712 | `JobEscrow.fund` |
 | Wallet proof (bind, rebind) | Client or Provider wallet | ERC-4361 text, ERC-191 `personal_sign` | backend |
 | Result commitment | none (a hash) | SHA-256, then Keccak-256 | owner of a retained proof |
+| Action digest | none (a hash) | Keccak-256 of `abi.encode` | computed by the contract, compared by the relayer |
 
 The `fund` and `reclaimExpired` transactions are signed by the payer's wallet as ordinary transactions. User JWTs,
 Worker Ed25519 keys and secp256k1 keys stay separate. [ref] [plan]
@@ -231,3 +232,27 @@ from whoever lawfully holds it.
 | Retention | at least while the obligation is not finalized and reconciled; the horizon after that is a number nobody has approved | OPEN, PENDING_PARAMS |
 | Deletion | after the horizon, delete `salt` and `evidenceDigest` and the internal link; keep what is needed to refuse a replay | OPEN |
 | Backup | same protection as the database; deleted data disappears with the normal backup rotation; a restore must not resend an action without reconciling it first | OPEN |
+
+## 8. Action digest
+
+Binds an action ID to one function, one contract of one deployment and one set of arguments
+([CONTRACTS.md](CONTRACTS.md) section 10). It is not a signature.
+
+```text
+ACTION_DOMAIN = keccak256("FOXISM:ACTION:V1")
+actionDigest  = keccak256(abi.encode(
+                    bytes32 ACTION_DOMAIN,
+                    bytes32 deploymentId,     // deploymentId() of the target contract
+                    address target,           // address(this)
+                    bytes4  selector,         // bytes4(keccak256(canonical function signature))
+                    ...arguments))            // the columns of CONTRACTS.md section 10.1, in order
+```
+
+- `abi.encode`, not `encodePacked`. Every argument listed is a static type, so each takes one 32-byte word; `bytes4` is
+  padded on the right.
+- The action ID itself is not hashed: it is the key under which the digest is stored.
+- The arguments are the typed values as the contract receives them. There is no JSON or string form.
+- The chain is bound through `deploymentId`, which is random per deployment and pinned together with the chain ID in the
+  manifest.
+- The domain string is **[new]** and not frozen. No vector file covers this digest yet; selectors and vectors come with
+  the ABI artifact (R198-05) and the contract slices.

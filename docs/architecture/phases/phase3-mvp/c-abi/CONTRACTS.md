@@ -22,9 +22,11 @@ Source tags:
   ([ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) section 1.2). No `tx.origin`. [ref] [TV1]
 - Random identifiers (`claimId`, `providerRef`, `escrowId`, `anchorId`, `actionId`, `deploymentId`) are non-zero
   `bytes32`. They carry no internal ID. [ref]
-- A privileged service action carries a non-zero `actionId`. Each contract stores the IDs it has used; any reuse
-  reverts, with the same payload or a different one, so there is no second effect. An ID is consumed only by a successful
-  transaction. [ref] [TV1]
+- A privileged service action carries a non-zero `actionId`. Each contract stores, for every used ID, a digest of the
+  function, target and arguments; any reuse reverts, with the same payload or a different one, so there is no second
+  effect. An ID is consumed only by a successful transaction (section 10). [ref] [TV1]
+- All four contracts have an immutable, non-zero `deploymentId` with a getter `deploymentId()`; the action digest
+  includes it. A reused `ComputeToken` keeps the value it was deployed with. [new]
 
 ## 2. Roles
 
@@ -52,13 +54,14 @@ Standard ERC-20 functions and events (`transfer`, `approve`, `transferFrom`, `ba
 | Function | Caller | Effect | Source |
 |---|---|---|---|
 | `mintClaim(bytes32 claimId, address recipient, uint64 claimEpoch, uint64 expiresAt)` | `FAUCET_MINTER_ROLE` | mint the fixed claim amount once | [ref] |
-| `isClaimMinted(bytes32 claimId) returns (bool)` | anyone | reconciliation after an unknown outcome | [new] |
+| `isClaimMinted(bytes32 claimId) returns (bool)` | anyone | `actionDigestOf(claimId) != 0`; not enough alone to prove a claim (section 10) | [new] |
+| `actionDigestOf(bytes32 claimId) returns (bytes32)` | anyone | the digest stored for this claim, zero if unused | [new] |
 | `mintedInEpoch(uint64 epoch) returns (uint256)` | anyone | reconciliation of the daily cap | [new] |
 
 Conditions of `mintClaim`, all enforced on chain [ref]:
 
 1. caller has `FAUCET_MINTER_ROLE`;
-2. `claimId` and `recipient` are non-zero, and `claimId` has not been used;
+2. `claimId` and `recipient` are non-zero, and `claimId` has not been used (`claimId` is the action ID of this call);
 3. the amount is immutable (not a parameter);
 4. `claimEpoch == block.timestamp / 86400` (UTC day in chain time);
 5. `block.timestamp < expiresAt`, and `expiresAt` is no later than the end of that epoch;
@@ -77,7 +80,8 @@ claim's age; the backend enforces the lifetime from issue.
 The cooldown is enforced by the backend, per account and per wallet. On chain there is no cooldown: only the fixed
 amount, the one-time `claimId`, the daily cap, the supply cap, the epoch and the expiry. [TV1]
 
-Event: `FaucetClaimMinted(bytes32 indexed claimId, address indexed recipient, uint256 amount)` [ref].
+Event: `FaucetClaimMinted(bytes32 indexed claimId, address indexed recipient, uint256 amount, bytes32 actionDigest)`
+[ref], except `actionDigest` [new].
 
 Errors [new]: `ZeroValue`, `ClaimAlreadyMinted`, `WrongClaimEpoch`, `ClaimExpired`, `ClaimExpiryTooLate`,
 `DailyCapExceeded`; the supply cap and missing role use the library errors.
@@ -98,14 +102,15 @@ internal Worker ID. [ref]
 | `deactivateProvider(bytes32 ref, uint64 expectedVersion, bytes32 actionId)` | `REGISTRAR_ROLE` | active, version matches | inactive, version + 1 | [ref] |
 | `reactivateProvider(bytes32 ref, address wallet, uint64 expectedVersion, bytes32 actionId)` | `REGISTRAR_ROLE` | exists, **inactive**, version matches, non-zero wallet | active with `wallet`, version + 1 | [TV1] |
 | `getProvider(bytes32 ref) returns (address wallet, uint64 version, bool active)` | anyone | none | read | [ref] |
+| `actionDigestOf(bytes32 actionId) returns (bytes32)` | anyone | none | read; zero if unused | [new] |
 
-Events: `ProviderRegistered(bytes32 indexed ref, address indexed wallet, uint64 version, bytes32 indexed actionId)`,
-`ProviderUpdated` and `ProviderReactivated` with the same fields,
-`ProviderDeactivated(bytes32 indexed ref, uint64 version, bytes32 indexed actionId)`. Names and fields [ref] except
-`ProviderReactivated` [new], indexing [new].
+Events: `ProviderRegistered(bytes32 indexed ref, address indexed wallet, uint64 version, bytes32 indexed actionId,
+bytes32 actionDigest)`, `ProviderUpdated` and `ProviderReactivated` with the same fields,
+`ProviderDeactivated(bytes32 indexed ref, uint64 version, bytes32 indexed actionId, bytes32 actionDigest)`. Names and
+fields [ref] except `ProviderReactivated` and `actionDigest` [new], indexing [new].
 
 Errors [new]: `ZeroValue`, `ProviderExists`, `ProviderUnknown`, `ProviderInactive`, `ProviderAlreadyActive`,
-`StaleProviderVersion`.
+`StaleProviderVersion`, `ActionIdUsed`.
 
 `updateProvider` works only on an active record. An inactive record comes back only through `reactivateProvider`. A
 `ref` is never registered again, and its version only increases and never resets. [ref] [TV1]
@@ -149,6 +154,7 @@ NONE --fund--> FUNDED --bind--> BOUND --settle--> PAID
 | `settle(bytes32 escrowId, uint8 decision, bytes32 actionId)` | `SETTLEMENT_ROLE` | `BOUND`; `decision` is `1` (pay) or `2` (refund); allowed while paused | `BOUND` to `PAID` or `REFUNDED`, recipient and amount from storage |
 | `getEscrow(bytes32 escrowId)` | anyone | none | state and terms |
 | `totalHeld() returns (uint256)` | anyone | none | sum held in `FUNDED` and `BOUND` |
+| `actionDigestOf(bytes32 actionId) returns (bytes32)` | anyone | none | digest of a `bind` or `settle`, zero if unused |
 | `pauseFunding()` | `PAUSER_ROLE` | none | blocks `fund` and `bind` |
 | `resumeFunding()` | governance only | none | unblocks them |
 
@@ -179,9 +185,9 @@ age of a quote, and it does not limit how long an escrow stays `BOUND`. [TV1]
 | Event | Source |
 |---|---|
 | `EscrowFunded(bytes32 indexed escrowId, address indexed payer, address indexed payee, uint256 amount, uint64 expiresAt)` | fields [ref] |
-| `EscrowBound(bytes32 indexed escrowId, bytes32 indexed actionId)` | fields [ref] |
-| `EscrowPaid(bytes32 indexed escrowId, address indexed payee, uint256 amount, bytes32 indexed actionId)` | fields [ref] |
-| `EscrowRefunded(bytes32 indexed escrowId, address indexed payer, uint256 amount, bytes32 indexed actionId)` | fields [ref] |
+| `EscrowBound(bytes32 indexed escrowId, bytes32 indexed actionId, bytes32 actionDigest)` | fields [ref], `actionDigest` [new] |
+| `EscrowPaid(bytes32 indexed escrowId, address indexed payee, uint256 amount, bytes32 indexed actionId, bytes32 actionDigest)` | fields [ref], `actionDigest` [new] |
+| `EscrowRefunded(bytes32 indexed escrowId, address indexed payer, uint256 amount, bytes32 indexed actionId, bytes32 actionDigest)` | fields [ref], `actionDigest` [new] |
 | `EscrowReclaimed(bytes32 indexed escrowId, address indexed payer, uint256 amount)` | [new] |
 | `FundingPaused(address indexed by)`, `FundingResumed(address indexed by)` | [new] |
 
@@ -190,7 +196,7 @@ action ID; `EscrowReclaimed` is the TV3 way to do that.
 
 Errors [new]: `FundingIsPaused`, `EscrowAlreadyUsed`, `WrongEscrowState`, `ZeroValue`, `PayerMismatch`,
 `WrongDeployment`, `InvalidQuoteSignature`, `ProviderMismatch`, `QuoteExpired`, `QuoteTtlTooLong`,
-`NotYetExpired`, `InvalidDecision`, `TransferAmountMismatch`.
+`NotYetExpired`, `InvalidDecision`, `TransferAmountMismatch`, `ActionIdUsed`.
 
 ### 5.4 Trust limit of settlement
 
@@ -208,14 +214,16 @@ claims a trustless result. [ref]
 |---|---|---|---|---|
 | `publish(bytes32 anchorId, bytes32 commitment, uint16 schemeVersion, bytes32 actionId)` | `ANCHOR_PUBLISHER_ROLE` | non-zero IDs and commitment; supported version; `anchorId` has no record | store once | [ref] [TV1] |
 | `getAnchor(bytes32 anchorId) returns (bytes32 commitment, uint16 schemeVersion)` | anyone | none | read | [ref] |
+| `actionDigestOf(bytes32 actionId) returns (bytes32)` | anyone | none | read; zero if unused | [new] |
 
-Event: `ResultAnchored(bytes32 indexed anchorId, bytes32 commitment, uint16 schemeVersion, bytes32 indexed actionId)` [ref].
+Event: `ResultAnchored(bytes32 indexed anchorId, bytes32 commitment, uint16 schemeVersion, bytes32 indexed actionId,
+bytes32 actionDigest)` [ref], except `actionDigest` [new].
 
-Errors [new]: `ZeroValue`, `UnsupportedScheme`, `AnchorConflict`.
+Errors [new]: `ZeroValue`, `UnsupportedScheme`, `AnchorConflict`, `ActionIdUsed`.
 
 A second `publish` for an `anchorId` always reverts, with `AnchorConflict` when the record exists: the same values
-again are not a silent success, and a different value never replaces the first one. After an unknown outcome the
-publisher reconciles from **finalized** data: `getAnchor` must return exactly its commitment and scheme version, and the
+again are not a silent success, and a different value never replaces the first one. A reused `actionId` reverts with
+`ActionIdUsed`. After an unknown outcome the publisher follows section 10 and reconciles from **finalized** data: `getAnchor` must return exactly its commitment and scheme version, and the
 `ResultAnchored` event of the pinned contract must show where that record came from. [TV1]
 
 The contract does not verify the Job, the receipt or the commitment; it trusts the publisher. An anchor shows that a
@@ -250,6 +258,8 @@ The IDs are those of reference Phase 3C section 10. All are NOT_RUN.
 | INV-12 | a registry update does not retarget an existing escrow | [ref] |
 | INV-13 | at the moment of `fund`, `block.timestamp < expiresAt` and `expiresAt - block.timestamp <= MAX_QUOTE_TTL`. This says nothing about the age of the quote or the duration of a `BOUND` escrow | [TV1] |
 | INV-14 | a provider `ref` is registered once and its version only increases | [ref] [TV1] |
+| INV-15 | once `actionDigestOf(id)` is non-zero on a contract it never changes, and every later call with that ID reverts | [TV1] [new] |
+| INV-16 | a successful action stores exactly the digest of its own function and arguments (section 10); a reverted call stores nothing | [TV1] [new] |
 
 ## 9. Decided questions
 
@@ -261,8 +271,72 @@ All seven were open in revision `bccd636`.
 | OPEN-2 | Reactivation of a provider | DECIDED (DEC-P3-CABI-01) | `reactivateProvider`, inactive records only, version increases; `updateProvider` active records only (section 4) |
 | OPEN-3 | Publishing an anchor again | DECIDED (DEC-P3-CABI-01) | always reverts; reconcile from finalized state and event (section 6) |
 | OPEN-4 | Faucet cooldown on chain or backend | DECIDED (DEC-P3-CABI-01) | cooldown in the backend, per account and wallet; fixed amount, one-time claim, daily and total cap, epoch and expiry on chain (section 3) |
-| OPEN-5 | Used `actionId` values | DECIDED (DEC-P3-CABI-01) | stored per deployment and contract; reuse reverts; a failed transaction consumes nothing (section 1) |
+| OPEN-5 | Used `actionId` values | DECIDED (DEC-P3-CABI-01) | stored per deployment and contract; reuse reverts; a failed transaction consumes nothing (section 10) |
 | OPEN-6 | Provider check at `bind` | DECIDED (DEC-P3-CABI-01) | kept at both `fund` and `bind`; `BOUND` exits do not depend on the registry (section 5.2) |
 | OPEN-7 | `payer == payee` | DECIDED (DEC-P3-CABI-01) | allowed at contract level (section 5.2) |
 
 Payer authorization (approve the exact amount, then `fund`, no permit) is DECIDED (DEC-P3-CABI-01); TV5 ACK required.
+
+## 10. Action binding (R198-02)
+
+A "used" flag, or the current state of the target, does not prove that the intended call ran: a later update can produce
+the same state, and the same ID could have carried other arguments. So the value stored for a used action ID is a digest
+of what was executed. [TV1] [new]
+
+### 10.1 Which calls
+
+| Contract | Function | Action ID | Arguments in the digest, in this order |
+|---|---|---|---|
+| `ComputeToken` | `mintClaim(bytes32,address,uint64,uint64)` | `claimId` | `address recipient`, `uint64 claimEpoch`, `uint64 expiresAt` |
+| `GPURegistry` | `registerProvider(bytes32,address,bytes32)` | `actionId` | `bytes32 ref`, `address wallet` |
+| `GPURegistry` | `updateProvider(bytes32,address,uint64,bytes32)` | `actionId` | `bytes32 ref`, `address wallet`, `uint64 expectedVersion` |
+| `GPURegistry` | `deactivateProvider(bytes32,uint64,bytes32)` | `actionId` | `bytes32 ref`, `uint64 expectedVersion` |
+| `GPURegistry` | `reactivateProvider(bytes32,address,uint64,bytes32)` | `actionId` | `bytes32 ref`, `address wallet`, `uint64 expectedVersion` |
+| `JobEscrow` | `bind(bytes32,bytes32)` | `actionId` | `bytes32 escrowId` |
+| `JobEscrow` | `settle(bytes32,uint8,bytes32)` | `actionId` | `bytes32 escrowId`, `uint8 decision` |
+| `ResultAnchor` | `publish(bytes32,bytes32,uint16,bytes32)` | `actionId` | `bytes32 anchorId`, `bytes32 commitment`, `uint16 schemeVersion` |
+
+The encoding is in [SIGNING.md](SIGNING.md) section 8. `fund` and `reclaimExpired` are the payer's own transactions and
+carry no action ID; the one-time `escrowId` and its state cover them. `pauseFunding`, `resumeFunding` and the role
+functions are operator and governance actions, outside the relayer; they are checked from state and events.
+
+### 10.2 Rules on chain
+
+- `mapping(bytes32 actionId => bytes32 digest)` in each contract. The scope is that contract of that deployment.
+- Order inside a call: access control, non-zero ID, ID unused (`ActionIdUsed`, or `ClaimAlreadyMinted` for a claim),
+  then the conditions of the function. The digest is written, the effect happens and the event carries the digest in one
+  transaction.
+- A used ID reverts whether the new arguments are the same or different.
+- A call that reverts leaves nothing behind, so it does not consume the ID. An unauthorized caller cannot consume one.
+- The entry is never changed or deleted.
+
+### 10.3 How A-RELAY verifies an action
+
+Before the first send, A-RELAY persists in one committed record: the action ID, chain ID, target contract,
+`deploymentId`, function, arguments, the **expected digest** computed from them, the signer account, its nonce, the
+signed transaction bytes and their hash. One intended effect has one action ID for its whole life.
+
+Reconciliation reads the pinned contract at a **finalized** block:
+
+| `actionDigestOf(id)` there | Further fact | Meaning and next step |
+|---|---|---|
+| equals the expected digest | | **Done.** The intended call succeeded exactly once. Take the matching event (same contract, ID and digest) for its block and transaction. |
+| non-zero, not equal | | **CONFLICT, never success.** Quarantine the action, alert, do not send it again under this ID. It means a defect or a misused key. |
+| zero | the account nonce at that block is not past the record's nonce | **Unknown or pending.** The transaction can still be mined. Only rebroadcast the same persisted bytes, or a replacement allowed by the relayer: same nonce, same target and same calldata, persisted before sending. |
+| zero | the nonce is used, and a finalized receipt shows that our transaction reverted | **Failed, nothing consumed.** Re-check the preconditions; a new attempt keeps the same ID and arguments and takes a new nonce. |
+| zero | the nonce is used by a transaction the record does not know | **Quarantine the lane** and reconcile before anything else is sent. |
+
+- **Older actions.** The check does not look at current state, so it still works after the same provider has been updated
+  again, or after any later change.
+- **Unknown database COMMIT** of the record: read it back first. Bytes are sent only when the committed record is seen.
+- **Unknown send** (timeout, lost response): treat it as possibly sent. Same bytes only.
+- **Reorg.** Anything seen only in a non-finalized block is pending, a digest included. After a reorg, run the table
+  again. A change below a finalized block is quarantined for an operator.
+- One nonce lane per account and one unresolved transaction per account. No blind retry, and never a new action ID for an
+  effect whose first transaction can still be mined: that is the only way to get the effect twice.
+
+### 10.4 Why a stored digest and not event plus transaction input
+
+DEC-P3-CABI-01 allows either. The stored digest was chosen because the used ID needs a storage slot anyway, so the digest
+costs the same slot as a flag; one read at a finalized block answers the question even when the relayer does not know
+which replacement was mined; and it does not depend on a complete event history or on decoding transaction input.

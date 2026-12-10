@@ -126,10 +126,12 @@ Before a Sepolia rehearsal, which needs its own approval, the external multisig 
 code hash) and its threshold (2) and three owners are read from the chain and checked. It is a dependency, not a fifth
 contract of this project. [TV1]
 
-1. `ComputeToken` (name, symbol, decimals, cap, claim amount, daily cap), or reuse of the existing one.
+A random non-zero `deploymentId` is generated first and passed to every contract deployed in this run.
+
+1. `ComputeToken` (name, symbol, decimals, cap, claim amount, daily cap), or reuse of the existing one, which keeps its
+   own `deploymentId`.
 2. `GPURegistry`.
-3. `JobEscrow` with the token, the registry, a random non-zero `deploymentId` and a positive `MAX_QUOTE_TTL`
-   (PENDING_PARAMS).
+3. `JobEscrow` with the token, the registry and a positive `MAX_QUOTE_TTL` (PENDING_PARAMS).
 4. `ResultAnchor`.
 5. Governance grants each service role to its holder (section 1).
 6. Read `defaultAdmin` and `hasRole` on every contract to confirm that governance is the admin, that each service role
@@ -155,8 +157,9 @@ Order matters; none of these steps undoes an effect that is already finalized. [
 2. Governance revokes the role on every affected contract, old versions included. A revoke can lose a race with a
    transaction already in the mempool; test it.
 3. For a quote or binder key, pause funding too.
-4. Quarantine the actions of that lane whose outcome is unknown. Read the chain state (`getEscrow`, `getAnchor`,
-   `isClaimMinted`, `getProvider`) and reconcile before anything is sent again.
+4. Quarantine the actions of that lane whose outcome is unknown. Reconcile each one by `actionDigestOf` at a finalized
+   block ([CONTRACTS.md](CONTRACTS.md) section 10.3) before anything is sent again; `getEscrow`, `getAnchor` and
+   `getProvider` alone do not prove which call ran. A used ID with an unexpected digest is a conflict.
 5. For a settlement key, compare every escrow settled since the suspected start with the database decisions. A wrong
    final settlement is handled outside the chain.
 6. Create a new key and nonce lane, grant the role, and record the change in the manifest history.
