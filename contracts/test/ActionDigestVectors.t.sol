@@ -5,7 +5,7 @@ import {ComputeToken} from "../src/ComputeToken.sol";
 import {GPURegistry} from "../src/GPURegistry.sol";
 import {BaseTest} from "./utils/BaseTest.sol";
 
-/// Golden vectors of C-ABI vectors/action_digest.json (copy in fixtures/c-abi, PR #198 at 1a041f6).
+/// Golden vectors of C-ABI vectors/action_digest.json (copy in fixtures/c-abi, PR #198 at 63f4f47).
 /// Each contract is built at the vector's target address with the vector's deploymentId.
 contract ActionDigestVectorsTest is BaseTest {
     address internal constant GOVERNANCE = address(0xA11CE);

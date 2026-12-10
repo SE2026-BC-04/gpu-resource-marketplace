@@ -60,10 +60,10 @@ OpenZeppelin is not vendored and is not a submodule: `package-lock.json` pins it
 
 ## C-ABI source
 
-Copied from commit `1a041f67e4a4877eeab8ef96e6f92a9cb3e25941` (branch of PR #198, directory
-`docs/architecture/phases/phase3-mvp/c-abi/`). That branch is not merged into this one. TV1's authorization names
-`f51d3b69df976c90db60d5216d1c3f23a22a8a2d`; the later commit corrects vector AD-001, and the four files under `abi/`
-in this table are identical in both.
+Copied from commit `63f4f47aef173da65e6f85fbee548de9c01850a6` (head of the branch of PR #198 when this was written,
+directory `docs/architecture/phases/phase3-mvp/c-abi/`). That branch is not merged into this one. TV1's authorization
+names `f51d3b69df976c90db60d5216d1c3f23a22a8a2d`. Of the files below, only `action_digest.json` differs between the two:
+commit `1a041f67e4a4877eeab8ef96e6f92a9cb3e25941` corrected vector AD-001.
 
 | Copy in `test/fixtures/c-abi/` | Source file | SHA-256 |
 |---|---|---|
