@@ -65,6 +65,16 @@ OVERLAYS = (
 SERVICES = {"api", "manager", "simulator", "postgres"}
 _MAX_PROXY_BODY = 32 * 1024
 _RECOVERY_LIMIT_SECONDS = 120.0
+_CONTAINER_READABLE_PROFILE_MODE = (
+    stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH
+)
+
+
+def _make_container_readable_profile(path: Path) -> None:
+    """Allow the fixed non-root image UID to read a non-secret test profile."""
+    path.chmod(_CONTAINER_READABLE_PROFILE_MODE)
+    if path.stat().st_mode & 0o777 != 0o644:
+        raise RuntimeError("R11 runtime profile is not readable by the container UID")
 
 
 class _ProxyState:
@@ -343,8 +353,8 @@ class _R11Runtime:
         simulator_path = self.directory / "simulator.test-profile.json"
         manager_path.write_text(json.dumps(manager_profile), encoding="utf-8")
         simulator_path.write_text(json.dumps(simulator_profile), encoding="utf-8")
-        manager_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
-        simulator_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        _make_container_readable_profile(manager_path)
+        _make_container_readable_profile(simulator_path)
 
         owner_password = secrets.token_hex(32)
         api_password = secrets.token_hex(32)
