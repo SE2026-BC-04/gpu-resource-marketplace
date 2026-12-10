@@ -1641,38 +1641,10 @@ class ManagerOwnedResources:
             }:
                 # This result proves T2 did not commit (or abandoned before a
                 # COMMIT). Close only that exact OPEN intent as ROLLED_BACK.
-                def close_rolled_back(report_sink: UowCleanupReportSink):
-                    return finalizer.close_rolled_back(intent, report=report_sink)
-
-                closed = await observe_uow(
+                if not await close_rolled_back_and_acknowledge(
+                    intent,
+                    completion,
                     kind="finalization_rolled_back_close",
-                    lane=ManagerResourceLane.FINALIZATION_CANDIDATE,
-                    operation=close_rolled_back,
-                    wait_after_observation=True,
-                )
-                if closed is None:
-                    owner.mark_unresolved(completion)
-                    raise ManagerFinalizationCommitUnresolved()
-                if closed.outcome.error is not None:
-                    error = closed.outcome.error
-                    expected = getattr(error, "expected", None)
-                    closure = (
-                        expected.closure
-                        if type(error) is FinalizationCommitOutcomeUnknown
-                        and type(expected) is ClosureExpectation
-                        else None
-                    )
-                    if (
-                        type(closure) is not ClosedFence
-                        or closure.intent != intent
-                        or closure.closed_as is not ClosedAs.ROLLED_BACK
-                        or not await acknowledge_closure(closure, closed)
-                    ):
-                        owner.mark_unresolved(completion)
-                        raise ManagerFinalizationCommitUnresolved()
-                elif (
-                    type(closed.outcome.value) is not ClosedFence
-                    or not await acknowledge_closure(closed.outcome.value, closed)
                 ):
                     owner.mark_unresolved(completion)
                     raise ManagerFinalizationCommitUnresolved()

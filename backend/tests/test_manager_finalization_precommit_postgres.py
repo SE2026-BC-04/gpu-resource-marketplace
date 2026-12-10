@@ -14,7 +14,11 @@ from sqlalchemy import event, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from gpu_marketplace.common.rollout_readiness import ProbeBudgets
-from gpu_marketplace.common.uow_cleanup import CleanupDisposition
+from gpu_marketplace.common.uow_cleanup import (
+    CleanupDisposition,
+    CleanupEvidence,
+    UowCleanupReport,
+)
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor
 from gpu_marketplace.manager import composition as composition_module
 from gpu_marketplace.manager.composition import (
@@ -29,11 +33,13 @@ from gpu_marketplace.repositories.finalization import FinalizationRepository
 from gpu_marketplace.repositories.finalization_contract import (
     ClosedAs,
     ClosedFence,
+    FinalizeExpectation,
+    FinalizeRolledBack,
     FenceAcknowledgementDeferred,
     FenceAcknowledged,
     IntentOpened,
 )
-from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
+from gpu_marketplace.repositories.unit_of_work import Cleanup, DependencyUnavailable
 from gpu_marketplace.repositories.phase2_readiness import PostgresPhase2ReadinessOperation
 from test_finalization_repository_contract_postgres import world as native_world  # noqa: F401
 from test_manager_resource_admission import _admission, _budget
@@ -563,6 +569,338 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
             if not runner_task.done():
                 runner_task.cancel()
                 await asyncio.gather(runner_task, return_exceptions=True)
+            try:
+                await composition.resources.finalization_outcome_owner.drain()
+            except BaseException:
+                pass
+            admission.close_admission()
+            try:
+                await admission.drain()
+            except BaseException:
+                pass
+            for executor in admission.executors:
+                await executor.shutdown()
+
+    async def _empty_owner() -> None:
+        return None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("cancel_window", "ack_result"),
+    [
+        ("during_close", "acknowledged"),
+        ("after_close_before_ack", "acknowledged"),
+        ("during_close", "deferred"),
+    ],
+    ids=[
+        "attached-cancel-during-rolled-back-close",
+        "attached-cancel-waiting-for-rolled-back-close-ack-lock",
+        "late-rolled-back-close-deferred-ack",
+    ],
+)
+def test_rolled_back_result_close_cancellation_retains_exact_fence_owner(
+    native_world,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_window: str,
+    ack_result: str,
+) -> None:
+    """A known T2 rollback must retain its CLOSE through cancellation and exact ACK."""
+    job, _candidate = native_world.seed()
+    before = native_world.state(job)
+
+    intent_opened = threading.Event()
+    rolled_back_finalize_called = threading.Event()
+    close_started = threading.Event()
+    close_committed = threading.Event()
+    release_close_completion = threading.Event()
+    close_returned = threading.Event()
+    close_completion_delivered = threading.Event()
+    acknowledgement_started = threading.Event()
+    release_acknowledgement = threading.Event()
+    acknowledgement_deferred = threading.Event()
+    acknowledgement_returned = threading.Event()
+    intents = []
+    closures = []
+    acknowledgement_inputs = []
+    delivered = []
+
+    class ControlledFinalizer(FinalizationRepository):
+        def open_intent(self, *args, **kwargs):
+            opened = super().open_intent(*args, **kwargs)
+            if type(opened) is IntentOpened:
+                intents.append(opened.intent)
+                intent_opened.set()
+            return opened
+
+        def finalize_one(self, job_id, verified, intent, *, report=None):
+            # Exercise the existing known-rollback result path with the exact
+            # T1 intent. This deterministic stub acquires no session; PostgreSQL
+            # still owns and verifies OPEN -> CLOSED -> ACK.
+            assert report is not None
+            report(
+                UowCleanupReport(
+                    CleanupDisposition.NO_OWNERSHIP_ACQUIRED,
+                    frozenset({CleanupEvidence.NO_ACQUISITION}),
+                )
+            )
+            rolled_back_finalize_called.set()
+            return FinalizeRolledBack(
+                FinalizeExpectation(
+                    job_id=job_id,
+                    attempt_id=intent.attempt_id,
+                    inbox_id=verified.inbox_id,
+                    result_id=verified.result_id,
+                    operation_id=intent.operation_id,
+                    version=intent.version,
+                ),
+                "55P03",
+                Cleanup.CLEAN,
+            )
+
+        def close_rolled_back(self, intent, *, report=None):
+            close_started.set()
+            closure = super().close_rolled_back(intent, report=report)
+            if type(closure) is ClosedFence:
+                closures.append(closure)
+                close_committed.set()
+                if cancel_window == "during_close":
+                    if not release_close_completion.wait(10):
+                        raise TimeoutError("test did not release the exact close completion")
+            close_returned.set()
+            return closure
+
+        def acknowledge(self, closure, *, report=None):
+            acknowledgement_inputs.append(closure)
+            acknowledgement_started.set()
+            if ack_result == "deferred":
+                acknowledgement_deferred.set()
+                return FenceAcknowledgementDeferred(closure.intent.job_id)
+            if cancel_window == "during_close":
+                if not release_acknowledgement.wait(10):
+                    raise TimeoutError("test did not release the ACK operation")
+            result = super().acknowledge(closure, report=report)
+            acknowledgement_returned.set()
+            return result
+
+    monkeypatch.setattr(composition_module, "FinalizationRepository", ControlledFinalizer)
+
+    async def scenario() -> None:
+        admission = _admission(
+            _budget(),
+            BoundedExecutor(max_workers=2, max_pending=1),
+            BoundedExecutor(max_workers=1, max_pending=0),
+        )
+        context = SimpleNamespace(
+            group=ManagerGroup.INBOX_VERIFICATION_FINALIZATION_DEADLINE,
+            claims_allowed=True,
+            stop_event=asyncio.Event(),
+            heartbeat=lambda: None,
+        )
+
+        async def stop_after_cycle(stop_event, _seconds):
+            stop_event.set()
+            return True
+
+        def passive(_resources):
+            async def run(_context):
+                return None
+
+            return run
+
+        readiness = PostgresPhase2ReadinessOperation(
+            native_world.manager,
+            ScriptDirectory.from_config(
+                Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+            ),
+            ProbeBudgets(
+                connect_timeout_seconds=1,
+                pool_timeout_seconds=1,
+                statement_timeout_ms=5000,
+                lock_timeout_ms=1000,
+            ),
+        )
+        composition = AdmissionManagerComposition(
+            admission=admission,
+            runner_factories={group: passive for group in ManagerGroup},
+            phase2_readiness_operation=readiness,
+            outcome_owner_drain=_empty_owner,
+            on_outcome=lambda completion: (
+                delivered.append(completion),
+                close_completion_delivered.set()
+                if completion.operation.owner_identity[0] == "finalization_rolled_back_close"
+                else None,
+            ),
+            candidate_observation_seconds=5,
+            deadline_observation_seconds=5,
+        )
+
+        acknowledgement_locks = []
+        if cancel_window == "after_close_before_ack":
+            original_asyncio = composition_module.asyncio
+
+            class AsyncioLockObserver:
+                def __getattr__(self, name):
+                    return getattr(original_asyncio, name)
+
+                def Lock(self):
+                    lock = original_asyncio.Lock()
+                    acknowledgement_locks.append(lock)
+                    return lock
+
+            monkeypatch.setattr(composition_module, "asyncio", AsyncioLockObserver())
+
+        runner = composition.resources.create_postgres_finalization_runner(
+            sessions=sessionmaker(bind=native_world.manager),
+            lock_timeout_ms=400,
+            statement_timeout_ms=5000,
+            max_bytes=LIMITS["max_bytes"],
+            max_depth=LIMITS["max_depth"],
+            candidate_scan_bound=1,
+            due_scan_bound=1,
+            acknowledgement_capacity=3,
+            acknowledgement_max_attempts=2,
+            wait_for_interval=stop_after_cycle,
+        )
+        acknowledgement_lock = None
+        if cancel_window == "after_close_before_ack":
+            assert len(acknowledgement_locks) == 1
+            acknowledgement_lock = acknowledgement_locks[0]
+            await acknowledgement_lock.acquire()
+
+        runner_task = asyncio.create_task(runner(context))
+        try:
+            assert await asyncio.wait_for(asyncio.to_thread(intent_opened.wait, 5), timeout=6)
+            assert len(intents) == 1
+            intent = intents[0]
+            assert await asyncio.wait_for(asyncio.to_thread(rolled_back_finalize_called.wait, 5), timeout=6)
+            close_was_submitted = await asyncio.wait_for(
+                asyncio.to_thread(close_started.wait, 5), timeout=6
+            )
+            assert close_was_submitted, "the exact rolled-back fence close was not submitted"
+            assert await asyncio.wait_for(asyncio.to_thread(close_committed.wait, 5), timeout=6)
+            assert len(closures) == 1
+            closure = closures[0]
+            assert closure.intent == intent
+            assert closure.closed_as is ClosedAs.ROLLED_BACK
+            with native_world.owner.connect() as connection:
+                closed = connection.execute(
+                    text(
+                        "SELECT settlement_state, settlement_operation_id, settlement_closed_as "
+                        "FROM execution_attempts WHERE job_id = :job"
+                    ),
+                    {"job": job.job_id},
+                ).one()
+            assert tuple(closed) == ("CLOSED", intent.operation_id, "ROLLED_BACK")
+            assert native_world.state(job) == before
+
+            if cancel_window == "during_close":
+                assert not close_returned.is_set(), "runner must be cancelled while exact close is executing"
+                runner_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await runner_task
+                release_close_completion.set()
+                assert await asyncio.wait_for(
+                    asyncio.to_thread(close_completion_delivered.wait, 5), timeout=6
+                )
+                close_completion = next(
+                    item
+                    for item in delivered
+                    if item.operation.owner_identity[0] == "finalization_rolled_back_close"
+                )
+                if ack_result == "deferred":
+                    try:
+                        assert await asyncio.wait_for(
+                            asyncio.to_thread(acknowledgement_deferred.wait, 2), timeout=3
+                        )
+                    except TimeoutError:
+                        # The broken attached path discards this late close.
+                        # A successful drain while the durable fence is CLOSED
+                        # and no ACK ran is the suspected defect.
+                        await asyncio.wait_for(
+                            composition.resources.finalization_outcome_owner.drain(), timeout=3
+                        )
+                        assert False, "outcome-owner drain succeeded after abandoning the unacknowledged CLOSED intent"
+                    assert acknowledgement_inputs == [closure], "deferred ACK must not be blindly retried"
+                    with pytest.raises(ManagerResourceOutcomeDeliveryError) as failed_drain:
+                        await composition.resources.finalization_outcome_owner.drain()
+                    assert close_completion in failed_drain.value.unresolved_completions
+                    return
+
+                try:
+                    assert await asyncio.wait_for(
+                        asyncio.to_thread(acknowledgement_started.wait, 2), timeout=3
+                    )
+                except TimeoutError:
+                    await asyncio.wait_for(
+                        composition.resources.finalization_outcome_owner.drain(), timeout=3
+                    )
+                    assert False, "outcome-owner drain succeeded while the exact CLOSED intent was never ACKed"
+                assert acknowledgement_inputs == [closure]
+                drain_task = asyncio.create_task(
+                    composition.resources.finalization_outcome_owner.drain()
+                )
+                await asyncio.sleep(0)
+                assert not drain_task.done(), "drain must wait while late ACK owns the CLOSED intent"
+                release_acknowledgement.set()
+                assert await asyncio.wait_for(
+                    asyncio.to_thread(acknowledgement_returned.wait, 5), timeout=6
+                )
+                await asyncio.wait_for(drain_task, timeout=10)
+                with native_world.owner.connect() as connection:
+                    acknowledged = connection.execute(
+                        text(
+                            "SELECT settlement_state, settlement_operation_id, settlement_closed_as "
+                            "FROM execution_attempts WHERE job_id = :job"
+                        ),
+                        {"job": job.job_id},
+                    ).one()
+                assert tuple(acknowledged) == ("IDLE", intent.operation_id, "ROLLED_BACK")
+                return
+
+            assert await asyncio.wait_for(
+                asyncio.to_thread(close_completion_delivered.wait, 5), timeout=6
+            )
+            close_completion = next(
+                item
+                for item in delivered
+                if item.operation.owner_identity[0] == "finalization_rolled_back_close"
+            )
+            for _ in range(100):
+                await asyncio.sleep(0)
+                waiters = getattr(acknowledgement_lock, "_waiters", None) or ()
+                if any(not waiter.done() for waiter in waiters):
+                    break
+            else:
+                raise AssertionError("known rolled-back close did not wait for the held ACK lock")
+            runner_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await runner_task
+            assert acknowledgement_inputs == []
+            with pytest.raises(ManagerResourceOutcomeDeliveryError) as unresolved:
+                await composition.resources.finalization_outcome_owner.drain()
+            assert close_completion in unresolved.value.unresolved_completions
+            assert native_world.state(job) == before
+            with native_world.owner.connect() as connection:
+                still_closed = connection.execute(
+                    text(
+                        "SELECT settlement_state, settlement_operation_id, settlement_closed_as "
+                        "FROM execution_attempts WHERE job_id = :job"
+                    ),
+                    {"job": job.job_id},
+                ).one()
+            assert tuple(still_closed) == ("CLOSED", intent.operation_id, "ROLLED_BACK")
+        finally:
+            release_close_completion.set()
+            release_acknowledgement.set()
+            if acknowledgement_lock is not None and acknowledgement_lock.locked():
+                acknowledgement_lock.release()
+            if not runner_task.done():
+                runner_task.cancel()
+                await asyncio.gather(runner_task, return_exceptions=True)
+            if not close_returned.is_set():
+                await asyncio.wait_for(asyncio.to_thread(close_returned.wait, 5), timeout=6)
             try:
                 await composition.resources.finalization_outcome_owner.drain()
             except BaseException:
