@@ -69,8 +69,9 @@ _CONTAINER_READABLE_PROFILE_MODE = (
     stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH
 )
 _MANAGER_SIGNER_PROBE = """\
-import os, sys
+import os, socket, sys
 from uuid import UUID
+from urllib.parse import urlsplit
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from gpu_marketplace.common.config import Settings
@@ -95,7 +96,9 @@ class DiagnosticTransport:
             current = error
             while current is not None and id(current) not in seen and len(chain) < 5:
                 seen.add(id(current))
-                chain.append(type(current).__name__)
+                error_number = getattr(current, 'errno', None)
+                suffix = f':errno={error_number}' if type(error_number) is int else ''
+                chain.append(type(current).__name__ + suffix)
                 current = current.__cause__ or current.__context__
             print('R11 signer HTTP transport exception types: ' + '>'.join(chain))
             raise
@@ -125,6 +128,17 @@ try:
     transport = SignerProofHttpTransport(
         base_url=profile.outbox['base_url'], config=config,
     )
+    target = urlsplit(profile.outbox['base_url'])
+    try:
+        with socket.create_connection((target.hostname, target.port), timeout=5):
+            print(f'R11 signer proxy TCP preflight: connected host={target.hostname} port={target.port}')
+    except OSError as error:
+        error_number = error.errno if type(error.errno) is int else 'unknown'
+        print(
+            'R11 signer proxy TCP preflight: '
+            f'{type(error).__name__} errno={error_number} host={target.hostname} port={target.port}'
+        )
+        sys.exit(13)
     verifier = SignerReadinessVerifier(
         keys=keys,
         transport=DiagnosticTransport(transport),

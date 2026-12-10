@@ -31,6 +31,9 @@ def test_manager_signer_probe_uses_production_readiness_path():
     assert "SignerReadinessVerifier" in _MANAGER_SIGNER_PROBE
     assert "type(error).__name__" in _MANAGER_SIGNER_PROBE
     assert "type(current).__name__" in _MANAGER_SIGNER_PROBE
+    assert "socket.create_connection" in _MANAGER_SIGNER_PROBE
+    assert "getattr(current, 'errno', None)" in _MANAGER_SIGNER_PROBE
+    assert "target.hostname" in _MANAGER_SIGNER_PROBE
     assert "print(error)" not in _MANAGER_SIGNER_PROBE
 
 
