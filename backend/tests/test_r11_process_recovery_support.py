@@ -437,6 +437,97 @@ def test_r11_proxy_fault_barrier_records_hash_and_waits_for_release():
         upstream_thread.join(timeout=2)
 
 
+def test_callback_ack_loss_status_stays_attached_to_its_request_under_concurrency():
+    requests_seen = []
+    requests_lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, _format, *_args):
+            return
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            with requests_lock:
+                requests_seen.append(body)
+                ordinal = len(requests_seen)
+            receipt_status = "STORED" if ordinal == 1 else "DUPLICATE"
+            response = json.dumps({
+                "receipt_status": receipt_status,
+                "result_id": "33333333-3333-4333-8333-333333333333",
+            }).encode()
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    proxy = R11FaultProxy(
+        control_token="r11-test-control-token",
+        simulator_origin=f"http://127.0.0.1:{upstream.server_port}",
+        api_origin=f"http://127.0.0.1:{upstream.server_port}",
+        data_port=_free_port(),
+        control_port=_free_port(),
+        listen_host="127.0.0.1",
+    )
+    proxy.start()
+    data_url = f"http://127.0.0.1:{proxy._data_server.server_port}"
+    body = b'{"immutable":"callback"}'
+    first_client_status = []
+
+    def send_callback() -> None:
+        request = Request(
+            data_url + "/internal/v1/results/callback",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=2) as response:
+                first_client_status.append(response.status)
+        except HTTPError as error:
+            first_client_status.append(error.code)
+
+    try:
+        proxy._states["callback"].arm("hold-callback-ack")
+        first = threading.Thread(target=send_callback)
+        first.start()
+        assert proxy._states["callback"].reached.wait(timeout=2)
+
+        duplicate_request = Request(
+            data_url + "/internal/v1/results/callback",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(duplicate_request, timeout=2) as response:
+            duplicate_body = json.loads(response.read())
+            assert response.status == 202
+        assert duplicate_body["receipt_status"] == "DUPLICATE"
+        assert duplicate_body["result_id"] == "33333333-3333-4333-8333-333333333333"
+
+        proxy._states["callback"].release.set()
+        first.join(timeout=2)
+
+        snapshot = proxy._states["callback"].snapshot()
+        observations = snapshot["observations"]
+        assert not first.is_alive()
+        assert first_client_status == [502]
+        assert requests_seen == [body, body]
+        assert observations[0]["response_receipt_status"] == "STORED"
+        assert observations[0]["client_response_status"] == 502
+        assert observations[1]["response_receipt_status"] == "DUPLICATE"
+        assert "client_response_status" not in observations[1]
+    finally:
+        proxy._states["callback"].release.set()
+        proxy.close()
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=2)
+
+
 def test_r11_execution_barrier_proves_original_job_entered_simulation_before_release():
     proxy = R11FaultProxy(
         control_token="r11-test-control-token",

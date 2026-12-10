@@ -67,7 +67,7 @@ class _Barrier:
             self.used = True
             return self.mode
 
-    def observe(self, **value: Any) -> None:
+    def observe(self, **value: Any) -> dict[str, Any]:
         with self.observation_condition:
             self.observation_count += 1
             digest = value.get("body_sha256")
@@ -82,6 +82,7 @@ class _Barrier:
                 self.observations_truncated = True
                 self.observations[-1] = value
             self.observation_condition.notify_all()
+            return value
 
     def wait_for_callback_duplicate(self, result_id: str, timeout: float) -> bool:
         deadline = time.monotonic() + timeout
@@ -110,10 +111,11 @@ class _Barrier:
                 "body_sha256_consistent": self.body_sha256_consistent,
             }
 
-    def update_last(self, **value: Any) -> None:
-        with self.lock:
-            if self.observations:
-                self.observations[-1].update(value)
+    def update_observation(self, observation: dict[str, Any], **value: Any) -> None:
+        with self.observation_condition:
+            if any(item is observation for item in self.observations):
+                observation.update(value)
+                self.observation_condition.notify_all()
 
     def release_barrier(self) -> None:
         self.release.set()
@@ -220,12 +222,14 @@ class R11FaultProxy:
                 digest = hashlib.sha256(body).hexdigest()
 
                 if mode == "drop-before-forward":
-                    state.observe(body_sha256=digest, body_bytes=len(body), phase="held-before-upstream")
+                    observation = state.observe(
+                        body_sha256=digest, body_bytes=len(body), phase="held-before-upstream"
+                    )
                     state.reached.set()
                     if not state.release.wait(45):
                         owner._empty_response(self, 503)
                     else:
-                        state.update_last(client_response_status=502)
+                        state.update_observation(observation, client_response_status=502)
                         owner._empty_response(self, 502)
                     return
 
@@ -237,7 +241,7 @@ class R11FaultProxy:
                     return
 
                 response_observation = owner._response_observation(status, headers, response_body)
-                state.observe(
+                observation = state.observe(
                     body_sha256=digest,
                     body_bytes=len(body),
                     phase="upstream-response",
@@ -248,7 +252,7 @@ class R11FaultProxy:
                     if not state.release.wait(45):
                         owner._empty_response(self, 503)
                     else:
-                        state.update_last(client_response_status=502)
+                        state.update_observation(observation, client_response_status=502)
                         owner._empty_response(self, 502)
                     return
                 owner._respond_upstream(self, status, response_body, headers)
