@@ -4,9 +4,9 @@ Not part of the application (the runtime validator is A-RPC's) and not run by CI
 files of this directory tree. It never says that a deployment is ready; it reports which offline rules fail.
 
   python validate_manifest.py                                    run every case of ../manifest_negative.json
-  python validate_manifest.py <manifest.json> fixture|release [earlier.json ...]
-                                                                 check one manifest; the earlier ones are the pinned
-                                                                 manifests a reused token may refer to
+  python validate_manifest.py <manifest.json> fixture|anvil-verification|release [earlier.json ...]
+                                                                 check one manifest for that use; the earlier ones are
+                                                                 the pinned manifests a reused token may refer to
 """
 import copy
 import hashlib
@@ -27,6 +27,7 @@ PIN = load(CABI / "abi" / "pin.json")
 
 CONTRACTS = ("ComputeToken", "GPURegistry", "JobEscrow", "ResultAnchor")
 CHAINS = {"anvil": 31337, "sepolia": 11155111}
+MODES = ("fixture", "anvil-verification", "release")  # "fixture" tests the rules only and is never a readiness input
 UINT256_MAX = 2**256 - 1
 ADMIN, QUOTE_SIGNER = "DEFAULT_ADMIN_ROLE", "QUOTE_SIGNER_ROLE"
 ROLE_MATRIX = [(ADMIN, c) for c in CONTRACTS] + [
@@ -137,6 +138,7 @@ def check_reused_token(m, earlier):
         return ["E_PRIOR_MANIFEST_MISSING"]
     original = prior["contracts"]["ComputeToken"]
     same = (prior["deploymentId"] == ref["deploymentId"] and prior["chainId"] == m["chainId"]
+            and prior["manifestClass"] == m["manifestClass"]
             and lowered(original["address"]) == lowered(token["address"]) and original["version"] == token["version"]
             and lowered(original["provenance"]) == lowered(token["provenance"])
             and prior["config"]["token"] == m["config"]["token"]
@@ -146,7 +148,7 @@ def check_reused_token(m, earlier):
 
 def check_manifest(m, mode, earlier=()):
     """Returns the sorted error codes. Stages run in order; a failing stage stops the later ones."""
-    assert mode in ("fixture", "release")
+    assert mode in MODES
     # 1. nothing is left to be decided
     if any("PENDING_PARAMS" in s for s in strings(m)):
         return ["E_PENDING_PARAMS"]
@@ -169,6 +171,8 @@ def check_manifest(m, mode, earlier=()):
         return ["E_CHAIN_NOT_ALLOWED"]
     if CHAINS.get(m.get("environment")) != m.get("chainId"):
         return ["E_CHAIN_ENVIRONMENT_MISMATCH"]
+    if m.get("manifestClass") == "anvil-verification" and m.get("chainId") != CHAINS["anvil"]:
+        return ["E_VERIFICATION_CHAIN"]
     # 5. structure
     if any(CURRENT_ONLY & set(get(m, f"contracts/{c}/provenance/constructorArgs") or {}) for c in CONTRACTS):
         return ["E_GOVERNANCE_AS_CONSTRUCTOR"]
@@ -176,10 +180,18 @@ def check_manifest(m, mode, earlier=()):
         return ["E_SCHEMA"]
     # 6. semantics
     err = errors.add
-    if mode == "release" and m["manifestKind"] != "release":
-        err("E_FIXTURE_NOT_RELEASE")
-    elif mode == "release" and any(PLACEHOLDER.fullmatch(s) for s in strings(m)):
+    kind = m["manifestClass"]
+    if mode != "fixture" and kind != mode:
+        if kind == "placeholder-fixture":
+            err("E_FIXTURE_NEVER_READY")
+        else:
+            err("E_VERIFICATION_NOT_RELEASE" if mode == "release" else "E_MANIFEST_CLASS")
+    elif mode != "fixture" and any(PLACEHOLDER.fullmatch(s) for s in strings(m)):
         err("E_PLACEHOLDER_VALUE")  # an address or hash made of one repeated byte is a sample, not a deployment
+    if kind == "anvil-verification" and "approval" in m:
+        err("E_VERIFICATION_NOT_RELEASE")
+    if kind == "release" and "approval" not in m:
+        err("E_RELEASE_NOT_AUTHORIZED")
 
     contracts = m["contracts"]
     addresses = {c: contracts[c]["address"].lower() for c in CONTRACTS}
@@ -368,6 +380,7 @@ def run_vectors():
     bases = {"anvil": load(VECTORS / v["meta"]["anvilFixture"])}
     bases["sepoliaShape"] = apply_patch(bases["anvil"], v["sepoliaShapePatch"])
     bases["reusedToken"] = apply_patch(bases["anvil"], v["reusedTokenPatch"])
+    bases["anvilVerification"] = load(VECTORS / v["meta"]["anvilVerificationSample"])
     earlier = [bases["anvil"]]
     matched = mismatched = 0
     for case in v["cases"]:
@@ -377,7 +390,8 @@ def run_vectors():
         got = check_manifest(manifest, case["mode"], earlier)
         if "observationPatch" in case:
             assert not got, (case["id"], got)
-            got = check_observation(manifest, apply_patch(v["observation"], case["observationPatch"]))
+            seen = v["anvilVerificationObservation" if case["base"] == "anvilVerification" else "observation"]
+            got = check_observation(manifest, apply_patch(seen, case["observationPatch"]))
         if got == case["expect"]:
             matched += 1
         else:
@@ -392,5 +406,6 @@ if __name__ == "__main__":
     if len(sys.argv) == 1:
         sys.exit(run_vectors())
     found = check_manifest(load(pathlib.Path(sys.argv[1])), sys.argv[2], [load(pathlib.Path(p)) for p in sys.argv[3:]])
-    print("offline rules passed (chain checks not run)" if not found else " ".join(found))
+    note = {"fixture": "; not a readiness check", "anvil-verification": "; Anvil verification only, never release-ready", "release": ""}
+    print(f"offline rules passed (chain checks not run{note[sys.argv[2]]})" if not found else " ".join(found))
     sys.exit(1 if found else 0)

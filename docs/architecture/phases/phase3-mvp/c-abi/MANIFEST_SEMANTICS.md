@@ -7,16 +7,31 @@ to A-RPC (TV1) and is not written. Nothing here approves a deployment or a param
 addition. [vectors/tools/validate_manifest.py](vectors/tools/validate_manifest.py) is a reference implementation of the
 offline rules, a documentation tool only.
 
-## 1. Fixture and release
+## 1. Three classes of manifest (R198-08)
 
-| | Fixture | Release |
-|---|---|---|
-| `manifestKind` | `fixture` | `release` |
-| Values | disposable samples, isolated tests only | approved values only. None exists, so [vectors/manifest_release_template.json](vectors/manifest_release_template.json) says `PENDING_PARAMS` |
-| Runtime readiness | **never** | only after every offline rule of section 3 and every chain check of section 6 passes |
+[TV1], DEC-P3-CABI-02; the names are [new]. `manifestClass` says which one a manifest is.
 
-A release is refused while any value is `PENDING_PARAMS`, and while any address or 32-byte value consists of one byte
-repeated, which is how the samples are written. Passing the offline rules is not readiness.
+| | `placeholder-fixture` | `anvil-verification` | `release` |
+|---|---|---|---|
+| What | documentation sample for testing the rules | manifest of a disposable local Anvil deployment | a release or rehearsal |
+| Values | placeholders, mostly one byte repeated | the real addresses, code hashes and build provenance of that local deployment | approved values only. None exists, so [vectors/manifest_release_template.json](vectors/manifest_release_template.json) says `PENDING_PARAMS` |
+| Chain | as section 2 | `31337` only | as section 2 |
+| `approval` | as section 2 | refused | required, and separately given |
+| A consumer may conclude | nothing: **never** ready | after every offline rule and chain check: this local deployment is verified over a real RPC. **Never** release-ready | readiness, only after every offline rule of section 3 and every chain check of section 6, under a separate authorization that these documents do not give |
+
+The validator is told the use it checks for. A `placeholder-fixture` offered for `anvil-verification` or `release` is
+refused, and so is an `anvil-verification` manifest offered for `release`. For both of those uses a manifest is also
+refused while any value is `PENDING_PARAMS`, and while any address or 32-byte value consists of one byte repeated.
+Passing the offline rules is not readiness. `anvil-verification` is what lets A-RPC prove real RPC verification locally
+without claiming anything about a release.
+
+Samples:
+
+- [vectors/manifest_fixture_anvil.json](vectors/manifest_fixture_anvil.json), a `placeholder-fixture`. Its numbers are
+  test values: the daily cap, `maxQuoteTtlSeconds` and the admin delay in it are **not** candidates.
+- [vectors/manifest_synthetic_anvil_verification.json](vectors/manifest_synthetic_anvil_verification.json), the shape of
+  an `anvil-verification` manifest. Its values are **synthetic** (derived from the placeholders) and the observation
+  it is compared with is synthetic too. No contract was deployed and nothing was verified on any chain.
 
 Each contract entry separates its original `provenance` from its current `governanceState` (section 5).
 
@@ -30,7 +45,8 @@ the daily cap, `maxQuoteTtlSeconds` and the admin delay in it are **not** candid
 | `anvil` | `31337` (the default local Anvil chain) [new] | `eoa`, disposable |
 | `sepolia` | `11155111` | `multisig`, threshold 2 of 3 distinct owners; `approval` required |
 
-Every other chain ID is refused, mainnet included.
+Every other chain ID is refused, mainnet included, whatever the class. An `anvil-verification` manifest is accepted on
+`31337` only.
 
 ## 3. Offline rules
 
@@ -45,10 +61,14 @@ reported. The codes are labels of this reference, not an API contract.
 | 3 | `E_AMOUNT_UINT256_OVERFLOW` | each amount is at most `2^256 - 1` |
 | 4 | `E_CHAIN_NOT_ALLOWED` | `chainId` is in the allowlist |
 | 4 | `E_CHAIN_ENVIRONMENT_MISMATCH` | `chainId` is the one of `environment` |
+| 4 | `E_VERIFICATION_CHAIN` | an `anvil-verification` manifest is on `31337` |
 | 5 | `E_GOVERNANCE_AS_CONSTRUCTOR` | no `constructorArgs` states a current admin, a current delay or a pending change |
 | 5 | `E_SCHEMA` | the manifest matches the schema |
-| 6 | `E_FIXTURE_NOT_RELEASE` | a release check gets a release manifest |
-| 6 | `E_PLACEHOLDER_VALUE` | a release has no sample address or hash |
+| 6 | `E_FIXTURE_NEVER_READY` | a `placeholder-fixture` is not offered for `anvil-verification` or `release` |
+| 6 | `E_VERIFICATION_NOT_RELEASE` | an `anvil-verification` manifest is not offered for `release` and carries no `approval` |
+| 6 | `E_RELEASE_NOT_AUTHORIZED` | a `release` manifest carries an `approval` |
+| 6 | `E_MANIFEST_CLASS` | an `anvil-verification` check gets an `anvil-verification` manifest |
+| 6 | `E_PLACEHOLDER_VALUE` | a manifest offered for `anvil-verification` or `release` has no sample address or hash |
 | 6 | `E_CONTRACT_ADDRESS_DUPLICATE` | the four contract addresses differ |
 | 6 | `E_ROLE_MISSING`, `E_ROLE_DUPLICATE`, `E_ROLE_UNEXPECTED` | `roles` is exactly the matrix of section 3.1, each row once |
 | 6 | `E_ROLE_HOLDER_REUSED` | the seven service holders differ from each other and from governance |
@@ -141,7 +161,7 @@ written in a manifest, so a chain that shows one never matches.
 **Reused token.** `ComputeToken` with `reused: true` has `priorManifest`: the `deploymentId` of the earlier manifest,
 its `manifestSha256` (SHA-256 of that manifest serialized with object members sorted by name, no whitespace, UTF-8) and
 the `repositoryCommit` at which it is pinned. The token's address, version, whole `provenance`, `config.token`, claim
-amount and daily cap must equal those of that manifest. They are **not** required to match the source commit, deployer
+amount and daily cap must equal those of that manifest, which is of the same class. They are **not** required to match the source commit, deployer
 or build pin of the contracts deployed now. Its `abiSha256` must still be that of the current artifact, since the
 consumers call it with that ABI. The earlier manifest is a file the consumer is given: there is no registry or service.
 It is never overwritten, and the obligations of the earlier deployment stay until reconciled
@@ -162,8 +182,8 @@ can.
 
 ## 6. Chain checks (runtime, A-RPC)
 
-Run at a finalized block against the pinned RPC. The reference validator compares them only with a **synthetic**
-observation in the vectors; nothing has been read from a chain.
+Run at a finalized block against the pinned RPC, for `anvil-verification` and for `release` alike. The reference
+validator compares them only with the **synthetic** observations in the vectors; nothing has been read from a chain.
 
 | Code | Check |
 |---|---|
@@ -184,5 +204,5 @@ hash, threshold and owners match `governance.multisig`, and the approval referen
 
 ## 7. Vectors
 
-[vectors/manifest_negative.json](vectors/manifest_negative.json): 73 cases, 67 negative and 6 positive. Each negative
+[vectors/manifest_negative.json](vectors/manifest_negative.json): 82 cases, 75 negative and 7 positive. Each negative
 case breaks one rule and expects exactly its code. Run: [vectors/README.md](vectors/README.md).

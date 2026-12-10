@@ -8,7 +8,7 @@ Status: **PROPOSED**, like the documents they follow. What each case is: [SIGNIN
 | `siwe.json` | 13 signature, 6 stateful |
 | `anchor.json` | 20 |
 | `action_digest.json` | 8 positive, 43 negative |
-| `manifest_negative.json` | 73 (67 negative, 6 positive), see the last section |
+| `manifest_negative.json` | 82 (75 negative, 7 positive), see the last section |
 
 The two scripts in `tools/` are **documentation tools**. The application does not import them, no test or CI job runs
 them, and they must not be used as runtime code. They use public Anvil test keys and a fixed test seed only.
@@ -49,7 +49,8 @@ path. `meta.generatedWith` records the exact Python patch version, so another pa
 
 ## Manifest cases
 
-`manifest_negative.json` is hand-written data (73 cases) over `manifest_fixture_anvil.json`, run by
+`manifest_negative.json` is hand-written data (82 cases) over `manifest_fixture_anvil.json` and the synthetic
+`manifest_synthetic_anvil_verification.json`, run by
 [tools/validate_manifest.py](tools/validate_manifest.py), the reference validator of
 [MANIFEST_SEMANTICS.md](../MANIFEST_SEMANTICS.md). It needs no network once the two packages are present, and reads no
 chain.

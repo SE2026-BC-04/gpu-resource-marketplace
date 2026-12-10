@@ -254,8 +254,9 @@ All five were open in revision `bccd636`.
 
 | File | What it is |
 |---|---|
-| [vectors/manifest_fixture_anvil.json](vectors/manifest_fixture_anvil.json) | a fixture for isolated tests on local Anvil. Addresses and hashes are repeated digits, dates and versions of contracts are invented, and its numbers are samples. It never passes runtime readiness |
+| [vectors/manifest_fixture_anvil.json](vectors/manifest_fixture_anvil.json) | a `placeholder-fixture` for isolated tests on local Anvil. Addresses and hashes are repeated digits, dates and versions of contracts are invented, and its numbers are samples. It never passes runtime readiness |
+| [vectors/manifest_synthetic_anvil_verification.json](vectors/manifest_synthetic_anvil_verification.json) | the shape of an `anvil-verification` manifest, with synthetic values. It records no deployment and is never release-ready |
 | [vectors/manifest_release_template.json](vectors/manifest_release_template.json) | the shape of a Sepolia release with every undecided value written as `PENDING_PARAMS`. It is refused by design |
 
-The rules, including the exact chain IDs and the role matrix, are in
+The three classes and the rules, including the exact chain IDs and the role matrix, are in
 [MANIFEST_SEMANTICS.md](MANIFEST_SEMANTICS.md).

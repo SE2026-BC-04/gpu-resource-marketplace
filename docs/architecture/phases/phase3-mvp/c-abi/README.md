@@ -27,7 +27,7 @@ Where a document here adds something the reference does not contain, it says so.
 | [SIGNING.md](SIGNING.md) | EIP-712 Quote, SIWE wallet proof, result commitment | PROPOSED, written |
 | [ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) | Roles, misuse limits, pause and drain, deployment order, runbook | PROPOSED, written |
 | [abi/](abi/README.md) | ABI JSON, selectors, topics, role IDs, unknown-record reads (compiler output from declaration-only sources) | PROPOSED, written |
-| [manifest.schema.json](manifest.schema.json), [MANIFEST_SEMANTICS.md](MANIFEST_SEMANTICS.md) | Deployment manifest structure, semantic rules, fixture and release template | PROPOSED, written |
+| [manifest.schema.json](manifest.schema.json), [MANIFEST_SEMANTICS.md](MANIFEST_SEMANTICS.md) | Deployment manifest structure, semantic rules, the three manifest classes with samples | PROPOSED, written |
 | [vectors/quote.json](vectors/quote.json), [vectors/siwe.json](vectors/siwe.json), [vectors/anchor.json](vectors/anchor.json), [vectors/action_digest.json](vectors/action_digest.json) | Quote, wallet proof, anchor commitment and action digest vectors | PROPOSED, written |
 | [vectors/README.md](vectors/README.md) | How to regenerate and check the vectors (documentation tools in `vectors/tools/`) | written |
 

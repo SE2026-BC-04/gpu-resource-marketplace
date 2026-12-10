@@ -4,7 +4,8 @@
     "rules": "MANIFEST_SEMANTICS.md",
     "format": "Each case applies the patch (JSON pointer operations) to a base manifest, or reads `file`, and runs the validator in `mode`. A negative case breaks one rule and expects exactly that one code. With `observationPatch` the patched manifest must pass first, then the patched observation is compared with it. The base `reusedToken` is `reusedTokenPatch` applied to the Anvil fixture, which is the earlier manifest its token refers to; the validator is given that fixture as the only pinned earlier manifest.",
     "anvilFixture": "manifest_fixture_anvil.json",
-    "values": "All addresses, hashes and numbers are samples for isolated tests. None is a release parameter. The observation is synthetic: nothing was read from a chain."
+    "values": "All addresses, hashes and numbers are samples for isolated tests. None is a release parameter. Both observations are synthetic: nothing was read from a chain. The Anvil verification sample has derived, invented values and records no deployment.",
+    "anvilVerificationSample": "manifest_synthetic_anvil_verification.json"
   },
   "sepoliaShapePatch": [
     {
@@ -97,7 +98,7 @@
       "path": "/contracts/ComputeToken/priorManifest",
       "value": {
         "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-        "manifestSha256": "0xa3b60da071e1a087e09243f1dc58ef361b13ac6ce8b5d08808f9983f26b8828e",
+        "manifestSha256": "0xb08ac271a6f0aaae14925daa2b6630678e886be8b200257b2633d6c0e3df24e4",
         "repositoryCommit": "abababababababababababababababababababab"
       }
     },
@@ -251,6 +252,110 @@
       }
     }
   },
+  "anvilVerificationObservation": {
+    "chainId": 31337,
+    "codeHashes": {
+      "ComputeToken": "0xc44510d359b0263beb7d80436cc1a4f992c0aabd959653783b847883e0ab2ea4",
+      "GPURegistry": "0xf155297c8c067e48f3e46d71721e5ca435f475c9e4a86ef92dab541f91837793",
+      "JobEscrow": "0x6896480e3ae1d6fb8e1df6da3ddcc158936190b10b8d2fa06ca6105be5b481ab",
+      "ResultAnchor": "0x8b3182fa0c710346c95abf26ad4e8be5b6292001f7c339668a632a3eeb4c6556"
+    },
+    "getters": {
+      "ComputeToken": {
+        "deploymentId": "0xf47ac7f81662a86fe110172d2211ea2c295343ada25a3cb526afc84d7c143fcc",
+        "name": "Foxism Test Credit",
+        "symbol": "FXTC",
+        "decimals": 18,
+        "cap": "1000000000000000000000000",
+        "claimAmount": "100000000000000000000",
+        "dailyCap": "500000000000000000000"
+      },
+      "GPURegistry": {
+        "deploymentId": "0xf47ac7f81662a86fe110172d2211ea2c295343ada25a3cb526afc84d7c143fcc"
+      },
+      "JobEscrow": {
+        "deploymentId": "0xf47ac7f81662a86fe110172d2211ea2c295343ada25a3cb526afc84d7c143fcc",
+        "token": "0x503df727026ef174f4771ac87e4385559104caa6",
+        "registry": "0x236cf340367a4f33738de875fd076d380910c063",
+        "maxQuoteTtl": 3600,
+        "quoteTypeHash": "0x241b0d7102c2c91a1a4371d419320863f254fe4a3ad9745598bf98c0be7a52c8",
+        "domainSeparator": "0xb1a832b53345179d54d57ca11fd86ae82362d56bf9d854729d8e8b16d968a5e8"
+      },
+      "ResultAnchor": {
+        "deploymentId": "0xf47ac7f81662a86fe110172d2211ea2c295343ada25a3cb526afc84d7c143fcc",
+        "supportedSchemeVersion": 1
+      }
+    },
+    "roleMembers": {
+      "ComputeToken": {
+        "DEFAULT_ADMIN_ROLE": [
+          "0xc0c9fff20b2fa1dd87a2f119463f1f228db3d74a"
+        ],
+        "FAUCET_MINTER_ROLE": [
+          "0x25f438277698b87cd96ceb56e88639ca2e592574"
+        ]
+      },
+      "GPURegistry": {
+        "DEFAULT_ADMIN_ROLE": [
+          "0xc0c9fff20b2fa1dd87a2f119463f1f228db3d74a"
+        ],
+        "REGISTRAR_ROLE": [
+          "0x85ef2e4e56a3368fa1ba3fb79186a52553518ceb"
+        ]
+      },
+      "JobEscrow": {
+        "DEFAULT_ADMIN_ROLE": [
+          "0xc0c9fff20b2fa1dd87a2f119463f1f228db3d74a"
+        ],
+        "QUOTE_SIGNER_ROLE": [
+          "0x7e4c0a8e009a449f8048dbb4cb81bd4bf7490f5a"
+        ],
+        "BINDER_ROLE": [
+          "0xe2cca2a09b2a61f2abe4f004393ca85b48027cb5"
+        ],
+        "SETTLEMENT_ROLE": [
+          "0x53904dbc06a4c72144586d0324d3ce6cc55558d0"
+        ],
+        "PAUSER_ROLE": [
+          "0x34c9c290864b256b63ee96de0aee95dd53a797ef"
+        ]
+      },
+      "ResultAnchor": {
+        "DEFAULT_ADMIN_ROLE": [
+          "0xc0c9fff20b2fa1dd87a2f119463f1f228db3d74a"
+        ],
+        "ANCHOR_PUBLISHER_ROLE": [
+          "0x6a19b337753a617ea023509c0743a4a83c17015e"
+        ]
+      }
+    },
+    "governanceState": {
+      "ComputeToken": {
+        "defaultAdmin": "0xc0c9fff20b2fa1dd87a2f119463f1f228db3d74a",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      },
+      "GPURegistry": {
+        "defaultAdmin": "0xc0c9fff20b2fa1dd87a2f119463f1f228db3d74a",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      },
+      "JobEscrow": {
+        "defaultAdmin": "0xc0c9fff20b2fa1dd87a2f119463f1f228db3d74a",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      },
+      "ResultAnchor": {
+        "defaultAdmin": "0xc0c9fff20b2fa1dd87a2f119463f1f228db3d74a",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      }
+    }
+  },
   "cases": [
     {
       "id": "P-01",
@@ -354,6 +459,15 @@
           "value": 2
         }
       ]
+    },
+    {
+      "id": "P-07",
+      "description": "Anvil verification-only sample against a synthetic observation: nothing was read from a chain, and this is not release readiness",
+      "base": "anvilVerification",
+      "mode": "anvil-verification",
+      "patch": [],
+      "expect": [],
+      "observationPatch": []
     },
     {
       "id": "N-01",
@@ -1079,7 +1193,7 @@
           "path": "/contracts/ComputeToken/priorManifest",
           "value": {
             "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-            "manifestSha256": "0xa3b60da071e1a087e09243f1dc58ef361b13ac6ce8b5d08808f9983f26b8828e",
+            "manifestSha256": "0xb08ac271a6f0aaae14925daa2b6630678e886be8b200257b2633d6c0e3df24e4",
             "repositoryCommit": "abababababababababababababababababababab"
           }
         }
@@ -1229,24 +1343,32 @@
     },
     {
       "id": "N-52",
-      "description": "a fixture offered as a release",
+      "description": "a placeholder fixture offered as a release",
       "base": "anvil",
       "mode": "release",
       "patch": [],
       "expect": [
-        "E_FIXTURE_NOT_RELEASE"
+        "E_FIXTURE_NEVER_READY"
       ]
     },
     {
       "id": "N-53",
-      "description": "a fixture relabelled as a release",
+      "description": "a placeholder fixture relabelled as a release",
       "base": "anvil",
       "mode": "release",
       "patch": [
         {
           "op": "replace",
-          "path": "/manifestKind",
+          "path": "/manifestClass",
           "value": "release"
+        },
+        {
+          "op": "add",
+          "path": "/approval",
+          "value": {
+            "reference": "FIXTURE ONLY: no approval exists",
+            "approvedAt": "2000-01-01T00:00:00Z"
+          }
         }
       ],
       "expect": [
@@ -1319,6 +1441,138 @@
       ],
       "expect": [
         "E_GOVERNANCE_AS_CONSTRUCTOR"
+      ]
+    },
+    {
+      "id": "N-58",
+      "description": "a placeholder fixture offered for Anvil verification",
+      "base": "anvil",
+      "mode": "anvil-verification",
+      "patch": [],
+      "expect": [
+        "E_FIXTURE_NEVER_READY"
+      ]
+    },
+    {
+      "id": "N-59",
+      "description": "a placeholder fixture relabelled as an Anvil verification manifest",
+      "base": "anvil",
+      "mode": "anvil-verification",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/manifestClass",
+          "value": "anvil-verification"
+        }
+      ],
+      "expect": [
+        "E_PLACEHOLDER_VALUE"
+      ]
+    },
+    {
+      "id": "N-60",
+      "description": "an Anvil verification manifest offered as release-ready",
+      "base": "anvilVerification",
+      "mode": "release",
+      "patch": [],
+      "expect": [
+        "E_VERIFICATION_NOT_RELEASE"
+      ]
+    },
+    {
+      "id": "N-61",
+      "description": "an Anvil verification manifest that carries a release approval",
+      "base": "anvilVerification",
+      "mode": "anvil-verification",
+      "patch": [
+        {
+          "op": "add",
+          "path": "/approval",
+          "value": {
+            "reference": "FIXTURE ONLY: no approval exists",
+            "approvedAt": "2000-01-01T00:00:00Z"
+          }
+        }
+      ],
+      "expect": [
+        "E_VERIFICATION_NOT_RELEASE"
+      ]
+    },
+    {
+      "id": "N-62",
+      "description": "an Anvil verification manifest relabelled as a release without an approval",
+      "base": "anvilVerification",
+      "mode": "release",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/manifestClass",
+          "value": "release"
+        }
+      ],
+      "expect": [
+        "E_RELEASE_NOT_AUTHORIZED"
+      ]
+    },
+    {
+      "id": "N-63",
+      "description": "an Anvil verification manifest on Sepolia",
+      "base": "anvilVerification",
+      "mode": "anvil-verification",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/environment",
+          "value": "sepolia"
+        },
+        {
+          "op": "replace",
+          "path": "/chainId",
+          "value": 11155111
+        }
+      ],
+      "expect": [
+        "E_VERIFICATION_CHAIN"
+      ]
+    },
+    {
+      "id": "N-64",
+      "description": "an Anvil verification manifest on mainnet",
+      "base": "anvilVerification",
+      "mode": "anvil-verification",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/chainId",
+          "value": 1
+        }
+      ],
+      "expect": [
+        "E_CHAIN_NOT_ALLOWED"
+      ]
+    },
+    {
+      "id": "N-65",
+      "description": "a release manifest offered for Anvil verification",
+      "base": "anvilVerification",
+      "mode": "anvil-verification",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/manifestClass",
+          "value": "release"
+        },
+        {
+          "op": "add",
+          "path": "/approval",
+          "value": {
+            "reference": "FIXTURE ONLY: no approval exists",
+            "approvedAt": "2000-01-01T00:00:00Z"
+          }
+        }
+      ],
+      "expect": [
+        "E_MANIFEST_CLASS"
       ]
     },
     {

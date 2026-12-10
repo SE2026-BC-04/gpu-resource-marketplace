@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "revision": "PENDING_PARAMS",
-  "manifestKind": "release",
+  "manifestClass": "release",
   "deploymentId": "PENDING_PARAMS",
   "previousDeploymentId": "PENDING_PARAMS",
   "environment": "sepolia",

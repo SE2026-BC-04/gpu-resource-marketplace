@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "revision": 1,
-  "manifestKind": "fixture",
+  "manifestClass": "placeholder-fixture",
   "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
   "previousDeploymentId": null,
   "environment": "anvil",
