@@ -279,12 +279,18 @@ def manager_engine(migrated_database_with_teardown: Engine, test_database: Any) 
             engine.dispose()
 
 
-def manager_uow(engine: Engine, *, session_class: type[Session] = Session, lock_timeout_ms: int = 1_500) -> Any:
+def manager_uow(
+    engine: Engine,
+    *,
+    session_class: type[Session] = Session,
+    lock_timeout_ms: int = 1_500,
+    statement_timeout_ms: int = 15_000,
+) -> Any:
     return PostgresUnitOfWork(
         sessionmaker(engine, class_=session_class),
         identity=MANAGER_IDENTITY,
         lock_timeout_ms=lock_timeout_ms,
-        statement_timeout_ms=15_000,
+        statement_timeout_ms=statement_timeout_ms,
     )
 
 

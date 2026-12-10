@@ -11,6 +11,7 @@ from typing import Self
 
 import pytest
 
+from tools.cd import local_registry_test, publish_cli
 from tools.cd.compose_contract import (
     validate_deployment_env_file_scope,
     validate_effective_compose,
@@ -304,6 +305,79 @@ def test_archive_verification_binds_checksum_source_tree_and_exact_images(tmp_pa
         verify_archive(archive, checksum, provenance_file,
                        repository="se2026-bc-04/gpu-resource-marketplace",
                        tested_sha="1" * 40, tested_tree="2" * 40, run_id="1234", run_attempt="1")
+
+
+def test_manual_archive_verification_requires_provenance_for_the_exact_requested_sha(tmp_path: Path) -> None:
+    archive, checksum, provenance_file, provenance = _archive_fixture(tmp_path, event="workflow_dispatch")
+    provenance["requested_commit_sha"] = "1" * 40
+    provenance_file.write_text(json.dumps(provenance), encoding="utf-8")
+    verified, _ = verify_archive(
+        archive, checksum, provenance_file,
+        repository="se2026-bc-04/gpu-resource-marketplace", tested_sha="1" * 40,
+        tested_tree="2" * 40, run_id="1234", run_attempt="1", event="workflow_dispatch",
+        requested_sha="1" * 40,
+    )
+    assert verified["requested_commit_sha"] == "1" * 40
+
+
+@pytest.mark.parametrize("requested_sha", [None, "3" * 40, "not-a-sha"])
+def test_manual_archive_verification_rejects_missing_or_mismatched_requested_sha(
+    tmp_path: Path, requested_sha: str | None
+) -> None:
+    archive, checksum, provenance_file, provenance = _archive_fixture(tmp_path, event="workflow_dispatch")
+    provenance["requested_commit_sha"] = "1" * 40
+    provenance_file.write_text(json.dumps(provenance), encoding="utf-8")
+    with pytest.raises(ValueError, match="requested"):
+        verify_archive(
+            archive, checksum, provenance_file,
+            repository="se2026-bc-04/gpu-resource-marketplace", tested_sha="1" * 40,
+            tested_tree="2" * 40, run_id="1234", run_attempt="1", event="workflow_dispatch",
+            requested_sha=requested_sha,
+        )
+
+
+def test_local_registry_verification_uses_requested_tested_sha_not_workflow_default_sha(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tested_sha = "1" * 40
+    monkeypatch.setenv("GPM_LOCAL_REGISTRY_PREFIX", "127.0.0.1:5000/gpm-ci/gpu-resource-marketplace")
+    monkeypatch.setenv("GITHUB_SHA", "2" * 40)
+    monkeypatch.setenv("TESTED_COMMIT_SHA", tested_sha)
+    monkeypatch.setenv("GPM_REQUESTED_COMMIT_SHA", tested_sha)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setattr(local_registry_test.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, "", ""))
+
+    def fake_publish(argv: list[str]) -> int:
+        output_index = argv.index("--output") + 1
+        Path(argv[output_index]).write_text(
+            json.dumps({
+                "images": [{}, {}, {}],
+                "tested_commit_sha": tested_sha,
+                "requested_commit_sha": tested_sha,
+            }),
+            encoding="utf-8",
+        )
+        return 0
+
+    monkeypatch.setattr(local_registry_test, "publish_main", fake_publish)
+    assert local_registry_test.main() == 0
+
+
+def test_manual_workflow_dispatch_cannot_enter_registry_publication_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("GPM_REGISTRY_PUBLISH_ENABLED", "true")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "SE2026-BC-04/gpu-resource-marketplace")
+    result = publish_cli.main([
+        "--archive", str(tmp_path / "archive.tar"),
+        "--checksum", str(tmp_path / "archive.sha256"),
+        "--provenance", str(tmp_path / "provenance.json"),
+        "--target-prefix", "ghcr.io/se2026-bc-04/gpu-resource-marketplace",
+        "--output", str(tmp_path / "release.json"),
+    ])
+    assert result == 1
 
 
 class _FakeDocker:
@@ -1413,59 +1487,63 @@ def test_ci_contains_only_two_workflows_and_fail_closed_cd_jobs() -> None:
     validate_workflows()
 
 
-def test_workflow_policy_rejects_runner_gate_without_identity_and_isolation_decisions(tmp_path: Path) -> None:
-    source = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+def _copy_workflow_policy_inputs(tmp_path: Path) -> Path:
+    source = Path(__file__).resolve().parents[2]
     target = tmp_path / ".github" / "workflows"
     target.mkdir(parents=True)
     for name in ("ci-cd.yml", "test-concurrency.yml"):
-        content = (source / name).read_text(encoding="utf-8")
-        if name == "ci-cd.yml":
-            content = content.replace(
-                "      vars.GPM_DEPLOY_RUNNER_TRUST_APPROVED == 'true' &&\n", "", 1,
-            )
-        (target / name).write_text(content, encoding="utf-8")
+        (target / name).write_text(
+            (source / ".github" / "workflows" / name).read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+    route_checks = tmp_path / "tools" / "ci" / "route_checks.py"
+    route_checks.parent.mkdir(parents=True)
+    route_checks.write_text(
+        (source / "tools" / "ci" / "route_checks.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    return target
+
+
+def test_workflow_policy_rejects_runner_gate_without_identity_and_isolation_decisions(tmp_path: Path) -> None:
+    target = _copy_workflow_policy_inputs(tmp_path)
+    ci_path = target / "ci-cd.yml"
+    content = ci_path.read_text(encoding="utf-8").replace(
+        "      vars.GPM_DEPLOY_RUNNER_TRUST_APPROVED == 'true' &&\n", "", 1,
+    )
+    ci_path.write_text(content, encoding="utf-8")
     with pytest.raises(ValueError, match="explicit runner trust decisions"):
         validate_workflows(tmp_path)
 
 
 def test_workflow_policy_rejects_replacing_the_publisher_fifo_queue(tmp_path: Path) -> None:
-    source = Path(__file__).resolve().parents[2] / ".github" / "workflows"
-    target = tmp_path / ".github" / "workflows"
-    target.mkdir(parents=True)
-    for name in ("ci-cd.yml", "test-concurrency.yml"):
-        content = (source / name).read_text(encoding="utf-8")
-        if name == "ci-cd.yml":
-            content = content.replace("      queue: max\n", "      queue: single\n", 1)
-        (target / name).write_text(content, encoding="utf-8")
+    target = _copy_workflow_policy_inputs(tmp_path)
+    ci_path = target / "ci-cd.yml"
+    content = ci_path.read_text(encoding="utf-8").replace(
+        "      queue: max\n", "      queue: single\n", 1,
+    )
+    ci_path.write_text(content, encoding="utf-8")
 
     with pytest.raises(ValueError, match="publisher must use queue: max"):
         validate_workflows(tmp_path)
 
 
 def test_workflow_policy_rejects_a_third_permanent_workflow(tmp_path: Path) -> None:
-    target = tmp_path / ".github" / "workflows"
-    target.mkdir(parents=True)
-    original = Path(".github/workflows")
-    for name in ("ci-cd.yml", "test-concurrency.yml"):
-        (target / name).write_text((original / name).read_text(encoding="utf-8"), encoding="utf-8")
+    target = _copy_workflow_policy_inputs(tmp_path)
     (target / "deployment.yml").write_text("name: unexpected\n", encoding="utf-8")
     with pytest.raises(ValueError, match="exactly the primary and concurrency workflows"):
         validate_workflows(tmp_path)
 
 
 def test_workflow_policy_rejects_write_permission_outside_publisher(tmp_path: Path) -> None:
-    target = tmp_path / ".github" / "workflows"
-    target.mkdir(parents=True)
-    original = Path(".github/workflows")
-    workflow = (original / "ci-cd.yml").read_text(encoding="utf-8")
+    target = _copy_workflow_policy_inputs(tmp_path)
+    workflow_path = target / "ci-cd.yml"
+    workflow = workflow_path.read_text(encoding="utf-8")
     workflow = workflow.replace(
         "  validate:\n    name: Validate source, locks, and Compose\n",
         "  validate:\n    name: Validate source, locks, and Compose\n    permissions:\n      contents: write\n",
         1,
     )
-    (target / "ci-cd.yml").write_text(workflow, encoding="utf-8")
-    (target / "test-concurrency.yml").write_text(
-        (original / "test-concurrency.yml").read_text(encoding="utf-8"), encoding="utf-8"
-    )
+    workflow_path.write_text(workflow, encoding="utf-8")
     with pytest.raises(ValueError, match="unauthorized write permission"):
         validate_workflows(tmp_path)

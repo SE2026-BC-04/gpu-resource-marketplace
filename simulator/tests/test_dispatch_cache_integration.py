@@ -1057,12 +1057,13 @@ def test_fastapi_lifespan_closes_injected_cache_on_shutdown() -> None:
     async def exercise_lifespan() -> tuple[int, int]:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://simulator.test") as client:
-            async with app.router.lifespan_context(app):
-                accepted = await client.post(
-                    "/internal/v1/executions",
-                    headers={"Authorization": f"Bearer {MANAGER_TOKEN}"},
-                    json=dispatch(),
-                )
+            with pytest.raises(RuntimeError, match="producer executor did not drain"):
+                async with app.router.lifespan_context(app):
+                    accepted = await client.post(
+                        "/internal/v1/executions",
+                        headers={"Authorization": f"Bearer {MANAGER_TOKEN}"},
+                        json=dispatch(),
+                    )
             after_close = await client.post(
                 "/internal/v1/executions",
                 headers={"Authorization": f"Bearer {MANAGER_TOKEN}"},

@@ -77,8 +77,19 @@ def graph(owner: Engine) -> tuple[Any, ...]:
         )
 
 
-def allocate(engine: Engine, listing_id: str, proof: Any) -> Any:
-    return adapter(engine).allocate_one_listing(UUID(listing_id), proof)
+def allocate(
+    engine: Engine,
+    listing_id: str,
+    proof: Any,
+    *,
+    lock_timeout_ms: int = 1_500,
+    statement_timeout_ms: int = 7_000,
+) -> Any:
+    return adapter(
+        engine,
+        lock_timeout_ms=lock_timeout_ms,
+        statement_timeout_ms=statement_timeout_ms,
+    ).allocate_one_listing(UUID(listing_id), proof)
 
 
 @contextmanager

@@ -155,7 +155,7 @@ class FinalizationResourceAdapter:
             return None
 
         try:
-            self._admission.submit(
+            self._admission.submit_db(
                 lane,
                 _ONE_UOW,
                 operation,

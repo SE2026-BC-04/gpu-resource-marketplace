@@ -39,11 +39,11 @@ async def _deliver_fake_transport_observation(observation):
         settled.append((received_claim, received_observation))
 
     coordinator = OutboxDispatchCoordinator(
-        claim_one_committed=claim_one_committed,
+        claim_for_context=lambda _context: claim_one_committed(),
         dispatch=dispatch,
         settle=settle,
     )
-    await coordinator.run_once()
+    await coordinator.run_once(object())
     return claim, calls, settled
 
 
@@ -87,12 +87,12 @@ def test_out_02_empty_due_scan_records_progress_and_heartbeat() -> None:
             stop_event.set()
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_no_due_work,
+            claim_for_context=lambda _context: claim_no_due_work(),
             dispatch=unexpected_dispatch,
             settle=unexpected_settlement,
         )
         poller = OutboxPoller(
-            cycle=coordinator.run_once,
+            cycle=lambda: coordinator.run_once(object()),
             stop_event=stop_event,
             claim_allowed=lambda: True,
             monotonic_clock=lambda: 12.5,
@@ -209,11 +209,11 @@ def test_out_06_claim_dispatch_settlement_order_is_preserved() -> None:
             events.append("settlement")
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_one_committed,
+            claim_for_context=lambda _context: claim_one_committed(),
             dispatch=dispatch,
             settle=settle,
         )
-        await coordinator.run_once()
+        await coordinator.run_once(object())
         assert events == ["claim_committed", "dispatch", "settlement"]
 
     asyncio.run(scenario())
@@ -235,12 +235,12 @@ def test_out_07_claim_failure_never_starts_http_dispatch() -> None:
             calls.append("settlement")
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_one_committed,
+            claim_for_context=lambda _context: claim_one_committed(),
             dispatch=dispatch,
             settle=settle,
         )
         with pytest.raises(RuntimeError, match="claim failed"):
-            await coordinator.run_once()
+            await coordinator.run_once(object())
         assert calls == ["claim"]
 
     asyncio.run(scenario())
@@ -267,11 +267,11 @@ def test_out_08_accepted_transport_outcome_is_settled_without_finalization() -> 
             calls.append("settlement")
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_one_committed,
+            claim_for_context=lambda _context: claim_one_committed(),
             dispatch=dispatch,
             settle=settle,
         )
-        await coordinator.run_once()
+        await coordinator.run_once(object())
         assert calls == ["claim", "dispatch", "settlement"]
 
     asyncio.run(scenario())
@@ -294,11 +294,11 @@ def test_out_09_transport_failure_outcome_is_not_rewritten_as_success() -> None:
             settled.append(outcome)
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_one_committed,
+            claim_for_context=lambda _context: claim_one_committed(),
             dispatch=dispatch,
             settle=settle,
         )
-        await coordinator.run_once()
+        await coordinator.run_once(object())
         assert settled == [transport_failure]
 
     asyncio.run(scenario())
@@ -323,12 +323,12 @@ def test_out_10_unknown_claim_commit_outcome_is_not_blindly_dispatched() -> None
             calls.append("settlement")
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_one_committed,
+            claim_for_context=lambda _context: claim_one_committed(),
             dispatch=dispatch,
             settle=settle,
         )
         with pytest.raises(CommitOutcomeUnknown):
-            await coordinator.run_once()
+            await coordinator.run_once(object())
         assert calls == ["claim"]
 
     asyncio.run(scenario())
@@ -384,14 +384,14 @@ def test_out_12_concurrent_coordinator_calls_reject_unbounded_submissions() -> N
             return None
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_one_committed,
+            claim_for_context=lambda _context: claim_one_committed(),
             dispatch=dispatch,
             settle=settle,
         )
-        first_run = asyncio.create_task(coordinator.run_once())
+        first_run = asyncio.create_task(coordinator.run_once(object()))
         await claim_started.wait()
         with pytest.raises(RuntimeError, match="already running"):
-            await coordinator.run_once()
+            await coordinator.run_once(object())
         release_claim.set()
         await asyncio.wait_for(first_run, timeout=1)
         assert claim_calls == 1
@@ -421,12 +421,12 @@ def test_out_13_settlement_failure_propagates_without_retrying_claim() -> None:
             raise RuntimeError("settlement failed")
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_one_committed,
+            claim_for_context=lambda _context: claim_one_committed(),
             dispatch=dispatch,
             settle=settle,
         )
         with pytest.raises(RuntimeError, match="settlement failed"):
-            await coordinator.run_once()
+            await coordinator.run_once(object())
         assert (claim_calls, dispatch_calls, settlement_calls) == (1, 1, 1)
 
     asyncio.run(scenario())
@@ -565,19 +565,37 @@ def test_out_17_missing_required_ports_fail_closed() -> None:
         )
     for missing_port in ("claim", "dispatch", "settle"):
         ports = {
-            "claim_one_committed": lambda: asyncio.sleep(0),
+            "claim_for_context": lambda _context: asyncio.sleep(0),
             "dispatch": lambda _claim: asyncio.sleep(0, result=object()),
             "settle": lambda _claim, _outcome: asyncio.sleep(0),
         }
         ports[
             {
-                "claim": "claim_one_committed",
+                "claim": "claim_for_context",
                 "dispatch": "dispatch",
                 "settle": "settle",
             }[missing_port]
         ] = None
         with pytest.raises(ValueError, match="port is required"):
             OutboxDispatchCoordinator(**ports)
+
+
+def test_out_17_transition_era_single_claim_port_is_rejected() -> None:
+    async def claim_one_committed():
+        return object()
+
+    async def dispatch(_claim):
+        return object()
+
+    async def settle(_claim, _outcome):
+        return None
+
+    with pytest.raises(TypeError):
+        OutboxDispatchCoordinator(
+            claim_one_committed=claim_one_committed,
+            dispatch=dispatch,
+            settle=settle,
+        )
 
 
 def test_out_18_secret_or_payload_exception_text_is_not_logged(
@@ -596,12 +614,12 @@ def test_out_18_secret_or_payload_exception_text_is_not_logged(
             return None
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_one_committed,
+            claim_for_context=lambda _context: claim_one_committed(),
             dispatch=dispatch,
             settle=settle,
         )
         with pytest.raises(RuntimeError, match="SYNTHETIC-SENSITIVE-LOG-SENTINEL"):
-            await coordinator.run_once()
+            await coordinator.run_once(object())
 
     asyncio.run(scenario())
     assert "SYNTHETIC-SENSITIVE-LOG-SENTINEL" not in caplog.text
@@ -624,12 +642,12 @@ def test_out_19_duplicate_delivery_keeps_opaque_claim_handle_unchanged() -> None
             observed_settlement.append(received_claim)
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_one_committed,
+            claim_for_context=lambda _context: claim_one_committed(),
             dispatch=dispatch,
             settle=settle,
         )
-        await coordinator.run_once()
-        await coordinator.run_once()
+        await coordinator.run_once(object())
+        await coordinator.run_once(object())
         # Mock-port identity only; this does not verify DB CAS or fencing.
         assert observed_dispatch == [claim, claim]
         assert observed_settlement == [claim, claim]
@@ -782,12 +800,12 @@ def test_out_p2_06_escaped_expected_timeout_propagates_without_settlement() -> N
             calls.append("settle")
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_one_committed,
+            claim_for_context=lambda _context: claim_one_committed(),
             dispatch=dispatch,
             settle=settle,
         )
         with pytest.raises(TimeoutError) as raised:
-            await coordinator.run_once()
+            await coordinator.run_once(object())
         assert raised.value is timeout
         assert calls == ["claim", "dispatch"]
 
@@ -811,12 +829,12 @@ def test_out_p2_07_cancelled_dispatch_propagates_without_completion_callback() -
             settled.append(observation)
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_one_committed,
+            claim_for_context=lambda _context: claim_one_committed(),
             dispatch=dispatch,
             settle=settle,
         )
         poller = OutboxPoller(
-            cycle=coordinator.run_once,
+            cycle=lambda: coordinator.run_once(object()),
             stop_event=asyncio.Event(),
             claim_allowed=lambda: True,
             on_cycle_completed=lambda: completions.append(None),
@@ -851,12 +869,12 @@ def test_out_p2_08_unknown_claim_commit_outcome_never_dispatches() -> None:
             calls.append("settle")
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_one_committed,
+            claim_for_context=lambda _context: claim_one_committed(),
             dispatch=dispatch,
             settle=settle,
         )
         with pytest.raises(CommitOutcomeUnknown):
-            await coordinator.run_once()
+            await coordinator.run_once(object())
         assert calls == ["claim"]
 
     asyncio.run(scenario())
@@ -890,12 +908,12 @@ def test_out_p2_09_unknown_settlement_commit_propagates_without_local_retry() ->
             raise unknown
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_one_committed,
+            claim_for_context=lambda _context: claim_one_committed(),
             dispatch=dispatch,
             settle=settle,
         )
         with pytest.raises(SettlementCommitUnknown) as raised:
-            await coordinator.run_once()
+            await coordinator.run_once(object())
         assert raised.value is unknown
         assert (claim_calls, dispatch_calls, settlement_calls) == (1, 1, 1)
 
@@ -934,12 +952,12 @@ def test_out_p2_11_repeated_invocations_settle_once_each() -> None:
             settled.append((received_claim, received_observation))
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_one_committed,
+            claim_for_context=lambda _context: claim_one_committed(),
             dispatch=dispatch,
             settle=settle,
         )
-        await coordinator.run_once()
-        await coordinator.run_once()
+        await coordinator.run_once(object())
+        await coordinator.run_once(object())
         assert (claim_calls, dispatch_calls) == (2, 2)
         assert len(settled) == 2
         assert all(received_claim is claim for received_claim, _ in settled)
@@ -964,12 +982,12 @@ def test_out_p2_12_port_exception_details_are_not_logged(
             pytest.fail("settlement must not receive a fabricated outcome")
 
         coordinator = OutboxDispatchCoordinator(
-            claim_one_committed=claim_one_committed,
+            claim_for_context=lambda _context: claim_one_committed(),
             dispatch=dispatch,
             settle=settle,
         )
         with pytest.raises(RuntimeError, match=sensitive_text):
-            await coordinator.run_once()
+            await coordinator.run_once(object())
 
     asyncio.run(scenario())
     assert "SYNTHETIC-TOKEN-AND-PAYLOAD-SENTINEL" not in caplog.text

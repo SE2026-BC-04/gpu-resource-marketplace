@@ -157,6 +157,7 @@ class ThreadedASGIClient:
         self.client: httpx.AsyncClient | None = None
         self.lifespan = app.router.lifespan_context(app)
         self.shutdown_future = None
+        self.shutdown_failure_observed = False
 
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self.loop)
@@ -203,9 +204,13 @@ class ThreadedASGIClient:
 
     def wait_shutdown(self, timeout: float = 2) -> None:
         assert self.shutdown_future is not None
-        asyncio.run_coroutine_threadsafe(
-            _await_task(self.shutdown_future), self.loop
-        ).result(timeout=timeout)
+        try:
+            asyncio.run_coroutine_threadsafe(
+                _await_task(self.shutdown_future), self.loop
+            ).result(timeout=timeout)
+        except RuntimeError:
+            self.shutdown_failure_observed = True
+            raise
 
     def __exit__(self, exc_type, exc, tb) -> None:
         async def shutdown() -> None:
@@ -216,11 +221,19 @@ class ThreadedASGIClient:
             else:
                 await self.shutdown_future
 
-        asyncio.run_coroutine_threadsafe(shutdown(), self.loop).result(timeout=4)
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join(timeout=2)
-        assert not self.thread.is_alive()
-        self.loop.close()
+        shutdown_error: BaseException | None = None
+        try:
+            asyncio.run_coroutine_threadsafe(shutdown(), self.loop).result(timeout=4)
+        except BaseException as error:
+            if not (self.shutdown_failure_observed and isinstance(error, RuntimeError)):
+                shutdown_error = error
+        finally:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join(timeout=2)
+            assert not self.thread.is_alive()
+            self.loop.close()
+        if shutdown_error is not None:
+            raise shutdown_error
 
 
 async def _await_task(task: asyncio.Task[object]) -> None:
@@ -324,6 +337,7 @@ def runtime_context(
     bind_execution_future=None,
     on_worker_waiting_gate=None,
     on_bind_failure=None,
+    active_signer_provider=None,
 ) -> Iterator[tuple[TestOnlyRuntimeComposition, LocalASGIClient, list[httpx.Request], FixedSigner]]:
     private_key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
     signer = signer or FixedSigner(private_key)
@@ -366,6 +380,7 @@ def runtime_context(
         worker_count=worker_count,
         max_in_flight=max_in_flight,
         shutdown_timeout_seconds=shutdown_timeout_seconds,
+        active_signer_provider=active_signer_provider,
     )
     client_type = ThreadedASGIClient if threaded_client else LocalASGIClient
     with client_type(composition.create_app(), composition) as client:
@@ -378,6 +393,81 @@ def post(client: LocalASGIClient, body: dict[str, object] | None = None, *, toke
         headers={"Authorization": f"Bearer {token}"},
         json=valid_dispatch() if body is None else body,
     )
+
+
+def test_active_worker_bundle_signs_the_producer_receipt() -> None:
+    from gpu_marketplace_simulator.committed_signer import CommittedKeyBundle, CommittedKeyBundleProvider
+
+    dispatch = valid_dispatch()
+    worker = UUID(str(dispatch["worker_id"]))
+    key_id = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    private = Ed25519PrivateKey.from_private_bytes(bytes(reversed(range(32))))
+    public = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    provider = CommittedKeyBundleProvider(
+        [CommittedKeyBundle(worker, key_id, public, bytes(reversed(range(32))))],
+        admit_public_key=lambda _: None,
+    )
+    with runtime_context(active_signer_provider=provider) as (_, client, requests, _):
+        assert post(client, dispatch).status_code == 202
+        assert client.wait_for_attempt(ATTEMPT_ID)
+        assert json.loads(requests[0].content)["payload"]["key_id"] == str(key_id)
+
+
+def test_runtime_composition_refuses_missing_settings_before_allocating_workers() -> None:
+    from gpu_marketplace_simulator.config import Settings
+    from gpu_marketplace_simulator.runtime_composition import RuntimeComposition
+
+    with pytest.raises(ValueError, match="explicit settings"):
+        RuntimeComposition(settings=Settings(), provider=object(), callback_policy=retry_policy(),
+                           worker_count=1, max_in_flight=1, proof_workers=1, proof_max_outstanding=1)
+
+
+def test_runtime_composition_sends_signed_callback_over_http() -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from pydantic import SecretStr
+    from gpu_marketplace_simulator.committed_signer import CommittedKeyBundle, CommittedKeyBundleProvider
+    from gpu_marketplace_simulator.config import Settings
+    from gpu_marketplace_simulator.runtime_composition import RuntimeComposition
+
+    captured = []
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            captured.append((self.path, self.headers.get("Authorization"), json.loads(raw)))
+            response = json.dumps({"receipt_status": "STORED", "result_id": captured[-1][2]["payload"]["result_id"]}).encode()
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    private = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+    public = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    provider = CommittedKeyBundleProvider(
+        [CommittedKeyBundle(UUID(WORKER_ID), KEY_ID, public, bytes(range(32)))], admit_public_key=lambda _: None)
+    settings = Settings(manager_dispatch_token=SecretStr(DISPATCH_TOKEN), callback_token=SecretStr(CALLBACK_TOKEN),
+        callback_url=f"http://127.0.0.1:{server.server_port}/internal/v1/results/callback",
+        dispatch_max_body_bytes=16384, attempt_cache_max_entries=16, attempt_cache_ttl_seconds=30,
+        producer_concurrency_limit=2, admission_executor_workers=1, admission_max_outstanding=2,
+        shutdown_drain_timeout_seconds=2)
+    try:
+        runtime = RuntimeComposition(settings=settings, provider=provider, callback_policy=retry_policy(),
+            worker_count=1, max_in_flight=2, proof_workers=1, proof_max_outstanding=1)
+        with LocalASGIClient(runtime.create_app(), runtime) as client:
+            assert post(client).status_code == 202
+            assert client.wait_for_attempt(ATTEMPT_ID)
+        assert captured[0][0] == "/internal/v1/results/callback"
+        assert captured[0][1] == f"Bearer {CALLBACK_TOKEN}"
+        assert captured[0][2]["payload"]["key_id"] == str(KEY_ID)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 def test_01_authenticated_dispatch_creates_and_callbacks_frozen_receipt_before_ack() -> None:
@@ -539,8 +629,15 @@ RESULT_ID = "77777777-7777-4777-8777-777777777777"
 def test_07_injected_signer_failure_is_tombstoned_after_actual_future_terminates() -> None:
     signer = FixedSigner(Ed25519PrivateKey.from_private_bytes(bytes(range(32))))
     signer.fail = True
-    with runtime_context(signer=signer) as (runtime, client, requests, _):
-        assert post(client).status_code == 202
+    release = Event()
+    def hold(_dispatch) -> None:
+        assert release.wait(2)
+
+    with runtime_context(signer=signer, before_produce=hold) as (runtime, client, requests, _):
+        try:
+            assert post(client).status_code == 202
+        finally:
+            release.set()
         assert client.wait_for_attempt(ATTEMPT_ID)
         assert client.app.state.attempt_cache.snapshot(UUID(ATTEMPT_ID)).state is AttemptState.FAILED_NO_RECEIPT
         assert requests == []
@@ -919,7 +1016,8 @@ def test_24_shutdown_timeout_cancels_callback_and_preserves_finished_receipt() -
         available_before_shutdown = runtime.available_execution_capacity
 
         client.begin_shutdown()
-        client.wait_shutdown()
+        with pytest.raises(RuntimeError, match="did not drain"):
+            client.wait_shutdown()
 
         try:
             producer_future.result(timeout=2)
@@ -978,7 +1076,8 @@ def test_25_shutdown_cancels_one_owned_same_receipt_retry() -> None:
 
         producer_future = runtime.execution_futures[ATTEMPT_ID]
         client.begin_shutdown()
-        client.wait_shutdown()
+        with pytest.raises(RuntimeError, match="did not drain"):
+            client.wait_shutdown()
         producer_future.result(timeout=2)
 
         assert runtime.shutdown_drained is False
@@ -1024,7 +1123,8 @@ def test_26_cancellation_resistant_transport_keeps_close_owner_until_released() 
         producer_future = runtime.execution_futures[ATTEMPT_ID]
 
         client.begin_shutdown()
-        client.wait_shutdown()
+        with pytest.raises(RuntimeError, match="did not drain"):
+            client.wait_shutdown()
         try:
             assert cancellation_seen.wait(1)
             assert runtime.shutdown_drained is False
@@ -1245,18 +1345,14 @@ def test_33_registration_waits_for_authoritative_callback_task_under_guard_conte
     class ObservedLock(asyncio.Lock):
         async def acquire(self) -> bool:
             task = asyncio.current_task()
-            if task is not None and task.get_coro().__qualname__.endswith(
-                "TestOnlyRuntimeComposition._deliver_callback_owned"
-            ):
+            if task is not None and task.get_coro().cr_code is TestOnlyRuntimeComposition._deliver_callback_owned.__code__:
                 observer_started.set()
             return await super().acquire()
 
     class ObservedRegistry(dict):
         def get(self, key, default=None):
             task = asyncio.current_task()
-            if task is not None and task.get_coro().__qualname__.endswith(
-                "TestOnlyRuntimeComposition._deliver_callback_owned"
-            ):
+            if task is not None and task.get_coro().cr_code is TestOnlyRuntimeComposition._deliver_callback_owned.__code__:
                 observer_started.set()
             return super().get(key, default)
 
@@ -1873,7 +1969,8 @@ def test_shutdown_timeout_retains_retained_callback_permit_until_transport_ends(
         assert runtime.available_callback_capacity == 0
 
         client.begin_shutdown()
-        client.wait_shutdown()
+        with pytest.raises(RuntimeError, match="did not drain"):
+            client.wait_shutdown()
         assert cancellation_seen.is_set()
         assert runtime.shutdown_drained is False
         assert runtime.shutdown_cleanup_complete is False
@@ -1921,7 +2018,8 @@ def test_27_shutdown_cancels_queued_future_but_retains_running_capacity() -> Non
         assert not queued_future.running()
 
         client.begin_shutdown()
-        client.wait_shutdown()
+        with pytest.raises(RuntimeError, match="did not drain"):
+            client.wait_shutdown()
         try:
             assert queued_future.cancelled()
             assert runtime.active_execution_count == 1
@@ -1961,11 +2059,21 @@ def test_28_callback_scheduled_after_close_is_rejected_without_unowned_task() ->
         producer_future = runtime.execution_futures[ATTEMPT_ID]
 
         client.begin_shutdown()
-        client.wait_shutdown()
+        with pytest.raises(RuntimeError, match="did not drain"):
+            client.wait_shutdown()
         try:
             assert runtime.callback_close_started is True
             assert not producer_future.done()
             assert runtime.available_execution_capacity == 7
+            async def await_callback_close() -> None:
+                assert runtime._callback_close_task is not None
+                await asyncio.wait_for(
+                    asyncio.shield(runtime._callback_close_task), timeout=2
+                )
+
+            asyncio.run_coroutine_threadsafe(
+                await_callback_close(), client.loop
+            ).result(timeout=3)
         finally:
             release_schedule.set()
 
@@ -2032,7 +2140,8 @@ def test_30_shutdown_during_registration_rejects_without_untracked_execution() -
         assert bind_entered.wait(1)
         producer_future = bound_futures[0]
         client.begin_shutdown(close_client=False)
-        client.wait_shutdown()
+        with pytest.raises(RuntimeError, match="did not drain"):
+            client.wait_shutdown()
 
         try:
             assert runtime.shutdown_drained is False
@@ -2369,31 +2478,32 @@ def test_option_a_success_without_retained_receipt_keeps_owner_and_capacity(
 
     monkeypatch.setattr(runtime_module.logger, "error", capture_error)
     monkeypatch.setattr(ProducerLifecycle, "complete", lambda self, receipt: None)
-    with runtime_context(worker_count=1, max_in_flight=1) as (runtime, client, requests, signer):
-        dispatch = DispatchRequest.model_validate(valid_dispatch(), strict=True)
-        first = client.app.state.admission_port.admit(dispatch)
-        assert first.producer_registered is True
-        assert runtime.wait_for_attempt(ATTEMPT_ID, timeout=2)
+    with pytest.raises(RuntimeError, match="runtime lifecycle did not drain"):
+        with runtime_context(worker_count=1, max_in_flight=1) as (runtime, client, requests, signer):
+            dispatch = DispatchRequest.model_validate(valid_dispatch(), strict=True)
+            first = client.app.state.admission_port.admit(dispatch)
+            assert first.producer_registered is True
+            assert runtime.wait_for_attempt(ATTEMPT_ID, timeout=2)
 
-        cache = client.app.state.attempt_cache
-        retained = cache.snapshot(UUID(ATTEMPT_ID))
-        assert retained is not None
-        assert retained.state is AttemptState.IN_FLIGHT
-        assert retained.receipt is None
-        assert runtime.registration_count == 1
-        assert runtime.available_execution_capacity == 0
-        assert runtime.active_execution_count == 1
-        assert len(signer.calls) == 1
-        assert requests == []
-        assert "stage_a_producer_succeeded_without_retained_receipt" in invariant_events
+            cache = client.app.state.attempt_cache
+            retained = cache.snapshot(UUID(ATTEMPT_ID))
+            assert retained is not None
+            assert retained.state is AttemptState.IN_FLIGHT
+            assert retained.receipt is None
+            assert runtime.registration_count == 1
+            assert runtime.available_execution_capacity == 0
+            assert runtime.active_execution_count == 1
+            assert len(signer.calls) == 1
+            assert requests == []
+            assert "stage_a_producer_succeeded_without_retained_receipt" in invariant_events
 
-        # A duplicate may observe the retained registration but must not launch
-        # a replacement producer or fabricate/forward a receipt.
-        duplicate = client.app.state.admission_port.admit(dispatch)
-        assert duplicate.producer_registered is True
-        assert runtime.registration_count == 1
-        assert len(signer.calls) == 1
-        assert requests == []
+            # A duplicate may observe the retained registration but must not launch
+            # a replacement producer or fabricate/forward a receipt.
+            duplicate = client.app.state.admission_port.admit(dispatch)
+            assert duplicate.producer_registered is True
+            assert runtime.registration_count == 1
+            assert len(signer.calls) == 1
+            assert requests == []
 
 
 @pytest.mark.parametrize("timeout", [math.nan, math.inf, -math.inf])

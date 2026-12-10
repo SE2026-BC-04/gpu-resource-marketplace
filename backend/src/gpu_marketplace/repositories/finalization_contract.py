@@ -169,6 +169,17 @@ class AlreadyTerminalNoop:
 
 
 @dataclass(frozen=True, slots=True)
+class SecurityHeld:
+    """The Job's Worker is under a security hold: no intent, effect or row settlement is written.
+
+    ``T1`` and housekeeping return it and write nothing. A ``T2`` carries it inside ``NoEffectClosed``, whose
+    closure of its own intent is acknowledged as usual. Do not retry in a loop; alert.
+    """
+
+    job_id: uuid.UUID
+
+
+@dataclass(frozen=True, slots=True)
 class AlreadyDecidedNoop:
     job_id: uuid.UUID
     inbox_id: uuid.UUID
@@ -418,6 +429,7 @@ IntentOutcome = (
     | AlreadyTerminalNoop
     | AlreadyDecidedNoop
     | RejectedCandidate
+    | SecurityHeld  # nothing was written
 )
 
 
@@ -520,4 +532,5 @@ HousekeepingOutcome = (
     | HousekeepingNoWork
     | HousekeepingNotTerminal
     | HousekeepingDeferred
+    | SecurityHeld
 )
