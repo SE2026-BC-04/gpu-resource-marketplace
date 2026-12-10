@@ -88,7 +88,8 @@ request = Request(url, data=body, method=method, headers={
     'Content-Type': 'application/json',
 })
 try:
-    with urlopen(request, timeout=35) as response:
+    # A wait-observations control request may hold for at most 60 seconds.
+    with urlopen(request, timeout=65) as response:
         status, raw = response.status, response.read(16385)
 except HTTPError as error:
     status, raw = error.code, error.read(16385)
@@ -422,6 +423,13 @@ class _RemoteProxyState:
         if result.get("reached") is not True:
             raise AssertionError("R11 fault barrier was not reached within 30 seconds")
 
+    def wait_for_observation_count(self, minimum: int, timeout: float) -> None:
+        result = self._request(
+            "POST", "wait-observations", {"minimum": minimum, "timeout": timeout}
+        )
+        if result.get("reached") is not True or result.get("observation_count", 0) < minimum:
+            raise AssertionError("R11 callback retry was not observed before the bounded deadline")
+
     def snapshot(self) -> dict[str, Any]:
         result = self._request("GET", "state")
         observations = result.get("observations")
@@ -720,7 +728,7 @@ class _R11Runtime:
         self, channel: str, method: str, action: str, token: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
         if channel not in {"dispatch", "callback", "execution"} or action not in {
-            "arm", "release", "wait-reached", "state"
+            "arm", "release", "wait-reached", "wait-observations", "state"
         }:
             raise RuntimeError("unsupported R11 proxy control operation")
         url = f"http://127.0.0.1:8081/__r11/control/v1/{channel}/{action}"
@@ -1348,8 +1356,16 @@ class _R11Runtime:
         killed = self._kill("api")
         restarted_id, restarted_process = self._restart("api")
         self.callback_state.release.set()
+        elapsed_before_retry_observation = time.monotonic() - killed["kill_monotonic"]
+        remaining = _RECOVERY_LIMIT_SECONDS - elapsed_before_retry_observation
+        if remaining <= 0:
+            raise AssertionError("R11-F04 exceeded 120 seconds before callback retry observation")
+        self.callback_state.wait_for_observation_count(2, min(60.0, remaining))
+        remaining = _RECOVERY_LIMIT_SECONDS - (time.monotonic() - killed["kill_monotonic"])
+        if remaining <= 0:
+            raise AssertionError("R11-F04 callback retry exhausted the 120-second recovery window")
         final = self._wait_terminal(
-            job_id, reputation_before=details["reputation_before"], timeout=_RECOVERY_LIMIT_SECONDS
+            job_id, reputation_before=details["reputation_before"], timeout=remaining
         )
         if (str(final["attempt_id"]) != str(committed["attempt_id"])
                 or str(final["event_id"]) != str(committed["event_id"])):

@@ -13,6 +13,7 @@ import http.client
 import json
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
@@ -35,6 +36,7 @@ CHANNEL_MODES = {
 class _Barrier:
     def __init__(self) -> None:
         self.lock = threading.Lock()
+        self.observation_condition = threading.Condition(self.lock)
         self.mode: str | None = None
         self.used = False
         self.reached = threading.Event()
@@ -66,7 +68,7 @@ class _Barrier:
             return self.mode
 
     def observe(self, **value: Any) -> None:
-        with self.lock:
+        with self.observation_condition:
             self.observation_count += 1
             digest = value.get("body_sha256")
             if type(digest) is str:
@@ -79,6 +81,17 @@ class _Barrier:
             else:
                 self.observations_truncated = True
                 self.observations[-1] = value
+            self.observation_condition.notify_all()
+
+    def wait_for_observation_count(self, minimum: int, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        with self.observation_condition:
+            while self.observation_count < minimum:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self.observation_condition.wait(remaining)
+            return True
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
@@ -343,10 +356,15 @@ class R11FaultProxy:
                     owner._empty_response(self, 401)
                     return
                 name, action = self._channel()
-                if name is None or action not in {"arm", "release", "wait-reached", "enter"}:
+                if name is None or action not in {
+                    "arm", "release", "wait-reached", "wait-observations", "enter"
+                }:
                     owner._empty_response(self, 404)
                     return
                 if action == "enter" and name != "execution":
+                    owner._empty_response(self, 404)
+                    return
+                if action == "wait-observations" and name != "callback":
                     owner._empty_response(self, 404)
                     return
                 raw_length = self.headers.get("Content-Length", "0")
@@ -393,6 +411,18 @@ class R11FaultProxy:
                         return
                     state.arm(mode)
                     owner._json_response(self, 200, {"armed": True})
+                elif action == "wait-observations":
+                    minimum = payload.get("minimum")
+                    timeout = payload.get("timeout")
+                    if (type(minimum) is not int or minimum < 1 or minimum > MAX_OBSERVATIONS
+                            or type(timeout) not in {int, float} or not 0 < timeout <= 60):
+                        owner._empty_response(self, 400)
+                        return
+                    reached = state.wait_for_observation_count(minimum, timeout)
+                    owner._json_response(self, 200, {
+                        "reached": reached,
+                        "observation_count": state.snapshot()["observation_count"],
+                    })
                 elif action == "release":
                     state.release_barrier()
                     owner._json_response(self, 200, {"released": True})

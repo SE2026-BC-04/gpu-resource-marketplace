@@ -95,6 +95,8 @@ def test_remote_proxy_state_uses_scoped_control_callback():
         calls.append((channel, method, action, token, payload))
         if action == "wait-reached":
             return {"reached": True}
+        if action == "wait-observations":
+            return {"reached": True, "observation_count": 2}
         if action == "state":
             return {
                 "observations": [{"body_bytes": 12}],
@@ -105,10 +107,11 @@ def test_remote_proxy_state_uses_scoped_control_callback():
             }
         return {"ok": True}
 
-    state = _RemoteProxyState("dispatch", control)
+    state = _RemoteProxyState("callback", control)
     state.configure("synthetic-r11-token")
-    state.arm("hold-dispatch-ack")
+    state.arm("hold-callback-ack")
     state.wait_reached()
+    state.wait_for_observation_count(2, timeout=10.0)
     state.release.set()
 
     assert state.snapshot() == {
@@ -119,10 +122,12 @@ def test_remote_proxy_state_uses_scoped_control_callback():
         "body_sha256_consistent": True,
     }
     assert calls == [
-        ("dispatch", "POST", "arm", "synthetic-r11-token", {"mode": "hold-dispatch-ack"}),
-        ("dispatch", "POST", "wait-reached", "synthetic-r11-token", {"timeout": 30.0}),
-        ("dispatch", "POST", "release", "synthetic-r11-token", {}),
-        ("dispatch", "GET", "state", "synthetic-r11-token", {}),
+        ("callback", "POST", "arm", "synthetic-r11-token", {"mode": "hold-callback-ack"}),
+        ("callback", "POST", "wait-reached", "synthetic-r11-token", {"timeout": 30.0}),
+        ("callback", "POST", "wait-observations", "synthetic-r11-token",
+         {"minimum": 2, "timeout": 10.0}),
+        ("callback", "POST", "release", "synthetic-r11-token", {}),
+        ("callback", "GET", "state", "synthetic-r11-token", {}),
     ]
 
 
@@ -164,6 +169,29 @@ def test_proxy_observation_snapshot_is_bounded_and_tracks_all_request_hashes():
 
     state.observe(body_sha256="different-digest", body_bytes=512, phase="upstream-response")
     assert state.snapshot()["body_sha256_consistent"] is False
+
+
+def test_proxy_waits_until_the_requested_observation_count_is_reached():
+    state = _Barrier()
+    state.observe(body_sha256="first", body_bytes=10, phase="upstream-response")
+    assert state.wait_for_observation_count(2, timeout=0.01) is False
+
+    observed = []
+    waiter_started = threading.Event()
+
+    def wait_for_second_observation():
+        waiter_started.set()
+        observed.append(state.wait_for_observation_count(2, timeout=2.0))
+
+    waiter = threading.Thread(target=wait_for_second_observation)
+    waiter.start()
+    assert waiter_started.wait(timeout=1.0)
+    state.observe(body_sha256="second", body_bytes=11, phase="upstream-response")
+    waiter.join(timeout=1.0)
+
+    assert not waiter.is_alive()
+    assert observed == [True]
+    assert state.snapshot()["observation_count"] == 2
 
 
 def test_callback_response_observation_records_contract_fields_without_raw_body():
