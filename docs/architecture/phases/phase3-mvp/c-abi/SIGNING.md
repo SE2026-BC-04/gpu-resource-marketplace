@@ -234,7 +234,9 @@ R198-04. [TV1]
 The anchor obligation, with enough material to compute the commitment, is persisted in the same transaction as the
 accepted terminal result. No chain call there. [plan] [ref]
 
-Which fields are kept after detail purge, who may read the proof and for how long are **not decided** (D15, section 7).
+D15-01 to D15-05 (section 7) are accepted for fields, semantics and direction of access, including what is kept after
+detail purge. They grant no new access to the proof. The retention horizon, how long a tombstone is kept and backup
+coverage are still PENDING_PARAMS.
 
 ## 4. Can an old quote still be funded?
 
