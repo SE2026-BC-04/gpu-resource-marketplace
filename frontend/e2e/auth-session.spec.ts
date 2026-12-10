@@ -448,3 +448,16 @@ test("E2-10/02: an account disabled mid-session is signed out; failures look ide
 
   expectNoSecret(recorder.consoleTexts.join("\n"), token, "console and page errors");
 });
+
+test("E-UI/U01: Dashboard retry control meets the 44px touch target", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  // Keep the authenticated Dashboard real; abort only its Jobs read to exercise the error action.
+  await page.route("**/api/v1/jobs**", (route) => route.abort());
+  await page.goto("/");
+  await signIn(page, clientLogin, password);
+
+  const retry = page.getByRole("button", { name: "Retry Jobs" });
+  await expect(retry).toBeVisible();
+  const bounds = await retry.boundingBox();
+  expect(bounds?.height).toBeGreaterThanOrEqual(44);
+});

@@ -6,7 +6,7 @@ import type { SessionStore } from "../api/session";
 import { PageIntro, StatusPill, Surface } from "./design-system/components";
 import { ClientDashboard } from "./dashboard/ClientDashboard";
 import { JobHistoryPage } from "./history/JobHistoryPage";
-import { LandingPage } from "./landing/LandingPage";
+import { LandingPage, PublicExplorerPage } from "./landing/LandingPage";
 import { SessionJobsPage } from "./jobs/SessionJobsPage";
 import { SessionListingsPage } from "./listings/SessionListingsPage";
 import { AppShell } from "./shell/AppShell";
@@ -73,6 +73,7 @@ export function App({ session }: { session: SessionStore }) {
   const route = routeFromHash(hash);
 
   if (state.status !== "signed-in") {
+    if (route === "explorer") return <PublicExplorerPage><ExplorerPage /></PublicExplorerPage>;
     return <LandingPage session={session} reason={state.reason} />;
   }
 
