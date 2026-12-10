@@ -26,9 +26,12 @@ The constraints above do not prove any of these. Each needs its own implementati
 | The cited receipt is the accepted evidence the Dispute is about | `B-DIS`, `C-COMPARE` |
 | A correction only after `UPHELD`, exactly once, with the aggregate adjusted once | `B-DIS` |
 | Writing, repairing and escalating the retention exception marker | Manager retention work |
+| Held Worker, resolution (`D02`, fence delta 3.4.1): take the shared Worker lock first, read the hold in a later statement, and leave the Dispute `OPEN` while held, with no decision, reputation adjustment or purge. Both commit orders need tests | `B-DIS` (`TX-RESOLVE-DISPUTE`) |
+| Held Worker, cleanup (`D01`, ADR-006 addendum): the hold overrides the 3600 second post-resolution bound; for expired evidence the bound starts when the last applicable hold ceases and the evidence is otherwise eligible | Manager retention work |
 | Adjudication identity and its grants | Not approved; needs the TV3 ACL decision |
 
-Until then nothing may activate Disputes or write a correction.
+Until then nothing may activate Disputes or write a correction. In particular the schema does not enforce `D01` or
+`D02`: an owner session can resolve a Dispute and write a correction while the Worker is held.
 
 ## Runtime privileges
 
@@ -38,8 +41,9 @@ Until then nothing may activate Disputes or write a correction.
 - `gpm_purge_rw`: unchanged from `0015_job_purge`.
 - No new role, no `DELETE`, no resolution column and nothing on `simulation_references`.
 
-Reads still missing and deliberately not granted here: the API cannot read `signed_results` or `jobs.terminal_at` to
-decide a filing, and the Manager cannot read `disputes` for the retention monitor.
+Reads still missing and deliberately not granted here: the API cannot read `signed_results` for a filing (it already
+reads `jobs.terminal_at` through its table `SELECT` on `jobs`), and the Manager cannot read `disputes` for the retention
+monitor.
 
 ## Rollout readiness
 
@@ -50,5 +54,5 @@ before it commits. This is a targeted check, not a schema audit.
 ## Open before landing
 
 - `B-BASE` acceptance. A merged #111 is not that acceptance.
-- TV3 compatibility acknowledgement of the grants.
+- TV3 security compatibility is `ACK_WITH_ACTIONS` for `318b1ee` (an assisted review, not a human approval).
 - Two independent human reviews (L2).
