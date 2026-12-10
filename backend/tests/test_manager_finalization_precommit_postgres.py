@@ -41,15 +41,21 @@ from test_trusted_snapshot_v1 import LIMITS
 
 
 @pytest.mark.parametrize(
-    ("detached", "cleanup_fault_phase", "cancel_during_close"),
+    (
+        "detached",
+        "cleanup_fault_phase",
+        "cancel_during_close",
+        "cancel_after_close_before_ack",
+    ),
     [
-        (False, None, False),
-        (True, None, False),
-        (False, "t2", False),
-        (True, "t2", False),
-        (False, "close", False),
-        (True, "close", False),
-        (False, None, True),
+        (False, None, False, False),
+        (True, None, False, False),
+        (False, "t2", False, False),
+        (True, "t2", False, False),
+        (False, "close", False, False),
+        (True, "close", False, False),
+        (False, None, True, False),
+        (False, None, False, True),
     ],
     ids=[
         "attached-cleanup-resolved",
@@ -58,7 +64,8 @@ from test_trusted_snapshot_v1 import LIMITS
         "detached-after-cancel-t2-cleanup-unresolved",
         "attached-close-cleanup-unresolved",
         "detached-after-cancel-close-cleanup-unresolved",
-        "attached-cancel-during-close",
+        "attached-cancel-during-close-operation",
+        "attached-cancel-after-close-before-ack-lock",
     ],
 )
 def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
@@ -67,6 +74,7 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
     detached: bool,
     cleanup_fault_phase: str | None,
     cancel_during_close: bool,
+    cancel_after_close_before_ack: bool,
 ) -> None:
     """T1 commits, T2 times out before COMMIT, then exact close and ACK are durable."""
     job, _ = native_world.seed()
@@ -197,6 +205,20 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
             candidate_observation_seconds=5,
             deadline_observation_seconds=5,
         )
+        created_acknowledgement_locks = []
+        if cancel_after_close_before_ack:
+            original_asyncio = composition_module.asyncio
+
+            class AsyncioLockObserver:
+                def __getattr__(self, name):
+                    return getattr(original_asyncio, name)
+
+                def Lock(self):
+                    lock = original_asyncio.Lock()
+                    created_acknowledgement_locks.append(lock)
+                    return lock
+
+            monkeypatch.setattr(composition_module, "asyncio", AsyncioLockObserver())
         runner = composition.resources.create_postgres_finalization_runner(
             sessions=sessionmaker(bind=native_world.manager, class_=ObservedSession),
             lock_timeout_ms=400,
@@ -209,6 +231,11 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
             acknowledgement_max_attempts=2,
             wait_for_interval=stop_after_cycle,
         )
+        acknowledgement_lock = None
+        if cancel_after_close_before_ack:
+            assert len(created_acknowledgement_locks) == 1
+            acknowledgement_lock = created_acknowledgement_locks[0]
+            await acknowledgement_lock.acquire()
         runner_task = asyncio.create_task(runner(context))
         holder = None
         transaction = None
@@ -342,6 +369,49 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
                     for identity in pending_close.value.unresolved_owner_identities
                 )
 
+            if cancel_after_close_before_ack:
+                assert not detached and cleanup_fault_phase is None and not cancel_during_close
+                release_ack.set()
+                assert await asyncio.wait_for(
+                    asyncio.to_thread(close_completion_delivered.wait, 5), timeout=6
+                )
+                # The held lock must have an actual waiter before cancellation,
+                # proving the close ticket was consumed and ACK is not submitted.
+                for _ in range(100):
+                    await asyncio.sleep(0)
+                    waiters = getattr(acknowledgement_lock, "_waiters", None) or ()
+                    if any(not waiter.done() for waiter in waiters):
+                        break
+                else:
+                    raise AssertionError("close-to-ACK path never waited for the held lock")
+                runner_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await runner_task
+                close_completion = next(
+                    item
+                    for item in delivered
+                    if item.operation.owner_identity[0] == "finalization_precommit_close"
+                )
+                assert acknowledgement_inputs == []
+                with pytest.raises(ManagerResourceOutcomeDeliveryError) as pending_ack:
+                    await composition.resources.finalization_outcome_owner.drain()
+                assert pending_ack.value.unresolved_completions == (close_completion,)
+                with native_world.owner.connect() as connection:
+                    closed_fence = connection.execute(
+                        text(
+                            "SELECT settlement_state, settlement_operation_id, settlement_closed_as "
+                            "FROM execution_attempts WHERE job_id = :job"
+                        ),
+                        {"job": job.job_id},
+                    ).one()
+                assert tuple(closed_fence) == (
+                    "CLOSED",
+                    intent.operation_id,
+                    "ROLLED_BACK",
+                )
+                assert native_world.state(job) == before
+                return
+
             if cleanup_fault_phase == "close":
                 release_ack.set()
                 assert await asyncio.wait_for(
@@ -429,6 +499,8 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
         finally:
             release_t1.set()
             release_ack.set()
+            if acknowledgement_lock is not None and acknowledgement_lock.locked():
+                acknowledgement_lock.release()
             if transaction is not None:
                 transaction.rollback()
             if holder is not None:

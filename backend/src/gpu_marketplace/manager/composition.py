@@ -1269,8 +1269,14 @@ class ManagerOwnedResources:
             if closure is None:
                 return False
             # Retain the close completion because it carries the exact closure
-            # if the following ACK is deferred or has an unknown answer.
-            return await acknowledge_closure(closure, closed)
+            # if the following ACK is deferred or has an unknown answer. The
+            # ACK lock acquisition is part of this handoff: cancellation before
+            # an ACK ticket exists must not orphan a durable CLOSED intent.
+            try:
+                return await acknowledge_closure(closure, closed)
+            except BaseException:
+                owner.mark_unresolved(closed)
+                raise
 
         async def reconcile_detached_finalization(
             completion: ManagerResourceCompletion,
