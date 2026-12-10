@@ -1,0 +1,31 @@
+{
+  "profile": "TEST_PROFILE",
+  "signer_bundle_path": "/run/simulator/signer-bundle.json",
+  "callback_url": "http://api:8000/internal/v1/results/callback",
+  "host": "0.0.0.0",
+  "port": 8080,
+  "execution": {
+    "worker_count": 1,
+    "max_in_flight": 2,
+    "proof_workers": 1,
+    "proof_max_outstanding": 2
+  },
+  "settings": {
+    "dispatch_max_body_bytes": 16384,
+    "attempt_cache_max_entries": 32,
+    "attempt_cache_ttl_seconds": 300.0,
+    "producer_concurrency_limit": 1,
+    "admission_executor_workers": 2,
+    "admission_max_outstanding": 4,
+    "shutdown_drain_timeout_seconds": 10.0
+  },
+  "callback_policy": {
+    "max_request_bytes": 16384,
+    "max_response_bytes": 2048,
+    "connect_timeout_seconds": 1.0,
+    "total_timeout_seconds": 3.0,
+    "backoff_seconds": [0.1, 0.25],
+    "auth_retry_seconds": 0.25,
+    "max_attempts": 3
+  }
+}

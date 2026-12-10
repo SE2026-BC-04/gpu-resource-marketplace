@@ -17,6 +17,9 @@ All four are unlocked, bounded, read-only **hints**:
 * ``bound`` and the cursor are arguments of one scan. Nothing is persisted, and neither an
   empty page nor ``has_more = False`` proves that no work is left.
 
+The three scans across Jobs leave out held Workers (incident fence). An uncommitted hold is not seen and nothing waits
+for it. ``iter_eligible_inbox`` reads one Job and is not filtered: the locked calls decide.
+
 ``report`` is the optional one-shot cleanup sink of one operation (``DEC-P2A-DB-OWNERSHIP-01``).
 It is only handed to the unit of work, which alone attests the release. An argument refused
 before the unit of work publishes nothing, so the admission owner fails closed.
@@ -56,6 +59,9 @@ _AFTER_CANDIDATE = (
     "ORDER BY i.received_at, i.id LIMIT :limit"
 )
 
+# Incident fence, a hint only: the scans across Jobs pass over held Workers so they cannot fill the pages.
+_UNHELD = "AND EXISTS (SELECT 1 FROM public.workers AS w WHERE w.id = j.worker_id AND NOT w.security_hold) "
+
 # B-IF-05: one Job; the contract names the row state and the deadline, not the Job status.
 _JOB_CANDIDATES_SQL = text(
     f"SELECT {_LOCATOR_COLUMNS} {_ON_TIME_INBOX}"
@@ -67,20 +73,21 @@ _PENDING_CANDIDATES_SQL = text(
     f"SELECT {_LOCATOR_COLUMNS} {_ON_TIME_INBOX}"
     "JOIN jobs AS j ON j.id = i.bound_job_id "
     "WHERE j.status = 'RUNNING' AND i.state = 'PENDING' AND i.received_at < a.hard_deadline_at "
-    f"{_AFTER_CANDIDATE}"
+    f"{_UNHELD}{_AFTER_CANDIDATE}"
 )
 # DEC-P2B-BATCH-CLOSEOUT-02 A3: rows left PENDING on a terminal Job, on time or late.
 _TERMINAL_PENDING_SQL = text(
     f"SELECT {_LOCATOR_COLUMNS} FROM result_inbox AS i "
     "JOIN jobs AS j ON j.id = i.bound_job_id "
     "WHERE j.status IN ('COMPLETED', 'FAILED', 'CANCELLED') AND i.state = 'PENDING' "
-    f"{_AFTER_CANDIDATE}"
+    f"{_UNHELD}{_AFTER_CANDIDATE}"
 )
 # B-IF-07A section 2: the database clock, not the caller's, says what is due.
 _DUE_JOBS_SQL = text(
     "SELECT a.job_id, a.hard_deadline_at "
     "FROM jobs AS j JOIN execution_attempts AS a ON a.job_id = j.id "
     "WHERE j.status = 'RUNNING' AND clock_timestamp() >= a.hard_deadline_at "
+    f"{_UNHELD}"
     "AND (CAST(:after_at AS timestamptz) IS NULL "
     "OR (a.hard_deadline_at, a.job_id) > (CAST(:after_at AS timestamptz), CAST(:after_id AS uuid))) "
     "ORDER BY a.hard_deadline_at, a.job_id LIMIT :limit"

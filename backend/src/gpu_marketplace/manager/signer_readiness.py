@@ -1,8 +1,10 @@
 """Manager-side G1 live-signer gate: one proof attempt into ``SignerReadiness`` (TV3).
 
-Not wired: nothing in the Manager imports this module. Composition, scheduling,
-caching, concurrency and activation are TV1's; the key read provider is TV2's.
-Every budget is a required argument (``PENDING_PARAMS``); none has a default.
+Manager composition constructs the canonical verifier and active-key provider;
+the full production root remains fail-closed until every required group factory
+and readiness provider is present. Composition, scheduling, concurrency and
+activation are TV1's; the key read provider is TV2's. Every budget is a required
+argument (``PENDING_PARAMS``); none has a default.
 
 Order of one attempt: take a monotonic mark; read the active-key snapshot with its
 database time, which closes the Session before returning; fix ``proof_expires_at`` from
@@ -15,10 +17,13 @@ not here.
 
 The attempt is two steps. ``read_key_snapshot`` is one whole database operation in the
 shape ``ManagerResourceAdmission.submit_db`` calls (cleanup report sink first); ``prove``
-does HTTP and verification and touches no database. A Manager composition (TV1, not wired)
-runs the first through ``submit_db`` and calls ``prove`` only after that operation succeeded
-and the admission owner holds no unresolved ownership, so no database worker, Session or
-capacity is held over HTTP. ``verify`` runs both inline for callers outside admission.
+does HTTP and verification and touches no database. A Manager composition runs the first
+through ``submit_db`` and calls ``prove`` only after that operation succeeded and its
+cleanup/outcome ownership settled. It submits ``prove`` through the same owner as DB-free
+bounded work: the executor slot and operation registry remain owned while HTTP runs, while
+the DB connection and DB capacity are already released. Managed composition must not use
+``verify`` because it would reacquire keys outside admission; ``verify`` remains an inline
+convenience for callers outside managed composition.
 
 A failed proof is a ``SignerNotReady`` with a closed reason. A key read whose ownership or
 cleanup is not settled is not one: it raises ``SignerKeyReadOwnershipFault``. No exception
@@ -198,6 +203,8 @@ class SignerReadinessVerifier:
         retry_spacing_seconds: float,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
+        if not callable(getattr(transport, "post_signer_proof", None)):
+            raise TypeError("transport must provide post_signer_proof")
         if type(max_response_bytes) is not int or max_response_bytes <= 0:
             raise ValueError("max_response_bytes must be a positive integer")
         self._keys = keys

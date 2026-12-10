@@ -19,6 +19,7 @@ import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from itertools import islice
 from uuid import UUID
 
 from cryptography.hazmat.primitives import serialization
@@ -64,11 +65,14 @@ _Resolved = ActiveSignerBundle | _Code
 
 
 class CommittedKeyBundleProvider:
-    """Immutable bundle per Worker, with leases, quiesce and rotation.
+    """Immutable bundle per Worker, with bounded snapshot, leases and rotation.
 
     Do not call ``quiesce`` or ``rotate`` from inside a lease of the same Worker:
     it would wait for itself. ``drain_timeout`` is chosen by the caller (seconds,
     or ``None`` to wait without limit); no budget is defined here.
+
+    ``max_records`` bounds source consumption and defaults to one for the existing
+    single-key B9 caller. Multi-key callers must provide their explicit bound.
     """
 
     def __init__(
@@ -76,13 +80,20 @@ class CommittedKeyBundleProvider:
         records: Iterable[CommittedKeyBundle],
         *,
         admit_public_key: Callable[[bytes], None],
+        max_records: int = 1,
     ) -> None:
         if not callable(admit_public_key):
             raise TypeError("admit_public_key must be callable")
+        if type(max_records) is not int:
+            raise TypeError("max_records must be an integer")
+        if max_records < 1:
+            raise ValueError("max_records must be positive")
         self._admit = admit_public_key
         try:
-            snapshot = tuple(records)
-            readable = all(
+            # Read at most one item beyond the configured bound so an infinite or
+            # oversized source is rejected without an unbounded snapshot.
+            snapshot = tuple(islice(iter(records), max_records + 1))
+            readable = len(snapshot) <= max_records and all(
                 type(record) is CommittedKeyBundle
                 and type(record.worker_id) is UUID
                 and type(record.key_id) is UUID

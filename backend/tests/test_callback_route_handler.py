@@ -538,11 +538,13 @@ def test_modules_have_no_database_clock_or_signature_code() -> None:
             assert forbidden not in text, (name, forbidden)
 
 
-def test_app_factory_does_not_mount_the_callback_route() -> None:
+def test_app_factory_mounts_the_callback_only_for_explicit_disposable_profile() -> None:
     import gpu_marketplace.api.app as app_module
 
     text = Path(app_module.__file__).read_text(encoding="utf-8")
-    for name in ("result_ingress", "callback_router", "make_callback_router", "internal/v1"):
+    assert "if disposable_callback_profile is not None:" in text
+    assert "make_callback_router(" in text
+    for name in ("verify_signed_result", "Ed25519", "cryptography", "rfc8785"):
         assert name not in text, name
 
 

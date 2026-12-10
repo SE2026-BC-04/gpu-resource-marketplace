@@ -1,0 +1,33 @@
+# Disposable Manager -> Simulator -> API -> Finalization integration only.
+# Never include this override in the default or production Compose stack.
+services:
+  api:
+    environment:
+      GPU_MARKETPLACE_SIMULATOR_CALLBACK_TOKEN: ${SIMULATOR_CALLBACK_TOKEN:?Set an ephemeral Simulator callback token}
+      GPU_MARKETPLACE_API_CALLBACK_PROFILE: /run/api/callback.test-profile.json
+      GPU_MARKETPLACE_API_DISPOSABLE_TEST_PROFILE: "1"
+    volumes:
+      - type: bind
+        source: ./docs/development/handoffs/phase2/manifests/api-callback.test-profile.json
+        target: /run/api/callback.test-profile.json
+        read_only: true
+        bind:
+          create_host_path: false
+  simulator:
+    environment:
+      SIMULATOR_RUNTIME_PROFILE: /run/simulator/runtime.test-profile.json
+      SIMULATOR_DISPOSABLE_TEST_PROFILE: "1"
+      SIMULATOR_CALLBACK_TOKEN: ${SIMULATOR_CALLBACK_TOKEN:?Set an ephemeral Simulator callback token}
+    volumes:
+      - type: bind
+        source: ./docs/development/handoffs/phase2/manifests/simulator-runtime.test-profile.json
+        target: /run/simulator/runtime.test-profile.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SIMULATOR_SIGNER_BUNDLE_HOST_PATH:?Set an ephemeral registered signer bundle path}
+        target: /run/simulator/signer-bundle.json
+        read_only: true
+        bind:
+          create_host_path: false
