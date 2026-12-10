@@ -28,6 +28,7 @@ Where a document here adds something the reference does not contain, it says so.
 | [ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) | Roles, misuse limits, pause and drain, deployment order, runbook | PROPOSED, written |
 | [manifest.schema.json](manifest.schema.json) | Deployment manifest schema (example in ROLES_DEPLOYMENT.md section 8) | PROPOSED, written |
 | [vectors/quote.json](vectors/quote.json), [vectors/siwe.json](vectors/siwe.json), [vectors/anchor.json](vectors/anchor.json) | Quote, wallet proof and anchor commitment vectors | PROPOSED, written |
+| [vectors/README.md](vectors/README.md) | How to regenerate and check the vectors (documentation tools in `vectors/tools/`) | written |
 
 ## Acknowledgements
 
@@ -64,5 +65,5 @@ The decisions on the questions that [CONTRACTS.md](CONTRACTS.md) section 9 and
 | R198-01 | Manifest schema and semantic validator (blocks freeze) | PENDING | |
 | R198-02 | Binding an action ID to function, target and payload (blocks freeze) | ADDRESSED, waiting for review | [CONTRACTS.md](CONTRACTS.md) section 10, [SIGNING.md](SIGNING.md) section 8 |
 | R198-03 | Quote signer rotation and regrant (blocks freeze) | ADDRESSED, waiting for review; the on-chain guard is a TV3 proposal | [SIGNING.md](SIGNING.md) section 1.5, [CONTRACTS.md](CONTRACTS.md) section 5.5, [ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md) section 5.1 |
-| R198-04 | Wallet rebind and anchor binding (blocks the affected contract slice) | PENDING | |
+| R198-04 | Wallet rebind and anchor binding (blocks the affected contract slice) | ADDRESSED, waiting for review; D15 stays open | [SIGNING.md](SIGNING.md) sections 2.3 and 3.1, [vectors/README.md](vectors/README.md) |
 | R198-05 | Exact ABI JSON, getters and safe exits (blocks freeze) | PENDING | |

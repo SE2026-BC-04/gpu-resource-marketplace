@@ -1,0 +1,42 @@
+# Vectors: how to reproduce them
+
+Status: **PROPOSED**, like the documents they follow. What each case is: [SIGNING.md](../SIGNING.md) section 6.
+
+The two scripts in `tools/` are **documentation tools**. The application does not import them, no test or CI job runs
+them, and they must not be used as runtime code. They use public Anvil test keys and a fixed test seed only.
+
+| Script | Does | Library set (pinned) |
+|---|---|---|
+| [tools/generate_vectors.py](tools/generate_vectors.py) | writes `quote.json`, `siwe.json`, `anchor.json` | Python 3.13: `pycryptodome==3.23.0`, `eth-keys==0.8.0`, `eth-account==0.14.0` (second check of the EIP-712 digest), `eth-utils==6.0.0`, `rfc8785==0.1.4`, `cryptography==50.0.2` |
+| [tools/verify_vectors.mjs](tools/verify_vectors.mjs) | recomputes every value independently and compares | Node 24: `ethers@6.17.0`, `@noble/hashes@2.5.0`, `@noble/curves@1.2.0` |
+
+The generator also imports `extract_signed_parts_v1` and `SIGNED_RESULT_V1_PREFIX` from `backend/src`, and reads the
+ADR-004 sample (public key and signature only) for cases A-019 and A-020. If the repository helper and the vectors
+disagree, generation fails.
+
+Run from the repository root, in a POSIX shell. Nothing is installed into the repository.
+
+```sh
+VECTORS="$PWD/docs/architecture/phases/phase3-mvp/c-abi/vectors"
+
+# 1. generate
+PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 \
+  --with pycryptodome==3.23.0 --with eth-keys==0.8.0 --with eth-account==0.14.0 \
+  --with eth-utils==6.0.0 --with rfc8785==0.1.4 --with cryptography==50.0.2 \
+  python "$VECTORS/tools/generate_vectors.py"
+
+# 2. check with the second library set, in a temporary directory
+WORK="$(mktemp -d)"
+cp "$VECTORS/tools/verify_vectors.mjs" "$WORK/"
+(cd "$WORK" && npm install --no-save ethers@6.17.0 @noble/hashes@2.5.0 @noble/curves@1.2.0)
+node "$WORK/verify_vectors.mjs" "$VECTORS" write   # records meta.checkedWith
+node "$WORK/verify_vectors.mjs" "$VECTORS"         # must report mismatches=0
+
+# 3. regeneration must leave no difference
+git diff --exit-code -- "$VECTORS"
+```
+
+On Windows with Git Bash, pass `"$(cygpath -m "$VECTORS")"` to `node`, and use `py -3.13 -m uv` if `uv` is not on the
+path. `meta.generatedWith` records the exact Python patch version, so another patch version changes that line only.
+
+Not covered: nothing here runs Solidity, a contract, a database or a chain. There is no vector for the action digest.

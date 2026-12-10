@@ -1,16 +1,17 @@
 {
   "meta": {
     "status": "PROPOSED, not frozen",
-    "source": "SIGNING.md section 2 (SIWE and ERC-191), section 2.2 (verification), section 1.2 (signature form)",
+    "source": "SIGNING.md section 2 (SIWE and ERC-191), section 2.2 (verification), section 2.3 (rebind and binding version), section 1.2 (signature form)",
     "boundTo": "The message layout of ERC-4361 as listed in SIGNING.md section 2.1. The statement wording below is an example, not the proposed server text. Domain and URI are example.test placeholders.",
-    "expiryBoundary": "PROPOSED: valid while the database clock is before Expiration Time, refused at or after it (same direction as block.timestamp < expiresAt). Added to SIGNING.md section 2.2 with this file.",
+    "expiryBoundary": "PROPOSED: valid while the database clock is before Expiration Time, refused at or after it (same direction as block.timestamp < expiresAt). See SIGNING.md section 2.2.",
     "generatedWith": {
       "python": "3.13.17",
-      "pycryptodome": "4.7.0",
+      "pycryptodome": "3.23.0",
       "eth-keys": "0.8.0",
       "eth-account": "0.14.0",
       "eth-utils": "6.0.0",
-      "rfc8785": "0.1.4"
+      "rfc8785": "0.1.4",
+      "cryptography": "50.0.2"
     },
     "checkedWith": {
       "node": "v24.21.0",
@@ -34,10 +35,10 @@
       }
     },
     "reasonLabels": "Reason strings are labels local to this file, not proposed API errors.",
-    "statefulNote": "`stateful` entries (expiry boundary, nonce reuse) restate the rule and use no signature of their own. A vector cannot prove them: they need a test with a clock and a challenge table.",
+    "statefulNote": "`stateful` entries (expiry boundary, nonce reuse, binding version) restate the rule and use no signature of their own. A vector cannot prove them: they need a test with a clock and a challenge table.",
     "caseCount": {
       "signature": 13,
-      "stateful": 4
+      "stateful": 6
     }
   },
   "cases": [
@@ -474,6 +475,33 @@
           "submission": 2,
           "result": "reject",
           "reason": "NONCE_ALREADY_USED"
+        }
+      ]
+    },
+    {
+      "id": "T-005",
+      "description": "valid REBIND proof, but the binding changed after the challenge was issued: expected version 1, current version 2",
+      "caseRef": "S-002",
+      "expectedBindingVersion": 1,
+      "currentBindingVersion": 2,
+      "result": "reject",
+      "reason": "BINDING_VERSION_STALE"
+    },
+    {
+      "id": "T-006",
+      "description": "two valid REBIND proofs for two different challenges, both expecting version 1, submitted concurrently: one commits, the other is stale",
+      "caseRef": "S-002",
+      "expectedBindingVersion": 1,
+      "sequence": [
+        {
+          "submission": 1,
+          "result": "accept",
+          "reason": null
+        },
+        {
+          "submission": 2,
+          "result": "reject",
+          "reason": "BINDING_VERSION_STALE"
         }
       ]
     }

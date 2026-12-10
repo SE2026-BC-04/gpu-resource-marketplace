@@ -249,6 +249,7 @@ again are not a silent success, and a different value never replaces the first o
 
 The contract does not verify the Job, the receipt or the commitment; it trusts the publisher. An anchor shows that a
 value was recorded, not that the result is true. [ref] Anchoring and settlement do not depend on each other. [plan]
+What the commitment is bound to is in [SIGNING.md](SIGNING.md) section 3.
 
 ## 7. Pause and revoke
 

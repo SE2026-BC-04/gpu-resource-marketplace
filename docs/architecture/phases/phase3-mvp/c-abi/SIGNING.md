@@ -143,26 +143,54 @@ and the authenticated principal; no internal account ID is put in the message. [
 2. Require the submitted message to equal the stored text byte for byte.
 3. Recover the address outside database locks and require it to equal the challenged address; apply the signature
    form of section 1.2.
-4. In one transaction re-check account, purpose, chain, expiry with the database clock and unused state, consume the
-   challenge and write the binding with a new version. A challenge is valid while the database clock is before
-   `Expiration Time` and is refused at or after it. [new]
+4. In one transaction re-check account, purpose, chain, expiry with the database clock, unused state and the
+   **expected binding version** (section 2.3), consume the challenge and write the binding with the next version. A
+   challenge is valid while the database clock is before `Expiration Time` and is refused at or after it. [new]
 
 `BIND` and `REBIND` are not interchangeable. A reused nonce, a changed context or a concurrent proof fails closed.
 Contract wallets are not supported, and `address.code.length` is not a safe way to detect them (delegated-code EOAs).
 [ref] One active wallet per account and chain, and one account per active address and chain. [ref]
 
-A rebind needs a fresh proof from the new wallet and a valid JWT. It invalidates unadmitted quotes through the binding
-version and leaves admitted escrows unchanged. Proof from the old wallet and recovery of a compromised account are
-OPEN. [ref]
+### 2.3 Rebind and binding version
+
+R198-04. An ordinary rebind needs all of these, and nothing from the old wallet: [TV1]
+
+1. a valid JWT of the account;
+2. a fresh `REBIND` proof signed by the **new** wallet;
+3. the expected binding version, checked atomically.
+
+No proof from the old key is required in the MVP. This is **not account recovery**: whoever holds a valid session of the
+account can move the binding to a wallet they control, and nothing here detects or undoes that. [TV1]
+
+**Version and race checks** (persistence: TV2) [new]
+
+- A binding of one account on one chain has a version. No binding is version 0; every change adds one; a number is never
+  reused.
+- The challenge stores the binding version that was current when it was issued.
+- The consuming transaction locks the account's binding and requires that stored version to equal the current one. It
+  also requires that the new address is not actively bound to another account on that chain.
+- Of two concurrent proofs that expect the same version, exactly one commits. The other fails and needs a new challenge.
+- After an unknown COMMIT, read the binding and the challenge back; do not submit a second change blindly.
+
+**Intents that are not admitted yet** [ref] [TV1]
+
+Each intent snapshots the payer address and the binding version. Issuing the quote, the fenced re-check before it is
+returned, binding and admission all require the snapshot version to still be current. A stale intent is refused: no
+signature, no bind, no Job. A quote already handed out can still be funded on chain by the old wallet (section 4); the
+payer then reclaims it at `expiresAt`, or, if it was already bound and no Job exists, it is refunded through `settle`.
+
+**Escrows that are already admitted** keep their snapshot. `payer` and `payee` are immutable on chain: a later refund
+goes to the old payer wallet and a later payout to the old payee wallet. A rebind moves nothing. [ref] [TV1]
 
 ## 3. Result commitment, version 1
 
-The signed result format is unchanged (ADR-004: 11 fields, RFC 8785, Ed25519). Only an accepted, verified receipt of a
-funded Job is committed. [plan] [ref]
+The signed result format is unchanged ([ADR-004](../../../decisions/ADR-004-signed-result.md): 11 fields, RFC 8785,
+Ed25519). Only an accepted, verified receipt of a funded Job is committed. [plan] [ref]
 
 ```text
-M              = "GPU-MARKETPLACE:SIGNED-RESULT:V1" || 0x0A || JCS(payload)
-evidenceDigest = SHA256("FOXISM:EVIDENCE:V1" || 0x0A || uint32_be(len(M)) || M || signature64)
+M              = SIGNED_RESULT_V1_PREFIX || payload_jcs_raw
+                 // "GPU-MARKETPLACE:SIGNED-RESULT:V1" || 0x0A || JCS(payload): the bytes the Worker signed
+evidenceDigest = SHA256("FOXISM:EVIDENCE:V1" || 0x0A || uint32_be(len(M)) || M || signature_raw)
 commitmentDomain = keccak256("FOXISM:RESULT-ANCHOR:V1")
 commitment     = keccak256(abi.encode(
                      bytes32 commitmentDomain,
@@ -175,19 +203,38 @@ commitment     = keccak256(abi.encode(
                      bytes32 evidenceDigest))
 ```
 
-- `len(M)` is the byte length. `signature64` is the raw Ed25519 signature, not its base64url text.
+- `SIGNED_RESULT_V1_PREFIX` is the constant in `result_verification/verifier_v1.py` (33 bytes, ending in the line
+  feed). `payload_jcs_raw` and `signature_raw` are what `extract_signed_parts_v1` in `result_verification/wire_v1.py`
+  returns: the JCS payload **without** the prefix, and the 64 raw Ed25519 signature bytes, not their base64url text.
+- `len(M)` is the byte length of `M`.
 - `abi.encode`, not `encodePacked`. Keccak-256, not NIST SHA3-256.
 - `commitmentDomain` is `0x0a9baef3d3f005b25319ac120ed9de248c53a3ce907699ae8b113e4042efe563`.
-- The two domain strings are proposed by the reference and **not frozen**.
-- `anchorId` and `salt` are independent random 32-byte values; `anchorId` is not the `escrowId`. They are fixed once
-  and reused on every retry. [ref]
-- The anchor obligation, with enough material to compute the commitment, is persisted in the same transaction as the
-  accepted terminal result. No chain call there. [plan] [ref]
-- The existing helper `extract_signed_parts_v1` in `result_verification/wire_v1.py` returns `JCS(payload)` without the
-  prefix and the 64 signature bytes; the prefix is `SIGNED_RESULT_V1_PREFIX` in `verifier_v1.py`.
+- The two `FOXISM` domain strings are proposed by the reference and **not frozen**.
 
-Which fields are kept after detail purge, who may read the proof and for how long are not decided (D15). The salt and
-receipt are never public. [ref]
+### 3.1 What the anchor is bound to
+
+R198-04. [TV1]
+
+- **The exact accepted bytes.** The inputs are the immutable signed parts of the receipt that the verifier accepted. They
+  are not rebuilt from database columns or from a re-parsed object. If the stored parts differ from what
+  `extract_signed_parts_v1` returns for the stored original envelope, nothing is published and an alert is raised. The
+  order of members and the whitespace of the HTTP envelope are not part of `M` (vectors A-019 and A-020).
+- **Two independent random values.** `anchorId` and `salt` are separate draws of 32 bytes from a CSPRNG, non-zero. Neither
+  is derived from the other, from `escrowId`, from the Job or from the result. They are fixed once and reused on every
+  retry. [ref]
+- **One pinned target.** `chainId`, `anchorContract` and `deploymentId` come from the pinned manifest, and the publisher
+  checks them against the chain and `ResultAnchor.deploymentId()` before it computes the commitment. A commitment made for
+  one chain, contract or deployment is not valid for another.
+- **Nothing private on chain.** Only `anchorId`, `commitment`, `schemeVersion`, the action ID and the action digest.
+  Neither the salt nor the receipt is ever public.
+- **An anchor is not a verification.** It shows that the publisher recorded a value. It does not show that the signature
+  verifies, that the result is true or that the Job ran. Checking a proof needs `M`, the signature, the salt and the
+  Ed25519 verification against the registered Worker key. [ref]
+
+The anchor obligation, with enough material to compute the commitment, is persisted in the same transaction as the
+accepted terminal result. No chain call there. [plan] [ref]
+
+Which fields are kept after detail purge, who may read the proof and for how long are **not decided** (D15, section 7).
 
 ## 4. Can an old quote still be funded?
 
@@ -228,16 +275,15 @@ A funded `escrowId` is consumed for good.
 
 | File | Cases |
 |---|---|
-| [quote.json](vectors/quote.json) | 22 signature cases and 5 stateful entries, bound to the 8-field type hash of section 1.1. Q-001 valid digest and signature; Q-002 to Q-009 each of the 8 fields altered (`deploymentId` is Q-009); Q-010 to Q-013 wrong domain name, version, chain ID, contract; Q-014 wrong signer; Q-015 high `s`; Q-016 to Q-019 `v` = 0, 1, 26, 29; Q-020 64-byte EIP-2098 form; Q-021 64 raw bytes (`r \|\| s`); Q-022 66 bytes. T-001 `block.timestamp` = `expiresAt - 1`; T-002 at `expiresAt`; T-003 one second after; T-004 `expiresAt` at the `MAX_QUOTE_TTL` limit; T-005 one second beyond. `MAX_QUOTE_TTL` there is the placeholder 3600, not a candidate |
-| [siwe.json](vectors/siwe.json) | 13 signature cases and 4 stateful entries. S-001 valid `BIND`, S-002 valid `REBIND`, S-003 purpose swapped, S-004 to S-007 wrong domain, URI, chain ID, address, S-008 and S-009 altered text, S-010 wrong signer, S-011 high `s`, S-012 wrong `v`, S-013 64-byte signature. T-001 to T-003 expiry boundary (1 second before, at, 1 second after), T-004 reused nonce |
-| [anchor.json](vectors/anchor.json) | 18 cases. A-001 valid `M`, `evidenceDigest` and commitment; A-002 payload altered; A-003 signature altered; A-004 to A-010 `schemeVersion`, `chainId`, `anchorContract`, `deploymentId`, `anchorId`, `salt`, domain string altered; A-011 `evidenceDigest` altered; A-012 and A-013 missing line feed (evidence prefix, signed-result prefix); A-014 missing length prefix; A-015 base64url text as signature; A-016 and A-017 SHA3-256 for the commitment and for `commitmentDomain`; A-018 `abi.encodePacked` |
+| [quote.json](vectors/quote.json) | 22 signature cases and 5 stateful entries, bound to the 8-field type hash of section 1.1. Q-001 valid digest and signature; Q-002 to Q-009 each of the 8 fields altered (`deploymentId` is Q-009); Q-010 to Q-013 wrong domain name, version, chain ID, contract; Q-014 wrong signer; Q-015 high `s`; Q-016 to Q-019 `v` = 0, 1, 26, 29; Q-020 64-byte EIP-2098 form; Q-021 64 raw bytes (`r \|\| s`); Q-022 66 bytes. T-001 `block.timestamp` = `expiresAt - 1`; T-002 at `expiresAt`; T-003 one second after; T-004 `expiresAt - block.timestamp` at the `MAX_QUOTE_TTL` limit; T-005 one second beyond. `MAX_QUOTE_TTL` there is the placeholder 3600, not a candidate |
+| [siwe.json](vectors/siwe.json) | 13 signature cases and 6 stateful entries. S-001 valid `BIND`, S-002 valid `REBIND`, S-003 purpose swapped, S-004 to S-007 wrong domain, URI, chain ID, address, S-008 and S-009 altered text, S-010 wrong signer, S-011 high `s`, S-012 wrong `v`, S-013 64-byte signature. T-001 to T-003 expiry boundary (1 second before, at, 1 second after), T-004 reused nonce, T-005 stale binding version, T-006 two concurrent rebinds |
+| [anchor.json](vectors/anchor.json) | 20 cases. A-001 valid `M`, `evidenceDigest` and commitment; A-002 payload altered; A-003 signature altered; A-004 to A-010 `schemeVersion`, `chainId`, `anchorContract`, `deploymentId`, `anchorId`, `salt`, domain string altered; A-011 `evidenceDigest` altered; A-012 and A-013 missing line feed (evidence prefix, signed-result prefix); A-014 missing length prefix; A-015 base64url text as signature; A-016 and A-017 SHA3-256 for the commitment and for `commitmentDomain`; A-018 `abi.encodePacked`; A-019 the public sample of ADR-004 section 3.4; A-020 the same sample in a reordered envelope |
 
-Each file records, in `meta`, the formula source, the libraries and versions that generated it and the ones that
-checked it, its PROPOSED status, and the test keys (public Anvil keys, test only). Every value was computed by
-program with two independent library sets and compared byte for byte, signatures included (produced with pycryptodome
-and eth-keys, checked with ethers and @noble). The generating script is not part of the repository. Checking the vectors
-in Solidity belongs to the later contract slices. Time and nonce cases also need stateful tests; a vector alone does
-not prove them, and the `stateful` entries only restate the rule.
+Every value was computed by program with two independent library sets and compared byte for byte, signatures included.
+How to reproduce them, with pinned versions: [vectors/README.md](vectors/README.md). Checking the vectors in Solidity
+belongs to the later contract slices. Time, nonce and binding version cases also need stateful tests; a vector alone does
+not prove them, and the `stateful` entries only restate the rule. There is no vector for the action digest of section 8
+yet.
 
 ## 7. D15 proposal: minimal durable obligation fields
 
