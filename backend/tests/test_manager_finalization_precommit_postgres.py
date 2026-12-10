@@ -40,17 +40,33 @@ from test_finalization_repository_support import manager_engine  # noqa: F401
 from test_trusted_snapshot_v1 import LIMITS
 
 
-@pytest.mark.parametrize("detached", [False, True], ids=["attached", "detached-after-cancel"])
 @pytest.mark.parametrize(
-    "cleanup_fault_phase",
-    [None, "t2", "close"],
-    ids=["cleanup-resolved", "t2-cleanup-unresolved", "close-cleanup-unresolved"],
+    ("detached", "cleanup_fault_phase", "cancel_during_close"),
+    [
+        (False, None, False),
+        (True, None, False),
+        (False, "t2", False),
+        (True, "t2", False),
+        (False, "close", False),
+        (True, "close", False),
+        (False, None, True),
+    ],
+    ids=[
+        "attached-cleanup-resolved",
+        "detached-after-cancel-cleanup-resolved",
+        "attached-t2-cleanup-unresolved",
+        "detached-after-cancel-t2-cleanup-unresolved",
+        "attached-close-cleanup-unresolved",
+        "detached-after-cancel-close-cleanup-unresolved",
+        "attached-cancel-during-close",
+    ],
 )
 def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
     native_world,
     monkeypatch: pytest.MonkeyPatch,
     detached: bool,
     cleanup_fault_phase: str | None,
+    cancel_during_close: bool,
 ) -> None:
     """T1 commits, T2 times out before COMMIT, then exact close and ACK are durable."""
     job, _ = native_world.seed()
@@ -62,6 +78,7 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
     t2_failed = threading.Event()
     close_operation_active = threading.Event()
     closure_committed = threading.Event()
+    close_completion_delivered = threading.Event()
     release_ack = threading.Event()
     intents = []
     closures = []
@@ -137,6 +154,11 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
 
         def on_outcome(completion):
             delivered.append(completion)
+            if completion.operation.owner_identity[0] in {
+                "finalization_precommit_close",
+                "detached_finalize_precommit_close",
+            }:
+                close_completion_delivered.set()
             if (
                 completion.operation.owner_identity[0] == "finalize"
                 and type(completion.outcome.error) is DependencyUnavailable
@@ -190,6 +212,7 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
         runner_task = asyncio.create_task(runner(context))
         holder = None
         transaction = None
+        detached_drain_task: asyncio.Task | None = None
         try:
             assert await asyncio.wait_for(asyncio.to_thread(t1_committed.wait, 5), timeout=6)
             assert len(intents) == 1
@@ -296,8 +319,34 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
             )
             assert native_world.state(job) == before
 
+            if detached and cleanup_fault_phase is None:
+                detached_drain_task = asyncio.create_task(
+                    composition.resources.finalization_outcome_owner.drain()
+                )
+                await asyncio.sleep(0)
+                assert not detached_drain_task.done(), (
+                    "outcome-owner drain must remain pending while detached close/ACK is gated"
+                )
+
+            if cancel_during_close:
+                assert not detached and cleanup_fault_phase is None
+                runner_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await runner_task
+                # The accepted close ticket must keep its exact owner identity
+                # visible until the worker reports and the late reconciler ACKs.
+                with pytest.raises(ManagerResourceOutcomeDeliveryError) as pending_close:
+                    await composition.resources.finalization_outcome_owner.drain()
+                assert any(
+                    identity[0] == "finalization_precommit_close"
+                    for identity in pending_close.value.unresolved_owner_identities
+                )
+
             if cleanup_fault_phase == "close":
                 release_ack.set()
+                assert await asyncio.wait_for(
+                    asyncio.to_thread(close_completion_delivered.wait, 5), timeout=6
+                )
                 if detached:
                     with pytest.raises(ManagerResourceOutcomeDeliveryError) as failed_drain:
                         await composition.resources.finalization_outcome_owner.drain()
@@ -343,7 +392,13 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
                 return
 
             release_ack.set()
-            if not detached:
+            if cancel_during_close or detached_drain_task is not None:
+                assert await asyncio.wait_for(
+                    asyncio.to_thread(close_completion_delivered.wait, 5), timeout=6
+                )
+            if detached_drain_task is not None:
+                await asyncio.wait_for(detached_drain_task, timeout=10)
+            if not detached and not cancel_during_close:
                 await asyncio.wait_for(runner_task, timeout=10)
             await asyncio.wait_for(
                 composition.resources.finalization_outcome_owner.drain(), timeout=10
@@ -378,6 +433,8 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
                 transaction.rollback()
             if holder is not None:
                 holder.close()
+            if detached_drain_task is not None and not detached_drain_task.done():
+                await asyncio.gather(detached_drain_task, return_exceptions=True)
             if not runner_task.done():
                 runner_task.cancel()
                 await asyncio.gather(runner_task, return_exceptions=True)

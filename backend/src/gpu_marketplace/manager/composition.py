@@ -1211,35 +1211,62 @@ class ManagerOwnedResources:
 
         async def close_rolled_back_and_acknowledge(
             intent: FenceIntent,
+            source_completion: ManagerResourceCompletion,
             *,
             kind: str,
         ) -> bool:
             def close_rolled_back(report_sink: UowCleanupReportSink):
                 return finalizer.close_rolled_back(intent, report=report_sink)
 
+            def exact_closed_fence(
+                completion: ManagerResourceCompletion,
+            ) -> ClosedFence | None:
+                if not db_cleanup_is_resolved(completion):
+                    return None
+                if completion.outcome.error is not None:
+                    expected = getattr(completion.outcome.error, "expected", None)
+                    closure = (
+                        expected.closure
+                        if type(completion.outcome.error)
+                        is FinalizationCommitOutcomeUnknown
+                        and type(expected) is ClosureExpectation
+                        else None
+                    )
+                else:
+                    closure = completion.outcome.value
+                if (
+                    type(closure) is not ClosedFence
+                    or closure.intent != intent
+                    or closure.closed_as is not ClosedAs.ROLLED_BACK
+                ):
+                    return None
+                return closure
+
+            async def reconcile_detached_close(
+                detached: ManagerResourceCompletion,
+            ) -> bool:
+                """Keep a cancelled close ticket owned through exact ACK."""
+                closure = exact_closed_fence(detached)
+                if closure is None:
+                    owner.mark_unresolved(source_completion)
+                    return True
+                # ACK itself is a tracked owner operation. If its outcome is
+                # uncertain/deferred, acknowledge_closure retains the exact
+                # source completion (or exact ACK completion) as unresolved.
+                await acknowledge_closure(closure, source_completion)
+                return True
+
             closed = await observe_uow(
                 kind=kind,
                 lane=ManagerResourceLane.FINALIZATION_DEADLINE,
                 operation=close_rolled_back,
                 wait_after_observation=True,
+                detached_reconciler=reconcile_detached_close,
             )
             if closed is None or not db_cleanup_is_resolved(closed):
                 return False
-            if closed.outcome.error is not None:
-                expected = getattr(closed.outcome.error, "expected", None)
-                closure = (
-                    expected.closure
-                    if type(closed.outcome.error) is FinalizationCommitOutcomeUnknown
-                    and type(expected) is ClosureExpectation
-                    else None
-                )
-            else:
-                closure = closed.outcome.value
-            if (
-                type(closure) is not ClosedFence
-                or closure.intent != intent
-                or closure.closed_as is not ClosedAs.ROLLED_BACK
-            ):
+            closure = exact_closed_fence(closed)
+            if closure is None:
                 return False
             # Retain the close completion because it carries the exact closure
             # if the following ACK is deferred or has an unknown answer.
@@ -1259,6 +1286,7 @@ class ManagerOwnedResources:
                 ):
                     return await close_rolled_back_and_acknowledge(
                         intent,
+                        completion,
                         kind="detached_finalize_precommit_close",
                     )
                 return False
@@ -1293,13 +1321,17 @@ class ManagerOwnedResources:
                 if type(result.expected) is not FinalizeExpectation or result.expected != expected:
                     return False
                 return await close_rolled_back_and_acknowledge(
-                    intent, kind="detached_finalize_rollback_close"
+                    intent,
+                    completion,
+                    kind="detached_finalize_rollback_close",
                 )
             if type(result) is FenceWriteRolledBack:
                 if result.job_id != intent.job_id:
                     return False
                 return await close_rolled_back_and_acknowledge(
-                    intent, kind="detached_finalize_no_effect_close"
+                    intent,
+                    completion,
+                    kind="detached_finalize_no_effect_close",
                 )
             # Unknown and contradictory result types are never positive proof.
             return False
@@ -1586,6 +1618,7 @@ class ManagerOwnedResources:
                         db_cleanup_is_resolved(completion)
                         and await close_rolled_back_and_acknowledge(
                             intent,
+                            completion,
                             kind="finalization_precommit_close",
                         )
                     ):
