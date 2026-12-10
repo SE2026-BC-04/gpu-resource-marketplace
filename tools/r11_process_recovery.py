@@ -68,6 +68,76 @@ _RECOVERY_LIMIT_SECONDS = 120.0
 _CONTAINER_READABLE_PROFILE_MODE = (
     stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH
 )
+_MANAGER_SIGNER_PROBE = """\
+import os, sys
+from uuid import UUID
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from gpu_marketplace.common.config import Settings
+from gpu_marketplace.manager.config import validate_manager_phase2_config
+from gpu_marketplace.manager.runtime_profile import load_runtime_profile
+from gpu_marketplace.manager.signer_http import SignerProofHttpTransport
+from gpu_marketplace.manager.signer_readiness import (
+    SignerNotReady, SignerReadinessVerifier,
+)
+from gpu_marketplace.repositories.active_worker_keys import PostgresActiveWorkerKeyReadV1
+
+worker_id = UUID(os.environ['R11_PROBE_WORKER_ID'])
+expected_key_id = UUID(os.environ['R11_PROBE_KEY_ID'])
+settings = Settings()
+profile = load_runtime_profile(os.environ['GPU_MARKETPLACE_MANAGER_RUNTIME_PROFILE'])
+config = validate_manager_phase2_config({
+    'database_url': settings.database_url,
+    'dispatch_token': os.environ['GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN'],
+})
+engine = create_engine(
+    config.database_url.get_secret_value(),
+    pool_size=profile.database['pool_size'],
+    max_overflow=profile.database['max_overflow'],
+    pool_timeout=profile.database['pool_timeout_seconds'],
+    pool_pre_ping=True,
+    connect_args={'connect_timeout': profile.database['connect_timeout_seconds']},
+)
+try:
+    keys = PostgresActiveWorkerKeyReadV1(
+        sessionmaker(engine),
+        lock_timeout_ms=profile.database['lock_timeout_ms'],
+        statement_timeout_ms=profile.database['statement_timeout_ms'],
+    )
+    transport = SignerProofHttpTransport(
+        base_url=profile.outbox['base_url'], config=config,
+    )
+    verifier = SignerReadinessVerifier(
+        keys=keys,
+        transport=transport,
+        proof_ttl_seconds=profile.signer['proof_ttl_seconds'],
+        nonce_lifetime_seconds=profile.signer['nonce_lifetime_seconds'],
+        http_timeout_seconds=profile.signer['http_timeout_seconds'],
+        max_response_bytes=profile.signer['max_response_bytes'],
+        retry_spacing_seconds=profile.signer['retry_spacing_seconds'],
+    )
+    read = verifier.read_key_snapshot(None, worker_id)
+    if isinstance(read, SignerNotReady):
+        print('R11 signer readiness key snapshot: ' + read.reason.value)
+        sys.exit(10)
+    if read.key.key_id != expected_key_id:
+        print('R11 signer readiness key snapshot: expected key identity mismatch')
+        sys.exit(11)
+    outcome = verifier.prove(read)
+    if isinstance(outcome, SignerNotReady):
+        print('R11 signer readiness proof: ' + outcome.reason.value)
+        sys.exit(12)
+    print('R11 signer readiness preflight: active key snapshot and HTTP proof verified')
+except Exception as error:
+    print('R11 signer readiness preflight: unexpected ' + type(error).__name__)
+    sys.exit(20)
+finally:
+    try:
+        engine.dispose()
+    except Exception as error:
+        print('R11 signer readiness preflight cleanup: ' + type(error).__name__)
+        sys.exit(21)
+"""
 
 
 def _make_container_readable_profile(path: Path) -> None:
@@ -501,6 +571,15 @@ class _R11Runtime:
         if names != SERVICES or any(item.get("State") != "running" for item in services):
             raise RuntimeError("R11 project does not contain exactly its four running services")
         self._assert_isolated_resource_labels()
+        self._require(self._compose(
+            "exec", "--no-TTY", "--env", "R11_PROBE_WORKER_ID",
+            "--env", "R11_PROBE_KEY_ID",
+            "manager", "python", "-c", _MANAGER_SIGNER_PROBE,
+            process_env={
+                "R11_PROBE_WORKER_ID": self.worker_id,
+                "R11_PROBE_KEY_ID": key_id,
+            },
+        ), "Manager-to-Simulator signer proof preflight")
         api_base = self.api_base
         expect_http_status(api_base + "/health/ready", 200)
         self.worker_token = _login(api_base, self.worker_login, self.password)
@@ -986,6 +1065,11 @@ class _R11Runtime:
             "runner": "GitHub-hosted Linux; GITHUB_ACTIONS=true",
             "compose_project": self.project,
             "database": "unique PostgreSQL service and volume in this project",
+            "fault_proxy_observations": {
+                "dispatch": self.dispatch_state.snapshot(),
+                "callback": self.callback_state.snapshot(),
+                "submit": self.submit_state.snapshot(),
+            },
             "scoped_cleanup": "PASS" if not cleanup_errors and self.created else "FAIL",
             "cleanup_error_types": cleanup_errors,
             "cases": self.results,

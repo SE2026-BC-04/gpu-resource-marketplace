@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import stat
 
-from tools.r11_process_recovery import _make_container_readable_profile
+from tools.r11_process_recovery import (
+    _MANAGER_SIGNER_PROBE,
+    _make_container_readable_profile,
+)
 
 
 def test_generated_runtime_profile_is_readable_by_nonroot_container_uid(tmp_path):
@@ -18,3 +21,12 @@ def test_generated_runtime_profile_is_readable_by_nonroot_container_uid(tmp_path
     assert mode == 0o644
     assert mode & stat.S_IROTH
     assert not mode & stat.S_IWOTH
+
+
+def test_manager_signer_probe_uses_production_readiness_path():
+    compile(_MANAGER_SIGNER_PROBE, "<r11-manager-signer-probe>", "exec")
+    assert "PostgresActiveWorkerKeyReadV1" in _MANAGER_SIGNER_PROBE
+    assert "SignerProofHttpTransport" in _MANAGER_SIGNER_PROBE
+    assert "SignerReadinessVerifier" in _MANAGER_SIGNER_PROBE
+    assert "type(error).__name__" in _MANAGER_SIGNER_PROBE
+    assert "print(error)" not in _MANAGER_SIGNER_PROBE
