@@ -10,6 +10,8 @@ Status: **PROPOSED**, like the documents they follow. What each case is: [SIGNIN
 | `action_digest.json` | 8 positive, 43 negative |
 | `manifest_negative.json` | 82 (75 negative, 7 positive), see the last section |
 
+The checker also requires every positive `mintClaim` case to have `expiresAt` inside epoch `claimEpoch`, after its first second (`claimEpoch * 86400 < expiresAt < (claimEpoch + 1) * 86400`), so the case can be minted.
+
 The two scripts in `tools/` are **documentation tools**. The application does not import them, no test or CI job runs
 them, and they must not be used as runtime code. They use public Anvil test keys and a fixed test seed only.
 

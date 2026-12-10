@@ -206,6 +206,14 @@ const save = (f, o) => writeFileSync(`${dir}/${f}`, JSON.stringify(o, null, 2) +
       eq(`${c.id} must differ`, c.differsFromBase, true);
     }
   }
+  // a positive mintClaim must be mintable: its expiry lies inside epoch claimEpoch, after the first second of it
+  const mints = a.cases.filter((c) => c.function.startsWith("mintClaim("));
+  eq("positive mintClaim cases exist", mints.length > 0, true);
+  for (const c of mints) {
+    const arg = (n) => BigInt(c.arguments.find((x) => x.name === n).value);
+    const start = arg("claimEpoch") * 86400n, expiresAt = arg("expiresAt");
+    eq(`${c.id} expiresAt inside epoch claimEpoch`, expiresAt > start && expiresAt < start + 86400n, true);
+  }
   eq("one positive case per function", new Set(a.cases.map((c) => c.function)).size, 8);
   eq("positive digests distinct", new Set(a.cases.map((c) => c.actionDigest)).size, a.cases.length);
   if (mode === "write") { a.meta.checkedWith = CHECKED; save("action_digest.json", a); }

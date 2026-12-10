@@ -302,10 +302,14 @@ OTHER_TARGET = "0x" + "5a" * 20
 REF, ESCROW, ANCHOR = ("ref", "bytes32", "0x" + "22" * 32), ("escrowId", "bytes32", "0x" + "11" * 32), ("anchorId", "bytes32", "0x" + "ab" * 32)
 WALLET = ("wallet", "address", ADDR["other"])
 VERSION = ("expectedVersion", "uint64", 3)
+# mintClaim needs claimEpoch == block.timestamp / 86400 and block.timestamp < expiresAt (CONTRACTS.md section 3), so the
+# sample expiry is the middle of its epoch: at the epoch start no block of that epoch could mint it.
+CLAIM_EPOCH = 21915
+CLAIM_EXPIRES_AT = CLAIM_EPOCH * 86400 + 43200
 # (contract, canonical signature, name of the action ID parameter, arguments in the digest: CONTRACTS.md section 10.1)
 ACTIONS = [
     ("ComputeToken", "mintClaim(bytes32,address,uint64,uint64)", "claimId",
-     [("recipient", "address", ADDR["wallet"]), ("claimEpoch", "uint64", 21915), ("expiresAt", "uint64", 1893456000)]),
+     [("recipient", "address", ADDR["wallet"]), ("claimEpoch", "uint64", CLAIM_EPOCH), ("expiresAt", "uint64", CLAIM_EXPIRES_AT)]),
     ("GPURegistry", "registerProvider(bytes32,address,bytes32)", "actionId", [REF, WALLET]),
     ("GPURegistry", "updateProvider(bytes32,address,uint64,bytes32)", "actionId", [REF, WALLET, VERSION]),
     ("GPURegistry", "deactivateProvider(bytes32,uint64,bytes32)", "actionId", [REF, VERSION]),
@@ -315,7 +319,7 @@ ACTIONS = [
     ("ResultAnchor", "publish(bytes32,bytes32,uint16,bytes32)", "actionId",
      [ANCHOR, ("commitment", "bytes32", "0x" + "cd" * 32), ("schemeVersion", "uint16", 1)]),
 ]
-CHANGED = {"recipient": ADDR["other"], "claimEpoch": 21916, "expiresAt": 1893456001, "ref": "0x" + "23" * 32, "wallet": ADDR["wallet"],
+CHANGED = {"recipient": ADDR["other"], "claimEpoch": CLAIM_EPOCH + 1, "expiresAt": CLAIM_EXPIRES_AT + 1, "ref": "0x" + "23" * 32, "wallet": ADDR["wallet"],
            "expectedVersion": 4, "escrowId": "0x" + "12" * 32, "decision": 2, "anchorId": "0x" + "ac" * 32,
            "commitment": "0x" + "ce" * 32, "schemeVersion": 2}
 # the selector of another function; update and reactivate take the same types, so only the selector separates them
@@ -359,6 +363,7 @@ action = {"meta": {"status": STATUS, "source": "SIGNING.md section 8 (action dig
                    "encoding": "keccak256(abi.encode(bytes32 ACTION_DOMAIN, bytes32 deploymentId, address target, bytes4 selector, ...arguments))",
                    "actionIdNote": "The action ID is the storage key and is not hashed. For mintClaim the action ID is claimId; there is no second actionId.",
                    "negativeNote": "Each negative case changes one input of its base case and must give another digest.",
+                   "mintClaimExpiryNote": f"AD-001 uses claimEpoch {CLAIM_EPOCH} (chain seconds {CLAIM_EPOCH * 86400} up to {(CLAIM_EPOCH + 1) * 86400}, exclusive) and expiresAt {CLAIM_EXPIRES_AT}, the middle of that epoch. mintClaim needs block.timestamp inside the epoch and before expiresAt, so a test mints at a block timestamp from {CLAIM_EPOCH * 86400} to {CLAIM_EXPIRES_AT - 1}. An expiresAt at the epoch start could never be minted. Negative cases change one input only and are digest comparisons, not mintable calls.",
                    "placeholders": "targets, deploymentId, IDs and numbers are samples; the two wallets are public test addresses",
                    "generatedWith": {"python": LIBS["python"], "pycryptodome": LIBS["pycryptodome"]},
                    "checkedWith": "see checkedWith (written by the checker)",
