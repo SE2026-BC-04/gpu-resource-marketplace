@@ -9,7 +9,8 @@ Source tags:
 - **[ref]** the #95 reference at `752aa30` (Phase 3C sections 3 to 10 and related files). Not merged, not normative.
 - **[new]** a TV3 proposal that the reference does not contain. Error names, and indexed fields not tagged **[ref]**,
   are all **[new]**.
-- **[TV1]** decided by TV1 in [DEC-P3-CABI-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7579484558). A design decision, not an ABI freeze.
+- **[TV1]** decided by TV1 in [DEC-P3-CABI-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7579484558) or
+  [DEC-P3-CABI-02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7587544882). A design decision, not an ABI freeze.
 
 ## 1. Common rules
 
@@ -26,7 +27,11 @@ Source tags:
   function, target and arguments; any reuse reverts, with the same payload or a different one, so there is no second
   effect. An ID is consumed only by a successful transaction (section 10). [ref] [TV1]
 - All four contracts have an immutable, non-zero `deploymentId` with a getter `deploymentId()`; the action digest
-  includes it. A reused `ComputeToken` keeps the value it was deployed with. [new]
+  includes it. A reused `ComputeToken` keeps the value it was deployed with. [new] [TV1]
+- No event has a `deploymentId` field. The events of the calls that carry an action ID (`FaucetClaimMinted`, the four
+  `Provider...` events, `EscrowBound`, `EscrowPaid`, `EscrowRefunded` and `ResultAnchored`) carry `actionDigest`; the
+  others do not. A consumer ties an event to a deployment by the chain ID and the emitting contract of the pinned
+  manifest. [TV1]
 
 ## 2. Roles
 
