@@ -380,15 +380,20 @@ def _sent_by_the_manager(sessions: sessionmaker[Session], job_id: uuid.UUID) -> 
     return data
 
 
-def test_the_api_grants_refuse_both_candidate_statements(
+def test_the_api_grants_no_longer_refuse_the_candidate_statements(
     native: dict[str, sessionmaker[Session]], interleaved: Interleaved
 ) -> None:
-    """P2B-DRT-40, candidate reads: the statements themselves answer 42501 to the API login."""
+    """P2B-DRT-40 after ``0017_admin_aggregate_grants``: the API may read ``state``, so PostgreSQL answers locators.
+
+    What still refuses the API login is the port's identity check. The envelope bytes stay unreadable.
+    """
     for statement, params in _sent_by_the_manager(native["gpm_manager_app"], interleaved.first.job_id)[:2]:
-        assert "result_inbox" in statement
-        with native["gpm_api_app"]() as session, pytest.raises(DBAPIError) as refused:
-            session.connection().exec_driver_sql(statement, params)
-        assert getattr(refused.value.orig, "sqlstate", None) == "42501"
+        assert "result_inbox" in statement and "original_envelope_raw" not in statement
+        with native["gpm_api_app"]() as session:
+            session.connection().exec_driver_sql(statement, params).all()
+    with native["gpm_api_app"]() as session, pytest.raises(DBAPIError) as refused:
+        session.connection().exec_driver_sql("SELECT original_envelope_raw FROM result_inbox")
+    assert getattr(refused.value.orig, "sqlstate", None) == "42501"
 
 
 def test_the_api_grants_alone_do_not_refuse_the_due_job_statement(
@@ -476,7 +481,7 @@ def test_a_pending_row_on_a_cancelled_job_is_surfaced_and_a_running_one_is_not(
     assert _ids(port.list_terminal_pending_rows(None, 5).candidates) == [left]
 
 
-def test_the_terminal_read_writes_nothing_waits_for_no_lock_and_is_refused_to_the_api(
+def test_the_terminal_read_writes_nothing_waits_for_no_lock_and_the_port_refuses_the_api(
     owner: Engine, native: dict[str, sessionmaker[Session]], leftover: Leftover
 ) -> None:
     sessions = native["gpm_manager_app"]
@@ -498,9 +503,9 @@ def test_the_terminal_read_writes_nothing_waits_for_no_lock_and_is_refused_to_th
         PostgresCandidateDiscovery(native["gpm_api_app"], **TIMEOUTS).list_terminal_pending_rows(None, 5)
     ((statement, params),) = [(s, p) for s, p in sent if "result_inbox" in s]
     assert "original_envelope_raw" not in statement
-    with native["gpm_api_app"]() as session, pytest.raises(DBAPIError) as refused:
-        session.connection().exec_driver_sql(statement, params)
-    assert getattr(refused.value.orig, "sqlstate", None) == "42501"
+    # Since 0017 the grants alone allow this statement to the API login; the port above is what refuses it.
+    with native["gpm_api_app"]() as session:
+        session.connection().exec_driver_sql(statement, params).all()
 
 
 def test_every_native_read_attests_its_own_checkout(
