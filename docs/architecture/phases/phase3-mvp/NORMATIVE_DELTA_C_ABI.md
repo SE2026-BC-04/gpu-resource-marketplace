@@ -15,8 +15,9 @@ synchronization closes. Nothing here authorizes code, a migration, a database gr
 - The applicable L3 change request is CR-P3-BLOCKCHAIN-01 v0.2. It is **not on `main`**; it exists only in the unmerged
   reference [#95](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/95):
   [text at `e1b7fa5`][CR]. Its status is **STAKEHOLDER_PENDING**. It is linked here, not copied.
-- No stakeholder approval of that change request is recorded on `main`. The TV1 decisions below are team-lead design
-  decisions. They are not stakeholder approval, independent L3 review, an ABI freeze or a landing authorization.
+- No stakeholder approval of that change request is recorded, on `main` or on the pull request that adds this file
+  (section 5). The TV1 decisions below are team-lead design decisions. They are not stakeholder approval, independent
+  L3 review, an ABI freeze or a landing authorization.
 - #95 stays reference only, at `752aa307357312ae92324584cfef30d7e3f7c9e0`. It is not merged and not normative.
 
 ## 1. C-ABI decisions with an effect outside `c-abi/`
@@ -82,7 +83,7 @@ existing oracles to preserve or revise. **No test was run for this delta. Every 
 | S29 | [change-control.md](../../../development/change-control.md) §1, §4 | L3 needs a stakeholder decision; §4 lists protected invariants, including simulation-only scope and the ADR-008 stack. | N/A: this is the gate that applies to this delta. Whether §4 is reworded after approval is the owner's decision. | None here. | [CR][CR] | Project owner, TV1 | N/A: process document | PROPOSED |
 | S30 | [Phase 3 MVP plan](README.md) §2, §4 | Opaque intent ID, integer base-unit price, FXTC targets, durable relayer, D15 decision still required. | N/A: no conflict found; `escrowId` is the intent ID (ND-01) and retention under D15 is still open. | None. The plan keeps precedence over `c-abi/`. | [DEC-01][D01], [DEC-03][D03] | TV1 | N/A: planning document | PROPOSED |
 | S31 | [DEFINITION_OF_DONE.md](DEFINITION_OF_DONE.md), [handoff/TV3.md](handoff/TV3.md) | Delivery checklist and TV3 assignment, including wallet, faucet, escrow and anchor. | N/A: already consistent with the delta at checklist level. | None. | [DEC-04][D04] | TV1 | N/A: checklist | PROPOSED |
-| S32 | [CONTRIBUTING.md](../../../../CONTRIBUTING.md), [team-contribution-rules.md](../../../development/team-contribution-rules.md), [interphase-change-control.md](../../../development/interphase-change-control.md) | Branch, review and cross-phase acknowledgement rules. | N/A: process only; section 5 below follows them. | None. | [TV1 #189][TV1-189] | TV1 | N/A: process documents | PROPOSED |
+| S32 | [CONTRIBUTING.md](../../../../CONTRIBUTING.md), [team-contribution-rules.md](../../../development/team-contribution-rules.md), [interphase-change-control.md](../../../development/interphase-change-control.md) | Branch, review and cross-phase acknowledgement rules. | N/A: process only; section 7 below follows them. | None. | [TV1 #189][TV1-189] | TV1 | N/A: process documents | PROPOSED |
 | S33 | [fr-nfr-consistency-and-architecture-readiness.md](../../../fr-nfr-consistency-and-architecture-readiness.md) | Readiness analysis of the FR and NFR v1.2 baseline, dated 2026-10-18. | N/A: dated analysis; revisit only if the requirements change. | None. | [CR][CR] | TV1 | N/A: analysis record | PROPOSED |
 | S34 | [docs/devops/](../../../devops/COMPOSE_CI_CD_DESIGN.md) | Compose, CI and delivery design for the existing services. | N/A: this interface delta deploys nothing; chain operations belong to later deliveries of the plan (A-RPC, A-OPS, A-COMP). | None. | [Plan](README.md) §4 | TV1 | N/A: no deployment | PROPOSED |
 
@@ -107,6 +108,13 @@ This delta closes none of them. A candidate or fixture value is not an approved 
 FXTC supply cap 1,000,000, faucet amount 100 FXTC per claim and the 24 h cooldown are **design targets only**
 ([DEC-01][D01]), and so are the 18 token decimals.
 
+An open parameter does not block the C-ABI freeze where it does not affect the interface. Release validation stays
+fail-closed: a manifest offered for release is refused while any of its values is `PENDING_PARAMS`
+([MANIFEST §1 and §3][MANIFEST]). Retention is not a manifest value: an affected function is not activated until it is
+decided ([SIGNING §7][SIGNING]). [TV1 #189][TV1-189] states that #198 does not wait for retention parameter decisions
+outside its design scope. TV3 recommended that none of the parameters above be required before the freeze
+([#198 comment][TV3-Q]); a TV1 answer to that question is not recorded.
+
 ## 4. Preserved invariants
 
 - **Signed Result V1.** The 11 fields, version prefix, RFC 8785 JCS, Ed25519, immutable accepted bytes and retained
@@ -120,7 +128,38 @@ FXTC supply cap 1,000,000, faucet amount 100 FXTC per claim and the 24 h cooldow
 - **Legacy Phase 1 and Phase 2 Jobs.** They are preserved under their own rules: no retroactive charge, escrow,
   settlement or mandatory anchor, and no invented chain evidence. No new unfunded path is opened for Phase 3 admission.
 
-## 5. Inter-phase impact record
+## 5. Stakeholder decision (CR-P3-BLOCKCHAIN-01 v0.2)
+
+TV3 put three routes to TV1 for recording this decision ([#198 comment 7612631265][TV3-Q]). This record is prepared for
+**route B**: the stakeholder approves in a comment on the pull request that adds this file
+([#218](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218)), citing the change request at `e1b7fa5`.
+No separate change-request pull request is opened for it. **Neither TV1's choice of route nor the approval is recorded
+yet.** TV1 handles the part of the approval that is within his authority.
+
+- Text to be decided: [CR-P3-BLOCKCHAIN-01 v0.2 at `e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6`][CR]. Its status line
+  there reads `REVISED_CR_REVIEW_PENDING` and `STAKEHOLDER_PENDING`. A [later revision in #95][CR-752] records TV1's
+  acceptance of the `e1b7fa5` text and still shows independent stakeholder acceptance as pending.
+- Status: **approval to be recorded here by TV1 / the stakeholder.** Not approved.
+- Approval comment link:
+
+## 6. C-ABI freeze gate
+
+These are **not** conditions of the C-ABI freeze:
+
+- the A-RPC runtime manifest validator;
+- the exact DDL and access rules of [#215](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/215);
+- the contract implementation in [#211](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/211).
+
+Recorded basis: [DEC-02][D02] requires no Solidity, real RPC deployment validation or Foundry behavior test before a
+documentation-interface freeze, and [TV1 #189][TV1-189] states that #198 does not wait for the full #215
+implementation or the #211 contract behavior. TV3 asked TV1 to confirm that the A-RPC validator and the exact DDL and
+access rules do not block the design ([#198 comment][TV3-Q]); an answer is not recorded.
+
+This section removes no other gate. Each of these deliveries keeps its own authorization, review and tests, and the
+freeze keeps the conditions of CABI-B6: normative synchronization, applicable G1 to G3 gates, the ACK of each affected
+owner and independent L3 reviews.
+
+## 7. Inter-phase impact record
 
 ### Inter-Phase Impact Review — XPH-P3C-001
 
@@ -156,13 +195,13 @@ FXTC supply cap 1,000,000, faucet amount 100 FXTC per claim and the 24 h cooldow
 Acknowledgements given on #198 cover the content of #198 that they name. They are not copied here as an
 acknowledgement of this record.
 
-## 6. Closing the synchronization
+## 8. Closing the synchronization
 
 The synchronization is closed only when all of these hold:
 
-1. the stakeholder decision on CR-P3-BLOCKCHAIN-01 is recorded on `main`;
+1. the stakeholder decision on CR-P3-BLOCKCHAIN-01 is recorded, with its link in section 5;
 2. every CONFLICT and MISSING row is resolved in its own document by its owner, with the change-control review;
-3. every acknowledgement line of section 5 is filled in by the named person;
+3. every acknowledgement line of section 7 is filled in by the named person;
 4. two independent human L3 reviews and required CI cover the final revisions.
 
 Order: this record lands before #198 or together with it. Landing it does not freeze C-ABI and does not close any of
@@ -173,6 +212,8 @@ the four conditions.
 [D02]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7587544882
 [D03]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7593063902
 [D04]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7607125649
+[TV3-Q]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7612631265
+[CR-752]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/752aa307357312ae92324584cfef30d7e3f7c9e0/docs/development/change-requests/CR-P3-BLOCKCHAIN-01.md
 [CR]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6/docs/development/change-requests/CR-P3-BLOCKCHAIN-01.md
 [c-abi]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/tree/7ab0304f6a5220ae604b264def977690a6985d7b/docs/architecture/phases/phase3-mvp/c-abi
 [CONTRACTS]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/7ab0304f6a5220ae604b264def977690a6985d7b/docs/architecture/phases/phase3-mvp/c-abi/CONTRACTS.md
