@@ -131,8 +131,15 @@ _AMOUNT_PATHS = (
     ("config", "faucet", "dailyCapBaseUnits"),
 )
 _UINT256_MAX = (1 << 256) - 1
+_UINT256_MAX_DECIMAL = str(_UINT256_MAX)
 _UINT48_MAX = (1 << 48) - 1
 _UINT64_MAX = (1 << 64) - 1
+_STRICT_INTEGER_CHECKER = jsonschema.Draft202012Validator.TYPE_CHECKER.redefine(
+    "integer", lambda _checker, instance: type(instance) is int
+)
+_STRICT_SCHEMA_VALIDATOR = jsonschema.validators.extend(
+    jsonschema.Draft202012Validator, type_checker=_STRICT_INTEGER_CHECKER
+)
 _DOMAIN_TYPEHASH = bytes.fromhex("8b73c3c69bb8fe3d512ecc4cf759cc79239f7b179b0ffacaa9a75d522b39400f")
 _QUOTE_TYPEHASH = "0x241b0d7102c2c91a1a4371d419320863f254fe4a3ad9745598bf98c0be7a52c8"
 _COMMITMENT_DOMAIN = "0x0a9baef3d3f005b25319ac120ed9de248c53a3ce907699ae8b113e4042efe563"
@@ -171,29 +178,29 @@ def _raise(code: str, message: str, path: str = "$") -> None:
 
 
 def _strict_json_loads(raw: str | bytes) -> Any:
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8", errors="strict")
-    if not isinstance(raw, str):
-        _raise("E_INVALID_JSON", "Manifest input must be UTF-8 JSON text.")
-
-    def object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        value: dict[str, Any] = {}
-        for key, item in pairs:
-            if key in value:
-                _raise("E_DUPLICATE_KEY", "JSON object contains a duplicate member.", f"$.{key}")
-            value[key] = item
-        return value
-
-    def reject_constant(_: str) -> Any:
-        _raise("E_INVALID_JSON", "JSON contains a non-standard numeric constant.")
-
-    def parse_float(text: str) -> float:
-        value = float(text)
-        if not math.isfinite(value):
-            _raise("E_INVALID_JSON", "JSON number is outside the supported finite range.")
-        return value
-
     try:
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="strict")
+        if not isinstance(raw, str):
+            _raise("E_INVALID_JSON", "Manifest input must be UTF-8 JSON text.")
+
+        def object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            value: dict[str, Any] = {}
+            for key, item in pairs:
+                if key in value:
+                    _raise("E_DUPLICATE_KEY", "JSON object contains a duplicate member.", f"$.{key}")
+                value[key] = item
+            return value
+
+        def reject_constant(_: str) -> Any:
+            _raise("E_INVALID_JSON", "JSON contains a non-standard numeric constant.")
+
+        def parse_float(text: str) -> float:
+            value = float(text)
+            if not math.isfinite(value):
+                _raise("E_INVALID_JSON", "JSON number is outside the supported finite range.")
+            return value
+
         return json.loads(
             raw,
             object_pairs_hook=object_pairs,
@@ -202,7 +209,7 @@ def _strict_json_loads(raw: str | bytes) -> Any:
         )
     except ManifestValidationError:
         raise
-    except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError) as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError, RecursionError) as exc:
         raise ManifestValidationError("E_INVALID_JSON", "Manifest is not valid UTF-8 JSON.") from exc
 
 
@@ -479,9 +486,11 @@ def _strict_amount(document: Mapping[str, Any], parts: Sequence[str]) -> int:
         _raise("E_FAUCET_ZERO", "Faucet amounts must be non-zero.", path)
     if not isinstance(value, str) or not _AMOUNT_RE.fullmatch(value):
         _raise("E_AMOUNT_NOT_CANONICAL", "Amount must be a positive canonical decimal string.", path)
-    amount = int(value)
-    if amount > _UINT256_MAX:
+    if len(value) > len(_UINT256_MAX_DECIMAL) or (
+        len(value) == len(_UINT256_MAX_DECIMAL) and value > _UINT256_MAX_DECIMAL
+    ):
         _raise("E_AMOUNT_UINT256_OVERFLOW", "Amount exceeds uint256.", path)
+    amount = int(value)
     return amount
 
 
@@ -523,7 +532,7 @@ def _is_repeated_placeholder(value: Any) -> bool:
 
 def _validate_purpose_and_class(document: Mapping[str, Any], purpose: ManifestPurpose) -> ReadinessDisposition:
     manifest_class = document.get("manifestClass")
-    if manifest_class not in {"placeholder-fixture", "anvil-verification", "release"}:
+    if not isinstance(manifest_class, str) or manifest_class not in {"placeholder-fixture", "anvil-verification", "release"}:
         _raise("E_MANIFEST_CLASS", "Manifest class is unsupported.", "$.manifestClass")
     if manifest_class == "placeholder-fixture":
         if purpose is not ManifestPurpose.FIXTURE:
@@ -547,7 +556,7 @@ def _validate_purpose_and_class(document: Mapping[str, Any], purpose: ManifestPu
 def _schema_validate(document: Mapping[str, Any], schema: Mapping[str, Any]) -> None:
     try:
         schema_document = _deep_thaw(schema)
-        validator = jsonschema.Draft202012Validator(schema_document)
+        validator = _STRICT_SCHEMA_VALIDATOR(schema_document)
         validator.check_schema(schema_document)
         error = next(iter(validator.iter_errors(document)), None)
     except Exception as exc:  # malformed schema/resource is a fail-closed internal error
@@ -818,7 +827,7 @@ def _check_reused_token(
         _raise("E_PROVENANCE_MISMATCH", "Reused token provenance and immutable configuration differ from its pinned manifest.", "$.contracts.ComputeToken")
 
 
-def load_and_validate_manifest_json(
+def _load_and_validate_manifest_json(
     raw_json: str | bytes,
     *,
     purpose: ManifestPurpose | str,
@@ -832,6 +841,8 @@ def load_and_validate_manifest_json(
     document = _strict_json_loads(raw_json)
     if not isinstance(document, dict):
         _raise("E_SCHEMA", "Manifest root must be a JSON object.")
+    if type(document.get("manifestVersion")) is not int:
+        _raise("E_SCHEMA", "Manifest version must use an exact integer value.", "$.manifestVersion")
 
     if any(value == "PENDING_PARAMS" for _, value in _walk_values(document)):
         _raise("E_PENDING_PARAMS", "Manifest contains an unresolved PENDING_PARAMS value.")
@@ -843,12 +854,12 @@ def load_and_validate_manifest_json(
 
     chain_id = document.get("chainId")
     environment = document.get("environment")
-    if chain_id not in {31337, 11155111}:
+    if type(chain_id) is not int or chain_id not in {31337, 11155111}:
         _raise("E_CHAIN_NOT_ALLOWED", "Chain is not in the C-ABI allowlist.", "$.chainId")
     if (environment, chain_id) not in {("anvil", 31337), ("sepolia", 11155111)}:
         _raise("E_CHAIN_ENVIRONMENT_MISMATCH", "Chain ID does not match the named environment.", "$.chainId")
     manifest_class = document.get("manifestClass")
-    if manifest_class not in {"placeholder-fixture", "anvil-verification", "release"}:
+    if not isinstance(manifest_class, str) or manifest_class not in {"placeholder-fixture", "anvil-verification", "release"}:
         _raise("E_MANIFEST_CLASS", "Manifest class is unsupported.", "$.manifestClass")
     if manifest_class == "anvil-verification" and chain_id != 31337:
         _raise("E_VERIFICATION_CHAIN", "Anvil verification must use chain 31337.", "$.chainId")
@@ -886,6 +897,23 @@ def load_and_validate_manifest_json(
     _check_governance_and_ranges(document)
     _check_role_matrix(document)
     return ManifestValidationResult(_deep_freeze(document), selected_purpose, disposition)
+
+
+def load_and_validate_manifest_json(
+    raw_json: str | bytes,
+    *,
+    purpose: ManifestPurpose | str,
+    prior_manifests: Mapping[str, PinnedPriorManifest] | None = None,
+) -> ManifestValidationResult:
+    """Normalize malformed parser/type failures without exposing Python errors."""
+    try:
+        return _load_and_validate_manifest_json(
+            raw_json, purpose=purpose, prior_manifests=prior_manifests
+        )
+    except ManifestValidationError:
+        raise
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise ManifestValidationError("E_SCHEMA", "Manifest contains malformed values.") from exc
 
 
 def _equivalent(left: Any, right: Any) -> bool:
