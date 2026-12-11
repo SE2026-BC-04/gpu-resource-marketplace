@@ -6,7 +6,7 @@
 
 **Consumers:** B04D to A-RELAY, B04B to A-IDX, B04A to C-WALLET and C-FAUCET.
 
-**Implementation gate:** B-BASE and C-ABI accepted, scoped G3 recorded. One migration revision, after `0016_dispute_schema` ([#206](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/206)). Constraint and index names are explicit in that revision, because adapters map errors by name. Downgrade refuses while any table below holds a row.
+**Implementation gate:** B-BASE (accepted, [#189](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189)) and C-ABI accepted, scoped G3 recorded. This revision answers TV1's R215-01..05 on [#215](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/215). One migration revision, after `0016_dispute_schema` ([#206](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/206)). Constraint and index names are explicit in that revision, because adapters map errors by name. Downgrade refuses while any table below holds a row.
 
 ## 1. Column types
 
@@ -71,44 +71,58 @@ Foreign keys to `users` and `workers` are `RESTRICT`. No role below receives `DE
 
 ### 2.3 B04D: actions, attempts, nonce lanes (A-RELAY)
 
-**`chain_actions`** (D15-01, D15-02, D15-03, D15-05): `id`; deployment key (target); `action_id` (for `mintClaim` it is `claimId`); `kind`; `selector`; `calldata`; `decision` (1 or 2 exactly when `kind = 'SETTLE'`); `expected_digest`; `business_id` (`escrowId`, `anchorId`, `claimId` or `providerRef`); `obligation_id`; `state`; `quarantine_reason`; `due_at`; `final_block_number`; `final_block_hash`; `event_tx_hash`; `event_log_index`; `version`; `purged_at`.
+**`chain_actions`** (D15-01, D15-02, D15-03, D15-05): `id`; deployment key (target); `action_id` (for `mintClaim` it is `claimId`); `kind`; `selector`; `calldata`; `decision` (1 or 2 exactly when `kind = 'SETTLE'`); `expected_digest`; `business_id` (`escrowId`, `anchorId`, `claimId` or `providerRef`); `obligation_id`; `state`; `quarantine_reason`; `due_at`; `close_block_number`; `close_block_hash`; `close_digest`; `precondition_code`; `event_tx_hash`; `event_log_index`; `version`; `purged_at`.
 
-- Unique (deployment key, `action_id`). Everything the call is made of is immutable.
+- Unique (deployment key, `action_id`); unique `(id, chain_id, target_contract)` for the attempt foreign key; unique `(kind, obligation_id)` for `BIND`, `SETTLE` and `PUBLISH`. Everything the call is made of is immutable.
 - `kind`: `MINT_CLAIM`, `REGISTER_PROVIDER`, `UPDATE_PROVIDER`, `DEACTIVATE_PROVIDER`, `REACTIVATE_PROVIDER`, `BIND`, `SETTLE`, `PUBLISH`.
+- A row is inserted only as `PENDING`, `version = 1`, with every close column null.
 
-| From | To | Needs |
+**Close proof.** The only producer is A-RELAY's reconciliation step. It reads the pinned contract at one finalized block, by block hash, and passes a typed `FinalizedProof`: deployment key, `action_id`, block number and hash, `digest_at_block` (zero allowed), and either an event key or a `precondition_code`.
+
+| From `PENDING` to | Proof | Further condition |
 |---|---|---|
-| `PENDING` | `SUCCEEDED` | all four finality columns; no `UNRESOLVED` attempt |
-| `PENDING` | `NOT_APPLICABLE` | finalized block number and hash; no `UNRESOLVED` attempt |
-| `PENDING` | `CONFLICT` | finalized block number and hash; sets `quarantine_reason` |
-| terminal | anything | refused |
+| `SUCCEEDED` | `digest_at_block = expected_digest` and an event key | the indexed event has the same contract, deployment, `action_id` and `action_digest`, at or below the proof block |
+| `NOT_APPLICABLE` | `digest_at_block` zero at that block and a `precondition_code` | the precondition can never be true again; every attempt is `MINED_REVERTED` or `CANNOT_TAKE_EFFECT`, or there is none |
+| `CONFLICT` | `digest_at_block` non-zero and different | sets `quarantine_reason` |
 
-A matching digest without its event stays `PENDING` with a `quarantine_reason`. The proof itself (CONTRACTS.md section 10.3) is A-RELAY's; the database checks only that the columns exist and the transition is allowed.
+- `precondition_code` is a closed list: `ESCROW_STATE_PASSED`, `ESCROW_EXPIRED` (`BIND`), `CLAIM_EXPIRED`, `PROVIDER_VERSION_PASSED`.
+- No other transition exists and none leaves `SUCCEEDED`, `NOT_APPLICABLE` or `CONFLICT`.
+- `CONFLICT` is a quarantine, not a settlement. It releases no reservation, marks nothing paid or refunded and leaves the obligation open. Unresolved attempts stay as they are.
+- The database checks the shape of the proof and its agreement with indexed rows: the proof block is a `chain_blocks` row of that stream, the stream is not quarantined, and the event row matches. It cannot establish chain truth, so a close waits until the indexer has reached the proof block.
+- A matching digest without its event stays `PENDING` with a `quarantine_reason`.
 
-**Tombstone:** the same row with `calldata`, `obligation_id` and other detail nulled and `purged_at` set, so the unique key keeps refusing a reuse. The first migration has no purge.
+**Tombstone:** replay protection is not detail retention. The tombstone is the same row reduced to the D15-03 minimum with `purged_at` set, so the unique key keeps refusing a reuse. How long `calldata`, `signed_tx`, `salt` and the tombstone are kept is `PENDING_PARAMS`; the first migration deletes and nulls nothing.
 
-**`chain_tx_attempts`**: `id`; `action_ref`; `chain_id`; `signer`; `nonce`; `signed_tx`; `tx_hash`; `replaces`; `outcome` (`UNRESOLVED`, `MINED_SUCCESS`, `MINED_REVERTED`, `CANNOT_TAKE_EFFECT`); `block_number`; `block_hash`; `receipt_status`; `event_tx_hash`; `event_log_index`.
+**`chain_tx_attempts`**: `id`; `action_ref`; `chain_id`; `target_contract`; `signer`; `nonce`; `signed_tx`; `tx_hash`; `replaces`; `cleared_block_number`; `cleared_block_hash`; `outcome` (`UNRESOLVED`, `MINED_SUCCESS`, `MINED_REVERTED`, `CANNOT_TAKE_EFFECT`); `block_number`; `block_hash`; `receipt_status`; `event_tx_hash`; `event_log_index`.
 
-- Unique `(chain_id, tx_hash)`. At most one `MINED_*` per `(chain_id, signer, nonce)`.
+- Foreign key `(action_ref, chain_id, target_contract)` to the action; foreign key `(chain_id, signer)` to the lane. Unique `(chain_id, tx_hash)`. At most one `MINED_*` per `(chain_id, signer, nonce)`.
+- Inserted only as `UNRESOLVED`, with `nonce` equal to the lane's `open_nonce` after the same transaction.
+- **Signed bytes are bound before they are stored.** The A-RELAY adapter decodes `signed_tx` and requires: chain ID, recovered signer and nonce equal the columns; recipient equals `target_contract`; data equals the action's `calldata`; value zero; `tx_hash = keccak256(signed_tx)`. It also recomputes `expected_digest` from `calldata`. PostgreSQL cannot decode a transaction, so this check is the adapter's and has its own oracle.
 - A replacement has the same action, signer and nonce as `replaces`.
+- **A new nonce** for an action is allowed only when every earlier attempt is `MINED_REVERTED` or `CANNOT_TAKE_EFFECT`, none is `MINED_SUCCESS`, and the caller records the finalized block at which the digest was still zero (`cleared_block_*`), as CONTRACTS.md section 10.3 requires.
 - `outcome` leaves `UNRESOLVED` once. Signed bytes are immutable.
 
 **`chain_nonce_lanes`**: primary key `(chain_id, signer)`; `next_nonce`; `open_nonce` and `open_action_ref` (both null or both set); `lease_owner`; `lease_expires_at`; `lease_generation`; `quarantine_reason`; `version`.
 
-- One row per signer gives one unresolved nonce across all targets.
-- `next_nonce` and `lease_generation` never decrease.
+- One row per signer gives one unresolved nonce across all targets. `next_nonce` and `lease_generation` never decrease.
+- **Nonce consumption is not action completion.** A finalized receipt of our transaction frees the lane (`open_nonce` null) and leaves the action `PENDING` until its close proof.
+- A nonce consumed by a transaction the record does not know quarantines the lane; `open_nonce` and the attempts stay. Expiry of a lease releases the lease only, never a nonce or an attempt.
 
 ### 2.4 Anchor obligation and salt (D15-01, D15-04)
 
-**`anchor_obligations`**: `id`; `job_id` (unique, nullable); `anchor_id` (unique); `scheme_version`; deployment key (anchor); `evidence_digest`; `commitment`. All immutable except the detach of `job_id`.
+**`anchor_obligations`**: `id`; `job_id` (unique, nullable); `anchor_id`; `publish_action_id`; `scheme_version`; deployment key (anchor); `evidence_digest`; `commitment`.
 
 **`anchor_salts`**: `obligation_id` (primary key and foreign key); `salt bytes32`. A separate table, so the isolation is a table grant that no `SELECT *` elsewhere reaches.
 
-Both rows are inserted in the transaction that accepts the terminal result.
+- **Eligibility:** a funded Job with an accepted, verified V1 receipt. A legacy or unfunded Job gets no obligation. The funded marker arrives with B-ADMIT, so no obligation is written before it. The insert requires the Job's `signed_results` row.
+- Both rows are inserted by the terminal-result writer in the transaction that accepts the result.
+- **Evidence digest** as in SIGNING.md section 3: `SHA256("FOXISM:EVIDENCE:V1" || 0x0A || uint32_be(len(M)) || M || signature_raw)`, `M` = signed-result prefix followed by `payload_jcs_raw`, both parts from `extract_signed_parts_v1` over the accepted envelope. If they differ from the stored parts the transaction is aborted.
+- `anchor_id`, `salt` and `publish_action_id` are three independent non-zero 32-byte CSPRNG draws, fixed at insert. Unique (deployment key, `anchor_id`). Identity, target and commitment never change, so every retry sends the same values.
+- `job_id` can only go from a value to null, through `ON DELETE SET NULL` when the authorized purge deletes the Job. No role has `UPDATE`, so there is no other detach and no relink.
 
 ## 3. Roles and grants
 
-New `NOLOGIN` groups `gpm_relay_rw`, `gpm_indexer_rw`, `gpm_anchor_rw`, created by the role bootstrap. No migration creates a login. Nothing is granted to `PUBLIC`; none of the five groups below is a member of another. `S` select, `I` insert, `U(...)` column update, `-` none.
+New `NOLOGIN` groups `gpm_relay_rw`, `gpm_indexer_rw`, `gpm_anchor_rw`, each with its own login (`gpm_relay_app`, `gpm_indexer_app`, `gpm_anchor_app`; reserved names, no migration creates a login). Nothing is granted to `PUBLIC`. Each runtime login is a member of exactly one of the five groups below and no group is a member of another; the role bootstrap and the readiness probe refuse anything else. `S` select, `I` insert, `U(...)` column update, `-` none, `S(read set)` = `id`, deployment key, `action_id`, `kind`, `expected_digest`, `obligation_id`, `state`.
 
 | Table | `gpm_api_rw` | `gpm_manager_rw` | `gpm_relay_rw` | `gpm_indexer_rw` | `gpm_anchor_rw` |
 |---|---|---|---|---|---|
@@ -116,27 +130,39 @@ New `NOLOGIN` groups `gpm_relay_rw`, `gpm_indexer_rw`, `gpm_anchor_rw`, created 
 | `wallet_challenges` | S, I, U(consumed_at) | - | - | - | - |
 | `provider_registrations` | S | S, I | - | S, U(projection, version) | - |
 | `faucet_claims` | S, I | S, U(state, version) | - | S | - |
-| `indexer_checkpoints` | S | S | - | S, I, U | - |
-| `chain_blocks`, `chain_events` | - | - | - | S, I | - |
+| `indexer_checkpoints` | S | S | S | S, I, U | - |
+| `chain_blocks`, `chain_events` | - | - | S | S, I | - |
 | `chain_escrows` | S | S | S | S, I, U(state, event keys, version) | - |
 | `escrow_intents` | S, I | S | S | S | - |
-| `chain_actions` | S(identity, `kind`, `expected_digest`, `state`), I | S(same), I | S, U(state, quarantine, due, finality, version) | - | S, I |
+| `chain_actions` | S(read set), I | S(read set), I | S, U(state, quarantine, due, close columns, version) | - | S(read set), I |
 | `chain_tx_attempts` | - | - | S, I, U(outcome, finality) | - | - |
 | `chain_nonce_lanes` | - | - | S, I, U | - | - |
 | `anchor_obligations` | - | I | - | - | S |
 | `anchor_salts` | - | I | - | - | S |
 
-- Which `kind` a role may insert is not a table grant, so a guard trigger classifies the caller as the Job lifecycle trigger does: `gpm_api_rw` only `MINT_CLAIM`; `gpm_manager_rw` the four provider kinds, `BIND` and `SETTLE`; `gpm_anchor_rw` only `PUBLISH`.
-- The terminal-result writer has no `SELECT` on `anchor_salts`, so `INSERT ... RETURNING salt` fails.
+**`chain_actions` has row level security**, because a column grant cannot limit rows:
+
+| Group | Rows it may read | Rows it may insert |
+|---|---|---|
+| `gpm_api_rw` | `MINT_CLAIM` | `MINT_CLAIM` |
+| `gpm_manager_rw` | `MINT_CLAIM`, provider kinds, `BIND`, `SETTLE` | provider kinds, `BIND`, `SETTLE` |
+| `gpm_anchor_rw` | `PUBLISH` | `PUBLISH` |
+| `gpm_relay_rw` | all (and the only group that updates) | none |
+
+- No policy for any other role. The table owner bypasses row security, and no runtime uses the owner.
+- None of the three enqueuing groups can read `calldata`, signed bytes or, except `gpm_anchor_rw` through `anchor_salts`, a salt.
+- The terminal-result writer has no `SELECT` on `anchor_salts`, so `INSERT ... RETURNING salt` fails. The anchoring path reads no receipt: digest and commitment are computed by the writer.
 - No other role receives anything on these tables.
 - `signed_tx`, `salt` and `calldata` are never logged and never appear in an exception.
-- The `escrow_intents` insert grant is final only with D-QUOTE; `BIND` and `SETTLE` inserts only with B-ADMIT and B-SETTLE.
+- The `escrow_intents` insert grant is final only with D-QUOTE; `BIND` and `SETTLE` inserts only with B-ADMIT and B-SETTLE; provider inserts by the Manager only once TV3 confirms that the Manager owns them.
 
 ## 4. Transactions, errors and readback
 
 All ports run on the existing unit of work, `READ COMMITTED`. Arguments and results are immutable values. No RPC call, signing or send runs inside a database transaction.
 
-**Lock order:** existing domain tiers, then faucet advisory lock, then lane, then action, then attempts. A relayer or indexer transaction takes no domain row lock. The Manager moves `faucet_claims` to `MINTED` or `RELEASED` in its own transaction that only reads the closed action.
+**Lock order:** existing domain tiers, then faucet advisory lock, then lanes (sorted by chain ID and signer), then the action, then its attempts. A relayer or indexer transaction takes no domain row lock. The Manager moves `faucet_claims` to `MINTED` or `RELEASED` in its own transaction that only reads the closed action. Every lane and action write is a compare-and-set on `version` with a bounded retry; a transaction that finds an attempt on a lane it did not lock rolls back and starts again.
+
+**Atomic enqueue.** The domain writer inserts the obligation and its action in one transaction, with the stable `action_id` drawn once. `PUBLISH` is the exception: the writer commits the obligation, with `publish_action_id`, together with the accepted result, and the anchoring path enqueues the action later from that row. "Already recorded" means the stored deployment key, `action_id`, `kind`, `expected_digest` and `obligation_id` are all identical, all readable with the read set; anything else is a conflict.
 
 | Outcome | Rule for the caller |
 |---|---|
@@ -155,18 +181,19 @@ All ports run on the existing unit of work, `READ COMMITTED`. Arguments and resu
 
 | Call | Results | Readback key |
 |---|---|---|
-| `enqueue(action)`, inside the transaction that creates the obligation | `Created`, `AlreadyRecorded`, `ActionConflict` | deployment key and `action_id` |
+| `enqueue(action)`, by the writing role of section 3 | `Created`, `AlreadyRecorded`, `ActionConflict` | deployment key and `action_id` |
 | `ensure_lane(chain_id, signer, observed_nonce)` | `Ready`, `Behind` (chain nonce past the lane with nothing open: quarantine) | `(chain_id, signer)` |
 | `claim_lane(chain_id, signer, owner, ttl)` | `Claimed(generation)`, `Held` | `lease_owner`, `lease_generation` |
 | `next_pending(kinds, limit)` | read only, `PENDING`, unquarantined, `due_at` reached | none |
-| `open_attempt(lane_claim, action_ref, expected_lane_version, nonce, signed_tx, tx_hash, replaces)` | `Opened`, `LaneBusy`, `StaleLane`, `LaneQuarantined`, `ActionClosed` | `(chain_id, tx_hash)` |
+| `open_attempt(lane_claim, action_ref, expected_lane_version, nonce, signed_tx, tx_hash, replaces, retry_clearance)` | `Opened`, `LaneBusy`, `StaleLane`, `LaneQuarantined`, `ActionClosed`, `NotCleared`, `BytesMismatch` | `(chain_id, tx_hash)` |
 | `record_outcome(lane_claim, attempt_id, finality)` | `Recorded`, `AlreadyRecorded`, `Stale` | `attempt_id` |
-| `close_action(action_ref, state, finalized_proof, expected_version)` | `Closed`, `Stale`, `Refused` | `action_ref` |
+| `close_action(action_ref, state, FinalizedProof, expected_version)` | `Closed`, `Stale`, `Refused`, `IndexerBehind` | `action_ref` |
 | `quarantine_lane(chain_id, signer, reason)`, `quarantine_action(action_ref, reason)` | `Quarantined` | same |
 
-- A new attempt needs `open_nonce` null and `nonce = next_nonce`. A replacement needs `nonce = open_nonce` and the same action.
-- `record_outcome` with a mined result also marks the other attempts of that nonce `CANNOT_TAKE_EFFECT` and clears the open nonce, in one transaction.
-- Every write checks `lease_owner` and `lease_generation`, so a stale worker gets `StaleLane`. An expired lease does not make a sent transaction safe to forget.
+- Bytes are sent only after `Committed`, or after a conclusive readback that finds the **same** `signed_tx` bytes.
+- A first attempt or a new nonce needs `open_nonce` null and `nonce = next_nonce`. A replacement needs `nonce = open_nonce` and the same action.
+- `record_outcome` with a mined result also marks the other attempts of that nonce `CANNOT_TAKE_EFFECT` and clears the open nonce, in one transaction. It does not close the action.
+- Every write checks `lease_owner` and `lease_generation`, so a stale worker gets `StaleLane`.
 
 ### 5.2 A-IDX
 
@@ -177,8 +204,10 @@ All ports run on the existing unit of work, `READ COMMITTED`. Arguments and resu
 | `apply_finalized(stream, expected_generation, expected_block, blocks, events, projection_changes)` | `Applied`, `StaleCheckpoint`, `Gap` (not contiguous or parent hash differs), `Conflict` (same key, other content), `Quarantined` |
 | `quarantine(stream, expected_generation, reason)` | `Quarantined`, `StaleCheckpoint` |
 
+- A stream is one deployment key. `chain_events` has a foreign key (deployment key, `block_number`, `block_hash`) to `chain_blocks`, so an event cannot name another block or deployment.
 - Blocks, events, projections and the checkpoint commit together. The checkpoint row is locked first.
-- Readback of `apply_finalized` is the checkpoint: at or past the new block with the same hash means applied.
+- Readback of `apply_finalized`: a checkpoint ahead of the batch is not enough. Read the `chain_blocks` hash at **each** block of the batch and compare every event column; applied only if all match.
+- A repeated key counts as a duplicate only after the content compares equal.
 - A finalized fact that changes is a quarantine, never an update. Releasing a quarantine is an operator procedure that no runtime role can perform. `generation` increases on every quarantine.
 - Only finalized facts are stored; pending observations stay in process memory.
 
@@ -228,14 +257,22 @@ PostgreSQL 16, real login per group, barriers rather than sleeps.
 | FIN-11 | B04D | duplicate action identity never creates a second row, tombstone included |
 | FIN-12 | B04D | two relayers on one signer: one open nonce; a stale lease generation writes nothing |
 | FIN-13 | B04D | connection lost at `COMMIT` of `open_attempt`, both outcomes: readback is conclusive and nothing is sent unseen |
-| FIN-14 | B04D | no terminal state with an `UNRESOLVED` attempt (except `CONFLICT`); no terminal state ever changes |
-| FIN-15 | B04D | each role inserting a foreign `kind` is refused |
+| FIN-14 | B04D | no insert other than `PENDING`; no `SUCCEEDED` or `NOT_APPLICABLE` without its typed proof; `NOT_APPLICABLE` refused with an `UNRESOLVED` attempt; no terminal state ever changes |
+| FIN-15 | B04D | with each real login, rows of a foreign `kind` can be neither read nor inserted; `calldata` is unreadable to the three enqueuers; a login in two groups is refused |
 | FIN-16 | anchor | the terminal writer cannot read `salt` by `SELECT` or `RETURNING`; only `gpm_anchor_rw` can |
-| FIN-17 | anchor | the 23-day Job purge succeeds with an open obligation, which survives without the link |
+| FIN-17 | anchor | the authorized purge of the Job succeeds with an open obligation, which survives with `job_id` null; no role can null or relink it |
+| FIN-18 | B04D | signed bytes with another chain, signer, nonce, recipient, data, value or hash are refused before any write |
+| FIN-19 | B04D | a mined revert frees the lane and keeps the action `PENDING`; a new nonce without clearance is refused; a foreign nonce quarantines and lease expiry frees nothing |
+| FIN-20 | B04D | a proof with a wrong block hash, deployment, action or event, or from a quarantined stream, closes nothing; `CONFLICT` releases nothing |
+| FIN-21 | B04B | an event with another block hash or deployment is refused; readback with the checkpoint ahead detects changed content at an old block |
+| FIN-22 | anchor | no obligation for a legacy or unfunded Job; digest matches the C-ABI vectors; retries reuse `anchor_id`, `salt` and action ID; enqueueing twice makes one action |
 
-## 8. Open points
+## 8. Decisions and open points
 
-1. **Job purge and `anchor_obligations.job_id`.** Proposed `ON DELETE SET NULL`, so the purge keeps working and the obligation survives without the link. D15 grants no new retention, so `RESTRICT` is not proposed. TV1 and TV3 to confirm.
-2. **Which logins run the relayer, indexer and anchoring paths.** Separate logins give the isolation of section 3; one login holding several groups would not. TV1 to decide.
-3. **Who enqueues provider actions.** Section 3 assumes the Manager. TV3 to confirm.
-4. **Table count.** The `#95` candidate catalog has no separate `escrow_intents` or `anchor_salts`. TV1 to accept the two, or fold `escrow_intents` into `job_intents` with D-QUOTE.
+TV1 decided on [#215](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/215): `anchor_obligations.job_id` is `ON DELETE SET NULL`, subject to FIN-17; Relayer, Indexer and Anchor run with separate native logins and disjoint groups; `anchor_salts` stays a separate table. This approves no grant and no implementation.
+
+Open:
+
+1. **Provider enqueue.** The Manager inserts provider actions only if TV3 confirms that C-ABI puts them there.
+2. **One intent table.** Proposed: `escrow_intents` is the only intent record and D-QUOTE adds its quote columns to it, with no second `job_intents`. TV4 to confirm.
+3. **Consumer contracts.** A-RELAY: a close waits for the indexer to reach the proof block. A-IDX: Relayer reads `chain_blocks`, `chain_events`, `chain_escrows` and checkpoints. TV1 to confirm both.
