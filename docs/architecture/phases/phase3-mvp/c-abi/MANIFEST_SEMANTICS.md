@@ -58,6 +58,7 @@ reported. The codes are labels of this reference, not an API contract.
 | 1 | `E_PENDING_PARAMS` | no value is `PENDING_PARAMS` |
 | 2 | `E_MISSING_IMMUTABLE` | every constructor parameter of section 4 is present, and the backend cooldown |
 | 3 | `E_AMOUNT_NOT_CANONICAL` | each amount is a string matching `[1-9][0-9]*`: no number type, sign, leading zero or exponent |
+| 3 | `E_FAUCET_ZERO` | the claim amount and the daily cap are not `"0"` (reported instead of `E_AMOUNT_NOT_CANONICAL`) |
 | 3 | `E_AMOUNT_UINT256_OVERFLOW` | each amount is at most `2^256 - 1` |
 | 4 | `E_CHAIN_NOT_ALLOWED` | `chainId` is in the allowlist |
 | 4 | `E_CHAIN_ENVIRONMENT_MISMATCH` | `chainId` is the one of `environment` |
@@ -82,7 +83,7 @@ reported. The codes are labels of this reference, not an API contract.
 | 6 | `E_GOVERNANCE_UNRECORDED` | each `governanceState` is the initial one or the result of its last recorded change (section 5) |
 | 6 | `E_ZERO_PARAMETER` | `maxQuoteTtlSeconds` and the backend cooldown are positive |
 | 6 | `E_UINT_RANGE` | admin delays and schedules fit `uint48`, `maxQuoteTtlSeconds` fits `uint64`, `decimals` fits `uint8` |
-| 6 | `E_AMOUNT_COHERENCE` | claim amount <= daily cap <= supply cap |
+| 6 | `E_AMOUNT_COHERENCE` | claim amount <= daily cap <= supply cap (faucet order, below); equality is valid |
 | 6 | `E_TOKEN_BINDING`, `E_REGISTRY_BINDING` | the escrow's `token_` and `registry_` are the addresses of this manifest |
 | 6 | `E_DEPLOYMENT_ID` | the `deploymentId_` of registry, escrow and anchor is the manifest's `deploymentId`; so is the token's unless `reused`, in which case it carries an earlier one and `previousDeploymentId` is set; `previousDeploymentId` differs from `deploymentId` |
 | 6 | `E_ANCHOR_BINDING` | `commitment.anchorContract` is the `ResultAnchor` address and `commitment.deploymentId` the manifest's |
@@ -95,6 +96,12 @@ reported. The codes are labels of this reference, not an API contract.
 
 `E_ROLE_HOLDER_REUSED` also covers an outgoing signer that is the current signer, another service holder, governance or
 a deployer.
+
+**Faucet order has no on-chain guard.** [TV1], DEC-P3-CABI-04: `ComputeToken` does not enforce
+`claimAmount <= dailyCap <= cap`; its constructor only refuses a zero claim amount or daily cap. The check of the
+manifest and the check before deployment are therefore **mandatory** and are the only barrier: a deployment whose values
+fail `E_AMOUNT_COHERENCE` or `E_FAUCET_ZERO` must not be sent. The values are compared as exact integers parsed from
+their canonical decimal strings, never as floating-point numbers.
 
 ### 3.1 Role matrix
 
@@ -204,5 +211,5 @@ hash, threshold and owners match `governance.multisig`, and the approval referen
 
 ## 7. Vectors
 
-[vectors/manifest_negative.json](vectors/manifest_negative.json): 82 cases, 75 negative and 7 positive. Each negative
+[vectors/manifest_negative.json](vectors/manifest_negative.json): 87 cases, 79 negative and 8 positive. Each negative
 case breaks one rule and expects exactly its code. Run: [vectors/README.md](vectors/README.md).

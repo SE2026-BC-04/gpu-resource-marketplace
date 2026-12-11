@@ -8,7 +8,7 @@ Status: **PROPOSED**, like the documents they follow. What each case is: [SIGNIN
 | `siwe.json` | 13 signature, 6 stateful |
 | `anchor.json` | 20 |
 | `action_digest.json` | 8 positive, 43 negative |
-| `manifest_negative.json` | 82 (75 negative, 7 positive), see the last section |
+| `manifest_negative.json` | 87 (79 negative, 8 positive), see the last section |
 
 The checker also requires every positive `mintClaim` case to have `expiresAt` inside epoch `claimEpoch`, after its first second (`claimEpoch * 86400 < expiresAt < (claimEpoch + 1) * 86400`), so the case can be minted.
 
@@ -51,7 +51,7 @@ path. `meta.generatedWith` records the exact Python patch version, so another pa
 
 ## Manifest cases
 
-`manifest_negative.json` is hand-written data (82 cases) over `manifest_fixture_anvil.json` and the synthetic
+`manifest_negative.json` is hand-written data (87 cases) over `manifest_fixture_anvil.json` and the synthetic
 `manifest_synthetic_anvil_verification.json`, run by
 [tools/validate_manifest.py](tools/validate_manifest.py), the reference validator of
 [MANIFEST_SEMANTICS.md](../MANIFEST_SEMANTICS.md). It needs no network once the two packages are present, and reads no

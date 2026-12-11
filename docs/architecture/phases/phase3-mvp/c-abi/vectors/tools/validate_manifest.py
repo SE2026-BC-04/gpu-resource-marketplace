@@ -58,7 +58,8 @@ for _name, _paths in CONSTRUCTORS.items():
 # mutable on chain, so never a constructor argument of the provenance
 CURRENT_ONLY = {"defaultAdmin", "pendingDefaultAdmin", "defaultAdminDelay", "defaultAdminDelaySeconds", "pendingDefaultAdminDelay"}
 BACKEND_REQUIRED = ["config/faucet/backendCooldownSeconds"]
-AMOUNTS = ["config/token/supplyCapBaseUnits", "config/faucet/claimAmountBaseUnits", "config/faucet/dailyCapBaseUnits"]
+FAUCET_AMOUNTS = ["config/faucet/claimAmountBaseUnits", "config/faucet/dailyCapBaseUnits"]
+AMOUNTS = ["config/token/supplyCapBaseUnits", *FAUCET_AMOUNTS]
 
 for _name, _paths in CONSTRUCTORS.items():  # the table must follow the ABI artifact
     _abi = [p.split()[-1] for p in SIGNATURES["contracts"][_name]["constructor"]]
@@ -160,7 +161,9 @@ def check_manifest(m, mode, earlier=()):
     errors = set()
     for path in AMOUNTS:
         v = get(m, path)
-        if not isinstance(v, str) or not re.fullmatch(r"[1-9][0-9]*", v):
+        if v == "0" and path in FAUCET_AMOUNTS:
+            errors.add("E_FAUCET_ZERO")  # the constructor refuses it too
+        elif not isinstance(v, str) or not re.fullmatch(r"[1-9][0-9]*", v):
             errors.add("E_AMOUNT_NOT_CANONICAL")
         elif len(v) > 78 or int(v) > UINT256_MAX:
             errors.add("E_AMOUNT_UINT256_OVERFLOW")
@@ -268,7 +271,7 @@ def check_manifest(m, mode, earlier=()):
         err("E_UINT_RANGE")
     claim, daily, cap = (int(config["faucet"]["claimAmountBaseUnits"]), int(config["faucet"]["dailyCapBaseUnits"]),
                          int(config["token"]["supplyCapBaseUnits"]))
-    if not claim <= daily <= cap:
+    if not claim <= daily <= cap:  # exact integers; no contract enforces this order, so this check must not be skipped
         err("E_AMOUNT_COHERENCE")
     if config["escrow"]["token"].lower() != addresses["ComputeToken"]:
         err("E_TOKEN_BINDING")
