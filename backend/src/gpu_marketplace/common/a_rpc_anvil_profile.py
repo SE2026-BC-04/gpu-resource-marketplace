@@ -91,10 +91,12 @@ def load_anvil_profile(path: Path) -> AnvilProfile:
     foundry = raw.get("foundry")
     if cabi != _EXPECTED_CABI or foundry != _EXPECTED_FOUNDRY:
         raise AnvilProfileFailure(AnvilProfileFailureCode.PROVENANCE)
+    chain_id = raw.get("chainId")
+    if type(chain_id) is not int or chain_id != 31337:
+        raise AnvilProfileFailure(AnvilProfileFailureCode.CHAIN_ID)
     if (
         raw.get("profileStatus") != "PREPARATION_ONLY"
         or raw.get("manifestClass") != "anvil-verification"
-        or raw.get("chainId") != 31337
         or raw.get("deploymentAllowed") is not False
         or raw.get("deploymentStatus") != "NOT_RUN"
     ):
@@ -104,13 +106,19 @@ def load_anvil_profile(path: Path) -> AnvilProfile:
     missing = raw.get("missingImplementations")
     if (
         not isinstance(required, list)
-        or tuple(required) != _REQUIRED_CONTRACTS
         or not isinstance(available, list)
         or not isinstance(missing, list)
+        or any(not isinstance(item, str) for item in [*required, *available, *missing])
+    ):
+        raise AnvilProfileFailure(AnvilProfileFailureCode.DEPENDENCY)
+    if (
+        len(set(required)) != len(required)
+        or len(set(available)) != len(available)
+        or len(set(missing)) != len(missing)
+        or tuple(required) != _REQUIRED_CONTRACTS
         or set(available) & set(missing)
         or set(available) | set(missing) != set(required)
         or set(missing) != {"JobEscrow", "ResultAnchor"}
-        or any(not isinstance(item, str) for item in [*required, *available, *missing])
     ):
         raise AnvilProfileFailure(AnvilProfileFailureCode.DEPENDENCY)
     return AnvilProfile(

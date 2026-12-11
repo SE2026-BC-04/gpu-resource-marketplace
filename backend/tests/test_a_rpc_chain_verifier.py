@@ -1,15 +1,23 @@
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+import rfc8785
 from Crypto.Hash import keccak
 
 from gpu_marketplace.common.a_rpc_chain_verifier import verify_manifest_snapshot
-from gpu_marketplace.common.a_rpc_manifest import ManifestPurpose, load_and_validate_manifest_json, load_cabi_artifacts
+from gpu_marketplace.common.a_rpc_manifest import (
+    ManifestPurpose,
+    PinnedPriorManifest,
+    load_and_validate_manifest_json,
+    load_cabi_artifacts,
+)
 from gpu_marketplace.common.a_rpc_readonly import BlockRef, JsonRpcReadClient, RpcErrorKind, RpcFailure, RpcPolicy
 
 FIXTURE = Path(__file__).parent / "fixtures" / "a02a" / "manifest_synthetic_anvil_verification.json"
@@ -36,6 +44,43 @@ def _manifest() -> Any:
     return load_and_validate_manifest_json(
         json.dumps(raw), purpose=ManifestPurpose.ANVIL_VERIFICATION
     )
+
+
+def _reused_anvil_manifest() -> tuple[Any, dict[str, PinnedPriorManifest]]:
+    prior_document = json.loads(FIXTURE.read_text())
+    for contract in prior_document["contracts"].values():
+        contract["provenance"]["build"]["runtimeBytecodeKeccak256"] = _keccak(CODE)
+    prior_bytes = json.dumps(prior_document, separators=(",", ":")).encode("utf-8")
+    prior_sha = hashlib.sha256(rfc8785.dumps(prior_document)).hexdigest()
+    old_id = prior_document["deploymentId"]
+    repository_commit = "ab" * 20
+    trusted_prior = PinnedPriorManifest.from_pinned_bytes(
+        prior_bytes,
+        expected_sha256=prior_sha,
+        repository_commit=repository_commit,
+    )
+
+    candidate = copy.deepcopy(prior_document)
+    new_id = "0x" + "1234567890abcdef" * 4
+    candidate["deploymentId"] = new_id
+    candidate["previousDeploymentId"] = old_id
+    candidate["commitment"]["deploymentId"] = new_id
+    candidate["contracts"]["ComputeToken"]["reused"] = True
+    candidate["contracts"]["ComputeToken"]["priorManifest"] = {
+        "deploymentId": old_id,
+        "manifestSha256": "0x" + prior_sha,
+        "repositoryCommit": repository_commit,
+    }
+    for contract in ("GPURegistry", "JobEscrow", "ResultAnchor"):
+        candidate["contracts"][contract]["provenance"]["constructorArgs"]["deploymentId_"] = new_id
+
+    prior_manifests = {old_id: trusted_prior}
+    validated = load_and_validate_manifest_json(
+        json.dumps(candidate),
+        purpose=ManifestPurpose.ANVIL_VERIFICATION,
+        prior_manifests=prior_manifests,
+    )
+    return validated, prior_manifests
 
 
 def _word(value: int) -> bytes:
@@ -79,6 +124,9 @@ def _rpc_fixture(
     bad_code: bool = False,
     role_has_role_override: bool | None = None,
     role_log_block_hash_override: str | None = None,
+    removed_override: object = False,
+    omit_removed: bool = False,
+    target_recheck_hash_override: str | None = None,
 ) -> tuple[httpx.MockTransport, list[dict[str, Any]], str]:
     manifest = result.manifest
     artifacts = load_cabi_artifacts()
@@ -114,8 +162,7 @@ def _rpc_fixture(
                 continue
             role_id = artifacts.signatures["roleIds"][row["role"]].lower()
             deploy_block = record["provenance"]["deployBlock"]
-            logs.append(
-                {
+            log = {
                     "address": record["address"],
                     "topics": [
                         role_topics["RoleGranted"],
@@ -128,8 +175,11 @@ def _rpc_fixture(
                     "blockHash": role_log_block_hash_override or hash_for(deploy_block),
                     "transactionIndex": "0x0",
                     "logIndex": hex(index),
+                    "removed": removed_override,
                 }
-            )
+            if omit_removed:
+                del log["removed"]
+            logs.append(log)
         return logs
 
     def getter_values(contract_name: str, name: str) -> tuple[object, ...]:
@@ -137,7 +187,11 @@ def _rpc_fixture(
         governance = record["governanceState"]
         config = manifest["config"]
         values: dict[str, tuple[object, ...]] = {
-            "deploymentId": (manifest["deploymentId"],),
+            "deploymentId": (
+                record["provenance"]["constructorArgs"]["deploymentId_"]
+                if contract_name == "ComputeToken"
+                else manifest["deploymentId"],
+            ),
             "name": (config["token"]["name"],),
             "symbol": (config["token"]["symbol"],),
             "decimals": (config["token"]["decimals"],),
@@ -180,7 +234,19 @@ def _rpc_fixture(
             value: object = hex(chain_id)
         elif method == "eth_getBlockByNumber":
             number = int(params[0], 16)
-            value = {"number": params[0], "hash": hash_for(number), "transactions": []}
+            target_reads = sum(
+                call["method"] == "eth_getBlockByNumber"
+                and call["params"][0] == hex(block_number)
+                for call in calls[:-1]
+            )
+            observed_hash = (
+                target_recheck_hash_override
+                if number == block_number
+                and target_recheck_hash_override is not None
+                and target_reads >= 1
+                else hash_for(number)
+            )
+            value = {"number": params[0], "hash": observed_hash, "transactions": []}
         elif method == "eth_getCode":
             value = "0x6001600054" if bad_code else "0x" + CODE.hex()
         elif method == "eth_getLogs":
@@ -219,6 +285,7 @@ def _policy() -> RpcPolicy:
     return RpcPolicy(
         connect_timeout_seconds=0.25,
         read_timeout_seconds=0.5,
+        operation_timeout_seconds=5.0,
         write_timeout_seconds=0.5,
         pool_timeout_seconds=0.25,
         max_attempts=2,
@@ -239,6 +306,8 @@ async def test_manifest_snapshot_reads_all_contracts_and_roles_at_one_exact_bloc
 
     assert observed.chain_id == 31337
     assert observed.block == BlockRef(number=5, block_hash=block_hash)
+    assert observed.requested_block == BlockRef(number=5, block_hash=block_hash)
+    assert observed.finality_status == "not-established"
     assert observed.manifest_matches is True
     assert set(observed.code_hashes) == set(result.manifest["contracts"])
     assert set(observed.getter_values) == set(result.manifest["contracts"])
@@ -246,6 +315,40 @@ async def test_manifest_snapshot_reads_all_contracts_and_roles_at_one_exact_bloc
     assert all(call["method"] in {"eth_chainId", "eth_getBlockByNumber", "eth_getCode", "eth_call", "eth_getLogs"} for call in calls)
     pinned = [call for call in calls if call["method"] in {"eth_getCode", "eth_call"}]
     assert pinned and all(call["params"][1] == {"blockHash": block_hash, "requireCanonical": True} for call in pinned)
+    assert sum(
+        call["method"] == "eth_getBlockByNumber" and call["params"][0] == "0x5"
+        for call in calls
+    ) == 2
+
+
+@pytest.mark.anyio
+async def test_reused_compute_token_requires_trusted_prior_and_uses_original_deployment_id() -> None:
+    result, prior_manifests = _reused_anvil_manifest()
+    original_id = result.manifest["contracts"]["ComputeToken"]["provenance"]["constructorArgs"]["deploymentId_"]
+    current_id = result.manifest["deploymentId"]
+    assert original_id != current_id
+
+    transport, calls, _ = _rpc_fixture(result)
+    async with JsonRpcReadClient("http://rpc.invalid", _policy(), transport=transport) as rpc:
+        observed = await verify_manifest_snapshot(
+            rpc,
+            result,
+            block_number=5,
+            max_role_events=64,
+            prior_manifests=prior_manifests,
+        )
+
+    assert observed.getter_values["ComputeToken"]["deploymentId"] == original_id
+    assert observed.getter_values["GPURegistry"]["deploymentId"] == current_id
+    assert observed.manifest_matches is True
+    assert any(call["method"] == "eth_call" for call in calls)
+
+    untrusted_transport, untrusted_calls, _ = _rpc_fixture(result)
+    async with JsonRpcReadClient("http://rpc.invalid", _policy(), transport=untrusted_transport) as rpc:
+        with pytest.raises(RpcFailure) as raised:
+            await verify_manifest_snapshot(rpc, result, block_number=5, max_role_events=64)
+    assert raised.value.kind is RpcErrorKind.CONTRACT_MISMATCH
+    assert untrusted_calls == []
 
 
 @pytest.mark.anyio
@@ -323,3 +426,42 @@ async def test_role_log_from_a_different_block_hash_fails_closed() -> None:
             await verify_manifest_snapshot(rpc, result, block_number=5, max_role_events=64)
 
     assert raised.value.kind is RpcErrorKind.BLOCK_IDENTITY
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("removed_override", "omit_removed"),
+    [(True, False), ("false", False), (False, True)],
+    ids=["removed", "malformed-flag", "missing-flag"],
+)
+async def test_removed_or_malformed_role_log_fails_closed(
+    removed_override: object, omit_removed: bool
+) -> None:
+    result = _manifest()
+    transport, _, _ = _rpc_fixture(
+        result, removed_override=removed_override, omit_removed=omit_removed
+    )
+
+    async with JsonRpcReadClient("http://rpc.invalid", _policy(), transport=transport) as rpc:
+        with pytest.raises(RpcFailure) as raised:
+            await verify_manifest_snapshot(rpc, result, block_number=5, max_role_events=64)
+
+    assert raised.value.kind is RpcErrorKind.MALFORMED
+
+
+@pytest.mark.anyio
+async def test_requested_block_identity_is_revalidated_before_observation_returns() -> None:
+    result = _manifest()
+    transport, calls, _ = _rpc_fixture(
+        result, target_recheck_hash_override="0x" + "cd" * 32
+    )
+
+    async with JsonRpcReadClient("http://rpc.invalid", _policy(), transport=transport) as rpc:
+        with pytest.raises(RpcFailure) as raised:
+            await verify_manifest_snapshot(rpc, result, block_number=5, max_role_events=64)
+
+    assert raised.value.kind is RpcErrorKind.BLOCK_IDENTITY
+    assert sum(
+        call["method"] == "eth_getBlockByNumber" and call["params"][0] == "0x5"
+        for call in calls
+    ) == 2

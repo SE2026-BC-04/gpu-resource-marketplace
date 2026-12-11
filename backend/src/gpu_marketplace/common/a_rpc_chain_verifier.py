@@ -4,6 +4,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
 
@@ -13,6 +14,7 @@ from gpu_marketplace.common.a_rpc_manifest import (
     ManifestPurpose,
     ManifestValidationError,
     ManifestValidationResult,
+    PinnedPriorManifest,
     ReadinessDisposition,
     load_and_validate_manifest_json,
     load_cabi_artifacts,
@@ -27,9 +29,13 @@ from gpu_marketplace.common.a_rpc_readonly import (
 )
 
 
+class BlockFinalityStatus(StrEnum):
+    NOT_ESTABLISHED = "not-established"
+
+
 @dataclass(frozen=True, slots=True)
 class ManifestChainObservation:
-    """Read-only evidence at one exact canonical block; this is not readiness."""
+    """Observation at a requested block; finality and readiness are not established."""
 
     chain_id: int
     block: BlockRef
@@ -37,6 +43,12 @@ class ManifestChainObservation:
     getter_values: Mapping[str, Mapping[str, object]]
     role_members: Mapping[str, Mapping[str, tuple[str, ...]]]
     manifest_matches: bool
+    finality_status: BlockFinalityStatus = BlockFinalityStatus.NOT_ESTABLISHED
+
+    @property
+    def requested_block(self) -> BlockRef:
+        """The selected observation target; it is not asserted finalized."""
+        return self.block
 
 
 def _failure(kind: RpcErrorKind) -> RpcFailure:
@@ -116,8 +128,11 @@ async def _call_getter(
 def _expected_getters(manifest: Mapping[str, Any], contract: str) -> dict[str, object]:
     record = manifest["contracts"][contract]
     governance = record["governanceState"]
+    deployment_id = manifest["deploymentId"]
+    if contract == "ComputeToken" and record.get("reused"):
+        deployment_id = record["provenance"]["constructorArgs"]["deploymentId_"]
     expected: dict[str, object] = {
-        "deploymentId": manifest["deploymentId"],
+        "deploymentId": deployment_id,
         "defaultAdmin": governance["defaultAdmin"],
         "defaultAdminDelay": governance["defaultAdminDelaySeconds"],
     }
@@ -187,7 +202,8 @@ def _event_topics(contract: str) -> tuple[str, str]:
 def _parse_log(log: Mapping[str, object], address: str, role_names: Mapping[str, str], granted_topic: str, revoked_topic: str) -> tuple[int, int, int, str, str, bool, str]:
     topics = log.get("topics")
     if (
-        _address(log.get("address")) != address.lower()
+        log.get("removed") is not False
+        or _address(log.get("address")) != address.lower()
         or not isinstance(topics, list)
         or len(topics) != 4
         or not isinstance(log.get("data"), str)
@@ -313,8 +329,13 @@ async def verify_manifest_snapshot(
     *,
     block_number: int,
     max_role_events: int,
+    prior_manifests: Mapping[str, PinnedPriorManifest] | None = None,
 ) -> ManifestChainObservation:
-    """Verify exact C-ABI code/config/roles at one requested block; never returns a readiness state."""
+    """Verify C-ABI evidence at a requested block, without claiming finality or readiness.
+
+    The block hash is checked before and after observation. This detects an observed
+    identity change, but does not establish consensus finality.
+    """
     if (
         not isinstance(result, ManifestValidationResult)
         or result.purpose is not ManifestPurpose.ANVIL_VERIFICATION
@@ -327,6 +348,7 @@ async def verify_manifest_snapshot(
         checked = load_and_validate_manifest_json(
             json.dumps(_thaw(result.manifest), separators=(",", ":")),
             purpose=ManifestPurpose.ANVIL_VERIFICATION,
+            prior_manifests=prior_manifests,
         )
     except (ManifestValidationError, TypeError, ValueError):
         raise _failure(RpcErrorKind.CONTRACT_MISMATCH) from None
@@ -380,6 +402,9 @@ async def verify_manifest_snapshot(
         role_members[contract] = MappingProxyType(
             await _replay_roles(client, manifest, contract, block, max_role_events)
         )
+    rechecked_block = await client.get_block_by_number(block_number)
+    if rechecked_block != block:
+        raise _failure(RpcErrorKind.BLOCK_IDENTITY)
     return ManifestChainObservation(
         chain_id=chain_id,
         block=block,

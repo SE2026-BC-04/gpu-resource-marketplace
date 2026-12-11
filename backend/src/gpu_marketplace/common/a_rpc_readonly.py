@@ -58,6 +58,7 @@ class RpcPolicy:
     read_timeout_seconds: float
     write_timeout_seconds: float
     pool_timeout_seconds: float
+    operation_timeout_seconds: float
     max_attempts: int
     max_in_flight: int
     max_response_bytes: int
@@ -70,6 +71,7 @@ class RpcPolicy:
             "read_timeout_seconds",
             "write_timeout_seconds",
             "pool_timeout_seconds",
+            "operation_timeout_seconds",
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
@@ -184,29 +186,35 @@ class JsonRpcReadClient:
             raise RpcFailure(RpcErrorKind.MALFORMED, attempts=0) from None
         if len(body_bytes) > self._policy.max_request_bytes:
             raise RpcFailure(RpcErrorKind.RESOURCE_LIMIT, attempts=0)
-        last: RpcFailure | None = None
-        for attempt in range(1, self._policy.max_attempts + 1):
-            try:
-                async with self._semaphore:
-                    return await self._send_once(body_bytes, request_id)
-            except RpcFailure as exc:
-                last = exc
-                if not exc.retryable or attempt >= self._policy.max_attempts:
-                    raise RpcFailure(exc.kind, attempts=attempt, rpc_code=exc.rpc_code) from None
-            except httpx.TimeoutException:
-                last = RpcFailure(RpcErrorKind.TIMEOUT, attempts=attempt, retryable=True)
-                if attempt >= self._policy.max_attempts:
-                    raise RpcFailure(RpcErrorKind.TIMEOUT, attempts=attempt) from None
-            except httpx.RequestError:
-                last = RpcFailure(RpcErrorKind.TRANSPORT, attempts=attempt, retryable=True)
-                if attempt >= self._policy.max_attempts:
-                    raise RpcFailure(RpcErrorKind.TRANSPORT, attempts=attempt) from None
-            except (TypeError, ValueError):
-                raise RpcFailure(RpcErrorKind.MALFORMED, attempts=attempt) from None
-            if self._policy.retry_delay_seconds:
-                await self._sleep(self._policy.retry_delay_seconds)
-        assert last is not None
-        raise RpcFailure(last.kind, attempts=self._policy.max_attempts, rpc_code=last.rpc_code) from None
+        attempts_started = 0
+        try:
+            async with asyncio.timeout(self._policy.operation_timeout_seconds):
+                last: RpcFailure | None = None
+                for attempt in range(1, self._policy.max_attempts + 1):
+                    try:
+                        async with self._semaphore:
+                            attempts_started = attempt
+                            return await self._send_once(body_bytes, request_id)
+                    except RpcFailure as exc:
+                        last = exc
+                        if not exc.retryable or attempt >= self._policy.max_attempts:
+                            raise RpcFailure(exc.kind, attempts=attempt, rpc_code=exc.rpc_code) from None
+                    except httpx.TimeoutException:
+                        last = RpcFailure(RpcErrorKind.TIMEOUT, attempts=attempt, retryable=True)
+                        if attempt >= self._policy.max_attempts:
+                            raise RpcFailure(RpcErrorKind.TIMEOUT, attempts=attempt) from None
+                    except httpx.RequestError:
+                        last = RpcFailure(RpcErrorKind.TRANSPORT, attempts=attempt, retryable=True)
+                        if attempt >= self._policy.max_attempts:
+                            raise RpcFailure(RpcErrorKind.TRANSPORT, attempts=attempt) from None
+                    except (TypeError, ValueError):
+                        raise RpcFailure(RpcErrorKind.MALFORMED, attempts=attempt) from None
+                    if self._policy.retry_delay_seconds:
+                        await self._sleep(self._policy.retry_delay_seconds)
+                assert last is not None
+                raise RpcFailure(last.kind, attempts=self._policy.max_attempts, rpc_code=last.rpc_code) from None
+        except TimeoutError:
+            raise RpcFailure(RpcErrorKind.TIMEOUT, attempts=attempts_started) from None
 
     async def _send_once(self, body: bytes, request_id: int) -> object:
         async with self._client.stream("POST", self._endpoint, content=body, headers={"content-type": "application/json"}) as response:

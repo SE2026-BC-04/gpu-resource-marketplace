@@ -26,6 +26,7 @@ def policy(**overrides: object) -> RpcPolicy:
     values: dict[str, object] = {
         "connect_timeout_seconds": 0.25,
         "read_timeout_seconds": 0.5,
+        "operation_timeout_seconds": 2.0,
         "write_timeout_seconds": 0.5,
         "pool_timeout_seconds": 0.25,
         "max_attempts": 3,
@@ -182,6 +183,98 @@ def test_rpc_policy_requires_explicit_finite_positive_bounds() -> None:
         policy(read_timeout_seconds=float("inf"))
     with pytest.raises(ValueError):
         policy(max_response_bytes=0)
+    with pytest.raises(ValueError):
+        policy(operation_timeout_seconds=0)
+    with pytest.raises(ValueError):
+        policy(operation_timeout_seconds=float("inf"))
+
+
+@pytest.mark.anyio
+async def test_operation_deadline_covers_semaphore_wait_without_starting_an_attempt() -> None:
+    attempts = 0
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return response(request, "0x1")
+
+    async with JsonRpcReadClient(
+        "http://rpc.invalid",
+        policy(operation_timeout_seconds=0.05, max_in_flight=1),
+        transport=httpx.MockTransport(handle),
+    ) as rpc:
+        await rpc._semaphore.acquire()
+        try:
+            with pytest.raises(RpcFailure) as raised:
+                await rpc.get_chain_id()
+        finally:
+            rpc._semaphore.release()
+
+    assert raised.value.kind is RpcErrorKind.TIMEOUT
+    assert raised.value.attempts == 0
+    assert attempts == 0
+
+
+@pytest.mark.anyio
+async def test_operation_deadline_covers_slow_stream_and_closes_response() -> None:
+    stream_started = asyncio.Event()
+    stream_closed = asyncio.Event()
+
+    class BlockingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"jsonrpc":"2.0","id":1,"result":'
+            stream_started.set()
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            stream_closed.set()
+
+    async def handle(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=BlockingStream())
+
+    async with JsonRpcReadClient(
+        "http://rpc.invalid",
+        policy(operation_timeout_seconds=0.05),
+        transport=httpx.MockTransport(handle),
+    ) as rpc:
+        task = asyncio.create_task(rpc.get_chain_id())
+        await asyncio.wait_for(stream_started.wait(), timeout=1)
+        with pytest.raises(RpcFailure) as raised:
+            await task
+
+    assert raised.value.kind is RpcErrorKind.TIMEOUT
+    assert raised.value.attempts == 1
+    assert stream_closed.is_set()
+
+
+@pytest.mark.anyio
+async def test_operation_deadline_covers_retry_delay() -> None:
+    attempts = 0
+    retry_sleep_started = asyncio.Event()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        raise httpx.ConnectError("provider detail", request=request)
+
+    async def blocked_sleep(_: float) -> None:
+        retry_sleep_started.set()
+        await asyncio.Event().wait()
+
+    async with JsonRpcReadClient(
+        "http://rpc.invalid",
+        policy(operation_timeout_seconds=0.05, retry_delay_seconds=0.001),
+        transport=httpx.MockTransport(handle),
+        sleep=blocked_sleep,
+    ) as rpc:
+        task = asyncio.create_task(rpc.get_chain_id())
+        await asyncio.wait_for(retry_sleep_started.wait(), timeout=1)
+        with pytest.raises(RpcFailure) as raised:
+            await task
+
+    assert raised.value.kind is RpcErrorKind.TIMEOUT
+    assert raised.value.attempts == 1
+    assert attempts == 1
 
 
 @pytest.mark.anyio

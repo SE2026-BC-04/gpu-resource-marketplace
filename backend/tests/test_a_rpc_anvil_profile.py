@@ -78,3 +78,42 @@ def test_profile_fails_closed_if_cabi_pin_or_missing_contract_boundary_changes(t
         path.unlink()
 
     assert raised.value.code is AnvilProfileFailureCode.DEPENDENCY
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_code"),
+    [
+        ("unhashable-available", AnvilProfileFailureCode.DEPENDENCY),
+        ("unhashable-missing", AnvilProfileFailureCode.DEPENDENCY),
+        ("duplicate-available", AnvilProfileFailureCode.DEPENDENCY),
+        ("duplicate-missing", AnvilProfileFailureCode.DEPENDENCY),
+        ("boolean-chain-id", AnvilProfileFailureCode.CHAIN_ID),
+        ("integral-float-chain-id", AnvilProfileFailureCode.CHAIN_ID),
+    ],
+)
+def test_malformed_contract_entries_and_chain_ids_fail_with_typed_profile_error(
+    tmp_path: Path,
+    case: str,
+    expected_code: AnvilProfileFailureCode,
+) -> None:
+    raw = json.loads(PROFILE.read_text())
+    if case == "unhashable-available":
+        raw["availableImplementations"] = [{"contract": "ComputeToken"}, "GPURegistry"]
+    elif case == "unhashable-missing":
+        raw["missingImplementations"] = [{"contract": "JobEscrow"}, "ResultAnchor"]
+    elif case == "duplicate-available":
+        raw["availableImplementations"] = ["ComputeToken", "GPURegistry", "GPURegistry"]
+    elif case == "duplicate-missing":
+        raw["missingImplementations"] = ["JobEscrow", "ResultAnchor", "ResultAnchor"]
+    elif case == "boolean-chain-id":
+        raw["chainId"] = True
+    elif case == "integral-float-chain-id":
+        raw["chainId"] = 31337.0
+    path = tmp_path / "malformed_anvil_profile.json"
+    path.write_text(json.dumps(raw))
+
+    with pytest.raises(AnvilProfileFailure) as raised:
+        load_anvil_profile(path)
+
+    assert raised.value.code is expected_code
+    assert raw["deploymentAllowed"] is False
