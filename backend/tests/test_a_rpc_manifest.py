@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -86,6 +87,17 @@ def _pinned_prior(anvil: dict[str, Any], _reused_manifest: dict[str, Any]) -> di
         )
     }
 
+
+def _git_blob_sha1(raw: bytes) -> str:
+    normalized = raw.replace(b"\r\n", b"\n")
+    return hashlib.sha1(
+        b"blob " + str(len(normalized)).encode("ascii") + b"\0" + normalized
+    ).hexdigest()
+
+
+def test_manifest_vector_fixture_matches_the_exact_approved_cabi_blob() -> None:
+    raw = (FIXTURES / "manifest_negative.json").read_bytes()
+    assert _git_blob_sha1(raw) == "6cb87abf4e3c802bc663a0d57b28ee082f43e5"
 
 _MANIFEST_VECTORS = _read_fixture("manifest_negative.json")
 
