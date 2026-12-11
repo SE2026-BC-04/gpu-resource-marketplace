@@ -638,6 +638,33 @@ def test_snapshot_storage_unavailable_replay_uses_same_key_and_copy() -> None:
     assert pin == store.pins[intent_id]
 
 
+def test_snapshot_request_key_cannot_be_reused_for_a_different_source() -> None:
+    principal = _principal()
+    store = FakeArtifactStore()
+    first_source = _saved_manifest(store, owner=principal, purpose=Purpose.DURABLE_USER)
+    second_source = _saved_manifest(store, owner=principal, purpose=Purpose.DURABLE_USER)
+    consumer = AttachmentConsumer(store=store)
+    consumer.snapshot_durable_and_pin(
+        principal=principal,
+        server_owned_intent_id=uuid4(),
+        source=first_source.ref,
+        request_key="snapshot-key-01",
+    )
+
+    with pytest.raises(AttachmentStoreFailure) as raised:
+        consumer.snapshot_durable_and_pin(
+            principal=principal,
+            server_owned_intent_id=uuid4(),
+            source=second_source.ref,
+            request_key="snapshot-key-01",
+        )
+
+    assert raised.value.code == "IDEMPOTENCY_CONFLICT"
+    assert raised.value.operation is AttachmentStoreOperation.SNAPSHOT_TO_TEMP
+    assert len(store.snapshots) == 1
+    assert store.pin_calls == 1
+
+
 def test_snapshot_digest_mismatch_is_rejected_before_pin() -> None:
     principal = _principal()
     store = FakeArtifactStore()
