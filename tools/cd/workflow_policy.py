@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 REQUIRED_CI = {
     "route", "validate", "backend-fast", "backend-postgres", "manager-fast", "simulator", "frontend",
-    "compose-integration", "image-archive-roundtrip", "local-setup-powershell",
+    "contracts-foundry", "compose-integration", "image-archive-roundtrip", "local-setup-powershell",
     "quality-gate", "verified-main-artifact",
 }
 SHA_PIN = re.compile(r"[^/@\s]+/[^@\s]+@[0-9a-f]{40}$")
@@ -134,6 +134,15 @@ def validate_workflows(root: Path = ROOT) -> None:
     route_source = (root / "tools" / "ci" / "route_checks.py").read_text(encoding="utf-8")
     if "MANAGER_FAST_TEST_PATHS" not in route_source:
         raise ValueError("focused Manager unit test selection must be explicit and shared with CI")
+    if jobs["contracts-foundry"].get("if") != "needs.route.outputs.mode != 'fast'":
+        raise ValueError("every Full CI run must include the contracts Foundry job")
+    contracts_commands = [str(step.get("run", "")).strip() for step in jobs["contracts-foundry"].get("steps") or []]
+    for command in (
+        "npm ci", "forge fmt --check", "forge build", "forge test",
+        "node tools/check_abi.mjs", "node tools/check_digests.mjs",
+    ):
+        if command not in contracts_commands:
+            raise ValueError(f"contracts Foundry job must run: {command}")
     if "needs.route.outputs.mode != 'fast'" not in str(jobs["compose-integration"].get("if", "")):
         raise ValueError("Compose integration must remain Full-CI-only")
     validate_source = next(
