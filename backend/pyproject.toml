@@ -8,8 +8,10 @@ dependencies = [
     "cryptography>=50.0.2,<51",
     "fastapi>=0.115,<1",
     "httpx>=0.27,<1",
+    "jsonschema>=4.26,<5",
     "psycopg[binary]>=3.2,<4",
     "pydantic-settings>=2.6,<3",
+    "pycryptodome>=3.23,<4",
     "rfc8785>=0.1.4,<1",
     "sqlalchemy>=2.0,<3",
     "uvicorn>=0.34,<1",
@@ -28,6 +30,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"gpu_marketplace.common.cabi_manifest" = ["*.json", "abi/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

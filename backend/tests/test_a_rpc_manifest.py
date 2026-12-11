@@ -69,11 +69,12 @@ def _vector_bases(vectors: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], d
         "sepoliaShape": _apply_patch(anvil, vectors["sepoliaShapePatch"]),
         "reusedToken": _apply_patch(anvil, vectors["reusedTokenPatch"]),
         "anvilVerification": _read_fixture("manifest_synthetic_anvil_verification.json"),
+        "release": _read_fixture("manifest_release_template.json"),
     }
     return bases, anvil
 
 
-def _pinned_prior(anvil: dict[str, Any], reused_manifest: dict[str, Any]) -> dict[str, PinnedPriorManifest]:
+def _pinned_prior(anvil: dict[str, Any], _reused_manifest: dict[str, Any]) -> dict[str, PinnedPriorManifest]:
     prior_json = json.dumps(anvil, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return {
         "0x" + "dd" * 32: PinnedPriorManifest.from_pinned_bytes(
@@ -92,16 +93,17 @@ _MANIFEST_VECTORS = _read_fixture("manifest_negative.json")
 @pytest.mark.parametrize("case", _MANIFEST_VECTORS["cases"], ids=lambda case: case["id"])
 def test_application_validator_matches_all_pinned_manifest_cases(case: dict[str, Any]) -> None:
     bases, anvil = _vector_bases(_MANIFEST_VECTORS)
-    document = _apply_patch(bases[case["base"]], case.get("patch", []))
+    base_document = _read_fixture(case["file"]) if case.get("file") else bases[case["base"]]
+    document = _apply_patch(base_document, case.get("patch", []))
     purpose = ManifestPurpose(case["mode"])
     prior_manifests = _pinned_prior(anvil, document) if document.get("contracts", {}).get("ComputeToken", {}).get("reused") else {}
     expected = case.get("expect", [])
 
-    observed_codes = {"E_OBSERVED_CHAIN_ID", "E_OBSERVED_CODE_HASH", "E_OBSERVED_GETTER", "E_OBSERVED_ROLE_MEMBERSHIP", "E_OBSERVED_GOVERNANCE", "E_DEPLOYER_HOLDS_ROLE"}
-    if expected and expected[0] in observed_codes:
+    if case["id"].startswith("O-"):
         result = load_and_validate_manifest_json(
             json.dumps(document), purpose=purpose, prior_manifests=prior_manifests
         )
+        assert expected
         observation = _apply_patch(
             _MANIFEST_VECTORS["observation"], case.get("observationPatch", [])
         )
@@ -124,9 +126,14 @@ def test_application_validator_matches_all_pinned_manifest_cases(case: dict[str,
     )
     assert result.readiness is not ReadinessDisposition.READY
     if case.get("observationPatch") is not None:
+        observation_base = (
+            _MANIFEST_VECTORS["anvilVerificationObservation"]
+            if case["base"] == "anvilVerification"
+            else _MANIFEST_VECTORS["observation"]
+        )
         compare_synthetic_observation(
             result,
-            _apply_patch(_MANIFEST_VECTORS["observation"], case["observationPatch"]),
+            _apply_patch(observation_base, case["observationPatch"]),
         )
 
 
@@ -219,6 +226,26 @@ def test_untrusted_prior_manifest_is_not_accepted_without_an_external_pin() -> N
     assert mismatch.value.code == "E_PRIOR_MANIFEST_MISSING"
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("pendingDefaultAdmin", None),
+        ("defaultAdminDelaySeconds", 1),
+        ("pendingDefaultAdminDelay", None),
+    ],
+)
+def test_current_governance_state_fields_are_rejected_from_constructor_args(
+    field: str, value: Any
+) -> None:
+    manifest = _read_fixture("manifest_fixture_anvil.json")
+    manifest["contracts"]["ComputeToken"]["provenance"]["constructorArgs"][field] = value
+
+    with pytest.raises(ManifestValidationError) as raised:
+        load_and_validate_manifest_json(json.dumps(manifest), purpose=ManifestPurpose.FIXTURE)
+
+    assert raised.value.code == "E_GOVERNANCE_AS_CONSTRUCTOR"
+
+
 def test_manifest_result_is_deeply_immutable_and_never_claims_readiness() -> None:
     manifest = _read_fixture("manifest_fixture_anvil.json")
     result = load_and_validate_manifest_json(
@@ -262,7 +289,7 @@ def test_release_approval_strings_are_untrusted_and_offline_validation_is_not_re
         load_and_validate_manifest_json(json.dumps(release), purpose=ManifestPurpose.RELEASE)
     assert pending.value.code == "E_PENDING_PARAMS"
 
-    manifest = _read_fixture("manifest_fixture_anvil.json")
+    manifest = _read_fixture("manifest_synthetic_anvil_verification.json")
     manifest["manifestClass"] = "release"
     manifest["environment"] = "sepolia"
     manifest["chainId"] = 11155111
@@ -274,8 +301,11 @@ def test_release_approval_strings_are_untrusted_and_offline_validation_is_not_re
 
 def test_synthetic_observation_comparison_never_confers_chain_verification() -> None:
     vectors = _read_fixture("manifest_negative.json")
-    manifest = _read_fixture("manifest_fixture_anvil.json")
-    result = load_and_validate_manifest_json(json.dumps(manifest), purpose=ManifestPurpose.FIXTURE)
-    compare_synthetic_observation(result, vectors["observation"])
-    assert result.readiness is ReadinessDisposition.NEVER_READY
+    manifest = _read_fixture("manifest_synthetic_anvil_verification.json")
+    result = load_and_validate_manifest_json(
+        json.dumps(manifest), purpose=ManifestPurpose.ANVIL_VERIFICATION
+    )
+    assert result.readiness is ReadinessDisposition.REQUIRES_RPC_VERIFICATION
+    compare_synthetic_observation(result, vectors["anvilVerificationObservation"])
+    assert result.readiness is ReadinessDisposition.REQUIRES_RPC_VERIFICATION
 

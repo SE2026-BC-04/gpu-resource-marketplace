@@ -1,0 +1,50 @@
+# A02A scoped G3 receipt
+
+Status: scoped A02A implementation authorized; A-RPC landing gates remain open.
+
+## Source and decisions consumed
+
+- Implementation base: `main` at `22b11da98e2395b007acc1e5687ba5c20ebecdd8`, tree `02e22a597f248f059d647577f4f1cd255ee042ea`.
+- Latest C-ABI input: PR #198 HEAD `1d7626a85dea9d1b3aaaedc4e71c2784588597fe`, tree `fa76b94f3b450ea76b09ea2ac16ce5eaad88d8c2`. The PR is open and not merged; its exact artifacts are consumed as proposed interface inputs, not treated as a frozen ABI.
+- The consumed schema, manifest vectors, four ABI JSON files, ABI signatures and compiler pin have unchanged Git blob IDs from `f51d3b69df976c90db60d5216d1c3f23a22a8a2d`; the copied blobs are verified in `provenance.json`. Latest #198 changes do not alter these inputs.
+- TV1 decisions: DEC-P3-CABI-02 and scoped A02A preparation authorization; C-TOKEN authorization at comment `7592967150`; DEC-P3-CABI-03 at comment `7593063902`. DEC-P3-CABI-03 changes persistence/action semantics, not the A02A manifest or ABI artifacts. C-TOKEN remains an A-RPC landing predecessor and its implementation remains TV3-owned.
+- AD-001 is corrected in latest #198: `expiresAt = 1893499200`, the middle of epoch 21915, with digest `0xe2df3b448a2d4ec4726afe46fe433f0303f66ba8e06d2d9286ddc0f72a4ec322` (action-vector blob `6070837de4a1d02e3e9f157d4cd4e69f0204ff8c`). A02A does not consume that action vector; its corrected provenance is recorded without changing the action-digest rule.
+
+## Owner, scope and intended paths
+
+- Owner: TV1 / Agent B. Slice: A02A manifest loading, immutable typed validation output and exact C-ABI ABI metadata comparison only.
+- Intended application path: `backend/src/gpu_marketplace/common/a_rpc_manifest.py`.
+- Exact interface snapshots and their provenance: `backend/src/gpu_marketplace/common/cabi_manifest/`.
+- Application regressions and copied, hash-pinned vector inputs: `backend/tests/test_a_rpc_manifest.py` and `backend/tests/fixtures/a02a/`.
+- This receipt is part of the same A02A implementation PR. No other module, contract implementation, runtime composition, transport or persistence path is in scope.
+
+## Acceptance and verification scope
+
+- Acceptance trace: Phase 3 A02A → B07/R12/R13; C01A is the normative design predecessor. The A02A checks are offline manifest/ABI configuration validation.
+- Focused tests: all 82 manifest vector cases from the pinned C-ABI revision; all six ABI comparison cases adapted to the application's callable-ABI verifier; malformed/duplicate-key JSON, missing provenance, wrong hashes, untrusted prior-manifest input, unsupported/mismatched chain/environment, class/purpose/readiness boundaries, PENDING_PARAMS, exact integer/canonical decimal money, and immutable/deep-freeze behavior.
+- Synthetic observation cases remain explicitly synthetic. No test or result here represents a real RPC read or chain verification.
+- Future A02C integration evidence must deploy the exact reviewed four contracts to a fresh disposable Anvil chain and compare chain ID, code hashes, immutable getters, roles and governance at a finalized block. No such deployment is part of this slice.
+
+## Retained gates and exclusions
+
+- A-RPC landing still requires both C-ABI and C-TOKEN. This preparation does not freeze C-ABI, satisfy consumer/L3 approvals, or authorize readiness, deployment, release, funded use or runtime activation.
+- A02B transport/RPC client and A02C real Anvil verification remain out of scope. No relayer, signer, indexer, persistence, migration, Solidity, Foundry workflow, production key, release parameter, or Manager/Phase 2 wiring is added.
+- Proposed compiler/OpenZeppelin pins are validated as the exact consumed C-ABI proposal and are not represented as final approved production pins.
+
+## C-ABI artifact provenance
+
+The following Git blob IDs identify the exact inputs at C-ABI HEAD `f51d3b69df976c90db60d5216d1c3f23a22a8a2d`:
+
+| Input | Git blob |
+|---|---|
+| `manifest.schema.json` | `b53dd531220422d8bf4e964fdb40182f7fd45c49` |
+| `MANIFEST_SEMANTICS.md` | `b6f4a87a8aab03c374adfa71aa0965c0b1537f84` |
+| `abi/pin.json` | `b4be72b3e33954ef34fc6c2ea979704cab6d770c` |
+| `abi/signatures.json` | `7058f9ebacdcfe739f86e73cf05c95fd3b3593c8` |
+| `abi/ComputeToken.abi.json` | `a48bd5e738b032ce76a789143478cb3bb5fae61c` |
+| `abi/GPURegistry.abi.json` | `71d2b5750b3fc91fea6b86c4f71302bab3e80889` |
+| `abi/JobEscrow.abi.json` | `8f4661255d3263cc9b643390ac848a9e5ef2a3c0` |
+| `abi/ResultAnchor.abi.json` | `98a1e102320eaa1d414ed83abdddd8a2ddf0d39e` |
+| `vectors/manifest_negative.json` | `7c75710d0b310a39f6f03d2e9ef2e67200b675e5` |
+| `vectors/manifest_fixture_anvil.json` | `efa39ed7d1af37870fca120b19ad06b82f574f7a` |
+| `vectors/manifest_synthetic_anvil_verification.json` | `c134cac50778bd86b792a9396c96effb3912e145` |
