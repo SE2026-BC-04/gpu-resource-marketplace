@@ -13,6 +13,7 @@ from gpu_marketplace.common.a_rpc_manifest import (
     ManifestValidationError,
     ReadinessDisposition,
     PinnedPriorManifest,
+    _git_blob_sha1 as application_git_blob_sha1,
     callable_abi_sha256,
     compare_synthetic_observation,
     load_and_validate_manifest_json,
@@ -98,6 +99,13 @@ def _git_blob_sha1(raw: bytes) -> str:
 def test_manifest_vector_fixture_matches_the_exact_approved_cabi_blob() -> None:
     raw = (FIXTURES / "manifest_negative.json").read_bytes()
     assert _git_blob_sha1(raw) == "6cb87abf4e3c802bc663a0d57b28ee082f43e5fc"
+
+
+def test_application_cabi_blob_pin_accepts_windows_checkout_line_endings() -> None:
+    source_bytes = b'{"pinned":true}\n'
+    windows_checkout_bytes = source_bytes.replace(b"\n", b"\r\n")
+
+    assert application_git_blob_sha1(windows_checkout_bytes) == _git_blob_sha1(source_bytes)
 
 _MANIFEST_VECTORS = _read_fixture("manifest_negative.json")
 

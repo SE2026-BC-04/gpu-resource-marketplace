@@ -230,8 +230,11 @@ def _deep_thaw(value: Any) -> Any:
 
 
 def _git_blob_sha1(raw: bytes) -> str:
-    header = f"blob {len(raw)}\0".encode("ascii")
-    return hashlib.sha1(header + raw).hexdigest()
+    # Git's core.autocrlf checkout conversion must not change the pinned blob
+    # identity of text artifacts when the package is loaded on Windows.
+    normalized = raw.replace(b"\r\n", b"\n")
+    header = f"blob {len(normalized)}\0".encode("ascii")
+    return hashlib.sha1(header + normalized).hexdigest()
 
 
 def _load_resource_json(package: Any, name: str) -> tuple[Any, bytes]:
