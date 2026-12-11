@@ -441,7 +441,9 @@ class SettlementFenceMixin:
 
     def close_rolled_back(self, intent: FenceIntent, *, report: UowCleanupReportSink | None = None) -> Any:
         """``OPEN`` to ``CLOSED`` ``ROLLED_BACK``. Call it only on positive proof: ``FinalizeRolledBack``, or an
-        abandoned ``T2`` before any COMMIT was sent. A fault, timeout or missing dependency proves nothing.
+        abandoned ``T2`` before any COMMIT was sent. ``DependencyUnavailable`` raised by this intent's own ``T2``
+        unit of work, lock timeout included, is the latter: it is raised only before COMMIT. A lost or unknown
+        COMMIT answer is not proof, and neither is a fault or timeout seen anywhere else.
         """
 
         def body(tx: Transaction) -> Any:
