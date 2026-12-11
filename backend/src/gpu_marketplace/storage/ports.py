@@ -28,6 +28,12 @@ class ArtifactState(StrEnum):
     DELETED = "DELETED"
 
 
+class IntentState(StrEnum):
+    PENDING = "PENDING"
+    ADMITTED = "ADMITTED"
+    ABORTED_NO_JOB = "ABORTED_NO_JOB"
+
+
 class ArtifactErrorCode(StrEnum):
     VALIDATION_ERROR = "VALIDATION_ERROR"
     QUOTA_EXCEEDED = "QUOTA_EXCEEDED"
@@ -37,6 +43,9 @@ class ArtifactErrorCode(StrEnum):
     OBJECT_HELD = "OBJECT_HELD"
     OBJECT_VERSION_CONFLICT = "OBJECT_VERSION_CONFLICT"
     IDEMPOTENCY_CONFLICT = "IDEMPOTENCY_CONFLICT"
+    UPLOAD_IN_PROGRESS = "UPLOAD_IN_PROGRESS"
+    INTENT_NOT_FOUND = "INTENT_NOT_FOUND"
+    INTENT_NOT_PINNABLE = "INTENT_NOT_PINNABLE"
     STORAGE_UNAVAILABLE = "STORAGE_UNAVAILABLE"
 
 
@@ -98,11 +107,35 @@ class AttachmentPin:
     ref: AttachmentRef
 
 
+@dataclass(frozen=True)
+class IntentFacts:
+    """What pinning needs to know about a server-created job intent."""
+
+    intent_id: UUID
+    client_id: UUID
+    state: IntentState
+    quote_published: bool
+    deadline_passed: bool  # decided from database time
+
+
+class PinIntentReader(Protocol):
+    """Seam to the intent persistence (E-INTENT / B-ADMIT); not implemented yet.
+
+    ``lock_intent`` locks the row inside the pin transaction, before any quota or
+    object lock, so a pin cannot race quote publication, admission or abort.
+    """
+
+    def lock_intent(self, *, intent_id: UUID) -> IntentFacts | None: ...
+
+
 class ArtifactStore(Protocol):
     """Owner-scoped operations; every failure raises ``ArtifactError``.
 
     The owner always comes from ``principal``. No database transaction stays
     open across object I/O, and no key or object-store credential is returned.
+    ``STORAGE_UNAVAILABLE`` means the outcome may be unknown: repeat the call
+    with the same identifiers. ``upload`` replaces the whole content, never
+    appends. ``get_manifest`` needs a finalized object.
     """
 
     def reserve_upload(

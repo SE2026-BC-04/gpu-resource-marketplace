@@ -13,6 +13,8 @@ from gpu_marketplace.storage.ports import (
     ArtifactPurpose,
     ArtifactState as State,
     AttachmentRef,
+    IntentFacts,
+    IntentState,
     ObjectManifest,
     ReserveUpload,
 )
@@ -59,7 +61,6 @@ def test_upload_request_within_the_file_limit_is_accepted(size):
         {"content_type": ""},
         {"request_key": "short"},
         {"request_key": "k" * 129},
-        {"request_key": "request 0001"},
         {"request_key": "requést-0001"},
         {"request_key": "request-0001\n"},
     ],
@@ -69,6 +70,10 @@ def test_invalid_upload_request_is_rejected(change):
         Code.VALIDATION_ERROR,
         lambda: policy.validate_reserve(replace(REQUEST, **change), max_file_bytes=100),
     )
+
+
+def test_request_key_accepts_every_printable_ascii_like_job_submission():
+    policy.validate_reserve(replace(REQUEST, request_key="request 0001"), max_file_bytes=100)
 
 
 def test_quota_allows_filling_exactly_to_the_limit():
@@ -165,4 +170,142 @@ def test_attachment_must_match_the_stored_content_identity(change):
         lambda: policy.check_attachable(
             MANIFEST, client_id=OWNER, ref=replace(MANIFEST.ref, **change)
         ),
+    )
+
+
+INTENT = IntentFacts(
+    intent_id=uuid4(),
+    client_id=OWNER,
+    state=IntentState.PENDING,
+    quote_published=False,
+    deadline_passed=False,
+)
+OTHER_REF = replace(MANIFEST.ref, object_id=uuid4())
+
+
+def pin(intent=INTENT, existing=None, client_id=OWNER):
+    return policy.check_pinnable(
+        intent, client_id=client_id, ref=MANIFEST.ref, existing=existing
+    )
+
+
+def test_open_intent_without_a_pin_needs_a_new_pin():
+    assert pin() is False
+
+
+@pytest.mark.parametrize(
+    ("intent", "client_id"), [(None, OWNER), (INTENT, uuid4())], ids=["missing", "foreign"]
+)
+def test_missing_and_foreign_intents_look_the_same(intent, client_id):
+    rejected(Code.INTENT_NOT_FOUND, lambda: pin(intent, MANIFEST.ref, client_id))
+
+
+@pytest.mark.parametrize(
+    "change", [{}, {"quote_published": True}, {"state": IntentState.ADMITTED}]
+)
+def test_same_pin_replays_even_after_the_intent_moved_on(change):
+    assert pin(replace(INTENT, **change), MANIFEST.ref) is True
+
+
+def test_pinned_intent_never_takes_another_attachment():
+    rejected(Code.IDEMPOTENCY_CONFLICT, lambda: pin(existing=OTHER_REF))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"state": IntentState.ADMITTED},
+        {"state": IntentState.ABORTED_NO_JOB},
+        {"quote_published": True},
+        {"deadline_passed": True},
+    ],
+)
+def test_only_an_open_unquoted_intent_accepts_a_new_pin(change):
+    rejected(Code.INTENT_NOT_PINNABLE, lambda: pin(replace(INTENT, **change)))
+
+
+def test_fingerprint_identity_covers_every_field_of_the_ref():
+    assert policy.attachment_identity(MANIFEST.ref) == {
+        "object_id": str(MANIFEST.ref.object_id),
+        "content_version": "v1",
+        "sha256": "a" * 64,
+        "size_bytes": 10,
+    }
+
+
+def test_fingerprint_marks_no_attachment_with_null():
+    assert policy.attachment_identity(None) is None
+
+
+def upload(state=State.RESERVED, expired=False, busy=False):
+    policy.check_upload(state, expired=expired, busy=busy)
+
+
+@pytest.mark.parametrize("state", [State.RESERVED, State.STAGING])
+def test_upload_may_start_or_restart_before_finalize(state):
+    upload(state)
+
+
+@pytest.mark.parametrize(
+    ("case", "code"),
+    [
+        ({"state": State.VERIFYING}, Code.OBJECT_VERSION_CONFLICT),
+        ({"state": State.AVAILABLE, "expired": True}, Code.OBJECT_VERSION_CONFLICT),
+        ({"state": State.DELETE_PENDING}, Code.OBJECT_VERSION_CONFLICT),
+        ({"state": State.DELETED}, Code.OBJECT_NOT_FOUND),
+        ({"expired": True, "busy": True}, Code.UPLOAD_EXPIRED),
+        ({"state": State.STAGING, "busy": True}, Code.UPLOAD_IN_PROGRESS),
+    ],
+)
+def test_upload_rejections(case, code):
+    rejected(code, lambda: upload(**case))
+
+
+def finalize(state=State.STAGING, staged=True, expired=False, busy=False):
+    return policy.check_finalize(state, staged=staged, expired=expired, busy=busy)
+
+
+def test_finalize_of_a_staged_upload_promotes():
+    assert finalize() is policy.FinalizeStep.PROMOTE
+
+
+def test_finalize_of_an_interrupted_promotion_reconciles_even_after_expiry():
+    assert finalize(State.VERIFYING, expired=True) is policy.FinalizeStep.RECONCILE
+
+
+def test_finalize_replay_returns_the_manifest_even_after_expiry():
+    assert finalize(State.AVAILABLE, expired=True) is policy.FinalizeStep.REPLAY
+
+
+@pytest.mark.parametrize(
+    ("case", "code"),
+    [
+        ({"state": State.RESERVED, "staged": False}, Code.OBJECT_VERSION_CONFLICT),
+        ({"staged": False}, Code.OBJECT_VERSION_CONFLICT),
+        ({"expired": True}, Code.UPLOAD_EXPIRED),
+        ({"busy": True}, Code.UPLOAD_IN_PROGRESS),
+        ({"state": State.VERIFYING, "busy": True}, Code.UPLOAD_IN_PROGRESS),
+        ({"state": State.DELETE_PENDING}, Code.OBJECT_VERSION_CONFLICT),
+        ({"state": State.DELETED}, Code.OBJECT_NOT_FOUND),
+    ],
+)
+def test_finalize_rejections(case, code):
+    rejected(code, lambda: finalize(**case))
+
+
+@pytest.mark.parametrize("state", [s for s in State if s is not State.DELETED])
+def test_unheld_object_may_be_deleted_in_any_live_state(state):
+    policy.check_delete(state, pinned=False, copy_source=False)
+
+
+@pytest.mark.parametrize("held", [{"pinned": True}, {"copy_source": True}])
+def test_held_object_cannot_be_deleted(held):
+    flags = {"pinned": False, "copy_source": False, **held}
+    rejected(Code.OBJECT_HELD, lambda: policy.check_delete(State.AVAILABLE, **flags))
+
+
+def test_deleting_a_deleted_object_looks_missing():
+    rejected(
+        Code.OBJECT_NOT_FOUND,
+        lambda: policy.check_delete(State.DELETED, pinned=False, copy_source=False),
     )
