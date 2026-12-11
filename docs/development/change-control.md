@@ -14,11 +14,11 @@ See the [Team Contribution Rules](team-contribution-rules.md) and root [CONTRIBU
 | **L2 — Normative design or compatibility** | Change API path/DTO/error, existing table/column/constraint, JWT policy, signed V1 wire, lock ordering, retention, dependency/architecture behavior | **Team-lead approval before implementation**, documented impact analysis, revised affected design/ADR/test IDs | 2 independent human reviewers; each uses GitHub `Approve` or explicit approval comment |
 | **L3 — MVP scope/architecture expansion** | 19th table, extra service/broker, real GPU, billing, extra actor/role, external privacy-erasure adapter, new requirements, breaking cross-module strategy | **Explicit stakeholder/owner change decision** and updated SRS/ADR/acceptance plan before any implementation | 2 independent human reviewers; each uses GitHub `Approve` or explicit approval comment; no work until accepted |
 
-**Phase 3 MVP:** once effective, the [Phase 3 review policy](team-contribution-rules.md#11-phase-3-review-policy) replaces the "Minimum human review before merge" column, the new-commit rule below and the human review in §3 step 5. Level definitions and prior decisions are unchanged.
+**Phase 3 MVP:** once effective and applicable to a PR, the [Phase 3 review policy](team-contribution-rules.md#11-phase-3-review-policy) replaces the reviewer-count and blanket new-commit renewal rules. It does not replace L2/L3 prior change decisions, required affected-owner ACKs, XPH source/consumer confirmations, exact-head CI or branch protection. Level definitions and prior decisions are unchanged.
 
 **Risk overrides label:** a one-line change to signing, auth, queue capacity, locks, dispute deadline or data deletion is **L2**, not L0/L1. Never rename a breaking change `refactor` to avoid approval. An emergency hotfix still uses a branch/PR and independent review; accelerated coordination does not authorize rewriting `main` or ignoring correctness.
 
-For comment-based PR review, each independent reviewer must explicitly confirm the current diff, for example by commenting `Approved for merge` after reviewing it. Naming the reviewed HEAD SHA is optional. A new commit requires renewed confirmation. This is separate from the prior team-lead/stakeholder change decision required for L2/L3, and it does not override a GitHub branch rule that requires a submitted review approval.
+For PRs governed by the baseline, each independent reviewer explicitly confirms the current diff, for example with GitHub `Approve` or `Approved for merge`; a new commit renews confirmation. For an applicable Phase 3 MVP PR, use the exact-HEAD, risk-based technical-review record in [§11](team-contribution-rules.md#11-phase-3-review-policy) and re-review only changed/affected content. Neither rule replaces the prior team-lead/stakeholder decision required for L2/L3 or overrides a branch rule requiring submitted approval.
 
 ## 2. Required change-request record (for L2/L3)
 
@@ -43,9 +43,9 @@ Record the following in a GitHub issue or linked design-change PR, not only in c
 2. Open or link a CR, classify L2/L3 and record exact docs/FR/NFR/ADR/test IDs affected.
 3. Team leader/stakeholder reviews alternatives and records a decision; `PROPOSED` does **not** authorize implementation.
 4. If approved, update the normative documents and their cross-links, including acceptance test IDs. Use an ADR update/new ADR when architecture, cryptographic wire format or process/data boundary changes.
-5. Obtain human review of the **documentation change first** (or an explicitly accepted atomic documentation+implementation PR if backwards compatibility permits). Do not code against a conflicting `main` baseline.
+5. Obtain the review evidence required by the PR policy currently applicable to the **documentation change first** (or use an explicitly accepted atomic documentation+implementation PR if backwards compatibility permits). Do not code against a conflicting `main` baseline.
 6. Implement in an authorized, narrowly scoped branch; produce test evidence and migrate data only with a reviewed safe plan.
-7. Review and merge only after the applicable PR gates pass. Any GitHub user with merge permission may perform the merge; the PR author may not review, approve, or merge their own PR. Record the approved CR in the PR description and link the merging commit.
+7. Review and merge only after the applicable PR gates pass. A maintainer with merge permission performs the merge; the PR author may not review, approve or merge their own PR. For a TV1-authored PR, an eligible independent maintainer other than TV1 must review, make the landing decision and merge. Record the approved CR in the PR description and link the merging commit.
 
 ## 4. Protected invariants: changes always require escalation
 
