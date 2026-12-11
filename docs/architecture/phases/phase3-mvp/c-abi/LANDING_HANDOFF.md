@@ -97,7 +97,8 @@ Hashes are SHA-256 of the committed bytes. Paths are relative to `c-abi/`.
 | `abi/JobEscrow.abi.json` | `3dd77bd5b1f3d65c11f0f8a641ea2d453d12540b6d3a9eff809f714654902660` |
 | `abi/ComputeToken.abi.json` | `ab6af90f7170a2fe26a966f828351ff7d5c5d6ac95e058ce62518e80caad79c1` |
 
-- The sections named in TV5's acknowledgement are unchanged since it was given.
+- TV5's exact-revision S22 XPH `ACK_WITH_ACTIONS` is recorded at [#218 comment 7629405777](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7629405777), reviewing #218 HEAD `0aef20ae48f97d0f13b367cae6192b05772aa202` and #198 HEAD `185630eede4796376eb45f24b59763aba7c533c5`. It confirms the eight-field Quote, durable one-to-one `escrowId`/`intent_id`, finalized `BOUND` before admission, exact allowance then `fund`, and unchanged legacy Jobs. It does not define HTTP DTOs, error codes or durable B-ADMIT behavior, and is not freeze, implementation, storage or runtime approval.
+- The sections named in TV5's earlier #198 acknowledgement remain unchanged since that acknowledgement.
 - `NOT_RUN`: the stateful cases, contract behaviour, any wallet, intent or funding code.
 - Open: DTO casing, transport shape and error codes; wallet challenge, quote and admission lifetimes.
 
