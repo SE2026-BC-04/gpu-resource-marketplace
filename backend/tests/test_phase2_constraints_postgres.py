@@ -1,6 +1,6 @@
 """Phase 2B R1: every constraint of the six new tables is really enforced by PostgreSQL.
 
-Covers P2B-DRT-15 (transitional contribution CHECK), P2B-FK-01..05, P2B-MIG-06 and a negative case for each
+Covers P2B-DRT-15 (contribution correction CHECK, final since 0016), P2B-FK-01..05, P2B-MIG-06 and a negative case for each
 CHECK, unique key and foreign key. Each case runs in a rolled-back transaction (``conn``) and must fail on the
 *named* constraint, because repositories map those names to errors. Positive controls prove a negative case
 is not failing for an unrelated reason.
@@ -766,38 +766,50 @@ def test_contribution_categories_are_closed(conn: Connection, seed: Phase1Seed, 
         "initial": "ck_job_reputation_contributions_initial_category",
         "effective": "ck_job_reputation_contributions_effective_category",
     }[column]
-    assert violated(conn, CONTRIBUTION_INSERT, **params) == expected
+    # One unknown value also makes initial differ from effective, and PostgreSQL reports the first failing CHECK
+    # by name, which is the correction CHECK of 0016.
+    assert violated(conn, CONTRIBUTION_INSERT, **params) in (expected, "ck_job_reputation_contributions_correction")
+
+
+CORRECTION_CHECK = "ck_job_reputation_contributions_correction"
+CORRECTION_FK = "fk_job_reputation_contributions_dispute"
+ABSENT_DISPUTE = "00000000-0000-4000-8000-000000000001"
 
 
 @pytest.mark.parametrize(
-    "overrides",
+    ("overrides", "constraint"),
     [
-        {"version": 1},
-        {"version": 1, "dispute": "00000000-0000-4000-8000-000000000001"},
-        {"dispute": "00000000-0000-4000-8000-000000000001"},
-        {"effective": "WORKER_FAULT"},
-        {"initial": "WORKER_FAULT", "effective": "SUCCESS"},
-        {"initial": "SUCCESS", "effective": "NONE"},
+        ({"version": 1}, CORRECTION_CHECK),
+        # The final CHECK accepts a named dispute; only the composite foreign key to disputes can refuse it (0016).
+        ({"version": 1, "dispute": ABSENT_DISPUTE}, CORRECTION_FK),
+        ({"dispute": ABSENT_DISPUTE}, CORRECTION_CHECK),
+        ({"effective": "WORKER_FAULT"}, CORRECTION_CHECK),
+        ({"initial": "WORKER_FAULT", "effective": "SUCCESS"}, CORRECTION_CHECK),
+        ({"initial": "SUCCESS", "effective": "NONE"}, CORRECTION_CHECK),
     ],
     ids=["version_1", "version_1_with_dispute", "dispute_only", "effective_changed", "swapped", "success_to_none"],
 )
-def test_p2b_drt_15_phase3_corrections_are_refused_by_the_transitional_check(
-    conn: Connection, seed: Phase1Seed, overrides: dict[str, object]
+def test_p2b_drt_15_corrections_are_refused_without_a_real_dispute_of_the_same_job(
+    conn: Connection, seed: Phase1Seed, overrides: dict[str, object], constraint: str
 ) -> None:
+    """P2B-DRT-15, superseded by the final CHECK and the composite foreign key of ``0016_dispute_schema``."""
     params = contribution_params(seed, **overrides)
-    assert violated(conn, CONTRIBUTION_INSERT, **params) == "ck_job_reputation_contributions_phase2_no_correction"
+    assert violated(conn, CONTRIBUTION_INSERT, **params) == constraint
 
 
 def test_p2b_drt_15_updates_cannot_fake_a_correction_either(conn: Connection, seed: Phase1Seed) -> None:
     insert_contribution(conn, seed)
-    for assignment in (
-        "correction_version = 1",
-        "corrected_by_dispute_id = gen_random_uuid()",
-        "effective_category = 'WORKER_FAULT'",
-        "correction_version = 1, corrected_by_dispute_id = gen_random_uuid(), effective_category = 'NONE'",
+    for assignment, constraint in (
+        ("correction_version = 1", CORRECTION_CHECK),
+        ("corrected_by_dispute_id = gen_random_uuid()", CORRECTION_CHECK),
+        ("effective_category = 'WORKER_FAULT'", CORRECTION_CHECK),
+        (
+            "correction_version = 1, corrected_by_dispute_id = gen_random_uuid(), effective_category = 'NONE'",
+            CORRECTION_FK,
+        ),
     ):
         code = violated(conn, f"UPDATE job_reputation_contributions SET {assignment} WHERE job_id = :job", job=seed.job_id)
-        assert code == "ck_job_reputation_contributions_phase2_no_correction", assignment
+        assert code == constraint, assignment
 
 
 def test_contribution_is_one_row_per_job_and_matches_the_jobs_worker(conn: Connection, seed: Phase1Seed) -> None:
@@ -873,11 +885,15 @@ def test_deleting_an_attempt_cascades_to_outbox_inbox_and_signed_result_but_not_
     }
 
 
-def test_p2b_fk_01_no_foreign_key_references_an_absent_disputes_table(conn: Connection) -> None:
+def test_p2b_fk_01_only_the_two_approved_foreign_keys_reference_disputes(conn: Connection) -> None:
+    """Was: no FK to an absent table. 0016 creates ``disputes`` and exactly these two composite references."""
     rows = conn.execute(
         text(
-            "SELECT count(*) FROM pg_constraint c WHERE c.contype = 'f' AND c.confrelid::regclass::text = 'disputes'"
+            "SELECT c.conrelid::regclass::text, c.conname FROM pg_constraint c "
+            "WHERE c.contype = 'f' AND c.confrelid = 'public.disputes'::regclass ORDER BY 1"
         )
-    ).scalar_one()
-    assert rows == 0
-    assert conn.execute(text("SELECT to_regclass('public.disputes') IS NULL")).scalar_one() is True
+    ).all()
+    assert [tuple(row) for row in rows] == [
+        ("job_reputation_contributions", CORRECTION_FK),
+        ("retention_exceptions", "fk_retention_exceptions_dispute"),
+    ]
