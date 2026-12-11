@@ -381,17 +381,16 @@ jobs:
           GPM_TEST_SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
         run: |
           mkdir -p artifacts
-          diagnostic_args=()
           if [[ "$GPM_TEST_SHARD" == "2/4" ]]; then
             export GPM_CI_HANG_DIAGNOSTICS=1
             export GPM_CI_HANG_DIAGNOSTICS_FILE="$GITHUB_WORKSPACE/artifacts/manager-precommit-diagnostics.log"
             export PYTHONPATH="$GITHUB_WORKSPACE/tools${PYTHONPATH:+:$PYTHONPATH}"
-            diagnostic_args=(-p ci_hang_diagnostics)
+            export PYTEST_ADDOPTS="-p ci_hang_diagnostics"
           fi
           env -u GPU_MARKETPLACE_JWT_SECRET \
             -u GPU_MARKETPLACE_LISTING_CURSOR_SECRET \
             -u GPU_MARKETPLACE_JOBS_CURSOR_SECRET \
-            uv run --project backend --locked --group dev pytest "${diagnostic_args[@]}" backend/tests tests -rs \
+            uv run --project backend --locked --group dev pytest backend/tests tests -rs \
             --junitxml=artifacts/backend-postgres.xml
       - name: Sanitize backend test report before artifact upload
         if: always()
