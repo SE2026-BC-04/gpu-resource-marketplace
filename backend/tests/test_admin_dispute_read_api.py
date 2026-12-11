@@ -4,6 +4,9 @@ from uuid import UUID
 
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from gpu_marketplace.api.app import create_app
+from gpu_marketplace.common.config import Settings
+from gpu_marketplace.identity.tokens import AccessTokenCodec
 from sqlalchemy import text
 
 from gpu_marketplace.api.dispute_read import create_dispute_read_router
@@ -121,3 +124,52 @@ def test_dispute_route_rejects_noncanonical_or_non_v4_job_id_without_reading() -
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "VALIDATION_ERROR"
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_production_app_mounts_dispute_route_with_native_jwt_authorization(native, owner) -> None:
+    with owner.begin() as connection:
+        seed = seed_phase1(connection, status="COMPLETED")
+        attempt_id = insert_attempt(connection, seed.job_id)
+        result_id = new_id()
+        inbox_id = insert_inbox(connection, seed.job_id, attempt_id, result=result_id)
+        insert_signed(connection, seed, attempt_id, result=result_id)
+        graph = Graph(seed, attempt_id, "", "", inbox_id, result_id)
+        file_dispute(connection, graph)
+        admin_id = add_user(connection, "ADMIN")
+        unrelated_client_id = add_user(connection, "CLIENT")
+
+    jwt_secret = "native-dispute-app-jwt-secret-32-bytes-minimum"
+    app = create_app(
+        Settings(
+            _env_file=None,
+            jwt_secret=jwt_secret,
+            listing_cursor_secret="native-dispute-listing-cursor-secret-32-bytes",
+            jobs_cursor_secret="native-dispute-jobs-cursor-secret-32-bytes",
+        ),
+        database_probe=lambda: True,
+        account_sessions=native["gpm_api_app"],
+    )
+    codec = AccessTokenCodec(jwt_secret.encode("utf-8"))
+
+    def bearer(user_id: str) -> dict[str, str]:
+        return {"Authorization": "Bearer " + codec.issue(UUID(user_id)).token}
+
+    path = f"/api/v1/jobs/{seed.job_id}/dispute"
+    with TestClient(app) as client:
+        unauthenticated = client.get(path)
+        client_read = client.get(path, headers=bearer(seed.client_id))
+        worker_read = client.get(path, headers=bearer(seed.worker_user_id))
+        admin_read = client.get(path, headers=bearer(admin_id))
+        unrelated_read = client.get(path, headers=bearer(unrelated_client_id))
+
+    assert unauthenticated.status_code == 401
+    assert unauthenticated.json()["error"]["code"] == "UNAUTHENTICATED"
+    assert client_read.status_code == 200
+    assert "reason" in client_read.json()
+    assert worker_read.status_code == 200
+    assert "reason" not in worker_read.json()
+    assert "decision_reason" not in worker_read.json()
+    assert admin_read.status_code == 200
+    assert "reason" in admin_read.json()
+    assert unrelated_read.status_code == 404
+    assert unrelated_read.json()["error"]["code"] == "DISPUTE_NOT_FOUND"
