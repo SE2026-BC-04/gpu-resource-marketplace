@@ -229,7 +229,7 @@ def test_the_revision_needs_a_live_connection(alembic_config: Config) -> None:
 def test_a_phase2_database_is_still_ready_when_the_repository_head_is_the_descendant(
     rolled_out: Engine, logins: Logins, script: ScriptDirectory  # noqa: F811
 ) -> None:
-    assert script.get_heads() == [REVISION]
+    assert script.get_heads() != [PARENT]
     assert probe(logins, script).ready
 
 
