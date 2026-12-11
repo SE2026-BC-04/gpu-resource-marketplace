@@ -42,6 +42,7 @@ def test_create_app_mounts_jobs_submit_read_and_cancel_with_shared_principal() -
         (PREFIX, "GET"),
         (f"{PREFIX}/{{job_id}}", "GET"),
         (f"{PREFIX}/{{job_id}}/cancel", "POST"),
+        (f"{PREFIX}/{{job_id}}/dispute", "GET"),
     }
     assert jobs_routes
     assert all(
