@@ -2,7 +2,7 @@
 
 **Status: PROPOSED. Interface only.** No migration, role, grant, port or consumer code exists, and this file authorizes none. Change class L3. Merging it does not accept B-FIN-SCHEMA. Every acceptance oracle in section 7 is `NOT_RUN`.
 
-**Read against:** C-ABI proposal [#198](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198) at `7ab0304f6a5220ae604b264def977690a6985d7b` and [DEC-P3-CABI-03](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7593063902) (D15-01..05). If #198 changes, this file follows it.
+**Read against:** C-ABI proposal [#198](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198) at `7ab0304f6a5220ae604b264def977690a6985d7b` and [DEC-P3-CABI-03](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7593063902) (D15-01..05). If #198 changes, this file follows it. Its later head `40a29ab` changes no contract, signing, ABI, schema or vector file; the TV2 artifact hashes are in its `LANDING_HANDOFF.md` section 3.2.
 
 **Consumers:** B04D to A-RELAY, B04B to A-IDX, B04A to C-WALLET and C-FAUCET.
 
@@ -57,14 +57,15 @@ Foreign keys to `users` and `workers` are `RESTRICT`. No role below receives `DE
 
 **`indexer_checkpoints`**: primary key = deployment key (emitting contract); `block_number`; `block_hash`; `generation`; `quarantine_reason` (null when healthy).
 
-**`chain_blocks`**: primary key (deployment key, `block_number`); `block_hash`; `parent_hash`. Empty blocks included. Compaction is `PENDING_PARAMS`.
+**`chain_blocks`**: primary key (deployment key, `block_number`); `block_hash`; `parent_hash`; `block_timestamp`. Empty blocks included. Compaction is `PENDING_PARAMS`.
 
-**`chain_events`**: primary key `(chain_id, tx_hash, log_index)`; `contract`; `deployment_id`; `block_number`; `block_hash`; `topics bytea[]` (1 to 4 words); `data`; `action_digest` (null where the event has none). Append-only.
+**`chain_events`**: primary key `(chain_id, tx_hash, log_index)`; `contract`; `deployment_id`; `block_number`; `block_hash`; `topics bytea[]` (1 to 4 words); `data`; `action_id` and `action_digest` (decoded, both null where the event has none). Append-only.
 
 **`chain_escrows`**: primary key (deployment key, `escrow_id`); `payer`; `payee`; `amount`; `expires_at`; `state smallint` (1 `FUNDED`, 2 `BOUND`, 3 `PAID`, 4 `REFUNDED`); event key of funding, binding and the terminal event; `version`.
 
 - Terms are immutable. Allowed: insert as `FUNDED`; `FUNDED` to `BOUND`; `BOUND` to `PAID` or `REFUNDED`; `FUNDED` to `REFUNDED` (reclaim). Events of one block apply in log order.
 - A deposit with no intent is still projected: it is a real obligation.
+- The event keys here and in `provider_registrations` are foreign keys to `chain_events`: no projection without its event.
 - Provider reference and version are not in `EscrowFunded`; they come from the intent, or from a finalized `getEscrow` read.
 
 **`escrow_intents`** (backend terms, so a projection can be compared with what was quoted): `intent_id`; deployment key; `escrow_id` (unique with the key); `payer`; `payee`; `amount`; `expires_at`; `provider_ref`; `provider_version`; `payer_binding_id`. All immutable. A mismatch with `chain_escrows` quarantines; neither row is rewritten.
@@ -86,6 +87,8 @@ Foreign keys to `users` and `workers` are `RESTRICT`. No role below receives `DE
 | `CONFLICT` | `digest_at_block` non-zero and different | sets `quarantine_reason` |
 
 - `precondition_code` is a closed list: `ESCROW_STATE_PASSED`, `ESCROW_EXPIRED` (`BIND`), `CLAIM_EXPIRED`, `PROVIDER_VERSION_PASSED`.
+- Allowed per kind, enforced by the database: `BIND` takes `ESCROW_STATE_PASSED` or `ESCROW_EXPIRED`; `SETTLE` takes `ESCROW_STATE_PASSED`; `MINT_CLAIM` takes `CLAIM_EXPIRED`; update, deactivate and reactivate take `PROVIDER_VERSION_PASSED`. `REGISTER_PROVIDER` and `PUBLISH` have none, so they are never `NOT_APPLICABLE`; one that cannot succeed stays `PENDING` and quarantined. Whether the precondition holds is the adapter's finding.
+- The proof block is at or below the stream's checkpoint, and at or above every mined or `cleared_block_number` recorded for the action.
 - No other transition exists and none leaves `SUCCEEDED`, `NOT_APPLICABLE` or `CONFLICT`.
 - `CONFLICT` is a quarantine, not a settlement. It releases no reservation, marks nothing paid or refunded and leaves the obligation open. Unresolved attempts stay as they are.
 - The database checks the shape of the proof and its agreement with indexed rows: the proof block is a `chain_blocks` row of that stream, the stream is not quarantined, and the event row matches. It cannot establish chain truth, so a close waits until the indexer has reached the proof block.
@@ -102,11 +105,14 @@ Foreign keys to `users` and `workers` are `RESTRICT`. No role below receives `DE
 - **A new nonce** for an action is allowed only when every earlier attempt is `MINED_REVERTED` or `CANNOT_TAKE_EFFECT`, none is `MINED_SUCCESS`, and the caller records the finalized block at which the digest was still zero (`cleared_block_*`), as CONTRACTS.md section 10.3 requires.
 - `outcome` leaves `UNRESOLVED` once. Signed bytes are immutable.
 
-**`chain_nonce_lanes`**: primary key `(chain_id, signer)`; `next_nonce`; `open_nonce` and `open_action_ref` (both null or both set); `lease_owner`; `lease_expires_at`; `lease_generation`; `quarantine_reason`; `version`.
+**`chain_nonce_lanes`**: primary key `(chain_id, signer)`; `signer_role` (immutable); `next_nonce`; `open_nonce` and `open_action_ref` (both null or both set); `lease_owner`; `lease_expires_at`; `lease_generation`; `quarantine_reason`; `version`.
 
 - One row per signer gives one unresolved nonce across all targets. `next_nonce` and `lease_generation` never decrease.
 - **Nonce consumption is not action completion.** A finalized receipt of our transaction frees the lane (`open_nonce` null) and leaves the action `PENDING` until its close proof.
 - A nonce consumed by a transaction the record does not know quarantines the lane; `open_nonce` and the attempts stay. Expiry of a lease releases the lease only, never a nonce or an attempt.
+- **One signer, one role** (ROLES_DEPLOYMENT.md section 1): `signer_role` is `FAUCET_MINTER`, `REGISTRAR`, `BINDER`, `SETTLEMENT` or `ANCHOR_PUBLISHER`. An attempt is refused unless its action's `kind` belongs to the lane's role (`MINT_CLAIM`; the four provider kinds; `BIND`; `SETTLE`; `PUBLISH`).
+- Enforced by guard, not only by the port: `open_nonce` is cleared only when an attempt with that nonce is `MINED_*`; an attempt becomes `CANNOT_TAKE_EFFECT` only when a sibling of the same signer and nonce is `MINED_*`.
+- A new lease needs the previous one to be null or expired by the database clock, and increments `lease_generation`.
 
 ### 2.4 Anchor obligation and salt (D15-01, D15-04)
 
@@ -114,8 +120,9 @@ Foreign keys to `users` and `workers` are `RESTRICT`. No role below receives `DE
 
 **`anchor_salts`**: `obligation_id` (primary key and foreign key); `salt bytes32`. A separate table, so the isolation is a table grant that no `SELECT *` elsewhere reaches.
 
-- **Eligibility:** a funded Job with an accepted, verified V1 receipt. A legacy or unfunded Job gets no obligation. The funded marker arrives with B-ADMIT, so no obligation is written before it. The insert requires the Job's `signed_results` row.
-- Both rows are inserted by the terminal-result writer in the transaction that accepts the result.
+- **Eligibility:** a funded Job with an accepted, verified V1 receipt. A legacy or unfunded Job gets no obligation. The insert guard requires the Job's `signed_results` row and the funded marker. That marker arrives with B-ADMIT, so until its migration the guard refuses every insert.
+- Both rows are inserted by the terminal-result writer in the transaction that accepts the result. Deferred foreign keys in both directions refuse a commit with one row and not the other, without giving the writer any `SELECT`.
+- A `PUBLISH` action is refused unless its `action_id` is the obligation's `publish_action_id` and its deployment key is the obligation's. Before enqueueing, the anchoring path recomputes the commitment from the salt, the evidence digest and the target, and refuses a difference; the adapter binds `calldata` to the same values.
 - **Evidence digest** as in SIGNING.md section 3: `SHA256("FOXISM:EVIDENCE:V1" || 0x0A || uint32_be(len(M)) || M || signature_raw)`, `M` = signed-result prefix followed by `payload_jcs_raw`, both parts from `extract_signed_parts_v1` over the accepted envelope. If they differ from the stored parts the transaction is aborted.
 - `anchor_id`, `salt` and `publish_action_id` are three independent non-zero 32-byte CSPRNG draws, fixed at insert. Unique (deployment key, `anchor_id`). Identity, target and commitment never change, so every retry sends the same values.
 - `job_id` can only go from a value to null, through `ON DELETE SET NULL` when the authorized purge deletes the Job. No role has `UPDATE`, so there is no other detach and no relink.
@@ -150,6 +157,7 @@ New `NOLOGIN` groups `gpm_relay_rw`, `gpm_indexer_rw`, `gpm_anchor_rw`, each wit
 | `gpm_relay_rw` | all (and the only group that updates) | none |
 
 - No policy for any other role. The table owner bypasses row security, and no runtime uses the owner.
+- Inserts are column grants that leave out the quarantine, close and purge columns. A unique violation against a row the caller cannot read is `ActionConflict`.
 - None of the three enqueuing groups can read `calldata`, signed bytes or, except `gpm_anchor_rw` through `anchor_salts`, a salt.
 - The terminal-result writer has no `SELECT` on `anchor_salts`, so `INSERT ... RETURNING salt` fails. The anchoring path reads no receipt: digest and commitment are computed by the writer.
 - No other role receives anything on these tables.
@@ -206,6 +214,8 @@ All ports run on the existing unit of work, `READ COMMITTED`. Arguments and resu
 
 - A stream is one deployment key. `chain_events` has a foreign key (deployment key, `block_number`, `block_hash`) to `chain_blocks`, so an event cannot name another block or deployment.
 - Blocks, events, projections and the checkpoint commit together. The checkpoint row is locked first.
+- The Indexer's `UPDATE` on checkpoints is limited by guard: `block_number` and `generation` only increase, `quarantine_reason` goes only from null to a value, and a quarantined stream accepts no block, event or projection.
+- A block is refused unless its `parent_hash` is the stored hash of the previous block.
 - Readback of `apply_finalized`: a checkpoint ahead of the batch is not enough. Read the `chain_blocks` hash at **each** block of the batch and compare every event column; applied only if all match.
 - A repeated key counts as a duplicate only after the content compares equal.
 - A finalized fact that changes is a quarantine, never an update. Releasing a quarantine is an operator procedure that no runtime role can perform. `generation` increases on every quarantine.
@@ -266,6 +276,10 @@ PostgreSQL 16, real login per group, barriers rather than sleeps.
 | FIN-20 | B04D | a proof with a wrong block hash, deployment, action or event, or from a quarantined stream, closes nothing; `CONFLICT` releases nothing |
 | FIN-21 | B04B | an event with another block hash or deployment is refused; readback with the checkpoint ahead detects changed content at an old block |
 | FIN-22 | anchor | no obligation for a legacy or unfunded Job; digest matches the C-ABI vectors; retries reuse `anchor_id`, `salt` and action ID; enqueueing twice makes one action |
+| FIN-23 | B04D | a lane of one role refuses another role's `kind`; `open_nonce` cannot be cleared and an attempt cannot be marked `CANNOT_TAKE_EFFECT` without a mined sibling |
+| FIN-24 | B04D | a `precondition_code` foreign to the `kind`, a proof block above the checkpoint or below a recorded block, closes nothing |
+| FIN-25 | B04B | the Indexer cannot clear a quarantine, move a checkpoint back or write to a quarantined stream; a projection without its event is refused |
+| FIN-26 | anchor | a commit with an obligation and no salt, or the reverse, fails; a `PUBLISH` with another action ID or target is refused |
 
 ## 8. Decisions and open points
 
