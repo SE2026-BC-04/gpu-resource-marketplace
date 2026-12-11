@@ -1,7 +1,7 @@
 # Phase 3 normative delta: C-ABI (CABI-B6)
 
 Status: **TV1_AUTHORITY_APPROVED; effective only after landing on `main` and satisfying section 9.** Owner: TV3. Review class: L3. Date: 2026-12-11. Governance decision: [DEC-P3-GOVERNANCE-AUTHORITY-01][TV1-GOVERNANCE], comment 7624933167.
-Checked against latest `main@b862f52be4cd0d1e9465f4dd6a267391226d0a10`. C-ABI text read at #198 HEAD `40a29ab035540895744dc290b046c4c03d19b602`; interface artifacts remain unchanged. This branch still requires ordinary latest-main integration. Assignment: [TV1, #189 comment 7609425186][TV1-189], section 1.
+Checked against latest `main@b862f52be4cd0d1e9465f4dd6a267391226d0a10`. C-ABI text was first reviewed at #198 HEAD `40a29ab035540895744dc290b046c4c03d19b602` and remains unchanged through #198 HEAD `185630eede4796376eb45f24b59763aba7c533c5`; interface artifacts remain unchanged. Latest main was integrated into this branch by ordinary merge `2ff6a1533fb12bbd3266d84880f226b4ae957698`. Assignment: [TV1, #189 comment 7609425186][TV1-189], section 1.
 
 This file is one central **normative overlay** for Phase 3, with a one-line pointer from each affected design document.
 It records which documents the C-ABI decisions touch and when each one has to be synchronized. It is not a second
@@ -132,7 +132,7 @@ A CONFLICT or MISSING finding is therefore not by itself a blocker of the C-ABI 
 | S09 | BEFORE_RELEASE | none (no change) | Retry and service tokens unchanged. |
 | S10 | BEFORE_DELIVERY | B-FIN-SCHEMA (TV2) | Records with salt and signed bytes first exist there; retention is not in the ABI. |
 | S11 | BEFORE_RELEASE | none (no change) | Benchmark profile unchanged. |
-| S12 | BEFORE_FREEZE | stakeholder, TV1 | The ABI is a Solidity ABI built with OpenZeppelin, and the change request at `e1b7fa5` does not approve that stack, so the overlay cannot cover it unless the approval names it. Judgement call. |
+| S12 | BEFORE_FREEZE | TV1 (Project Owner and Team Lead) | DEC-P3-GOVERNANCE-AUTHORITY-01 explicitly approves the contract stack specified in the Phase 3 MVP plan within TV1's delegated authority; separate external stakeholder approval is not required. |
 | S13 | BEFORE_RELEASE | none (no change) | No oracle or evidence access is granted. |
 | S14 | BEFORE_DELIVERY | C-ANCHOR (TV3) | First Phase 3 anchoring code; the timing change is inside the approved scope. |
 | S15 | BEFORE_DELIVERY | A-COMP (TV1) | Architecture text for the composed system; the overlay covers AD-13 until then. Judgement call. |
@@ -159,8 +159,10 @@ A CONFLICT or MISSING finding is therefore not by itself a blocker of the C-ABI 
 Count: **BEFORE_FREEZE 1** (S12), **BEFORE_DELIVERY 19**, **BEFORE_RELEASE 14** (3 with a finding, 11 with no
 change).
 
-To close S12 before the freeze, the stakeholder approval names the contract stack of the [plan](README.md) §1
-(EVM, Solidity, OpenZeppelin, Foundry, Anvil and Sepolia). The text of ADR-008 itself can then follow with C-TOKEN.
+To close S12 before the freeze, TV1's Project Owner/Team Lead decision in [DEC-P3-GOVERNANCE-AUTHORITY-01][TV1-GOVERNANCE]
+approves the contract stack of the [plan](README.md) §1 (EVM, Solidity, OpenZeppelin, Foundry, Anvil and Sepolia)
+within delegated authority; separate external stakeholder approval is not required. The text of ADR-008 itself can
+then follow with C-TOKEN.
 
 ## 3. PENDING_PARAMS still open
 
@@ -268,9 +270,9 @@ ACKs remain valid where unchanged).
   - TV1 (`thangSy221105`): coordination direction and Project Owner authority decision recorded in [comment 7613090846][TV1-OVERLAY] and [comment 7624933167][TV1-GOVERNANCE].
   - TV2 (`TranVu2005`): **confirmed** the database/persistence impact in [#218 comment 7626478537][TV2-XPH] for S06, S10, S23–S25 and the admission-persistence portion of S22. The earlier [#198 ACK][TV2-ACK] remains valid for its named C-ABI inputs. TV2 notes that legacy Job/funding-discriminator classification in S24 is B-ADMIT, not B-FIN-SCHEMA. Reuse this confirmation only while those rows remain unchanged.
   - TV4 (`VietNguyen865`): no XPH impact confirmation is recorded. [ACK_WITH_ACTIONS at #198 comment 7585022498][TV4-ACK] remains valid for unchanged `UNITS_AND_AMOUNT.md` pricing inputs; separate confirmation remains needed for the D-LIST API fields in S20–S21.
-  - TV5 (`NguyenDucThang-tb`): no XPH impact confirmation is recorded. [ACK_WITH_ACTIONS at #198 comment 7584048133][TV5-ACK] remains valid for its named unchanged `UNITS_AND_AMOUNT.md` and `SIGNING.md` sections; separate confirmation remains needed for funded-admission impact S22.
+  - TV5 (`NguyenDucThang-tb`): [ACK_WITH_ACTIONS on the exact #218/#198 revisions](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7629405777) confirms the S22 funded-admission consumer semantics: the eight-field Quote, one-to-one `escrowId`/`intent_id` mapping, finalized `BOUND` before admission, exact allowance then `fund`, and unchanged legacy Jobs. It does not define HTTP DTOs, error codes or durable B-ADMIT behavior, and it is not freeze, implementation, storage or runtime approval. The earlier [ACK_WITH_ACTIONS at #198 comment 7584048133][TV5-ACK] remains valid for its narrower named sections.
 - Leader coordination: TV1 (`thangSy221105`), recorded in [comment 7613090846][TV1-OVERLAY] and governed by [comment 7624933167][TV1-GOVERNANCE].
-- Gate status: **AWAITING_SOURCE_AND_AFFECTED_OWNER_CONFIRMATIONS**. Outstanding confirmations: TV3 as source owner, TV4 for D-LIST API impact, and TV5 for funded admission. TV2's confirmation is recorded for the exact rows and scope above. Existing ACKs apply only to their stated content and do not clear other XPH impacts.
+- Gate status: **AWAITING_SOURCE_AND_AFFECTED_OWNER_CONFIRMATIONS**. Outstanding confirmations: TV3 as source owner and TV4 for D-LIST API impact (S20–S21). TV2's persistence confirmation and TV5's S22 funded-admission confirmation are recorded for their exact scopes above. Existing ACKs apply only to their stated content and do not clear other XPH impacts.
 - Linked change-control record (L2/L3): [CR-P3-BLOCKCHAIN-01 v0.2][CR], reference-only in unmerged #95. Route B and delegated scope approved by TV1 ([comment][TV1-GOVERNANCE]); a separate external stakeholder approval is not required.
  
 Acknowledgements given on #198 cover the content of #198 that they name. They are not copied here as an
