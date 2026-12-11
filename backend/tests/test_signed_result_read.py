@@ -137,11 +137,14 @@ def test_route_rejects_invalid_id_auth_and_mutation_without_reading() -> None:
     reader = RecordingReader(record())
     client = make_client(AuthenticatedPrincipal(CLIENT_ID, "CLIENT"), reader)
     invalid = client.get("/api/v1/jobs/not-a-uuid/signed-result")
-    mutation = client.post(f"/api/v1/jobs/{JOB_ID}/signed-result")
+    mutations = (
+        client.post(f"/api/v1/jobs/{JOB_ID}/signed-result"),
+        client.patch(f"/api/v1/jobs/{JOB_ID}/signed-result"),
+    )
 
     assert invalid.status_code == 422
-    assert mutation.status_code == 405
-    assert mutation.headers["allow"] == "GET"
+    assert all(response.status_code == 405 for response in mutations)
+    assert all(response.headers["allow"] == "GET" for response in mutations)
     assert reader.calls == []
 
     app = FastAPI()
