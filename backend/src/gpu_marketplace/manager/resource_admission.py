@@ -11,6 +11,11 @@ separate, non-borrowable shares; Scheduler and Outbox may use unreserved
 capacity while preserving every other lane's unused reservation. Admission is
 immediate and rejects when unavailable; it creates no pending-task queue.
 
+The Phase 2 lane set remains the default. A Phase 3 composition may explicitly
+inject all three additional bounded lanes (Relayer, Indexer, and storage
+maintenance); each maps to a physically distinct executor. These lanes are
+not enabled by the Phase 2 TEST_PROFILE or runtime composition.
+
 Candidate and deadline finalization lanes each own a distinct bounded
 executor, separate from Scheduler and Outbox pools. Their reservations are
 validated against actual worker counts, so pending queue capacity cannot stand
@@ -57,12 +62,43 @@ _RESOURCE_FIELDS = (
 
 
 class ManagerResourceLane(str, Enum):
-    """Admission lane for the three Manager groups and reserved deadline step."""
+    """Phase 2 admission lanes, retained for existing callers and profiles."""
 
     SCHEDULER = "scheduler"
     OUTBOX = "outbox"
     FINALIZATION_CANDIDATE = "finalization_candidate"
     FINALIZATION_DEADLINE = "finalization_deadline"
+
+
+class Phase3ResourceLane(str, Enum):
+    """Opt-in Phase 3 lanes; each must own a distinct bounded executor."""
+
+    RELAYER = "phase3_relayer"
+    INDEXER = "phase3_indexer"
+    STORAGE_MAINTENANCE = "phase3_storage_maintenance"
+
+
+ManagerAdmissionLane = ManagerResourceLane | Phase3ResourceLane
+
+
+PHASE2_MANAGER_RESOURCE_LANES = frozenset(
+    {
+        ManagerResourceLane.SCHEDULER,
+        ManagerResourceLane.OUTBOX,
+        ManagerResourceLane.FINALIZATION_CANDIDATE,
+        ManagerResourceLane.FINALIZATION_DEADLINE,
+    }
+)
+PHASE3_MANAGER_RESOURCE_LANES = frozenset(
+    {
+        Phase3ResourceLane.RELAYER,
+        Phase3ResourceLane.INDEXER,
+        Phase3ResourceLane.STORAGE_MAINTENANCE,
+    }
+)
+ALL_MANAGER_RESOURCE_LANES = (
+    PHASE2_MANAGER_RESOURCE_LANES | PHASE3_MANAGER_RESOURCE_LANES
+)
 
 
 class ManagerResourceAdmissionState(str, Enum):
@@ -113,7 +149,7 @@ class ManagerResourceBudget:
     """Injected aggregate limits and dedicated reservations for each lane."""
 
     capacity: ManagerResourceVector
-    reservations: Mapping[ManagerResourceLane, ManagerResourceVector]
+    reservations: Mapping[ManagerAdmissionLane, ManagerResourceVector]
 
     def __post_init__(self) -> None:
         if not isinstance(self.capacity, ManagerResourceVector):
@@ -121,8 +157,15 @@ class ManagerResourceBudget:
         if not isinstance(self.reservations, Mapping):
             raise ValueError("reservations must map every resource lane")
         reservations = dict(self.reservations)
-        if set(reservations) != set(ManagerResourceLane):
-            raise ValueError("reservations must include every resource lane exactly once")
+        reservation_lanes = set(reservations)
+        if reservation_lanes not in (
+            PHASE2_MANAGER_RESOURCE_LANES,
+            ALL_MANAGER_RESOURCE_LANES,
+        ):
+            raise ValueError(
+                "reservations must include every resource lane in the enabled "
+                "Phase 2 set and either none or all Phase 3 lanes"
+            )
         for lane, reservation in reservations.items():
             if not isinstance(reservation, ManagerResourceVector):
                 raise ValueError(f"{lane.value} reservation must be a ManagerResourceVector")
@@ -145,12 +188,16 @@ class ManagerResourceAdmissionClosedError(ManagerResourceAdmissionError):
     """Raised when new work is submitted after the shared gate has closed."""
 
 
+class ManagerResourceLaneUnavailableError(ManagerResourceAdmissionError):
+    """Raised when a caller uses a lane omitted from the explicit budget."""
+
+
 class ManagerResourceCapacityError(ManagerResourceAdmissionError):
     """Raised immediately when a lane cannot reserve its requested resources."""
 
     def __init__(
         self,
-        lane: ManagerResourceLane,
+        lane: ManagerAdmissionLane,
         reason: ManagerResourceRejectionReason,
         blocked_resources: tuple[str, ...],
     ) -> None:
@@ -167,7 +214,7 @@ class OutstandingManagerOperation:
     """Redacted operation identity and accounting; contains no UoW payload."""
 
     operation_id: int
-    lane: ManagerResourceLane
+    lane: ManagerAdmissionLane
     resources: ManagerResourceVector
     owner_identity: str | tuple[str, str] | None = None
 
@@ -272,7 +319,7 @@ class ManagerResourceAdmissionSnapshot:
     lifecycle: ManagerResourceAdmissionState
     capacity: ManagerResourceVector
     used: ManagerResourceVector
-    by_lane: Mapping[ManagerResourceLane, ManagerResourceVector]
+    by_lane: Mapping[ManagerAdmissionLane, ManagerResourceVector]
     unresolved_operations: tuple[OutstandingManagerOperation, ...]
     unresolved_outcome_deliveries: tuple[OutstandingManagerOperation, ...]
     accepted_operations: int
@@ -361,22 +408,24 @@ class ManagerResourceAdmission:
         self,
         budget: ManagerResourceBudget,
         *,
-        lane_executors: Mapping[ManagerResourceLane, BoundedExecutor],
+        lane_executors: Mapping[ManagerAdmissionLane, BoundedExecutor],
     ) -> None:
         if not isinstance(budget, ManagerResourceBudget):
             raise TypeError("budget must be a ManagerResourceBudget")
         if not isinstance(lane_executors, Mapping):
             raise TypeError("lane_executors must map every resource lane")
         mapped_executors = dict(lane_executors)
-        if set(mapped_executors) != set(ManagerResourceLane):
-            raise ValueError("lane_executors must include every resource lane exactly once")
+        if set(mapped_executors) != set(budget.reservations):
+            raise ValueError(
+                "lane_executors must match the explicitly budgeted resource lanes"
+            )
         if any(not isinstance(executor, BoundedExecutor) for executor in mapped_executors.values()):
             raise TypeError("every lane must map to a BoundedExecutor")
 
         deadline_executor = mapped_executors[ManagerResourceLane.FINALIZATION_DEADLINE]
         if any(
-            mapped_executors[lane] is deadline_executor
-            for lane in ManagerResourceLane
+            executor is deadline_executor
+            for lane, executor in mapped_executors.items()
             if lane is not ManagerResourceLane.FINALIZATION_DEADLINE
         ):
             raise ValueError(
@@ -393,6 +442,17 @@ class ManagerResourceAdmission:
             raise ValueError(
                 "the finalization candidate lane requires a distinct bounded executor"
             )
+
+        for phase3_lane in PHASE3_MANAGER_RESOURCE_LANES.intersection(mapped_executors):
+            phase3_executor = mapped_executors[phase3_lane]
+            if any(
+                phase3_executor is other_executor
+                for lane, other_executor in mapped_executors.items()
+                if lane is not phase3_lane
+            ):
+                raise ValueError(
+                    f"{phase3_lane.value} requires a distinct bounded executor"
+                )
 
         unique_executors: dict[int, BoundedExecutor] = {}
         reserved_by_executor: dict[int, int] = {}
@@ -424,7 +484,9 @@ class ManagerResourceAdmission:
         self._lane_executors = MappingProxyType(mapped_executors)
         self._state = ManagerResourceAdmissionState.ACCEPTING
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._used_by_lane = {lane: _ZERO_RESOURCES for lane in ManagerResourceLane}
+        self._used_by_lane = {
+            lane: _ZERO_RESOURCES for lane in budget.reservations
+        }
         self._outstanding: dict[int, OutstandingManagerOperation] = {}
         self._db_ownership: dict[int, _DbOwnershipRecord] = {}
         self._ownership_lock = threading.RLock()
@@ -464,9 +526,14 @@ class ManagerResourceAdmission:
 
         return self._executors
 
+    @property
+    def lanes(self) -> frozenset[ManagerAdmissionLane]:
+        """Explicitly budgeted lanes owned by this admission provider."""
+        return frozenset(self._lane_executors)
+
     def submit(
         self,
-        lane: ManagerResourceLane,
+        lane: ManagerAdmissionLane,
         resources: ManagerResourceVector,
         operation: Callable[..., T],
         /,
@@ -495,8 +562,8 @@ class ManagerResourceAdmission:
             raise ManagerResourceAdmissionClosedError(
                 "Manager resource admission is not accepting work"
             )
-        if not isinstance(lane, ManagerResourceLane):
-            raise TypeError("lane must be a ManagerResourceLane")
+        if not isinstance(lane, (ManagerResourceLane, Phase3ResourceLane)):
+            raise TypeError("lane must be a Manager admission resource lane")
         if not isinstance(resources, ManagerResourceVector):
             raise TypeError("resources must be a ManagerResourceVector")
         if not callable(on_outcome):
@@ -538,7 +605,7 @@ class ManagerResourceAdmission:
 
     def submit_non_db(
         self,
-        lane: ManagerResourceLane,
+        lane: ManagerAdmissionLane,
         resources: ManagerResourceVector,
         operation: Callable[..., T],
         /,
@@ -569,8 +636,8 @@ class ManagerResourceAdmission:
             raise ManagerResourceAdmissionClosedError(
                 "Manager resource admission is not accepting work"
             )
-        if not isinstance(lane, ManagerResourceLane):
-            raise TypeError("lane must be a ManagerResourceLane")
+        if not isinstance(lane, (ManagerResourceLane, Phase3ResourceLane)):
+            raise TypeError("lane must be a Manager admission resource lane")
         if not isinstance(resources, ManagerResourceVector):
             raise TypeError("resources must be a ManagerResourceVector")
         if not callable(operation):
@@ -613,7 +680,7 @@ class ManagerResourceAdmission:
 
     def submit_db(
         self,
-        lane: ManagerResourceLane,
+        lane: ManagerAdmissionLane,
         resources: ManagerResourceVector,
         operation: Callable[..., T],
         /,
@@ -641,8 +708,8 @@ class ManagerResourceAdmission:
             raise ManagerResourceAdmissionClosedError(
                 "Manager resource admission is not accepting work"
             )
-        if not isinstance(lane, ManagerResourceLane):
-            raise TypeError("lane must be a ManagerResourceLane")
+        if not isinstance(lane, (ManagerResourceLane, Phase3ResourceLane)):
+            raise TypeError("lane must be a Manager admission resource lane")
         if not isinstance(resources, ManagerResourceVector):
             raise TypeError("resources must be a ManagerResourceVector")
         if not callable(operation):
@@ -965,10 +1032,14 @@ class ManagerResourceAdmission:
 
     def _reserve(
         self,
-        lane: ManagerResourceLane,
+        lane: ManagerAdmissionLane,
         resources: ManagerResourceVector,
         owner_identity: str | tuple[str, str] | None,
     ) -> int:
+        if lane not in self._lane_executors:
+            raise ManagerResourceLaneUnavailableError(
+                f"{lane.value} resource lane is not configured"
+            )
         reason, blocked = self._rejection(lane, resources)
         if reason is not None:
             raise ManagerResourceCapacityError(lane, reason, blocked)
@@ -991,15 +1062,19 @@ class ManagerResourceAdmission:
 
     def _rejection(
         self,
-        lane: ManagerResourceLane,
+        lane: ManagerAdmissionLane,
         resources: ManagerResourceVector,
     ) -> tuple[ManagerResourceRejectionReason | None, tuple[str, ...]]:
         lane_after = self._used_by_lane[lane] + resources
         lane_share = self._budget.reservations[lane]
-        if lane in {
-            ManagerResourceLane.FINALIZATION_CANDIDATE,
-            ManagerResourceLane.FINALIZATION_DEADLINE,
-        } and not _fits(lane_after, lane_share):
+        if (
+            lane
+            in {
+                ManagerResourceLane.FINALIZATION_CANDIDATE,
+                ManagerResourceLane.FINALIZATION_DEADLINE,
+            }
+            or lane in PHASE3_MANAGER_RESOURCE_LANES
+        ) and not _fits(lane_after, lane_share):
             return (
                 ManagerResourceRejectionReason.LANE_SHARE_EXHAUSTED,
                 _exceeded_fields(lane_after, lane_share),
@@ -1008,7 +1083,7 @@ class ManagerResourceAdmission:
         executor = self._lane_executors[lane]
         executor_used = sum(
             self._used_by_lane[other].executor_slots
-            for other in ManagerResourceLane
+            for other in self._lane_executors
             if self._lane_executors[other] is executor
         )
         if executor_used + resources.executor_slots > executor.capacity:
@@ -1026,7 +1101,7 @@ class ManagerResourceAdmission:
                 - self._used_by_lane[other].executor_slots,
                 0,
             )
-            for other in ManagerResourceLane
+            for other in self._lane_executors
             if other is not lane and self._lane_executors[other] is executor
         )
         if (
@@ -1042,7 +1117,7 @@ class ManagerResourceAdmission:
             _positive_difference(
                 self._budget.reservations[other], self._used_by_lane[other]
             )
-            for other in ManagerResourceLane
+            for other in self._lane_executors
             if other is not lane
         )
         available_to_requester = self._budget.capacity - protected
@@ -1126,15 +1201,15 @@ def _sum_vectors(vectors: Iterable[ManagerResourceVector]) -> ManagerResourceVec
 
 
 def _validate_owner_identity(
-    lane: ManagerResourceLane,
+    lane: ManagerAdmissionLane,
     owner_identity: str | tuple[str, str] | None,
 ) -> None:
     if owner_identity is None:
         if lane in {
             ManagerResourceLane.FINALIZATION_CANDIDATE,
             ManagerResourceLane.FINALIZATION_DEADLINE,
-        }:
-            raise ValueError("finalization operations require an owner_identity")
+        } or lane in PHASE3_MANAGER_RESOURCE_LANES:
+            raise ValueError("this Manager resource lane requires an owner_identity")
         return
     if isinstance(owner_identity, str):
         if not owner_identity:
