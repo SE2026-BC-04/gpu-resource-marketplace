@@ -596,4 +596,3 @@ def test_reused_token_observation_uses_original_identity_and_rejects_current_ide
     with pytest.raises(ManifestValidationError) as raised:
         compare_synthetic_observation(result, incorrect_observation)
     assert raised.value.code == "E_OBSERVED_GETTER"
-
