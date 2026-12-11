@@ -309,3 +309,141 @@ def test_synthetic_observation_comparison_never_confers_chain_verification() -> 
     compare_synthetic_observation(result, vectors["anvilVerificationObservation"])
     assert result.readiness is ReadinessDisposition.REQUIRES_RPC_VERIFICATION
 
+
+def test_outgoing_quote_signer_must_be_distinct_from_deployers() -> None:
+    manifest = _read_fixture("manifest_fixture_anvil.json")
+    manifest["quoteSigners"]["outgoing"] = [
+        {"address": "0x1212121212121212121212121212121212121212", "latestIssuedExpiresAt": 1}
+    ]
+    positive = load_and_validate_manifest_json(
+        json.dumps(manifest), purpose=ManifestPurpose.FIXTURE
+    )
+    assert positive.readiness is ReadinessDisposition.NEVER_READY
+
+    deployer_collision = copy.deepcopy(manifest)
+    deployer_collision["quoteSigners"]["outgoing"][0]["address"] = (
+        deployer_collision["contracts"]["ComputeToken"]["provenance"]["deployer"]["address"]
+    )
+    with pytest.raises(ManifestValidationError) as raised:
+        load_and_validate_manifest_json(
+            json.dumps(deployer_collision), purpose=ManifestPurpose.FIXTURE
+        )
+    assert raised.value.code == "E_DEPLOYER_HOLDS_ROLE"
+
+
+def _valid_reused_candidate() -> tuple[dict[str, Any], dict[str, PinnedPriorManifest]]:
+    vectors = _read_fixture("manifest_negative.json")
+    bases, anvil = _vector_bases(vectors)
+    reused = _apply_patch(bases["anvil"], vectors["reusedTokenPatch"])
+    return reused, _pinned_prior(anvil, reused)
+
+
+def test_reused_token_retains_its_original_deployment_identity() -> None:
+    reused, prior = _valid_reused_candidate()
+    result = load_and_validate_manifest_json(
+        json.dumps(reused), purpose=ManifestPurpose.FIXTURE, prior_manifests=prior
+    )
+    original_id = result.manifest["contracts"]["ComputeToken"]["provenance"]["constructorArgs"]["deploymentId_"]
+    assert original_id == result.manifest["previousDeploymentId"]
+    assert original_id == result.manifest["contracts"]["ComputeToken"]["priorManifest"]["deploymentId"]
+    assert original_id != result.manifest["deploymentId"]
+
+
+def test_previous_deployment_id_must_not_equal_current_for_new_deployment() -> None:
+    manifest = _read_fixture("manifest_fixture_anvil.json")
+    manifest["previousDeploymentId"] = manifest["deploymentId"]
+
+    with pytest.raises(ManifestValidationError) as raised:
+        load_and_validate_manifest_json(json.dumps(manifest), purpose=ManifestPurpose.FIXTURE)
+
+    assert raised.value.code == "E_DEPLOYMENT_ID"
+
+
+def test_previous_deployment_id_must_not_equal_current_for_reused_token() -> None:
+    reused, prior = _valid_reused_candidate()
+    original_id = reused["previousDeploymentId"]
+    reused["deploymentId"] = original_id
+    reused["commitment"]["deploymentId"] = original_id
+    for contract in ("GPURegistry", "JobEscrow", "ResultAnchor"):
+        reused["contracts"][contract]["provenance"]["constructorArgs"]["deploymentId_"] = original_id
+
+    with pytest.raises(ManifestValidationError) as raised:
+        load_and_validate_manifest_json(
+            json.dumps(reused), purpose=ManifestPurpose.FIXTURE, prior_manifests=prior
+        )
+
+    assert raised.value.code == "E_DEPLOYMENT_ID"
+
+
+def _manifest_with_pending_delay(new_delay_seconds: int, effect_schedule: int) -> dict[str, Any]:
+    manifest = _read_fixture("manifest_fixture_anvil.json")
+    state = manifest["contracts"]["ComputeToken"]["governanceState"]
+    state["pendingDefaultAdminDelay"] = {
+        "newDelaySeconds": new_delay_seconds,
+        "effectSchedule": effect_schedule,
+    }
+    manifest["governanceChanges"] = [
+        {
+            "contract": "ComputeToken",
+            "reference": "deterministic test fixture",
+            "approvedAt": "2000-01-01T00:00:00Z",
+            "resultingState": copy.deepcopy(state),
+        }
+    ]
+    return manifest
+
+
+@pytest.mark.parametrize(
+    ("field", "other_field"),
+    [("newDelaySeconds", "effectSchedule"), ("effectSchedule", "newDelaySeconds")],
+)
+def test_pending_admin_delay_uint48_maximum_is_accepted(field: str, other_field: str) -> None:
+    maximum = (1 << 48) - 1
+    values = {field: maximum, other_field: 1}
+    manifest = _manifest_with_pending_delay(
+        values["newDelaySeconds"], values["effectSchedule"]
+    )
+
+    result = load_and_validate_manifest_json(json.dumps(manifest), purpose=ManifestPurpose.FIXTURE)
+
+    assert result.readiness is ReadinessDisposition.NEVER_READY
+
+
+@pytest.mark.parametrize(
+    ("field", "other_field"),
+    [("newDelaySeconds", "effectSchedule"), ("effectSchedule", "newDelaySeconds")],
+)
+def test_pending_admin_delay_values_above_uint48_are_rejected(field: str, other_field: str) -> None:
+    maximum = (1 << 48) - 1
+    values = {field: maximum + 1, other_field: 1}
+    manifest = _manifest_with_pending_delay(
+        values["newDelaySeconds"], values["effectSchedule"]
+    )
+
+    with pytest.raises(ManifestValidationError) as raised:
+        load_and_validate_manifest_json(json.dumps(manifest), purpose=ManifestPurpose.FIXTURE)
+
+    assert raised.value.code == "E_UINT_RANGE"
+
+
+def test_reused_token_observation_uses_original_identity_and_rejects_current_identity() -> None:
+    vectors = _read_fixture("manifest_negative.json")
+    reused, prior = _valid_reused_candidate()
+    result = load_and_validate_manifest_json(
+        json.dumps(reused), purpose=ManifestPurpose.FIXTURE, prior_manifests=prior
+    )
+    original_id = result.manifest["contracts"]["ComputeToken"]["provenance"]["constructorArgs"]["deploymentId_"]
+    assert original_id != result.manifest["deploymentId"]
+
+    observation = copy.deepcopy(vectors["observation"])
+    for contract in ("GPURegistry", "JobEscrow", "ResultAnchor"):
+        observation["getters"][contract]["deploymentId"] = result.manifest["deploymentId"]
+    assert observation["getters"]["ComputeToken"]["deploymentId"] == original_id
+    compare_synthetic_observation(result, observation)
+
+    incorrect_observation = copy.deepcopy(observation)
+    incorrect_observation["getters"]["ComputeToken"]["deploymentId"] = result.manifest["deploymentId"]
+    with pytest.raises(ManifestValidationError) as raised:
+        compare_synthetic_observation(result, incorrect_observation)
+    assert raised.value.code == "E_OBSERVED_GETTER"
+
