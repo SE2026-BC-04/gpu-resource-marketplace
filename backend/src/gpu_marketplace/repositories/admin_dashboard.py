@@ -1,8 +1,8 @@
 """Read the currently authorized subset of the Admin dashboard aggregates.
 
-The public Dashboard DTO also requires Signed Result, rejected Inbox, and Dispute counts. Those fields are intentionally
-not represented here until the API role has the approved column grants and the Dispute schema is on the migration head.
-This component is not mounted as an HTTP route and never substitutes unavailable fields with zero.
+The public nine-field DTO remains unmounted while the API role lacks the two approved source-column grants for accepted
+Signed Results and rejected Inbox rows. Migration 0016 now supplies the safe open-Dispute count. This component never
+substitutes unavailable fields with zero.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ _AVAILABLE_COUNT_COLUMNS = (
     "running_jobs",
     "completed_jobs",
     "failed_jobs",
+    "open_disputes",
 )
 
 _AVAILABLE_COUNTS = text(
@@ -32,7 +33,8 @@ _AVAILABLE_COUNTS = text(
     "count(*) FILTER (WHERE status = 'QUEUED') AS queued_jobs, "
     "count(*) FILTER (WHERE status = 'RUNNING') AS running_jobs, "
     "count(*) FILTER (WHERE status = 'COMPLETED') AS completed_jobs, "
-    "count(*) FILTER (WHERE status = 'FAILED') AS failed_jobs "
+    "count(*) FILTER (WHERE status = 'FAILED') AS failed_jobs, "
+    "(SELECT count(*) FROM public.disputes WHERE status = 'OPEN') AS open_disputes "
     "FROM public.jobs"
 )
 
@@ -51,6 +53,7 @@ class AdminDashboardAvailableCounts:
     running_jobs: int
     completed_jobs: int
     failed_jobs: int
+    open_disputes: int
 
     def __post_init__(self) -> None:
         for field in fields(self):
@@ -63,7 +66,7 @@ class PostgresAdminDashboardReader:
     """Run one bounded, read-only aggregate as the native API login.
 
     Timeout values are explicit caller inputs. The single SELECT uses one PostgreSQL statement snapshot and only reads
-    tables already granted to ``gpm_api_rw``. It does not read the unavailable Signed Result, Inbox, or Dispute counts.
+    tables already granted to ``gpm_api_rw``. It does not read the unavailable Signed Result or Inbox counts.
     """
 
     def __init__(
@@ -83,7 +86,7 @@ class PostgresAdminDashboardReader:
     def read_available_counts(
         self, *, report: UowCleanupReportSink | None = None
     ) -> AdminDashboardAvailableCounts:
-        """Return only the six counts whose source columns the API role can currently read."""
+        """Return only the seven counts whose source columns the API role can currently read."""
         return self._unit.read(self._read, report=report)
 
     @staticmethod
