@@ -2,10 +2,21 @@
 
 **Status:** PROPOSED. Not frozen, not ACKed, not an authorization to land code or activate storage.
 **Source owner:** TV2 (B-STORE, B05B/B05C). **Consumer:** TV5 (E-ATTACH, E04A/E04B).
-**Date:** 2026-12-11. **Base:** `main@22b11da`. B-S3 evidence: Draft PR #204 at `848a42e` (technically verified, not landed).
+**Date:** 2026-12-11. **Base:** `main@c38a163`, which includes B-S3 (#204, merged). Draft PR #216.
 **Sources:** `phase3-mvp/README.md`, issue #189, and the reference drafts of PR #95 (`PHASE3B_DATABASE_STORAGE.md` §3, §4, §7; `PHASE3_INTERFACE_CONTRACTS.md` IF-02, IF-09; `PHASE3E_JOBS_WORKER.md` §8).
 
 The point of this document is to let TV5 prepare E-ATTACH against one port. Names and shapes may still change until TV5 ACKs and TV1 records the G3 scope. TV5 must not ship a fake storage adapter as acceptance evidence.
+
+## 0. What TV5 can use now
+
+| Item | Where | State |
+|---|---|---|
+| Types, errors, `ArtifactStore` protocol | `backend/src/gpu_marketplace/storage/ports.py` | on #216, PROPOSED |
+| Pure rules (request bounds, quota, transitions, attachability) | `backend/src/gpu_marketplace/storage/policy.py`, `backend/tests/test_storage_policy.py` | on #216, tested without database or object store |
+| S3 behaviour constraints | `storage/s3-compat/README.md` | on `main` |
+| Adapter, tables, grants, router | - | do not exist |
+
+Code E-ATTACH against `from gpu_marketplace.storage.ports import ...` and take the `ArtifactStore` by injection. A test double is fine for E-ATTACH's own unit tests; it is not storage acceptance evidence.
 
 ## 1. Types
 
@@ -80,6 +91,18 @@ class ArtifactStore(Protocol):
 - A missing object and another user's object both raise `OBJECT_NOT_FOUND`.
 - Worker/Provider, Admin, Manager and Simulator get no artifact content. Admin metadata access is not proposed.
 - Object keys are server-generated opaque names. A user filename is never part of a key or of authority.
+- The port checks the role itself: for a non-`CLIENT` principal every operation fails with `OBJECT_NOT_FOUND`. E-ATTACH's router applies the usual role check before calling it.
+
+### Process boundary
+
+| Caller | Port | Object store credential |
+|---|---|---|
+| API process (E-ATTACH router) | yes | yes, the non-Admin identity from B-S3 |
+| Browser | through the API only | no, and no network path to the store |
+| Manager, Simulator | no | no |
+| Retention/cleanup (B-CLEAN) | its own port, not this one | its own scoped credential |
+
+Database roles and grants for the storage tables are not decided and are not part of this handoff.
 
 ## 4. Pin and digest contract
 
@@ -108,7 +131,22 @@ Quota: `used + reserved + requested <= limit`, checked atomically for the owner 
 | `IDEMPOTENCY_CONFLICT` | same `request_key`, different request; or second attachment for an intent |
 | `STORAGE_UNAVAILABLE` | retriable; no state is advanced |
 
-HTTP routes and status codes are not defined here.
+Every failure is `ArtifactError`, with the value in `.code` (`ArtifactErrorCode`). It carries no key, bucket, SQL or content. HTTP routes and status codes are not defined here; they need their own API contract delta.
+
+### Per operation
+
+| Operation | Needs | Errors | Retry / replay |
+|---|---|---|---|
+| `reserve_upload` | valid request | `VALIDATION_ERROR`, `QUOTA_EXCEEDED`, `IDEMPOTENCY_CONFLICT` | same `request_key` and request returns the same reservation |
+| `upload` | own reservation, not expired, `RESERVED` or `STAGING` | `OBJECT_NOT_FOUND`, `UPLOAD_EXPIRED`, `OBJECT_VERSION_CONFLICT`, `DIGEST_MISMATCH` (more bytes than declared) | may be sent again until finalize |
+| `finalize_upload` | uploaded bytes | `OBJECT_NOT_FOUND`, `UPLOAD_EXPIRED`, `OBJECT_VERSION_CONFLICT`, `DIGEST_MISMATCH` (object goes to `DELETE_PENDING`) | on an `AVAILABLE` object returns the same manifest |
+| `get_manifest` | own object, not `DELETED` | `OBJECT_NOT_FOUND` | read only |
+| `download` | own `AVAILABLE` object | `OBJECT_NOT_FOUND`, `OBJECT_VERSION_CONFLICT` | read only |
+| `snapshot_to_temp` | own `AVAILABLE` `DURABLE_USER` object matching `source` | `VALIDATION_ERROR`, `OBJECT_NOT_FOUND`, `OBJECT_VERSION_CONFLICT`, `QUOTA_EXCEEDED`, `IDEMPOTENCY_CONFLICT` | same `request_key` and source returns the same copy |
+| `pin_attachment` | own `AVAILABLE` `TEMP_JOB` object matching `ref` | `OBJECT_NOT_FOUND`, `OBJECT_VERSION_CONFLICT`, `IDEMPOTENCY_CONFLICT` | same `(intent_id, ref)` returns the same pin |
+| `delete` | own object, no pin or hold | `OBJECT_NOT_FOUND`, `OBJECT_HELD` | returns the current state; `OBJECT_NOT_FOUND` once `DELETED` |
+
+Any operation may also raise `STORAGE_UNAVAILABLE`. After it, retry with the same identifiers; do not reserve again under a new `request_key`.
 
 ## 6. Open items
 
@@ -122,7 +160,8 @@ Needs TV1 or an owner decision before the dependent part can be built:
 
 | Blocker | Blocks |
 |---|---|
-| B-S3 not landed (#204); no recorded G3 scope for B-STORE | landing any B-STORE code |
-| Storage tables (candidates 34-36) have no frozen DDL; migration follows B-FIN-SCHEMA on the single TV2 lane | schema, repository, grants, race tests |
+| No recorded G3 scope for B-STORE | landing any B-STORE code, and therefore E-ATTACH |
+| Storage tables (candidates 34-36) have no frozen DDL; their migration follows #206 and then B-FIN-SCHEMA on the single TV2 lane | schema, repository, adapter wiring, grants, race tests |
+| No intent persistence yet (E-INTENT / B-ADMIT) | a real `intent_id` for `pin_attachment` |
 | Global byte cap, file count, concurrent transfer limit, content type allowlist not decided | release configuration |
 | NFR-D03 delta for external object deletion and D15 backup/retention policy not synchronized into the normative docs | delete saga acceptance, B-CLEAN |
