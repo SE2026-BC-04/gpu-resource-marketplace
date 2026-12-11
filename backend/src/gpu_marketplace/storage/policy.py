@@ -24,6 +24,9 @@ from gpu_marketplace.storage.ports import (
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _REQUEST_KEY = re.compile(r"[ -~]{8,128}")  # same set as Job submission
+_TOKEN = r"[A-Za-z0-9!#$&^_.+-]+"
+_CONTENT_TYPE = re.compile(rf"{_TOKEN}/{_TOKEN}")  # shape only; no allowlist is decided
+_MAX_CONTENT_TYPE = 127
 
 _NEXT_STATES: dict[ArtifactState, frozenset[ArtifactState]] = {
     ArtifactState.RESERVED: frozenset({ArtifactState.STAGING, ArtifactState.DELETE_PENDING}),
@@ -35,15 +38,41 @@ _NEXT_STATES: dict[ArtifactState, frozenset[ArtifactState]] = {
 }
 
 
-def validate_reserve(request: ReserveUpload, *, max_file_bytes: int) -> None:
-    if not (
-        type(request.size_bytes) is int
-        and 0 < request.size_bytes <= max_file_bytes
-        and _SHA256.fullmatch(request.sha256)
-        and request.content_type
-        and _REQUEST_KEY.fullmatch(request.request_key)
-    ):
+def _require(condition: object) -> None:
+    if not condition:
         raise ArtifactError(ArtifactErrorCode.VALIDATION_ERROR)
+
+
+def _matches(pattern: re.Pattern[str], value: object) -> bool:
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def validate_request_key(request_key: object) -> None:
+    _require(_matches(_REQUEST_KEY, request_key))
+
+
+def validate_ref(ref: AttachmentRef) -> None:
+    _require(
+        isinstance(ref, AttachmentRef)
+        and isinstance(ref.object_id, UUID)
+        and isinstance(ref.content_version, str)
+        and ref.content_version
+        and _matches(_SHA256, ref.sha256)
+        and type(ref.size_bytes) is int
+        and ref.size_bytes > 0
+    )
+
+
+def validate_reserve(request: ReserveUpload, *, max_file_bytes: int) -> None:
+    _require(
+        isinstance(request.purpose, ArtifactPurpose)
+        and type(request.size_bytes) is int
+        and 0 < request.size_bytes <= max_file_bytes
+        and _matches(_SHA256, request.sha256)
+        and _matches(_CONTENT_TYPE, request.content_type)
+        and len(request.content_type) <= _MAX_CONTENT_TYPE
+    )
+    validate_request_key(request.request_key)
 
 
 def check_quota(*, limit: int, used: int, reserved: int, requested: int) -> None:
@@ -124,15 +153,20 @@ def check_pinnable(
     ref: AttachmentRef,
     existing: AttachmentRef | None,
 ) -> bool:
-    """Intent side of a pin; ``True`` means the same pin already exists.
+    """Intent side of a pin; ``True`` means the same pin exists and is active.
 
-    The object side is ``check_attachable``.
+    ``existing`` is the recorded pin, kept as history after the intent is decided.
+    The object side is ``check_attachable``, needed only for a new pin.
     """
     if intent is None or intent.client_id != client_id:
         raise ArtifactError(ArtifactErrorCode.INTENT_NOT_FOUND)
     if existing is not None:
         if existing != ref:
             raise ArtifactError(ArtifactErrorCode.IDEMPOTENCY_CONFLICT)
+        if intent.state is IntentState.ADMITTED:
+            raise ArtifactError(ArtifactErrorCode.ATTACHMENT_TRANSFERRED)
+        if intent.state is IntentState.ABORTED_NO_JOB:
+            raise ArtifactError(ArtifactErrorCode.ATTACHMENT_RELEASED)
         return True
     if (
         intent.state is not IntentState.PENDING
@@ -153,3 +187,72 @@ def attachment_identity(ref: AttachmentRef | None) -> dict[str, str | int] | Non
         "sha256": ref.sha256,
         "size_bytes": ref.size_bytes,
     }
+
+
+def completion_applies(
+    *,
+    operation_generation: int,
+    object_generation: int,
+    state: ArtifactState,
+    expected: ArtifactState,
+) -> bool:
+    """Compare-and-set test for a finished write.
+
+    ``False``: the operation was superseded or the object moved on. The caller
+    changes nothing on the object and leaves the written version for cleanup.
+    """
+    return operation_generation == object_generation and state is expected
+
+
+def may_abandon_operation(*, lease_expired: bool, writer_stopped: bool, quiesced: bool) -> bool:
+    """Close a write whose writer never reported. A lease alone proves nothing."""
+    return lease_expired and writer_stopped and quiesced
+
+
+def may_confirm_deleted(*, open_operations: int, remaining_versions: int) -> bool:
+    return open_operations == 0 and remaining_versions == 0
+
+
+def may_release_bytes(*, operation_closed: bool, version_absent: bool) -> bool:
+    """Physical quota follows the object store, never a database state change."""
+    return operation_closed and version_absent
+
+
+def reservation_physical_bytes(size_bytes: int) -> int:
+    """One staging version and one final copy coexist during promotion."""
+    return 2 * size_bytes
+
+
+def check_attempts(*, started: int, max_attempts: int) -> None:
+    if started >= max_attempts:
+        raise ArtifactError(ArtifactErrorCode.UPLOAD_EXPIRED)
+
+
+class SnapshotStep(StrEnum):
+    NEW = "NEW"  # check the source, then copy
+    RECONCILE = "RECONCILE"  # an earlier copy did not finish
+    REPLAY = "REPLAY"  # return the recorded copy; the source may be gone
+
+
+def check_snapshot_replay(
+    recorded_source: AttachmentRef | None,
+    *,
+    source: AttachmentRef,
+    target: ArtifactState | None,
+    expired: bool,
+    busy: bool,
+) -> SnapshotStep:
+    """Decide by owner-scoped request key before looking at the source object."""
+    if recorded_source is None:
+        return SnapshotStep.NEW
+    if recorded_source != source:
+        raise ArtifactError(ArtifactErrorCode.IDEMPOTENCY_CONFLICT)
+    if target in (ArtifactState.DELETE_PENDING, ArtifactState.DELETED):
+        raise ArtifactError(ArtifactErrorCode.OBJECT_NOT_FOUND)
+    if target is ArtifactState.AVAILABLE:
+        return SnapshotStep.REPLAY
+    if expired:
+        raise ArtifactError(ArtifactErrorCode.UPLOAD_EXPIRED)
+    if busy:
+        raise ArtifactError(ArtifactErrorCode.UPLOAD_IN_PROGRESS)
+    return SnapshotStep.RECONCILE

@@ -46,6 +46,8 @@ class ArtifactErrorCode(StrEnum):
     UPLOAD_IN_PROGRESS = "UPLOAD_IN_PROGRESS"
     INTENT_NOT_FOUND = "INTENT_NOT_FOUND"
     INTENT_NOT_PINNABLE = "INTENT_NOT_PINNABLE"
+    ATTACHMENT_TRANSFERRED = "ATTACHMENT_TRANSFERRED"
+    ATTACHMENT_RELEASED = "ATTACHMENT_RELEASED"
     STORAGE_UNAVAILABLE = "STORAGE_UNAVAILABLE"
 
 
@@ -135,7 +137,8 @@ class ArtifactStore(Protocol):
     open across object I/O, and no key or object-store credential is returned.
     ``STORAGE_UNAVAILABLE`` means the outcome may be unknown: repeat the call
     with the same identifiers. ``upload`` replaces the whole content, never
-    appends. ``get_manifest`` needs a finalized object.
+    appends. ``get_manifest`` needs a finalized object. ``pin_attachment`` returns
+    only an active pin; a transferred or released one is a typed error.
     """
 
     def reserve_upload(

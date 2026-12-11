@@ -200,11 +200,28 @@ def test_missing_and_foreign_intents_look_the_same(intent, client_id):
     rejected(Code.INTENT_NOT_FOUND, lambda: pin(intent, MANIFEST.ref, client_id))
 
 
-@pytest.mark.parametrize(
-    "change", [{}, {"quote_published": True}, {"state": IntentState.ADMITTED}]
-)
-def test_same_pin_replays_even_after_the_intent_moved_on(change):
+@pytest.mark.parametrize("change", [{}, {"quote_published": True}, {"deadline_passed": True}])
+def test_same_pin_replays_while_the_intent_is_undecided(change):
     assert pin(replace(INTENT, **change), MANIFEST.ref) is True
+
+
+@pytest.mark.parametrize(
+    ("state", "code"),
+    [
+        (IntentState.ADMITTED, Code.ATTACHMENT_TRANSFERRED),
+        (IntentState.ABORTED_NO_JOB, Code.ATTACHMENT_RELEASED),
+    ],
+)
+def test_replay_never_returns_a_pin_that_is_no_longer_active(state, code):
+    rejected(code, lambda: pin(replace(INTENT, state=state), MANIFEST.ref))
+
+
+@pytest.mark.parametrize("state", list(IntentState))
+def test_different_ref_conflicts_before_the_pin_disposition(state):
+    rejected(
+        Code.IDEMPOTENCY_CONFLICT,
+        lambda: pin(replace(INTENT, state=state), OTHER_REF),
+    )
 
 
 def test_pinned_intent_never_takes_another_attachment():
@@ -309,3 +326,164 @@ def test_deleting_a_deleted_object_looks_missing():
         Code.OBJECT_NOT_FOUND,
         lambda: policy.check_delete(State.DELETED, pinned=False, copy_source=False),
     )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"purpose": "TEMP_JOB"},
+        {"purpose": None},
+        {"size_bytes": 10.0},
+        {"size_bytes": "10"},
+        {"sha256": None},
+        {"sha256": b"a" * 64},
+        {"request_key": None},
+        {"request_key": b"request-0001"},
+        {"content_type": None},
+        {"content_type": 5},
+        {"content_type": "json"},
+        {"content_type": "text/plain\r\nX: y"},
+        {"content_type": "a/" + "b" * 126},
+    ],
+)
+def test_malformed_types_are_validation_errors_not_crashes(change):
+    rejected(
+        Code.VALIDATION_ERROR,
+        lambda: policy.validate_reserve(replace(REQUEST, **change), max_file_bytes=100),
+    )
+
+
+def test_well_formed_ref_and_request_key_pass():
+    policy.validate_ref(MANIFEST.ref)
+    policy.validate_request_key("request-0001")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"object_id": "not-a-uuid"},
+        {"content_version": ""},
+        {"content_version": None},
+        {"sha256": None},
+        {"size_bytes": True},
+        {"size_bytes": 0},
+    ],
+)
+def test_malformed_ref_is_a_validation_error(change):
+    rejected(
+        Code.VALIDATION_ERROR,
+        lambda: policy.validate_ref(replace(MANIFEST.ref, **change)),
+    )
+
+
+def completes(op=3, current=3, state=State.STAGING):
+    return policy.completion_applies(
+        operation_generation=op,
+        object_generation=current,
+        state=state,
+        expected=State.STAGING,
+    )
+
+
+def test_completion_of_the_current_operation_applies():
+    assert completes() is True
+
+
+@pytest.mark.parametrize(
+    "case", [{"op": 2}, {"state": State.DELETE_PENDING}, {"state": State.DELETED}]
+)
+def test_stale_completion_changes_nothing(case):
+    assert completes(**case) is False
+
+
+@pytest.mark.parametrize(
+    ("lease_expired", "writer_stopped", "quiesced", "result"),
+    [
+        (True, True, True, True),
+        (True, False, False, False),
+        (True, False, True, False),
+        (True, True, False, False),
+        (False, True, True, False),
+    ],
+)
+def test_lease_expiry_alone_never_abandons_a_write(
+    lease_expired, writer_stopped, quiesced, result
+):
+    assert (
+        policy.may_abandon_operation(
+            lease_expired=lease_expired,
+            writer_stopped=writer_stopped,
+            quiesced=quiesced,
+        )
+        is result
+    )
+
+
+@pytest.mark.parametrize(
+    ("open_operations", "remaining_versions", "result"),
+    [(0, 0, True), (1, 0, False), (0, 1, False)],
+)
+def test_deleted_needs_no_open_write_and_no_version(
+    open_operations, remaining_versions, result
+):
+    assert (
+        policy.may_confirm_deleted(
+            open_operations=open_operations, remaining_versions=remaining_versions
+        )
+        is result
+    )
+
+
+@pytest.mark.parametrize(
+    ("closed", "absent", "result"),
+    [(True, True, True), (False, True, False), (True, False, False)],
+)
+def test_physical_bytes_are_released_only_after_reconciliation(closed, absent, result):
+    assert (
+        policy.may_release_bytes(operation_closed=closed, version_absent=absent) is result
+    )
+
+
+def test_reservation_charges_staging_and_final_copies():
+    assert policy.reservation_physical_bytes(10) == 20
+
+
+def test_upload_attempts_are_bounded():
+    policy.check_attempts(started=2, max_attempts=3)
+    rejected(Code.UPLOAD_EXPIRED, lambda: policy.check_attempts(started=3, max_attempts=3))
+
+
+def snapshot(
+    existing=MANIFEST.ref, source=MANIFEST.ref, target=State.AVAILABLE, expired=False, busy=False
+):
+    return policy.check_snapshot_replay(
+        existing, source=source, target=target, expired=expired, busy=busy
+    )
+
+
+def test_unknown_snapshot_key_is_a_new_copy():
+    assert snapshot(existing=None, target=None) is policy.SnapshotStep.NEW
+
+
+def test_finished_snapshot_replays_without_looking_at_the_source():
+    assert snapshot(expired=True) is policy.SnapshotStep.REPLAY
+
+
+@pytest.mark.parametrize("target", [State.RESERVED, State.STAGING, State.VERIFYING])
+def test_unfinished_snapshot_is_reconciled(target):
+    assert snapshot(target=target) is policy.SnapshotStep.RECONCILE
+
+
+@pytest.mark.parametrize(
+    ("case", "code"),
+    [
+        ({"source": OTHER_REF}, Code.IDEMPOTENCY_CONFLICT),
+        ({"source": OTHER_REF, "target": State.DELETED}, Code.IDEMPOTENCY_CONFLICT),
+        ({"target": State.DELETED}, Code.OBJECT_NOT_FOUND),
+        ({"target": State.DELETE_PENDING}, Code.OBJECT_NOT_FOUND),
+        ({"target": State.STAGING, "expired": True}, Code.UPLOAD_EXPIRED),
+        ({"target": State.STAGING, "busy": True}, Code.UPLOAD_IN_PROGRESS),
+    ],
+)
+def test_snapshot_replay_rejections(case, code):
+    rejected(code, lambda: snapshot(**case))
