@@ -23,6 +23,7 @@ FULL_GATE_JOBS = (
     "backend-postgres",
     "simulator",
     "frontend",
+    "storage-s3-compat",
     "compose-integration",
     "image-archive-roundtrip",
     "local-setup-powershell",

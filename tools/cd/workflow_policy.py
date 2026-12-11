@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 REQUIRED_CI = {
     "route", "validate", "backend-fast", "backend-postgres", "manager-fast", "simulator", "frontend",
-    "compose-integration", "image-archive-roundtrip", "local-setup-powershell",
+    "storage-s3-compat", "compose-integration", "image-archive-roundtrip", "local-setup-powershell",
     "quality-gate", "verified-main-artifact",
 }
 SHA_PIN = re.compile(r"[^/@\s]+/[^@\s]+@[0-9a-f]{40}$")
