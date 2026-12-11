@@ -281,6 +281,112 @@ def test_amounts_must_be_canonical_decimal_strings(amount: Any) -> None:
     assert raised.value.code == "E_AMOUNT_NOT_CANONICAL"
 
 
+@pytest.mark.parametrize(
+    ("field", "valid_token", "invalid_token", "expected_code"),
+    [
+        ("manifestVersion", '"manifestVersion":1', '"manifestVersion":1.0', "E_SCHEMA"),
+        ("manifestVersion", '"manifestVersion":1', '"manifestVersion":1e0', "E_SCHEMA"),
+        ("revision", '"revision":1', '"revision":1.0', "E_SCHEMA"),
+        ("revision", '"revision":1', '"revision":1e0', "E_SCHEMA"),
+        ("chainId", '"chainId":31337', '"chainId":31337.0', "E_CHAIN_NOT_ALLOWED"),
+        ("chainId", '"chainId":31337', '"chainId":3.1337e4', "E_CHAIN_NOT_ALLOWED"),
+        ("decimals", '"decimals":18', '"decimals":18.0', "E_SCHEMA"),
+        ("decimals", '"decimals":18', '"decimals":1.8e1', "E_SCHEMA"),
+    ],
+)
+def test_exact_integer_fields_reject_float_and_exponent_tokens(
+    field: str, valid_token: str, invalid_token: str, expected_code: str
+) -> None:
+    manifest = _read_fixture("manifest_fixture_anvil.json")
+    raw = json.dumps(manifest, separators=(",", ":"))
+    assert valid_token in raw, field
+    raw = raw.replace(valid_token, invalid_token, 1)
+
+    with pytest.raises(ManifestValidationError) as raised:
+        load_and_validate_manifest_json(raw, purpose=ManifestPurpose.FIXTURE)
+
+    assert raised.value.code == expected_code
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected_code"),
+    [
+        ("chainId", True, "E_CHAIN_NOT_ALLOWED"),
+        ("manifestVersion", True, "E_SCHEMA"),
+        ("revision", True, "E_SCHEMA"),
+        ("decimals", True, "E_SCHEMA"),
+    ],
+)
+def test_exact_integer_fields_reject_boolean_values(
+    field: str, value: bool, expected_code: str
+) -> None:
+    manifest = _read_fixture("manifest_fixture_anvil.json")
+    if field == "decimals":
+        manifest["config"]["token"][field] = value
+    else:
+        manifest[field] = value
+
+    with pytest.raises(ManifestValidationError) as raised:
+        load_and_validate_manifest_json(json.dumps(manifest), purpose=ManifestPurpose.FIXTURE)
+
+    assert raised.value.code == expected_code
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected_code"),
+    [
+        ("chainId", [], "E_CHAIN_NOT_ALLOWED"),
+        ("chainId", {"unexpected": 1}, "E_CHAIN_NOT_ALLOWED"),
+        ("manifestClass", [], "E_MANIFEST_CLASS"),
+        ("manifestClass", {"unexpected": True}, "E_MANIFEST_CLASS"),
+    ],
+)
+def test_unhashable_chain_and_manifest_class_are_rejected_stably(
+    field: str, value: Any, expected_code: str
+) -> None:
+    manifest = _read_fixture("manifest_fixture_anvil.json")
+    manifest[field] = value
+
+    with pytest.raises(ManifestValidationError) as raised:
+        load_and_validate_manifest_json(json.dumps(manifest), purpose=ManifestPurpose.FIXTURE)
+
+    assert raised.value.code == expected_code
+
+
+def test_invalid_utf8_is_normalized_at_the_public_validation_boundary() -> None:
+    with pytest.raises(ManifestValidationError) as raised:
+        load_and_validate_manifest_json(b"\xff{\"manifestVersion\":1}", purpose=ManifestPurpose.FIXTURE)
+
+    assert raised.value.code == "E_INVALID_JSON"
+
+
+def test_oversized_decimal_amount_is_rejected_before_integer_conversion() -> None:
+    manifest = _read_fixture("manifest_fixture_anvil.json")
+    manifest["config"]["faucet"]["claimAmountBaseUnits"] = "9" * 5000
+
+    with pytest.raises(ManifestValidationError) as raised:
+        load_and_validate_manifest_json(json.dumps(manifest), purpose=ManifestPurpose.FIXTURE)
+
+    assert raised.value.code == "E_AMOUNT_UINT256_OVERFLOW"
+
+
+def test_uint256_decimal_boundary_accepts_max_and_rejects_max_plus_one() -> None:
+    manifest = _read_fixture("manifest_fixture_anvil.json")
+    maximum = str((1 << 256) - 1)
+    manifest["config"]["token"]["supplyCapBaseUnits"] = maximum
+    manifest["config"]["faucet"]["claimAmountBaseUnits"] = maximum
+    manifest["config"]["faucet"]["dailyCapBaseUnits"] = maximum
+
+    result = load_and_validate_manifest_json(json.dumps(manifest), purpose=ManifestPurpose.FIXTURE)
+    assert result.readiness is ReadinessDisposition.NEVER_READY
+
+    manifest["config"]["token"]["supplyCapBaseUnits"] = str((1 << 256))
+    with pytest.raises(ManifestValidationError) as raised:
+        load_and_validate_manifest_json(json.dumps(manifest), purpose=ManifestPurpose.FIXTURE)
+
+    assert raised.value.code == "E_AMOUNT_UINT256_OVERFLOW"
+
+
 def test_latest_cabi_manifest_vector_revision_has_87_cases() -> None:
     cases = {case["id"]: case for case in _MANIFEST_VECTORS["cases"]}
     assert len(cases) == 87
