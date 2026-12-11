@@ -7,6 +7,8 @@
 **Location:** `docs/design/database-design.md`  
 **Scope:** GPU Marketplace MVP; **not** the separate AD-090 assignment variant.
 
+Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](../architecture/phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding until the synchronization closes.
+
 ## 1. Goal, design workflow, and sources
 
 **Goal:** obtain one enforceable PostgreSQL data model for the approved simulation-only GPU Marketplace, before writing API services or migrations. The design must preserve FIFO scheduling per Listing, atomic GPU allocation, once-only Job finalization/reputation effects, original Ed25519 evidence, deterministic Disputes and selective historical deletion.

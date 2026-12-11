@@ -6,6 +6,8 @@
 **Target path:** `docs/design/test-design.md`  
 **No implementation:** no pytest/k6 scripts, migration, Postman collections, GitHub workflows or generated source code in this deliverable.
 
+Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](../architecture/phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding until the synchronization closes.
+
 ## 1. Objective and definition of a valid result
 
 **Objective:** consolidate previously approved Requirements, ADR, database and quality scenarios into an implementable **test plan**, rather than create a second, conflicting set of business requirements or claim that design review proves software correctness.

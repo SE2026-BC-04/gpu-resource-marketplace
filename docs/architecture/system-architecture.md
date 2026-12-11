@@ -6,6 +6,8 @@
 **Owner:** GPU Resource Marketplace development team  
 **Scope:** Simulation-only MVP
 
+Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding until the synchronization closes.
+
 ## 0. Document ownership and sources
 
 This document explains *why* the system is structured as proposed and how its major components collaborate. It does not replace normative requirement statements or low-level schemas.

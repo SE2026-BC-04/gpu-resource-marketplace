@@ -6,6 +6,8 @@
 **Target path:** `docs/design/module-design.md`  
 **Scope:** the real simulation-only GPU Marketplace MVP (736 VU test target, 23-day history, 7-day Dispute filing, 18-hour CR response). The separate AD-090 assignment variant is out of scope.
 
+Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](../architecture/phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding until the synchronization closes.
+
 ## 1. Goal and documentation workflow
 
 **Goal:** turn already approved Requirements, ADRs, Database Design and [API Contract](api-contract.md) into a clear **module ownership and dependency map** that five developers can implement without duplicating business rules or creating extra services.

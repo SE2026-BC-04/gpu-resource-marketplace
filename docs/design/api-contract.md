@@ -9,6 +9,8 @@
 
 **v0.10 scoped approval:** [OWNER DECISION — CR-GPU-004-BODY-01, 2026-10-25](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/17#issuecomment-6395344255) marks the Listings body-bound design **APPROVED_FOR_IMPLEMENTATION**, allowing atomic L2 design + implementation in PR #17. This is not approval to merge/deploy or full Listing/database acceptance; two independent human reviews and the other PR gates remain required. Actual scoped test evidence belongs in PR #17/Phase 1D, not an inferred PASS for this design catalogue. Auth/Jobs policy is unchanged.
 
+Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](../architecture/phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding until the synchronization closes.
+
 ## 1. Goal, workflow, and source of truth
 
 ### 1.1 Goal for this iteration

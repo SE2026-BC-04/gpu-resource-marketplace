@@ -7,6 +7,8 @@
 **Intended repository path:** `docs/architecture/decisions/ADR-008-technology-stack.md`  
 **Implementation / test status:** `NOT_RUN`; no application source, migrated schema, successful deployment or measured benchmark is claimed.
 
+Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](../phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding until the synchronization closes.
+
 ## 1. Goal, scope and review boundary
 
 Select one *small, reproducible* application/framework stack for the already-approved modular-monolith MVP. Do not add a GPU runtime, real billing, blockchain, message broker, Kubernetes, public Worker onboarding or any new functional requirement. This ADR decides technology families, runtime boundaries, packaging and test-tool families; it does not design database tables, HTTP endpoint payloads, user-authentication protocol, hosting infrastructure, or a UI design system.

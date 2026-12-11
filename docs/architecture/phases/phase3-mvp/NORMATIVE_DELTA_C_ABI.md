@@ -1,0 +1,182 @@
+# Phase 3 normative delta: C-ABI (CABI-B6)
+
+Status: **PROPOSED / STAKEHOLDER_PENDING.** Owner: TV3. Review class: L3. Date: 2026-12-11.
+Checked against `main@70b409e0f8fb9b6ec509e899080b04285d8ecc75`. C-ABI text read at
+[#198](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198), head `7ab0304f6a5220ae604b264def977690a6985d7b`
+(open, not merged). Assignment: [TV1, #189 comment 7609425186][TV1-189], section 1.
+
+This file records which documents the C-ABI decisions touch and what is still to be synchronized. It is not a second
+contract: the proposed interface is [`c-abi/`][c-abi] in #198, and the [Phase 3 MVP plan](README.md) wins where they
+differ. **No approved requirement, ADR or design changes through this file.** Each stays binding until the
+synchronization closes. Nothing here authorizes code, a migration, a database grant, a deployment or a parameter value.
+
+## 0. Approval state
+
+- The applicable L3 change request is CR-P3-BLOCKCHAIN-01 v0.2. It is **not on `main`**; it exists only in the unmerged
+  reference [#95](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/95):
+  [text at `e1b7fa5`][CR]. Its status is **STAKEHOLDER_PENDING**. It is linked here, not copied.
+- No stakeholder approval of that change request is recorded on `main`. The TV1 decisions below are team-lead design
+  decisions. They are not stakeholder approval, independent L3 review, an ABI freeze or a landing authorization.
+- #95 stays reference only, at `752aa307357312ae92324584cfef30d7e3f7c9e0`. It is not merged and not normative.
+
+## 1. C-ABI decisions with an effect outside `c-abi/`
+
+[DEC-P3-CABI-04][D04] accepts R198-01 to R198-09 and D15-01 to D15-05 at design level, with landing gates pending.
+
+| ID | Decision | Where decided | Content |
+|---|---|---|---|
+| ND-01 | `escrowId` is the only on-chain intent ID | [DEC-01][D01] (CABI-B7) | A random non-zero `escrowId` is the sole on-chain identifier of an intent, mapped one-to-one and durably to the off-chain intent; no internal ID goes on chain ([SIGNING §1.4][SIGNING]). |
+| ND-02 | Eight-field `Quote` | [DEC-01][D01] (CABI-B7) | The EIP-712 `Quote` is `escrowId`, `payer`, `payee`, `amount`, `expiresAt`, `providerRef`, `providerVersion`, `deploymentId`; an issued quote is never repriced ([UNITS §5.1][UNITS]). |
+| ND-03 | Exact allowance, then `fund` | [DEC-01][D01] (CABI-B4) | The payer approves the exact amount and then calls `fund`; no EIP-2612 permit ([UNITS §7][UNITS]). |
+| ND-04 | Money units | [DEC-01][D01] (CABI-B2), [DEC-02][D02] (D-PRICE scope) | Amounts are integer base units, canonical decimal strings in JSON, with 18 token decimals as a design target read from the manifest; the legacy `mock_price_per_hour` is not converted ([UNITS §2-4][UNITS]). |
+| ND-05 | `MAX_QUOTE_TTL` | [DEC-01][D01] (CABI-B3) | An immutable positive bound checked only at `fund`; it limits the remaining lock time of an unbound deposit, not quote age or a `BOUND` escrow ([UNITS §6][UNITS]). |
+| ND-06 | Action binding and deployment identity | [DEC-01][D01] (R198-02), [DEC-02][D02] (DEC-02B, DEC-02C) | Each relayed action stores an `actionDigest` bound to function, target, arguments and the immutable `deploymentId`, and is reconciled only with matching finalized event evidence ([CONTRACTS §10][CONTRACTS], [SIGNING §8][SIGNING]). |
+| ND-07 | `NOT_APPLICABLE` outcome | [DEC-03][D03] (D15-02) | An action whose precondition can never hold again closes off chain as `NOT_APPLICABLE`, which is neither done nor a business success ([CONTRACTS §10.3][CONTRACTS]). |
+| ND-08 | Action and attempt records, nonce lane | [DEC-03][D03] (D15-01) | One immutable action per intended effect with durable attempts persisted before send, and one unresolved nonce lane per chain and signer account; no RPC under a domain lock ([SIGNING §7][SIGNING]). |
+| ND-09 | Replay tombstone | [DEC-03][D03] (D15-03) | After reconciliation and permitted deletion only a minimal identifier set remains, unique across restores and deployments; how long it is kept is not decided ([SIGNING §7][SIGNING]). |
+| ND-10 | Salt behind its own database role | [DEC-03][D03] (D15-04) | Only the anchoring path reads the anchor `salt`, enforced by a dedicated database role or capability; no grant is given by the decision ([SIGNING §7][SIGNING]). |
+| ND-11 | Faucet and registry reconciliation | [DEC-02][D02] (R198-09), [DEC-03][D03] (D15-05) | A faucet claim is reconciled by `actionDigestOf(claimId)` plus the finalized event, a reservation is not released by expiry alone, and registry actions follow the same rules ([ROLES §6][ROLES]). |
+| ND-12 | Three manifest classes | [DEC-02][D02] (R198-07, R198-08), [DEC-04][D04] | A deployment manifest is `placeholder-fixture`, `anvil-verification` or `release`; a placeholder is never ready and mainnet is refused ([MANIFEST §1][MANIFEST]). |
+| ND-13 | Retired quote signer | [DEC-02][D02] (DEC-02A) | An address that loses `QUOTE_SIGNER_ROLE` is never granted it again on that `JobEscrow`, and retired signers are never reused across deployments ([CONTRACTS §5.5][CONTRACTS]). |
+| ND-14 | Wallet proof and rebind | [DEC-01][D01] (R198-04), accepted in [DEC-02][D02] | A rebind needs the account JWT, a fresh proof from the new wallet and an atomic binding-version check, with no old-wallet proof; admitted escrows keep their snapshot ([SIGNING §2][SIGNING]). |
+
+## 2. Synchronization table
+
+Finding: **CONFLICT** means the current text says something the delta contradicts. **MISSING** means the text does not
+cover it. **N/A** means no change is needed, with the reason. Owners are proposed from the Phase 1 module ownership and
+the MVP plan; an owner confirms by ACK. Test IDs are design IDs or test files that exist on `main`; they are the
+existing oracles to preserve or revise. **No test was run for this delta. Every Phase 3 behavior in this table is
+`NOT_RUN`.** Groups B01-B07 and R01-R14 come from the unmerged reference and are cited as **reference, not normative,
+`NOT_RUN`**.
+
+| # | Document and section | Says now | Finding | Phase 3 delta | Decision | Owner | Test ID | Status |
+|---|---|---|---|---|---|---|---|---|
+| S01 | [requirements.md](../../../requirements.md) §2.2, §4 BR-15, §5.4 UC-C03, §9 | Blockchain, smart contracts, valuable tokens and real payment are out of scope; a valid submit creates a `QUEUED` Job. | CONFLICT: test-chain contracts and funded admission are not allowed or traced. | Test credits and escrow on a test chain, wallet link, faucet; new Jobs need funded admission (ND-01 to ND-05, ND-14). Still no mainnet and no real value. | [CR][CR], [DEC-01][D01] | Stakeholder, TV1 | New requirement tests `NOT_RUN`; reference B01, B02, B03 `NOT_RUN` | PROPOSED |
+| S02 | [functional-requirements.md](../../../functional-requirements.md) header, §2 FR-WR-02, FR-JL-01, §6 | No money or valuable token; a listing may show a simulated price; a valid Job is stored `QUEUED`; blockchain is excluded. | CONFLICT: exclusion and unfunded admission; no wallet, quote, funding or anchor requirement. | Amend FR-JL-01 for funded admission and add requirements for ND-01 to ND-04, ND-11, ND-14. New IDs need the change request. | [CR][CR], [DEC-01][D01] | Stakeholder, TV1; TV4 and TV5 consumers | Preserve `API-JOB-01..16`, `API-LIST-06..08`; delta `NOT_RUN`; reference B01, B02 `NOT_RUN` | PROPOSED |
+| S03 | [non-functional-requirements.md](../../../non-functional-requirements.md) header, §2 NFR-P03, §4, §9 | No valuable tokens or payments; submit p95 <= 3 s returns a `QUEUED` Job; blockchain and token settlement are out of scope. | CONFLICT: exclusion; no key-separation, finality or reconciliation requirement. | Scope the exclusion to real value and mainnet; cover key roles, finalized reconciliation, salt access and chain latency reported separately (ND-06 to ND-13). | [CR][CR], [DEC-02][D02], [DEC-03][D03] | Stakeholder, TV1; TV3 security | Preserve `PER-01..06`, `SEC-01..09`; delta `NOT_RUN`; reference B05, B07, R12 `NOT_RUN` | PROPOSED |
+| S04 | [project-vision-and-scope.md](../../../project-vision-and-scope.md) §3, §6, §7 BR-08 | No real payment or valuable token; blockchain, smart contracts and crypto rewards are out of scope; prices are illustrative. | CONFLICT: the exclusion covers the Phase 3 scope. | Replace the exclusion only for a test chain with valueless credits (ND-04). | [CR][CR] | Stakeholder, TV1 | N/A: scope statement, no oracle | PROPOSED |
+| S05 | [ADR-001](../../decisions/ADR-001-modular-monolith.md) §2 item 7, §4 | The system stays a simulation; this decision introduces no financial settlement or blockchain; three processes. | CONFLICT: blockchain and escrow settlement are excluded from the recorded boundary. | Contracts and a relayer, indexer and anchor path with separate signer keys; the plan reuses existing processes with isolated boundaries (ND-08, ND-10). New or amended ADR. | [DEC-01][D01], [DEC-03][D03] | TV1 | Preserve `MODOWN-01..08`; delta `NOT_RUN`; reference B05 `NOT_RUN` | PROPOSED |
+| S06 | [ADR-002](../../decisions/ADR-002-postgresql-access-boundaries.md) §2, §4 | API and Manager access PostgreSQL with distinct write ownership; the Simulator has no access. | MISSING: no capability for chain records or for the anchor salt. | A least-privilege role for anchoring; the result writer inserts the salt without reading it (ND-08, ND-10). The Simulator rule is unchanged. | [DEC-03][D03] | TV2; TV3 security | Preserve `backend/tests/test_phase2_role_grants_postgres.py`, `test_grants.py`; salt negative tests `NOT_RUN` | PROPOSED |
+| S07 | [ADR-003](../../decisions/ADR-003-internal-communication.md) | Outbox/Inbox and authenticated internal HTTP between Manager, Simulator and API. | N/A: C-ABI does not change Manager-Simulator transport; chain actions are separate records (ND-08). | None. | [DEC-03][D03] | TV1 | N/A: `COM-01..08` unchanged | PROPOSED |
+| S08 | [ADR-004](../../decisions/ADR-004-signed-result.md) §3 | Signed Result V1: 11 fields, RFC 8785, Ed25519, immutable signed bytes. | N/A: unchanged. The anchor commits to the exact accepted bytes ([SIGNING §3][SIGNING]). | None. | [DEC-01][D01] (R198-04) | TV3 | `WIRE-01..07`, `backend/tests/test_signed_v1_wire.py` unchanged; anchor vectors `NOT_RUN` | PROPOSED |
+| S09 | [ADR-005](../../decisions/ADR-005-retry-timeout-internal-auth.md) | Dispatch retry, leases, deadlines and two service Bearer tokens. | N/A: relayer attempts and nonce lanes do not change dispatch retry or service tokens. | None. | [DEC-03][D03] | TV1 | N/A: `RT-01..14`, `AUTH-01..04` unchanged | PROPOSED |
+| S10 | [ADR-006](../../decisions/ADR-006-dispute-retention.md) Decision, addenda | 23-day detail retention, OPEN-Dispute hold, settlement fence hold, Worker security hold, all independent. | MISSING: nothing on action records, signed transaction bytes, salt or tombstones. The existing rules do not conflict and stay. | Minimal tombstone and deletion after reconciliation; no new hold and no extension (ND-09). Horizon is PENDING_PARAMS. | [DEC-03][D03] | TV2; TV3 security | Preserve `DAT-06..08`, `backend/tests/test_job_purge_postgres.py`, `test_purge_hold_order_postgres.py`; delta `NOT_RUN`; reference B07 `NOT_RUN` | PROPOSED |
+| S11 | [ADR-007](../../decisions/ADR-007-load-test-configuration.md) | The 736-VU benchmark profile. | N/A: C-ABI adds no workload; the funded campaign is a separate item of the plan (§7). | None. | [Plan](README.md) §7 | TV1 | N/A: `LDCFG-01..09` unchanged | PROPOSED |
+| S12 | [ADR-008](../../decisions/ADR-008-technology-stack.md) §1, §3 | Do not add real billing or blockchain; the stack has no contract toolchain; five long-lived services. | CONFLICT: blockchain is excluded and Solidity, OpenZeppelin, Foundry and Anvil are absent. | Add the contract toolchain of the plan §1; Foundry runs in the existing CI pipeline. New or amended ADR (ND-06, ND-12). | [DEC-01][D01], [DEC-04][D04] | TV1; TV3 | Preserve `STACK-01..10`; contract checks `NOT_RUN` | PROPOSED |
+| S13 | [DEC-P2-L2-SOURCE-SYNC-01](../../decisions/DEC-P2-L2-SOURCE-SYNC-01.md) | Phase 2 source reconciliation; the Manager has no oracle `SELECT`. | N/A: C-ABI grants no oracle or evidence access. | None. | [DEC-03][D03] | TV1, TV2 | N/A | PROPOSED |
+| S14 | [Phase 2A](../phase2/Phase_2A_v0.9.md) P2A-DEC-04 | An optional EVM anchor integration may come in Phase 4. | CONFLICT: the plan puts anchoring in Phase 3 and makes Phase 4 deploy-only. | Supersede only the timing; the data-minimization and post-commit rules there stay. | [CR][CR], [Plan](README.md) §1 | TV1 | N/A: timing decision, no oracle | PROPOSED |
+| S15 | [system-architecture.md](../../system-architecture.md) §1.1, §2.2 AD-13, §5.2, §12 | No valuable tokens, payment or blockchain (AD-13, critical constraint); write ownership has no chain records. | CONFLICT: AD-13 excludes the Phase 3 chain. | Hybrid authority: PostgreSQL for execution, finalized chain for escrow, registry and anchor; new trust roles and wallet link (ND-01, ND-06, ND-08, ND-14). | [CR][CR], [DEC-01][D01], [DEC-03][D03] | TV1 | Preserve `INT-01..08`, `REL-01..07`; delta `NOT_RUN`; reference B02, B05 `NOT_RUN` | PROPOSED |
+| S16 | [quality-attributes.md](../../quality-attributes.md) QA-PER-01, QA-DAT-01, QA-OPS-01 | Workers edit a simulated price in load tests; smoke runs need no external settlement service and make no payment call (`OPS-03-CPU-ONLY`). | MISSING: no scenario for chain unavailability, reorganization or reconciliation. | New scenarios; a local test chain must not turn `OPS-03` into a real payment dependency (ND-07, ND-08). | [DEC-03][D03], [Plan](README.md) §7 | TV1; each module owner | Preserve `OPS-01..07`, `DAT-01..17`; new scenarios `NOT_RUN`; reference B05, R11 `NOT_RUN` | PROPOSED |
+| S17 | [api-contract.md](../../../design/api-contract.md) §1.3 | Non-goals: no real payments, no new database tables. | CONFLICT: Phase 3 needs new persistence; test credits need a stated place. | Point to the Phase 3 decision; keep real payments excluded (ND-08). | [CR][CR], [DEC-03][D03] | TV1; TV5, TV2 | N/A: scope statement | PROPOSED |
+| S18 | api-contract.md §2 | API surfaces: auth, listings, jobs, results, disputes, dashboards, internal dispatch and callback. | MISSING: no wallet, quote, funding intent, faucet or chain-status surface. | Add surfaces; routes, DTOs and error codes are open and not defined by C-ABI (ND-01, ND-02, ND-14). | [DEC-01][D01] | TV3 wallet and faucet, TV4 quote, TV5 intent | Preserve `API-COM-01..08`; new API tests `NOT_RUN` | PROPOSED |
+| S19 | api-contract.md §4 | HS256 JWT, 900 s, preseeded single-role accounts. | MISSING: no wallet proof or rebind. The JWT rules do not change. | A wallet link added to a JWT account, not a login; binding version checked atomically (ND-14). | [DEC-01][D01], [DEC-02][D02] | TV3 | Preserve `API-AUTH-01..14`, `backend/tests/test_identity_auth_router.py`; wallet proof tests `NOT_RUN`; reference B01 `NOT_RUN` | PROPOSED |
+| S20 | api-contract.md §7.3 | Listing DTO has `mock_price_per_hour`, a two-decimal string with no real payment. | MISSING: no base-unit price or price version. | Base-unit decimal strings next to the mock field, which is not converted (ND-04). | [DEC-01][D01], [DEC-02][D02] | TV4 | Preserve `API-LIST-01..05`, `backend/tests/listings/test_http_contract.py`; amount vectors `NOT_RUN` | PROPOSED |
+| S21 | api-contract.md §7.6 | Create accepts four fields and rejects unknown ones. | MISSING: no way to set a base-unit price. | A versioned write field; compatibility is TV4's to design (ND-04). | [DEC-01][D01] | TV4 | Preserve `API-LIST-06..08`; delta `NOT_RUN` | PROPOSED |
+| S22 | api-contract.md §8 | `POST /api/v1/jobs` takes exactly three fields and creates a `QUEUED` Job, with no payment. | CONFLICT: new Jobs need finalized `BOUND` escrow and no unfunded path (plan §2). | Quote, fund and bind before admission; legacy Jobs unchanged (ND-01 to ND-03, ND-05, ND-07). | [CR][CR], [DEC-01][D01], [DEC-03][D03] | TV5; TV4, TV2 | Preserve `API-JOB-01..16`, `backend/tests/test_jobs_submit_service.py`; funded admission `NOT_RUN`; reference B02, R03 `NOT_RUN` | PROPOSED |
+| S23 | [database-design.md](../../../design/database-design.md) §2 | Exactly 18 approved tables. | CONFLICT: intent mapping, actions, attempts, anchor obligations and salt need new persistence. | New entities by TV2 through one migration lane; exact DDL is not set here (ND-01, ND-08 to ND-10). | [DEC-01][D01], [DEC-03][D03] | TV2 | Preserve `DBP-01..12`, `backend/tests/test_schema_metadata.py`; new schema tests `NOT_RUN` | PROPOSED |
+| S24 | database-design.md §9.2 | Column specifications of the 18 tables; listing price is `numeric(12,2)` display data; Jobs have no funding link. | MISSING: no exact integer amount, wallet binding or funding discriminator. | Exact integer amounts with a check before any rounding column; wallet binding version; legacy rows classified without invented chain data (ND-04, ND-14). | [DEC-01][D01], [DEC-02][D02] | TV2; TV3, TV4, TV5 | Preserve `backend/tests/test_schema_constraints.py`; delta `NOT_RUN` | PROPOSED |
+| S25 | database-design.md §11.1 | Lock order and transactions "using the approved 18 tables without adding tables". | CONFLICT: new tables and a nonce lane; `TX-SUBMIT` is the only admission path. | Lane and action transactions, persist before send, unknown COMMIT read back, no RPC under domain locks (ND-07, ND-08). Existing order unchanged. | [DEC-03][D03] | TV2; TV1 | Preserve `DBTX-01..18`, `backend/tests/test_listing_submit_concurrency_postgres.py`; new races `NOT_RUN`; reference B05 `NOT_RUN` | PROPOSED |
+| S26 | [module-design.md](../../../design/module-design.md) §2, §3, §5, §7 | Three processes, six business modules, 18 tables; §7 says finance is not in the MVP. | CONFLICT: wallet, pricing, funding, relayer, indexer and anchor have no owner or port, and finance is excluded. | Add modules and ports with one policy owner each; Signed Result and scheduling ownership unchanged (ND-04, ND-06, ND-08, ND-10). | [DEC-01][D01], [DEC-03][D03] | TV1; each module owner | Preserve `MODOWN-01..08`; new boundary checks `NOT_RUN` | PROPOSED |
+| S27 | [test-design.md](../../../design/test-design.md) §2, §5, §6, §7 | 21 FR, 18 tables, 100 API cases; the happy path has no funding step. | MISSING: no test ID for any C-ABI behavior. | Add IDs and oracles after the requirements change; until then reference groups only (ND-01 to ND-14). | [CR][CR], [DEC-04][D04] | TV1; TV3 for contract and vector tests | Existing IDs unchanged; B01-B07, R01-R14 reference, not normative, `NOT_RUN` | PROPOSED |
+| S28 | [AGENTS.md](../../../../AGENTS.md) Scope, Code execution rules | Simulation-only MVP; a 19th table, new service or framework needs explicit permission; approved stack only. | MISSING: no rule for contract code, wallet keys or chain reconciliation. | Add the Phase 3 rules after approval. The permission gates stay (ND-08, ND-10, ND-13). | [CR][CR] | Project owner, TV1 | N/A: contributor rules | PROPOSED |
+| S29 | [change-control.md](../../../development/change-control.md) §1, §4 | L3 needs a stakeholder decision; §4 lists protected invariants, including simulation-only scope and the ADR-008 stack. | N/A: this is the gate that applies to this delta. Whether §4 is reworded after approval is the owner's decision. | None here. | [CR][CR] | Project owner, TV1 | N/A: process document | PROPOSED |
+| S30 | [Phase 3 MVP plan](README.md) §2, §4 | Opaque intent ID, integer base-unit price, FXTC targets, durable relayer, D15 decision still required. | N/A: no conflict found; `escrowId` is the intent ID (ND-01) and retention under D15 is still open. | None. The plan keeps precedence over `c-abi/`. | [DEC-01][D01], [DEC-03][D03] | TV1 | N/A: planning document | PROPOSED |
+| S31 | [DEFINITION_OF_DONE.md](DEFINITION_OF_DONE.md), [handoff/TV3.md](handoff/TV3.md) | Delivery checklist and TV3 assignment, including wallet, faucet, escrow and anchor. | N/A: already consistent with the delta at checklist level. | None. | [DEC-04][D04] | TV1 | N/A: checklist | PROPOSED |
+| S32 | [CONTRIBUTING.md](../../../../CONTRIBUTING.md), [team-contribution-rules.md](../../../development/team-contribution-rules.md), [interphase-change-control.md](../../../development/interphase-change-control.md) | Branch, review and cross-phase acknowledgement rules. | N/A: process only; section 5 below follows them. | None. | [TV1 #189][TV1-189] | TV1 | N/A: process documents | PROPOSED |
+| S33 | [fr-nfr-consistency-and-architecture-readiness.md](../../../fr-nfr-consistency-and-architecture-readiness.md) | Readiness analysis of the FR and NFR v1.2 baseline, dated 2026-10-18. | N/A: dated analysis; revisit only if the requirements change. | None. | [CR][CR] | TV1 | N/A: analysis record | PROPOSED |
+| S34 | [docs/devops/](../../../devops/COMPOSE_CI_CD_DESIGN.md) | Compose, CI and delivery design for the existing services. | N/A: this interface delta deploys nothing; chain operations belong to later deliveries of the plan (A-RPC, A-OPS, A-COMP). | None. | [Plan](README.md) §4 | TV1 | N/A: no deployment | PROPOSED |
+
+Count: 34 rows; 13 CONFLICT, 10 MISSING, 11 N/A.
+
+## 3. PENDING_PARAMS still open
+
+This delta closes none of them. A candidate or fixture value is not an approved value.
+
+| Open parameter | Note |
+|---|---|
+| Faucet daily cap | candidate only |
+| Faucet claim lifetime | candidate only |
+| `MAX_QUOTE_TTL` | must be positive; no value |
+| Quote lifetime and admission lifetime | candidates only |
+| Wallet challenge lifetime | candidate only |
+| Admin delay | no value |
+| Retention horizon, tombstone lifetime, backup coverage for unresolved obligations | needs stakeholder and normative approval |
+| Price | no release price is set |
+| Token name, token address, chain ID and `deploymentId` of a release | no release manifest exists |
+
+FXTC supply cap 1,000,000, faucet amount 100 FXTC per claim and the 24 h cooldown are **design targets only**
+([DEC-01][D01]), and so are the 18 token decimals.
+
+## 4. Preserved invariants
+
+- **Signed Result V1.** The 11 fields, version prefix, RFC 8785 JCS, Ed25519, immutable accepted bytes and retained
+  verification key of ADR-004 do not change. An anchor records a commitment; it is not a verification.
+- **Phase 2 safety.** FIFO and Listing-before-Job lock order, exactly-once terminal effects, V-OUT and the locked
+  recheck, the settlement fence, the Worker security hold, no oracle `SELECT` for the Manager and the D05 hold stay as
+  they are. Verifier unavailability is not a durable rejection.
+- **Retention.** The 23-day Job detail rule, the separate audit TTL and the 7-day dispute filing window stay. The holds
+  of ADR-006 (OPEN Dispute, unfinished settlement fence, held Worker) stay independent of each other. An action record
+  or tombstone creates no new hold and no extension, and is no reason to keep or delete receipt evidence early.
+- **Legacy Phase 1 and Phase 2 Jobs.** They are preserved under their own rules: no retroactive charge, escrow,
+  settlement or mandatory anchor, and no invented chain evidence. No new unfunded path is opened for Phase 3 admission.
+
+## 5. Inter-phase impact record
+
+### Inter-Phase Impact Review — XPH-P3C-001
+
+- Source phase / owner: Phase 3, C-ABI (P3C-01A) / TV3 (`giakhanh-hub`).
+- Changed file(s), base SHA → target SHA: this file and a one-line pointer in ADR-001, ADR-002, ADR-006, ADR-008,
+  system-architecture, quality-attributes, api-contract, database-design, module-design and test-design; base
+  `70b409e0f8fb9b6ec509e899080b04285d8ecc75` → the head of the pull request that adds this file. Interface source:
+  #198 at `7ab0304f6a5220ae604b264def977690a6985d7b`.
+- Changed contract/assumption (before → after): before, simulation only, no blockchain or token, 18 tables, and a valid
+  submit creates a `QUEUED` Job. Proposed after, the decisions ND-01 to ND-14 on a test chain with valueless credits.
+  No binding text changes yet.
+- Classification: **CONFIRMED_IMPACT** for database, API and ADR (S05, S06, S10, S12, S17 to S25).
+  **POTENTIAL_IMPACT** for everything else with a CONFLICT or MISSING finding (requirements, vision, architecture,
+  quality scenarios, module design, test design, Phase 2A timing, contributor rules).
+- Affected phase(s), owner(s): GPU-001 foundation, shared architecture and CI / TV1 (`thangSy221105`); GPU-002
+  database and Phase 2 persistence / TV2 (`TranVu2005`); GPU-003 identity, wallet link / TV3 (source);
+  GPU-004 listings and pricing / TV4 (`VietNguyen865`); GPU-005 jobs and admission / TV5 (`NguyenDucThang-tb`).
+- Impact: schema (new persistence and roles), API (new surfaces and changed admission), permissions (anchoring role),
+  UI (wallet and funding), test (new oracles), migration (additive, legacy preserved), CI (contract toolchain).
+- Required updates / responsible person / deadline: rows S01 to S34 with a CONFLICT or MISSING finding / the owner in
+  that row / no date set; before the dependent implementation lands.
+- Verification: no product test run; Phase 3 oracles `NOT_RUN`.
+- Source owner acknowledgement:
+- Consumer owner acknowledgement(s):
+  - TV1 (`thangSy221105`):
+  - TV2 (`TranVu2005`):
+  - TV4 (`VietNguyen865`):
+  - TV5 (`NguyenDucThang-tb`):
+- Leader coordination:
+- Gate status: AWAITING_CROSS_PHASE_ACK
+- Linked change-control record (L2/L3): [CR-P3-BLOCKCHAIN-01 v0.2][CR], not on `main`, STAKEHOLDER_PENDING.
+
+Acknowledgements given on #198 cover the content of #198 that they name. They are not copied here as an
+acknowledgement of this record.
+
+## 6. Closing the synchronization
+
+The synchronization is closed only when all of these hold:
+
+1. the stakeholder decision on CR-P3-BLOCKCHAIN-01 is recorded on `main`;
+2. every CONFLICT and MISSING row is resolved in its own document by its owner, with the change-control review;
+3. every acknowledgement line of section 5 is filled in by the named person;
+4. two independent human L3 reviews and required CI cover the final revisions.
+
+Order: this record lands before #198 or together with it. Landing it does not freeze C-ABI and does not close any of
+the four conditions.
+
+[TV1-189]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7609425186
+[D01]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7579484558
+[D02]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7587544882
+[D03]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7593063902
+[D04]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7607125649
+[CR]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6/docs/development/change-requests/CR-P3-BLOCKCHAIN-01.md
+[c-abi]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/tree/7ab0304f6a5220ae604b264def977690a6985d7b/docs/architecture/phases/phase3-mvp/c-abi
+[CONTRACTS]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/7ab0304f6a5220ae604b264def977690a6985d7b/docs/architecture/phases/phase3-mvp/c-abi/CONTRACTS.md
+[SIGNING]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/7ab0304f6a5220ae604b264def977690a6985d7b/docs/architecture/phases/phase3-mvp/c-abi/SIGNING.md
+[ROLES]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/7ab0304f6a5220ae604b264def977690a6985d7b/docs/architecture/phases/phase3-mvp/c-abi/ROLES_DEPLOYMENT.md
+[UNITS]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/7ab0304f6a5220ae604b264def977690a6985d7b/docs/architecture/phases/phase3-mvp/c-abi/UNITS_AND_AMOUNT.md
+[MANIFEST]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/7ab0304f6a5220ae604b264def977690a6985d7b/docs/architecture/phases/phase3-mvp/c-abi/MANIFEST_SEMANTICS.md

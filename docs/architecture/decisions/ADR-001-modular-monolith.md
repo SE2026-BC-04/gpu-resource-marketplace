@@ -7,6 +7,8 @@
 **Implementation and tests:** `NOT_RUN`; no working deployment or benchmark is claimed.  
 **Repository path:** `docs/architecture/decisions/ADR-001-modular-monolith.md`
 
+Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](../phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding until the synchronization closes.
+
 ## 1. Context and goal
 
 The five-person MVP combines Worker GPU Listings, Client-selected Jobs, strict per-Listing FIFO scheduling, deterministic simulation, Ed25519-signed results, automatic disputes and lifetime reputation. These workflows require explicit domain ownership, concurrency-safe persistence and recoverability but do not require an independently deployed microservice fleet.

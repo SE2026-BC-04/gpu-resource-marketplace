@@ -6,6 +6,8 @@
 
 See [System Architecture](system-architecture.md), [SRS](../requirements.md) and [NFR](../non-functional-requirements.md).
 
+Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding until the synchronization closes.
+
 ## 1. Scenario format and acceptance vocabulary
 
 Every scenario uses the standard six-part template:
