@@ -140,7 +140,15 @@ def actors(migrated_database: Engine, api_client: TestClient) -> Iterator[dict[s
             for user_id in user_ids:
                 owner.execute(text("DELETE FROM user_roles WHERE user_id = :user"), {"user": user_id})
                 owner.execute(text("DELETE FROM users WHERE id = :user"), {"user": user_id})
-            owner.execute(text("DELETE FROM users WHERE login_name LIKE :prefix"), {"prefix": f"rep_client_{suffix}%"})
+            client_prefix = f"rep_client_{suffix}%"
+            owner.execute(
+                text(
+                    "DELETE FROM user_roles WHERE user_id IN "
+                    "(SELECT id FROM users WHERE login_name LIKE :prefix)"
+                ),
+                {"prefix": client_prefix},
+            )
+            owner.execute(text("DELETE FROM users WHERE login_name LIKE :prefix"), {"prefix": client_prefix})
 
 
 def _login(client: TestClient, login_name: str) -> str:
