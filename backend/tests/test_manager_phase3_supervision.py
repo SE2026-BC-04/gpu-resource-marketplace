@@ -148,6 +148,83 @@ def test_phase2_default_marks_future_groups_not_configured() -> None:
     )
 
 
+def test_direct_supervisor_requires_complete_explicit_phase3_opt_in() -> None:
+    phase2_runners = {
+        group: _wait_stop for group in PHASE2_REQUIRED_MANAGER_GROUPS
+    }
+    partial_phase3_runners = {
+        **phase2_runners,
+        Phase3ManagerGroup.RELAYER: _wait_stop,
+    }
+    complete_phase3_runners = {
+        **phase2_runners,
+        **{group: _wait_stop for group in PHASE3_MANAGER_GROUPS},
+    }
+
+    with pytest.raises(ValueError, match="explicit complete Phase 3 opt-in"):
+        ManagerSupervisor(runners=partial_phase3_runners)
+
+    with pytest.raises(ValueError, match="explicit complete Phase 3 opt-in"):
+        ManagerSupervisor(runners=complete_phase3_runners)
+
+    with pytest.raises(ValueError, match="complete Phase 3 required group set"):
+        ManagerSupervisor(
+            runners=complete_phase3_runners,
+            required_groups=(
+                PHASE2_REQUIRED_MANAGER_GROUPS
+                | {Phase3ManagerGroup.RELAYER, Phase3ManagerGroup.INDEXER}
+            ),
+        )
+
+    partial_configured_runners = {
+        **phase2_runners,
+        Phase3ManagerGroup.RELAYER: _wait_stop,
+        Phase3ManagerGroup.INDEXER: _wait_stop,
+    }
+    with pytest.raises(ValueError, match="complete Phase 3 runner set"):
+        ManagerSupervisor(
+            runners=partial_configured_runners,
+            required_groups=ALL_MANAGER_GROUPS,
+        )
+
+    enabled = ManagerSupervisor(
+        runners=complete_phase3_runners,
+        required_groups=ALL_MANAGER_GROUPS,
+    )
+    assert enabled.required_groups == ALL_MANAGER_GROUPS
+    assert enabled.configured_groups == ALL_MANAGER_GROUPS
+
+
+def test_phase2_composition_rejects_phase3_resource_lanes_without_phase3_groups() -> None:
+    async def scenario() -> None:
+        admission, executors = _admission(phase3=True)
+        factory_calls: list[str] = []
+        composition = _composition(
+            admission,
+            on_outcome=lambda _completion: None,
+            outcome_owner_drain=lambda: asyncio.sleep(0),
+        )
+        composition._runner_factories = {
+            group: lambda _resources, current=group: (
+                factory_calls.append(current.value) or _wait_stop
+            )
+            for group in PHASE2_REQUIRED_MANAGER_GROUPS
+        }
+
+        with pytest.raises(ManagerCompositionError) as raised:
+            await run_manager(composition=composition)
+
+        assert "phase3_resource_lanes" in raised.value.invalid_dependencies
+        assert factory_calls == []
+        assert composition.resource_lifecycle.engine_disposal_is_safe()
+        assert all(
+            executor.snapshot().lifecycle is ExecutorLifecycle.CLOSED
+            for executor in executors.values()
+        )
+
+    asyncio.run(scenario())
+
+
 def test_each_phase3_lane_requires_its_own_physical_executor() -> None:
     async def scenario() -> None:
         admission, executors = _admission(phase3=True)

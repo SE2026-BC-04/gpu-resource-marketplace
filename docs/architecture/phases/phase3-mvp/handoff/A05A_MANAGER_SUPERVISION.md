@@ -17,7 +17,11 @@ factories, all three explicitly budgeted `Phase3ResourceLane` values, and an
 explicit drain observation budget. Each Phase 3 lane owns a distinct bounded
 executor; reservations are validated against actual worker capacity. Omitted
 groups are reported as `NOT_CONFIGURED`; incomplete Phase 3 configuration is
-refused before runner factories execute.
+refused before runner factories execute. Direct `ManagerSupervisor` callers
+must explicitly require the complete Phase 3 group set when supplying any
+Phase 3 runner; partial required-group or runner sets are rejected. A Phase
+2-only composition accepts exactly the Phase 2 resource lanes, while an
+enabled Phase 3 composition requires all three Phase 3 lanes as well.
 
 ## Runner and operation contract
 

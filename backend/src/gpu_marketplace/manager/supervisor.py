@@ -3,8 +3,8 @@
 This module owns task lifecycle only. Business runners are supplied by their
 module owners once their interfaces are available; a missing runner remains
 explicitly blocked instead of being replaced by a no-op loop. Phase 2 groups
-remain required by default. Phase 3 groups are optional until a composition
-explicitly requires and supplies their complete runner set.
+remain required by default. Phase 3 groups remain absent unless callers
+explicitly require and supply the complete Phase 3 runner set.
 """
 
 from __future__ import annotations
@@ -232,6 +232,25 @@ class ManagerSupervisor:
             raise TypeError("required_groups must contain Manager runner group values")
         if not REQUIRED_MANAGER_GROUPS.issubset(self._required_groups):
             raise ValueError("required_groups must retain all Phase 2 groups")
+        configured_phase3_groups = PHASE3_MANAGER_GROUPS.intersection(
+            self._runners
+        )
+        required_phase3_groups = PHASE3_MANAGER_GROUPS.intersection(
+            self._required_groups
+        )
+        if required_phase3_groups and required_phase3_groups != PHASE3_MANAGER_GROUPS:
+            raise ValueError(
+                "required_groups must include the complete Phase 3 required group set"
+            )
+        if configured_phase3_groups or required_phase3_groups:
+            if required_phase3_groups != PHASE3_MANAGER_GROUPS:
+                raise ValueError(
+                    "Phase 3 runners require an explicit complete Phase 3 opt-in"
+                )
+            if configured_phase3_groups != PHASE3_MANAGER_GROUPS:
+                raise ValueError(
+                    "Phase 3 opt-in requires the complete Phase 3 runner set"
+                )
         self._strict_required_groups = required_groups is not None
         self.runtime_mode = (
             ManagerRuntimeMode.PHASE2_RUNTIME

@@ -60,6 +60,8 @@ from gpu_marketplace.manager.outbox_runtime import (
     guard_outbox_dispatch_deadline,
 )
 from gpu_marketplace.manager.resource_admission import (
+    ALL_MANAGER_RESOURCE_LANES,
+    PHASE2_MANAGER_RESOURCE_LANES,
     PHASE3_MANAGER_RESOURCE_LANES,
     ManagerResourceAdmission,
     ManagerResourceAdmissionState,
@@ -565,6 +567,19 @@ class AdmissionManagerComposition:
         ):
             raise ManagerCompositionError(
                 invalid_dependencies=("phase3_drain_budget",)
+            )
+        expected_resource_lanes = (
+            ALL_MANAGER_RESOURCE_LANES
+            if phase3_factories is not None
+            else PHASE2_MANAGER_RESOURCE_LANES
+        )
+        if self._admission.lanes != expected_resource_lanes:
+            if phase3_factories is None:
+                raise ManagerCompositionError(
+                    invalid_dependencies=("phase3_resource_lanes",)
+                )
+            raise ManagerCompositionError(
+                missing_dependencies=("phase3_resource_lanes",)
             )
         # Validate the full dependency set before invoking any factory. If a
         # constructor then fails, run_manager owns cleanup_before_start for the
