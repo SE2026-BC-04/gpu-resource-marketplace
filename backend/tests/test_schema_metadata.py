@@ -242,17 +242,62 @@ PHASE2_INDEXES = {
     "uq_result_inbox_result_id",
 }
 
-ALL_TABLES = EXPECTED_TABLES | PHASE2_TABLES
-ALL_FOREIGN_KEYS = {**EXPECTED_FOREIGN_KEYS, **PHASE2_FOREIGN_KEYS}
+# B-DIS-SCHEMA (0016): the two original Phase 3 tables, the final correction CHECK and the composite FK to disputes.
+PHASE3_TABLES = {"disputes", "retention_exceptions"}
+PHASE3_FOREIGN_KEYS = {
+    "fk_disputes_job_id": ("disputes", ("job_id",), "jobs", ("id",), "CASCADE"),
+    "fk_disputes_signed_result": (
+        "disputes",
+        ("job_id", "signed_result_id"),
+        "signed_results",
+        ("job_id", "result_id"),
+        "CASCADE",
+    ),
+    "fk_disputes_job_client": ("disputes", ("job_id", "client_id"), "jobs", ("id", "client_id"), "CASCADE"),
+    "fk_retention_exceptions_job_id": ("retention_exceptions", ("job_id",), "jobs", ("id",), "CASCADE"),
+    "fk_retention_exceptions_dispute": (
+        "retention_exceptions",
+        ("job_id", "dispute_id"),
+        "disputes",
+        ("job_id", "id"),
+        "CASCADE",
+    ),
+    # NO ACTION: a correction attribution cannot disappear while the contribution is retained (9.3).
+    "fk_job_reputation_contributions_dispute": (
+        "job_reputation_contributions",
+        ("job_id", "corrected_by_dispute_id"),
+        "disputes",
+        ("job_id", "id"),
+        None,
+    ),
+}
+PHASE3_CHECKS = {
+    "ck_disputes_status",
+    "ck_disputes_decision",
+    "ck_disputes_state",
+    "ck_disputes_resolution_attempts",
+    "ck_retention_exceptions_status",
+    "ck_retention_exceptions_reason_code",
+    "ck_retention_exceptions_clocks",
+    "ck_retention_exceptions_closed",
+    "ck_job_reputation_contributions_correction",
+    "ck_job_reputation_contributions_correction_version",
+}
+PHASE3_UNIQUES = {"uq_disputes_job_id", "uq_disputes_job_id_id", "uq_retention_exceptions_dispute_id"}
+PHASE3_INDEXES = {"ix_disputes_open_retry", "ix_retention_exceptions_open_critical"}
+SUPERSEDED_CHECKS = {"ck_job_reputation_contributions_phase2_no_correction"}  # replaced by 0016
+
+ALL_TABLES = EXPECTED_TABLES | PHASE2_TABLES | PHASE3_TABLES
+ALL_FOREIGN_KEYS = {**EXPECTED_FOREIGN_KEYS, **PHASE2_FOREIGN_KEYS, **PHASE3_FOREIGN_KEYS}
 OUTBOX_REPAIR_CHECKS = {
     "ck_execution_outbox_repair_version_nonneg",
     "ck_execution_outbox_repair_count_nonneg",
     "ck_execution_outbox_repair_lease_pair",
     "ck_execution_outbox_repair_state_lease",
 }
-ALL_CHECKS = EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS | FENCE_CHECKS
-ALL_UNIQUES = EXPECTED_UNIQUES | PHASE2_UNIQUES
-ALL_INDEXES = EXPECTED_INDEXES | PHASE2_INDEXES
+ALL_CHECKS = (EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS | FENCE_CHECKS | PHASE3_CHECKS) - SUPERSEDED_CHECKS
+ALL_UNIQUES = EXPECTED_UNIQUES | PHASE2_UNIQUES | PHASE3_UNIQUES
+ALL_INDEXES = EXPECTED_INDEXES | PHASE2_INDEXES | PHASE3_INDEXES
 
 
 def _constraint_names(kind: type) -> set[str]:
@@ -264,10 +309,9 @@ def _constraint_names(kind: type) -> set[str]:
     }
 
 
-def test_metadata_contains_exactly_the_ten_phase_1b_and_six_phase_2b_tables() -> None:
+def test_metadata_contains_exactly_the_ten_phase_1b_six_phase_2b_and_two_phase_3_tables() -> None:
     assert set(Base.metadata.tables) == ALL_TABLES
-    assert len(ALL_TABLES) == 16
-    assert "disputes" not in Base.metadata.tables  # Phase 3 creates it in its own revision
+    assert len(ALL_TABLES) == 18
 
 
 def test_every_table_has_a_named_primary_key() -> None:
@@ -333,6 +377,15 @@ def test_result_inbox_result_id_is_nullable_and_received_at_uses_the_database_cl
     assert str(table.c.received_at.server_default.arg) == "clock_timestamp()"  # D-17
 
 
-def test_corrected_by_dispute_id_has_no_foreign_key_in_phase_2() -> None:
-    column = Base.metadata.tables["job_reputation_contributions"].c.corrected_by_dispute_id
-    assert column.nullable is True and not column.foreign_keys
+def test_corrected_by_dispute_id_references_the_dispute_of_the_same_job() -> None:
+    table = Base.metadata.tables["job_reputation_contributions"]
+    assert table.c.corrected_by_dispute_id.nullable is True
+    (foreign_key,) = [fk for fk in table.foreign_key_constraints if fk.name == "fk_job_reputation_contributions_dispute"]
+    assert [element.target_fullname for element in foreign_key.elements] == ["disputes.job_id", "disputes.id"]
+
+
+def test_dispute_filing_time_uses_the_database_clock_and_status_starts_open() -> None:
+    table = Base.metadata.tables["disputes"]
+    assert str(table.c.filed_at.server_default.arg) == "clock_timestamp()"
+    assert str(table.c.status.server_default.arg) == "'OPEN'"
+    assert table.c.decision.nullable is True and table.c.next_retry_at.nullable is True

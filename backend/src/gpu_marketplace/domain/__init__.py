@@ -1,7 +1,8 @@
-"""Importing this package registers every Phase 1B and Phase 2B R1 mapping on ``Base.metadata``."""
+"""Importing this package registers every Phase 1B, Phase 2B R1 and Phase 3 dispute mapping on ``Base.metadata``."""
 
 from gpu_marketplace.domain.audit import AuditEvent
 from gpu_marketplace.domain.base import Base
+from gpu_marketplace.domain.disputes import Dispute, RetentionException
 from gpu_marketplace.domain.evidence import JobReputationContribution, ResultInbox, SignedResult
 from gpu_marketplace.domain.execution import Allocation, ExecutionAttempt, ExecutionOutbox
 from gpu_marketplace.domain.identity import (
@@ -19,12 +20,14 @@ __all__ = [
     "Allocation",
     "AuditEvent",
     "Base",
+    "Dispute",
     "ExecutionAttempt",
     "ExecutionOutbox",
     "GpuListing",
     "Job",
     "JobReputationContribution",
     "ResultInbox",
+    "RetentionException",
     "Role",
     "SignedResult",
     "SimulationReference",
