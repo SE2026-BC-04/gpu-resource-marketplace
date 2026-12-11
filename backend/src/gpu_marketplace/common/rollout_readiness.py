@@ -44,9 +44,9 @@ from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 # The pins change only through review, together with the migration that moves the head or the runtime grants.
 PHASE2_ROLLOUT_REVISION = "0015_job_purge"
 # Approved descendants of the Phase 2 pin. The pin and the Phase 2 matrix stay as they are: a descendant is accepted
-# only by its exact id, directly after the pin, and then adds the ``RUNTIME_GRANTS`` its own revision names (TV2 owner
+# only by its exact id, in an unbroken chain from the pin, and adds the ``RUNTIME_GRANTS`` of the chain so far (TV2 owner
 # decision for B-DIS-SCHEMA, 2026-12-09). Nothing here lets a later revision in without review.
-APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema",)
+APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants")
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
 HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
@@ -97,6 +97,12 @@ GUARDS = (
         "fn_worker_public_keys_guard_update",
         "UPDATE",
     ),
+)
+
+# The count-only view of 0017 and its definition as PostgreSQL 16 prints it, without the schema qualifier.
+ADMIN_VIEW = "admin_rejected_inbox_count"
+ADMIN_VIEW_DEFINITION = (
+    "SELECT count(*) AS rejected_inbox_results FROM result_inbox WHERE ((state)::text = 'REJECTED'::text);"
 )
 
 # The guards and constraints that exist only at the approved descendant 0016.
@@ -191,6 +197,7 @@ class ProblemCode(StrEnum):
     PURGE_PRIVILEGES = "PURGE_PRIVILEGES"
     DISPUTE_CONSTRAINT_MISSING = "DISPUTE_CONSTRAINT_MISSING"
     DISPUTE_CONSTRAINT_SHAPE = "DISPUTE_CONSTRAINT_SHAPE"
+    ADMIN_VIEW_SHAPE = "ADMIN_VIEW_SHAPE"
 
 
 @dataclass(frozen=True)
@@ -297,12 +304,19 @@ def load_rollout_graph(script: ScriptDirectory) -> RolloutGraph | None:
         heads = script.get_heads()
         descendants: dict[str, tuple] = {}
         if heads != [PHASE2_ROLLOUT_REVISION]:
-            if len(heads) != 1 or heads[0] not in APPROVED_DESCENDANT_REVISIONS:
+            if len(heads) != 1:
                 return None
-            descendant = script.get_revision(heads[0])
-            if descendant.down_revision != PHASE2_ROLLOUT_REVISION:
-                return None
-            descendants[heads[0]] = tuple(descendant.module.RUNTIME_GRANTS)
+            # Walk from the head down to the pin; every step must be approved by its exact id.
+            chain, current = [], heads[0]
+            while current != PHASE2_ROLLOUT_REVISION:
+                if current not in APPROVED_DESCENDANT_REVISIONS:
+                    return None
+                chain.append(script.get_revision(current))
+                current = chain[-1].down_revision
+            added: tuple = ()
+            for descendant in reversed(chain):
+                added += tuple(descendant.module.RUNTIME_GRANTS)
+                descendants[descendant.revision] = added
         matrix = script.get_revision(MATRIX_REVISION).module
         delta = script.get_revision(GRANT_DELTA_REVISION).module.METADATA_GRANTS
         widened = script.get_revision(WIDENED_CHECK_REVISION).module.table_level_problems
@@ -374,8 +388,10 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     _provisioning_checks(connection, graph.provisioning, graph.provision_grants, found)
     _recovery_checks(connection, graph.recovery, found)
     _purge_checks(connection, graph, found)
-    if deployed == DISPUTE_REVISION:
+    if deployed in graph.descendants:  # every approved descendant keeps the Dispute guards of 0016
         found.extend(dispute_problems(connection))
+    if any(grant[2] == ADMIN_VIEW for grant in added):
+        found.extend(admin_view_problems(connection))
 
 
 def _session_checks(connection: Connection, found: list[Problem]) -> None:
@@ -421,8 +437,10 @@ def _matrix_checks(
         connection.execute(
             text(
                 "SELECT c.relname FROM pg_catalog.pg_class AS c "
-                "WHERE c.relnamespace = 'public'::pg_catalog.regnamespace AND c.relkind IN ('r', 'p')"
-            )
+                "WHERE c.relnamespace = 'public'::pg_catalog.regnamespace "
+                "AND (c.relkind IN ('r', 'p') OR (c.relkind = 'v' AND c.relname = :view))"
+            ),
+            {"view": ADMIN_VIEW},
         ).scalars()
     )
     missing = [Problem(ProblemCode.TABLE_MISSING, table) for table in sorted({g[2] for g in grants} - present)]
@@ -815,6 +833,33 @@ def dispute_problems(connection: Connection) -> list[Problem]:
         ):
             found.append(Problem(ProblemCode.DISPUTE_CONSTRAINT_SHAPE, name))
     return found
+
+
+def admin_view_problems(connection: Connection) -> list[Problem]:
+    """The count-only view of 0017: pinned text over ``public.result_inbox``, same owner, no options (catalog reads).
+
+    It must run with its owner's rights, so any option (``security_invoker`` included) is drift.
+    """
+    row = connection.execute(
+        text(
+            "SELECT c.relkind = 'v' AND c.reloptions IS NULL AND c.relowner = t.relowner AS shape, "
+            "pg_catalog.pg_get_viewdef(c.oid) AS definition, "
+            "EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite AS w JOIN pg_catalog.pg_depend AS d "
+            "ON d.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass AND d.objid = w.oid "
+            "WHERE w.ev_class = c.oid AND d.refobjid = t.oid) AS reads_inbox "
+            "FROM pg_catalog.pg_class AS c, pg_catalog.pg_class AS t "
+            "WHERE c.oid = pg_catalog.to_regclass(:view) AND t.oid = pg_catalog.to_regclass('public.result_inbox')"
+        ),
+        {"view": f"public.{ADMIN_VIEW}"},
+    ).mappings().one_or_none()
+    if (
+        row is None
+        or not row["shape"]
+        or not row["reads_inbox"]
+        or " ".join(row["definition"].replace("public.", "").split()) != ADMIN_VIEW_DEFINITION
+    ):
+        return [Problem(ProblemCode.ADMIN_VIEW_SHAPE, ADMIN_VIEW)]
+    return []
 
 
 def _guard_checks(

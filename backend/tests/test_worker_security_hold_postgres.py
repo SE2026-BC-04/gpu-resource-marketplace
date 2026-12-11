@@ -138,13 +138,13 @@ def test_upgrade_of_a_populated_database_leaves_every_worker_clear(at_parent: En
 def test_the_revision_is_the_single_head_and_every_earlier_one_names_it(alembic_config: Config) -> None:
     script = ScriptDirectory.from_config(alembic_config)
 
-    assert script.get_heads() == ["0016_dispute_schema"]
+    assert script.get_heads() == ["0018_signed_result_read_grants"]
     assert script.get_revision(REVISION).down_revision == PARENT
     for revision in (
         "0008_manager_revision_read", "0009_outbox_repair_fence", "0010_settlement_fence",
         "0011_worker_key_raw_unique", PARENT, REVISION,
     ):
-        assert {REVISION, "0015_job_purge", "0016_dispute_schema"} <= set(script.get_revision(revision).module.APPROVED_HEADS), revision
+        assert {REVISION, "0015_job_purge", "0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants"} <= set(script.get_revision(revision).module.APPROVED_HEADS), revision
     module = script.get_revision(REVISION).module
     parent_grants = script.get_revision("0010_settlement_fence").module.METADATA_GRANTS
     assert module.METADATA_GRANTS == parent_grants + module.MANAGER_GRANTS
