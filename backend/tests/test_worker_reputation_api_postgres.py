@@ -32,7 +32,10 @@ def api_engine(migrated_database: Engine, test_database) -> Iterator[Engine]:
         password = secrets.token_urlsafe(32)
         with migrated_database.begin() as owner:
             statement = owner.execute(
-                text("SELECT format('ALTER ROLE %I LOGIN PASSWORD %L', :role, :password)"),
+                text(
+                    "SELECT format('ALTER ROLE %I LOGIN PASSWORD %L', "
+                    "CAST(:role AS text), CAST(:password AS text))"
+                ),
                 {"role": API_LOGIN, "password": password},
             ).scalar_one()
             owner.exec_driver_sql(statement)
