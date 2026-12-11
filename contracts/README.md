@@ -17,12 +17,30 @@ Needs Foundry v1.10.1 ([foundry-toolchain.txt](foundry-toolchain.txt)) and Node 
 cd contracts
 npm ci                      # OpenZeppelin, from package-lock.json
 forge build
-forge test                  # unit, fuzz, invariant, golden vectors
+forge test                  # unit, fuzz, invariant, golden vectors, executed digest mutations
 node tools/check_abi.mjs    # after forge build: ABI hash, ABI bytes, constructor, compiler, settings, OpenZeppelin
+node tools/check_digests.mjs # recomputes every action digest vector from its raw inputs
 forge fmt --check
 ```
 
-No CI job runs these commands yet.
+## CI
+
+Job `contracts-foundry` ("Contracts Foundry build, tests, ABI and digest checks") of
+`.github/workflows/ci-cd.yml` installs the Foundry release of `foundry-toolchain.txt` (archive SHA-256 and commit are
+checked) and Node 24, then runs in this directory:
+
+```sh
+npm ci
+npm audit --package-lock-only
+forge fmt --check
+forge build
+forge test
+node tools/check_abi.mjs
+node tools/check_digests.mjs
+```
+
+It runs in every Full CI run, and the required technical quality gate fails unless it succeeds. Draft Fast CI skips it;
+a push that changes `contracts/` or `.github/` is never routed to Fast CI.
 
 ## Layout
 
@@ -34,9 +52,12 @@ No CI job runs these commands yet.
 | `test/ComputeToken.t.sol`, `test/GPURegistry.t.sol` | unit, fuzz and negative authorization tests |
 | `test/*.invariant.t.sol` | invariant tests (INV-01, INV-02, INV-14, INV-15) |
 | `test/ActionDigestVectors.t.sol` | C-ABI action digest vectors of these two contracts |
+| `test/ActionDigestMutations.t.sol` | executed mutations: one input changed, real call, stored digest compared |
+| `test/fixtures/mutations.json` | the one mutation input that C-ABI has no executable vector for (`claimEpoch`) |
 | `test/utils/` | the few cheatcodes and assertions used; `forge-std` is not a dependency |
 | `test/fixtures/c-abi/` | byte copies of C-ABI files, test input only |
 | `tools/check_abi.mjs` | compares the build output with the copies |
+| `tools/check_digests.mjs` | independent recomputation of the action digest vectors |
 
 Contracts that exist only under `test/` (the test contracts and the invariant handlers) serve the tests only.
 
@@ -52,6 +73,7 @@ Contracts that exist only under `test/` (the test contracts and the invariant ha
 | Metadata hash | `ipfs` |
 | `@openzeppelin/contracts` | `5.6.1`, git commit `5fd1781b1454fd1ef8e722282f86f9293cacf256` |
 | npm integrity | `sha512-Ly6SlsVJ3mj+b18W3R8gNufB7dTICT105fJhodGAGgyC2oqnBAhqSiNDJ8V8DLY05cCz81GLI0CU5vNYA1EC/w==` |
+| `@noble/hashes` (digest checker only) | `2.5.0`, development dependency, no dependencies of its own |
 | Fuzz | 512 runs |
 | Invariant | 256 runs, depth 64, `fail_on_revert` |
 
@@ -65,6 +87,12 @@ directory `docs/architecture/phases/phase3-mvp/c-abi/`). That branch is not merg
 names `f51d3b69df976c90db60d5216d1c3f23a22a8a2d`. Of the files below, only `action_digest.json` differs between the two:
 commit `1a041f67e4a4877eeab8ef96e6f92a9cb3e25941` corrected vector AD-001.
 
+All five copies were compared again, by SHA-256, with commit `1d7626a85dea9d1b3aaaedc4e71c2784588597fe` (reviewed by
+TV1 in
+[DEC-P3-CABI-04](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7607125649)) and with
+the later head `7ab0304f6a5220ae604b264def977690a6985d7b`, which changes manifest documents and vectors only. They are
+identical at both.
+
 | Copy in `test/fixtures/c-abi/` | Source file | SHA-256 |
 |---|---|---|
 | `ComputeToken.abi.json` | `abi/ComputeToken.abi.json` | `ab6af90f7170a2fe26a966f828351ff7d5c5d6ac95e058ce62518e80caad79c1` |
@@ -75,6 +103,28 @@ commit `1a041f67e4a4877eeab8ef96e6f92a9cb3e25941` corrected vector AD-001.
 
 AD-001 to AD-005, the positive vectors of these two contracts, each go through the real function and
 `actionDigestOf`. AD-001 mints at the first second of its claim epoch, with the vector's `expiresAt`.
+
+### Negative digest cases
+
+`tools/check_digests.mjs` recomputes preimage and digest of all 8 positive and 43 negative cases, and checks that each
+negative case differs from its base in the one input it names. A negative case with a changed selector uses the selector
+it records. The checker takes keccak-256 from `@noble/hashes` and does its own ABI encoding.
+
+`test/ActionDigestMutations.t.sol` executes the changed inputs: it runs the base call and the changed call on the real
+contract and requires the stored digest to differ and to equal the checked value. Nothing is expected to revert.
+
+| Changed input | Executed cases |
+|---|---|
+| `deploymentId` (second instance) | AD-N004, N009, N015, N020, N026 |
+| target (instance at another address) | AD-N005, N010, N016, N021, N027 |
+| selector (`updateProvider` against `reactivateProvider`, same arguments) | AD-N017, N028 |
+| `recipient`, `expiresAt` | AD-N001, N003 |
+| `claimEpoch` | AD-M001 of `test/fixtures/mutations.json`; AD-N002 cannot be minted |
+| `ref` | AD-N007, N012, N018, N023 |
+| `wallet` | AD-N008, N013, N024 |
+| `expectedVersion` | AD-N014, N019, N025 |
+
+AD-N006, N011 and N022 pair a selector with arguments that no function takes, so only the checker covers them.
 
 ## Handoff to A02C
 
@@ -99,6 +149,9 @@ In this order:
 
 `cap_`, `claimAmount_`, `dailyCap_`, `deploymentId_` and `initialGovernance` must not be zero. No release value is
 chosen here; every number in the tests is a test value.
+
+The chain does not check `claimAmount <= dailyCap <= cap`. Manifest and pre-deployment validation must check it before
+any deployment.
 
 ### Role IDs
 
@@ -163,13 +216,14 @@ contract CodeHashTest {
 For a deployed contract the same value is `cast keccak "$(cast code <address> --rpc-url <url>)"`. That has not been run:
 nothing is deployed.
 
-## Choices that the C-ABI documents do not make
+## Decided by TV1 in DEC-P3-CABI-04
 
-Open questions for TV1, not approved:
+The C-ABI documents did not settle these.
+[DEC-P3-CABI-04](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7607125649) does:
 
-1. The `ComputeToken` constructor reverts with `ZeroValue` when `claimAmount_` or `dailyCap_` is zero.
-2. The chain does not enforce `claimAmount <= dailyCap <= cap`.
-3. `deactivateProvider` keeps the stored wallet.
+1. The `ComputeToken` constructor refuses a zero `claimAmount_` or `dailyCap_`: yes.
+2. The chain enforces `claimAmount <= dailyCap <= cap`: no. Manifest and pre-deployment validation must check it.
+3. `deactivateProvider` keeps the stored wallet: yes.
 
 ## Not done
 
@@ -178,4 +232,5 @@ Open questions for TV1, not approved:
 - Wallet adapter.
 - Any deployment, deployment script or manifest; no Anvil or Sepolia run; no check against deployed code.
 - Production parameters, keys, governance account and activation.
-- A CI job for Foundry.
+- The manifest and pre-deployment check of `claimAmount <= dailyCap <= cap`: C-ABI (#198, `7ab0304`) requires it;
+  nothing in this directory runs it.
