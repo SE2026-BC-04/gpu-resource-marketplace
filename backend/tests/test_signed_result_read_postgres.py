@@ -18,6 +18,7 @@ from sqlalchemy.engine import Engine
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 from gpu_marketplace.results.router import create_signed_result_router
 from gpu_marketplace.results.signed_result_read import PostgresSignedResultReader
+from test_finalization_repository_support import manager_engine  # noqa: F401
 from test_finalization_repository_contract_postgres import finalize, world  # noqa: F401
 from test_outbox_delivery_postgres import native  # noqa: F401
 from test_schema_constraints import add_user
