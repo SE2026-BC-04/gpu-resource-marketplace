@@ -821,7 +821,8 @@ class _R11Runtime:
         self, channel: str, method: str, action: str, token: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
         if channel not in {"dispatch", "callback", "execution"} or action not in {
-            "arm", "release", "wait-reached", "wait-callback-duplicate", "state"
+            "arm", "release", "wait-reached", "wait-callback-duplicate", "state",
+            "set-api-generation",
         }:
             raise RuntimeError("unsupported R11 proxy control operation")
         url = f"http://127.0.0.1:8081/__r11/control/v1/{channel}/{action}"
@@ -1065,27 +1066,36 @@ class _R11Runtime:
     def _assert_once_only_business_effects(
         self, state: dict[str, Any], *, reputation_before: dict[str, int]
     ) -> dict[str, Any]:
-        if (
-            state["job_status"] not in {"COMPLETED", "FAILED"}
-            or state["terminal_at"] is None
-            or state["attempt_count"] != 1
-            or state["allocation_count"] != 1
-            or state["outbox_count"] != 1
-            or state["inbox_count"] != 1
-            or state["signed_result_count"] != 1
-            or state["reputation_count"] != 1
-            or state["reference_count"] != 1
-            or state["outbox_state"] != "ACKED"
-            or state["inbox_state"] != "ACCEPTED"
-            or state["allocation_state"] != "RELEASED"
-            or state["allocation_released_at"] is None
-            or state["listing_allocated_gpu_count"] != state["listing_active_gpu_sum"]
-            or state["listing_allocated_gpu_count"] != 0
-            or state["listing_active_gpu_sum"] != 0
-            or state["listing_active_allocation_count"] != 0
-            or state["listing_allocated_gpu_count"] > state["listing_total_gpu_count"]
-        ):
-            raise AssertionError("R210 once-only terminal, release, capacity, Inbox or Outbox invariant failed")
+        checks = {
+            "terminal_job_status": state["job_status"] in {"COMPLETED", "FAILED"},
+            "terminal_at": state["terminal_at"] is not None,
+            "attempt_count": state["attempt_count"] == 1,
+            "allocation_count": state["allocation_count"] == 1,
+            "outbox_count": state["outbox_count"] == 1,
+            "inbox_count": state["inbox_count"] == 1,
+            "signed_result_count": state["signed_result_count"] == 1,
+            "reputation_count": state["reputation_count"] == 1,
+            "reference_count": state["reference_count"] == 1,
+            "outbox_state": state["outbox_state"] == "ACKED",
+            "inbox_state": state["inbox_state"] == "ACCEPTED",
+            "allocation_state": state["allocation_state"] == "RELEASED",
+            "allocation_released_at": state["allocation_released_at"] is not None,
+            "listing_capacity_matches_active_allocations": (
+                state["listing_allocated_gpu_count"] == state["listing_active_gpu_sum"]
+            ),
+            "listing_allocated_gpu_count_zero": state["listing_allocated_gpu_count"] == 0,
+            "listing_active_gpu_sum_zero": state["listing_active_gpu_sum"] == 0,
+            "listing_active_allocation_count_zero": state["listing_active_allocation_count"] == 0,
+            "listing_capacity_not_exceeded": (
+                state["listing_allocated_gpu_count"] <= state["listing_total_gpu_count"]
+            ),
+        }
+        failed = [name for name, passed in checks.items() if not passed]
+        if failed:
+            raise AssertionError(
+                "R210 once-only terminal, release, capacity, Inbox or Outbox invariant failed: "
+                + ", ".join(failed)
+            )
         delta = {
             "successful_jobs": state["reputation_successful_jobs"] - reputation_before["successful_jobs"],
             "worker_fault_jobs": state["reputation_worker_fault_jobs"] - reputation_before["worker_fault_jobs"],
@@ -1852,5 +1862,11 @@ def _execute_case(runtime: _R11Runtime, case: str, operation) -> None:
     try:
         operation()
     except Exception as error:
-        runtime._write_case({"case": case, "status": "FAIL", "error_type": type(error).__name__})
+        failed_case = {"case": case, "status": "FAIL", "error_type": type(error).__name__}
+        invariant_prefix = (
+            "R210 once-only terminal, release, capacity, Inbox or Outbox invariant failed: "
+        )
+        if type(error) is AssertionError and str(error).startswith(invariant_prefix):
+            failed_case["failed_invariants"] = str(error)[len(invariant_prefix):]
+        runtime._write_case(failed_case)
         raise

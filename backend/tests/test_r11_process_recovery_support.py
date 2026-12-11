@@ -24,6 +24,7 @@ from tools.r11_process_recovery import (
     _make_container_readable_profile,
     _callback_observations_for_scenario,
     _safe_callback_observations,
+    _execute_case,
     _R11Runtime,
     _RemoteProxyState,
 )
@@ -157,6 +158,88 @@ def test_proxy_control_exec_keeps_token_out_of_docker_arguments():
     assert "synthetic-r11-control-token" not in captured["args"]
     assert captured["env"]["R11_PROXY_CONTROL_URL"].startswith("http://127.0.0.1:8081/")
     assert captured["env"]["R11_PROXY_CONTROL_TOKEN"] == "synthetic-r11-control-token"
+
+
+def test_proxy_control_exec_allows_api_generation_binding():
+    runtime = object.__new__(_R11Runtime)
+    captured = {}
+
+    def compose(*args, process_env=None):
+        captured["args"] = args
+        captured["env"] = process_env
+        return subprocess.CompletedProcess(
+            args, 0, stdout='{"status":200,"body":{"configured":true}}', stderr=""
+        )
+
+    runtime._compose = compose
+    runtime._require = lambda result, _label: result
+    generation = "api-container:123:0123456789abcdef"
+
+    response = runtime._proxy_control_request(
+        "callback", "POST", "set-api-generation", "synthetic-r11-control-token",
+        {"generation": generation},
+    )
+
+    assert response == {"configured": True}
+    assert captured["env"]["R11_PROXY_CONTROL_URL"].endswith(
+        "/callback/set-api-generation"
+    )
+    assert captured["env"]["R11_PROXY_CONTROL_PAYLOAD"] == json.dumps(
+        {"generation": generation}, separators=(",", ":")
+    )
+
+
+def test_once_only_business_failure_names_the_failed_durable_invariant():
+    runtime = object.__new__(_R11Runtime)
+    state = {
+        "job_status": "COMPLETED",
+        "terminal_at": "terminal",
+        "attempt_count": 2,
+        "allocation_count": 1,
+        "outbox_count": 1,
+        "inbox_count": 1,
+        "signed_result_count": 1,
+        "reputation_count": 1,
+        "reference_count": 1,
+        "outbox_state": "ACKED",
+        "inbox_state": "ACCEPTED",
+        "allocation_state": "RELEASED",
+        "allocation_released_at": "released",
+        "listing_allocated_gpu_count": 0,
+        "listing_active_gpu_sum": 0,
+        "listing_active_allocation_count": 0,
+        "listing_total_gpu_count": 1,
+        "reputation_successful_jobs": 1,
+        "reputation_worker_fault_jobs": 0,
+        "reputation_category": "SUCCESS",
+    }
+
+    with pytest.raises(AssertionError, match="invariant failed: attempt_count"):
+        runtime._assert_once_only_business_effects(
+            state, reputation_before={"successful_jobs": 0, "worker_fault_jobs": 0}
+        )
+
+
+def test_r11_case_artifact_retains_only_allowlisted_invariant_diagnostics():
+    written = []
+    runtime = SimpleNamespace(_write_case=written.append)
+    message = (
+        "R210 once-only terminal, release, capacity, Inbox or Outbox invariant failed: "
+        "attempt_count, allocation_count"
+    )
+
+    def fail_case():
+        raise AssertionError(message)
+
+    with pytest.raises(AssertionError, match="attempt_count, allocation_count"):
+        _execute_case(runtime, "R11-F02", fail_case)
+
+    assert written == [{
+        "case": "R11-F02",
+        "status": "FAIL",
+        "error_type": "AssertionError",
+        "failed_invariants": "attempt_count, allocation_count",
+    }]
 
 
 def test_proxy_observation_snapshot_is_bounded_and_tracks_all_request_hashes():
