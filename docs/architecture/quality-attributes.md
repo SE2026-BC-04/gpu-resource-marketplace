@@ -6,7 +6,7 @@
 
 See [System Architecture](system-architecture.md), [SRS](../requirements.md) and [NFR](../non-functional-requirements.md).
 
-Phase 3 delta (TV1 authority-approved scope; overlay remains proposed until it lands on `main`): see [[NORMATIVE_DELTA_C_ABI.md](phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md)]. Until landing, this document stays binding as written; after landing, the overlay prevails for Phase 3 only within its approved scope. Technical reviews, affected-owner confirmations and CI remain required.
+Phase 3 delta (TV1 authority-approved scope; overlay remains proposed until it lands on `main`): see [NORMATIVE_DELTA_C_ABI.md](phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md)]. Until landing, this document stays binding as written; after landing, the overlay prevails for Phase 3 only within its approved scope. Technical reviews, affected-owner confirmations and CI remain required.
 
 ## 1. Scenario format and acceptance vocabulary
 

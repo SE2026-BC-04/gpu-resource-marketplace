@@ -6,7 +6,7 @@
 **Target path:** `docs/design/module-design.md`  
 **Scope:** the real simulation-only GPU Marketplace MVP (736 VU test target, 23-day history, 7-day Dispute filing, 18-hour CR response). The separate AD-090 assignment variant is out of scope.
 
-Phase 3 delta (TV1 authority-approved scope; overlay remains proposed until it lands on `main`): see [[NORMATIVE_DELTA_C_ABI.md](../architecture/phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md)]. Until landing, this document stays binding as written; after landing, the overlay prevails for Phase 3 only within its approved scope. Technical reviews, affected-owner confirmations and CI remain required.
+Phase 3 delta (TV1 authority-approved scope; overlay remains proposed until it lands on `main`): see [NORMATIVE_DELTA_C_ABI.md](../architecture/phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md)]. Until landing, this document stays binding as written; after landing, the overlay prevails for Phase 3 only within its approved scope. Technical reviews, affected-owner confirmations and CI remain required.
 
 ## 1. Goal and documentation workflow
 

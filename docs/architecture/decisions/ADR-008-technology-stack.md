@@ -7,7 +7,7 @@
 **Intended repository path:** `docs/architecture/decisions/ADR-008-technology-stack.md`  
 **Implementation / test status:** `NOT_RUN`; no application source, migrated schema, successful deployment or measured benchmark is claimed.
 
-Phase 3 delta (TV1 authority-approved scope; overlay remains proposed until it lands on `main`): see [[NORMATIVE_DELTA_C_ABI.md](../phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md)]. Until landing, this document stays binding as written; after landing, the overlay prevails for Phase 3 only within its approved scope. Technical reviews, affected-owner confirmations and CI remain required.
+Phase 3 delta (TV1 authority-approved scope; overlay remains proposed until it lands on `main`): see [NORMATIVE_DELTA_C_ABI.md](../phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md)]. Until landing, this document stays binding as written; after landing, the overlay prevails for Phase 3 only within its approved scope. Technical reviews, affected-owner confirmations and CI remain required.
 
 ## 1. Goal, scope and review boundary
 
