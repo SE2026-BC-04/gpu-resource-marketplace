@@ -74,7 +74,7 @@ export function buildFixturePlan(dataset, { sourceRevision, fixtureEpochUtc }) {
   const listings = Array.from({ length: counts.listings }, (_, i) => ({
     id: fixtureId("listing", i),
     worker_id: workerIds[Math.floor(i / 3)],
-    status: "ACTIVE",
+    status: Math.floor(i / 3) < 147 ? "ACTIVE" : "PAUSED",
     total_gpu_count: 4,
     allocated_gpu_count: 0,
     mock_price_per_hour: "12.50",
@@ -87,6 +87,8 @@ export function buildFixturePlan(dataset, { sourceRevision, fixtureEpochUtc }) {
     worker_id: activeWorkerIds[i % activeWorkerIds.length],
     listing_id: listings[(i % activeWorkerIds.length) * 3].id,
     lifecycle: "terminal_with_signed_result",
+      gpu_count: fixtureGpuCountForOrdinal(i),
+      duration_seconds: fixtureDurationForOrdinal(i),
     outcome_bucket: ["SUCCESS", "SUCCESS", "SUCCESS", "SUCCESS", "SUCCESS", "SUCCESS", "SUCCESS", "SUCCESS", "JOB_FAULT", "WORKER_FAULT"][
       ratioBucket(PROFILE.seed, `outcome|${i}`, 10)
     ],
