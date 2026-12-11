@@ -65,7 +65,7 @@ def _has_select(engine: Engine, role: str, table: str, column: str) -> bool:
 def signed_result_read_capability(migrated_database_with_teardown: Engine) -> None:
     """Skip as NOT_RUN while ACL-B is absent; reject partial or overbroad grants."""
     for table, columns in {
-        "jobs": {"client_id", "worker_id", "status"},
+        "jobs": {"id", "client_id", "worker_id", "status"},
         "workers": {"id", "user_id"},
     }.items():
         for column in columns:
