@@ -4,7 +4,8 @@
 > **Quyết định chủ dự án:** **OWNER-APPROVED REQUIREMENT**, ngày 21/10/2026<br>
 > **Trạng thái triển khai:** Quy tắc áp dụng từ các thay đổi tiếp theo; tài liệu này **chưa commit/merge** lên repository<br>
 > **Phạm vi:** GPU-001, GPU-002, GPU-003, GPU-004, GPU-005 và các Phase sau<br>
-> **Liên hệ quy trình hiện hành:** [Team Contribution Rules](team-contribution-rules.md) và [Change Control](change-control.md). Tài liệu này **bổ sung** điều kiện phối hợp liên Phase, không thay thế các mức L0–L3, reviewer hoặc thẩm quyền owner.
+> **Liên hệ quy trình hiện hành:** [Team Contribution Rules](team-contribution-rules.md) và [Change Control](change-control.md). Tài liệu này **bổ sung** điều kiện phối hợp liên Phase, không thay thế các mức L0–L3, reviewer hoặc thẩm quyền owner.<br>
+> **Phase 3 MVP:** once effective, the [Phase 3 review policy](team-contribution-rules.md#11-phase-3-review-policy) governs reviewer requirements (including §3 steps 5–6) and when an earlier ACK must be renewed; the `XPH-…` record and source/consumer confirmation for `CONFIRMED_IMPACT` remain required.
 
 ## 1. Nguyên tắc bắt buộc
 

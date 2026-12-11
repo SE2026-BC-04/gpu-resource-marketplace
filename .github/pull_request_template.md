@@ -50,6 +50,8 @@
 
 ## 6. Reviewer and merge gate
 
+> **Phase 3 MVP:** once effective, the [Phase 3 review policy](../docs/development/team-contribution-rules.md#11-phase-3-review-policy) applies instead of the human reviewer counts below: tick the first box when its technical review is recorded for the latest HEAD, and read "human review confirmation" as that review.
+
 - [ ] L0/L1: **one independent human reviewer**; L2/L3: **two independent human reviewers** have confirmed the latest diff through GitHub `Approve` or an explicit PR comment such as `Approved for merge`.
 - [ ] No PR author self-reviewed or self-merged; Codex review does not count toward the required human reviewer total.
 - [ ] Required discussions resolved; no unresolved P0/P1 issue, secret leak or failing required test.
