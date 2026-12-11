@@ -215,3 +215,52 @@ def test_native_api_login_returns_not_found_for_job_without_accepted_result(
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "SIGNED_RESULT_NOT_FOUND"
     assert set(response.json()["error"]) == {"code", "message", "request_id"}
+
+
+@pytest.mark.parametrize(
+    ("status", "failure_reason"),
+    [
+        pytest.param("FAILED", "SYSTEM_FAULT", id="system-fault"),
+        pytest.param("CANCELLED", None, id="cancelled"),
+    ],
+)
+def test_native_api_login_hides_jobs_without_worker_receipt(
+    world,
+    api_reader: PostgresSignedResultReader,
+    signed_result_read_capability: None,
+    status: str,
+    failure_reason: str | None,
+) -> None:
+    job, _candidate = world.seed()
+    with world.owner.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE jobs SET status = :status, failure_reason = :reason, "
+                "terminal_at = clock_timestamp() WHERE id = :job_id"
+            ),
+            {"status": status, "reason": failure_reason, "job_id": job.job_id},
+        )
+        connection.execute(
+            text(
+                "UPDATE allocations SET state = 'RELEASED', released_at = clock_timestamp() "
+                "WHERE job_id = :job_id"
+            ),
+            {"job_id": job.job_id},
+        )
+        connection.execute(
+            text("UPDATE gpu_listings SET allocated_gpu_count = 0 WHERE id = :listing_id"),
+            {"listing_id": job.listing_id},
+        )
+
+    client_id, _worker_user_id = _identities(world, UUID(job.job_id))
+    before = world.state(job)
+    response = _client(
+        AuthenticatedPrincipal(client_id, "CLIENT"),
+        api_reader,
+    ).get(f"/api/v1/jobs/{job.job_id}/signed-result")
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "SIGNED_RESULT_NOT_FOUND"
+    assert set(response.json()["error"]) == {"code", "message", "request_id"}
+    assert not {"payload", "signature", "accepted_at"} & response.json().keys()
+    assert world.state(job) == before
