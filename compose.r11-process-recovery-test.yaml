@@ -1,0 +1,65 @@
+# Test-only overlay for R11 process recovery. Both the data and token-protected
+# control listeners stay inside the uniquely labelled Compose app network.
+services:
+  r11-proxy:
+    image: ${GPM_IMAGE_NAMESPACE:-gpu-resource-marketplace}/backend:${GPM_IMAGE_TAG:-local}
+    pull_policy: never
+    command: ["python", "/run/r11/r11_fault_proxy.py"]
+    environment:
+      R11_PROXY_CONTROL_TOKEN: ${R11_PROXY_CONTROL_TOKEN:?Set an ephemeral R11 control token}
+      R11_PROXY_SIMULATOR_ORIGIN: http://simulator:8080
+      R11_PROXY_API_ORIGIN: http://api:8000
+    networks: [app]
+    volumes:
+      - type: bind
+        source: ./tools/r11_fault_proxy.py
+        target: /run/r11/r11_fault_proxy.py
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 2s
+
+  manager:
+    depends_on:
+      r11-proxy:
+        condition: service_healthy
+    volumes: !override
+      - type: bind
+        source: ${R11_MANAGER_PROFILE:?Set the generated R11 Manager test profile}
+        target: /run/manager/test-profile.json
+        read_only: true
+        bind:
+          create_host_path: false
+
+  simulator:
+    command: ["python", "/run/r11/r11_simulator_entry.py"]
+    environment:
+      SIMULATOR_MANAGER_DISPATCH_TOKEN: ${GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN:?Set an ephemeral Manager dispatch token}
+      R11_PROXY_CONTROL_TOKEN: ${R11_PROXY_CONTROL_TOKEN:?Set an ephemeral R11 control token}
+    depends_on:
+      r11-proxy:
+        condition: service_healthy
+    volumes: !override
+      - type: bind
+        source: ${R11_SIMULATOR_PROFILE:?Set the generated R11 Simulator test profile}
+        target: /run/simulator/runtime.test-profile.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SIMULATOR_SIGNER_BUNDLE_HOST_PATH:?Set an ephemeral registered signer bundle path}
+        target: /run/simulator/signer-bundle.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./tools/r11_simulator_entry.py
+        target: /run/r11/r11_simulator_entry.py
+        read_only: true
+        bind:
+          create_host_path: false

@@ -742,6 +742,23 @@ jobs:
         run: uv run --project backend --locked python tools/compose_smoke.py
       - name: Run provisioned-signer Manager to Backend Finalization E2E
         run: uv run --project backend --locked python tools/simulator_runtime_smoke.py
+      - name: Run R11 F01-F05 process recovery on a unique disposable project
+        env:
+          R11_EVIDENCE_DIR: ${{ runner.temp }}/r11-evidence
+          R11_EXPECTED_CHECKOUT_SHA: ${{ inputs.commit_sha || github.sha }}
+          R11_EXPECTED_SOURCE_SHA: ${{ steps.image-source.outputs.source_commit_sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/r11-evidence"
+          uv run --project backend --locked --group dev pytest tools/r11_process_recovery.py \
+            -q --junitxml "$RUNNER_TEMP/r11-evidence/r11-results.junit.xml"
+      - name: Upload R11 process-recovery evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: r11-process-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/r11-evidence/
+          if-no-files-found: warn
+          retention-days: 14
       - name: Stop the pre-existing local stack without deleting its volume
         if: always()
         env:
