@@ -1,7 +1,7 @@
 # C-ABI (P3C-01A): ABI and security contract
 
 Status: **PROPOSED. Not frozen.** Owner: TV3. Review class: L3 (two independent human reviewers).
-Baseline: `main@22b11da` (merged into this branch).
+Baseline: `main@70b409e` (merged into this branch).
 Assignment: [#189, TV1 comment](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7514587459) (preparation only).
 Design decisions: [TV1, DEC-P3-CABI-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7579484558), given on revision `bccd636`. Its verdict is design direction accepted,
 revision required before freeze. It is not an ABI freeze, an independent approval or a landing authorization.
@@ -9,6 +9,10 @@ Then [TV1, DEC-P3-CABI-02](https://github.com/SE2026-BC-04/gpu-resource-marketpl
 required (R198-06 to R198-09). It accepts DEC-02A (a retired quote signer is never granted again on that `JobEscrow`),
 DEC-02B (`claimId` is the action ID of `mintClaim`) and DEC-02C (stored action digest with finalized event evidence;
 `deploymentId()` on all four contracts, no `deploymentId` event field). It is not an ABI freeze or an L3 approval.
+Then [DEC-P3-CABI-03](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7593063902) (D15-01 to D15-05),
+[DEC-P3-CABI-04](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7607125649) (R198-01 to R198-09 and D15 accepted at design level, landing
+gates pending) and [TV1's landing packet](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7609425186), given on revision `7ab0304` (design
+accepted, final freeze gates pending). None is a stakeholder approval, a formal human approval or a freeze.
 
 These documents authorize no implementation, deployment, key provisioning or release parameter.
 Candidate values are marked `PENDING_PARAMS`. No test of any contract behavior has been run.
@@ -34,17 +38,26 @@ Where a document here adds something the reference does not contain, it says so.
 | [manifest.schema.json](manifest.schema.json), [MANIFEST_SEMANTICS.md](MANIFEST_SEMANTICS.md) | Deployment manifest structure, semantic rules, the three manifest classes with samples | PROPOSED, written |
 | [vectors/quote.json](vectors/quote.json), [vectors/siwe.json](vectors/siwe.json), [vectors/anchor.json](vectors/anchor.json), [vectors/action_digest.json](vectors/action_digest.json) | Quote, wallet proof, anchor commitment and action digest vectors | PROPOSED, written |
 | [vectors/README.md](vectors/README.md) | How to regenerate and check the vectors (documentation tools in `vectors/tools/`) | written |
+| [FREEZE_RECORD.md](FREEZE_RECORD.md) | File hashes (checked by `vectors/tools/artifact_hashes.py`), scope, open gates | PROPOSED, not frozen |
+| [LANDING_HANDOFF.md](LANDING_HANDOFF.md) | Landing order, landing statement, handoff per consumer | prepared, not in effect |
 
 ## Acknowledgements
 
-An entry changes only when the named owner records it with an exact revision.
+An entry changes only when the named owner records it with an exact revision. An acknowledgement is not asked for again
+while the content it names is unchanged.
 
-| Consumer | Needs from C-ABI | Deliveries that use it | ACK |
-|---|---|---|---|
-| TV1 | ABI, events, manifest, `actionId` semantics, role lanes, decisions below | A-RPC | core design accepted on `d0df70c` ([DEC-P3-CABI-02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7587544882)); ACK of the revision with R198-06 to R198-09 PENDING |
-| TV2 | Column types and bounds, enums, event keys, intent mapping, anchor obligation fields, D15 | B-FIN-SCHEMA, C-COMPARE inputs | PENDING |
-| TV4 | Base unit, amount constraints, vectors, quote fields, provider reference and version | D-PRICE, D-QUOTE | [ACK_WITH_ACTIONS](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7585022498) of `UNITS_AND_AMOUNT.md` at `1e32efd` (file unchanged since, blob `7506a5a6`), pricing consumer rules only |
-| TV5 | Quote fields, wallet proof, allowance flow, escrow states and errors, deadlines | E-INTENT, E-JOB, E-UI | [ACK_WITH_ACTIONS](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7584048133) on `d0df70c`, scoped to `UNITS_AND_AMOUNT.md` §§5.1-5.2, 6-7 and `SIGNING.md` §§1.1-1.5, 2.1-2.3, 4-5; both files unchanged since |
+| Consumer | Needs from C-ABI | Deliveries that use it | ACK | Changed after it |
+|---|---|---|---|---|
+| TV1 | ABI, events, manifest, `actionId` semantics, role lanes, decisions below | A-RPC | design accepted: DEC-P3-CABI-01 to 04, and on `7ab0304` [comment 7609425186](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7609425186). Not a formal human approval | after `7ab0304`: no contract, signing, ABI, schema or vector file |
+| TV2 | Column types and bounds, enums, event keys, intent mapping, anchor obligation fields, D15 | B-FIN-SCHEMA, C-COMPARE inputs | [ACK](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7609099316) on `7ab0304`, persistence consumer only. Not an L3 review, not a D15 retention approval, not a freeze. Exact DDL and ACL are in [#215](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/215) | after `7ab0304`: no contract, signing, ABI, schema or vector file |
+| TV4 | Base unit, amount constraints, vectors, quote fields, provider reference and version | D-PRICE, D-QUOTE | [ACK_WITH_ACTIONS](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7585022498) of `UNITS_AND_AMOUNT.md` at `1e32efd`, pricing consumer rules only | the file is unchanged (blob `7506a5a6fddb093ce0b3c31670babe3edad0a79b`) |
+| TV5 | Quote fields, wallet proof, allowance flow, escrow states and errors, deadlines | E-INTENT, E-JOB, E-UI | [ACK_WITH_ACTIONS](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7584048133) on `d0df70c`, scoped to `UNITS_AND_AMOUNT.md` §§5.1-5.2, 6-7 and `SIGNING.md` §§1.1-1.5, 2.1-2.3, 4-5 | `UNITS_AND_AMOUNT.md` unchanged; in `SIGNING.md` only §3.1 and §7 changed, so the named sections are unchanged |
+
+After `7ab0304` the only changes under `c-abi/` are this file and three new ones: `FREEZE_RECORD.md`,
+`LANDING_HANDOFF.md` and `vectors/tools/artifact_hashes.py`.
+
+A-RPC (TV1) and the reconciliation of [#213](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/213) (Agent B) use the manifest vectors with 87 cases and
+`E_FAUCET_ZERO`. The ABI is unchanged and is not rebuilt.
 
 ## Decisions and blockers
 
@@ -55,7 +68,7 @@ An entry changes only when the named owner records it with an exact revision.
 | CABI-B3 | `MAX_QUOTE_TTL` | DECIDED (DEC-P3-CABI-01) | Immutable and positive, checked at `fund` by subtraction. It bounds only the remaining lock time of an unbound deposit ([UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md) section 6). |
 | CABI-B4 | Payer authorization | DECIDED (DEC-P3-CABI-01) | Exact allowance, then `fund`, no permit. TV5 ACK required. |
 | CABI-B5 | Content on chain; D15 | DECIDED (DEC-P3-CABI-01) for the chain; D15-01 to D15-05 accepted (DEC-P3-CABI-03); retention PENDING_PARAMS | On chain only the necessary public addresses, amounts, opaque random IDs, expiry, role and event fields and commitments. D15-01 to D15-05 are accepted for fields, semantics and direction of access ([DEC-P3-CABI-03](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7593063902), [SIGNING.md](SIGNING.md) section 7). The retention horizon, how long a tombstone is kept and backup coverage are still PENDING_PARAMS. |
-| CABI-B6 | Freeze conditions | DECIDED (DEC-P3-CABI-01): all kept | Normative synchronization, applicable G1 to G3 gates, ACK of each affected owner and independent L3 reviews. None is satisfied yet. |
+| CABI-B6 | Freeze conditions | DECIDED (DEC-P3-CABI-01): all kept | Normative synchronization, applicable G1 to G3 gates, ACK of each affected owner and independent L3 reviews. The freeze is not reached; the state of each gate is in [FREEZE_RECORD.md](FREEZE_RECORD.md) section 3. |
 | CABI-B7 | Intent ID in the quote | DECIDED (DEC-P3-CABI-01) | `escrowId` is the only on-chain identifier of the intent; the eight-field `Quote` is unchanged ([SIGNING.md](SIGNING.md) section 1.4). |
 
 The decisions on the questions that [CONTRACTS.md](CONTRACTS.md) section 9 and

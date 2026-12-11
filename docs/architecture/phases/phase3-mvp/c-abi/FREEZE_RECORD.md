@@ -1,0 +1,128 @@
+# C-ABI freeze record
+
+Status: **PROPOSED. NOT FROZEN.** Owner: TV3. Review class: L3. Date: 2026-12-11.
+
+This record names the exact files, the scope they would be frozen for and the gates that are still open. It approves
+nothing. It was asked for in [TV1, #189 comment 7609425186][TV1-189], section 1. Handoff text:
+[LANDING_HANDOFF.md](LANDING_HANDOFF.md).
+
+## 1. Who changes the status
+
+1. Only TV1 moves the status, and only when every gate of section 3 has a link.
+2. At that moment `artifact_hashes.py --check` (section 5) must report `different=0` on the head being frozen.
+3. TV1 records the transition in a comment on [#198](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198)
+   that names the exact head. No file has to be edited for that; an edit would make a new head, and reviews are renewed
+   on a new head.
+4. If any listed file changes before then, the table is regenerated with `--write` and the affected reviews and
+   acknowledgements are renewed.
+
+## 2. Scope
+
+**Submitted for freeze: the interface design.** TV1 accepted it at design level
+([DEC-P3-CABI-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7579484558),
+[02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7587544882),
+[03](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7593063902),
+[04](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7607125649) and
+[comment 7609425186][TV1-189]). That is not stakeholder approval, a formal human approval or a freeze.
+
+- Units and amount rules ([UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md)).
+- Contract interface: functions, events, errors, enums, invariants, action binding, reads and exits
+  ([CONTRACTS.md](CONTRACTS.md)) and the [ABI artifact](abi/README.md).
+- Signed formats: Quote, wallet proof, result commitment, action digest, and the D15 fields, semantics and direction of
+  access ([SIGNING.md](SIGNING.md)), with their vectors.
+- Roles and deployment rules ([ROLES_DEPLOYMENT.md](ROLES_DEPLOYMENT.md)).
+- Deployment manifest schema, semantic rules and vectors ([MANIFEST_SEMANTICS.md](MANIFEST_SEMANTICS.md)).
+
+**Outside this scope.** Nothing below is accepted, frozen or authorized through this record:
+
+- contract implementation and contract behaviour;
+- the runtime manifest validator (A-RPC);
+- retention parameters and every other `PENDING_PARAMS` value;
+- deployment, addresses, keys, governance accounts and activation;
+- database DDL, ports, roles and grants (#215 and later deliveries).
+
+## 3. Gates still open
+
+State on 2026-12-11.
+
+| # | Gate | Who grants it | State |
+|---|---|---|---|
+| G-1 | Stakeholder decision on [CR-P3-BLOCKCHAIN-01 v0.2][CR], recorded on [#218](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218) | the stakeholder | **pending**. The route prepared is a stakeholder comment on #218 that cites the change request at `e1b7fa5` (route B of [TV3's options][PACKET]). TV1 has not recorded a choice of route |
+| G-2 | Normative synchronization: #218 lands before #198 or together with it | independent reviewers and the merger of #218 | **pending**: #218 is an open Draft |
+| G-3 | CI on the exact final head, with the latest `main` merged | GitHub Actions | `main@70b409e0f8fb9b6ec509e899080b04285d8ecc75` is merged; the run of the final head is in the description of #198 |
+| G-4 | Branch protection of `main` (read through the GitHub API) | GitHub | the status check `Required technical quality gate` is required. Required approving reviews: 0. The branch need not be up to date. Enforced for administrators; force pushes are not allowed |
+| G-5 | Two independent eligible human L3 reviews of the final diff | two humans, neither the author. Required by [AGENTS.md](../../../../../AGENTS.md) ("Code Review Rules"), [CONTRIBUTING.md](../../../../../CONTRIBUTING.md) and [comment 7609425186][TV1-189]; branch protection does not enforce it | **pending** |
+| G-6 | Acknowledgement of each affected owner | each owner | recorded in the [README matrix](README.md#acknowledgements). An acknowledgement of unchanged content is not asked for again |
+| G-7 | Applicable G1 to G3 gates (CABI-B6, DEC-P3-CABI-01) | TV1 | no record that they are satisfied for the freeze; the scoped G3 decisions cover implementation slices only |
+
+One point to settle with G-1: section 6 of the record in #218 closes the synchronization only when the stakeholder
+decision is recorded on `main`. A comment on #218 is not yet that.
+
+## 4. What does not block the freeze
+
+TV1 wrote, in [comment 7609425186][TV1-189]: "#198 does NOT wait for full #215 implementation, #211 contract behavior,
+PERF-736, A02B/A02C or retention parameter decisions outside this design scope. Any necessary unresolved contract
+conflict must be named, not concealed."
+
+| Item | Basis |
+|---|---|
+| Implementation of #215, with its exact DDL and ACL | the sentence above covers the implementation; TV3 reads the DDL and ACL design as part of #215 |
+| #211 (C-TOKEN) implementation and behaviour | the sentence above |
+| Retention parameters | the sentence above |
+| Other `PENDING_PARAMS` that change no interface (daily cap, lifetimes, `MAX_QUOTE_TTL`, admin delay, price, release identity) | TV3's position, [asked of TV1][PACKET], not answered. Release validation stays fail-closed (`E_PENDING_PARAMS`), and no production value is set |
+| The A-RPC runtime validator | TV3's position, [asked of TV1][PACKET], not answered. It consumes this interface |
+
+## 5. Files
+
+Every file under `c-abi/` except this record. Reproduce from the repository root:
+
+```sh
+python docs/architecture/phases/phase3-mvp/c-abi/vectors/tools/artifact_hashes.py --check   # must report different=0
+```
+
+`--write` regenerates the table. The SHA-256 of each `abi/<Contract>.abi.json` is also that contract's `abiSha256`.
+
+<!-- artifacts:begin -->
+| File | SHA-256 | Bytes |
+|---|---|---|
+| `CONTRACTS.md` | `374e6ce35736e9865d1e1005da0c623eb16a48e6d394d65febf92bd78ed25c4f` | 31002 |
+| `LANDING_HANDOFF.md` | `e20b471e009664d119d8d2751b03632d3adc2ead612af1894e441ead9312a901` | 8590 |
+| `MANIFEST_SEMANTICS.md` | `5c3667f6ed6a34fcd1e66c5e1a33e9bf88322738f3a1018803d05119548f91e1` | 16322 |
+| `README.md` | `a64e2956ab00ab30f3c96cfa61d087f17e4456a3341fab8d1ee95c7426cb5ae9` | 11512 |
+| `ROLES_DEPLOYMENT.md` | `e53c25eaf5015f1ecc38feac79b5edd202611f44a19e262a95f3151f677d6863` | 21791 |
+| `SIGNING.md` | `4de06fd8bed51c34f7ee791b782c27380598a23ca31d48b4667487c97f570765` | 25792 |
+| `UNITS_AND_AMOUNT.md` | `9873c8e7b8d0d6c536a84ae541e0777564e615587ce4a379c369b7b7abc07a81` | 11246 |
+| `abi/ComputeToken.abi.json` | `ab6af90f7170a2fe26a966f828351ff7d5c5d6ac95e058ce62518e80caad79c1` | 9099 |
+| `abi/GPURegistry.abi.json` | `6fd013c232a0aeb37ebb3deaaff93e68c63b6d6e319d72a163c9f88047c7d64d` | 7649 |
+| `abi/JobEscrow.abi.json` | `3dd77bd5b1f3d65c11f0f8a641ea2d453d12540b6d3a9eff809f714654902660` | 10876 |
+| `abi/README.md` | `0344768cedaee76a5faa9b0ad129bbcf751f619bfb7303e52aeb16b94acb2546` | 7500 |
+| `abi/ResultAnchor.abi.json` | `e7489cf5f43360fef153e07c0191d026d4a4d1980c1be401a4a802a0da59f76b` | 5994 |
+| `abi/declarations/ComputeToken.sol` | `949c5005a92f1f70d733f239af33c022cf0f0207019008927862ededb9c58e03` | 1983 |
+| `abi/declarations/GPURegistry.sol` | `01120e2286a0a1675d8aaa5252c27a7dce85ee47a7d1aa057529a211fc361d8a` | 2280 |
+| `abi/declarations/JobEscrow.sol` | `9e61bc89c6374f4a7251ffd790ec30ecf0ab27a42a7f8ee97ba04ae065f69476` | 4446 |
+| `abi/declarations/ResultAnchor.sol` | `5bb5fc7c12b885d15d531a0a5a96c11531e40bad482d88cb4571d274a7c94954` | 1550 |
+| `abi/pin.json` | `d7df10decf3990e6d22501a8db22671b31fb0b04f667fb6e45e007b8327d6b6d` | 722 |
+| `abi/signatures.json` | `e0aa57d91576dccef67af226541e40019e074cf68c644a7f39199524231e23de` | 69733 |
+| `abi/tools/build_abi.mjs` | `9bba5eb3c4f968856548b7e416c1625beb89fdae889017c5c283c25f6748d8a0` | 10609 |
+| `abi/tools/compare/Declaration.sol` | `744bed51f7354fd59b58f098fd7f8704d6bf95eaa22765403e222ac0d435fbba` | 557 |
+| `abi/tools/compare/Implementation.sol` | `e680d1d74ff1d038ae7aa7893081715a2296779f6aa973c595a4f3e55228b62f` | 865 |
+| `abi/tools/compare/cases.json` | `876a6d84027e33e0d229743210e0085f7beaed0d591513cae0abbcecfa9ea94f` | 2124 |
+| `manifest.schema.json` | `f195aceba34724c2fc85baf81b92f01ba5f9111511e7216bc9ac9a0558bd9b80` | 22702 |
+| `vectors/README.md` | `de96f418c25a631866f207814724221f1875e947b5664836d803e888f167de0d` | 3620 |
+| `vectors/action_digest.json` | `6dc510ab99e876db6e2d4d09e3254a727eac8680913c69f92c835084737bd7fc` | 71361 |
+| `vectors/anchor.json` | `04d22ba12edfb0a3418725de839f85b2bbbd9a40b6c2d661e68c5b574c9195f8` | 72599 |
+| `vectors/manifest_fixture_anvil.json` | `938ba48be058bfa2179a677e3a263fe12409426ac9b6f750ba445b2a20e615c1` | 10490 |
+| `vectors/manifest_negative.json` | `85b3766916cf0934339f2c9fe52044ca18605620cc9bcb3a7d4924ac8f3bdd41` | 47873 |
+| `vectors/manifest_release_template.json` | `51c3c8225a1209d2591b278ce8a0dfbd944eac909b156dc42c78714e3ec885a7` | 9413 |
+| `vectors/manifest_synthetic_anvil_verification.json` | `40bc93c0c236b6e179f18f2151a0e6f6c4ed83e7270e487bfdf0f25525263663` | 10481 |
+| `vectors/quote.json` | `8c2b8cc641c49674117cebc8b09a7b6eb46188bbec7088383d120a63cedf61cd` | 39163 |
+| `vectors/siwe.json` | `461a308eb4a38c1750a76e4fef1e7ac8d4b05038e40337e014699b5e4c1ea9c7` | 38349 |
+| `vectors/tools/artifact_hashes.py` | `e5cf5088687489b8b01e73dcb860f967df6a6aea5638ee61ca067202a5830662` | 2571 |
+| `vectors/tools/generate_vectors.py` | `d310de5d6082277038117d31ae1c5380183ecda404cab180a765d4dafcd096e6` | 34605 |
+| `vectors/tools/validate_manifest.py` | `c70f3c224f6f784ac42f6463f09d57a7855874a59d0f40621fa2d8ec5455f437` | 20793 |
+| `vectors/tools/verify_vectors.mjs` | `8e9b74b6ab93607d6bde735390fa84f224a646d544b3f7aacc774620c88ded66` | 16429 |
+<!-- artifacts:end -->
+
+[TV1-189]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7609425186
+[PACKET]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7612631265
+[CR]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6/docs/development/change-requests/CR-P3-BLOCKCHAIN-01.md
