@@ -54,18 +54,20 @@ from test_trusted_snapshot_v1 import LIMITS
         "cancel_during_close",
         "cancel_after_close_before_ack",
         "defer_ack_after_cancel",
+        "hold_listing_through_close_timeout",
     ),
     [
-        (False, None, False, False, False),
-        (True, None, False, False, False),
-        (False, "t2", False, False, False),
-        (True, "t2", False, False, False),
-        (False, "close", False, False, False),
-        (True, "close", False, False, False),
-        (False, None, True, False, False),
-        (False, None, False, True, False),
-        (False, None, True, False, True),
-        (True, None, False, False, True),
+        (False, None, False, False, False, False),
+        (True, None, False, False, False, False),
+        (False, "t2", False, False, False, False),
+        (True, "t2", False, False, False, False),
+        (False, "close", False, False, False, False),
+        (True, "close", False, False, False, False),
+        (False, None, True, False, False, False),
+        (False, None, False, True, False, False),
+        (False, None, True, False, True, False),
+        (True, None, False, False, True, False),
+        (False, None, False, False, False, True),
     ],
     ids=[
         "attached-cleanup-resolved",
@@ -78,6 +80,7 @@ from test_trusted_snapshot_v1 import LIMITS
         "attached-cancel-after-close-before-ack-lock",
         "attached-cancel-close-ack-deferred",
         "detached-cancel-close-ack-deferred",
+        "persistent-listing-contention-fails-closed-after-close-timeout",
     ],
 )
 def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
@@ -88,6 +91,7 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
     cancel_during_close: bool,
     cancel_after_close_before_ack: bool,
     defer_ack_after_cancel: bool,
+    hold_listing_through_close_timeout: bool,
 ) -> None:
     """T1 commits, T2 times out before COMMIT, then exact close and ACK are durable."""
     job, _ = native_world.seed()
@@ -99,6 +103,7 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
     t2_failed = threading.Event()
     close_operation_active = threading.Event()
     closure_committed = threading.Event()
+    close_attempt_started = threading.Event()
     close_completion_delivered = threading.Event()
     release_ack = threading.Event()
     acknowledgement_deferred = threading.Event()
@@ -125,6 +130,7 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
 
         def close_rolled_back(self, intent, *, report=None):
             close_attempts.append(intent)
+            close_attempt_started.set()
             close_operation_active.set()
             try:
                 closure = super().close_rolled_back(intent, report=report)
@@ -305,6 +311,57 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
             ).one()
             assert tuple(locked_state) == ("OPEN", intent.operation_id, None)
             assert native_world.state(job) == before
+
+            if hold_listing_through_close_timeout:
+                assert not detached and cleanup_fault_phase is None
+                assert not cancel_during_close and not cancel_after_close_before_ack
+                assert not defer_ack_after_cancel
+                # Keep the Listing lock held through both the original T2
+                # timeout and the exact-intent close timeout. This scope accepts
+                # availability loss but requires the owned intent to remain
+                # visible and all work to fail closed without ACK or retry.
+                assert await asyncio.wait_for(
+                    asyncio.to_thread(close_attempt_started.wait, 5), timeout=6
+                )
+                assert await asyncio.wait_for(
+                    asyncio.to_thread(close_completion_delivered.wait, 5), timeout=6
+                )
+                close_completion = next(
+                    item
+                    for item in delivered
+                    if item.operation.owner_identity[0] == "finalization_precommit_close"
+                )
+                assert type(close_completion.outcome.error) is DependencyUnavailable
+                assert close_completion.outcome.error.sqlstate == "55P03"
+                with pytest.raises(ManagerFinalizationCommitUnresolved):
+                    await runner_task
+                assert len(t2_completions) == 1, "the original T2 must not be submitted again"
+                assert len(
+                    [item for item in delivered if item.operation.owner_identity[0] == "finalize"]
+                ) == 1
+                assert close_attempts == [intent], "do not retry the exact close in this PR"
+                assert acknowledgement_inputs == [], "an OPEN intent cannot be ACKed"
+                assert native_world.state(job) == before
+                open_fence = holder.execute(
+                    text(
+                        "SELECT settlement_state, settlement_operation_id, settlement_closed_as, "
+                        "settlement_owner_instance "
+                        "FROM execution_attempts WHERE job_id = :job"
+                    ),
+                    {"job": job.job_id},
+                ).one()
+                assert tuple(open_fence) == (
+                    "OPEN",
+                    intent.operation_id,
+                    None,
+                    finalizers[0]._owner_instance,
+                )
+                with pytest.raises(ManagerResourceOutcomeDeliveryError) as failed_drain:
+                    await composition.resources.finalization_outcome_owner.drain()
+                assert t2_completion in failed_drain.value.unresolved_completions
+                assert composition.resources.finalization_outcome_owner.has_fatal_outcome
+                return
+
             transaction.commit()
             transaction = None
             holder.close()
@@ -453,8 +510,27 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
                 else:
                     with pytest.raises(ManagerResourceOutcomeDeliveryError) as failed_drain:
                         await composition.resources.finalization_outcome_owner.drain()
-                assert close_completion in failed_drain.value.unresolved_completions
+                ack_completion = next(
+                    item
+                    for item in delivered
+                    if item.operation.owner_identity[0] == "fence_acknowledgement"
+                )
+                assert ack_completion in failed_drain.value.unresolved_completions
+                assert (
+                    type(ack_completion.outcome.value)
+                    is FenceAcknowledgementDeferred
+                )
                 assert acknowledgement_inputs == [closure], "deferred ACK must not be retried blindly"
+                unresolved_ack_cleanup = [
+                    report
+                    for report in admission.snapshot().unresolved_db_ownership
+                    if report.operation.operation_id == ack_completion.operation.operation_id
+                ]
+                assert len(unresolved_ack_cleanup) == 1
+                assert unresolved_ack_cleanup[0].disposition is None
+                assert not unresolved_ack_cleanup[0].conflicting_reports
+                assert admission.snapshot().db_admissions_closed
+                assert not admission.snapshot().db_ownership_complete
                 with native_world.owner.connect() as connection:
                     deferred_fence = connection.execute(
                         text(
@@ -593,11 +669,21 @@ def test_t2_precommit_lock_timeout_respects_exact_intent_ownership(
         ("during_close", "acknowledged"),
         ("after_close_before_ack", "acknowledged"),
         ("during_close", "deferred"),
+        ("during_ack", "acknowledged"),
+        ("during_ack", "deferred"),
+        ("during_ack", "failed"),
+        ("during_ack", "unknown"),
+        ("during_ack", "unresolved_cleanup"),
     ],
     ids=[
         "attached-cancel-during-rolled-back-close",
         "attached-cancel-waiting-for-rolled-back-close-ack-lock",
         "late-rolled-back-close-deferred-ack",
+        "ack-cancel-accepted-late-success-cleanup-resolved",
+        "ack-cancel-accepted-late-deferred",
+        "ack-cancel-accepted-late-failure",
+        "ack-cancel-accepted-late-unknown-commit",
+        "ack-cancel-accepted-late-success-cleanup-unresolved",
     ],
 )
 def test_rolled_back_result_close_cancellation_retains_exact_fence_owner(
@@ -621,6 +707,8 @@ def test_rolled_back_result_close_cancellation_retains_exact_fence_owner(
     release_acknowledgement = threading.Event()
     acknowledgement_deferred = threading.Event()
     acknowledgement_returned = threading.Event()
+    acknowledgement_finished = threading.Event()
+    ack_completion_delivered = threading.Event()
     intents = []
     closures = []
     acknowledgement_inputs = []
@@ -674,14 +762,50 @@ def test_rolled_back_result_close_cancellation_retains_exact_fence_owner(
         def acknowledge(self, closure, *, report=None):
             acknowledgement_inputs.append(closure)
             acknowledgement_started.set()
+            if cancel_window == "during_ack":
+                if not release_acknowledgement.wait(10):
+                    raise TimeoutError("test did not release the accepted ACK operation")
             if ack_result == "deferred":
+                assert report is not None
+                report(
+                    UowCleanupReport(
+                        CleanupDisposition.NO_OWNERSHIP_ACQUIRED,
+                        frozenset({CleanupEvidence.NO_ACQUISITION}),
+                    )
+                )
                 acknowledgement_deferred.set()
+                acknowledgement_finished.set()
                 return FenceAcknowledgementDeferred(closure.intent.job_id)
-            if cancel_window == "during_close":
+            if cancel_window in {"during_close", "during_ack"}:
                 if not release_acknowledgement.wait(10):
                     raise TimeoutError("test did not release the ACK operation")
+            if cancel_window == "during_ack" and ack_result in {"failed", "unknown"}:
+                assert report is not None
+                report(
+                    UowCleanupReport(
+                        CleanupDisposition.NO_OWNERSHIP_ACQUIRED,
+                        frozenset({CleanupEvidence.NO_ACQUISITION}),
+                    )
+                )
+                acknowledgement_finished.set()
+                if ack_result == "unknown":
+                    raise composition_module.FinalizationCommitOutcomeUnknown(
+                        composition_module.ClosureExpectation(closure), "08007"
+                    )
+                raise RuntimeError("controlled ACK operation failure")
             result = super().acknowledge(closure, report=report)
+            if cancel_window == "during_ack" and ack_result == "unresolved_cleanup":
+                # The ACK is durable, but conflicting cleanup evidence means
+                # the canonical resource owner must keep settlement unresolved.
+                assert report is not None
+                report(
+                    UowCleanupReport(
+                        CleanupDisposition.UNRESOLVED,
+                        frozenset(),
+                    )
+                )
             acknowledgement_returned.set()
+            acknowledgement_finished.set()
             return result
 
     monkeypatch.setattr(composition_module, "FinalizationRepository", ControlledFinalizer)
@@ -731,6 +855,9 @@ def test_rolled_back_result_close_cancellation_retains_exact_fence_owner(
                 close_completion_delivered.set()
                 if completion.operation.owner_identity[0] == "finalization_rolled_back_close"
                 else None,
+                ack_completion_delivered.set()
+                if completion.operation.owner_identity[0] == "fence_acknowledgement"
+                else None,
             ),
             candidate_observation_seconds=5,
             deadline_observation_seconds=5,
@@ -760,7 +887,7 @@ def test_rolled_back_result_close_cancellation_retains_exact_fence_owner(
             candidate_scan_bound=1,
             due_scan_bound=1,
             acknowledgement_capacity=3,
-            acknowledgement_max_attempts=2,
+            acknowledgement_max_attempts=1 if cancel_window == "during_ack" else 2,
             wait_for_interval=stop_after_cycle,
         )
         acknowledgement_lock = None
@@ -857,6 +984,90 @@ def test_rolled_back_result_close_cancellation_retains_exact_fence_owner(
                         {"job": job.job_id},
                     ).one()
                 assert tuple(acknowledged) == ("IDLE", intent.operation_id, "ROLLED_BACK")
+                return
+
+            if cancel_window == "during_ack":
+                assert await asyncio.wait_for(
+                    asyncio.to_thread(acknowledgement_started.wait, 5), timeout=6
+                ), "ACK worker must start only after its bounded ticket was accepted"
+                assert acknowledgement_inputs == [closure]
+                close_completion = next(
+                    item
+                    for item in delivered
+                    if item.operation.owner_identity[0] == "finalization_rolled_back_close"
+                )
+                with native_world.owner.connect() as connection:
+                    before_ack = connection.execute(
+                        text(
+                            "SELECT settlement_state, settlement_operation_id, settlement_closed_as "
+                            "FROM execution_attempts WHERE job_id = :job"
+                        ),
+                        {"job": job.job_id},
+                    ).one()
+                assert tuple(before_ack) == ("CLOSED", intent.operation_id, "ROLLED_BACK")
+                runner_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await runner_task
+                # Accepted ACK work still owns the exact closure; drain cannot
+                # report success while that worker outcome is outstanding.
+                with pytest.raises(ManagerResourceOutcomeDeliveryError):
+                    await composition.resources.finalization_outcome_owner.drain()
+                release_acknowledgement.set()
+                assert await asyncio.wait_for(
+                    asyncio.to_thread(acknowledgement_finished.wait, 5), timeout=6
+                )
+                assert await asyncio.wait_for(
+                    asyncio.to_thread(ack_completion_delivered.wait, 5), timeout=6
+                )
+                assert acknowledgement_inputs == [closure], "never resend an accepted ACK blindly"
+                assert len([item for item in delivered if item.operation.owner_identity[0] == "finalize"]) == 1
+                assert native_world.state(job) == before
+                with native_world.owner.connect() as connection:
+                    final_fence = connection.execute(
+                        text(
+                            "SELECT settlement_state, settlement_operation_id, settlement_closed_as "
+                            "FROM execution_attempts WHERE job_id = :job"
+                        ),
+                        {"job": job.job_id},
+                    ).one()
+                if ack_result == "acknowledged":
+                    await asyncio.wait_for(
+                        composition.resources.finalization_outcome_owner.drain(), timeout=10
+                    )
+                    assert tuple(final_fence) == ("IDLE", intent.operation_id, "ROLLED_BACK")
+                    assert admission.snapshot().db_ownership_complete
+                    assert not composition.resources.finalization_outcome_owner.has_fatal_outcome
+                else:
+                    with pytest.raises(ManagerResourceOutcomeDeliveryError) as failed_drain:
+                        await composition.resources.finalization_outcome_owner.drain()
+                    expected_state = "IDLE" if ack_result == "unresolved_cleanup" else "CLOSED"
+                    assert tuple(final_fence) == (
+                        expected_state,
+                        intent.operation_id,
+                        "ROLLED_BACK",
+                    )
+                    assert composition.resources.finalization_outcome_owner.has_fatal_outcome
+                    assert len(failed_drain.value.unresolved_completions) == 1
+                    if ack_result == "unknown" or ack_result == "unresolved_cleanup":
+                        assert (
+                            failed_drain.value.unresolved_completions[0].operation.owner_identity[0]
+                            == "fence_acknowledgement"
+                        )
+                        if ack_result == "unresolved_cleanup":
+                            ack_operation_id = (
+                                failed_drain.value.unresolved_completions[0].operation.operation_id
+                            )
+                            unresolved_ack = [
+                                item
+                                for item in admission.snapshot().unresolved_db_ownership
+                                if item.operation.operation_id == ack_operation_id
+                            ]
+                            assert len(unresolved_ack) == 1
+                            assert unresolved_ack[0].conflicting_reports
+                            assert admission.snapshot().db_admissions_closed
+                            assert not admission.snapshot().db_ownership_complete
+                    else:
+                        assert failed_drain.value.unresolved_completions == (close_completion,)
                 return
 
             assert await asyncio.wait_for(

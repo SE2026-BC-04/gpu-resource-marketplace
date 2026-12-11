@@ -1009,92 +1009,112 @@ class ManagerOwnedResources:
         ) -> bool:
             """Repeat only this closure's ACK within its explicit attempt budget."""
             last_completion: ManagerResourceCompletion | None = None
-            async with acknowledgement_lock:
-                while attempts_used < acknowledgement_max_attempts:
-                    attempts_used += 1
+            ack_observation_started = False
+            try:
+                async with acknowledgement_lock:
+                    while attempts_used < acknowledgement_max_attempts:
+                        attempts_used += 1
 
-                    async def reconcile_detached_ack(
-                        detached: ManagerResourceCompletion,
-                    ) -> bool:
-                        error = detached.outcome.error
-                        if (
-                            type(error) is FinalizationCommitOutcomeUnknown
-                            and type(error.expected) is ClosureExpectation
-                            and error.expected.closure == closure
-                        ):
-                            if attempts_used < acknowledgement_max_attempts:
-                                return await acknowledge_closure(
-                                    closure,
-                                    source_completion,
-                                    attempts_used=attempts_used,
-                                )
-                            owner.mark_unresolved(detached)
-                            return True
-                        if error is None:
-                            result = detached.outcome.value
-                            if (
-                                type(result) is FenceAcknowledged
-                                and result.job_id == closure.intent.job_id
-                            ):
+                        async def reconcile_detached_ack(
+                            detached: ManagerResourceCompletion,
+                        ) -> bool:
+                            if not db_cleanup_is_resolved(detached):
+                                owner.mark_unresolved(detached)
                                 return True
+                            error = detached.outcome.error
                             if (
-                                type(result) is FenceWriteRolledBack
-                                and result.job_id == closure.intent.job_id
-                                and attempts_used < acknowledgement_max_attempts
+                                type(error) is FinalizationCommitOutcomeUnknown
+                                and type(error.expected) is ClosureExpectation
+                                and error.expected.closure == closure
                             ):
-                                return await acknowledge_closure(
-                                    closure,
-                                    source_completion,
-                                    attempts_used=attempts_used,
-                                )
-                        # Deferred, mismatched, failed, or unrecognized outcomes
-                        # retain the exact source closure and block lifecycle.
-                        owner.mark_unresolved(source_completion)
-                        return True
+                                if attempts_used < acknowledgement_max_attempts:
+                                    return await acknowledge_closure(
+                                        closure,
+                                        source_completion,
+                                        attempts_used=attempts_used,
+                                    )
+                                owner.mark_unresolved(detached)
+                                return True
+                            if error is None:
+                                result = detached.outcome.value
+                                if (
+                                    type(result) is FenceAcknowledged
+                                    and result.job_id == closure.intent.job_id
+                                ):
+                                    return True
+                                if (
+                                    type(result) is FenceWriteRolledBack
+                                    and result.job_id == closure.intent.job_id
+                                    and attempts_used < acknowledgement_max_attempts
+                                ):
+                                    return await acknowledge_closure(
+                                        closure,
+                                        source_completion,
+                                        attempts_used=attempts_used,
+                                    )
+                            # Deferred, mismatched, failed, or unrecognized outcomes
+                            # retain the exact source closure and block lifecycle.
+                            owner.mark_unresolved(source_completion)
+                            return True
 
-                    def acknowledge(report_sink: UowCleanupReportSink):
-                        return finalizer.acknowledge(closure, report=report_sink)
+                        def acknowledge(report_sink: UowCleanupReportSink):
+                            return finalizer.acknowledge(closure, report=report_sink)
 
-                    completion = await observe_uow(
-                        kind="fence_acknowledgement",
-                        lane=ManagerResourceLane.FINALIZATION_DEADLINE,
-                        operation=acknowledge,
-                        wait_after_observation=True,
-                        detached_reconciler=reconcile_detached_ack,
-                    )
-                    if completion is None:
-                        break
-                    last_completion = completion
-                    if completion.outcome.error is not None:
-                        error = completion.outcome.error
+                        # There is no suspension between taking the ACK lock and
+                        # this call's bounded submit. Once observe_uow suspends,
+                        # its exact ACK ticket is owned by the outcome owner.
+                        ack_observation_started = True
+                        completion = await observe_uow(
+                            kind="fence_acknowledgement",
+                            lane=ManagerResourceLane.FINALIZATION_DEADLINE,
+                            operation=acknowledge,
+                            wait_after_observation=True,
+                            detached_reconciler=reconcile_detached_ack,
+                        )
+                        if completion is None:
+                            break
+                        last_completion = completion
+                        if not db_cleanup_is_resolved(completion):
+                            owner.mark_unresolved(completion)
+                            return False
+                        if completion.outcome.error is not None:
+                            error = completion.outcome.error
+                            if (
+                                type(error) is FinalizationCommitOutcomeUnknown
+                                and type(error.expected) is ClosureExpectation
+                                and error.expected.closure == closure
+                            ):
+                                if attempts_used < acknowledgement_max_attempts:
+                                    continue
+                            break
+                        result = completion.outcome.value
                         if (
-                            type(error) is FinalizationCommitOutcomeUnknown
-                            and type(error.expected) is ClosureExpectation
-                            and error.expected.closure == closure
+                            type(result) is FenceAcknowledged
+                            and result.job_id == closure.intent.job_id
                         ):
-                            if attempts_used < acknowledgement_max_attempts:
-                                continue
+                            return True
+                        if (
+                            type(result) is FenceWriteRolledBack
+                            and result.job_id == closure.intent.job_id
+                            and attempts_used < acknowledgement_max_attempts
+                        ):
+                            continue
+                        # Deferred is a no-write capacity signal. The exact source
+                        # outcome remains unresolved; never turn it into success.
+                        if (
+                            type(result) is FenceAcknowledgementDeferred
+                            and result.job_id == closure.intent.job_id
+                        ):
+                            break
                         break
-                    result = completion.outcome.value
-                    if (
-                        type(result) is FenceAcknowledged
-                        and result.job_id == closure.intent.job_id
-                    ):
-                        return True
-                    if (
-                        type(result) is FenceWriteRolledBack
-                        and result.job_id == closure.intent.job_id
-                        and attempts_used < acknowledgement_max_attempts
-                    ):
-                        continue
-                    # Deferred is a no-write capacity signal. The exact source
-                    # outcome remains unresolved; never turn it into success.
-                    if (
-                        type(result) is FenceAcknowledgementDeferred
-                        and result.job_id == closure.intent.job_id
-                    ):
-                        break
-                    break
+            except asyncio.CancelledError:
+                if not ack_observation_started:
+                    # Cancellation while waiting for the ACK lock precedes
+                    # ownership transfer; retain the exact known close locally.
+                    owner.mark_unresolved(source_completion)
+                # After observation starts, observe_uow detached the accepted
+                # ACK ticket. Its exact late result decides closure ownership.
+                raise
             if (
                 last_completion is not None
                 and type(last_completion.outcome.error)
@@ -1274,6 +1294,10 @@ class ManagerOwnedResources:
             # an ACK ticket exists must not orphan a durable CLOSED intent.
             try:
                 return await acknowledge_closure(closure, closed)
+            except asyncio.CancelledError:
+                # acknowledge_closure distinguishes cancellation before ACK
+                # ownership transfer from cancellation of a tracked ACK UoW.
+                raise
             except BaseException:
                 owner.mark_unresolved(closed)
                 raise
