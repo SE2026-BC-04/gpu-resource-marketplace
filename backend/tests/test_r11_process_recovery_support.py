@@ -242,6 +242,54 @@ def test_r11_case_artifact_retains_only_allowlisted_invariant_diagnostics():
     }]
 
 
+def test_f02_waits_for_dispatch_outbox_ack_before_final_business_invariants():
+    runtime = object.__new__(_R11Runtime)
+    states = [
+        {"job_status": "COMPLETED", "outbox_state": "PENDING"},
+        {"job_status": "COMPLETED", "outbox_state": "ACKED"},
+    ]
+    calls = []
+
+    def wait_for(_job_id, predicate, *, timeout, description):
+        state = states.pop(0)
+        calls.append((timeout, description))
+        assert predicate(state)
+        return state
+
+    runtime._wait_for = wait_for
+    result = runtime._wait_terminal_outbox_ack("33333333-3333-4333-8333-333333333333", timeout=10)
+
+    assert result["outbox_state"] == "ACKED"
+    assert len(calls) == 2
+    assert calls[0][1] == "terminal:33333333-3333-4333-8333-333333333333"
+    assert calls[1][1] == "terminal result with acknowledged Outbox"
+    assert 0 < calls[1][0] <= calls[0][0]
+
+
+def test_f04_pauses_callback_sender_until_restarted_api_generation_is_bound():
+    runtime = object.__new__(_R11Runtime)
+    events = []
+    runtime._pause = lambda service: events.append(("pause", service))
+    runtime._unpause = lambda service: events.append(("unpause", service))
+    runtime.callback_state = SimpleNamespace(
+        release=SimpleNamespace(set=lambda: events.append(("release", "lost-ack")))
+    )
+
+    with runtime._paused_simulator_for_callback_restart() as resume_sender:
+        events.append(("bind", "restarted-api-generation"))
+        resume_sender()
+        events.append(("retry", "enabled"))
+        resume_sender()
+
+    assert events == [
+        ("pause", "simulator"),
+        ("bind", "restarted-api-generation"),
+        ("release", "lost-ack"),
+        ("unpause", "simulator"),
+        ("retry", "enabled"),
+    ]
+
+
 def test_proxy_observation_snapshot_is_bounded_and_tracks_all_request_hashes():
     state = _Barrier()
     for index in range(40):

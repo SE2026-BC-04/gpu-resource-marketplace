@@ -9,6 +9,7 @@ project in fixture teardown. No Manager/Simulator/API behavior is mocked.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import hashlib
 import http.client
 import json
@@ -21,7 +22,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1200,12 +1201,7 @@ class _R11Runtime:
     def _wait_terminal(
         self, job_id: str, *, reputation_before: dict[str, int], timeout: float = 150
     ) -> dict[str, Any]:
-        state = self._wait_for(
-            job_id,
-            lambda row: row["job_status"] in {"COMPLETED", "FAILED", "CANCELLED"},
-            timeout=timeout,
-            description=f"terminal:{job_id}",
-        )
+        state = self._wait_terminal_outbox_ack(job_id, timeout=timeout)
         if state["job_status"] == "CANCELLED":
             raise AssertionError("R11 demo execution was unexpectedly cancelled")
         if state["attempt_count"] != 1 or state["allocation_count"] != 1 or state["outbox_count"] != 1:
@@ -1224,6 +1220,46 @@ class _R11Runtime:
             state, reputation_before=reputation_before
         )
         return state
+
+    def _wait_terminal_outbox_ack(self, job_id: str, *, timeout: float) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        terminal_statuses = {"COMPLETED", "FAILED", "CANCELLED"}
+        state = self._wait_for(
+            job_id,
+            lambda row: row["job_status"] in terminal_statuses,
+            timeout=timeout,
+            description=f"terminal:{job_id}",
+        )
+        if state["job_status"] == "CANCELLED" or state["outbox_state"] == "ACKED":
+            return state
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError("R210 terminal Job did not receive its dispatch Outbox ACK in time")
+        return self._wait_for(
+            job_id,
+            lambda row: row["job_status"] in terminal_statuses
+            and row["outbox_state"] == "ACKED",
+            timeout=remaining,
+            description="terminal result with acknowledged Outbox",
+        )
+
+    @contextmanager
+    def _paused_simulator_for_callback_restart(self) -> Iterator[Callable[[], None]]:
+        self._pause("simulator")
+        paused = True
+
+        def resume_sender() -> None:
+            nonlocal paused
+            if not paused:
+                return
+            self.callback_state.release.set()
+            self._unpause("simulator")
+            paused = False
+
+        try:
+            yield resume_sender
+        finally:
+            resume_sender()
 
     def _service_pid(self, service: str) -> tuple[str, str]:
         if service not in {"api", "manager", "simulator"}:
@@ -1532,6 +1568,30 @@ class _R11Runtime:
         self.callback_state.set_api_generation(api_generation_before)
         listing_id, job_id, details = self._listing_and_job()
         self.callback_state.wait_reached()
+        with self._paused_simulator_for_callback_restart() as resume_sender:
+            self._case_f04_after_initial_ack(
+                api_container_before=api_container_before,
+                api_process_before=api_process_before,
+                api_started_at_before=api_started_at_before,
+                api_generation_before=api_generation_before,
+                listing_id=listing_id,
+                job_id=job_id,
+                details=details,
+                resume_sender=resume_sender,
+            )
+
+    def _case_f04_after_initial_ack(
+        self,
+        *,
+        api_container_before: str,
+        api_process_before: str,
+        api_started_at_before: str,
+        api_generation_before: str,
+        listing_id: str,
+        job_id: str,
+        details: dict[str, Any],
+        resume_sender: Callable[[], None],
+    ) -> None:
         committed = self._job_state(job_id)
         if (committed is None or committed["inbox_count"] != 1
                 or committed["attempt_count"] != 1 or committed["outbox_count"] != 1
@@ -1568,7 +1628,9 @@ class _R11Runtime:
         if api_generation_after == api_generation_before:
             raise AssertionError("F04 API restart did not establish a distinct process generation")
         self.callback_state.set_api_generation(api_generation_after)
-        self.callback_state.release.set()
+        # The Simulator is resumed only after the proxy is bound to the new API
+        # generation, so downtime cannot consume the bounded callback retry budget.
+        resume_sender()
         elapsed_before_retry_observation = time.monotonic() - killed["kill_monotonic"]
         remaining = _RECOVERY_LIMIT_SECONDS - elapsed_before_retry_observation
         if remaining <= 0:
