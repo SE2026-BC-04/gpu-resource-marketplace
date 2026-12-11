@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from hashlib import sha256
 from uuid import UUID, uuid4
 
 import pytest
@@ -22,7 +23,7 @@ from gpu_marketplace.attachments.consumer import (
 )
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 
-_DIGEST = "a" * 64
+_DIGEST = sha256(b"data").hexdigest()
 
 
 class Purpose(StrEnum):
@@ -97,6 +98,14 @@ class FakeArtifactStore:
         self.finalize_calls = 0
         self.snapshot_calls = 0
         self.pin_calls = 0
+        self.get_manifest_calls = 0
+        self.deleted_snapshot_keys: set[tuple[UUID, str, str]] = set()
+        self.expired_snapshot_keys: set[tuple[UUID, str, str]] = set()
+        self.unfinished_snapshot_sources: dict[
+            tuple[UUID, str, str], tuple[UUID, str, str, int]
+        ] = {}
+        self.expire_snapshot_after_unknown_once = False
+        self.terminal_intent_states: dict[UUID, str] = {}
         self.fail_after_reserve_once = False
         self.fail_after_snapshot_once = False
         self.fail_after_upload_once = False
@@ -146,7 +155,15 @@ class FakeArtifactStore:
         if self.upload_in_progress_once:
             self.upload_in_progress_once = False
             raise StoreError("UPLOAD_IN_PROGRESS")
-        # The proposed operation replaces the complete staged body; it never appends.
+        if self.reservation_owners.get(reservation_id) != principal.user_id:
+            raise StoreError("OBJECT_NOT_FOUND")
+        request = next(
+            request for request, reservation in self.reservations.values()
+            if reservation.reservation_id == reservation_id
+        )
+        if len(content) != request.size_bytes or sha256(content).hexdigest() != request.sha256:
+            raise StoreError("DIGEST_MISMATCH")
+        # Replace only with a complete validated body; never append.
         self.staged_content[reservation_id] = content
         if self.upload_error is not None:
             raise self.upload_error
@@ -164,13 +181,20 @@ class FakeArtifactStore:
             for request, reservation in self.reservations.values()
             if reservation.reservation_id == reservation_id
         )
+        if self.reservation_owners.get(reservation_id) != principal.user_id:
+            raise StoreError("OBJECT_NOT_FOUND")
+        content = self.staged_content.get(reservation_id)
+        if content is None:
+            raise StoreError("OBJECT_VERSION_CONFLICT")
+        if len(content) != request.size_bytes or sha256(content).hexdigest() != request.sha256:
+            raise StoreError("DIGEST_MISMATCH")
         if self.interrupt_finalize_once:
             self.interrupt_finalize_once = False
             self.verifying_reservations.add(reservation_id)
             raise StoreError("STORAGE_UNAVAILABLE")
         self.verifying_reservations.discard(reservation_id)
-        digest = "b" * 64 if self.corrupt_finalize_digest else request.sha256
-        ref = Ref(reservation.object_id, "store-version-01", digest, request.size_bytes)
+        digest = "b" * 64 if self.corrupt_finalize_digest else sha256(content).hexdigest()
+        ref = Ref(reservation.object_id, "store-version-01", digest, len(content))
         manifest = Manifest(ref, principal.user_id, request.purpose, State.AVAILABLE)
         self.manifests[ref.object_id] = manifest
         if self.fail_after_finalize_once:
@@ -180,6 +204,7 @@ class FakeArtifactStore:
 
     def get_manifest(self, *, principal: AuthenticatedPrincipal, object_id: UUID) -> Manifest:
         self.seen_principals.append(principal)
+        self.get_manifest_calls += 1
         if self.get_manifest_error_code is not None:
             raise StoreError(self.get_manifest_error_code)
         manifest = self.manifests.get(object_id)
@@ -204,10 +229,32 @@ class FakeArtifactStore:
             old_source, manifest = prior
             if old_source != _identity(source):
                 raise StoreError("IDEMPOTENCY_CONFLICT")
+            if key in self.deleted_snapshot_keys:
+                raise StoreError("OBJECT_NOT_FOUND")
             if self.fail_after_snapshot_once:
                 self.fail_after_snapshot_once = False
                 raise StoreError("STORAGE_UNAVAILABLE")
             return manifest
+        unfinished_source = self.unfinished_snapshot_sources.get(key)
+        if unfinished_source is not None:
+            if unfinished_source != _identity(source):
+                raise StoreError("IDEMPOTENCY_CONFLICT")
+            if key in self.expired_snapshot_keys:
+                raise StoreError("UPLOAD_EXPIRED")
+        if self.expire_snapshot_after_unknown_once:
+            self.expire_snapshot_after_unknown_once = False
+            self.unfinished_snapshot_sources[key] = _identity(source)
+            self.expired_snapshot_keys.add(key)
+            raise StoreError("STORAGE_UNAVAILABLE")
+        source_manifest = self.manifests.get(source.object_id)
+        if source_manifest is None or source_manifest.owner_id != principal.user_id:
+            raise StoreError("OBJECT_NOT_FOUND")
+        if (
+            source_manifest.ref != source
+            or source_manifest.purpose is not Purpose.DURABLE_USER
+            or source_manifest.state is not State.AVAILABLE
+        ):
+            raise StoreError("OBJECT_VERSION_CONFLICT")
         copied = Ref(
             uuid4(),
             "snapshot-version-01",
@@ -231,14 +278,19 @@ class FakeArtifactStore:
             code = self.pin_error_code_once
             self.pin_error_code_once = None
             raise StoreError(code)
-        manifest = self.get_manifest(principal=principal, object_id=ref.object_id)
-        if manifest.ref != ref or manifest.purpose is not Purpose.TEMP_JOB:
-            raise StoreError("OBJECT_VERSION_CONFLICT")
         existing = self.pins.get(intent_id)
         if existing is not None:
             if existing.ref != ref:
                 raise StoreError("IDEMPOTENCY_CONFLICT")
+            terminal = self.terminal_intent_states.get(intent_id)
+            if terminal == "ADMITTED":
+                raise StoreError("ATTACHMENT_TRANSFERRED")
+            if terminal == "ABORTED_NO_JOB":
+                raise StoreError("ATTACHMENT_RELEASED")
             return existing
+        manifest = self.get_manifest(principal=principal, object_id=ref.object_id)
+        if manifest.ref != ref or manifest.purpose is not Purpose.TEMP_JOB:
+            raise StoreError("OBJECT_VERSION_CONFLICT")
         pin = Pin(intent_id, ref)
         self.pins[intent_id] = pin
         if self.fail_after_pin_once:
@@ -278,7 +330,7 @@ def test_upload_uses_authenticated_owner_and_replays_same_reservation_key() -> N
     principal = _principal()
     store = FakeArtifactStore()
     consumer = AttachmentConsumer(store=store)
-    request = _request()
+    request = replace(_request(), sha256=sha256(b"abcd").hexdigest())
 
     first = consumer.prepare_upload(principal=principal, request=request, chunks=[b"ab", b"cd"])
     second = consumer.prepare_upload(principal=principal, request=request, chunks=[b"ab", b"cd"])
@@ -303,6 +355,17 @@ def test_printable_space_is_allowed_in_idempotency_key() -> None:
 
     assert result.sha256 == _DIGEST
     assert store.created_reservations == 1
+
+
+@pytest.mark.parametrize("purpose", ["TEMP_JOB", "DURABLE_USER"])
+def test_upload_purpose_must_be_an_enum_member(purpose: str) -> None:
+    with pytest.raises(AttachmentConsumerError) as raised:
+        AttachmentConsumer(store=FakeArtifactStore()).prepare_upload(
+            principal=_principal(),
+            request=replace(_request(), purpose=purpose),  # type: ignore[arg-type]
+            chunks=[b"data"],
+        )
+    assert raised.value.code == "INVALID_ATTACHMENT"
 
 
 def test_manifest_lookup_failure_is_not_treated_as_unfinalized_upload() -> None:
@@ -344,7 +407,7 @@ def test_owner_is_derived_from_principal_and_foreign_object_is_not_visible() -> 
         )
 
     assert raised.value.code == "OBJECT_NOT_FOUND"
-    assert raised.value.operation is AttachmentStoreOperation.GET_MANIFEST
+    assert raised.value.operation is AttachmentStoreOperation.PIN_ATTACHMENT
     assert store.pins == {}
     assert store.seen_principals[0] is other_client
 
@@ -411,12 +474,20 @@ def test_upload_unknown_commit_replay_replaces_full_content_on_same_reservation(
     consumer = AttachmentConsumer(store=store)
 
     with pytest.raises(AttachmentStoreFailure) as raised:
-        consumer.prepare_upload(principal=principal, request=_request(), chunks=[b"ab", b"cd"])
+        consumer.prepare_upload(
+            principal=principal,
+            request=replace(_request(), sha256=sha256(b"abcd").hexdigest()),
+            chunks=[b"ab", b"cd"],
+        )
     assert raised.value.code == "STORAGE_UNAVAILABLE"
     assert raised.value.operation is AttachmentStoreOperation.UPLOAD
     assert store.finalize_calls == 0
 
-    result = consumer.prepare_upload(principal=principal, request=_request(), chunks=[b"ab", b"cd"])
+    result = consumer.prepare_upload(
+        principal=principal,
+        request=replace(_request(), sha256=sha256(b"abcd").hexdigest()),
+        chunks=[b"ab", b"cd"],
+    )
     reservation_id = next(iter(store.reservations.values()))[1].reservation_id
     assert result.object_id == next(iter(store.reservations.values()))[1].object_id
     assert store.staged_content[reservation_id] == b"abcd"
@@ -627,6 +698,9 @@ def test_snapshot_storage_unavailable_replay_uses_same_key_and_copy() -> None:
     assert raised.value.code == "STORAGE_UNAVAILABLE"
     assert raised.value.operation is AttachmentStoreOperation.SNAPSHOT_TO_TEMP
     assert store.pins == {}
+    # The durable source may be validly deleted after the snapshot commit but
+    # before its acknowledgement reaches this consumer.
+    del store.manifests[source.ref.object_id]
 
     pin = consumer.snapshot_durable_and_pin(
         principal=principal,
@@ -636,6 +710,91 @@ def test_snapshot_storage_unavailable_replay_uses_same_key_and_copy() -> None:
     )
     assert len(store.snapshots) == 1
     assert pin == store.pins[intent_id]
+
+
+def test_snapshot_replay_never_resurrects_a_deleted_target() -> None:
+    principal = _principal()
+    intent_id = uuid4()
+    store = FakeArtifactStore()
+    source = _saved_manifest(store, owner=principal, purpose=Purpose.DURABLE_USER)
+    store.fail_after_snapshot_once = True
+    consumer = AttachmentConsumer(store=store)
+    with pytest.raises(AttachmentStoreFailure):
+        consumer.snapshot_durable_and_pin(
+            principal=principal,
+            server_owned_intent_id=intent_id,
+            source=source.ref,
+            request_key="snapshot-key-01",
+        )
+    key = (principal.user_id, "snapshot_to_temp", "snapshot-key-01")
+    store.deleted_snapshot_keys.add(key)
+    del store.manifests[source.ref.object_id]
+
+    with pytest.raises(AttachmentStoreFailure) as raised:
+        consumer.snapshot_durable_and_pin(
+            principal=principal,
+            server_owned_intent_id=intent_id,
+            source=source.ref,
+            request_key="snapshot-key-01",
+        )
+
+    assert raised.value.code == "OBJECT_NOT_FOUND"
+    assert raised.value.operation is AttachmentStoreOperation.SNAPSHOT_TO_TEMP
+    assert store.snapshot_calls == 2
+    assert len(store.snapshots) == 1
+    assert store.pin_calls == 0
+
+
+def test_expired_unfinished_snapshot_replay_is_delegated_without_new_copy() -> None:
+    principal = _principal()
+    intent_id = uuid4()
+    store = FakeArtifactStore()
+    source = _saved_manifest(store, owner=principal, purpose=Purpose.DURABLE_USER)
+    store.expire_snapshot_after_unknown_once = True
+    consumer = AttachmentConsumer(store=store)
+    with pytest.raises(AttachmentStoreFailure) as first:
+        consumer.snapshot_durable_and_pin(
+            principal=principal,
+            server_owned_intent_id=intent_id,
+            source=source.ref,
+            request_key="snapshot-key-01",
+        )
+    assert first.value.code == "STORAGE_UNAVAILABLE"
+    del store.manifests[source.ref.object_id]
+
+    with pytest.raises(AttachmentStoreFailure) as replay:
+        consumer.snapshot_durable_and_pin(
+            principal=principal,
+            server_owned_intent_id=intent_id,
+            source=source.ref,
+            request_key="snapshot-key-01",
+        )
+
+    assert replay.value.code == "UPLOAD_EXPIRED"
+    assert replay.value.operation is AttachmentStoreOperation.SNAPSHOT_TO_TEMP
+    assert store.snapshot_calls == 2
+    assert not store.snapshots
+    assert store.pin_calls == 0
+
+
+def test_new_snapshot_source_validation_is_delegated_to_store() -> None:
+    principal = _principal()
+    store = FakeArtifactStore()
+    source = Ref(uuid4(), "durable-v1", _DIGEST, 4)
+
+    with pytest.raises(AttachmentStoreFailure) as raised:
+        AttachmentConsumer(store=store).snapshot_durable_and_pin(
+            principal=principal,
+            server_owned_intent_id=uuid4(),
+            source=source,
+            request_key="snapshot-key-01",
+        )
+
+    assert raised.value.code == "OBJECT_NOT_FOUND"
+    assert raised.value.operation is AttachmentStoreOperation.SNAPSHOT_TO_TEMP
+    assert store.snapshot_calls == 1
+    assert not store.snapshots
+    assert store.pin_calls == 0
 
 
 def test_snapshot_request_key_cannot_be_reused_for_a_different_source() -> None:
@@ -650,6 +809,7 @@ def test_snapshot_request_key_cannot_be_reused_for_a_different_source() -> None:
         source=first_source.ref,
         request_key="snapshot-key-01",
     )
+    del store.manifests[second_source.ref.object_id]
 
     with pytest.raises(AttachmentStoreFailure) as raised:
         consumer.snapshot_durable_and_pin(
@@ -661,7 +821,47 @@ def test_snapshot_request_key_cannot_be_reused_for_a_different_source() -> None:
 
     assert raised.value.code == "IDEMPOTENCY_CONFLICT"
     assert raised.value.operation is AttachmentStoreOperation.SNAPSHOT_TO_TEMP
+    assert store.snapshot_calls == 2
     assert len(store.snapshots) == 1
+    assert store.pin_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("intent_state", "same_ref", "expected_code"),
+    [
+        ("ADMITTED", True, "ATTACHMENT_TRANSFERRED"),
+        ("ABORTED_NO_JOB", True, "ATTACHMENT_RELEASED"),
+        ("ADMITTED", False, "IDEMPOTENCY_CONFLICT"),
+        ("ABORTED_NO_JOB", False, "IDEMPOTENCY_CONFLICT"),
+    ],
+)
+def test_terminal_pin_replay_is_authoritative_and_never_reads_manifest(
+    intent_state: str, same_ref: bool, expected_code: str
+) -> None:
+    principal = _principal()
+    store = FakeArtifactStore()
+    first = _saved_manifest(store, owner=principal, purpose=Purpose.TEMP_JOB)
+    second = _saved_manifest(store, owner=principal, purpose=Purpose.TEMP_JOB)
+    intent_id = uuid4()
+    historical_pin = Pin(intent_id, first.ref)
+    store.pins[intent_id] = historical_pin
+    store.terminal_intent_states[intent_id] = intent_state
+    # A terminal replay must be decided from the durable pin/intent record even
+    # if the object manifest is no longer available to this consumer.
+    del store.manifests[first.ref.object_id]
+    del store.manifests[second.ref.object_id]
+    ref = first.ref if same_ref else second.ref
+    manifest_reads = store.get_manifest_calls
+
+    with pytest.raises(AttachmentStoreFailure) as raised:
+        AttachmentConsumer(store=store).pin_attachment(
+            principal=principal, server_owned_intent_id=intent_id, ref=ref
+        )
+
+    assert raised.value.code == expected_code
+    assert raised.value.operation is AttachmentStoreOperation.PIN_ATTACHMENT
+    assert store.get_manifest_calls == manifest_reads
+    assert store.pins[intent_id] == historical_pin
     assert store.pin_calls == 1
 
 
@@ -734,11 +934,12 @@ def test_unavailable_temp_object_and_wrong_owner_manifest_fail_without_pin() -> 
     store = FakeArtifactStore()
     durable = _saved_manifest(store, owner=principal, purpose=Purpose.DURABLE_USER)
 
-    with pytest.raises(AttachmentConsumerError) as raised:
+    with pytest.raises(AttachmentStoreFailure) as raised:
         AttachmentConsumer(store=store).pin_attachment(
             principal=principal, server_owned_intent_id=uuid4(), ref=durable.ref
         )
-    assert raised.value.code == "INVALID_ATTACHMENT"
+    assert raised.value.code == "OBJECT_VERSION_CONFLICT"
+    assert raised.value.operation is AttachmentStoreOperation.PIN_ATTACHMENT
     assert store.pins == {}
 
     foreign_store = FakeArtifactStore()
@@ -750,7 +951,7 @@ def test_unavailable_temp_object_and_wrong_owner_manifest_fail_without_pin() -> 
             principal=principal, server_owned_intent_id=uuid4(), ref=foreign_ref
         )
     assert foreign.value.code == "OBJECT_NOT_FOUND"
-    assert foreign.value.operation is AttachmentStoreOperation.GET_MANIFEST
+    assert foreign.value.operation is AttachmentStoreOperation.PIN_ATTACHMENT
     assert foreign_store.pins == {}
 
 
@@ -766,12 +967,13 @@ def test_stale_attachment_identity_is_rejected_before_pin(field: str) -> None:
     else:
         stale_ref = replace(manifest.ref, size_bytes=manifest.ref.size_bytes + 1)
 
-    with pytest.raises(AttachmentConsumerError) as raised:
+    with pytest.raises(AttachmentStoreFailure) as raised:
         AttachmentConsumer(store=store).pin_attachment(
             principal=principal, server_owned_intent_id=uuid4(), ref=stale_ref
         )
 
-    assert raised.value.code == "INVALID_ATTACHMENT"
+    assert raised.value.code == "OBJECT_VERSION_CONFLICT"
+    assert raised.value.operation is AttachmentStoreOperation.PIN_ATTACHMENT
     assert store.pins == {}
 
 
@@ -825,3 +1027,101 @@ def test_mutable_attachment_reference_is_rejected() -> None:
             ref=MutableRef(uuid4(), "v1", _DIGEST, 4),  # type: ignore[arg-type]
         )
     assert raised.value.code == "INVALID_ATTACHMENT"
+
+
+@pytest.mark.parametrize("state", ["DELETE_PENDING", "DELETED"])
+def test_delete_accepts_only_documented_success_states(
+    state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FakeArtifactStore()
+    monkeypatch.setattr(store, "delete", lambda **kwargs: state)
+    assert AttachmentConsumer(store=store).delete_owned_attachment(
+        principal=_principal(), object_id=uuid4()
+    ) == state
+
+
+@pytest.mark.parametrize("state", ["", "AVAILABLE", "STAGING", "RESERVED", "VERIFYING", "UNKNOWN", None, 1])
+def test_delete_rejects_non_delete_states(
+    state: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FakeArtifactStore()
+    monkeypatch.setattr(store, "delete", lambda **kwargs: state)
+    with pytest.raises(AttachmentConsumerError) as raised:
+        AttachmentConsumer(store=store).delete_owned_attachment(
+            principal=_principal(), object_id=uuid4()
+        )
+    assert raised.value.code == "STORE_CONTRACT_VIOLATION"
+
+
+@pytest.mark.parametrize("invalid_content", [b"", b"dat", b"data!", b"xxxx"])
+def test_invalid_upload_content_never_finalizes_and_full_retry_works(
+    invalid_content: bytes,
+) -> None:
+    principal = _principal()
+    store = FakeArtifactStore()
+    consumer = AttachmentConsumer(store=store)
+    with pytest.raises(AttachmentStoreFailure) as raised:
+        consumer.prepare_upload(
+            principal=principal, request=_request(), chunks=[invalid_content]
+        )
+    assert raised.value.code == "DIGEST_MISMATCH"
+    assert raised.value.operation is AttachmentStoreOperation.UPLOAD
+    assert store.finalize_calls == 0
+    assert not store.staged_content
+    assert not store.manifests
+
+    ref = consumer.prepare_upload(
+        principal=principal, request=_request(), chunks=[b"da", b"ta"]
+    )
+    assert ref.sha256 == sha256(b"data").hexdigest()
+    assert ref.size_bytes == 4
+    assert store.created_reservations == 1
+    assert len(store.staged_content) == 1
+
+
+@pytest.mark.parametrize("corrupt_content", [b"dat", b"data!", b"xxxx"])
+def test_finalize_checks_actual_staged_bytes(corrupt_content: bytes) -> None:
+    class CorruptStagingStore(FakeArtifactStore):
+        def upload(
+            self, *, principal: AuthenticatedPrincipal, reservation_id: UUID,
+            chunks: Iterable[bytes],
+        ) -> None:
+            super().upload(principal=principal, reservation_id=reservation_id, chunks=chunks)
+            self.staged_content[reservation_id] = corrupt_content
+
+    store = CorruptStagingStore()
+    with pytest.raises(AttachmentStoreFailure) as raised:
+        AttachmentConsumer(store=store).prepare_upload(
+            principal=_principal(), request=_request(), chunks=[b"data"]
+        )
+    assert raised.value.operation is AttachmentStoreOperation.FINALIZE_UPLOAD
+    assert raised.value.code == "DIGEST_MISMATCH"
+    assert not store.manifests
+
+
+def test_interrupted_stream_requires_full_content_retry() -> None:
+    principal = _principal()
+    store = FakeArtifactStore()
+    consumer = AttachmentConsumer(store=store)
+
+    def broken_stream() -> Iterable[bytes]:
+        yield b"da"
+        raise RuntimeError("synthetic interrupted stream")
+
+    with pytest.raises(AttachmentStoreFailure) as raised:
+        consumer.prepare_upload(
+            principal=principal, request=_request(), chunks=broken_stream()
+        )
+    assert raised.value.operation is AttachmentStoreOperation.UPLOAD
+    assert not store.staged_content
+    assert store.finalize_calls == 0
+
+    with pytest.raises(AttachmentStoreFailure) as incomplete:
+        consumer.prepare_upload(principal=principal, request=_request(), chunks=[b"ta"])
+    assert incomplete.value.code == "DIGEST_MISMATCH"
+    assert not store.staged_content
+    assert store.finalize_calls == 0
+
+    consumer.prepare_upload(principal=principal, request=_request(), chunks=[b"da", b"ta"])
+    assert list(store.staged_content.values()) == [b"data"]
+    assert store.created_reservations == 1

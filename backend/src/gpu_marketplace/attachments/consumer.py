@@ -1,8 +1,9 @@
 """TV5's provisional E-ATTACH consumer orchestration.
 
-This module is intentionally adapter-free. ``ArtifactStore`` is a structural
-consumer view of the proposed PR #216 port; the real port, errors, adapter,
-routes, and persistence remain owned by TV2 and are not vendored here.
+This module is intentionally adapter-free. ``ArtifactStore`` is a temporary
+structural consumer view of the proposed PR #216 port; remove this local view
+and use the canonical port/errors when that interface is accepted and present
+on the base. The adapter, routes, and persistence remain owned by TV2.
 It preserves the complete immutable ref for the quote consumer; it does not
 define a competing fingerprint. Once available, quote construction uses
 ``gpu_marketplace.storage.policy.attachment_identity(ref)`` from PR #216.
@@ -24,6 +25,7 @@ from uuid import UUID
 
 _LOWER_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _REQUEST_KEY = re.compile(r"[ -~]{8,128}\Z")
+# Temporary normalization until #216's proposed ArtifactErrorCode is on base.
 _STORE_ERROR_CODES = frozenset(
     {
         "VALIDATION_ERROR",
@@ -37,6 +39,8 @@ _STORE_ERROR_CODES = frozenset(
         "UPLOAD_IN_PROGRESS",
         "INTENT_NOT_FOUND",
         "INTENT_NOT_PINNABLE",
+        "ATTACHMENT_TRANSFERRED",
+        "ATTACHMENT_RELEASED",
         "STORAGE_UNAVAILABLE",
     }
 )
@@ -62,7 +66,7 @@ class AttachmentPrincipal(Protocol):
 
 
 class AttachmentRef(Protocol):
-    """Read-only structural view of PR #216's frozen AttachmentRef."""
+    """Read-only structural view of PR #216's proposed AttachmentRef."""
 
     @property
     def object_id(self) -> UUID: ...
@@ -78,7 +82,7 @@ class AttachmentRef(Protocol):
 
 
 class ReserveUpload(Protocol):
-    purpose: object
+    purpose: StrEnum
     size_bytes: int
     sha256: str
     content_type: str
@@ -93,7 +97,7 @@ class UploadReservation(Protocol):
 class ObjectManifest(Protocol):
     ref: AttachmentRef
     owner_id: UUID
-    purpose: object
+    purpose: StrEnum
     state: object
 
 
@@ -261,27 +265,21 @@ class AttachmentConsumer:
         server_owned_intent_id: UUID,
         ref: AttachmentRef,
     ) -> AttachmentPin:
-        """Pin an already AVAILABLE TEMP_JOB ref to a caller-owned intent ID."""
+        """Delegate pin/replay precedence to the store for this intent and ref.
+
+        In particular, a terminal historical pin must be resolved before any
+        object-manifest lookup; ADMITTED/ABORTED_NO_JOB pins are not active.
+        """
         self._require_client(principal)
         _validate_intent_id(server_owned_intent_id)
         _validate_ref(ref)
-        manifest = _store_call(
-            AttachmentStoreOperation.GET_MANIFEST,
-            lambda: self._store.get_manifest(principal=principal, object_id=ref.object_id),
-        )
-        manifest_ref = self._validate_manifest(
-            principal=principal,
-            manifest=manifest,
-            expected_purpose="TEMP_JOB",
-            expected_ref=ref,
-        )
         pin = _store_call(
             AttachmentStoreOperation.PIN_ATTACHMENT,
             lambda: self._store.pin_attachment(
-                principal=principal, intent_id=server_owned_intent_id, ref=manifest_ref
+                principal=principal, intent_id=server_owned_intent_id, ref=ref
             ),
         )
-        self._validate_pin(pin, intent_id=server_owned_intent_id, ref=manifest_ref)
+        self._validate_pin(pin, intent_id=server_owned_intent_id, ref=ref)
         return pin
 
     def snapshot_durable_and_pin(
@@ -294,25 +292,16 @@ class AttachmentConsumer:
     ) -> AttachmentPin:
         """Snapshot an owned DURABLE_USER ref to TEMP_JOB, then pin it.
 
-        ``server_owned_intent_id`` must already be a stable server-owned identity. After an
-        uncertain snapshot, never generate a new request key; whether/how to
-        reconcile the same key is still a B-STORE decision. This method does
-        not persist intent state or transfer/release Job pins.
+        ``server_owned_intent_id`` must already be a stable server-owned identity.
+        The store checks the owner-scoped key and full source identity before
+        requiring a live source, so a committed snapshot can be replayed after
+        source deletion. Never generate a new key for an uncertain snapshot.
+        This method does not persist intent state or transfer/release Job pins.
         """
         self._require_client(principal)
         _validate_intent_id(server_owned_intent_id)
         _validate_ref(source)
         _validate_request_key(request_key)
-        source_manifest = _store_call(
-            AttachmentStoreOperation.GET_MANIFEST,
-            lambda: self._store.get_manifest(principal=principal, object_id=source.object_id),
-        )
-        self._validate_manifest(
-            principal=principal,
-            manifest=source_manifest,
-            expected_purpose="DURABLE_USER",
-            expected_ref=source,
-        )
         snapshot = _store_call(
             AttachmentStoreOperation.SNAPSHOT_TO_TEMP,
             lambda: self._store.snapshot_to_temp(
@@ -322,7 +311,7 @@ class AttachmentConsumer:
         temp_ref = self._validate_manifest(
             principal=principal,
             manifest=snapshot,
-            expected_purpose="TEMP_JOB",
+            expected_purpose_name="TEMP_JOB",
         )
         if (
             temp_ref.object_id == source.object_id
@@ -350,7 +339,7 @@ class AttachmentConsumer:
             AttachmentStoreOperation.DELETE,
             lambda: self._store.delete(principal=principal, object_id=object_id),
         )
-        if not isinstance(state, str):
+        if not isinstance(state, str) or state not in {"DELETE_PENDING", "DELETED"}:
             raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
         return state
 
@@ -364,7 +353,8 @@ class AttachmentConsumer:
         *,
         principal: AttachmentPrincipal,
         manifest: ObjectManifest,
-        expected_purpose: object,
+        expected_purpose: StrEnum | None = None,
+        expected_purpose_name: str | None = None,
         expected_object_id: UUID | None = None,
         expected_ref: AttachmentRef | None = None,
     ) -> AttachmentRef:
@@ -379,7 +369,17 @@ class AttachmentConsumer:
             ) from None
         if not isinstance(owner_id, UUID) or owner_id != principal.user_id:
             raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
-        if _value(state) != "AVAILABLE" or _value(purpose) != _value(expected_purpose):
+        if expected_purpose is not None:
+            purpose_matches = (
+                isinstance(purpose, StrEnum)
+                and type(purpose) is type(expected_purpose)
+                and purpose is expected_purpose
+            )
+        elif expected_purpose_name is not None:
+            purpose_matches = _is_purpose_member(purpose, expected_purpose_name)
+        else:
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+        if _value(state) != "AVAILABLE" or not purpose_matches:
             raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
         _validate_ref(ref)
         if expected_object_id is not None and ref.object_id != expected_object_id:
@@ -417,9 +417,16 @@ def _validate_reserve_request(request: ReserveUpload) -> None:
     ):
         raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
     _validate_request_key(request.request_key)
-    purpose = _value(request.purpose)
-    if not isinstance(purpose, str) or purpose not in {"TEMP_JOB", "DURABLE_USER"}:
+    if not (
+        _is_purpose_member(request.purpose, "TEMP_JOB")
+        or _is_purpose_member(request.purpose, "DURABLE_USER")
+    ):
         raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+
+
+def _is_purpose_member(value: object, name: str) -> bool:
+    """Accept enum members with the proposed ArtifactPurpose names, never strings."""
+    return isinstance(value, StrEnum) and value.name == name and value.value == name
 
 
 def _validate_request_key(value: str) -> None:
