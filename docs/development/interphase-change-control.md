@@ -2,9 +2,10 @@
 
 > **Dự án:** GPU Resource Marketplace<br>
 > **Quyết định chủ dự án:** **OWNER-APPROVED REQUIREMENT**, ngày 21/10/2026<br>
-> **Trạng thái triển khai:** Quy tắc áp dụng từ các thay đổi tiếp theo; tài liệu này **chưa commit/merge** lên repository<br>
+> **Trạng thái triển khai:** Quy trình liên Phase đã được công bố trên `main`; áp dụng cho các thay đổi trong phạm vi nêu dưới đây<br>
 > **Phạm vi:** GPU-001, GPU-002, GPU-003, GPU-004, GPU-005 và các Phase sau<br>
-> **Liên hệ quy trình hiện hành:** [Team Contribution Rules](team-contribution-rules.md) và [Change Control](change-control.md). Tài liệu này **bổ sung** điều kiện phối hợp liên Phase, không thay thế các mức L0–L3, reviewer hoặc thẩm quyền owner.
+> **Liên hệ quy trình hiện hành:** [Team Contribution Rules](team-contribution-rules.md) và [Change Control](change-control.md). Tài liệu này **bổ sung** điều kiện phối hợp liên Phase; không thay thế các mức L0–L3, quyết định change-control, quyền owner hoặc các review/ACK cần thiết.<br>
+> **Phase 3 MVP:** after it takes effect and covers a PR, [§11](team-contribution-rules.md#11-phase-3-review-policy) governs technical-review evidence and whether an earlier ACK must be renewed. It does not waive an `XPH-…` record or source/consumer confirmation for `CONFIRMED_IMPACT`.
 
 ## 1. Nguyên tắc bắt buộc
 
@@ -38,8 +39,8 @@ Khi **Markdown kiến trúc, handoff, contract hoặc code** của một Phase t
 2. **Phân loại tác động:** ghi `NO_IMPACT`, `POTENTIAL_IMPACT` hoặc `CONFIRMED_IMPACT`, phạm vi ảnh hưởng, yêu cầu/ADR/API/DB/test IDs và giải thích tại sao. Nếu chưa chắc, phân loại `POTENTIAL_IMPACT` và cảnh báo trước.
 3. **Cảnh báo có nội dung:** thông báo trực tiếp tới **source owner, từng consumer owner và nhóm trưởng** bằng PR mention/comment hoặc kênh nhóm có link truy vết; nêu thay đổi trước/sau, giả định bị ảnh hưởng, việc cần sửa và thời điểm dự kiến dùng baseline mới.
 4. **Hai phía xác minh:** source owner xác nhận mô tả thay đổi và tương thích migration/contract; consumer owner đối chiếu code/tests/tài liệu của Phase mình, trả lời **`ACK_COMPATIBLE`** hoặc **`ACK_WITH_ACTIONS`** (nêu việc và owner/date) hoặc **`REJECTED/BLOCKED`** (nêu bất tương thích). Mỗi phản hồi phải có người thật, ngày và link comment/PR/biên bản; không chấp nhận xác nhận miệng không truy vết.
-5. **Khắc phục và kiểm thử:** người chịu trách nhiệm cập nhật tài liệu/adapter/tests trong đúng module ownership. Chạy các test tích hợp/regression thực sự áp dụng; nếu chưa chạy, ghi `NOT_RUN` hoặc `BLOCKED`. Không sửa Requirements, ADR, Database Design, API Contract đã duyệt nếu chưa qua change control; thay đổi L2/L3 phải có owner approval và hai reviewer độc lập theo quy định hiện hành.
-6. **Đóng gate và cập nhật baseline:** chỉ được merge/tiêu thụ hợp đồng mới khi mọi consumer owner đã xác nhận, hành động bắt buộc đã xử lý hoặc có quyết định chấp thuận phương án chuyển tiếp có thể kiểm chứng, không còn blocking failure và đáp ứng human review. Ghi commit SHA, PR, affected phase revision, test evidence và trạng thái `CLOSED`. Chuyển `BLOCKED_INTERPHASE` về trạng thái bình thường **chỉ sau** khi hết blocker.
+5. **Khắc phục và kiểm thử:** người chịu trách nhiệm cập nhật tài liệu/adapter/tests trong đúng module ownership. Chạy các test tích hợp/regression thực sự áp dụng; nếu chưa chạy, ghi `NOT_RUN` hoặc `BLOCKED`. Không sửa Requirements, ADR, Database Design, API Contract đã duyệt nếu chưa qua change control; thay đổi L2/L3 phải có owner approval và đáp ứng review evidence theo policy đang áp dụng.
+6. **Đóng gate và cập nhật baseline:** chỉ được merge/tiêu thụ hợp đồng mới khi mọi consumer owner đã xác nhận, hành động bắt buộc đã xử lý hoặc có quyết định chấp thuận phương án chuyển tiếp có thể kiểm chứng, không còn blocking failure và PR review gates đang áp dụng đã đạt. Ghi commit SHA, PR, affected phase revision, test evidence và trạng thái `CLOSED`. Chuyển `BLOCKED_INTERPHASE` về trạng thái bình thường **chỉ sau** khi hết blocker. Chính sách review Phase 3 không miễn trừ bản ghi XPH hoặc ACK của source owner và consumer owner.
 
 ## 4. Mẫu bản ghi cảnh báo liên Phase (đính vào PR/Markdown)
 

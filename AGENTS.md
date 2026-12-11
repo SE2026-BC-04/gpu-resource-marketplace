@@ -4,7 +4,7 @@
 **Project state:** Architecture and design documents accepted; coding has NOT been authorized merely by drafting these rules.<br>
 **Repository:** `SE2026-BC-04/gpu-resource-marketplace`.
 
-**MANDATORY for humans and agents:** [CONTRIBUTING.md](CONTRIBUTING.md) is the team entrypoint; [Team Contribution Rules](docs/development/team-contribution-rules.md) set branch/commit/PR/merge gates; [Change Control](docs/development/change-control.md) requires prior decisions for L2/L3 changes. The [PR template](.github/pull_request_template.md) records independent human review confirmations and actual tests. Do not treat Codex review as permission to merge or `AGENTS.md` as an automatically enforced GitHub branch rule.
+**MANDATORY for humans and agents:** [CONTRIBUTING.md](CONTRIBUTING.md) is the team entrypoint; [Team Contribution Rules](docs/development/team-contribution-rules.md) set branch/commit/PR/merge gates; [Change Control](docs/development/change-control.md) requires prior decisions for L2/L3 changes. The [PR template](.github/pull_request_template.md) records the review evidence required by the applicable policy, affected-owner ACKs and actual tests. Agent-assisted evidence is never represented as human approval. Do not treat any agent review as permission to merge or `AGENTS.md` as an automatically enforced GitHub branch rule.
 
 ## Read before acting
 
@@ -50,7 +50,7 @@ Review each PR for **materially consequential defects first**, not cosmetic form
 6. Dispute/retention: strict half-open 7-day cutoff, original receipt untouched, exactly-once correction and OPEN-evidence hold.
 7. Verification: acceptance test IDs and exact command/results for changed slices; real PostgreSQL multi-session races where needed; tests NOT_RUN must never be reported PASS. No invented performance numbers.
 
-Only review changed code against applicable approved gates; do not demand entire MVP implementation for an early foundation PR. Codex review is advisory and never counts as human review or replaces required CI checks. The proposed v1.1 process accepts either a submitted GitHub `Approve` or an explicit independent human approval comment made after reviewing the current diff; a new commit requires renewed confirmation. L0/L1 requires one reviewer and L2/L3 requires two. No author may review or merge their own PR. GitHub branch-protection requirements remain separate and must not be bypassed. Any GitHub account with merge permission may perform the final merge after all applicable gates pass.
+Only review changed and affected code against applicable approved gates; do not demand entire MVP implementation for an early foundation PR. Agent-assisted review may support a Phase 3 technical-review record under [§11](docs/development/team-contribution-rules.md#11-phase-3-review-policy) once effective, but it is labelled and never represented as independent human review or approval. Under the baseline, L0/L1 requires one reviewer and L2/L3 requires two; a new commit renews confirmation. No author may review, approve or merge their own PR. GitHub branch-protection requirements remain separate and must not be bypassed. A maintainer with merge permission lands after all applicable gates pass. For a TV1-authored PR, an eligible independent maintainer other than TV1 reviews, decides landing and merges.
 
 ## Mandatory Codex delivery format
 
