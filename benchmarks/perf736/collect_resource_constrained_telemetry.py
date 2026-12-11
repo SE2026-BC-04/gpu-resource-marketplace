@@ -27,6 +27,7 @@ from .fixture_provisioner import write_private_bytes
 
 RESOURCE_CONSTRAINED_PROFILE = "RESOURCE_CONSTRAINED_BENCHMARK"
 SCHEMA = "perf736.resource-constrained-telemetry.v1"
+MAX_POSTGRES_STATEMENT_TIMEOUT_MS = 10_000
 UNAVAILABLE_RUNTIME_SIGNALS = (
     "sqlalchemy_pool_wait_count",
     "sqlalchemy_pool_checked_out_connections",
@@ -179,6 +180,9 @@ def build_sample_record(
         "database_connections_active": postgres.get("connections", {}).get("active"),
         "database_connections_idle": postgres.get("connections", {}).get("idle"),
         "database_connections_waiting": postgres.get("connections", {}).get("waiting"),
+        "database_connections_active_lock_waits": postgres.get("connections", {}).get("active_lock_waits"),
+        "database_connections_active_other_waits": postgres.get("connections", {}).get("active_other_waits"),
+        "database_connections_idle_backend_waits": postgres.get("connections", {}).get("idle_backend_waits"),
         "database_connections_visible": postgres.get("connections", {}).get("visible"),
         "database_max_connections": postgres.get("max_connections"),
         "database_xact_commits": postgres.get("xact_commits"),
@@ -535,15 +539,26 @@ def _capture_containers(names: list[str]) -> list[dict[str, Any]]:
         raise TelemetryCollectionError("Docker container observation was incomplete") from None
 
 
-def _capture_postgres(database_url: str, expected_database: str, expected_role: str) -> dict[str, Any]:
+def _capture_postgres(
+    database_url: str,
+    expected_database: str,
+    expected_role: str,
+    statement_timeout_ms: int,
+) -> dict[str, Any]:
     if not database_url or not expected_database or not expected_role:
         raise TelemetryCollectionError("explicit read-only PostgreSQL observer identity is required")
+    if type(statement_timeout_ms) is not int or not 1 <= statement_timeout_ms <= MAX_POSTGRES_STATEMENT_TIMEOUT_MS:
+        raise TelemetryCollectionError("PostgreSQL statement timeout must be explicitly bounded")
     try:
         import psycopg
 
         with psycopg.connect(database_url, connect_timeout=5) as connection:
             with connection.cursor() as cursor:
                 cursor.execute("SET TRANSACTION READ ONLY")
+                cursor.execute(
+                    "SELECT set_config('statement_timeout', %s, true)",
+                    (f"{statement_timeout_ms}ms",),
+                )
                 cursor.execute(
                     "SELECT current_database(), current_user, current_setting('transaction_read_only'), "
                     "current_setting('max_connections')::integer"
@@ -552,14 +567,25 @@ def _capture_postgres(database_url: str, expected_database: str, expected_role: 
                 if database != expected_database or role != expected_role or read_only != "on":
                     raise TelemetryCollectionError("PostgreSQL observer identity or read-only mode did not match")
                 cursor.execute(
-                    "SELECT coalesce(state, 'unknown'), count(*), "
+                    "SELECT count(*), "
+                    "count(*) FILTER (WHERE state = 'active'), "
+                    "count(*) FILTER (WHERE state = 'idle'), "
+                    "count(*) FILTER (WHERE state = 'active' AND wait_event_type = 'Lock'), "
+                    "count(*) FILTER (WHERE state = 'active' AND wait_event_type IS NOT NULL "
+                    "AND wait_event_type <> 'Lock'), "
+                    "count(*) FILTER (WHERE state = 'idle' AND wait_event_type IS NOT NULL), "
                     "count(*) FILTER (WHERE wait_event_type IS NOT NULL) "
-                    "FROM pg_stat_activity WHERE datname = current_database() "
-                    "GROUP BY coalesce(state, 'unknown')"
+                    "FROM pg_stat_activity WHERE datname = current_database()"
                 )
-                connection_rows = cursor.fetchall()
-                connection_states = {state: count for state, count, _waiting in connection_rows}
-                waiting = sum(row[2] for row in connection_rows)
+                (
+                    visible,
+                    active,
+                    idle,
+                    active_lock_waits,
+                    active_other_waits,
+                    idle_backend_waits,
+                    waiting,
+                ) = cursor.fetchone()
                 cursor.execute(
                     "SELECT xact_commit, xact_rollback, deadlocks FROM pg_stat_database "
                     "WHERE datname = current_database()"
@@ -576,10 +602,13 @@ def _capture_postgres(database_url: str, expected_database: str, expected_role: 
                 overdue = cursor.fetchone()[0]
         return {
             "connections": {
-                "visible": sum(connection_states.values()),
-                "active": connection_states.get("active", 0),
-                "idle": connection_states.get("idle", 0),
+                "visible": visible,
+                "active": active,
+                "idle": idle,
                 "waiting": waiting,
+                "active_lock_waits": active_lock_waits,
+                "active_other_waits": active_other_waits,
+                "idle_backend_waits": idle_backend_waits,
             },
             "max_connections": maximum,
             "xact_commits": xact_commits,
@@ -609,10 +638,11 @@ def collect_window(
     containers: list[str],
     interval_seconds: int,
     duration_seconds: int,
+    postgres_statement_timeout_ms: int,
     host_provider: Callable[[], dict[str, Any]] = _capture_host,
     docker_provider: Callable[[], dict[str, Any]] = _capture_docker_host,
     container_provider: Callable[[list[str]], list[dict[str, Any]]] = _capture_containers,
-    postgres_provider: Callable[[str, str, str], dict[str, Any]] = _capture_postgres,
+    postgres_provider: Callable[..., dict[str, Any]] = _capture_postgres,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -624,36 +654,75 @@ def collect_window(
         raise TelemetryCollectionError("stage identity must use an approved load target and safe label")
     if not 1 <= interval_seconds <= 60 or not 1 <= duration_seconds <= 3600:
         raise TelemetryCollectionError("telemetry interval or duration is outside the bounded range")
+    if type(postgres_statement_timeout_ms) is not int or not 1 <= postgres_statement_timeout_ms <= MAX_POSTGRES_STATEMENT_TIMEOUT_MS:
+        raise TelemetryCollectionError("PostgreSQL statement timeout must be explicitly bounded")
     samples: list[dict[str, Any]] = []
     last_host: dict[str, Any] = {}
     last_docker: dict[str, Any] = {}
     last_containers: list[dict[str, Any]] = []
     start = clock()
     next_at = start
-    while clock() - start < duration_seconds:
-        timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="perf736-telemetry") as pool:
-            host_future = pool.submit(host_provider)
-            docker_future = pool.submit(docker_provider)
-            containers_future = pool.submit(container_provider, containers)
-            postgres_future = pool.submit(postgres_provider, database_url, expected_database, expected_role)
-            last_host = host_future.result()
-            last_docker = docker_future.result()
-            containers_now = containers_future.result()
-            postgres = postgres_future.result()
-        last_containers = containers_now
-        samples.append(build_sample_record(
-            timestamp_utc=timestamp,
-            host=last_host,
-            docker=last_docker,
-            containers=containers_now,
-            postgres=postgres,
-            elapsed_seconds=round(clock() - start, 6),
-        ))
-        next_at += interval_seconds
-        remaining = next_at - clock()
-        if remaining > 0:
-            sleep(remaining)
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="perf736-telemetry") as pool:
+        while clock() - start < duration_seconds:
+            timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            collection_started = time.perf_counter()
+
+            def timed(call):
+                observed_at = time.perf_counter()
+                value = call()
+                return value, (time.perf_counter() - observed_at) * 1000
+
+            futures = {
+                "host": pool.submit(timed, host_provider),
+                "docker": pool.submit(timed, docker_provider),
+                "containers": pool.submit(timed, lambda: container_provider(containers)),
+                "postgres": pool.submit(
+                    timed,
+                    lambda: postgres_provider(
+                        database_url,
+                        expected_database,
+                        expected_role,
+                        postgres_statement_timeout_ms,
+                    ),
+                ),
+            }
+            values = {}
+            observer_durations = {}
+            failure = False
+            for name, future in futures.items():
+                try:
+                    values[name], observer_durations[name] = future.result()
+                except Exception:
+                    failure = True
+                    observer_durations[name] = None
+            if failure:
+                raise TelemetryCollectionError("one or more telemetry observers did not complete")
+
+            observers_complete = time.perf_counter()
+            last_host = values["host"]
+            last_docker = values["docker"]
+            last_containers = values["containers"]
+            record_started = time.perf_counter()
+            sample = build_sample_record(
+                timestamp_utc=timestamp,
+                host=last_host,
+                docker=last_docker,
+                containers=last_containers,
+                postgres=values["postgres"],
+                elapsed_seconds=round(clock() - start, 6),
+            )
+            sample["observer_duration_ms"] = observer_durations
+            sample["observer_wall_duration_ms"] = round((observers_complete - collection_started) * 1000, 3)
+            sample["collector_record_build_ms"] = round((time.perf_counter() - record_started) * 1000, 3)
+            sample["collector_total_duration_ms"] = round((time.perf_counter() - collection_started) * 1000, 3)
+            samples.append(sample)
+
+            next_at += interval_seconds
+            now = clock()
+            if next_at <= now:
+                missed_slots = int((now - next_at) // interval_seconds) + 1
+                next_at += missed_slots * interval_seconds
+            sleep(max(0.0, next_at - now))
     add_database_transaction_rates(samples)
     expected_sample_count = (duration_seconds + interval_seconds - 1) // interval_seconds
     missing = {signal for sample in samples for signal in sample["unavailable_signals"]}
@@ -701,6 +770,7 @@ def main() -> int:
     parser.add_argument("--docker-container", action="append", required=True)
     parser.add_argument("--interval-seconds", type=int, required=True)
     parser.add_argument("--duration-seconds", type=int, required=True)
+    parser.add_argument("--postgres-statement-timeout-ms", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
@@ -718,6 +788,7 @@ def main() -> int:
             containers=args.docker_container,
             interval_seconds=args.interval_seconds,
             duration_seconds=args.duration_seconds,
+            postgres_statement_timeout_ms=args.postgres_statement_timeout_ms,
         )
         write_private_bytes(
             args.output,

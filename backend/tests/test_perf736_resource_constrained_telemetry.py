@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 
 from benchmarks.perf736.collect_resource_constrained_telemetry import (
     RESOURCE_CONSTRAINED_PROFILE,
     TelemetryCollectionError,
+    _capture_postgres,
     add_database_transaction_rates,
     build_sample_record,
     collect_window,
@@ -125,6 +128,7 @@ def test_host_observation_uses_sampled_container_memory_and_actual_host_identity
         containers=["api", "postgres"],
         interval_seconds=1,
         duration_seconds=1,
+        postgres_statement_timeout_ms=750,
         host_provider=lambda: {
             "identity": "host-one",
             "physical_cpu_model": "cpu-model",
@@ -214,6 +218,7 @@ def test_window_marks_sampling_undercoverage_partial() -> None:
         containers=["api"],
         interval_seconds=1,
         duration_seconds=2,
+        postgres_statement_timeout_ms=750,
         host_provider=lambda: {"identity": "host"},
         docker_provider=lambda: {"memory_limit_bytes": 8_000},
         container_provider=slow_container_sample,
@@ -247,6 +252,7 @@ def test_window_runs_independent_observers_concurrently() -> None:
         containers=["api"],
         interval_seconds=1,
         duration_seconds=1,
+        postgres_statement_timeout_ms=750,
         host_provider=lambda: meet({"identity": "host"}),
         docker_provider=lambda: meet({"memory_limit_bytes": 8_000}),
         container_provider=lambda _names: meet([{"name": "api", "memory_current_bytes": 1}]),
@@ -306,6 +312,7 @@ def test_window_is_bounded_stage_pinned_and_never_serializes_connection_credenti
         containers=["api"],
         interval_seconds=1,
         duration_seconds=2,
+        postgres_statement_timeout_ms=750,
         host_provider=lambda: {
             "identity": "disposable-host",
             "physical_cpu_model": "test-cpu",
@@ -360,6 +367,7 @@ def test_window_rejects_unapproved_target_and_unbounded_duration() -> None:
         "containers": ["api"],
         "interval_seconds": 1,
         "duration_seconds": 3601,
+        "postgres_statement_timeout_ms": 750,
     }
     with pytest.raises(TelemetryCollectionError, match="bounded range"):
         collect_window(**common)
@@ -367,3 +375,122 @@ def test_window_rejects_unapproved_target_and_unbounded_duration() -> None:
     common["stage_target_vus"] = 333
     with pytest.raises(TelemetryCollectionError, match="stage identity"):
         collect_window(**common)
+
+
+def test_postgres_observer_sets_bounded_timeout_and_separates_wait_types(monkeypatch) -> None:
+    executed: list[tuple[str, object]] = []
+
+    class Cursor:
+        row = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, statement, params=None):
+            executed.append((statement, params))
+            if "pg_stat_activity" in statement:
+                self.row = (7, 2, 3, 1, 1, 2, 4)
+            elif "pg_stat_database" in statement:
+                self.row = (100, 4, 0)
+            elif "current_database()" in statement:
+                self.row = ("disposable_db", "readonly_observer", "on", 100)
+            elif "FROM jobs" in statement:
+                self.row = ("QUEUED", 3)
+            elif "execution_outbox" in statement:
+                self.row = ("PENDING", 2)
+            else:
+                self.row = (0,)
+
+        def fetchone(self):
+            return self.row
+
+        def fetchall(self):
+            if "FROM jobs" in executed[-1][0]:
+                return [self.row]
+            if "execution_outbox" in executed[-1][0]:
+                return [self.row]
+            return []
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def cursor(self):
+            return Cursor()
+
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=lambda *args, **kwargs: Connection()))
+    observed = _capture_postgres(
+        "postgresql://observer@localhost/disposable_db",
+        "disposable_db",
+        "readonly_observer",
+        statement_timeout_ms=750,
+    )
+
+    assert executed[0][0] == "SET TRANSACTION READ ONLY"
+    assert "set_config('statement_timeout'" in executed[1][0]
+    assert executed[1][1] == ("750ms",)
+    assert observed["connections"]["active_lock_waits"] == 1
+    assert observed["connections"]["active_other_waits"] == 1
+    assert observed["connections"]["idle_backend_waits"] == 2
+    assert observed["connections"]["waiting"] == 4
+
+
+def test_postgres_statement_timeout_is_explicit_and_bounded() -> None:
+    with pytest.raises(TypeError):
+        _capture_postgres("url", "db", "role")
+    for invalid in (0, -1, 10_001, True):
+        with pytest.raises(TelemetryCollectionError, match="statement timeout"):
+            _capture_postgres("url", "db", "role", statement_timeout_ms=invalid)
+
+
+def test_window_skips_missed_slots_after_slow_observation() -> None:
+    class Clock:
+        now = 0.0
+
+        def __call__(self) -> float:
+            return self.now
+
+        def sleep(self, seconds: float) -> None:
+            self.now += seconds
+
+    clock = Clock()
+    starts: list[float] = []
+
+    def slow_containers(_names):
+        starts.append(clock.now)
+        clock.now += 3.0
+        return [{"name": "api", "memory_current_bytes": 1}]
+
+    evidence = collect_window(
+        source_revision="a" * 40,
+        source_tree="b" * 40,
+        fixture_sha256="c" * 64,
+        stage_label="baseline",
+        stage_target_vus=0,
+        database_url="unused",
+        expected_database="db",
+        expected_role="observer",
+        containers=["api"],
+        interval_seconds=1,
+        duration_seconds=5,
+        postgres_statement_timeout_ms=750,
+        host_provider=lambda: {"identity": "host"},
+        docker_provider=lambda: {"memory_limit_bytes": 100},
+        container_provider=slow_containers,
+        postgres_provider=lambda *_args: {},
+        clock=clock,
+        sleep=clock.sleep,
+    )
+
+    assert starts == [0.0, 4.0]
+    assert evidence["sampling"]["sample_count"] == 2
+    sample = evidence["samples"][0]
+    assert set(sample["observer_duration_ms"]) == {"host", "docker", "containers", "postgres"}
+    assert sample["observer_wall_duration_ms"] >= 0
+    assert sample["collector_record_build_ms"] >= 0
