@@ -19,7 +19,7 @@ authorizes nothing. Gates and the full file table: [FREEZE_RECORD.md](FREEZE_REC
 For TV1 to post on #198 once every gate of the freeze record has a link. The parts in angle brackets are filled in then.
 
 > C-ABI at head `<head>`, `artifact_hashes.py --check` different=0.
-> Stakeholder decision on CR-P3-BLOCKCHAIN-01 v0.2: `<link>`. Normative synchronization #218: `<link>`.
+> TV1 delegated Project Owner decision: [#218 comment 7624933167](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7624933167); a separate external stakeholder approval is not required. Normative synchronization #218 landing: `<link>`.
 > CI on that head: `<run>`. L3 reviews: `<link>`, `<link>`. Owner acknowledgements: README matrix.
 > Status of the interface scope in `FREEZE_RECORD.md` section 2: `<FROZEN, or PROPOSED with the reason>`.
 > Outside that scope nothing changes: no implementation, deployment, parameter value or activation is authorized.

@@ -22,8 +22,9 @@ nothing. It was asked for in [TV1, #189 comment 7609425186][TV1-189], section 1.
 ([DEC-P3-CABI-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7579484558),
 [02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7587544882),
 [03](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7593063902),
-[04](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7607125649) and
-[comment 7609425186][TV1-189]). That is not stakeholder approval, a formal human approval or a freeze.
+[04](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7607125649),
+[comment 7609425186][TV1-189] and [Project Owner authority decision, #218 comment 7624933167][TV1-GOVERNANCE]).
+That authority decision approves project scope but is not formal technical review, C-ABI freeze or activation.
 
 - Units and amount rules ([UNITS_AND_AMOUNT.md](UNITS_AND_AMOUNT.md)).
 - Contract interface: functions, events, errors, enums, invariants, action binding, reads and exits
@@ -47,16 +48,15 @@ State on 2026-12-11.
 
 | # | Gate | Who grants it | State |
 |---|---|---|---|
-| G-1 | Stakeholder decision on [CR-P3-BLOCKCHAIN-01 v0.2][CR], recorded on [#218](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218) | the stakeholder | **pending**. The route prepared is a stakeholder comment on #218 that cites the change request at `e1b7fa5` (route B of [TV3's options][PACKET]). TV1 has not recorded a choice of route |
+| G-1 | Project-owner decision on the delegated CR-P3-BLOCKCHAIN-01 v0.2 scope | TV1 as Project Owner and Team Lead | **satisfied** by [DEC-P3-GOVERNANCE-AUTHORITY-01, #218 comment 7624933167][TV1-GOVERNANCE]. No separate external stakeholder approval is required within that authority |
 | G-2 | Normative synchronization: #218 lands before #198 or together with it | independent reviewers and the merger of #218 | **pending**: #218 is an open Draft |
-| G-3 | CI on the exact final head, with the latest `main` merged | GitHub Actions | `main@70b409e0f8fb9b6ec509e899080b04285d8ecc75` is merged; the run of the final head is in the description of #198 |
+| G-3 | CI on the exact final head, with latest `main` integrated | GitHub Actions | **pending**. Ordinary merge commit `8c32fc7f3a9e2084acf2d83de948d49f4253ba43` has first parent `40a29ab035540895744dc290b046c4c03d19b602` and second parent `b862f52be4cd0d1e9465f4dd6a267391226d0a10`. The freeze-record and handoff reconciliation follows that merge; fresh Full CI is required on the final candidate head. [Run 48733907181](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/48733907181) was cancelled and is stale |
 | G-4 | Branch protection of `main` (read through the GitHub API) | GitHub | the status check `Required technical quality gate` is required. Required approving reviews: 0. The branch need not be up to date. Enforced for administrators; force pushes are not allowed |
 | G-5 | Two independent eligible human L3 reviews of the final diff | two humans, neither the author. Required by [AGENTS.md](../../../../../AGENTS.md) ("Code Review Rules"), [CONTRIBUTING.md](../../../../../CONTRIBUTING.md) and [comment 7609425186][TV1-189]; branch protection does not enforce it | **pending** |
 | G-6 | Acknowledgement of each affected owner | each owner | recorded in the [README matrix](README.md#acknowledgements). An acknowledgement of unchanged content is not asked for again |
-| G-7 | Applicable G1 to G3 gates (CABI-B6, DEC-P3-CABI-01) | TV1 | no record that they are satisfied for the freeze; the scoped G3 decisions cover implementation slices only |
+| G-7 | Applicable G1 to G3 gates (CABI-B6, DEC-P3-CABI-01) | TV1 | **pending**: G-1 is satisfied; G-2 normative landing and G-3 latest-main exact CI are not |
 
-One point to settle with G-1: section 6 of the record in #218 closes the synchronization only when the stakeholder
-decision is recorded on `main`. A comment on #218 is not yet that.
+The separate external-approval question is resolved by TV1's delegated authority decision. G-2 remains pending until #218 lands before or together with #198, and G-3 remains pending until latest-main integration and exact CI succeed.
 
 ## 4. What does not block the freeze
 
@@ -86,7 +86,7 @@ python docs/architecture/phases/phase3-mvp/c-abi/vectors/tools/artifact_hashes.p
 | File | SHA-256 | Bytes |
 |---|---|---|
 | `CONTRACTS.md` | `374e6ce35736e9865d1e1005da0c623eb16a48e6d394d65febf92bd78ed25c4f` | 31002 |
-| `LANDING_HANDOFF.md` | `e20b471e009664d119d8d2751b03632d3adc2ead612af1894e441ead9312a901` | 8590 |
+| `LANDING_HANDOFF.md` | `dc196611136f7098bfb7e3e7ad90e221d71d85310a8539e82e5404eb1bd84b4f` | 8752 |
 | `MANIFEST_SEMANTICS.md` | `5c3667f6ed6a34fcd1e66c5e1a33e9bf88322738f3a1018803d05119548f91e1` | 16322 |
 | `README.md` | `a64e2956ab00ab30f3c96cfa61d087f17e4456a3341fab8d1ee95c7426cb5ae9` | 11512 |
 | `ROLES_DEPLOYMENT.md` | `e53c25eaf5015f1ecc38feac79b5edd202611f44a19e262a95f3151f677d6863` | 21791 |
@@ -124,5 +124,6 @@ python docs/architecture/phases/phase3-mvp/c-abi/vectors/tools/artifact_hashes.p
 <!-- artifacts:end -->
 
 [TV1-189]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7609425186
+[TV1-GOVERNANCE]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7624933167
 [PACKET]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7612631265
 [CR]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6/docs/development/change-requests/CR-P3-BLOCKCHAIN-01.md
