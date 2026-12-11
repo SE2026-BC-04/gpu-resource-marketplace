@@ -60,10 +60,12 @@ from gpu_marketplace.manager.outbox_runtime import (
     guard_outbox_dispatch_deadline,
 )
 from gpu_marketplace.manager.resource_admission import (
+    PHASE3_MANAGER_RESOURCE_LANES,
     ManagerResourceAdmission,
     ManagerResourceAdmissionState,
     ManagerResourceCompletion,
     ManagerResourceLane,
+    Phase3ResourceLane,
     ManagerResourceVector,
     ManagerResourceOutcomeDeliveryError,
     ManagerResourceOwnershipError,
@@ -151,10 +153,26 @@ from gpu_marketplace.manager.supervisor import (
     GroupRunner,
     ManagerGroup,
     ManagerSupervisor,
+    PHASE2_REQUIRED_MANAGER_GROUPS,
+    PHASE3_MANAGER_GROUPS,
+    Phase3ManagerGroup,
 )
 
 TransportOutcomeT = TypeVar("TransportOutcomeT")
 logger = logging.getLogger(__name__)
+
+_PHASE3_GROUP_LANES = {
+    Phase3ManagerGroup.RELAYER: Phase3ResourceLane.RELAYER,
+    Phase3ManagerGroup.INDEXER: Phase3ResourceLane.INDEXER,
+    Phase3ManagerGroup.STORAGE_MAINTENANCE: Phase3ResourceLane.STORAGE_MAINTENANCE,
+}
+
+
+def _phase3_lane(group: Phase3ManagerGroup) -> Phase3ResourceLane:
+    try:
+        return _PHASE3_GROUP_LANES[group]
+    except (KeyError, TypeError):
+        raise ValueError("Phase 3 resource submission requires a Phase 3 group") from None
 
 
 class ManagerPhase2ReadinessProbe(Protocol):
@@ -246,7 +264,10 @@ class ManagerRuntimeComposition:
 
         if isinstance(self.group_runners, Mapping):
             for key in self.group_runners:
-                if not isinstance(key, ManagerGroup):
+                if (
+                    not isinstance(key, ManagerGroup)
+                    or key not in PHASE2_REQUIRED_MANAGER_GROUPS
+                ):
                     invalid.append("group_runners")
                     break
             for group in ManagerGroup:
@@ -426,13 +447,22 @@ class AdmissionManagerComposition:
         runner_factories: Mapping[
             ManagerGroup, Callable[[ManagerOwnedResources], GroupRunner]
         ],
+        phase3_runner_factories: Mapping[
+            Phase3ManagerGroup, Callable[[ManagerOwnedResources], GroupRunner]
+        ] | None = None,
+        phase3_drain_budget_seconds: float | None = None,
+        phase3_drain_deadline_waiter: Callable[[float], Awaitable[None]] | None = None,
         phase2_readiness_operation: ManagerPhase2ReadinessOperation,
         outcome_owner_drain: Callable[[], Awaitable[None]],
         on_outcome: Callable,
         candidate_observation_seconds: float,
         deadline_observation_seconds: float,
     ) -> None:
+        self._admission = admission
         self._runner_factories = runner_factories
+        self._phase3_runner_factories = phase3_runner_factories
+        self._phase3_drain_budget_seconds = phase3_drain_budget_seconds
+        self._phase3_drain_deadline_waiter = phase3_drain_deadline_waiter
         self.resources = ManagerOwnedResources(
             admission, on_outcome, candidate_observation_seconds,
             deadline_observation_seconds, phase2_readiness_operation,
@@ -483,7 +513,9 @@ class AdmissionManagerComposition:
     def build_supervisor(self, *, stop_event: asyncio.Event) -> ManagerSupervisor:
         if not isinstance(self._runner_factories, Mapping):
             raise ManagerCompositionError(
-                missing_dependencies=tuple(group.value for group in ManagerGroup)
+                missing_dependencies=tuple(
+                    group.value for group in ManagerGroup
+                )
             )
         missing = tuple(
             group.value for group in ManagerGroup
@@ -491,12 +523,63 @@ class AdmissionManagerComposition:
         )
         if missing:
             raise ManagerCompositionError(missing_dependencies=missing)
-        if set(self._runner_factories) != set(ManagerGroup):
+        if set(self._runner_factories) != PHASE2_REQUIRED_MANAGER_GROUPS:
             raise ManagerCompositionError(invalid_dependencies=("runner_factories",))
+        required_groups = PHASE2_REQUIRED_MANAGER_GROUPS
+        phase3_factories = None
+        if self._phase3_runner_factories is not None:
+            if self._phase3_drain_budget_seconds is None:
+                raise ManagerCompositionError(
+                    missing_dependencies=("phase3_drain_budget_seconds",)
+                )
+            if not isinstance(self._phase3_runner_factories, Mapping):
+                raise ManagerCompositionError(
+                    missing_dependencies=tuple(
+                        group.value for group in PHASE3_MANAGER_GROUPS
+                    )
+                )
+            phase3_missing = tuple(
+                group.value
+                for group in PHASE3_MANAGER_GROUPS
+                if not callable(self._phase3_runner_factories.get(group))
+            )
+            if phase3_missing:
+                raise ManagerCompositionError(
+                    missing_dependencies=phase3_missing
+                )
+            if set(self._phase3_runner_factories) != PHASE3_MANAGER_GROUPS:
+                raise ManagerCompositionError(
+                    invalid_dependencies=("phase3_runner_factories",)
+                )
+            if not PHASE3_MANAGER_RESOURCE_LANES.issubset(
+                self._admission.lanes
+            ):
+                raise ManagerCompositionError(
+                    missing_dependencies=("phase3_resource_lanes",)
+                )
+            phase3_factories = self._phase3_runner_factories
+            required_groups = PHASE2_REQUIRED_MANAGER_GROUPS | PHASE3_MANAGER_GROUPS
+        elif (
+            self._phase3_drain_budget_seconds is not None
+            or self._phase3_drain_deadline_waiter is not None
+        ):
+            raise ManagerCompositionError(
+                invalid_dependencies=("phase3_drain_budget",)
+            )
+        # Validate the full dependency set before invoking any factory. If a
+        # constructor then fails, run_manager owns cleanup_before_start for the
+        # already-created canonical admission resources.
         runners = {
             group: self._runner_factories[group](self.resources)
             for group in ManagerGroup
         }
+        if phase3_factories is not None:
+            runners.update(
+                {
+                    group: phase3_factories[group](self.resources)
+                    for group in PHASE3_MANAGER_GROUPS
+                }
+            )
         invalid_runners = tuple(
             group.value for group, runner in runners.items() if not callable(runner)
         )
@@ -504,7 +587,13 @@ class AdmissionManagerComposition:
             raise ManagerCompositionError(invalid_dependencies=invalid_runners)
         # This is the trusted-factory production seam. Do not route it through
         # ManagerRuntimeComposition's explicitly test-only prebuilt-runner path.
-        return ManagerSupervisor(runners=runners, stop_event=stop_event)
+        return ManagerSupervisor(
+            runners=runners,
+            stop_event=stop_event,
+            required_groups=required_groups,
+            drain_budget_seconds=self._phase3_drain_budget_seconds,
+            drain_deadline_waiter=self._phase3_drain_deadline_waiter,
+        )
 
 
 class ManagerOwnedResources:
@@ -555,6 +644,46 @@ class ManagerOwnedResources:
     async def drain_job_purge(self):
         if self.job_purge_owner is not None:
             await self.job_purge_owner.drain()
+
+    def submit_phase3_non_db(
+        self,
+        group: Phase3ManagerGroup,
+        resources: ManagerResourceVector,
+        operation: Callable,
+        /,
+        *args,
+        owner_identity: str | tuple[str, str] | None = None,
+    ):
+        """Submit bounded external work through this composition's canonical owner."""
+        lane = _phase3_lane(group)
+        return self._admission.submit_non_db(
+            lane,
+            resources,
+            operation,
+            *args,
+            on_outcome=self._deliver_outcome,
+            owner_identity=owner_identity,
+        )
+
+    def submit_phase3_db(
+        self,
+        group: Phase3ManagerGroup,
+        resources: ManagerResourceVector,
+        operation: Callable,
+        /,
+        *args,
+        owner_identity: str | tuple[str, str] | None = None,
+    ):
+        """Submit one report-bound UoW through the canonical admission owner."""
+        lane = _phase3_lane(group)
+        return self._admission.submit_db(
+            lane,
+            resources,
+            operation,
+            *args,
+            on_outcome=self._deliver_outcome,
+            owner_identity=owner_identity,
+        )
 
     def create_postgres_job_purge_owner(
         self,
@@ -2201,7 +2330,7 @@ def build_postgres_manager_composition(
     missing = tuple(group.value for group in ManagerGroup if not callable(runner_factories.get(group)))
     if missing:
         raise ManagerCompositionError(missing_dependencies=missing)
-    if set(runner_factories) != set(ManagerGroup):
+    if set(runner_factories) != PHASE2_REQUIRED_MANAGER_GROUPS:
         raise ManagerCompositionError(invalid_dependencies=("runner_factories",))
     if not isinstance(admission, ManagerResourceAdmission):
         raise TypeError("admission must be a ManagerResourceAdmission")
