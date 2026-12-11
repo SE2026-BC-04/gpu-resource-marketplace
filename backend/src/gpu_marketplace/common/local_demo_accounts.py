@@ -125,6 +125,12 @@ def _insert_demo_accounts(
         text("INSERT INTO workers (id, user_id, display_name) VALUES (:id, :user_id, :name)"),
         {"id": worker_id, "user_id": worker_user_id, "name": worker_name},
     )
+    # Reputation reads require the authoritative lifetime row to exist before the
+    # Worker account is returned to the local operator. The public GET remains read-only.
+    connection.execute(
+        text("INSERT INTO worker_reputation_aggregates (worker_id) VALUES (:worker_id)"),
+        {"worker_id": worker_id},
+    )
     connection.execute(
         text(
             "INSERT INTO users (id, login_name, password_hash, status) "
