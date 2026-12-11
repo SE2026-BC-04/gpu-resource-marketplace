@@ -6,6 +6,8 @@ interface Vm {
     function warp(uint256 timestamp) external;
     function prank(address sender) external;
     function etch(address target, bytes calldata code) external;
+    function snapshotState() external returns (uint256 id);
+    function revertToState(uint256 id) external returns (bool);
     function expectRevert() external;
     function expectRevert(bytes4 selector) external;
     function expectRevert(bytes calldata revertData) external;
