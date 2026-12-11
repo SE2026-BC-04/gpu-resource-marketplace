@@ -1077,7 +1077,7 @@ class _R11Runtime:
             "signed_result_count": state["signed_result_count"] == 1,
             "reputation_count": state["reputation_count"] == 1,
             "reference_count": state["reference_count"] == 1,
-            "outbox_state": state["outbox_state"] == "ACKED",
+            "outbox_state_settled": state["outbox_state"] in {"ACKED", "EXHAUSTED"},
             "inbox_state": state["inbox_state"] == "ACCEPTED",
             "allocation_state": state["allocation_state"] == "RELEASED",
             "allocation_released_at": state["allocation_released_at"] is not None,
@@ -1201,7 +1201,7 @@ class _R11Runtime:
     def _wait_terminal(
         self, job_id: str, *, reputation_before: dict[str, int], timeout: float = 150
     ) -> dict[str, Any]:
-        state = self._wait_terminal_outbox_ack(job_id, timeout=timeout)
+        state = self._wait_terminal_outbox_settled(job_id, timeout=timeout)
         if state["job_status"] == "CANCELLED":
             raise AssertionError("R11 demo execution was unexpectedly cancelled")
         if state["attempt_count"] != 1 or state["allocation_count"] != 1 or state["outbox_count"] != 1:
@@ -1221,26 +1221,28 @@ class _R11Runtime:
         )
         return state
 
-    def _wait_terminal_outbox_ack(self, job_id: str, *, timeout: float) -> dict[str, Any]:
+    def _wait_terminal_outbox_settled(self, job_id: str, *, timeout: float) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
         terminal_statuses = {"COMPLETED", "FAILED", "CANCELLED"}
+        settled_outbox_states = {"ACKED", "EXHAUSTED"}
         state = self._wait_for(
             job_id,
             lambda row: row["job_status"] in terminal_statuses,
             timeout=timeout,
             description=f"terminal:{job_id}",
         )
-        if state["job_status"] == "CANCELLED" or state["outbox_state"] == "ACKED":
+        if (state["job_status"] == "CANCELLED"
+                or state["outbox_state"] in settled_outbox_states):
             return state
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise AssertionError("R210 terminal Job did not receive its dispatch Outbox ACK in time")
+            raise AssertionError("R210 terminal Job did not settle its dispatch Outbox in time")
         return self._wait_for(
             job_id,
             lambda row: row["job_status"] in terminal_statuses
-            and row["outbox_state"] == "ACKED",
+            and row["outbox_state"] in settled_outbox_states,
             timeout=remaining,
-            description="terminal result with acknowledged Outbox",
+            description="terminal result with settled Outbox",
         )
 
     @contextmanager

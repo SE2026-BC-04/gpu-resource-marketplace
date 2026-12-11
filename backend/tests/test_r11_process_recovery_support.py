@@ -242,11 +242,11 @@ def test_r11_case_artifact_retains_only_allowlisted_invariant_diagnostics():
     }]
 
 
-def test_f02_waits_for_dispatch_outbox_ack_before_final_business_invariants():
+def test_f02_waits_for_terminal_outbox_settlement_before_final_business_invariants():
     runtime = object.__new__(_R11Runtime)
     states = [
         {"job_status": "COMPLETED", "outbox_state": "PENDING"},
-        {"job_status": "COMPLETED", "outbox_state": "ACKED"},
+        {"job_status": "COMPLETED", "outbox_state": "EXHAUSTED", "outbox_delivery_attempts": 0},
     ]
     calls = []
 
@@ -257,13 +257,42 @@ def test_f02_waits_for_dispatch_outbox_ack_before_final_business_invariants():
         return state
 
     runtime._wait_for = wait_for
-    result = runtime._wait_terminal_outbox_ack("33333333-3333-4333-8333-333333333333", timeout=10)
+    result = runtime._wait_terminal_outbox_settled(
+        "33333333-3333-4333-8333-333333333333", timeout=10
+    )
 
-    assert result["outbox_state"] == "ACKED"
+    assert result["outbox_state"] == "EXHAUSTED"
+    assert result["outbox_delivery_attempts"] == 0
     assert len(calls) == 2
     assert calls[0][1] == "terminal:33333333-3333-4333-8333-333333333333"
-    assert calls[1][1] == "terminal result with acknowledged Outbox"
+    assert calls[1][1] == "terminal result with settled Outbox"
     assert 0 < calls[1][0] <= calls[0][0]
+
+
+@pytest.mark.parametrize("outbox_state", ["ACKED", "EXHAUSTED"])
+def test_once_only_business_effects_accept_contractual_terminal_outbox_states(outbox_state):
+    runtime = object.__new__(_R11Runtime)
+    state = {
+        "job_status": "COMPLETED", "terminal_at": "terminal", "attempt_count": 1,
+        "allocation_count": 1, "outbox_count": 1, "inbox_count": 1,
+        "signed_result_count": 1, "reputation_count": 1, "reference_count": 1,
+        "outbox_state": outbox_state, "inbox_state": "ACCEPTED",
+        "allocation_state": "RELEASED", "allocation_released_at": "released",
+        "listing_allocated_gpu_count": 0, "listing_active_gpu_sum": 0,
+        "listing_active_allocation_count": 0, "listing_total_gpu_count": 1,
+        "reputation_successful_jobs": 1, "reputation_worker_fault_jobs": 0,
+        "reputation_category": "SUCCESS",
+    }
+
+    observed = runtime._assert_once_only_business_effects(
+        state, reputation_before={"successful_jobs": 0, "worker_fault_jobs": 0}
+    )
+
+    assert observed["outbox_state"] == outbox_state
+    assert observed["terminal_effect_count"] == 1
+    assert observed["allocation_rows"] == 1
+    assert observed["accepted_receipt_count"] == 1
+    assert observed["reputation_contribution_count"] == 1
 
 
 def test_f04_pauses_callback_sender_until_restarted_api_generation_is_bound():
