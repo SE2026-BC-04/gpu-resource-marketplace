@@ -1,0 +1,39 @@
+{
+  "source": {
+    "repository": "SE2026-BC-04/gpu-resource-marketplace",
+    "pullRequest": 198,
+    "revision": "7ab0304f6a5220ae604b264def977690a6985d7b",
+    "tree": "cea55210a1f150bd2de454a5df34cce575aa9e04",
+    "status": "PROPOSED_NOT_FROZEN"
+  },
+  "referenceBlobs": {
+    "MANIFEST_SEMANTICS.md": "5c5651d4b90f6a31aa435b3c3ef4ece1e3643432",
+    "abi/tools/compare/cases.json": "570581bcb8ef2cd7e802cd8eca72d75bb3544efe",
+    "vectors/manifest_negative.json": "6cb87abf4e3c802bc663a0d57b28ee082f43e5fc",
+    "vectors/manifest_fixture_anvil.json": "efa39ed7d1af37870fca120b19ad06b82f574f7a",
+    "vectors/manifest_synthetic_anvil_verification.json": "c134cac50778bd86b792a9396c96effb3912e145",
+    "vectors/manifest_release_template.json": "abd0c145727d460ce9bcb572095d94b5bda3ca1c",
+    "abi/README.md": "b7ec25f67b9c9a7e6c5e779d75384eb837d7d223",
+    "vectors/README.md": "43fa6a55509454e3bbd3ef56a76cf4647f340fb0",
+    "vectors/tools/validate_manifest.py": "123db8e9a3ca249d8c138e7066ce1a5f709a77c3",
+    "SIGNING.md": "443bde86190848b6b5520c032ad32a4a17c0f451",
+    "vectors/action_digest.json": "6070837de4a1d02e3e9f157d4cd4e69f0204ff8c"
+  },
+  "bundledBlobs": {
+    "manifest.schema.json": "b53dd531220422d8bf4e964fdb40182f7fd45c49",
+    "abi/pin.json": "b4be72b3e33954ef34fc6c2ea979704cab6d770c",
+    "abi/signatures.json": "7058f9ebacdcfe739f86e73cf05c95fd3b3593c8",
+    "abi/ComputeToken.abi.json": "a48bd5e738b032ce76a789143478cb3bb5fae61c",
+    "abi/GPURegistry.abi.json": "71d2b5750b3fc91fea6b86c4f71302bab3e80889",
+    "abi/JobEscrow.abi.json": "8f4661255d3263cc9b643390ac848a9e5ef2a3c0",
+    "abi/ResultAnchor.abi.json": "98a1e102320eaa1d414ed83abdddd8a2ddf0d39e"
+  },
+  "ad001": {
+    "statusAtSourceRevision": "CORRECTED",
+    "case": "AD-001",
+    "expiresAt": 1893499200,
+    "digest": "0xe2df3b448a2d4ec4726afe46fe433f0303f66ba8e06d2d9286ddc0f72a4ec322",
+    "artifactBlob": "6070837de4a1d02e3e9f157d4cd4e69f0204ff8c",
+    "note": "Verified in latest PR #198 HEAD; A02A does not consume the action vector."
+  }
+}
