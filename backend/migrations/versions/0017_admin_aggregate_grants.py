@@ -1,15 +1,17 @@
-"""Two column reads for the API role, so that the Admin Dashboard can count in PostgreSQL.
+"""One column read and one count-only view for the API role, so that the Admin Dashboard can count in PostgreSQL.
 
 Authorization: TV1's request on issue #159 (comment 7610765529) after ``0016_dispute_schema`` landed. Applying this
 revision to a deployment is not authorized; TV1 approves the landing.
 
-``gpm_api_rw`` gets ``SELECT(job_id)`` on ``signed_results`` and ``SELECT(state)`` on ``result_inbox``, and nothing
-else: no table-wide read, no payload, signature or envelope column, no view, function or role. The grant is not
-row-scoped: ADMIN authorization and returning counts only stay with the API.
+``gpm_api_rw`` gets ``SELECT(job_id)`` on ``signed_results`` and ``SELECT`` on the view
+``public.admin_rejected_inbox_count``, which returns one row with the number of ``REJECTED`` Inbox rows. The view runs
+with its owner's rights, so the API gets no new privilege on ``result_inbox``: no Inbox row or ``state`` is exposed and
+the Manager's candidate reads stay ``42501`` for the API (``P2B-DRT-40``). No function or role is added. Neither grant
+is row-scoped: ADMIN authorization and returning counts only stay with the API.
 
-Preconditions, all fail closed: exact parent revision, one approved head, and every role, privilege and guard exactly
-as ``0016`` leaves them (so a database that already holds a wider read is refused, not narrowed). Privileges are read
-back before commit. Downgrade revokes the two columns.
+Preconditions, all fail closed: no relation has the view name, exact parent revision, one approved head, and every
+role, privilege and guard exactly as ``0016`` leaves them (so a database that already holds a wider read is refused,
+not narrowed). Privileges and the view are read back before commit. Downgrade revokes the column and drops the view.
 
 Revision ID: 0017_admin_aggregate_grants
 Revises: 0016_dispute_schema
@@ -40,7 +42,12 @@ API_GROUP = "gpm_api_rw"
 # (group, privilege, table, columns): what this revision adds to the runtime roles, in the shape of revision 0007.
 RUNTIME_GRANTS: tuple[tuple[str, str, str, tuple[str, ...] | None], ...] = (
     (API_GROUP, "SELECT", "signed_results", ("job_id",)),
-    (API_GROUP, "SELECT", "result_inbox", ("state",)),
+    (API_GROUP, "SELECT", rollout_readiness.ADMIN_VIEW, ("rejected_inbox_results",)),
+)
+
+CREATE_VIEW = (
+    f"CREATE VIEW public.{rollout_readiness.ADMIN_VIEW} AS "
+    "SELECT count(*) AS rejected_inbox_results FROM public.result_inbox WHERE state = 'REJECTED'"
 )
 
 
@@ -63,6 +70,8 @@ def verify(bind: sa.engine.Connection, script, added: tuple) -> None:  # noqa: A
     problems = parent.predecessor_findings(bind, script)
     problems += script.get_revision(PURGE).module.purge_problems(bind, script, granted=True)
     problems += [str(problem) for problem in rollout_readiness.dispute_problems(bind)]
+    if any(grant[2] == rollout_readiness.ADMIN_VIEW for grant in added):
+        problems += [str(problem) for problem in rollout_readiness.admin_view_problems(bind)]
     if problems:
         raise refuse("privileges or guards differ from the matrix: " + matrix.report(problems))
 
@@ -95,7 +104,13 @@ def upgrade() -> None:
         matrix = script.get_revision(script.get_revision(PARENT).module.MATRIX).module
         raise refuse("roles differ from the approved definition: " + matrix.report(drift))
     verify(bind, script, ())
+    exists = bind.execute(
+        sa.text("SELECT to_regclass(:name) IS NOT NULL"), {"name": f"public.{rollout_readiness.ADMIN_VIEW}"}
+    ).scalar_one()
+    if exists:
+        raise refuse(f"{rollout_readiness.ADMIN_VIEW} already exists")
 
+    op.execute(CREATE_VIEW)
     grant("GRANT {target} ON public.{table} TO {group}")
     verify(bind, script, RUNTIME_GRANTS)
 
@@ -105,3 +120,4 @@ def downgrade() -> None:
         raise RuntimeError("This revision needs a live connection for its downgrade guard; offline SQL is refused")
     preflight(op.get_bind(), op.get_context().script)
     grant("REVOKE {target} ON public.{table} FROM {group}")
+    op.execute(f"DROP VIEW public.{rollout_readiness.ADMIN_VIEW}")

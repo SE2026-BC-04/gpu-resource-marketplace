@@ -1,4 +1,4 @@
-"""``0017_admin_aggregate_grants`` on real PostgreSQL: two column reads for the API role and nothing else.
+"""``0017_admin_aggregate_grants`` on real PostgreSQL: one column read and one count-only view for the API role.
 
 The two grants are written out here on purpose: they are the review artifact, not a copy of the migration's
 constants. Only the disposable cluster that passes ``db_safety.py`` is used; otherwise these tests are NOT_RUN.
@@ -30,11 +30,12 @@ PARENT = "0016_dispute_schema"
 API_GROUP = "gpm_api_rw"
 API_LOGIN = "gpm_api_app"
 OTHER_ROLES = ("gpm_manager_rw", "gpm_manager_app", "gpm_provision_rw", "gpm_purge_rw")
-NEW = {("SELECT", "signed_results", "job_id"), ("SELECT", "result_inbox", "state")}
+VIEW = "admin_rejected_inbox_count"
+NEW = {("SELECT", "signed_results", "job_id"), ("SELECT", VIEW, "rejected_inbox_results")}
 
 ALLOWED = (
     "SELECT count(job_id) FROM signed_results",
-    "SELECT state, count(*) FROM result_inbox GROUP BY state",
+    f"SELECT rejected_inbox_results FROM {VIEW}",
 )
 REFUSED = (
     "SELECT * FROM signed_results",
@@ -43,6 +44,8 @@ REFUSED = (
     "SELECT original_envelope_raw FROM signed_results",
     "SELECT signature_raw FROM signed_results",
     "SELECT * FROM result_inbox",
+    "SELECT state FROM result_inbox",
+    "SELECT count(*) FROM result_inbox WHERE state = 'REJECTED'",
     "SELECT original_envelope_raw FROM result_inbox",
     "SELECT rejection_code FROM result_inbox",
     "SELECT claimed_job_id FROM result_inbox",
@@ -69,7 +72,7 @@ def run_as_api(logins: Logins, statement: str) -> None:  # noqa: F811
         connection.rollback()
 
 
-def test_upgrade_adds_exactly_two_column_reads_and_downgrade_removes_them(
+def test_upgrade_adds_one_column_and_the_count_view_and_downgrade_removes_them(
     owner: Engine, alembic_config: Config  # noqa: F811
 ) -> None:
     command.upgrade(alembic_config, PARENT)
@@ -100,7 +103,7 @@ def test_a_database_that_already_holds_a_wider_read_is_refused_unchanged(
 
 
 @pytest.mark.parametrize("statement", ALLOWED)
-def test_the_api_login_reads_the_two_columns(granted: Engine, logins: Logins, statement: str) -> None:  # noqa: F811
+def test_the_api_login_reads_the_column_and_the_count(granted: Engine, logins: Logins, statement: str) -> None:  # noqa: F811
     run_as_api(logins, statement)
 
 
@@ -118,7 +121,7 @@ def test_neither_public_nor_the_api_login_holds_a_direct_grant(granted: Engine) 
             text(
                 "SELECT count(*) FROM pg_attribute a JOIN pg_class t ON t.oid = a.attrelid "
                 "CROSS JOIN LATERAL aclexplode(a.attacl) AS x "
-                "WHERE t.relnamespace = 'public'::regnamespace AND t.relname IN ('signed_results','result_inbox') "
+                "WHERE t.relnamespace = 'public'::regnamespace AND t.relname IN ('signed_results','result_inbox','admin_rejected_inbox_count') "
                 "AND x.grantee IN (0, to_regrole(:login)::oid)"
             ),
             {"login": API_LOGIN},
@@ -134,3 +137,43 @@ def test_the_readiness_probe_accepts_the_new_head_and_reports_a_wider_grant(
         c.execute(text(f"GRANT SELECT (signature_raw) ON public.signed_results TO {API_GROUP}"))
 
     assert ProblemCode.PRIVILEGE_MATRIX in {problem.code for problem in probe(logins, script).problems}
+
+
+def test_the_view_returns_one_count_of_the_rejected_rows_only(granted: Engine, logins: Logins) -> None:  # noqa: F811
+    from phase2_pg_support import insert_attempt, insert_inbox, seed_phase1
+
+    with granted.begin() as c:
+        c.execute(text("SET LOCAL session_replication_role = replica"))
+        seed = seed_phase1(c)
+        attempt = insert_attempt(c, seed.job_id)
+        insert_inbox(c, seed.job_id, attempt)
+        for _ in range(2):
+            rejected = insert_inbox(c, seed.job_id, attempt)
+            c.execute(
+                text(
+                    "UPDATE result_inbox SET state = 'REJECTED', rejection_code = 'INVALID_SIGNATURE', "
+                    "processed_at = clock_timestamp() WHERE id = :id"
+                ),
+                {"id": rejected},
+            )
+
+    with logins.engine(API_LOGIN).connect() as c:
+        rows = c.execute(text(f"SELECT * FROM {VIEW}")).mappings().all()
+
+    assert [dict(row) for row in rows] == [{"rejected_inbox_results": 2}]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        f"CREATE OR REPLACE VIEW public.{VIEW} AS SELECT count(*) AS rejected_inbox_results FROM public.result_inbox",
+        f"ALTER VIEW public.{VIEW} SET (security_invoker = true)",
+    ],
+)
+def test_the_readiness_probe_reports_a_changed_view(
+    granted: Engine, logins: Logins, script, statement: str  # noqa: ANN001, F811
+) -> None:
+    with granted.begin() as c:
+        c.execute(text(statement))
+
+    assert ProblemCode.ADMIN_VIEW_SHAPE in {problem.code for problem in probe(logins, script).problems}
