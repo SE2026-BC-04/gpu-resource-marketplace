@@ -1,8 +1,8 @@
 """Read the currently authorized subset of the Admin dashboard aggregates.
 
-The public nine-field DTO remains unmounted while the API role lacks the two approved source-column grants for accepted
-Signed Results and rejected Inbox rows. Migration 0016 now supplies the safe open-Dispute count. This component never
-substitutes unavailable fields with zero.
+The public nine-field DTO remains unmounted while the API role lacks access to the Signed Result and rejected-Inbox
+aggregate sources. The minimum read path remains subject to the shared privilege contract. Migration 0016 supplies the
+open-Dispute count. This component never substitutes unavailable fields with zero.
 """
 
 from __future__ import annotations
