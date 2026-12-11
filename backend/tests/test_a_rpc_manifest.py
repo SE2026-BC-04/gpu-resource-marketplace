@@ -139,8 +139,8 @@ def test_application_validator_matches_all_pinned_manifest_cases(case: dict[str,
 
 def test_cabi_snapshot_is_exact_and_abi_artifacts_match_their_pins() -> None:
     artifacts = load_cabi_artifacts()
-    assert artifacts.source_revision == "1d7626a85dea9d1b3aaaedc4e71c2784588597fe"
-    assert artifacts.source_tree == "fa76b94f3b450ea76b09ea2ac16ce5eaad88d8c2"
+    assert artifacts.source_revision == "7ab0304f6a5220ae604b264def977690a6985d7b"
+    assert artifacts.source_tree == "cea55210a1f150bd2de454a5df34cce575aa9e04"
     assert artifacts.source_status == "PROPOSED_NOT_FROZEN"
     for name, abi in artifacts.abis.items():
         expected = artifacts.signatures["contracts"][name]["abiSha256"][2:]
@@ -260,13 +260,45 @@ def test_manifest_result_is_deeply_immutable_and_never_claims_readiness() -> Non
         result.manifest["roles"].append({})  # type: ignore[attr-defined]
 
 
-@pytest.mark.parametrize("amount", [0, -1, "0", "01", "+1", "1e3", 1.5])
+@pytest.mark.parametrize("amount", [0, -1, "01", "+1", "1e3", 1.5])
 def test_amounts_must_be_canonical_decimal_strings(amount: Any) -> None:
     manifest = _read_fixture("manifest_fixture_anvil.json")
     manifest["config"]["faucet"]["claimAmountBaseUnits"] = amount
     with pytest.raises(ManifestValidationError) as raised:
         load_and_validate_manifest_json(json.dumps(manifest), purpose=ManifestPurpose.FIXTURE)
     assert raised.value.code == "E_AMOUNT_NOT_CANONICAL"
+
+
+def test_latest_cabi_manifest_vector_revision_has_87_cases() -> None:
+    cases = {case["id"]: case for case in _MANIFEST_VECTORS["cases"]}
+    assert len(cases) == 87
+    assert cases["P-08"]["expect"] == []
+    assert cases["N-66"]["expect"] == ["E_AMOUNT_COHERENCE"]
+    assert cases["N-67"]["expect"] == ["E_AMOUNT_COHERENCE"]
+    assert cases["N-68"]["expect"] == ["E_FAUCET_ZERO"]
+    assert cases["N-69"]["expect"] == ["E_FAUCET_ZERO"]
+
+
+@pytest.mark.parametrize("field", ["claimAmountBaseUnits", "dailyCapBaseUnits"])
+def test_zero_faucet_amount_uses_the_contract_error_code(field: str) -> None:
+    manifest = _read_fixture("manifest_fixture_anvil.json")
+    manifest["config"]["faucet"][field] = "0"
+
+    with pytest.raises(ManifestValidationError) as raised:
+        load_and_validate_manifest_json(json.dumps(manifest), purpose=ManifestPurpose.FIXTURE)
+
+    assert raised.value.code == "E_FAUCET_ZERO"
+
+
+def test_claim_daily_and_supply_cap_may_be_equal() -> None:
+    manifest = _read_fixture("manifest_fixture_anvil.json")
+    exact_cap = manifest["config"]["token"]["supplyCapBaseUnits"]
+    manifest["config"]["faucet"]["claimAmountBaseUnits"] = exact_cap
+    manifest["config"]["faucet"]["dailyCapBaseUnits"] = exact_cap
+
+    result = load_and_validate_manifest_json(json.dumps(manifest), purpose=ManifestPurpose.FIXTURE)
+
+    assert result.readiness is ReadinessDisposition.NEVER_READY
 
 
 def test_artifact_provenance_and_manifest_hashes_fail_closed() -> None:

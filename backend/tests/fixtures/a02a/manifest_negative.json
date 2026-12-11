@@ -470,6 +470,25 @@
       "observationPatch": []
     },
     {
+      "id": "P-08",
+      "description": "claim amount, daily cap and supply cap all equal",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/config/faucet/claimAmountBaseUnits",
+          "value": "1000000000000000000000000"
+        },
+        {
+          "op": "replace",
+          "path": "/config/faucet/dailyCapBaseUnits",
+          "value": "1000000000000000000000000"
+        }
+      ],
+      "expect": []
+    },
+    {
       "id": "N-01",
       "description": "mainnet chain ID",
       "base": "anvil",
@@ -1573,6 +1592,70 @@
       ],
       "expect": [
         "E_MANIFEST_CLASS"
+      ]
+    },
+    {
+      "id": "N-66",
+      "description": "claim amount one base unit above the daily cap",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/config/faucet/claimAmountBaseUnits",
+          "value": "500000000000000000001"
+        }
+      ],
+      "expect": [
+        "E_AMOUNT_COHERENCE"
+      ]
+    },
+    {
+      "id": "N-67",
+      "description": "daily cap one base unit above the supply cap",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/config/faucet/dailyCapBaseUnits",
+          "value": "1000000000000000000000001"
+        }
+      ],
+      "expect": [
+        "E_AMOUNT_COHERENCE"
+      ]
+    },
+    {
+      "id": "N-68",
+      "description": "faucet claim amount zero",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/config/faucet/claimAmountBaseUnits",
+          "value": "0"
+        }
+      ],
+      "expect": [
+        "E_FAUCET_ZERO"
+      ]
+    },
+    {
+      "id": "N-69",
+      "description": "faucet daily cap zero",
+      "base": "anvil",
+      "mode": "fixture",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/config/faucet/dailyCapBaseUnits",
+          "value": "0"
+        }
+      ],
+      "expect": [
+        "E_FAUCET_ZERO"
       ]
     },
     {
