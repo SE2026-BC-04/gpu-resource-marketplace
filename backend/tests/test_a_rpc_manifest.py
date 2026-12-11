@@ -97,7 +97,7 @@ def _git_blob_sha1(raw: bytes) -> str:
 
 def test_manifest_vector_fixture_matches_the_exact_approved_cabi_blob() -> None:
     raw = (FIXTURES / "manifest_negative.json").read_bytes()
-    assert _git_blob_sha1(raw) == "6cb87abf4e3c802bc663a0d57b28ee082f43e5"
+    assert _git_blob_sha1(raw) == "6cb87abf4e3c802bc663a0d57b28ee082f43e5fc"
 
 _MANIFEST_VECTORS = _read_fixture("manifest_negative.json")
 

@@ -136,8 +136,8 @@ _UINT64_MAX = (1 << 64) - 1
 _DOMAIN_TYPEHASH = bytes.fromhex("8b73c3c69bb8fe3d512ecc4cf759cc79239f7b179b0ffacaa9a75d522b39400f")
 _QUOTE_TYPEHASH = "0x241b0d7102c2c91a1a4371d419320863f254fe4a3ad9745598bf98c0be7a52c8"
 _COMMITMENT_DOMAIN = "0x0a9baef3d3f005b25319ac120ed9de248c53a3ce907699ae8b113e4042efe563"
-_CABI_SOURCE_REVISION = "1d7626a85dea9d1b3aaaedc4e71c2784588597fe"
-_CABI_SOURCE_TREE = "fa76b94f3b450ea76b09ea2ac16ce5eaad88d8c2"
+_CABI_SOURCE_REVISION = "7ab0304f6a5220ae604b264def977690a6985d7b"
+_CABI_SOURCE_TREE = "cea55210a1f150bd2de454a5df34cce575aa9e04"
 _CABI_BUNDLED_BLOBS = {
     "manifest.schema.json": "b53dd531220422d8bf4e964fdb40182f7fd45c49",
     "abi/pin.json": "b4be72b3e33954ef34fc6c2ea979704cab6d770c",
@@ -148,13 +148,15 @@ _CABI_BUNDLED_BLOBS = {
     "abi/ResultAnchor.abi.json": "98a1e102320eaa1d414ed83abdddd8a2ddf0d39e",
 }
 _CABI_REFERENCE_BLOBS = {
-    "MANIFEST_SEMANTICS.md": "b6f4a87a8aab03c374adfa71aa0965c0b1537f84",
+    "MANIFEST_SEMANTICS.md": "5c5651d4b90f6a31aa435b3c3ef4ece1e3643432",
     "abi/tools/compare/cases.json": "570581bcb8ef2cd7e802cd8eca72d75bb3544efe",
-    "vectors/manifest_negative.json": "7c75710d0b310a39f6f03d2e9ef2e67200b675e5",
+    "vectors/manifest_negative.json": "6cb87abf4e3c802bc663a0d57b28ee082f43e5fc",
     "vectors/manifest_fixture_anvil.json": "efa39ed7d1af37870fca120b19ad06b82f574f7a",
     "vectors/manifest_synthetic_anvil_verification.json": "c134cac50778bd86b792a9396c96effb3912e145",
     "vectors/manifest_release_template.json": "abd0c145727d460ce9bcb572095d94b5bda3ca1c",
     "abi/README.md": "b7ec25f67b9c9a7e6c5e779d75384eb837d7d223",
+    "vectors/README.md": "43fa6a55509454e3bbd3ef56a76cf4647f340fb0",
+    "vectors/tools/validate_manifest.py": "123db8e9a3ca249d8c138e7066ce1a5f709a77c3",
     "SIGNING.md": "443bde86190848b6b5520c032ad32a4a17c0f451",
     "vectors/action_digest.json": "6070837de4a1d02e3e9f157d4cd4e69f0204ff8c",
 }
@@ -470,6 +472,11 @@ def _check_missing_immutable_fields(document: Mapping[str, Any]) -> None:
 def _strict_amount(document: Mapping[str, Any], parts: Sequence[str]) -> int:
     value = _path_get(document, parts)
     path = _path_name(parts)
+    if value == "0" and tuple(parts) in {
+        ("config", "faucet", "claimAmountBaseUnits"),
+        ("config", "faucet", "dailyCapBaseUnits"),
+    }:
+        _raise("E_FAUCET_ZERO", "Faucet amounts must be non-zero.", path)
     if not isinstance(value, str) or not _AMOUNT_RE.fullmatch(value):
         _raise("E_AMOUNT_NOT_CANONICAL", "Amount must be a positive canonical decimal string.", path)
     amount = int(value)
@@ -771,7 +778,7 @@ def _check_amount_coherence(document: Mapping[str, Any]) -> None:
     cap = _strict_amount(document, ("config", "token", "supplyCapBaseUnits"))
     claim = _strict_amount(document, ("config", "faucet", "claimAmountBaseUnits"))
     daily = _strict_amount(document, ("config", "faucet", "dailyCapBaseUnits"))
-    if claim > daily or daily > cap:
+    if not claim <= daily <= cap:
         _raise("E_AMOUNT_COHERENCE", "Claim amount, daily cap and supply cap are not ordered.", "$.config")
 
 
