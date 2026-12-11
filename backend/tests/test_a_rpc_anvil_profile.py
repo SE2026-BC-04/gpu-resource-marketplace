@@ -55,10 +55,10 @@ def test_profile_rejects_placeholder_fixture_manifest_class() -> None:
     assert raised.value.code is AnvilProfileFailureCode.MANIFEST_CLASS
 
 
-def test_profile_fails_closed_if_cabi_pin_or_missing_contract_boundary_changes() -> None:
+def test_profile_fails_closed_if_cabi_pin_or_missing_contract_boundary_changes(tmp_path: Path) -> None:
     raw = json.loads(PROFILE.read_text())
     raw["cabi"]["revision"] = "0" * 40
-    path = PROFILE.with_name("mutated_anvil_profile.json")
+    path = tmp_path / "mutated_anvil_profile.json"
     path.write_text(json.dumps(raw))
     try:
         with pytest.raises(AnvilProfileFailure) as raised:

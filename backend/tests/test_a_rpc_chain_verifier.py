@@ -10,7 +10,7 @@ from Crypto.Hash import keccak
 
 from gpu_marketplace.common.a_rpc_chain_verifier import verify_manifest_snapshot
 from gpu_marketplace.common.a_rpc_manifest import ManifestPurpose, load_and_validate_manifest_json, load_cabi_artifacts
-from gpu_marketplace.common.a_rpc_readonly import BlockRef, JsonRpcReadClient, RpcErrorKind, RpcPolicy
+from gpu_marketplace.common.a_rpc_readonly import BlockRef, JsonRpcReadClient, RpcErrorKind, RpcFailure, RpcPolicy
 
 FIXTURE = Path(__file__).parent / "fixtures" / "a02a" / "manifest_synthetic_anvil_verification.json"
 CODE = bytes.fromhex("6001600055")
@@ -77,6 +77,8 @@ def _rpc_fixture(
     chain_id: int = 31337,
     getter_override: tuple[str, str, object] | None = None,
     bad_code: bool = False,
+    role_has_role_override: bool | None = None,
+    role_log_block_hash_override: str | None = None,
 ) -> tuple[httpx.MockTransport, list[dict[str, Any]], str]:
     manifest = result.manifest
     artifacts = load_cabi_artifacts()
@@ -123,7 +125,7 @@ def _rpc_fixture(
                     ],
                     "data": "0x",
                     "blockNumber": hex(deploy_block),
-                    "blockHash": hash_for(deploy_block),
+                    "blockHash": role_log_block_hash_override or hash_for(deploy_block),
                     "transactionIndex": "0x0",
                     "logIndex": hex(index),
                 }
@@ -194,7 +196,10 @@ def _rpc_fixture(
                 role_id = "0x" + data[4:36].hex()
                 role_name = role_names.get(role_id)
                 account = "0x" + data[48:68].hex()
-                value = (bool(role_name and account in role_members[contract_name].get(role_name, set())),)
+                observed = bool(role_name and account in role_members[contract_name].get(role_name, set()))
+                if role_has_role_override is not None:
+                    observed = role_has_role_override
+                value = (observed,)
             else:
                 value = getter_values(contract_name, function_name)
             abi = next(
@@ -219,6 +224,7 @@ def _policy() -> RpcPolicy:
         max_attempts=2,
         max_in_flight=3,
         max_response_bytes=256 * 1024,
+        max_request_bytes=4096,
         retry_delay_seconds=0,
     )
 
@@ -248,7 +254,7 @@ async def test_chain_mismatch_stops_before_code_or_getter_reads() -> None:
     transport, calls, _ = _rpc_fixture(result, chain_id=1)
 
     async with JsonRpcReadClient("http://rpc.invalid", _policy(), transport=transport) as rpc:
-        with pytest.raises(Exception) as raised:
+        with pytest.raises(RpcFailure) as raised:
             await verify_manifest_snapshot(rpc, result, block_number=5, max_role_events=64)
 
     assert raised.value.kind is RpcErrorKind.CONTRACT_MISMATCH
@@ -261,7 +267,7 @@ async def test_code_hash_or_configuration_mismatch_fails_closed() -> None:
     transport, calls, _ = _rpc_fixture(result, bad_code=True)
 
     async with JsonRpcReadClient("http://rpc.invalid", _policy(), transport=transport) as rpc:
-        with pytest.raises(Exception) as raised:
+        with pytest.raises(RpcFailure) as raised:
             await verify_manifest_snapshot(rpc, result, block_number=5, max_role_events=64)
     assert raised.value.kind is RpcErrorKind.CONTRACT_MISMATCH
     assert not any(call["method"] == "eth_call" for call in calls)
@@ -269,7 +275,7 @@ async def test_code_hash_or_configuration_mismatch_fails_closed() -> None:
     result = _manifest()
     transport, _, _ = _rpc_fixture(result, getter_override=("ComputeToken", "name", "changed"))
     async with JsonRpcReadClient("http://rpc.invalid", _policy(), transport=transport) as rpc:
-        with pytest.raises(Exception) as raised:
+        with pytest.raises(RpcFailure) as raised:
             await verify_manifest_snapshot(rpc, result, block_number=5, max_role_events=64)
     assert raised.value.kind is RpcErrorKind.CONTRACT_MISMATCH
 
@@ -279,7 +285,7 @@ async def test_role_reconciliation_requires_bounded_event_history_and_non_fixtur
     result = _manifest()
     transport, _, _ = _rpc_fixture(result)
     async with JsonRpcReadClient("http://rpc.invalid", _policy(), transport=transport) as rpc:
-        with pytest.raises(Exception) as raised:
+        with pytest.raises(RpcFailure) as raised:
             await verify_manifest_snapshot(rpc, result, block_number=5, max_role_events=1)
     assert raised.value.kind is RpcErrorKind.RESOURCE_LIMIT
 
@@ -289,7 +295,31 @@ async def test_role_reconciliation_requires_bounded_event_history_and_non_fixtur
     )
     transport, calls, _ = _rpc_fixture(fixture)
     async with JsonRpcReadClient("http://rpc.invalid", _policy(), transport=transport) as rpc:
-        with pytest.raises(Exception) as raised:
+        with pytest.raises(RpcFailure) as raised:
             await verify_manifest_snapshot(rpc, fixture, block_number=5, max_role_events=64)
     assert raised.value.kind is RpcErrorKind.CONTRACT_MISMATCH
     assert calls == []
+
+@pytest.mark.anyio
+async def test_replayed_role_state_must_match_contract_has_role_at_exact_block() -> None:
+    result = _manifest()
+    transport, calls, _ = _rpc_fixture(result, role_has_role_override=False)
+
+    async with JsonRpcReadClient("http://rpc.invalid", _policy(), transport=transport) as rpc:
+        with pytest.raises(RpcFailure) as raised:
+            await verify_manifest_snapshot(rpc, result, block_number=5, max_role_events=64)
+
+    assert raised.value.kind is RpcErrorKind.CONTRACT_MISMATCH
+    assert any(call["method"] == "eth_call" for call in calls)
+
+
+@pytest.mark.anyio
+async def test_role_log_from_a_different_block_hash_fails_closed() -> None:
+    result = _manifest()
+    transport, _, _ = _rpc_fixture(result, role_log_block_hash_override="0x" + "cd" * 32)
+
+    async with JsonRpcReadClient("http://rpc.invalid", _policy(), transport=transport) as rpc:
+        with pytest.raises(RpcFailure) as raised:
+            await verify_manifest_snapshot(rpc, result, block_number=5, max_role_events=64)
+
+    assert raised.value.kind is RpcErrorKind.BLOCK_IDENTITY

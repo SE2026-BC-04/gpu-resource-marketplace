@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from gpu_marketplace.common.a_rpc_readonly import (
+    RpcFailure,
     BlockRef,
     JsonRpcReadClient,
     RpcErrorKind,
@@ -30,6 +31,7 @@ def policy(**overrides: object) -> RpcPolicy:
         "max_attempts": 3,
         "max_in_flight": 2,
         "max_response_bytes": 4096,
+        "max_request_bytes": 4096,
         "retry_delay_seconds": 0,
     }
     values.update(overrides)
@@ -98,7 +100,7 @@ async def test_exhausted_transport_failure_retains_timeout_kind_without_endpoint
     async with JsonRpcReadClient(
         "http://rpc.invalid", policy(max_attempts=2), transport=httpx.MockTransport(handle)
     ) as rpc:
-        with pytest.raises(Exception) as raised:
+        with pytest.raises(RpcFailure) as raised:
             await rpc.get_chain_id()
 
     assert getattr(raised.value, "kind", None) is RpcErrorKind.TIMEOUT or raised.value.kind is RpcErrorKind.TRANSPORT
@@ -127,7 +129,7 @@ async def test_rpc_error_and_malformed_response_are_not_retried() -> None:
     async with JsonRpcReadClient(
         "http://rpc.invalid", policy(max_attempts=4), transport=httpx.MockTransport(handle)
     ) as rpc:
-        with pytest.raises(Exception) as raised:
+        with pytest.raises(RpcFailure) as raised:
             await rpc.get_chain_id()
 
     assert raised.value.kind is RpcErrorKind.RPC
@@ -219,7 +221,7 @@ async def test_block_number_mismatch_fails_closed() -> None:
     async with JsonRpcReadClient(
         "http://rpc.invalid", policy(), transport=httpx.MockTransport(handle)
     ) as rpc:
-        with pytest.raises(Exception) as raised:
+        with pytest.raises(RpcFailure) as raised:
             await rpc.get_block_by_number(5)
 
     assert raised.value.kind is RpcErrorKind.BLOCK_IDENTITY
@@ -256,16 +258,16 @@ def test_abi_decoder_handles_static_and_dynamic_getter_outputs() -> None:
 
 
 def test_abi_decoder_rejects_malformed_bool_offsets_and_padding() -> None:
-    with pytest.raises(Exception) as raised:
+    with pytest.raises(RpcFailure) as raised:
         decode_abi_outputs([{"type": "bool"}], _word(2))
     assert raised.value.kind is RpcErrorKind.ABI_DECODE
 
-    with pytest.raises(Exception) as raised:
+    with pytest.raises(RpcFailure) as raised:
         decode_abi_outputs([{"type": "string"}], _word(1))
     assert raised.value.kind is RpcErrorKind.ABI_DECODE
 
     malformed = _word(32) + _word(1) + b"x" + bytes(30)
-    with pytest.raises(Exception) as raised:
+    with pytest.raises(RpcFailure) as raised:
         decode_abi_outputs([{"type": "string"}], malformed)
     assert raised.value.kind is RpcErrorKind.ABI_DECODE
 @pytest.mark.anyio
@@ -284,7 +286,7 @@ async def test_oversized_response_and_mismatched_jsonrpc_id_fail_closed() -> Non
     async with JsonRpcReadClient(
         "http://rpc.invalid", policy(max_response_bytes=128), transport=httpx.MockTransport(oversized)
     ) as rpc:
-        with pytest.raises(Exception) as raised:
+        with pytest.raises(RpcFailure) as raised:
             await rpc.get_chain_id()
     assert raised.value.kind is RpcErrorKind.MALFORMED
     assert attempts == 1
@@ -296,7 +298,7 @@ async def test_oversized_response_and_mismatched_jsonrpc_id_fail_closed() -> Non
     async with JsonRpcReadClient(
         "http://rpc.invalid", policy(max_attempts=3), transport=httpx.MockTransport(wrong_id)
     ) as rpc:
-        with pytest.raises(Exception) as raised:
+        with pytest.raises(RpcFailure) as raised:
             await rpc.get_chain_id()
     assert raised.value.kind is RpcErrorKind.MALFORMED
     assert raised.value.attempts == 1
@@ -316,7 +318,7 @@ async def test_request_bytes_are_bounded_before_transport_submission() -> None:
         policy(max_request_bytes=128),  # type: ignore[call-arg]
         transport=httpx.MockTransport(handle),
     ) as rpc:
-        with pytest.raises(Exception) as raised:
+        with pytest.raises(RpcFailure) as raised:
             await rpc.request(RpcMethod.LOGS, [{"large": "x" * 512}])
 
     assert raised.value.kind is RpcErrorKind.RESOURCE_LIMIT
