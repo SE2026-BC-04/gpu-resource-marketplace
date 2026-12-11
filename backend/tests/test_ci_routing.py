@@ -577,3 +577,12 @@ def test_workflow_policy_rejects_backend_fast_provisioning_postgres(tmp_path) ->
     workflow.write_text(content, encoding="utf-8")
     with pytest.raises(ValueError, match="must not provision PostgreSQL"):
         validate_workflows(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["storage/s3-compat/compose.yaml", "storage/s3-compat/tests/test_objects.py", "storage/s3-compat/uv.lock"],
+)
+def test_storage_gate_changes_route_to_full_ci(path: str) -> None:
+    mode, _ = classify_run("pull_request", draft=True, action="synchronize", paths=[path])
+    assert mode == "full"
