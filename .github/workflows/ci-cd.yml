@@ -381,10 +381,17 @@ jobs:
           GPM_TEST_SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
         run: |
           mkdir -p artifacts
+          diagnostic_args=()
+          if [[ "$GPM_TEST_SHARD" == "2/4" ]]; then
+            export GPM_CI_HANG_DIAGNOSTICS=1
+            export GPM_CI_HANG_DIAGNOSTICS_FILE="$GITHUB_WORKSPACE/artifacts/manager-precommit-diagnostics.log"
+            export PYTHONPATH="$GITHUB_WORKSPACE/tools${PYTHONPATH:+:$PYTHONPATH}"
+            diagnostic_args=(-p ci_hang_diagnostics -o faulthandler_timeout=60)
+          fi
           env -u GPU_MARKETPLACE_JWT_SECRET \
             -u GPU_MARKETPLACE_LISTING_CURSOR_SECRET \
             -u GPU_MARKETPLACE_JOBS_CURSOR_SECRET \
-            uv run --project backend --locked --group dev pytest backend/tests tests -rs \
+            uv run --project backend --locked --group dev pytest "${diagnostic_args[@]}" backend/tests tests -rs \
             --junitxml=artifacts/backend-postgres.xml
       - name: Sanitize backend test report before artifact upload
         if: always()
@@ -419,6 +426,14 @@ jobs:
           name: backend-postgres-junit-${{ github.run_id }}-${{ github.run_attempt }}-shard${{ strategy.job-index }}
           path: artifacts/*.xml
           if-no-files-found: error
+          retention-days: 7
+      - name: Upload sanitized Manager hang diagnostics
+        if: always() && strategy.job-index == 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: manager-precommit-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/manager-precommit-diagnostics.log
+          if-no-files-found: ignore
           retention-days: 7
       - name: Verify runtime roles and migration head on the same disposable cluster
         shell: bash
