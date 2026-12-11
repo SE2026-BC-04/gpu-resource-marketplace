@@ -577,7 +577,10 @@ def _check_build_and_bindings(document: Mapping[str, Any], artifacts: CabiArtifa
         _raise("E_ANCHOR_BINDING", "Commitment anchor binding differs from ResultAnchor.", "$.commitment.anchorContract")
     if _address_key(document["commitment"]["deploymentId"]) != _address_key(document["deploymentId"]):
         _raise("E_ANCHOR_BINDING", "Commitment deployment identity differs from the manifest.", "$.commitment.deploymentId")
-    if _address_key(document["previousDeploymentId"]) != _address_key(document["contracts"]["ComputeToken"].get("priorManifest", {}).get("deploymentId")):
+    previous_deployment_id = document["previousDeploymentId"]
+    if previous_deployment_id is not None and _address_key(previous_deployment_id) == _address_key(document["deploymentId"]):
+        _raise("E_DEPLOYMENT_ID", "Previous and current deployment identities must differ.", "$.previousDeploymentId")
+    if _address_key(previous_deployment_id) != _address_key(document["contracts"]["ComputeToken"].get("priorManifest", {}).get("deploymentId")):
         if document["contracts"]["ComputeToken"].get("reused"):
             _raise("E_DEPLOYMENT_ID", "Reused token reference differs from previousDeploymentId.", "$.previousDeploymentId")
 
@@ -682,8 +685,8 @@ def _check_role_matrix(document: Mapping[str, Any]) -> None:
     service_holders.extend(_address_key(item["address"]) for item in outgoing)
     if len(service_holders) != len(set(service_holders)) or governance_address in set(service_holders):
         _raise("E_ROLE_HOLDER_REUSED", "Service role holders, outgoing signer and governance must be distinct.", "$.roles")
-    if any(holder in deployers for holder in all_role_holders) or governance_address in deployers:
-        _raise("E_DEPLOYER_HOLDS_ROLE", "A deployer cannot hold a role or be governance.", "$.roles")
+    if any(holder in deployers for holder in all_role_holders + service_holders) or governance_address in deployers:
+        _raise("E_DEPLOYER_HOLDS_ROLE", "A deployer cannot be a role holder, outgoing signer or governance.", "$.roles")
     if any(holder in contract_addresses for holder in all_role_holders + service_holders):
         _raise("E_HOLDER_IS_CONTRACT", "A service role holder cannot be one of the deployed contracts.", "$.roles")
     if any(_address_key(item["address"]) in {_address_key(retired["address"]) for retired in document["quoteSigners"]["retired"]} for item in outgoing):
@@ -729,8 +732,11 @@ def _check_governance_and_ranges(document: Mapping[str, Any]) -> None:
         if pending_admin is not None and pending_admin["acceptSchedule"] > _UINT48_MAX:
             _raise("E_UINT_RANGE", "Admin transfer schedule does not fit uint48.", f"$.contracts.{contract}.governanceState.pendingDefaultAdmin")
         pending_delay = state["pendingDefaultAdminDelay"]
-        if pending_delay is not None and pending_delay["effectSchedule"] > _UINT48_MAX:
-            _raise("E_UINT_RANGE", "Admin delay schedule does not fit uint48.", f"$.contracts.{contract}.governanceState.pendingDefaultAdminDelay")
+        if pending_delay is not None:
+            if pending_delay["newDelaySeconds"] > _UINT48_MAX:
+                _raise("E_UINT_RANGE", "Pending admin delay does not fit uint48.", f"$.contracts.{contract}.governanceState.pendingDefaultAdminDelay.newDelaySeconds")
+            if pending_delay["effectSchedule"] > _UINT48_MAX:
+                _raise("E_UINT_RANGE", "Admin delay schedule does not fit uint48.", f"$.contracts.{contract}.governanceState.pendingDefaultAdminDelay.effectSchedule")
         states[contract] = state
 
     changes = document["governanceChanges"]
@@ -917,7 +923,7 @@ def compare_synthetic_observation(
         _raise("E_OBSERVED_GETTER", "Synthetic getter values are missing.", "$.observation.getters")
     expected_getters: dict[str, dict[str, Any]] = {
         "ComputeToken": {
-            "deploymentId": manifest["deploymentId"],
+            "deploymentId": contracts["ComputeToken"]["provenance"]["constructorArgs"]["deploymentId_"],
             "name": manifest["config"]["token"]["name"],
             "symbol": manifest["config"]["token"]["symbol"],
             "decimals": manifest["config"]["token"]["decimals"],
