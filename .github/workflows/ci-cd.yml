@@ -630,6 +630,66 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  contracts-foundry:
+    name: Contracts Foundry build, tests, ABI and digest checks
+    runs-on: ubuntu-24.04
+    needs: [route]
+    # A change under contracts/ or .github/ never routes to Fast CI, so every such change runs this job.
+    if: needs.route.outputs.mode != 'fast'
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit_sha || github.sha }}
+          persist-credentials: false
+      - name: Assert this job is testing the event tree
+        run: test "$(git rev-parse HEAD)" = "$TESTED_COMMIT_SHA"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.0
+          cache: npm
+          cache-dependency-path: contracts/package-lock.json
+      - name: Install the pinned Foundry release
+        shell: bash
+        # Version, commit and archive hash are those of contracts/foundry-toolchain.txt.
+        run: |
+          set -euo pipefail
+          version=v1.10.1
+          expected_commit=7c15a1dd0ca75f2b4d6d7961ac55aacbe5cf6378
+          expected_sha256=577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc
+          archive="foundry_${version}_linux_amd64.tar.gz"
+          curl --fail --silent --show-error --location \
+            "https://github.com/foundry-rs/foundry/releases/download/${version}/${archive}" \
+            --output "$RUNNER_TEMP/$archive"
+          printf '%s  %s\n' "$expected_sha256" "$RUNNER_TEMP/$archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/foundry"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/foundry" forge
+          forge_version="$("$RUNNER_TEMP/foundry/forge" --version)"
+          echo "$forge_version"
+          [[ "$forge_version" == *"$expected_commit"* ]]
+          echo "$RUNNER_TEMP/foundry" >> "$GITHUB_PATH"
+      - name: Install locked contract dependencies
+        run: npm ci
+        working-directory: contracts
+      - name: Audit locked contract dependencies
+        run: npm audit --package-lock-only
+        working-directory: contracts
+      - name: Check Solidity formatting
+        run: forge fmt --check
+        working-directory: contracts
+      - name: Build contracts
+        run: forge build
+        working-directory: contracts
+      - name: Run unit, fuzz, invariant, vector and mutation tests
+        run: forge test
+        working-directory: contracts
+      - name: Check compiled ABI, constructors and pins
+        run: node tools/check_abi.mjs
+        working-directory: contracts
+      - name: Recompute every action digest vector independently
+        run: node tools/check_digests.mjs
+        working-directory: contracts
+
   compose-integration:
     name: Five-service Compose smoke and image build
     runs-on: ubuntu-24.04
@@ -1028,7 +1088,7 @@ jobs:
   quality-gate:
     name: ${{ needs.route.outputs.mode == 'fast' && 'Draft Fast CI (not merge gate)' || 'Required technical quality gate' }}
     if: always()
-    needs: [route, validate, backend-fast, backend-postgres, manager-fast, simulator, frontend, storage-s3-compat, compose-integration, image-archive-roundtrip, local-setup-powershell]
+    needs: [route, validate, backend-fast, backend-postgres, manager-fast, simulator, frontend, storage-s3-compat, contracts-foundry, compose-integration, image-archive-roundtrip, local-setup-powershell]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
