@@ -8,7 +8,9 @@ import socket
 import stat
 import subprocess
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -20,6 +22,7 @@ from tools.r11_process_recovery import (
     _MANAGER_SIGNER_PROBE,
     _PROXY_CONTROL_PROBE,
     _make_container_readable_profile,
+    _callback_observations_for_scenario,
     _safe_callback_observations,
     _R11Runtime,
     _RemoteProxyState,
@@ -206,6 +209,385 @@ def test_proxy_waits_until_the_exact_duplicate_callback_response_is_observed():
     assert not waiter.is_alive()
     assert observed == [True]
     assert state.snapshot()["observation_count"] == 3
+
+
+def test_callback_duplicate_from_old_api_generation_does_not_satisfy_restart_oracle():
+    state = _Barrier()
+    state.set_api_generation("new-api-container:402")
+    state.observe(
+        body_sha256="same-callback-bytes",
+        phase="upstream-response",
+        scenario="R11-F04",
+        upstream_status=202,
+        upstream_content_type="application/json",
+        response_receipt_status="DUPLICATE",
+        response_result_id="33333333-3333-4333-8333-333333333333",
+        api_generation="old-api-container:301",
+    )
+
+    assert state.wait_for_callback_duplicate(
+        "33333333-3333-4333-8333-333333333333",
+        timeout=0.01,
+        api_generation="new-api-container:402",
+        body_sha256="same-callback-bytes",
+    ) is False
+
+    from tools.r11_process_recovery import _require_f04_duplicate_response
+
+    with pytest.raises(AssertionError, match="restarted API generation"):
+        _require_f04_duplicate_response(
+            state.snapshot()["observations"],
+            api_generation="new-api-container:402",
+            result_id="33333333-3333-4333-8333-333333333333",
+            payload_sha256="same-callback-bytes",
+        )
+
+    restarted_duplicate = {
+        **state.snapshot()["observations"][0],
+        "api_generation": "new-api-container:402",
+    }
+    state.observe(**restarted_duplicate)
+    assert state.wait_for_callback_duplicate(
+        "33333333-3333-4333-8333-333333333333",
+        timeout=0.01,
+        api_generation="new-api-container:402",
+        body_sha256="same-callback-bytes",
+    ) is True
+    assert _require_f04_duplicate_response(
+        state.snapshot()["observations"],
+        api_generation="new-api-container:402",
+        result_id="33333333-3333-4333-8333-333333333333",
+        payload_sha256="same-callback-bytes",
+    ) == restarted_duplicate
+
+
+def test_f04_withheld_stored_ack_is_observed_by_callback_client():
+    result_id = "33333333-3333-4333-8333-333333333333"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, _format, *_args):
+            return
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.dumps({
+                "receipt_status": "STORED",
+                "result_id": result_id,
+            }).encode("utf-8")
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    proxy = R11FaultProxy(
+        control_token="r11-test-control-token",
+        simulator_origin=f"http://127.0.0.1:{upstream.server_port}",
+        api_origin=f"http://127.0.0.1:{upstream.server_port}",
+        data_port=_free_port(),
+        control_port=_free_port(),
+        listen_host="127.0.0.1",
+    )
+    proxy.start()
+    state = proxy._states["callback"]
+    state.arm("hold-callback-ack", scenario="R11-F04")
+    state.set_api_generation("api-container:101:0123456789abcdef")
+    client_result = []
+    body = b'{"signed_result":"synthetic"}'
+
+    def send_callback():
+        request = Request(
+            f"http://127.0.0.1:{proxy._data_server.server_port}/internal/v1/results/callback",
+            data=body,
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urlopen(request, timeout=3) as response:
+                client_result.append((response.status, response.read()))
+        except HTTPError as error:
+            client_result.append((error.code, error.read()))
+
+    client = threading.Thread(target=send_callback, daemon=True)
+    try:
+        client.start()
+        assert state.reached.wait(timeout=2)
+        held = state.snapshot()["observations"]
+        assert len(held) == 1
+        assert held[0]["upstream_status"] == 202
+        assert held[0]["response_receipt_status"] == "STORED"
+        assert "client_response_status" not in held[0]
+        assert client.is_alive(), "callback client must still be awaiting the held STORED ACK"
+
+        state.release_barrier()
+        client.join(timeout=2)
+        assert not client.is_alive()
+        assert client_result == [(502, b"")]
+        assert state.wait_for_client_response_write(
+            hashlib.sha256(body).hexdigest(), timeout=1
+        ) is True
+
+        released = state.snapshot()["observations"][0]
+        assert released["client_response_status"] == 502
+        assert released["client_response_write_completed"] is True
+        assert "client_response_receipt_status" not in released
+    finally:
+        state.release_barrier()
+        proxy.close()
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=2)
+
+
+def test_callback_observation_keeps_arrival_scenario_across_concurrent_rearm():
+    upstream_received = threading.Event()
+    release_upstream = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, _format, *_args):
+            return
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            upstream_received.set()
+            assert release_upstream.wait(timeout=3)
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    proxy = R11FaultProxy(
+        control_token="r11-test-control-token",
+        simulator_origin=f"http://127.0.0.1:{upstream.server_port}",
+        api_origin=f"http://127.0.0.1:{upstream.server_port}",
+        data_port=_free_port(),
+        control_port=_free_port(),
+        listen_host="127.0.0.1",
+    )
+    proxy.start()
+    state = proxy._states["callback"]
+    old_generation = "api-container:101:0123456789abcdef"
+    state.arm("observe", scenario="R11-F02")
+    state.set_api_generation(old_generation)
+    client_result = []
+    body = b'{"signed_result":"in-flight-old-scenario"}'
+
+    def send_callback():
+        request = Request(
+            f"http://127.0.0.1:{proxy._data_server.server_port}/internal/v1/results/callback",
+            data=body,
+            method="POST",
+        )
+        with urlopen(request, timeout=4) as response:
+            client_result.append(response.status)
+
+    client = threading.Thread(target=send_callback, daemon=True)
+    try:
+        client.start()
+        assert upstream_received.wait(timeout=2)
+        state.arm("observe", scenario="R11-F03")
+        state.set_api_generation("api-container:202:fedcba9876543210")
+        release_upstream.set()
+        client.join(timeout=3)
+        assert not client.is_alive()
+        assert client_result == [202]
+
+        observations = state.snapshot()["observations"]
+        assert len(observations) == 1
+        assert observations[0]["scenario"] == "R11-F02"
+        assert observations[0]["api_generation"] == old_generation
+        assert observations[0]["body_sha256"] == hashlib.sha256(body).hexdigest()
+        assert not _callback_observations_for_scenario(
+            state.snapshot(), "R11-F03"
+        )
+    finally:
+        release_upstream.set()
+        proxy.close()
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=2)
+
+
+def test_api_generation_binds_container_pid_and_started_at():
+    from tools.r11_process_recovery import _api_process_generation
+
+    first = _api_process_generation(
+        "abc123def456", "101 running", "2026-12-11T10:00:00.000000000Z"
+    )
+    restarted = _api_process_generation(
+        "abc123def456", "202 running", "2026-12-11T10:01:00.000000000Z"
+    )
+    reused_pid = _api_process_generation(
+        "abc123def456", "101 running", "2026-12-11T10:01:00.000000000Z"
+    )
+
+    assert first.startswith("abc123def456:101:")
+    assert restarted.startswith("abc123def456:202:")
+    assert first != restarted
+    assert first != reused_pid
+    with pytest.raises(AssertionError, match="running test-owned process"):
+        _api_process_generation("abc123def456", "0 exited", "2026-12-11T10:00:00Z")
+
+
+def test_dispatch_ack_barrier_does_not_hold_signer_proof_route():
+    requests_seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, _format, *_args):
+            return
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            requests_seen.append((self.path, body))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    proxy = R11FaultProxy(
+        control_token="r11-test-control-token",
+        simulator_origin=f"http://127.0.0.1:{upstream.server_port}",
+        api_origin=f"http://127.0.0.1:{upstream.server_port}",
+        data_port=_free_port(),
+        control_port=_free_port(),
+        listen_host="127.0.0.1",
+    )
+    proxy.start()
+    data_url = f"http://127.0.0.1:{proxy._data_server.server_port}"
+    state = proxy._states["dispatch"]
+    signer_status = []
+
+    def send(path, destination):
+        request = Request(data_url + path, data=b"{}", method="POST")
+        try:
+            with urlopen(request, timeout=3) as response:
+                destination.append(response.status)
+        except HTTPError as error:
+            destination.append(error.code)
+
+    try:
+        state.arm("hold-dispatch-ack")
+        signer = threading.Thread(
+            target=send,
+            args=("/internal/v1/signer-proof", signer_status),
+            daemon=True,
+        )
+        signer.start()
+        signer.join(timeout=2)
+
+        assert not signer.is_alive(), "signer-proof must not consume the execution ACK barrier"
+        assert signer_status == [200]
+        assert not state.reached.is_set()
+
+        execution_status = []
+        execution = threading.Thread(
+            target=send,
+            args=("/internal/v1/executions", execution_status),
+            daemon=True,
+        )
+        execution.start()
+        assert state.reached.wait(timeout=2)
+        state.release_barrier()
+        execution.join(timeout=3)
+        assert not execution.is_alive()
+        assert execution_status == [502]
+        assert [path for path, _body in requests_seen] == [
+            "/internal/v1/signer-proof",
+            "/internal/v1/executions",
+        ]
+    finally:
+        state.release_barrier()
+        proxy.close()
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=2)
+
+
+def test_f03_callback_hash_selection_excludes_f02_observations():
+    class CallbackState:
+        def __init__(self):
+            self.observations = [{"scenario": "R11-F02", "body_sha256": "f02-only-digest"}]
+            self.api_generation = None
+
+        def snapshot(self):
+            return {
+                "observations": [dict(item) for item in self.observations],
+                "observation_count": len(self.observations),
+                "observations_truncated": False,
+                "body_sha256_first": self.observations[0]["body_sha256"] if self.observations else None,
+                "body_sha256_consistent": len({item["body_sha256"] for item in self.observations}) <= 1,
+            }
+
+        def arm(self, mode, *, scenario=None, expected_path=None):
+            assert mode == "observe"
+            assert scenario == "R11-F03"
+            assert expected_path is None
+            self.observations.clear()
+            self.api_generation = None
+
+        def set_api_generation(self, generation):
+            self.api_generation = generation
+
+    attempt_id = "33333333-3333-4333-8333-333333333333"
+    event_id = "44444444-4444-4444-8444-444444444444"
+    running = {"attempt_id": attempt_id, "event_id": event_id, "job_status": "RUNNING"}
+    accepted = {**running, "inbox_count": 1, "inbox_state": "ACCEPTED"}
+    callback_state = CallbackState()
+    execution_state = SimpleNamespace(
+        observations=[{"phase": "production-simulate-entered", "job_id": "job-1"}],
+        arm=lambda *_args, **_kwargs: None,
+        wait_reached=lambda: None,
+        snapshot=lambda: {"observations": [{
+            "phase": "production-simulate-entered", "job_id": "job-1",
+        }]},
+        release=SimpleNamespace(set=lambda: None),
+    )
+    runtime = object.__new__(_R11Runtime)
+    runtime.callback_state = callback_state
+    runtime.execution_state = execution_state
+    runtime.results = []
+    runtime._service_pid = lambda _service: ("api-container", "123 running")
+    runtime._service_started_at = lambda _container: "2026-12-11T10:00:00.000000000Z"
+    runtime._listing_and_job = lambda **_kwargs: (
+        "listing-1", "job-1", {"key": "key-1", "reputation_before": {}}
+    )
+    runtime._job_state = lambda _job_id: running
+    runtime._assert_durable_runnable = lambda *_args, **_kwargs: {"identity_match": True}
+    runtime._case_start = lambda name, job_id, listing_id: {
+        "case": name, "job_id": job_id, "listing_id": listing_id,
+    }
+    runtime._kill = lambda _service: {"kill_monotonic": time.monotonic()}
+    runtime._restart = lambda _service: ("simulator-new", "123 running")
+
+    def wait_for(_job_id, predicate, **_kwargs):
+        assert predicate(accepted)
+        return accepted
+
+    def wait_terminal(_job_id, **_kwargs):
+        callback_state.observations.append({
+            "scenario": "R11-F03",
+            "api_generation": callback_state.api_generation,
+            "body_sha256": "f03-only-digest",
+        })
+        return accepted
+
+    records = []
+    runtime._wait_for = wait_for
+    runtime._wait_terminal = wait_terminal
+    runtime._write_case = records.append
+
+    _R11Runtime.case_f03(runtime)
+
+    assert records[0]["callback_request_hashes"] == ["f03-only-digest"]
+    assert records[0]["callback_observation_count"] == 1
+    assert records[0]["callback_api_generation"].startswith("api-container:123:")
 
 
 def test_callback_failure_observations_exclude_raw_or_secret_fields():
@@ -423,7 +805,9 @@ def test_r11_proxy_fault_barrier_records_hash_and_waits_for_release():
                 "body_sha256": hashlib.sha256(body).hexdigest(),
                 "body_bytes": len(body),
                 "phase": "held-before-upstream",
+                "request_path": "/internal/v1/results/callback",
                 "client_response_status": 502,
+                "client_response_write_completed": True,
             }],
             "observation_count": 1,
             "observations_truncated": False,

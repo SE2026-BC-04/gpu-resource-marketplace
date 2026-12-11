@@ -22,13 +22,14 @@ from uuid import UUID
 MAX_BODY_BYTES = 32 * 1024
 MAX_OBSERVATIONS = 32
 CALLBACK_PATH = "/internal/v1/results/callback"
+EXECUTION_PATH = "/internal/v1/executions"
 SIMULATOR_PATHS = frozenset({
     "/internal/v1/signer-proof",
-    "/internal/v1/executions",
+    EXECUTION_PATH,
 })
 CHANNEL_MODES = {
     "dispatch": frozenset({"hold-dispatch-ack"}),
-    "callback": frozenset({"drop-before-forward", "hold-callback-ack"}),
+    "callback": frozenset({"drop-before-forward", "hold-callback-ack", "observe"}),
     "execution": frozenset({"hold-simulation"}),
 }
 
@@ -46,8 +47,18 @@ class _Barrier:
         self.observations_truncated = False
         self.body_sha256_first: str | None = None
         self.body_sha256_consistent = True
+        self.scenario: str | None = None
+        self.expected_path: str | None = None
+        self.api_generation: str | None = None
+        self.api_generation_required = False
 
-    def arm(self, mode: str) -> bool:
+    def arm(
+        self,
+        mode: str,
+        *,
+        scenario: str | None = None,
+        expected_path: str | None = None,
+    ) -> bool:
         with self.lock:
             self.mode = mode
             self.used = False
@@ -58,14 +69,41 @@ class _Barrier:
             self.observations_truncated = False
             self.body_sha256_first = None
             self.body_sha256_consistent = True
+            self.scenario = scenario
+            self.expected_path = expected_path
+            self.api_generation = None
+            self.api_generation_required = False
         return True
 
-    def claim_mode(self) -> str | None:
+    def claim_mode_context(
+        self, request_path: str
+    ) -> tuple[str | None, str | None, str | None, bool]:
         with self.lock:
+            scenario = self.scenario
+            api_generation = self.api_generation
+            generation_required = self.api_generation_required
             if self.mode is None or self.used:
-                return None
+                return None, scenario, api_generation, generation_required
+            required_path = self.expected_path
+            if self.mode == "hold-dispatch-ack":
+                required_path = required_path or EXECUTION_PATH
+            if required_path is not None and request_path != required_path:
+                return None, scenario, api_generation, generation_required
             self.used = True
-            return self.mode
+            return self.mode, scenario, api_generation, generation_required
+
+    def claim_mode(self, request_path: str) -> str | None:
+        """Return just the test barrier mode for callers without observations."""
+        return self.claim_mode_context(request_path)[0]
+
+    def set_api_generation(self, generation: str | None) -> None:
+        with self.lock:
+            self.api_generation = generation
+            self.api_generation_required = True
+
+    def api_generation_snapshot(self) -> tuple[str | None, bool]:
+        with self.lock:
+            return self.api_generation, self.api_generation_required
 
     def observe(self, **value: Any) -> dict[str, Any]:
         with self.observation_condition:
@@ -84,8 +122,16 @@ class _Barrier:
             self.observation_condition.notify_all()
             return value
 
-    def wait_for_callback_duplicate(self, result_id: str, timeout: float) -> bool:
+    def wait_for_callback_duplicate(
+        self,
+        result_id: str,
+        timeout: float,
+        *,
+        api_generation: str | None = None,
+        body_sha256: str | None = None,
+    ) -> bool:
         deadline = time.monotonic() + timeout
+        expected_generation = api_generation or self.api_generation
         with self.observation_condition:
             while not any(
                 item.get("upstream_status") == 202
@@ -93,6 +139,8 @@ class _Barrier:
                 and item["upstream_content_type"].split(";", 1)[0].lower() == "application/json"
                 and item.get("response_receipt_status") == "DUPLICATE"
                 and item.get("response_result_id") == result_id
+                and (expected_generation is None or item.get("api_generation") == expected_generation)
+                and (body_sha256 is None or item.get("body_sha256") == body_sha256)
                 for item in self.observations
             ):
                 remaining = deadline - time.monotonic()
@@ -116,6 +164,17 @@ class _Barrier:
             if any(item is observation for item in self.observations):
                 observation.update(value)
                 self.observation_condition.notify_all()
+
+    def wait_for_client_response_write(self, body_sha256: str, timeout: float) -> bool:
+        with self.observation_condition:
+            return self.observation_condition.wait_for(
+                lambda: any(
+                    item.get("body_sha256") == body_sha256
+                    and item.get("client_response_write_completed") is True
+                    for item in self.observations
+                ),
+                timeout=timeout,
+            )
 
     def release_barrier(self) -> None:
         self.release.set()
@@ -174,12 +233,17 @@ class R11FaultProxy:
         handler.close_connection = True
 
     @staticmethod
-    def _empty_response(handler: BaseHTTPRequestHandler, status: int) -> None:
-        handler.send_response(status)
-        handler.send_header("Content-Length", "0")
-        handler.send_header("Connection", "close")
-        handler.end_headers()
+    def _empty_response(handler: BaseHTTPRequestHandler, status: int) -> bool:
+        try:
+            handler.send_response(status)
+            handler.send_header("Content-Length", "0")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+        except OSError:
+            handler.close_connection = True
+            return False
         handler.close_connection = True
+        return True
 
     def _data_handler(self) -> type[BaseHTTPRequestHandler]:
         owner = self
@@ -218,25 +282,52 @@ class R11FaultProxy:
                     owner._empty_response(self, 400)
                     return
                 state = owner._states[channel]
-                mode = state.claim_mode()
+                mode, scenario, api_generation, generation_required = state.claim_mode_context(self.path)
                 digest = hashlib.sha256(body).hexdigest()
+                observation_context = {"request_path": self.path}
+                if scenario is not None:
+                    observation_context["scenario"] = scenario
+                if channel == "dispatch" and self.path == EXECUTION_PATH:
+                    observation_context.update(owner._dispatch_identity(body))
+                if channel == "callback":
+                    if api_generation is not None:
+                        observation_context["api_generation"] = api_generation
+                    if generation_required and api_generation is None:
+                        state.observe(
+                            body_sha256=digest,
+                            body_bytes=len(body),
+                            phase="api-generation-unbound",
+                            **observation_context,
+                        )
+                        owner._empty_response(self, 503)
+                        return
 
                 if mode == "drop-before-forward":
                     observation = state.observe(
-                        body_sha256=digest, body_bytes=len(body), phase="held-before-upstream"
+                        body_sha256=digest, body_bytes=len(body), phase="held-before-upstream",
+                        **observation_context,
                     )
                     state.reached.set()
                     if not state.release.wait(45):
                         owner._empty_response(self, 503)
                     else:
-                        state.update_observation(observation, client_response_status=502)
-                        owner._empty_response(self, 502)
+                        delivered = owner._empty_response(self, 502)
+                        state.update_observation(
+                            observation,
+                            client_response_status=502 if delivered else None,
+                            client_response_write_completed=delivered,
+                        )
                     return
 
                 try:
                     status, headers, response_body = owner._forward(channel, self.path, body, self.headers)
                 except (OSError, http.client.HTTPException, TimeoutError):
-                    state.observe(body_sha256=digest, body_bytes=len(body), phase="upstream-error")
+                    state.observe(
+                        body_sha256=digest,
+                        body_bytes=len(body),
+                        phase="upstream-error",
+                        **observation_context,
+                    )
                     owner._empty_response(self, 502)
                     return
 
@@ -245,6 +336,7 @@ class R11FaultProxy:
                     body_sha256=digest,
                     body_bytes=len(body),
                     phase="upstream-response",
+                    **observation_context,
                     **response_observation,
                 )
                 if mode in {"hold-dispatch-ack", "hold-callback-ack"}:
@@ -252,12 +344,35 @@ class R11FaultProxy:
                     if not state.release.wait(45):
                         owner._empty_response(self, 503)
                     else:
-                        state.update_observation(observation, client_response_status=502)
-                        owner._empty_response(self, 502)
+                        delivered = owner._empty_response(self, 502)
+                        state.update_observation(
+                            observation,
+                            client_response_status=502 if delivered else None,
+                            client_response_write_completed=delivered,
+                        )
                     return
                 owner._respond_upstream(self, status, response_body, headers)
 
         return Handler
+
+    @staticmethod
+    def _dispatch_identity(body: bytes) -> dict[str, str]:
+        """Retain only canonical public dispatch IDs, never the request payload."""
+        try:
+            value = json.loads(body)
+        except (ValueError, UnicodeError):
+            return {}
+        fields = ("outbox_event_id", "job_id", "attempt_id")
+        if type(value) is not dict or any(type(value.get(name)) is not str for name in fields):
+            return {}
+        for name in fields:
+            try:
+                parsed = UUID(value[name])
+            except ValueError:
+                return {}
+            if parsed.version != 4 or str(parsed) != value[name]:
+                return {}
+        return {name: value[name] for name in fields}
 
     def _forward(self, channel: str, path: str, body: bytes, incoming_headers):
         host, port = self._upstreams[channel]
@@ -368,7 +483,8 @@ class R11FaultProxy:
                     return
                 name, action = self._channel()
                 if name is None or action not in {
-                    "arm", "release", "wait-reached", "wait-callback-duplicate", "enter"
+                    "arm", "release", "wait-reached", "wait-callback-duplicate", "enter",
+                    "set-api-generation",
                 }:
                     owner._empty_response(self, 404)
                     return
@@ -376,6 +492,9 @@ class R11FaultProxy:
                     owner._empty_response(self, 404)
                     return
                 if action == "wait-callback-duplicate" and name != "callback":
+                    owner._empty_response(self, 404)
+                    return
+                if action == "set-api-generation" and name != "callback":
                     owner._empty_response(self, 404)
                     return
                 raw_length = self.headers.get("Content-Length", "0")
@@ -404,11 +523,16 @@ class R11FaultProxy:
                     if parsed_job_id.version != 4 or str(parsed_job_id) != job_id:
                         owner._empty_response(self, 400)
                         return
-                    mode = state.claim_mode()
+                    mode, scenario, _api_generation, _generation_required = state.claim_mode_context(
+                        "/__r11/production-simulate"
+                    )
                     if mode is None:
                         owner._json_response(self, 200, {"held": False})
                         return
-                    state.observe(phase="production-simulate-entered", job_id=job_id)
+                    observation = {"phase": "production-simulate-entered", "job_id": job_id}
+                    if scenario is not None:
+                        observation["scenario"] = scenario
+                    state.observe(**observation)
                     state.reached.set()
                     if not state.release.wait(90):
                         owner._json_response(self, 503, {"held": True, "released": False})
@@ -420,11 +544,42 @@ class R11FaultProxy:
                     if type(mode) is not str or mode not in CHANNEL_MODES[name]:
                         owner._empty_response(self, 400)
                         return
-                    state.arm(mode)
+                    scenario = payload.get("scenario")
+                    expected_path = payload.get("expected_path")
+                    if scenario is not None and (
+                        type(scenario) is not str or scenario not in {f"R11-F0{i}" for i in range(1, 6)}
+                    ):
+                        owner._empty_response(self, 400)
+                        return
+                    if expected_path is not None and (
+                        type(expected_path) is not str or expected_path not in SIMULATOR_PATHS
+                    ):
+                        owner._empty_response(self, 400)
+                        return
+                    if mode == "hold-dispatch-ack" and expected_path not in {None, EXECUTION_PATH}:
+                        owner._empty_response(self, 400)
+                        return
+                    state.arm(mode, scenario=scenario, expected_path=expected_path)
                     owner._json_response(self, 200, {"armed": True})
+                elif action == "set-api-generation":
+                    generation = payload.get("generation")
+                    if generation is not None and (
+                            type(generation) is not str or len(generation) > 96
+                            or len(generation.split(":")) != 3
+                            or not generation.split(":")[0].isalnum()
+                            or not generation.split(":")[1].isdecimal()
+                            or int(generation.split(":")[1]) <= 0
+                            or len(generation.split(":")[2]) != 16
+                            or any(char not in "0123456789abcdef" for char in generation.split(":")[2])):
+                        owner._empty_response(self, 400)
+                        return
+                    state.set_api_generation(generation)
+                    owner._json_response(self, 200, {"configured": True})
                 elif action == "wait-callback-duplicate":
                     result_id = payload.get("result_id")
                     timeout = payload.get("timeout")
+                    api_generation = payload.get("api_generation")
+                    body_sha256 = payload.get("body_sha256")
                     try:
                         parsed_result_id = UUID(result_id) if type(result_id) is str else None
                     except ValueError:
@@ -434,7 +589,15 @@ class R11FaultProxy:
                             or type(timeout) not in {int, float} or not 0 < timeout <= 60):
                         owner._empty_response(self, 400)
                         return
-                    matched = state.wait_for_callback_duplicate(result_id, timeout)
+                    if (api_generation is not None and type(api_generation) is not str
+                            or body_sha256 is not None
+                            and (type(body_sha256) is not str or len(body_sha256) != 64
+                                 or any(char not in "0123456789abcdef" for char in body_sha256))):
+                        owner._empty_response(self, 400)
+                        return
+                    matched = state.wait_for_callback_duplicate(
+                        result_id, timeout, api_generation=api_generation, body_sha256=body_sha256
+                    )
                     owner._json_response(self, 200, {
                         "matched": matched,
                         "observation_count": state.snapshot()["observation_count"],

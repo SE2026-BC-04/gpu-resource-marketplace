@@ -76,7 +76,9 @@ _RECOVERY_LIMIT_SECONDS = 120.0
 _SAFE_CALLBACK_OBSERVATION_FIELDS = (
     "body_bytes", "body_sha256", "phase", "upstream_status", "upstream_content_type",
     "upstream_response_bytes", "upstream_response_sha256", "response_receipt_status",
-    "response_result_id", "client_response_status",
+    "response_result_id", "client_response_status", "scenario", "request_path",
+    "client_response_write_completed", "api_generation", "outbox_event_id", "job_id",
+    "attempt_id",
 )
 
 
@@ -86,6 +88,52 @@ def _safe_callback_observations(observations: list[dict[str, Any]]) -> list[dict
         {key: item[key] for key in _SAFE_CALLBACK_OBSERVATION_FIELDS if key in item}
         for item in observations
     ]
+
+
+def _callback_observations_for_scenario(
+    snapshot: dict[str, Any], scenario: str
+) -> list[dict[str, Any]]:
+    observations = snapshot.get("observations")
+    if type(observations) is not list or any(type(item) is not dict for item in observations):
+        raise RuntimeError("R11 callback proxy returned invalid observations")
+    return [dict(item) for item in observations if item.get("scenario") == scenario]
+
+
+def _api_process_generation(container_id: str, process: str, started_at: str) -> str:
+    parts = process.split()
+    if (not container_id or len(parts) != 2 or not parts[0].isdecimal()
+            or int(parts[0]) <= 0 or parts[1] != "running"
+            or type(started_at) is not str or not started_at.endswith("Z")):
+        raise AssertionError("R11 API generation must identify a running test-owned process")
+    started_digest = hashlib.sha256(started_at.encode("ascii")).hexdigest()[:16]
+    return f"{container_id}:{parts[0]}:{started_digest}"
+
+
+def _require_f04_duplicate_response(
+    observations: list[dict[str, Any]],
+    *,
+    api_generation: str,
+    result_id: str,
+    payload_sha256: str,
+) -> dict[str, Any]:
+    for item in observations:
+        content_type = item.get("upstream_content_type")
+        if (
+            item.get("scenario") == "R11-F04"
+            and item.get("phase") == "upstream-response"
+            and item.get("api_generation") == api_generation
+            and item.get("body_sha256") == payload_sha256
+            and item.get("upstream_status") == 202
+            and type(content_type) is str
+            and content_type.split(";", 1)[0].strip().lower() == "application/json"
+            and item.get("response_receipt_status") == "DUPLICATE"
+            and item.get("response_result_id") == result_id
+        ):
+            return dict(item)
+    raise AssertionError(
+        "F04 duplicate receipt was not returned by the restarted API generation "
+        "for the identical callback payload"
+    )
 
 
 _PROXY_CONTROL_PROBE = """\
@@ -430,17 +478,43 @@ class _RemoteProxyState:
             raise RuntimeError("R11 proxy control is not configured")
         return self.control_request(self.channel, method, action, self.token, payload or {})
 
-    def arm(self, mode: str) -> None:
-        self._request("POST", "arm", {"mode": mode})
+    def arm(
+        self,
+        mode: str,
+        *,
+        scenario: str | None = None,
+        expected_path: str | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {"mode": mode}
+        if scenario is not None:
+            payload["scenario"] = scenario
+        if expected_path is not None:
+            payload["expected_path"] = expected_path
+        self._request("POST", "arm", payload)
+
+    def set_api_generation(self, generation: str | None) -> None:
+        self._request("POST", "set-api-generation", {"generation": generation})
 
     def wait_reached(self, timeout: float = 30.0) -> None:
         result = self._request("POST", "wait-reached", {"timeout": timeout})
         if result.get("reached") is not True:
             raise AssertionError("R11 fault barrier was not reached within 30 seconds")
 
-    def wait_for_duplicate_response(self, result_id: str, timeout: float) -> None:
+    def wait_for_duplicate_response(
+        self,
+        result_id: str,
+        timeout: float,
+        *,
+        api_generation: str | None = None,
+        body_sha256: str | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {"result_id": result_id, "timeout": timeout}
+        if api_generation is not None:
+            payload["api_generation"] = api_generation
+        if body_sha256 is not None:
+            payload["body_sha256"] = body_sha256
         result = self._request(
-            "POST", "wait-callback-duplicate", {"result_id": result_id, "timeout": timeout}
+            "POST", "wait-callback-duplicate", payload
         )
         if result.get("matched") is not True:
             safe = _safe_callback_observations(self.snapshot()["observations"])
@@ -1164,6 +1238,16 @@ class _R11Runtime:
             raise AssertionError(f"R11 could not inspect owned {service} process")
         return container_id, inspect.stdout.strip()
 
+    def _service_started_at(self, container_id: str) -> str:
+        inspect = subprocess.run(
+            ["docker", "inspect", "--format", "{{.State.StartedAt}}", container_id],
+            cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+        started_at = inspect.stdout.strip()
+        if inspect.returncode or not started_at or started_at == "0001-01-01T00:00:00Z":
+            raise AssertionError("R11 could not verify the test-owned service start generation")
+        return started_at
+
     def _kill(self, service: str) -> dict[str, Any]:
         before_id, before_process = self._service_pid(service)
         kill_started = time.monotonic()
@@ -1249,7 +1333,7 @@ class _R11Runtime:
         record = self._case_start("R11-F01", job_id, listing_id)
         record["state_before"] = self._json_state(state)
         killed = self._kill("manager")
-        self.execution_state.arm("hold-simulation")
+        self.execution_state.arm("hold-simulation", scenario="R11-F01")
         restarted_id, restarted_process = self._restart("manager")
         self.execution_state.wait_reached()
         execution = self.execution_state.snapshot()
@@ -1279,20 +1363,54 @@ class _R11Runtime:
         self._write_case(record)
 
     def case_f02(self) -> None:
-        self.dispatch_state.arm("hold-dispatch-ack")
-        self.callback_state.arm("drop-before-forward")
+        self.dispatch_state.arm("hold-dispatch-ack", scenario="R11-F02")
+        self.callback_state.arm("drop-before-forward", scenario="R11-F02")
         listing_id, job_id, details = self._listing_and_job()
         self._wait_for(job_id, lambda row: row["started_at"] is not None and row["allocation_count"] == 1,
                        timeout=20, description="F02 committed allocation and RUNNING state")
         self.dispatch_state.wait_reached()
         self.callback_state.wait_reached()
         before = self._job_state(job_id)
-        if before is None or before["attempt_count"] != 1 or before["outbox_count"] != 1:
-            raise AssertionError("F02 did not establish one committed Attempt and Outbox")
+        if (before is None or before["job_status"] != "RUNNING"
+                or before["allocation_state"] != "ACTIVE"
+                or before["listing_active_allocation_count"] != 1
+                or before["attempt_count"] != 1 or before["outbox_count"] != 1):
+            raise AssertionError("F02 did not establish one committed RUNNING Attempt and ACTIVE allocation")
+        if before["outbox_state"] == "ACKED" or before["outbox_acked_at"] is not None:
+            raise AssertionError("F02 dispatch Outbox was already ACKED at the kill boundary")
         if before["inbox_count"] != 0:
             raise AssertionError("F02 callback was committed before Manager termination")
+
+        dispatch_snapshot = self.dispatch_state.snapshot()
+        dispatch_matches = [
+            item for item in dispatch_snapshot["observations"]
+            if item.get("scenario") == "R11-F02"
+            and item.get("request_path") == "/internal/v1/executions"
+            and item.get("phase") == "upstream-response"
+            and item.get("job_id") == str(before["job_id"])
+            and item.get("attempt_id") == str(before["attempt_id"])
+            and item.get("outbox_event_id") == str(before["event_id"])
+        ]
+        if len(dispatch_matches) != 1 or dispatch_matches[0].get("upstream_status") != 202:
+            raise AssertionError("F02 did not pin the original execution route, Attempt and Event")
+        dispatch_boundary = dispatch_matches[0]
+        if "client_response_status" in dispatch_boundary:
+            raise AssertionError("F02 dispatch ACK was not held at the Manager kill boundary")
+
+        callback_snapshot = self.callback_state.snapshot()
+        callback_boundary = next((
+            item for item in callback_snapshot["observations"]
+            if item.get("scenario") == "R11-F02"
+            and item.get("phase") == "held-before-upstream"
+            and item.get("client_response_status") is None
+        ), None)
+        if callback_boundary is None:
+            raise AssertionError("F02 callback must remain unforwarded while no durable receipt exists")
+
         record = self._case_start("R11-F02", job_id, listing_id)
         record["state_before"] = self._json_state(before)
+        record["dispatch_boundary_observation"] = _safe_callback_observations([dispatch_boundary])[0]
+        record["callback_boundary_observation"] = _safe_callback_observations([callback_boundary])[0]
         killed = self._kill("manager")
         self.dispatch_state.release.set()
         self.callback_state.release.set()
@@ -1303,8 +1421,21 @@ class _R11Runtime:
         elapsed = time.monotonic() - killed["kill_monotonic"]
         if elapsed > _RECOVERY_LIMIT_SECONDS:
             raise AssertionError("R11-F02 durable dispatch recovery exceeded 120 seconds")
+        dispatch_after = self.dispatch_state.snapshot()
+        withheld = next((
+            item for item in dispatch_after["observations"]
+            if item.get("scenario") == "R11-F02"
+            and item.get("request_path") == "/internal/v1/executions"
+            and item.get("attempt_id") == str(before["attempt_id"])
+            and item.get("outbox_event_id") == str(before["event_id"])
+            and item.get("client_response_status") == 502
+            and item.get("client_response_write_completed") is True
+        ), None)
+        if withheld is None:
+            raise AssertionError("F02 held execution ACK was not returned as a failed response after Manager kill")
         record.update(kill=killed, recovery_monotonic_seconds=elapsed,
                       manager_after_restart={"container_id": restarted_id, "process": restarted_process},
+                      dispatch_ack_withheld_after_kill=True,
                       attempt_id_after=str(final["attempt_id"]), event_id_after=str(final["event_id"]),
                       state_final=self._json_state(final), status="PASS")
         if str(final["attempt_id"]) != str(before["attempt_id"]) or str(final["event_id"]) != str(before["event_id"]):
@@ -1312,8 +1443,13 @@ class _R11Runtime:
         self._write_case(record)
 
     def case_f03(self) -> None:
+        self.callback_state.arm("observe", scenario="R11-F03")
+        api_container_id, api_process = self._service_pid("api")
+        api_started_at = self._service_started_at(api_container_id)
+        api_generation = _api_process_generation(api_container_id, api_process, api_started_at)
+        self.callback_state.set_api_generation(api_generation)
         callback_observations_before = self.callback_state.snapshot()["observation_count"]
-        self.execution_state.arm("hold-simulation")
+        self.execution_state.arm("hold-simulation", scenario="R11-F03")
         listing_id, job_id, details = self._listing_and_job(duration=1)
         self.execution_state.wait_reached()
         execution = self.execution_state.snapshot()
@@ -1345,42 +1481,91 @@ class _R11Runtime:
         final = self._wait_terminal(job_id, reputation_before=details["reputation_before"])
         if str(final["attempt_id"]) != str(before["attempt_id"]) or str(final["event_id"]) != str(before["event_id"]):
             raise AssertionError("F03 redispatch changed the durable Attempt or Event identity")
+        api_container_after, api_process_after = self._service_pid("api")
+        api_started_at_after = self._service_started_at(api_container_after)
+        observed_api_generation = _api_process_generation(
+            api_container_after, api_process_after, api_started_at_after
+        )
+        if observed_api_generation != api_generation:
+            raise AssertionError("F03 callback observations crossed API process generations")
         callback_snapshot = self.callback_state.snapshot()
+        callback_observations = _callback_observations_for_scenario(callback_snapshot, "R11-F03")
+        if (not callback_observations
+                or any(item.get("api_generation") != api_generation for item in callback_observations)
+                or len(callback_observations) != callback_snapshot["observation_count"]):
+            raise AssertionError("F03 did not observe a callback belonging to the current scenario")
+        hashes = [item.get("body_sha256") for item in callback_observations]
+        if (any(type(value) is not str for value in hashes) or len(set(hashes)) != 1
+                or not callback_snapshot["body_sha256_consistent"]):
+            raise AssertionError("F03 callback payload hashes are missing or inconsistent within F03")
         record.update(kill=killed, restarted_container_id=restarted_id,
                       restarted_process=restarted_process, recovery_monotonic_seconds=elapsed,
+                      callback_api_generation=api_generation,
+                      callback_api_process_started_at=api_started_at,
+                      callback_api_process_started_at_after=api_started_at_after,
                       state_receipt=self._json_state(receipt), state_final=self._json_state(final),
-                      callback_request_hashes=[x["body_sha256"] for x in callback_snapshot["observations"]],
-                      callback_observation_count=callback_snapshot["observation_count"],
+                      callback_request_hashes=hashes,
+                      callback_observation_count=len(callback_observations),
                       callback_hashes_consistent=callback_snapshot["body_sha256_consistent"],
+                      callback_scenario="R11-F03",
                       callback_observations_truncated=callback_snapshot["observations_truncated"],
                       status="PASS")
         self._write_case(record)
 
     def case_f04(self) -> None:
-        self.callback_state.arm("hold-callback-ack")
+        api_container_before, api_process_before = self._service_pid("api")
+        api_started_at_before = self._service_started_at(api_container_before)
+        api_generation_before = _api_process_generation(
+            api_container_before, api_process_before, api_started_at_before
+        )
+        self.callback_state.arm("hold-callback-ack", scenario="R11-F04")
+        self.callback_state.set_api_generation(api_generation_before)
         listing_id, job_id, details = self._listing_and_job()
         self.callback_state.wait_reached()
         committed = self._job_state(job_id)
         if (committed is None or committed["inbox_count"] != 1
-                or committed["attempt_count"] != 1 or committed["outbox_count"] != 1):
+                or committed["attempt_count"] != 1 or committed["outbox_count"] != 1
+                or committed["result_id"] is None):
             raise AssertionError("F04 proxy did not observe a callback after durable receiver state")
         callback_snapshot = self.callback_state.snapshot()
-        observations = callback_snapshot["observations"]
+        observations = _callback_observations_for_scenario(callback_snapshot, "R11-F04")
         if (not observations or observations[0].get("upstream_status") != 202
+                or type(observations[0].get("upstream_content_type")) is not str
+                or observations[0]["upstream_content_type"].split(";", 1)[0].strip().lower()
+                != "application/json"
+                or observations[0].get("phase") != "upstream-response"
+                or observations[0].get("scenario") != "R11-F04"
+                or observations[0].get("api_generation") != api_generation_before
                 or observations[0].get("response_receipt_status") != "STORED"
-                or observations[0].get("response_result_id") != str(committed["result_id"])):
+                or observations[0].get("response_result_id") != str(committed["result_id"])
+                or "client_response_status" in observations[0]):
             raise AssertionError("F04 did not observe a successful receiver ACK before dropping it")
+        payload_sha256 = observations[0].get("body_sha256")
+        if type(payload_sha256) is not str or len(payload_sha256) != 64:
+            raise AssertionError("F04 first durable callback has no payload digest")
         record = self._case_start("R11-F04", job_id, listing_id)
         record["state_before"] = self._json_state(committed)
         killed = self._kill("api")
+        if (killed["container_id"] != api_container_before
+                or killed["process_before"] != api_process_before):
+            raise AssertionError("F04 API generation changed before its process was terminated")
+        self.callback_state.set_api_generation(None)
         restarted_id, restarted_process = self._restart("api")
+        api_started_at_after = self._service_started_at(restarted_id)
+        api_generation_after = _api_process_generation(
+            restarted_id, restarted_process, api_started_at_after
+        )
+        if api_generation_after == api_generation_before:
+            raise AssertionError("F04 API restart did not establish a distinct process generation")
+        self.callback_state.set_api_generation(api_generation_after)
         self.callback_state.release.set()
         elapsed_before_retry_observation = time.monotonic() - killed["kill_monotonic"]
         remaining = _RECOVERY_LIMIT_SECONDS - elapsed_before_retry_observation
         if remaining <= 0:
             raise AssertionError("R11-F04 exceeded 120 seconds before callback retry observation")
         self.callback_state.wait_for_duplicate_response(
-            str(committed["result_id"]), min(60.0, remaining)
+            str(committed["result_id"]), min(60.0, remaining),
+            api_generation=api_generation_after, body_sha256=payload_sha256,
         )
         remaining = _RECOVERY_LIMIT_SECONDS - (time.monotonic() - killed["kill_monotonic"])
         if remaining <= 0:
@@ -1389,39 +1574,51 @@ class _R11Runtime:
             job_id, reputation_before=details["reputation_before"], timeout=remaining
         )
         if (str(final["attempt_id"]) != str(committed["attempt_id"])
-                or str(final["event_id"]) != str(committed["event_id"])):
+                or str(final["event_id"]) != str(committed["event_id"])
+                or str(final["result_id"]) != str(committed["result_id"])):
             raise AssertionError("F04 callback retry changed the durable Attempt or Event identity")
         elapsed = time.monotonic() - killed["kill_monotonic"]
         callback_snapshot = self.callback_state.snapshot()
-        observations_after_retry = callback_snapshot["observations"]
+        observations_after_retry = _callback_observations_for_scenario(
+            callback_snapshot, "R11-F04"
+        )
         hashes = [x["body_sha256"] for x in observations_after_retry]
         if (callback_snapshot["observation_count"] < 2
                 or len(hashes) < 2 or len(set(hashes)) != 1
                 or not callback_snapshot["body_sha256_consistent"]):
             raise AssertionError("F04 callback retry did not preserve the exact original request bytes")
-        delivered_after_restart = [
-            item for item in observations_after_retry
-            if item.get("response_receipt_status") == "DUPLICATE"
-        ]
-        if (
-            not observations_after_retry
-            or observations_after_retry[0].get("client_response_status") != 502
-            or not delivered_after_restart
-            or delivered_after_restart[0].get("upstream_status") != 202
-            or delivered_after_restart[0].get("upstream_content_type", "").split(";", 1)[0]
-            != "application/json"
-            or delivered_after_restart[0].get("response_result_id") != str(committed["result_id"])
-        ):
-            raise AssertionError("F04 restarted API did not return the valid exact-duplicate callback response")
+        first_ack = observations_after_retry[0]
+        if (first_ack.get("api_generation") != api_generation_before
+                or first_ack.get("response_receipt_status") != "STORED"
+                or first_ack.get("body_sha256") != payload_sha256
+                or first_ack.get("client_response_status") != 502
+                or first_ack.get("client_response_write_completed") is not True):
+            raise AssertionError("F04 old API STORED response was not withheld from the callback client")
+        duplicate_response = _require_f04_duplicate_response(
+            observations_after_retry,
+            api_generation=api_generation_after,
+            result_id=str(committed["result_id"]),
+            payload_sha256=payload_sha256,
+        )
         if elapsed > _RECOVERY_LIMIT_SECONDS:
             raise AssertionError("R11-F04 callback recovery exceeded 120 seconds")
         record.update(kill=killed, restarted_container_id=restarted_id,
                       restarted_process=restarted_process, recovery_monotonic_seconds=elapsed,
+                      api_generation_before=api_generation_before,
+                      api_generation_after=api_generation_after,
+                      api_process_started_at_before=api_started_at_before,
+                      api_process_started_at_after=api_started_at_after,
+                      durable_receipt_before_restart={
+                          "result_id": str(committed["result_id"]),
+                          "inbox_count": committed["inbox_count"],
+                          "signed_result_count": committed["signed_result_count"],
+                          "payload_sha256": payload_sha256,
+                      },
                       callback_request_hashes=hashes,
                       callback_observation_count=callback_snapshot["observation_count"],
                       callback_hashes_consistent=callback_snapshot["body_sha256_consistent"],
-                      first_ack_dropped_status=observations_after_retry[0].get("client_response_status"),
-                      restarted_api_response=delivered_after_restart[0],
+                      first_ack_dropped_status=first_ack.get("client_response_status"),
+                      restarted_api_response=duplicate_response,
                       callback_observations_truncated=callback_snapshot["observations_truncated"],
                       state_final=self._json_state(final), status="PASS")
         self._write_case(record)
@@ -1476,7 +1673,7 @@ class _R11Runtime:
         if (after_replay is None or after_replay["reference_count"] != 1
                 or after_replay["attempt_count"] != 0 or self._submission_count(key) != 1):
             raise AssertionError("F05 idempotent replay duplicated durable admission state")
-        self.execution_state.arm("hold-simulation")
+        self.execution_state.arm("hold-simulation", scenario="R11-F05")
         self._unpause("manager")
         self.execution_state.wait_reached()
         execution = self.execution_state.snapshot()
