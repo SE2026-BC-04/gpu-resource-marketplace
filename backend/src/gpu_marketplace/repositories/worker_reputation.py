@@ -7,13 +7,15 @@ from datetime import datetime
 import logging
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from gpu_marketplace.domain.identity import Worker, WorkerReputationAggregate
+from gpu_marketplace.repositories.jobs import ALLOWED_RUNTIME_LOGINS, ALLOWED_RUNTIME_ROLES
 
 logger = logging.getLogger(__name__)
+_ROLE_CHECK_SQL = text("SELECT current_user, session_user")
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,7 @@ class PostgresWorkerReputationReader:
         )
         try:
             with self._sessions() as session:
+                self._verify_runtime_session(session)
                 row = session.execute(statement).one_or_none()
         except SQLAlchemyError as exc:
             logger.error("worker_reputation_query_failed", extra={"error_type": type(exc).__name__})
@@ -65,3 +68,10 @@ class PostgresWorkerReputationReader:
             worker_fault_jobs=row.worker_fault_jobs,
             updated_at=row.updated_at,
         )
+
+    @staticmethod
+    def _verify_runtime_session(session: Session) -> None:
+        role, login = session.execute(_ROLE_CHECK_SQL).one()
+        if role not in ALLOWED_RUNTIME_ROLES or login not in ALLOWED_RUNTIME_LOGINS:
+            logger.error("worker_reputation_session_misconfigured")
+            raise WorkerReputationUnavailable()

@@ -16,11 +16,16 @@ from sqlalchemy.orm import sessionmaker
 from gpu_marketplace.api.app import create_app
 from gpu_marketplace.common.config import Settings
 from gpu_marketplace.identity.tokens import AccessTokenCodec
+from gpu_marketplace.repositories.worker_reputation import (
+    PostgresWorkerReputationReader,
+    WorkerReputationUnavailable,
+)
 from identity_fakes import HASHER, PASSWORD, SECRET
 from role_credentials import restored_login_role_credentials
 from gpu_marketplace.common.local_demo_accounts import _insert_demo_accounts
 
 API_LOGIN = "gpm_api_app"
+MANAGER_LOGIN = "gpm_manager_app"
 LISTING_CURSOR_SECRET = "reputation-api-listing-cursor-key-at-least-32-bytes"
 JOBS_CURSOR_SECRET = "reputation-api-jobs-cursor-key-at-least-32-bytes"
 
@@ -55,6 +60,56 @@ def api_engine(migrated_database: Engine, test_database) -> Iterator[Engine]:
             yield engine
         finally:
             engine.dispose()
+
+
+@pytest.fixture
+def manager_engine(migrated_database: Engine, test_database) -> Iterator[Engine]:
+    """Use the actual Manager login and restore its cluster credential afterwards."""
+    with restored_login_role_credentials(migrated_database, (MANAGER_LOGIN,)):
+        password = secrets.token_urlsafe(32)
+        with migrated_database.begin() as owner:
+            statement = owner.execute(
+                text(
+                    "SELECT format('ALTER ROLE %I LOGIN PASSWORD %L', "
+                    "CAST(:role AS text), CAST(:password AS text))"
+                ),
+                {"role": MANAGER_LOGIN, "password": password},
+            ).scalar_one()
+            owner.exec_driver_sql(statement)
+        engine = create_engine(
+            make_url(test_database.url)
+            .set(username=MANAGER_LOGIN, password=password)
+            .render_as_string(hide_password=False),
+            connect_args={"application_name": "gpm-worker-reputation-manager-identity", "connect_timeout": 5},
+            hide_parameters=True,
+        )
+        try:
+            with engine.connect() as connection:
+                assert tuple(connection.execute(text("SELECT session_user, current_user")).one()) == (
+                    MANAGER_LOGIN,
+                    MANAGER_LOGIN,
+                )
+            yield engine
+        finally:
+            engine.dispose()
+
+
+@pytest.fixture
+def owner_set_api_role_engine(migrated_database: Engine, test_database) -> Iterator[Engine]:
+    """Simulate an owner login that changes current_user to the API login with startup SET ROLE."""
+    engine = create_engine(
+        test_database.url,
+        connect_args={
+            "application_name": "gpm-worker-reputation-owner-set-role",
+            "connect_timeout": 5,
+            "options": f"-c role={API_LOGIN}",
+        },
+        hide_parameters=True,
+    )
+    try:
+        yield engine
+    finally:
+        engine.dispose()
 
 
 @pytest.fixture
@@ -282,3 +337,184 @@ def test_reputation_refuses_to_expose_worker_without_provisioned_aggregate(
             owner.execute(text("DELETE FROM workers WHERE id = :worker"), {"worker": worker_id})
             owner.execute(text("DELETE FROM user_roles WHERE user_id = :user"), {"user": user_id})
             owner.execute(text("DELETE FROM users WHERE id = :user"), {"user": user_id})
+
+
+def _cleanup_demo_prefix(owner_engine: Engine, prefix: str) -> None:
+    with owner_engine.begin() as owner:
+        owner.execute(
+            text(
+                "DELETE FROM worker_reputation_aggregates WHERE worker_id IN ("
+                "SELECT w.id FROM workers AS w JOIN users AS u ON u.id = w.user_id "
+                "WHERE u.login_name LIKE :prefix)"
+            ),
+            {"prefix": prefix},
+        )
+        owner.execute(
+            text("DELETE FROM workers WHERE user_id IN (SELECT id FROM users WHERE login_name LIKE :prefix)"),
+            {"prefix": prefix},
+        )
+        owner.execute(
+            text("DELETE FROM user_roles WHERE user_id IN (SELECT id FROM users WHERE login_name LIKE :prefix)"),
+            {"prefix": prefix},
+        )
+        owner.execute(text("DELETE FROM users WHERE login_name LIKE :prefix"), {"prefix": prefix})
+
+
+def test_reputation_reader_rejects_owner_manager_and_owner_set_role_identities(
+    migrated_database: Engine,
+    manager_engine: Engine,
+    owner_set_api_role_engine: Engine,
+) -> None:
+    with migrated_database.connect() as owner:
+        owner_identity = tuple(owner.execute(text("SELECT current_user, session_user")).one())
+    assert owner_identity[0] == owner_identity[1]
+    assert owner_identity != (API_LOGIN, API_LOGIN)
+
+    with manager_engine.connect() as manager:
+        assert tuple(manager.execute(text("SELECT current_user, session_user")).one()) == (
+            MANAGER_LOGIN,
+            MANAGER_LOGIN,
+        )
+
+    with owner_set_api_role_engine.connect() as simulated_api:
+        assert tuple(simulated_api.execute(text("SELECT current_user, session_user")).one()) == (
+            API_LOGIN,
+            owner_identity[1],
+        )
+
+    for engine in (migrated_database, manager_engine, owner_set_api_role_engine):
+        reader = PostgresWorkerReputationReader(sessionmaker(bind=engine))
+        with pytest.raises(WorkerReputationUnavailable):
+            reader.get(uuid4())
+        assert engine.pool.checkedout() == 0
+
+
+def test_demo_worker_aggregate_is_created_and_rolled_back_with_its_account(
+    migrated_database: Engine,
+) -> None:
+    suffix = uuid4().hex
+    worker_login = f"rep_provision_{suffix}_worker"
+    client_login = f"rep_provision_{suffix}_client"
+    worker_hash = HASHER.hash_password(PASSWORD)
+    connection = migrated_database.connect()
+    transaction = connection.begin()
+    try:
+        worker_user_id, _ = _insert_demo_accounts(
+            connection,
+            worker_login=worker_login,
+            worker_hash=worker_hash,
+            worker_name="Atomic Reputation Worker",
+            client_login=client_login,
+            client_hash=worker_hash,
+        )
+        worker_id = connection.execute(
+            text("SELECT id FROM workers WHERE user_id = :user"), {"user": worker_user_id}
+        ).scalar_one()
+        aggregate = connection.execute(
+            text(
+                "SELECT successful_jobs, worker_fault_jobs, updated_at "
+                "FROM worker_reputation_aggregates WHERE worker_id = :worker"
+            ),
+            {"worker": worker_id},
+        ).one()
+        assert (aggregate.successful_jobs, aggregate.worker_fault_jobs) == (0, 0)
+        assert aggregate.updated_at is not None
+        transaction.rollback()
+    finally:
+        if transaction.is_active:
+            transaction.rollback()
+        connection.close()
+
+    with migrated_database.connect() as owner:
+        assert owner.execute(
+            text("SELECT count(*) FROM users WHERE login_name IN (:worker, :client)"),
+            {"worker": worker_login, "client": client_login},
+        ).scalar_one() == 0
+        assert owner.execute(
+            text("SELECT count(*) FROM workers WHERE id = :worker"), {"worker": worker_id}
+        ).scalar_one() == 0
+        assert owner.execute(
+            text("SELECT count(*) FROM worker_reputation_aggregates WHERE worker_id = :worker"),
+            {"worker": worker_id},
+        ).scalar_one() == 0
+
+
+def test_demo_worker_provisioning_never_backfills_or_resets_existing_aggregate(
+    migrated_database: Engine,
+) -> None:
+    suffix = uuid4().hex
+    prefix = f"rep_provision_{suffix}_%"
+    unprovisioned_login = f"rep_provision_{suffix}_unprovisioned"
+    existing_login = f"rep_provision_{suffix}_existing"
+    password_hash = HASHER.hash_password(PASSWORD)
+    unprovisioned_user_id, unprovisioned_worker_id = uuid4(), uuid4()
+    fixed_updated_at = datetime(2026, 11, 5, 6, 7, 8, tzinfo=UTC)
+
+    try:
+        with migrated_database.begin() as owner:
+            owner.execute(
+                text(
+                    "INSERT INTO users (id, login_name, password_hash, status) "
+                    "VALUES (:id, :login, :password_hash, 'ACTIVE')"
+                ),
+                {"id": unprovisioned_user_id, "login": unprovisioned_login, "password_hash": password_hash},
+            )
+            owner.execute(
+                text("INSERT INTO user_roles (user_id, role_code) VALUES (:id, 'WORKER')"),
+                {"id": unprovisioned_user_id},
+            )
+            owner.execute(
+                text("INSERT INTO workers (id, user_id, display_name) VALUES (:id, :user, 'Existing Worker')"),
+                {"id": unprovisioned_worker_id, "user": unprovisioned_user_id},
+            )
+
+            _insert_demo_accounts(
+                owner,
+                worker_login=existing_login,
+                worker_hash=password_hash,
+                worker_name="Existing Provisioned Worker",
+                client_login=f"rep_provision_{suffix}_client",
+                client_hash=password_hash,
+            )
+            existing_worker_id = owner.execute(
+                text("SELECT id FROM workers WHERE user_id = (SELECT id FROM users WHERE login_name = :login)"),
+                {"login": existing_login},
+            ).scalar_one()
+            owner.execute(
+                text(
+                    "UPDATE worker_reputation_aggregates SET successful_jobs = 13, "
+                    "worker_fault_jobs = 5, updated_at = :updated_at WHERE worker_id = :worker"
+                ),
+                {"worker": existing_worker_id, "updated_at": fixed_updated_at},
+            )
+
+        for worker_login, client_suffix in (
+            (unprovisioned_login, "unprovisioned-retry"),
+            (existing_login, "existing-retry"),
+        ):
+            with pytest.raises(ValueError, match="one or more login names already exist"):
+                with migrated_database.begin() as owner:
+                    _insert_demo_accounts(
+                        owner,
+                        worker_login=worker_login,
+                        worker_hash=password_hash,
+                        worker_name="Must Not Replace Existing Worker",
+                        client_login=f"rep_provision_{suffix}_{client_suffix}",
+                        client_hash=password_hash,
+                    )
+
+        with migrated_database.connect() as owner:
+            assert owner.execute(
+                text("SELECT count(*) FROM worker_reputation_aggregates WHERE worker_id = :worker"),
+                {"worker": unprovisioned_worker_id},
+            ).scalar_one() == 0
+            aggregate_after = owner.execute(
+                text(
+                    "SELECT successful_jobs, worker_fault_jobs, updated_at "
+                    "FROM worker_reputation_aggregates WHERE worker_id = :worker"
+                ),
+                {"worker": existing_worker_id},
+            ).one()
+        assert aggregate_after == (13, 5, fixed_updated_at)
+    finally:
+        _cleanup_demo_prefix(migrated_database, prefix)
