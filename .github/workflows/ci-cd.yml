@@ -386,7 +386,7 @@ jobs:
             export GPM_CI_HANG_DIAGNOSTICS=1
             export GPM_CI_HANG_DIAGNOSTICS_FILE="$GITHUB_WORKSPACE/artifacts/manager-precommit-diagnostics.log"
             export PYTHONPATH="$GITHUB_WORKSPACE/tools${PYTHONPATH:+:$PYTHONPATH}"
-            diagnostic_args=(-p ci_hang_diagnostics -o faulthandler_timeout=60)
+            diagnostic_args=(-p ci_hang_diagnostics)
           fi
           env -u GPU_MARKETPLACE_JWT_SECRET \
             -u GPU_MARKETPLACE_LISTING_CURSOR_SECRET \

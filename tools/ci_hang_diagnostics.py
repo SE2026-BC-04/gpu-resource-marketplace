@@ -38,7 +38,6 @@ def _log(message: str) -> None:
         if _FILE is not None:
             _FILE.write(line)
             _FILE.flush()
-        print(line, file=sys.stderr, end="", flush=True)
 
 
 def _set_current(*, phase: str, nodeid: str | None = None, fixture: str | None = None) -> None:
@@ -167,10 +166,7 @@ def _watch() -> None:
 
 def pytest_configure(config: pytest.Config) -> None:
     global _ENABLED, _FILE, _THREAD
-    _ENABLED = (
-        os.environ.get("GPM_CI_HANG_DIAGNOSTICS") == "1"
-        and os.environ.get("GPM_TEST_SHARD") == "2/4"
-    )
+    _ENABLED = os.environ.get("GPM_CI_HANG_DIAGNOSTICS") == "1"
     if not _ENABLED:
         return
     path = Path(os.environ.get("GPM_CI_HANG_DIAGNOSTICS_FILE", "artifacts/manager-precommit-diagnostics.log"))
