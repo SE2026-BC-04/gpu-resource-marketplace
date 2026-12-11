@@ -37,10 +37,12 @@ from gpu_marketplace.repositories.jobs import (
 )
 from gpu_marketplace.repositories.job_submit import PostgresJobSubmissionStore
 from gpu_marketplace.repositories.listings import PostgresListingUnitOfWork
+from gpu_marketplace.repositories.worker_reputation import PostgresWorkerReputationReader
 from gpu_marketplace.api.callback_cleanup_owner import CallbackCleanupOwner
 from gpu_marketplace.api.disposable_callback_profile import DisposableCallbackProfile
 from gpu_marketplace.repositories.result_ingress import PostgresResultIngress
 from gpu_marketplace.result_ingress.callback_router import make_callback_router
+from gpu_marketplace.workers import create_worker_reputation_router
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +170,12 @@ def create_app(
     app.state.jobs_submit_service = jobs_submit_service
     app.state.callback_cleanup_owner = callback_owner
     app.include_router(create_auth_router(service=auth_service))
+    app.include_router(
+        create_worker_reputation_router(
+            reader=PostgresWorkerReputationReader(account_sessions),
+            principal_dependency=principal_dependency,
+        )
+    )
     app.include_router(
         create_listing_router(
             service=listing_service,
