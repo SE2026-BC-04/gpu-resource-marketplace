@@ -5,7 +5,7 @@
 **Scope:** Data lifecycle, Dispute Mock, Manager recovery, observability; no new user actor or GPU feature.  
 **Sources:** `docs/requirements.md` v1.3; `docs/non-functional-requirements.md` v1.2 (NFR-D02/D06/D07/D08); `docs/architecture/quality-attributes.md` v0.12; FR-DP-01..03.
 
-Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](../phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding until the synchronization closes.
+Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](../phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding as written; once the delta is approved, it prevails for Phase 3 only, within the approved change scope.
 
 ## Context
 

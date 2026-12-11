@@ -7,7 +7,7 @@
 **Intended repository path:** `docs/architecture/decisions/ADR-008-technology-stack.md`  
 **Implementation / test status:** `NOT_RUN`; no application source, migrated schema, successful deployment or measured benchmark is claimed.
 
-Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](../phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding until the synchronization closes.
+Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](../phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding as written; once the delta is approved, it prevails for Phase 3 only, within the approved change scope.
 
 ## 1. Goal, scope and review boundary
 

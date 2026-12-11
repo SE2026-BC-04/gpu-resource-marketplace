@@ -7,7 +7,7 @@
 **Location:** `docs/design/database-design.md`  
 **Scope:** GPU Marketplace MVP; **not** the separate AD-090 assignment variant.
 
-Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](../architecture/phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding until the synchronization closes.
+Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](../architecture/phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding as written; once the delta is approved, it prevails for Phase 3 only, within the approved change scope.
 
 ## 1. Goal, design workflow, and sources
 

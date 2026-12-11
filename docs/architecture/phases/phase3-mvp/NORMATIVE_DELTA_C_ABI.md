@@ -3,12 +3,18 @@
 Status: **PROPOSED / STAKEHOLDER_PENDING.** Owner: TV3. Review class: L3. Date: 2026-12-11.
 Checked against `main@70b409e0f8fb9b6ec509e899080b04285d8ecc75`. C-ABI text read at
 [#198](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198), head `7ab0304f6a5220ae604b264def977690a6985d7b`
-(open, not merged). Assignment: [TV1, #189 comment 7609425186][TV1-189], section 1.
+(open, not merged); the later head `40a29ab035540895744dc290b046c4c03d19b602` changes no contract, signing, ABI, schema
+or vector file. Assignment: [TV1, #189 comment 7609425186][TV1-189], section 1.
 
-This file records which documents the C-ABI decisions touch and what is still to be synchronized. It is not a second
-contract: the proposed interface is [`c-abi/`][c-abi] in #198, and the [Phase 3 MVP plan](README.md) wins where they
-differ. **No approved requirement, ADR or design changes through this file.** Each stays binding until the
-synchronization closes. Nothing here authorizes code, a migration, a database grant, a deployment or a parameter value.
+This file is one central **normative overlay** for Phase 3, with a one-line pointer from each affected design document.
+It records which documents the C-ABI decisions touch and when each one has to be synchronized. It is not a second
+contract: it defines no function, field, type or value. The proposed interface is [`c-abi/`][c-abi] in #198, and the
+[Phase 3 MVP plan](README.md) wins over it where they differ. **The overlay is not in effect.** Until it is, every
+approved requirement, ADR and design applies as written, to every phase. Nothing here authorizes code, a migration, a
+database grant, a deployment or a parameter value.
+
+The overlay direction and the split by closing time come from a TV1 instruction to TV3 on 11 Dec, not yet recorded on
+GitHub.
 
 ## 0. Approval state
 
@@ -19,6 +25,27 @@ synchronization closes. Nothing here authorizes code, a migration, a database gr
   (section 5). The TV1 decisions below are team-lead design decisions. They are not stakeholder approval, independent
   L3 review, an ABI freeze or a landing authorization.
 - #95 stays reference only, at `752aa307357312ae92324584cfef30d7e3f7c9e0`. It is not merged and not normative.
+
+### 0.1 The overlay
+
+**When it takes effect.** Only when both hold: the stakeholder approval is recorded as section 5 says, and this file is
+on `main` through the gates of section 9.
+
+**What it does then, in this order of precedence:**
+
+1. **Phase 1 and Phase 2:** the approved baseline applies unchanged. The overlay never applies to it, legacy Jobs
+   included.
+2. **Phase 3, inside the approved change scope:** where an approved document excludes or contradicts something that
+   scope allows, as listed in section 2, the overlay prevails on that point only.
+3. **Phase 3, everything else:** the approved documents apply as written.
+4. **Interface detail:** only the MVP plan and `c-abi/` hold it, the plan first. If this file differs from them or from a
+   recorded decision, this file is wrong and is corrected.
+
+**What it does not do.** It does not fill a MISSING row. A specification that does not affect the ABI is written into
+its own document by the delivery that implements it (section 2.1), under change control, in the same pull request or
+a linked prerequisite one; that delivery does not land without it. Once a document is synchronized, it states the rule
+itself and the overlay no longer matters for that point. The overlay changes no invariant of section 4, closes no
+parameter of section 3 and authorizes no implementation.
 
 ## 1. C-ABI decisions with an effect outside `c-abi/`
 
@@ -89,6 +116,58 @@ existing oracles to preserve or revise. **No test was run for this delta. Every 
 
 Count: 34 rows; 13 CONFLICT, 10 MISSING, 11 N/A.
 
+### 2.1 When each row has to be closed
+
+- **BEFORE_FREEZE:** affects the ABI, or the overlay cannot cover it even once approved.
+- **BEFORE_DELIVERY:** closed by the named implementation delivery before it lands.
+- **BEFORE_RELEASE:** closed before release (A-RC). A row with no change is listed here and needs no edit; it is only
+  part of the release consistency check.
+
+A CONFLICT or MISSING finding is therefore not by itself a blocker of the C-ABI freeze.
+
+| # | Class | Closes with | Reason |
+|---|---|---|---|
+| S01 | BEFORE_DELIVERY | C-TOKEN (TV3); text by TV1 and the stakeholder | The overlay lifts the exclusion for the approved scope; the requirement text is needed once chain code lands. Judgement call. |
+| S02 | BEFORE_DELIVERY | B-ADMIT (TV2); text by TV1 | `FR-JL-01` changes only when funded admission is implemented; no ABI effect. |
+| S03 | BEFORE_RELEASE | A-ACC, A-RC (TV1) | Quality targets are checked at acceptance; no ABI effect. Judgement call. |
+| S04 | BEFORE_RELEASE | A-RC (TV1) | Scope narrative; the overlay covers the exclusion and no delivery builds from it. |
+| S05 | BEFORE_DELIVERY | A-RELAY (TV1) | First delivery that adds a chain-facing runtime path; no ABI effect. |
+| S06 | BEFORE_DELIVERY | B-FIN-SCHEMA (TV2) | The anchoring role is database design; the ABI never carries the salt. |
+| S07 | BEFORE_RELEASE | none (no change) | Transport unchanged. |
+| S08 | BEFORE_RELEASE | none (no change) | Signed bytes unchanged, so nothing in the ABI depends on an edit. |
+| S09 | BEFORE_RELEASE | none (no change) | Retry and service tokens unchanged. |
+| S10 | BEFORE_DELIVERY | B-FIN-SCHEMA (TV2) | Records with salt and signed bytes first exist there; retention is not in the ABI. |
+| S11 | BEFORE_RELEASE | none (no change) | Benchmark profile unchanged. |
+| S12 | BEFORE_FREEZE | stakeholder, TV1 | The ABI is a Solidity ABI built with OpenZeppelin, and the change request at `e1b7fa5` does not approve that stack, so the overlay cannot cover it unless the approval names it. Judgement call. |
+| S13 | BEFORE_RELEASE | none (no change) | No oracle or evidence access is granted. |
+| S14 | BEFORE_DELIVERY | C-ANCHOR (TV3) | First Phase 3 anchoring code; the timing change is inside the approved scope. |
+| S15 | BEFORE_DELIVERY | A-COMP (TV1) | Architecture text for the composed system; the overlay covers AD-13 until then. Judgement call. |
+| S16 | BEFORE_RELEASE | A-ACC (TV1) | Scenarios are acceptance evidence; no ABI effect. |
+| S17 | BEFORE_DELIVERY | C-WALLET (TV3) | First delivery that adds a Phase 3 API surface. |
+| S18 | BEFORE_DELIVERY | C-WALLET (TV3), then C-FAUCET, D-QUOTE, E-INTENT for their own surfaces | Routes and DTOs are not part of the ABI. |
+| S19 | BEFORE_DELIVERY | C-WALLET (TV3) | The signed wallet proof is fixed in `c-abi/`; the HTTP contract is the delivery's. |
+| S20 | BEFORE_DELIVERY | D-LIST (TV4) | Listing price DTO; the ABI carries only the final amount. |
+| S21 | BEFORE_DELIVERY | D-LIST (TV4) | Listing write field; no ABI effect. |
+| S22 | BEFORE_DELIVERY | E-INTENT (TV5), with B-ADMIT (TV2) | Admission API; the escrow calls it relies on are already in `c-abi/`. |
+| S23 | BEFORE_DELIVERY | B-FIN-SCHEMA (TV2) | New tables are decided and reviewed with the schema. |
+| S24 | BEFORE_DELIVERY | B-FIN-SCHEMA (TV2) | Column types follow the ABI types, not the reverse. |
+| S25 | BEFORE_DELIVERY | B-FIN-SCHEMA (TV2) | Lock and transaction recipes; no ABI effect. |
+| S26 | BEFORE_DELIVERY | A-COMP (TV1) | Module ownership is needed when the parts are composed. Judgement call. |
+| S27 | BEFORE_DELIVERY | C-TOKEN (TV3), then each delivery for its own IDs | Test IDs and oracles land with the code they test. |
+| S28 | BEFORE_DELIVERY | C-TOKEN (TV3); text by TV1 | Contributor rules are needed once contract code lands. Judgement call. |
+| S29 | BEFORE_RELEASE | none (no change) | The gate applies as written. |
+| S30 | BEFORE_RELEASE | none (no change) | No conflict with `c-abi/` found. |
+| S31 | BEFORE_RELEASE | none (no change) | Checklist already consistent. |
+| S32 | BEFORE_RELEASE | none (no change) | Process documents. |
+| S33 | BEFORE_RELEASE | none (no change) | Dated analysis. |
+| S34 | BEFORE_RELEASE | none (no change) | Nothing is deployed by this delta. |
+
+Count: **BEFORE_FREEZE 1** (S12), **BEFORE_DELIVERY 19**, **BEFORE_RELEASE 14** (3 with a finding, 11 with no
+change).
+
+To close S12 before the freeze, the stakeholder approval names the contract stack of the [plan](README.md) §1
+(EVM, Solidity, OpenZeppelin, Foundry, Anvil and Sepolia). The text of ADR-008 itself can then follow with C-TOKEN.
+
 ## 3. PENDING_PARAMS still open
 
 This delta closes none of them. A candidate or fixture value is not an approved value.
@@ -130,15 +209,19 @@ outside its design scope. TV3 recommended that none of the parameters above be r
 
 ## 5. Stakeholder decision (CR-P3-BLOCKCHAIN-01 v0.2)
 
-TV3 put three routes to TV1 for recording this decision ([#198 comment 7612631265][TV3-Q]). This record is prepared for
-**route B**: the stakeholder approves in a comment on the pull request that adds this file
-([#218](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218)), citing the change request at `e1b7fa5`.
-No separate change-request pull request is opened for it. **Neither TV1's choice of route nor the approval is recorded
-yet.** TV1 handles the part of the approval that is within his authority.
+TV3 put three routes to TV1 for recording this decision ([#198 comment 7612631265][TV3-Q]). **TV1 chose route B**
+(TV1 instruction to TV3 on 11 Dec, not yet recorded on GitHub): the stakeholder decision is recorded in a comment on the
+pull request that adds this file ([#218](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218)), citing
+the change request at `e1b7fa5`. No separate change-request pull request is opened for it. TV1 handles the part of the
+approval that is within his authority. **The approval itself is not recorded.**
 
 - Text to be decided: [CR-P3-BLOCKCHAIN-01 v0.2 at `e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6`][CR]. Its status line
   there reads `REVISED_CR_REVIEW_PENDING` and `STAKEHOLDER_PENDING`. A [later revision in #95][CR-752] records TV1's
   acceptance of the `e1b7fa5` text and still shows independent stakeholder acceptance as pending.
+- For the overlay to work, the same comment has to cover two points that the `e1b7fa5` text does not give:
+  1. the contract stack, which that text leaves as a technical proposal (row S12);
+  2. the timing of synchronization: its CR-D04 asks for the normative sources to be synchronized before any Phase 3
+     coding gate, while section 0.1 synchronizes non-ABI detail with each delivery.
 - Status: **approval to be recorded here by TV1 / the stakeholder.** Not approved.
 - Approval comment link:
 
@@ -155,9 +238,16 @@ documentation-interface freeze, and [TV1 #189][TV1-189] states that #198 does no
 implementation or the #211 contract behavior. TV3 asked TV1 to confirm that the A-RPC validator and the exact DDL and
 access rules do not block the design ([#198 comment][TV3-Q]); an answer is not recorded.
 
-This section removes no other gate. Each of these deliveries keeps its own authorization, review and tests, and the
-freeze keeps the conditions of CABI-B6: normative synchronization, applicable G1 to G3 gates, the ACK of each affected
-owner and independent L3 reviews.
+**Needed before the freeze, from this record:**
+
+1. the stakeholder approval of section 5, with its two points;
+2. row S12, closed by that approval;
+3. this file on `main`, before #198 or together with it, which puts the overlay into effect.
+
+No other row of section 2 is a freeze condition. This section removes no other gate. A-RPC, #215 and #211 each keep
+its own authorization, review and tests, and the freeze keeps the conditions of CABI-B6: normative synchronization
+(met for the freeze by the three items above), applicable G1 to G3 gates, the ACK of each affected owner and independent
+L3 reviews. An acknowledgement of unchanged content is not asked for again.
 
 ## 7. Inter-phase impact record
 
@@ -180,7 +270,7 @@ owner and independent L3 reviews.
 - Impact: schema (new persistence and roles), API (new surfaces and changed admission), permissions (anchoring role),
   UI (wallet and funding), test (new oracles), migration (additive, legacy preserved), CI (contract toolchain).
 - Required updates / responsible person / deadline: rows S01 to S34 with a CONFLICT or MISSING finding / the owner in
-  that row / no date set; before the dependent implementation lands.
+  that row / no date set; at the time section 2.1 gives.
 - Verification: no product test run; Phase 3 oracles `NOT_RUN`.
 - Source owner acknowledgement:
 - Consumer owner acknowledgement(s):
@@ -197,15 +287,33 @@ acknowledgement of this record.
 
 ## 8. Closing the synchronization
 
-The synchronization is closed only when all of these hold:
+Closing the whole synchronization is separate from the freeze. It is closed when every CONFLICT and MISSING row is
+resolved in its own document by its owner, at the time section 2.1 gives, with the change-control review of that pull
+request.
 
-1. the stakeholder decision on CR-P3-BLOCKCHAIN-01 is recorded, with its link in section 5;
-2. every CONFLICT and MISSING row is resolved in its own document by its owner, with the change-control review;
-3. every acknowledgement line of section 7 is filled in by the named person;
-4. two independent human L3 reviews and required CI cover the final revisions.
+Order: this record lands before #198 or together with it. Landing it does not freeze C-ABI.
 
-Order: this record lands before #198 or together with it. Landing it does not freeze C-ABI and does not close any of
-the four conditions.
+## 9. What repository policy currently requires to land #218 and #198
+
+Read on 2026-12-11 at `main@70b409e`. This lists current requirements; it changes none of them.
+
+| Requirement | Source |
+|---|---|
+| L3: two independent human reviewers, each a GitHub `Approve` or an `Approved for merge` comment on the latest diff; the author neither reviews nor merges | [team-contribution-rules.md](../../../development/team-contribution-rules.md) line 38; [change-control.md](../../../development/change-control.md) lines 15 and 19; [CONTRIBUTING.md](../../../../CONTRIBUTING.md) line 14; [AGENTS.md](../../../../AGENTS.md) line 53 |
+| A new commit invalidates earlier acceptance | team-contribution-rules.md line 38; change-control.md line 19 |
+| L3: an explicit stakeholder or owner change decision, and updated SRS, ADR and acceptance plan, before any implementation | change-control.md line 15 and section 3 |
+| No merge with a missing confirmation, an unresolved blocking thread, a contradiction of an accepted design without its approved decision, or a relevant P0 test failed or not run without an accepted blocker | team-contribution-rules.md section 6, "Do not merge if any applies" |
+| A changed API, database or ADR contract has synchronized documentation in the same pull request or a linked prerequisite one | team-contribution-rules.md line 124 |
+| `CONFIRMED_IMPACT`: confirmation from the source owner and from each affected consumer owner before merge; silence is not consent | [interphase-change-control.md](../../../development/interphase-change-control.md) lines 15, 18 and 42 |
+| Required status check `Required technical quality gate` (branch need not be up to date); required approving reviews 0; no code owner or last-push approval; enforced for administrators; no force push; no rulesets | GitHub branch protection of `main`, read through the API |
+
+So GitHub enforces the status check only; the two reviews and the acknowledgements are team policy. TV1 asked for no
+repeated ACK and no extra formal review round, and to be told where policy requires one (TV1 instruction to TV3 on
+11 Dec, not yet recorded on GitHub). It does: the two reviews and the acknowledgement lines of section 7. A change of
+that policy is a separate decision with its own pull request
+(team-contribution-rules.md section 10). For Phase 2 a recorded decision, `DEC-PHASE2-REVIEW-POLICY-02`, removed an
+extra routine L2 review ([Phase 2 acceptance](../../../development/handoffs/phase2/PHASE2_FINAL_ACCEPTANCE.md)); the
+[plan](README.md) §6 says its applicability to Phase 3 is still to be confirmed.
 
 [TV1-189]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7609425186
 [D01]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7579484558

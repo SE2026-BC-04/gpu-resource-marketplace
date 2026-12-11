@@ -6,7 +6,7 @@
 **Owner:** GPU Resource Marketplace development team  
 **Scope:** Simulation-only MVP
 
-Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding until the synchronization closes.
+Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding as written; once the delta is approved, it prevails for Phase 3 only, within the approved change scope.
 
 ## 0. Document ownership and sources
 

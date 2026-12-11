@@ -6,7 +6,7 @@
 **Target path:** `docs/design/test-design.md`  
 **No implementation:** no pytest/k6 scripts, migration, Postman collections, GitHub workflows or generated source code in this deliverable.
 
-Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](../architecture/phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding until the synchronization closes.
+Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](../architecture/phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding as written; once the delta is approved, it prevails for Phase 3 only, within the approved change scope.
 
 ## 1. Objective and definition of a valid result
 
