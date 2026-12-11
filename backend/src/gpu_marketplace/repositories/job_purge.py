@@ -11,8 +11,9 @@ which waits for ``FOR UPDATE``, and the only change an allocation accepts is ``A
 
 Every relation and function is schema qualified, and the identity pins ``search_path`` for the transaction.
 
-Not checked here: a Dispute hold, which has no table yet. It is a Phase 3 integration gate: this transaction and the
-delete guard must be extended before Disputes are activated.
+The Dispute hold of ``0016_dispute_schema`` is not rechecked here: this login holds no privilege on Disputes.
+``trg_disputes_guard_delete`` refuses the cascade of an OPEN Dispute, so the whole delete fails and is reported as
+``GUARD_REFUSED``. A RESOLVED Dispute goes with its Job by the foreign keys.
 """
 
 from __future__ import annotations
@@ -37,7 +38,8 @@ from gpu_marketplace.repositories.unit_of_work import (
 
 _RETENTION = "552 hours"  # the figure of trg_jobs_guard_delete
 _BUSY_STATES = frozenset({"55P03", "40P01"})
-_GUARD = "trg_jobs_guard_delete"
+# The two delete guards that keep a Job: its own, and the one of an OPEN Dispute reached by the cascade.
+_GUARDS = frozenset({"trg_jobs_guard_delete", "trg_disputes_guard_delete"})
 
 _LOCATOR = text("SELECT listing_id, worker_id FROM public.jobs WHERE id = :job")
 _WORKER_SHARED_LOCK = text(
@@ -115,7 +117,7 @@ class PostgresJobPurge:
         try:
             result = self._uow.write(lambda tx: _purge(tx, job_id), report=report)
         except DependencyUnavailable as error:
-            if error.constraint == _GUARD:
+            if error.constraint in _GUARDS:
                 return PurgeOutcome.refused(PurgeRefusal.GUARD_REFUSED)
             if error.sqlstate in _BUSY_STATES:
                 return PurgeOutcome.busy()

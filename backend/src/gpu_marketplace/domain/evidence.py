@@ -1,5 +1,8 @@
 """Phase 2B evidence tables: ``result_inbox``, ``signed_results`` and ``job_reputation_contributions``.
 
+``job_reputation_contributions`` carries the final correction constraints and the foreign key to ``disputes`` since
+migration ``0016_dispute_schema``.
+
 Declarative mirror of migration ``0006_phase2b_schema`` (``PHASE2_SCHEMA_MATRIX.md`` sections 5-7). Nothing here
 verifies a signature or decides an outcome; the schema only stores bytes and enforces shape. Nothing imports these
 classes yet: the Phase 2 transaction adapters are later, separately gated work.
@@ -142,6 +145,12 @@ class JobReputationContribution(Base):
             name="fk_job_reputation_contributions_job_worker",
             ondelete="CASCADE",
         ),
+        # NO ACTION: a correction attribution cannot disappear while the contribution is retained.
+        ForeignKeyConstraint(
+            ["job_id", "corrected_by_dispute_id"],
+            ["disputes.job_id", "disputes.id"],
+            name="fk_job_reputation_contributions_dispute",
+        ),
         CheckConstraint(
             "initial_category IN ('SUCCESS','WORKER_FAULT','NONE')",
             name="ck_job_reputation_contributions_initial_category",
@@ -150,12 +159,14 @@ class JobReputationContribution(Base):
             "effective_category IN ('SUCCESS','WORKER_FAULT','NONE')",
             name="ck_job_reputation_contributions_effective_category",
         ),
-        # TRANSITIONAL (P2B-DEC-01): Phase 3 replaces this with the final correction CHECK and adds the
-        # composite foreign key to disputes(job_id, id). Until then no correction can be stored.
+        # Final since 0016_dispute_schema (replaces the P2B-DEC-01 transitional guard): at most one correction, and
+        # only by a Dispute of the same Job (composite foreign key above).
         CheckConstraint(
-            "correction_version = 0 AND corrected_by_dispute_id IS NULL AND effective_category = initial_category",
-            name="ck_job_reputation_contributions_phase2_no_correction",
+            "(correction_version = 0 AND corrected_by_dispute_id IS NULL AND effective_category = initial_category) "
+            "OR (correction_version = 1 AND corrected_by_dispute_id IS NOT NULL)",
+            name="ck_job_reputation_contributions_correction",
         ),
+        CheckConstraint("correction_version IN (0, 1)", name="ck_job_reputation_contributions_correction_version"),
     )
 
     job_id: Mapped[uuid.UUID] = mapped_column(
@@ -166,7 +177,6 @@ class JobReputationContribution(Base):
     worker_id: Mapped[uuid.UUID] = mapped_column(UUID_PK)
     initial_category: Mapped[str] = mapped_column(String(12))
     effective_category: Mapped[str] = mapped_column(String(12))
-    # No foreign key in Phase 2: the disputes table does not exist yet.
     corrected_by_dispute_id: Mapped[uuid.UUID | None] = mapped_column(UUID_PK)
     correction_version: Mapped[int] = mapped_column(SmallInteger, server_default=text("0"))
     applied_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ)
