@@ -33,7 +33,7 @@ depends_on: Union[str, Sequence[str], None] = None
 PARENT = "0016_dispute_schema"
 PURGE = "0015_job_purge"
 # A later revision adds its exact id here; no descendant is accepted automatically.
-APPROVED_HEADS = (revision,)
+APPROVED_HEADS = (revision, "0018_signed_result_read_grants")
 
 API_GROUP = "gpm_api_rw"
 
