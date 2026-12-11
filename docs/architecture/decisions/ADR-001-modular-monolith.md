@@ -7,7 +7,7 @@
 **Implementation and tests:** `NOT_RUN`; no working deployment or benchmark is claimed.  
 **Repository path:** `docs/architecture/decisions/ADR-001-modular-monolith.md`
 
-Phase 3 delta (PROPOSED, stakeholder pending): see [NORMATIVE_DELTA_C_ABI.md](../phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). This document stays binding as written; once the delta is approved, it prevails for Phase 3 only, within the approved change scope.
+Phase 3 delta (TV1 authority-approved scope; overlay remains proposed until it lands on `main`): see [[NORMATIVE_DELTA_C_ABI.md](../phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md)]. Until landing, this document stays binding as written; after landing, the overlay prevails for Phase 3 only within its approved scope. Technical reviews, affected-owner confirmations and CI remain required.
 
 ## 1. Context and goal
 

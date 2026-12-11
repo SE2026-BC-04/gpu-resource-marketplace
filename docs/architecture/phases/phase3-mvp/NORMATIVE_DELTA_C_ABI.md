@@ -1,12 +1,7 @@
 # Phase 3 normative delta: C-ABI (CABI-B6)
 
-Status: **TV1_APPROVED; the overlay takes effect when this file is on `main`; independent stakeholder approval: NOT
-RECORDED.** Owner: TV3. Review class: L3. Date: 2026-12-11. Decision: TV1
-[DEC-P3-NORMATIVE-OVERLAY-01][TV1-OVERLAY], given on head `77dc43806ab0ede012e8972f44096f6fe328ef53` (sections 0 and 5).
-Checked against `main@70b409e0f8fb9b6ec509e899080b04285d8ecc75`. C-ABI text read at
-[#198](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198), head `7ab0304f6a5220ae604b264def977690a6985d7b`
-(open, not merged); the later head `40a29ab035540895744dc290b046c4c03d19b602` changes no contract, signing, ABI, schema
-or vector file. Assignment: [TV1, #189 comment 7609425186][TV1-189], section 1.
+Status: **TV1_AUTHORITY_APPROVED; effective only after landing on `main` and satisfying section 9.** Owner: TV3. Review class: L3. Date: 2026-12-11. Governance decision: [DEC-P3-GOVERNANCE-AUTHORITY-01][TV1-GOVERNANCE], comment 7624933167.
+Checked against latest `main@b862f52be4cd0d1e9465f4dd6a267391226d0a10`. C-ABI text read at #198 HEAD `40a29ab035540895744dc290b046c4c03d19b602`; interface artifacts remain unchanged. This branch still requires ordinary latest-main integration. Assignment: [TV1, #189 comment 7609425186][TV1-189], section 1.
 
 This file is one central **normative overlay** for Phase 3, with a one-line pointer from each affected design document.
 It records which documents the C-ABI decisions touch and when each one has to be synchronized. It is not a second
@@ -19,24 +14,16 @@ TV1 approved the overlay direction and the split by closing time in [DEC-P3-NORM
 
 ## 0. Approval state
 
-- The applicable L3 change request is CR-P3-BLOCKCHAIN-01 v0.2. It is **not on `main`**; it exists only in the unmerged
-  reference [#95](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/95):
-  [text at `e1b7fa5`][CR]. The status written there is **STAKEHOLDER_PENDING**. It is linked here, not copied.
-- **TV1 approval: recorded.** [DEC-P3-NORMATIVE-OVERLAY-01][TV1-OVERLAY] (`thangSy221105`, 2026-12-11) reviewed head
-  `77dc43806ab0ede012e8972f44096f6fe328ef53` and approves, within TV1/project-lead authority, route B for that change
-  request, the contract stack of row S12, the revised CR-D04 synchronization approach and the 1 / 19 / 14
-  classification of section 2.1 (full scope in section 5).
-- **Independent stakeholder approval: NOT RECORDED. Owner: not determinable from repository documents** (section 5).
-  The TV1 decision is not proof of independent approval.
-- No TV1 decision cited here is an independent L3 review, an ABI freeze or a landing authorization.
-- #95 stays reference only, at `752aa307357312ae92324584cfef30d7e3f7c9e0`. It is not merged and not normative.
-- The tables of sections 1 and 2 are kept as TV1 reviewed them, including the `PROPOSED` status of each row: no
-  affected document is synchronized by this decision.
+- CR-P3-BLOCKCHAIN-01 v0.2 remains a reference at unmerged [#95](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/95), text at `e1b7fa5`; it is not copied or merged here. Its historical `STAKEHOLDER_PENDING` label predates the authority decision below.
+- **Project-owner decision: recorded.** [DEC-P3-GOVERNANCE-AUTHORITY-01][TV1-GOVERNANCE] approves Route B/test-chain scope, S12 stack, revised CR-D04 synchronization and the 1/19/14 classification within TV1's delegated Project Owner and Team Lead authority.
+- Separate external stakeholder approval is not required within that authority. The decision does not replace independent technical reviews, affected-owner confirmations, CI, or runtime activation authorization.
+- This is not an ABI freeze or landing authorization. No implementation, DDL, grants, keys, production parameter values, deployment or activation are authorized.
+- The tables in sections 1 and 2 remain intact and `PROPOSED`; the authority decision itself synchronizes no affected document.
 
 ### 0.1 The overlay
 
 **When it takes effect.** When this file is on `main` through the gates of section 9. The TV1 approval it needs is
-recorded (section 5). The independent stakeholder approval is not, and section 9 lists it as open.
+recorded (section 5). The project-owner decision is recorded in section 5. Technical reviews, affected-owner confirmations and CI remain open in section 9.
 
 **What it does then, in this order of precedence:**
 
@@ -215,59 +202,17 @@ that the fail-closed release and activation gates remain ([DEC-P3-NORMATIVE-OVER
 - **Legacy Phase 1 and Phase 2 Jobs.** They are preserved under their own rules: no retroactive charge, escrow,
   settlement or mandatory anchor, and no invented chain evidence. No new unfunded path is opened for Phase 3 admission.
 
-## 5. Stakeholder decision (CR-P3-BLOCKCHAIN-01 v0.2)
+## 5. Project-owner decision on CR-P3-BLOCKCHAIN-01 v0.2
 
-TV3 put three routes to TV1 for recording this decision ([#198 comment 7612631265][TV3-Q]). **TV1 chose route B:** the
-decision is recorded in a comment on the pull request that adds this file
-([#218](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218)), citing the change request at `e1b7fa5`.
-No separate change-request pull request is opened for it.
+TV1's Project Owner and Team Lead authority decision is recorded at [DEC-P3-GOVERNANCE-AUTHORITY-01, #218 comment 7624933167][TV1-GOVERNANCE]. Within the delegated project scope, TV1 approves Route B, the S12 contract stack, the revised CR-D04 synchronization approach and the 1 BEFORE_FREEZE / 19 BEFORE_DELIVERY / 14 BEFORE_RELEASE classification.
 
-- Text decided on: [CR-P3-BLOCKCHAIN-01 v0.2 at `e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6`][CR]. Its status line
-  there reads `REVISED_CR_REVIEW_PENDING` and `STAKEHOLDER_PENDING`. A [later revision in #95][CR-752] records TV1's
-  acceptance of the `e1b7fa5` text and still shows independent stakeholder acceptance as pending.
-- Approval comment link: [DEC-P3-NORMATIVE-OVERLAY-01, #218 comment 7613090846][TV1-OVERLAY] (TV1, `thangSy221105`,
-  2026-12-11). Head reviewed: `77dc43806ab0ede012e8972f44096f6fe328ef53`, verdict
-  `NORMATIVE_OVERLAY_TECHNICALLY_ACCEPTED`.
+Non-ABI detail remains owned by its delivery and must be synchronized in that delivery or a linked prerequisite before landing. The decision grants no blanket permission for new scope, DDL, grants, keys, deployment, production parameters or activation. #95 remains reference-only; no separate external stakeholder approval or CR-only PR is required within TV1's authority. This is not a C-ABI freeze or formal technical review.
 
-**What TV1 approved, within TV1/project-lead authority:**
+### 5.1 Governance and approval boundary
 
-1. Route B for the change request at `e1b7fa5`: test chain, valueless credits and escrow scope; no mainnet and no
-   real-value payments. #95 remains reference only, not merged.
-2. The contract stack of row S12: EVM, Solidity, OpenZeppelin, Foundry, Anvil and Sepolia, for the approved test-chain
-   scope.
-3. The revised CR-D04 synchronization approach: the approved Phase 3 overlay takes precedence only for the explicitly
-   approved delta, and Phase 1/2 and legacy Jobs keep their baseline. The classification 1 `BEFORE_FREEZE` /
-   19 `BEFORE_DELIVERY` / 14 `BEFORE_RELEASE` is accepted. Non-ABI detail is synchronized in its own delivery or a
-   linked prerequisite before landing, and release obligations remain enforceable. No blanket permission for new scope,
-   DDL, grants, keys or deployment.
-4. `PENDING_PARAMS` outside the interface do not block the C-ABI freeze; fail-closed release and activation gates
-   remain. A-RPC runtime validation, the exact DDL and access rules of #215 and the #211 behavior are not C-ABI freeze
-   prerequisites.
-5. TV1 source/consumer coordination confirmation for the overlay and the A-RPC / A-RELAY / A-IDX interface direction.
-   Existing exact-content ACKs remain valid where unchanged; only substantive new affected-owner confirmation is to be
-   requested.
+CR-P3-BLOCKCHAIN-01 v0.2 contains a historical `STAKEHOLDER_PENDING` label because it predates the governance decision. TV1's [comment 7624933167][TV1-GOVERNANCE] establishes delegated Project Owner and Team Lead authority and resolves the separate external approval requirement for this scope.
 
-The comment claims no freeze, deployment, release parameter approval or runtime activation.
-
-### 5.1 Independent stakeholder approval
-
-TV1 set this condition in the same comment:
-
-> if CR-D04 or existing governance requires a separate independent stakeholder approval, identify the authorized
-> stakeholder and obtain that decision rather than treating this comment as proof of independent approval
-
-What the repository documents say:
-
-- The change request at `e1b7fa5` does ask for a separate one. TV1 is its "Requester / review owner" and the same line
-  reads "independent stakeholder/owner acceptance pending" (line 4). Its CR-D04 sequence has "obtain independent
-  stakeholder/owner scope acceptance" before the normative documents are synchronized (section 3, line 46), and its
-  ledger reads "Independent stakeholder/owner acceptance: PENDING (not inferred)" (line 87).
-- [change-control.md](../../../development/change-control.md) asks for an "Explicit stakeholder/owner change decision"
-  for L3 (line 15) and says "Team leader/stakeholder reviews alternatives and records a decision" (line 42).
-- Neither names the person, account or role that is the independent stakeholder.
-
-Result: **independent stakeholder approval: NOT RECORDED; owner: not determinable from repository documents.** TV1 or
-the project has to name the authorized stakeholder, and that stakeholder's decision has to be recorded.
+That decision satisfies the project-owner scope decision gate only. Independent technical reviews, affected-owner confirmations, latest-main exact CI, C-ABI freeze and activation gates remain separate.
 
 ## 6. C-ABI freeze gate
 
@@ -285,7 +230,7 @@ Solidity, real RPC deployment validation or Foundry behavior test before a docum
 
 | # | Condition | State |
 |---|---|---|
-| 1 | The approval of section 5, with the contract stack and the synchronization timing | Recorded by TV1, within TV1/project-lead authority ([comment][TV1-OVERLAY]). Not an independent stakeholder approval (section 5.1). |
+| 1 | Project-owner approval of scope, stack and synchronization | Satisfied under TV1's delegated authority ([comment][TV1-GOVERNANCE]); no separate external approval is required. |
 | 2 | Row S12, closed by that approval | Closed by TV1 ([comment][TV1-OVERLAY]). |
 | 3 | This file on `main`, before #198 or together with it, which puts the overlay into effect | Pending; gates in section 9. |
 
@@ -302,8 +247,8 @@ ACKs remain valid where unchanged).
 - Source phase / owner: Phase 3, C-ABI (P3C-01A) / TV3 (`giakhanh-hub`).
 - Changed file(s), base SHA → target SHA: this file and a one-line pointer in ADR-001, ADR-002, ADR-006, ADR-008,
   system-architecture, quality-attributes, api-contract, database-design, module-design and test-design; base
-  `70b409e0f8fb9b6ec509e899080b04285d8ecc75` → the head of the pull request that adds this file. Interface source:
-  #198 at `7ab0304f6a5220ae604b264def977690a6985d7b`.
+  `b862f52be4cd0d1e9465f4dd6a267391226d0a10` → the head of the pull request that adds this file. Interface source:
+  #198 at `40a29ab035540895744dc290b046c4c03d19b602`.
 - Changed contract/assumption (before → after): before, simulation only, no blockchain or token, 18 tables, and a valid
   submit creates a `QUEUED` Job. Proposed after, the decisions ND-01 to ND-14 on a test chain with valueless credits.
   No binding text changes yet.
@@ -318,23 +263,16 @@ ACKs remain valid where unchanged).
 - Required updates / responsible person / deadline: rows S01 to S34 with a CONFLICT or MISSING finding / the owner in
   that row / no date set; at the time section 2.1 gives.
 - Verification: no product test run; Phase 3 oracles `NOT_RUN`.
-- Source owner acknowledgement: TV1 (`thangSy221105`) gave a "source/consumer coordination confirmation for the overlay
-  and A-RPC/A-RELAY/A-IDX interface direction", 2026-12-11, [comment][TV1-OVERLAY]. No separate acknowledgement by TV3,
-  the source owner named above and the author of this record, is recorded.
+- Source owner acknowledgement: TV3 (`giakhanh-hub`) owns and authored the source; a separate source-owner confirmation on this XPH record is not recorded and remains outstanding.
 - Consumer owner acknowledgement(s):
-  - TV1 (`thangSy221105`): coordination confirmation for the overlay and the A-RPC/A-RELAY/A-IDX interface direction,
-    2026-12-11, [comment][TV1-OVERLAY].
-  - TV2 (`TranVu2005`): not recorded. No substantive new confirmation requested by TV1; exact-content ACKs on #198 stay
-    valid where unchanged ([comment][TV1-OVERLAY]). REQUIRED by current policy until the policy PR lands.
-  - TV4 (`VietNguyen865`): not recorded. No substantive new confirmation requested by TV1; exact-content ACKs on #198
-    stay valid where unchanged ([comment][TV1-OVERLAY]). REQUIRED by current policy until the policy PR lands.
-  - TV5 (`NguyenDucThang-tb`): not recorded. No substantive new confirmation requested by TV1; exact-content ACKs on
-    #198 stay valid where unchanged ([comment][TV1-OVERLAY]). REQUIRED by current policy until the policy PR lands.
-- Leader coordination: TV1 (`thangSy221105`), 2026-12-11, [comment][TV1-OVERLAY].
-- Gate status: AWAITING_CROSS_PHASE_ACK (TV2, TV4 and TV5 not recorded for this record).
-- Linked change-control record (L2/L3): [CR-P3-BLOCKCHAIN-01 v0.2][CR], not on `main`. Route B approved by TV1
-  ([comment][TV1-OVERLAY]); independent stakeholder approval not recorded (section 5.1).
-
+  - TV1 (`thangSy221105`): coordination direction and Project Owner authority decision recorded in [comment 7613090846][TV1-OVERLAY] and [comment 7624933167][TV1-GOVERNANCE].
+  - TV2 (`TranVu2005`): **confirmed** the database/persistence impact in [#218 comment 7626478537][TV2-XPH] for S06, S10, S23–S25 and the admission-persistence portion of S22. The earlier [#198 ACK][TV2-ACK] remains valid for its named C-ABI inputs. TV2 notes that legacy Job/funding-discriminator classification in S24 is B-ADMIT, not B-FIN-SCHEMA. Reuse this confirmation only while those rows remain unchanged.
+  - TV4 (`VietNguyen865`): no XPH impact confirmation is recorded. [ACK_WITH_ACTIONS at #198 comment 7585022498][TV4-ACK] remains valid for unchanged `UNITS_AND_AMOUNT.md` pricing inputs; separate confirmation remains needed for the D-LIST API fields in S20–S21.
+  - TV5 (`NguyenDucThang-tb`): no XPH impact confirmation is recorded. [ACK_WITH_ACTIONS at #198 comment 7584048133][TV5-ACK] remains valid for its named unchanged `UNITS_AND_AMOUNT.md` and `SIGNING.md` sections; separate confirmation remains needed for funded-admission impact S22.
+- Leader coordination: TV1 (`thangSy221105`), recorded in [comment 7613090846][TV1-OVERLAY] and governed by [comment 7624933167][TV1-GOVERNANCE].
+- Gate status: **AWAITING_SOURCE_AND_AFFECTED_OWNER_CONFIRMATIONS**. Outstanding confirmations: TV3 as source owner, TV4 for D-LIST API impact, and TV5 for funded admission. TV2's confirmation is recorded for the exact rows and scope above. Existing ACKs apply only to their stated content and do not clear other XPH impacts.
+- Linked change-control record (L2/L3): [CR-P3-BLOCKCHAIN-01 v0.2][CR], reference-only in unmerged #95. Route B and delegated scope approved by TV1 ([comment][TV1-GOVERNANCE]); a separate external stakeholder approval is not required.
+ 
 Acknowledgements given on #198 cover the content of #198 that they name. They are not copied here as an
 acknowledgement of this record.
 
@@ -348,14 +286,14 @@ Order: this record lands before #198 or together with it. Landing it does not fr
 
 ## 9. What repository policy currently requires to land #218 and #198
 
-Read on 2026-12-11 at `main@70b409e`. This lists current requirements; it changes none of them.
+Read on 2026-12-11 at `main@b862f52be4cd0d1e9465f4dd6a267391226d0a10`. This records existing review policy; it changes none of it.
 
 | Requirement | Source |
 |---|---|
 | L3: two independent human reviewers, each a GitHub `Approve` or an `Approved for merge` comment on the latest diff; the author neither reviews nor merges | [team-contribution-rules.md](../../../development/team-contribution-rules.md) line 38; [change-control.md](../../../development/change-control.md) lines 15 and 19; [CONTRIBUTING.md](../../../../CONTRIBUTING.md) line 14; [AGENTS.md](../../../../AGENTS.md) line 53 |
 | A new commit invalidates earlier acceptance | team-contribution-rules.md line 38; change-control.md line 19 |
 | L3: an explicit stakeholder or owner change decision, and updated SRS, ADR and acceptance plan, before any implementation | change-control.md line 15 and section 3 |
-| Independent stakeholder/owner scope acceptance before the normative documents are synchronized; not recorded (section 5.1) | [CR at `e1b7fa5`][CR] section 3; [TV1 condition][TV1-OVERLAY] |
+| TV1 Project Owner decision for the delegated scope | Recorded in [DEC-P3-GOVERNANCE-AUTHORITY-01][TV1-GOVERNANCE]; separate external approval not required |
 | No merge with a missing confirmation, an unresolved blocking thread, a contradiction of an accepted design without its approved decision, or a relevant P0 test failed or not run without an accepted blocker | team-contribution-rules.md section 6, "Do not merge if any applies" |
 | A changed API, database or ADR contract has synchronized documentation in the same pull request or a linked prerequisite one | team-contribution-rules.md line 124 |
 | `CONFIRMED_IMPACT`: confirmation from the source owner and from each affected consumer owner before merge; silence is not consent | [interphase-change-control.md](../../../development/interphase-change-control.md) lines 15, 18 and 42 |
@@ -383,11 +321,16 @@ its applicability to Phase 3 is still to be confirmed.
 [D04]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7607125649
 [TV3-Q]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7612631265
 [TV1-OVERLAY]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7613090846
+[TV1-GOVERNANCE]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7624933167
+[TV2-ACK]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7609099316
+[TV2-XPH]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7626478537
+[TV4-ACK]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7585022498
+[TV5-ACK]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7584048133
 [CR-752]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/752aa307357312ae92324584cfef30d7e3f7c9e0/docs/development/change-requests/CR-P3-BLOCKCHAIN-01.md
 [CR]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6/docs/development/change-requests/CR-P3-BLOCKCHAIN-01.md
-[c-abi]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/tree/7ab0304f6a5220ae604b264def977690a6985d7b/docs/architecture/phases/phase3-mvp/c-abi
-[CONTRACTS]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/7ab0304f6a5220ae604b264def977690a6985d7b/docs/architecture/phases/phase3-mvp/c-abi/CONTRACTS.md
-[SIGNING]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/7ab0304f6a5220ae604b264def977690a6985d7b/docs/architecture/phases/phase3-mvp/c-abi/SIGNING.md
-[ROLES]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/7ab0304f6a5220ae604b264def977690a6985d7b/docs/architecture/phases/phase3-mvp/c-abi/ROLES_DEPLOYMENT.md
-[UNITS]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/7ab0304f6a5220ae604b264def977690a6985d7b/docs/architecture/phases/phase3-mvp/c-abi/UNITS_AND_AMOUNT.md
-[MANIFEST]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/7ab0304f6a5220ae604b264def977690a6985d7b/docs/architecture/phases/phase3-mvp/c-abi/MANIFEST_SEMANTICS.md
+[c-abi]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/tree/40a29ab035540895744dc290b046c4c03d19b602/docs/architecture/phases/phase3-mvp/c-abi
+[CONTRACTS]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/40a29ab035540895744dc290b046c4c03d19b602/docs/architecture/phases/phase3-mvp/c-abi/CONTRACTS.md
+[SIGNING]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/40a29ab035540895744dc290b046c4c03d19b602/docs/architecture/phases/phase3-mvp/c-abi/SIGNING.md
+[ROLES]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/40a29ab035540895744dc290b046c4c03d19b602/docs/architecture/phases/phase3-mvp/c-abi/ROLES_DEPLOYMENT.md
+[UNITS]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/40a29ab035540895744dc290b046c4c03d19b602/docs/architecture/phases/phase3-mvp/c-abi/UNITS_AND_AMOUNT.md
+[MANIFEST]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/40a29ab035540895744dc290b046c4c03d19b602/docs/architecture/phases/phase3-mvp/c-abi/MANIFEST_SEMANTICS.md
