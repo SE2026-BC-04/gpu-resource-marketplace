@@ -268,3 +268,81 @@ def test_abi_decoder_rejects_malformed_bool_offsets_and_padding() -> None:
     with pytest.raises(Exception) as raised:
         decode_abi_outputs([{"type": "string"}], malformed)
     assert raised.value.kind is RpcErrorKind.ABI_DECODE
+@pytest.mark.anyio
+async def test_oversized_response_and_mismatched_jsonrpc_id_fail_closed() -> None:
+    attempts = 0
+
+    async def oversized(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        payload = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={"jsonrpc": "2.0", "id": payload["id"], "result": "x" * 512},
+        )
+
+    async with JsonRpcReadClient(
+        "http://rpc.invalid", policy(max_response_bytes=128), transport=httpx.MockTransport(oversized)
+    ) as rpc:
+        with pytest.raises(Exception) as raised:
+            await rpc.get_chain_id()
+    assert raised.value.kind is RpcErrorKind.MALFORMED
+    assert attempts == 1
+
+    async def wrong_id(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"] + 1, "result": "0x1"})
+
+    async with JsonRpcReadClient(
+        "http://rpc.invalid", policy(max_attempts=3), transport=httpx.MockTransport(wrong_id)
+    ) as rpc:
+        with pytest.raises(Exception) as raised:
+            await rpc.get_chain_id()
+    assert raised.value.kind is RpcErrorKind.MALFORMED
+    assert raised.value.attempts == 1
+
+
+@pytest.mark.anyio
+async def test_request_bytes_are_bounded_before_transport_submission() -> None:
+    attempts = 0
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return response(request, [])
+
+    async with JsonRpcReadClient(
+        "http://rpc.invalid",
+        policy(max_request_bytes=128),  # type: ignore[call-arg]
+        transport=httpx.MockTransport(handle),
+    ) as rpc:
+        with pytest.raises(Exception) as raised:
+            await rpc.request(RpcMethod.LOGS, [{"large": "x" * 512}])
+
+    assert raised.value.kind is RpcErrorKind.RESOURCE_LIMIT
+    assert raised.value.attempts == 0
+    assert attempts == 0
+
+
+@pytest.mark.anyio
+async def test_cancellation_propagates_without_becoming_transport_failure() -> None:
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    async with JsonRpcReadClient(
+        "http://rpc.invalid", policy(), transport=httpx.MockTransport(handle)
+    ) as rpc:
+        task = asyncio.create_task(rpc.get_chain_id())
+        await asyncio.wait_for(started.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert cancelled.is_set()
