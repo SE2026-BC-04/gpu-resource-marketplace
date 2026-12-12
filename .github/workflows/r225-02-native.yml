@@ -1,0 +1,254 @@
+name: R225-02 isolated Signed Result authorization
+
+on:
+  push:
+    branches:
+      - codex/tv1-r225-02-candidate
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r225-02-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  native-signed-result:
+    name: Native PostgreSQL authorization (five cases)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify exact isolated candidate and ACL migration provenance
+        shell: bash
+        env:
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EVENT_SHA"
+          candidate=8c37c25e73b7a7c1eb14f27b32eb18b8b61dc0a5
+          signed_source=eebdef7ea1bc8c3c9ac6f067743bb6f26bcc7a78
+          acl_b=a8db8b376c0f5e5d7826927426566966f7de5e79
+          acl_a=5b8e6e2964dc37d660af434f0208cb7545e3b603
+          main=70f622903977b4ca16274213e09a39a60be11e17
+          test "$(git rev-parse HEAD^1)" = "$candidate"
+          test "$(git rev-parse HEAD^1^{tree})" = 488d5474ed5ead121ce0ffea7f4d7018a8055ca4
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD^1 HEAD)" = ".github/workflows/r225-02-native.yml"
+          test "$(git rev-parse "$candidate^1")" = "$signed_source"
+          test "$(git rev-parse "$candidate^2")" = "$acl_b"
+          test "$(git rev-parse "$signed_source^{tree}")" = 95ebfa308e814a1387a9af0bca5edb6e1ee30caf
+          test "$(git rev-parse "$acl_b^{tree}")" = f8b728fe28841806675336fde5691413718cfc7c
+          test "$(git rev-parse "$candidate^{tree}")" = 488d5474ed5ead121ce0ffea7f4d7018a8055ca4
+          git merge-base --is-ancestor "$main" "$signed_source"
+          git merge-base --is-ancestor "$acl_a" "$acl_b"
+          test "$(git rev-parse "$candidate:backend/migrations/versions/0016_dispute_schema.py")" = 04fd64443dcdbe8b50cf4f3b4be740670ba99ecb
+          test "$(git rev-parse "$candidate:backend/migrations/versions/0017_admin_aggregate_grants.py")" = c7aa17d9cad88e2d7e5b94188b3777d59ee2782c
+          test "$(git rev-parse "$candidate:backend/migrations/versions/0018_signed_result_read_grants.py")" = 310a9d58cbd369db5226ee907e74f975ef4bd07a
+          mkdir -p artifacts
+          {
+            echo "Workflow test HEAD: $EVENT_SHA"
+            echo "Workflow test tree: $(git rev-parse 'HEAD^{tree}')"
+            echo "Test-only parent candidate: $candidate"
+            echo "Candidate tree: $(git rev-parse "$candidate^{tree}")"
+            echo "PR #222 source: $signed_source"
+            echo "PR #222 source tree: $(git rev-parse "$signed_source^{tree}")"
+            echo "PR #225 source: $acl_b"
+            echo "PR #225 source tree: $(git rev-parse "$acl_b^{tree}")"
+            echo "PR #224 ancestor: $acl_a"
+            echo "Main base: $main"
+            echo "Migration blobs 0016/0017/0018: 04fd64443dcdbe8b50cf4f3b4be740670ba99ecb c7aa17d9cad88e2d7e5b94188b3777d59ee2782c 310a9d58cbd369db5226ee907e74f975ef4bd07a"
+          } > artifacts/source-provenance.txt
+
+      - uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
+        with:
+          version: v2.39.4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.12.15
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: 0.13.4
+          enable-cache: true
+
+      - name: Install locked backend test dependencies
+        run: uv sync --project backend --locked --group dev
+
+      - name: Create isolated disposable PostgreSQL identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          password="$(openssl rand -hex 32)"
+          token="$(openssl rand -hex 16)"
+          api_password="$(openssl rand -hex 32)"
+          manager_password="$(openssl rand -hex 32)"
+          jwt_secret="$(openssl rand -hex 32)"
+          listing_secret="$(openssl rand -hex 32)"
+          jobs_secret="$(openssl rand -hex 32)"
+          for value in "$password" "$token" "$api_password" "$manager_password" "$jwt_secret" "$listing_secret" "$jobs_secret"; do
+            echo "::add-mask::$value"
+          done
+          project="gpm-r22502-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          api_url="postgresql+psycopg://postgres:${password}@127.0.0.1:5432/gpu_marketplace"
+          for value in "$api_url"; do echo "::add-mask::$value"; done
+          {
+            echo "POSTGRES_USER=postgres"
+            echo "POSTGRES_DB=postgres"
+            echo "POSTGRES_PASSWORD=$password"
+            echo "POSTGRES_HOST_PORT=5432"
+            echo "GPU_MARKETPLACE_API_DATABASE_URL=$api_url"
+            echo "GPU_MARKETPLACE_MANAGER_DATABASE_URL=$api_url"
+            echo "GPU_MARKETPLACE_JWT_SECRET=$jwt_secret"
+            echo "GPU_MARKETPLACE_LISTING_CURSOR_SECRET=$listing_secret"
+            echo "GPU_MARKETPLACE_JOBS_CURSOR_SECRET=$jobs_secret"
+            echo "GPM_CI_PROJECT=$project"
+            echo "GPM_CI_CLUSTER_TOKEN=$token"
+            echo "GPM_CI_API_DB_PASSWORD=$api_password"
+            echo "GPM_CI_MANAGER_DB_PASSWORD=$manager_password"
+          } >> "$GITHUB_ENV"
+
+      - name: Start disposable PostgreSQL and mark its database
+        shell: bash
+        run: |
+          set -euo pipefail
+          compose=(docker compose -p "$GPM_CI_PROJECT" -f compose.yaml -f compose.test.yaml)
+          "${compose[@]}" up --detach --wait --wait-timeout 120 postgres
+          binding="$("${compose[@]}" port postgres 5432)"
+          port="${binding##*:}"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          [[ "$port" != "5432" ]]
+          "${compose[@]}" exec --no-TTY postgres psql -v ON_ERROR_STOP=1 -U postgres -q \
+            -c "CREATE DATABASE gpm_disposable_test_cluster" \
+            -c "COMMENT ON DATABASE gpm_disposable_test_cluster IS '$GPM_CI_CLUSTER_TOKEN'" \
+            -c "CREATE DATABASE gpu_marketplace_test" \
+            -c "COMMENT ON DATABASE gpu_marketplace_test IS 'gpu-marketplace-disposable-test-db'"
+          test_url="postgresql+psycopg://postgres:${POSTGRES_PASSWORD}@127.0.0.1:${port}/gpu_marketplace_test"
+          echo "::add-mask::$test_url"
+          echo "GPU_MARKETPLACE_TEST_DATABASE_URL=$test_url" >> "$GITHUB_ENV"
+          echo "GPU_MARKETPLACE_TEST_CLUSTER_TOKEN=$GPM_CI_CLUSTER_TOKEN" >> "$GITHUB_ENV"
+          echo "Disposable PostgreSQL published on loopback port $port."
+
+      - name: Verify migration graph and exact repository head
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --project backend --locked python - <<'PY' | tee artifacts/repository-migration-head.txt
+          from alembic.config import Config
+          from alembic.script import ScriptDirectory
+
+          script = ScriptDirectory.from_config(Config("backend/alembic.ini"))
+          heads = script.get_heads()
+          expected = ["0018_signed_result_read_grants"]
+          if heads != expected:
+              raise SystemExit(f"expected sole Alembic head {expected}, found {heads}")
+          revision = script.get_revision(heads[0])
+          if revision.down_revision != "0017_admin_aggregate_grants":
+              raise SystemExit(f"0018 parent mismatch: {revision.down_revision!r}")
+          print(f"PASS: one repository head {heads[0]} (parent {revision.down_revision})")
+          PY
+
+      - name: Bootstrap exact runtime roles and migrate disposable database
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GPU_MARKETPLACE_MIGRATION_DATABASE_URL="$GPU_MARKETPLACE_TEST_DATABASE_URL"
+          export GPU_MARKETPLACE_API_DB_PASSWORD="$GPM_CI_API_DB_PASSWORD"
+          export GPU_MARKETPLACE_MANAGER_DB_PASSWORD="$GPM_CI_MANAGER_DB_PASSWORD"
+          uv run --project backend --locked python -m gpu_marketplace.common.db_roles
+          export GPU_MARKETPLACE_DATABASE_URL="$GPU_MARKETPLACE_TEST_DATABASE_URL"
+          uv run --project backend --locked alembic -c backend/alembic.ini upgrade head
+          uv run --project backend --locked alembic -c backend/alembic.ini current | tee artifacts/database-migration-head.txt
+          uv run --project backend --locked python tools/verify_alembic_head.py
+
+      - name: Run all five native Signed Result authorization cases
+        shell: bash
+        env:
+          GPU_MARKETPLACE_ALLOW_DESTRUCTIVE_DB_TESTS: "1"
+        run: |
+          set -euo pipefail
+          uv run --project backend --locked pytest backend/tests/test_signed_result_read_postgres.py \
+            -vv -rs --junitxml=artifacts/signed-result-native.xml
+          uv run --project backend --locked python tools/verify_junit_evidence.py \
+            artifacts/signed-result-native.xml "R225-02 native Signed Result authorization"
+          uv run --project backend --locked python - artifacts/signed-result-native.xml <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          report = ET.parse(sys.argv[1]).getroot()
+          cases = list(report.iter("testcase"))
+          names = [case.attrib["name"] for case in cases]
+          expected = {
+              "test_native_api_login_allows_owner_assigned_worker_and_admin",
+              "test_native_api_login_conceals_cross_owner_and_unassigned_worker",
+              "test_native_api_login_returns_not_found_for_job_without_accepted_result",
+              "test_native_api_login_hides_jobs_without_worker_receipt[system-fault]",
+              "test_native_api_login_hides_jobs_without_worker_receipt[cancelled]",
+          }
+          skipped = sum(case.find("skipped") is not None for case in cases)
+          failures = sum(case.find("failure") is not None for case in cases)
+          errors = sum(case.find("error") is not None for case in cases)
+          if len(cases) != 5 or set(names) != expected or skipped or failures or errors:
+              raise SystemExit(
+                  f"expected the exact five authorization cases with no skips/failures/errors; "
+                  f"got cases={names}, skipped={skipped}, failures={failures}, errors={errors}"
+              )
+          print("PASS: 5/5 exact authorization cases; 0 skipped, 0 failed, 0 errors")
+          for name in names:
+              print(f"CASE: {name}")
+          PY
+
+      - name: Sanitize JUnit before artifact upload
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          values = sorted(
+              {
+                  value for name, value in os.environ.items()
+                  if len(value) >= 8 and any(
+                      marker in name.upper()
+                      for marker in ("PASSWORD", "SECRET", "TOKEN", "DATABASE_URL", "PRIVATE_KEY")
+                  )
+              },
+              key=len,
+              reverse=True,
+          )
+          for report in Path("artifacts").glob("*.xml"):
+              content = report.read_text(encoding="utf-8")
+              for value in values:
+                  content = content.replace(value, "[REDACTED]")
+              report.write_text(content, encoding="utf-8")
+          PY
+
+      - name: Show disposable database state on failure
+        if: failure()
+        shell: bash
+        run: |
+          if [[ -n "${GPM_CI_PROJECT:-}" ]]; then
+            docker compose -p "$GPM_CI_PROJECT" -f compose.yaml -f compose.test.yaml ps --all || true
+            docker compose -p "$GPM_CI_PROJECT" -f compose.yaml -f compose.test.yaml logs --no-color --tail=120 postgres \
+              | sed -E "s/${POSTGRES_PASSWORD:-}/[REDACTED]/g; s/${GPM_CI_CLUSTER_TOKEN:-}/[REDACTED]/g" || true
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: r225-02-native-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Remove only this disposable PostgreSQL project
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${GPM_CI_PROJECT:-}" ]]; then
+            docker compose -p "$GPM_CI_PROJECT" -f compose.yaml -f compose.test.yaml down --volumes --remove-orphans
+          fi
