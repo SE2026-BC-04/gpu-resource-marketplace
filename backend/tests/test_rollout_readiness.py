@@ -79,11 +79,13 @@ def rendered_fence_bodies() -> dict[str, str]:
 def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant() -> None:
     script = repository_script()
     assert PHASE2_ROLLOUT_REVISION == "0015_job_purge"
-    assert readiness.APPROVED_DESCENDANT_REVISIONS == ("0016_dispute_schema",)
-    assert script.get_heads() == ["0016_dispute_schema"]
+    assert readiness.APPROVED_DESCENDANT_REVISIONS == ("0016_dispute_schema", "0017_admin_aggregate_grants")
+    assert script.get_heads() == ["0017_admin_aggregate_grants"]
     graph = readiness.load_rollout_graph(script)
     assert graph is not None
-    assert graph.descendants == {"0016_dispute_schema": script.get_revision("0016_dispute_schema").module.RUNTIME_GRANTS}
+    dispute = script.get_revision("0016_dispute_schema").module.RUNTIME_GRANTS
+    admin = script.get_revision("0017_admin_aggregate_grants").module.RUNTIME_GRANTS
+    assert graph.descendants == {"0016_dispute_schema": dispute, "0017_admin_aggregate_grants": dispute + admin}
     assert script.get_revision("0016_dispute_schema").down_revision == PHASE2_ROLLOUT_REVISION
 
 
