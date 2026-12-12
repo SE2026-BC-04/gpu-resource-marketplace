@@ -304,7 +304,7 @@ Read on 2026-12-11 at `main@b862f52be4cd0d1e9465f4dd6a267391226d0a10`. This reco
 **TV1 direction on review policy** ([DEC-P3-NORMATIVE-OVERLAY-01][TV1-OVERLAY]):
 
 - TV1 approves removing routine separate human-review rounds and ceremonial or repeated ACKs, **but only once a
-  separate policy pull request is approved and landed** (to be prepared by TV3; PR number: TBD). Substantive technical
+  separate policy pull request is approved and landed** (tracked by PR #220; its policy is not effective until that PR is approved and merged). Substantive technical
   review, exact or compatible CI, risk-based confirmation by affected owners, change-control authority, no self-merge
   by authors and all enforced branch protection are retained.
 - Until then every current requirement in the table still applies, including two independent L3 reviewers for #218,
