@@ -220,6 +220,10 @@ class ManagerFinalizationOutcomeOwner:
         while self._late_tasks:
             tasks = tuple(self._late_tasks)
             await asyncio.gather(*tasks, return_exceptions=True)
+            # gather() may return immediately when these tasks are already
+            # complete, starving their queued done callbacks. Remove only the
+            # exact snapshot joined above; tasks added meanwhile remain owned.
+            self._late_tasks.difference_update(tasks)
 
         if self._unresolved:
             completions = tuple(
