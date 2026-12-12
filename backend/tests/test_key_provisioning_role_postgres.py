@@ -434,11 +434,11 @@ def test_the_approved_retire_order_waits_for_an_allocation_lock_and_blocks_the_n
 def test_the_earlier_revisions_name_the_new_head(alembic_config: Config) -> None:
     script = ScriptDirectory.from_config(alembic_config)
 
-    assert script.get_heads() == ["0016_dispute_schema"]
+    assert script.get_heads() == ["0018_signed_result_read_grants"]
     for revision in (
         "0008_manager_revision_read", "0009_outbox_repair_fence", "0010_settlement_fence", PARENT, REVISION,
     ):
-        assert {REVISION, "0013_worker_security_hold", "0014_gate_b_recovery", "0015_job_purge", "0016_dispute_schema"} <= set(script.get_revision(revision).module.APPROVED_HEADS), revision
+        assert {REVISION, "0013_worker_security_hold", "0014_gate_b_recovery", "0015_job_purge", "0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants"} <= set(script.get_revision(revision).module.APPROVED_HEADS), revision
 
 
 def test_downgrade_removes_the_grants_and_the_guard_and_upgrade_restores_them(

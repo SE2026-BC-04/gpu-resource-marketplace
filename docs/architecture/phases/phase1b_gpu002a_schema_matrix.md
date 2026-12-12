@@ -356,6 +356,18 @@ Không role runtime nào có `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER` hay q
 4. Cột identity `enqueue_seq`: INSERT vào bảng không cần grant riêng trên sequence identity. **Phải xác nhận bằng test** với role `gpm_api_app`.
 5. Repository ánh xạ lỗi theo `constraint_name` (psycopg `diag`), vì vậy tên constraint ở mục 2 là contract với GPU-003/004/005.
 
+### 6.5. Bổ sung sau Phase 1B: quyền đọc cột của `gpm_api_rw` (`0017`, `0018`)
+
+Nguồn: `DEC-P3-API-ACL-01` (issue #189). Đây là quyền của migration, không còn là `PROPOSAL` của Phase 1B; việc land và áp dụng vẫn theo gate riêng.
+
+| Revision | Đối tượng | Quyền thêm cho `gpm_api_rw` | Dùng cho |
+|---|---|---|---|
+| `0017` | `signed_results` | `SELECT (job_id)` | Đếm receipt đã nhận (Admin dashboard) |
+| `0017` | view `admin_rejected_inbox_count` | `SELECT (rejected_inbox_results)` | Đếm Inbox `REJECTED`; không có quyền nào trên `result_inbox` |
+| `0018` | `signed_results` | `SELECT (payload_jcs_raw, signature_raw, accepted_at)` | `GET /api/v1/jobs/{job_id}/signed-result` |
+
+**Ranh giới tin cậy.** `gpm_api_rw` dùng chung cho mọi route của API, và quyền cột **không** cô lập theo hàng: mọi phiên API (kể cả route lỗi hoặc SQL injection) đọc được các cột này của mọi hàng. Vì vậy điều kiện ủy quyền (Client sở hữu, Worker được gán, hoặc Admin, và Job ở trạng thái kết thúc) **phải nằm trong cùng câu SQL** đọc các cột của `0018`, với principal tin cậy từ server; không tìm thấy và không có quyền trả cùng một `404`. `SELECT (job_id)` còn cho biết Job nào đã có receipt được nhận (chỉ id, không có nội dung).
+
 ## 7. Đề xuất triggers bảo vệ — `PROPOSAL`
 
 Trigger là **defense in depth**, áp dụng cả cho owner. Owner/superuser vẫn có thể `DISABLE TRIGGER`, nên trigger không thay thế việc runtime không dùng owner. Mọi lỗi trigger raise `ERRCODE = 'integrity_constraint_violation'` (23000) với `CONSTRAINT = '<tên trigger>'` để repository xử lý cùng đường với UNIQUE/FK/CHECK.
