@@ -22,7 +22,8 @@ from gpu_marketplace.common.rollout_readiness import ProbeBudgets, create_probe_
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor
 from gpu_marketplace.manager.config import ManagerPhase2Config, validate_manager_phase2_config
 from gpu_marketplace.manager.resource_admission import (
-    ManagerResourceAdmission, ManagerResourceBudget, ManagerResourceLane, ManagerResourceVector,
+    PHASE2_MANAGER_RESOURCE_LANES, ManagerResourceAdmission,
+    ManagerResourceBudget, ManagerResourceLane, ManagerResourceVector,
 )
 
 
@@ -129,11 +130,11 @@ def validate_runtime_profile(values: object) -> ManagerRuntimeProfile:
         {'max_workers': 'positive_int', 'max_pending': 'nonnegative_int'}, f'executors.{name}')
         for name, pool in pools.items()})
     raw_budget = _shape(source['resource_budget'], {'capacity', 'reservations'}, 'resource_budget')
-    raw_reservations = _shape(raw_budget['reservations'], {lane.value for lane in ManagerResourceLane}, 'resource_budget.reservations')
+    raw_reservations = _shape(raw_budget['reservations'], {lane.value for lane in PHASE2_MANAGER_RESOURCE_LANES}, 'resource_budget.reservations')
     capacity = ManagerResourceVector(**_section(raw_budget['capacity'], {name: 'positive_int' for name in _VECTOR_FIELDS}, 'resource_budget.capacity'))
     reservations = {lane: ManagerResourceVector(**_section(raw_reservations[lane.value],
         {name: 'positive_int' for name in _VECTOR_FIELDS}, f'resource_budget.reservations.{lane.value}'))
-        for lane in ManagerResourceLane}
+        for lane in PHASE2_MANAGER_RESOURCE_LANES}
     invalid_budget = False
     try:
         budget = ManagerResourceBudget(capacity, reservations)
