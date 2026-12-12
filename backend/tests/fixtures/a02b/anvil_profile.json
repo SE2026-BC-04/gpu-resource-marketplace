@@ -1,0 +1,38 @@
+{
+  "profileStatus": "PREPARATION_ONLY",
+  "manifestClass": "anvil-verification",
+  "chainId": 31337,
+  "cabi": {
+    "pullRequest": 198,
+    "revision": "7ab0304f6a5220ae604b264def977690a6985d7b",
+    "tree": "cea55210a1f150bd2de454a5df34cce575aa9e04",
+    "status": "PROPOSED_NOT_FROZEN"
+  },
+  "foundry": {
+    "sourcePullRequest": 211,
+    "sourceRevision": "7d3da6867791843e7fc4d9a50c50f29108403023",
+    "sourceTree": "afb8dd9d8d1765f165db17d39852068400e38d34",
+    "toolchainPath": "contracts/foundry-toolchain.txt",
+    "toolchainBlob": "53f9166aefe0a2299584bfe6707f3b6b71ff3e87",
+    "version": "v1.10.1",
+    "commit": "7c15a1dd0ca75f2b4d6d7961ac55aacbe5cf6378",
+    "linuxArchiveSha256": "577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc",
+    "windowsArchiveSha256": "997c006ff3ba51f685886c1cb4d4a81eae3643b531ede0a1b84b312507f46d8e"
+  },
+  "requiredContracts": [
+    "ComputeToken",
+    "GPURegistry",
+    "JobEscrow",
+    "ResultAnchor"
+  ],
+  "availableImplementations": [
+    "ComputeToken",
+    "GPURegistry"
+  ],
+  "missingImplementations": [
+    "JobEscrow",
+    "ResultAnchor"
+  ],
+  "deploymentAllowed": false,
+  "deploymentStatus": "NOT_RUN"
+}
