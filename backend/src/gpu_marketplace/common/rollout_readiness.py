@@ -8,6 +8,10 @@ reuses the checks the migrations own (``run_privilege_check`` of revision 0007 a
 revision 0008, over the 0007 matrix plus the deltas ``GRANT_DELTA_REVISION`` names, and ``role_definition_problems``), so there is one
 privilege matrix.
 
+At the approved descendant ``0016_dispute_schema`` it also judges the three Dispute guards the same way, with their own
+pinned bodies, and the constraints and foreign keys that keep a Dispute, its retention exception and a correction
+together (targeted, not a schema audit).
+
 It runs in one ``READ ONLY`` transaction with transaction-local timeouts, always rolls back and closes, repairs
 nothing and never retries. A report holds only closed codes and object names taken from reviewed constants; no
 driver, SQL or exception text reaches it. Whatever cannot be verified is a problem.
@@ -24,8 +28,8 @@ pinned functions of 0014 (targeted, not a schema audit). It does not replace
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, fields
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, fields
 from enum import StrEnum
 from types import ModuleType
 
@@ -39,6 +43,10 @@ from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 
 # The pins change only through review, together with the migration that moves the head or the runtime grants.
 PHASE2_ROLLOUT_REVISION = "0015_job_purge"
+# Approved descendants of the Phase 2 pin. The pin and the Phase 2 matrix stay as they are: a descendant is accepted
+# only by its exact id, directly after the pin, and then adds the ``RUNTIME_GRANTS`` its own revision names (TV2 owner
+# decision for B-DIS-SCHEMA, 2026-12-09). Nothing here lets a later revision in without review.
+APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema",)
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
 HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
@@ -90,6 +98,24 @@ GUARDS = (
         "UPDATE",
     ),
 )
+
+# The guards and constraints that exist only at the approved descendant 0016.
+DISPUTE_REVISION = "0016_dispute_schema"
+DISPUTE_GUARDS = (
+    ("disputes", "trg_disputes_guard_update", "fn_disputes_guard_update", "UPDATE"),
+    ("disputes", "trg_disputes_guard_delete", "fn_disputes_guard_delete", "DELETE"),
+    (
+        "retention_exceptions",
+        "trg_retention_exceptions_guard_update",
+        "fn_retention_exceptions_guard_update",
+        "UPDATE",
+    ),
+)
+DISPUTE_GUARD_FINGERPRINTS = {
+    "fn_disputes_guard_update": "a3fe197393c5d109163d8035ecc0817b0eaad7ce14710947d8753db22fc2ddac",
+    "fn_disputes_guard_delete": "8068c46e4af740f59fd1826b45baee82a221d438d78e7161d9788013b83a1064",
+    "fn_retention_exceptions_guard_update": "8b6c8d5d0358310e029ba6a7eeb1398a195678513320aed8c5ccb733c4caf479",
+}
 
 # SHA-256 of each function body (``pg_proc.prosrc``, UTF-8, no normalization) as the reviewed migration files define
 # it. ``tests/test_rollout_readiness.py`` derives them from those files, never from a database.
@@ -163,6 +189,8 @@ class ProblemCode(StrEnum):
     RECOVERY_FUNCTION = "RECOVERY_FUNCTION"
     RECOVERY_PRIVILEGES = "RECOVERY_PRIVILEGES"
     PURGE_PRIVILEGES = "PURGE_PRIVILEGES"
+    DISPUTE_CONSTRAINT_MISSING = "DISPUTE_CONSTRAINT_MISSING"
+    DISPUTE_CONSTRAINT_SHAPE = "DISPUTE_CONSTRAINT_SHAPE"
 
 
 @dataclass(frozen=True)
@@ -208,6 +236,8 @@ class RolloutGraph:
     recovery: ModuleType
     purge: ModuleType
     script: ScriptDirectory
+    # revision id -> the runtime grants the revision adds to the Phase 2 matrix
+    descendants: Mapping[str, tuple] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -264,8 +294,15 @@ def probe_phase2_rollout(engine: Engine, script: ScriptDirectory, budgets: Probe
 def load_rollout_graph(script: ScriptDirectory) -> RolloutGraph | None:
     """``None`` unless ``script`` has exactly the expected head and the checks it needs."""
     try:
-        if script.get_heads() != [PHASE2_ROLLOUT_REVISION]:
-            return None
+        heads = script.get_heads()
+        descendants: dict[str, tuple] = {}
+        if heads != [PHASE2_ROLLOUT_REVISION]:
+            if len(heads) != 1 or heads[0] not in APPROVED_DESCENDANT_REVISIONS:
+                return None
+            descendant = script.get_revision(heads[0])
+            if descendant.down_revision != PHASE2_ROLLOUT_REVISION:
+                return None
+            descendants[heads[0]] = tuple(descendant.module.RUNTIME_GRANTS)
         matrix = script.get_revision(MATRIX_REVISION).module
         delta = script.get_revision(GRANT_DELTA_REVISION).module.METADATA_GRANTS
         widened = script.get_revision(WIDENED_CHECK_REVISION).module.table_level_problems
@@ -274,7 +311,7 @@ def load_rollout_graph(script: ScriptDirectory) -> RolloutGraph | None:
         grants = provisioning.PROVISION_GRANTS + hold.PROVISION_GRANTS
         recovery = script.get_revision(RECOVERY_REVISION).module
         purge = script.get_revision(PURGE_REVISION).module
-        return RolloutGraph(matrix, delta, widened, provisioning, grants, recovery, purge, script)
+        return RolloutGraph(matrix, delta, widened, provisioning, grants, recovery, purge, script, descendants)
     except Exception:
         return None
 
@@ -327,14 +364,18 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
         {"statement": f"{budgets.statement_timeout_ms}ms", "lock": f"{budgets.lock_timeout_ms}ms"},
     )
     _session_checks(connection, found)
-    _revision_checks(connection, found)
-    _matrix_checks(connection, graph.matrix, graph.delta, graph.widened, found)
+    deployed = _revision_checks(connection, graph, found)
+    # Only the deployed revision's own additions count: the descendant's grants on a Phase 2 database are drift.
+    added = graph.descendants.get(deployed, ()) if deployed is not None else ()
+    _matrix_checks(connection, graph.matrix, graph.delta + added, graph.widened, found)
     _guard_checks(connection, found)
     _unique_key_checks(connection, found)
     _hold_checks(connection, found)
     _provisioning_checks(connection, graph.provisioning, graph.provision_grants, found)
     _recovery_checks(connection, graph.recovery, found)
     _purge_checks(connection, graph, found)
+    if deployed == DISPUTE_REVISION:
+        found.extend(dispute_problems(connection))
 
 
 def _session_checks(connection: Connection, found: list[Problem]) -> None:
@@ -352,21 +393,24 @@ def _session_checks(connection: Connection, found: list[Problem]) -> None:
         found.append(Problem(ProblemCode.SESSION_REPLICATION_ROLE))
 
 
-def _revision_checks(connection: Connection, found: list[Problem]) -> None:
+def _revision_checks(connection: Connection, graph: RolloutGraph, found: list[Problem]) -> str | None:
+    """The deployed revision when it is the pin or an approved descendant; otherwise a problem and ``None``."""
     exists = connection.execute(text("SELECT pg_catalog.to_regclass('public.alembic_version') IS NOT NULL")).scalar_one()
     if not exists:
         found.append(Problem(ProblemCode.REVISION_TABLE_MISSING))
-        return
+        return None
     # The Manager holds a column privilege only, which a table privilege check does not see.
     readable = connection.execute(
         text("SELECT pg_catalog.has_column_privilege('public.alembic_version', 'version_num', 'SELECT')")
     ).scalar_one()
     if not readable:
         found.append(Problem(ProblemCode.REVISION_UNREADABLE))
-        return
+        return None
     versions = list(connection.execute(text("SELECT version_num FROM public.alembic_version")).scalars())
-    if versions != [PHASE2_ROLLOUT_REVISION]:
-        found.append(Problem(ProblemCode.REVISION_MISMATCH))
+    if versions == [PHASE2_ROLLOUT_REVISION] or (len(versions) == 1 and versions[0] in graph.descendants):
+        return versions[0]
+    found.append(Problem(ProblemCode.REVISION_MISMATCH))
+    return None
 
 
 def _matrix_checks(
@@ -677,6 +721,102 @@ def _recovery_checks(connection: Connection, recovery: ModuleType, found: list[P
         found.append(Problem(ProblemCode.RECOVERY_FUNCTION, recovery.BOUNDS))
 
 
+# (table, constraint) -> ``pg_get_constraintdef`` text at 0016, without a ``public.`` qualifier on the referenced table.
+DISPUTE_CONSTRAINTS = {
+    ("disputes", "ck_disputes_status"): (
+        "CHECK (((status)::text = ANY ((ARRAY['OPEN'::character varying, 'RESOLVED'::character varying])::text[])))"
+    ),
+    ("disputes", "ck_disputes_decision"): (
+        "CHECK (((decision IS NULL) OR ((decision)::text = ANY ((ARRAY['UPHELD'::character varying, 'REJECTED'::character varying])::text[]))))"
+    ),
+    ("disputes", "ck_disputes_state"): (
+        "CHECK (COALESCE(((((status)::text = 'OPEN'::text) AND (decision IS NULL) AND (resolved_at IS NULL)) OR (((status)::text = 'RESOLVED'::text) AND (decision IS NOT NULL) AND (resolved_at IS NOT NULL))), false))"
+    ),
+    ("disputes", "uq_disputes_job_id"): (
+        'UNIQUE (job_id)'
+    ),
+    ("disputes", "uq_disputes_job_id_id"): (
+        'UNIQUE (job_id, id)'
+    ),
+    ("disputes", "fk_disputes_job_id"): (
+        'FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE'
+    ),
+    ("disputes", "fk_disputes_signed_result"): (
+        'FOREIGN KEY (job_id, signed_result_id) REFERENCES signed_results(job_id, result_id) ON DELETE CASCADE'
+    ),
+    ("disputes", "fk_disputes_job_client"): (
+        'FOREIGN KEY (job_id, client_id) REFERENCES jobs(id, client_id) ON DELETE CASCADE'
+    ),
+    ("retention_exceptions", "ck_retention_exceptions_status"): (
+        "CHECK (((status)::text = ANY ((ARRAY['OPEN'::character varying, 'CLOSED'::character varying])::text[])))"
+    ),
+    ("retention_exceptions", "ck_retention_exceptions_reason_code"): (
+        "CHECK (((reason_code)::text = 'UNRESOLVED_DISPUTE'::text))"
+    ),
+    ("retention_exceptions", "ck_retention_exceptions_clocks"): (
+        "CHECK (((warning_due_at = (detected_at + '01:00:00'::interval)) AND (critical_due_at = (detected_at + '24:00:00'::interval))))"
+    ),
+    ("retention_exceptions", "ck_retention_exceptions_closed"): (
+        "CHECK ((((status)::text = 'OPEN'::text) OR (closed_at IS NOT NULL)))"
+    ),
+    ("retention_exceptions", "uq_retention_exceptions_dispute_id"): (
+        'UNIQUE (dispute_id)'
+    ),
+    ("retention_exceptions", "fk_retention_exceptions_job_id"): (
+        'FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE'
+    ),
+    ("retention_exceptions", "fk_retention_exceptions_dispute"): (
+        'FOREIGN KEY (job_id, dispute_id) REFERENCES disputes(job_id, id) ON DELETE CASCADE'
+    ),
+    ("job_reputation_contributions", "ck_job_reputation_contributions_correction"): (
+        'CHECK ((((correction_version = 0) AND (corrected_by_dispute_id IS NULL) AND ((effective_category)::text = (initial_category)::text)) OR ((correction_version = 1) AND (corrected_by_dispute_id IS NOT NULL))))'
+    ),
+    ("job_reputation_contributions", "ck_job_reputation_contributions_correction_version"): (
+        'CHECK ((correction_version = ANY (ARRAY[0, 1])))'
+    ),
+    ("job_reputation_contributions", "fk_job_reputation_contributions_dispute"): (
+        'FOREIGN KEY (job_id, corrected_by_dispute_id) REFERENCES disputes(job_id, id)'
+    ),
+}
+
+_DISPUTE_CONSTRAINT_QUERY = text("""
+    SELECT c.relname AS table_name,
+           k.conname AS name,
+           pg_catalog.pg_get_constraintdef(k.oid) AS definition,
+           k.convalidated AND NOT k.condeferrable AS enforced,
+           k.confrelid = 0 OR EXISTS (
+               SELECT 1 FROM pg_catalog.pg_class AS r
+               WHERE r.oid = k.confrelid AND r.relnamespace = 'public'::pg_catalog.regnamespace
+           ) AS public_reference
+    FROM pg_catalog.pg_constraint AS k
+    JOIN pg_catalog.pg_class AS c ON c.oid = k.conrelid
+    WHERE c.relnamespace = 'public'::pg_catalog.regnamespace AND k.conname = ANY(CAST(:names AS pg_catalog.text[]))
+""")
+
+
+def dispute_problems(connection: Connection) -> list[Problem]:
+    """The security boundary of 0016, for the probe and for that revision's readback (catalog reads only)."""
+    found: list[Problem] = []
+    _guard_checks(connection, found, DISPUTE_GUARDS)
+    rows = {
+        (row["table_name"], row["name"]): row
+        for row in connection.execute(
+            _DISPUTE_CONSTRAINT_QUERY, {"names": [name for _, name in DISPUTE_CONSTRAINTS]}
+        ).mappings()
+    }
+    for (table, name), definition in DISPUTE_CONSTRAINTS.items():
+        row = rows.get((table, name))
+        if row is None:
+            found.append(Problem(ProblemCode.DISPUTE_CONSTRAINT_MISSING, name))
+        elif (
+            row["definition"].replace("REFERENCES public.", "REFERENCES ") != definition
+            or not row["enforced"]
+            or not row["public_reference"]
+        ):
+            found.append(Problem(ProblemCode.DISPUTE_CONSTRAINT_SHAPE, name))
+    return found
+
+
 def _guard_checks(
     connection: Connection, found: list[Problem], guards: Sequence[tuple[str, str, str, str]] = GUARDS
 ) -> None:
@@ -711,6 +851,7 @@ def _guard_problems(row: RowMapping, function: str, event_name: str) -> list[Pro
         codes.append(ProblemCode.GUARD_FUNCTION_CONFIG)
     if row["public_execute"]:
         codes.append(ProblemCode.GUARD_FUNCTION_PUBLIC)
-    if hashlib.sha256(row["body"].encode("utf-8")).hexdigest() != GUARD_FINGERPRINTS[function]:
+    pinned = GUARD_FINGERPRINTS.get(function) or DISPUTE_GUARD_FINGERPRINTS[function]
+    if hashlib.sha256(row["body"].encode("utf-8")).hexdigest() != pinned:
         codes.append(ProblemCode.GUARD_FUNCTION_BODY)
     return codes

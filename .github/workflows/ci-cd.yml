@@ -381,6 +381,12 @@ jobs:
           GPM_TEST_SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
         run: |
           mkdir -p artifacts
+          if [[ "$GPM_TEST_SHARD" == "2/4" ]]; then
+            export GPM_CI_HANG_DIAGNOSTICS=1
+            export GPM_CI_HANG_DIAGNOSTICS_FILE="$GITHUB_WORKSPACE/artifacts/manager-precommit-diagnostics.log"
+            export PYTHONPATH="$GITHUB_WORKSPACE/tools${PYTHONPATH:+:$PYTHONPATH}"
+            export PYTEST_ADDOPTS="-p ci_hang_diagnostics"
+          fi
           env -u GPU_MARKETPLACE_JWT_SECRET \
             -u GPU_MARKETPLACE_LISTING_CURSOR_SECRET \
             -u GPU_MARKETPLACE_JOBS_CURSOR_SECRET \
@@ -419,6 +425,14 @@ jobs:
           name: backend-postgres-junit-${{ github.run_id }}-${{ github.run_attempt }}-shard${{ strategy.job-index }}
           path: artifacts/*.xml
           if-no-files-found: error
+          retention-days: 7
+      - name: Upload sanitized Manager hang diagnostics
+        if: always() && strategy.job-index == 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: manager-precommit-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/manager-precommit-diagnostics.log
+          if-no-files-found: ignore
           retention-days: 7
       - name: Verify runtime roles and migration head on the same disposable cluster
         shell: bash
@@ -502,6 +516,57 @@ jobs:
         with:
           name: manager-fast-junit-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/manager-fast.xml
+          if-no-files-found: error
+          retention-days: 7
+
+  storage-s3-compat:
+    name: SeaweedFS S3 compatibility (real backend)
+    runs-on: ubuntu-24.04
+    needs: [route]
+    if: needs.route.outputs.mode != 'fast'
+    timeout-minutes: 25
+    env:
+      GPM_S3_COMPAT_PROJECT: gpm-s3-compat-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit_sha || github.sha }}
+          persist-credentials: false
+      - name: Assert this job is testing the event tree
+        run: test "$(git rev-parse HEAD)" = "$TESTED_COMMIT_SHA"
+      - uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
+        with:
+          version: v2.39.4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.12.15
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: 0.13.4
+          enable-cache: true
+      - run: uv sync --project storage/s3-compat --locked --group dev
+      - name: Run pinned SeaweedFS S3 compatibility gate (isolated Compose project, per-run credentials)
+        run: |
+          mkdir -p artifacts
+          uv run --project storage/s3-compat --locked --group dev pytest storage/s3-compat/tests -rs             --junitxml=artifacts/storage-s3-compat.xml
+      - name: Require a complete, unskipped real-backend report
+        if: always()
+        run: python tools/verify_junit_evidence.py artifacts/storage-s3-compat.xml "SeaweedFS S3 compatibility gate"
+      - name: Require the pinned test inventory
+        if: always()
+        run: python storage/s3-compat/check_inventory.py artifacts/storage-s3-compat.xml
+      - name: Remove only this run's disposable S3 compat project
+        if: always()
+        run: |
+          label="label=com.docker.compose.project=$GPM_S3_COMPAT_PROJECT"
+          docker ps -aq --filter "$label" | xargs -r docker rm -f
+          docker volume ls -q --filter "$label" | xargs -r docker volume rm -f
+          docker network ls -q --filter "$label" | xargs -r docker network rm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: storage-s3-compat-junit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/storage-s3-compat.xml
           if-no-files-found: error
           retention-days: 7
 
@@ -977,7 +1042,7 @@ jobs:
   quality-gate:
     name: ${{ needs.route.outputs.mode == 'fast' && 'Draft Fast CI (not merge gate)' || 'Required technical quality gate' }}
     if: always()
-    needs: [route, validate, backend-fast, backend-postgres, manager-fast, simulator, frontend, compose-integration, image-archive-roundtrip, local-setup-powershell]
+    needs: [route, validate, backend-fast, backend-postgres, manager-fast, simulator, frontend, storage-s3-compat, compose-integration, image-archive-roundtrip, local-setup-powershell]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

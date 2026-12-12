@@ -15,7 +15,7 @@ from gpu_marketplace.repositories.outbox_delivery import (
     FencedUpdated, SettlementRolledBack,
 )
 from gpu_marketplace.repositories.unit_of_work import Abandoned, Cleanup, Committed, CommitRolledBack, CommitUnknown
-from test_outbox_delivery import _CLAIM, _RECORDED_AT, _Unit, _delivery
+from test_outbox_delivery import _CANDIDATE, _CLAIM, _RECORDED_AT, _SUPPRESSED, _Unit, _delivery
 from gpu_marketplace.repositories.outbox_delivery import IntendedWrite
 from test_unit_of_work_report import _ClosedToWrappers, _OddRecordSession, _run
 
@@ -23,17 +23,17 @@ from test_unit_of_work_report import _ClosedToWrappers, _OddRecordSession, _run
 @pytest.mark.parametrize("cleanup", list(Cleanup))
 def test_outbox_claim_and_finish_keep_commit_classification_without_retry(cleanup):
     claim = _Unit(Committed(_CLAIM, cleanup))
-    assert _delivery(claim).claim_one().cleanup is cleanup
-    empty = _Unit(Committed(None, cleanup))
+    assert _delivery(claim).claim_candidate(_CANDIDATE).cleanup is cleanup
+    empty = _Unit(Committed(_SUPPRESSED, cleanup))
     if cleanup is Cleanup.CLEAN:
-        assert _delivery(empty).claim_one() is None
+        assert _delivery(empty).claim_candidate(_CANDIDATE) == _SUPPRESSED
     else:
         with pytest.raises(ClaimCleanupFault) as caught:
-            _delivery(empty).claim_one()
+            _delivery(empty).claim_candidate(_CANDIDATE)
         assert caught.value.uow_cleanup is cleanup
     unknown_claim = _Unit(CommitUnknown("40003", _CLAIM, cleanup))
     with pytest.raises(ClaimCommitUnknown) as caught:
-        _delivery(unknown_claim).claim_one()
+        _delivery(unknown_claim).claim_candidate(_CANDIDATE)
     assert (caught.value.sqlstate, caught.value.uow_cleanup) == ("40003", cleanup)
     intended = IntendedWrite("ACKED", _RECORDED_AT, None)
     for result, expected in ((Committed(intended, cleanup), FencedUpdated),
@@ -101,7 +101,7 @@ def test_process_control_is_not_translated_or_retried(consumer):
     unit = InterruptedUnit(None)
     with pytest.raises(KeyboardInterrupt) as caught:
         if consumer == "claim":
-            _delivery(unit).claim_one()
+            _delivery(unit).claim_candidate(_CANDIDATE)
         elif consumer == "finish":
             _delivery(unit).settle(_CLAIM, Acknowledged())
         else:

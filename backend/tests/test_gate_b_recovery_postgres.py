@@ -52,7 +52,7 @@ from test_settlement_fence_migration_postgres import (
 
 PARENT = "0013_worker_security_hold"
 REVISION = "0014_gate_b_recovery"
-HEAD = "0015_job_purge"  # what the migrated fixture holds
+HEAD = "0016_dispute_schema"  # what the migrated fixture holds
 OWNER_ROLE = "gpm_recovery_owner"
 APPROVER = "gpm_recovery_approver"
 EXECUTOR = "gpm_recovery_executor"

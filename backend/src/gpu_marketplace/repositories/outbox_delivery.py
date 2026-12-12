@@ -1,24 +1,24 @@
 """Normal Outbox delivery transactions, ``TX-OUTBOX-CLAIM/ACK/RETRY`` (TV2-P2B-11).
 
 The PostgreSQL side of the Manager's Outbox ports on the shared unit of work. Each call is one
-synchronous Manager transaction, so :meth:`OutboxDelivery.claim_one` returns only after its
+synchronous Manager transaction, so :meth:`OutboxDelivery.claim_candidate` returns only after its
 COMMIT and nothing is locked while the caller performs HTTP.
 
-Claim (``P2B_UOW_INTERFACES.md`` B-IF-06). One row that is ``PENDING`` and due, or ``CLAIMED``
+Claim (``P2B_UOW_INTERFACES.md`` B-IF-06). One hinted row that is ``PENDING`` and due, or ``CLAIMED``
 with an expired lease, is locked with ``SKIP LOCKED`` and leased under a higher
 ``lease_version``. ``ACKED`` and ``EXHAUSTED`` rows are never selected. The Job status and the
 attempt's hard deadline are read without locking them (``database-design.md`` section 11.1): a
 due row whose Job is no longer ``RUNNING``, or whose ``hard_deadline_at`` has been reached
-(ADR-005), is written ``EXHAUSTED`` instead of being handed out. ``scan_limit`` bounds how many
-rows one claim examines.
+(ADR-005), is written ``EXHAUSTED`` instead of being handed out.
 
 Split claim and incident fence (``DEC-P2A-OUTBOX-FENCE-OWNERSHIP-01``, ``TV3_INCIDENT_FENCE_DELTA.md``
 3.3). :meth:`OutboxDelivery.locate_due` returns unlocked hints in ``(next_retry_at, event_id)`` order,
 leaving held Workers out; :meth:`OutboxDelivery.claim_candidate` decides one hint in its own
 transaction: Worker lock shared, that exact row with ``SKIP LOCKED``, binding and due recheck, then the
 fence before any write. A held Worker gets no claim and no suppression. The caller owns the loop, the
-cursor and the budget; each call takes its own report sink. ``claim_one`` is **not fenced**: it stays
-only until the Manager has switched to these two operations. Settlement is outside the fence.
+cursor and the budget; each call takes its own report sink. The single-transaction ``claim_one`` is
+removed. ``scan_limit`` is still validated and kept for the constructor contract, but no claim
+reads it: the caller's page size is the ``bound`` of ``locate_due``. Settlement is outside the fence.
 
 Settlement. Every transition is fenced by ``state = 'CLAIMED'``, ``lease_owner`` and
 ``lease_version``; zero rows is :class:`StaleClaimNoop`. Lease expiry is not part of the fence,
@@ -37,7 +37,7 @@ terminalize, or the deadline pass, between that check and the send. Delivery is 
 
 Cleanup reporting (``DEC-P2A-DB-OWNERSHIP-01``). ``report`` is the one-shot sink that
 ``ManagerResourceAdmission.submit_db`` passes first to its operation. The adapter only hands it to
-the unit of work, which alone attests the release: :meth:`OutboxDelivery.claim_one` is such an
+the unit of work, which alone attests the release: :meth:`OutboxDelivery.claim_candidate` is such an
 operation as it stands, and :func:`reported_settlement_operation` is the settlement one. A failure
 before the unit of work, such as a ``decide`` that raises, publishes nothing, so the admission
 owner fails closed. The ``cleanup`` fields and :class:`ClaimCleanupFault` stay diagnostic.
@@ -367,7 +367,7 @@ SettlementResult = FencedUpdated | StaleClaimNoop | SettlementRolledBack | Commi
 class OutboxDelivery:
     """Claims and settles Outbox rows for one lease owner.
 
-    ``unit_of_work`` must run as the Manager identity. :meth:`claim_one` and :meth:`settle` are
+    ``unit_of_work`` must run as the Manager identity. :meth:`claim_candidate` and :meth:`settle` are
     complete blocking transactions, to be submitted whole to the bounded executor. A failed
     begin or statement raises ``DependencyUnavailable`` from the unit of work.
     """
@@ -399,10 +399,6 @@ class OutboxDelivery:
             f"((o.state = 'PENDING' AND o.next_retry_at <= (SELECT {clock_sql})) "
             f"OR (o.state = 'CLAIMED' AND o.lease_until <= (SELECT {clock_sql})))"
         )
-        self._lock_due = text(
-            f"SELECT o.event_id, o.attempt_id FROM execution_outbox AS o WHERE {due} "
-            "ORDER BY o.next_retry_at, o.event_id LIMIT 1 FOR UPDATE SKIP LOCKED"
-        ).bindparams(**clock_values)
         self._lock_hinted = text(
             f"SELECT o.attempt_id FROM execution_outbox AS o WHERE o.event_id = :event_id AND {due} "
             "FOR UPDATE SKIP LOCKED"
@@ -427,23 +423,6 @@ class OutboxDelivery:
             "FROM execution_attempts AS a JOIN jobs AS j ON j.id = a.job_id "
             "WHERE a.attempt_id = :attempt_id"
         ).bindparams(**clock_values)
-
-    def claim_one(self, report: UowCleanupReportSink | None = None) -> FencedClaim | None:
-        """Lease the next dispatchable row and return it once the lease is committed.
-
-        ``None`` means this call has nothing to send. Raises :class:`ClaimCommitUnknown`,
-        :class:`ClaimCleanupFault` or ``DependencyUnavailable``; either way no row may be
-        dispatched from this call.
-        """
-        result = self._unit.write(self._claim_body, report=report)
-        _require_committed_claim(result)
-        if isinstance(result, Abandoned):
-            return None
-        if result.value is None:
-            if result.cleanup is not Cleanup.CLEAN:
-                raise ClaimCleanupFault(cleanup=result.cleanup)
-            return None
-        return replace(result.value, cleanup=result.cleanup)
 
     def locate_due(
         self,
@@ -487,9 +466,9 @@ class OutboxDelivery:
         """Claim or suppress exactly the hinted row, once its COMMIT is known.
 
         A :class:`FencedClaim` is the only answer that allows a send. A Worker lock that cannot be
-        had within ``lock_timeout_ms`` writes nothing and is ``NOT_DUE_OR_TAKEN``. Raises as
-        :meth:`claim_one` does, and :class:`ClaimCleanupFault` also when the sink does not accept
-        the report; this call retries nothing.
+        had within ``lock_timeout_ms`` writes nothing and is ``NOT_DUE_OR_TAKEN``. Raises
+        :class:`ClaimCommitUnknown`, ``DependencyUnavailable``, or :class:`ClaimCleanupFault` (also
+        when the sink does not accept the report); this call retries nothing.
         """
         if type(candidate) is not DueEvent:
             raise TypeError("candidate must be a DueEvent of locate_due")
@@ -561,21 +540,6 @@ class OutboxDelivery:
         if isinstance(result, CommitUnknown):
             return CommitOutcomeUnknown(request, result.intended, result.sqlstate, result.cleanup)
         return FencedUpdated(request, result.value.state, result.cleanup)
-
-    def _claim_body(self, tx: Transaction) -> FencedClaim | Abandon[None] | None:
-        suppressed = False
-        for _ in range(self._scan_limit):
-            due = tx.execute(self._lock_due).one_or_none()
-            if due is None:
-                break
-            facts = tx.execute(self._dispatch_facts, {"attempt_id": due.attempt_id}).one()
-            if not _may_dispatch(facts.job_status, facts.now, facts.hard_deadline_at):
-                tx.execute(_SUPPRESS, {"event_id": due.event_id, "now": facts.now})
-                suppressed = True
-                continue
-            return self._lease_row(tx, due.event_id, facts)
-        # Suppressions must commit; a scan that wrote nothing has nothing to commit.
-        return None if suppressed else Abandon(None)
 
     def _claim_candidate_body(
         self, tx: Transaction, candidate: DueEvent

@@ -58,7 +58,7 @@ KEYS = "0012_key_provisioning_grants"
 READER = "0008_manager_revision_read"
 MATRIX = "0007_phase2b_r2_grants"
 # A later revision adds its exact id here; no descendant is accepted automatically.
-APPROVED_HEADS = (revision, "0015_job_purge")
+APPROVED_HEADS = (revision, "0015_job_purge", "0016_dispute_schema")
 NAMES = RoleNames()
 OWNER = NAMES.recovery_owner
 APPROVER = NAMES.recovery_approver
