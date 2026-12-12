@@ -11,6 +11,11 @@ on:
         description: Exact 40-character commit SHA for full CI
         type: string
         required: true
+      ci_diagnostics:
+        description: Enable test-only backend hang diagnostics and self-tests
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -287,6 +292,7 @@ jobs:
     timeout-minutes: 90
     env:
       GPM_TEST_SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
+      GPM_CI_DIAGNOSTICS: ${{ github.event_name == 'workflow_dispatch' && inputs.ci_diagnostics || false }}
     # Each shard is its own runner with its own disposable cluster, so cluster-wide role changes never
     # cross shards. quality-gate sees this job as success only when every shard succeeds.
     strategy:
@@ -322,6 +328,9 @@ jobs:
           npx playwright install --with-deps chromium
       - name: Install locked backend dependencies
         run: uv sync --project backend --locked --group dev
+      - name: Verify opt-in CI diagnostics
+        if: github.event_name == 'workflow_dispatch' && inputs.ci_diagnostics
+        run: uv run --project backend --locked --group dev pytest -c backend/pyproject.toml tools/ci/test_ci_diagnostics.py -q
       - name: Create per-run disposable database identity
         shell: bash
         run: |
@@ -381,10 +390,16 @@ jobs:
           GPM_TEST_SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
         run: |
           mkdir -p artifacts
+          pytest_plugin_args=()
+          if [[ "${GPM_CI_DIAGNOSTICS,,}" == "true" ]]; then
+            export PYTHONPATH="$GITHUB_WORKSPACE${PYTHONPATH:+:$PYTHONPATH}"
+            pytest_plugin_args+=("-p" "tools.ci.pytest_ci_diagnostics")
+          fi
           env -u GPU_MARKETPLACE_JWT_SECRET \
             -u GPU_MARKETPLACE_LISTING_CURSOR_SECRET \
             -u GPU_MARKETPLACE_JOBS_CURSOR_SECRET \
-            uv run --project backend --locked --group dev pytest backend/tests tests -rs \
+            uv run --project backend --locked --group dev pytest \
+            "${pytest_plugin_args[@]}" backend/tests tests -rs \
             --junitxml=artifacts/backend-postgres.xml
       - name: Sanitize backend test report before artifact upload
         if: always()
@@ -407,7 +422,8 @@ jobs:
           )
           report_dir = Path("artifacts")
           if report_dir.exists():
-              for report in report_dir.glob("*.xml"):
+              reports = [*report_dir.glob("*.xml"), *report_dir.glob("*.ndjson")]
+              for report in reports:
                   content = report.read_text(encoding="utf-8")
                   for value in values:
                       content = content.replace(value, "[REDACTED]")
@@ -417,7 +433,9 @@ jobs:
         if: always()
         with:
           name: backend-postgres-junit-${{ github.run_id }}-${{ github.run_attempt }}-shard${{ strategy.job-index }}
-          path: artifacts/*.xml
+          path: |
+            artifacts/*.xml
+            artifacts/ci-diagnostics.ndjson
           if-no-files-found: error
           retention-days: 7
       - name: Verify runtime roles and migration head on the same disposable cluster
