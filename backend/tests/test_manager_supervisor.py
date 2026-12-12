@@ -14,6 +14,7 @@ from gpu_marketplace.manager.composition import (
 )
 from gpu_marketplace.manager.service import run_manager
 from gpu_marketplace.manager.supervisor import (
+    ALL_MANAGER_GROUPS,
     DrainOutcome,
     FatalManagerConfigurationError,
     GroupLifecycle,
@@ -23,6 +24,8 @@ from gpu_marketplace.manager.supervisor import (
     ManagerRuntimeMode,
     ManagerSupervisor,
     ManagerSupervisorError,
+    PHASE2_REQUIRED_MANAGER_GROUPS,
+    PHASE3_MANAGER_GROUPS,
     ReportedGroupStall,
     TransientManagerDependencyError,
 )
@@ -264,8 +267,12 @@ def test_partial_required_groups_fail_before_any_runner_or_claim(
         assert business_claims == []
         assert supervisor.active_task_count == 0
         assert all(
-            snapshot.dependency_status == "BLOCKED_BY_DEPENDENCY"
-            for snapshot in supervisor.snapshot().values()
+            supervisor.snapshot()[group].dependency_status == "BLOCKED_BY_DEPENDENCY"
+            for group in PHASE2_REQUIRED_MANAGER_GROUPS
+        )
+        assert all(
+            supervisor.snapshot()[group].lifecycle is GroupLifecycle.NOT_CONFIGURED
+            for group in PHASE3_MANAGER_GROUPS
         )
 
     asyncio.run(scenario())
@@ -517,13 +524,17 @@ def test_missing_runners_are_blocked_and_never_reported_ready() -> None:
     snapshots = supervisor.snapshot()
     contexts = [ManagerGroupContext(supervisor, group) for group in ManagerGroup]
 
-    assert set(snapshots) == set(ManagerGroup)
+    assert set(snapshots) == ALL_MANAGER_GROUPS
     assert supervisor.runtime_mode is ManagerRuntimeMode.FOUNDATION
     assert not supervisor.dependency_gate_open
     assert all(
-        snapshot.lifecycle is GroupLifecycle.DEGRADED
-        and snapshot.dependency_status == "BLOCKED_BY_DEPENDENCY"
-        for snapshot in snapshots.values()
+        snapshots[group].lifecycle is GroupLifecycle.DEGRADED
+        and snapshots[group].dependency_status == "BLOCKED_BY_DEPENDENCY"
+        for group in PHASE2_REQUIRED_MANAGER_GROUPS
+    )
+    assert all(
+        snapshots[group].lifecycle is GroupLifecycle.NOT_CONFIGURED
+        for group in PHASE3_MANAGER_GROUPS
     )
     assert all(not context.claims_allowed for context in contexts)
     assert sum(context.claims_allowed for context in contexts) == 0
