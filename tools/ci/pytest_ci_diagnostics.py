@@ -26,6 +26,7 @@ from typing import Any
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
 
 _SAFE_PARAMETER_ID = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+){0,15}\Z")
@@ -87,7 +88,7 @@ def asyncio_task_snapshot(loop: asyncio.AbstractEventLoop, *, timeout: float = 1
     def collect() -> None:
         try:
             result.set_result(sum(not task.done() for task in asyncio.all_tasks(loop)))
-        except Exception as error:
+        except RuntimeError as error:
             result.set_exception(error)
 
     try:
@@ -98,7 +99,7 @@ def asyncio_task_snapshot(loop: asyncio.AbstractEventLoop, *, timeout: float = 1
         return {"status": "available", "pending_task_count": result.result(timeout=timeout)}
     except TimeoutError:
         return {"status": "unavailable_loop_unresponsive"}
-    except Exception as error:
+    except RuntimeError as error:
         return {"status": "unavailable_probe_error", "error_type": type(error).__name__}
 
 
@@ -173,7 +174,7 @@ def postgres_wait_snapshot(engine: Engine) -> dict[str, Any]:
                 ).mappings()
             ]
         return public_postgres_snapshot(activity_rows, lock_rows)
-    except Exception as error:
+    except SQLAlchemyError as error:
         return {"status": "unavailable", "error_type": type(error).__name__}
     finally:
         if diagnostic_engine is not None:
@@ -393,7 +394,7 @@ class CiDiagnostics:
             try:
                 status = engine.pool.status()
                 result.append({"status": "available", "pool": status[:240]})
-            except Exception as error:
+            except SQLAlchemyError as error:
                 result.append({"status": "unavailable", "error_type": type(error).__name__})
         return result
 
@@ -496,10 +497,7 @@ class CiDiagnostics:
     def pytest_fixture_setup(self, fixturedef: Any, request: pytest.FixtureRequest):
         outcome = yield
         if outcome.excinfo is None:
-            try:
-                value = outcome.get_result()
-            except Exception:
-                return
+            value = outcome.get_result()
             if isinstance(value, Engine):
                 self.register_engine(value, fixture_name=fixturedef.argname)
 
