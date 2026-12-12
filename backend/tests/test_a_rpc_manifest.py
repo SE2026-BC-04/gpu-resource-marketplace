@@ -159,8 +159,8 @@ def test_application_validator_matches_all_pinned_manifest_cases(case: dict[str,
 
 def test_cabi_snapshot_is_exact_and_abi_artifacts_match_their_pins() -> None:
     artifacts = load_cabi_artifacts()
-    assert artifacts.source_revision == "7ab0304f6a5220ae604b264def977690a6985d7b"
-    assert artifacts.source_tree == "cea55210a1f150bd2de454a5df34cce575aa9e04"
+    assert artifacts.source_revision == "fda5047c311d6fe30d6fd130f45959d771e5baa4"
+    assert artifacts.source_tree == "285488e7c712bbaac05e85cffe7288e479d5499e"
     assert artifacts.source_status == "PROPOSED_NOT_FROZEN"
     for name, abi in artifacts.abis.items():
         expected = artifacts.signatures["contracts"][name]["abiSha256"][2:]

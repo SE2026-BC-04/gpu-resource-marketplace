@@ -4,9 +4,10 @@ Status: scoped A02A implementation authorized; A-RPC landing gates remain open.
 
 ## Source and decisions consumed
 
-- Implementation base: `main` at `70b409e0f8fb9b6ec509e899080b04285d8ecc75`, tree `e63fb9cfeb16a2330870325b3aa34df80e4b0f7d`.
-- Latest C-ABI input: PR #198 HEAD `7ab0304f6a5220ae604b264def977690a6985d7b`, tree `cea55210a1f150bd2de454a5df34cce575aa9e04`. TV1 accepted its design disposition at issue #189 comment 7609425186; the PR remains open and C-ABI is not frozen. A02A consumes it as a proposed interface input only.
-- The schema, four ABI JSON files, ABI signatures and compiler pin retain their previously verified Git blobs. At #198 HEAD `7ab0304`, four reference files changed: `MANIFEST_SEMANTICS.md`, `vectors/README.md`, `vectors/manifest_negative.json`, and `vectors/tools/validate_manifest.py`; A02A records their exact blobs in `provenance.json`. The copied 87-case manifest vector is pinned by Git blob. No ABI, selector, topic, signing wire, or manifest schema artifact changed.
+- Original implementation base: `main` at `70b409e0f8fb9b6ec509e899080b04285d8ecc75`, tree `e63fb9cfeb16a2330870325b3aa34df80e4b0f7d`.
+- Latest-main reconciliation: ordinary merge commit `f9f74d9c7c4a03d144f7f6bbf70f3b95abc9862e`, tree `4e336429593c1a2fa41d68a1e2b8d89bf8700e23`; parents are the prior A02A head `78feb8ee4216690ff101054af7adafe6e78cc794` (tree `5438efdf17ddf944abf6445fbbc6df8bc4ea80a1`) and `main` `53eaa54fd16515b221aa7379d172d3bec3feb0b3` (tree `04ebb6aa7d7b3ae117906f20f13351a67971c74e`).
+- Landed C-ABI input: PR #198 source HEAD `fda5047c311d6fe30d6fd130f45959d771e5baa4`, tree `285488e7c712bbaac05e85cffe7288e479d5499e`, included in main `53eaa54`. The C-ABI remains **PROPOSED_NOT_FROZEN**; A02A consumes it as a proposed interface input only.
+- The 18 consumed reference and bundled artifact blobs (schema, four ABI JSON files, ABI signatures, compiler pin, semantic/vector references) match the exact landed `main` revision 18/18. The copied 87-case manifest vector remains pinned by its Git blob. No ABI, selector, topic, signing wire, or manifest schema artifact changed.
 - TV1 decisions: DEC-P3-CABI-02 and scoped A02A preparation authorization; C-TOKEN authorization at comment `7592967150`; DEC-P3-CABI-03 at comment `7593063902`. DEC-P3-CABI-03 changes persistence/action semantics, not the A02A manifest or ABI artifacts. C-TOKEN remains an A-RPC landing predecessor and its implementation remains TV3-owned.
 - AD-001 is corrected in latest #198: `expiresAt = 1893499200`, the middle of epoch 21915, with digest `0xe2df3b448a2d4ec4726afe46fe433f0303f66ba8e06d2d9286ddc0f72a4ec322` (action-vector blob `6070837de4a1d02e3e9f157d4cd4e69f0204ff8c`). A02A does not consume that action vector; its corrected provenance is recorded without changing the action-digest rule.
 
@@ -33,7 +34,7 @@ Status: scoped A02A implementation authorized; A-RPC landing gates remain open.
 
 ## C-ABI artifact provenance
 
-The following Git blob IDs identify the packaged artifacts and updated reference pins at C-ABI HEAD `7ab0304f6a5220ae604b264def977690a6985d7b`:
+The following Git blob IDs identify the packaged artifacts and updated reference pins at landed C-ABI source HEAD `fda5047c311d6fe30d6fd130f45959d771e5baa4`; all 18 referenced and bundled blobs match current main:
 
 | Input | Git blob |
 |---|---|
