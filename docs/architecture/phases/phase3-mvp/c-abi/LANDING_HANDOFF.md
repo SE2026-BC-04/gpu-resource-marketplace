@@ -1,28 +1,23 @@
 # C-ABI landing handoff
 
-Status: **PREPARED. Not in effect.** Owner: TV3. Date: 2026-12-11.
+Status: **POST-MERGE EVIDENCE. Interface remains PROPOSED / NOT FROZEN.** Owner: TV3. Updated: 2026-12-13.
 
-The text to use when #198 lands, so that no design file has to change after review. It approves, freezes and
-authorizes nothing. Gates and the full file table: [FREEZE_RECORD.md](FREEZE_RECORD.md).
+This handoff replaces the pre-landing placeholders below. It records landed revisions and evidence only; it is not an approval, freeze, implementation authorization or runtime acceptance. The gates remain in [FREEZE_RECORD.md](FREEZE_RECORD.md).
 
-## 1. Order
+## 1. Actual landing order
 
-1. [#218](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218) (normative synchronization record) lands
-   **before** [#198](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198) or **together with** it.
-2. #198 lands **before** [#215](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/215).
-3. [#211](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/211) (C-TOKEN) does not land before #198.
-4. If a merge moves the base of a later pull request, merge `main` into it and rerun its required CI. No rebase or
-   force push.
+- #218 normative overlay source HEAD `cc6a5f85e20ee5d307cd41d2236f14333b5bf4c6` (tree `5ffdd78a41384b3cf71899cf40d7646ace14184e`) landed first as main commit `679681ad7711e5de429c7dcb9c8d8220a1cf4ed7`.
+- #198 C-ABI source HEAD `fda5047c311d6fe30d6fd130f45959d771e5baa4` (tree `285488e7c712bbaac05e85cffe7288e479d5499e`) landed afterward as main commit `53eaa54fd16515b221aa7379d172d3bec3feb0b3`.
+- Verified current `main`: `53eaa54fd16515b221aa7379d172d3bec3feb0b3`, tree `04ebb6aa7d7b3ae117906f20f13351a67971c74e`. The required landing order is met. #211 is eligible to follow #198, but remains a separate open PR with its own review and branch-specific gates.
 
-## 2. Landing statement
+## 2. Post-merge verification and open gates
 
-For TV1 to post on #198 once every gate of the freeze record has a link. The parts in angle brackets are filled in then.
-
-> C-ABI at head `<head>`, `artifact_hashes.py --check` different=0.
-> TV1 delegated Project Owner decision: [#218 comment 7624933167](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7624933167); a separate external stakeholder approval is not required. Normative synchronization #218 landing: `<link>`.
-> CI on that head: `<run>`. L3 reviews: `<link>`, `<link>`. Owner acknowledgements: README matrix.
-> Status of the interface scope in `FREEZE_RECORD.md` section 2: `<FROZEN, or PROPOSED with the reason>`.
-> Outside that scope nothing changes: no implementation, deployment, parameter value or activation is authorized.
+- Exact-main Full CI [run 49008220014](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/49008220014) passed its required technical jobs, including four Backend/PostgreSQL shards, S3 compatibility, Simulator, frontend, PowerShell, Compose smoke/image build and tested-image verification. Backend/PostgreSQL: 7,204 passed, 2 skipped, 63 xfailed, zero failures/errors.
+- The canonical `artifact_hashes.py --check` on that exact main tree reported `files=36 recorded=36 different=0`. #213’s 18 consumed C-ABI artifact pins also remain 18/18 equal to main; ABI, signing, manifest and vector bytes are unchanged.
+- TV2's persistence confirmation and TV5's S22 XPH confirmation remain valid for their recorded scopes. TV3's source-owner confirmation for ND-01..ND-14 and TV3-owned XPH rows is recorded at [#218 comment 7640403573](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7640403573). TV4 S20–S21 D-LIST API confirmation remains ACK_PENDING; the exact-candidate request is [#218 comment 7656512549](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7656512549).
+- No formal GitHub review submissions or eligible “Approved for merge” comments are recorded on #198/#218. The applicable independent L3 review gate is not represented as satisfied here.
+- #220 is merged on main, but DEC-P3-PARALLEL-EXECUTION-01 says not to infer policy applicability or retroactive review-gate relief from the merge alone. No central transition decision naming #198/#218 as covered by the changed review policy is recorded. The baseline review gate remains unresolved for this freeze packet.
+- C-ABI remains PROPOSED / NOT FROZEN. No deployment, chain readiness, production parameter or runtime activation is claimed.
 
 ## 3. Handoffs
 
