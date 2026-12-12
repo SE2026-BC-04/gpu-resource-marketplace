@@ -87,7 +87,7 @@ def asyncio_task_snapshot(loop: asyncio.AbstractEventLoop, *, timeout: float = 1
     def collect() -> None:
         try:
             result.set_result(sum(not task.done() for task in asyncio.all_tasks(loop)))
-        except BaseException as error:
+        except Exception as error:
             result.set_exception(error)
 
     try:
@@ -98,7 +98,7 @@ def asyncio_task_snapshot(loop: asyncio.AbstractEventLoop, *, timeout: float = 1
         return {"status": "available", "pending_task_count": result.result(timeout=timeout)}
     except TimeoutError:
         return {"status": "unavailable_loop_unresponsive"}
-    except BaseException as error:
+    except Exception as error:
         return {"status": "unavailable_probe_error", "error_type": type(error).__name__}
 
 
@@ -173,7 +173,7 @@ def postgres_wait_snapshot(engine: Engine) -> dict[str, Any]:
                 ).mappings()
             ]
         return public_postgres_snapshot(activity_rows, lock_rows)
-    except BaseException as error:
+    except Exception as error:
         return {"status": "unavailable", "error_type": type(error).__name__}
     finally:
         if diagnostic_engine is not None:
@@ -393,7 +393,7 @@ class CiDiagnostics:
             try:
                 status = engine.pool.status()
                 result.append({"status": "available", "pool": status[:240]})
-            except BaseException as error:
+            except Exception as error:
                 result.append({"status": "unavailable", "error_type": type(error).__name__})
         return result
 
@@ -498,7 +498,7 @@ class CiDiagnostics:
         if outcome.excinfo is None:
             try:
                 value = outcome.get_result()
-            except BaseException:
+            except Exception:
                 return
             if isinstance(value, Engine):
                 self.register_engine(value, fixture_name=fixturedef.argname)
