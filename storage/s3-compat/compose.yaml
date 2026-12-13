@@ -1,0 +1,48 @@
+# Isolated SeaweedFS S3 compatibility environment (B-S3 / B05A).
+# Separate from the main stack: own Compose project, own network and volume, loopback-only ephemeral
+# host port, no dependency on the API, Manager, Simulator or PostgreSQL. Credentials are rendered per
+# run by tests/conftest.py into S3_CONFIG_DIR; nothing secret is committed.
+name: ${COMPOSE_PROJECT_NAME:?run through tests/conftest.py or set COMPOSE_PROJECT_NAME}
+
+services:
+  seaweedfs:
+    # Pinned release 4.57 (index digest). The tag is kept for readability; the digest is authoritative.
+    image: chrislusf/seaweedfs:4.57@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f
+    pull_policy: missing
+    labels:
+      com.gpu-marketplace.environment: disposable-s3-compat
+    command:
+      - server
+      - -dir=/data
+      - -ip=seaweedfs
+      - -ip.bind=0.0.0.0
+      - -master.volumeSizeLimitMB=128
+      - -volume.max=32
+      - -filer
+      - -s3
+      - -s3.port=8333
+      - -s3.config=/etc/seaweedfs/s3.json
+    ports:
+      - "127.0.0.1::8333"
+    volumes:
+      - seaweedfs-data:/data
+      - ${S3_CONFIG_DIR:?S3_CONFIG_DIR must point at the rendered identity directory}:/etc/seaweedfs:ro
+    networks: [s3-compat]
+    # Bounded resources: the gate must pass inside a CI-sized container, not on spare host capacity.
+    mem_limit: 1536m
+    cpus: 2.0
+    pids_limit: 512
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9333/cluster/status"]
+      interval: 3s
+      timeout: 3s
+      start_period: 10s
+      retries: 20
+
+networks:
+  s3-compat:
+    name: ${COMPOSE_PROJECT_NAME}_net
+
+volumes:
+  seaweedfs-data:
+    name: ${COMPOSE_PROJECT_NAME}_data

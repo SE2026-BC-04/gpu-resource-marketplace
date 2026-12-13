@@ -1,0 +1,2375 @@
+{
+  "status": "PROPOSED, not frozen",
+  "label": "Compiler output (solc) from hand-written declaration-only sources in declarations/. Not the ABI of any implementation.",
+  "compiler": {
+    "version": "0.8.34+commit.80d5c536",
+    "settings": {
+      "evmVersion": "cancun",
+      "optimizer": {
+        "enabled": true,
+        "runs": 200
+      },
+      "viaIR": false,
+      "metadata": {
+        "bytecodeHash": "ipfs"
+      }
+    }
+  },
+  "openzeppelin": {
+    "version": "5.6.1"
+  },
+  "abiSha256Rule": "SHA-256 of the bytes of <Contract>.abi.json, which is the canonical serialization described in README.md",
+  "roleIds": {
+    "DEFAULT_ADMIN_ROLE": "0x0000000000000000000000000000000000000000000000000000000000000000",
+    "FAUCET_MINTER_ROLE": "0x74f09bd271cfb0c08815be5204c329997e7c420150ac3c8ef27d76f60000f244",
+    "REGISTRAR_ROLE": "0xedcc084d3dcd65a1f7f23c65c46722faca6953d28e43150a467cf43e5c309238",
+    "BINDER_ROLE": "0xc7fb4d86ae6684d33d924529843f233a4fb7219ed34aa8553fa9217fa1baff1f",
+    "PAUSER_ROLE": "0x65d7a28e3265b37a6474929f336521b332c1681b933f6cb9f3376673440d862a",
+    "QUOTE_SIGNER_ROLE": "0x5ad4c58af6038875a8389a5a539d5aa4662d7168cd0c214c7c203da21c0a0d4f",
+    "SETTLEMENT_ROLE": "0x300f9ae985dc711960f7a4d1dd013f9c19ecf40bff149522ab7523b2187a3846",
+    "ANCHOR_PUBLISHER_ROLE": "0x3fee884d6b2b039e84d491382c1255be620db85c5c2126dca90926cee60ba01b"
+  },
+  "enums": {
+    "EscrowState": {
+      "NONE": 0,
+      "FUNDED": 1,
+      "BOUND": 2,
+      "PAID": 3,
+      "REFUNDED": 4
+    },
+    "settleDecision": {
+      "PAY": 1,
+      "REFUND": 2
+    }
+  },
+  "contracts": {
+    "ComputeToken": {
+      "abiFile": "ComputeToken.abi.json",
+      "abiSha256": "0xab6af90f7170a2fe26a966f828351ff7d5c5d6ac95e058ce62518e80caad79c1",
+      "constructor": [
+        "string name_",
+        "string symbol_",
+        "uint8 decimals_",
+        "uint256 cap_",
+        "uint256 claimAmount_",
+        "uint256 dailyCap_",
+        "bytes32 deploymentId_",
+        "uint48 initialAdminDelay",
+        "address initialGovernance"
+      ],
+      "functions": [
+        {
+          "signature": "DEFAULT_ADMIN_ROLE()",
+          "selector": "0xa217fddf",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "AccessControl"
+        },
+        {
+          "signature": "FAUCET_MINTER_ROLE()",
+          "selector": "0x9c6da4b1",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "acceptDefaultAdminTransfer()",
+          "selector": "0xcefc1429",
+          "stateMutability": "nonpayable",
+          "inputs": [],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "actionDigestOf(bytes32)",
+          "selector": "0x2857554b",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes32 claimId"
+          ],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "allowance(address,address)",
+          "selector": "0xdd62ed3e",
+          "stateMutability": "view",
+          "inputs": [
+            "address owner",
+            "address spender"
+          ],
+          "returns": [
+            "uint256"
+          ],
+          "origin": "ERC20"
+        },
+        {
+          "signature": "approve(address,uint256)",
+          "selector": "0x095ea7b3",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "address spender",
+            "uint256 value"
+          ],
+          "returns": [
+            "bool"
+          ],
+          "origin": "ERC20"
+        },
+        {
+          "signature": "balanceOf(address)",
+          "selector": "0x70a08231",
+          "stateMutability": "view",
+          "inputs": [
+            "address account"
+          ],
+          "returns": [
+            "uint256"
+          ],
+          "origin": "ERC20"
+        },
+        {
+          "signature": "beginDefaultAdminTransfer(address)",
+          "selector": "0x634e93da",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "address newAdmin"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "cancelDefaultAdminTransfer()",
+          "selector": "0xd602b9fd",
+          "stateMutability": "nonpayable",
+          "inputs": [],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "cap()",
+          "selector": "0x355274ea",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint256"
+          ],
+          "origin": "ERC20Capped"
+        },
+        {
+          "signature": "changeDefaultAdminDelay(uint48)",
+          "selector": "0x649a5ec7",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "uint48 newDelay"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "claimAmount()",
+          "selector": "0x830953ab",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint256"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "dailyCap()",
+          "selector": "0xeb339391",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint256"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "decimals()",
+          "selector": "0x313ce567",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint8"
+          ],
+          "origin": "ERC20"
+        },
+        {
+          "signature": "defaultAdmin()",
+          "selector": "0x84ef8ffc",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "address"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "defaultAdminDelay()",
+          "selector": "0xcc8463c8",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint48"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "defaultAdminDelayIncreaseWait()",
+          "selector": "0x022d63fb",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint48"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "deploymentId()",
+          "selector": "0xe16b1032",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "getRoleAdmin(bytes32)",
+          "selector": "0x248a9ca3",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes32 role"
+          ],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "AccessControl"
+        },
+        {
+          "signature": "grantRole(bytes32,address)",
+          "selector": "0x2f2ff15d",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 role",
+            "address account"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "hasRole(bytes32,address)",
+          "selector": "0x91d14854",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes32 role",
+            "address account"
+          ],
+          "returns": [
+            "bool"
+          ],
+          "origin": "AccessControl"
+        },
+        {
+          "signature": "isClaimMinted(bytes32)",
+          "selector": "0xaa4e515f",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes32 claimId"
+          ],
+          "returns": [
+            "bool"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "mintClaim(bytes32,address,uint64,uint64)",
+          "selector": "0x99586938",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 claimId",
+            "address recipient",
+            "uint64 claimEpoch",
+            "uint64 expiresAt"
+          ],
+          "returns": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "mintedInEpoch(uint64)",
+          "selector": "0x9a6809bc",
+          "stateMutability": "view",
+          "inputs": [
+            "uint64 epoch"
+          ],
+          "returns": [
+            "uint256"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "name()",
+          "selector": "0x06fdde03",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "string"
+          ],
+          "origin": "ERC20"
+        },
+        {
+          "signature": "owner()",
+          "selector": "0x8da5cb5b",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "address"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "pendingDefaultAdmin()",
+          "selector": "0xcf6eefb7",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "address newAdmin",
+            "uint48 schedule"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "pendingDefaultAdminDelay()",
+          "selector": "0xa1eda53c",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint48 newDelay",
+            "uint48 schedule"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "renounceRole(bytes32,address)",
+          "selector": "0x36568abe",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 role",
+            "address account"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "revokeRole(bytes32,address)",
+          "selector": "0xd547741f",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 role",
+            "address account"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "rollbackDefaultAdminDelay()",
+          "selector": "0x0aa6220b",
+          "stateMutability": "nonpayable",
+          "inputs": [],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "supportsInterface(bytes4)",
+          "selector": "0x01ffc9a7",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes4 interfaceId"
+          ],
+          "returns": [
+            "bool"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "symbol()",
+          "selector": "0x95d89b41",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "string"
+          ],
+          "origin": "ERC20"
+        },
+        {
+          "signature": "totalSupply()",
+          "selector": "0x18160ddd",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint256"
+          ],
+          "origin": "ERC20"
+        },
+        {
+          "signature": "transfer(address,uint256)",
+          "selector": "0xa9059cbb",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "address to",
+            "uint256 value"
+          ],
+          "returns": [
+            "bool"
+          ],
+          "origin": "ERC20"
+        },
+        {
+          "signature": "transferFrom(address,address,uint256)",
+          "selector": "0x23b872dd",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "address from",
+            "address to",
+            "uint256 value"
+          ],
+          "returns": [
+            "bool"
+          ],
+          "origin": "ERC20"
+        }
+      ],
+      "events": [
+        {
+          "signature": "Approval(address,address,uint256)",
+          "topic0": "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925",
+          "params": [
+            "address indexed owner",
+            "address indexed spender",
+            "uint256 value"
+          ],
+          "anonymous": false,
+          "origin": "IERC20"
+        },
+        {
+          "signature": "DefaultAdminDelayChangeCanceled()",
+          "topic0": "0x2b1fa2edafe6f7b9e97c1a9e0c3660e645beb2dcaa2d45bdbf9beaf5472e1ec5",
+          "params": [],
+          "anonymous": false,
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "DefaultAdminDelayChangeScheduled(uint48,uint48)",
+          "topic0": "0xf1038c18cf84a56e432fdbfaf746924b7ea511dfe03a6506a0ceba4888788d9b",
+          "params": [
+            "uint48 newDelay",
+            "uint48 effectSchedule"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "DefaultAdminTransferCanceled()",
+          "topic0": "0x8886ebfc4259abdbc16601dd8fb5678e54878f47b3c34836cfc51154a9605109",
+          "params": [],
+          "anonymous": false,
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "DefaultAdminTransferScheduled(address,uint48)",
+          "topic0": "0x3377dc44241e779dd06afab5b788a35ca5f3b778836e2990bdb26a2a4b2e5ed6",
+          "params": [
+            "address indexed newAdmin",
+            "uint48 acceptSchedule"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "FaucetClaimMinted(bytes32,address,uint256,bytes32)",
+          "topic0": "0xd95474a8701a8c3855a392e80504017c1ae2fcf8e208c6b7172da575263ed82b",
+          "params": [
+            "bytes32 indexed claimId",
+            "address indexed recipient",
+            "uint256 amount",
+            "bytes32 actionDigest"
+          ],
+          "anonymous": false,
+          "origin": "declared"
+        },
+        {
+          "signature": "RoleAdminChanged(bytes32,bytes32,bytes32)",
+          "topic0": "0xbd79b86ffe0ab8e8776151514217cd7cacd52c909f66475c3af44e129f0b00ff",
+          "params": [
+            "bytes32 indexed role",
+            "bytes32 indexed previousAdminRole",
+            "bytes32 indexed newAdminRole"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "RoleGranted(bytes32,address,address)",
+          "topic0": "0x2f8788117e7eff1d82e926ec794901d17c78024a50270940304540a733656f0d",
+          "params": [
+            "bytes32 indexed role",
+            "address indexed account",
+            "address indexed sender"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "RoleRevoked(bytes32,address,address)",
+          "topic0": "0xf6391f5c32d9c69d2a47ea670b442974b53935d1edc7fd64eb21e047a839171b",
+          "params": [
+            "bytes32 indexed role",
+            "address indexed account",
+            "address indexed sender"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "Transfer(address,address,uint256)",
+          "topic0": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+          "params": [
+            "address indexed from",
+            "address indexed to",
+            "uint256 value"
+          ],
+          "anonymous": false,
+          "origin": "IERC20"
+        }
+      ],
+      "errors": [
+        {
+          "signature": "AccessControlBadConfirmation()",
+          "selector": "0x6697b232",
+          "params": [],
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "AccessControlEnforcedDefaultAdminDelay(uint48)",
+          "selector": "0x19ca5ebb",
+          "params": [
+            "uint48 schedule"
+          ],
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "AccessControlEnforcedDefaultAdminRules()",
+          "selector": "0x3fc3c27a",
+          "params": [],
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "AccessControlInvalidDefaultAdmin(address)",
+          "selector": "0xc22c8022",
+          "params": [
+            "address defaultAdmin"
+          ],
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "AccessControlUnauthorizedAccount(address,bytes32)",
+          "selector": "0xe2517d3f",
+          "params": [
+            "address account",
+            "bytes32 neededRole"
+          ],
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "ClaimAlreadyMinted()",
+          "selector": "0x7780002d",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "ClaimExpired()",
+          "selector": "0x82a49d9e",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "ClaimExpiryTooLate()",
+          "selector": "0x6ec43d39",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "DailyCapExceeded()",
+          "selector": "0xcc70389d",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "ERC20ExceededCap(uint256,uint256)",
+          "selector": "0x9e79f854",
+          "params": [
+            "uint256 increasedSupply",
+            "uint256 cap"
+          ],
+          "origin": "ERC20Capped"
+        },
+        {
+          "signature": "ERC20InsufficientAllowance(address,uint256,uint256)",
+          "selector": "0xfb8f41b2",
+          "params": [
+            "address spender",
+            "uint256 allowance",
+            "uint256 needed"
+          ],
+          "origin": "IERC20Errors"
+        },
+        {
+          "signature": "ERC20InsufficientBalance(address,uint256,uint256)",
+          "selector": "0xe450d38c",
+          "params": [
+            "address sender",
+            "uint256 balance",
+            "uint256 needed"
+          ],
+          "origin": "IERC20Errors"
+        },
+        {
+          "signature": "ERC20InvalidApprover(address)",
+          "selector": "0xe602df05",
+          "params": [
+            "address approver"
+          ],
+          "origin": "IERC20Errors"
+        },
+        {
+          "signature": "ERC20InvalidCap(uint256)",
+          "selector": "0x392e1e27",
+          "params": [
+            "uint256 cap"
+          ],
+          "origin": "ERC20Capped"
+        },
+        {
+          "signature": "ERC20InvalidReceiver(address)",
+          "selector": "0xec442f05",
+          "params": [
+            "address receiver"
+          ],
+          "origin": "IERC20Errors"
+        },
+        {
+          "signature": "ERC20InvalidSender(address)",
+          "selector": "0x96c6fd1e",
+          "params": [
+            "address sender"
+          ],
+          "origin": "IERC20Errors"
+        },
+        {
+          "signature": "ERC20InvalidSpender(address)",
+          "selector": "0x94280d62",
+          "params": [
+            "address spender"
+          ],
+          "origin": "IERC20Errors"
+        },
+        {
+          "signature": "SafeCastOverflowedUintDowncast(uint8,uint256)",
+          "selector": "0x6dfcc650",
+          "params": [
+            "uint8 bits",
+            "uint256 value"
+          ],
+          "origin": "library SafeCast"
+        },
+        {
+          "signature": "WrongClaimEpoch()",
+          "selector": "0x6d3156fc",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "ZeroValue()",
+          "selector": "0x7c946ed7",
+          "params": [],
+          "origin": "declared"
+        }
+      ]
+    },
+    "GPURegistry": {
+      "abiFile": "GPURegistry.abi.json",
+      "abiSha256": "0x6fd013c232a0aeb37ebb3deaaff93e68c63b6d6e319d72a163c9f88047c7d64d",
+      "constructor": [
+        "bytes32 deploymentId_",
+        "uint48 initialAdminDelay",
+        "address initialGovernance"
+      ],
+      "functions": [
+        {
+          "signature": "DEFAULT_ADMIN_ROLE()",
+          "selector": "0xa217fddf",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "AccessControl"
+        },
+        {
+          "signature": "REGISTRAR_ROLE()",
+          "selector": "0xf68e9553",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "acceptDefaultAdminTransfer()",
+          "selector": "0xcefc1429",
+          "stateMutability": "nonpayable",
+          "inputs": [],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "actionDigestOf(bytes32)",
+          "selector": "0x2857554b",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes32 actionId"
+          ],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "beginDefaultAdminTransfer(address)",
+          "selector": "0x634e93da",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "address newAdmin"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "cancelDefaultAdminTransfer()",
+          "selector": "0xd602b9fd",
+          "stateMutability": "nonpayable",
+          "inputs": [],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "changeDefaultAdminDelay(uint48)",
+          "selector": "0x649a5ec7",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "uint48 newDelay"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "deactivateProvider(bytes32,uint64,bytes32)",
+          "selector": "0xbfaf3972",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 ref",
+            "uint64 expectedVersion",
+            "bytes32 actionId"
+          ],
+          "returns": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "defaultAdmin()",
+          "selector": "0x84ef8ffc",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "address"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "defaultAdminDelay()",
+          "selector": "0xcc8463c8",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint48"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "defaultAdminDelayIncreaseWait()",
+          "selector": "0x022d63fb",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint48"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "deploymentId()",
+          "selector": "0xe16b1032",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "getProvider(bytes32)",
+          "selector": "0x33c0950a",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes32 ref"
+          ],
+          "returns": [
+            "address wallet",
+            "uint64 version",
+            "bool active"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "getRoleAdmin(bytes32)",
+          "selector": "0x248a9ca3",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes32 role"
+          ],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "AccessControl"
+        },
+        {
+          "signature": "grantRole(bytes32,address)",
+          "selector": "0x2f2ff15d",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 role",
+            "address account"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "hasRole(bytes32,address)",
+          "selector": "0x91d14854",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes32 role",
+            "address account"
+          ],
+          "returns": [
+            "bool"
+          ],
+          "origin": "AccessControl"
+        },
+        {
+          "signature": "owner()",
+          "selector": "0x8da5cb5b",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "address"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "pendingDefaultAdmin()",
+          "selector": "0xcf6eefb7",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "address newAdmin",
+            "uint48 schedule"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "pendingDefaultAdminDelay()",
+          "selector": "0xa1eda53c",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint48 newDelay",
+            "uint48 schedule"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "reactivateProvider(bytes32,address,uint64,bytes32)",
+          "selector": "0x609f33fb",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 ref",
+            "address wallet",
+            "uint64 expectedVersion",
+            "bytes32 actionId"
+          ],
+          "returns": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "registerProvider(bytes32,address,bytes32)",
+          "selector": "0xca027f5d",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 ref",
+            "address wallet",
+            "bytes32 actionId"
+          ],
+          "returns": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "renounceRole(bytes32,address)",
+          "selector": "0x36568abe",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 role",
+            "address account"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "revokeRole(bytes32,address)",
+          "selector": "0xd547741f",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 role",
+            "address account"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "rollbackDefaultAdminDelay()",
+          "selector": "0x0aa6220b",
+          "stateMutability": "nonpayable",
+          "inputs": [],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "supportsInterface(bytes4)",
+          "selector": "0x01ffc9a7",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes4 interfaceId"
+          ],
+          "returns": [
+            "bool"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "updateProvider(bytes32,address,uint64,bytes32)",
+          "selector": "0x43f716d4",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 ref",
+            "address wallet",
+            "uint64 expectedVersion",
+            "bytes32 actionId"
+          ],
+          "returns": [],
+          "origin": "declared"
+        }
+      ],
+      "events": [
+        {
+          "signature": "DefaultAdminDelayChangeCanceled()",
+          "topic0": "0x2b1fa2edafe6f7b9e97c1a9e0c3660e645beb2dcaa2d45bdbf9beaf5472e1ec5",
+          "params": [],
+          "anonymous": false,
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "DefaultAdminDelayChangeScheduled(uint48,uint48)",
+          "topic0": "0xf1038c18cf84a56e432fdbfaf746924b7ea511dfe03a6506a0ceba4888788d9b",
+          "params": [
+            "uint48 newDelay",
+            "uint48 effectSchedule"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "DefaultAdminTransferCanceled()",
+          "topic0": "0x8886ebfc4259abdbc16601dd8fb5678e54878f47b3c34836cfc51154a9605109",
+          "params": [],
+          "anonymous": false,
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "DefaultAdminTransferScheduled(address,uint48)",
+          "topic0": "0x3377dc44241e779dd06afab5b788a35ca5f3b778836e2990bdb26a2a4b2e5ed6",
+          "params": [
+            "address indexed newAdmin",
+            "uint48 acceptSchedule"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "ProviderDeactivated(bytes32,uint64,bytes32,bytes32)",
+          "topic0": "0xa6f8aa18403defc236aa9c2c084d7904102f9e5d6739d43e2bd1a8e4161ecdfc",
+          "params": [
+            "bytes32 indexed ref",
+            "uint64 version",
+            "bytes32 indexed actionId",
+            "bytes32 actionDigest"
+          ],
+          "anonymous": false,
+          "origin": "declared"
+        },
+        {
+          "signature": "ProviderReactivated(bytes32,address,uint64,bytes32,bytes32)",
+          "topic0": "0x608ce237c120f570457d3976ee35a327afd58fa4cb2ad526cc1f119e353f3091",
+          "params": [
+            "bytes32 indexed ref",
+            "address indexed wallet",
+            "uint64 version",
+            "bytes32 indexed actionId",
+            "bytes32 actionDigest"
+          ],
+          "anonymous": false,
+          "origin": "declared"
+        },
+        {
+          "signature": "ProviderRegistered(bytes32,address,uint64,bytes32,bytes32)",
+          "topic0": "0x92afd7cab1ef5403ef75cd35b9a572550bc48b3c0ba16288db6a90ce0ffeb2d2",
+          "params": [
+            "bytes32 indexed ref",
+            "address indexed wallet",
+            "uint64 version",
+            "bytes32 indexed actionId",
+            "bytes32 actionDigest"
+          ],
+          "anonymous": false,
+          "origin": "declared"
+        },
+        {
+          "signature": "ProviderUpdated(bytes32,address,uint64,bytes32,bytes32)",
+          "topic0": "0x51d6900ace108933d62c839dfd6510f0ae5690a8c4efbe9b2b7db5858e9a0fc1",
+          "params": [
+            "bytes32 indexed ref",
+            "address indexed wallet",
+            "uint64 version",
+            "bytes32 indexed actionId",
+            "bytes32 actionDigest"
+          ],
+          "anonymous": false,
+          "origin": "declared"
+        },
+        {
+          "signature": "RoleAdminChanged(bytes32,bytes32,bytes32)",
+          "topic0": "0xbd79b86ffe0ab8e8776151514217cd7cacd52c909f66475c3af44e129f0b00ff",
+          "params": [
+            "bytes32 indexed role",
+            "bytes32 indexed previousAdminRole",
+            "bytes32 indexed newAdminRole"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "RoleGranted(bytes32,address,address)",
+          "topic0": "0x2f8788117e7eff1d82e926ec794901d17c78024a50270940304540a733656f0d",
+          "params": [
+            "bytes32 indexed role",
+            "address indexed account",
+            "address indexed sender"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "RoleRevoked(bytes32,address,address)",
+          "topic0": "0xf6391f5c32d9c69d2a47ea670b442974b53935d1edc7fd64eb21e047a839171b",
+          "params": [
+            "bytes32 indexed role",
+            "address indexed account",
+            "address indexed sender"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControl"
+        }
+      ],
+      "errors": [
+        {
+          "signature": "AccessControlBadConfirmation()",
+          "selector": "0x6697b232",
+          "params": [],
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "AccessControlEnforcedDefaultAdminDelay(uint48)",
+          "selector": "0x19ca5ebb",
+          "params": [
+            "uint48 schedule"
+          ],
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "AccessControlEnforcedDefaultAdminRules()",
+          "selector": "0x3fc3c27a",
+          "params": [],
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "AccessControlInvalidDefaultAdmin(address)",
+          "selector": "0xc22c8022",
+          "params": [
+            "address defaultAdmin"
+          ],
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "AccessControlUnauthorizedAccount(address,bytes32)",
+          "selector": "0xe2517d3f",
+          "params": [
+            "address account",
+            "bytes32 neededRole"
+          ],
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "ActionIdUsed()",
+          "selector": "0x1a810ff4",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "ProviderAlreadyActive()",
+          "selector": "0x0fa9ff1e",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "ProviderExists()",
+          "selector": "0x2f4db8a2",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "ProviderInactive()",
+          "selector": "0x71d70ac0",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "ProviderUnknown()",
+          "selector": "0xa9a91427",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "SafeCastOverflowedUintDowncast(uint8,uint256)",
+          "selector": "0x6dfcc650",
+          "params": [
+            "uint8 bits",
+            "uint256 value"
+          ],
+          "origin": "library SafeCast"
+        },
+        {
+          "signature": "StaleProviderVersion()",
+          "selector": "0x42eae1e0",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "ZeroValue()",
+          "selector": "0x7c946ed7",
+          "params": [],
+          "origin": "declared"
+        }
+      ]
+    },
+    "JobEscrow": {
+      "abiFile": "JobEscrow.abi.json",
+      "abiSha256": "0x3dd77bd5b1f3d65c11f0f8a641ea2d453d12540b6d3a9eff809f714654902660",
+      "constructor": [
+        "address token_",
+        "address registry_",
+        "bytes32 deploymentId_",
+        "uint64 maxQuoteTtl_",
+        "uint48 initialAdminDelay",
+        "address initialGovernance"
+      ],
+      "functions": [
+        {
+          "signature": "BINDER_ROLE()",
+          "selector": "0xae352198",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "DEFAULT_ADMIN_ROLE()",
+          "selector": "0xa217fddf",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "AccessControl"
+        },
+        {
+          "signature": "PAUSER_ROLE()",
+          "selector": "0xe63ab1e9",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "QUOTE_SIGNER_ROLE()",
+          "selector": "0xffeb71d3",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "SETTLEMENT_ROLE()",
+          "selector": "0xba9cf01d",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "acceptDefaultAdminTransfer()",
+          "selector": "0xcefc1429",
+          "stateMutability": "nonpayable",
+          "inputs": [],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "actionDigestOf(bytes32)",
+          "selector": "0x2857554b",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes32 actionId"
+          ],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "beginDefaultAdminTransfer(address)",
+          "selector": "0x634e93da",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "address newAdmin"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "bind(bytes32,bytes32)",
+          "selector": "0x6d5de9f0",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 escrowId",
+            "bytes32 actionId"
+          ],
+          "returns": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "cancelDefaultAdminTransfer()",
+          "selector": "0xd602b9fd",
+          "stateMutability": "nonpayable",
+          "inputs": [],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "changeDefaultAdminDelay(uint48)",
+          "selector": "0x649a5ec7",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "uint48 newDelay"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "defaultAdmin()",
+          "selector": "0x84ef8ffc",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "address"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "defaultAdminDelay()",
+          "selector": "0xcc8463c8",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint48"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "defaultAdminDelayIncreaseWait()",
+          "selector": "0x022d63fb",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint48"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "deploymentId()",
+          "selector": "0xe16b1032",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "eip712Domain()",
+          "selector": "0x84b0196e",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes1 fields",
+            "string name",
+            "string version",
+            "uint256 chainId",
+            "address verifyingContract",
+            "bytes32 salt",
+            "uint256[] extensions"
+          ],
+          "origin": "EIP712"
+        },
+        {
+          "signature": "fund((bytes32,address,address,uint256,uint64,bytes32,uint64,bytes32),bytes)",
+          "selector": "0xe89bc995",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "(bytes32 escrowId, address payer, address payee, uint256 amount, uint64 expiresAt, bytes32 providerRef, uint64 providerVersion, bytes32 deploymentId) quote",
+            "bytes signature"
+          ],
+          "returns": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "fundingPaused()",
+          "selector": "0xe4dd7794",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bool"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "getEscrow(bytes32)",
+          "selector": "0xf023b811",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes32 escrowId"
+          ],
+          "returns": [
+            "(uint8 state, address payer, address payee, uint256 amount, uint64 expiresAt, bytes32 providerRef, uint64 providerVersion)"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "getRoleAdmin(bytes32)",
+          "selector": "0x248a9ca3",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes32 role"
+          ],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "AccessControl"
+        },
+        {
+          "signature": "grantRole(bytes32,address)",
+          "selector": "0x2f2ff15d",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 role",
+            "address account"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "hasRole(bytes32,address)",
+          "selector": "0x91d14854",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes32 role",
+            "address account"
+          ],
+          "returns": [
+            "bool"
+          ],
+          "origin": "AccessControl"
+        },
+        {
+          "signature": "isRetiredQuoteSigner(address)",
+          "selector": "0x159f200c",
+          "stateMutability": "view",
+          "inputs": [
+            "address account"
+          ],
+          "returns": [
+            "bool"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "maxQuoteTtl()",
+          "selector": "0x62561e15",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint64"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "owner()",
+          "selector": "0x8da5cb5b",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "address"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "pauseFunding()",
+          "selector": "0x5dd20574",
+          "stateMutability": "nonpayable",
+          "inputs": [],
+          "returns": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "pendingDefaultAdmin()",
+          "selector": "0xcf6eefb7",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "address newAdmin",
+            "uint48 schedule"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "pendingDefaultAdminDelay()",
+          "selector": "0xa1eda53c",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint48 newDelay",
+            "uint48 schedule"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "quoteTypeHash()",
+          "selector": "0xc8502735",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "reclaimExpired(bytes32)",
+          "selector": "0x7d2c2931",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 escrowId"
+          ],
+          "returns": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "registry()",
+          "selector": "0x7b103999",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "address"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "renounceRole(bytes32,address)",
+          "selector": "0x36568abe",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 role",
+            "address account"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "resumeFunding()",
+          "selector": "0x0876a4cf",
+          "stateMutability": "nonpayable",
+          "inputs": [],
+          "returns": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "revokeRole(bytes32,address)",
+          "selector": "0xd547741f",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 role",
+            "address account"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "rollbackDefaultAdminDelay()",
+          "selector": "0x0aa6220b",
+          "stateMutability": "nonpayable",
+          "inputs": [],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "settle(bytes32,uint8,bytes32)",
+          "selector": "0x30488661",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 escrowId",
+            "uint8 decision",
+            "bytes32 actionId"
+          ],
+          "returns": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "supportsInterface(bytes4)",
+          "selector": "0x01ffc9a7",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes4 interfaceId"
+          ],
+          "returns": [
+            "bool"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "token()",
+          "selector": "0xfc0c546a",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "address"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "totalHeld()",
+          "selector": "0xf43cc773",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint256"
+          ],
+          "origin": "declared"
+        }
+      ],
+      "events": [
+        {
+          "signature": "DefaultAdminDelayChangeCanceled()",
+          "topic0": "0x2b1fa2edafe6f7b9e97c1a9e0c3660e645beb2dcaa2d45bdbf9beaf5472e1ec5",
+          "params": [],
+          "anonymous": false,
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "DefaultAdminDelayChangeScheduled(uint48,uint48)",
+          "topic0": "0xf1038c18cf84a56e432fdbfaf746924b7ea511dfe03a6506a0ceba4888788d9b",
+          "params": [
+            "uint48 newDelay",
+            "uint48 effectSchedule"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "DefaultAdminTransferCanceled()",
+          "topic0": "0x8886ebfc4259abdbc16601dd8fb5678e54878f47b3c34836cfc51154a9605109",
+          "params": [],
+          "anonymous": false,
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "DefaultAdminTransferScheduled(address,uint48)",
+          "topic0": "0x3377dc44241e779dd06afab5b788a35ca5f3b778836e2990bdb26a2a4b2e5ed6",
+          "params": [
+            "address indexed newAdmin",
+            "uint48 acceptSchedule"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "EIP712DomainChanged()",
+          "topic0": "0x0a6387c9ea3628b88a633bb4f3b151770f70085117a15f9bf3787cda53f13d31",
+          "params": [],
+          "anonymous": false,
+          "origin": "IERC5267"
+        },
+        {
+          "signature": "EscrowBound(bytes32,bytes32,bytes32)",
+          "topic0": "0x198cd5aaf5d839c90a9da3754b800116e6a2737eaa6a3fa3b845cf024e9d9091",
+          "params": [
+            "bytes32 indexed escrowId",
+            "bytes32 indexed actionId",
+            "bytes32 actionDigest"
+          ],
+          "anonymous": false,
+          "origin": "declared"
+        },
+        {
+          "signature": "EscrowFunded(bytes32,address,address,uint256,uint64)",
+          "topic0": "0x63cae80cc4541de4a37d810d00a443300dead56fa9efff73ca8b0fa0a38d1959",
+          "params": [
+            "bytes32 indexed escrowId",
+            "address indexed payer",
+            "address indexed payee",
+            "uint256 amount",
+            "uint64 expiresAt"
+          ],
+          "anonymous": false,
+          "origin": "declared"
+        },
+        {
+          "signature": "EscrowPaid(bytes32,address,uint256,bytes32,bytes32)",
+          "topic0": "0x9465c3ae57b54440b22ec997d9354188b77eb9e7a71b35f6a3db1b885ab1f5e9",
+          "params": [
+            "bytes32 indexed escrowId",
+            "address indexed payee",
+            "uint256 amount",
+            "bytes32 indexed actionId",
+            "bytes32 actionDigest"
+          ],
+          "anonymous": false,
+          "origin": "declared"
+        },
+        {
+          "signature": "EscrowReclaimed(bytes32,address,uint256)",
+          "topic0": "0x1121a860343683cd1a6d81d4cc79e0fb0cbcc156c95a5ef94a6c9368cb278df2",
+          "params": [
+            "bytes32 indexed escrowId",
+            "address indexed payer",
+            "uint256 amount"
+          ],
+          "anonymous": false,
+          "origin": "declared"
+        },
+        {
+          "signature": "EscrowRefunded(bytes32,address,uint256,bytes32,bytes32)",
+          "topic0": "0x400c02415ccb75291cb0e59a4704fdd6ae8343d3edccfe02fcec68685666aac1",
+          "params": [
+            "bytes32 indexed escrowId",
+            "address indexed payer",
+            "uint256 amount",
+            "bytes32 indexed actionId",
+            "bytes32 actionDigest"
+          ],
+          "anonymous": false,
+          "origin": "declared"
+        },
+        {
+          "signature": "FundingPaused(address)",
+          "topic0": "0xc95d7d298f4d3d9f79ed255559a71102a10564d302025b809361d5ff038bc797",
+          "params": [
+            "address indexed by"
+          ],
+          "anonymous": false,
+          "origin": "declared"
+        },
+        {
+          "signature": "FundingResumed(address)",
+          "topic0": "0xb70715ee000ac377b9f5d4c13e687bc840021198d10536ec00f5ca49bdcd0d34",
+          "params": [
+            "address indexed by"
+          ],
+          "anonymous": false,
+          "origin": "declared"
+        },
+        {
+          "signature": "RoleAdminChanged(bytes32,bytes32,bytes32)",
+          "topic0": "0xbd79b86ffe0ab8e8776151514217cd7cacd52c909f66475c3af44e129f0b00ff",
+          "params": [
+            "bytes32 indexed role",
+            "bytes32 indexed previousAdminRole",
+            "bytes32 indexed newAdminRole"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "RoleGranted(bytes32,address,address)",
+          "topic0": "0x2f8788117e7eff1d82e926ec794901d17c78024a50270940304540a733656f0d",
+          "params": [
+            "bytes32 indexed role",
+            "address indexed account",
+            "address indexed sender"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "RoleRevoked(bytes32,address,address)",
+          "topic0": "0xf6391f5c32d9c69d2a47ea670b442974b53935d1edc7fd64eb21e047a839171b",
+          "params": [
+            "bytes32 indexed role",
+            "address indexed account",
+            "address indexed sender"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControl"
+        }
+      ],
+      "errors": [
+        {
+          "signature": "AccessControlBadConfirmation()",
+          "selector": "0x6697b232",
+          "params": [],
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "AccessControlEnforcedDefaultAdminDelay(uint48)",
+          "selector": "0x19ca5ebb",
+          "params": [
+            "uint48 schedule"
+          ],
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "AccessControlEnforcedDefaultAdminRules()",
+          "selector": "0x3fc3c27a",
+          "params": [],
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "AccessControlInvalidDefaultAdmin(address)",
+          "selector": "0xc22c8022",
+          "params": [
+            "address defaultAdmin"
+          ],
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "AccessControlUnauthorizedAccount(address,bytes32)",
+          "selector": "0xe2517d3f",
+          "params": [
+            "address account",
+            "bytes32 neededRole"
+          ],
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "ActionIdUsed()",
+          "selector": "0x1a810ff4",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "EscrowAlreadyUsed()",
+          "selector": "0xd74161ac",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "FundingIsPaused()",
+          "selector": "0x91e62d07",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "InvalidDecision()",
+          "selector": "0xc2074cbc",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "InvalidQuoteSignature()",
+          "selector": "0x9c584f54",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "InvalidShortString()",
+          "selector": "0xb3512b0c",
+          "params": [],
+          "origin": "library ShortStrings"
+        },
+        {
+          "signature": "NotYetExpired()",
+          "selector": "0x59912c06",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "PayerMismatch()",
+          "selector": "0xa7b0ffd4",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "ProviderMismatch()",
+          "selector": "0x7287f806",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "QuoteExpired()",
+          "selector": "0x8727a7f9",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "QuoteSignerRetired()",
+          "selector": "0xb02cc453",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "QuoteTtlTooLong()",
+          "selector": "0xa62705f4",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "ReentrancyGuardReentrantCall()",
+          "selector": "0x3ee5aeb5",
+          "params": [],
+          "origin": "ReentrancyGuard"
+        },
+        {
+          "signature": "SafeCastOverflowedUintDowncast(uint8,uint256)",
+          "selector": "0x6dfcc650",
+          "params": [
+            "uint8 bits",
+            "uint256 value"
+          ],
+          "origin": "library SafeCast"
+        },
+        {
+          "signature": "SafeERC20FailedOperation(address)",
+          "selector": "0x5274afe7",
+          "params": [
+            "address token"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "StringTooLong(string)",
+          "selector": "0x305a27a9",
+          "params": [
+            "string str"
+          ],
+          "origin": "library ShortStrings"
+        },
+        {
+          "signature": "TransferAmountMismatch()",
+          "selector": "0xb0a6ea29",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "WrongDeployment()",
+          "selector": "0x94d6e7b9",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "WrongEscrowState()",
+          "selector": "0x92a14d13",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "ZeroValue()",
+          "selector": "0x7c946ed7",
+          "params": [],
+          "origin": "declared"
+        }
+      ]
+    },
+    "ResultAnchor": {
+      "abiFile": "ResultAnchor.abi.json",
+      "abiSha256": "0xe7489cf5f43360fef153e07c0191d026d4a4d1980c1be401a4a802a0da59f76b",
+      "constructor": [
+        "bytes32 deploymentId_",
+        "uint48 initialAdminDelay",
+        "address initialGovernance"
+      ],
+      "functions": [
+        {
+          "signature": "ANCHOR_PUBLISHER_ROLE()",
+          "selector": "0x26c34f57",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "DEFAULT_ADMIN_ROLE()",
+          "selector": "0xa217fddf",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "AccessControl"
+        },
+        {
+          "signature": "acceptDefaultAdminTransfer()",
+          "selector": "0xcefc1429",
+          "stateMutability": "nonpayable",
+          "inputs": [],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "actionDigestOf(bytes32)",
+          "selector": "0x2857554b",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes32 actionId"
+          ],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "beginDefaultAdminTransfer(address)",
+          "selector": "0x634e93da",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "address newAdmin"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "cancelDefaultAdminTransfer()",
+          "selector": "0xd602b9fd",
+          "stateMutability": "nonpayable",
+          "inputs": [],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "changeDefaultAdminDelay(uint48)",
+          "selector": "0x649a5ec7",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "uint48 newDelay"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "defaultAdmin()",
+          "selector": "0x84ef8ffc",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "address"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "defaultAdminDelay()",
+          "selector": "0xcc8463c8",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint48"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "defaultAdminDelayIncreaseWait()",
+          "selector": "0x022d63fb",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint48"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "deploymentId()",
+          "selector": "0xe16b1032",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "getAnchor(bytes32)",
+          "selector": "0x7feb51d9",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes32 anchorId"
+          ],
+          "returns": [
+            "bytes32 commitment",
+            "uint16 schemeVersion"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "getRoleAdmin(bytes32)",
+          "selector": "0x248a9ca3",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes32 role"
+          ],
+          "returns": [
+            "bytes32"
+          ],
+          "origin": "AccessControl"
+        },
+        {
+          "signature": "grantRole(bytes32,address)",
+          "selector": "0x2f2ff15d",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 role",
+            "address account"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "hasRole(bytes32,address)",
+          "selector": "0x91d14854",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes32 role",
+            "address account"
+          ],
+          "returns": [
+            "bool"
+          ],
+          "origin": "AccessControl"
+        },
+        {
+          "signature": "owner()",
+          "selector": "0x8da5cb5b",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "address"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "pendingDefaultAdmin()",
+          "selector": "0xcf6eefb7",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "address newAdmin",
+            "uint48 schedule"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "pendingDefaultAdminDelay()",
+          "selector": "0xa1eda53c",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint48 newDelay",
+            "uint48 schedule"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "publish(bytes32,bytes32,uint16,bytes32)",
+          "selector": "0x29f774be",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 anchorId",
+            "bytes32 commitment",
+            "uint16 schemeVersion",
+            "bytes32 actionId"
+          ],
+          "returns": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "renounceRole(bytes32,address)",
+          "selector": "0x36568abe",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 role",
+            "address account"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "revokeRole(bytes32,address)",
+          "selector": "0xd547741f",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            "bytes32 role",
+            "address account"
+          ],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "rollbackDefaultAdminDelay()",
+          "selector": "0x0aa6220b",
+          "stateMutability": "nonpayable",
+          "inputs": [],
+          "returns": [],
+          "origin": "AccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "supportedSchemeVersion()",
+          "selector": "0xea31808d",
+          "stateMutability": "view",
+          "inputs": [],
+          "returns": [
+            "uint16"
+          ],
+          "origin": "declared"
+        },
+        {
+          "signature": "supportsInterface(bytes4)",
+          "selector": "0x01ffc9a7",
+          "stateMutability": "view",
+          "inputs": [
+            "bytes4 interfaceId"
+          ],
+          "returns": [
+            "bool"
+          ],
+          "origin": "AccessControlDefaultAdminRules"
+        }
+      ],
+      "events": [
+        {
+          "signature": "DefaultAdminDelayChangeCanceled()",
+          "topic0": "0x2b1fa2edafe6f7b9e97c1a9e0c3660e645beb2dcaa2d45bdbf9beaf5472e1ec5",
+          "params": [],
+          "anonymous": false,
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "DefaultAdminDelayChangeScheduled(uint48,uint48)",
+          "topic0": "0xf1038c18cf84a56e432fdbfaf746924b7ea511dfe03a6506a0ceba4888788d9b",
+          "params": [
+            "uint48 newDelay",
+            "uint48 effectSchedule"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "DefaultAdminTransferCanceled()",
+          "topic0": "0x8886ebfc4259abdbc16601dd8fb5678e54878f47b3c34836cfc51154a9605109",
+          "params": [],
+          "anonymous": false,
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "DefaultAdminTransferScheduled(address,uint48)",
+          "topic0": "0x3377dc44241e779dd06afab5b788a35ca5f3b778836e2990bdb26a2a4b2e5ed6",
+          "params": [
+            "address indexed newAdmin",
+            "uint48 acceptSchedule"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "ResultAnchored(bytes32,bytes32,uint16,bytes32,bytes32)",
+          "topic0": "0xeae3eab366925a459e12ff6314da12d99488a2ddedd703537eb420303c977f68",
+          "params": [
+            "bytes32 indexed anchorId",
+            "bytes32 commitment",
+            "uint16 schemeVersion",
+            "bytes32 indexed actionId",
+            "bytes32 actionDigest"
+          ],
+          "anonymous": false,
+          "origin": "declared"
+        },
+        {
+          "signature": "RoleAdminChanged(bytes32,bytes32,bytes32)",
+          "topic0": "0xbd79b86ffe0ab8e8776151514217cd7cacd52c909f66475c3af44e129f0b00ff",
+          "params": [
+            "bytes32 indexed role",
+            "bytes32 indexed previousAdminRole",
+            "bytes32 indexed newAdminRole"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "RoleGranted(bytes32,address,address)",
+          "topic0": "0x2f8788117e7eff1d82e926ec794901d17c78024a50270940304540a733656f0d",
+          "params": [
+            "bytes32 indexed role",
+            "address indexed account",
+            "address indexed sender"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "RoleRevoked(bytes32,address,address)",
+          "topic0": "0xf6391f5c32d9c69d2a47ea670b442974b53935d1edc7fd64eb21e047a839171b",
+          "params": [
+            "bytes32 indexed role",
+            "address indexed account",
+            "address indexed sender"
+          ],
+          "anonymous": false,
+          "origin": "IAccessControl"
+        }
+      ],
+      "errors": [
+        {
+          "signature": "AccessControlBadConfirmation()",
+          "selector": "0x6697b232",
+          "params": [],
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "AccessControlEnforcedDefaultAdminDelay(uint48)",
+          "selector": "0x19ca5ebb",
+          "params": [
+            "uint48 schedule"
+          ],
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "AccessControlEnforcedDefaultAdminRules()",
+          "selector": "0x3fc3c27a",
+          "params": [],
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "AccessControlInvalidDefaultAdmin(address)",
+          "selector": "0xc22c8022",
+          "params": [
+            "address defaultAdmin"
+          ],
+          "origin": "IAccessControlDefaultAdminRules"
+        },
+        {
+          "signature": "AccessControlUnauthorizedAccount(address,bytes32)",
+          "selector": "0xe2517d3f",
+          "params": [
+            "address account",
+            "bytes32 neededRole"
+          ],
+          "origin": "IAccessControl"
+        },
+        {
+          "signature": "ActionIdUsed()",
+          "selector": "0x1a810ff4",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "AnchorConflict()",
+          "selector": "0x8d51f6bf",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "SafeCastOverflowedUintDowncast(uint8,uint256)",
+          "selector": "0x6dfcc650",
+          "params": [
+            "uint8 bits",
+            "uint256 value"
+          ],
+          "origin": "library SafeCast"
+        },
+        {
+          "signature": "UnsupportedScheme()",
+          "selector": "0x1cf9f131",
+          "params": [],
+          "origin": "declared"
+        },
+        {
+          "signature": "ZeroValue()",
+          "selector": "0x7c946ed7",
+          "params": [],
+          "origin": "declared"
+        }
+      ]
+    }
+  }
+}
