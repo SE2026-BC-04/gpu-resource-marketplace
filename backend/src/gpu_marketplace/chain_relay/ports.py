@@ -317,6 +317,14 @@ class RelayStore(Protocol):
 
     def next_pending(self, kinds: Collection[ActionKind], limit: int) -> tuple[PendingAction, ...]: ...
 
+    def read_pending(self, action_ref: UUID) -> PendingAction | None:
+        """Exactly this action if it is still ``PENDING``, due or not; ``None`` if it is closed or unknown.
+
+        For recovery: the action of an open lane or of a stored attempt need not be in a bounded ``next_pending`` page.
+        A quarantine is reported by ``read_action_state``.
+        """
+        ...
+
     def open_attempt(self, claim: LaneClaim, attempt: SignedAttempt) -> OpenedAttempt: ...
 
     def authorize_send(self, claim: LaneClaim, attempt_id: UUID) -> SendAuthorization:
@@ -358,8 +366,9 @@ def recover_open_attempts(store: RelayStore, lane: LaneKey) -> tuple[StoredAttem
     """The attempts of the lane's open nonce, oldest first; the last one is the newest replacement.
 
     For a process that holds only its configured lane. It gives the ids for ``authorize_send`` and ``record_outcome``
-    and authorizes no send by itself. A mined nonce leaves the lane free: the action is still ``PENDING``, so
-    ``next_pending`` returns it and ``read_attempts`` gives its evidence for ``close_action``.
+    and authorizes no send by itself; ``read_pending`` gives the action of the returned attempts. A mined nonce leaves
+    the lane free: the action is still ``PENDING``, ``next_pending`` returns it when due and ``read_attempts`` gives its
+    evidence for ``close_action``.
     """
     state = store.read_lane(lane)
     if state is None or state.open_action_ref is None:
