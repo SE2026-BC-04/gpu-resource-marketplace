@@ -18,19 +18,13 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from tools.r11_fault_proxy import (
-    BARRIER_AUTO_RELEASE_SECONDS,
-    R11FaultProxy,
-    _Barrier,
-    _select_simulator_upstream,
-)
+from tools.r11_fault_proxy import R11FaultProxy, _Barrier, _select_simulator_upstream
 from tools.r11_process_recovery import (
     _MANAGER_SIGNER_PROBE,
     _PROXY_CONTROL_PROBE,
     _callback_observations_for_scenario,
     _execute_case,
     _execution_ack_for_scenario,
-    _f06_backpressure_observation_timeout,
     _make_container_readable_profile,
     _remove_r11_test_material,
     _R11Runtime,
@@ -370,14 +364,6 @@ def test_r11_secondary_simulator_routing_requires_exact_worker_identity():
         secondary=secondary,
         secondary_worker_id=worker_id,
     ) == primary
-
-
-def test_f06_observation_window_precedes_proxy_barrier_auto_release():
-    observation_timeout = _f06_backpressure_observation_timeout(60.0)
-
-    assert observation_timeout == BARRIER_AUTO_RELEASE_SECONDS - 1.0
-    assert observation_timeout < BARRIER_AUTO_RELEASE_SECONDS
-    assert _f06_backpressure_observation_timeout(20.0) == 19.5
 
 
 def test_failed_r11_case_releases_all_fault_barriers():

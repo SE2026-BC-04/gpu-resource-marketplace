@@ -21,7 +21,6 @@ from uuid import UUID
 
 MAX_BODY_BYTES = 32 * 1024
 MAX_OBSERVATIONS = 32
-BARRIER_AUTO_RELEASE_SECONDS = 45.0
 CALLBACK_PATH = "/internal/v1/results/callback"
 EXECUTION_PATH = "/internal/v1/executions"
 SIMULATOR_PATHS = frozenset({
@@ -360,7 +359,7 @@ class R11FaultProxy:
                         **observation_context,
                     )
                     state.reached.set()
-                    if not state.release.wait(BARRIER_AUTO_RELEASE_SECONDS):
+                    if not state.release.wait(45):
                         owner._empty_response(self, 503)
                     else:
                         delivered = owner._empty_response(self, 502)
@@ -393,14 +392,14 @@ class R11FaultProxy:
                 )
                 if mode == "hold-dispatch-success":
                     state.reached.set()
-                    if not state.release.wait(BARRIER_AUTO_RELEASE_SECONDS):
+                    if not state.release.wait(45):
                         owner._empty_response(self, 503)
                     else:
                         owner._respond_upstream(self, status, response_body, headers)
                     return
                 if mode in {"hold-dispatch-ack", "hold-callback-ack"}:
                     state.reached.set()
-                    if not state.release.wait(BARRIER_AUTO_RELEASE_SECONDS):
+                    if not state.release.wait(45):
                         owner._empty_response(self, 503)
                     else:
                         delivered = owner._empty_response(self, 502)
