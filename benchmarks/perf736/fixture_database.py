@@ -351,6 +351,80 @@ def capture_fixture_snapshot(engine: Engine, plan: Mapping[str, Any]) -> dict[st
                 "r.expected_outcome, r.expected_failure_reason, r.expected_digest, j.requested_gpu_count, j.duration_seconds "
                 "FROM public.jobs j JOIN public.simulation_references r ON r.job_id=j.id WHERE j.id=ANY(:ids) ORDER BY j.id"
             ), {"ids": [UUID(item["id"]) for item in plan["terminal_jobs"]]}).mappings()]
+            workload_queries = {
+                "users": (
+                    "SELECT u.id::text AS user_id, u.login_name, u.status, ur.role_code "
+                    "FROM public.users u JOIN public.user_roles ur ON ur.user_id=u.id "
+                    "WHERE u.id=ANY(:ids) ORDER BY u.id, ur.role_code",
+                    {"ids": ids["user_ids"]},
+                ),
+                "workers": (
+                    "SELECT id::text AS worker_id, user_id::text AS user_id, role_code, display_name, "
+                    "security_hold, security_hold_version FROM public.workers WHERE id=ANY(:ids) ORDER BY id",
+                    {"ids": ids["worker_ids"]},
+                ),
+                "listings": (
+                    "SELECT id::text AS listing_id, worker_id::text AS worker_id, gpu_model, vram_gb, "
+                    "total_gpu_count, allocated_gpu_count, status, mock_price_per_hour::text AS mock_price_per_hour "
+                    "FROM public.gpu_listings WHERE id=ANY(:ids) ORDER BY id",
+                    {"ids": ids["listing_ids"]},
+                ),
+                "jobs": (
+                    "SELECT id::text AS job_id, client_id::text AS client_id, client_role, "
+                    "listing_id::text AS listing_id, worker_id::text AS worker_id, requested_gpu_count, "
+                    "duration_seconds, status, failure_reason, enqueue_seq "
+                    "FROM public.jobs WHERE id=ANY(:ids) ORDER BY id",
+                    {"ids": plan_job_ids},
+                ),
+                "attempts": (
+                    "SELECT attempt_id::text AS attempt_id, job_id::text AS job_id, settlement_state, "
+                    "settlement_version, settlement_operation_id::text AS settlement_operation_id, settlement_kind, "
+                    "settlement_inbox_id::text AS settlement_inbox_id, settlement_result_id::text AS settlement_result_id, "
+                    "settlement_rejection_code, settlement_closed_as, settlement_unresolved_reason "
+                    "FROM public.execution_attempts WHERE job_id=ANY(:ids) ORDER BY job_id",
+                    {"ids": [UUID(item["id"]) for item in plan["terminal_jobs"]]},
+                ),
+                "allocations": (
+                    "SELECT job_id::text AS job_id, listing_id::text AS listing_id, gpu_count, state "
+                    "FROM public.allocations WHERE job_id=ANY(:ids) ORDER BY job_id",
+                    {"ids": plan_job_ids},
+                ),
+                "outbox": (
+                    "SELECT event_id::text AS event_id, attempt_id::text AS attempt_id, event_type, state, "
+                    "delivery_attempts, lease_version, repair_version, repair_count "
+                    "FROM public.execution_outbox WHERE attempt_id=ANY(:ids) ORDER BY attempt_id",
+                    {"ids": [UUID(fixture_id("attempt", i)) for i in range(len(plan["terminal_jobs"]))]},
+                ),
+                "inbox": (
+                    "SELECT id::text AS inbox_id, result_id::text AS result_id, "
+                    "claimed_job_id::text AS claimed_job_id, claimed_attempt_id::text AS claimed_attempt_id, "
+                    "bound_job_id::text AS bound_job_id, bound_attempt_id::text AS bound_attempt_id, state, rejection_code "
+                    "FROM public.result_inbox WHERE bound_job_id=ANY(:ids) ORDER BY bound_job_id",
+                    {"ids": [UUID(item["id"]) for item in plan["terminal_jobs"]]},
+                ),
+                "signed_results": (
+                    "SELECT result_id::text AS result_id, job_id::text AS job_id, attempt_id::text AS attempt_id, "
+                    "worker_id::text AS worker_id, listing_id::text AS listing_id, schema_version, outcome, "
+                    "failure_reason, result_digest FROM public.signed_results WHERE job_id=ANY(:ids) ORDER BY job_id",
+                    {"ids": [UUID(item["id"]) for item in plan["terminal_jobs"]]},
+                ),
+                "contributions": (
+                    "SELECT job_id::text AS job_id, worker_id::text AS worker_id, initial_category, "
+                    "effective_category, corrected_by_dispute_id::text AS corrected_by_dispute_id, correction_version "
+                    "FROM public.job_reputation_contributions WHERE job_id=ANY(:ids) ORDER BY job_id",
+                    {"ids": [UUID(item["id"]) for item in plan["terminal_jobs"]]},
+                ),
+                "reputation_aggregates": (
+                    "SELECT worker_id::text AS worker_id, successful_jobs, worker_fault_jobs "
+                    "FROM public.worker_reputation_aggregates WHERE worker_id=ANY(:ids) ORDER BY worker_id",
+                    {"ids": [UUID(item["id"]) for item in plan["workers"]]},
+                ),
+            }
+            workload_rows = {
+                name: [dict(row) for row in connection.execute(text(query), params).mappings()]
+                for name, (query, params) in workload_queries.items()
+            }
+            workload_rows["references"] = refs
     except Exception:
         raise FixtureDatabaseError("fixture snapshot read failed; connection details are redacted") from None
     counts = plan["counts"]
@@ -365,5 +439,11 @@ def capture_fixture_snapshot(engine: Engine, plan: Mapping[str, Any]) -> dict[st
     }
     if row_counts != expected_rows or len(refs) != counts["terminal_jobs"]:
         raise FixtureDatabaseError("materialized fixture graph is incomplete or inconsistent")
-    summary = normalized_snapshot_summary(plan=plan, outcome_counts=outcomes, row_counts=row_counts, reference_rows=refs)
+    summary = normalized_snapshot_summary(
+        plan=plan,
+        outcome_counts=outcomes,
+        row_counts=row_counts,
+        reference_rows=refs,
+        workload_rows=workload_rows,
+    )
     return {"schema": "perf736.fixture-snapshot.v1", "sha256": normalized_fixture_snapshot_sha256(summary), "summary": summary}

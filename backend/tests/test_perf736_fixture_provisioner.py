@@ -28,6 +28,7 @@ from benchmarks.perf736.fixture_provisioner import (
     fixture_id,
     load_signer_source,
     normalized_fixture_snapshot_sha256,
+    normalized_snapshot_summary,
     validate_fixture_plan,
     write_private_json,
 )
@@ -280,14 +281,63 @@ def test_identity_records_preserve_roles_worker_state_and_listing_capacity(tmp_p
     assert len(records["users"]) == 552 + 37 + 200
     assert len(records["workers"]) == 200
     assert len(records["listings"]) == 600
-    assert [row["status"] for row in records["listings"][:441]] == ["ACTIVE"] * 441
-    assert [row["status"] for row in records["listings"][441:]] == ["PAUSED"] * 159
+    assert [row["status"] for row in records["listings"]] == ["ACTIVE"] * 600
     by_login = {row["login_name"]: row for row in records["users"]}
     assert by_login["perf736-worker-0001"]["status"] == "ACTIVE"
     assert by_login["perf736-worker-0148"]["status"] == "DISABLED"
     assert all(row["total_gpu_count"] == 4 and row["allocated_gpu_count"] == 0 for row in records["listings"])
     assert all(row["gpu_model"] and row["vram_gb"] > 0 for row in records["listings"])
     assert build_active_worker_manifest(value)["worker_ids"] == [item["id"] for item in value["workers"] if item["active_test_worker"]]
+
+
+def test_snapshot_digest_changes_when_listing_or_queued_job_state_changes(tmp_path: Path) -> None:
+    fixture_plan = plan(tmp_path)
+    row_counts = {"listings": 1, "jobs": 1}
+    workload_rows = {
+        "listings": [{
+            "listing_id": fixture_plan["listings"][0]["id"],
+            "worker_id": fixture_plan["listings"][0]["worker_id"],
+            "status": "ACTIVE",
+            "mock_price_per_hour": "12.50",
+            "total_gpu_count": 4,
+            "allocated_gpu_count": 0,
+        }],
+        "jobs": [{
+            "job_id": fixture_plan["queued_jobs"][0]["id"],
+            "client_id": fixture_plan["queued_jobs"][0]["client_id"],
+            "worker_id": fixture_plan["queued_jobs"][0]["worker_id"],
+            "listing_id": fixture_plan["queued_jobs"][0]["listing_id"],
+            "status": "QUEUED",
+            "requested_gpu_count": fixture_plan["queued_jobs"][0]["gpu_count"],
+            "duration_seconds": fixture_plan["queued_jobs"][0]["duration_seconds"],
+            "enqueue_seq": 1,
+        }],
+    }
+
+    def digest(rows: dict[str, list[dict[str, object]]]) -> str:
+        summary = normalized_snapshot_summary(
+            plan=fixture_plan,
+            outcome_counts={},
+            row_counts=row_counts,
+            reference_rows=[],
+            workload_rows=rows,
+        )
+        return normalized_fixture_snapshot_sha256(summary)
+
+    original = digest(workload_rows)
+    changed_listing = {key: [dict(row) for row in rows] for key, rows in workload_rows.items()}
+    changed_listing["listings"][0]["mock_price_per_hour"] = "13.50"
+    assert digest(changed_listing) != original
+    changed_listing["listings"][0]["mock_price_per_hour"] = "12.50"
+    changed_listing["listings"][0]["status"] = "PAUSED"
+    assert digest(changed_listing) != original
+
+    changed_dimensions = {key: [dict(row) for row in rows] for key, rows in workload_rows.items()}
+    changed_dimensions["jobs"][0]["requested_gpu_count"] = int(changed_dimensions["jobs"][0]["requested_gpu_count"]) + 1
+    assert digest(changed_dimensions) != original
+    changed_owner = {key: [dict(row) for row in rows] for key, rows in workload_rows.items()}
+    changed_owner["jobs"][0]["client_id"] = fixture_plan["client_accounts"][1]["user_id"]
+    assert digest(changed_owner) != original
 
 
 def test_terminal_graph_records_rederive_protected_reference_and_valid_v1_evidence(tmp_path: Path) -> None:

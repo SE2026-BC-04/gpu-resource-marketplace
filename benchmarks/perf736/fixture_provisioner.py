@@ -156,7 +156,7 @@ def validate_fixture_plan(plan: object) -> Mapping[str, Any]:
             type(listing) is not dict
             or listing.get("id") != fixture_id("listing", index)
             or listing.get("worker_id") != fixture_id("worker", worker_index)
-            or listing.get("status") != ("ACTIVE" if worker_index < expected["active_workers"] else "PAUSED")
+            or listing.get("status") != "ACTIVE"
             or listing.get("total_gpu_count") != 4
             or listing.get("allocated_gpu_count") != 0
         ):
@@ -537,6 +537,7 @@ def normalized_snapshot_summary(
     outcome_counts: Mapping[str, int],
     row_counts: Mapping[str, int],
     reference_rows: Sequence[Mapping[str, Any]],
+    workload_rows: Mapping[str, Sequence[Mapping[str, Any]]],
 ) -> dict[str, Any]:
     """Build a stable, secret-free snapshot input for a restored fixture."""
     validate_fixture_plan(dict(plan))
@@ -549,6 +550,18 @@ def normalized_snapshot_summary(
             raise ValueError("fixture snapshot reference row is incomplete")
         records.append({key: row[key] for key in sorted(required)})
     records.sort(key=lambda item: item["job_id"])
+    if type(workload_rows) is not dict or set(workload_rows) != set(row_counts):
+        raise ValueError("fixture snapshot workload rows do not match row counts")
+    workload_digests = {}
+    for name, rows in sorted(workload_rows.items()):
+        if type(rows) is not list or len(rows) != row_counts[name] or any(type(row) is not dict for row in rows):
+            raise ValueError("fixture snapshot workload rows are incomplete")
+        normalized_rows = [_drop_volatile(row) for row in rows]
+        canonical_rows = sorted(
+            normalized_rows,
+            key=lambda row: json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False),
+        )
+        workload_digests[name] = _canonical_hash(canonical_rows)
     return {
         "schema": "perf736.fixture-snapshot.v1",
         "dataset": plan["dataset"],
@@ -557,6 +570,7 @@ def normalized_snapshot_summary(
         "plan_sha256": plan["plan_sha256"],
         "outcome_counts": dict(sorted(outcome_counts.items())),
         "row_counts": dict(sorted(row_counts.items())),
+        "workload_row_sha256": workload_digests,
         "records": records,
     }
 

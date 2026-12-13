@@ -8,6 +8,10 @@ function positiveSeconds(value, label) {
   return value;
 }
 
+function optionalNonNegativeSafeInteger(value) {
+  return value === null || (Number.isSafeInteger(value) && value >= 0);
+}
+
 function validateHostObservation(hostObservation) {
   if (!hostObservation || hostObservation.profile !== RESOURCE_CONSTRAINED_PROFILE ||
       typeof hostObservation.sut_host_identity !== "string" || !hostObservation.sut_host_identity.trim() ||
@@ -16,16 +20,18 @@ function validateHostObservation(hostObservation) {
   }
   const integerFields = [
     "physical_logical_cpu_count", "physical_memory_bytes", "physical_available_memory_bytes",
-    "docker_memory_limit_bytes", "docker_swap_limit_bytes", "docker_swap_used_bytes",
-    "container_memory_limit_bytes", "container_memory_current_bytes",
+    "docker_memory_limit_bytes", "container_memory_limit_bytes", "container_memory_current_bytes",
   ];
   if (typeof hostObservation.physical_cpu_model !== "string" || !hostObservation.physical_cpu_model.trim() ||
       typeof hostObservation.docker_version !== "string" || !hostObservation.docker_version.trim() ||
       integerFields.some((field) => !Number.isSafeInteger(hostObservation[field]) || hostObservation[field] < 0) ||
+      !optionalNonNegativeSafeInteger(hostObservation.docker_swap_limit_bytes) ||
+      !optionalNonNegativeSafeInteger(hostObservation.docker_swap_used_bytes) ||
       hostObservation.physical_logical_cpu_count < 1 || hostObservation.physical_memory_bytes < 1 ||
       hostObservation.docker_memory_limit_bytes < 1 || hostObservation.container_memory_limit_bytes < 1 ||
       hostObservation.physical_available_memory_bytes > hostObservation.physical_memory_bytes ||
-      hostObservation.docker_swap_used_bytes > hostObservation.docker_swap_limit_bytes ||
+      (hostObservation.docker_swap_used_bytes !== null && hostObservation.docker_swap_limit_bytes !== null &&
+        hostObservation.docker_swap_used_bytes > hostObservation.docker_swap_limit_bytes) ||
       hostObservation.container_memory_current_bytes > hostObservation.container_memory_limit_bytes ||
       hostObservation.container_memory_limit_bytes > hostObservation.docker_memory_limit_bytes) {
     throw new TypeError("complete measured resource observation is required");

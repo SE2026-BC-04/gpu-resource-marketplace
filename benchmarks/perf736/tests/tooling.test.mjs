@@ -770,6 +770,10 @@ test("paired datasets require correct sizes and the same exact source revision",
   const one = buildFixturePlan("SCA-1X", args);
   const five = buildFixturePlan("SCA-5X", args);
   assert.equal(compareBaselinePreserved(one, five), true);
+  assert.equal(one.listings.filter(({ status }) => status === "ACTIVE").length, 600);
+  assert.equal(five.listings.filter(({ status }) => status === "ACTIVE").length, 3000);
+  assert.equal(one.listings.every(({ status }) => status === "ACTIVE"), true);
+  assert.equal(five.listings.every(({ status }) => status === "ACTIVE"), true);
   assert.equal(compareBaselinePreserved(one, { ...five, source_revision: "b".repeat(40) }), false);
   assert.equal(compareBaselinePreserved(one, one), false);
 });
@@ -799,6 +803,43 @@ test("resource-constrained profile is explicitly non-normative and pins exact so
     { measured_profile: { ...profile.measured_profile, plateau_seconds: 1 } },
   ]) {
     assert.throws(() => stageScenarioOptions({ ...profile, ...change }, 50), TypeError);
+  }
+});
+
+test("resource-constrained profile preserves unavailable swap measurements as null", () => {
+  const host = constrainedHost("native-linux-without-swap-metrics");
+  host.docker_swap_limit_bytes = null;
+  host.docker_swap_used_bytes = null;
+  const profile = buildResourceConstrainedProfile({
+    sourceRevision: "8".repeat(40), sourceTree: "9".repeat(40), dataset: "SCA-1X",
+    fixtureSha256: "a".repeat(64), fixtureEpochUtc: "2026-12-10T00:00:00Z", rampSeconds: 30, holdSeconds: 60,
+    hostObservation: host,
+  });
+  assert.equal(profile.host_observation.docker_swap_limit_bytes, null);
+  assert.equal(profile.host_observation.docker_swap_used_bytes, null);
+  assert.equal(validateResourceConstrainedProfile(profile), profile);
+  assert.doesNotThrow(() => stageScenarioOptions(profile, 50));
+
+  for (const [limit, used] of [[null, 0], [null, 128], [1024, null]]) {
+    const partiallyAvailable = { ...host, docker_swap_limit_bytes: limit, docker_swap_used_bytes: used };
+    const partialProfile = buildResourceConstrainedProfile({
+      sourceRevision: "8".repeat(40), sourceTree: "9".repeat(40), dataset: "SCA-1X",
+      fixtureSha256: "a".repeat(64), fixtureEpochUtc: "2026-12-10T00:00:00Z", rampSeconds: 30, holdSeconds: 60,
+      hostObservation: partiallyAvailable,
+    });
+    assert.equal(validateResourceConstrainedProfile(partialProfile), partialProfile);
+  }
+
+  for (const invalidHost of [
+    { ...host, docker_swap_limit_bytes: -1 },
+    { ...host, docker_swap_used_bytes: 1.5 },
+    { ...host, docker_swap_limit_bytes: 10, docker_swap_used_bytes: 11 },
+  ]) {
+    assert.throws(() => buildResourceConstrainedProfile({
+      sourceRevision: "8".repeat(40), sourceTree: "9".repeat(40), dataset: "SCA-1X",
+      fixtureSha256: "a".repeat(64), fixtureEpochUtc: "2026-12-10T00:00:00Z", rampSeconds: 30, holdSeconds: 60,
+      hostObservation: invalidHost,
+    }), /complete measured resource observation/);
   }
 });
 
@@ -847,7 +888,10 @@ test("resource-constrained profile CLI writes a separate exact-source non-normat
   try {
     const hostPath = join(dir, "host.json");
     const outputPath = join(dir, "resource-constrained-profile.json");
-    await writeFile(hostPath, JSON.stringify(constrainedHost("measured-shared-host")), { flag: "wx" });
+    const host = constrainedHost("measured-shared-host");
+    host.docker_swap_limit_bytes = null;
+    host.docker_swap_used_bytes = null;
+    await writeFile(hostPath, JSON.stringify(host), { flag: "wx" });
     const cli = fileURLToPath(new URL("../build-resource-constrained-profile.mjs", import.meta.url));
     const result = spawnSync(process.execPath, [
       cli,
@@ -867,6 +911,8 @@ test("resource-constrained profile CLI writes a separate exact-source non-normat
     assert.equal(profile.normative_acceptance, "NOT_EVALUATED");
     assert.equal(profile.source_revision, "a".repeat(40));
     assert.equal(profile.source_tree, "b".repeat(40));
+    assert.equal(profile.host_observation.docker_swap_limit_bytes, null);
+    assert.equal(profile.host_observation.docker_swap_used_bytes, null);
     assert.deepEqual(profile.stage_policy.targets_vus, [50, 100, 200, 400, 736]);
   } finally {
     await rm(dir, { recursive: true, force: true });

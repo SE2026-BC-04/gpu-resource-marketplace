@@ -74,7 +74,7 @@ export function buildFixturePlan(dataset, { sourceRevision, fixtureEpochUtc }) {
   const listings = Array.from({ length: counts.listings }, (_, i) => ({
     id: fixtureId("listing", i),
     worker_id: workerIds[Math.floor(i / 3)],
-    status: Math.floor(i / 3) < 147 ? "ACTIVE" : "PAUSED",
+    status: "ACTIVE",
     total_gpu_count: 4,
     allocated_gpu_count: 0,
     mock_price_per_hour: "12.50",
