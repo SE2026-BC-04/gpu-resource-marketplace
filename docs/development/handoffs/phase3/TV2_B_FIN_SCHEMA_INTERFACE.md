@@ -228,6 +228,35 @@ All ports run on the existing unit of work, `READ COMMITTED`. Arguments and resu
 - A finalized fact that changes is a quarantine, never an update. Releasing a quarantine is an operator procedure that no runtime role can perform. `generation` increases on every quarantine.
 - Only finalized facts are stored; pending observations stay in process memory.
 
+### 5.2.1 Consumer handoff for B04B (PROPOSED, not acknowledged)
+
+Answers TV1's A-IDX preparation follow-up on #215. It names paths and value types for the calls above and authorizes nothing: there is **no G3** for B04B, and neither file below exists on `main`.
+
+| Item | Proposal |
+|---|---|
+| Port and value types | `backend/src/gpu_marketplace/chain_index/ports.py`, owner TV2 |
+| Pure batch, projection and quarantine decisions | other modules in `chain_index/`, owner TV1 (A-IDX); they import the port only, no database or RPC client |
+| PostgreSQL adapter, tables, grants | `backend/src/gpu_marketplace/repositories/chain_index.py` and one migration, owner TV2, after G3 |
+| Pure tests | `backend/tests/test_chain_index_batch.py`, owner TV1 |
+| Native tests (FIN-08, 09, 10, 21, 25) | `backend/tests/test_chain_index_postgres.py`, owner TV2 |
+
+Value types, all frozen dataclasses. `bytes32` and `address` are `bytes` of exactly 32 and 20; integers are `int` (not `bool`) in the ranges of section 1.
+
+| Type | Fields |
+|---|---|
+| `StreamKey` | `chain_id: int`, `contract: bytes`, `deployment_id: bytes` (the deployment key) |
+| `Checkpoint` | `stream: StreamKey`, `block_number: int`, `block_hash: bytes`, `generation: int`, `quarantine_reason: QuarantineReason \| None` |
+| `FinalizedBlock` | `number: int`, `block_hash: bytes`, `parent_hash: bytes`, `timestamp: int` |
+| `FinalizedEvent` | `tx_hash: bytes`, `log_index: int`, `block_number: int`, `block_hash: bytes`, `topics: tuple[bytes, ...]` (1 to 4), `data: bytes`, `action_id: bytes \| None`, `action_digest: bytes \| None` |
+| `EscrowChange` | `escrow_id: bytes`, `event: tuple[bytes, int]` (`tx_hash`, `log_index`), and one of `Funded(payer, payee, amount: int, expires_at: int)`, `Bound()`, `Paid()`, `Refunded()` |
+
+- `apply_finalized(stream, expected_generation: int, expected_block: int, blocks: tuple[FinalizedBlock, ...], events: tuple[FinalizedEvent, ...], projection_changes: tuple[EscrowChange, ...]) -> ApplyResult`. `expected_block` is the checkpoint the batch was built on; `blocks` starts at `expected_block + 1` and is contiguous; events are in `(block_number, log_index)` order.
+- `ApplyResult` is the `StrEnum` `APPLIED`, `STALE_CHECKPOINT`, `GAP`, `CONFLICT`, `QUARANTINED`. `StartResult` is `CREATED`, `ALREADY_RECORDED`, `CONFLICT`. `QuarantineResult` is `QUARANTINED`, `STALE_CHECKPOINT`.
+- `QuarantineReason` values are not fixed by this document; A-IDX proposes them and TV2 adds the column check.
+- Provider-registration changes are not typed here: they wait for the provider action ownership in section 8.
+
+**Compatibility with A-RPC (#221, `aa35e22`, not merged).** `BlockRef` carries `block_hash` as a string, `get_logs` returns raw mappings and the verifier reports finality as `NOT_ESTABLISHED`. This port therefore takes its own byte types: A-IDX converts and validates, and decides finality before it builds a batch. The port does not import A-RPC.
+
 ### 5.3 C-WALLET and C-FAUCET
 
 | Call | Results |
