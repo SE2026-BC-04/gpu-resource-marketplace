@@ -6,7 +6,9 @@ Pure tests: no database. They pin the value rules consumers can rely on and the 
 from __future__ import annotations
 
 import ast
-from dataclasses import FrozenInstanceError, replace
+import inspect
+from dataclasses import FrozenInstanceError, fields, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -123,7 +125,7 @@ def test_every_kind_belongs_to_exactly_one_signer_role() -> None:
                             "record_outcome", "close_action", "quarantine_lane", "quarantine_action",
                             "read_lane", "read_attempt", "read_attempt_by_id",
                             "read_action_state")),
-        (accounts.WalletStore, ("issue_challenge", "consume_and_bind", "read_challenge")),
+        (accounts.WalletStore, ("issue_challenge", "load_challenge", "read_binding", "consume_and_bind", "read_challenge")),
         (accounts.FaucetStore, ("reserve_claim", "finish_claim", "read_claim", "read_claim_by_id")),
     ),
 )
@@ -176,3 +178,88 @@ def test_an_action_readback_is_the_same_action_only_by_its_whole_identity() -> N
     for change in ({"call_fingerprint": B32}, {"expected_digest": b"\x07" * 32}, {"obligation_id": uuid4()},
                    {"kind": relay.ActionKind.BIND}, {"action_id": b"\x07" * 32}):
         assert not replace(stored, **change).records(wanted)
+
+
+# --- B04A: TV3 consumer actions on the wallet and faucet ports ------------------------
+
+def challenge(**overrides: object) -> accounts.NewChallenge:
+    values: dict[str, object] = {
+        "user_id": uuid4(), "chain_id": 31337, "address": ADDRESS, "domain": "gpu.example",
+        "purpose": accounts.ChallengePurpose.BIND, "binding_version": 0, "nonce_digest": B32,
+        "render": lambda challenge_id, issued_at, expires_at: "message", "ttl": timedelta(minutes=5),
+    }
+    return accounts.NewChallenge(**(values | overrides))  # type: ignore[arg-type]
+
+
+def claim(**overrides: object) -> accounts.ClaimRequest:
+    values: dict[str, object] = {
+        "user_id": uuid4(), "request_key": uuid4(), "request_fingerprint": B32, "binding_id": uuid4(),
+        "recipient": ADDRESS, "claim_epoch": 10, "expires_at": 10 * 86400 + 60,
+    }
+    return accounts.ClaimRequest(**(values | overrides))  # type: ignore[arg-type]
+
+
+def test_the_challenge_purposes_are_the_signed_words() -> None:
+    assert [purpose.value for purpose in accounts.ChallengePurpose] == ["BIND", "REBIND"]
+
+
+def test_a_challenge_needs_the_binding_version_and_the_message_renderer() -> None:
+    assert challenge(binding_version=3, purpose=accounts.ChallengePurpose.REBIND).binding_version == 3
+    for change in ({"binding_version": -1}, {"binding_version": True}, {"render": "text"}):
+        with pytest.raises(ChainValueError):
+            challenge(**change)
+
+
+def test_consume_takes_the_stored_version_and_has_no_replay_success() -> None:
+    assert list(inspect.signature(accounts.WalletStore.consume_and_bind).parameters) == [
+        "self", "challenge_id", "user_id",
+    ]
+    assert {result.value for result in accounts.BindResult} == {
+        "BOUND", "NOT_FOUND", "EXPIRED", "CONSUMED", "ADDRESS_IN_USE", "STALE_VERSION",
+    }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    ({"recipient": bytes(20)}, {"claim_epoch": -1}, {"expires_at": 10 * 86400}, {"expires_at": 11 * 86400 + 1},
+     {"expires_at": True}),
+)
+def test_a_claim_expires_inside_its_epoch(overrides: dict[str, object]) -> None:
+    claim(expires_at=11 * 86400)  # the last allowed second
+    with pytest.raises(ChainValueError):
+        claim(**overrides)
+
+
+def test_a_claim_action_is_a_mint_whose_action_and_business_ids_are_the_claim_id() -> None:
+    mint = action(kind=relay.ActionKind.MINT_CLAIM, decision=None)
+    accounts.check_claim_action(mint)
+    for change in ({"kind": relay.ActionKind.BIND}, {"business_id": b"\x07" * 32}):
+        with pytest.raises(ChainValueError):
+            accounts.check_claim_action(replace(mint, **change))
+
+
+def test_faucet_limits_keep_the_manifest_order_and_a_positive_cooldown() -> None:
+    accounts.FaucetLimits(amount=5, cooldown=timedelta(seconds=1), daily_cap=5)
+    for change in ({"daily_cap": 4}, {"cooldown": timedelta(0)}):
+        with pytest.raises(ChainValueError):
+            accounts.FaucetLimits(**({"amount": 5, "cooldown": timedelta(seconds=1), "daily_cap": 5} | change))
+
+
+def test_eligibility_names_a_time_exactly_for_a_cooldown() -> None:
+    until = datetime(2026, 1, 1, tzinfo=UTC)
+    accounts.Eligibility(accounts.ReserveResult.COOLDOWN, until)
+    accounts.Eligibility(accounts.ReserveResult.RESERVED, None)
+    for result, when in ((accounts.ReserveResult.COOLDOWN, None), (accounts.ReserveResult.CAP_REACHED, until),
+                         (accounts.ReserveResult.KEY_REUSED, None)):
+        with pytest.raises(ChainValueError):
+            accounts.Eligibility(result, when)
+
+
+def test_a_claim_readback_takes_the_token_deployment_and_carries_the_whole_claim() -> None:
+    assert list(inspect.signature(accounts.FaucetStore.read_claim).parameters) == [
+        "self", "deployment", "user_id", "request_key",
+    ]
+    assert {field.name for field in fields(accounts.ClaimState)} >= {
+        "binding_id", "recipient", "claim_epoch", "expires_at",
+    }
+    assert [status.value for status in accounts.ClaimStatus] == ["RESERVED", "MINTED", "RELEASED"]

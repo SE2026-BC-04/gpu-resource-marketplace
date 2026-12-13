@@ -1,24 +1,38 @@
 """PROPOSED B04A ports for C-WALLET and C-FAUCET (interface §2.1, §5.3).
 
-No adapter, table or grant exists. Signature verification happens before ``consume_and_bind``, outside the transaction;
-the call re-checks expiry, ownership and consumption under lock. Limits are the caller's configuration.
+No adapter, table or grant exists. C-WALLET loads the stored message, compares the submitted text with it byte for
+byte and recovers the signer outside the transaction (C-ABI ``SIGNING.md`` section 2); ``consume_and_bind`` re-checks
+account, expiry, unused state and binding version under lock. Limits are the caller's configuration.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
-from gpu_marketplace.chain_relay.ports import NewAction
-from gpu_marketplace.common.chain_values import MAX_UINT256, require, require_bytes, require_int
+from gpu_marketplace.chain_relay.ports import ActionKind, NewAction
+from gpu_marketplace.common.chain_values import (
+    MAX_UINT256,
+    DeploymentKey,
+    require,
+    require_bytes,
+    require_int,
+)
 
 
 class ChallengePurpose(StrEnum):
-    LINK = "LINK"
+    """The words named in the signed statement (``SIGNING.md`` section 2.1)."""
+
+    BIND = "BIND"
     REBIND = "REBIND"
+
+
+MessageRenderer = Callable[[UUID, datetime, datetime], str]
+"""``(challenge_id, issued_at, expires_at)`` to the exact text to sign. Pure: the store calls it inside its insert."""
 
 
 @dataclass(frozen=True)
@@ -28,7 +42,9 @@ class NewChallenge:
     address: bytes
     domain: str
     purpose: ChallengePurpose
-    nonce_digest: bytes  # the nonce itself is never passed or stored
+    binding_version: int  # current at issue, from ``read_binding``; 0 when there is none
+    nonce_digest: bytes  # lookup key; the nonce itself is only inside the stored message
+    render: MessageRenderer
     ttl: timedelta
 
     def __post_init__(self) -> None:
@@ -36,7 +52,9 @@ class NewChallenge:
         require_bytes(self.address, 20, "address", nonzero=True)
         require(type(self.domain) is str and self.domain, "domain")
         require(isinstance(self.purpose, ChallengePurpose), "purpose")
+        require_int(self.binding_version, "binding_version")
         require_bytes(self.nonce_digest, 32, "nonce_digest", nonzero=True)
+        require(callable(self.render), "render")
         require(type(self.ttl) is timedelta and self.ttl > timedelta(0), "ttl")
 
 
@@ -45,13 +63,28 @@ class IssuedChallenge:
     challenge_id: UUID
     issued_at: datetime
     expires_at: datetime
+    message: str
+
+
+@dataclass(frozen=True)
+class StoredChallenge:
+    """What verification compares against. ``binding_version`` is the one stored at issue."""
+
+    challenge: IssuedChallenge
+    user_id: UUID
+    chain_id: int
+    address: bytes
+    domain: str
+    purpose: ChallengePurpose
+    binding_version: int
+    consumed_at: datetime | None
 
 
 class BindResult(StrEnum):
     BOUND = "BOUND"
-    ALREADY_BOUND = "ALREADY_BOUND"  # same challenge, same user
+    NOT_FOUND = "NOT_FOUND"  # unknown, another account's, or the account is not active
     EXPIRED = "EXPIRED"
-    CONSUMED = "CONSUMED"
+    CONSUMED = "CONSUMED"  # every second submission, also the same proof again
     ADDRESS_IN_USE = "ADDRESS_IN_USE"
     STALE_VERSION = "STALE_VERSION"
 
@@ -59,8 +92,17 @@ class BindResult(StrEnum):
 @dataclass(frozen=True)
 class Binding:
     result: BindResult
-    binding_id: UUID | None  # set for BOUND and ALREADY_BOUND
+    binding_id: UUID | None  # set for BOUND
     version: int | None
+
+
+@dataclass(frozen=True)
+class CurrentBinding:
+    """The ACTIVE binding of one account on one chain."""
+
+    binding_id: UUID
+    address: bytes
+    version: int
 
 
 @dataclass(frozen=True)
@@ -73,12 +115,23 @@ class ChallengeState:
 
 
 class WalletStore(Protocol):
-    def issue_challenge(self, challenge: NewChallenge) -> IssuedChallenge: ...
+    def issue_challenge(self, challenge: NewChallenge) -> IssuedChallenge:
+        """Store the challenge with the text ``render`` returns for it."""
+        ...
 
-    def consume_and_bind(self, challenge_id: UUID, user_id: UUID, expected_version: int) -> Binding:
-        """``expected_version`` is the current binding version, 0 when the user has none on that chain.
+    def load_challenge(self, challenge_id: UUID, user_id: UUID) -> StoredChallenge | None:
+        """``None`` for an unknown challenge or another account's."""
+        ...
 
-        Raises ``CommitOutcomeUnknown``: ``read_challenge`` shows whether it was consumed and the binding it made.
+    def read_binding(self, user_id: UUID, chain_id: int) -> CurrentBinding | None:
+        """Chooses BIND or REBIND, gives C-FAUCET the recipient and is read again after an unknown COMMIT."""
+        ...
+
+    def consume_and_bind(self, challenge_id: UUID, user_id: UUID) -> Binding:
+        """Valid only while the database clock is before ``expires_at``; at or after it the result is ``EXPIRED``.
+
+        The stored ``binding_version`` must equal the current one. Raises ``CommitOutcomeUnknown``: ``read_challenge``
+        shows whether it was consumed and the binding it made.
         """
         ...
 
@@ -89,25 +142,45 @@ class WalletStore(Protocol):
 
 @dataclass(frozen=True)
 class FaucetLimits:
+    """``amount`` and ``daily_cap`` are token base units. The supply cap stays a manifest and contract check."""
+
     amount: int
     cooldown: timedelta
     daily_cap: int
 
     def __post_init__(self) -> None:
         require_int(self.amount, "amount", minimum=1, maximum=MAX_UINT256)
-        require(type(self.cooldown) is timedelta and self.cooldown >= timedelta(0), "cooldown")
-        require_int(self.daily_cap, "daily_cap", minimum=1, maximum=MAX_UINT256)
+        require(type(self.cooldown) is timedelta and self.cooldown > timedelta(0), "cooldown")
+        require_int(self.daily_cap, "daily_cap", minimum=self.amount, maximum=MAX_UINT256)
+
+
+_SECONDS_PER_DAY = 86400
 
 
 @dataclass(frozen=True)
 class ClaimRequest:
+    """``claim_epoch`` comes from chain time, ``expires_at`` is in unix seconds inside that UTC day."""
+
     user_id: UUID
     request_key: UUID
     request_fingerprint: bytes
     binding_id: UUID
+    recipient: bytes
+    claim_epoch: int
+    expires_at: int
 
     def __post_init__(self) -> None:
         require_bytes(self.request_fingerprint, 32, "request_fingerprint")
+        require_bytes(self.recipient, 20, "recipient", nonzero=True)
+        require_int(self.claim_epoch, "claim_epoch")
+        start = self.claim_epoch * _SECONDS_PER_DAY
+        require_int(self.expires_at, "expires_at", minimum=start + 1, maximum=start + _SECONDS_PER_DAY)
+
+
+def check_claim_action(action: NewAction) -> None:
+    """The claim id of a ``MINT_CLAIM`` is its ``action_id`` and its ``business_id``."""
+    require(action.kind is ActionKind.MINT_CLAIM, "kind")
+    require(action.business_id == action.action_id, "business_id")
 
 
 class ReserveResult(StrEnum):
@@ -126,29 +199,71 @@ class Reservation:
     cooldown_until: datetime | None  # set for COOLDOWN
 
 
+@dataclass(frozen=True)
+class ClaimFacts:
+    """Gathered by the store under its lock. Every RESERVED and MINTED claim counts."""
+
+    account_last_claim_at: datetime | None
+    wallet_last_claim_at: datetime | None
+    claimed_in_epoch: int  # base units of the request's ``claim_epoch``
+
+
+@dataclass(frozen=True)
+class Eligibility:
+    result: ReserveResult  # RESERVED means eligible
+    cooldown_until: datetime | None
+
+    def __post_init__(self) -> None:
+        require(
+            self.result in (ReserveResult.RESERVED, ReserveResult.COOLDOWN, ReserveResult.CAP_REACHED), "result"
+        )
+        require((self.cooldown_until is not None) == (self.result is ReserveResult.COOLDOWN), "cooldown_until")
+
+
+class EligibilityRule(Protocol):
+    """C-FAUCET's pure rule; the store calls it inside the lock with database time."""
+
+    def __call__(self, facts: ClaimFacts, limits: FaucetLimits, now: datetime) -> Eligibility: ...
+
+
 class FinishResult(StrEnum):
     MINTED = "MINTED"
     RELEASED = "RELEASED"
     STILL_OPEN = "STILL_OPEN"
 
 
+class ClaimStatus(StrEnum):
+    RESERVED = "RESERVED"
+    MINTED = "MINTED"
+    RELEASED = "RELEASED"
+
+
 @dataclass(frozen=True)
 class ClaimState:
     claim_id: bytes
     request_fingerprint: bytes
-    state: str  # RESERVED, MINTED or RELEASED
+    state: ClaimStatus
     version: int
+    binding_id: UUID
+    recipient: bytes
+    claim_epoch: int
+    expires_at: int
 
 
 class FaucetStore(Protocol):
     def reserve_claim(self, request: ClaimRequest, limits: FaucetLimits, action: NewAction) -> Reservation:
-        """Insert the claim and enqueue its ``MINT_CLAIM`` in one transaction."""
+        """Insert the claim and enqueue its ``MINT_CLAIM`` in one transaction.
+
+        The claim id is ``action.action_id`` (``check_claim_action``) and ``action.deployment`` is the token. A recipient
+        or chain that does not match the binding is ``BINDING_STALE``. Eligibility is the ``EligibilityRule`` the store
+        was built with.
+        """
         ...
 
     def finish_claim(self, claim_id: bytes, expected_version: int) -> FinishResult: ...
 
-    def read_claim(self, user_id: UUID, request_key: UUID) -> ClaimState | None:
-        """Readback for ``reserve_claim``."""
+    def read_claim(self, deployment: DeploymentKey, user_id: UUID, request_key: UUID) -> ClaimState | None:
+        """Readback for ``reserve_claim``; the token deployment gives the lock that call holds."""
         ...
 
     def read_claim_by_id(self, claim_id: bytes) -> ClaimState | None:
