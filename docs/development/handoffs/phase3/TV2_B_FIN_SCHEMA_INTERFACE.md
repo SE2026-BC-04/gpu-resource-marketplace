@@ -253,7 +253,7 @@ Value types, all frozen dataclasses. `bytes32` and `address` are `bytes` of exac
 - `apply_finalized(stream, expected_generation: int, expected_block: int, blocks: tuple[FinalizedBlock, ...], events: tuple[FinalizedEvent, ...], projection_changes: tuple[EscrowChange, ...]) -> ApplyResult`. `expected_block` is the checkpoint the batch was built on; `blocks` starts at `expected_block + 1` and is contiguous; events are in `(block_number, log_index)` order.
 - `ApplyResult` is the `StrEnum` `APPLIED`, `STALE_CHECKPOINT`, `GAP`, `CONFLICT`, `QUARANTINED`. `StartResult` is `CREATED`, `ALREADY_RECORDED`, `CONFLICT`. `QuarantineResult` is `QUARANTINED`, `STALE_CHECKPOINT`.
 - Quarantine reason values are not fixed; the port takes a `str`, A-IDX proposes the values and TV2 adds the column check.
-- Provider-registration changes are not typed here: they wait for the provider action ownership in section 8.
+- **Provider-registration projection is a separate slice, B04B-P.** The B04B port above is the escrow projection only and does not wait for it. Until B04B-P lands, no provider change is carried, so the indexer must not advance the registry stream.
 
 **Compatibility with A-RPC (#221, `aa35e22`, not merged).** `BlockRef` carries `block_hash` as a string, `get_logs` returns raw mappings and the verifier reports finality as `NOT_ESTABLISHED`. This port therefore takes its own byte types: A-IDX converts and validates, and decides finality before it builds a batch. The port does not import A-RPC.
 
@@ -273,6 +273,19 @@ Value types, all frozen dataclasses. `bytes32` and `address` are `bytes` of exac
 ### 5.4 Typed ports and ACK ledger
 
 The signatures live in code, in [#231](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/231): `chain_accounts/ports.py` (B04A), `chain_index/ports.py` (B04B), `chain_relay/ports.py` (B04D), with `common/chain_values.py`. Where §5.1 to §5.3 list an operation's arguments, the code bundles them into value types (`LaneClaim` carries the lane version, `SignedAttempt` the attempt fields); the results and invariants are those above.
+
+**Unknown COMMIT, typed.** Each write has a read on its port; a readback takes the lock the in-doubt transaction would hold and then reads.
+
+| Write | Readback in #231 |
+|---|---|
+| `start_stream`, `apply_finalized` | `read_batch`, compared with `batch_applied` |
+| `quarantine` | `read_checkpoint` |
+| `enqueue` | `read_action`; `StoredAction.records` decides already recorded or conflict |
+| `ensure_lane`, `claim_lane`, `quarantine_lane` | `read_lane` |
+| `open_attempt`; `record_outcome` | `read_attempt`; `read_attempt_by_id` |
+| `close_action`, `quarantine_action` | `read_action_state` |
+| `issue_challenge`, `consume_and_bind` | `read_challenge` |
+| `reserve_claim`; `finish_claim` | `read_claim`; `read_claim_by_id` |
 
 | Slice | Source | Consumer ACK | Still missing |
 |---|---|---|---|
