@@ -245,11 +245,12 @@ def test_mined_without_event_only_records_nonce(relay):
     (row,) = relay.discover(1)
     receipt = p.Finality(p.MinedOutcome.MINED_SUCCESS, 12, PROOF.block_hash, 1, None)
     proof = replace(PROOF, digest_at_block=ACTION.expected_digest)
-    relay.step(
+    result = relay.step(
         ITEM,
         replace(VIEW, nonce=5, proof=proof, receipt=receipt, mined_hash=row.tx_hash),
     )
-    relay.store.record_outcome.assert_called_once_with(CLAIM, row.attempt_id, receipt)
+    assert result == "WAIT"
+    relay.store.record_outcome.assert_not_called()
     relay.store.close_action.assert_not_called()
 
 
@@ -361,4 +362,21 @@ def test_nonce_jump_after_known_mined_attempt_quarantines_lane(relay):
     assert result == "QUARANTINED"
     relay.store.quarantine_lane.assert_called_once_with(LANE, "UNKNOWN_NONCE_CONSUMER")
     relay.store.record_outcome.assert_not_called()
+    assert relay.send.call_count == 1
+
+
+def test_reverted_receipt_can_coexist_with_other_finalized_action_event(relay):
+    relay.step(ITEM, VIEW)
+    (row,) = relay.discover(1)
+    external_event = (b"e" * 32, 7)
+    proof = replace(PROOF, digest_at_block=ACTION.expected_digest, event=external_event)
+    receipt = p.Finality(p.MinedOutcome.MINED_REVERTED, 12, proof.block_hash, 0, None)
+    relay.store.record_outcome.return_value = p.RecordResult.RECORDED
+    result = relay.step(
+        ITEM,
+        replace(VIEW, nonce=5, proof=proof, receipt=receipt, mined_hash=row.tx_hash),
+    )
+    assert result == p.RecordResult.RECORDED
+    relay.store.record_outcome.assert_called_once_with(CLAIM, row.attempt_id, receipt)
+    relay.store.close_action.assert_not_called()
     assert relay.send.call_count == 1

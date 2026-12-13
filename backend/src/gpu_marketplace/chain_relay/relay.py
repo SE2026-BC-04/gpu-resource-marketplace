@@ -294,12 +294,12 @@ class Relay:
                     ),
                     "finality",
                 )
-                if proof.event and (not success or proof.event[0] != mined.tx_hash):
-                    return "WAIT"
-                require(
-                    receipt.event == proof.event,
-                    "receipt_event",
-                )
+                if success:
+                    if not proof.event or proof.event[0] != mined.tx_hash:
+                        return "WAIT"
+                    require(receipt.event == proof.event, "receipt_event")
+                else:
+                    require(receipt.event is None, "reverted_receipt_event")
                 try:
                     return db.record_outcome(claim, mined.attempt_id, receipt)
                 except CommitOutcomeUnknown:
