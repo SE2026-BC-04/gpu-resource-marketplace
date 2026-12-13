@@ -216,6 +216,7 @@ def test_preflight_accepts_the_approved_graph(at_r2: Engine, script: ScriptDirec
         "0015_job_purge",
         "0016_dispute_schema",
         "0017_admin_aggregate_grants",
+        "0018_signed_result_read_grants",
     )
     with at_r2.connect() as connection:
         module.run_preflight(connection, [REVISION], script.get_revision(R2_REVISION).module)
