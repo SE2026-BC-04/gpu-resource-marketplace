@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import FrozenInstanceError, fields, replace
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -148,6 +149,44 @@ def test_results_carry_only_the_subject_and_one_verdict_and_cannot_change() -> N
         Compared(SUBJECT, "MATCH")  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         DisputeSubject(dispute_id=str(uuid4()), job_id=uuid4(), result_id=uuid4())  # type: ignore[arg-type]
+
+
+def test_constructor_errors_carry_no_input() -> None:
+    sentinel = "SENTINEL-DIGEST-do-not-print"
+    wrong: Any = sentinel
+    attempts = (
+        lambda: DisputeSubject(dispute_id=wrong, job_id=uuid4(), result_id=uuid4()),
+        lambda: DisputeSubject(dispute_id=uuid4(), job_id=wrong, result_id=uuid4()),
+        lambda: DisputeSubject(dispute_id=uuid4(), job_id=uuid4(), result_id=wrong),
+        lambda: Compared(wrong, Comparison.MATCH),
+        lambda: Compared(SUBJECT, wrong),
+        lambda: Refused(wrong, Refusal.EVIDENCE_UNAVAILABLE),
+        lambda: Refused(SUBJECT, wrong),
+    )
+    for attempt in attempts:
+        with pytest.raises(TypeError) as caught:
+            attempt()
+        error = caught.value
+        assert sentinel not in str(error) + repr(error)
+        assert error.__context__ is None and error.__cause__ is None
+
+
+def test_category_errors_carry_no_input() -> None:
+    sentinel = "SENTINEL-DIGEST-do-not-print"
+    wrong: Any = sentinel.encode()
+    attempts: tuple[tuple[type[Exception], Any, Any], ...] = (
+        (ValueError, sentinel, None),
+        (ValueError, "SUCCESS", sentinel),
+        (ValueError, "FAILED", sentinel),
+        (TypeError, wrong, None),
+        (TypeError, "FAILED", wrong),
+    )
+    for expected, outcome, failure_reason in attempts:
+        with pytest.raises(expected) as caught:
+            category(outcome, failure_reason)
+        error = caught.value
+        assert sentinel not in str(error) + repr(error)
+        assert error.__context__ is None and error.__cause__ is None
 
 
 def test_reference_values_reach_no_repr_result_or_log(caplog: pytest.LogCaptureFixture) -> None:
