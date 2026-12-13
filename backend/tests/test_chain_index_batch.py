@@ -92,7 +92,7 @@ class Store:
     def read_checkpoint(self, stream):
         return self.checkpoint
 
-    def read_initialization(self, stream):
+    def read_initialization(self, stream, deploy_block, escrow_ids):
         return self.initialization
 
     def start_stream(self, stream, block, events, projection_changes):

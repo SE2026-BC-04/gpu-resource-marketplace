@@ -244,6 +244,11 @@ def initialization_applied(
     )
 
 
+def initialization_escrow_ids(changes: tuple[EscrowChange, ...]) -> tuple[bytes, ...]:
+    """The exact projection-key set whose rows must be present in initialization readback."""
+    return tuple(sorted({change.escrow_id for change in changes}))
+
+
 def initialization_absent(stored: InitializationReadback) -> bool:
     """An exact empty locking snapshot proves that an atomic initialization rolled back."""
     return stored.checkpoint is None and stored.block is None and not stored.events and not stored.escrows
@@ -320,8 +325,10 @@ class ChainIndexStore(Protocol):
         """
         ...
 
-    def read_initialization(self, stream: DeploymentKey) -> InitializationReadback:
-        """Read the complete initialization snapshot under the same deployment/checkpoint lock."""
+    def read_initialization(
+        self, stream: DeploymentKey, deploy_block: int, escrow_ids: tuple[bytes, ...]
+    ) -> InitializationReadback:
+        """Read checkpoint, the exact deployment block/events, and exactly these projection rows under one lock."""
         ...
 
     def apply_finalized(

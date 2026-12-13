@@ -23,6 +23,7 @@ from gpu_marketplace.chain_index.ports import (
     check_initialization_shape,
     initialization_absent,
     initialization_applied,
+    initialization_escrow_ids,
 )
 
 
@@ -166,6 +167,7 @@ class BoundedEscrowIndexer:
                 return await self._quarantine(None, "REMOVED_FINALIZED_LOG")
             deployment_events = tuple(item.event for item in deployment_logs)
             deployment_changes = tuple(item.change for item in deployment_logs if item.change is not None)
+            deployment_escrow_ids = initialization_escrow_ids(deployment_changes)
             try:
                 check_initialization_shape(deploy, deployment_events, deployment_changes)
             except ValueError:
@@ -177,7 +179,7 @@ class BoundedEscrowIndexer:
                     self._cfg.stream, deploy, deployment_events, deployment_changes
                 )
             except CommitOutcomeUnknown:
-                readback = self._store.read_initialization(self._cfg.stream)
+                readback = self._store.read_initialization(self._cfg.stream, deploy.number, deployment_escrow_ids)
                 if initialization_applied(
                     readback, self._cfg.stream, deploy, deployment_events, deployment_changes
                 ):
