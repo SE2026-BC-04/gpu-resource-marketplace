@@ -1,9 +1,4 @@
-"""Read the currently authorized subset of the Admin dashboard aggregates.
-
-The public nine-field DTO remains unmounted while the API role lacks access to the Signed Result and rejected-Inbox
-aggregate sources. The minimum read path remains subject to the shared privilege contract. Migration 0016 supplies the
-open-Dispute count. This component never substitutes unavailable fields with zero.
-"""
+"""Read the approved nine Admin dashboard counts in one API-role snapshot."""
 
 from __future__ import annotations
 
@@ -16,17 +11,19 @@ from sqlalchemy.orm import Session
 from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
 from gpu_marketplace.repositories.unit_of_work import API_IDENTITY, PostgresUnitOfWork, Transaction
 
-_AVAILABLE_COUNT_COLUMNS = (
+_COUNT_COLUMNS = (
     "worker_count",
     "listing_count",
     "queued_jobs",
     "running_jobs",
     "completed_jobs",
     "failed_jobs",
+    "accepted_signed_results",
+    "rejected_inbox_results",
     "open_disputes",
 )
 
-_AVAILABLE_COUNTS = text(
+_COUNTS = text(
     "SELECT "
     "(SELECT count(*) FROM public.workers) AS worker_count, "
     "(SELECT count(*) FROM public.gpu_listings) AS listing_count, "
@@ -34,6 +31,8 @@ _AVAILABLE_COUNTS = text(
     "count(*) FILTER (WHERE status = 'RUNNING') AS running_jobs, "
     "count(*) FILTER (WHERE status = 'COMPLETED') AS completed_jobs, "
     "count(*) FILTER (WHERE status = 'FAILED') AS failed_jobs, "
+    "(SELECT count(job_id) FROM public.signed_results) AS accepted_signed_results, "
+    "(SELECT rejected_inbox_results FROM public.admin_rejected_inbox_count) AS rejected_inbox_results, "
     "(SELECT count(*) FROM public.disputes WHERE status = 'OPEN') AS open_disputes "
     "FROM public.jobs"
 )
@@ -44,8 +43,8 @@ class AdminDashboardReadUnavailable(Exception):
 
 
 @dataclass(frozen=True, slots=True)
-class AdminDashboardAvailableCounts:
-    """Only Dashboard counts currently readable under the API role; never a public response DTO."""
+class AdminDashboardCounts:
+    """The exact nine-field Dashboard projection, validated without defaults or unavailable-field substitution."""
 
     worker_count: int
     listing_count: int
@@ -53,6 +52,8 @@ class AdminDashboardAvailableCounts:
     running_jobs: int
     completed_jobs: int
     failed_jobs: int
+    accepted_signed_results: int
+    rejected_inbox_results: int
     open_disputes: int
 
     def __post_init__(self) -> None:
@@ -65,8 +66,8 @@ class AdminDashboardAvailableCounts:
 class PostgresAdminDashboardReader:
     """Run one bounded, read-only aggregate as the native API login.
 
-    Timeout values are explicit caller inputs. The single SELECT uses one PostgreSQL statement snapshot and only reads
-    tables already granted to ``gpm_api_rw``. It does not read the unavailable Signed Result or Inbox counts.
+    Timeout values are explicit caller inputs. The single SELECT uses one PostgreSQL statement snapshot. The rejected
+    Inbox count comes only from the approved count-only view; this query never reads ``result_inbox.state``.
     """
 
     def __init__(
@@ -83,18 +84,18 @@ class PostgresAdminDashboardReader:
             statement_timeout_ms=statement_timeout_ms,
         )
 
-    def read_available_counts(
+    def read_counts(
         self, *, report: UowCleanupReportSink | None = None
-    ) -> AdminDashboardAvailableCounts:
-        """Return only the seven counts whose source columns the API role can currently read."""
+    ) -> AdminDashboardCounts:
+        """Return all nine approved counts from one operation-bound read UoW."""
         return self._unit.read(self._read, report=report)
 
     @staticmethod
-    def _read(transaction: Transaction) -> AdminDashboardAvailableCounts:
-        row = transaction.execute(_AVAILABLE_COUNTS).mappings().one()
-        if not isinstance(row, Mapping) or set(row.keys()) != set(_AVAILABLE_COUNT_COLUMNS):
+    def _read(transaction: Transaction) -> AdminDashboardCounts:
+        row = transaction.execute(_COUNTS).mappings().one()
+        if not isinstance(row, Mapping) or set(row.keys()) != set(_COUNT_COLUMNS):
             raise AdminDashboardReadUnavailable() from None
         try:
-            return AdminDashboardAvailableCounts(*(row[column] for column in _AVAILABLE_COUNT_COLUMNS))
+            return AdminDashboardCounts(*(row[column] for column in _COUNT_COLUMNS))
         except (TypeError, ValueError, AdminDashboardReadUnavailable):
             raise AdminDashboardReadUnavailable() from None
