@@ -14,7 +14,7 @@ import hashlib
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from enum import StrEnum
+from enum import Enum, StrEnum
 from typing import Protocol
 from uuid import UUID
 
@@ -288,6 +288,15 @@ class LaneState:
     version: int
 
 
+class NotRead(Enum):
+    """A column that a readback did not select. Never a stored value."""
+
+    NOT_READ = "NOT_READ"
+
+
+NOT_READ = NotRead.NOT_READ
+
+
 @dataclass(frozen=True)
 class StoredAttempt:
     attempt_id: UUID
@@ -298,6 +307,56 @@ class StoredAttempt:
     outcome: str  # UNRESOLVED, MINED_SUCCESS, MINED_REVERTED or CANNOT_TAKE_EFFECT
     block_number: int | None
     block_hash: bytes | None
+    # An adapter fills all of these; ``None`` is a persisted SQL NULL. ``NOT_READ`` only keeps older constructors
+    # valid: a row with it matches neither write, also where every written value is NULL.
+    replaces: UUID | None | NotRead = NOT_READ
+    cleared_block_number: int | None | NotRead = NOT_READ
+    cleared_block_hash: bytes | None | NotRead = NOT_READ
+    receipt_status: int | None | NotRead = NOT_READ
+    event: tuple[bytes, int] | None | NotRead = NOT_READ  # (tx_hash, log_index)
+
+    def records_attempt(self, attempt: SignedAttempt) -> bool:
+        """Readback of ``open_attempt``: this row is exactly that write, as inserted.
+
+        A row that already has an outcome or evidence does not match, so the caller sends nothing on it.
+        """
+        return (
+            self.outcome,
+            self.block_number,
+            self.block_hash,
+            self.receipt_status,
+            self.event,
+            self.action_ref,
+            self.nonce,
+            self.signed_tx,
+            self.tx_hash,
+            self.replaces,
+            self.cleared_block_number,
+            self.cleared_block_hash,
+        ) == (
+            "UNRESOLVED",
+            None,
+            None,
+            None,
+            None,
+            attempt.action_ref,
+            attempt.nonce,
+            attempt.signed_tx,
+            attempt.tx_hash,
+            attempt.replaces,
+            attempt.cleared_block_number,
+            attempt.cleared_block_hash,
+        )
+
+    def records_outcome(self, finality: Finality) -> bool:
+        """Readback of ``record_outcome``: the recorded evidence is exactly this one."""
+        return (self.outcome, self.block_number, self.block_hash, self.receipt_status, self.event) == (
+            finality.outcome.value,
+            finality.block_number,
+            finality.block_hash,
+            finality.receipt_status,
+            finality.event,
+        )
 
 
 @dataclass(frozen=True)
