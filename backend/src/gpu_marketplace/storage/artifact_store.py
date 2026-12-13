@@ -119,6 +119,7 @@ class S3ArtifactStore:
 
     def delete(self, *, principal: ArtifactPrincipal, object_id: UUID) -> ArtifactState:
         self._repository.mark_delete(principal.user_id, object_id)
+        checkpoint = self._repository.delete_checkpoint(object_id)  # before the listing
         keys = (_staging(object_id), _final(object_id))
         try:
             for key in keys:
@@ -127,7 +128,7 @@ class S3ArtifactStore:
             remaining = sum(len(self._objects.versions(key)) for key in keys)
         except (StoreRejected, StoreUnknown):
             return ArtifactState.DELETE_PENDING  # recorded; a later call finishes it
-        deleted = self._repository.confirm_deleted(object_id, remaining_versions=remaining)
+        deleted = self._repository.confirm_deleted(object_id, checkpoint=checkpoint, remaining_versions=remaining)
         return ArtifactState.DELETED if deleted else ArtifactState.DELETE_PENDING
 
     def _spool(self, ticket: OperationTicket, chunks: Iterable[bytes], body: Any) -> None:
