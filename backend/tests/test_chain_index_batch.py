@@ -307,7 +307,7 @@ def deployment_logs() -> list[dict]:
 
 
 def test_deployment_block_initialization_persists_funding_and_binding_together():
-    rpc, store = Rpc(deployment_logs(), head=2), Store(), Store()
+    rpc, store = Rpc(deployment_logs(), head=2), Store()
 
     result = asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
 
@@ -359,7 +359,7 @@ def test_already_recorded_with_incomplete_projection_readback_is_quarantined():
     assert store.quarantines == ["DEPLOYMENT_BLOCK_CONFLICT"]
 
 def test_restart_does_not_reinitialize_or_double_apply_deployment_projection():
-    rpc, store = Rpc(deployment_logs(), head=2)
+    rpc, store = Rpc(deployment_logs(), head=2), Store()
     asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
     original_projection = store.initialization.escrows
 
