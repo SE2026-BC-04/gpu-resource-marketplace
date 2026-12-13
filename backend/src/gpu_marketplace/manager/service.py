@@ -85,7 +85,9 @@ async def run_manager(
         logger.info(
             "manager_startup_preflight_complete",
             extra={
-                "manager_groups": sorted(group.value for group in ManagerGroup),
+                "manager_groups": sorted(
+                    group.value for group in supervisor.configured_groups
+                ),
             },
         )
         logger.info("manager_process_started")
