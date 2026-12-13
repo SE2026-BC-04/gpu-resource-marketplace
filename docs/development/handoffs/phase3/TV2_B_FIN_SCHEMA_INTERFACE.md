@@ -78,17 +78,19 @@ TV4 answered `ACK_WITH_ACTIONS` on #215 at `7cfa475`: `escrow_intents` is the si
 
 | Group | Columns | Written |
 |---|---|---|
-| Identity and request | `intent_id` (server UUIDv4), `client_id` (`users`, `RESTRICT`), `request_key`, `listing_id`, `requested_gpu_count`, `duration_seconds`, `created_at`, `admit_by` | at insert, immutable |
-| Quote | `quoted_at`, `request_sha256`, `listing_updated_at`, `price_per_hour`, deployment key, `escrow_id`, `payer`, `payee`, `amount`, `expires_at`, `provider_ref`, `provider_version`, `payer_binding_id` | all null, then all set once |
+| Identity and request | `intent_id` (server UUIDv4), `client_id` (`users`, `RESTRICT`), `request_key`, `listing_id`, `requested_gpu_count`, `duration_seconds`, `attachment_object_id` (nullable, the client's chosen object), `created_at`, `admit_by` | at insert, immutable |
+| Quote | `quoted_at`, `request_sha256`, `price_per_gpu_second_base_units`, `price_version`, `listing_version`, deployment key, `escrow_id`, `payer`, `payee`, `amount`, `expires_at`, `provider_ref`, `provider_version`, `payer_binding_id` | all null, then all set once |
 | Decision | `state` (`PENDING`, `ADMITTED`, `ABORTED_NO_JOB`), `decided_at`, `job_id` | once, from `PENDING` |
 
-- Unique `(client_id, request_key)`; unique (deployment key, `escrow_id`) where quoted; unique `job_id` where set. The same key with another request is `IDEMPOTENCY_CONFLICT`.
-- `request_sha256` is the quote request fingerprint and includes the attachment identity, so it is written with the quote and not at insert: the order stays intent, pin, fingerprint, quote.
+- Unique `(client_id, request_key)`; unique (deployment key, `escrow_id`) where quoted; unique `job_id` where set. A replay compares **every** pre-quote request field, `attachment_object_id` included, before the row is reused; any difference is `IDEMPOTENCY_CONFLICT`. The later pin must name that same object.
+- `request_sha256` is the quote request fingerprint and includes the attachment key (`null` or the pinned identity, B-STORE handoff section 5). It is written with the quote, after the server has pinned and resolved the reference; the order stays intent, pin, fingerprint, quote. The insert-time fields are a separate replay guard, not an early fingerprint.
+- **Price snapshot.** `price_per_gpu_second_base_units` is the positive funded unit price from D-PRICE, in base units, and `amount` is the total in base units. `price_version` and `listing_version` are commercial versions: allocation, release and edits of the mock price do not change them. `mock_price_per_hour` is never converted into a funded price, and `updated_at` is not a version. **Open with TV4:** exact column types, initial and backfill values, the version columns on `gpu_listings` (a later TV2 revision) and the optimistic `PATCH` encoding.
 - `admit_by` is database time plus a configured lifetime (`PENDING_PARAMS`). A quote and an `ADMITTED` decision are refused at or after it. Passing it decides nothing by itself and releases no pin.
 - `decided_at` is null exactly while `PENDING`; `job_id` is set exactly when `ADMITTED`. A decided row never changes.
 - **Transaction and lock.** Quote publication, pin, admission and abort each take the intent row `FOR UPDATE` first, then re-read the deadline from the database clock. Where admission also needs the Worker fence, Listing and Job locks, their order against the intent row is **open** and is fixed with B-ADMIT before any code.
 - **ACL.** API: `INSERT` identity and request columns, `SELECT`, `UPDATE` of the quote group under a once-only guard. The decision columns are granted only with B-ADMIT, to the role that owns admission. Indexer, Relayer and Manager: `SELECT`, as in section 3.
-- **For TV4 to confirm:** the price and Listing version snapshot (`price_per_hour`, `listing_updated_at`), the request columns, the deadline rule and the decision semantics. Quote DTO fields are not defined here.
+- **Lock order with the Worker fence, Listing and Job blocks the admission transaction** until B-ADMIT fixes it.
+- **For TV4:** this revision applies the corrections of the `ACK_WITH_ACTIONS` on `8f7d345` and awaits the re-ACK. Quote DTO fields are not defined here.
 
 ### 2.3 B04D: actions, attempts, nonce lanes (A-RELAY)
 
@@ -310,7 +312,7 @@ The signatures live in code, in [#231](https://github.com/SE2026-BC-04/gpu-resou
 | B04A | TV2 (path and port) | TV3: pending | ACK, G3, DDL and ACL |
 | B04B | TV2 (path and port) | TV1: pending on exact types in #231 | ACK, G3, DDL and ACL |
 | B04D | TV2 (path and port) | TV1: operation direction only (#189) | ACK of types and proof types, G3, DDL and ACL |
-| `escrow_intents` | TV2 proposal (§2.2.1) | TV4: `ACK_WITH_ACTIONS` on the single record | TV4 confirmation of §2.2.1, lock order with B-ADMIT, G3, DDL and ACL |
+| `escrow_intents` | TV2 proposal (§2.2.1) | TV4: `ACK_WITH_ACTIONS` on the single record and on `8f7d345`, corrections applied | TV4 re-ACK of §2.2.1, price and version types, lock order with B-ADMIT, G3, DDL and ACL |
 
 ## 6. Outside this interface
 
