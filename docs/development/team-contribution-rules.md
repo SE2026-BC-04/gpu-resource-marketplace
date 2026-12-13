@@ -35,7 +35,7 @@ Read the relevant source documents before editing:
 | Team leader / delegated maintainer | Coordinate work, record decisions; may merge only when the account has GitHub merge permission and all required gates pass | Bypass review/CI gates, self-approve or self-merge |
 | Codex / automation | Propose changes and review against `AGENTS.md` and approved docs | Push/merge/change settings autonomously; count as required independent human review |
 
-**Minimum independent human reviews:** L0/L1 changes require **one independent human reviewer**; L2/L3 changes require **two independent human reviewers**. The reviewer count is unchanged. A human reviewer may record acceptance either by submitting GitHub's `Approve` review or by posting an explicit approval comment on the PR conversation or a review thread. For comment-based acceptance, the reviewer must clearly say `Approved for merge` (optionally naming the reviewed HEAD SHA) after reviewing the current diff. The reviewer must be independent of the PR author; the author cannot review, approve, or merge their own PR. Vague positive comments do not count. Any new commit invalidates prior acceptance until the required reviewer(s) confirm the new HEAD. Codex or other automated comments never count. These comments satisfy the team's review-evidence rule only; if GitHub branch protection separately requires submitted approvals, that technical gate still applies and must not be bypassed. For L2/L3, this review confirmation does not replace the prior team-lead/stakeholder decision required for the change itself. Consult [Change Control](change-control.md) for levels.
+**Baseline review evidence:** Until [§11](#11-phase-3-review-policy) is effective and applies to a Phase 3 MVP PR, L0/L1 changes require one independent human reviewer and L2/L3 changes require two. A reviewer may record approval with GitHub `Approve` or an explicit approval comment after reviewing the current diff; authors never review, approve or merge their own PR. A new commit renews confirmation under this baseline. Agent-assisted or automated evidence is not a human review or approval. If GitHub branch protection requires submitted approvals, that gate remains separate and must not be bypassed. Review confirmation does not replace a prior L2/L3 team-lead or stakeholder decision. For Phase 3 MVP PRs covered by effective §11, that section replaces only the reviewer-count and review-renewal rules; all other gates remain.
 
 ## 3. Before a change: task assignment and scope
 
@@ -59,6 +59,8 @@ Read the relevant source documents before editing:
 | `hotfix/<task>-<slug>` | Urgent correction | Still requires PR, focused test, independent approval and rollback plan |
 
 Use lowercase ASCII letters/digits/hyphens in branch suffixes; `<task>` may be a short issue number or descriptive key if no tracker ID exists (e.g. `docs/api-contract-sync`). Branch from the latest `main`; do not share a personal feature branch among unrelated tasks. Delete integrated topic branches when no longer needed. Never amend or force-push someone else's published branch without the author's consent.
+
+**Phase 3 MVP branch rule:** after this policy takes effect, delivery branches follow the single format in [§11.5](#11.5-phase-3-mvp-branch-naming). Put the Delivery ID and any legacy task IDs in the PR description. Existing branches need not be renamed; governance and cross-cutting work without a delivery ID may use a descriptive task key.
 
 **Safe start (examples, not commands to run before authorization):**
 
@@ -94,13 +96,13 @@ git commit -m "docs(api): record approved login rules"
 - PR title follows the same Conventional Commit format as commits, e.g. `docs(api): synchronize accepted v0.5`. Target `main`; link assigned task/issue, owning module, changed paths, FR/NFR/ADR/test IDs, scope exclusions and any design approvals.
 - Complete [.github PR template](../../.github/pull_request_template.md), including the *actual* observed tests and `NOT_RUN` cases. If the PR changes an approved design, link its **prior** team-lead change decision.
 - Include screenshots only when a visible UI change merits them; sensitive data must be removed. Reproduce bug fixes through a regression scenario (manual only if automated test is not yet possible and the reason is recorded).
-- Use `@codex review` on an open PR if Codex GitHub review is enabled. Codex findings are advisory; reviewer and leader resolve P0/P1 concerns independently.
-- A reviewer must read the actual diff and check business boundaries (not only green CI). Findings should give a file/line, expected contract and practical fix. The author fixes in the **same PR**, pushes again and requests re-review; do not resolve threads by hiding failing behavior. To accept, each reviewer submits GitHub `Approve` or clearly comments `Approved for merge` on the latest diff.
-- **Default merge approach:** `Squash and merge` is recommended with a clear Conventional Commit PR title; preserve appropriate co-authorship credit. Any GitHub account with merge permission may perform the final merge after all required human review confirmations and applicable CI gates pass. Authors must never review or merge their own PR.
+- Agent-assisted review may be used as supporting technical evidence under [§11](#11-phase-3-review-policy), when effective and applicable. Label it agent-assisted; it is not independent human review or human approval. A reviewer may request Codex review where enabled, but it is advisory and does not replace the human decision-maker, enforced branch-protection approvals or required CI.
+- A reviewer must assess the actual diff and business boundaries, not only green CI. Findings should identify the file/line, expected contract and practical fix. The author fixes findings in the **same PR**; re-review the changed and affected content. For PRs governed by the baseline policy, acceptance uses the required independent human confirmations. For Phase 3 MVP, record the substantive risk-based technical review at the exact HEAD as described in [§11](#11-phase-3-review-policy); agent-assisted evidence is labeled and never represented as human approval.
+- **Default merge approach:** `Squash and merge` is recommended with a clear Conventional Commit PR title; preserve appropriate co-authorship credit. A maintainer with merge permission may land a PR only after its applicable review evidence, CI and all other gates pass. Authors must never review or merge their own PR. For a TV1-authored PR, an eligible independent maintainer other than TV1 must review, make the landing decision and merge; if none is available, keep the PR on HOLD.
 
 ### Do not merge if any applies
 
-- Required independent human review confirmations are missing, a blocking review thread is unresolved, or a reviewer confirmed an obsolete diff.
+- The applicable review evidence is missing, a blocking finding remains unresolved, or accepted evidence no longer covers the changed or affected content. For Phase 3 MVP, requirements are as defined in [§11](#11-phase-3-review-policy).
 - The change contradicts an accepted FR/NFR/ADR/Database/API design, or a required L2/L3 design decision has not been approved.
 - A relevant P0 integrity/security/regression test is **FAIL** or **NOT_RUN without an expressly accepted blocker**. Do not weaken assertions or bypass checks to force green CI.
 - New secrets are exposed, authorization allows cross-account reads, Simulator receives DB/oracle access, signed bytes are silently changed, FIFO/capacity/retention invariants are weakened, or the PR introduces unauthorized scope.
@@ -133,16 +135,58 @@ A changed API/DB/ADR contract requires synchronized documentation **in the same 
 
 ## 9. Making rules actually enforceable in GitHub
 
-Markdown is **team policy, not an automatic permission barrier**. A repository admin/owner should separately enable a GitHub **branch ruleset** for `main` (Settings → Rules → Rulesets, if accessible):
+Markdown is **team policy, not an automatic permission barrier**. The reviewer counts recommended below do not apply to Phase 3 MVP pull requests ([§11](#11-phase-3-review-policy)); this changes no existing GitHub setting. A repository admin/owner should separately enable a GitHub **branch ruleset** for `main` (Settings → Rules → Rulesets, if accessible):
 
-1. Require a Pull Request before merging; apply the reviewer minimum (one independent human reviewer for L0/L1, two for L2/L3) and dismiss/refresh stale reviews after new changes where supported.
+1. Require a Pull Request before merging. The review evidence required by team policy depends on the work's phase and whether the Phase 3 policy is effective; this Markdown does not change rulesets or satisfy any GitHub-required submitted approval. Dismiss/refresh stale reviews as configured.
 2. Block force pushes and deletions of `main`; prevent normal direct-push bypass and limit who may bypass, if allowed by the organization's plan/permissions.
 3. Require conversation resolution and, **when CI workflows actually exist**, require the agreed status checks to pass. Do not configure imaginary check names before workflows exist.
-4. Enforce the level-based human review minimum: one independent reviewer for L0/L1 and two for L2/L3. GitHub may not treat a PR comment as a submitted review approval. If a branch rule requires submitted approvals, it remains a separate technical gate; only an authorized repository admin may change it, and contributors must never bypass it.
+4. Enforce the review requirements configured by an authorized repository admin. The Phase 3 MVP policy changes only the team's review-evidence rule after it becomes effective; it does not disable, satisfy or authorize bypass of any branch rule requiring submitted approvals. Only an authorized repository admin may change rulesets.
 5. Verify the ruleset with a harmless docs-only PR. The rules are not considered technically enforced until GitHub Settings confirms they are active.
 
 **No GitHub settings are changed by the presence of this Markdown file.** A protected `main` rule and authorized merge permissions must be configured separately by an authorized repository admin.
 
 ## 10. Approval and versioning of this policy
 
-**Approval record:** The project owner approved v1.0 on 2026-10-20. The v1.1 amendment proposed on 2026-10-24 changes only the accepted form of human review evidence; reviewer counts, independence, CI gates, change approvals, and self-merge prohibition remain. This amendment takes effect only when its PR is approved and merged. Communicate the active policy to all team members and designate reviewers/delegates without hard-coding personal identities. Future modifications go through a `docs/` PR and the change-control level corresponding to the affected rule; no member can silently relax their own review requirement.
+**Approval record:** The project owner approved v1.0 on 2026-10-20. The v1.1 amendment proposed on 2026-10-24 changes the accepted form of human review evidence and takes effect only when its PR is approved and merged. The separate Phase 3 MVP Review Policy v1.0 is recorded in §11 and takes effect only under §11.1. Communicate effective rules to all team members and designate reviewers/delegates without hard-coding personal identities. Future modifications go through a `docs/` PR and the change-control level corresponding to the affected rule; no member can silently relax their own review requirement.
+
+## 11. Phase 3 review policy
+
+This section is the single source for how Phase 3 MVP pull requests are reviewed and acknowledged. It is **Phase 3 MVP Review Policy v1.0**. TV1's direction is recorded in [DEC-P3-REVIEW-POLICY-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/220#issuecomment-7625569821), under the authority recorded in [DEC-P3-GOVERNANCE-AUTHORITY-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7624933167). The direction accepts the policy model but is not itself final approval of this text or an immediate effective date. This policy builds on [DEC-PHASE2-REVIEW-POLICY-02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/60#issuecomment-7353883035) (recorded in [Phase 2 Final Acceptance](handoffs/phase2/PHASE2_FINAL_ACCEPTANCE.md)), which covers Phase 2 only.
+
+### 11.1 Scope and effect
+
+- Applies to Phase 3 MVP pull requests. Phase 1/2 work and legacy Jobs keep their approved baseline.
+- This v1.0 takes effect only after #220 satisfies the review, approval and CI requirements in force at that time and is merged. It does not approve or satisfy its own review gate retroactively.
+- For a Phase 3 MVP PR already open when this policy takes effect, the previous rules continue unless one centralized TV1 transition decision on [Issue #189](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189) lists that exact PR as covered. The transition decision should name the pre-existing PRs; no duplicate administrative comment is required on each one. #220 itself is excluded.
+- The transition decision and this policy preserve each PR's technical findings, security/owner confirmations, HOLDs and dependencies, required L2/L3 decisions, exact-head CI, branch-protection and external/course requirements. Listing a PR does not approve it, clear a finding, grant an ACK, or satisfy any gate.
+- For covered PRs, this section replaces only the per-level human reviewer count and blanket renewal of all earlier acceptance after every new commit (§§2, 6 and 9 and matching statements elsewhere). Review changed and affected content as §11.2 requires; all other rules stay.
+
+### 11.2 Technical review
+
+For Phase 3 MVP PRs covered by §11.1, fixed one/two independent human-review rounds are not required. Every such PR still needs a substantive technical review before merge, with depth proportionate to its change class and actual risk.
+
+- The reviewer is TV1 or an owner designated by TV1, never the author. TV1 may designate more than one when the risk spans several owners' domains.
+- The reviewer checks the actual diff at an exact HEAD, the CI results for that HEAD, and the affected contracts and security invariants. For L2/L3 this includes compatibility, failure and negative cases, and the linked prior change decision.
+- The result is recorded in a PR comment or a GitHub review that states the reviewed HEAD SHA, scope, findings and verdict. Blocking P0/P1/P2 findings are resolved and P3 notes classified before merge.
+- Agent-assisted review is allowed as technical evidence when TV1 or the designated owner records it as above and labels it agent-assisted. Never call it a human review or human approval if no person read the code. An automated comment on its own does not count.
+- After a new commit, the reviewer checks the changes since the reviewed HEAD and records the new HEAD. Content that did not change and is not affected by those changes is not reviewed again.
+
+### 11.3 Affected-owner confirmation (ACK)
+
+- An ACK is required only when a change alters a contract or dependency that another owner owns or relies on (for example schema, API/ABI, port, signed wire, permissions, configuration, test oracle or relied-upon behavior). No ACK is requested from unaffected owners, and no ceremonial or repeated ACK is requested.
+- An ACK already given stays valid while the content it covers is unchanged. Do not ask for it again.
+- A new commit invalidates an ACK only for the covered content it actually changes. Compare the acknowledged HEAD with the new HEAD (`git diff <acked-head> <new-head>`, which includes changes brought in from `main`): if the diff touches an acknowledged file or changes an acknowledged contract, including indirectly through another file, ask the affected owner to confirm that part. Otherwise the ACK carries forward; record both SHAs in the PR. If it is unclear, treat the contract as changed.
+- Silence is not consent, and nobody confirms on another owner's behalf.
+- [Inter-phase change control](interphase-change-control.md) still applies: `CONFIRMED_IMPACT` still needs its `XPH-…` impact record and confirmation from the source owner and each affected consumer owner before merge. Only the re-confirmation rule above changes.
+
+### 11.4 What does not change
+
+- Authors never review, approve or merge their own pull request. For a TV1-authored PR, an eligible independent maintainer other than TV1 must review the exact candidate, make the landing decision and perform the merge after all gates pass. If no maintainer meets both reviewer eligibility and merge authorization, the PR remains on HOLD.
+- CI evidence must be for the exact HEAD and compatible with the base being merged into. All enforced branch protection, including the required status check `Required technical quality gate`, stays and is never bypassed. External or course requirements stay binding.
+- Security invariants ([Change Control §4](change-control.md#4-protected-invariants-changes-always-require-escalation)) and the checks in §7 are unchanged.
+- Change-control authority and the L0–L3 definitions are unchanged: L2 still needs team-lead approval before implementation, and L3 still needs an explicit decision from the authorized stakeholder/owner. A technical review or an ACK never replaces that decision.
+- `NOT_RUN` is never `PASS`, and every HOLD or activation gate currently in force remains.
+
+### 11.5 Phase 3 MVP branch naming
+
+After this policy takes effect, use one branch format: `<type>/p3-<delivery-id>[-<slice>]`, with a lower-case delivery ID and an optional short slice. Examples: `feat/p3-b-store-foundation`, `feat/p3-c-token`, `feat/p3-d-quote`, and `feat/p3-e-attach`. The PR description records its Delivery ID and any applicable legacy task IDs. Existing branches do not need renaming. Governance and cross-cutting work without a delivery ID may use a descriptive task key.

@@ -246,6 +246,21 @@ def test_the_purge_login_removes_the_whole_graph_with_no_privilege_on_any_child_
     owner: Engine, purge_engine: Engine
 ) -> None:
     job, inbox_id = graph(owner)
+    with owner.begin() as c:
+        c.execute(
+            text(
+                "INSERT INTO worker_reputation_aggregates (worker_id, successful_jobs, worker_fault_jobs) "
+                "VALUES (:worker, 7, 3)"
+            ),
+            {"worker": job.worker_id},
+        )
+        reputation_before = c.execute(
+            text(
+                "SELECT successful_jobs, worker_fault_jobs, updated_at "
+                "FROM worker_reputation_aggregates WHERE worker_id = :worker"
+            ),
+            {"worker": job.worker_id},
+        ).one()
     assert all(count == 1 for count in rows_of(owner, job.job_id).values())
 
     assert provider(purge_engine).purge(uuid.UUID(job.job_id)) == PurgeOutcome.purged()
@@ -254,6 +269,14 @@ def test_the_purge_login_removes_the_whole_graph_with_no_privilege_on_any_child_
     assert all(count == 0 for count in rows_of(owner, job.job_id).values())
     with owner.connect() as c:  # the foreign keys cascade, not only unbind
         assert c.execute(text("SELECT count(*) FROM result_inbox WHERE id = :i"), {"i": inbox_id}).scalar_one() == 0
+        reputation_after = c.execute(
+            text(
+                "SELECT successful_jobs, worker_fault_jobs, updated_at "
+                "FROM worker_reputation_aggregates WHERE worker_id = :worker"
+            ),
+            {"worker": job.worker_id},
+        ).one()
+    assert reputation_after == reputation_before
 
 
 def test_the_effective_privileges_are_exactly_the_proposed_matrix(owner: Engine, purge_engine: Engine) -> None:
