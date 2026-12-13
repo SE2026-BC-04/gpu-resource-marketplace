@@ -115,6 +115,9 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
     expect((await response.json() as { status: string }).status).toBe(expectedStatus);
     await expect(listingCard.getByRole("button", { name: nextAction })).toBeVisible();
     await expect(listingCard).toContainText(expectedStatus);
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    await expect(listingCard.getByRole("button", { name: nextAction })).toBeVisible();
+    await expect(listingCard).toContainText(expectedStatus);
   }
 
   await page.getByRole("button", { name: "Đăng xuất" }).click();
@@ -150,7 +153,11 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
     expect(shell.logoutTarget).toBeGreaterThanOrEqual(44);
   }
   await page.setViewportSize({ width: 1440, height: 900 });
+  const clientListRequest = page.waitForRequest((request) =>
+    request.method() === "GET" && new URL(request.url()).pathname === "/api/v1/gpu-listings",
+  );
   await page.getByRole("link", { name: "Browse GPU Listings" }).click();
+  const clientRequest = await clientListRequest;
   await expect(page).toHaveURL(/#\/listings$/);
   await expect(
     page.locator(".listings-grid").getByRole("heading", { name: "E2E Browser GPU" }),
@@ -165,6 +172,17 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   await expect(clientCard.getByRole("button", { name: "Edit" })).toHaveCount(0);
   await expect(clientCard.getByRole("button", { name: "Pause" })).toHaveCount(0);
   await expect(clientCard.getByRole("button", { name: "Resume" })).toHaveCount(0);
+  const authorization = await clientRequest.headerValue("authorization");
+  expect(authorization).toBeTruthy();
+  const listingUrl = new URL(`/api/v1/gpu-listings/${listing.id}`, clientRequest.url()).toString();
+  const denied = await page.request.patch(listingUrl, {
+    headers: { Authorization: authorization! },
+    data: { total_gpu_count: 2 },
+  });
+  expect(denied.status()).toBe(403);
+  const unchanged = await page.request.get(listingUrl, { headers: { Authorization: authorization! } });
+  expect(unchanged.status()).toBe(200);
+  expect(await unchanged.json()).toMatchObject({ id: listing.id, status: "ACTIVE", total_gpu_count: 4 });
   await page.setViewportSize({ width: 1440, height: 900 });
 
   await page.getByRole("link", { name: "My Jobs" }).click();
