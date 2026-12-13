@@ -16,7 +16,9 @@ from gpu_marketplace.chain_index.indexer import (
     event_topics_from_cabi,
 )
 from gpu_marketplace.chain_index.ports import (
-    ApplyResult, BatchReadback, Checkpoint, FinalizedBlock, QuarantineResult, StartResult,
+    ApplyResult, BatchReadback, Checkpoint, EscrowState, FinalizedBlock,
+    InitializationReadback, QuarantineResult, StartResult, initial_escrow_projections,
+    initialization_applied,
 )
 
 
@@ -81,6 +83,8 @@ class Rpc:
 class Store:
     def __init__(self):
         self.checkpoint = None
+        self.initialization = InitializationReadback(None, None, (), ())
+        self.start_calls = []
         self.calls = []
         self.quarantines = []
         self.unknown_once = False
@@ -88,8 +92,27 @@ class Store:
     def read_checkpoint(self, stream):
         return self.checkpoint
 
-    def start_stream(self, stream, deploy_block, block_hash):
-        self.checkpoint = Checkpoint(stream, deploy_block, block_hash, 0, None)
+    def read_initialization(self, stream):
+        return self.initialization
+
+    def start_stream(self, stream, block, events, projection_changes):
+        self.start_calls.append((stream, block, events, projection_changes))
+        if initialization_applied(
+            self.initialization, stream, block, events, projection_changes
+        ):
+            return StartResult.ALREADY_RECORDED
+        if (
+            self.initialization.checkpoint is not None
+            or self.initialization.block is not None
+            or self.initialization.events
+            or self.initialization.escrows
+        ):
+            return StartResult.CONFLICT
+        checkpoint = Checkpoint(stream, block.number, block.block_hash, 0, None)
+        self.checkpoint = checkpoint
+        self.initialization = InitializationReadback(
+            checkpoint, block, events, initial_escrow_projections(projection_changes)
+        )
         return StartResult.CREATED
 
     def apply_finalized(self, stream, expected_generation, expected_block, blocks, events, projection_changes):
@@ -106,9 +129,10 @@ class Store:
     def quarantine(self, stream, expected_generation, reason):
         self.quarantines.append(reason)
         cp = self.checkpoint
+        if cp is None:
+            cp = Checkpoint(STREAM, 0, word(0), expected_generation, None)
         self.checkpoint = Checkpoint(stream, cp.block_number, cp.block_hash, cp.generation + 1, reason)
         return QuarantineResult.QUARANTINED
-
 
 def test_fetch_is_bounded_and_only_finalized_blocks_are_applied():
     fund = log(T_FUND, 2, [word(1), word(2), word(3)], word(500) + word(2000))
@@ -117,7 +141,7 @@ def test_fetch_is_bounded_and_only_finalized_blocks_are_applied():
     indexer = BoundedEscrowIndexer(rpc, store, config(max_block_span=2, max_logs_per_range=1))
     result = asyncio.run(indexer.run_once())
     assert result.checkpoint == 3
-    assert [int(c["toBlock"], 16)-int(c["fromBlock"], 16)+1 for c in rpc.filters] == [2, 1, 1]
+    assert [int(c["toBlock"], 16)-int(c["fromBlock"], 16)+1 for c in rpc.filters] == [1, 2, 1, 1]
     assert all(int(c["toBlock"], 16) <= 3 for c in rpc.filters)
     assert [e.block_number for e in store.calls[0][1]] == [2, 3]
     assert len(store.calls[0][2]) == 2
@@ -172,6 +196,8 @@ def test_log_outside_the_requested_rpc_range_is_rejected_without_projection():
     class OutOfRangeRpc(Rpc):
         async def get_logs(self, filter_):
             self.filters.append(filter_)
+            if filter_["fromBlock"] == "0x1":
+                return []
             return [stray]
 
     rpc, store = OutOfRangeRpc(), Store()
@@ -182,7 +208,7 @@ def test_log_outside_the_requested_rpc_range_is_rejected_without_projection():
 
     assert store.calls == []
     assert store.checkpoint.block_number == 1
-    assert rpc.filters[0]["fromBlock"] == rpc.filters[0]["toBlock"] == "0x2"
+    assert rpc.filters[1]["fromBlock"] == rpc.filters[1]["toBlock"] == "0x2"
 
 
 @pytest.mark.parametrize("response", [None, (), {}])
@@ -190,6 +216,8 @@ def test_non_list_log_response_fails_closed_without_projection(response):
     class MalformedRangeRpc(Rpc):
         async def get_logs(self, filter_):
             self.filters.append(filter_)
+            if filter_["fromBlock"] == "0x1":
+                return []
             return response
 
     rpc, store = MalformedRangeRpc(), Store()
@@ -265,10 +293,162 @@ def test_unknown_commit_is_reconciled_by_exact_range_then_same_batch_retry():
     assert store.calls[0] == store.calls[1]
 
 
-def test_unknown_start_commit_exact_checkpoint_readback_recovers_without_restarting():
+
+
+def deployment_logs() -> list[dict]:
+    escrow = word(17)
+    funded = log(T_FUND, 1, [escrow, word(2), word(3)], word(500) + word(2000))
+    bound = log(T_BOUND, 1, [escrow, word(99)], word(123))
+    bound["transactionHash"] = hx(word(777))
+    bound["logIndex"] = "0x1"
+    return [bound, funded]
+
+
+def test_deployment_block_initialization_persists_funding_and_binding_together():
+    rpc, store = Rpc(deployment_logs(), head=2), Store()
+
+    result = asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+
+    assert result.checkpoint == 1
+    assert result.applied_batches == 0
+    assert len(store.start_calls) == 1
+    _, block, events, changes = store.start_calls[0]
+    assert block.number == 1
+    assert [event.log_index for event in events] == [0, 1]
+    assert [type(change.change).__name__ for change in changes] == ["Funded", "Bound"]
+    projection, = store.initialization.escrows
+    assert projection.state is EscrowState.BOUND
+    assert projection.version == 2
+    assert projection.funding_event == (events[0].tx_hash, 0)
+    assert projection.binding_event == (events[1].tx_hash, 1)
+
+
+
+def test_deployment_block_zero_is_initialized_without_skipping_it():
+    rpc = Rpc([log(T_FUND, 0, [word(17), word(2), word(3)], word(500) + word(2000))], head=1)
+    store = Store()
+
+    result = asyncio.run(
+        BoundedEscrowIndexer(rpc, store, config(deploy_block=0)).run_once()
+    )
+
+    assert result.checkpoint == 0
+    assert store.start_calls[0][1].number == 0
+    assert store.initialization.events[0].block_number == 0
+    assert store.initialization.escrows[0].state is EscrowState.FUNDED
+
+
+def test_already_recorded_with_incomplete_projection_readback_is_quarantined():
+    class IncompleteAlready(Store):
+        def start_stream(self, stream, block, events, projection_changes):
+            self.start_calls.append((stream, block, events, projection_changes))
+            checkpoint = Checkpoint(stream, block.number, block.block_hash, 0, None)
+            self.checkpoint = checkpoint
+            self.initialization = InitializationReadback(checkpoint, block, events, ())
+            return StartResult.ALREADY_RECORDED
+
+    rpc, store = Rpc(deployment_logs(), head=2), IncompleteAlready()
+
+    with pytest.raises(ChainIndexFault, match="DEPLOYMENT_BLOCK_CONFLICT"):
+        asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+
+    assert len(store.start_calls) == 1
+    assert store.calls == []
+    assert store.quarantines == ["DEPLOYMENT_BLOCK_CONFLICT"]
+
+def test_restart_does_not_reinitialize_or_double_apply_deployment_projection():
+    rpc, store = Rpc(deployment_logs(), head=2)
+    asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+    original_projection = store.initialization.escrows
+
+    restarted = asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+
+    assert restarted.checkpoint == 1
+    assert len(store.start_calls) == 1
+    assert store.initialization.escrows == original_projection
+    assert store.initialization.escrows[0].version == 2
+
+
+def test_unknown_start_commit_requires_exact_block_event_and_projection_readback():
+    class PersistThenUnknown(Store):
+        def start_stream(self, stream, block, events, projection_changes):
+            super().start_stream(stream, block, events, projection_changes)
+            raise CommitOutcomeUnknown()
+
+    rpc, store = Rpc(deployment_logs(), head=2), PersistThenUnknown()
+
+    result = asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+
+    assert result.checkpoint == 1
+    assert len(store.start_calls) == 1
+    assert store.quarantines == []
+    assert store.initialization.escrows[0].state is EscrowState.BOUND
+
+
+def test_unknown_start_partial_readback_is_quarantined_without_retry():
+    class PartialThenUnknown(Store):
+        def start_stream(self, stream, block, events, projection_changes):
+            self.start_calls.append((stream, block, events, projection_changes))
+            checkpoint = Checkpoint(stream, block.number, block.block_hash, 0, None)
+            self.checkpoint = checkpoint
+            self.initialization = InitializationReadback(checkpoint, None, (), ())
+            raise CommitOutcomeUnknown()
+
+    rpc, store = Rpc(deployment_logs(), head=2), PartialThenUnknown()
+
+    with pytest.raises(ChainIndexFault, match="START_OUTCOME_CONFLICT"):
+        asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+
+    assert len(store.start_calls) == 1
+    assert store.calls == []
+    assert store.quarantines == ["START_OUTCOME_CONFLICT"]
+
+
+def test_already_recorded_start_requires_exact_initialization_and_prevents_duplicate_projection():
+    class ConcurrentExactStart(Store):
+        def start_stream(self, stream, block, events, projection_changes):
+            self.start_calls.append((stream, block, events, projection_changes))
+            checkpoint = Checkpoint(stream, block.number, block.block_hash, 0, None)
+            self.checkpoint = checkpoint
+            self.initialization = InitializationReadback(
+                checkpoint, block, events, initial_escrow_projections(projection_changes)
+            )
+            return StartResult.ALREADY_RECORDED
+
+    rpc, store = Rpc(deployment_logs(), head=2), ConcurrentExactStart()
+
+    result = asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+    original_projection = store.initialization.escrows
+    repeated = Store.start_stream(store, *store.start_calls[0])
+
+    assert result.checkpoint == 1
+    assert repeated is StartResult.ALREADY_RECORDED
+    assert len(store.start_calls) == 2
+    assert store.initialization.escrows == original_projection
+    assert store.initialization.escrows[0].version == 2
+
+
+def test_conflicting_initialization_result_is_quarantined_without_applying():
+    class ConflictStore(Store):
+        def start_stream(self, stream, block, events, projection_changes):
+            self.start_calls.append((stream, block, events, projection_changes))
+            self.checkpoint = Checkpoint(stream, block.number, word(999), 0, None)
+            self.initialization = InitializationReadback(self.checkpoint, block, events, ())
+            return StartResult.CONFLICT
+
+    rpc, store = Rpc(deployment_logs(), head=2), ConflictStore()
+
+    with pytest.raises(ChainIndexFault, match="DEPLOYMENT_BLOCK_CONFLICT"):
+        asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+
+    assert len(store.start_calls) == 1
+    assert store.calls == []
+    assert store.quarantines == ["DEPLOYMENT_BLOCK_CONFLICT"]
+
+def test_unknown_start_commit_exact_initialization_readback_recovers_without_restarting():
     class AppliedThenUnknownStart(Store):
-        def start_stream(self, stream, deploy_block, block_hash):
-            super().start_stream(stream, deploy_block, block_hash)
+        def start_stream(self, stream, block, events, projection_changes):
+            super().start_stream(stream, block, events, projection_changes)
             raise CommitOutcomeUnknown()
 
     rpc, store = Rpc(), AppliedThenUnknownStart()
@@ -283,7 +463,7 @@ def test_unknown_start_without_conclusive_readback_does_not_retry():
         def __init__(self):
             super().__init__()
             self.start_calls = 0
-        def start_stream(self, stream, deploy_block, block_hash):
+        def start_stream(self, stream, block, events, projection_changes):
             self.start_calls += 1
             raise CommitOutcomeUnknown()
 

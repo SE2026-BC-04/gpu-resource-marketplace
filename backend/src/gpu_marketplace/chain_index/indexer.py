@@ -20,6 +20,9 @@ from gpu_marketplace.chain_index.ports import (
     StartResult,
     batch_applied,
     check_batch_shape,
+    check_initialization_shape,
+    initialization_absent,
+    initialization_applied,
 )
 
 
@@ -158,18 +161,43 @@ class BoundedEscrowIndexer:
                 return CycleResult(None, 0, None)
             deploy = await self._block(self._cfg.deploy_block)
             try:
-                started = self._store.start_stream(self._cfg.stream, deploy.number, deploy.block_hash)
+                deployment_logs = await self._bounded_logs(deploy.number, deploy.number)
+            except _RemovedFinalizedLog:
+                return await self._quarantine(None, "REMOVED_FINALIZED_LOG")
+            deployment_events = tuple(item.event for item in deployment_logs)
+            deployment_changes = tuple(item.change for item in deployment_logs if item.change is not None)
+            try:
+                check_initialization_shape(deploy, deployment_events, deployment_changes)
+            except ValueError:
+                return await self._quarantine(None, "MALFORMED_DEPLOYMENT_INITIALIZATION")
+            if (await self._block(deploy.number)).block_hash != deploy.block_hash:
+                return await self._quarantine(None, "FINALIZED_REORG")
+            try:
+                started = self._store.start_stream(
+                    self._cfg.stream, deploy, deployment_events, deployment_changes
+                )
             except CommitOutcomeUnknown:
-                observed = self._store.read_checkpoint(self._cfg.stream)
-                if observed is None:
+                readback = self._store.read_initialization(self._cfg.stream)
+                if initialization_applied(
+                    readback, self._cfg.stream, deploy, deployment_events, deployment_changes
+                ):
+                    started = StartResult.ALREADY_RECORDED
+                elif readback.checkpoint is not None and readback.checkpoint.quarantine_reason is not None:
+                    raise ChainIndexFault("STREAM_QUARANTINED") from None
+                elif initialization_absent(readback):
                     raise ChainIndexFault("START_OUTCOME_UNRESOLVED") from None
-                if (observed.block_number != deploy.number or observed.block_hash != deploy.block_hash
-                        or observed.quarantine_reason is not None):
-                    raise ChainIndexFault("START_OUTCOME_CONFLICT")
-                started = StartResult.ALREADY_RECORDED
+                else:
+                    return await self._quarantine(None, "START_OUTCOME_CONFLICT")
             if started is StartResult.CONFLICT:
                 return await self._quarantine(None, "DEPLOYMENT_BLOCK_CONFLICT")
-            checkpoint = self._store.read_checkpoint(self._cfg.stream)
+            initialized = self._store.read_initialization(self._cfg.stream)
+            if not initialization_applied(
+                initialized, self._cfg.stream, deploy, deployment_events, deployment_changes
+            ):
+                if initialized.checkpoint is not None and initialized.checkpoint.quarantine_reason is not None:
+                    raise ChainIndexFault("STREAM_QUARANTINED")
+                return await self._quarantine(None, "DEPLOYMENT_BLOCK_CONFLICT")
+            checkpoint = initialized.checkpoint
             if checkpoint is None:
                 raise ChainIndexFault("START_READBACK_MISSING")
         if checkpoint.quarantine_reason is not None:
