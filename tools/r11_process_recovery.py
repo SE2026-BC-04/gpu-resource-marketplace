@@ -12,6 +12,7 @@ import base64
 import hashlib
 import http.client
 import json
+import math
 import os
 import platform
 import secrets
@@ -58,6 +59,7 @@ from gpu_marketplace.result_verification.verifier_v1 import (
 )
 from psycopg import OperationalError, sql
 from gpu_marketplace.identity.passwords import ScryptPasswordHasher
+from r11_fault_proxy import BARRIER_AUTO_RELEASE_SECONDS
 from simulator_runtime_smoke import (
     _assert_t16_postgres_invariants,
     _business_state_matches_reference,
@@ -100,6 +102,21 @@ def _remove_r11_test_material(directory: Path, env_file: Path | None) -> None:
     if env_file is not None:
         env_file.unlink(missing_ok=True)
     shutil.rmtree(directory)
+
+
+def _f06_backpressure_observation_timeout(total_timeout_seconds: float) -> float:
+    """Observe durable saturation before the proxy's existing barrier auto-release."""
+    if (
+        isinstance(total_timeout_seconds, bool)
+        or not isinstance(total_timeout_seconds, (int, float))
+        or not math.isfinite(total_timeout_seconds)
+        or total_timeout_seconds <= 0.5
+    ):
+        raise ValueError("R11 F06 total timeout must be finite and exceed 0.5 seconds")
+    return min(
+        total_timeout_seconds - 0.5,
+        BARRIER_AUTO_RELEASE_SECONDS - 1.0,
+    )
 
 
 def _callback_observations_for_scenario(
@@ -2158,7 +2175,7 @@ class _R11Runtime:
             lambda rows: all(row is not None and row["outbox_count"] == 1 for row in rows)
             and sum(row["outbox_state"] == "CLAIMED" for row in rows if row is not None) == 1
             and sum(row["outbox_state"] == "PENDING" for row in rows if row is not None) == 1,
-            timeout=max(0.1, _TOTAL_TIMEOUT_SECONDS - 0.5),
+            timeout=_f06_backpressure_observation_timeout(_TOTAL_TIMEOUT_SECONDS),
             description="F06 one occupied Outbox reservation with durable pending backlog",
         )
         outbox_limit = self.profile_limits["outbox_reservation"]["outstanding_operations"]
