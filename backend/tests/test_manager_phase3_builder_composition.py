@@ -15,12 +15,10 @@ from gpu_marketplace.manager.composition import (
 )
 from gpu_marketplace.manager.resource_admission import (
     ALL_MANAGER_RESOURCE_LANES,
-    PHASE2_MANAGER_RESOURCE_LANES,
     PHASE3_MANAGER_RESOURCE_LANES,
     ManagerResourceAdmission,
     ManagerResourceBudget,
     ManagerResourceVector,
-    Phase3ResourceLane,
 )
 from gpu_marketplace.manager.supervisor import (
     PHASE2_REQUIRED_MANAGER_GROUPS,
