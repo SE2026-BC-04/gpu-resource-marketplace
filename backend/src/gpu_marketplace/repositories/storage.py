@@ -4,12 +4,13 @@ Every method is one ``READ COMMITTED`` unit of work as ``gpm_api_app``. No objec
 calls ``begin_*``, performs the write outside any transaction and reports the result with ``complete_*``.
 
 * Lock order: the object row, then the owner quota row, then the global quota row.
-* Completion is a compare-and-set on the object's ``generation``. A superseded or late writer closes its own operation
-  and gets ``OBJECT_VERSION_CONFLICT``; the object does not change.
+* A completion must name the ``generation`` and kind that its operation recorded, else nothing changes. It is then a
+  compare-and-set on the object's ``generation``: a superseded or late writer closes its own operation and gets
+  ``OBJECT_VERSION_CONFLICT``; the object does not change.
 * An operation is never closed because its lease expired. ``close_failed`` is only for a definite result. A silent
   operation stays open, so its object stays ``DELETE_PENDING`` and charged (``DEC-P3-BSTORE-INTERFACE-03`` D2).
-* Physical bytes are released only by ``confirm_deleted``, when no operation is open and the adapter has seen no
-  version under the object's keys.
+* Physical bytes are released only by ``confirm_deleted``: ``delete_checkpoint`` first proves that no operation is
+  open, then the adapter lists the keys and sees no version. A listing taken while a writer was open proves nothing.
 * Any failed or unconfirmed commit is ``STORAGE_UNAVAILABLE``: repeat the call with the same identifiers.
 
 Promotion is not charged again: the reservation already holds the final copy, and the adapter must create the final
@@ -93,6 +94,16 @@ def _lock_object(tx: Transaction, object_id: UUID, owner_id: UUID | None = None)
     if locked is None or (owner_id is not None and locked.owner_id != owner_id):
         raise _fail(ArtifactErrorCode.OBJECT_NOT_FOUND)
     return tx.execute(text(_OBJECT), {"id": object_id}).one()
+
+
+def _operation_counts(tx: Transaction, object_id: UUID) -> Any:
+    return tx.execute(
+        text(
+            "SELECT count(*) AS total, count(*) FILTER (WHERE state = 'OPEN') AS open"
+            " FROM storage_operations WHERE object_id = :id"
+        ),
+        {"id": object_id},
+    ).one()
 
 
 def _owner_quota(tx: Transaction, owner_id: UUID, purpose: str) -> Any:
@@ -188,6 +199,7 @@ class PostgresStorageRepository:
         ticket: OperationTicket,
         version_id: str,
         *,
+        kind: str,
         expected: ArtifactState,
         replayed: Callable[[Any], bool],
         apply: Callable[[Transaction, Any], None],
@@ -199,9 +211,15 @@ class PostgresStorageRepository:
         def body(tx: Transaction) -> tuple[bool, ObjectManifest | None]:
             row = _lock_object(tx, ticket.object_id)
             operation = tx.execute(
-                text("SELECT state, version_id FROM storage_operations WHERE id = :id AND object_id = :object"),
+                text(
+                    "SELECT state, version_id, generation, kind FROM storage_operations"
+                    " WHERE id = :id AND object_id = :object"
+                ),
                 {"id": ticket.operation_id, "object": ticket.object_id},
             ).one()
+            # The ticket is only a claim; the recorded operation decides what it may complete.
+            if (operation.generation, operation.kind) != (ticket.generation, kind):
+                raise _fail(ArtifactErrorCode.OBJECT_VERSION_CONFLICT)
             if operation.state == "CLOSED":
                 # the same report again, after a commit whose answer was lost
                 applied = operation.version_id == version_id and replayed(row)
@@ -214,7 +232,7 @@ class PostgresStorageRepository:
                     {"id": ticket.operation_id, "version": version_id},
                 )
                 applied = policy.completion_applies(
-                    operation_generation=ticket.generation,
+                    operation_generation=operation.generation,
                     object_generation=row.generation,
                     state=ArtifactState(row.state),
                     expected=expected,
@@ -329,6 +347,7 @@ class PostgresStorageRepository:
         self._complete(
             ticket,
             version_id,
+            kind="UPLOAD",
             expected=ArtifactState.STAGING,
             replayed=lambda row: row.staging_version_id == version_id,
             apply=record,
@@ -366,6 +385,7 @@ class PostgresStorageRepository:
         manifest = self._complete(
             ticket,
             content_version,
+            kind="PROMOTE",
             expected=ArtifactState.VERIFYING,
             replayed=lambda row: row.content_version == content_version,
             apply=publish,
@@ -405,8 +425,23 @@ class PostgresStorageRepository:
 
         return self._write(body)
 
-    def confirm_deleted(self, object_id: UUID, *, remaining_versions: int) -> bool:
-        """``remaining_versions``: what a listing of the object's keys showed, taken after ``DELETE_PENDING``."""
+    def delete_checkpoint(self, object_id: UUID) -> int | None:
+        """Take this **before** listing the object's keys. ``None`` while any operation is open.
+
+        ``DELETE_PENDING`` starts no operation, so once all are closed no further version can appear.
+        """
+
+        def body(tx: Transaction) -> int | None:
+            row = _lock_object(tx, object_id)
+            if ArtifactState(row.state) not in (ArtifactState.DELETE_PENDING, ArtifactState.DELETED):
+                raise _fail(ArtifactErrorCode.OBJECT_VERSION_CONFLICT)
+            counts = _operation_counts(tx, object_id)
+            return None if counts.open else counts.total
+
+        return self._write(body)
+
+    def confirm_deleted(self, object_id: UUID, *, checkpoint: int | None, remaining_versions: int) -> bool:
+        """``remaining_versions``: what a listing of the object's keys showed, taken after ``delete_checkpoint``."""
         if type(remaining_versions) is not int or remaining_versions < 0:
             raise _fail(ArtifactErrorCode.VALIDATION_ERROR)
 
@@ -417,11 +452,10 @@ class PostgresStorageRepository:
                 return True
             if state is not ArtifactState.DELETE_PENDING:
                 raise _fail(ArtifactErrorCode.OBJECT_VERSION_CONFLICT)
-            open_operations = tx.execute(
-                text("SELECT count(*) FROM storage_operations WHERE object_id = :id AND state = 'OPEN'"),
-                {"id": object_id},
-            ).scalar_one()
-            if not policy.may_confirm_deleted(open_operations=open_operations, remaining_versions=remaining_versions):
+            counts = _operation_counts(tx, object_id)
+            if checkpoint != counts.total or not policy.may_confirm_deleted(
+                open_operations=counts.open, remaining_versions=remaining_versions
+            ):
                 return False
             tx.execute(
                 text(
