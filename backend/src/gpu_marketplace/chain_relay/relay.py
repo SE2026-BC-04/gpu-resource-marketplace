@@ -75,6 +75,50 @@ _ALLOWED = {
 }
 
 
+def _consistent_history(
+    rows: tuple[p.StoredAttempt, ...], proof: p.FinalizedProof
+) -> bool:
+    """Check the complete B04D history before using a snapshot for close or retry."""
+    if len({r.attempt_id for r in rows}) != len(rows) or len(
+        {r.tx_hash for r in rows}
+    ) != len(rows):
+        return False
+    mined = set()
+    unresolved = set()
+    excluded = set()
+    for row in rows:
+        if (
+            type(row.nonce) is not int
+            or row.nonce < 0
+            or transaction_hash(row.signed_tx) != row.tx_hash
+        ):
+            return False
+        if row.outcome in ("MINED_SUCCESS", "MINED_REVERTED"):
+            if (
+                row.nonce in mined
+                or type(row.block_number) is not int
+                or not 0 <= row.block_number <= proof.block_number
+                or type(row.block_hash) is not bytes
+                or len(row.block_hash) != 32
+                or not any(row.block_hash)
+                or (
+                    row.block_number == proof.block_number
+                    and row.block_hash != proof.block_hash
+                )
+            ):
+                return False
+            mined.add(row.nonce)
+        elif row.outcome == "UNRESOLVED":
+            if row.block_number is not None or row.block_hash is not None:
+                return False
+            unresolved.add(row.nonce)
+        elif row.outcome == "CANNOT_TAKE_EFFECT":
+            excluded.add(row.nonce)
+        else:
+            return False
+    return excluded <= mined and not mined.intersection(unresolved)
+
+
 @dataclass(frozen=True)
 class Observation:
     """Trusted finalized view for this lane and action. Event already decoded against pinned ABI."""
@@ -205,6 +249,8 @@ class Relay:
             rows = db.read_attempts(ref)
             for row in rows:
                 require(row.action_ref == ref, "attempt")
+            if not _consistent_history(rows, proof):
+                return "WAIT"
             live = [r for r in rows if r.outcome == "UNRESOLVED"]
             if any(r.nonce != state.open_nonce for r in live) or bool(live) != (
                 state.open_nonce is not None
@@ -264,7 +310,10 @@ class Relay:
             if view.receipt is not None or view.mined_hash is not None:
                 return "WAIT"
             if proof.digest_at_block == action.expected_digest:
-                if not proof.event or live or proof.precondition_code is not None:
+                if not proof.event:
+                    db.quarantine_action(ref, "MISSING_FINALIZED_EVENT")
+                    return "WAIT"
+                if live or proof.precondition_code is not None:
                     return "WAIT"
                 return db.close_action(
                     ref, p.ClosedState.SUCCEEDED, proof, current.version

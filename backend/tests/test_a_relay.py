@@ -302,3 +302,48 @@ def test_register_has_no_terminal_precondition(relay):
     relay.step(ITEM, replace(VIEW, proof=proof))
     relay.store.close_action.assert_not_called()
     relay.send.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fault", ["future", "fork", "duplicate", "orphan", "unknown", "hash"]
+)
+def test_invalid_history_cannot_advance_or_send(relay, fault):
+    db = relay.store
+    row = p.StoredAttempt(
+        UUID(int=9),
+        ITEM.action_ref,
+        3,
+        b"old",
+        transaction_hash(b"old"),
+        "MINED_REVERTED",
+        12,
+        PROOF.block_hash,
+    )
+    history = {
+        "future": (replace(row, block_number=13),),
+        "fork": (replace(row, block_hash=b"z" * 32),),
+        "duplicate": (row, row),
+        "orphan": (
+            replace(
+                row, outcome="CANNOT_TAKE_EFFECT", block_number=None, block_hash=None
+            ),
+        ),
+        "unknown": (replace(row, outcome="UNKNOWN"),),
+        "hash": (replace(row, signed_tx=b"tampered"),),
+    }
+    db.read_attempts.return_value = history[fault]
+    proof = replace(PROOF, digest_at_block=ACTION.expected_digest, event=(b"a" * 32, 1))
+    relay.step(ITEM, replace(VIEW, proof=proof))
+    db.close_action.assert_not_called()
+    relay.step(ITEM, replace(VIEW, retry_cleared=True))
+    db.open_attempt.assert_not_called()
+    relay.send.assert_not_called()
+
+
+def test_missing_provenance_is_quarantined(relay):
+    proof = replace(PROOF, digest_at_block=ACTION.expected_digest)
+    relay.step(ITEM, replace(VIEW, proof=proof))
+    relay.store.quarantine_action.assert_called_once_with(
+        ITEM.action_ref, "MISSING_FINALIZED_EVENT"
+    )
+    relay.store.close_action.assert_not_called()
