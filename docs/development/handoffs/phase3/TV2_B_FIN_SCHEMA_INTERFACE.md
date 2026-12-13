@@ -72,6 +72,24 @@ Foreign keys to `users` and `workers` are `RESTRICT`. No role below receives `DE
 
 **`escrow_intents`** (backend terms, so a projection can be compared with what was quoted): `intent_id`; deployment key; `escrow_id` (unique with the key); `payer`; `payee`; `amount`; `expires_at`; `provider_ref`; `provider_version`; `payer_binding_id`. Written once and immutable after (see open point 2 on the pre-quote row). A mismatch with `chain_escrows` quarantines; neither row is rewritten.
 
+### 2.2.1 `escrow_intents` with its pre-quote row (PROPOSED)
+
+TV4 answered `ACK_WITH_ACTIONS` on #215 at `7cfa475`: `escrow_intents` is the single authoritative off-chain intent record, no `job_intents` table exists, an owned `PENDING` row may exist before an attachment is pinned, and the escrow terms are set together once, at quote publication, with a one-to-one deployment-scoped `escrow_id`. It does not approve DDL, grants, admission or runtime. The proposal below answers TV4's actions and needs TV4's confirmation.
+
+| Group | Columns | Written |
+|---|---|---|
+| Identity and request | `intent_id` (server UUIDv4), `client_id` (`users`, `RESTRICT`), `request_key`, `listing_id`, `requested_gpu_count`, `duration_seconds`, `created_at`, `admit_by` | at insert, immutable |
+| Quote | `quoted_at`, `request_sha256`, `listing_updated_at`, `price_per_hour`, deployment key, `escrow_id`, `payer`, `payee`, `amount`, `expires_at`, `provider_ref`, `provider_version`, `payer_binding_id` | all null, then all set once |
+| Decision | `state` (`PENDING`, `ADMITTED`, `ABORTED_NO_JOB`), `decided_at`, `job_id` | once, from `PENDING` |
+
+- Unique `(client_id, request_key)`; unique (deployment key, `escrow_id`) where quoted; unique `job_id` where set. The same key with another request is `IDEMPOTENCY_CONFLICT`.
+- `request_sha256` is the quote request fingerprint and includes the attachment identity, so it is written with the quote and not at insert: the order stays intent, pin, fingerprint, quote.
+- `admit_by` is database time plus a configured lifetime (`PENDING_PARAMS`). A quote and an `ADMITTED` decision are refused at or after it. Passing it decides nothing by itself and releases no pin.
+- `decided_at` is null exactly while `PENDING`; `job_id` is set exactly when `ADMITTED`. A decided row never changes.
+- **Transaction and lock.** Quote publication, pin, admission and abort each take the intent row `FOR UPDATE` first, then re-read the deadline from the database clock. Where admission also needs the Worker fence, Listing and Job locks, their order against the intent row is **open** and is fixed with B-ADMIT before any code.
+- **ACL.** API: `INSERT` identity and request columns, `SELECT`, `UPDATE` of the quote group under a once-only guard. The decision columns are granted only with B-ADMIT, to the role that owns admission. Indexer, Relayer and Manager: `SELECT`, as in section 3.
+- **For TV4 to confirm:** the price and Listing version snapshot (`price_per_hour`, `listing_updated_at`), the request columns, the deadline rule and the decision semantics. Quote DTO fields are not defined here.
+
 ### 2.3 B04D: actions, attempts, nonce lanes (A-RELAY)
 
 **`chain_actions`** (D15-01, D15-02, D15-03, D15-05): `id`; deployment key (target); `action_id` (for `mintClaim` it is `claimId`); `kind`; `selector`; `calldata`; `call_fingerprint bytes32`; `decision` (1 or 2 exactly when `kind = 'SETTLE'`); `expected_digest`; `business_id` (`escrowId`, `anchorId`, `claimId` or `providerRef`); `obligation_id`; `state`; `quarantine_reason`; `due_at`; `close_block_number`; `close_block_hash`; `close_digest`; `precondition_code`; `event_tx_hash`; `event_log_index`; `version`; `purged_at`.
@@ -292,7 +310,7 @@ The signatures live in code, in [#231](https://github.com/SE2026-BC-04/gpu-resou
 | B04A | TV2 (path and port) | TV3: pending | ACK, G3, DDL and ACL |
 | B04B | TV2 (path and port) | TV1: pending on exact types in #231 | ACK, G3, DDL and ACL |
 | B04D | TV2 (path and port) | TV1: operation direction only (#189) | ACK of types and proof types, G3, DDL and ACL |
-| `escrow_intents` | TV2 proposal | TV4: pending | ACK before any admission or pin code |
+| `escrow_intents` | TV2 proposal (§2.2.1) | TV4: `ACK_WITH_ACTIONS` on the single record | TV4 confirmation of §2.2.1, lock order with B-ADMIT, G3, DDL and ACL |
 
 ## 6. Outside this interface
 
@@ -351,4 +369,4 @@ TV1 decided on [#215](https://github.com/SE2026-BC-04/gpu-resource-marketplace/p
 Open, not yet confirmed:
 
 1. **Provider actions: ownership decided** (DEC-P3-PARALLEL-EXECUTION-01, #189, confirming TV3's proposal). The Manager enqueues the action row in the same transaction as the provider state change, with a stable `actionId`, fingerprint, wallet and version; A-RELAY owns the Gateway registrar lease, `authorize_send`, nonce, stored signed bytes and rebroadcast; TV3 owns the contract invariants and writes no provider row. This is not approval of a grant or of the DDL.
-2. **TV4: one intent table.** That `escrow_intents` is the only authoritative intent record, extended by D-QUOTE where needed, with no `job_intents` table. B-STORE ([#216](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/216)) needs an intent row before any quote exists, to pin an attachment. Proposed: the row starts with `intent_id`, owner, request key, admission deadline and decision, and the escrow terms are written once, together, at quote time.
+2. **TV4: one intent table: confirmed** (`ACK_WITH_ACTIONS`). Exact columns and rules are proposed in §2.2.1 and await TV4; the lock order against Listing and Job is fixed with B-ADMIT.
