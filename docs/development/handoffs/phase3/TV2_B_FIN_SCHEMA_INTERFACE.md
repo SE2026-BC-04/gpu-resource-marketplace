@@ -1,6 +1,6 @@
 # TV2 handoff: B-FIN-SCHEMA interface (B04A, B04B, B04D)
 
-**Status: PROPOSED. Interface only.** No migration, role, grant, port or consumer code exists, and this file authorizes none. Change class L3. Merging it does not accept B-FIN-SCHEMA. Every acceptance oracle in section 7 is `NOT_RUN`.
+**Status: PROPOSED. Interface only.** TV1 accepted landing this design document within the scope of [DEC-P3-BFIN-INTERFACE-04](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/215) (§2.2.1 direction D1, version semantics D2, `PATCH` direction D3); everything else stays PROPOSED or HOLD for its own implementation. No migration, role, grant or consumer code exists here, and this file authorizes none. It is not a frozen port and not FIN acceptance. Change class L3. Every acceptance oracle in section 7 is `NOT_RUN`.
 
 **Read against:** C-ABI proposal [#198](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198) at `7ab0304f6a5220ae604b264def977690a6985d7b` and [DEC-P3-CABI-03](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7593063902) (D15-01..05). If #198 changes, this file follows it. Its later head `40a29ab` changes no contract, signing, ABI, schema or vector file; the TV2 artifact hashes are in its `LANDING_HANDOFF.md` section 3.2.
 
@@ -8,7 +8,7 @@
 
 **Implementation gate:** B-BASE (accepted, [#189](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189)) and C-ABI accepted, scoped G3 recorded. This revision answers TV1's R215-01..08 on [#215](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/215) (DEC-P3-BFIN-INTERFACE-02: direction accepted). One migration revision; its parent is fixed at implementation time, as below. Constraint and index names are explicit in that revision, because adapters map errors by name. Downgrade refuses while any table below holds a row.
 
-**Migration parent (R215-08).** `down_revision` is the single accepted Alembic head of `main` when the revision is implemented, verified then; no id is reserved here. The lane is shared and serial: ACL-A `0017` ([#224](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/224)), ACL-B `0018` ([#225](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/225), held), then B-STORE and this revision. A revision that has not landed does not hold its place: whoever lands next takes the current head, and the others are re-parented and renumbered before review. Two heads never exist on `main`, and each new head is approved by name in readiness.
+**Migration parent (R215-08).** `down_revision` is the single accepted Alembic head of `main` when the revision is implemented, verified then; no id is reserved here. The lane is shared and serial: ACL-A `0017` ([#224](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/224)), ACL-B `0018` ([#225](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/225)), both merged, then B-STORE (`0019`, Draft [#233](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/233)) and this revision. A revision that has not landed does not hold its place: whoever lands next takes the current head, and the others are re-parented and renumbered before review. Two heads never exist on `main`, and each new head is approved by name in readiness.
 
 ## 1. Column types
 
@@ -84,19 +84,20 @@ TV4 answered `ACK_WITH_ACTIONS` on #215 at `7cfa475`: `escrow_intents` is the si
 
 - Unique `(client_id, request_key)`; unique (deployment key, `escrow_id`) where quoted; unique `job_id` where set. A replay compares **every** pre-quote request field, `attachment_object_id` included, before the row is reused; any difference is `IDEMPOTENCY_CONFLICT`. The later pin must name that same object.
 - `request_sha256` is the quote request fingerprint and includes the attachment key (`null` or the pinned identity, B-STORE handoff section 5). It is written with the quote, after the server has pinned and resolved the reference; the order stays intent, pin, fingerprint, quote. The insert-time fields are a separate replay guard, not an early fingerprint.
-- **Price snapshot.** `price_per_gpu_second_base_units` is the positive funded unit price from D-PRICE, in base units, and `amount` is the total in base units. `price_version` and `listing_version` are commercial versions: allocation, release and edits of the mock price do not change them. `mock_price_per_hour` is never converted into a funded price, and `updated_at` is not a version. **Open with TV4:** exact column types, initial and backfill values, the version columns on `gpu_listings` (a later TV2 revision) and the optimistic `PATCH` encoding.
+- **Price snapshot.** `price_per_gpu_second_base_units` is the positive funded unit price from D-PRICE, in base units, and `amount` is the total in base units. `price_version` and `listing_version` are commercial versions: allocation, release and edits of the mock price do not change them. `mock_price_per_hour` is never converted into a funded price, and `updated_at` is not a version. The version rules are below; the version columns on `gpu_listings` come in a later TV2 revision.
 - `admit_by` is database time plus a configured lifetime (`PENDING_PARAMS`). A quote and an `ADMITTED` decision are refused at or after it. Passing it decides nothing by itself and releases no pin.
 - `decided_at` is null exactly while `PENDING`; `job_id` is set exactly when `ADMITTED`. A decided row never changes.
 - **Transaction and lock.** Quote publication, pin, admission and abort each take the intent row `FOR UPDATE` first, then re-read the deadline from the database clock. Where admission also needs the Worker fence, Listing and Job locks, their order against the intent row is **open** and is fixed with B-ADMIT before any code.
 - **ACL.** API: `INSERT` identity and request columns, `SELECT`, `UPDATE` of the quote group under a once-only guard. The decision columns are granted only with B-ADMIT, to the role that owns admission. Indexer, Relayer and Manager: `SELECT`, as in section 3.
 - **Lock order with the Worker fence, Listing and Job blocks the admission transaction** until B-ADMIT fixes it.
 - **TV4 re-ACK** on `dd6138d`: the consumer-facing intent and quote seam above is **confirmed**. Quote DTO fields are not defined here, and the DDL, constraints and ACL remain TV2's to propose.
-- **Version contract proposed by TV4, for review, not approved:**
-  - `listing_version` and `price_version` are positive `BIGINT`, only increasing, 1 at creation and backfill, with checked overflow; DTOs carry them as strings.
-  - The funded price on an existing Listing is nullable and stored as exact integer base units; `numeric(78,0)` only with validation before the cast, since it rounds (section 1 uses `numeric` without scale for this reason).
+- **Version contract, approved by TV1 (D2 of DEC-P3-BFIN-INTERFACE-04, as TV4 proposed):**
+  - `listing_version` and `price_version` are positive `BIGINT`, only increasing, 1 at creation and backfill, with checked overflow; the new funded DTO carries them as decimal strings.
+  - The funded unit price is null on a legacy Listing and, when set, an exact positive integer in base units within `uint256`, validated strictly before any cast, with no rounding, coercion or conversion from the mock price (section 1 uses `numeric` without scale for this reason).
   - `listing_version` increases only on a real change of model, VRAM, total, FXTC price or status; `price_version` only when the FXTC price is set, changed or cleared. Allocation, release, mock-price edits and `updated_at` change neither.
   - Version check and increase share the Listing lock and unit of work; a stale commercial write rejects every field.
-  - The optimistic `PATCH` encoding and v1 compatibility are decided by TV1 as API owner before a public DTO changes.
+  - **`PATCH` direction (D3):** the new versioned commercial write takes `expected_listing_version` as a canonical decimal string. It is not mandatory for v1 Create or `PATCH`, and the mock price is not reinterpreted. A legacy edit that really changes a commercial field also bumps `listing_version`. API-LIST-01..08 and authorization are unchanged.
+  - **Open for TV4 and TV2:** exact DTO, routing, error mapping and coexistence tests, before the public API is implemented.
 
 ### 2.3 B04D: actions, attempts, nonce lanes (A-RELAY)
 
@@ -315,10 +316,10 @@ The signatures live in code, in [#231](https://github.com/SE2026-BC-04/gpu-resou
 
 | Slice | Source | Consumer ACK | Still missing |
 |---|---|---|---|
-| B04A | TV2 (path and port) | TV3: pending | ACK, G3, DDL and ACL |
-| B04B | TV2 (path and port) | TV1: pending on exact types in #231 | ACK, G3, DDL and ACL |
-| B04D | TV2 (path and port) | TV1: operation direction only (#189) | ACK of types and proof types, G3, DDL and ACL |
-| `escrow_intents` | TV2 proposal (§2.2.1) | TV4: seam confirmed at `dd6138d` | exact DDL and ACL from TV2, version contract review, `PATCH` encoding from TV1, lock order with B-ADMIT, G3, DDL and ACL |
+| B04A | TV2 (path and port) | TV3: `ACK_WITH_ACTIONS` on #231 at `3e5a2da` | corrections in #231 and TV3 confirmation, G3, DDL and ACL |
+| B04B | TV2 (path and port) | TV1: port direction and pure preparation accepted (DEC-P3-B04B-B04D-PORT-01) | G3, DDL and ACL, B04B-P as a separate delivery |
+| B04D | TV2 (path and port) | TV1: port direction and pure preparation accepted (DEC-P3-B04B-B04D-PORT-01) | durable adapter proof of outcome and restart recovery, G3, DDL and ACL |
+| `escrow_intents` | TV2 proposal (§2.2.1) | TV4: seam confirmed at `dd6138d`; TV1: direction and version semantics accepted | exact DDL and ACL from TV2, `PATCH` DTO, lock order with B-ADMIT, G3 |
 
 ## 6. Outside this interface
 
@@ -377,4 +378,5 @@ TV1 decided on [#215](https://github.com/SE2026-BC-04/gpu-resource-marketplace/p
 Open, not yet confirmed:
 
 1. **Provider actions: ownership decided** (DEC-P3-PARALLEL-EXECUTION-01, #189, confirming TV3's proposal). The Manager enqueues the action row in the same transaction as the provider state change, with a stable `actionId`, fingerprint, wallet and version; A-RELAY owns the Gateway registrar lease, `authorize_send`, nonce, stored signed bytes and rebroadcast; TV3 owns the contract invariants and writes no provider row. This is not approval of a grant or of the DDL.
-2. **TV4: one intent table and the intent/quote seam: confirmed** (`dd6138d`). Open: the version contract of §2.2.1, and the lock order against Worker fence, Listing and Job, fixed with B-ADMIT.
+2. **Intent and version contract: decided** (TV4 at `dd6138d`, TV1 D1 to D3). Open: the funded DTO, routing and error mapping, exact DDL, constraints and ACL, and the lock order against Worker fence, Listing and Job, fixed with B-ADMIT.
+3. **B04A is open:** TV3's corrections on #231 (purpose `BIND`, stored message text, binding version at issue, current-binding read, consume results, faucet claim fields and readback) will change §2.1, §4 and §5.3 together with the port.
