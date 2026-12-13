@@ -204,14 +204,15 @@ def test_restart_using_only_lane(relay):
     assert relay.step(ITEM, VIEW) == "SEND_UNKNOWN"
     db = relay.store
     db.next_pending.return_value = (replace(ITEM, action_ref=UUID(int=999)),)
+    db.read_pending.return_value = ITEM
     restarted = replace(
         relay,
         sign=Mock(side_effect=AssertionError),
         send=Mock(side_effect=transaction_hash),
     )
-    assert restarted.resume(1, lambda item: VIEW) == "WAIT"
-    db.next_pending.return_value = (ITEM,)
     assert restarted.resume(1, lambda item: VIEW) == "SUBMITTED"
+    db.read_pending.assert_called_once_with(ITEM.action_ref)
+    db.next_pending.assert_not_called()
     restarted.send.assert_called_once_with(b"signed")
     assert db.open_attempt.call_count == 1
     assert db.authorize_send.call_count == 2
@@ -380,3 +381,49 @@ def test_reverted_receipt_can_coexist_with_other_finalized_action_event(relay):
     relay.store.record_outcome.assert_called_once_with(CLAIM, row.attempt_id, receipt)
     relay.store.close_action.assert_not_called()
     assert relay.send.call_count == 1
+
+
+def test_restart_reads_open_action_by_identity(relay):
+    assert relay.step(ITEM, VIEW) == "SUBMITTED"
+    db = relay.store
+    (row,) = db.read_attempts.return_value
+    db.read_lane.return_value = replace(
+        STATE, open_nonce=4, open_action_ref=ITEM.action_ref, next_nonce=5
+    )
+    db.read_pending.return_value = ITEM
+    db.next_pending.return_value = (replace(ITEM, action_ref=UUID(int=999)),)
+    restarted = replace(relay, sign=Mock(side_effect=AssertionError))
+    assert restarted.resume(1, lambda item: VIEW) == "SUBMITTED"
+    db.read_pending.assert_called_once_with(ITEM.action_ref)
+    db.next_pending.assert_not_called()
+    db.authorize_send.assert_called_with(CLAIM, row.attempt_id)
+    assert relay.sign.call_count == 1
+    assert relay.send.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "pending",
+    [None, replace(ITEM, action_ref=UUID(int=999))],
+    ids=["missing", "foreign-identity"],
+)
+def test_restart_fails_closed_when_open_action_lookup_is_not_exact(relay, pending):
+    assert relay.step(ITEM, VIEW) == "SUBMITTED"
+    db = relay.store
+    (row,) = db.read_attempts.return_value
+    db.read_lane.return_value = replace(
+        STATE, open_nonce=4, open_action_ref=ITEM.action_ref, next_nonce=5
+    )
+    db.read_pending.return_value = pending
+    db.next_pending.return_value = (ITEM,)
+    db.authorize_send.reset_mock()
+    restarted = replace(
+        relay,
+        sign=Mock(side_effect=AssertionError),
+        send=Mock(side_effect=AssertionError),
+    )
+    assert restarted.resume(1, lambda _: pytest.fail("must not observe another action")) == "WAIT"
+    db.read_pending.assert_called_once_with(ITEM.action_ref)
+    db.next_pending.assert_not_called()
+    db.authorize_send.assert_not_called()
+    db.record_outcome.assert_not_called()
+    assert row.action_ref == ITEM.action_ref

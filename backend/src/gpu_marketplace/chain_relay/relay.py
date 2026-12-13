@@ -157,8 +157,13 @@ class Relay:
         require_int(limit, "limit", minimum=1)
         state = self.store.read_lane(self.lane)
         ref = state.open_action_ref if state else None
-        if ref is not None and not p.recover_open_attempts(self.store, self.lane):
-            return "WAIT"
+        if ref is not None:
+            if not p.recover_open_attempts(self.store, self.lane):
+                return "WAIT"
+            item = self.store.read_pending(ref)
+            if item is None or item.action_ref != ref:
+                return "WAIT"
+            return self.step(item, observe(item))
         kinds = [k for k, role in p.SIGNER_ROLE_OF.items() if role is self.role]
         for item in self.store.next_pending(kinds, limit):
             if item.action.deployment.chain_id == self.lane.chain_id and ref in (
