@@ -21,6 +21,7 @@ from typing import Any
 
 import psycopg
 import pytest
+from outbox_claim_helper import claim_next
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor
 from gpu_marketplace.manager.outbox_claim_runtime import ManagerOutboxClaimOwner
 from gpu_marketplace.manager.outbox import OutboxDispatchCoordinator
@@ -210,7 +211,7 @@ def _execution(owner: Engine, seeded: Seeded) -> dict[str, Any]:
 
 
 def _claim(sessions: Any, at: datetime, **options: Any) -> FencedClaim:
-    claim = _delivery(sessions, at, **options).claim_one()
+    claim = claim_next(_delivery(sessions, at, **options))
     assert claim is not None
     return claim
 
@@ -279,9 +280,9 @@ def test_the_due_instant_is_inclusive(
     seeded = _seed(owner_engine, next_retry=T10)
     before = _row(owner_engine, seeded.event_id)
 
-    assert _delivery(sessions, T10 - MICROSECOND).claim_one() is None
+    assert claim_next(_delivery(sessions, T10 - MICROSECOND)) is None
     assert _row(owner_engine, seeded.event_id) == before
-    assert _delivery(sessions, T10).claim_one() is not None
+    assert claim_next(_delivery(sessions, T10)) is not None
 
 
 def test_a_live_lease_blocks_and_an_expired_one_is_taken_over(
@@ -291,7 +292,7 @@ def test_a_live_lease_blocks_and_an_expired_one_is_taken_over(
     first = _claim(sessions, T10)
     held = _row(owner_engine, seeded.event_id)
 
-    assert _delivery(sessions, T10 + LEASE - MICROSECOND, owner="manager-b").claim_one() is None
+    assert claim_next(_delivery(sessions, T10 + LEASE - MICROSECOND, owner="manager-b")) is None
     assert _row(owner_engine, seeded.event_id) == held
 
     second = _claim(sessions, T10 + LEASE, owner="manager-b")
@@ -312,7 +313,7 @@ def test_acked_and_exhausted_rows_are_never_claimed_or_changed(
     seeded = _seed(owner_engine, **terminal)
     before = _row(owner_engine, seeded.event_id)
 
-    assert _delivery(sessions, FINISH_DUE_AT, scan_limit=5).claim_one() is None
+    assert claim_next(_delivery(sessions, FINISH_DUE_AT, scan_limit=5)) is None
     assert _row(owner_engine, seeded.event_id) == before
 
 
@@ -338,7 +339,7 @@ def test_a_locked_row_is_skipped_without_waiting(
             text("SELECT 1 FROM execution_outbox WHERE event_id = :id FOR UPDATE"),
             {"id": locked.event_id},
         )
-        claim = _claim(sessions, T10, lock_timeout_ms=200)
+        claim = _claim(sessions, T10, lock_timeout_ms=200, scan_limit=2)  # a locked hint fills one slot of the page
 
     assert str(claim.event_id) == free.event_id
 
@@ -371,10 +372,10 @@ def test_two_dispatchers_cannot_claim_the_same_row(
     pause = _Pause(first)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        running = pool.submit(_delivery(first, T10).claim_one)
+        running = pool.submit(claim_next, _delivery(first, T10))
         try:
             assert pause.reached.wait(BARRIER_SECONDS)
-            loser = _delivery(second, T10, owner="manager-b", lock_timeout_ms=200).claim_one()
+            loser = claim_next(_delivery(second, T10, owner="manager-b", lock_timeout_ms=200))
         finally:
             pause.release.set()
         winner = running.result(BARRIER_SECONDS)
@@ -382,7 +383,7 @@ def test_two_dispatchers_cannot_claim_the_same_row(
     assert loser is None
     assert winner is not None
     assert _row(owner_engine, seeded.event_id)["lease_owner"] == "manager-a"
-    assert _delivery(second, T10, owner="manager-b").claim_one() is None
+    assert claim_next(_delivery(second, T10, owner="manager-b")) is None
 
 
 # -- deadline and terminal suppression ---------------------------------------------------
@@ -411,7 +412,7 @@ def test_work_that_may_no_longer_be_dispatched_is_exhausted_not_sent(
     before = _row(owner_engine, seeded.event_id)
     execution = _execution(owner_engine, seeded)
 
-    assert _delivery(sessions, at).claim_one() is None
+    assert claim_next(_delivery(sessions, at)) is None
 
     assert _row(owner_engine, seeded.event_id) == before | {
         "state": "EXHAUSTED",
@@ -427,7 +428,7 @@ def test_the_last_instant_before_the_hard_deadline_is_still_dispatched(
 ) -> None:
     _seed(owner_engine)
 
-    assert _delivery(sessions, HARD_DEADLINE_AT - MICROSECOND).claim_one() is not None
+    assert claim_next(_delivery(sessions, HARD_DEADLINE_AT - MICROSECOND)) is not None
 
 
 def test_suppressed_rows_are_bounded_by_the_scan_limit(
@@ -439,7 +440,7 @@ def test_suppressed_rows_are_bounded_by_the_scan_limit(
     ]
     live = _seed(owner_engine, next_retry=STARTED_AT + timedelta(seconds=5))
 
-    assert _delivery(sessions, T10, scan_limit=1).claim_one() is None
+    assert claim_next(_delivery(sessions, T10, scan_limit=1)) is None
     assert [_row(owner_engine, item.event_id)["state"] for item in (*dead, live)] == [
         "EXHAUSTED",
         "PENDING",
@@ -550,7 +551,7 @@ def test_a_retry_reschedules_the_same_event_and_attempt(
         "lease_until": None,
         "updated_at": T11,
     }
-    assert _delivery(sessions, T11 + delay - MICROSECOND).claim_one() is None
+    assert claim_next(_delivery(sessions, T11 + delay - MICROSECOND)) is None
     again = _claim(sessions, T11 + delay, owner="manager-b")
     assert (again.event_id, again.attempt_id) == (claim.event_id, claim.attempt_id)
     assert (again.lease_version, again.delivery_attempts) == (2, 1)
@@ -652,7 +653,7 @@ def test_a_late_ack_after_the_deadline_records_delivery_and_nothing_else(
 
     assert _updated(late.settle(claim, Acknowledged())) == "ACKED"
     assert _stale(late.settle(claim, Acknowledged()))
-    assert late.claim_one() is None
+    assert claim_next(late) is None
     assert _row(owner_engine, seeded.event_id)["delivery_attempts"] == 0
     assert _execution(owner_engine, seeded) == execution
 
@@ -745,13 +746,13 @@ def test_ack_committing_first_leaves_nothing_to_take_over(
         acking = pool.submit(_delivery(a, expired).settle, claim, Acknowledged())
         try:
             assert pause.reached.wait(BARRIER_SECONDS)
-            during = _delivery(b, expired, owner="manager-b", lock_timeout_ms=200).claim_one()
+            during = claim_next(_delivery(b, expired, owner="manager-b", lock_timeout_ms=200))
         finally:
             pause.release.set()
         assert _updated(acking.result(BARRIER_SECONDS)) == "ACKED"
 
     assert during is None
-    assert _delivery(b, expired, owner="manager-b").claim_one() is None
+    assert claim_next(_delivery(b, expired, owner="manager-b")) is None
     assert _row(owner_engine, seeded.event_id)["state"] == "ACKED"
 
 
@@ -765,7 +766,7 @@ def test_a_takeover_committing_first_turns_the_waiting_ack_stale(
     expired = T10 + LEASE
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        taking = pool.submit(_delivery(b, expired, owner="manager-b").claim_one)
+        taking = pool.submit(claim_next, _delivery(b, expired, owner="manager-b"))
         try:
             assert pause.reached.wait(BARRIER_SECONDS)
             acking = pool.submit(
@@ -795,7 +796,7 @@ def test_the_settlement_time_is_read_after_the_row_lock(
     }
     seeded = _seed(owner_engine, next_retry=now, attempt=live)
     delivery = _delivery(sessions, None, lock_timeout_ms=15_000)
-    claim = delivery.claim_one()
+    claim = claim_next(delivery)
     assert claim is not None
     assert claim.claimed_at == _row(owner_engine, seeded.event_id)["updated_at"]
     assert claim.lease_until == claim.claimed_at + LEASE
@@ -841,9 +842,9 @@ def test_the_api_login_cannot_claim_under_either_identity(
     api = native("gpm_api_app")
 
     with pytest.raises(DependencyUnavailable):
-        _delivery(api, T10).claim_one()
+        claim_next(_delivery(api, T10))
     with pytest.raises(DependencyUnavailable) as caught:
-        _delivery(api, T10, identity=API_IDENTITY).claim_one()
+        claim_next(_delivery(api, T10, identity=API_IDENTITY))
 
     assert caught.value.sqlstate == "42501"
     assert _row(owner_engine, seeded.event_id) == before
@@ -888,13 +889,13 @@ def test_an_unknown_claim_is_never_handed_out_and_recovers_through_the_lease(
     restore = _fault_next_commit(sessions, durable=durable)
     try:
         with pytest.raises(ClaimCommitUnknown):
-            _delivery(sessions, T10).claim_one()
+            claim_next(_delivery(sessions, T10))
     finally:
         restore()
 
     assert _row(owner_engine, seeded.event_id)["state"] == ("CLAIMED" if durable else "PENDING")
     if durable:
-        assert _delivery(sessions, T11).claim_one() is None
+        assert claim_next(_delivery(sessions, T11)) is None
     recovered = _claim(sessions, T10 + LEASE)
     assert recovered.lease_version == (2 if durable else 1)
 
