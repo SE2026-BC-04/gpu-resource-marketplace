@@ -11,13 +11,19 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import DBAPIError
 
-from test_schema_constraints import add_user, new_id, violated
-from test_rollout_readiness_postgres import (  # noqa: F401 - owner, rolled_out and script are fixtures
+from test_admin_aggregate_grants_postgres import API_GROUP, API_LOGIN, OTHER_ROLES, run_as_api
+from test_key_provisioning_role_postgres import privileges
+from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins, rolled_out and script are fixtures
+    Logins,
+    logins,
     owner,
+    probe,
     rolled_out,
     script,
 )
+from test_schema_constraints import add_user, new_id, violated
 
 REVISION = "0019_storage_schema"
 PARENT = "0018_signed_result_read_grants"
@@ -141,3 +147,87 @@ def test_quota_rows_are_owner_scoped_or_one_global_row(migrated: Engine) -> None
             "INSERT INTO storage_quotas (id, scope, owner_id, purpose, used_bytes) VALUES (:id, 'GLOBAL', NULL, NULL, -1)",
             {"id": new_id()},
         ) == "ck_storage_quotas_nonnegative"
+
+
+# --- runtime privileges and guards ----------------------------------------------------
+
+API_COLUMNS = {
+    ("INSERT", "storage_objects"): "id owner_id purpose origin request_key size_bytes sha256 content_type"
+    " source_object_id source_content_version reserved_until",
+    ("UPDATE", "storage_objects"): "state staging_version_id content_version generation attempts updated_at"
+    " available_at delete_requested_at deleted_at",
+    ("INSERT", "storage_operations"): "id object_id generation kind lease_expires_at charged_bytes",
+    ("UPDATE", "storage_operations"): "state version_id lease_expires_at closed_at",
+    ("INSERT", "storage_quotas"): "id scope owner_id purpose",
+    ("UPDATE", "storage_quotas"): "used_bytes reserved_bytes physical_bytes updated_at",
+}
+
+
+def storage_privileges(owner: Engine, role: str) -> set[tuple[str, str, str]]:  # noqa: F811
+    return {item for item in privileges(owner, role) if item[1] in TABLES}
+
+
+def test_the_api_gets_exactly_the_listed_columns_and_nobody_else_gets_anything(
+    owner: Engine, alembic_config: Config  # noqa: F811
+) -> None:
+    command.upgrade(alembic_config, REVISION)
+    with owner.connect() as connection:
+        columns = {
+            table: set(connection.execute(text(
+                "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = :t"
+            ), {"t": table}).scalars())
+            for table in TABLES
+        }
+    expected = {("SELECT", table, column) for table in TABLES for column in columns[table]}
+    expected |= {(privilege, table, column) for (privilege, table), names in API_COLUMNS.items()
+                 for column in names.split()}
+    assert storage_privileges(owner, API_GROUP) == expected
+    assert storage_privileges(owner, API_LOGIN) == expected
+    for role in OTHER_ROLES:
+        assert storage_privileges(owner, role) == set()
+
+
+@pytest.mark.parametrize(
+    "statement",
+    (
+        "DELETE FROM storage_objects",
+        "DELETE FROM storage_operations",
+        "DELETE FROM storage_quotas",
+        "UPDATE storage_objects SET sha256 = sha256",
+        "UPDATE storage_objects SET owner_id = owner_id",
+        "UPDATE storage_operations SET charged_bytes = 0",
+        "UPDATE storage_quotas SET scope = scope",
+    ),
+)
+def test_the_api_login_cannot_delete_or_rewrite_identity(
+    migrated: Engine, logins: Logins, statement: str  # noqa: F811
+) -> None:
+    with pytest.raises(DBAPIError) as refused:
+        run_as_api(logins, statement)
+
+    assert getattr(refused.value.orig, "sqlstate", None) == "42501"
+
+
+def test_deleted_objects_and_closed_operations_never_change(migrated: Engine) -> None:
+    with migrated.begin() as connection:
+        object_id = add_object(connection, add_user(connection, "CLIENT"))
+        connection.execute(text("UPDATE storage_objects SET generation = 2 WHERE id = :id"), {"id": object_id})
+        assert violation(connection, "UPDATE storage_objects SET generation = 1 WHERE id = :id",
+                         {"id": object_id}) == "trg_storage_objects_guard_update"
+        connection.execute(text("UPDATE storage_objects SET state = 'DELETED', deleted_at = now() WHERE id = :id"),
+                           {"id": object_id})
+        assert violation(connection, "UPDATE storage_objects SET state = 'AVAILABLE', content_version = 'v',"
+                         " deleted_at = NULL WHERE id = :id", {"id": object_id}) == "trg_storage_objects_guard_update"
+        operation = new_id()
+        connection.execute(text(
+            "INSERT INTO storage_operations (id, object_id, generation, kind, state, lease_expires_at, charged_bytes,"
+            " closed_at) VALUES (:id, :object, 1, 'UPLOAD', 'CLOSED', now(), 10, now())"
+        ), {"id": operation, "object": object_id})
+        assert violation(connection, "UPDATE storage_operations SET state = 'OPEN', closed_at = NULL WHERE id = :id",
+                         {"id": operation}) == "trg_storage_operations_guard_update"
+
+
+def test_the_readiness_probe_accepts_the_new_head(migrated: Engine, logins: Logins, script) -> None:  # noqa: ANN001, F811
+    report = probe(logins, script)
+
+    assert report.ready, report.describe()

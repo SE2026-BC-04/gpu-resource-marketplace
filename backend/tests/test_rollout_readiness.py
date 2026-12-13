@@ -91,11 +91,12 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
     dispute = script.get_revision("0016_dispute_schema").module.RUNTIME_GRANTS
     admin = script.get_revision("0017_admin_aggregate_grants").module.RUNTIME_GRANTS
     receipt = script.get_revision("0018_signed_result_read_grants").module.RUNTIME_GRANTS
+    storage = script.get_revision("0019_storage_schema").module.RUNTIME_GRANTS
     assert graph.descendants == {
         "0016_dispute_schema": dispute,
         "0017_admin_aggregate_grants": dispute + admin,
         "0018_signed_result_read_grants": dispute + admin + receipt,
-        "0019_storage_schema": dispute + admin + receipt,
+        "0019_storage_schema": dispute + admin + receipt + storage,
     }
     assert script.get_revision("0016_dispute_schema").down_revision == PHASE2_ROLLOUT_REVISION
 

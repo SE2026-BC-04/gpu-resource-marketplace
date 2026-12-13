@@ -16,7 +16,9 @@ not depend on ``B-FIN-SCHEMA``. The pin table is a later revision.
 * ``storage_quotas``: the logical ledger per owner and purpose (``used``, ``reserved``) and one global row for the
   physical ledger. Limits are configuration, not data.
 
-Runtime privileges and guards are the next slice: no runtime role holds anything on these tables yet.
+Runtime privileges (``RUNTIME_GRANTS``): ``gpm_api_rw`` only, column ``SELECT``, ``INSERT`` and ``UPDATE``; nobody gets
+``DELETE``. Identity and charge columns are not updatable. Guards (``SECURITY INVOKER``, no table read): a ``DELETED``
+object and a ``CLOSED`` operation never change, and an object's ``generation`` never goes back. No new role.
 
 Preconditions, all fail closed: exact parent revision, one approved head, privileges as ``0018`` leaves them, none of the
 three tables present. Downgrade refuses while any table holds a row, then drops the tables.
@@ -41,10 +43,52 @@ PARENT = "0018_signed_result_read_grants"
 ADMIN = "0017_admin_aggregate_grants"  # owns the preflight and the privilege read-back this chain reuses
 # A later revision adds its exact id here; no descendant is accepted automatically.
 APPROVED_HEADS = (revision,)
-# No runtime privilege yet; the readiness chain reads this tuple.
-RUNTIME_GRANTS: tuple[tuple[str, str, str, tuple[str, ...] | None], ...] = ()
 TABLES = ("storage_quotas", "storage_objects", "storage_operations")
 LOCK_TIMEOUT = "10s"
+API_GROUP = "gpm_api_rw"
+_COLUMNS = {
+    "storage_objects": (
+        "id owner_id purpose state origin request_key size_bytes sha256 content_type source_object_id"
+        " source_content_version staging_version_id content_version generation attempts reserved_until created_at"
+        " updated_at available_at delete_requested_at deleted_at",
+        "id owner_id purpose origin request_key size_bytes sha256 content_type source_object_id"
+        " source_content_version reserved_until",
+        "state staging_version_id content_version generation attempts updated_at available_at delete_requested_at"
+        " deleted_at",
+    ),
+    "storage_operations": (
+        "id object_id generation kind state lease_expires_at charged_bytes version_id started_at closed_at",
+        "id object_id generation kind lease_expires_at charged_bytes",
+        "state version_id lease_expires_at closed_at",
+    ),
+    "storage_quotas": (
+        "id scope owner_id purpose used_bytes reserved_bytes physical_bytes updated_at",
+        "id scope owner_id purpose",
+        "used_bytes reserved_bytes physical_bytes updated_at",
+    ),
+}
+# (group, privilege, table, columns): what this revision adds to the runtime roles, in the shape of revision 0007.
+RUNTIME_GRANTS: tuple[tuple[str, str, str, tuple[str, ...] | None], ...] = tuple(
+    (API_GROUP, privilege, table, tuple(columns.split()))
+    for table, sets in _COLUMNS.items()
+    for privilege, columns in zip(("SELECT", "INSERT", "UPDATE"), sets, strict=True)
+)
+GUARDS = (
+    (
+        "storage_objects",
+        "fn_storage_objects_guard_update",
+        "trg_storage_objects_guard_update",
+        "OLD.state = 'DELETED' AND NEW IS DISTINCT FROM OLD OR NEW.generation < OLD.generation",
+        "storage_object_frozen",
+    ),
+    (
+        "storage_operations",
+        "fn_storage_operations_guard_update",
+        "trg_storage_operations_guard_update",
+        "OLD.state = 'CLOSED' AND NEW IS DISTINCT FROM OLD",
+        "storage_operation_closed",
+    ),
+)
 
 DDL = (
     """
@@ -133,6 +177,37 @@ CREATE TABLE public.storage_quotas (
 )
 
 
+def guard_statements() -> list[str]:
+    statements = []
+    for table, function, trigger, condition, code in GUARDS:
+        statements.append(
+            f"""
+CREATE FUNCTION public.{function}() RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog
+AS $storage$
+BEGIN
+    IF {condition} THEN
+        RAISE EXCEPTION '{code}' USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = '{trigger}';
+    END IF;
+    RETURN NEW;
+END;
+$storage$
+"""
+        )
+        statements.append(f"REVOKE ALL ON FUNCTION public.{function}() FROM PUBLIC")
+        statements.append(
+            f"CREATE TRIGGER {trigger} BEFORE UPDATE ON public.{table} FOR EACH ROW EXECUTE FUNCTION public.{function}()"
+        )
+    return statements
+
+
+def grant(statement: str) -> None:
+    for group, privilege, table, columns in RUNTIME_GRANTS:
+        op.execute(statement.format(target=f"{privilege} ({', '.join(columns)})", table=table, group=group))
+
+
 def refuse(message: str) -> RuntimeError:
     return RuntimeError(f"Storage schema refused: {message}. The revision is rolled back as a whole; nothing was changed")
 
@@ -171,8 +246,9 @@ def upgrade() -> None:
         raise refuse(f"these tables already exist: {existing!r}")
 
     op.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
-    for statement in DDL:
+    for statement in (*DDL, *guard_statements()):
         op.execute(statement)
+    grant("GRANT {target} ON public.{table} TO {group}")
     verify(bind, script, RUNTIME_GRANTS)
 
 
@@ -189,3 +265,5 @@ def downgrade() -> None:
             raise refuse(f"{table} holds rows; they are evidence and there is no override")
     for table in ("storage_operations", "storage_objects", "storage_quotas"):
         op.execute(f"DROP TABLE public.{table}")
+    for _, function, _, _, _ in GUARDS:
+        op.execute(f"DROP FUNCTION public.{function}()")
