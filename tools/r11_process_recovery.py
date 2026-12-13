@@ -101,6 +101,18 @@ def _callback_observations_for_scenario(
     return [dict(item) for item in observations if item.get("scenario") == scenario]
 
 
+def _execution_ack_for_scenario(
+    observations: list[dict[str, Any]], scenario: str
+) -> dict[str, Any] | None:
+    """Find the held execution response, excluding signer-proof observations."""
+    return next((
+        item for item in observations
+        if item.get("scenario") == scenario
+        and item.get("request_path") == "/internal/v1/executions"
+        and item.get("phase") == "upstream-response"
+    ), None)
+
+
 def _api_process_generation(container_id: str, process: str, started_at: str) -> str:
     parts = process.split()
     if (not container_id or len(parts) != 2 or not parts[0].isdecimal()
@@ -2006,12 +2018,13 @@ class _R11Runtime:
         self.dispatch_state.wait_reached()
         self.execution_state.wait_reached()
         dispatch_snapshot = self.dispatch_state.snapshot()
-        held = next((
-            item for item in dispatch_snapshot["observations"]
-            if item.get("scenario") == "R11-F06" and item.get("phase") == "upstream-response"
-        ), None)
+        held = _execution_ack_for_scenario(dispatch_snapshot["observations"], "R11-F06")
         if held is None or held.get("upstream_status") != 202:
-            raise AssertionError("F06 dispatch barrier did not hold a successful Simulator admission ACK")
+            safe_observations = _safe_callback_observations(dispatch_snapshot["observations"])
+            raise AssertionError(
+                "F06 dispatch barrier did not hold a successful Simulator admission ACK; "
+                f"safe_observations={safe_observations!r}"
+            )
         held_job_id = held.get("job_id")
         expected_job_ids = tuple(item["job_id"] for item in identities)
         if held_job_id not in expected_job_ids:
@@ -2415,6 +2428,14 @@ def _execute_case(runtime: _R11Runtime, case: str, operation) -> None:
     try:
         operation()
     except Exception as error:
+        for state_name in ("dispatch_state", "callback_state", "execution_state"):
+            state = getattr(runtime, state_name, None)
+            release = getattr(state, "release", None)
+            if release is not None:
+                try:
+                    release.set()
+                except (OSError, RuntimeError, ValueError):
+                    pass
         failed_case = {"case": case, "status": "FAIL", "error_type": type(error).__name__}
         invariant_prefix = (
             "R210 once-only terminal, release, capacity, Inbox or Outbox invariant failed: "

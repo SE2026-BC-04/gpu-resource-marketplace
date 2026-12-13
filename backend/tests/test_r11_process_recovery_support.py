@@ -23,6 +23,7 @@ from tools.r11_process_recovery import (
     _PROXY_CONTROL_PROBE,
     _callback_observations_for_scenario,
     _execute_case,
+    _execution_ack_for_scenario,
     _make_container_readable_profile,
     _R11Runtime,
     _RemoteProxyState,
@@ -240,6 +241,54 @@ def test_r11_case_artifact_retains_only_allowlisted_invariant_diagnostics():
         "error_type": "AssertionError",
         "failed_invariants": "attempt_count, allocation_count",
     }]
+
+
+def test_f06_execution_ack_selection_ignores_signer_proof_response():
+    observations = [
+        {
+            "scenario": "R11-F06",
+            "phase": "upstream-response",
+            "request_path": "/internal/v1/signer-proof",
+            "upstream_status": 200,
+        },
+        {
+            "scenario": "R11-F06",
+            "phase": "upstream-response",
+            "request_path": "/internal/v1/executions",
+            "upstream_status": 202,
+        },
+    ]
+
+    assert _execution_ack_for_scenario(observations, "R11-F06") == observations[1]
+
+
+def test_failed_r11_case_releases_all_fault_barriers():
+    written = []
+
+    class Release:
+        def __init__(self):
+            self.calls = 0
+
+        def set(self):
+            self.calls += 1
+
+    runtime = SimpleNamespace(
+        _write_case=written.append,
+        dispatch_state=SimpleNamespace(release=Release()),
+        callback_state=SimpleNamespace(release=Release()),
+        execution_state=SimpleNamespace(release=Release()),
+    )
+
+    def fail_case():
+        raise RuntimeError("synthetic case failure")
+
+    with pytest.raises(RuntimeError, match="synthetic case failure"):
+        _execute_case(runtime, "R11-F06", fail_case)
+
+    assert [state.release.calls for state in (
+        runtime.dispatch_state, runtime.callback_state, runtime.execution_state,
+    )] == [1, 1, 1]
+    assert written == [{"case": "R11-F06", "status": "FAIL", "error_type": "RuntimeError"}]
 
 
 def test_f02_waits_for_terminal_outbox_settlement_before_final_business_invariants():
