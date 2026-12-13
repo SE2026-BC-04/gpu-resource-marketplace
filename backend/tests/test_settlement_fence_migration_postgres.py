@@ -45,7 +45,8 @@ RECOVERY = "0014_gate_b_recovery"
 PURGE = "0015_job_purge"
 DISPUTE = "0016_dispute_schema"
 ADMIN = "0017_admin_aggregate_grants"
-HEAD = "0018_signed_result_read_grants"
+RECEIPT = "0018_signed_result_read_grants"
+HEAD = "0019_storage_schema"
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -596,8 +597,8 @@ def test_each_revision_names_its_approved_heads_and_the_fence_keeps_the_parent_g
 
     assert list(script.get_heads()) == [HEAD]
     assert script.get_revision(REVISION).down_revision == PARENT
-    assert parent.APPROVED_HEADS == (PARENT, REVISION, UNIQUE_KEY, PROVISIONING, HOLD, RECOVERY, PURGE, DISPUTE, ADMIN, HEAD)
-    assert fence.APPROVED_HEADS == (REVISION, UNIQUE_KEY, PROVISIONING, HOLD, RECOVERY, PURGE, DISPUTE, ADMIN, HEAD)
+    assert parent.APPROVED_HEADS == (PARENT, REVISION, UNIQUE_KEY, PROVISIONING, HOLD, RECOVERY, PURGE, DISPUTE, ADMIN, RECEIPT, HEAD)
+    assert fence.APPROVED_HEADS == (REVISION, UNIQUE_KEY, PROVISIONING, HOLD, RECOVERY, PURGE, DISPUTE, ADMIN, RECEIPT, HEAD)
     assert fence.METADATA_GRANTS == parent.METADATA_GRANTS + fence.FENCE_GRANTS
 
 
