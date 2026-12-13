@@ -1,7 +1,7 @@
 # Phase 3 normative delta: C-ABI (CABI-B6)
 
-Status: **TV1_AUTHORITY_APPROVED; effective only after landing on `main` and satisfying section 9.** Owner: TV3. Review class: L3. Date: 2026-12-11. Governance decision: [DEC-P3-GOVERNANCE-AUTHORITY-01][TV1-GOVERNANCE], comment 7624933167.
-Checked against latest `main@b862f52be4cd0d1e9465f4dd6a267391226d0a10`. C-ABI text was first reviewed at #198 HEAD `40a29ab035540895744dc290b046c4c03d19b602` and remains unchanged through #198 HEAD `185630eede4796376eb45f24b59763aba7c533c5`; interface artifacts remain unchanged. Latest main was integrated into this branch by ordinary merge `2ff6a1533fb12bbd3266d84880f226b4ae957698`. Assignment: [TV1, #189 comment 7609425186][TV1-189], section 1.
+Status: **TV1_AUTHORITY_APPROVED. Landed on main by #218; effectiveness remains conditional on section 9.** Owner: TV3. Review class: L3. Date: 2026-12-11. Governance decision: [DEC-P3-GOVERNANCE-AUTHORITY-01][TV1-GOVERNANCE], comment 7624933167.
+Post-merge source check: current `main` is `53eaa54fd16515b221aa7379d172d3bec3feb0b3` (tree `04ebb6aa7d7b3ae117906f20f13351a67971c74e`). #218 overlay source HEAD `cc6a5f85e20ee5d307cd41d2236f14333b5bf4c6` (tree `5ffdd78a41384b3cf71899cf40d7646ace14184e`) landed at `679681ad7711e5de429c7dcb9c8d8220a1cf4ed7` before #198 source HEAD `fda5047c311d6fe30d6fd130f45959d771e5baa4` landed at main `53eaa54...`. The C-ABI file set and interface artifacts remain unchanged from the accepted source. Assignment: [TV1, #189 comment 7609425186][TV1-189], section 1.
 
 This file is one central **normative overlay** for Phase 3, with a one-line pointer from each affected design document.
 It records which documents the C-ABI decisions touch and when each one has to be synchronized. It is not a second
@@ -234,7 +234,7 @@ Solidity, real RPC deployment validation or Foundry behavior test before a docum
 |---|---|---|
 | 1 | Project-owner approval of scope, stack and synchronization | Satisfied under TV1's delegated authority ([comment][TV1-GOVERNANCE]); no separate external approval is required. |
 | 2 | Row S12, closed by that approval | Closed by TV1 ([comment][TV1-OVERLAY]). |
-| 3 | This file on `main`, before #198 or together with it, which puts the overlay into effect | Pending; gates in section 9. |
+| 3 | This file on `main`, before #198 or together with it, which puts the overlay into effect | **Satisfied as a landing-order condition:** this file landed in #218 at `679681ad7711e5de429c7dcb9c8d8220a1cf4ed7`, before #198 at `53eaa54fd16515b221aa7379d172d3bec3feb0b3`. This does not by itself satisfy section 9 review/owner gates or freeze C-ABI. |
 
 No other row of section 2 is a freeze condition. This section removes no other gate. A-RPC, #215 and #211 each keep
 its own authorization, review and tests, and the freeze keeps the conditions of CABI-B6: normative synchronization
@@ -269,10 +269,11 @@ ACKs remain valid where unchanged).
 - Consumer owner acknowledgement(s):
   - TV1 (`thangSy221105`): coordination direction and Project Owner authority decision recorded in [comment 7613090846][TV1-OVERLAY] and [comment 7624933167][TV1-GOVERNANCE].
   - TV2 (`TranVu2005`): **confirmed** the database/persistence impact in [#218 comment 7626478537][TV2-XPH] for S06, S10, S23–S25 and the admission-persistence portion of S22. The earlier [#198 ACK][TV2-ACK] remains valid for its named C-ABI inputs. TV2 notes that legacy Job/funding-discriminator classification in S24 is B-ADMIT, not B-FIN-SCHEMA. Reuse this confirmation only while those rows remain unchanged.
+  - TV3 (`giakhanh-hub`): source-owner confirmation at [#218 comment 7640403573](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7640403573), reviewed on patch `246b5ee0041c3e192b2ef721a6f9766f74c1c82a`. Scope: ND-01..ND-14 and TV3-owned rows S01, S12, S14, S17–S19, S27–S28 only; it confirms neither other owners' rows nor freeze, review or runtime approval.
   - TV4 (`VietNguyen865`): no XPH impact confirmation is recorded. [ACK_WITH_ACTIONS at #198 comment 7585022498][TV4-ACK] remains valid for unchanged `UNITS_AND_AMOUNT.md` pricing inputs; separate confirmation remains needed for the D-LIST API fields in S20–S21.
   - TV5 (`NguyenDucThang-tb`): [ACK_WITH_ACTIONS on the exact #218/#198 revisions](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7629405777) confirms the S22 funded-admission consumer semantics: the eight-field Quote, one-to-one `escrowId`/`intent_id` mapping, finalized `BOUND` before admission, exact allowance then `fund`, and unchanged legacy Jobs. It does not define HTTP DTOs, error codes or durable B-ADMIT behavior, and it is not freeze, implementation, storage or runtime approval. The earlier [ACK_WITH_ACTIONS at #198 comment 7584048133][TV5-ACK] remains valid for its narrower named sections.
 - Leader coordination: TV1 (`thangSy221105`), recorded in [comment 7613090846][TV1-OVERLAY] and governed by [comment 7624933167][TV1-GOVERNANCE].
-- Gate status: **AWAITING_SOURCE_AND_AFFECTED_OWNER_CONFIRMATIONS**. Outstanding confirmations: TV3 as source owner and TV4 for D-LIST API impact (S20–S21). TV2's persistence confirmation and TV5's S22 funded-admission confirmation are recorded for their exact scopes above. Existing ACKs apply only to their stated content and do not clear other XPH impacts.
+  - Gate status: **AWAITING_TV4_S20_S21_CONFIRMATION**. TV2 persistence, TV3 source-owner and TV5 S22 confirmations are recorded for their exact scopes above; the remaining affected-owner confirmation is TV4's D-LIST API impact in S20–S21. Silence is not consent.
 - Linked change-control record (L2/L3): [CR-P3-BLOCKCHAIN-01 v0.2][CR], reference-only in unmerged #95. Route B and delegated scope approved by TV1 ([comment][TV1-GOVERNANCE]); a separate external stakeholder approval is not required.
  
 Acknowledgements given on #198 cover the content of #198 that they name. They are not copied here as an
@@ -284,9 +285,9 @@ Closing the whole synchronization is separate from the freeze. It is closed when
 resolved in its own document by its owner, at the time section 2.1 gives, with the change-control review of that pull
 request.
 
-Order: this record lands before #198 or together with it. Landing it does not freeze C-ABI.
+Order: **satisfied**. This record landed through #218 merge `679681ad7711e5de429c7dcb9c8d8220a1cf4ed7` before #198 merge `53eaa54fd16515b221aa7379d172d3bec3feb0b3`. Landing does not freeze C-ABI or close the whole synchronization; every remaining CONFLICT/MISSING row still requires resolution by its owner.
 
-## 9. What repository policy currently requires to land #218 and #198
+## 9. Policy snapshot for #218/#198 landing (read 2026-12-11)
 
 Read on 2026-12-11 at `main@b862f52be4cd0d1e9465f4dd6a267391226d0a10`. This records existing review policy; it changes none of it.
 
@@ -301,22 +302,27 @@ Read on 2026-12-11 at `main@b862f52be4cd0d1e9465f4dd6a267391226d0a10`. This reco
 | `CONFIRMED_IMPACT`: confirmation from the source owner and from each affected consumer owner before merge; silence is not consent | [interphase-change-control.md](../../../development/interphase-change-control.md) lines 15, 18 and 42 |
 | Required status check `Required technical quality gate` (branch need not be up to date); required approving reviews 0; no code owner or last-push approval; enforced for administrators; no force push; no rulesets | GitHub branch protection of `main`, read through the API |
 
-**TV1 direction on review policy** ([DEC-P3-NORMATIVE-OVERLAY-01][TV1-OVERLAY]):
+**TV1 direction on review policy at the time of this snapshot** ([DEC-P3-NORMATIVE-OVERLAY-01][TV1-OVERLAY]):
 
-- TV1 approves removing routine separate human-review rounds and ceremonial or repeated ACKs, **but only once a
-  separate policy pull request is approved and landed** (tracked by PR #220; its policy is not effective until that PR is approved and merged). Substantive technical
-  review, exact or compatible CI, risk-based confirmation by affected owners, change-control authority, no self-merge
-  by authors and all enforced branch protection are retained.
-- Until then every current requirement in the table still applies, including two independent L3 reviewers for #218,
-  neither of them its author.
-- The status check `Required technical quality gate` is what GitHub itself enforces. The reviews and acknowledgements
-  are team policy.
+- The direction was to remove routine separate human-review rounds and repeated ACKs only after a separate policy pull request was approved and landed. At the 2026-12-11 snapshot, #220 had not yet landed. Substantive technical review, exact or compatible CI, risk-based confirmation by affected owners, change-control authority, no self-merge by authors and all enforced branch protection remained.
+- At that snapshot, the existing two independent human L3 reviewers applied to #218; neither could be its author.
+- The status check `Required technical quality gate` is what GitHub itself enforces. Reviews and acknowledgements are team policy.
 
-For Phase 2 a recorded decision, `DEC-PHASE2-REVIEW-POLICY-02`, removed an extra routine L2 review
-([Phase 2 acceptance](../../../development/handoffs/phase2/PHASE2_FINAL_ACCEPTANCE.md)); the [plan](README.md) §6 says
-its applicability to Phase 3 is still to be confirmed.
+For Phase 2, `DEC-PHASE2-REVIEW-POLICY-02` removed an extra routine L2 review
+([Phase 2 acceptance](../../../development/handoffs/phase2/PHASE2_FINAL_ACCEPTANCE.md)); the [plan](README.md) §6 said
+its applicability to Phase 3 was still to be confirmed at the time of this snapshot.
+
+### 9.1 Post-merge reconciliation (verified 2026-12-13)
+
+- #220 subsequently merged as main commit `77375ff27a23c8b206b2d91692ef34d3a546d535`. The later [DEC-P3-PARALLEL-EXECUTION-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7657516984) says #220 applies only under section 11.1 when its conditions are met; it is not a retroactive cure for a review gate and is not blanket review authorization. No central transition decision naming #218/#198 as covered by the changed policy is recorded here. Therefore this file does not mark their L3 review gate waived or satisfied by the #220 merge alone.
+- GitHub review submissions are empty on #198 and #218, and their PR discussion streams contain no `Approved for merge` comment. No independent L3 approval evidence is claimed.
+- #218 merged before #198 as recorded above. Exact-main Full CI [run 49008220014](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/49008220014) passed on main `53eaa54fd16515b221aa7379d172d3bec3feb0b3`; the canonical artifact hash check reported `files=36 recorded=36 different=0`.
+- TV2 persistence, TV3 source-owner and TV5 S22 scopes are recorded in section 7. TV4 S20–S21 D-LIST API confirmation remains ACK_PENDING.
+- The overlay is on main and the landing-order condition is met. Neither fact closes every row of the whole synchronization, satisfies every section 9 gate, nor freezes C-ABI.
+
 
 [TV1-189]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7609425186
+[TV1-PARALLEL]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7657516984
 [D01]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7579484558
 [D02]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7587544882
 [D03]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7593063902

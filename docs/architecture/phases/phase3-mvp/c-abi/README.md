@@ -1,7 +1,7 @@
 # C-ABI (P3C-01A): ABI and security contract
 
 Status: **PROPOSED. Not frozen.** Owner: TV3. Review class: L3 (two independent human reviewers).
-Baseline: `main@70b409e` (merged into this branch).
+Baseline: `main@53eaa54fd16515b221aa7379d172d3bec3feb0b3` (includes #218 and #198; C-ABI remains proposed, not frozen).
 Assignment: [#189, TV1 comment](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7514587459) (preparation only).
 Design decisions: [TV1, DEC-P3-CABI-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7579484558), given on revision `bccd636`. Its verdict is design direction accepted,
 revision required before freeze. It is not an ABI freeze, an independent approval or a landing authorization.
@@ -15,7 +15,7 @@ gates pending) and [TV1's landing packet](https://github.com/SE2026-BC-04/gpu-re
 accepted, final freeze gates pending). None is a stakeholder approval, a formal human approval or a freeze.
 
 These documents authorize no implementation, deployment, key provisioning or release parameter.
-Candidate values are marked `PENDING_PARAMS`. No test of any contract behavior has been run.
+Candidate values are marked `PENDING_PARAMS`. Foundry tests for ComputeToken and GPURegistry passed 61/61 on the isolated #211 current-main trial [run 49016307437](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/49016307437); this does not establish deployed behavior or acceptance of unimplemented JobEscrow and ResultAnchor.
 
 ## Sources
 
@@ -50,7 +50,8 @@ while the content it names is unchanged.
 |---|---|---|---|---|
 | TV1 | ABI, events, manifest, `actionId` semantics, role lanes, decisions below | A-RPC | design accepted: DEC-P3-CABI-01 to 04, and on `7ab0304` [comment 7609425186](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7609425186). Not a formal human approval | after `7ab0304`: no contract, signing, ABI, schema or vector file |
 | TV2 | Column types and bounds, enums, event keys, intent mapping, anchor obligation fields, D15 | B-FIN-SCHEMA, C-COMPARE inputs | [ACK](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7609099316) on `7ab0304`, persistence consumer only. Not an L3 review, not a D15 retention approval, not a freeze. Exact DDL and ACL are in [#215](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/215) | after `7ab0304`: no contract, signing, ABI, schema or vector file |
-| TV4 | Base unit, amount constraints, vectors, quote fields, provider reference and version | D-PRICE, D-QUOTE | [ACK_WITH_ACTIONS](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7585022498) of `UNITS_AND_AMOUNT.md` at `1e32efd`, pricing consumer rules only | the file is unchanged (blob `7506a5a6fddb093ce0b3c31670babe3edad0a79b`) |
+| TV3 | Source-owner confirmation for ND-01..ND-14 and TV3-owned XPH rows (S01, S12, S14, S17–S19, S27–S28) | C-ABI-derived normative content | [CONFIRMED](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7640403573) on #218 patch `246b5ee0041c3e192b2ef721a6f9766f74c1c82a`; source-owner scope only, not confirmation of other owners' rows, freeze, L3 review or runtime approval | the 34 normative rows and 1/19/14 split remain unchanged; no ABI/signing/manifest/vector bytes changed |
+| TV4 | Base unit, amount constraints, vectors, quote fields, provider reference and version | D-PRICE, D-QUOTE; separate S20–S21 D-LIST API impact | [ACK_WITH_ACTIONS](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7585022498) remains scoped to unchanged pricing inputs in `UNITS_AND_AMOUNT.md` at `1e32efd`. S20–S21 D-LIST API impact remains **ACK_PENDING**; requested on exact #218 candidate `cc6a5f85e20ee5d307cd41d2236f14333b5bf4c6` in [comment 7656512549](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7656512549) | no later change to the named pricing input file |
 | TV5 | Quote fields, wallet proof, allowance flow, escrow states and errors, deadlines | E-INTENT, E-JOB, E-UI | [ACK_WITH_ACTIONS](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7584048133) on `d0df70c`, scoped to `UNITS_AND_AMOUNT.md` §§5.1-5.2, 6-7 and `SIGNING.md` §§1.1-1.5, 2.1-2.3, 4-5; plus exact-revision S22 XPH [ACK_WITH_ACTIONS](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7629405777) on #218 `0aef20a` / #198 `185630e` (eight-field Quote, durable one-to-one `escrowId`/`intent_id`, finalized `BOUND` before admission, exact allowance then `fund`, legacy Jobs unchanged). The XPH ACK does not define DTOs, error codes or durable B-ADMIT behavior and is not a freeze or runtime approval. | `UNITS_AND_AMOUNT.md` unchanged; in `SIGNING.md` only §3.1 and §7 changed, so the named sections remain unchanged |
 
 After `7ab0304` the only changes under `c-abi/` are this file and three new ones: `FREEZE_RECORD.md`,
