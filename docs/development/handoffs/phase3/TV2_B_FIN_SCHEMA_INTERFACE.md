@@ -90,7 +90,13 @@ TV4 answered `ACK_WITH_ACTIONS` on #215 at `7cfa475`: `escrow_intents` is the si
 - **Transaction and lock.** Quote publication, pin, admission and abort each take the intent row `FOR UPDATE` first, then re-read the deadline from the database clock. Where admission also needs the Worker fence, Listing and Job locks, their order against the intent row is **open** and is fixed with B-ADMIT before any code.
 - **ACL.** API: `INSERT` identity and request columns, `SELECT`, `UPDATE` of the quote group under a once-only guard. The decision columns are granted only with B-ADMIT, to the role that owns admission. Indexer, Relayer and Manager: `SELECT`, as in section 3.
 - **Lock order with the Worker fence, Listing and Job blocks the admission transaction** until B-ADMIT fixes it.
-- **For TV4:** this revision applies the corrections of the `ACK_WITH_ACTIONS` on `8f7d345` and awaits the re-ACK. Quote DTO fields are not defined here.
+- **TV4 re-ACK** on `dd6138d`: the consumer-facing intent and quote seam above is **confirmed**. Quote DTO fields are not defined here, and the DDL, constraints and ACL remain TV2's to propose.
+- **Version contract proposed by TV4, for review, not approved:**
+  - `listing_version` and `price_version` are positive `BIGINT`, only increasing, 1 at creation and backfill, with checked overflow; DTOs carry them as strings.
+  - The funded price on an existing Listing is nullable and stored as exact integer base units; `numeric(78,0)` only with validation before the cast, since it rounds (section 1 uses `numeric` without scale for this reason).
+  - `listing_version` increases only on a real change of model, VRAM, total, FXTC price or status; `price_version` only when the FXTC price is set, changed or cleared. Allocation, release, mock-price edits and `updated_at` change neither.
+  - Version check and increase share the Listing lock and unit of work; a stale commercial write rejects every field.
+  - The optimistic `PATCH` encoding and v1 compatibility are decided by TV1 as API owner before a public DTO changes.
 
 ### 2.3 B04D: actions, attempts, nonce lanes (A-RELAY)
 
@@ -312,7 +318,7 @@ The signatures live in code, in [#231](https://github.com/SE2026-BC-04/gpu-resou
 | B04A | TV2 (path and port) | TV3: pending | ACK, G3, DDL and ACL |
 | B04B | TV2 (path and port) | TV1: pending on exact types in #231 | ACK, G3, DDL and ACL |
 | B04D | TV2 (path and port) | TV1: operation direction only (#189) | ACK of types and proof types, G3, DDL and ACL |
-| `escrow_intents` | TV2 proposal (§2.2.1) | TV4: `ACK_WITH_ACTIONS` on the single record and on `8f7d345`, corrections applied | TV4 re-ACK of §2.2.1, price and version types, lock order with B-ADMIT, G3, DDL and ACL |
+| `escrow_intents` | TV2 proposal (§2.2.1) | TV4: seam confirmed at `dd6138d` | exact DDL and ACL from TV2, version contract review, `PATCH` encoding from TV1, lock order with B-ADMIT, G3, DDL and ACL |
 
 ## 6. Outside this interface
 
@@ -371,4 +377,4 @@ TV1 decided on [#215](https://github.com/SE2026-BC-04/gpu-resource-marketplace/p
 Open, not yet confirmed:
 
 1. **Provider actions: ownership decided** (DEC-P3-PARALLEL-EXECUTION-01, #189, confirming TV3's proposal). The Manager enqueues the action row in the same transaction as the provider state change, with a stable `actionId`, fingerprint, wallet and version; A-RELAY owns the Gateway registrar lease, `authorize_send`, nonce, stored signed bytes and rebroadcast; TV3 owns the contract invariants and writes no provider row. This is not approval of a grant or of the DDL.
-2. **TV4: one intent table: confirmed** (`ACK_WITH_ACTIONS`). Exact columns and rules are proposed in §2.2.1 and await TV4; the lock order against Listing and Job is fixed with B-ADMIT.
+2. **TV4: one intent table and the intent/quote seam: confirmed** (`dd6138d`). Open: the version contract of §2.2.1, and the lock order against Worker fence, Listing and Job, fixed with B-ADMIT.
