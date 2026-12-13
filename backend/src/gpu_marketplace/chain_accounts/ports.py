@@ -63,11 +63,27 @@ class Binding:
     version: int | None
 
 
+@dataclass(frozen=True)
+class ChallengeState:
+    challenge: IssuedChallenge
+    user_id: UUID
+    consumed_at: datetime | None
+    binding_id: UUID | None  # ACTIVE binding of this user, chain and address, if consumed
+    version: int | None
+
+
 class WalletStore(Protocol):
     def issue_challenge(self, challenge: NewChallenge) -> IssuedChallenge: ...
 
     def consume_and_bind(self, challenge_id: UUID, user_id: UUID, expected_version: int) -> Binding:
-        """``expected_version`` is the current binding version, 0 when the user has none on that chain."""
+        """``expected_version`` is the current binding version, 0 when the user has none on that chain.
+
+        Raises ``CommitOutcomeUnknown``: ``read_challenge`` shows whether it was consumed and the binding it made.
+        """
+        ...
+
+    def read_challenge(self, nonce_digest: bytes) -> ChallengeState | None:
+        """Readback for ``issue_challenge`` and ``consume_and_bind``."""
         ...
 
 
@@ -116,9 +132,25 @@ class FinishResult(StrEnum):
     STILL_OPEN = "STILL_OPEN"
 
 
+@dataclass(frozen=True)
+class ClaimState:
+    claim_id: bytes
+    request_fingerprint: bytes
+    state: str  # RESERVED, MINTED or RELEASED
+    version: int
+
+
 class FaucetStore(Protocol):
     def reserve_claim(self, request: ClaimRequest, limits: FaucetLimits, action: NewAction) -> Reservation:
         """Insert the claim and enqueue its ``MINT_CLAIM`` in one transaction."""
         ...
 
     def finish_claim(self, claim_id: bytes, expected_version: int) -> FinishResult: ...
+
+    def read_claim(self, user_id: UUID, request_key: UUID) -> ClaimState | None:
+        """Readback for ``reserve_claim``."""
+        ...
+
+    def read_claim_by_id(self, claim_id: bytes) -> ClaimState | None:
+        """Readback for ``finish_claim``."""
+        ...

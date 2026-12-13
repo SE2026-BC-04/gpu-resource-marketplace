@@ -70,7 +70,10 @@ class NewAction:
         require_bytes(self.selector, 4, "selector")
         require(type(self.calldata) is bytes and self.calldata[:4] == self.selector, "calldata")
         is_settle = self.kind is ActionKind.SETTLE
-        require(self.decision in (1, 2) if is_settle else self.decision is None, "decision")
+        if is_settle:
+            require(type(self.decision) is int and self.decision in (1, 2), "decision")
+        else:
+            require(self.decision is None, "decision")
         require_bytes(self.expected_digest, 32, "expected_digest", nonzero=True)
         require_bytes(self.business_id, 32, "business_id", nonzero=True)
 
@@ -99,8 +102,36 @@ class EnqueueResult(StrEnum):
     ACTION_CONFLICT = "ACTION_CONFLICT"
 
 
+@dataclass(frozen=True)
+class StoredAction:
+    """The identity of an action row; ``calldata`` is not readable by the enqueuing roles."""
+
+    action_ref: UUID
+    deployment: DeploymentKey
+    action_id: bytes
+    kind: ActionKind
+    expected_digest: bytes
+    obligation_id: UUID
+    call_fingerprint: bytes
+
+    def records(self, action: NewAction) -> bool:
+        """``ALREADY_RECORDED`` only when all of the identity is equal; otherwise ``ACTION_CONFLICT``."""
+        return (
+            self.deployment == action.deployment
+            and self.action_id == action.action_id
+            and self.kind is action.kind
+            and self.expected_digest == action.expected_digest
+            and self.obligation_id == action.obligation_id
+            and self.call_fingerprint == action.call_fingerprint()
+        )
+
+
 class ChainActionStore(Protocol):
     def enqueue(self, action: NewAction) -> EnqueueResult: ...
+
+    def read_action(self, deployment: DeploymentKey, action_id: bytes) -> StoredAction | None:
+        """Readback for ``enqueue`` when the writer's commit is unknown."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -243,6 +274,40 @@ class CloseResult(StrEnum):
     INDEXER_BEHIND = "INDEXER_BEHIND"
 
 
+@dataclass(frozen=True)
+class LaneState:
+    lane: LaneKey
+    role: SignerRole
+    next_nonce: int
+    open_nonce: int | None
+    open_action_ref: UUID | None
+    lease_owner: str | None
+    lease_generation: int
+    lease_expires_at: datetime | None
+    quarantine_reason: str | None
+    version: int
+
+
+@dataclass(frozen=True)
+class StoredAttempt:
+    attempt_id: UUID
+    action_ref: UUID
+    nonce: int
+    signed_tx: bytes  # send only after ``authorize_send``, even when it equals the intended bytes
+    tx_hash: bytes
+    outcome: str  # UNRESOLVED, MINED_SUCCESS, MINED_REVERTED or CANNOT_TAKE_EFFECT
+    block_number: int | None
+    block_hash: bytes | None
+
+
+@dataclass(frozen=True)
+class ActionState:
+    action_ref: UUID
+    state: str  # PENDING or a ClosedState value
+    version: int
+    quarantine_reason: str | None
+
+
 class RelayStore(Protocol):
     def ensure_lane(self, lane: LaneKey, role: SignerRole, observed_nonce: int) -> LaneResult: ...
 
@@ -267,3 +332,19 @@ class RelayStore(Protocol):
     def quarantine_lane(self, lane: LaneKey, reason: str) -> None: ...
 
     def quarantine_action(self, action_ref: UUID, reason: str) -> None: ...
+
+    def read_lane(self, lane: LaneKey) -> LaneState | None:
+        """Readback for ``ensure_lane``, ``claim_lane`` and ``quarantine_lane``."""
+        ...
+
+    def read_attempt(self, chain_id: int, tx_hash: bytes) -> StoredAttempt | None:
+        """Readback for ``open_attempt``."""
+        ...
+
+    def read_attempt_by_id(self, attempt_id: UUID) -> StoredAttempt | None:
+        """Readback for ``record_outcome``."""
+        ...
+
+    def read_action_state(self, action_ref: UUID) -> ActionState | None:
+        """Readback for ``close_action`` and ``quarantine_action``."""
+        ...

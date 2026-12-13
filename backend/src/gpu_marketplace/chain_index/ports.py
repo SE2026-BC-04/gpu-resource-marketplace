@@ -1,5 +1,8 @@
 """PROPOSED B04B port for the A-IDX indexer (interface §2.2, §5.2 and §5.2.1).
 
+This slice is the escrow projection only. Provider-registration projection (B04B-P) is a separate, additive slice: until
+it lands, ``apply_finalized`` carries no provider change, so the indexer must not advance the registry stream.
+
 No adapter, table or grant exists. Every call is one transaction owned by the adapter. Only finalized facts are passed
 in; deciding finality and reading the chain are the caller's, outside any database transaction.
 """
@@ -147,6 +150,27 @@ def check_batch_shape(
     require(positions == sorted(set(positions)), "events")
 
 
+@dataclass(frozen=True)
+class BatchReadback:
+    """Stored facts for a block range, read after taking the checkpoint lock."""
+
+    checkpoint: Checkpoint | None
+    blocks: tuple[FinalizedBlock, ...]  # by number
+    events: tuple[FinalizedEvent, ...]  # by (block_number, log_index)
+
+
+def batch_applied(
+    stored: BatchReadback, blocks: tuple[FinalizedBlock, ...], events: tuple[FinalizedEvent, ...]
+) -> bool:
+    """A checkpoint ahead of the batch is not enough: every block and every event column must match."""
+    return (
+        stored.checkpoint is not None
+        and stored.checkpoint.block_number >= blocks[-1].number
+        and stored.blocks == blocks
+        and stored.events == events
+    )
+
+
 class ChainIndexStore(Protocol):
     def read_checkpoint(self, stream: DeploymentKey) -> Checkpoint | None: ...
 
@@ -163,8 +187,14 @@ class ChainIndexStore(Protocol):
     ) -> ApplyResult:
         """Blocks, events, projections and the checkpoint commit together; the checkpoint row is locked first.
 
-        Raises ``CommitOutcomeUnknown``: read the block hash at every block of the batch and compare every event.
+        Raises ``CommitOutcomeUnknown``: compare ``read_batch`` over the batch's range with ``batch_applied``.
         """
         ...
 
-    def quarantine(self, stream: DeploymentKey, expected_generation: int, reason: str) -> QuarantineResult: ...
+    def quarantine(self, stream: DeploymentKey, expected_generation: int, reason: str) -> QuarantineResult:
+        """Raises ``CommitOutcomeUnknown``: ``read_checkpoint`` shows the reason and the raised generation."""
+        ...
+
+    def read_batch(self, stream: DeploymentKey, first_block: int, last_block: int) -> BatchReadback:
+        """Readback for ``start_stream`` (the deploy block alone) and ``apply_finalized``."""
+        ...

@@ -16,7 +16,12 @@ class ChainValueError(ValueError):
 
 
 class CommitOutcomeUnknown(Exception):
-    """Commit could not be confirmed. Read back by the operation's key; never resend or mint a new identifier."""
+    """Commit could not be confirmed. Never resend and never mint a new identifier: call the port's ``read_*`` method.
+
+    A readback takes the lock the in-doubt transaction would still hold, then reads, so "absent" means rolled back and
+    not "not yet visible". Where the key is only a new row, ``enqueue`` or ``apply_finalized`` may be repeated with the
+    same identity instead.
+    """
 
 
 def require(condition: object, field: str) -> None:

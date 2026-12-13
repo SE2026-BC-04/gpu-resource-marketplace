@@ -78,6 +78,12 @@ def test_batch_events_are_ordered_and_name_a_block_of_the_batch() -> None:
     index.check_batch_shape(4, (block,), (event,))
 
 
+@pytest.mark.parametrize("decision", (True, 1.0, 2.0, "1"))
+def test_decision_must_be_an_exact_integer(decision: object) -> None:
+    with pytest.raises(ChainValueError):
+        action(decision=decision)
+
+
 def test_decision_is_given_exactly_for_settle() -> None:
     action()
     for bad in ({"decision": None}, {"decision": 3}, {"kind": relay.ActionKind.BIND}):
@@ -111,12 +117,14 @@ def test_every_kind_belongs_to_exactly_one_signer_role() -> None:
 @pytest.mark.parametrize(
     ("port", "operations"),
     (
-        (index.ChainIndexStore, ("read_checkpoint", "start_stream", "apply_finalized", "quarantine")),
-        (relay.ChainActionStore, ("enqueue",)),
+        (index.ChainIndexStore, ("read_checkpoint", "start_stream", "apply_finalized", "quarantine", "read_batch")),
+        (relay.ChainActionStore, ("enqueue", "read_action")),
         (relay.RelayStore, ("ensure_lane", "claim_lane", "next_pending", "open_attempt", "authorize_send",
-                            "record_outcome", "close_action", "quarantine_lane", "quarantine_action")),
-        (accounts.WalletStore, ("issue_challenge", "consume_and_bind")),
-        (accounts.FaucetStore, ("reserve_claim", "finish_claim")),
+                            "record_outcome", "close_action", "quarantine_lane", "quarantine_action",
+                            "read_lane", "read_attempt", "read_attempt_by_id",
+                            "read_action_state")),
+        (accounts.WalletStore, ("issue_challenge", "consume_and_bind", "read_challenge")),
+        (accounts.FaucetStore, ("reserve_claim", "finish_claim", "read_claim", "read_claim_by_id")),
     ),
 )
 def test_each_port_names_its_operations(port: type, operations: tuple[str, ...]) -> None:
@@ -130,3 +138,41 @@ def test_port_modules_import_no_database_rpc_or_api_code() -> None:
         names |= {node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
         for banned in ("sqlalchemy", "psycopg", "fastapi", "httpx", "gpu_marketplace.repositories", "gpu_marketplace.common.a_rpc"):
             assert not any(name.startswith(banned) for name in names), (module.__name__, banned)
+
+
+# --- readback after an unknown commit ------------------------------------------------
+
+def event(block: int = 5, log_index: int = 0, data: bytes = b"") -> index.FinalizedEvent:
+    return index.FinalizedEvent(B32, log_index, block, B32, (B32,), data, None, None)
+
+
+BLOCK = index.FinalizedBlock(5, B32, B32, 1)
+
+
+def readback(blocks=(BLOCK,), events=(), checkpoint_block: int = 5) -> index.BatchReadback:  # noqa: ANN001
+    checkpoint = index.Checkpoint(STREAM, checkpoint_block, B32, 0, None)
+    return index.BatchReadback(checkpoint=checkpoint, blocks=blocks, events=events)
+
+
+def test_a_batch_is_applied_only_when_every_block_and_event_matches() -> None:
+    assert index.batch_applied(readback(events=(event(),)), (BLOCK,), (event(),))
+    # a checkpoint ahead of the batch is not enough
+    assert not index.batch_applied(readback(blocks=(), checkpoint_block=9), (BLOCK,), ())
+    other = replace(BLOCK, block_hash=b"\x09" * 32)
+    assert not index.batch_applied(readback(blocks=(other,)), (BLOCK,), ())
+    assert not index.batch_applied(readback(events=(event(data=b"x"),)), (BLOCK,), (event(),))
+    assert not index.batch_applied(readback(events=()), (BLOCK,), (event(),))
+    assert not index.batch_applied(readback(events=(event(), event(log_index=1))), (BLOCK,), (event(),))
+
+
+def test_an_action_readback_is_the_same_action_only_by_its_whole_identity() -> None:
+    wanted = action()
+    stored = relay.StoredAction(
+        action_ref=uuid4(), deployment=wanted.deployment, action_id=wanted.action_id, kind=wanted.kind,
+        expected_digest=wanted.expected_digest, obligation_id=wanted.obligation_id,
+        call_fingerprint=wanted.call_fingerprint(),
+    )
+    assert stored.records(wanted)
+    for change in ({"call_fingerprint": B32}, {"expected_digest": b"\x07" * 32}, {"obligation_id": uuid4()},
+                   {"kind": relay.ActionKind.BIND}, {"action_id": b"\x07" * 32}):
+        assert not replace(stored, **change).records(wanted)
