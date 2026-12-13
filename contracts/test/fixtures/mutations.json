@@ -1,0 +1,21 @@
+{
+  "note": "Inputs written for this repository, not a copy of C-ABI. A mint cannot change claimEpoch alone, because expiresAt must lie inside the epoch, so AD-N002 cannot be executed. tools/check_digests.mjs recomputes both digests.",
+  "cases": [
+    {
+      "id": "AD-M001",
+      "baseCase": "AD-001",
+      "changed": "argument claimEpoch",
+      "contract": "ComputeToken",
+      "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "target": "0x1111111111111111111111111111111111111111",
+      "selector": "0x99586938",
+      "arguments": [
+        { "name": "recipient", "type": "address", "value": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" },
+        { "name": "claimEpoch", "type": "uint64", "value": 21916 },
+        { "name": "expiresAt", "type": "uint64", "value": 1893585600 }
+      ],
+      "actionDigest": "0x1abb936783a485b721ca74898170da8d5eba75470f2b3713fc8c6bb165d42f20",
+      "controlActionDigest": "0x35da36a03b1ed6ee219571435dfe80e82938d426a2ff8d7d41e6d70b1414ce72"
+    }
+  ]
+}
