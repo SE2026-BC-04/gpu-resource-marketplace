@@ -1,0 +1,269 @@
+"""PROPOSED B04D ports for A-RELAY and the action writers (interface §2.3, §4, §5.1).
+
+No adapter, table or grant exists. ``ChainActionStore.enqueue`` joins the writer's transaction, so the obligation and
+its action commit together; every ``RelayStore`` call is one transaction owned by the adapter. No RPC call, signing or
+send happens inside a database transaction. A call whose commit is not confirmed raises ``CommitOutcomeUnknown``.
+
+Ownership (DEC-P3-PARALLEL-EXECUTION-01): the Manager enqueues provider actions with the provider state change;
+A-RELAY owns the lane lease, ``authorize_send``, nonce, stored signed bytes and rebroadcast.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Collection
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from enum import StrEnum
+from typing import Protocol
+from uuid import UUID
+
+from gpu_marketplace.common.chain_values import DeploymentKey, require, require_bytes, require_int
+
+
+class ActionKind(StrEnum):
+    MINT_CLAIM = "MINT_CLAIM"
+    REGISTER_PROVIDER = "REGISTER_PROVIDER"
+    UPDATE_PROVIDER = "UPDATE_PROVIDER"
+    DEACTIVATE_PROVIDER = "DEACTIVATE_PROVIDER"
+    REACTIVATE_PROVIDER = "REACTIVATE_PROVIDER"
+    BIND = "BIND"
+    SETTLE = "SETTLE"
+    PUBLISH = "PUBLISH"
+
+
+class SignerRole(StrEnum):
+    FAUCET_MINTER = "FAUCET_MINTER"
+    REGISTRAR = "REGISTRAR"
+    BINDER = "BINDER"
+    SETTLEMENT = "SETTLEMENT"
+    ANCHOR_PUBLISHER = "ANCHOR_PUBLISHER"
+
+
+SIGNER_ROLE_OF: dict[ActionKind, SignerRole] = {
+    ActionKind.MINT_CLAIM: SignerRole.FAUCET_MINTER,
+    ActionKind.REGISTER_PROVIDER: SignerRole.REGISTRAR,
+    ActionKind.UPDATE_PROVIDER: SignerRole.REGISTRAR,
+    ActionKind.DEACTIVATE_PROVIDER: SignerRole.REGISTRAR,
+    ActionKind.REACTIVATE_PROVIDER: SignerRole.REGISTRAR,
+    ActionKind.BIND: SignerRole.BINDER,
+    ActionKind.SETTLE: SignerRole.SETTLEMENT,
+    ActionKind.PUBLISH: SignerRole.ANCHOR_PUBLISHER,
+}
+
+
+@dataclass(frozen=True)
+class NewAction:
+    deployment: DeploymentKey
+    action_id: bytes
+    kind: ActionKind
+    selector: bytes
+    calldata: bytes
+    decision: int | None  # 1 or 2, exactly for SETTLE
+    expected_digest: bytes
+    business_id: bytes
+    obligation_id: UUID
+
+    def __post_init__(self) -> None:
+        require_bytes(self.action_id, 32, "action_id", nonzero=True)
+        require(isinstance(self.kind, ActionKind), "kind")
+        require_bytes(self.selector, 4, "selector")
+        require(type(self.calldata) is bytes and self.calldata[:4] == self.selector, "calldata")
+        is_settle = self.kind is ActionKind.SETTLE
+        require(self.decision in (1, 2) if is_settle else self.decision is None, "decision")
+        require_bytes(self.expected_digest, 32, "expected_digest", nonzero=True)
+        require_bytes(self.business_id, 32, "business_id", nonzero=True)
+
+    def call_fingerprint(self) -> bytes:
+        """R215-07: the value the insert guard sets from the stored row; an enqueuer compares for exact equality."""
+        fields = (
+            self.deployment.chain_id.to_bytes(8, "big"),
+            self.deployment.contract,
+            self.deployment.deployment_id,
+            self.action_id,
+            self.kind.value.encode("ascii"),
+            self.selector,
+            self.calldata,
+            b"" if self.decision is None else self.decision.to_bytes(8, "big"),
+            self.expected_digest,
+            self.business_id,
+            self.obligation_id.bytes,
+        )
+        framed = b"".join(len(value).to_bytes(4, "big") + value for value in fields)
+        return hashlib.sha256(b"GPM:CHAIN-ACTION:V1\n" + framed).digest()
+
+
+class EnqueueResult(StrEnum):
+    CREATED = "CREATED"
+    ALREADY_RECORDED = "ALREADY_RECORDED"  # deployment key, action_id, kind, digest, obligation and fingerprint equal
+    ACTION_CONFLICT = "ACTION_CONFLICT"
+
+
+class ChainActionStore(Protocol):
+    def enqueue(self, action: NewAction) -> EnqueueResult: ...
+
+
+@dataclass(frozen=True)
+class LaneKey:
+    chain_id: int
+    signer: bytes
+
+    def __post_init__(self) -> None:
+        require_int(self.chain_id, "chain_id")
+        require_bytes(self.signer, 20, "signer", nonzero=True)
+
+
+@dataclass(frozen=True)
+class LaneClaim:
+    """A lease. It fences by itself: a write after the database expiry is ``STALE_LANE``."""
+
+    lane: LaneKey
+    owner: str
+    generation: int
+    lane_version: int
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
+class PendingAction:
+    action_ref: UUID
+    action: NewAction
+    version: int
+    due_at: datetime
+
+
+@dataclass(frozen=True)
+class SignedAttempt:
+    """The adapter has decoded ``signed_tx`` and checked chain, signer, nonce, recipient, data, value and hash."""
+
+    action_ref: UUID
+    nonce: int
+    signed_tx: bytes
+    tx_hash: bytes
+    replaces: UUID | None
+    cleared_block_number: int | None  # both set only when this is a new nonce for the action
+    cleared_block_hash: bytes | None
+
+    def __post_init__(self) -> None:
+        require_int(self.nonce, "nonce")
+        require(type(self.signed_tx) is bytes and len(self.signed_tx) > 0, "signed_tx")
+        require_bytes(self.tx_hash, 32, "tx_hash")
+        require((self.cleared_block_number is None) == (self.cleared_block_hash is None), "cleared_block_hash")
+        if self.cleared_block_number is not None:
+            require_int(self.cleared_block_number, "cleared_block_number")
+            require_bytes(self.cleared_block_hash, 32, "cleared_block_hash")
+
+
+class LaneResult(StrEnum):
+    READY = "READY"
+    BEHIND = "BEHIND"
+
+
+class OpenAttemptResult(StrEnum):
+    OPENED = "OPENED"
+    LANE_BUSY = "LANE_BUSY"
+    STALE_LANE = "STALE_LANE"
+    LANE_QUARANTINED = "LANE_QUARANTINED"
+    ACTION_CLOSED = "ACTION_CLOSED"
+    NOT_CLEARED = "NOT_CLEARED"
+    BYTES_MISMATCH = "BYTES_MISMATCH"
+
+
+@dataclass(frozen=True)
+class OpenedAttempt:
+    result: OpenAttemptResult
+    attempt_id: UUID | None  # set exactly when OPENED
+
+
+class SendRefusal(StrEnum):
+    STALE_LANE = "STALE_LANE"
+    LANE_QUARANTINED = "LANE_QUARANTINED"
+    ACTION_QUARANTINED = "ACTION_QUARANTINED"
+    STREAM_QUARANTINED = "STREAM_QUARANTINED"
+    ACTION_CLOSED = "ACTION_CLOSED"
+    SUPERSEDED = "SUPERSEDED"
+
+
+@dataclass(frozen=True)
+class SendAuthorization:
+    signed_tx: bytes | None
+    refusal: SendRefusal | None  # exactly one of the two is set
+
+
+class MinedOutcome(StrEnum):
+    MINED_SUCCESS = "MINED_SUCCESS"
+    MINED_REVERTED = "MINED_REVERTED"
+
+
+@dataclass(frozen=True)
+class Finality:
+    outcome: MinedOutcome
+    block_number: int
+    block_hash: bytes
+    receipt_status: int
+    event: tuple[bytes, int] | None  # (tx_hash, log_index)
+
+
+class RecordResult(StrEnum):
+    RECORDED = "RECORDED"
+    ALREADY_RECORDED = "ALREADY_RECORDED"
+    STALE = "STALE"
+
+
+class ClosedState(StrEnum):
+    SUCCEEDED = "SUCCEEDED"
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+    CONFLICT = "CONFLICT"
+
+
+class PreconditionCode(StrEnum):
+    ESCROW_STATE_PASSED = "ESCROW_STATE_PASSED"
+    ESCROW_EXPIRED = "ESCROW_EXPIRED"
+    CLAIM_EXPIRED = "CLAIM_EXPIRED"
+    PROVIDER_VERSION_PASSED = "PROVIDER_VERSION_PASSED"
+
+
+@dataclass(frozen=True)
+class FinalizedProof:
+    """Read at one finalized block by block hash. Produced only by A-RELAY reconciliation."""
+
+    deployment: DeploymentKey
+    action_id: bytes
+    block_number: int
+    block_hash: bytes
+    digest_at_block: bytes  # zero allowed
+    event: tuple[bytes, int] | None
+    precondition_code: PreconditionCode | None
+
+
+class CloseResult(StrEnum):
+    CLOSED = "CLOSED"
+    STALE = "STALE"
+    REFUSED = "REFUSED"
+    INDEXER_BEHIND = "INDEXER_BEHIND"
+
+
+class RelayStore(Protocol):
+    def ensure_lane(self, lane: LaneKey, role: SignerRole, observed_nonce: int) -> LaneResult: ...
+
+    def claim_lane(self, lane: LaneKey, owner: str, ttl: timedelta) -> LaneClaim | None:
+        """``None`` while another owner's lease has not expired by the database clock."""
+        ...
+
+    def next_pending(self, kinds: Collection[ActionKind], limit: int) -> tuple[PendingAction, ...]: ...
+
+    def open_attempt(self, claim: LaneClaim, attempt: SignedAttempt) -> OpenedAttempt: ...
+
+    def authorize_send(self, claim: LaneClaim, attempt_id: UUID) -> SendAuthorization:
+        """Ask before every send and rebroadcast; an authorization is never reused."""
+        ...
+
+    def record_outcome(self, claim: LaneClaim, attempt_id: UUID, finality: Finality) -> RecordResult: ...
+
+    def close_action(
+        self, action_ref: UUID, state: ClosedState, proof: FinalizedProof, expected_version: int
+    ) -> CloseResult: ...
+
+    def quarantine_lane(self, lane: LaneKey, reason: str) -> None: ...
+
+    def quarantine_action(self, action_ref: UUID, reason: str) -> None: ...
