@@ -298,6 +298,43 @@ class StoredAttempt:
     outcome: str  # UNRESOLVED, MINED_SUCCESS, MINED_REVERTED or CANNOT_TAKE_EFFECT
     block_number: int | None
     block_hash: bytes | None
+    # An adapter fills all of these. The defaults only keep older callers valid: a row without them never matches
+    # an outcome, nor an attempt that set them.
+    replaces: UUID | None = None
+    cleared_block_number: int | None = None
+    cleared_block_hash: bytes | None = None
+    receipt_status: int | None = None
+    event: tuple[bytes, int] | None = None  # (tx_hash, log_index)
+
+    def records_attempt(self, attempt: SignedAttempt) -> bool:
+        """Readback of ``open_attempt``: this row is exactly that write."""
+        return (
+            self.action_ref,
+            self.nonce,
+            self.signed_tx,
+            self.tx_hash,
+            self.replaces,
+            self.cleared_block_number,
+            self.cleared_block_hash,
+        ) == (
+            attempt.action_ref,
+            attempt.nonce,
+            attempt.signed_tx,
+            attempt.tx_hash,
+            attempt.replaces,
+            attempt.cleared_block_number,
+            attempt.cleared_block_hash,
+        )
+
+    def records_outcome(self, finality: Finality) -> bool:
+        """Readback of ``record_outcome``: the recorded evidence is exactly this one."""
+        return (self.outcome, self.block_number, self.block_hash, self.receipt_status, self.event) == (
+            finality.outcome.value,
+            finality.block_number,
+            finality.block_hash,
+            finality.receipt_status,
+            finality.event,
+        )
 
 
 @dataclass(frozen=True)
