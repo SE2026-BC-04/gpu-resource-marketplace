@@ -291,6 +291,22 @@ def test_failed_r11_case_releases_all_fault_barriers():
     assert written == [{"case": "R11-F06", "status": "FAIL", "error_type": "RuntimeError"}]
 
 
+def test_r11_case_artifact_uses_portable_filename_for_diagnostic_case(tmp_path):
+    runtime = object.__new__(_R11Runtime)
+    runtime.evidence_dir = tmp_path
+    runtime.results = []
+
+    runtime._write_case({"case": "terminal:33333333-3333-4333-8333-333333333333", "status": "FAIL"})
+
+    artifact_paths = list(tmp_path.iterdir())
+    assert len(artifact_paths) == 1
+    assert artifact_paths[0].name == "terminal_33333333-3333-4333-8333-333333333333.json"
+    assert json.loads(artifact_paths[0].read_text(encoding="utf-8")) == {
+        "case": "terminal:33333333-3333-4333-8333-333333333333",
+        "status": "FAIL",
+    }
+
+
 def test_f02_waits_for_terminal_outbox_settlement_before_final_business_invariants():
     runtime = object.__new__(_R11Runtime)
     states = [

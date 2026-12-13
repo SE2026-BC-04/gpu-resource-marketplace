@@ -1498,7 +1498,12 @@ class _R11Runtime:
 
     def _write_case(self, record: dict[str, Any]) -> None:
         self.results.append(record)
-        path = self.evidence_dir / f"{record.get('case', 'r11-case').lower()}.json"
+        case_name = str(record.get("case", "r11-case")).lower()
+        portable_name = "".join(
+            character if character.isascii() and (character.isalnum() or character in "-_.") else "_"
+            for character in case_name
+        ).strip("._") or "r11-case"
+        path = self.evidence_dir / f"{portable_name}.json"
         path.write_text(json.dumps(record, indent=2, default=str) + "\n", encoding="utf-8")
 
     def _case_start(self, name: str, job_id: str, listing_id: str) -> dict[str, Any]:
