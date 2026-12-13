@@ -267,6 +267,9 @@ class Relay:
                 require_int(proof.event[1], "log_index")
                 require(proof.digest_at_block == action.expected_digest, "event_digest")
             if live and view.nonce > state.open_nonce:
+                if view.nonce != state.open_nonce + 1:
+                    db.quarantine_lane(self.lane, "UNKNOWN_NONCE_CONSUMER")
+                    return "QUARANTINED"
                 mined = next((r for r in live if r.tx_hash == view.mined_hash), None)
                 if mined is None:
                     db.quarantine_lane(self.lane, "UNKNOWN_NONCE_CONSUMER")

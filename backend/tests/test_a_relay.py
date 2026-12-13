@@ -347,3 +347,19 @@ def test_missing_provenance_is_quarantined(relay):
         ITEM.action_ref, "MISSING_FINALIZED_EVENT"
     )
     relay.store.close_action.assert_not_called()
+
+
+def test_nonce_jump_after_known_mined_attempt_quarantines_lane(relay):
+    relay.step(ITEM, VIEW)
+    (row,) = relay.discover(1)
+    event = (row.tx_hash, 0)
+    proof = replace(PROOF, digest_at_block=ACTION.expected_digest, event=event)
+    receipt = p.Finality(p.MinedOutcome.MINED_SUCCESS, 12, proof.block_hash, 1, event)
+    result = relay.step(
+        ITEM,
+        replace(VIEW, nonce=6, proof=proof, receipt=receipt, mined_hash=row.tx_hash),
+    )
+    assert result == "QUARANTINED"
+    relay.store.quarantine_lane.assert_called_once_with(LANE, "UNKNOWN_NONCE_CONSUMER")
+    relay.store.record_outcome.assert_not_called()
+    assert relay.send.call_count == 1
