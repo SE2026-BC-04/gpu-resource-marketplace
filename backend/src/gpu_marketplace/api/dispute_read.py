@@ -88,7 +88,7 @@ def create_dispute_read_router(
     reader: PostgresDisputeReader,
     principal_provider: PrincipalProvider,
 ) -> APIRouter:
-    """Build the read route without registering or mounting it in the production app."""
+    """Build the role-safe read route mounted by the production application."""
     router = APIRouter(
         prefix="/api/v1/jobs",
         tags=["disputes"],
