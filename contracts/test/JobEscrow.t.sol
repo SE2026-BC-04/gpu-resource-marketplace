@@ -232,43 +232,33 @@ contract JobEscrowPauseTest is EscrowFixture {
         assertTrue(!escrow.fundingPaused(), "resumed");
     }
 
-    /// Reverts when the call of `by` emits no matching event: `expectEmit` turns that call into a failure.
-    function requirePauseEvent(address by, bool pause) external {
-        require(msg.sender == address(this), "test only");
-        vm.expectEmit(address(escrow));
-        if (pause) emit FundingPaused(by);
-        else emit FundingResumed(by);
+    /// A STATICCALL succeeds only when the call writes no storage and emits no log, so it shows a silent no-op.
+    function _silent(address by, bytes4 selector) private returns (bool ok) {
         vm.prank(by);
-        if (pause) escrow.pauseFunding();
-        else escrow.resumeFunding();
+        (ok,) = address(escrow).staticcall(abi.encodeWithSelector(selector));
     }
 
-    function _emits(address by, bool pause) private returns (bool) {
-        try this.requirePauseEvent(by, pause) {
-            return true;
-        } catch {
-            return false;
-        }
-    }
-
-    function test_repeated_pause_and_resume_succeed_without_an_event() public {
-        assertTrue(!_emits(GOVERNANCE, false), "resume while not paused emits nothing");
-        vm.prank(GOVERNANCE);
-        escrow.resumeFunding();
-
-        assertTrue(_emits(PAUSER, true), "control: the first pause emits");
-        assertTrue(!_emits(PAUSER, true), "pause while paused emits nothing");
+    function test_pause_while_paused_succeeds_without_an_event() public {
+        assertTrue(!_silent(PAUSER, JobEscrow.pauseFunding.selector), "control: the first pause has an effect");
         vm.prank(PAUSER);
         escrow.pauseFunding();
+        assertTrue(_silent(PAUSER, JobEscrow.pauseFunding.selector), "pause while paused has no effect");
         assertTrue(escrow.fundingPaused(), "still paused");
-        assertTrue(_emits(GOVERNANCE, false), "control: the first resume emits");
+    }
+
+    function test_resume_while_not_paused_succeeds_without_an_event() public {
+        assertTrue(_silent(GOVERNANCE, JobEscrow.resumeFunding.selector), "resume while open has no effect");
+        vm.prank(PAUSER);
+        escrow.pauseFunding();
+        assertTrue(!_silent(GOVERNANCE, JobEscrow.resumeFunding.selector), "control: the first resume has an effect");
     }
 
     /// Authorization is checked even when the call would change nothing.
     function test_pause_needs_the_role_also_as_a_no_op() public {
+        bytes memory refusal = _unauthorized(GOVERNANCE, escrow.PAUSER_ROLE());
         for (uint256 i = 0; i < 2; i++) {
             vm.prank(GOVERNANCE);
-            vm.expectRevert(_unauthorized(GOVERNANCE, escrow.PAUSER_ROLE()));
+            vm.expectRevert(refusal);
             escrow.pauseFunding();
             vm.prank(PAUSER);
             escrow.pauseFunding();
