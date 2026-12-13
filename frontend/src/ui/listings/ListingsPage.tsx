@@ -6,22 +6,22 @@ import { ListingForm } from "./ListingForm";
 import "./listings.css";
 
 export interface ListingsSession { userId: string; role: UserRole }
-interface Props { session: ListingsSession | null; api: ListingsApi }
+interface Props { session: ListingsSession | null; api: ListingsApi; initialScope?: "mine" | "marketplace" }
 type Editor = { kind: "create" } | { kind: "edit"; listing: Listing };
 
 /** The GPU-003 shell supplies its real current-user state and auth-aware API. */
-export function ListingsPage({ session, api }: Props) {
+export function ListingsPage({ session, api, initialScope = "marketplace" }: Props) {
   if (!session) return <section className="listings-shell"><h1>GPU Listings</h1><p>Sign in to view GPU Listings.</p></section>;
   // A different user/role must never see the preceding user's mine/details/form.
-  return <Workspace key={`${session.userId}:${session.role}`} session={session} api={api} />;
+  return <Workspace key={`${session.userId}:${session.role}:${initialScope}`} session={session} api={api} initialScope={session.role === "WORKER" ? initialScope : "marketplace"} />;
 }
 
 function failureMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Unable to load listings.";
 }
 
-function Workspace({ session, api }: { session: ListingsSession; api: ListingsApi }) {
-  const [scope, setScope] = useState<ListingScope>("marketplace");
+function Workspace({ session, api, initialScope }: { session: ListingsSession; api: ListingsApi; initialScope: "mine" | "marketplace" }) {
+  const [scope, setScope] = useState<ListingScope>(initialScope);
   const [status, setStatus] = useState<ListingStatus | "">("");
   const [modelFilter, setModelFilter] = useState("");
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);

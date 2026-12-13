@@ -15,6 +15,20 @@ async function mine() {
 }
 
 describe("Listings UI with injected session and test API", () => {
+  it("opens a Worker provider deep link in My Listings without exposing mine to a Client", async () => {
+    const workerApi = fakeApi();
+    const view = render(<ListingsPage session={worker} api={workerApi} initialScope="mine" />);
+    await screen.findByText("A100 simulated");
+    expect(screen.getByLabelText("Scope")).toHaveValue("mine");
+    expect(workerApi.list).toHaveBeenCalledWith(expect.objectContaining({ scope: "mine" }), expect.anything());
+    view.unmount();
+
+    const clientApi = fakeApi();
+    render(<ListingsPage session={{ userId: USER_ID, role: "CLIENT" }} api={clientApi} initialScope="mine" />);
+    await screen.findByText("A100 simulated");
+    expect(screen.getByLabelText("Scope")).toHaveValue("marketplace");
+    expect(clientApi.list).toHaveBeenCalledWith(expect.objectContaining({ scope: "marketplace" }), expect.anything());
+  });
   it("labels quote and pricing as pending while marketplace data comes from the current API", async () => {
     const api = fakeApi();
     render(<ListingsPage session={{ userId: USER_ID, role: "CLIENT" }} api={api} />);

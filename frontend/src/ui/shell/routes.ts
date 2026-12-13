@@ -14,6 +14,12 @@ export function routeHref(route: AppRoute): string {
   return "#/" + route;
 }
 
+export function listingScopeFromHash(hash: string): "mine" | "marketplace" {
+  if (routeFromHash(hash) !== "listings") return "marketplace";
+  const query = hash.split("?", 2)[1];
+  return query && new URLSearchParams(query).get("scope") === "mine" ? "mine" : "marketplace";
+}
+
 export function jobIdFromHash(hash: string): string | null {
   const path = hash.replace(/^#\/?/, "").split(/[?]/, 1)[0] ?? "";
   const match = /^jobs\/([^/]+)$/.exec(path);
