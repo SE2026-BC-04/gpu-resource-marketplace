@@ -1,10 +1,12 @@
 # Pull Request — GPU Resource Marketplace
 
-> Follow [Team Contribution Rules](../docs/development/team-contribution-rules.md) and [Change Control](../docs/development/change-control.md). Human reviewers may submit GitHub `Approve` or post an explicit approval comment after reviewing the current diff. GitHub branch-protection requirements remain separate; do not bypass them.
+> Follow [Team Contribution Rules](../docs/development/team-contribution-rules.md) and [Change Control](../docs/development/change-control.md). Use the review policy currently effective for this PR; an applicable Phase 3 MVP PR follows [§11](../docs/development/team-contribution-rules.md#11-phase-3-review-policy). GitHub branch-protection and external requirements remain separate and must not be bypassed.
 
 ## 1. Task and purpose
 
 - **Task / issue / assignment ID:**
+- **Phase 3 Delivery ID (if applicable):**
+- **Applicable legacy task IDs (if any):**
 - **Author / owning module:**
 - **Change class:** L0 / L1 / L2 / L3 (justify high-risk or design-changing classification)
 - **Goal — Mục tiêu:**
@@ -50,9 +52,10 @@
 
 ## 6. Reviewer and merge gate
 
-- [ ] L0/L1: **one independent human reviewer**; L2/L3: **two independent human reviewers** have confirmed the latest diff through GitHub `Approve` or an explicit PR comment such as `Approved for merge`.
-- [ ] No PR author self-reviewed or self-merged; Codex review does not count toward the required human reviewer total.
-- [ ] Required discussions resolved; no unresolved P0/P1 issue, secret leak or failing required test.
+> **Phase 3 MVP:** after the policy is effective and this PR is covered by any required transition decision, record the §11 technical review at the exact HEAD. It replaces only the routine reviewer-count and blanket renewal rules; all other gates remain.
+
+- [ ] Review evidence meets the currently applicable policy: §11 exact-HEAD, risk-based technical review only if effective and this PR is covered; otherwise use the baseline independent human reviewer count.
+- [ ] No PR author self-reviewed, self-approved or self-merged. Agent-assisted evidence is labelled and is never called independent human approval.
+- [ ] Required discussions resolved; no unresolved blocking finding, secret leak or failing required test.
 - [ ] CI status checks passed where configured, or absence/blocker is explicitly recorded.
-- [ ] Codex review requested where connected (`@codex review`); advisory only, **not** a substitute for human review confirmation.
-- [ ] A GitHub account with merge permission performs the final merge only after all gates pass; the PR author does not self-merge.
+- [ ] A maintainer with merge permission performs the final landing decision and merge after all gates pass. For a TV1-authored PR, this maintainer is eligible, independent and not TV1.

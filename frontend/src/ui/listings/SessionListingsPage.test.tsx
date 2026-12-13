@@ -35,7 +35,7 @@ describe("Listings consumer of the merged GPU-003 session", () => {
     const fetcher = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", fetcher);
     render(<SessionListingsPage session={session} />);
-    expect(screen.getByText(/Vui lòng đăng nhập/)).toBeInTheDocument();
+    expect(screen.getByText(/Sign in to view/)).toBeInTheDocument();
     await expect(createSessionListingsApi(session, fetcher).list({ scope: "marketplace" })).rejects.toMatchObject({ status: 401 });
     expect(fetcher).not.toHaveBeenCalled();
   });
@@ -51,9 +51,9 @@ describe("Listings consumer of the merged GPU-003 session", () => {
       headers: expect.objectContaining({ Authorization: "Bearer test-only-first-token" }),
       cache: "no-store", credentials: "omit",
     }));
-    expect(Boolean(screen.queryByRole("button", { name: "Tạo Listing" }))).toBe(role === "WORKER");
-    expect(Boolean(screen.queryByRole("option", { name: "Listings của tôi" }))).toBe(role === "WORKER");
-    expect(Boolean(screen.queryByRole("option", { name: "Tất cả Listings" }))).toBe(role === "ADMIN");
+    expect(Boolean(screen.queryByRole("button", { name: "Create Listing" }))).toBe(role === "WORKER");
+    expect(Boolean(screen.queryByRole("option", { name: "My Listings" }))).toBe(role === "WORKER");
+    expect(Boolean(screen.queryByRole("option", { name: "All Listings" }))).toBe(role === "ADMIN");
     view.rerender(<SessionListingsPage session={session} />);
     expect(fetcher).toHaveBeenCalledTimes(1); // API instance is stable across renders.
     expect(localStorage.length).toBe(0);
@@ -67,17 +67,17 @@ describe("Listings consumer of the merged GPU-003 session", () => {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(async () => page()));
     render(<SessionListingsPage session={env.session} />);
     await screen.findByText("A100 simulated");
-    fireEvent.click(screen.getByRole("button", { name: "Tạo Listing" }));
-    expect(screen.getByLabelText("Model GPU")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Create Listing" }));
+    expect(screen.getByLabelText("GPU model")).toBeInTheDocument();
     await act(async () => { await env.session.signOut(); });
-    expect(screen.getByText(/Vui lòng đăng nhập/)).toBeInTheDocument();
+    expect(screen.getByText(/Sign in to view/)).toBeInTheDocument();
     expect(screen.queryByText("A100 simulated")).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("Model GPU")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("GPU model")).not.toBeInTheDocument();
     env.replace({ id: USER_ID, loginName: "now-client", role: "CLIENT" });
     await act(async () => { await env.session.signIn("now-client", "test-only-password"); });
     await screen.findByText("A100 simulated");
-    expect(screen.queryByRole("button", { name: "Tạo Listing" })).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("Model GPU")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Create Listing" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("GPU model")).not.toBeInTheDocument();
   });
 
   it("a current 401 clears the real store and unmounts the protected workspace", async () => {
@@ -85,7 +85,7 @@ describe("Listings consumer of the merged GPU-003 session", () => {
     await session.signIn("worker-one", "test-only-password");
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 401 })));
     render(<SessionListingsPage session={session} />);
-    await screen.findByText(/Vui lòng đăng nhập/);
+    await screen.findByText(/Sign in to view/);
     expect(session.getState()).toEqual({ status: "signed-out", reason: "unauthorized" });
   });
 
@@ -123,19 +123,19 @@ describe("Listings consumer of the merged GPU-003 session", () => {
     vi.stubGlobal("fetch", fetcher);
     render(<SessionListingsPage session={session} />);
     await screen.findByText("A100 simulated");
-    fireEvent.click(screen.getByRole("button", { name: "Tạo Listing" }));
-    fireEvent.change(screen.getByLabelText("Model GPU"), { target: { value: "A100" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create Listing" }));
+    fireEvent.change(screen.getByLabelText("GPU model"), { target: { value: "A100" } });
     fireEvent.change(screen.getByLabelText("VRAM (GB)"), { target: { value: "80" } });
-    fireEvent.change(screen.getByLabelText("Tổng GPU"), { target: { value: "8" } });
-    fireEvent.click(screen.getByRole("button", { name: "Lưu Listing" }));
+    fireEvent.change(screen.getByLabelText("Total GPUs"), { target: { value: "8" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Listing" }));
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("chọn Listings của tôi và Tải lại để kiểm tra trước khi tạo lại");
+    expect(alert).toHaveTextContent("open My Listings and refresh before creating again");
     expect(alert).not.toHaveTextContent("private-sql-password");
     expect(session.getState().status).toBe("signed-in");
-    fireEvent.change(screen.getByLabelText("Phạm vi"), { target: { value: "mine" } });
+    fireEvent.change(screen.getByLabelText("Scope"), { target: { value: "mine" } });
     await screen.findByText("A100 simulated");
-    expect(screen.queryByLabelText("Model GPU")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Tải lại" }));
+    expect(screen.queryByLabelText("GPU model")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(fetcher.mock.calls.filter(call => call[1]?.method === "GET")).toHaveLength(3));
     expect(fetcher.mock.calls.filter(call => call[1]?.method === "POST")).toHaveLength(1);
     expect(String(fetcher.mock.calls.at(-1)?.[0])).toContain("scope=mine");
@@ -154,8 +154,8 @@ describe("Listings consumer of the merged GPU-003 session", () => {
     });
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(env.session.getState()).toEqual({ status: "signed-out", reason: "expired" });
-    expect(screen.getByText(/Vui lòng đăng nhập/)).toBeInTheDocument();
+    expect(screen.getByText(/Sign in to view/)).toBeInTheDocument();
     expect(screen.queryByText("A100 simulated")).not.toBeInTheDocument();
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Tạo Listing" })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Create Listing" })).not.toBeInTheDocument());
   });
 });

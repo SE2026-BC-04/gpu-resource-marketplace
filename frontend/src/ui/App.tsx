@@ -1,17 +1,19 @@
 import { useMemo, useSyncExternalStore } from "react";
 
 import type { AuthUser } from "../api/auth";
+import { createAdminDashboardApi } from "../api/adminDashboard";
 import { createJobsApi } from "../api/jobs";
 import type { SessionStore } from "../api/session";
 import { PageIntro, StatusPill, Surface } from "./design-system/components";
 import { ClientDashboard } from "./dashboard/ClientDashboard";
+import { AdminDashboard } from "./dashboard/AdminDashboard";
 import { JobHistoryPage } from "./history/JobHistoryPage";
 import { LandingPage, PublicExplorerPage } from "./landing/LandingPage";
 import { SessionJobsPage } from "./jobs/SessionJobsPage";
 import { SessionListingsPage } from "./listings/SessionListingsPage";
 import { AppShell } from "./shell/AppShell";
 import type { AppRoute } from "./shell/routes";
-import { jobIdFromHash, routeFromHash } from "./shell/routes";
+import { jobIdFromHash, listingScopeFromHash, routeFromHash } from "./shell/routes";
 import "./auth/auth.css";
 import "./explorer.css";
 
@@ -45,14 +47,16 @@ function ExplorerPage() {
   );
 }
 
-function WorkspaceContent({ route, session, user, selectedJobId }: { route: AppRoute; session: SessionStore; user: AuthUser; selectedJobId: string | null }) {
+function WorkspaceContent({ route, session, user, selectedJobId, listingScope }: { route: AppRoute; session: SessionStore; user: AuthUser; selectedJobId: string | null; listingScope: "mine" | "marketplace" }) {
   const jobsApi = useMemo(() => createJobsApi(session), [session]);
+  const adminDashboardApi = useMemo(() => createAdminDashboardApi(session), [session]);
   if (route === "explorer") return <ExplorerPage />;
-  if (route === "listings") return <SessionListingsPage session={session} />;
+  if (route === "listings") return <SessionListingsPage key={listingScope} session={session} initialScope={listingScope} />;
   if (route === "jobs") return <SessionJobsPage session={session} selectedJobId={selectedJobId} />;
   if (route === "history") return <JobHistoryPage api={jobsApi} user={user} />;
 
   if (user.role === "CLIENT") return <ClientDashboard api={jobsApi} user={user} />;
+  if (user.role === "ADMIN") return <AdminDashboard api={adminDashboardApi} />;
 
   return (
     <div className="fx-workspace-grid">
@@ -79,7 +83,7 @@ export function App({ session }: { session: SessionStore }) {
 
   return (
     <AppShell route={route} user={state.user} session={session}>
-      <WorkspaceContent route={route} session={session} user={state.user} selectedJobId={jobIdFromHash(hash)} />
+      <WorkspaceContent route={route} session={session} user={state.user} selectedJobId={jobIdFromHash(hash)} listingScope={listingScopeFromHash(hash)} />
     </AppShell>
   );
 }
