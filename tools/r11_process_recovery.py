@@ -181,7 +181,12 @@ def _r04_finalization_diagnostic(
     predicates = {
         "accepted_signed_result_matches_original_result": (
             decision is not None
-            and signed.get("result_id") == receipt.get("result_id") == final.get("result_id")
+            and signed.get("result_id") is not None
+            and receipt.get("result_id") is not None
+            and final.get("result_id") is not None
+            and str(signed.get("result_id"))
+            == str(receipt.get("result_id"))
+            == str(final.get("result_id"))
         ),
         "terminal_mapping_matches_protected_outcome": (
             decision is not None

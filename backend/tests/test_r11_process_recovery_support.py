@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from uuid import UUID
 
 import pytest
 
@@ -425,6 +426,35 @@ def test_r04_finalization_diagnostic_accepts_original_on_time_receipt():
     assert diagnostic["observed"]["inbox_received_at"] == (
         deadline - timedelta(microseconds=1)
     ).isoformat()
+
+
+def test_r04_finalization_diagnostic_compares_result_uuid_representations_by_identity():
+    deadline = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    result_id = UUID("2f6f2db1-d5c1-4d2b-9641-d67eb77c8322")
+    running = {"attempt_id": "attempt-1", "event_id": "event-1"}
+    receipt = {"result_id": result_id}
+    final = {
+        "job_status": "COMPLETED",
+        "job_failure_reason": None,
+        "attempt_id": "attempt-1",
+        "event_id": "event-1",
+        "result_id": result_id,
+        "inbox_received_at": deadline - timedelta(microseconds=1),
+        "hard_deadline_at": deadline,
+        "signed_result_verification": {
+            **_verified_result("SUCCESS", None),
+            "result_id": str(result_id),
+        },
+        "once_only_business_effects": {
+            "reputation_category": "SUCCESS",
+            "reputation_aggregate_delta": {"successful_jobs": 1, "worker_fault_jobs": 0},
+        },
+    }
+
+    diagnostic = _r04_finalization_diagnostic(final, running, receipt, deadline)
+
+    assert diagnostic["failed_predicates"] == []
+    assert diagnostic["expected"]["result_id"] == str(result_id)
 
 
 @pytest.mark.parametrize(
