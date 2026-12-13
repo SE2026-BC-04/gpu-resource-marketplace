@@ -1,9 +1,13 @@
-# Contracts (C-TOKEN)
+# Contracts (C-TOKEN, C-ANCHOR)
 
 `ComputeToken` and `GPURegistry`, written against the C-ABI interface of
 [PR #198](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198), which is **PROPOSED and not frozen**.
 Authorized scope: C01B (Foundry scaffold), C02A (`ComputeToken`), C03B (`GPURegistry`), under
 [DEC-P3-G3-CTOKEN-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7592967150).
+
+`ResultAnchor` (C-ANCHOR, legacy C03D) is written against the same interface at
+`fda5047c311d6fe30d6fd130f45959d771e5baa4`, under the scoped preparation of
+[DEC-P3-PARALLEL-EXECUTION-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7657516984).
 
 Nothing here is deployed. The tests run in Foundry's in-memory EVM. This is not an ABI acceptance, not a runtime
 acceptance and not a release.
@@ -48,9 +52,11 @@ a push that changes `contracts/` or `.github/` is never routed to Fast CI.
 |---|---|
 | `src/ComputeToken.sol` | capped ERC-20 test credit; the only mint is `mintClaim` |
 | `src/GPURegistry.sol` | provider wallet records with a version that only increases |
+| `src/ResultAnchor.sol` | write-once record of result commitments; it does not verify them |
 | `src/ActionDigest.sol` | domain constant of the action digest |
 | `test/ComputeToken.t.sol`, `test/GPURegistry.t.sol` | unit, fuzz and negative authorization tests |
-| `test/*.invariant.t.sol` | invariant tests (INV-01, INV-02, INV-14, INV-15) |
+| `test/ResultAnchor.t.sol` | unit, fuzz and negative tests of `ResultAnchor`, vector AD-008 and its executable mutations |
+| `test/*.invariant.t.sol` | invariant tests (INV-01, INV-02, INV-09, INV-10, INV-14, INV-15, INV-16) |
 | `test/ActionDigestVectors.t.sol` | C-ABI action digest vectors of these two contracts |
 | `test/ActionDigestMutations.t.sol` | executed mutations: one input changed, real call, stored digest compared |
 | `test/fixtures/mutations.json` | the one mutation input that C-ABI has no executable vector for (`claimEpoch`) |
@@ -101,6 +107,10 @@ identical at both.
 | `pin.json` | `abi/pin.json` | `d7df10decf3990e6d22501a8db22671b31fb0b04f667fb6e45e007b8327d6b6d` |
 | `action_digest.json` | `vectors/action_digest.json` | `6dc510ab99e876db6e2d4d09e3254a727eac8680913c69f92c835084737bd7fc` |
 
+`ResultAnchor.abi.json` was copied from `main` at `ed48b129a33c4ca632df453e2c730fcd2844cb38`, SHA-256
+`e7489cf5f43360fef153e07c0191d026d4a4d1980c1be401a4a802a0da59f76b`. The `signatures.json`, `pin.json` and
+`action_digest.json` copies above are identical to the files in git at that commit.
+
 AD-001 to AD-005, the positive vectors of these two contracts, each go through the real function and
 `actionDigestOf`. AD-001 mints at the first second of its claim epoch, with the vector's `expiresAt`.
 
@@ -134,9 +144,10 @@ AD-N006, N011 and N022 pair a selector with arguments that no function takes, so
 |---|---|---|---|
 | `ComputeToken` | `test/fixtures/c-abi/ComputeToken.abi.json` | `out/ComputeToken.sol/ComputeToken.json` | `0xab6af90f7170a2fe26a966f828351ff7d5c5d6ac95e058ce62518e80caad79c1` |
 | `GPURegistry` | `test/fixtures/c-abi/GPURegistry.abi.json` | `out/GPURegistry.sol/GPURegistry.json` | `0x6fd013c232a0aeb37ebb3deaaff93e68c63b6d6e319d72a163c9f88047c7d64d` |
+| `ResultAnchor` | `test/fixtures/c-abi/ResultAnchor.abi.json` | `out/ResultAnchor.sol/ResultAnchor.json` | `0xe7489cf5f43360fef153e07c0191d026d4a4d1980c1be401a4a802a0da59f76b` |
 
 `abiSha256` is the SHA-256 of the callable ABI: functions, events and errors only, in the canonical form of C-ABI
-`abi/README.md` (R198-06). The constructor is left out and checked separately; neither contract has `receive` or
+`abi/README.md` (R198-06). The constructor is left out and checked separately; no contract has `receive` or
 `fallback`. `tools/check_abi.mjs` derives it from the build artifact and requires the committed file byte for byte.
 `out/` is not committed.
 
@@ -146,6 +157,7 @@ In this order:
 
 - `ComputeToken(string name_, string symbol_, uint8 decimals_, uint256 cap_, uint256 claimAmount_, uint256 dailyCap_, bytes32 deploymentId_, uint48 initialAdminDelay, address initialGovernance)`
 - `GPURegistry(bytes32 deploymentId_, uint48 initialAdminDelay, address initialGovernance)`
+- `ResultAnchor(bytes32 deploymentId_, uint48 initialAdminDelay, address initialGovernance)`
 
 `cap_`, `claimAmount_`, `dailyCap_`, `deploymentId_` and `initialGovernance` must not be zero. No release value is
 chosen here; every number in the tests is a test value.
@@ -157,11 +169,12 @@ any deployment.
 
 | Role | Contract | ID |
 |---|---|---|
-| `DEFAULT_ADMIN_ROLE` | both | `0x0000000000000000000000000000000000000000000000000000000000000000` |
+| `DEFAULT_ADMIN_ROLE` | all three | `0x0000000000000000000000000000000000000000000000000000000000000000` |
 | `FAUCET_MINTER_ROLE` | `ComputeToken` | `0x74f09bd271cfb0c08815be5204c329997e7c420150ac3c8ef27d76f60000f244` |
 | `REGISTRAR_ROLE` | `GPURegistry` | `0xedcc084d3dcd65a1f7f23c65c46722faca6953d28e43150a467cf43e5c309238` |
+| `ANCHOR_PUBLISHER_ROLE` | `ResultAnchor` | `0x3fee884d6b2b039e84d491382c1255be620db85c5c2126dca90926cee60ba01b` |
 
-Neither constructor grants a service role. Governance grants it afterwards.
+No constructor grants a service role. Governance grants it afterwards.
 
 ### Bytecode
 
@@ -171,22 +184,26 @@ Keccak-256, from the pinned build:
 |---|---|---|
 | `ComputeToken` | `0x7b5bd5789137e1ab7ce45cd9fc464514c45ae4a209b2a4e57005ba9d968b1729` (7840 bytes) | `0x1755516cb5db1be8ab824603665e83a2b956006a8b251e5e54462f2fcd191391` (6432 bytes) |
 | `GPURegistry` | `0x16d7a9aa17f7adbfb6f9daa9691aa2bf55765cbe3fb4de8f3111d6006a7eea60` (6810 bytes) | `0xd3ca67577fb2fbbf87ffafba7ca01c6024a8adab1a6e57d52852166eb35a056c` (6216 bytes) |
+| `ResultAnchor` | `0x7452a5a67f1e76dfa1953aba7eca3f1b8410dda4cc4cab785f6679a33db53cc7` (4708 bytes) | `0x0eed02294d76207e82c406c7784a782616e80157afdb3cc04ef22812eaf1e676` (4135 bytes) |
 
 ```sh
 cast keccak "$(forge inspect ComputeToken bytecode)"
 cast keccak "$(forge inspect ComputeToken deployedBytecode)"
 cast keccak "$(forge inspect GPURegistry bytecode)"
 cast keccak "$(forge inspect GPURegistry deployedBytecode)"
+cast keccak "$(forge inspect ResultAnchor bytecode)"
+cast keccak "$(forge inspect ResultAnchor deployedBytecode)"
 ```
 
 The metadata hash covers the source text and the compiler settings, so any change of a source file, a comment included,
-changes all four values.
+changes the values of the contracts that use it.
 
 **The template hash is not the hash of deployed code.** The constructor writes immutables into the runtime code, so
 `runtimeBytecodeKeccak256` of the deployment manifest depends on the constructor values:
 
 - `ComputeToken`: `cap_`, `decimals_`, `claimAmount_`, `dailyCap_`, `deploymentId_`;
-- `GPURegistry`: `deploymentId_`.
+- `GPURegistry`: `deploymentId_`;
+- `ResultAnchor`: `deploymentId_`.
 
 To compute it for a set of values without a chain, save this as `test/tmp/CodeHash.t.sol` (do not commit it), put the
 values in, run `forge test --match-path test/tmp/CodeHash.t.sol -vvvv` and read the two `CodeHash` events:
@@ -227,7 +244,9 @@ The C-ABI documents did not settle these.
 
 ## Not done
 
-- `JobEscrow` and `ResultAnchor`.
+- `JobEscrow`.
+- Commitment V1 module (C03C), anchor relayer, salt storage and the database side of anchoring. `ResultAnchor` computes
+  no commitment.
 - Faucet workflow and persistence (C02B): eligibility, cooldown, reservations.
 - Wallet adapter.
 - Any deployment, deployment script or manifest; no Anvil or Sepolia run; no check against deployed code.
