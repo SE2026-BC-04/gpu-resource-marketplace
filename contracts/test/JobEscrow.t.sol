@@ -406,3 +406,298 @@ contract JobEscrowFundTest is EscrowFixture {
         assertEq(_snapshot(ID, bytes32(0)), before, "state");
     }
 }
+
+/// One escrow, funded in `setUp`, for the calls that act on it.
+abstract contract FundedEscrowFixture is EscrowFixture {
+    bytes32 internal constant ACTION = keccak256("action-1");
+    bytes32 internal constant OTHER_ACTION = keccak256("action-2");
+    uint8 internal constant PAY = 1;
+    uint8 internal constant REFUND = 2;
+
+    event EscrowBound(bytes32 indexed escrowId, bytes32 indexed actionId, bytes32 actionDigest);
+    event EscrowPaid(
+        bytes32 indexed escrowId, address indexed payee, uint256 amount, bytes32 indexed actionId, bytes32 actionDigest
+    );
+    event EscrowRefunded(
+        bytes32 indexed escrowId, address indexed payer, uint256 amount, bytes32 indexed actionId, bytes32 actionDigest
+    );
+    event EscrowReclaimed(bytes32 indexed escrowId, address indexed payer, uint256 amount);
+
+    function setUp() public virtual override {
+        super.setUp();
+        _fund(_quote());
+    }
+
+    function _expiresAt() internal pure returns (uint256) {
+        return START + 1800;
+    }
+
+    function _bind(bytes32 escrowId, bytes32 actionId) internal {
+        vm.prank(BINDER);
+        escrow.bind(escrowId, actionId);
+    }
+
+    function _settle(bytes32 escrowId, uint8 decision, bytes32 actionId) internal {
+        vm.prank(SETTLER);
+        escrow.settle(escrowId, decision, actionId);
+    }
+
+    /// A second funded escrow with its own ID.
+    function _fundSecond() internal returns (bytes32 escrowId) {
+        JobEscrow.Quote memory quote = _quote();
+        escrowId = quote.escrowId = keccak256("escrow-2");
+        quote.amount = 10e18;
+        _fund(quote);
+    }
+
+    function _bindRefused(address caller, bytes32 escrowId, bytes32 actionId, bytes memory error_) internal {
+        bytes32 before = _snapshot(escrowId, actionId);
+        vm.prank(caller);
+        vm.expectRevert(error_);
+        escrow.bind(escrowId, actionId);
+        assertEq(_snapshot(escrowId, actionId), before, "a refused bind changed state");
+    }
+
+    function _settleRefused(address caller, bytes32 escrowId, uint8 decision, bytes32 actionId, bytes memory error_)
+        internal
+    {
+        bytes32 before = _snapshot(escrowId, actionId);
+        vm.prank(caller);
+        vm.expectRevert(error_);
+        escrow.settle(escrowId, decision, actionId);
+        assertEq(_snapshot(escrowId, actionId), before, "a refused settle changed state");
+    }
+
+    function _reclaimRefused(address caller, bytes32 escrowId, bytes4 selector) internal {
+        bytes32 before = _snapshot(escrowId, bytes32(0));
+        vm.prank(caller);
+        vm.expectRevert(selector);
+        escrow.reclaimExpired(escrowId);
+        assertEq(_snapshot(escrowId, bytes32(0)), before, "a refused reclaim changed state");
+    }
+
+    function _error(bytes4 selector) internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(selector);
+    }
+}
+
+contract JobEscrowBindTest is FundedEscrowFixture {
+    function test_bind_moves_to_bound_and_keeps_the_terms() public {
+        bytes32 digest = keccak256(
+            abi.encode(keccak256("FOXISM:ACTION:V1"), DEPLOYMENT, address(escrow), JobEscrow.bind.selector, ID)
+        );
+        vm.expectEmit(address(escrow));
+        emit EscrowBound(ID, ACTION, digest);
+        _bind(ID, ACTION);
+        _assertState(ID, JobEscrow.EscrowState.BOUND);
+        assertEq(escrow.actionDigestOf(ACTION), digest, "digest");
+        assertEq(escrow.totalHeld(), AMOUNT, "held");
+        assertEq(token.balanceOf(address(escrow)), AMOUNT, "balance");
+        assertEq(escrow.getEscrow(ID).amount, AMOUNT, "amount");
+    }
+
+    function test_bind_needs_the_binder_role() public {
+        _bindRefused(SETTLER, ID, ACTION, _unauthorized(SETTLER, escrow.BINDER_ROLE()));
+    }
+
+    function test_bind_refuses_a_zero_action_id() public {
+        _bindRefused(BINDER, ID, bytes32(0), _error(JobEscrow.ZeroValue.selector));
+    }
+
+    function test_bind_refuses_a_used_action_id_first() public {
+        bytes32 second = _fundSecond();
+        _bind(ID, ACTION);
+        _bindRefused(BINDER, second, ACTION, _error(JobEscrow.ActionIdUsed.selector));
+        // the used ID wins over the state of the escrow
+        _bindRefused(BINDER, ID, ACTION, _error(JobEscrow.ActionIdUsed.selector));
+    }
+
+    function test_bind_is_paused() public {
+        vm.prank(PAUSER);
+        escrow.pauseFunding();
+        _bindRefused(BINDER, ID, ACTION, _error(JobEscrow.FundingIsPaused.selector));
+    }
+
+    function test_bind_needs_a_funded_escrow() public {
+        _bindRefused(BINDER, keccak256("unused"), ACTION, _error(JobEscrow.WrongEscrowState.selector));
+        _bind(ID, ACTION);
+        _bindRefused(BINDER, ID, OTHER_ACTION, _error(JobEscrow.WrongEscrowState.selector));
+    }
+
+    function test_bind_expiry_boundary() public {
+        vm.warp(_expiresAt());
+        _bindRefused(BINDER, ID, ACTION, _error(JobEscrow.QuoteExpired.selector));
+        vm.warp(_expiresAt() - 1);
+        _bind(ID, ACTION);
+        _assertState(ID, JobEscrow.EscrowState.BOUND);
+    }
+
+    function test_bind_checks_the_registry_again() public {
+        vm.prank(REGISTRAR);
+        registry.updateProvider(REF, STRANGER, 1, _registryAction());
+        _bindRefused(BINDER, ID, ACTION, _error(JobEscrow.ProviderMismatch.selector));
+    }
+
+    function test_bind_refuses_an_inactive_provider() public {
+        vm.prank(REGISTRAR);
+        registry.deactivateProvider(REF, 1, _registryAction());
+        _bindRefused(BINDER, ID, ACTION, _error(JobEscrow.ProviderMismatch.selector));
+    }
+}
+
+contract JobEscrowSettleTest is FundedEscrowFixture {
+    function setUp() public override {
+        super.setUp();
+        _bind(ID, ACTION);
+    }
+
+    function _settleDigest(bytes32 escrowId, uint8 decision) private view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                keccak256("FOXISM:ACTION:V1"),
+                DEPLOYMENT,
+                address(escrow),
+                JobEscrow.settle.selector,
+                escrowId,
+                decision
+            )
+        );
+    }
+
+    function test_pay_goes_to_the_stored_payee() public {
+        bytes32 digest = _settleDigest(ID, PAY);
+        vm.expectEmit(address(escrow));
+        emit EscrowPaid(ID, PAYEE, AMOUNT, OTHER_ACTION, digest);
+        _settle(ID, PAY, OTHER_ACTION);
+        _assertState(ID, JobEscrow.EscrowState.PAID);
+        assertEq(token.balanceOf(PAYEE), AMOUNT, "payee");
+        assertEq(token.balanceOf(address(escrow)), 0, "escrow");
+        assertEq(escrow.totalHeld(), 0, "held");
+        assertEq(escrow.actionDigestOf(OTHER_ACTION), digest, "digest");
+    }
+
+    function test_refund_goes_to_the_stored_payer() public {
+        bytes32 digest = _settleDigest(ID, REFUND);
+        vm.expectEmit(address(escrow));
+        emit EscrowRefunded(ID, PAYER, AMOUNT, OTHER_ACTION, digest);
+        _settle(ID, REFUND, OTHER_ACTION);
+        _assertState(ID, JobEscrow.EscrowState.REFUNDED);
+        assertEq(token.balanceOf(PAYER), CLAIM, "payer");
+        assertEq(token.balanceOf(PAYEE), 0, "payee");
+        assertEq(escrow.totalHeld(), 0, "held");
+        assertEq(escrow.actionDigestOf(OTHER_ACTION), digest, "digest");
+    }
+
+    function test_settle_needs_the_settlement_role() public {
+        _settleRefused(BINDER, ID, PAY, OTHER_ACTION, _unauthorized(BINDER, escrow.SETTLEMENT_ROLE()));
+        _settleRefused(GOVERNANCE, ID, PAY, OTHER_ACTION, _unauthorized(GOVERNANCE, escrow.SETTLEMENT_ROLE()));
+    }
+
+    function test_settle_refuses_a_zero_action_id() public {
+        _settleRefused(SETTLER, ID, PAY, bytes32(0), _error(JobEscrow.ZeroValue.selector));
+    }
+
+    function test_settle_refuses_the_action_id_of_the_bind() public {
+        _settleRefused(SETTLER, ID, PAY, ACTION, _error(JobEscrow.ActionIdUsed.selector));
+    }
+
+    function test_settle_decision_codes() public {
+        _settleRefused(SETTLER, ID, 0, OTHER_ACTION, _error(JobEscrow.InvalidDecision.selector));
+        _settleRefused(SETTLER, ID, 3, OTHER_ACTION, _error(JobEscrow.InvalidDecision.selector));
+        _settleRefused(SETTLER, ID, type(uint8).max, OTHER_ACTION, _error(JobEscrow.InvalidDecision.selector));
+    }
+
+    function test_settle_needs_a_bound_escrow() public {
+        bytes32 second = _fundSecond();
+        _settleRefused(SETTLER, second, PAY, OTHER_ACTION, _error(JobEscrow.WrongEscrowState.selector));
+        _settleRefused(SETTLER, keccak256("unused"), PAY, OTHER_ACTION, _error(JobEscrow.WrongEscrowState.selector));
+    }
+
+    function test_an_escrow_settles_once() public {
+        _fundSecond();
+        _settle(ID, PAY, OTHER_ACTION);
+        _settleRefused(SETTLER, ID, PAY, keccak256("a3"), _error(JobEscrow.WrongEscrowState.selector));
+        _settleRefused(SETTLER, ID, REFUND, keccak256("a4"), _error(JobEscrow.WrongEscrowState.selector));
+        _settleRefused(SETTLER, ID, PAY, OTHER_ACTION, _error(JobEscrow.ActionIdUsed.selector));
+        _reclaimRefused(PAYER, ID, JobEscrow.WrongEscrowState.selector);
+    }
+
+    function test_settle_stays_open_while_paused_and_after_expiry() public {
+        vm.prank(PAUSER);
+        escrow.pauseFunding();
+        vm.warp(_expiresAt() + 365 days);
+        _settle(ID, PAY, OTHER_ACTION);
+        _assertState(ID, JobEscrow.EscrowState.PAID);
+    }
+
+    /// A registry change neither retargets nor blocks a bound escrow (INV-12).
+    function test_settle_does_not_depend_on_the_registry() public {
+        vm.prank(REGISTRAR);
+        registry.updateProvider(REF, STRANGER, 1, _registryAction());
+        vm.prank(REGISTRAR);
+        registry.deactivateProvider(REF, 2, _registryAction());
+        _settle(ID, PAY, OTHER_ACTION);
+        assertEq(token.balanceOf(PAYEE), AMOUNT, "stored payee");
+        assertEq(token.balanceOf(STRANGER), 0, "new wallet");
+    }
+
+    function test_a_bound_escrow_cannot_be_reclaimed() public {
+        vm.warp(_expiresAt() + 365 days);
+        _reclaimRefused(PAYER, ID, JobEscrow.WrongEscrowState.selector);
+    }
+}
+
+contract JobEscrowReclaimTest is FundedEscrowFixture {
+    function test_reclaim_returns_the_deposit_to_the_payer() public {
+        vm.warp(_expiresAt());
+        vm.expectEmit(address(escrow));
+        emit EscrowReclaimed(ID, PAYER, AMOUNT);
+        vm.prank(PAYER);
+        escrow.reclaimExpired(ID);
+        _assertState(ID, JobEscrow.EscrowState.REFUNDED);
+        assertEq(token.balanceOf(PAYER), CLAIM, "payer");
+        assertEq(escrow.totalHeld(), 0, "held");
+    }
+
+    function test_reclaim_expiry_boundary() public {
+        vm.warp(_expiresAt() - 1);
+        _reclaimRefused(PAYER, ID, JobEscrow.NotYetExpired.selector);
+    }
+
+    function test_only_the_stored_payer_reclaims() public {
+        vm.warp(_expiresAt());
+        _reclaimRefused(STRANGER, ID, JobEscrow.PayerMismatch.selector);
+        _reclaimRefused(GOVERNANCE, ID, JobEscrow.PayerMismatch.selector);
+        _reclaimRefused(SETTLER, ID, JobEscrow.PayerMismatch.selector);
+        _reclaimRefused(PAYER, keccak256("unused"), JobEscrow.PayerMismatch.selector);
+    }
+
+    function test_reclaim_happens_once() public {
+        _fundSecond();
+        vm.warp(_expiresAt());
+        vm.prank(PAYER);
+        escrow.reclaimExpired(ID);
+        _reclaimRefused(PAYER, ID, JobEscrow.WrongEscrowState.selector);
+    }
+
+    function test_reclaim_stays_open_while_paused_and_without_the_provider() public {
+        vm.prank(PAUSER);
+        escrow.pauseFunding();
+        vm.prank(REGISTRAR);
+        registry.deactivateProvider(REF, 1, _registryAction());
+        vm.warp(_expiresAt());
+        vm.prank(PAYER);
+        escrow.reclaimExpired(ID);
+        _assertState(ID, JobEscrow.EscrowState.REFUNDED);
+    }
+
+    /// A reclaimed ID stays used.
+    function test_a_reclaimed_id_is_never_funded_again() public {
+        vm.warp(_expiresAt());
+        vm.prank(PAYER);
+        escrow.reclaimExpired(ID);
+        JobEscrow.Quote memory quote = _quote();
+        quote.expiresAt = uint64(block.timestamp + 60);
+        _refused(quote, JobEscrow.EscrowAlreadyUsed.selector);
+    }
+}
