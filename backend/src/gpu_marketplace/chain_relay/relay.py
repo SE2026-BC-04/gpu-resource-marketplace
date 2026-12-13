@@ -3,10 +3,12 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
+from uuid import UUID
 
 from Crypto.Hash import keccak
 
 from gpu_marketplace.common.chain_values import (
+    ChainValueError,
     CommitOutcomeUnknown,
     require,
     require_bytes,
@@ -76,10 +78,59 @@ _ALLOWED = {
 }
 
 
+def _complete_attempt_readback(row: p.StoredAttempt) -> bool:
+    return all(
+        value is not p.NOT_READ
+        for value in (
+            row.replaces,
+            row.cleared_block_number,
+            row.cleared_block_hash,
+            row.receipt_status,
+            row.event,
+        )
+    )
+
+
+def _same_attempt_record(actual: p.StoredAttempt, expected: p.StoredAttempt) -> bool:
+    """Compare immutable attempt identity when a record-outcome readback is resolved."""
+    return (
+        actual.attempt_id,
+        actual.action_ref,
+        actual.nonce,
+        actual.signed_tx,
+        actual.tx_hash,
+        actual.replaces,
+        actual.cleared_block_number,
+        actual.cleared_block_hash,
+    ) == (
+        expected.attempt_id,
+        expected.action_ref,
+        expected.nonce,
+        expected.signed_tx,
+        expected.tx_hash,
+        expected.replaces,
+        expected.cleared_block_number,
+        expected.cleared_block_hash,
+    )
+
+
+def _valid_event(event: object, tx_hash: bytes) -> bool:
+    return (
+        type(event) is tuple
+        and len(event) == 2
+        and type(event[0]) is bytes
+        and len(event[0]) == 32
+        and any(event[0])
+        and event[0] == tx_hash
+        and type(event[1]) is int
+        and event[1] >= 0
+    )
+
+
 def _consistent_history(
     rows: tuple[p.StoredAttempt, ...], proof: p.FinalizedProof
 ) -> bool:
-    """Check the complete B04D history before using a snapshot for close or retry."""
+    """Reject incomplete or contradictory B04D history before close, retry, or send."""
     if len({r.attempt_id for r in rows}) != len(rows) or len(
         {r.tx_hash for r in rows}
     ) != len(rows):
@@ -89,10 +140,26 @@ def _consistent_history(
     excluded = set()
     for row in rows:
         if (
-            type(row.nonce) is not int
+            not _complete_attempt_readback(row)
+            or not isinstance(row.attempt_id, UUID)
+            or not isinstance(row.action_ref, UUID)
+            or type(row.nonce) is not int
             or row.nonce < 0
+            or type(row.signed_tx) is not bytes
             or transaction_hash(row.signed_tx) != row.tx_hash
         ):
+            return False
+        try:
+            attempt = p.SignedAttempt(
+                row.action_ref,
+                row.nonce,
+                row.signed_tx,
+                row.tx_hash,
+                row.replaces,
+                row.cleared_block_number,
+                row.cleared_block_hash,
+            )
+        except ChainValueError:
             return False
         if row.outcome in ("MINED_SUCCESS", "MINED_REVERTED"):
             if (
@@ -108,9 +175,22 @@ def _consistent_history(
                 )
             ):
                 return False
+            if row.outcome == "MINED_SUCCESS":
+                if (
+                    type(row.receipt_status) is not int
+                    or row.receipt_status != 1
+                    or not _valid_event(row.event, row.tx_hash)
+                ):
+                    return False
+            elif (
+                type(row.receipt_status) is not int
+                or row.receipt_status != 0
+                or row.event is not None
+            ):
+                return False
             mined.add(row.nonce)
         elif row.outcome == "UNRESOLVED":
-            if row.block_number is not None or row.block_hash is not None:
+            if not row.records_attempt(attempt):
                 return False
             unresolved.add(row.nonce)
         elif row.outcome == "CANNOT_TAKE_EFFECT":
@@ -118,7 +198,6 @@ def _consistent_history(
         else:
             return False
     return excluded <= mined and not mined.intersection(unresolved)
-
 
 @dataclass(frozen=True)
 class Observation:
@@ -308,8 +387,16 @@ class Relay:
                 try:
                     return db.record_outcome(claim, mined.attempt_id, receipt)
                 except CommitOutcomeUnknown:
-                    db.read_attempt_by_id(mined.attempt_id)
-                    return "OUTCOME_UNKNOWN"
+                    saved = db.read_attempt_by_id(mined.attempt_id)
+                    if (
+                        not saved
+                        or not _complete_attempt_readback(saved)
+                        or not _same_attempt_record(saved, mined)
+                        or saved.action_ref != ref
+                        or not saved.records_outcome(receipt)
+                    ):
+                        return "OUTCOME_UNKNOWN"
+                    return p.RecordResult.ALREADY_RECORDED
             nonce = state.open_nonce if live else state.next_nonce
             if view.nonce != nonce:
                 if view.nonce > nonce:
@@ -390,22 +477,21 @@ class Relay:
             try:
                 opened = db.open_attempt(claim, tx)
             except CommitOutcomeUnknown:
-                db.read_attempt(self.lane.chain_id, tx.tx_hash)
-                return "OPEN_UNKNOWN"
+                saved = db.read_attempt(self.lane.chain_id, tx.tx_hash)
+                if not saved or not saved.records_attempt(tx):
+                    return "OPEN_UNKNOWN"
+                return self._broadcast(claim, saved)
             if (
                 opened.result is not p.OpenAttemptResult.OPENED
                 or opened.attempt_id is None
             ):
                 return "REFUSED"
             saved = db.read_attempt(self.lane.chain_id, tx.tx_hash)
-            if not saved or (
-                saved.attempt_id,
-                saved.action_ref,
-                saved.nonce,
-                saved.signed_tx,
-                saved.tx_hash,
-                saved.outcome,
-            ) != (opened.attempt_id, ref, nonce, raw, tx.tx_hash, "UNRESOLVED"):
+            if (
+                not saved
+                or saved.attempt_id != opened.attempt_id
+                or not saved.records_attempt(tx)
+            ):
                 return "WAIT"
             return self._broadcast(claim, saved)
         except CommitOutcomeUnknown:

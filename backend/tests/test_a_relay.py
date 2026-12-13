@@ -79,6 +79,11 @@ def relay():
             "UNRESOLVED",
             None,
             None,
+            replaces=tx.replaces,
+            cleared_block_number=tx.cleared_block_number,
+            cleared_block_hash=tx.cleared_block_hash,
+            receipt_status=None,
+            event=None,
         )
         db.read_attempts.return_value += (row,)
         db.read_attempt.return_value = row
@@ -101,37 +106,119 @@ def relay():
 
 
 @pytest.mark.parametrize("committed", [True, False])
-def test_restart_after_unknown_open(relay, committed):
+def test_restart_after_unknown_open_commit_reconciles_before_broadcast(relay, committed):
     db = relay.store
     persist = db.open_attempt.side_effect
 
     def lose(*args):
         if committed:
             persist(*args)
+        else:
+            db.read_attempt.return_value = None
         raise CommitOutcomeUnknown
 
     db.open_attempt.side_effect = lose
-    assert relay.step(ITEM, VIEW) == "OPEN_UNKNOWN"
+    result = relay.step(ITEM, VIEW)
     db.read_attempt.assert_called_once_with(31337, transaction_hash(b"signed"))
-    relay.send.assert_not_called()
+    if not committed:
+        assert result == "OPEN_UNKNOWN"
+        db.authorize_send.assert_not_called()
+        relay.send.assert_not_called()
+        return
+
+    assert result == "SUBMITTED"
+    saved = db.read_attempt.return_value
+    assert saved.records_attempt(db.open_attempt.call_args.args[1])
+    db.authorize_send.assert_called_once_with(CLAIM, saved.attempt_id)
+    relay.send.assert_called_once_with(b"signed")
+
+    # Restart reuses the one persisted attempt and asks for fresh authorization before rebroadcast.
+    db.read_pending.return_value = ITEM
+    restarted = replace(
+        relay,
+        sign=Mock(side_effect=AssertionError),
+        send=Mock(side_effect=transaction_hash),
+    )
+    assert restarted.resume(1, lambda _: VIEW) == "SUBMITTED"
+    assert db.open_attempt.call_count == 1
+    assert restarted.sign.call_count == 0
+    assert restarted.send.call_count == 1
+    assert db.authorize_send.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "foreign_action",
+        "resolved",
+        "partial_projection",
+        "different_bytes",
+        "replacement",
+        "retry_clearance",
+        "tx_hash",
+    ],
+)
+def test_unknown_open_commit_never_sends_without_exact_complete_readback(relay, corruption):
+    db = relay.store
+    persist = db.open_attempt.side_effect
+
+    def commit_then_lose(claim, attempt):
+        persist(claim, attempt)
+        saved = db.read_attempt.return_value
+        if corruption == "foreign_action":
+            saved = replace(saved, action_ref=UUID(int=999))
+        elif corruption == "resolved":
+            saved = replace(
+                saved,
+                outcome="MINED_SUCCESS",
+                block_number=12,
+                block_hash=PROOF.block_hash,
+                receipt_status=1,
+                event=(transaction_hash(b"signed"), 0),
+            )
+        elif corruption == "partial_projection":
+            saved = replace(saved, replaces=p.NOT_READ)
+        elif corruption == "replacement":
+            saved = replace(saved, replaces=UUID(int=98))
+        elif corruption == "retry_clearance":
+            saved = replace(
+                saved, cleared_block_number=13, cleared_block_hash=b"c" * 32
+            )
+        elif corruption == "tx_hash":
+            saved = replace(saved, tx_hash=b"h" * 32)
+        else:
+            saved = replace(saved, signed_tx=b"other")
+        db.read_attempt.return_value = saved
+        raise CommitOutcomeUnknown
+
+    db.open_attempt.side_effect = commit_then_lose
+    assert relay.step(ITEM, VIEW) == "OPEN_UNKNOWN"
+    db.read_attempt.assert_called_once_with(LANE.chain_id, transaction_hash(b"signed"))
     db.authorize_send.assert_not_called()
-    if committed:
-        restarted = replace(relay, sign=Mock(side_effect=AssertionError))
-        assert restarted.discover(1) == db.read_attempts.return_value
-        assert restarted.step(ITEM, VIEW) == "SUBMITTED"
-        relay.send.assert_called_once_with(b"signed")
+    relay.send.assert_not_called()
 
 
-@pytest.mark.parametrize("readback", ["missing", "different_bytes"])
+@pytest.mark.parametrize(
+    "readback",
+    ["missing", "different_bytes", "wrong_attempt_id", "foreign_action", "partial_projection"],
+)
 def test_send_requires_exact_persisted_attempt_readback(relay, readback):
     persist = relay.store.open_attempt.side_effect
 
     def commit_then_corrupt_readback(claim, attempt):
         opened = persist(claim, attempt)
         saved = relay.store.read_attempt.return_value
-        relay.store.read_attempt.return_value = (
-            None if readback == "missing" else replace(saved, signed_tx=b"other-bytes")
-        )
+        if readback == "missing":
+            saved = None
+        elif readback == "different_bytes":
+            saved = replace(saved, signed_tx=b"other-bytes")
+        elif readback == "wrong_attempt_id":
+            saved = replace(saved, attempt_id=UUID(int=999))
+        elif readback == "foreign_action":
+            saved = replace(saved, action_ref=UUID(int=999))
+        else:
+            saved = replace(saved, event=p.NOT_READ)
+        relay.store.read_attempt.return_value = saved
         return opened
 
     relay.store.open_attempt.side_effect = commit_then_corrupt_readback
@@ -165,6 +252,7 @@ def test_replacement_original_wins(relay):
         4,
         first.action_ref,
     )
+    assert relay.store.read_attempt.return_value.records_attempt(tx)
     event = (first.tx_hash, 0)
     proof = replace(PROOF, digest_at_block=ACTION.expected_digest, event=event)
     receipt = p.Finality(p.MinedOutcome.MINED_SUCCESS, 12, proof.block_hash, 1, event)
@@ -181,6 +269,24 @@ def test_fenced(relay):
     relay.store.claim_lane.return_value = replace(CLAIM, generation=2)
     assert relay.step(ITEM, VIEW) == "STALE"
     relay.sign.assert_not_called()
+    relay.store.authorize_send.assert_not_called()
+    relay.send.assert_not_called()
+
+
+def test_stale_lane_fence_blocks_restart_rebroadcast(relay):
+    relay.send.side_effect = TimeoutError
+    assert relay.step(ITEM, VIEW) == "SEND_UNKNOWN"
+    relay.store.claim_lane.return_value = replace(CLAIM, generation=CLAIM.generation + 1)
+    restarted = replace(
+        relay,
+        sign=Mock(side_effect=AssertionError),
+        send=Mock(side_effect=AssertionError),
+    )
+
+    assert restarted.step(ITEM, VIEW) == "STALE"
+    restarted.sign.assert_not_called()
+    restarted.send.assert_not_called()
+    assert relay.store.authorize_send.call_count == 1
 
 
 def test_unknown_authorization(relay):
@@ -239,18 +345,101 @@ def test_restart_using_only_lane(relay):
     assert db.authorize_send.call_count == 2
 
 
-def test_unknown_record_never_releases_or_resends(relay):
-    relay.step(ITEM, VIEW)
+def test_restart_fails_closed_on_partial_b04d_attempt_readback(relay):
+    assert relay.step(ITEM, VIEW) == "SUBMITTED"
+    (row,) = relay.discover(1)
+    relay.store.read_attempts.return_value = (replace(row, receipt_status=p.NOT_READ),)
+    relay.store.authorize_send.reset_mock()
+    restarted = replace(
+        relay,
+        sign=Mock(side_effect=AssertionError),
+        send=Mock(side_effect=AssertionError),
+    )
+
+    assert restarted.step(ITEM, VIEW) == "WAIT"
+    restarted.sign.assert_not_called()
+    relay.store.authorize_send.assert_not_called()
+    restarted.send.assert_not_called()
+
+
+def test_unknown_record_commit_uses_exact_finality_readback_without_resending(relay):
+    assert relay.step(ITEM, VIEW) == "SUBMITTED"
     (row,) = relay.discover(1)
     receipt = p.Finality(p.MinedOutcome.MINED_REVERTED, 12, PROOF.block_hash, 0, None)
     relay.store.record_outcome.side_effect = CommitOutcomeUnknown
-    assert (
-        relay.step(
-            ITEM, replace(VIEW, nonce=5, receipt=receipt, mined_hash=row.tx_hash)
-        )
-        == "OUTCOME_UNKNOWN"
+    relay.store.read_attempt_by_id.return_value = replace(
+        row,
+        outcome="MINED_REVERTED",
+        block_number=receipt.block_number,
+        block_hash=receipt.block_hash,
+        receipt_status=receipt.receipt_status,
+        event=receipt.event,
     )
+
+    result = relay.step(
+        ITEM, replace(VIEW, nonce=5, receipt=receipt, mined_hash=row.tx_hash)
+    )
+
+    assert result is p.RecordResult.ALREADY_RECORDED
+    readback = relay.store.read_attempt_by_id.return_value
+    assert readback.records_outcome(receipt)
     relay.store.read_attempt_by_id.assert_called_once_with(row.attempt_id)
+    assert relay.store.open_attempt.call_count == 1
+    assert relay.send.call_count == 1
+    relay.store.close_action.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "foreign_attempt",
+        "foreign_action",
+        "changed_nonce",
+        "changed_bytes",
+        "changed_replacement",
+        "wrong_outcome",
+        "wrong_finality",
+        "partial_projection",
+    ],
+)
+def test_unknown_record_commit_stays_unknown_on_nonexact_readback(relay, corruption):
+    assert relay.step(ITEM, VIEW) == "SUBMITTED"
+    (row,) = relay.discover(1)
+    receipt = p.Finality(p.MinedOutcome.MINED_REVERTED, 12, PROOF.block_hash, 0, None)
+    saved = replace(
+        row,
+        outcome="MINED_REVERTED",
+        block_number=receipt.block_number,
+        block_hash=receipt.block_hash,
+        receipt_status=receipt.receipt_status,
+        event=receipt.event,
+    )
+    mutations = {
+        "foreign_attempt": {"attempt_id": UUID(int=99)},
+        "foreign_action": {"action_ref": UUID(int=99)},
+        "changed_nonce": {"nonce": row.nonce + 1},
+        "changed_bytes": {"signed_tx": b"tampered"},
+        "changed_replacement": {"replaces": UUID(int=99)},
+        "wrong_outcome": {
+            "outcome": "MINED_SUCCESS",
+            "receipt_status": 1,
+            "event": (row.tx_hash, 0),
+        },
+        "wrong_finality": {"block_hash": b"z" * 32},
+        "partial_projection": {"event": p.NOT_READ},
+    }
+    relay.store.read_attempt_by_id.return_value = replace(
+        saved, **mutations[corruption]
+    )
+    relay.store.record_outcome.side_effect = CommitOutcomeUnknown
+
+    result = relay.step(
+        ITEM, replace(VIEW, nonce=5, receipt=receipt, mined_hash=row.tx_hash)
+    )
+
+    assert result == "OUTCOME_UNKNOWN"
+    relay.store.read_attempt_by_id.assert_called_once_with(row.attempt_id)
+    assert relay.store.open_attempt.call_count == 1
     assert relay.send.call_count == 1
     relay.store.close_action.assert_not_called()
 
@@ -282,7 +471,14 @@ def test_reverted_action_can_retry_after_intervening_nonce(relay):
     db = relay.store
     db.read_lane.return_value = replace(STATE, next_nonce=6)
     db.read_attempts.return_value = (
-        replace(row, outcome="MINED_REVERTED", block_number=10, block_hash=b"r" * 32),
+        replace(
+            row,
+            outcome="MINED_REVERTED",
+            block_number=10,
+            block_hash=b"r" * 32,
+            receipt_status=0,
+            event=None,
+        ),
     )
     relay.sign.return_value = b"retry"
     assert relay.step(ITEM, replace(VIEW, nonce=6)) == "WAIT"
@@ -339,15 +535,25 @@ def test_invalid_history_cannot_advance_or_send(relay, fault):
         transaction_hash(b"old"),
         "MINED_REVERTED",
         12,
-        PROOF.block_hash,
+        B32,
+        replaces=None,
+        cleared_block_number=None,
+        cleared_block_hash=None,
+        receipt_status=0,
+        event=None,
     )
     history = {
         "future": (replace(row, block_number=13),),
-        "fork": (replace(row, block_hash=b"z" * 32),),
+        "fork": (replace(row, block_number=12, block_hash=b"z" * 32),),
         "duplicate": (row, row),
         "orphan": (
             replace(
-                row, outcome="CANNOT_TAKE_EFFECT", block_number=None, block_hash=None
+                row,
+                outcome="CANNOT_TAKE_EFFECT",
+                block_number=None,
+                block_hash=None,
+                receipt_status=None,
+                event=None,
             ),
         ),
         "unknown": (replace(row, outcome="UNKNOWN"),),
