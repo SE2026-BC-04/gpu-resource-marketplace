@@ -1,12 +1,11 @@
-"""TV5's provisional E-ATTACH consumer orchestration.
+"""TV5's adapter-free E-ATTACH consumer orchestration.
 
-This module is intentionally adapter-free. ``ArtifactStore`` is a temporary
-structural consumer view of the proposed PR #216 port; remove this local view
-and use the canonical port/errors when that interface is accepted and present
-on the base. The adapter, routes, and persistence remain owned by TV2.
+The consumer uses the canonical ArtifactStore value types and protocol from
+``gpu_marketplace.storage.ports``. Store adapters, routes, and persistence
+remain owned by TV2.
 It preserves the complete immutable ref for the quote consumer; it does not
-define a competing fingerprint. Once available, quote construction uses
-``gpu_marketplace.storage.policy.attachment_identity(ref)`` from PR #216.
+define a competing fingerprint. Quote construction uses
+``gpu_marketplace.storage.policy.attachment_identity(ref)``.
 
 All methods receive the authenticated principal. They never accept an owner ID
 from a request. The caller supplies an already-created, server-owned intent ID;
@@ -20,30 +19,25 @@ from collections.abc import Callable, Iterable
 from dataclasses import is_dataclass
 from enum import StrEnum
 import re
-from typing import Protocol, TypeVar
+from typing import TypeVar
 from uuid import UUID
+
+from gpu_marketplace.storage.ports import (
+    ArtifactError,
+    ArtifactErrorCode,
+    ArtifactPrincipal,
+    ArtifactPurpose,
+    ArtifactState,
+    ArtifactStore,
+    AttachmentPin,
+    AttachmentRef,
+    ObjectManifest,
+    ReserveUpload,
+    UploadReservation,
+)
 
 _LOWER_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _REQUEST_KEY = re.compile(r"[ -~]{8,128}\Z")
-# Temporary normalization until #216's proposed ArtifactErrorCode is on base.
-_STORE_ERROR_CODES = frozenset(
-    {
-        "VALIDATION_ERROR",
-        "QUOTA_EXCEEDED",
-        "OBJECT_NOT_FOUND",
-        "UPLOAD_EXPIRED",
-        "DIGEST_MISMATCH",
-        "OBJECT_HELD",
-        "OBJECT_VERSION_CONFLICT",
-        "IDEMPOTENCY_CONFLICT",
-        "UPLOAD_IN_PROGRESS",
-        "INTENT_NOT_FOUND",
-        "INTENT_NOT_PINNABLE",
-        "ATTACHMENT_TRANSFERRED",
-        "ATTACHMENT_RELEASED",
-        "STORAGE_UNAVAILABLE",
-    }
-)
 _T = TypeVar("_T")
 
 
@@ -55,85 +49,6 @@ class AttachmentStoreOperation(StrEnum):
     SNAPSHOT_TO_TEMP = "snapshot_to_temp"
     PIN_ATTACHMENT = "pin_attachment"
     DELETE = "delete"
-
-
-class AttachmentPrincipal(Protocol):
-    @property
-    def user_id(self) -> UUID: ...
-
-    @property
-    def role(self) -> str: ...
-
-
-class AttachmentRef(Protocol):
-    """Read-only structural view of PR #216's proposed AttachmentRef."""
-
-    @property
-    def object_id(self) -> UUID: ...
-
-    @property
-    def content_version(self) -> str: ...
-
-    @property
-    def sha256(self) -> str: ...
-
-    @property
-    def size_bytes(self) -> int: ...
-
-
-class ReserveUpload(Protocol):
-    purpose: StrEnum
-    size_bytes: int
-    sha256: str
-    content_type: str
-    request_key: str
-
-
-class UploadReservation(Protocol):
-    reservation_id: UUID
-    object_id: UUID
-
-
-class ObjectManifest(Protocol):
-    ref: AttachmentRef
-    owner_id: UUID
-    purpose: StrEnum
-    state: object
-
-
-class AttachmentPin(Protocol):
-    intent_id: UUID
-    ref: AttachmentRef
-
-
-class ArtifactStore(Protocol):
-    """Subset of the proposed port required by E04A/E04B, supplied by DI."""
-
-    def reserve_upload(
-        self, *, principal: AttachmentPrincipal, request: ReserveUpload
-    ) -> UploadReservation: ...
-
-    def upload(
-        self, *, principal: AttachmentPrincipal, reservation_id: UUID, chunks: Iterable[bytes]
-    ) -> None: ...
-
-    def finalize_upload(
-        self, *, principal: AttachmentPrincipal, reservation_id: UUID
-    ) -> ObjectManifest: ...
-
-    def get_manifest(
-        self, *, principal: AttachmentPrincipal, object_id: UUID
-    ) -> ObjectManifest: ...
-
-    def snapshot_to_temp(
-        self, *, principal: AttachmentPrincipal, source: AttachmentRef, request_key: str
-    ) -> ObjectManifest: ...
-
-    def pin_attachment(
-        self, *, principal: AttachmentPrincipal, intent_id: UUID, ref: AttachmentRef
-    ) -> AttachmentPin: ...
-
-    def delete(self, *, principal: AttachmentPrincipal, object_id: UUID) -> str: ...
 
 
 class AttachmentConsumerErrorCode(StrEnum):
@@ -153,14 +68,17 @@ class AttachmentConsumerError(Exception):
 class AttachmentStoreFailure(Exception):
     """Redacted operation/code for a failed injected store call.
 
-    Provider exception text and chaining are discarded. ``code`` is the
-    proposed ArtifactErrorCode when recognized, otherwise ``None``.
+    Provider exception text and chaining are discarded. ``code`` retains the
+    canonical ArtifactErrorCode when supplied by the store, otherwise ``None``.
     """
 
-    def __init__(self, *, operation: AttachmentStoreOperation, code: str | None) -> None:
+    def __init__(
+        self, *, operation: AttachmentStoreOperation, code: ArtifactErrorCode | None
+    ) -> None:
         self.operation = operation
         self.code = code
-        super().__init__(f"{operation.value}:{code or 'UNCLASSIFIED'}")
+        code_value = code.value if isinstance(code, ArtifactErrorCode) else code
+        super().__init__(f"{operation.value}:{code_value or 'UNCLASSIFIED'}")
 
 
 class AttachmentConsumer:
@@ -172,7 +90,7 @@ class AttachmentConsumer:
     def prepare_upload(
         self,
         *,
-        principal: AttachmentPrincipal,
+        principal: ArtifactPrincipal,
         request: ReserveUpload,
         chunks: Iterable[bytes],
     ) -> AttachmentRef:
@@ -190,6 +108,8 @@ class AttachmentConsumer:
             AttachmentStoreOperation.RESERVE_UPLOAD,
             lambda: self._store.reserve_upload(principal=principal, request=request),
         )
+        if not isinstance(reservation, UploadReservation):
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
         try:
             reservation_id = reservation.reservation_id
             object_id = reservation.object_id
@@ -205,7 +125,7 @@ class AttachmentConsumer:
                 lambda: self._store.get_manifest(principal=principal, object_id=object_id),
             )
         except AttachmentStoreFailure as failure:
-            if failure.code != "OBJECT_VERSION_CONFLICT":
+            if failure.code is not ArtifactErrorCode.OBJECT_VERSION_CONFLICT:
                 raise
             existing = None
         if existing is not None:
@@ -229,7 +149,7 @@ class AttachmentConsumer:
                 ),
             )
         except AttachmentStoreFailure as failure:
-            if failure.code != "OBJECT_VERSION_CONFLICT":
+            if failure.code is not ArtifactErrorCode.OBJECT_VERSION_CONFLICT:
                 raise
             # A prior finalize may have reached VERIFYING before its commit
             # outcome became unknown. Upload cannot alter that recorded staged
@@ -261,7 +181,7 @@ class AttachmentConsumer:
     def pin_attachment(
         self,
         *,
-        principal: AttachmentPrincipal,
+        principal: ArtifactPrincipal,
         server_owned_intent_id: UUID,
         ref: AttachmentRef,
     ) -> AttachmentPin:
@@ -285,7 +205,7 @@ class AttachmentConsumer:
     def snapshot_durable_and_pin(
         self,
         *,
-        principal: AttachmentPrincipal,
+        principal: ArtifactPrincipal,
         server_owned_intent_id: UUID,
         source: AttachmentRef,
         request_key: str,
@@ -311,7 +231,7 @@ class AttachmentConsumer:
         temp_ref = self._validate_manifest(
             principal=principal,
             manifest=snapshot,
-            expected_purpose_name="TEMP_JOB",
+            expected_purpose=ArtifactPurpose.TEMP_JOB,
         )
         if (
             temp_ref.object_id == source.object_id
@@ -329,8 +249,8 @@ class AttachmentConsumer:
         return pin
 
     def delete_owned_attachment(
-        self, *, principal: AttachmentPrincipal, object_id: UUID
-    ) -> str:
+        self, *, principal: ArtifactPrincipal, object_id: UUID
+    ) -> ArtifactState:
         """Delegate deletion; the store remains authoritative for owner and holds."""
         self._require_client(principal)
         if not isinstance(object_id, UUID):
@@ -339,25 +259,29 @@ class AttachmentConsumer:
             AttachmentStoreOperation.DELETE,
             lambda: self._store.delete(principal=principal, object_id=object_id),
         )
-        if not isinstance(state, str) or state not in {"DELETE_PENDING", "DELETED"}:
+        if not isinstance(state, ArtifactState) or state not in {
+            ArtifactState.DELETE_PENDING,
+            ArtifactState.DELETED,
+        }:
             raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
         return state
 
     @staticmethod
-    def _require_client(principal: AttachmentPrincipal) -> None:
+    def _require_client(principal: ArtifactPrincipal) -> None:
         if not isinstance(principal.user_id, UUID) or principal.role != "CLIENT":
             raise AttachmentConsumerError(AttachmentConsumerErrorCode.FORBIDDEN)
 
     @staticmethod
     def _validate_manifest(
         *,
-        principal: AttachmentPrincipal,
+        principal: ArtifactPrincipal,
         manifest: ObjectManifest,
-        expected_purpose: StrEnum | None = None,
-        expected_purpose_name: str | None = None,
+        expected_purpose: ArtifactPurpose,
         expected_object_id: UUID | None = None,
         expected_ref: AttachmentRef | None = None,
     ) -> AttachmentRef:
+        if not isinstance(manifest, ObjectManifest):
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
         try:
             owner_id = manifest.owner_id
             state = manifest.state
@@ -369,17 +293,9 @@ class AttachmentConsumer:
             ) from None
         if not isinstance(owner_id, UUID) or owner_id != principal.user_id:
             raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
-        if expected_purpose is not None:
-            purpose_matches = (
-                isinstance(purpose, StrEnum)
-                and type(purpose) is type(expected_purpose)
-                and purpose is expected_purpose
-            )
-        elif expected_purpose_name is not None:
-            purpose_matches = _is_purpose_member(purpose, expected_purpose_name)
-        else:
+        if not isinstance(state, ArtifactState) or not isinstance(purpose, ArtifactPurpose):
             raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
-        if _value(state) != "AVAILABLE" or not purpose_matches:
+        if state is not ArtifactState.AVAILABLE or purpose is not expected_purpose:
             raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
         _validate_ref(ref)
         if expected_object_id is not None and ref.object_id != expected_object_id:
@@ -390,7 +306,7 @@ class AttachmentConsumer:
 
     @staticmethod
     def _validate_pin(pin: AttachmentPin, *, intent_id: UUID, ref: AttachmentRef) -> None:
-        if not _frozen_dataclass(pin):
+        if not isinstance(pin, AttachmentPin) or not _frozen_dataclass(pin):
             raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
         try:
             returned_intent_id = pin.intent_id
@@ -405,7 +321,7 @@ class AttachmentConsumer:
 
 
 def _validate_reserve_request(request: ReserveUpload) -> None:
-    if not _frozen_dataclass(request):
+    if not isinstance(request, ReserveUpload) or not _frozen_dataclass(request):
         raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
     if (
         type(request.size_bytes) is not int
@@ -417,16 +333,8 @@ def _validate_reserve_request(request: ReserveUpload) -> None:
     ):
         raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
     _validate_request_key(request.request_key)
-    if not (
-        _is_purpose_member(request.purpose, "TEMP_JOB")
-        or _is_purpose_member(request.purpose, "DURABLE_USER")
-    ):
+    if not isinstance(request.purpose, ArtifactPurpose):
         raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
-
-
-def _is_purpose_member(value: object, name: str) -> bool:
-    """Accept enum members with the proposed ArtifactPurpose names, never strings."""
-    return isinstance(value, StrEnum) and value.name == name and value.value == name
 
 
 def _validate_request_key(value: str) -> None:
@@ -435,7 +343,7 @@ def _validate_request_key(value: str) -> None:
 
 
 def _validate_ref(ref: AttachmentRef) -> None:
-    if not _frozen_dataclass(ref):
+    if not isinstance(ref, AttachmentRef) or not _frozen_dataclass(ref):
         raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
     if (
         not isinstance(ref.object_id, UUID)
@@ -466,20 +374,16 @@ def _store_call(operation: AttachmentStoreOperation, call: Callable[[], _T]) -> 
         return call()
     except AttachmentConsumerError:
         raise
-    except Exception as exc:
-        raw_code = getattr(exc, "code", None)
-        raw_code = _value(raw_code)
-        code = raw_code if isinstance(raw_code, str) and raw_code in _STORE_ERROR_CODES else None
+    except ArtifactError as exc:
+        code = exc.code if isinstance(exc.code, ArtifactErrorCode) else None
         raise AttachmentStoreFailure(operation=operation, code=code) from None
+    except Exception as exc:
+        raise AttachmentStoreFailure(operation=operation, code=None) from None
 
 
 def _frozen_dataclass(value: object) -> bool:
     params = getattr(type(value), "__dataclass_params__", None)
     return is_dataclass(value) and bool(params and params.frozen)
-
-
-def _value(value: object) -> object:
-    return getattr(value, "value", value)
 
 
 def _ref_identity(ref: AttachmentRef) -> tuple[UUID, str, str, int]:

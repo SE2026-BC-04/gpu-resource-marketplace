@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from enum import StrEnum
 from hashlib import sha256
 from uuid import UUID, uuid4
 
@@ -22,63 +21,24 @@ from gpu_marketplace.attachments.consumer import (
     AttachmentStoreOperation,
 )
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
+from gpu_marketplace.storage.ports import (
+    ArtifactError,
+    ArtifactErrorCode,
+    ArtifactPurpose as Purpose,
+    ArtifactState as State,
+    AttachmentPin as Pin,
+    AttachmentRef as Ref,
+    ObjectManifest as Manifest,
+    ReserveUpload as Request,
+    UploadReservation as Reservation,
+)
 
 _DIGEST = sha256(b"data").hexdigest()
 
 
-class Purpose(StrEnum):
-    TEMP_JOB = "TEMP_JOB"
-    DURABLE_USER = "DURABLE_USER"
-
-
-class State(StrEnum):
-    AVAILABLE = "AVAILABLE"
-
-
-@dataclass(frozen=True)
-class Ref:
-    object_id: UUID
-    content_version: str
-    sha256: str
-    size_bytes: int
-
-
-@dataclass(frozen=True)
-class Request:
-    purpose: Purpose
-    size_bytes: int
-    sha256: str
-    content_type: str
-    request_key: str
-
-
-@dataclass(frozen=True)
-class Reservation:
-    reservation_id: UUID
-    object_id: UUID
-    expires_at: datetime
-
-
-@dataclass(frozen=True)
-class Manifest:
-    ref: Ref
-    owner_id: UUID
-    purpose: Purpose
-    state: State
-    content_type: str = "application/octet-stream"
-    created_at: datetime = datetime(2026, 1, 1, tzinfo=UTC)
-
-
-@dataclass(frozen=True)
-class Pin:
-    intent_id: UUID
-    ref: Ref
-
-
-class StoreError(Exception):
+class StoreError(ArtifactError):
     def __init__(self, code: str) -> None:
-        self.code = code
-        super().__init__(code)
+        super().__init__(ArtifactErrorCode(code))
 
 
 class FakeArtifactStore:
@@ -195,7 +155,14 @@ class FakeArtifactStore:
         self.verifying_reservations.discard(reservation_id)
         digest = "b" * 64 if self.corrupt_finalize_digest else sha256(content).hexdigest()
         ref = Ref(reservation.object_id, "store-version-01", digest, len(content))
-        manifest = Manifest(ref, principal.user_id, request.purpose, State.AVAILABLE)
+        manifest = Manifest(
+            ref,
+            principal.user_id,
+            request.purpose,
+            State.AVAILABLE,
+            "application/octet-stream",
+            datetime(2026, 1, 1, tzinfo=UTC),
+        )
         self.manifests[ref.object_id] = manifest
         if self.fail_after_finalize_once:
             self.fail_after_finalize_once = False
@@ -261,7 +228,14 @@ class FakeArtifactStore:
             "c" * 64 if self.corrupt_snapshot_identity else source.sha256,
             source.size_bytes,
         )
-        manifest = Manifest(copied, principal.user_id, Purpose.TEMP_JOB, State.AVAILABLE)
+        manifest = Manifest(
+            copied,
+            principal.user_id,
+            Purpose.TEMP_JOB,
+            State.AVAILABLE,
+            "application/octet-stream",
+            datetime(2026, 1, 1, tzinfo=UTC),
+        )
         self.manifests[copied.object_id] = manifest
         self.snapshots[key] = (_identity(source), manifest)
         if self.fail_after_snapshot_once:
@@ -304,7 +278,7 @@ class FakeArtifactStore:
         if any(pin.ref.object_id == object_id for pin in self.pins.values()):
             raise StoreError("OBJECT_HELD")
         del self.manifests[object_id]
-        return "DELETED"
+        return State.DELETED
 
 
 def _identity(ref: Ref) -> tuple[UUID, str, str, int]:
@@ -321,7 +295,14 @@ def _request(*, key: str = "upload-key-01", purpose: Purpose = Purpose.TEMP_JOB)
 
 def _saved_manifest(store: FakeArtifactStore, *, owner: AuthenticatedPrincipal, purpose: Purpose) -> Manifest:
     ref = Ref(uuid4(), "durable-v1", _DIGEST, 4)
-    manifest = Manifest(ref, owner.user_id, purpose, State.AVAILABLE)
+    manifest = Manifest(
+        ref,
+        owner.user_id,
+        purpose,
+        State.AVAILABLE,
+        "application/octet-stream",
+        datetime(2026, 1, 1, tzinfo=UTC),
+    )
     store.manifests[ref.object_id] = manifest
     return manifest
 
@@ -859,6 +840,7 @@ def test_terminal_pin_replay_is_authoritative_and_never_reads_manifest(
         )
 
     assert raised.value.code == expected_code
+    assert raised.value.code is ArtifactErrorCode(expected_code)
     assert raised.value.operation is AttachmentStoreOperation.PIN_ATTACHMENT
     assert store.get_manifest_calls == manifest_reads
     assert store.pins[intent_id] == historical_pin
@@ -1029,7 +1011,7 @@ def test_mutable_attachment_reference_is_rejected() -> None:
     assert raised.value.code == "INVALID_ATTACHMENT"
 
 
-@pytest.mark.parametrize("state", ["DELETE_PENDING", "DELETED"])
+@pytest.mark.parametrize("state", [State.DELETE_PENDING, State.DELETED])
 def test_delete_accepts_only_documented_success_states(
     state: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1051,6 +1033,31 @@ def test_delete_rejects_non_delete_states(
             principal=_principal(), object_id=uuid4()
         )
     assert raised.value.code == "STORE_CONTRACT_VIOLATION"
+
+
+def test_delete_rejects_string_that_mimics_canonical_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = FakeArtifactStore()
+    monkeypatch.setattr(store, "delete", lambda **kwargs: "DELETED")
+
+    with pytest.raises(AttachmentConsumerError) as raised:
+        AttachmentConsumer(store=store).delete_owned_attachment(
+            principal=_principal(), object_id=uuid4()
+        )
+
+    assert raised.value.code == "STORE_CONTRACT_VIOLATION"
+
+
+def test_delete_preserves_canonical_state_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = FakeArtifactStore()
+    monkeypatch.setattr(store, "delete", lambda **kwargs: State.DELETE_PENDING)
+
+    result = AttachmentConsumer(store=store).delete_owned_attachment(
+        principal=_principal(), object_id=uuid4()
+    )
+
+    assert result is State.DELETE_PENDING
 
 
 @pytest.mark.parametrize("invalid_content", [b"", b"dat", b"data!", b"xxxx"])
