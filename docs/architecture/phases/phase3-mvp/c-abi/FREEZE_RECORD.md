@@ -2,7 +2,7 @@
 
 Status: **PROPOSED. NOT FROZEN.** Owner: TV3. Review class: L3. Date: 2026-12-13.
 
-This record names the exact files, the scope they would be frozen for and the gates that are still open. It approves
+This record names the exact files, the scope they would be frozen for and the state of each gate. It approves
 nothing. It was asked for in [TV1, #189 comment 7609425186][TV1-189], section 1. Handoff text:
 [LANDING_HANDOFF.md](LANDING_HANDOFF.md).
 
@@ -42,21 +42,21 @@ That authority decision approves project scope but is not formal technical revie
 - deployment, addresses, keys, governance accounts and activation;
 - database DDL, ports, roles and grants (#215 and later deliveries).
 
-## 3. Gates still open
+## 3. Gates
 
-State on 2026-12-12.
+State on 2026-12-13.
 
 | # | Gate | Who grants it | State |
 |---|---|---|---|
 | G-1 | Project-owner decision on the delegated CR-P3-BLOCKCHAIN-01 v0.2 scope | TV1 as Project Owner and Team Lead | **satisfied** by [DEC-P3-GOVERNANCE-AUTHORITY-01, #218 comment 7624933167][TV1-GOVERNANCE]. No separate external stakeholder approval is required within that authority |
-| G-2 | Normative synchronization: #218 lands before #198 or together with it | independent reviewers and the merger of #218 | **satisfied (landing order)**: #218 source `cc6a5f85e20ee5d307cd41d2236f14333b5bf4c6` was merged at `679681ad7711e5de429c7dcb9c8d8220a1cf4ed7` before #198 source `fda5047c311d6fe30d6fd130f45959d771e5baa4` was merged at `53eaa54fd16515b221aa7379d172d3bec3feb0b3`. This satisfies the stated order only; full CONFLICT/MISSING-row synchronization remains open under [the overlay](../NORMATIVE_DELTA_C_ABI.md#8-closing-the-synchronization), and owner ACKs are tracked at G-6 |
-| G-3 | CI on the exact final head, with latest `main` integrated | GitHub Actions | **satisfied** on exact `main` `53eaa54fd16515b221aa7379d172d3bec3feb0b3` (tree `04ebb6aa7d7b3ae117906f20f13351a67971c74e`): Full CI [run 49008220014](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/49008220014) passed; Backend/PostgreSQL 7,204 passed, 2 skipped, 63 xfailed, zero failures/errors. The canonical artifact check on this tree reported `files=36 recorded=36 different=0`. Earlier #218 timeout runs are not counted as PASS |
-| G-4 | Branch protection of `main` (read through the GitHub API) | GitHub | the status check `Required technical quality gate` is required. Required approving reviews: 0. The branch need not be up to date. Enforced for administrators; force pushes are not allowed |
-| G-5 | Two independent eligible human L3 reviews of the final diff | two humans, neither the author. Required by [AGENTS.md](../../../../../AGENTS.md) ("Code Review Rules"), [CONTRIBUTING.md](../../../../../CONTRIBUTING.md) and [comment 7609425186][TV1-189]; branch protection does not enforce it | **pending** |
-| G-6 | Acknowledgement of each affected owner | each owner | TV2 persistence [confirmation](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7626478537), TV3 source-owner [confirmation](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7640403573) for ND-01..ND-14 and TV3-owned rows, and TV5 S22 [confirmation](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7629405777) are recorded for their exact scopes. TV4 S20–S21 D-LIST API remains **ACK_PENDING**; request [comment 7656512549](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7656512549). Unchanged-content ACKs are not requested again |
-| G-7 | Applicable G1 to G3 gates (CABI-B6, DEC-P3-CABI-01) | TV1 | **satisfied as the G1–G3 prerequisite set**: G-1 through G-3 are met. This does not satisfy G-5/G-6 or authorize a freeze; TV1 has not changed the interface status |
+| G-2 | Normative synchronization: #218 lands before #198 or together with it | independent reviewers and the merger of #218 | **satisfied (landing order)**: [#218](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218) source `cc6a5f85e20ee5d307cd41d2236f14333b5bf4c6` was merged at `679681ad7711e5de429c7dcb9c8d8220a1cf4ed7` before [#198](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198) source `fda5047c311d6fe30d6fd130f45959d771e5baa4` was merged at `53eaa54fd16515b221aa7379d172d3bec3feb0b3`. This satisfies the stated order only; full CONFLICT/MISSING-row synchronization remains open under [the overlay](../NORMATIVE_DELTA_C_ABI.md#8-closing-the-synchronization), and owner ACKs are tracked at G-6 |
+| G-3 | CI on the exact final head, with latest `main` integrated | GitHub Actions | **satisfied** on exact `main` `ed48b129a33c4ca632df453e2c730fcd2844cb38` (tree `92e37b4468751670d295afc0becfde9811467bb3`): Full CI [run 49070880876][CI-ED48] passed, 14 jobs successful and 5 skipped; `artifact_hashes.py --check`, rerun on that tree, reports `files=36 recorded=36 different=0`. Earlier point: exact `main` `53eaa54fd16515b221aa7379d172d3bec3feb0b3` (tree `04ebb6aa7d7b3ae117906f20f13351a67971c74e`): Full CI [run 49008220014](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/49008220014) passed; Backend/PostgreSQL 7,204 passed, 2 skipped, 63 xfailed, zero failures/errors. The canonical artifact check on this tree reported `files=36 recorded=36 different=0`. Earlier #218 timeout runs are not counted as PASS |
+| G-4 | Branch protection of `main` (read through the [GitHub API](https://api.github.com/repos/SE2026-BC-04/gpu-resource-marketplace/branches/main/protection), repository access required) | GitHub | the status check `Required technical quality gate` is required. Required approving reviews: 0. The branch need not be up to date. Enforced for administrators; force pushes are not allowed |
+| G-5 | Two independent eligible human L3 reviews of the final diff | two humans, neither the author. Required by [AGENTS.md](../../../../../AGENTS.md) ("Code Review Rules"), [CONTRIBUTING.md](../../../../../CONTRIBUTING.md) and [comment 7609425186][TV1-189]; branch protection does not enforce it | **accepted** by TV1 in [DEC-P3-CABI-FREEZE-G5-G6-01][TV1-G5G6], under section 11 of the [team contribution rules](../../../../development/team-contribution-rules.md#11-phase-3-review-policy) as applied to #198 and its freeze closeout by [DEC-P3-REVIEW-POLICY-TRANSITION-01][TV1-TRANSITION]. It is a TV1 decision relying on agent-assisted technical evidence and prior recorded decisions, not two independent human approvals and not a new independent test execution. A newly discovered material conflict remains blocking. Evidence listed in the [proposal][G5-PROPOSAL]: TV1 technical review and remediation acceptance ([DEC-P3-CABI-01][CABI-01], [02][CABI-02], [03][CABI-03], [04][CABI-04] at head `1d7626a`); [TV2 consumer ACK][TV2-CABI] at `7ab0304`; [TV5][TV5-CABI] and [TV4][TV4-CABI] ACK_WITH_ACTIONS at `d0df70c` for their scopes, not requested again; the `c-abi/` deltas [7ab0304 to fda5047][DELTA-1] and [fda5047 to ed48b12][DELTA-2]; the hash, vector and manifest checks of the [freeze request][REQUEST], which are not an independent review; [main CI run 49070880876][CI-ED48] |
+| G-6 | Acknowledgement of each affected owner | each owner | **accepted** by TV1 in [DEC-P3-CABI-FREEZE-G5-G6-01][TV1-G5G6]; no open ACK. Recorded, each for its own scope: TV2 persistence [confirmation](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7626478537); TV3 source-owner [confirmation](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7640403573) for ND-01..ND-14 and TV3-owned rows; TV5 S22 [confirmation](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7629405777); TV4 S20–S21 D-LIST API [confirmation](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7666956123) at #218 head `cc6a5f8`, an impact confirmation only. The exact D-LIST DTO, its implementation and the `BEFORE_DELIVERY` synchronization remain delivery gates. Unchanged-content ACKs are not requested again |
+| G-7 | Applicable G1 to G3 gates (CABI-B6, [DEC-P3-CABI-01][CABI-01]) | TV1 | **satisfied as the G1–G3 prerequisite set**: G-1 through G-3 are met. This does not authorize a freeze; TV1 has not changed the interface status |
 
-The separate external-approval question is resolved by TV1's delegated authority decision. The required #218-before-#198 landing order and exact-main CI/hash check are now evidenced. The C-ABI remains PROPOSED because G-5/G-6 and the explicit TV1 freeze transition remain open; landing or CI alone does not freeze it.
+The separate external-approval question is resolved by TV1's delegated authority decision. G-1 to G-7 are recorded above. The C-ABI remains PROPOSED because TV1's explicit `FROZEN` transition is still open; a merge, a CI run or an accepted gate alone does not freeze it. The exact candidate is `origin/main` after this record update lands: the main CI run on that head confirms G-3 for it, and TV1 runs `artifact_hashes.py --check` on that head.
 
 ## 4. What does not block the freeze
 
@@ -69,8 +69,8 @@ conflict must be named, not concealed."
 | Implementation of #215, with its exact DDL and ACL | the sentence above covers the implementation; TV3 reads the DDL and ACL design as part of #215 |
 | #211 (C-TOKEN) implementation and behaviour | the sentence above |
 | Retention parameters | the sentence above |
-| Other `PENDING_PARAMS` that change no interface (daily cap, lifetimes, `MAX_QUOTE_TTL`, admin delay, price, release identity) | TV3's position, [asked of TV1][PACKET], not answered. Release validation stays fail-closed (`E_PENDING_PARAMS`), and no production value is set |
-| The A-RPC runtime validator | TV3's position, [asked of TV1][PACKET], not answered. It consumes this interface |
+| Other `PENDING_PARAMS` that change no interface (daily cap, lifetimes, `MAX_QUOTE_TTL`, admin delay, price, release identity) | TV1, [#218 comment 7613090846][TV1-OVERLAY], on TV3's [question][PACKET]: "PENDING_PARAMS outside the interface do not block C-ABI freeze; fail-closed release/activation gates remain." Confirmed in [DEC-P3-CABI-FREEZE-G5-G6-01][TV1-G5G6]: "Fail-closed release/activation requirements remain." Release validation stays fail-closed (`E_PENDING_PARAMS`), and no production value is set |
+| The A-RPC runtime validator | TV1, [#218 comment 7613090846][TV1-OVERLAY], and [DEC-P3-CABI-FREEZE-G5-G6-01][TV1-G5G6]: "PENDING_PARAMS, A-RPC runtime validator, #215 exact DDL/ACL and #211 behavior are not interface-freeze prerequisites." It consumes this interface |
 
 ## 5. Files
 
@@ -127,3 +127,18 @@ python docs/architecture/phases/phase3-mvp/c-abi/vectors/tools/artifact_hashes.p
 [TV1-GOVERNANCE]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7624933167
 [PACKET]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7612631265
 [CR]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/blob/e1b7fa5a7f85af28206119c5a7f3e97be3fc9ac6/docs/development/change-requests/CR-P3-BLOCKCHAIN-01.md
+[TV1-OVERLAY]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7613090846
+[CABI-01]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7579484558
+[CABI-02]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7587544882
+[CABI-03]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7593063902
+[CABI-04]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7607125649
+[TV2-CABI]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7609099316
+[TV5-CABI]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7584048133
+[TV4-CABI]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7585022498
+[REQUEST]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7666951610
+[TV1-G5G6]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7667278199
+[TV1-TRANSITION]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7667273350
+[G5-PROPOSAL]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198#issuecomment-7667093905
+[CI-ED48]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/49070880876
+[DELTA-1]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/compare/7ab0304f6a5220ae604b264def977690a6985d7b...fda5047c311d6fe30d6fd130f45959d771e5baa4
+[DELTA-2]: https://github.com/SE2026-BC-04/gpu-resource-marketplace/compare/fda5047c311d6fe30d6fd130f45959d771e5baa4...ed48b129a33c4ca632df453e2c730fcd2844cb38
