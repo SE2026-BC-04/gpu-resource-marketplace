@@ -50,26 +50,26 @@ export interface ListingsApi {
 }
 
 const messages: Record<string, string> = {
-  UNAUTHORIZED: "Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.",
-  FORBIDDEN: "Bạn không có quyền thực hiện thao tác này.",
-  LISTING_NOT_FOUND: "Không tìm thấy Listing hoặc bạn không có quyền chỉnh sửa.",
-  WORKER_PROFILE_MISSING: "Tài khoản chưa có hồ sơ Worker. Hãy liên hệ người phụ trách.",
-  LISTING_HARDWARE_LOCKED: "Không thể đổi model/VRAM khi còn Job đang chờ hoặc đang chạy.",
-  LISTING_CAPACITY_BELOW_ALLOCATED: "Tổng GPU không được nhỏ hơn số GPU đang được cấp phát.",
-  LISTING_CAPACITY_BELOW_QUEUED_MAX: "Tổng GPU không đủ cho yêu cầu lớn nhất đang chờ.",
-  VALIDATION_ERROR: "Dữ liệu chưa hợp lệ. Kiểm tra lại các trường nhập.",
-  PAYLOAD_TOO_LARGE: "Dữ liệu gửi quá lớn. Vui lòng rút gọn nội dung và thử lại.",
-  INVALID_CURSOR: "Trang dữ liệu đã không còn hợp lệ. Hãy tải lại danh sách.",
-  INVALID_FILTER: "Bộ lọc không hợp lệ.",
-  DEPENDENCY_UNAVAILABLE: "Dịch vụ tạm thời chưa sẵn sàng. Hãy kiểm tra lại sau.",
-  NETWORK_ERROR: "Không xác nhận được kết quả từ máy chủ. Kiểm tra danh sách trước khi gửi lại thao tác tạo.",
+  UNAUTHORIZED: "Your session is invalid or expired. Sign in again.",
+  FORBIDDEN: "You do not have permission for this action.",
+  LISTING_NOT_FOUND: "Listing not found or you cannot edit it.",
+  WORKER_PROFILE_MISSING: "This account has no Worker profile. Contact an administrator.",
+  LISTING_HARDWARE_LOCKED: "GPU model and VRAM cannot change while jobs are queued or running.",
+  LISTING_CAPACITY_BELOW_ALLOCATED: "Total GPUs cannot be less than the number already allocated.",
+  LISTING_CAPACITY_BELOW_QUEUED_MAX: "Total GPUs must cover the largest queued request.",
+  VALIDATION_ERROR: "Invalid input. Check the Listing fields.",
+  PAYLOAD_TOO_LARGE: "The request is too large. Shorten it and try again.",
+  INVALID_CURSOR: "This page cursor is no longer valid. Refresh the list.",
+  INVALID_FILTER: "Invalid Listing filter.",
+  DEPENDENCY_UNAVAILABLE: "The service is temporarily unavailable. Try again later.",
+  NETWORK_ERROR: "The server result could not be confirmed. Check the list before retrying a create action.",
 };
 
 export class ListingsApiError extends Error {
   constructor(public readonly code: string, public readonly status: number, public readonly requestId?: string, creationUncertain = false) {
     super(creationUncertain
-      ? "Chưa xác nhận được kết quả tạo Listing. Khi kết nối và phiên đăng nhập hoạt động trở lại, chọn Listings của tôi và Tải lại để kiểm tra trước khi tạo lại."
-      : messages[code] ?? "Không thể xử lý yêu cầu lúc này.");
+      ? "Listing creation could not be confirmed. Once the connection and session recover, open My Listings and refresh before creating again."
+      : messages[code] ?? "Unable to process this request right now.");
     this.name = "ListingsApiError";
   }
 }
