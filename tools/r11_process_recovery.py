@@ -195,6 +195,41 @@ def _r04_finalization_diagnostic(
     }
 
 
+def _f06_backpressure_observation(
+    states: tuple[dict[str, Any] | None, ...], *, outbox_limit: int
+) -> dict[str, int] | None:
+    """Recognize bounded Outbox pressure with durable work queued at either layer."""
+    if outbox_limit < 1 or not states or any(state is None for state in states):
+        return None
+    rows = [state for state in states if state is not None]
+    claimed = [row for row in rows if row["outbox_state"] == "CLAIMED"]
+    pending_outbox = [row for row in rows if row["outbox_state"] == "PENDING"]
+    queued_admission = [
+        row for row in rows
+        if row["job_status"] == "QUEUED"
+        and row["attempt_count"] == 0
+        and row["allocation_count"] == 0
+        and row["outbox_count"] == 0
+        and row["terminal_at"] is None
+    ]
+    classified = len(claimed) + len(pending_outbox) + len(queued_admission)
+    if len(claimed) != outbox_limit or classified != len(rows):
+        return None
+    for row in (*claimed, *pending_outbox):
+        if (row["attempt_count"] != 1 or row["allocation_count"] != 1
+                or row["outbox_count"] != 1 or row["terminal_at"] is not None):
+            return None
+    durable_backlog = len(pending_outbox) + len(queued_admission)
+    if durable_backlog == 0:
+        return None
+    return {
+        "claimed_outbox_operations": len(claimed),
+        "pending_outbox_operations": len(pending_outbox),
+        "queued_before_allocation": len(queued_admission),
+        "durable_backlog_operations": durable_backlog,
+    }
+
+
 def _require_f04_duplicate_response(
     observations: list[dict[str, Any]],
     *,
@@ -2216,27 +2251,29 @@ class _R11Runtime:
 
         from gpu_marketplace.manager.outbox_http import _TOTAL_TIMEOUT_SECONDS
 
+        outbox_limit = self.profile_limits["outbox_reservation"]["outstanding_operations"]
         states = self._wait_job_states(
             expected_job_ids,
-            lambda rows: all(row is not None and row["outbox_count"] == 1 for row in rows)
-            and sum(row["outbox_state"] == "CLAIMED" for row in rows if row is not None) == 1
-            and sum(row["outbox_state"] == "PENDING" for row in rows if row is not None) == 1,
+            lambda rows: _f06_backpressure_observation(
+                rows, outbox_limit=outbox_limit
+            ) is not None,
             timeout=max(0.1, _TOTAL_TIMEOUT_SECONDS - 0.5),
-            description="F06 one occupied Outbox reservation with durable pending backlog",
+            description="F06 configured Outbox bound with durable admission/outbox backlog",
         )
-        outbox_limit = self.profile_limits["outbox_reservation"]["outstanding_operations"]
-        claimed = sum(row["outbox_state"] == "CLAIMED" for row in states if row is not None)
-        pending = sum(row["outbox_state"] == "PENDING" for row in states if row is not None)
-        if claimed != outbox_limit or pending < 1:
+        backpressure = _f06_backpressure_observation(states, outbox_limit=outbox_limit)
+        if backpressure is None:
             raise AssertionError("F06 did not demonstrate the configured Outbox bound and durable backpressure")
+        claimed = backpressure["claimed_outbox_operations"]
+        pending = backpressure["pending_outbox_operations"]
         if any(
             row is None
-            or row["attempt_count"] != 1
-            or row["allocation_count"] != 1
             or str(row["worker_id"]) != identity["worker_id"]
+            or (row["allocation_count"] not in (0, 1))
             for row, identity in zip(states, identities, strict=True)
         ):
             raise AssertionError("F06 saturation duplicated or lost a durable allocation identity")
+        if sum(row["allocation_count"] for row in states if row is not None) != claimed + pending:
+            raise AssertionError("F06 saturation exceeded its configured active/pending allocation bound")
 
         self.execution_state.wait_reached()
         record = {
@@ -2252,6 +2289,8 @@ class _R11Runtime:
             "held_dispatch_observation": _safe_callback_observations([held])[0],
             "claimed_outbox_operations": claimed,
             "pending_durable_outbox_operations": pending,
+            "queued_before_allocation": backpressure["queued_before_allocation"],
+            "durable_backlog_operations": backpressure["durable_backlog_operations"],
         }
         self.dispatch_state.release.set()
         self.execution_state.release.set()

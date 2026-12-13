@@ -29,6 +29,7 @@ from tools.r11_process_recovery import (
     _execution_ack_for_scenario,
     _make_container_readable_profile,
     _remove_r11_test_material,
+    _f06_backpressure_observation,
     _r04_finalization_diagnostic,
     _R11Runtime,
     _RemoteProxyState,
@@ -377,6 +378,47 @@ def test_r04_failure_artifact_identifies_only_failed_allowlisted_predicates():
             ],
         },
     }]
+
+
+def test_f06_accepts_bounded_backpressure_with_durable_job_still_queued():
+    states = (
+        {
+            "job_status": "RUNNING", "attempt_count": 1, "allocation_count": 1,
+            "outbox_count": 1, "outbox_state": "CLAIMED", "terminal_at": None,
+            "worker_id": "worker-1",
+        },
+        {
+            "job_status": "QUEUED", "attempt_count": 0, "allocation_count": 0,
+            "outbox_count": 0, "outbox_state": None, "terminal_at": None,
+            "worker_id": "worker-2",
+        },
+    )
+
+    assert _f06_backpressure_observation(states, outbox_limit=1) == {
+        "claimed_outbox_operations": 1,
+        "pending_outbox_operations": 0,
+        "queued_before_allocation": 1,
+        "durable_backlog_operations": 1,
+    }
+
+
+def test_f06_accepts_pending_outbox_backlog_and_rejects_excess_claims():
+    claimed = {
+        "job_status": "RUNNING", "attempt_count": 1, "allocation_count": 1,
+        "outbox_count": 1, "outbox_state": "CLAIMED", "terminal_at": None,
+    }
+    pending = {
+        "job_status": "RUNNING", "attempt_count": 1, "allocation_count": 1,
+        "outbox_count": 1, "outbox_state": "PENDING", "terminal_at": None,
+    }
+
+    assert _f06_backpressure_observation((claimed, pending), outbox_limit=1) == {
+        "claimed_outbox_operations": 1,
+        "pending_outbox_operations": 1,
+        "queued_before_allocation": 0,
+        "durable_backlog_operations": 1,
+    }
+    assert _f06_backpressure_observation((claimed, claimed), outbox_limit=1) is None
 
 
 def test_f06_execution_ack_selection_ignores_signer_proof_response():
