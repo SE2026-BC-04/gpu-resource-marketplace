@@ -78,6 +78,25 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
     page.locator(".listings-grid").getByRole("heading", { name: "E2E Browser GPU" }),
   ).toBeVisible();
 
+  // D-ACC/U01 preparation: exercise the real Provider Listing at mobile widths.
+  // These are viewport/touch/browser assertions, not funded Quote acceptance.
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect(page.getByRole("region", { name: "Provider dashboard — current page" })).toBeVisible();
+    await expect(page.locator(".listings-grid").getByRole("heading", { name: "E2E Browser GPU" })).toBeVisible();
+    const layout = await page.evaluate(() => ({
+      documentWidth: document.documentElement.scrollWidth,
+      controlHeights: Array.from(document.querySelectorAll<HTMLElement>(
+        ".listings-shell button:not(:disabled), .listings-shell input, .listings-shell select",
+      )).filter((control) => control.getBoundingClientRect().height > 0)
+        .map((control) => control.getBoundingClientRect().height),
+    }));
+    expect(layout.documentWidth).toBeLessThanOrEqual(width);
+    expect(layout.controlHeights.length).toBeGreaterThan(0);
+    expect(layout.controlHeights.every((height) => height >= 44)).toBe(true);
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+
   await page.getByRole("button", { name: "Đăng xuất" }).click();
   await expect(page.getByRole("heading", { name: "Đăng nhập" })).toBeVisible();
 
@@ -116,6 +135,11 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   await expect(
     page.locator(".listings-grid").getByRole("heading", { name: "E2E Browser GPU" }),
   ).toBeVisible();
+  await page.setViewportSize({ width: 320, height: 900 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+  await expect(page.getByText(/not a payment quote/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Create Listing" })).toHaveCount(0);
+  await page.setViewportSize({ width: 1440, height: 900 });
 
   await page.getByRole("link", { name: "My Jobs" }).click();
   await expect(page).toHaveURL(/#\/jobs$/);
