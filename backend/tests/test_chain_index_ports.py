@@ -12,8 +12,10 @@ from gpu_marketplace.chain_index.ports import (
     FinalizedBlock,
     FinalizedEvent,
     Funded,
+    InitializationProof,
     InitializationReadback,
     check_initialization_shape,
+    expected_initialization_proof,
     initial_escrow_projections,
     initialization_applied,
     initialization_absent,
@@ -40,11 +42,10 @@ def changes() -> tuple[EscrowChange, ...]:
 
 def snapshot(changes_=None) -> InitializationReadback:
     facts = changes() if changes_ is None else changes_
+    block_events = (event(TX_FUND, 0), event(TX_BOUND, 1))
+    proof = expected_initialization_proof(STREAM, BLOCK, block_events, facts)
     return InitializationReadback(
-        Checkpoint(STREAM, 0, BLOCK.block_hash, 0, None),
-        BLOCK,
-        (event(TX_FUND, 0), event(TX_BOUND, 1)),
-        initial_escrow_projections(facts),
+        Checkpoint(STREAM, 0, BLOCK.block_hash, 0, None), proof
     )
 
 
@@ -78,19 +79,25 @@ def test_exact_initialization_readback_requires_checkpoint_block_events_and_proj
     complete = snapshot(expected_changes)
 
     assert initialization_applied(
-        complete, STREAM, BLOCK, complete.events, expected_changes
+        complete, STREAM, BLOCK, complete.proof.events, expected_changes
     )
-    assert initialization_absent(InitializationReadback(None, None, (), ()))
+    assert initialization_absent(InitializationReadback(None, None))
 
     wrong_projection = EscrowProjection(
         ESCROW, bytes.fromhex("88" * 20), bytes.fromhex("99" * 20), 500, 200,
         EscrowState.FUNDED, (TX_FUND, 0), None, None, 1,
     )
-    incomplete = InitializationReadback(
-        complete.checkpoint, complete.block, complete.events, (wrong_projection,)
+    assert complete.proof is not None
+    incomplete_proof = InitializationProof(
+        STREAM,
+        complete.proof.block,
+        complete.proof.events,
+        complete.proof.projection_changes,
+        (wrong_projection,),
     )
+    incomplete = InitializationReadback(complete.checkpoint, incomplete_proof)
     assert not initialization_applied(
-        incomplete, STREAM, BLOCK, complete.events, expected_changes
+        incomplete, STREAM, BLOCK, complete.proof.events, expected_changes
     )
     assert not initialization_absent(incomplete)
 
@@ -98,5 +105,6 @@ def test_exact_initialization_readback_requires_checkpoint_block_events_and_proj
 def test_duplicate_initialization_projection_is_not_applied_twice():
     expected_changes = changes()
     exact = snapshot(expected_changes)
-    assert exact.escrows == initial_escrow_projections(expected_changes)
-    assert exact.escrows[0].version == 2
+    assert exact.proof is not None
+    assert exact.proof.escrow_projections == initial_escrow_projections(expected_changes)
+    assert exact.proof.escrow_projections[0].version == 2

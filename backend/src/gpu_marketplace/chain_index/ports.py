@@ -213,13 +213,32 @@ def check_initialization_shape(
 
 
 @dataclass(frozen=True)
+class InitializationProof:
+    """Immutable deployment-time facts and projections committed atomically at initialization."""
+
+    stream: DeploymentKey
+    block: FinalizedBlock
+    events: tuple[FinalizedEvent, ...]
+    projection_changes: tuple[EscrowChange, ...]
+    escrow_projections: tuple[EscrowProjection, ...]
+
+
+def expected_initialization_proof(
+    stream: DeploymentKey,
+    block: FinalizedBlock,
+    events: tuple[FinalizedEvent, ...],
+    changes: tuple[EscrowChange, ...],
+) -> InitializationProof:
+    """Build the exact immutable initialization proof expected from the provider."""
+    return InitializationProof(stream, block, events, changes, initial_escrow_projections(changes))
+
+
+@dataclass(frozen=True)
 class InitializationReadback:
-    """One locked snapshot of checkpoint, deployment block, events and escrow rows."""
+    """Current checkpoint plus immutable initialization proof, unaffected by later escrow transitions."""
 
     checkpoint: Checkpoint | None
-    block: FinalizedBlock | None
-    events: tuple[FinalizedEvent, ...]
-    escrows: tuple[EscrowProjection, ...]
+    proof: InitializationProof | None
 
 
 def initialization_applied(
@@ -229,7 +248,7 @@ def initialization_applied(
     events: tuple[FinalizedEvent, ...],
     changes: tuple[EscrowChange, ...],
 ) -> bool:
-    """Return true for exact initialization facts at a healthy generation-0 checkpoint; the port guarantees atomic commit."""
+    """Accept exact immutable initialization facts at a healthy checkpoint that may have advanced."""
     checkpoint = stored.checkpoint
     return (
         checkpoint is not None
@@ -238,20 +257,18 @@ def initialization_applied(
         and checkpoint.generation == 0
         and checkpoint.quarantine_reason is None
         and (checkpoint.block_number != block.number or checkpoint.block_hash == block.block_hash)
-        and stored.block == block
-        and stored.events == events
-        and stored.escrows == initial_escrow_projections(changes)
+        and stored.proof == expected_initialization_proof(stream, block, events, changes)
     )
 
 
 def initialization_escrow_ids(changes: tuple[EscrowChange, ...]) -> tuple[bytes, ...]:
-    """The exact projection-key set whose rows must be present in initialization readback."""
+    """The exact projection-key set required in the immutable initialization proof."""
     return tuple(sorted({change.escrow_id for change in changes}))
 
 
 def initialization_absent(stored: InitializationReadback) -> bool:
-    """An exact empty locking snapshot proves that an atomic initialization rolled back."""
-    return stored.checkpoint is None and stored.block is None and not stored.events and not stored.escrows
+    """An empty checkpoint/proof snapshot proves that atomic initialization did not commit."""
+    return stored.checkpoint is None and stored.proof is None
 
 
 class StartResult(StrEnum):
@@ -328,7 +345,12 @@ class ChainIndexStore(Protocol):
     def read_initialization(
         self, stream: DeploymentKey, deploy_block: int, escrow_ids: tuple[bytes, ...]
     ) -> InitializationReadback:
-        """Read checkpoint, the exact deployment block/events, and exactly these projection rows under one lock."""
+        """Read current checkpoint and exact immutable initialization proof under one lock.
+
+        The proof includes the block, ordered events, original projection changes and deployment-time escrow
+        snapshots for the requested escrow_ids. It is committed atomically with initial checkpoint, block, events
+        and live projections, and is never rewritten by later transitions. Do not reconstruct it from mutable rows.
+        """
         ...
 
     def apply_finalized(

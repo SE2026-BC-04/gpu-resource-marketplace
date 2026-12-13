@@ -16,9 +16,10 @@ from gpu_marketplace.chain_index.indexer import (
     event_topics_from_cabi,
 )
 from gpu_marketplace.chain_index.ports import (
-    ApplyResult, BatchReadback, Checkpoint, EscrowState, FinalizedBlock,
-    InitializationReadback, QuarantineResult, StartResult, initial_escrow_projections,
-    initialization_applied,
+    ApplyResult, BatchReadback, Bound, Checkpoint, EscrowChange,
+    EscrowState, FinalizedBlock, InitializationProof, InitializationReadback, Paid,
+    QuarantineResult, StartResult, expected_initialization_proof,
+    initial_escrow_projections, initialization_applied,
 )
 
 
@@ -83,7 +84,8 @@ class Rpc:
 class Store:
     def __init__(self):
         self.checkpoint = None
-        self.initialization = InitializationReadback(None, None, (), ())
+        self.initialization_proof = None
+        self.current_escrows = ()
         self.start_calls = []
         self.initialization_reads = []
         self.calls = []
@@ -92,6 +94,10 @@ class Store:
 
     def read_checkpoint(self, stream):
         return self.checkpoint
+
+    @property
+    def initialization(self):
+        return InitializationReadback(self.checkpoint, self.initialization_proof)
 
     def read_initialization(self, stream, deploy_block, escrow_ids):
         self.initialization_reads.append((stream, deploy_block, escrow_ids))
@@ -103,18 +109,14 @@ class Store:
             self.initialization, stream, block, events, projection_changes
         ):
             return StartResult.ALREADY_RECORDED
-        if (
-            self.initialization.checkpoint is not None
-            or self.initialization.block is not None
-            or self.initialization.events
-            or self.initialization.escrows
-        ):
+        if self.checkpoint is not None or self.initialization_proof is not None:
             return StartResult.CONFLICT
         checkpoint = Checkpoint(stream, block.number, block.block_hash, 0, None)
         self.checkpoint = checkpoint
-        self.initialization = InitializationReadback(
-            checkpoint, block, events, initial_escrow_projections(projection_changes)
+        self.initialization_proof = expected_initialization_proof(
+            stream, block, events, projection_changes
         )
+        self.current_escrows = self.initialization_proof.escrow_projections
         return StartResult.CREATED
 
     def apply_finalized(self, stream, expected_generation, expected_block, blocks, events, projection_changes):
@@ -318,7 +320,7 @@ def test_deployment_block_initialization_persists_funding_and_binding_together()
     assert block.number == 1
     assert [event.log_index for event in events] == [0, 1]
     assert [type(change.change).__name__ for change in changes] == ["Funded", "Bound"]
-    projection, = store.initialization.escrows
+    projection, = store.initialization.proof.escrow_projections
     assert projection.state is EscrowState.BOUND
     assert projection.version == 2
     assert projection.funding_event == (events[0].tx_hash, 0)
@@ -336,8 +338,8 @@ def test_deployment_block_zero_is_initialized_without_skipping_it():
 
     assert result.checkpoint == 0
     assert store.start_calls[0][1].number == 0
-    assert store.initialization.events[0].block_number == 0
-    assert store.initialization.escrows[0].state is EscrowState.FUNDED
+    assert store.initialization.proof.events[0].block_number == 0
+    assert store.initialization.proof.escrow_projections[0].state is EscrowState.FUNDED
 
 
 def test_already_recorded_with_incomplete_projection_readback_is_quarantined():
@@ -346,7 +348,9 @@ def test_already_recorded_with_incomplete_projection_readback_is_quarantined():
             self.start_calls.append((stream, block, events, projection_changes))
             checkpoint = Checkpoint(stream, block.number, block.block_hash, 0, None)
             self.checkpoint = checkpoint
-            self.initialization = InitializationReadback(checkpoint, block, events, ())
+            self.initialization_proof = InitializationProof(
+                stream, block, events, projection_changes, ()
+            )
             return StartResult.ALREADY_RECORDED
 
     rpc, store = Rpc(deployment_logs(), head=2), IncompleteAlready()
@@ -361,14 +365,14 @@ def test_already_recorded_with_incomplete_projection_readback_is_quarantined():
 def test_restart_does_not_reinitialize_or_double_apply_deployment_projection():
     rpc, store = Rpc(deployment_logs(), head=2), Store()
     asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
-    original_projection = store.initialization.escrows
+    original_projection = store.initialization.proof.escrow_projections
 
     restarted = asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
 
     assert restarted.checkpoint == 1
     assert len(store.start_calls) == 1
-    assert store.initialization.escrows == original_projection
-    assert store.initialization.escrows[0].version == 2
+    assert store.initialization.proof.escrow_projections == original_projection
+    assert store.initialization.proof.escrow_projections[0].version == 2
 
 
 def test_unknown_start_commit_requires_exact_block_event_and_projection_readback():
@@ -385,7 +389,7 @@ def test_unknown_start_commit_requires_exact_block_event_and_projection_readback
     assert len(store.start_calls) == 1
     assert store.quarantines == []
     assert len(store.initialization_reads) == 1
-    assert store.initialization.escrows[0].state is EscrowState.BOUND
+    assert store.initialization.proof.escrow_projections[0].state is EscrowState.BOUND
 
 
 def test_unknown_start_partial_readback_is_quarantined_without_retry():
@@ -394,7 +398,7 @@ def test_unknown_start_partial_readback_is_quarantined_without_retry():
             self.start_calls.append((stream, block, events, projection_changes))
             checkpoint = Checkpoint(stream, block.number, block.block_hash, 0, None)
             self.checkpoint = checkpoint
-            self.initialization = InitializationReadback(checkpoint, None, (), ())
+            self.initialization_proof = None
             raise CommitOutcomeUnknown()
 
     rpc, store = Rpc(deployment_logs(), head=2), PartialThenUnknown()
@@ -413,22 +417,23 @@ def test_already_recorded_start_requires_exact_initialization_and_prevents_dupli
             self.start_calls.append((stream, block, events, projection_changes))
             checkpoint = Checkpoint(stream, block.number, block.block_hash, 0, None)
             self.checkpoint = checkpoint
-            self.initialization = InitializationReadback(
-                checkpoint, block, events, initial_escrow_projections(projection_changes)
+            self.initialization_proof = expected_initialization_proof(
+                stream, block, events, projection_changes
             )
+            self.current_escrows = self.initialization_proof.escrow_projections
             return StartResult.ALREADY_RECORDED
 
     rpc, store = Rpc(deployment_logs(), head=2), ConcurrentExactStart()
 
     result = asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
-    original_projection = store.initialization.escrows
+    original_projection = store.initialization.proof.escrow_projections
     repeated = Store.start_stream(store, *store.start_calls[0])
 
     assert result.checkpoint == 1
     assert repeated is StartResult.ALREADY_RECORDED
     assert len(store.start_calls) == 2
-    assert store.initialization.escrows == original_projection
-    assert store.initialization.escrows[0].version == 2
+    assert store.initialization.proof.escrow_projections == original_projection
+    assert store.initialization.proof.escrow_projections[0].version == 2
 
 
 def test_conflicting_initialization_result_is_quarantined_without_applying():
@@ -436,7 +441,7 @@ def test_conflicting_initialization_result_is_quarantined_without_applying():
         def start_stream(self, stream, block, events, projection_changes):
             self.start_calls.append((stream, block, events, projection_changes))
             self.checkpoint = Checkpoint(stream, block.number, word(999), 0, None)
-            self.initialization = InitializationReadback(self.checkpoint, block, events, ())
+            self.initialization_proof = None
             return StartResult.CONFLICT
 
     rpc, store = Rpc(deployment_logs(), head=2), ConflictStore()
@@ -459,6 +464,53 @@ def test_unknown_start_commit_exact_initialization_readback_recovers_without_res
     assert result.checkpoint == 3
     assert store.checkpoint.block_number == 3
     assert len(store.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "outcome", [StartResult.CREATED, StartResult.ALREADY_RECORDED, "UNKNOWN_COMMIT"]
+)
+def test_concurrent_initialization_readback_uses_immutable_proof_after_binding_and_settlement(outcome):
+    funded = [entry for entry in deployment_logs() if entry["topics"][0] == hx(T_FUND)]
+
+    class AdvancedBeforeReadback(Store):
+        def _advance_after_initialization(self, stream, block, events, projection_changes):
+            # A competing consumer binds and settles after initialization, before our readback.
+            escrow_id = self.initialization_proof.escrow_projections[0].escrow_id
+            later_changes = projection_changes + (
+                EscrowChange(escrow_id, word(202), 0, Bound()),
+                EscrowChange(escrow_id, word(303), 0, Paid()),
+            )
+            self.current_escrows = initial_escrow_projections(later_changes)
+            self.checkpoint = Checkpoint(
+                stream, block.number + 2, word(block.number + 2), 0, None
+            )
+
+        def start_stream(self, stream, block, events, projection_changes):
+            if outcome == StartResult.ALREADY_RECORDED:
+                # Another caller committed the exact initialization before this caller arrived.
+                assert Store.start_stream(self, stream, block, events, projection_changes) is StartResult.CREATED
+                self._advance_after_initialization(stream, block, events, projection_changes)
+                return StartResult.ALREADY_RECORDED
+
+            result = Store.start_stream(self, stream, block, events, projection_changes)
+            assert result is StartResult.CREATED
+            self._advance_after_initialization(stream, block, events, projection_changes)
+            if outcome == "UNKNOWN_COMMIT":
+                raise CommitOutcomeUnknown()
+            return result
+
+    rpc, store = Rpc(funded, head=4), AdvancedBeforeReadback()
+    result = asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+
+    assert result.checkpoint == 3
+    assert len(store.start_calls) == 1
+    assert len(store.initialization_reads) == 1
+    # Immutable deployment proof remains exact while the live projection has advanced.
+    assert store.initialization.proof.escrow_projections[0].state is EscrowState.FUNDED
+    assert store.current_escrows[0].state is EscrowState.PAID
+    assert store.current_escrows[0].version == 3
+    assert store.calls == []
+    assert store.quarantines == []
 
 
 def test_unknown_start_without_conclusive_readback_does_not_retry():
