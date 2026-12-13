@@ -13,6 +13,7 @@ from gpu_marketplace.chain_index.ports import (
     EscrowChange,
     FinalizedBlock,
     FinalizedEvent,
+    InitializationReadback,
     Funded,
     Paid,
     QuarantineResult,
@@ -174,25 +175,31 @@ class BoundedEscrowIndexer:
                 return await self._quarantine(None, "MALFORMED_DEPLOYMENT_INITIALIZATION")
             if (await self._block(deploy.number)).block_hash != deploy.block_hash:
                 return await self._quarantine(None, "FINALIZED_REORG")
+            initialization_readback: InitializationReadback | None = None
             try:
                 started = self._store.start_stream(
                     self._cfg.stream, deploy, deployment_events, deployment_changes
                 )
             except CommitOutcomeUnknown:
-                readback = self._store.read_initialization(self._cfg.stream, deploy.number, deployment_escrow_ids)
+                initialization_readback = self._store.read_initialization(
+                    self._cfg.stream, deploy.number, deployment_escrow_ids
+                )
                 if initialization_applied(
-                    readback, self._cfg.stream, deploy, deployment_events, deployment_changes
+                    initialization_readback, self._cfg.stream, deploy, deployment_events, deployment_changes
                 ):
                     started = StartResult.ALREADY_RECORDED
-                elif readback.checkpoint is not None and readback.checkpoint.quarantine_reason is not None:
+                elif (initialization_readback.checkpoint is not None
+                      and initialization_readback.checkpoint.quarantine_reason is not None):
                     raise ChainIndexFault("STREAM_QUARANTINED") from None
-                elif initialization_absent(readback):
+                elif initialization_absent(initialization_readback):
                     raise ChainIndexFault("START_OUTCOME_UNRESOLVED") from None
                 else:
                     return await self._quarantine(None, "START_OUTCOME_CONFLICT")
             if started is StartResult.CONFLICT:
                 return await self._quarantine(None, "DEPLOYMENT_BLOCK_CONFLICT")
-            initialized = self._store.read_initialization(self._cfg.stream)
+            initialized = initialization_readback or self._store.read_initialization(
+                self._cfg.stream, deploy.number, deployment_escrow_ids
+            )
             if not initialization_applied(
                 initialized, self._cfg.stream, deploy, deployment_events, deployment_changes
             ):

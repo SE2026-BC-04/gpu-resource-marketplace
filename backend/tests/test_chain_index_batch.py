@@ -85,6 +85,7 @@ class Store:
         self.checkpoint = None
         self.initialization = InitializationReadback(None, None, (), ())
         self.start_calls = []
+        self.initialization_reads = []
         self.calls = []
         self.quarantines = []
         self.unknown_once = False
@@ -93,6 +94,7 @@ class Store:
         return self.checkpoint
 
     def read_initialization(self, stream, deploy_block, escrow_ids):
+        self.initialization_reads.append((stream, deploy_block, escrow_ids))
         return self.initialization
 
     def start_stream(self, stream, block, events, projection_changes):
@@ -382,6 +384,7 @@ def test_unknown_start_commit_requires_exact_block_event_and_projection_readback
     assert result.checkpoint == 1
     assert len(store.start_calls) == 1
     assert store.quarantines == []
+    assert len(store.initialization_reads) == 1
     assert store.initialization.escrows[0].state is EscrowState.BOUND
 
 
