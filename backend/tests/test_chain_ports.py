@@ -353,10 +353,17 @@ def stored_attempt(attempt: relay.SignedAttempt, **overrides: object) -> relay.S
 
 def test_an_attempt_readback_compares_every_written_field() -> None:
     wanted = signed_attempt()
-    assert stored_attempt(wanted).records_attempt(wanted)
+    inserted: dict[str, object] = {
+        "outcome": "UNRESOLVED", "block_number": None, "block_hash": None, "receipt_status": None, "event": None,
+    }
+    assert stored_attempt(wanted, **inserted).records_attempt(wanted)
     for change in ({"action_ref": uuid4()}, {"nonce": 9}, {"signed_tx": b"other"}, {"tx_hash": b"\x07" * 32},
                    {"replaces": None}, {"cleared_block_number": 13}, {"cleared_block_hash": b"\x07" * 32}):
-        assert not stored_attempt(wanted, **change).records_attempt(wanted)
+        assert not stored_attempt(wanted, **(inserted | change)).records_attempt(wanted)
+    # a row that is not as inserted is contradictory or already resolved, so it proves nothing here
+    for change in ({"outcome": "MINED_SUCCESS"}, {"outcome": "CANNOT_TAKE_EFFECT"}, {"block_number": 20},
+                   {"block_hash": B32}, {"receipt_status": 1}, {"event": (B32, 0)}):
+        assert not stored_attempt(wanted, **(inserted | change)).records_attempt(wanted)
 
 
 def test_an_outcome_readback_compares_the_whole_finality() -> None:
@@ -375,3 +382,15 @@ def test_an_adapter_that_omits_the_new_fields_proves_nothing() -> None:
     )
     assert not bare.records_attempt(wanted)
     assert not bare.records_outcome(relay.Finality(relay.MinedOutcome.MINED_SUCCESS, 20, B32, 1, None))
+
+
+def test_a_legacy_readback_does_not_match_an_initial_attempt_whose_fields_are_all_null() -> None:
+    wanted = signed_attempt(replaces=None, cleared_block_number=None, cleared_block_hash=None)
+    legacy = relay.StoredAttempt(
+        uuid4(), wanted.action_ref, wanted.nonce, wanted.signed_tx, wanted.tx_hash, "UNRESOLVED", None, None
+    )
+    assert not legacy.records_attempt(wanted)
+    complete = replace(
+        legacy, replaces=None, cleared_block_number=None, cleared_block_hash=None, receipt_status=None, event=None
+    )
+    assert complete.records_attempt(wanted)
