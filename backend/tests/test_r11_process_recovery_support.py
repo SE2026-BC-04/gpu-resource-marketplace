@@ -735,6 +735,90 @@ def test_dispatch_ack_barrier_does_not_hold_signer_proof_route():
         upstream_thread.join(timeout=2)
 
 
+def test_dispatch_success_barrier_releases_the_original_upstream_ack():
+    requests_seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, _format, *_args):
+            return
+
+        def do_POST(self):
+            requests_seen.append(self.path)
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = b'{"accepted":true}'
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    proxy = R11FaultProxy(
+        control_token="r11-test-control-token",
+        simulator_origin=f"http://127.0.0.1:{upstream.server_port}",
+        api_origin=f"http://127.0.0.1:{upstream.server_port}",
+        data_port=_free_port(),
+        control_port=_free_port(),
+        listen_host="127.0.0.1",
+    )
+    proxy.start()
+    control_url = f"http://127.0.0.1:{proxy._control_server.server_port}"
+    data_url = f"http://127.0.0.1:{proxy._data_server.server_port}"
+    result = []
+
+    def control(action, payload):
+        request = Request(
+            control_url + f"/__r11/control/v1/dispatch/{action}",
+            data=json.dumps(payload).encode(),
+            headers={
+                "Authorization": "Bearer r11-test-control-token",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            return json.loads(response.read())
+
+    def dispatch():
+        request = Request(
+            data_url + "/internal/v1/executions",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(request, timeout=3) as response:
+            result.append((response.status, response.read()))
+
+    sender = threading.Thread(target=dispatch, daemon=True)
+    try:
+        assert control("arm", {
+            "mode": "hold-dispatch-success",
+            "scenario": "R11-F06",
+        }) == {"armed": True}
+        sender.start()
+        state = proxy._states["dispatch"]
+        assert state.reached.wait(timeout=2)
+        held = state.snapshot()["observations"]
+        assert requests_seen == ["/internal/v1/executions"]
+        assert result == [], "Manager must still be waiting at the controlled ACK boundary"
+        assert len(held) == 1 and held[0]["upstream_status"] == 202
+        assert held[0]["scenario"] == "R11-F06"
+        assert "client_response_status" not in held[0]
+
+        assert control("release", {}) == {"released": True}
+        sender.join(timeout=2)
+        assert not sender.is_alive()
+        assert result == [(202, b'{"accepted":true}')]
+    finally:
+        proxy._states["dispatch"].release_barrier()
+        proxy.close()
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=2)
+
+
 def test_f03_callback_hash_selection_excludes_f02_observations():
     class CallbackState:
         def __init__(self):

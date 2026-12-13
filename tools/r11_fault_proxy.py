@@ -28,7 +28,7 @@ SIMULATOR_PATHS = frozenset({
     EXECUTION_PATH,
 })
 CHANNEL_MODES = {
-    "dispatch": frozenset({"hold-dispatch-ack"}),
+    "dispatch": frozenset({"hold-dispatch-ack", "hold-dispatch-success"}),
     "callback": frozenset({"drop-before-forward", "hold-callback-ack", "observe"}),
     "execution": frozenset({"hold-simulation"}),
 }
@@ -342,6 +342,13 @@ class R11FaultProxy:
                     **observation_context,
                     **response_observation,
                 )
+                if mode == "hold-dispatch-success":
+                    state.reached.set()
+                    if not state.release.wait(45):
+                        owner._empty_response(self, 503)
+                    else:
+                        owner._respond_upstream(self, status, response_body, headers)
+                    return
                 if mode in {"hold-dispatch-ack", "hold-callback-ack"}:
                     state.reached.set()
                     if not state.release.wait(45):
@@ -559,7 +566,8 @@ class R11FaultProxy:
                     ):
                         owner._empty_response(self, 400)
                         return
-                    if mode == "hold-dispatch-ack" and expected_path not in {None, EXECUTION_PATH}:
+                    if mode in {"hold-dispatch-ack", "hold-dispatch-success"} \
+                            and expected_path not in {None, EXECUTION_PATH}:
                         owner._empty_response(self, 400)
                         return
                     state.arm(mode, scenario=scenario, expected_path=expected_path)

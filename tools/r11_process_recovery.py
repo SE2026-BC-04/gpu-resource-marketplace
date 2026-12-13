@@ -2005,7 +2005,7 @@ class _R11Runtime:
     def case_f06_saturation_backpressure(self) -> None:
         listing_ids = (self.create_listing(), self.create_listing())
         reputation_before = self._worker_reputation(self.worker_id)
-        self.dispatch_state.arm("hold-dispatch-ack", scenario="R11-F06")
+        self.dispatch_state.arm("hold-dispatch-success", scenario="R11-F06")
         self.execution_state.arm("hold-simulation", scenario="R11-F06")
         identities: list[dict[str, str]] = []
         for listing_id in listing_ids:
