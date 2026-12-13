@@ -2333,9 +2333,9 @@ def build_postgres_manager_composition(
     on_outcome,
     candidate_observation_seconds,
     deadline_observation_seconds,
-    phase3_runner_factories=None,
-    phase3_drain_budget_seconds=None,
-    phase3_drain_deadline_waiter=None,
+    phase3_runner_factories,
+    phase3_drain_budget_seconds,
+    phase3_drain_deadline_waiter,
 ):
     """Build the managed boundary from explicit, externally owned dependencies.
 
@@ -2424,8 +2424,8 @@ def build_production_manager(
     outcome_owner_drain, on_outcome, candidate_observation_seconds,
     deadline_observation_seconds, signer_inputs, scheduler_inputs,
     outbox_inputs, finalization_inputs,
-    phase3_runner_factories=None, phase3_drain_budget_seconds=None,
-    phase3_drain_deadline_waiter=None,
+    phase3_runner_factories, phase3_drain_budget_seconds,
+    phase3_drain_deadline_waiter,
 ):
     """Assemble the landed runners with one admission owner and real readiness."""
     factories = postgres_runner_factories(
@@ -2457,8 +2457,8 @@ def build_engine_bound_manager(
     purge_lock_timeout_ms, purge_statement_timeout_ms, purge_scan_bound,
     purge_max_per_cycle,
     signer_inputs, scheduler_inputs, outbox_inputs, finalization_inputs,
-    phase3_runner_factories=None, phase3_drain_budget_seconds=None,
-    phase3_drain_deadline_waiter=None,
+    phase3_runner_factories, phase3_drain_budget_seconds,
+    phase3_drain_deadline_waiter,
 ):
     """Bind Manager/readiness ports plus retention purge's separate identity."""
     from sqlalchemy.engine import Engine, make_url

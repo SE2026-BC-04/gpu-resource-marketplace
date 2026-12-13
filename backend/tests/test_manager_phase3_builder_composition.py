@@ -70,6 +70,7 @@ def _build_composition(admission, engine, p2_factories, p3_factories):
         runner_factories=p2_factories,
         phase3_runner_factories=p3_factories,
         phase3_drain_budget_seconds=5,
+        phase3_drain_deadline_waiter=None,
         probe_engine=engine,
         migration_script=migration_script,
         probe_budgets=ProbeBudgets(
