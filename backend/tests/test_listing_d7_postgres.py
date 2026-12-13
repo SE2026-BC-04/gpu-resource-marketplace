@@ -95,9 +95,10 @@ def acl_snapshot(connection):
             text(
                 "SELECT relname, relacl::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
                 "WHERE n.nspname='public' AND relkind IN ('r','S') "
-                # The D7 downgrade stops at 0004, which predates the Phase 2B R1 tables and the two dispute tables.
+                # The D7 downgrade stops at 0004, which predates the Phase 2B R1, dispute and storage tables.
                 "AND relname NOT IN ('execution_attempts','allocations','execution_outbox',"
-                "'result_inbox','signed_results','job_reputation_contributions','disputes','retention_exceptions') "
+                "'result_inbox','signed_results','job_reputation_contributions','disputes','retention_exceptions',"
+                "'storage_objects','storage_operations','storage_quotas') "
                 "ORDER BY relname"
             )
         ).all(),
