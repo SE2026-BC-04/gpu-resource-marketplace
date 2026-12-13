@@ -199,6 +199,11 @@ def test_wrong_signature_is_refused(signature: object) -> None:
         PAYLOAD.decode(),
         None,
     ],
+    ids=[
+        "empty", "array", "string", "truncated", "nan", "duplicate-key", "key-order", "space",
+        "trailing-newline", "bom", "bad-utf8", "lone-surrogate", "unsafe-integer", "deep-nesting",
+        "with-prefix", "not-jcs", "bytearray", "str", "none",
+    ],
 )
 def test_payload_that_is_not_canonical_jcs_bytes_is_refused(payload: object) -> None:
     with pytest.raises(CommitmentInputError):
