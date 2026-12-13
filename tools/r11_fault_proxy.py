@@ -32,6 +32,9 @@ CHANNEL_MODES = {
     "callback": frozenset({"drop-before-forward", "hold-callback-ack", "observe"}),
     "execution": frozenset({"hold-simulation"}),
 }
+RECOVERY_SCENARIOS = frozenset(
+    [f"R11-F0{i}" for i in range(1, 9)] + ["R04-RESTART-AFTER-DEADLINE"]
+)
 
 
 class _Barrier:
@@ -547,7 +550,7 @@ class R11FaultProxy:
                     scenario = payload.get("scenario")
                     expected_path = payload.get("expected_path")
                     if scenario is not None and (
-                        type(scenario) is not str or scenario not in {f"R11-F0{i}" for i in range(1, 6)}
+                        type(scenario) is not str or scenario not in RECOVERY_SCENARIOS
                     ):
                         owner._empty_response(self, 400)
                         return

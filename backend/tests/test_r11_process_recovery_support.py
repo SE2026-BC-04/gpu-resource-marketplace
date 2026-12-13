@@ -10,8 +10,8 @@ import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from types import SimpleNamespace
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -21,12 +21,12 @@ from tools.r11_fault_proxy import R11FaultProxy, _Barrier
 from tools.r11_process_recovery import (
     _MANAGER_SIGNER_PROBE,
     _PROXY_CONTROL_PROBE,
-    _make_container_readable_profile,
     _callback_observations_for_scenario,
-    _safe_callback_observations,
     _execute_case,
+    _make_container_readable_profile,
     _R11Runtime,
     _RemoteProxyState,
+    _safe_callback_observations,
 )
 
 
@@ -1070,6 +1070,75 @@ def test_callback_ack_loss_status_stays_attached_to_its_request_under_concurrenc
         upstream.shutdown()
         upstream.server_close()
         upstream_thread.join(timeout=2)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "R11-F01",
+        "R11-F02",
+        "R11-F03",
+        "R11-F04",
+        "R11-F05",
+        "R04-RESTART-AFTER-DEADLINE",
+        "R11-F06",
+        "R11-F07",
+        "R11-F08",
+    ],
+)
+def test_r11_proxy_control_accepts_registered_recovery_scenarios(scenario):
+    proxy = R11FaultProxy(
+        control_token="r11-test-control-token",
+        simulator_origin="http://127.0.0.1:9",
+        api_origin="http://127.0.0.1:9",
+        data_port=_free_port(),
+        control_port=_free_port(),
+        listen_host="127.0.0.1",
+    )
+    proxy.start()
+    control_url = f"http://127.0.0.1:{proxy._control_server.server_port}"
+    try:
+        arm = Request(
+            control_url + "/__r11/control/v1/execution/arm",
+            data=json.dumps({"mode": "hold-simulation", "scenario": scenario}).encode(),
+            headers={
+                "Authorization": "Bearer r11-test-control-token",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urlopen(arm, timeout=2) as response:
+            assert json.loads(response.read()) == {"armed": True}
+    finally:
+        proxy.close()
+
+
+def test_r11_proxy_control_rejects_unregistered_recovery_scenario():
+    proxy = R11FaultProxy(
+        control_token="r11-test-control-token",
+        simulator_origin="http://127.0.0.1:9",
+        api_origin="http://127.0.0.1:9",
+        data_port=_free_port(),
+        control_port=_free_port(),
+        listen_host="127.0.0.1",
+    )
+    proxy.start()
+    control_url = f"http://127.0.0.1:{proxy._control_server.server_port}"
+    try:
+        arm = Request(
+            control_url + "/__r11/control/v1/execution/arm",
+            data=json.dumps({"mode": "hold-simulation", "scenario": "R11-UNREGISTERED"}).encode(),
+            headers={
+                "Authorization": "Bearer r11-test-control-token",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as failure:
+            urlopen(arm, timeout=2)
+        assert failure.value.code == 400
+    finally:
+        proxy.close()
 
 
 def test_r11_execution_barrier_proves_original_job_entered_simulation_before_release():
