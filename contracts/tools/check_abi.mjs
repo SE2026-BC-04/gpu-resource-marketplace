@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
-const NAMES = ["ComputeToken", "GPURegistry"];
+const NAMES = ["ComputeToken", "GPURegistry", "ResultAnchor"];
 const root = new URL("../", import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), "utf8");
 const fixture = (file) => read(`test/fixtures/c-abi/${file}`);
