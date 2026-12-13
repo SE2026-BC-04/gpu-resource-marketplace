@@ -27,12 +27,12 @@ from tools.r11_process_recovery import (
     _callback_observations_for_scenario,
     _execute_case,
     _execution_ack_for_scenario,
-    _make_container_readable_profile,
-    _remove_r11_test_material,
     _f06_backpressure_observation,
+    _make_container_readable_profile,
     _r04_finalization_diagnostic,
     _R11Runtime,
     _RemoteProxyState,
+    _remove_r11_test_material,
     _safe_callback_observations,
 )
 
@@ -226,8 +226,89 @@ def test_once_only_business_failure_names_the_failed_durable_invariant():
 
     with pytest.raises(AssertionError, match="invariant failed: attempt_count"):
         runtime._assert_once_only_business_effects(
-            state, reputation_before={"successful_jobs": 0, "worker_fault_jobs": 0}
+            state,
+            reputation_before={"successful_jobs": 0, "worker_fault_jobs": 0},
+            signed_result_verification=_verified_result("SUCCESS", None),
         )
+
+
+def _verified_result(outcome, failure_reason):
+    return {
+        "signature_verified_by_production_v1_verifier": True,
+        "protected_reference_outcome_match": True,
+        "outcome": outcome,
+        "failure_reason": failure_reason,
+    }
+
+
+def _once_only_state(status, failure_reason, category, reputation_delta):
+    return {
+        "job_status": status, "job_failure_reason": failure_reason,
+        "terminal_at": "terminal", "attempt_count": 1,
+        "allocation_count": 1, "outbox_count": 1, "inbox_count": 1,
+        "signed_result_count": 1, "reputation_count": 1, "reference_count": 1,
+        "outbox_state": "ACKED", "inbox_state": "ACCEPTED",
+        "allocation_state": "RELEASED", "allocation_released_at": "released",
+        "listing_allocated_gpu_count": 0, "listing_active_gpu_sum": 0,
+        "listing_active_allocation_count": 0, "listing_total_gpu_count": 1,
+        "reputation_successful_jobs": reputation_delta["successful_jobs"],
+        "reputation_worker_fault_jobs": reputation_delta["worker_fault_jobs"],
+        "reputation_category": category,
+    }
+
+
+@pytest.mark.parametrize(
+    ("outcome", "failure_reason", "status", "category", "delta"),
+    [
+        ("SUCCESS", None, "COMPLETED", "SUCCESS", {"successful_jobs": 1, "worker_fault_jobs": 0}),
+        ("FAILED", "WORKER_FAULT", "FAILED", "WORKER_FAULT", {"successful_jobs": 0, "worker_fault_jobs": 1}),
+        ("FAILED", "JOB_FAULT", "FAILED", "NONE", {"successful_jobs": 0, "worker_fault_jobs": 0}),
+    ],
+)
+def test_once_only_reputation_delta_matches_verified_signed_outcome(
+    outcome, failure_reason, status, category, delta
+):
+    runtime = object.__new__(_R11Runtime)
+    state = _once_only_state(status, failure_reason, category, delta)
+
+    observed = runtime._assert_once_only_business_effects(
+        state,
+        reputation_before={"successful_jobs": 0, "worker_fault_jobs": 0},
+        signed_result_verification=_verified_result(outcome, failure_reason),
+    )
+
+    assert observed["reputation_category"] == category
+    assert observed["reputation_aggregate_delta"] == delta
+    assert observed["protected_outcome"] == outcome
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        (("SUCCESS", None), ("FAILED", "WORKER_FAULT")),
+        (("SUCCESS", None), ("FAILED", "JOB_FAULT")),
+        (("FAILED", "WORKER_FAULT"), ("FAILED", "JOB_FAULT")),
+    ],
+)
+def test_f06_once_only_oracle_accepts_mixed_outcomes_across_two_jobs(outcomes):
+    runtime = object.__new__(_R11Runtime)
+    expected_categories = {
+        ("SUCCESS", None): ("COMPLETED", "SUCCESS", {"successful_jobs": 1, "worker_fault_jobs": 0}),
+        ("FAILED", "WORKER_FAULT"): ("FAILED", "WORKER_FAULT", {"successful_jobs": 0, "worker_fault_jobs": 1}),
+        ("FAILED", "JOB_FAULT"): ("FAILED", "NONE", {"successful_jobs": 0, "worker_fault_jobs": 0}),
+    }
+    observed_deltas = []
+    for outcome, failure_reason in outcomes:
+        status, category, delta = expected_categories[(outcome, failure_reason)]
+        state = _once_only_state(status, failure_reason, category, delta)
+        observed = runtime._assert_once_only_business_effects(
+            state,
+            reputation_before={"successful_jobs": 0, "worker_fault_jobs": 0},
+            signed_result_verification=_verified_result(outcome, failure_reason),
+        )
+        observed_deltas.append(observed["reputation_aggregate_delta"])
+
+    assert observed_deltas == [expected_categories[outcome][2] for outcome in outcomes]
 
 
 def test_durable_runnable_failure_records_exact_predicates_and_safe_state():
@@ -328,6 +409,14 @@ def test_r04_finalization_diagnostic_accepts_original_on_time_receipt():
         "result_id": "result-1",
         "inbox_received_at": deadline - timedelta(microseconds=1),
         "hard_deadline_at": deadline,
+        "signed_result_verification": {
+            **_verified_result("SUCCESS", None),
+            "result_id": "result-1",
+        },
+        "once_only_business_effects": {
+            "reputation_category": "SUCCESS",
+            "reputation_aggregate_delta": {"successful_jobs": 1, "worker_fault_jobs": 0},
+        },
     }
 
     diagnostic = _r04_finalization_diagnostic(final, running, receipt, deadline)
@@ -336,6 +425,87 @@ def test_r04_finalization_diagnostic_accepts_original_on_time_receipt():
     assert diagnostic["observed"]["inbox_received_at"] == (
         deadline - timedelta(microseconds=1)
     ).isoformat()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "failure_reason", "job_status", "category", "reputation_delta"),
+    [
+        ("SUCCESS", None, "COMPLETED", "SUCCESS", {"successful_jobs": 1, "worker_fault_jobs": 0}),
+        ("FAILED", "WORKER_FAULT", "FAILED", "WORKER_FAULT", {"successful_jobs": 0, "worker_fault_jobs": 1}),
+        ("FAILED", "JOB_FAULT", "FAILED", "NONE", {"successful_jobs": 0, "worker_fault_jobs": 0}),
+    ],
+)
+def test_r04_finalization_diagnostic_accepts_each_protected_reference_outcome(
+    outcome, failure_reason, job_status, category, reputation_delta
+):
+    deadline = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    running = {"attempt_id": "attempt-1", "event_id": "event-1"}
+    receipt = {"result_id": "result-1"}
+    final = {
+        "job_status": job_status,
+        "job_failure_reason": failure_reason,
+        "attempt_id": "attempt-1",
+        "event_id": "event-1",
+        "result_id": "result-1",
+        "inbox_received_at": deadline - timedelta(microseconds=1),
+        "hard_deadline_at": deadline,
+        "signed_result_verification": {
+            "signature_verified_by_production_v1_verifier": True,
+            "protected_reference_outcome_match": True,
+            "outcome": outcome,
+            "failure_reason": failure_reason,
+            "result_id": "result-1",
+        },
+        "once_only_business_effects": {
+            "reputation_category": category,
+            "reputation_aggregate_delta": reputation_delta,
+        },
+    }
+
+    diagnostic = _r04_finalization_diagnostic(final, running, receipt, deadline)
+
+    assert diagnostic["failed_predicates"] == []
+    assert diagnostic["expected"]["outcome"] == outcome
+    assert diagnostic["expected"]["failure_reason"] == failure_reason
+    assert diagnostic["expected"]["job_status"] == job_status
+    assert diagnostic["expected"]["job_failure_reason"] == failure_reason
+    assert diagnostic["expected"]["reputation_category"] == category
+    assert diagnostic["expected"]["reputation_aggregate_delta"] == reputation_delta
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "failed_predicate"),
+    [
+        ("job_status", "FAILED", "terminal_mapping_matches_protected_outcome"),
+        ("job_failure_reason", "JOB_FAULT", "terminal_mapping_matches_protected_outcome"),
+    ],
+)
+def test_r04_finalization_diagnostic_rejects_terminal_mapping_drift(field, value, failed_predicate):
+    deadline = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    running = {"attempt_id": "attempt-1", "event_id": "event-1"}
+    receipt = {"result_id": "result-1"}
+    final = {
+        "job_status": "COMPLETED",
+        "job_failure_reason": None,
+        "attempt_id": "attempt-1",
+        "event_id": "event-1",
+        "result_id": "result-1",
+        "inbox_received_at": deadline - timedelta(microseconds=1),
+        "hard_deadline_at": deadline,
+        "signed_result_verification": {
+            **_verified_result("SUCCESS", None),
+            "result_id": "result-1",
+        },
+        "once_only_business_effects": {
+            "reputation_category": "SUCCESS",
+            "reputation_aggregate_delta": {"successful_jobs": 1, "worker_fault_jobs": 0},
+        },
+    }
+    final[field] = value
+
+    diagnostic = _r04_finalization_diagnostic(final, running, receipt, deadline)
+
+    assert diagnostic["failed_predicates"] == [failed_predicate]
 
 
 def test_r04_failure_artifact_identifies_only_failed_allowlisted_predicates():
@@ -352,6 +522,14 @@ def test_r04_failure_artifact_identifies_only_failed_allowlisted_predicates():
         "result_id": "different-result",
         "inbox_received_at": deadline + timedelta(microseconds=1),
         "hard_deadline_at": deadline,
+        "signed_result_verification": {
+            **_verified_result("SUCCESS", None),
+            "result_id": "different-result",
+        },
+        "once_only_business_effects": {
+            "reputation_category": "SUCCESS",
+            "reputation_aggregate_delta": {"successful_jobs": 1, "worker_fault_jobs": 0},
+        },
     }
     diagnostic = _r04_finalization_diagnostic(final, running, receipt, deadline)
 
@@ -371,8 +549,8 @@ def test_r04_failure_artifact_identifies_only_failed_allowlisted_predicates():
         "finalization_diagnostic": {
             **diagnostic,
             "failed_predicates": [
-                "completed_from_on_time_receipt",
-                "no_failure_reason",
+                "accepted_signed_result_matches_original_result",
+                "terminal_mapping_matches_protected_outcome",
                 "result_identity_preserved",
                 "authoritative_inbox_time_before_deadline",
             ],
@@ -569,7 +747,8 @@ def test_f02_waits_for_terminal_outbox_settlement_before_final_business_invarian
 def test_once_only_business_effects_accept_contractual_terminal_outbox_states(outbox_state):
     runtime = object.__new__(_R11Runtime)
     state = {
-        "job_status": "COMPLETED", "terminal_at": "terminal", "attempt_count": 1,
+        "job_status": "COMPLETED", "job_failure_reason": None,
+        "terminal_at": "terminal", "attempt_count": 1,
         "allocation_count": 1, "outbox_count": 1, "inbox_count": 1,
         "signed_result_count": 1, "reputation_count": 1, "reference_count": 1,
         "outbox_state": outbox_state, "inbox_state": "ACCEPTED",
@@ -581,7 +760,9 @@ def test_once_only_business_effects_accept_contractual_terminal_outbox_states(ou
     }
 
     observed = runtime._assert_once_only_business_effects(
-        state, reputation_before={"successful_jobs": 0, "worker_fault_jobs": 0}
+        state,
+        reputation_before={"successful_jobs": 0, "worker_fault_jobs": 0},
+        signed_result_verification=_verified_result("SUCCESS", None),
     )
 
     assert observed["outbox_state"] == outbox_state

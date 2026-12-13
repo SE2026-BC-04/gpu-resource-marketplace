@@ -49,6 +49,8 @@ from compose_smoke import (
     read_env_values,
     sanitize_diagnostics,
 )
+from gpu_marketplace.identity.passwords import ScryptPasswordHasher
+from gpu_marketplace.jobs.reputation_policy import classify_verified_values
 from gpu_marketplace.result_verification.verifier_v1 import (
     TrustedInboxBindingV1,
     TrustedWorkerKeyV1,
@@ -57,7 +59,6 @@ from gpu_marketplace.result_verification.verifier_v1 import (
     verify_signed_result_v1,
 )
 from psycopg import OperationalError, sql
-from gpu_marketplace.identity.passwords import ScryptPasswordHasher
 from simulator_runtime_smoke import (
     _assert_t16_postgres_invariants,
     _business_state_matches_reference,
@@ -159,9 +160,40 @@ def _r04_finalization_diagnostic(
         and deadline.utcoffset() is not None
         and received_at < deadline
     )
+    signed = final.get("signed_result_verification")
+    effects = final.get("once_only_business_effects")
+    decision = None
+    if (
+        type(signed) is dict
+        and signed.get("signature_verified_by_production_v1_verifier") is True
+        and signed.get("protected_reference_outcome_match") is True
+    ):
+        try:
+            decision = classify_verified_values(signed.get("outcome"), signed.get("failure_reason"))
+        except (TypeError, ValueError):
+            decision = None
+    expected_delta = {
+        "SUCCESS": {"successful_jobs": 1, "worker_fault_jobs": 0},
+        "WORKER_FAULT": {"successful_jobs": 0, "worker_fault_jobs": 1},
+        "NONE": {"successful_jobs": 0, "worker_fault_jobs": 0},
+    }.get(decision.contribution_category) if decision is not None else None
+    actual_delta = effects.get("reputation_aggregate_delta") if type(effects) is dict else None
     predicates = {
-        "completed_from_on_time_receipt": final.get("job_status") == "COMPLETED",
-        "no_failure_reason": final.get("job_failure_reason") is None,
+        "accepted_signed_result_matches_original_result": (
+            decision is not None
+            and signed.get("result_id") == receipt.get("result_id") == final.get("result_id")
+        ),
+        "terminal_mapping_matches_protected_outcome": (
+            decision is not None
+            and final.get("job_status") == decision.job_status
+            and final.get("job_failure_reason") == decision.job_failure_reason
+        ),
+        "reputation_delta_matches_protected_outcome": (
+            decision is not None
+            and type(effects) is dict
+            and effects.get("reputation_category") == decision.contribution_category
+            and actual_delta == expected_delta
+        ),
         "attempt_identity_preserved": str(final.get("attempt_id")) == str(running.get("attempt_id")),
         "event_identity_preserved": str(final.get("event_id")) == str(running.get("event_id")),
         "result_identity_preserved": str(final.get("result_id")) == str(receipt.get("result_id")),
@@ -178,15 +210,24 @@ def _r04_finalization_diagnostic(
         "failed_predicates": [name for name, passed in predicates.items() if not passed],
         "observed": {
             "job_status": safe_text(final.get("job_status")),
-            "failure_reason_present": final.get("job_failure_reason") is not None,
+            "job_failure_reason": safe_text(final.get("job_failure_reason")),
             "attempt_id": safe_text(final.get("attempt_id")),
             "event_id": safe_text(final.get("event_id")),
             "result_id": safe_text(final.get("result_id")),
+            "signed_outcome": safe_text(signed.get("outcome")) if type(signed) is dict else None,
+            "signed_failure_reason": safe_text(signed.get("failure_reason")) if type(signed) is dict else None,
+            "reputation_category": safe_text(effects.get("reputation_category")) if type(effects) is dict else None,
+            "reputation_aggregate_delta": actual_delta,
             "inbox_received_at": safe_timestamp(received_at),
             "hard_deadline_at": safe_timestamp(final.get("hard_deadline_at")),
         },
         "expected": {
-            "job_status": "COMPLETED",
+            "outcome": safe_text(signed.get("outcome")) if type(signed) is dict else None,
+            "failure_reason": safe_text(signed.get("failure_reason")) if type(signed) is dict else None,
+            "job_status": decision.job_status if decision is not None else None,
+            "job_failure_reason": decision.job_failure_reason if decision is not None else None,
+            "reputation_category": decision.contribution_category if decision is not None else None,
+            "reputation_aggregate_delta": expected_delta,
             "attempt_id": safe_text(running.get("attempt_id")),
             "event_id": safe_text(running.get("event_id")),
             "result_id": safe_text(receipt.get("result_id")),
@@ -1294,7 +1335,8 @@ class _R11Runtime:
         }
 
     def _assert_once_only_business_effects(
-        self, state: dict[str, Any], *, reputation_before: dict[str, int]
+        self, state: dict[str, Any], *, reputation_before: dict[str, int],
+        signed_result_verification: dict[str, Any],
     ) -> dict[str, Any]:
         checks = {
             "terminal_job_status": state["job_status"] in {"COMPLETED", "FAILED"},
@@ -1326,6 +1368,25 @@ class _R11Runtime:
                 "R210 once-only terminal, release, capacity, Inbox or Outbox invariant failed: "
                 + ", ".join(failed)
             )
+        if (
+            type(signed_result_verification) is not dict
+            or signed_result_verification.get("signature_verified_by_production_v1_verifier") is not True
+            or signed_result_verification.get("protected_reference_outcome_match") is not True
+        ):
+            raise AssertionError("R210 reputation expectation requires the accepted signed protected outcome")
+        try:
+            decision = classify_verified_values(
+                signed_result_verification.get("outcome"),
+                signed_result_verification.get("failure_reason"),
+            )
+        except (TypeError, ValueError):
+            raise AssertionError("R210 accepted signed protected outcome is invalid") from None
+        if (
+            state["job_status"] != decision.job_status
+            or state["job_failure_reason"] != decision.job_failure_reason
+            or state["reputation_category"] != decision.contribution_category
+        ):
+            raise AssertionError("R210 terminal or reputation category differs from the accepted signed outcome")
         delta = {
             "successful_jobs": state["reputation_successful_jobs"] - reputation_before["successful_jobs"],
             "worker_fault_jobs": state["reputation_worker_fault_jobs"] - reputation_before["worker_fault_jobs"],
@@ -1334,7 +1395,7 @@ class _R11Runtime:
             "SUCCESS": {"successful_jobs": 1, "worker_fault_jobs": 0},
             "WORKER_FAULT": {"successful_jobs": 0, "worker_fault_jobs": 1},
             "NONE": {"successful_jobs": 0, "worker_fault_jobs": 0},
-        }.get(state["reputation_category"])
+        }.get(decision.contribution_category)
         if expected_delta is None or delta != expected_delta:
             raise AssertionError("R210 reputation aggregate delta did not match the one durable contribution")
         return {
@@ -1349,6 +1410,8 @@ class _R11Runtime:
             "reputation_contribution_count": state["reputation_count"],
             "reputation_category": state["reputation_category"],
             "reputation_aggregate_delta": delta,
+            "protected_outcome": signed_result_verification["outcome"],
+            "protected_failure_reason": signed_result_verification["failure_reason"],
         }
 
     def _assert_durable_runnable(
@@ -1473,7 +1536,9 @@ class _R11Runtime:
             raise AssertionError("R11 final signed result did not match its protected deterministic reference")
         state["signed_result_verification"] = self._verify_signed_result_and_reference(job_id, state)
         state["once_only_business_effects"] = self._assert_once_only_business_effects(
-            state, reputation_before=reputation_before
+            state,
+            reputation_before=reputation_before,
+            signed_result_verification=state["signed_result_verification"],
         )
         return state
 
@@ -2296,8 +2361,12 @@ class _R11Runtime:
         self.execution_state.release.set()
         finals: list[dict[str, Any]] = []
         for identity in identities:
-            final = self._wait_terminal_outbox_settled(identity["job_id"], timeout=150)
-            if (final["job_status"] != "COMPLETED" or final["attempt_count"] != 1
+            final = self._wait_terminal(
+                identity["job_id"],
+                reputation_before=reputation_before[identity["worker_id"]],
+                timeout=150,
+            )
+            if (final["job_status"] not in {"COMPLETED", "FAILED"} or final["attempt_count"] != 1
                     or final["allocation_count"] != 1 or final["outbox_count"] != 1
                     or final["inbox_count"] != 1 or final["signed_result_count"] != 1
                     or final["reputation_count"] != 1 or final["reference_count"] != 1
@@ -2305,26 +2374,19 @@ class _R11Runtime:
                     or final["listing_allocated_gpu_count"] != 0
                     or self._submission_count(identity["key"]) != 1):
                 raise AssertionError("F06 resumed job did not settle with one correct durable effect")
-            _assert_t16_postgres_invariants(self.env_values, self.postgres_port, identity["job_id"])
-            business = __import__("simulator_runtime_smoke")._business_state(
-                self.env_values, self.postgres_port, identity["job_id"]
-            )
-            if not _business_state_matches_reference(business):
-                raise AssertionError("F06 resumed Job did not preserve the signed deterministic reference")
-            final["signed_result_verification"] = self._verify_signed_result_and_reference(
-                identity["job_id"], final
-            )
             finals.append(final)
         aggregate_after = {
             worker_id: self._worker_reputation(worker_id) for worker_id in worker_ids
         }
-        if any(
-            aggregate_after[worker_id] != {
-                "successful_jobs": reputation_before[worker_id]["successful_jobs"] + 1,
-                "worker_fault_jobs": reputation_before[worker_id]["worker_fault_jobs"],
+        expected_aggregate_after = {}
+        for identity, final in zip(identities, finals, strict=True):
+            delta = final["once_only_business_effects"]["reputation_aggregate_delta"]
+            worker_id = identity["worker_id"]
+            expected_aggregate_after[worker_id] = {
+                name: reputation_before[worker_id][name] + delta[name]
+                for name in ("successful_jobs", "worker_fault_jobs")
             }
-            for worker_id in worker_ids
-        ):
+        if aggregate_after != expected_aggregate_after:
             raise AssertionError("F06 saturation produced a duplicate or missing Worker reputation effect")
         dispatch_after = self.dispatch_state.snapshot()
         observed_by_job: dict[str, list[dict[str, Any]]] = {job_id: [] for job_id in expected_job_ids}
