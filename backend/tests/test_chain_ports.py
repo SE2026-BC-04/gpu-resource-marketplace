@@ -123,7 +123,7 @@ def test_every_kind_belongs_to_exactly_one_signer_role() -> None:
         (relay.ChainActionStore, ("enqueue", "read_action")),
         (relay.RelayStore, ("ensure_lane", "claim_lane", "next_pending", "open_attempt", "authorize_send",
                             "record_outcome", "close_action", "quarantine_lane", "quarantine_action",
-                            "read_lane", "read_attempt", "read_attempt_by_id", "read_attempts",
+                            "read_lane", "read_attempt", "read_attempt_by_id", "read_attempts", "read_pending",
                             "read_action_state")),
         (accounts.WalletStore, ("issue_challenge", "load_challenge", "read_binding", "consume_and_bind", "read_challenge")),
         (accounts.FaucetStore, ("reserve_claim", "finish_claim", "read_claim", "read_claim_by_id")),
@@ -310,3 +310,22 @@ def test_a_free_or_unknown_lane_has_nothing_to_recover() -> None:
 
     assert relay.recover_open_attempts(store, LANE) == ()  # type: ignore[arg-type]
     assert relay.recover_open_attempts(store, relay.LaneKey(1, ADDRESS)) == ()  # type: ignore[arg-type]
+
+def test_the_open_action_is_found_by_reference_when_it_is_outside_the_due_page() -> None:
+    wanted = relay.PendingAction(uuid4(), action(), 3, datetime(2026, 1, 2, tzinfo=UTC))
+    other = relay.PendingAction(uuid4(), action(action_id=b"\x07" * 32), 1, datetime(2026, 1, 1, tzinfo=UTC))
+
+    class Store(PersistedRelay):
+        def next_pending(self, kinds, limit):  # noqa: ANN001, ANN202
+            return (other, wanted)[:limit]  # oldest due first; the bounded page never reaches ``wanted``
+
+        def read_pending(self, action_ref):  # noqa: ANN001, ANN202
+            return {row.action_ref: row for row in (other, wanted)}.get(action_ref)
+
+    store = Store(lane_state(8, wanted.action_ref), (stored(wanted.action_ref, 8, b"tx"),))
+    assert wanted not in store.next_pending((relay.ActionKind.SETTLE,), 1)
+
+    (attempt,) = relay.recover_open_attempts(store, LANE)  # type: ignore[arg-type]
+
+    assert store.read_pending(attempt.action_ref) == wanted
+    assert list(inspect.signature(relay.RelayStore.read_pending).parameters) == ["self", "action_ref"]
