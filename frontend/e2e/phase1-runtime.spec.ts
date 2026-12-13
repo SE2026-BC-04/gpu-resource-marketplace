@@ -97,6 +97,26 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   }
   await page.setViewportSize({ width: 1440, height: 900 });
 
+  // Exercise the actual owner transitions before the Client submits a Job.
+  const listingCard = page.locator(".listings-grid article").filter({
+    has: page.getByRole("heading", { name: "E2E Browser GPU" }),
+  });
+  for (const [action, expectedStatus, nextAction] of [
+    ["pause", "PAUSED", "Resume"],
+    ["resume", "ACTIVE", "Pause"],
+  ] as const) {
+    const responsePromise = page.waitForResponse((response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname === `/api/v1/gpu-listings/${listing.id}/${action}`,
+    );
+    await listingCard.getByRole("button", { name: action === "pause" ? "Pause" : "Resume" }).click();
+    const response = await responsePromise;
+    expect(response.status()).toBe(200);
+    expect((await response.json() as { status: string }).status).toBe(expectedStatus);
+    await expect(listingCard.getByRole("button", { name: nextAction })).toBeVisible();
+    await expect(listingCard).toContainText(expectedStatus);
+  }
+
   await page.getByRole("button", { name: "Đăng xuất" }).click();
   await expect(page.getByRole("heading", { name: "Đăng nhập" })).toBeVisible();
 
@@ -139,6 +159,12 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
   await expect(page.getByText(/not a payment quote/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Create Listing" })).toHaveCount(0);
+  const clientCard = page.locator(".listings-grid article").filter({
+    has: page.getByRole("heading", { name: "E2E Browser GPU" }),
+  });
+  await expect(clientCard.getByRole("button", { name: "Edit" })).toHaveCount(0);
+  await expect(clientCard.getByRole("button", { name: "Pause" })).toHaveCount(0);
+  await expect(clientCard.getByRole("button", { name: "Resume" })).toHaveCount(0);
   await page.setViewportSize({ width: 1440, height: 900 });
 
   await page.getByRole("link", { name: "My Jobs" }).click();
