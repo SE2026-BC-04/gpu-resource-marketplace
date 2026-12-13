@@ -1,6 +1,92 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { K6_IMAGE, validateHostManifest } from "../campaign-plan.mjs";
+
+function validHostManifest(revision) {
+  const image = (character) => "registry.example/service@sha256:" + character.repeat(64);
+  return {
+    schema: "perf736.host-manifest.v1",
+    source_revision: revision,
+    load_host: {
+      identity: "generator",
+      machine_id: "load-01",
+      os_kernel: "Linux 6.8",
+      cpu_model: "Load CPU",
+      vcpus: 4,
+      memory_gib: 8,
+    },
+    sut_host: {
+      identity: "server",
+      machine_id: "sut-01",
+      os_kernel: "Linux 6.8",
+      cpu_model: "SUT CPU",
+      vcpus: 8,
+      memory_gib: 16,
+      ssd: true,
+      no_competing_workloads: true,
+    },
+    runtime: {
+      api: { execution_units: 2, version: "api-v1", db_pool_size: 10, db_max_overflow: 0 },
+      manager: { processes: 1, poll_interval_seconds: 2, version: "manager-v1", db_pool_size: 10, db_max_overflow: 0 },
+      simulator: { processes: 1, max_in_flight_attempts: 128, version: "simulator-v1" },
+      postgres: { instances: 1, version: "PostgreSQL 16", settings_sha256: "c".repeat(64), max_connections: 100 },
+    },
+    network_time: {
+      isolated_lan: true,
+      identity: "test-lan-01",
+      ntp_source: "time-source-01",
+      rtt_ms: { min_ms: 0.1, p50_ms: 1, p95_ms: 2, max_ms: 5 },
+      rtt_samples_sha256: "d".repeat(64),
+    },
+    container_limits: {
+      api: { cpus: 2, memory_bytes: 1024 },
+      manager: { cpus: 1, memory_bytes: 1024 },
+      simulator: { cpus: 1, memory_bytes: 1024 },
+      postgres: { cpus: 2, memory_bytes: 2048 },
+    },
+    configuration_sha256: "b".repeat(64),
+    container_images: {
+      api: image("1"),
+      manager: image("2"),
+      simulator: image("3"),
+      postgres: image("4"),
+      k6: K6_IMAGE,
+    },
+  };
+}
+
+test("LDCFG-04 requires exact ADR-007 hosts, runtime topology, limits, images, network, and time evidence", () => {
+  const revision = "a".repeat(40);
+  const manifest = validHostManifest(revision);
+  validateHostManifest(manifest, revision);
+
+  for (const change of [
+    { source_revision: "main" },
+    { load_host: { ...manifest.load_host, identity: manifest.sut_host.identity } },
+    { load_host: { ...manifest.load_host, machine_id: manifest.sut_host.machine_id } },
+    { load_host: { ...manifest.load_host, os_kernel: "" } },
+    { sut_host: { ...manifest.sut_host, ssd: "true" } },
+    { sut_host: { ...manifest.sut_host, no_competing_workloads: false } },
+    { sut_host: { ...manifest.sut_host, memory_gib: 8 } },
+    { runtime: { ...manifest.runtime, api: { ...manifest.runtime.api, execution_units: 1 } } },
+    { runtime: { ...manifest.runtime, manager: { ...manifest.runtime.manager, poll_interval_seconds: 1 } } },
+    { runtime: { ...manifest.runtime, simulator: { ...manifest.runtime.simulator, max_in_flight_attempts: 127 } } },
+    { runtime: { ...manifest.runtime, postgres: { ...manifest.runtime.postgres, instances: 2 } } },
+    { runtime: { ...manifest.runtime, postgres: { ...manifest.runtime.postgres, settings_sha256: "bad" } } },
+    { runtime: { ...manifest.runtime, api: { ...manifest.runtime.api, db_pool_size: 0 } } },
+    { container_limits: { ...manifest.container_limits, manager: { ...manifest.container_limits.manager, cpus: 0 } } },
+    { container_images: { ...manifest.container_images, api: "latest" } },
+    { container_images: { ...manifest.container_images, k6: "latest" } },
+    { network_time: { ...manifest.network_time, isolated_lan: false } },
+    { network_time: { ...manifest.network_time, ntp_source: "" } },
+    { network_time: { ...manifest.network_time, rtt_ms: { min_ms: 3, p50_ms: 1, p95_ms: 2, max_ms: 5 } } },
+    { network_time: { ...manifest.network_time, rtt_samples_sha256: "bad" } },
+    { configuration_sha256: [manifest.configuration_sha256] },
+  ]) {
+    assert.throws(() => validateHostManifest({ ...manifest, ...change }, revision), TypeError);
+  }
+});
 import { PROFILE, ACTIONS, cohortIdentity, deterministicUnit, selectAction, selectFixtureItem, scenarioOptions, validateAccountsManifest } from "../profile.mjs";
 import {
   buildFixturePlan,
@@ -702,6 +788,18 @@ test("resource-constrained profile is explicitly non-normative and pins exact so
   assert.equal(profile.measured_profile.submit_p95_ms, PROFILE.targets.submitP95Ms);
   assert.equal(profile.measured_profile.unexpected_5xx_rate, PROFILE.targets.unexpected5xxRate);
   assert.equal(validateResourceConstrainedProfile(profile), profile);
+  for (const change of [
+    { source_revision: ["a".repeat(40)] },
+    { source_tree: "main" },
+    { fixture_sha256: "" },
+    { fixture_epoch_utc: "invalid" },
+    { stage_policy: { ...profile.stage_policy, ramp_seconds: 0 } },
+    { stage_policy: { ...profile.stage_policy, hold_seconds: -1 } },
+    { measured_profile: { ...profile.measured_profile, ramp_seconds: 1 } },
+    { measured_profile: { ...profile.measured_profile, plateau_seconds: 1 } },
+  ]) {
+    assert.throws(() => stageScenarioOptions({ ...profile, ...change }, 50), TypeError);
+  }
 });
 
 test("resource-constrained stages preserve the approved sequence and thresholds", () => {

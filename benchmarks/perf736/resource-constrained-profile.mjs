@@ -42,6 +42,9 @@ export function buildResourceConstrainedProfile({
   holdSeconds,
   hostObservation,
 }) {
+  if (![sourceRevision, sourceTree, fixtureSha256, fixtureEpochUtc].every(value => typeof value === "string")) {
+    throw new TypeError("source and fixture identifiers must be strings");
+  }
   if (!/^[0-9a-f]{40}$/.test(sourceRevision || "") || !/^[0-9a-f]{40}$/.test(sourceTree || "")) {
     throw new TypeError("resource-constrained profile must pin the exact source commit and tree");
   }
@@ -90,7 +93,21 @@ export function validateResourceConstrainedProfile(profile) {
       profile.stage_policy?.stop_on_nonzero_exit !== true) {
     throw new TypeError("resource-constrained profile is incomplete or misclassified");
   }
-  validateHostObservation(profile.host_observation);
+  const expected = buildResourceConstrainedProfile({
+    sourceRevision: profile.source_revision,
+    sourceTree: profile.source_tree,
+    dataset: profile.dataset,
+    fixtureSha256: profile.fixture_sha256,
+    fixtureEpochUtc: profile.fixture_epoch_utc,
+    rampSeconds: profile.stage_policy.ramp_seconds,
+    holdSeconds: profile.stage_policy.hold_seconds,
+    hostObservation: profile.host_observation,
+  });
+  if (profile.fixture_epoch_utc !== expected.fixture_epoch_utc ||
+      profile.measured_profile?.ramp_seconds !== PROFILE.rampSeconds ||
+      profile.measured_profile?.plateau_seconds !== PROFILE.plateauSeconds) {
+    throw new TypeError("invalid fixture epoch or measured timing");
+  }
   if (profile.measured_profile?.read_p95_ms !== PROFILE.targets.readP95Ms ||
       profile.measured_profile?.submit_p95_ms !== PROFILE.targets.submitP95Ms ||
       profile.measured_profile?.unexpected_5xx_rate !== PROFILE.targets.unexpected5xxRate) {

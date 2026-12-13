@@ -73,11 +73,18 @@ async def authenticate_test_cohort(
     ):
         raise ActorTokenInventoryError("disposable authentication inputs are invalid")
     actors = _actors_by_role(plan)
-    tokens: dict[str, list[dict[str, str]]] = {role: [] for role in actors}
+    tokens: dict[str, list[dict[str, Any]]] = {role: [] for role in actors}
     routes = {
         "CLIENT": ("/api/v1/gpu-listings?limit=1", "/api/v1/jobs?limit=1"),
         "WORKER": ("/api/v1/gpu-listings?scope=mine&limit=1", "/api/v1/jobs?limit=1"),
         "ADMIN": ("/api/v1/gpu-listings?scope=all&limit=1", "/api/v1/jobs?limit=1"),
+    }
+    active_worker_ids = [worker["id"] for worker in actors["WORKER"] if isinstance(worker.get("id"), str) and worker["id"]]
+    if not active_worker_ids:
+        raise ActorTokenInventoryError("fixture plan has no active Worker reputation targets")
+    admin_worker_targets = {
+        admin["user_id"]: active_worker_ids[index % len(active_worker_ids)]
+        for index, admin in enumerate(actors["ADMIN"])
     }
     smoke_statuses: dict[str, list[int]] = {role: [] for role in actors}
     try:
@@ -88,7 +95,7 @@ async def authenticate_test_cohort(
             ]
             semaphore = asyncio.Semaphore(login_concurrency)
 
-            async def authenticate_one(role: str, identity: Mapping[str, Any], first_for_role: bool, client: httpx.AsyncClient) -> tuple[dict[str, str], float]:
+            async def authenticate_one(role: str, identity: Mapping[str, Any], first_for_role: bool, client: httpx.AsyncClient) -> tuple[dict[str, Any], float]:
                 async with semaphore:
                     response = await client.post(
                         "/api/v1/auth/login",
@@ -116,7 +123,13 @@ async def authenticate_test_cohort(
                     if current.status_code != 200 or current.json() != user:
                         raise ActorTokenInventoryError("real current-identity route rejected a freshly issued token")
                     if first_for_role:
-                        for route in routes[role]:
+                        role_routes = list(routes[role])
+                        if role == "WORKER":
+                            role_routes.append(f"/api/v1/workers/{identity['id']}/reputation")
+                        elif role == "ADMIN":
+                            worker_id = admin_worker_targets[identity["user_id"]]
+                            role_routes.append(f"/api/v1/workers/{worker_id}/reputation")
+                        for route in role_routes:
                             read = await client.get(route, headers={"Authorization": f"Bearer {token}"})
                             if read.status_code != 200:
                                 raise ActorTokenInventoryError(f"authenticated {role} read smoke failed on an existing API route ({read.status_code})")
@@ -134,7 +147,9 @@ async def authenticate_test_cohort(
                 for role, identity, first_for_role, global_index in requests
             ))
             expiries: list[float] = []
-            for (role, _identity, _first_for_role, _global_index), (token, expires_at) in zip(requests, results, strict=True):
+            for (role, identity, _first_for_role, _global_index), (token, expires_at) in zip(requests, results, strict=True):
+                if role == "ADMIN":
+                    token["review_targets"] = [{"kind": "reputation", "worker_id": admin_worker_targets[identity["user_id"]]}]
                 tokens[role].append(token)
                 expiries.append(expires_at)
             minimum_remaining = int(min(expiries) - wall_clock())
