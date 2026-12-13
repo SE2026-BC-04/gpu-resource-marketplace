@@ -6,6 +6,8 @@
 **Owner:** GPU Resource Marketplace development team  
 **Scope:** Simulation-only MVP
 
+Phase 3 delta (TV1 authority-approved scope; overlay remains proposed until it lands on `main`): see [NORMATIVE_DELTA_C_ABI.md](phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). Until landing, this document stays binding as written; after landing, the overlay prevails for Phase 3 only within its approved scope. Technical reviews, affected-owner confirmations and CI remain required.
+
 ## 0. Document ownership and sources
 
 This document explains *why* the system is structured as proposed and how its major components collaborate. It does not replace normative requirement statements or low-level schemas.

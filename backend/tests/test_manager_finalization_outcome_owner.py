@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
+import sys
+import textwrap
 import threading
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -165,6 +170,72 @@ def test_unreconciled_late_unknown_commit_keeps_exact_completion_and_fails_close
         assert owner.has_fatal_outcome is True
 
     asyncio.run(scenario())
+
+
+def test_drain_prunes_completed_reconciliation_before_done_callback_runs() -> None:
+    """A finished child must not keep drain spinning while its callback is queued."""
+    child = textwrap.dedent(
+        """
+        import asyncio
+        from gpu_marketplace.manager.bounded_executor import OperationOutcome
+        from gpu_marketplace.manager.finalization_outcome_owner import ManagerFinalizationOutcomeOwner
+        from gpu_marketplace.manager.resource_admission import (
+            ManagerResourceCompletion,
+            ManagerResourceLane,
+            ManagerResourceVector,
+            OutstandingManagerOperation,
+        )
+
+        async def scenario():
+            owner = ManagerFinalizationOutcomeOwner(max_pending=2)
+            async def reconcile(_completion):
+                return True
+            operation = OutstandingManagerOperation(
+                operation_id=1,
+                lane=ManagerResourceLane.FINALIZATION_CANDIDATE,
+                resources=ManagerResourceVector(1, 1, 1),
+                owner_identity=("finalization", "queued-discard-callback"),
+            )
+            completion = ManagerResourceCompletion(
+                operation, OperationOutcome(value="committed", error=None)
+            )
+            task = owner._start_reconciliation(completion, reconcile)
+
+            # The reconciliation Task finishes in this loop turn. Its done
+            # callback is queued behind this scenario's continuation.
+            await asyncio.sleep(0)
+            assert task.done()
+            assert task in owner._late_tasks
+
+            await owner.drain()
+            assert not owner._late_tasks
+
+        asyncio.run(scenario())
+        """
+    )
+    source_root = str(Path(__file__).resolve().parents[1] / "src")
+    env = os.environ.copy()
+    existing_pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (source_root, existing_pythonpath) if part
+    )
+
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-c", child],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("outcome-owner drain spun on a completed reconciliation task")
+
+    assert completed.returncode == 0, (
+        f"child reproduction failed ({completed.returncode})\n"
+        f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
+    )
 
 
 @pytest.mark.parametrize("unknown_commit", [False, True])

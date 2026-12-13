@@ -2,8 +2,8 @@
   "source": {
     "repository": "SE2026-BC-04/gpu-resource-marketplace",
     "pullRequest": 198,
-    "revision": "7ab0304f6a5220ae604b264def977690a6985d7b",
-    "tree": "cea55210a1f150bd2de454a5df34cce575aa9e04",
+    "revision": "fda5047c311d6fe30d6fd130f45959d771e5baa4",
+    "tree": "285488e7c712bbaac05e85cffe7288e479d5499e",
     "status": "PROPOSED_NOT_FROZEN"
   },
   "referenceBlobs": {
@@ -34,6 +34,6 @@
     "expiresAt": 1893499200,
     "digest": "0xe2df3b448a2d4ec4726afe46fe433f0303f66ba8e06d2d9286ddc0f72a4ec322",
     "artifactBlob": "6070837de4a1d02e3e9f157d4cd4e69f0204ff8c",
-    "note": "Verified in latest PR #198 HEAD; A02A does not consume the action vector."
+    "note": "Verified in landed PR #198 source HEAD; A02A does not consume the action vector."
   }
 }

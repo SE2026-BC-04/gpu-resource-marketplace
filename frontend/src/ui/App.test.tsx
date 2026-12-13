@@ -103,6 +103,36 @@ describe("App shell with Login", () => {
     }
   });
 
+  it("mounts the Admin Dashboard through the authenticated canonical API", async () => {
+    const dashboardCounts = {
+      worker_count: 147,
+      listing_count: 600,
+      queued_jobs: 30,
+      running_jobs: 8,
+      completed_jobs: 12000,
+      failed_jobs: 3,
+      accepted_signed_results: 11998,
+      rejected_inbox_results: 2,
+      open_disputes: 1,
+    };
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify(dashboardCounts), { status: 200, headers: { "Content-Type": "application/json" } }),
+    );
+    vi.stubGlobal("fetch", fetcher);
+    const { user } = setup({}, "ADMIN");
+
+    fillAndSubmit(user.loginName);
+
+    expect(await screen.findByRole("heading", { name: "Admin Dashboard" })).toBeInTheDocument();
+    expect(await screen.findByText("11,998")).toBeInTheDocument();
+    expect(fetcher).toHaveBeenCalledWith(
+      expect.stringContaining("/api/v1/dashboard/admin"),
+      expect.objectContaining({ method: "GET", cache: "no-store", credentials: "omit" }),
+    );
+    const request = fetcher.mock.calls[0]?.[1];
+    expect(new Headers(request?.headers).get("Authorization")).toBe(`Bearer ${TOKEN}`);
+  });
+
   it("opens a Job detail from its canonical hash deep link and exposes history navigation", async () => {
     const jobId = "33333333-3333-4333-8333-333333333351";
     const response = {
