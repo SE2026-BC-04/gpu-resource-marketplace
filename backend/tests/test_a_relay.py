@@ -535,7 +535,7 @@ def test_invalid_history_cannot_advance_or_send(relay, fault):
         transaction_hash(b"old"),
         "MINED_REVERTED",
         12,
-        B32,
+        b"b" * 32,
         replaces=None,
         cleared_block_number=None,
         cleared_block_hash=None,
