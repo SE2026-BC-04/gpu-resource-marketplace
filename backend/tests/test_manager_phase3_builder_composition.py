@@ -90,7 +90,7 @@ async def _drain_noop() -> None:
     return None
 
 
-def test_postgres_builder_binds_all_phase3_groups_to_one_resource_owner() -> None:
+async def test_postgres_builder_binds_all_phase3_groups_to_one_resource_owner() -> None:
     admission, executors = _admission()
     engine = create_engine("postgresql+psycopg://localhost/manager-composition-test")
     owners = {}
@@ -123,10 +123,10 @@ def test_postgres_builder_binds_all_phase3_groups_to_one_resource_owner() -> Non
             for lane in PHASE3_MANAGER_RESOURCE_LANES
         )
     finally:
-        asyncio.run(_drain(admission, executors, engine))
+        await _drain(admission, executors, engine)
 
 
-def test_missing_phase3_factory_fails_before_any_group_factory_runs() -> None:
+async def test_missing_phase3_factory_fails_before_any_group_factory_runs() -> None:
     admission, executors = _admission()
     engine = create_engine("postgresql+psycopg://localhost/manager-composition-test")
     invoked = []
@@ -150,4 +150,4 @@ def test_missing_phase3_factory_fails_before_any_group_factory_runs() -> None:
         assert invoked == []
         assert admission.snapshot().accepted_operations == 0
     finally:
-        asyncio.run(_drain(admission, executors, engine))
+        await _drain(admission, executors, engine)
