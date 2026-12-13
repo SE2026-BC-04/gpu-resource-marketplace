@@ -48,6 +48,9 @@ from tools.ci.route_checks import (
         ("synchronize", ["backend/tests/test_manager_revision_read_postgres.py"], "full", set(LANES)),
         ("synchronize", ["backend/../../.github/workflows/ci-cd.yml"], "full", set(LANES)),
         ("synchronize", ["README.md"], "full", set(LANES)),
+        ("synchronize", ["contracts/src/ComputeToken.sol"], "full", set(LANES)),
+        ("synchronize", ["contracts/test/ComputeToken.t.sol"], "full", set(LANES)),
+        ("synchronize", ["frontend/src/App.tsx", "contracts/src/ComputeToken.sol"], "full", set(LANES)),
         ("synchronize", [], "full", set(LANES)),
         ("synchronize", None, "full", set(LANES)),
         ("opened", ["backend/src/gpu_marketplace/manager/admission.py"], "full", set(LANES)),
@@ -413,6 +416,46 @@ def test_full_gate_rejects_every_non_success_required_job_result(bad_result: str
         "expected": "success",
         "actual": bad_result,
     }
+
+
+@pytest.mark.parametrize("bad_result", ["failure", "cancelled", "skipped", "missing"])
+def test_full_gate_rejects_every_non_success_contracts_result(bad_result: str) -> None:
+    results = _results(mode="full", selected=set())
+    results["contracts-foundry"] = bad_result
+    assert quality_gate_failures("full", set(), results) == {
+        "contracts-foundry": {"expected": "success", "actual": bad_result}
+    }
+
+
+@pytest.mark.parametrize("lane", LANES)
+def test_fast_gate_expects_the_contracts_job_to_be_skipped(lane: str) -> None:
+    results = _results(mode="fast", selected={lane})
+    assert results["contracts-foundry"] == "skipped"
+    assert quality_gate_failures("fast", {lane}, results) == {}
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ("        run: forge test\n", "        run: forge test || true\n", "must run: forge test"),
+        (
+            (
+                "    # A change under contracts/ or .github/ never routes to Fast CI, so every such change runs this job.\n"
+                "    if: needs.route.outputs.mode != 'fast'\n"
+            ),
+            "    if: false\n",
+            "include the contracts Foundry job",
+        ),
+    ],
+)
+def test_workflow_policy_rejects_a_weakened_contracts_job(tmp_path, old: str, new: str, message: str) -> None:
+    _copy_workflows(tmp_path)
+    workflow = tmp_path / ".github" / "workflows" / "ci-cd.yml"
+    content = workflow.read_text(encoding="utf-8")
+    assert content.count(old) == 1
+    workflow.write_text(content.replace(old, new), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        validate_workflows(tmp_path)
 
 
 def test_full_gate_rejects_a_missing_required_job_result() -> None:

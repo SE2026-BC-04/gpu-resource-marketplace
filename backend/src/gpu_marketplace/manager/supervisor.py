@@ -1,8 +1,10 @@
-"""Lifecycle supervision for the three Phase 2 Manager loop groups.
+"""Lifecycle supervision for Manager background runner groups.
 
 This module owns task lifecycle only. Business runners are supplied by their
 module owners once their interfaces are available; a missing runner remains
-explicitly blocked instead of being replaced by a no-op loop.
+explicitly blocked instead of being replaced by a no-op loop. Phase 2 groups
+remain required by default. Phase 3 groups remain absent unless callers
+explicitly require and supply the complete Phase 3 runner set.
 """
 
 from __future__ import annotations
@@ -28,7 +30,31 @@ class ManagerGroup(str, Enum):
     )
 
 
-REQUIRED_MANAGER_GROUPS = frozenset(ManagerGroup)
+class Phase3ManagerGroup(str, Enum):
+    """Optional Phase 3 runners; no group is configured by Phase 2 runtime."""
+
+    RELAYER = "phase3_relayer"
+    INDEXER = "phase3_indexer"
+    STORAGE_MAINTENANCE = "phase3_storage_maintenance"
+
+
+PHASE2_REQUIRED_MANAGER_GROUPS = frozenset(
+    {
+        ManagerGroup.SCHEDULING_ALLOCATION,
+        ManagerGroup.OUTBOX_DISPATCH_RETRY,
+        ManagerGroup.INBOX_VERIFICATION_FINALIZATION_DEADLINE,
+    }
+)
+PHASE3_MANAGER_GROUPS = frozenset(
+    {
+        Phase3ManagerGroup.RELAYER,
+        Phase3ManagerGroup.INDEXER,
+        Phase3ManagerGroup.STORAGE_MAINTENANCE,
+    }
+)
+ManagerRunnerGroup = ManagerGroup | Phase3ManagerGroup
+ALL_MANAGER_GROUPS = PHASE2_REQUIRED_MANAGER_GROUPS | PHASE3_MANAGER_GROUPS
+REQUIRED_MANAGER_GROUPS = PHASE2_REQUIRED_MANAGER_GROUPS
 
 
 class ManagerRuntimeMode(str, Enum):
@@ -37,6 +63,7 @@ class ManagerRuntimeMode(str, Enum):
 
 
 class GroupLifecycle(str, Enum):
+    NOT_CONFIGURED = "NOT_CONFIGURED"
     STARTING = "STARTING"
     RUNNING = "RUNNING"
     DEGRADED = "DEGRADED"
@@ -51,7 +78,7 @@ class DrainOutcome(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class GroupSnapshot:
-    group: ManagerGroup
+    group: ManagerRunnerGroup
     lifecycle: GroupLifecycle
     dependency_status: str | None
     diagnostic_type: str | None
@@ -89,7 +116,7 @@ class FatalManagerConfigurationError(RuntimeError):
 
 
 class ManagerSupervisorError(RuntimeError):
-    def __init__(self, group: ManagerGroup, cause: BaseException) -> None:
+    def __init__(self, group: ManagerRunnerGroup, cause: BaseException) -> None:
         self.group = group
         self.cause_type = type(cause).__name__
         super().__init__(
@@ -99,7 +126,7 @@ class ManagerSupervisorError(RuntimeError):
 
 
 class ManagerDrainIncompleteError(RuntimeError):
-    def __init__(self, timed_out_groups: frozenset[ManagerGroup]) -> None:
+    def __init__(self, timed_out_groups: frozenset[ManagerRunnerGroup]) -> None:
         self.timed_out_groups = timed_out_groups
         groups = ", ".join(sorted(group.value for group in timed_out_groups))
         super().__init__(
@@ -109,7 +136,7 @@ class ManagerDrainIncompleteError(RuntimeError):
 
 
 class RequiredGroupsMissingError(RuntimeError):
-    def __init__(self, missing_groups: frozenset[ManagerGroup]) -> None:
+    def __init__(self, missing_groups: frozenset[ManagerRunnerGroup]) -> None:
         self.missing_groups = missing_groups
         missing = ", ".join(sorted(group.value for group in missing_groups))
         super().__init__(f"Manager startup blocked; missing required groups: {missing}")
@@ -118,7 +145,7 @@ class RequiredGroupsMissingError(RuntimeError):
 class ManagerGroupContext:
     """Safe lifecycle signals exposed to an injected loop runner."""
 
-    def __init__(self, supervisor: ManagerSupervisor, group: ManagerGroup) -> None:
+    def __init__(self, supervisor: ManagerSupervisor, group: ManagerRunnerGroup) -> None:
         self._supervisor = supervisor
         self.group = group
 
@@ -168,10 +195,11 @@ class ManagerSupervisor:
     def __init__(
         self,
         *,
-        runners: Mapping[ManagerGroup, GroupRunner] | None = None,
+        runners: Mapping[ManagerRunnerGroup, GroupRunner] | None = None,
         stop_event: asyncio.Event | None = None,
         drain_budget_seconds: float | None = None,
         drain_deadline_waiter: Callable[[float], Awaitable[None]] | None = None,
+        required_groups: frozenset[ManagerRunnerGroup] | None = None,
     ) -> None:
         if drain_budget_seconds is not None and (
             isinstance(drain_budget_seconds, bool)
@@ -187,31 +215,78 @@ class ManagerSupervisor:
         self._drain_budget_seconds = drain_budget_seconds
         self._drain_deadline_waiter = drain_deadline_waiter
         self._runners = dict(runners or {})
+        if any(
+            not isinstance(group, (ManagerGroup, Phase3ManagerGroup))
+            for group in self._runners
+        ):
+            raise TypeError("runner keys must be Manager runner group values")
+        self._required_groups = (
+            REQUIRED_MANAGER_GROUPS
+            if required_groups is None
+            else frozenset(required_groups)
+        )
+        if any(
+            not isinstance(group, (ManagerGroup, Phase3ManagerGroup))
+            for group in self._required_groups
+        ):
+            raise TypeError("required_groups must contain Manager runner group values")
+        if not REQUIRED_MANAGER_GROUPS.issubset(self._required_groups):
+            raise ValueError("required_groups must retain all Phase 2 groups")
+        configured_phase3_groups = PHASE3_MANAGER_GROUPS.intersection(
+            self._runners
+        )
+        required_phase3_groups = PHASE3_MANAGER_GROUPS.intersection(
+            self._required_groups
+        )
+        if required_phase3_groups and required_phase3_groups != PHASE3_MANAGER_GROUPS:
+            raise ValueError(
+                "required_groups must include the complete Phase 3 required group set"
+            )
+        if configured_phase3_groups or required_phase3_groups:
+            if required_phase3_groups != PHASE3_MANAGER_GROUPS:
+                raise ValueError(
+                    "Phase 3 runners require an explicit complete Phase 3 opt-in"
+                )
+            if configured_phase3_groups != PHASE3_MANAGER_GROUPS:
+                raise ValueError(
+                    "Phase 3 opt-in requires the complete Phase 3 runner set"
+                )
+        self._strict_required_groups = required_groups is not None
         self.runtime_mode = (
             ManagerRuntimeMode.PHASE2_RUNTIME
-            if self._runners
+            if self._runners or self._strict_required_groups
             else ManagerRuntimeMode.FOUNDATION
         )
-        self._states = {group: _GroupState() for group in ManagerGroup}
-        self._missing_groups = REQUIRED_MANAGER_GROUPS - self._runners.keys()
+        self._states = {
+            group: _GroupState(
+                lifecycle=(
+                    GroupLifecycle.STARTING
+                    if group in self._runners or group in self._required_groups
+                    else GroupLifecycle.NOT_CONFIGURED
+                )
+            )
+            for group in (*ManagerGroup, *Phase3ManagerGroup)
+        }
+        self._missing_groups = self._required_groups - self._runners.keys()
         self._dependency_gate_open = not self._missing_groups
         if not self._dependency_gate_open:
-            for state in self._states.values():
-                state.lifecycle = GroupLifecycle.DEGRADED
-                state.dependency_status = "BLOCKED_BY_DEPENDENCY"
-        self._tasks: dict[ManagerGroup, asyncio.Task[None]] = {}
-        self._failure: tuple[ManagerGroup, BaseException] | None = None
+            for group, state in self._states.items():
+                if group in self._required_groups or group in self._runners:
+                    state.lifecycle = GroupLifecycle.DEGRADED
+                    state.dependency_status = "BLOCKED_BY_DEPENDENCY"
+        self._tasks: dict[ManagerRunnerGroup, asyncio.Task[None]] = {}
+        self._failure: tuple[ManagerRunnerGroup, BaseException] | None = None
         self._failure_event = asyncio.Event()
         self._shutdown_started = False
         self._drain_task: asyncio.Task[None] | None = None
         self._drain_deadline_task: asyncio.Task[None] | None = None
         self._drain_observation_event = asyncio.Event()
         self._drain_outcome: DrainOutcome | None = None
-        self._timed_out_groups: frozenset[ManagerGroup] = frozenset()
+        self._timed_out_groups: frozenset[ManagerRunnerGroup] = frozenset()
         self._cleanup_complete = False
 
     @property
-    def failure(self) -> tuple[ManagerGroup, BaseException] | None:
+    def failure(self) -> tuple[ManagerRunnerGroup, BaseException] | None:
         return self._failure
 
     @property
@@ -225,6 +300,16 @@ class ManagerSupervisor:
     @property
     def active_task_count(self) -> int:
         return sum(not task.done() for task in self._tasks.values())
+
+    @property
+    def configured_groups(self) -> frozenset[ManagerRunnerGroup]:
+        """Groups with an injected runner, including optional extensions."""
+        return frozenset(self._runners)
+
+    @property
+    def required_groups(self) -> frozenset[ManagerRunnerGroup]:
+        """Groups whose complete startup configuration is required."""
+        return self._required_groups
 
     @property
     def drain_outcome(self) -> DrainOutcome | None:
@@ -243,7 +328,7 @@ class ManagerSupervisor:
             raise RuntimeError("Drain observation completed without an outcome")
         return self._drain_outcome
 
-    def snapshot(self) -> Mapping[ManagerGroup, GroupSnapshot]:
+    def snapshot(self) -> Mapping[ManagerRunnerGroup, GroupSnapshot]:
         return MappingProxyType(
             {
                 group: GroupSnapshot(
@@ -321,7 +406,7 @@ class ManagerSupervisor:
 
     async def _run_group(
         self,
-        group: ManagerGroup,
+        group: ManagerRunnerGroup,
         runner: GroupRunner,
         started: asyncio.Event,
     ) -> None:
@@ -452,12 +537,12 @@ class ManagerSupervisor:
                 continue
         await drain
 
-    def _record_progress(self, group: ManagerGroup) -> None:
+    def _record_progress(self, group: ManagerRunnerGroup) -> None:
         state = self._states[group]
         state.progress_count += 1
         state.last_progress_monotonic = time.monotonic()
 
-    def _record_transient(self, group: ManagerGroup, error: BaseException) -> None:
+    def _record_transient(self, group: ManagerRunnerGroup, error: BaseException) -> None:
         state = self._states[group]
         if self._can_change_lifecycle(group):
             state.lifecycle = GroupLifecycle.DEGRADED
@@ -470,14 +555,14 @@ class ManagerSupervisor:
             },
         )
 
-    def _record_recovered(self, group: ManagerGroup) -> None:
+    def _record_recovered(self, group: ManagerRunnerGroup) -> None:
         state = self._states[group]
         if self._can_change_lifecycle(group) and self._failure is None:
             state.lifecycle = GroupLifecycle.RUNNING
             state.diagnostic_type = None
             logger.info("manager_group_recovered", extra={"manager_group": group.value})
 
-    def _can_change_lifecycle(self, group: ManagerGroup) -> bool:
+    def _can_change_lifecycle(self, group: ManagerRunnerGroup) -> bool:
         return (
             not self._shutdown_started
             and not self.stop_event.is_set()
@@ -485,11 +570,11 @@ class ManagerSupervisor:
             not in {GroupLifecycle.STOPPING, GroupLifecycle.STOPPED}
         )
 
-    def _record_stall(self, group: ManagerGroup) -> None:
+    def _record_stall(self, group: ManagerRunnerGroup) -> None:
         self._states[group].diagnostic_type = ReportedGroupStall.__name__
         self._record_failure(group, ReportedGroupStall())
 
-    def _record_failure(self, group: ManagerGroup, error: BaseException) -> None:
+    def _record_failure(self, group: ManagerRunnerGroup, error: BaseException) -> None:
         if self._failure is None:
             self._failure = (group, error)
             state = self._states[group]
