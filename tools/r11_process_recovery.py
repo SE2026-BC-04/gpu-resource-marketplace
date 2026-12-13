@@ -79,6 +79,7 @@ _MAX_PROXY_BODY = 32 * 1024
 _RECOVERY_LIMIT_SECONDS = 120.0
 _R11_TEST_WATCHDOG_SECONDS = 120.0
 _EXECUTION_PATH = "/internal/v1/executions"
+_R04_DIAGNOSTIC_PREFIX = "R04 authoritative on-time receipt predicate diagnostic: "
 _SAFE_CALLBACK_OBSERVATION_FIELDS = (
     "body_bytes", "body_sha256", "phase", "upstream_status", "upstream_content_type",
     "upstream_response_bytes", "upstream_response_sha256", "response_receipt_status",
@@ -141,6 +142,57 @@ def _api_process_generation(container_id: str, process: str, started_at: str) ->
         raise AssertionError("R11 API generation must identify a running test-owned process")
     started_digest = hashlib.sha256(started_at.encode("ascii")).hexdigest()[:16]
     return f"{container_id}:{parts[0]}:{started_digest}"
+
+
+def _r04_finalization_diagnostic(
+    final: dict[str, Any],
+    running: dict[str, Any],
+    receipt: dict[str, Any],
+    deadline: datetime,
+) -> dict[str, Any]:
+    """Return only allowlisted identity, outcome and timestamp evidence for R04."""
+    received_at = final.get("inbox_received_at")
+    aware_receipt_before_deadline = (
+        isinstance(received_at, datetime)
+        and isinstance(deadline, datetime)
+        and received_at.utcoffset() is not None
+        and deadline.utcoffset() is not None
+        and received_at < deadline
+    )
+    predicates = {
+        "completed_from_on_time_receipt": final.get("job_status") == "COMPLETED",
+        "no_failure_reason": final.get("job_failure_reason") is None,
+        "attempt_identity_preserved": str(final.get("attempt_id")) == str(running.get("attempt_id")),
+        "event_identity_preserved": str(final.get("event_id")) == str(running.get("event_id")),
+        "result_identity_preserved": str(final.get("result_id")) == str(receipt.get("result_id")),
+        "authoritative_inbox_time_before_deadline": aware_receipt_before_deadline,
+    }
+
+    def safe_text(value: Any) -> str | None:
+        return str(value) if value is not None else None
+
+    def safe_timestamp(value: Any) -> str | None:
+        return value.isoformat() if isinstance(value, datetime) else None
+
+    return {
+        "failed_predicates": [name for name, passed in predicates.items() if not passed],
+        "observed": {
+            "job_status": safe_text(final.get("job_status")),
+            "failure_reason_present": final.get("job_failure_reason") is not None,
+            "attempt_id": safe_text(final.get("attempt_id")),
+            "event_id": safe_text(final.get("event_id")),
+            "result_id": safe_text(final.get("result_id")),
+            "inbox_received_at": safe_timestamp(received_at),
+            "hard_deadline_at": safe_timestamp(final.get("hard_deadline_at")),
+        },
+        "expected": {
+            "job_status": "COMPLETED",
+            "attempt_id": safe_text(running.get("attempt_id")),
+            "event_id": safe_text(running.get("event_id")),
+            "result_id": safe_text(receipt.get("result_id")),
+            "hard_deadline_at": safe_timestamp(deadline),
+        },
+    }
 
 
 def _require_f04_duplicate_response(
@@ -2096,12 +2148,12 @@ class _R11Runtime:
             job_id, reputation_before=details["reputation_before"], timeout=remaining
         )
         elapsed = time.monotonic() - killed["kill_monotonic"]
-        if (final["job_status"] != "COMPLETED" or final["job_failure_reason"] is not None
-                or str(final["attempt_id"]) != str(running["attempt_id"])
-                or str(final["event_id"]) != str(running["event_id"])
-                or str(final["result_id"]) != str(receipt["result_id"])
-                or final["inbox_received_at"] >= deadline):
-            raise AssertionError("R04 restart did not prefer the original on-time receipt over fallback")
+        finalization_diagnostic = _r04_finalization_diagnostic(final, running, receipt, deadline)
+        if finalization_diagnostic["failed_predicates"]:
+            raise AssertionError(
+                _R04_DIAGNOSTIC_PREFIX
+                + json.dumps(finalization_diagnostic, sort_keys=True, separators=(",", ":"))
+            )
         if elapsed > _RECOVERY_LIMIT_SECONDS:
             raise AssertionError("R04 post-deadline receipt recovery exceeded 120 seconds")
         record.update(
@@ -2586,5 +2638,15 @@ def _execute_case(runtime: _R11Runtime, case: str, operation) -> None:
         runnable_prefix = "R11 durable recovery predicate did not establish one runnable original Attempt; failed predicates: "
         if type(error) is AssertionError and str(error).startswith(runnable_prefix):
             failed_case["failed_predicates"] = str(error)[len(runnable_prefix):]
+        if type(error) is AssertionError and str(error).startswith(_R04_DIAGNOSTIC_PREFIX):
+            try:
+                diagnostic = json.loads(str(error)[len(_R04_DIAGNOSTIC_PREFIX):])
+            except (TypeError, ValueError):
+                diagnostic = None
+            if (type(diagnostic) is dict
+                    and set(diagnostic) == {"failed_predicates", "observed", "expected"}
+                    and type(diagnostic["failed_predicates"]) is list
+                    and all(type(item) is str for item in diagnostic["failed_predicates"])):
+                failed_case["finalization_diagnostic"] = diagnostic
         runtime._write_case(failed_case)
         raise

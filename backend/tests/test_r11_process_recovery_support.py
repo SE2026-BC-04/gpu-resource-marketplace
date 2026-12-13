@@ -22,12 +22,14 @@ from tools.r11_fault_proxy import R11FaultProxy, _Barrier, _select_simulator_ups
 from tools.r11_process_recovery import (
     _MANAGER_SIGNER_PROBE,
     _PROXY_CONTROL_PROBE,
+    _R04_DIAGNOSTIC_PREFIX,
     _arm_execution_success_barrier,
     _callback_observations_for_scenario,
     _execute_case,
     _execution_ack_for_scenario,
     _make_container_readable_profile,
     _remove_r11_test_material,
+    _r04_finalization_diagnostic,
     _R11Runtime,
     _RemoteProxyState,
     _safe_callback_observations,
@@ -310,6 +312,70 @@ def test_r11_case_artifact_retains_only_allowlisted_invariant_diagnostics():
         "status": "FAIL",
         "error_type": "AssertionError",
         "failed_invariants": "attempt_count, allocation_count",
+    }]
+
+
+def test_r04_finalization_diagnostic_accepts_original_on_time_receipt():
+    deadline = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    running = {"attempt_id": "attempt-1", "event_id": "event-1"}
+    receipt = {"result_id": "result-1"}
+    final = {
+        "job_status": "COMPLETED",
+        "job_failure_reason": None,
+        "attempt_id": "attempt-1",
+        "event_id": "event-1",
+        "result_id": "result-1",
+        "inbox_received_at": deadline - timedelta(microseconds=1),
+        "hard_deadline_at": deadline,
+    }
+
+    diagnostic = _r04_finalization_diagnostic(final, running, receipt, deadline)
+
+    assert diagnostic["failed_predicates"] == []
+    assert diagnostic["observed"]["inbox_received_at"] == (
+        deadline - timedelta(microseconds=1)
+    ).isoformat()
+
+
+def test_r04_failure_artifact_identifies_only_failed_allowlisted_predicates():
+    written = []
+    runtime = SimpleNamespace(_write_case=written.append)
+    deadline = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    running = {"attempt_id": "attempt-1", "event_id": "event-1"}
+    receipt = {"result_id": "result-1"}
+    final = {
+        "job_status": "FAILED",
+        "job_failure_reason": "SYSTEM_FAULT",
+        "attempt_id": "attempt-1",
+        "event_id": "event-1",
+        "result_id": "different-result",
+        "inbox_received_at": deadline + timedelta(microseconds=1),
+        "hard_deadline_at": deadline,
+    }
+    diagnostic = _r04_finalization_diagnostic(final, running, receipt, deadline)
+
+    def fail_case():
+        raise AssertionError(
+            _R04_DIAGNOSTIC_PREFIX
+            + json.dumps(diagnostic, sort_keys=True, separators=(",", ":"))
+        )
+
+    with pytest.raises(AssertionError, match="R04 authoritative on-time receipt"):
+        _execute_case(runtime, "R04-RESTART-AFTER-DEADLINE", fail_case)
+
+    assert written == [{
+        "case": "R04-RESTART-AFTER-DEADLINE",
+        "status": "FAIL",
+        "error_type": "AssertionError",
+        "finalization_diagnostic": {
+            **diagnostic,
+            "failed_predicates": [
+                "completed_from_on_time_receipt",
+                "no_failure_reason",
+                "result_identity_preserved",
+                "authoritative_inbox_time_before_deadline",
+            ],
+        },
     }]
 
 
