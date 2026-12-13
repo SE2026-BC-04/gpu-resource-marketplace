@@ -24,6 +24,7 @@ FULL_GATE_JOBS = (
     "simulator",
     "frontend",
     "storage-s3-compat",
+    "contracts-foundry",
     "compose-integration",
     "image-archive-roundtrip",
     "local-setup-powershell",

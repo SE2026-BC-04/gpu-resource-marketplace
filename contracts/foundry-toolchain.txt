@@ -1,0 +1,18 @@
+# Foundry used to build and test this directory.
+# This file is a record; no tool reads it.
+
+version: v1.10.1
+commit:  7c15a1dd0ca75f2b4d6d7961ac55aacbe5cf6378
+
+# Release archives, https://github.com/foundry-rs/foundry/releases/tag/v1.10.1
+sha256 foundry_v1.10.1_win32_amd64.zip:    997c006ff3ba51f685886c1cb4d4a81eae3643b531ede0a1b84b312507f46d8e
+sha256 foundry_v1.10.1_linux_amd64.tar.gz: 577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc
+
+# Install, with foundryup:
+foundryup --install v1.10.1
+
+# Install, without foundryup: download the archive, compare its hash, unpack it and put it on PATH.
+sha256sum foundry_v1.10.1_linux_amd64.tar.gz
+
+# Check (must show Version 1.10.1 and the commit above):
+forge --version
