@@ -4,9 +4,9 @@
   "chainId": 31337,
   "cabi": {
     "pullRequest": 198,
-    "revision": "7ab0304f6a5220ae604b264def977690a6985d7b",
-    "tree": "cea55210a1f150bd2de454a5df34cce575aa9e04",
-    "status": "PROPOSED_NOT_FROZEN"
+    "revision": "26240d0b366cf02d55961deaed22a7b107434d14",
+    "tree": "fe0316fa721a437ed1b44d77ce4e5a48f7caafc6",
+    "status": "FROZEN"
   },
   "foundry": {
     "sourcePullRequest": 211,
@@ -19,6 +19,26 @@
     "linuxArchiveSha256": "577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc",
     "windowsArchiveSha256": "997c006ff3ba51f685886c1cb4d4a81eae3643b531ede0a1b84b312507f46d8e"
   },
+  "implementationSources": [
+    {
+      "contract": "ComputeToken",
+      "pullRequest": 211,
+      "revision": "7d3da6867791843e7fc4d9a50c50f29108403023",
+      "tree": "afb8dd9d8d1765f165db17d39852068400e38d34"
+    },
+    {
+      "contract": "GPURegistry",
+      "pullRequest": 211,
+      "revision": "7d3da6867791843e7fc4d9a50c50f29108403023",
+      "tree": "afb8dd9d8d1765f165db17d39852068400e38d34"
+    },
+    {
+      "contract": "ResultAnchor",
+      "pullRequest": 232,
+      "revision": "1eec439f7a208096ee78a02ce60668ddd5bd1169",
+      "tree": "9bb62d4e5f43f20f2ae0b096a9ecb2f01212b658"
+    }
+  ],
   "requiredContracts": [
     "ComputeToken",
     "GPURegistry",
@@ -27,11 +47,11 @@
   ],
   "availableImplementations": [
     "ComputeToken",
-    "GPURegistry"
+    "GPURegistry",
+    "ResultAnchor"
   ],
   "missingImplementations": [
-    "JobEscrow",
-    "ResultAnchor"
+    "JobEscrow"
   ],
   "deploymentAllowed": false,
   "deploymentStatus": "NOT_RUN"

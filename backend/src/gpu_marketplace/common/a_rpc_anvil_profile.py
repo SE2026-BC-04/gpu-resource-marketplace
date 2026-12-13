@@ -39,6 +39,7 @@ class AnvilProfile:
     foundry_windows_archive_sha256: str
     required_contracts: tuple[str, ...]
     available_implementations: tuple[str, ...]
+    implementation_sources: tuple[tuple[str, int, str, str], ...]
     missing_contracts: tuple[str, ...]
     deployment_allowed: bool
     deployment_status: str
@@ -53,9 +54,9 @@ class AnvilManifestAssessment:
 
 _EXPECTED_CABI = {
     "pullRequest": 198,
-    "revision": "7ab0304f6a5220ae604b264def977690a6985d7b",
-    "tree": "cea55210a1f150bd2de454a5df34cce575aa9e04",
-    "status": "PROPOSED_NOT_FROZEN",
+    "revision": "26240d0b366cf02d55961deaed22a7b107434d14",
+    "tree": "fe0316fa721a437ed1b44d77ce4e5a48f7caafc6",
+    "status": "FROZEN",
 }
 _EXPECTED_FOUNDRY = {
     "sourcePullRequest": 211,
@@ -69,6 +70,11 @@ _EXPECTED_FOUNDRY = {
     "windowsArchiveSha256": "997c006ff3ba51f685886c1cb4d4a81eae3643b531ede0a1b84b312507f46d8e",
 }
 _REQUIRED_CONTRACTS = ("ComputeToken", "GPURegistry", "JobEscrow", "ResultAnchor")
+_EXPECTED_IMPLEMENTATION_SOURCES = (
+    ("ComputeToken", 211, "7d3da6867791843e7fc4d9a50c50f29108403023", "afb8dd9d8d1765f165db17d39852068400e38d34"),
+    ("GPURegistry", 211, "7d3da6867791843e7fc4d9a50c50f29108403023", "afb8dd9d8d1765f165db17d39852068400e38d34"),
+    ("ResultAnchor", 232, "1eec439f7a208096ee78a02ce60668ddd5bd1169", "9bb62d4e5f43f20f2ae0b096a9ecb2f01212b658"),
+)
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -89,7 +95,14 @@ def load_anvil_profile(path: Path) -> AnvilProfile:
         raise AnvilProfileFailure(AnvilProfileFailureCode.PROVENANCE)
     cabi = raw.get("cabi")
     foundry = raw.get("foundry")
+    implementation_sources = raw.get("implementationSources")
     if cabi != _EXPECTED_CABI or foundry != _EXPECTED_FOUNDRY:
+        raise AnvilProfileFailure(AnvilProfileFailureCode.PROVENANCE)
+    expected_sources = [
+        {"contract": contract, "pullRequest": pr, "revision": revision, "tree": tree}
+        for contract, pr, revision, tree in _EXPECTED_IMPLEMENTATION_SOURCES
+    ]
+    if implementation_sources != expected_sources:
         raise AnvilProfileFailure(AnvilProfileFailureCode.PROVENANCE)
     chain_id = raw.get("chainId")
     if type(chain_id) is not int or chain_id != 31337:
@@ -118,7 +131,7 @@ def load_anvil_profile(path: Path) -> AnvilProfile:
         or tuple(required) != _REQUIRED_CONTRACTS
         or set(available) & set(missing)
         or set(available) | set(missing) != set(required)
-        or set(missing) != {"JobEscrow", "ResultAnchor"}
+        or set(missing) != {"JobEscrow"}
     ):
         raise AnvilProfileFailure(AnvilProfileFailureCode.DEPENDENCY)
     return AnvilProfile(
@@ -137,6 +150,7 @@ def load_anvil_profile(path: Path) -> AnvilProfile:
         foundry_windows_archive_sha256=foundry["windowsArchiveSha256"],
         required_contracts=tuple(required),
         available_implementations=tuple(available),
+        implementation_sources=_EXPECTED_IMPLEMENTATION_SOURCES,
         missing_contracts=tuple(missing),
         deployment_allowed=False,
         deployment_status=raw["deploymentStatus"],
@@ -151,7 +165,7 @@ def assess_anvil_manifest(
         raise AnvilProfileFailure(AnvilProfileFailureCode.MANIFEST_CLASS)
     if result.manifest.get("chainId") != profile.chain_id:
         raise AnvilProfileFailure(AnvilProfileFailureCode.CHAIN_ID)
-    if profile.deployment_allowed or profile.cabi_status == "FROZEN":
+    if profile.deployment_allowed:
         raise AnvilProfileFailure(AnvilProfileFailureCode.DEPENDENCY)
     if profile.missing_contracts:
         status = "BLOCKED_MISSING_CONTRACT_ARTIFACTS"
