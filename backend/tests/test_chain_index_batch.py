@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+from gpu_marketplace.common.a_rpc_manifest import load_cabi_artifacts
 from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey
 from gpu_marketplace.chain_index.indexer import (
     BoundedEscrowIndexer,
@@ -492,6 +493,21 @@ def test_complete_event_inventory_comes_from_verified_cabi_shape():
     assert topics[T_FUND] == "Funded"
     assert topics[T_BOUND] == "Bound"
     assert topics[word(901)] == "Other"
+
+
+def test_event_topics_from_actual_cabi_loader_accepts_immutable_inventory():
+    from gpu_marketplace.common.a_rpc_manifest import load_cabi_artifacts
+
+    artifacts = load_cabi_artifacts()
+    events = artifacts.signatures["contracts"]["JobEscrow"]["events"]
+    assert isinstance(events, tuple)
+
+    topics = event_topics_from_cabi(artifacts)
+    assert set(topics) == {
+        bytes.fromhex(event["topic0"][2:])
+        for event in events
+    }
+    assert event_topics_from_cabi() == topics
 
 
 def test_supported_non_projection_event_is_retained_without_escrow_projection():

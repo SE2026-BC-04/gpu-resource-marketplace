@@ -90,7 +90,11 @@ def event_topics_from_cabi(artifacts: object | None = None) -> Mapping[bytes, st
     contracts = signatures.get("contracts")
     job_escrow = contracts.get("JobEscrow") if isinstance(contracts, Mapping) else None
     events = job_escrow.get("events") if isinstance(job_escrow, Mapping) else None
-    if not isinstance(events, list) or not events:
+    if (
+        not isinstance(events, Sequence)
+        or isinstance(events, (str, bytes, bytearray))
+        or not events
+    ):
         raise ValueError("pinned JobEscrow event inventory is missing")
     projection = {
         "EscrowFunded": "Funded",
