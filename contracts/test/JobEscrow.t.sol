@@ -775,6 +775,25 @@ contract JobEscrowSignerTest is EscrowFixture {
 }
 
 contract JobEscrowRolesTest is FundedEscrowFixture {
+    /// CONTRACTS.md section 10.2: access control comes before the action ID, so an unauthorized caller learns
+    /// nothing about it.
+    function test_access_control_is_checked_before_the_action_id() public {
+        _bind(ID, ACTION);
+        bytes32[2] memory ids = [bytes32(0), ACTION];
+        for (uint256 i = 0; i < ids.length; i++) {
+            _bindRefused(STRANGER, ID, ids[i], _unauthorized(STRANGER, escrow.BINDER_ROLE()));
+            _settleRefused(STRANGER, ID, PAY, ids[i], _unauthorized(STRANGER, escrow.SETTLEMENT_ROLE()));
+        }
+    }
+
+    /// The action ID comes before the conditions of the function.
+    function test_the_action_id_is_checked_before_the_conditions() public {
+        vm.prank(PAUSER);
+        escrow.pauseFunding();
+        _bindRefused(BINDER, keccak256("unused"), bytes32(0), _error(JobEscrow.ZeroValue.selector));
+        _settleRefused(SETTLER, keccak256("unused"), 0, bytes32(0), _error(JobEscrow.ZeroValue.selector));
+    }
+
     /// Each account may only do what its role allows (CONTRACTS.md section 2, INV-10).
     function test_role_isolation() public {
         bytes32 second = _fundSecond();
