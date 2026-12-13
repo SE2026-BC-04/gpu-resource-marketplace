@@ -41,6 +41,8 @@ from gpu_marketplace.repositories.jobs import (
 from gpu_marketplace.repositories.job_submit import PostgresJobSubmissionStore
 from gpu_marketplace.repositories.listings import PostgresListingUnitOfWork
 from gpu_marketplace.repositories.worker_reputation import PostgresWorkerReputationReader
+from gpu_marketplace.results.router import create_signed_result_router
+from gpu_marketplace.results.signed_result_read import PostgresSignedResultReader
 from gpu_marketplace.api.callback_cleanup_owner import CallbackCleanupOwner
 from gpu_marketplace.api.disposable_callback_profile import DisposableCallbackProfile
 from gpu_marketplace.api.admin_dashboard import create_admin_dashboard_router
@@ -215,6 +217,12 @@ def create_app(
             cancel_service=jobs_cancel_service,
             submit_service=jobs_submit_service,
             principal_provider=principal_dependency,
+        )
+    )
+    app.include_router(
+        create_signed_result_router(
+            reader=PostgresSignedResultReader(account_sessions),
+            principal_dependency=principal_dependency,
         )
     )
     if disposable_callback_profile is not None:
