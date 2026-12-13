@@ -307,7 +307,7 @@ def deployment_logs() -> list[dict]:
 
 
 def test_deployment_block_initialization_persists_funding_and_binding_together():
-    rpc, store = Rpc(deployment_logs(), head=2), Store()
+    rpc, store = Rpc(deployment_logs(), head=2), Store(), Store()
 
     result = asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
 
