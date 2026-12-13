@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import threading
 from types import SimpleNamespace
 
@@ -516,6 +517,32 @@ def test_empty_scan_heartbeat_is_progress_and_stall_hook_fails_fast() -> None:
         assert supervisor.active_task_count == 0
 
     asyncio.run(scenario())
+
+
+def test_supervisor_progress_emits_low_cardinality_group_health_metric(caplog) -> None:
+    supervisor = ManagerSupervisor()
+    context = ManagerGroupContext(supervisor, ManagerGroup.OUTBOX_DISPATCH_RETRY)
+
+    with caplog.at_level(logging.INFO, logger="gpu_marketplace.manager.supervisor"):
+        context.report_transient(TransientManagerDependencyError("sensitive dependency detail"))
+        context.report_recovered()
+        context.heartbeat()
+        context.heartbeat()
+
+    progress = [record for record in caplog.records if record.getMessage() == "manager_group_progress"]
+    assert len(progress) == 2
+    assert all(record.manager_group == "outbox_dispatch_retry" for record in progress)
+    assert all(record.manager_lifecycle == "RUNNING" for record in progress)
+    assert progress[0].progress_count == 1
+    assert progress[1].progress_count == 2
+    assert progress[1].progress_interval_ms >= 0
+    assert not hasattr(progress[1], "job_id")
+    degraded = next(record for record in caplog.records if record.getMessage() == "manager_group_degraded")
+    recovered = next(record for record in caplog.records if record.getMessage() == "manager_group_recovered")
+    assert degraded.manager_lifecycle == "DEGRADED"
+    assert degraded.error_type == "TransientManagerDependencyError"
+    assert recovered.manager_lifecycle == "RUNNING"
+    assert "sensitive dependency detail" not in caplog.text
 
 
 def test_missing_runners_are_blocked_and_never_reported_ready() -> None:
