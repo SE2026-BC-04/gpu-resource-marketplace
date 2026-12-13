@@ -36,16 +36,25 @@ class IndexerConfig:
     finality_depth: int
     max_block_span: int
     max_logs_per_range: int
+    max_batches_per_cycle: int
     event_topics: Mapping[bytes, str]
     block_by_number_method: object
 
     def __post_init__(self) -> None:
-        for name in ("deploy_block", "finality_depth", "max_block_span", "max_logs_per_range"):
+        for name in (
+            "deploy_block",
+            "finality_depth",
+            "max_block_span",
+            "max_logs_per_range",
+            "max_batches_per_cycle",
+        ):
             value = getattr(self, name)
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a non-negative explicit integer")
         if self.max_block_span < 1 or self.max_logs_per_range < 1:
             raise ValueError("RPC bounds must be positive")
+        if self.max_batches_per_cycle < 1:
+            raise ValueError("max_batches_per_cycle must be positive")
         if self.block_by_number_method is None:
             raise ValueError("the canonical A-RPC BLOCK_BY_NUMBER method is required")
         if not self.event_topics or any(type(k) is not bytes or len(k) != 32 for k in self.event_topics):
@@ -60,6 +69,7 @@ class CycleResult:
     checkpoint: int | None
     applied_batches: int
     pending_from: int | None
+    finalized_backlog_from: int | None = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +121,10 @@ class ChainIndexFault(RuntimeError):
         super().__init__(reason)
 
 
+class _RemovedFinalizedLog(ChainIndexFault):
+    """An RPC provider reported a removed log for a range requested as finalized."""
+
+
 class BoundedEscrowIndexer:
     """Pure coordinator for one escrow deployment. Persistence remains behind B04B."""
 
@@ -129,6 +143,10 @@ class BoundedEscrowIndexer:
             raise ChainIndexFault("CHAIN_ID_MISMATCH")
         head = await self._block(None)
         finalized_height = head.number - self._cfg.finality_depth
+        unfinalized_from = finalized_height + 1 if finalized_height < head.number else None
+        self._pending = (
+            ((unfinalized_from, head.number),) if unfinalized_from is not None else ()
+        )
         checkpoint = self._store.read_checkpoint(self._cfg.stream)
         if checkpoint is None:
             if finalized_height < self._cfg.deploy_block:
@@ -156,16 +174,17 @@ class BoundedEscrowIndexer:
         if canonical.block_hash != checkpoint.block_hash:
             return await self._quarantine(checkpoint.generation, "FINALIZED_REORG")
         if finalized_height <= checkpoint.block_number:
-            pending_from = checkpoint.block_number + 1 if checkpoint.block_number < head.number else None
-            self._pending = ((pending_from, head.number),) if pending_from is not None else ()
-            return CycleResult(checkpoint.block_number, 0, pending_from)
+            return CycleResult(checkpoint.block_number, 0, unfinalized_from)
         first = checkpoint.block_number + 1
-        pending_end = head.number
-        self._pending = (first, pending_end)
         applied = 0
-        while first <= finalized_height:
+        while first <= finalized_height and applied < self._cfg.max_batches_per_cycle:
             last = min(finalized_height, first + self._cfg.max_block_span - 1)
-            logs = await self._bounded_logs(first, last)
+            try:
+                logs = await self._bounded_logs(first, last)
+            except _RemovedFinalizedLog:
+                return await self._quarantine(
+                    checkpoint.generation, "REMOVED_FINALIZED_LOG"
+                )
             blocks = tuple([await self._block(n) for n in range(first, last + 1)])
             # Recheck the chain boundary after the RPC batch, before any database transaction.
             if (await self._block(blocks[-1].number)).block_hash != blocks[-1].block_hash:
@@ -176,9 +195,10 @@ class BoundedEscrowIndexer:
             except ValueError:
                 return await self._quarantine(checkpoint.generation, "MALFORMED_FINALIZED_BATCH")
             changes = tuple(item.change for item in logs if item.change is not None)
+            expected_generation = checkpoint.generation
             try:
                 result = self._store.apply_finalized(
-                    self._cfg.stream, checkpoint.generation, checkpoint.block_number, blocks, events, changes
+                    self._cfg.stream, expected_generation, checkpoint.block_number, blocks, events, changes
                 )
             except CommitOutcomeUnknown:
                 readback = self._store.read_batch(self._cfg.stream, first, last)
@@ -187,12 +207,12 @@ class BoundedEscrowIndexer:
                 elif (readback.checkpoint is not None
                       and readback.checkpoint.block_number == checkpoint.block_number
                       and readback.checkpoint.block_hash == checkpoint.block_hash
-                      and readback.checkpoint.generation == checkpoint.generation
+                      and readback.checkpoint.generation == expected_generation
                       and readback.checkpoint.quarantine_reason is None
                       and not readback.blocks and not readback.events):
                     # Locking readback proved rollback. Re-submit the same immutable batch once.
                     result = self._store.apply_finalized(
-                        self._cfg.stream, checkpoint.generation, checkpoint.block_number, blocks, events, changes
+                        self._cfg.stream, expected_generation, checkpoint.block_number, blocks, events, changes
                     )
                 else:
                     conflict_generation = readback.checkpoint.generation if readback.checkpoint is not None else checkpoint.generation
@@ -203,8 +223,23 @@ class BoundedEscrowIndexer:
                     raise ChainIndexFault("CHECKPOINT_READBACK_MISSING")
                 if checkpoint.quarantine_reason is not None:
                     raise ChainIndexFault("STREAM_QUARANTINED")
+                if checkpoint.generation != expected_generation:
+                    raise ChainIndexFault("STALE_GENERATION")
+                if checkpoint.block_number < last:
+                    raise ChainIndexFault("CHECKPOINT_DID_NOT_ADVANCE")
+                if (
+                    checkpoint.block_number == last
+                    and checkpoint.block_hash != blocks[-1].block_hash
+                ):
+                    raise ChainIndexFault("CHECKPOINT_READBACK_CONFLICT")
+                if checkpoint.block_number > last:
+                    current_head = await self._block(checkpoint.block_number)
+                    if current_head.block_hash != checkpoint.block_hash:
+                        return await self._quarantine(
+                            checkpoint.generation, "FINALIZED_REORG"
+                        )
                 applied += 1
-                first = last + 1
+                first = checkpoint.block_number + 1
                 continue
             if result is ApplyResult.STALE_CHECKPOINT:
                 raise ChainIndexFault("STALE_GENERATION")
@@ -212,11 +247,13 @@ class BoundedEscrowIndexer:
                 raise ChainIndexFault("STREAM_QUARANTINED")
             if result in {ApplyResult.GAP, ApplyResult.CONFLICT}:
                 return await self._quarantine(checkpoint.generation, result.value)
-        pending_from = finalized_height + 1 if finalized_height < head.number else None
-        self._pending = ((pending_from, head.number),) if pending_from is not None else ()
-        return CycleResult(checkpoint.block_number, applied, pending_from)
+        backlog_from = first if first <= finalized_height else None
+        return CycleResult(
+            checkpoint.block_number, applied, unfinalized_from, backlog_from
+        )
 
     async def _quarantine(self, generation: int | None, reason: str) -> CycleResult:
+        self._pending = ()
         current = self._store.read_checkpoint(self._cfg.stream)
         if generation is None:
             generation = current.generation if current is not None else 0
@@ -252,6 +289,19 @@ class BoundedEscrowIndexer:
                 "fromBlock": hex(lo), "toBlock": hex(hi),
                 "topics": [ ["0x" + topic.hex() for topic in self._cfg.event_topics] ],
             })
+            if type(result) is not list:
+                raise ChainIndexFault("MALFORMED_LOG_RANGE")
+            for raw in result:
+                if not isinstance(raw, Mapping):
+                    raise ChainIndexFault("MALFORMED_LOG_RANGE")
+                number = _quantity(raw.get("blockNumber"))
+                if number < lo or number > hi:
+                    raise ChainIndexFault("LOG_OUTSIDE_REQUESTED_RANGE")
+                removed = raw.get("removed", False)
+                if type(removed) is not bool:
+                    raise ChainIndexFault("MALFORMED_LOG_REMOVED_FLAG")
+                if removed:
+                    raise _RemovedFinalizedLog("REMOVED_FINALIZED_LOG")
             if len(result) > self._cfg.max_logs_per_range:
                 if lo == hi:
                     raise ChainIndexFault("BLOCK_LOG_LIMIT_EXCEEDED")
@@ -295,6 +345,11 @@ def _word_address(word: bytes) -> bytes:
 
 
 def _decode_log(raw: Mapping[str, object], config: IndexerConfig) -> _Log:
+    removed = raw.get("removed", False)
+    if type(removed) is not bool:
+        raise ChainIndexFault("MALFORMED_LOG_REMOVED_FLAG")
+    if removed:
+        raise _RemovedFinalizedLog("REMOVED_FINALIZED_LOG")
     topics_raw = raw.get("topics")
     if not isinstance(topics_raw, list) or not 1 <= len(topics_raw) <= 4:
         raise ChainIndexFault("MALFORMED_TOPICS")

@@ -39,7 +39,7 @@ def word(n: int) -> bytes:
 def config(**kwargs):
     values = dict(
         stream=STREAM, deploy_block=1, finality_depth=1,
-        max_block_span=8, max_logs_per_range=100,
+        max_block_span=8, max_logs_per_range=100, max_batches_per_cycle=4,
         event_topics={T_FUND: "Funded", T_BOUND: "Bound", T_PAID: "Paid",
                       T_REFUNDED: "Refunded", T_RECLAIMED: "Reclaimed"},
         block_by_number_method=object(),
@@ -57,8 +57,9 @@ def log(topic: bytes, number: int, topics: list[bytes], data: bytes = b"") -> di
 
 
 class Rpc:
-    def __init__(self, logs=()):
+    def __init__(self, logs=(), head=4):
         self.logs = list(logs)
+        self.head = head
         self.filters = []
         self.block_requests = []
 
@@ -67,7 +68,7 @@ class Rpc:
 
     async def request(self, method, params):
         self.block_requests.append(params[0])
-        number = 4 if params[0] == "latest" else int(params[0], 16)
+        number = self.head if params[0] == "latest" else int(params[0], 16)
         return {"number": hex(number), "hash": hx(word(number)), "parentHash": hx(word(max(0, number-1))), "timestamp": hex(1000+number)}
 
     async def get_logs(self, filter_):
@@ -119,6 +120,139 @@ def test_fetch_is_bounded_and_only_finalized_blocks_are_applied():
     assert all(int(c["toBlock"], 16) <= 3 for c in rpc.filters)
     assert [e.block_number for e in store.calls[0][1]] == [2, 3]
     assert len(store.calls[0][2]) == 2
+
+
+def test_run_once_stops_at_its_batch_budget_and_next_cycle_resumes_from_checkpoint():
+    rpc, store = Rpc(head=6), Store()
+    indexer = BoundedEscrowIndexer(rpc, store, config(max_block_span=1, max_batches_per_cycle=2))
+
+    first = asyncio.run(indexer.run_once())
+
+    assert first.checkpoint == 3
+    assert first.applied_batches == 2
+    assert first.finalized_backlog_from == 4
+    assert first.pending_from == 6
+    assert [call[0][0].number for call in store.calls] == [2, 3]
+
+    store.calls.clear()
+    second = asyncio.run(indexer.run_once())
+
+    assert second.checkpoint == 5
+    assert second.applied_batches == 2
+    assert second.finalized_backlog_from is None
+    assert second.pending_from == 6
+    assert [call[0][0].number for call in store.calls] == [4, 5]
+
+
+def test_run_once_batch_budget_applies_across_one_multi_block_batch():
+    rpc, store = Rpc(head=6), Store()
+    indexer = BoundedEscrowIndexer(
+        rpc, store, config(max_block_span=2, max_batches_per_cycle=1)
+    )
+
+    result = asyncio.run(indexer.run_once())
+
+    assert result.checkpoint == 3
+    assert result.applied_batches == 1
+    assert result.finalized_backlog_from == 4
+    assert [call[0][0].number for call in store.calls] == [2]
+    assert [call[0][-1].number for call in store.calls] == [3]
+
+
+@pytest.mark.parametrize("budget", [0, -1, True, 1.5])
+def test_batch_budget_must_be_a_positive_explicit_integer(budget):
+    with pytest.raises(ValueError, match="max_batches_per_cycle"):
+        config(max_batches_per_cycle=budget)
+
+
+def test_log_outside_the_requested_rpc_range_is_rejected_without_projection():
+    stray = log(T_FUND, 3, [word(1), word(2), word(3)], word(5) + word(6))
+
+    class OutOfRangeRpc(Rpc):
+        async def get_logs(self, filter_):
+            self.filters.append(filter_)
+            return [stray]
+
+    rpc, store = OutOfRangeRpc(), Store()
+    indexer = BoundedEscrowIndexer(rpc, store, config(max_block_span=1))
+
+    with pytest.raises(ChainIndexFault, match="LOG_OUTSIDE_REQUESTED_RANGE"):
+        asyncio.run(indexer.run_once())
+
+    assert store.calls == []
+    assert store.checkpoint.block_number == 1
+    assert rpc.filters[0]["fromBlock"] == rpc.filters[0]["toBlock"] == "0x2"
+
+
+@pytest.mark.parametrize("response", [None, (), {}])
+def test_non_list_log_response_fails_closed_without_projection(response):
+    class MalformedRangeRpc(Rpc):
+        async def get_logs(self, filter_):
+            self.filters.append(filter_)
+            return response
+
+    rpc, store = MalformedRangeRpc(), Store()
+
+    with pytest.raises(ChainIndexFault, match="MALFORMED_LOG_RANGE"):
+        asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+
+    assert store.calls == []
+    assert store.checkpoint.block_number == 1
+
+
+def test_removed_log_in_a_finalized_range_quarantines_without_applying():
+    removed = log(T_FUND, 2, [word(1), word(2), word(3)], word(5) + word(6))
+    removed["removed"] = True
+    rpc, store = Rpc([removed]), Store()
+    indexer = BoundedEscrowIndexer(rpc, store, config())
+
+    with pytest.raises(ChainIndexFault) as caught:
+        asyncio.run(indexer.run_once())
+
+    assert caught.value.reason == "REMOVED_FINALIZED_LOG"
+    assert store.calls == []
+    assert store.quarantines == ["REMOVED_FINALIZED_LOG"]
+    assert store.checkpoint.quarantine_reason == "REMOVED_FINALIZED_LOG"
+    assert indexer.pending_observations == ()
+
+
+@pytest.mark.parametrize("removed", [None, 1, "true"])
+def test_removed_log_flag_must_be_a_boolean(removed):
+    item = log(T_FUND, 2, [word(1), word(2), word(3)], word(5) + word(6))
+    item["removed"] = removed
+
+    with pytest.raises(ChainIndexFault, match="MALFORMED_LOG_REMOVED_FLAG"):
+        _decode_log(item, config())
+
+
+def test_partial_cycle_failure_keeps_committed_checkpoint_for_next_run():
+    second_batch_log = log(T_FUND, 3, [word(1), word(2), word(3)], word(5) + word(6))
+
+    class FailSecondRangeOnceRpc(Rpc):
+        failed = False
+
+        async def get_logs(self, filter_):
+            lo = int(filter_["fromBlock"], 16)
+            if lo == 3 and not self.failed:
+                self.failed = True
+                raise RuntimeError("temporary RPC failure")
+            return await super().get_logs(filter_)
+
+    rpc, store = FailSecondRangeOnceRpc([second_batch_log]), Store()
+    indexer = BoundedEscrowIndexer(rpc, store, config(max_block_span=1, max_batches_per_cycle=2))
+
+    with pytest.raises(RuntimeError, match="temporary RPC failure"):
+        asyncio.run(indexer.run_once())
+
+    assert store.checkpoint.block_number == 2
+    assert len(store.calls) == 1
+
+    resumed = asyncio.run(indexer.run_once())
+
+    assert resumed.checkpoint == 3
+    assert resumed.applied_batches == 1
+    assert store.checkpoint.block_number == 3
+    assert [call[0][0].number for call in store.calls] == [2, 3]
 
 
 def test_unknown_commit_is_reconciled_by_exact_range_then_same_batch_retry():
@@ -186,6 +320,38 @@ def test_stale_generation_never_advances_or_retries_batch():
         asyncio.run(BoundedEscrowIndexer(Rpc(), store, config()).run_once())
     assert store.checkpoint.block_number == 1
     assert len(store.calls) == 1
+
+
+def test_store_cannot_report_applied_without_advancing_the_checkpoint():
+    class NonAdvancingStore(Store):
+        def apply_finalized(self, stream, expected_generation, expected_block, blocks, events, projection_changes):
+            self.calls.append((blocks, events, projection_changes))
+            return ApplyResult.APPLIED
+
+    rpc, store = Rpc(), NonAdvancingStore()
+
+    with pytest.raises(ChainIndexFault, match="CHECKPOINT_DID_NOT_ADVANCE"):
+        asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+
+    assert store.checkpoint.block_number == 1
+    assert len(store.calls) == 1
+
+
+def test_unknown_commit_retry_is_limited_to_one_same_batch_submission():
+    class AlwaysUnknownStore(Store):
+        def apply_finalized(self, stream, expected_generation, expected_block, blocks, events, projection_changes):
+            self.calls.append((blocks, events, projection_changes))
+            raise CommitOutcomeUnknown()
+
+    store = AlwaysUnknownStore()
+
+    with pytest.raises(CommitOutcomeUnknown):
+        asyncio.run(BoundedEscrowIndexer(Rpc(), store, config()).run_once())
+
+    assert len(store.calls) == 2
+    assert store.calls[0] == store.calls[1]
+    assert store.checkpoint.block_number == 1
+    assert store.quarantines == []
 
 
 def test_event_block_hash_mismatch_is_quarantined_before_apply():
