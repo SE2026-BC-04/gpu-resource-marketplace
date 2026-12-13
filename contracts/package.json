@@ -1,0 +1,16 @@
+{
+  "name": "gpu-marketplace-contracts",
+  "private": true,
+  "license": "UNLICENSED",
+  "scripts": {
+    "test": "forge test",
+    "check:abi": "forge build && node tools/check_abi.mjs",
+    "check:digests": "node tools/check_digests.mjs"
+  },
+  "dependencies": {
+    "@openzeppelin/contracts": "5.6.1"
+  },
+  "devDependencies": {
+    "@noble/hashes": "2.5.0"
+  }
+}

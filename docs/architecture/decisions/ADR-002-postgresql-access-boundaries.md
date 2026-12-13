@@ -7,6 +7,8 @@
 **Implementation and tests:** `NOT_RUN`; neither database privileges nor transaction behavior have been implemented or verified.  
 **Repository path:** `docs/architecture/decisions/ADR-002-postgresql-access-boundaries.md`
 
+Phase 3 delta (TV1 authority-approved scope; overlay remains proposed until it lands on `main`): see [NORMATIVE_DELTA_C_ABI.md](../phases/phase3-mvp/NORMATIVE_DELTA_C_ABI.md). Until landing, this document stays binding as written; after landing, the overlay prevails for Phase 3 only within its approved scope. Technical reviews, affected-owner confirmations and CI remain required.
+
 ## 1. Context and goal
 
 The Backend API must respond to interactive user requests, while the automated Manager performs asynchronous FIFO scheduling, capacity allocation, cryptographic result verification, Dispute decisions, Reputation effects and data cleanup. Both need consistent, durable PostgreSQL transactions over shared business state.

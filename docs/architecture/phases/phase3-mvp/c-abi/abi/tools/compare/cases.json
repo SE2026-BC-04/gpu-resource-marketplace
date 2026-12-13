@@ -1,0 +1,42 @@
+{
+  "meta": {
+    "status": "PROPOSED, not frozen",
+    "rule": "../../README.md, section Canonical serialization and hash",
+    "format": "Declaration.sol and Implementation.sol are compiled with the pinned compiler. Each case replaces `find` (which must occur exactly once) in the implementation by `replace`. `expect` lists the failed checks: E_ABI_HASH (canonical callable ABI differs from the declaration), E_CONSTRUCTOR (constructor differs from the pinned one), E_ABI_ENTRY (an entry type that the rule forbids).",
+    "values": "Sample sources for testing the tool only. Not contracts of this project."
+  },
+  "pinnedConstructor": ["bytes32 deploymentId_", "uint64 limit_", "address owner_"],
+  "cases": [
+    { "id": "C-01", "description": "implementation with constructor and bodies against its declaration", "edits": [], "expect": [] },
+    {
+      "id": "C-02",
+      "description": "constructor parameter type changed",
+      "edits": [{ "find": "uint64 limit_, address owner_) {", "replace": "uint128 limit_, address owner_) {" }, { "find": "limit = limit_;", "replace": "limit = uint64(limit_);" }],
+      "expect": ["E_CONSTRUCTOR"]
+    },
+    {
+      "id": "C-03",
+      "description": "constructor parameter order changed",
+      "edits": [{ "find": "uint64 limit_, address owner_) {", "replace": "address owner_, uint64 limit_) {" }],
+      "expect": ["E_CONSTRUCTOR"]
+    },
+    {
+      "id": "C-04",
+      "description": "a function that the declaration does not have",
+      "edits": [{ "find": "    function valueOf(", "replace": "    function extra() external {}\n\n    function valueOf(" }],
+      "expect": ["E_ABI_HASH"]
+    },
+    {
+      "id": "C-05",
+      "description": "a receive function",
+      "edits": [{ "find": "    function valueOf(", "replace": "    receive() external payable {}\n\n    function valueOf(" }],
+      "expect": ["E_ABI_ENTRY"]
+    },
+    {
+      "id": "C-06",
+      "description": "a fallback function",
+      "edits": [{ "find": "    function valueOf(", "replace": "    fallback() external {}\n\n    function valueOf(" }],
+      "expect": ["E_ABI_ENTRY"]
+    }
+  ]
+}

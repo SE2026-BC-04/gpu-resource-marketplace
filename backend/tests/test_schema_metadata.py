@@ -287,17 +287,51 @@ PHASE3_UNIQUES = {"uq_disputes_job_id", "uq_disputes_job_id_id", "uq_retention_e
 PHASE3_INDEXES = {"ix_disputes_open_retry", "ix_retention_exceptions_open_critical"}
 SUPERSEDED_CHECKS = {"ck_job_reputation_contributions_phase2_no_correction"}  # replaced by 0016
 
-ALL_TABLES = EXPECTED_TABLES | PHASE2_TABLES | PHASE3_TABLES
-ALL_FOREIGN_KEYS = {**EXPECTED_FOREIGN_KEYS, **PHASE2_FOREIGN_KEYS, **PHASE3_FOREIGN_KEYS}
+# B-STORE (0019): three tables that reference only ``users`` and each other.
+STORAGE_TABLES = {"storage_objects", "storage_operations", "storage_quotas"}
+STORAGE_FOREIGN_KEYS = {
+    "fk_storage_objects_owner": ("storage_objects", ("owner_id",), "users", ("id",), "RESTRICT"),
+    "fk_storage_objects_source": ("storage_objects", ("source_object_id",), "storage_objects", ("id",), "RESTRICT"),
+    "fk_storage_operations_object": ("storage_operations", ("object_id",), "storage_objects", ("id",), "RESTRICT"),
+    "fk_storage_quotas_owner": ("storage_quotas", ("owner_id",), "users", ("id",), "RESTRICT"),
+}
+STORAGE_CHECKS = {
+    "ck_storage_objects_purpose",
+    "ck_storage_objects_state",
+    "ck_storage_objects_origin",
+    "ck_storage_objects_size",
+    "ck_storage_objects_sha256",
+    "ck_storage_objects_attempts",
+    "ck_storage_objects_snapshot_source",
+    "ck_storage_objects_available_has_version",
+    "ck_storage_objects_deleted_at",
+    "ck_storage_operations_kind",
+    "ck_storage_operations_state",
+    "ck_storage_operations_generation",
+    "ck_storage_operations_closed_at",
+    "ck_storage_quotas_scope",
+    "ck_storage_quotas_nonnegative",
+    "ck_storage_quotas_physical_is_global",
+}
+STORAGE_UNIQUES = {"uq_storage_objects_owner_origin_request_key", "uq_storage_operations_object_generation"}
+STORAGE_INDEXES = {
+    "ix_storage_objects_state_reserved_until",
+    "ix_storage_operations_open",
+    "uq_storage_quotas_owner_purpose",
+    "uq_storage_quotas_global",
+}
+
+ALL_TABLES = EXPECTED_TABLES | PHASE2_TABLES | PHASE3_TABLES | STORAGE_TABLES
+ALL_FOREIGN_KEYS = {**EXPECTED_FOREIGN_KEYS, **PHASE2_FOREIGN_KEYS, **PHASE3_FOREIGN_KEYS, **STORAGE_FOREIGN_KEYS}
 OUTBOX_REPAIR_CHECKS = {
     "ck_execution_outbox_repair_version_nonneg",
     "ck_execution_outbox_repair_count_nonneg",
     "ck_execution_outbox_repair_lease_pair",
     "ck_execution_outbox_repair_state_lease",
 }
-ALL_CHECKS = (EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS | FENCE_CHECKS | PHASE3_CHECKS) - SUPERSEDED_CHECKS
-ALL_UNIQUES = EXPECTED_UNIQUES | PHASE2_UNIQUES | PHASE3_UNIQUES
-ALL_INDEXES = EXPECTED_INDEXES | PHASE2_INDEXES | PHASE3_INDEXES
+ALL_CHECKS = (EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS | FENCE_CHECKS | PHASE3_CHECKS | STORAGE_CHECKS) - SUPERSEDED_CHECKS
+ALL_UNIQUES = EXPECTED_UNIQUES | PHASE2_UNIQUES | PHASE3_UNIQUES | STORAGE_UNIQUES
+ALL_INDEXES = EXPECTED_INDEXES | PHASE2_INDEXES | PHASE3_INDEXES | STORAGE_INDEXES
 
 
 def _constraint_names(kind: type) -> set[str]:
@@ -309,9 +343,9 @@ def _constraint_names(kind: type) -> set[str]:
     }
 
 
-def test_metadata_contains_exactly_the_ten_phase_1b_six_phase_2b_and_two_phase_3_tables() -> None:
+def test_metadata_contains_exactly_the_ten_phase_1b_six_phase_2b_and_five_phase_3_tables() -> None:
     assert set(Base.metadata.tables) == ALL_TABLES
-    assert len(ALL_TABLES) == 18
+    assert len(ALL_TABLES) == 21
 
 
 def test_every_table_has_a_named_primary_key() -> None:
