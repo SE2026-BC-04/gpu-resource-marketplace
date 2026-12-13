@@ -1,19 +1,18 @@
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
-
 from gpu_marketplace.chain_relay import ports as p
-from gpu_marketplace.chain_relay.relay import Relay, Observation, transaction_hash
+from gpu_marketplace.chain_relay.relay import Observation, Relay, transaction_hash
 from gpu_marketplace.common.chain_values import (
-    DeploymentKey,
-    CommitOutcomeUnknown,
     ChainValueError,
+    CommitOutcomeUnknown,
+    DeploymentKey,
 )
 
-NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+NOW = datetime(2026, 1, 1, tzinfo=UTC)
 LANE = p.LaneKey(31337, b"s" * 20)
 ROLE = p.SignerRole.REGISTRAR
 

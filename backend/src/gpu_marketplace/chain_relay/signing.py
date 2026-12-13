@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from gpu_marketplace.common.chain_values import require, require_int
+
 from .ports import LaneKey, NewAction, StoredAttempt
 from .relay import transaction_hash, validate_action
 
@@ -39,14 +40,14 @@ class OfflineSigner:
         require(self.priority_fee <= self.fee_cap, "fees")
         require(lane.chain_id == action.deployment.chain_id, "chain")
         require(bytes.fromhex(self.account.address[2:]) == lane.signer, "signer")
-        fixed = dict(
-            chainId=lane.chain_id,
-            nonce=nonce,
-            to=action.deployment.contract,
-            data=action.calldata,
-            value=0,
-            gas=self.gas,
-        )
+        fixed = {
+            "chainId": lane.chain_id,
+            "nonce": nonce,
+            "to": action.deployment.contract,
+            "data": action.calldata,
+            "value": 0,
+            "gas": self.gas,
+        }
 
         def decode(raw):
             require(raw[:1] == b"\x02", "transaction_type")

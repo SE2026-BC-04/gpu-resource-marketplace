@@ -1,8 +1,8 @@
 """One bounded relay step. Caller supplies trusted signer and finalized chain observations."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
-from collections.abc import Callable
 
 from Crypto.Hash import keccak
 
@@ -12,6 +12,7 @@ from gpu_marketplace.common.chain_values import (
     require_bytes,
     require_int,
 )
+
 from . import ports as p
 
 
@@ -194,12 +195,11 @@ class Relay:
         require(self.ttl > timedelta(0) and bool(self.owner), "lease")
         db = self.store
         try:
-            if db.read_lane(self.lane) is None:
-                if (
-                    db.ensure_lane(self.lane, self.role, view.nonce)
-                    is not p.LaneResult.READY
-                ):
-                    return "WAIT"
+            if db.read_lane(self.lane) is None and (
+                db.ensure_lane(self.lane, self.role, view.nonce)
+                is not p.LaneResult.READY
+            ):
+                return "WAIT"
             claim = db.claim_lane(self.lane, self.owner, self.ttl)
             if claim is None:
                 return "WAIT"

@@ -5,10 +5,9 @@ from uuid import UUID
 
 import pytest
 from eth_account import Account
-
 from gpu_marketplace.chain_relay import ports as p
-from gpu_marketplace.chain_relay.signing import OfflineSigner
 from gpu_marketplace.chain_relay.relay import transaction_hash
+from gpu_marketplace.chain_relay.signing import OfflineSigner
 from gpu_marketplace.common.chain_values import ChainValueError
 
 
