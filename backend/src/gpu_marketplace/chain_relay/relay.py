@@ -20,6 +20,61 @@ def transaction_hash(raw: bytes) -> bytes:
     return keccak.new(digest_bits=256, data=raw).digest()
 
 
+_CALLS = {
+    p.ActionKind.MINT_CLAIM: "mintClaim(bytes32,address,uint64,uint64)",
+    p.ActionKind.REGISTER_PROVIDER: "registerProvider(bytes32,address,bytes32)",
+    p.ActionKind.UPDATE_PROVIDER: "updateProvider(bytes32,address,uint64,bytes32)",
+    p.ActionKind.DEACTIVATE_PROVIDER: "deactivateProvider(bytes32,uint64,bytes32)",
+    p.ActionKind.REACTIVATE_PROVIDER: "reactivateProvider(bytes32,address,uint64,bytes32)",
+    p.ActionKind.BIND: "bind(bytes32,bytes32)",
+    p.ActionKind.SETTLE: "settle(bytes32,uint8,bytes32)",
+    p.ActionKind.PUBLISH: "publish(bytes32,bytes32,uint16,bytes32)",
+}
+
+
+def validate_action(action: p.NewAction) -> None:
+    """SIGNING §8. All eight service calls have static arguments."""
+    signature = _CALLS[action.kind]
+    types = signature.split("(")[1][:-1].split(",")
+    require(transaction_hash(signature.encode())[:4] == action.selector, "selector")
+    data = action.calldata[4:]
+    require(len(data) == len(types) * 32, "calldata")
+    widths = {"address": 20, "uint64": 8, "uint16": 2, "uint8": 1, "bytes32": 32}
+    for i, name in enumerate(types):
+        require(not any(data[i * 32 : (i + 1) * 32 - widths[name]]), "padding")
+    require(data[:32] == action.business_id, "business_id")
+    mint = action.kind is p.ActionKind.MINT_CLAIM
+    require((data[:32] if mint else data[-32:]) == action.action_id, "action_id")
+    if action.kind is p.ActionKind.SETTLE:
+        require(data[63] == action.decision, "decision")
+    encoded = (
+        transaction_hash(b"FOXISM:ACTION:V1")
+        + action.deployment.deployment_id
+        + action.deployment.contract.rjust(32, b"\0")
+        + action.selector.ljust(32, b"\0")
+        + (data[32:] if mint else data[:-32])
+    )
+    require(transaction_hash(encoded) == action.expected_digest, "expected_digest")
+
+
+_ALLOWED = {
+    p.ActionKind.BIND: (
+        p.PreconditionCode.ESCROW_STATE_PASSED,
+        p.PreconditionCode.ESCROW_EXPIRED,
+    ),
+    p.ActionKind.SETTLE: (p.PreconditionCode.ESCROW_STATE_PASSED,),
+    p.ActionKind.MINT_CLAIM: (p.PreconditionCode.CLAIM_EXPIRED,),
+    **{
+        kind: (p.PreconditionCode.PROVIDER_VERSION_PASSED,)
+        for kind in (
+            p.ActionKind.UPDATE_PROVIDER,
+            p.ActionKind.DEACTIVATE_PROVIDER,
+            p.ActionKind.REACTIVATE_PROVIDER,
+        )
+    },
+}
+
+
 @dataclass(frozen=True)
 class Observation:
     """Trusted finalized view for this lane and action. Event already decoded against pinned ABI."""
@@ -87,6 +142,7 @@ class Relay:
             == (action.deployment, action.action_id),
             "proof",
         )
+        validate_action(action)
         require_int(view.nonce, "nonce")
         require_int(proof.block_number, "block")
         require_bytes(proof.block_hash, 32, "block_hash", nonzero=True)
@@ -216,6 +272,11 @@ class Relay:
             if proof.precondition_code is not None:
                 if live or not isinstance(proof.precondition_code, p.PreconditionCode):
                     return "WAIT"
+                if proof.precondition_code not in _ALLOWED.get(action.kind, ()) or any(
+                    r.outcome not in ("MINED_REVERTED", "CANNOT_TAKE_EFFECT")
+                    for r in rows
+                ):
+                    return "WAIT"
                 return db.close_action(
                     ref, p.ClosedState.NOT_APPLICABLE, proof, current.version
                 )
@@ -228,6 +289,11 @@ class Relay:
                 return self._broadcast(claim, latest)
             retry = bool(rows and not live)
             if retry:
+                if any(
+                    r.outcome not in ("MINED_REVERTED", "CANNOT_TAKE_EFFECT")
+                    for r in rows
+                ):
+                    return "WAIT"
                 # Other actions may have used this signer since our last revert.
                 last_nonce = max(row.nonce for row in rows)
                 winners = [

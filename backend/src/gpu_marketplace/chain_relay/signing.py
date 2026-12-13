@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 from gpu_marketplace.common.chain_values import require, require_int
 from .ports import LaneKey, NewAction, StoredAttempt
-from .relay import transaction_hash
+from .relay import transaction_hash, validate_action
 
 if TYPE_CHECKING:
     from eth_account.signers.local import LocalAccount
@@ -31,6 +31,7 @@ class OfflineSigner:
         from eth_account.typed_transactions import TypedTransaction
         from hexbytes import HexBytes
 
+        validate_action(action)
         require_int(nonce, "nonce")
         require_int(self.gas, "gas", minimum=1)
         require_int(self.fee_cap, "fee_cap", minimum=1)

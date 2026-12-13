@@ -9,23 +9,14 @@ from eth_account import Account
 from gpu_marketplace.chain_relay import ports as p
 from gpu_marketplace.chain_relay.signing import OfflineSigner
 from gpu_marketplace.chain_relay.relay import transaction_hash
-from gpu_marketplace.common.chain_values import DeploymentKey, ChainValueError
+from gpu_marketplace.common.chain_values import ChainValueError
 
 
 def test_offline_round_trip_and_replacement():
     key = Account.create()
     lane = p.LaneKey(31337, bytes.fromhex(key.address[2:]))
-    action = p.NewAction(
-        DeploymentKey(31337, b"t" * 20, b"d" * 32),
-        b"a" * 32,
-        p.ActionKind.REGISTER_PROVIDER,
-        b"abcd",
-        b"abcdpayload",
-        None,
-        b"h" * 32,
-        b"b" * 32,
-        UUID(int=1),
-    )
+    from test_a_relay import ACTION as action
+
     sign = OfflineSigner(key, 100000, 100, 2)
     raw = sign(lane, action, 5, None)
     assert Account.recover_transaction(raw) == key.address
@@ -46,7 +37,7 @@ def test_offline_round_trip_and_replacement():
     with pytest.raises(ChainValueError):
         sign(lane, action, 5, old)
     with pytest.raises(ChainValueError):
-        bump(lane, replace(action, calldata=b"abcdchanged"), 5, old)
+        bump(lane, replace(action, calldata=action.calldata[:-1] + b"x"), 5, old)
     with pytest.raises(ChainValueError):
         bump(lane, action, 6, old)
     with pytest.raises(ChainValueError):

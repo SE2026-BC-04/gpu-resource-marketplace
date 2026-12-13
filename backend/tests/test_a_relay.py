@@ -16,17 +16,41 @@ from gpu_marketplace.common.chain_values import (
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 LANE = p.LaneKey(31337, b"s" * 20)
 ROLE = p.SignerRole.REGISTRAR
-ACTION = p.NewAction(
-    DeploymentKey(31337, b"t" * 20, b"d" * 32),
-    b"a" * 32,
-    p.ActionKind.REGISTER_PROVIDER,
-    b"abcd",
-    b"abcdpayload",
-    None,
-    b"h" * 32,
-    b"b" * 32,
-    UUID(int=1),
-)
+
+
+def vector_action(kind):
+    import json
+    from pathlib import Path
+
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "docs/architecture/phases/phase3-mvp/c-abi/vectors/action_digest.json"
+    )
+    case = json.loads(path.read_text(encoding="utf8"))["cases"][
+        list(p.ActionKind).index(kind)
+    ]
+    args = bytes.fromhex(case["preimage"][2:])[128:]
+    selector = bytes.fromhex(case["selector"][2:])
+    identity = b"a" * 32
+    data = identity + args if kind is p.ActionKind.MINT_CLAIM else args + identity
+    return p.NewAction(
+        DeploymentKey(
+            31337,
+            bytes.fromhex(case["target"][2:]),
+            bytes.fromhex(case["deploymentId"][2:]),
+        ),
+        identity,
+        kind,
+        selector,
+        selector + data,
+        int.from_bytes(args[32:64], "big") if kind is p.ActionKind.SETTLE else None,
+        bytes.fromhex(case["actionDigest"][2:]),
+        data[:32],
+        UUID(int=1),
+    )
+
+
+ACTION = vector_action(p.ActionKind.REGISTER_PROVIDER)
 ITEM = p.PendingAction(UUID(int=2), ACTION, 1, NOW)
 PROOF = p.FinalizedProof(
     ACTION.deployment, ACTION.action_id, 12, b"x" * 32, bytes(32), None, None
@@ -247,3 +271,34 @@ def test_reverted_action_can_retry_after_intervening_nonce(relay):
         12,
         PROOF.block_hash,
     )
+
+
+@pytest.mark.parametrize("kind", list(p.ActionKind))
+def test_canonical_digest_before_signing(relay, kind):
+    action = vector_action(kind)
+    worker = replace(relay, role=p.SIGNER_ROLE_OF[kind])
+    worker.store.read_lane.return_value = replace(STATE, role=worker.role)
+
+    def run(a):
+        return worker.step(
+            replace(ITEM, action=a),
+            replace(
+                VIEW,
+                fingerprint=a.call_fingerprint(),
+                proof=replace(PROOF, deployment=a.deployment),
+            ),
+        )
+
+    with pytest.raises(ChainValueError):
+        run(replace(action, expected_digest=b"z" * 32))
+    with pytest.raises(ChainValueError):
+        run(replace(action, calldata=action.calldata + b"x"))
+    worker.sign.assert_not_called()
+    assert run(action) == "SUBMITTED"
+
+
+def test_register_has_no_terminal_precondition(relay):
+    proof = replace(PROOF, precondition_code=p.PreconditionCode.PROVIDER_VERSION_PASSED)
+    relay.step(ITEM, replace(VIEW, proof=proof))
+    relay.store.close_action.assert_not_called()
+    relay.send.assert_not_called()
