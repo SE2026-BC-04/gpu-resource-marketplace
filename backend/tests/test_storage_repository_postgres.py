@@ -208,11 +208,12 @@ def test_delete_waits_for_open_operations_and_versions_before_it_releases(databa
     upload = repository.begin_upload(client, object_id)
 
     assert repository.mark_delete(client, object_id) is ArtifactState.DELETE_PENDING
-    assert not repository.confirm_deleted(object_id, remaining_versions=0)  # the write is still open
+    assert repository.delete_checkpoint(object_id) is None  # the write is still open
     rejected(lambda: repository.complete_upload(upload, "late"), ArtifactErrorCode.OBJECT_VERSION_CONFLICT)
-    assert not repository.confirm_deleted(object_id, remaining_versions=1)
+    checkpoint = repository.delete_checkpoint(object_id)
+    assert not repository.confirm_deleted(object_id, checkpoint=checkpoint, remaining_versions=1)
     assert ledger(database) == (0, 0, 200)
-    assert repository.confirm_deleted(object_id, remaining_versions=0)
+    assert repository.confirm_deleted(object_id, checkpoint=checkpoint, remaining_versions=0)
     assert ledger(database, client) == (0, 0, 0)
     assert ledger(database) == (0, 0, 0)
     rejected(lambda: repository.mark_delete(client, object_id), ArtifactErrorCode.OBJECT_NOT_FOUND)
@@ -223,7 +224,8 @@ def test_deleting_a_finished_object_releases_used_bytes(database, repository) ->
     object_id = finished(repository, client).ref.object_id
 
     repository.mark_delete(client, object_id)
-    assert repository.confirm_deleted(object_id, remaining_versions=0)
+    checkpoint = repository.delete_checkpoint(object_id)
+    assert repository.confirm_deleted(object_id, checkpoint=checkpoint, remaining_versions=0)
 
     assert ledger(database, client) == (0, 0, 0)
     assert ledger(database) == (0, 0, 0)
@@ -234,3 +236,53 @@ def test_another_owner_sees_nothing(database, repository, operation: str) -> Non
     object_id = repository.reserve(new_client(database), request()).object_id
 
     rejected(lambda: getattr(repository, operation)(new_client(database), object_id), ArtifactErrorCode.OBJECT_NOT_FOUND)
+
+
+@pytest.mark.parametrize("forged", ({"generation": 1}, {"generation": 99}))
+def test_a_completion_must_match_the_recorded_generation(database, make_repository, forged) -> None:  # noqa: ANN001
+    client = new_client(database)
+    repository = make_repository(replace(LIMITS, lease=timedelta(microseconds=1)))
+    object_id = repository.reserve(client, request()).object_id
+    stale = repository.begin_upload(client, object_id)  # generation 1
+    current = repository.begin_upload(client, object_id)  # generation 2
+    ticket = replace(stale, generation=2 if forged["generation"] == 1 else 99)  # not what operation 1 recorded
+
+    rejected(lambda: repository.complete_upload(ticket, "forged"), ArtifactErrorCode.OBJECT_VERSION_CONFLICT)
+
+    with database.connect() as connection:
+        version = connection.execute(text("SELECT staging_version_id FROM storage_objects")).scalar_one()
+        states = sorted(connection.execute(text("SELECT state FROM storage_operations")).scalars())
+    assert version is None
+    assert states == ["OPEN", "OPEN"]
+    repository.complete_upload(current, "staged-2")
+
+
+def test_a_completion_must_match_the_recorded_kind(database, repository) -> None:  # noqa: ANN001
+    client = new_client(database)
+    object_id = repository.reserve(client, request()).object_id
+    upload = repository.begin_upload(client, object_id)
+
+    rejected(lambda: repository.complete_finalize(upload, "final"), ArtifactErrorCode.OBJECT_VERSION_CONFLICT)
+    repository.complete_upload(upload, "staged")
+    promote = repository.begin_finalize(client, object_id)
+    rejected(lambda: repository.complete_upload(promote, "other"), ArtifactErrorCode.OBJECT_VERSION_CONFLICT)
+
+    assert repository.complete_finalize(promote, "final-1").ref.content_version == "final-1"
+
+
+def test_a_listing_taken_while_a_writer_was_open_cannot_confirm_the_delete(database, repository) -> None:  # noqa: ANN001
+    client = new_client(database)
+    object_id = repository.reserve(client, request()).object_id
+    upload = repository.begin_upload(client, object_id)
+    repository.mark_delete(client, object_id)
+
+    assert repository.delete_checkpoint(object_id) is None  # no listing taken now may confirm
+    listed_while_open = 0  # the version does not exist yet
+    rejected(lambda: repository.complete_upload(upload, "late"), ArtifactErrorCode.OBJECT_VERSION_CONFLICT)
+
+    assert not repository.confirm_deleted(object_id, checkpoint=0, remaining_versions=listed_while_open)
+    assert ledger(database) == (0, 0, 200)
+    checkpoint = repository.delete_checkpoint(object_id)
+    assert checkpoint == 1
+    assert repository.confirm_deleted(object_id, checkpoint=checkpoint, remaining_versions=0)
+    assert ledger(database) == (0, 0, 0)
