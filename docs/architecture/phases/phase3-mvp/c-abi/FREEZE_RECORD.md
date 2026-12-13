@@ -1,6 +1,6 @@
 # C-ABI freeze record
 
-Status: **PROPOSED. NOT FROZEN.** Owner: TV3. Review class: L3. Date: 2026-12-12.
+Status: **PROPOSED. NOT FROZEN.** Owner: TV3. Review class: L3. Date: 2026-12-13.
 
 This record names the exact files, the scope they would be frozen for and the gates that are still open. It approves
 nothing. It was asked for in [TV1, #189 comment 7609425186][TV1-189], section 1. Handoff text:
@@ -49,14 +49,14 @@ State on 2026-12-12.
 | # | Gate | Who grants it | State |
 |---|---|---|---|
 | G-1 | Project-owner decision on the delegated CR-P3-BLOCKCHAIN-01 v0.2 scope | TV1 as Project Owner and Team Lead | **satisfied** by [DEC-P3-GOVERNANCE-AUTHORITY-01, #218 comment 7624933167][TV1-GOVERNANCE]. No separate external stakeholder approval is required within that authority |
-| G-2 | Normative synchronization: #218 lands before #198 or together with it | independent reviewers and the merger of #218 | **pending**: #218 remains an open Draft; its source still needs the latest-main, S12-authority and TV5-XPH ledger corrections. TV3's source-owner confirmation and TV4's D-LIST API confirmation (S20–S21) are also pending |
-| G-3 | CI on the exact final head, with latest `main` integrated | GitHub Actions | **pending**. #198 HEAD `185630eede4796376eb45f24b59763aba7c533c5` has exact-head Compose CI [run 48830594738](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/48830594738) SUCCESS, tested on trial merge `a7118ce9d927864160932b3b544f481faab768cc`; however #218 has not landed and the handoff/ACK-ledger correction creates a new candidate that must receive fresh Full CI. #218's exact-head run [48829934769](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/48829934769) was cancelled after both attempts reached the 90-minute Backend/PostgreSQL shard timeout; it is not PASS evidence |
+| G-2 | Normative synchronization: #218 lands before #198 or together with it | independent reviewers and the merger of #218 | **satisfied (landing order)**: #218 source `cc6a5f85e20ee5d307cd41d2236f14333b5bf4c6` was merged at `679681ad7711e5de429c7dcb9c8d8220a1cf4ed7` before #198 source `fda5047c311d6fe30d6fd130f45959d771e5baa4` was merged at `53eaa54fd16515b221aa7379d172d3bec3feb0b3`. This satisfies the stated order only; full CONFLICT/MISSING-row synchronization remains open under [the overlay](../NORMATIVE_DELTA_C_ABI.md#8-closing-the-synchronization), and owner ACKs are tracked at G-6 |
+| G-3 | CI on the exact final head, with latest `main` integrated | GitHub Actions | **satisfied** on exact `main` `53eaa54fd16515b221aa7379d172d3bec3feb0b3` (tree `04ebb6aa7d7b3ae117906f20f13351a67971c74e`): Full CI [run 49008220014](https://github.com/SE2026-BC-04/gpu-resource-marketplace/actions/runs/49008220014) passed; Backend/PostgreSQL 7,204 passed, 2 skipped, 63 xfailed, zero failures/errors. The canonical artifact check on this tree reported `files=36 recorded=36 different=0`. Earlier #218 timeout runs are not counted as PASS |
 | G-4 | Branch protection of `main` (read through the GitHub API) | GitHub | the status check `Required technical quality gate` is required. Required approving reviews: 0. The branch need not be up to date. Enforced for administrators; force pushes are not allowed |
 | G-5 | Two independent eligible human L3 reviews of the final diff | two humans, neither the author. Required by [AGENTS.md](../../../../../AGENTS.md) ("Code Review Rules"), [CONTRIBUTING.md](../../../../../CONTRIBUTING.md) and [comment 7609425186][TV1-189]; branch protection does not enforce it | **pending** |
-| G-6 | Acknowledgement of each affected owner | each owner | recorded in the [README matrix](README.md#acknowledgements): TV2 persistence and TV5 S22 consumer scopes are acknowledged; TV3 source-owner and TV4 D-LIST API (S20–S21) confirmations remain pending. An acknowledgement of unchanged content is not asked for again |
-| G-7 | Applicable G1 to G3 gates (CABI-B6, DEC-P3-CABI-01) | TV1 | **pending**: G-1 is satisfied; G-2 normative landing and G-3 latest-main exact CI are not |
+| G-6 | Acknowledgement of each affected owner | each owner | TV2 persistence [confirmation](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7626478537), TV3 source-owner [confirmation](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7640403573) for ND-01..ND-14 and TV3-owned rows, and TV5 S22 [confirmation](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7629405777) are recorded for their exact scopes. TV4 S20–S21 D-LIST API remains **ACK_PENDING**; request [comment 7656512549](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/218#issuecomment-7656512549). Unchanged-content ACKs are not requested again |
+| G-7 | Applicable G1 to G3 gates (CABI-B6, DEC-P3-CABI-01) | TV1 | **satisfied as the G1–G3 prerequisite set**: G-1 through G-3 are met. This does not satisfy G-5/G-6 or authorize a freeze; TV1 has not changed the interface status |
 
-The separate external-approval question is resolved by TV1's delegated authority decision. G-2 remains pending until #218 lands before or together with #198, and G-3 remains pending until latest-main integration and exact CI succeed.
+The separate external-approval question is resolved by TV1's delegated authority decision. The required #218-before-#198 landing order and exact-main CI/hash check are now evidenced. The C-ABI remains PROPOSED because G-5/G-6 and the explicit TV1 freeze transition remain open; landing or CI alone does not freeze it.
 
 ## 4. What does not block the freeze
 
@@ -86,9 +86,9 @@ python docs/architecture/phases/phase3-mvp/c-abi/vectors/tools/artifact_hashes.p
 | File | SHA-256 | Bytes |
 |---|---|---|
 | `CONTRACTS.md` | `374e6ce35736e9865d1e1005da0c623eb16a48e6d394d65febf92bd78ed25c4f` | 31002 |
-| `LANDING_HANDOFF.md` | `508f3551938254a3fbe8225622b042eb4d8aff00e3ae98d4902c72094a7da629` | 9385 |
+| `LANDING_HANDOFF.md` | `0345b4bfc317dd2480707c28709bf369bbf26a41adde6dea33d72b5ce274ae34` | 10608 |
 | `MANIFEST_SEMANTICS.md` | `5c3667f6ed6a34fcd1e66c5e1a33e9bf88322738f3a1018803d05119548f91e1` | 16322 |
-| `README.md` | `124f05f8a323547c136416e45b7feb064c79454b545103a1559646088db5e167` | 11956 |
+| `README.md` | `39046c21eae4b4f2704dd304de3ae467935167e9ad796628f6c4ea8408f0a083` | 13073 |
 | `ROLES_DEPLOYMENT.md` | `e53c25eaf5015f1ecc38feac79b5edd202611f44a19e262a95f3151f677d6863` | 21791 |
 | `SIGNING.md` | `4de06fd8bed51c34f7ee791b782c27380598a23ca31d48b4667487c97f570765` | 25792 |
 | `UNITS_AND_AMOUNT.md` | `9873c8e7b8d0d6c536a84ae541e0777564e615587ce4a379c369b7b7abc07a81` | 11246 |
