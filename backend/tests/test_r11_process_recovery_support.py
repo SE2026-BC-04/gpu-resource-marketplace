@@ -9,6 +9,7 @@ import stat
 import subprocess
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from tools.r11_fault_proxy import R11FaultProxy, _Barrier
+from tools.r11_fault_proxy import R11FaultProxy, _Barrier, _select_simulator_upstream
 from tools.r11_process_recovery import (
     _MANAGER_SIGNER_PROBE,
     _PROXY_CONTROL_PROBE,
@@ -25,6 +26,7 @@ from tools.r11_process_recovery import (
     _execute_case,
     _execution_ack_for_scenario,
     _make_container_readable_profile,
+    _remove_r11_test_material,
     _R11Runtime,
     _RemoteProxyState,
     _safe_callback_observations,
@@ -63,6 +65,9 @@ def test_r11_fault_proxy_is_reachable_inside_the_disposable_compose_network():
     harness = (root / "tools/r11_process_recovery.py").read_text(encoding="utf-8")
 
     assert "  r11-proxy:" in overlay
+    assert "  simulator-secondary:" in overlay
+    assert "R11_PROXY_SECONDARY_WORKER_ID" in overlay
+    assert "R11_SECONDARY_SIGNER_BUNDLE_HOST_PATH" in overlay
     assert "networks: [app]" in overlay
     assert "http://r11-proxy:8080" in harness
     assert "host.docker.internal" not in overlay
@@ -221,6 +226,70 @@ def test_once_only_business_failure_names_the_failed_durable_invariant():
         )
 
 
+def test_durable_runnable_failure_records_exact_predicates_and_safe_state():
+    written = []
+    runtime = SimpleNamespace(
+        _submission_count=lambda _key: 1,
+        _write_case=written.append,
+        _json_state=_R11Runtime._json_state,
+    )
+    state = {
+        "job_id": "job-id",
+        "job_listing_id": "listing-id",
+        "job_status": "RUNNING",
+        "terminal_at": None,
+        "started_at": "started",
+        "attempt_count": 1,
+        "allocation_count": 2,
+        "outbox_count": 1,
+        "inbox_count": 0,
+        "signed_result_count": 0,
+        "reputation_count": 0,
+        "reference_count": 1,
+        "allocation_state": "ACTIVE",
+        "allocation_listing_id": "listing-id",
+        "allocation_gpu_count": 1,
+        "outbox_state": "CLAIMED",
+        "listing_allocated_gpu_count": 1,
+        "listing_active_gpu_sum": 1,
+        "listing_active_allocation_count": 1,
+        "listing_total_gpu_count": 1,
+        "attempt_id": "attempt-id",
+        "event_id": "event-id",
+        "finish_due_at": datetime(2026, 1, 1, tzinfo=UTC),
+        "hard_deadline_at": datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=120),
+        "outbox_delivery_attempts": 0,
+    }
+
+    with pytest.raises(AssertionError, match="failed predicates: one_allocation"):
+        _R11Runtime._assert_durable_runnable(
+            runtime, state, job_id="job-id", listing_id="listing-id", idempotency_key="key"
+        )
+
+    assert written == [{
+        "case": "R11 durable runnable predicate diagnostic",
+        "status": "FAIL",
+        "job_id": "job-id",
+        "listing_id": "listing-id",
+        "failed_predicates": ["one_allocation"],
+        "state": _R11Runtime._json_state(state),
+    }]
+
+
+def test_r11_cleanup_removes_nested_test_signer_material(tmp_path):
+    generated = tmp_path / "generated"
+    nested = generated / "secondary-worker"
+    nested.mkdir(parents=True)
+    (nested / "registration.json").write_text("test-only material", encoding="utf-8")
+    env_file = tmp_path / "r11.env"
+    env_file.write_text("TEST_ONLY=1\n", encoding="utf-8")
+
+    _remove_r11_test_material(generated, env_file)
+
+    assert not generated.exists()
+    assert not env_file.exists()
+
+
 def test_r11_case_artifact_retains_only_allowlisted_invariant_diagnostics():
     written = []
     runtime = SimpleNamespace(_write_case=written.append)
@@ -260,6 +329,41 @@ def test_f06_execution_ack_selection_ignores_signer_proof_response():
     ]
 
     assert _execution_ack_for_scenario(observations, "R11-F06") == observations[1]
+
+
+def test_r11_secondary_simulator_routing_requires_exact_worker_identity():
+    primary = ("simulator", 8080)
+    secondary = ("simulator-secondary", 8080)
+    worker_id = "2f1a2b3c-4d5e-4f60-8a7b-9c0d1e2f3a4b"
+
+    assert _select_simulator_upstream(
+        "/internal/v1/executions",
+        json.dumps({"worker_id": worker_id}).encode(),
+        primary=primary,
+        secondary=secondary,
+        secondary_worker_id=worker_id,
+    ) == secondary
+    assert _select_simulator_upstream(
+        "/internal/v1/signer-proof",
+        json.dumps({"worker_id": worker_id}).encode(),
+        primary=primary,
+        secondary=secondary,
+        secondary_worker_id=worker_id,
+    ) == secondary
+    assert _select_simulator_upstream(
+        "/internal/v1/executions",
+        json.dumps({"worker_id": worker_id.upper()}).encode(),
+        primary=primary,
+        secondary=secondary,
+        secondary_worker_id=worker_id,
+    ) == primary
+    assert _select_simulator_upstream(
+        "/internal/v1/results/callback",
+        json.dumps({"worker_id": worker_id}).encode(),
+        primary=primary,
+        secondary=secondary,
+        secondary_worker_id=worker_id,
+    ) == primary
 
 
 def test_failed_r11_case_releases_all_fault_barriers():

@@ -37,6 +37,28 @@ RECOVERY_SCENARIOS = frozenset(
 )
 
 
+def _select_simulator_upstream(
+    path: str,
+    body: bytes,
+    *,
+    primary: tuple[str, int],
+    secondary: tuple[str, int] | None,
+    secondary_worker_id: str | None,
+) -> tuple[str, int]:
+    """Route only a canonical request for the explicitly provisioned test Worker."""
+    if secondary is None or secondary_worker_id is None or path not in SIMULATOR_PATHS:
+        return primary
+    try:
+        payload = json.loads(body)
+        worker_id = payload.get("worker_id") if type(payload) is dict else None
+        parsed = UUID(worker_id) if type(worker_id) is str else None
+    except (ValueError, UnicodeError, TypeError):
+        return primary
+    if parsed is not None and parsed.version == 4 and str(parsed) == worker_id == secondary_worker_id:
+        return secondary
+    return primary
+
+
 class _Barrier:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -192,6 +214,8 @@ class R11FaultProxy:
         control_token: str,
         simulator_origin: str,
         api_origin: str,
+        secondary_simulator_origin: str | None = None,
+        secondary_worker_id: str | None = None,
         data_port: int = 8080,
         control_port: int = 8081,
         listen_host: str = "0.0.0.0",
@@ -205,11 +229,35 @@ class R11FaultProxy:
         if (simulator.path or simulator.query or simulator.fragment or simulator.username or simulator.password
                 or api.path or api.query or api.fragment or api.username or api.password):
             raise ValueError("R11 proxy upstreams must not contain paths")
+        if (secondary_simulator_origin is None) != (secondary_worker_id is None):
+            raise ValueError("R11 secondary simulator route is incomplete")
+        secondary: tuple[str, int] | None = None
+        if secondary_simulator_origin is not None:
+            parsed_secondary = urlsplit(secondary_simulator_origin)
+            try:
+                parsed_worker = UUID(secondary_worker_id)
+            except (TypeError, ValueError):
+                raise ValueError("R11 secondary Worker identity is invalid") from None
+            if (
+                parsed_secondary.scheme != "http"
+                or not parsed_secondary.hostname
+                or parsed_secondary.path
+                or parsed_secondary.query
+                or parsed_secondary.fragment
+                or parsed_secondary.username
+                or parsed_secondary.password
+                or parsed_worker.version != 4
+                or str(parsed_worker) != secondary_worker_id
+            ):
+                raise ValueError("R11 secondary simulator route is invalid")
+            secondary = (parsed_secondary.hostname, parsed_secondary.port or 80)
         self._token = control_token.encode("utf-8")
         self._upstreams = {
             "dispatch": (simulator.hostname, simulator.port or 80),
             "callback": (api.hostname, api.port or 80),
         }
+        self._secondary_upstream = secondary
+        self._secondary_worker_id = secondary_worker_id
         self._states = {name: _Barrier() for name in (*self._upstreams, "execution")}
         self._data_server = self._server(listen_host, data_port, self._data_handler())
         self._control_server = self._server(listen_host, control_port, self._control_handler())
@@ -386,6 +434,14 @@ class R11FaultProxy:
 
     def _forward(self, channel: str, path: str, body: bytes, incoming_headers):
         host, port = self._upstreams[channel]
+        if channel == "dispatch":
+            host, port = _select_simulator_upstream(
+                path,
+                body,
+                primary=self._upstreams[channel],
+                secondary=self._secondary_upstream,
+                secondary_worker_id=self._secondary_worker_id,
+            )
         connection = http.client.HTTPConnection(host, port, timeout=10)
         headers = {
             name: incoming_headers[name]
@@ -645,6 +701,8 @@ def main() -> None:
         control_token=os.environ["R11_PROXY_CONTROL_TOKEN"],
         simulator_origin=os.environ.get("R11_PROXY_SIMULATOR_ORIGIN", "http://simulator:8080"),
         api_origin=os.environ.get("R11_PROXY_API_ORIGIN", "http://api:8000"),
+        secondary_simulator_origin=os.environ.get("R11_PROXY_SECONDARY_SIMULATOR_ORIGIN"),
+        secondary_worker_id=os.environ.get("R11_PROXY_SECONDARY_WORKER_ID"),
     )
     proxy.start()
     try:

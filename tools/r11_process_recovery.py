@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
@@ -56,6 +57,7 @@ from gpu_marketplace.result_verification.verifier_v1 import (
     verify_signed_result_v1,
 )
 from psycopg import OperationalError, sql
+from gpu_marketplace.identity.passwords import ScryptPasswordHasher
 from simulator_runtime_smoke import (
     _assert_t16_postgres_invariants,
     _business_state_matches_reference,
@@ -72,6 +74,7 @@ OVERLAYS = (
     "compose.r11-process-recovery-test.yaml",
 )
 SERVICES = {"api", "manager", "simulator", "postgres"}
+R11_SERVICES = SERVICES | {"simulator-secondary"}
 _MAX_PROXY_BODY = 32 * 1024
 _RECOVERY_LIMIT_SECONDS = 120.0
 _R11_TEST_WATCHDOG_SECONDS = 120.0
@@ -90,6 +93,13 @@ def _safe_callback_observations(observations: list[dict[str, Any]]) -> list[dict
         {key: item[key] for key in _SAFE_CALLBACK_OBSERVATION_FIELDS if key in item}
         for item in observations
     ]
+
+
+def _remove_r11_test_material(directory: Path, env_file: Path | None) -> None:
+    """Remove only this runner's generated environment and signer-material tree."""
+    if env_file is not None:
+        env_file.unlink(missing_ok=True)
+    shutil.rmtree(directory)
 
 
 def _callback_observations_for_scenario(
@@ -632,6 +642,10 @@ class _R11Runtime:
         self.worker_id = self.worker_user_id = self.client_id = ""
         self.worker_login = self.client_login = self.password = ""
         self.worker_token = self.client_token = ""
+        self.secondary_worker_id = ""
+        self.secondary_worker_login = ""
+        self.secondary_worker_password = ""
+        self.secondary_worker_token = ""
         self.api_port = self.postgres_port = 0
         self.submit_proxy_port = 0
         self.dispatch_state = _RemoteProxyState("dispatch", self._proxy_control_request)
@@ -649,10 +663,16 @@ class _R11Runtime:
         self.postgres_port = available_port(used)
         self.submit_proxy_port = available_port(used)
         proxy_control_token = secrets.token_urlsafe(32)
+        self.secondary_worker_id = str(uuid4())
+        self.secondary_worker_login = f"r11-secondary-{uuid4().hex}"
+        self.secondary_worker_password = secrets.token_urlsafe(30)
 
         bundle = self.directory / "signer-bundle.json"
         bundle.write_text("{}", encoding="utf-8")
         bundle.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        secondary_bundle = self.directory / "secondary-signer-bundle.json"
+        secondary_bundle.write_text("{}", encoding="utf-8")
+        secondary_bundle.chmod(stat.S_IRUSR | stat.S_IWUSR)
         manager_profile = json.loads(
             (ROOT / "docs/development/handoffs/phase2/manifests/manager.test-profile.json")
             .read_text(encoding="utf-8")
@@ -703,6 +723,8 @@ class _R11Runtime:
             "GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN": manager_token,
             "SIMULATOR_CALLBACK_TOKEN": callback_token,
             "R11_PROXY_CONTROL_TOKEN": proxy_control_token,
+            "R11_SECONDARY_WORKER_ID": self.secondary_worker_id,
+            "R11_SECONDARY_SIGNER_BUNDLE_HOST_PATH": str(secondary_bundle),
             "SIMULATOR_SIGNER_BUNDLE_HOST_PATH": str(bundle),
             "GPU_MARKETPLACE_CORS_ORIGINS": '["http://localhost:5173"]',
             "R11_MANAGER_PROFILE": str(manager_path),
@@ -736,10 +758,13 @@ class _R11Runtime:
         rendered = self._compose("config", "--format", "json")
         self._require(rendered, "isolated R11 Compose configuration")
         config = json.loads(rendered.stdout)
-        if set(config.get("services", {})) != SERVICES | {"r11-proxy", "frontend"}:
+        if set(config.get("services", {})) != R11_SERVICES | {"r11-proxy", "frontend"}:
             raise RuntimeError("R11 Compose project has an unexpected service set")
-        simulator_env = config["services"]["simulator"].get("environment", {})
-        if any("DATABASE_URL" in str(name) for name in simulator_env):
+        simulator_envs = (
+            config["services"]["simulator"].get("environment", {}),
+            config["services"]["simulator-secondary"].get("environment", {}),
+        )
+        if any("DATABASE_URL" in str(name) for env in simulator_envs for name in env):
             raise RuntimeError("Simulator Compose service must not receive database credentials")
         self.created = True
 
@@ -765,16 +790,99 @@ class _R11Runtime:
 
         (self.worker_id, self.worker_user_id, self.client_id, self.worker_login,
          self.client_login, self.password) = _seed_accounts(self.env_values, self.postgres_port)
+        secondary_user_id = str(uuid4())
+        secondary_password_hash = ScryptPasswordHasher().hash_password(self.secondary_worker_password)
+        with _connect_owner(self.env_values, self.postgres_port) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO users (id, login_name, password_hash, status) "
+                "VALUES (%s, %s, %s, 'ACTIVE')",
+                (secondary_user_id, self.secondary_worker_login, secondary_password_hash),
+            )
+            cursor.execute(
+                "INSERT INTO user_roles (user_id, role_code) VALUES (%s, 'WORKER')",
+                (secondary_user_id,),
+            )
+            cursor.execute(
+                "INSERT INTO workers (id, user_id, display_name) VALUES (%s, %s, %s)",
+                (self.secondary_worker_id, secondary_user_id, "Disposable R11 Secondary Worker"),
+            )
         with _connect_owner(self.env_values, self.postgres_port) as connection, connection.cursor() as cursor:
                 cursor.execute(sql.SQL(
                     "CREATE ROLE {} WITH LOGIN INHERIT PASSWORD {} "
                     "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
                 ).format(sql.Identifier("gpm_provision_app"), sql.Literal(provision_password)))
                 cursor.execute("GRANT gpm_provision_rw TO gpm_provision_app")
-        material, private_seed, public_key, key_id = _make_registration_material(self.directory, self.worker_id)
-        self.private_seed_b64 = base64.urlsafe_b64encode(private_seed).rstrip(b"=").decode("ascii")
         registration_url = (
             f"postgresql+psycopg://gpm_provision_app:{provision_password}@postgres:5432/{database}"
+        )
+        primary_key_id, primary_seed = self._register_test_signer(
+            worker_id=self.worker_id,
+            bundle_path=bundle,
+            material_directory=self.directory / "primary-worker",
+            registration_url=registration_url,
+        )
+        self.private_seed_b64 = base64.urlsafe_b64encode(primary_seed).rstrip(b"=").decode("ascii")
+        secondary_key_id, secondary_seed = self._register_test_signer(
+            worker_id=self.secondary_worker_id,
+            bundle_path=secondary_bundle,
+            material_directory=self.directory / "secondary-worker",
+            registration_url=registration_url,
+        )
+        self._require(self._compose(
+            "up", "--no-build", "--detach", "--wait", "--wait-timeout", "240",
+            "api", "manager", "simulator", "simulator-secondary",
+        ), "isolated API, Manager, Simulator and PostgreSQL startup")
+        services = parse_compose_ps_json_lines(
+            self._require(self._compose("ps", "--format", "json"), "R11 service inventory").stdout
+        )
+        names = {
+            str(item.get("Service") or str(item.get("Name", "")).removeprefix(f"{self.project}-"))
+            for item in services
+        }
+        if names != R11_SERVICES | {"r11-proxy"} or any(item.get("State") != "running" for item in services):
+            raise RuntimeError("R11 project does not contain its exact running service inventory")
+        self._assert_isolated_resource_labels()
+        self._require(self._compose(
+            "exec", "--no-TTY", "--env", "R11_PROBE_WORKER_ID",
+            "--env", "R11_PROBE_KEY_ID",
+            "manager", "python", "-c", _MANAGER_SIGNER_PROBE,
+            process_env={
+                "R11_PROBE_WORKER_ID": self.worker_id,
+                "R11_PROBE_KEY_ID": primary_key_id,
+            },
+        ), "Manager-to-Simulator signer proof preflight")
+        self._require(self._compose(
+            "exec", "--no-TTY", "--env", "R11_PROBE_WORKER_ID",
+            "--env", "R11_PROBE_KEY_ID",
+            "manager", "python", "-c", _MANAGER_SIGNER_PROBE,
+            process_env={
+                "R11_PROBE_WORKER_ID": self.secondary_worker_id,
+                "R11_PROBE_KEY_ID": secondary_key_id,
+            },
+        ), "Manager-to-secondary-Simulator signer proof preflight")
+        api_base = self.api_base
+        expect_http_status(api_base + "/health/ready", 200)
+        self.worker_token = _login(api_base, self.worker_login, self.password)
+        self.client_token = _login(api_base, self.client_login, self.password)
+        self.secondary_worker_token = _login(
+            api_base, self.secondary_worker_login, self.secondary_worker_password
+        )
+        self.safe_values.update({
+            "R11_WORKER_TOKEN": self.worker_token,
+            "R11_CLIENT_TOKEN": self.client_token,
+            "R11_PRIVATE_SEED_HEX": primary_seed.hex(),
+            "R11_SECONDARY_WORKER_TOKEN": self.secondary_worker_token,
+            "R11_SECONDARY_WORKER_PASSWORD": self.secondary_worker_password,
+            "R11_SECONDARY_PRIVATE_SEED_HEX": secondary_seed.hex(),
+        })
+
+    def _register_test_signer(
+        self, *, worker_id: str, bundle_path: Path, material_directory: Path,
+        registration_url: str,
+    ) -> tuple[str, bytes]:
+        material_directory.mkdir(parents=True, exist_ok=True)
+        material, private_seed, public_key, key_id = _make_registration_material(
+            material_directory, worker_id
         )
         register = self._compose(
             "run", "--rm", "--no-deps", "--volume", f"{material}:/run/key/registration.json:ro",
@@ -793,41 +901,10 @@ class _R11Runtime:
         if outcome not in {"REGISTERED", "ALREADY_REGISTERED"}:
             raise RuntimeError("Disposable signer registration did not commit")
         _write_signer_bundle(
-            bundle, worker_id=self.worker_id, key_id=key_id, public_key=public_key,
+            bundle_path, worker_id=worker_id, key_id=key_id, public_key=public_key,
             seed=private_seed, outcome=outcome,
         )
-        self._require(self._compose(
-            "up", "--no-build", "--detach", "--wait", "--wait-timeout", "240",
-            "api", "manager", "simulator",
-        ), "isolated API, Manager, Simulator and PostgreSQL startup")
-        services = parse_compose_ps_json_lines(
-            self._require(self._compose("ps", "--format", "json"), "R11 service inventory").stdout
-        )
-        names = {
-            str(item.get("Service") or str(item.get("Name", "")).removeprefix(f"{self.project}-"))
-            for item in services
-        }
-        if names != SERVICES | {"r11-proxy"} or any(item.get("State") != "running" for item in services):
-            raise RuntimeError("R11 project does not contain exactly its five running services")
-        self._assert_isolated_resource_labels()
-        self._require(self._compose(
-            "exec", "--no-TTY", "--env", "R11_PROBE_WORKER_ID",
-            "--env", "R11_PROBE_KEY_ID",
-            "manager", "python", "-c", _MANAGER_SIGNER_PROBE,
-            process_env={
-                "R11_PROBE_WORKER_ID": self.worker_id,
-                "R11_PROBE_KEY_ID": key_id,
-            },
-        ), "Manager-to-Simulator signer proof preflight")
-        api_base = self.api_base
-        expect_http_status(api_base + "/health/ready", 200)
-        self.worker_token = _login(api_base, self.worker_login, self.password)
-        self.client_token = _login(api_base, self.client_login, self.password)
-        self.safe_values.update({
-            "R11_WORKER_TOKEN": self.worker_token,
-            "R11_CLIENT_TOKEN": self.client_token,
-            "R11_PRIVATE_SEED_HEX": private_seed.hex(),
-        })
+        return key_id, private_seed
 
     @property
     def api_base(self) -> str:
@@ -1183,36 +1260,63 @@ class _R11Runtime:
     ) -> dict[str, Any]:
         if state is None:
             raise AssertionError("R11 recovery predicate has no durable Job row")
-        if (
-            str(state["job_id"]) != job_id
-            or str(state["job_listing_id"]) != listing_id
-            or state["job_status"] != "RUNNING"
-            or state["terminal_at"] is not None
-            or state["started_at"] is None
-            or state["attempt_count"] != 1
-            or state["allocation_count"] != 1
-            or state["outbox_count"] != 1
-            or state["inbox_count"] != 0
-            or state["signed_result_count"] != 0
-            or state["reputation_count"] != 0
-            or state["reference_count"] != 1
-            or state["allocation_state"] != "ACTIVE"
-            or str(state["allocation_listing_id"]) != listing_id
-            or state["allocation_gpu_count"] != 1
-            or state["outbox_state"] not in {"PENDING", "CLAIMED", "ACKED"}
-            or state["listing_allocated_gpu_count"] != 1
-            or state["listing_active_gpu_sum"] != 1
-            or state["listing_active_allocation_count"] != 1
-            or state["listing_allocated_gpu_count"] != state["listing_active_gpu_sum"]
-            or state["listing_allocated_gpu_count"] > state["listing_total_gpu_count"]
-            or state["attempt_id"] is None
-            or state["event_id"] is None
-            or state["finish_due_at"] is None
-            or state["hard_deadline_at"] != state["finish_due_at"] + timedelta(seconds=120)
-        ):
-            raise AssertionError("R11 durable recovery predicate did not establish one runnable original Attempt")
+        predicates = {
+            "job_identity": str(state["job_id"]) == job_id,
+            "listing_mapping": str(state["job_listing_id"]) == listing_id,
+            "running_status": state["job_status"] == "RUNNING",
+            "nonterminal": state["terminal_at"] is None,
+            "started": state["started_at"] is not None,
+            "one_attempt": state["attempt_count"] == 1,
+            "one_allocation": state["allocation_count"] == 1,
+            "one_outbox": state["outbox_count"] == 1,
+            "no_inbox": state["inbox_count"] == 0,
+            "no_signed_result": state["signed_result_count"] == 0,
+            "no_reputation": state["reputation_count"] == 0,
+            "one_reference": state["reference_count"] == 1,
+            "active_allocation": state["allocation_state"] == "ACTIVE",
+            "allocation_listing_mapping": str(state["allocation_listing_id"]) == listing_id,
+            "allocation_gpu_count": state["allocation_gpu_count"] == 1,
+            "outbox_state": state["outbox_state"] in {"PENDING", "CLAIMED", "ACKED"},
+            "listing_allocated_count": state["listing_allocated_gpu_count"] == 1,
+            "listing_active_gpu_sum": state["listing_active_gpu_sum"] == 1,
+            "listing_active_allocation_count": state["listing_active_allocation_count"] == 1,
+            "capacity_accounting": state["listing_allocated_gpu_count"] == state["listing_active_gpu_sum"],
+            "capacity_bound": state["listing_allocated_gpu_count"] <= state["listing_total_gpu_count"],
+            "attempt_identity": state["attempt_id"] is not None,
+            "event_identity": state["event_id"] is not None,
+            "finish_deadline_present": state["finish_due_at"] is not None,
+            "hard_deadline_pair": (
+                state["finish_due_at"] is not None
+                and state["hard_deadline_at"] == state["finish_due_at"] + timedelta(seconds=120)
+            ),
+        }
+        failed = [name for name, passed in predicates.items() if not passed]
+        if failed:
+            self._write_case({
+                "case": "R11 durable runnable predicate diagnostic",
+                "status": "FAIL",
+                "job_id": job_id,
+                "listing_id": listing_id,
+                "failed_predicates": failed,
+                "state": self._json_state(state),
+            })
+            raise AssertionError(
+                "R11 durable recovery predicate did not establish one runnable original Attempt; "
+                f"failed predicates: {', '.join(failed)}"
+            )
         if self._submission_count(idempotency_key) != 1:
-            raise AssertionError("R11 recovery predicate found duplicated Job admission")
+            self._write_case({
+                "case": "R11 durable runnable predicate diagnostic",
+                "status": "FAIL",
+                "job_id": job_id,
+                "listing_id": listing_id,
+                "failed_predicates": ["idempotent_admission_count"],
+                "state": self._json_state(state),
+            })
+            raise AssertionError(
+                "R11 recovery predicate did not establish one runnable original Attempt; "
+                "failed predicates: idempotent_admission_count"
+            )
         return {
             "job_identity_match": True,
             "listing_mapping_match": True,
@@ -2003,12 +2107,19 @@ class _R11Runtime:
         self._write_case(record)
 
     def case_f06_saturation_backpressure(self) -> None:
-        listing_ids = (self.create_listing(), self.create_listing())
-        reputation_before = self._worker_reputation(self.worker_id)
+        worker_ids = (self.worker_id, self.secondary_worker_id)
+        worker_tokens = (self.worker_token, self.secondary_worker_token)
+        listing_ids = (
+            self.create_listing(worker_token=worker_tokens[0]),
+            self.create_listing(worker_token=worker_tokens[1]),
+        )
+        reputation_before = {
+            worker_id: self._worker_reputation(worker_id) for worker_id in worker_ids
+        }
         self.dispatch_state.arm("hold-dispatch-success", scenario="R11-F06")
         self.execution_state.arm("hold-simulation", scenario="R11-F06")
         identities: list[dict[str, str]] = []
-        for listing_id in listing_ids:
+        for listing_id, worker_id in zip(listing_ids, worker_ids, strict=True):
             key = f"r11-f06-{uuid4()}"
             response = _post_json(
                 self.api_base + "/api/v1/jobs",
@@ -2018,7 +2129,12 @@ class _R11Runtime:
             )
             if response.get("_http_status") != 201 or type(response.get("id")) is not str:
                 raise AssertionError("F06 did not admit the expected independent durable Job")
-            identities.append({"job_id": response["id"], "listing_id": listing_id, "key": key})
+            identities.append({
+                "job_id": response["id"],
+                "listing_id": listing_id,
+                "worker_id": worker_id,
+                "key": key,
+            })
 
         self.dispatch_state.wait_reached()
         self.execution_state.wait_reached()
@@ -2050,7 +2166,13 @@ class _R11Runtime:
         pending = sum(row["outbox_state"] == "PENDING" for row in states if row is not None)
         if claimed != outbox_limit or pending < 1:
             raise AssertionError("F06 did not demonstrate the configured Outbox bound and durable backpressure")
-        if any(row is None or row["attempt_count"] != 1 or row["allocation_count"] != 1 for row in states):
+        if any(
+            row is None
+            or row["attempt_count"] != 1
+            or row["allocation_count"] != 1
+            or str(row["worker_id"]) != identity["worker_id"]
+            for row, identity in zip(states, identities, strict=True)
+        ):
             raise AssertionError("F06 saturation duplicated or lost a durable allocation identity")
 
         record = {
@@ -2090,11 +2212,16 @@ class _R11Runtime:
                 identity["job_id"], final
             )
             finals.append(final)
-        aggregate_after = self._worker_reputation(self.worker_id)
-        if aggregate_after != {
-            "successful_jobs": reputation_before["successful_jobs"] + len(identities),
-            "worker_fault_jobs": reputation_before["worker_fault_jobs"],
-        }:
+        aggregate_after = {
+            worker_id: self._worker_reputation(worker_id) for worker_id in worker_ids
+        }
+        if any(
+            aggregate_after[worker_id] != {
+                "successful_jobs": reputation_before[worker_id]["successful_jobs"] + 1,
+                "worker_fault_jobs": reputation_before[worker_id]["worker_fault_jobs"],
+            }
+            for worker_id in worker_ids
+        ):
             raise AssertionError("F06 saturation produced a duplicate or missing Worker reputation effect")
         dispatch_after = self.dispatch_state.snapshot()
         observed_by_job: dict[str, list[dict[str, Any]]] = {job_id: [] for job_id in expected_job_ids}
@@ -2122,7 +2249,7 @@ class _R11Runtime:
         self._write_case(record)
 
     def case_f07_active_shutdown_recovery(self) -> None:
-        self.dispatch_state.arm("hold-dispatch-ack", scenario="R11-F07")
+        self.dispatch_state.arm("hold-dispatch-success", scenario="R11-F07")
         self.execution_state.arm("hold-simulation", scenario="R11-F07")
         listing_id, job_id, details = self._listing_and_job(duration=2)
         self.dispatch_state.wait_reached()
@@ -2260,10 +2387,10 @@ class _R11Runtime:
         )
         self._write_case(record)
 
-    def create_listing(self) -> str:
+    def create_listing(self, *, worker_token: str | None = None) -> str:
         listing = _request_json(
             self.api_base, "/api/v1/gpu-listings", expected=(201,), method="POST",
-            token=self.worker_token,
+            token=worker_token or self.worker_token,
             body={"gpu_model": "R11 disposable test GPU", "vram_gb": 16, "total_gpu_count": 1},
         )
         listing_id = listing.get("id")
@@ -2355,11 +2482,7 @@ class _R11Runtime:
             json.dumps(manifest, indent=2, default=str) + "\n", encoding="utf-8"
         )
         try:
-            if self.env_file is not None:
-                self.env_file.unlink(missing_ok=True)
-            for child in self.directory.iterdir():
-                child.unlink(missing_ok=True)
-            self.directory.rmdir()
+            _remove_r11_test_material(self.directory, self.env_file)
         except OSError as exc:
             cleanup_errors.append(type(exc).__name__)
         if cleanup_errors:
@@ -2447,5 +2570,8 @@ def _execute_case(runtime: _R11Runtime, case: str, operation) -> None:
         )
         if type(error) is AssertionError and str(error).startswith(invariant_prefix):
             failed_case["failed_invariants"] = str(error)[len(invariant_prefix):]
+        runnable_prefix = "R11 durable recovery predicate did not establish one runnable original Attempt; failed predicates: "
+        if type(error) is AssertionError and str(error).startswith(runnable_prefix):
+            failed_case["failed_predicates"] = str(error)[len(runnable_prefix):]
         runtime._write_case(failed_case)
         raise
