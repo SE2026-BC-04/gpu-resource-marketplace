@@ -45,7 +45,7 @@ def _bytes(text: str) -> bytes:
 
 
 def _instant(text: str) -> datetime:
-    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return datetime.fromisoformat(text)
 
 
 def _stored(case: dict) -> StoredChallenge:
