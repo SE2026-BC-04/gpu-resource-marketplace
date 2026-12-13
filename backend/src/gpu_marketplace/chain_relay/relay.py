@@ -1,0 +1,288 @@
+"""One bounded relay step. Caller supplies trusted signer and finalized chain observations."""
+
+from dataclasses import dataclass
+from datetime import timedelta
+from collections.abc import Callable
+
+from Crypto.Hash import keccak
+
+from gpu_marketplace.common.chain_values import (
+    CommitOutcomeUnknown,
+    require,
+    require_bytes,
+    require_int,
+)
+from . import ports as p
+
+
+def transaction_hash(raw: bytes) -> bytes:
+    require(type(raw) is bytes and bool(raw), "signed_tx")
+    return keccak.new(digest_bits=256, data=raw).digest()
+
+
+@dataclass(frozen=True)
+class Observation:
+    """Trusted finalized view for this lane and action. Event already decoded against pinned ABI."""
+
+    lane: p.LaneKey
+    fingerprint: bytes
+    nonce: int
+    proof: p.FinalizedProof
+    receipt: p.Finality | None = None
+    mined_hash: bytes | None = None
+    retry_cleared: bool = False
+
+
+@dataclass(frozen=True)
+class Relay:
+    store: p.RelayStore
+    lane: p.LaneKey
+    role: p.SignerRole
+    owner: str
+    ttl: timedelta
+    sign: Callable[[p.LaneKey, p.NewAction, int, p.StoredAttempt | None], bytes]
+    send: Callable[[bytes], bytes]
+
+    def discover(self, limit: int):
+        require_int(limit, "limit", minimum=1)
+        opened = p.recover_open_attempts(self.store, self.lane)
+        if opened:
+            return opened
+        return self.store.next_pending(
+            [k for k, role in p.SIGNER_ROLE_OF.items() if role is self.role], limit
+        )
+
+    def resume(self, limit: int, observe: Callable[[p.PendingAction], Observation]):
+        """Start with just the configured lane. Never substitute a different due action."""
+        require_int(limit, "limit", minimum=1)
+        state = self.store.read_lane(self.lane)
+        ref = state.open_action_ref if state else None
+        if ref is not None and not p.recover_open_attempts(self.store, self.lane):
+            return "WAIT"
+        kinds = [k for k, role in p.SIGNER_ROLE_OF.items() if role is self.role]
+        for item in self.store.next_pending(kinds, limit):
+            if item.action.deployment.chain_id == self.lane.chain_id and ref in (
+                None,
+                item.action_ref,
+            ):
+                return self.step(item, observe(item))
+        return "WAIT"
+
+    def step(
+        self,
+        pending: p.PendingAction,
+        view: Observation,
+        *,
+        replace_hash: bytes | None = None,
+    ):
+        action, ref, proof = pending.action, pending.action_ref, view.proof
+        require(
+            view.lane == self.lane and action.deployment.chain_id == self.lane.chain_id,
+            "lane",
+        )
+        require(p.SIGNER_ROLE_OF[action.kind] is self.role, "role")
+        require(view.fingerprint == action.call_fingerprint(), "fingerprint")
+        require(
+            (proof.deployment, proof.action_id)
+            == (action.deployment, action.action_id),
+            "proof",
+        )
+        require_int(view.nonce, "nonce")
+        require_int(proof.block_number, "block")
+        require_bytes(proof.block_hash, 32, "block_hash", nonzero=True)
+        require_bytes(proof.digest_at_block, 32, "digest")
+        require(self.ttl > timedelta(0) and bool(self.owner), "lease")
+        db = self.store
+        try:
+            if db.read_lane(self.lane) is None:
+                if (
+                    db.ensure_lane(self.lane, self.role, view.nonce)
+                    is not p.LaneResult.READY
+                ):
+                    return "WAIT"
+            claim = db.claim_lane(self.lane, self.owner, self.ttl)
+            if claim is None:
+                return "WAIT"
+            state = db.read_lane(self.lane)
+            if (
+                not state
+                or state.quarantine_reason is not None
+                or state.role is not self.role
+            ):
+                return "BLOCKED"
+            if (
+                (
+                    claim.lane,
+                    claim.owner,
+                    claim.generation,
+                    claim.lane_version,
+                    claim.expires_at,
+                )
+                != (
+                    self.lane,
+                    self.owner,
+                    state.lease_generation,
+                    state.version,
+                    state.lease_expires_at,
+                )
+                or state.lease_owner != self.owner
+                or state.lane != self.lane
+            ):
+                return "STALE"
+            if state.open_action_ref not in (None, ref):
+                return "BUSY"
+            require(
+                (state.open_nonce is None) == (state.open_action_ref is None),
+                "open_nonce",
+            )
+            current = db.read_action_state(ref)
+            if (
+                not current
+                or current.action_ref != ref
+                or current.state != "PENDING"
+                or (
+                    current.version != pending.version
+                    or current.quarantine_reason is not None
+                )
+            ):
+                return "STALE"
+            rows = db.read_attempts(ref)
+            for row in rows:
+                require(row.action_ref == ref, "attempt")
+            live = [r for r in rows if r.outcome == "UNRESOLVED"]
+            if any(r.nonce != state.open_nonce for r in live) or bool(live) != (
+                state.open_nonce is not None
+            ):
+                return "WAIT"
+            if (
+                any(proof.digest_at_block)
+                and proof.digest_at_block != action.expected_digest
+            ):
+                db.quarantine_action(ref, "DIGEST_CONFLICT")
+                return "CONFLICT"
+            if proof.event is not None:
+                require_bytes(proof.event[0], 32, "event_hash")
+                require_int(proof.event[1], "log_index")
+                require(proof.digest_at_block == action.expected_digest, "event_digest")
+            if live and view.nonce > state.open_nonce:
+                mined = next((r for r in live if r.tx_hash == view.mined_hash), None)
+                if mined is None:
+                    db.quarantine_lane(self.lane, "UNKNOWN_NONCE_CONSUMER")
+                    return "QUARANTINED"
+                receipt = view.receipt
+                if receipt is None:
+                    return "WAIT"
+                success = receipt.outcome is p.MinedOutcome.MINED_SUCCESS
+                require(isinstance(receipt.outcome, p.MinedOutcome), "outcome")
+                require(
+                    type(receipt.receipt_status) is int
+                    and receipt.receipt_status == int(success),
+                    "status",
+                )
+                require_int(receipt.block_number, "receipt_block")
+                require_bytes(receipt.block_hash, 32, "receipt_hash", nonzero=True)
+                require(
+                    receipt.block_number < proof.block_number
+                    or (
+                        receipt.block_number == proof.block_number
+                        and receipt.block_hash == proof.block_hash
+                    ),
+                    "finality",
+                )
+                if success and (not proof.event or proof.event[0] != mined.tx_hash):
+                    return "WAIT"
+                require(
+                    receipt.event == proof.event and success == bool(proof.event),
+                    "receipt_event",
+                )
+                try:
+                    return db.record_outcome(claim, mined.attempt_id, receipt)
+                except CommitOutcomeUnknown:
+                    db.read_attempt_by_id(mined.attempt_id)
+                    return "OUTCOME_UNKNOWN"
+            if view.receipt is not None or view.mined_hash is not None:
+                return "WAIT"
+            if proof.digest_at_block == action.expected_digest:
+                if not proof.event or live or proof.precondition_code is not None:
+                    return "WAIT"
+                return db.close_action(
+                    ref, p.ClosedState.SUCCEEDED, proof, current.version
+                )
+            if proof.precondition_code is not None:
+                if live or not isinstance(proof.precondition_code, p.PreconditionCode):
+                    return "WAIT"
+                return db.close_action(
+                    ref, p.ClosedState.NOT_APPLICABLE, proof, current.version
+                )
+            nonce = state.open_nonce if live else state.next_nonce
+            if view.nonce != nonce:
+                if view.nonce > nonce:
+                    db.quarantine_lane(self.lane, "UNKNOWN_NONCE_CONSUMER")
+                return "WAIT"
+            latest = live[-1] if live else None
+            if replace_hash is not None and (
+                not latest or latest.tx_hash != replace_hash
+            ):
+                return "STALE"
+            if latest and replace_hash is None:
+                return self._broadcast(claim, latest)
+            retry = bool(rows and not live)
+            if retry and (
+                view.retry_cleared is not True
+                or not any(
+                    r.nonce == nonce - 1 and r.outcome == "MINED_REVERTED" for r in rows
+                )
+            ):
+                return "WAIT"
+            raw = self.sign(self.lane, action, nonce, latest)
+            tx = p.SignedAttempt(
+                ref,
+                nonce,
+                raw,
+                transaction_hash(raw),
+                latest.attempt_id if latest else None,
+                proof.block_number if retry else None,
+                proof.block_hash if retry else None,
+            )
+            require(all(r.tx_hash != tx.tx_hash for r in rows), "duplicate")
+            try:
+                opened = db.open_attempt(claim, tx)
+            except CommitOutcomeUnknown:
+                db.read_attempt(self.lane.chain_id, tx.tx_hash)
+                return "OPEN_UNKNOWN"
+            if (
+                opened.result is not p.OpenAttemptResult.OPENED
+                or opened.attempt_id is None
+            ):
+                return "REFUSED"
+            saved = db.read_attempt(self.lane.chain_id, tx.tx_hash)
+            if not saved or (
+                saved.attempt_id,
+                saved.action_ref,
+                saved.nonce,
+                saved.signed_tx,
+                saved.tx_hash,
+                saved.outcome,
+            ) != (opened.attempt_id, ref, nonce, raw, tx.tx_hash, "UNRESOLVED"):
+                return "WAIT"
+            return self._broadcast(claim, saved)
+        except CommitOutcomeUnknown:
+            db.read_lane(self.lane)
+            db.read_action_state(ref)
+            return "COMMIT_UNKNOWN"
+
+    def _broadcast(self, claim, row):
+        if transaction_hash(row.signed_tx) != row.tx_hash:
+            return "BLOCKED"
+        auth = self.store.authorize_send(claim, row.attempt_id)
+        if (
+            auth.refusal is not None
+            or type(auth.signed_tx) is not bytes
+            or auth.signed_tx != row.signed_tx
+        ):
+            return "REFUSED"
+        try:
+            result = self.send(auth.signed_tx)
+        except OSError:
+            return "SEND_UNKNOWN"
+        return "SUBMITTED" if result == row.tx_hash else "SEND_UNKNOWN"

@@ -1,0 +1,210 @@
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock
+from uuid import UUID
+
+import pytest
+
+from gpu_marketplace.chain_relay import ports as p
+from gpu_marketplace.chain_relay.relay import Relay, Observation, transaction_hash
+from gpu_marketplace.common.chain_values import (
+    DeploymentKey,
+    CommitOutcomeUnknown,
+    ChainValueError,
+)
+
+NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+LANE = p.LaneKey(31337, b"s" * 20)
+ROLE = p.SignerRole.REGISTRAR
+ACTION = p.NewAction(
+    DeploymentKey(31337, b"t" * 20, b"d" * 32),
+    b"a" * 32,
+    p.ActionKind.REGISTER_PROVIDER,
+    b"abcd",
+    b"abcdpayload",
+    None,
+    b"h" * 32,
+    b"b" * 32,
+    UUID(int=1),
+)
+ITEM = p.PendingAction(UUID(int=2), ACTION, 1, NOW)
+PROOF = p.FinalizedProof(
+    ACTION.deployment, ACTION.action_id, 12, b"x" * 32, bytes(32), None, None
+)
+VIEW = Observation(LANE, ACTION.call_fingerprint(), 4, PROOF)
+CLAIM = p.LaneClaim(LANE, "worker", 3, 10, NOW)
+STATE = p.LaneState(LANE, ROLE, 4, None, None, "worker", 3, NOW, None, 10)
+
+
+@pytest.fixture
+def relay():
+    db = Mock(spec=p.RelayStore)
+    db.read_lane.return_value = STATE
+    db.claim_lane.return_value = CLAIM
+    db.read_action_state.return_value = p.ActionState(
+        ITEM.action_ref, "PENDING", 1, None
+    )
+    db.read_attempts.return_value = ()
+
+    def persist(claim, tx):
+        row = p.StoredAttempt(
+            UUID(int=len(db.read_attempts.return_value) + 3),
+            tx.action_ref,
+            tx.nonce,
+            tx.signed_tx,
+            tx.tx_hash,
+            "UNRESOLVED",
+            None,
+            None,
+        )
+        db.read_attempts.return_value += (row,)
+        db.read_attempt.return_value = row
+        db.read_lane.return_value = replace(
+            STATE, open_nonce=4, open_action_ref=ITEM.action_ref, next_nonce=5
+        )
+        db.authorize_send.return_value = p.SendAuthorization(tx.signed_tx, None)
+        return p.OpenedAttempt(p.OpenAttemptResult.OPENED, row.attempt_id)
+
+    db.open_attempt.side_effect = persist
+    return Relay(
+        db,
+        LANE,
+        ROLE,
+        "worker",
+        timedelta(seconds=3),
+        Mock(return_value=b"signed"),
+        Mock(side_effect=transaction_hash),
+    )
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_restart_after_unknown_open(relay, committed):
+    db = relay.store
+    persist = db.open_attempt.side_effect
+
+    def lose(*args):
+        if committed:
+            persist(*args)
+        raise CommitOutcomeUnknown
+
+    db.open_attempt.side_effect = lose
+    assert relay.step(ITEM, VIEW) == "OPEN_UNKNOWN"
+    db.read_attempt.assert_called_once_with(31337, transaction_hash(b"signed"))
+    relay.send.assert_not_called()
+    db.authorize_send.assert_not_called()
+    if committed:
+        restarted = replace(relay, sign=Mock(side_effect=AssertionError))
+        assert restarted.discover(1) == db.read_attempts.return_value
+        assert restarted.step(ITEM, VIEW) == "SUBMITTED"
+        relay.send.assert_called_once_with(b"signed")
+
+
+@pytest.mark.parametrize("refusal", list(p.SendRefusal))
+def test_reauthorize_after_timeout(relay, refusal):
+    relay.send.side_effect = TimeoutError
+    assert relay.step(ITEM, VIEW) == "SEND_UNKNOWN"
+    relay.store.authorize_send.return_value = p.SendAuthorization(None, refusal)
+    assert replace(relay).step(ITEM, VIEW) == "REFUSED"
+    assert relay.store.authorize_send.call_count == 2
+    assert relay.send.call_count == relay.sign.call_count == 1
+    relay.store.record_outcome.assert_not_called()
+
+
+def test_replacement_original_wins(relay):
+    assert relay.step(ITEM, VIEW) == "SUBMITTED"
+    (first,) = relay.discover(1)
+    relay.sign.return_value = b"replacement"
+    assert relay.step(ITEM, VIEW, replace_hash=first.tx_hash) == "SUBMITTED"
+    tx = relay.store.open_attempt.call_args.args[1]
+    assert (tx.replaces, tx.nonce, tx.action_ref) == (
+        first.attempt_id,
+        4,
+        first.action_ref,
+    )
+    event = (first.tx_hash, 0)
+    proof = replace(PROOF, digest_at_block=ACTION.expected_digest, event=event)
+    receipt = p.Finality(p.MinedOutcome.MINED_SUCCESS, 12, proof.block_hash, 1, event)
+    relay.step(
+        ITEM,
+        replace(VIEW, proof=proof, nonce=5, receipt=receipt, mined_hash=first.tx_hash),
+    )
+    relay.store.record_outcome.assert_called_once_with(CLAIM, first.attempt_id, receipt)
+    relay.store.close_action.assert_not_called()
+    assert relay.send.call_count == 2
+
+
+def test_fenced(relay):
+    relay.store.claim_lane.return_value = replace(CLAIM, generation=2)
+    assert relay.step(ITEM, VIEW) == "STALE"
+    relay.sign.assert_not_called()
+
+
+def test_unknown_authorization(relay):
+    relay.store.authorize_send.side_effect = CommitOutcomeUnknown
+    assert relay.step(ITEM, VIEW) == "COMMIT_UNKNOWN"
+    relay.send.assert_not_called()
+
+
+def test_proof_and_indexer(relay):
+    proof = replace(PROOF, digest_at_block=ACTION.expected_digest)
+    assert relay.step(ITEM, replace(VIEW, proof=proof)) == "WAIT"
+    relay.store.close_action.assert_not_called()
+    proof = replace(proof, event=(b"m" * 32, 0))
+    relay.store.close_action.return_value = p.CloseResult.INDEXER_BEHIND
+    assert relay.step(ITEM, replace(VIEW, proof=proof)) is p.CloseResult.INDEXER_BEHIND
+    relay.store.close_action.assert_called_once_with(
+        ITEM.action_ref, p.ClosedState.SUCCEEDED, proof, 1
+    )
+    relay.send.assert_not_called()
+
+
+def test_conflicts(relay):
+    with pytest.raises(ChainValueError):
+        relay.step(ITEM, replace(VIEW, fingerprint=bytes(32)))
+    assert (
+        relay.step(ITEM, replace(VIEW, proof=replace(PROOF, digest_at_block=b"z" * 32)))
+        == "CONFLICT"
+    )
+    relay.store.quarantine_action.assert_called_once()
+    relay.sign.assert_not_called()
+
+
+def test_unknown_nonce(relay):
+    relay.step(ITEM, VIEW)
+    assert relay.step(ITEM, replace(VIEW, nonce=5)) == "QUARANTINED"
+    relay.store.quarantine_lane.assert_called_once()
+    assert relay.send.call_count == 1
+
+
+def test_restart_using_only_lane(relay):
+    relay.send.side_effect = TimeoutError
+    assert relay.step(ITEM, VIEW) == "SEND_UNKNOWN"
+    db = relay.store
+    db.next_pending.return_value = (replace(ITEM, action_ref=UUID(int=999)),)
+    restarted = replace(
+        relay,
+        sign=Mock(side_effect=AssertionError),
+        send=Mock(side_effect=transaction_hash),
+    )
+    assert restarted.resume(1, lambda item: VIEW) == "WAIT"
+    db.next_pending.return_value = (ITEM,)
+    assert restarted.resume(1, lambda item: VIEW) == "SUBMITTED"
+    restarted.send.assert_called_once_with(b"signed")
+    assert db.open_attempt.call_count == 1
+    assert db.authorize_send.call_count == 2
+
+
+def test_unknown_record_never_releases_or_resends(relay):
+    relay.step(ITEM, VIEW)
+    (row,) = relay.discover(1)
+    receipt = p.Finality(p.MinedOutcome.MINED_REVERTED, 12, PROOF.block_hash, 0, None)
+    relay.store.record_outcome.side_effect = CommitOutcomeUnknown
+    assert (
+        relay.step(
+            ITEM, replace(VIEW, nonce=5, receipt=receipt, mined_hash=row.tx_hash)
+        )
+        == "OUTCOME_UNKNOWN"
+    )
+    relay.store.read_attempt_by_id.assert_called_once_with(row.attempt_id)
+    assert relay.send.call_count == 1
+    relay.store.close_action.assert_not_called()
