@@ -208,3 +208,42 @@ def test_unknown_record_never_releases_or_resends(relay):
     relay.store.read_attempt_by_id.assert_called_once_with(row.attempt_id)
     assert relay.send.call_count == 1
     relay.store.close_action.assert_not_called()
+
+
+def test_unexplained_nonce_blocks_terminal_proof(relay):
+    proof = replace(PROOF, precondition_code=p.PreconditionCode.PROVIDER_VERSION_PASSED)
+    relay.step(ITEM, replace(VIEW, nonce=5, proof=proof))
+    relay.store.quarantine_lane.assert_called_once()
+    relay.store.close_action.assert_not_called()
+
+
+def test_mined_without_event_only_records_nonce(relay):
+    relay.step(ITEM, VIEW)
+    (row,) = relay.discover(1)
+    receipt = p.Finality(p.MinedOutcome.MINED_SUCCESS, 12, PROOF.block_hash, 1, None)
+    proof = replace(PROOF, digest_at_block=ACTION.expected_digest)
+    relay.step(
+        ITEM,
+        replace(VIEW, nonce=5, proof=proof, receipt=receipt, mined_hash=row.tx_hash),
+    )
+    relay.store.record_outcome.assert_called_once_with(CLAIM, row.attempt_id, receipt)
+    relay.store.close_action.assert_not_called()
+
+
+def test_reverted_action_can_retry_after_intervening_nonce(relay):
+    relay.step(ITEM, VIEW)
+    (row,) = relay.discover(1)
+    db = relay.store
+    db.read_lane.return_value = replace(STATE, next_nonce=6)
+    db.read_attempts.return_value = (
+        replace(row, outcome="MINED_REVERTED", block_number=10, block_hash=b"r" * 32),
+    )
+    relay.sign.return_value = b"retry"
+    assert relay.step(ITEM, replace(VIEW, nonce=6)) == "WAIT"
+    assert relay.step(ITEM, replace(VIEW, nonce=6, retry_cleared=True)) == "SUBMITTED"
+    tx = db.open_attempt.call_args.args[1]
+    assert (tx.nonce, tx.cleared_block_number, tx.cleared_block_hash) == (
+        6,
+        12,
+        PROOF.block_hash,
+    )

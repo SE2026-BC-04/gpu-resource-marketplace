@@ -189,10 +189,10 @@ class Relay:
                     ),
                     "finality",
                 )
-                if success and (not proof.event or proof.event[0] != mined.tx_hash):
+                if proof.event and (not success or proof.event[0] != mined.tx_hash):
                     return "WAIT"
                 require(
-                    receipt.event == proof.event and success == bool(proof.event),
+                    receipt.event == proof.event,
                     "receipt_event",
                 )
                 try:
@@ -200,6 +200,11 @@ class Relay:
                 except CommitOutcomeUnknown:
                     db.read_attempt_by_id(mined.attempt_id)
                     return "OUTCOME_UNKNOWN"
+            nonce = state.open_nonce if live else state.next_nonce
+            if view.nonce != nonce:
+                if view.nonce > nonce:
+                    db.quarantine_lane(self.lane, "UNKNOWN_NONCE_CONSUMER")
+                return "WAIT"
             if view.receipt is not None or view.mined_hash is not None:
                 return "WAIT"
             if proof.digest_at_block == action.expected_digest:
@@ -214,11 +219,6 @@ class Relay:
                 return db.close_action(
                     ref, p.ClosedState.NOT_APPLICABLE, proof, current.version
                 )
-            nonce = state.open_nonce if live else state.next_nonce
-            if view.nonce != nonce:
-                if view.nonce > nonce:
-                    db.quarantine_lane(self.lane, "UNKNOWN_NONCE_CONSUMER")
-                return "WAIT"
             latest = live[-1] if live else None
             if replace_hash is not None and (
                 not latest or latest.tx_hash != replace_hash
@@ -227,13 +227,32 @@ class Relay:
             if latest and replace_hash is None:
                 return self._broadcast(claim, latest)
             retry = bool(rows and not live)
-            if retry and (
-                view.retry_cleared is not True
-                or not any(
-                    r.nonce == nonce - 1 and r.outcome == "MINED_REVERTED" for r in rows
-                )
-            ):
-                return "WAIT"
+            if retry:
+                # Other actions may have used this signer since our last revert.
+                last_nonce = max(row.nonce for row in rows)
+                winners = [
+                    row
+                    for row in rows
+                    if row.nonce == last_nonce and row.outcome != "CANNOT_TAKE_EFFECT"
+                ]
+                if (
+                    view.retry_cleared is not True
+                    or last_nonce >= nonce
+                    or len(winners) != 1
+                ):
+                    return "WAIT"
+                prior = winners[0]
+                if (
+                    prior.outcome != "MINED_REVERTED"
+                    or prior.block_number is None
+                    or prior.block_hash is None
+                    or prior.block_number > proof.block_number
+                    or (
+                        prior.block_number == proof.block_number
+                        and prior.block_hash != proof.block_hash
+                    )
+                ):
+                    return "WAIT"
             raw = self.sign(self.lane, action, nonce, latest)
             tx = p.SignedAttempt(
                 ref,
