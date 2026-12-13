@@ -37,10 +37,11 @@ Foreign keys to `users` and `workers` are `RESTRICT`. No role below receives `DE
 - Only `ACTIVE` to `REVOKED`; every other column is immutable.
 - Rebind revokes and inserts `version = previous + 1` in one transaction.
 
-**`wallet_challenges`**: `id`; `user_id`; `chain_id`; `address`; `domain`; `purpose` (`LINK`, `REBIND`); `nonce_digest` (unique); `issued_at`; `expires_at > issued_at`; `consumed_at`.
+**`wallet_challenges`**: `id`; `user_id`; `chain_id`; `address`; `domain`; `purpose` (`BIND`, `REBIND`); `binding_version` (current at issue, 0 when none); `message` (the exact text to sign); `nonce_digest` (unique); `issued_at`; `expires_at > issued_at`; `consumed_at`.
 
 - `consumed_at` goes from null to a value once, and only while `clock_timestamp() < expires_at`.
-- The nonce itself is never stored. The lifetime is `PENDING_PARAMS` (candidate 5 minutes).
+- The stored `message` contains the nonce, as C-ABI `SIGNING.md` section 2 requires; there is no separate nonce column, and `nonce_digest` is the lookup key. The message is never logged. The lifetime is `PENDING_PARAMS` (candidate 5 minutes).
+- Consumption requires the stored `binding_version` to equal the current one.
 
 **`provider_registrations`**: `id`; `worker_id`; deployment key (registry); `provider_ref`; `wallet_binding_id`; projection `wallet`, `chain_version` (0 until a finalized event), `chain_active`, `block_number`, `tx_hash`, `log_index`; `version`.
 
@@ -288,14 +289,18 @@ Value types, all frozen dataclasses. `bytes32` and `address` are `bytes` of exac
 
 | Call | Results |
 |---|---|
-| `issue_challenge(user, chain, address, domain, purpose, nonce_digest, ttl)` | `Issued` |
-| `consume_and_bind(challenge_id, user, expected_version)` | `Bound(version)`, `AlreadyBound` (same challenge, same user), `Expired`, `Consumed`, `AddressInUse`, `StaleVersion` |
-| `reserve_claim(user, request_key, fingerprint, binding_id, limits, action)` | `Reserved`, `AlreadyReserved`, `KeyReused` (other fingerprint), `Cooldown(until)`, `CapReached`, `BindingStale` |
+| `issue_challenge(user, chain, address, domain, purpose, binding_version, nonce_digest, render, ttl)` | `Issued` with the stored message |
+| `load_challenge(challenge_id, user)`; `read_binding(user, chain)` | the stored challenge; the active binding, or none |
+| `consume_and_bind(challenge_id, user)` | `Bound(version)`, `NotFound`, `Expired`, `Consumed` (every second submission), `AddressInUse`, `StaleVersion` |
+| `reserve_claim(user, request_key, fingerprint, binding_id, recipient, claim_epoch, expires_at, limits, action)` | `Reserved`, `AlreadyReserved`, `KeyReused` (other fingerprint), `Cooldown(until)`, `CapReached`, `BindingStale` (also a recipient or chain that does not match the binding) |
 | `finish_claim(claim_id, expected_version)` | `Minted`, `Released`, `StillOpen` |
 
 - Signature verification happens before `consume_and_bind`, outside the transaction; the call re-checks expiry, ownership and consumption under lock.
 - `reserve_claim` inserts the claim and enqueues `MINT_CLAIM` atomically.
-- `limits` (amount, cooldown, daily cap) are the caller's configuration, not constants of this schema.
+- `limits` (amount, cooldown, daily cap, in base units) are the caller's configuration, not constants of this schema; amount is at most the daily cap and the cooldown is positive.
+- The claim id is the `action_id` and the `business_id` of the `MINT_CLAIM`.
+- Eligibility is a pure C-FAUCET rule over the facts the adapter gathers, called inside the faucet lock, so it exists once.
+- `read_claim` takes the token deployment key, whose lock the in-doubt reservation holds.
 
 ### 5.4 Typed ports and ACK ledger
 
@@ -316,7 +321,7 @@ The signatures live in code, in [#231](https://github.com/SE2026-BC-04/gpu-resou
 
 | Slice | Source | Consumer ACK | Still missing |
 |---|---|---|---|
-| B04A | TV2 (path and port) | TV3: `ACK_WITH_ACTIONS` on #231 at `3e5a2da` | corrections in #231 and TV3 confirmation, G3, DDL and ACL |
+| B04A | TV2 (path and port) | TV3: `ACK_WITH_ACTIONS` at `3e5a2da`, corrections applied | TV3 confirmation, G3, DDL and ACL |
 | B04B | TV2 (path and port) | TV1: port direction and pure preparation accepted (DEC-P3-B04B-B04D-PORT-01) | G3, DDL and ACL, B04B-P as a separate delivery |
 | B04D | TV2 (path and port) | TV1: port direction and pure preparation accepted (DEC-P3-B04B-B04D-PORT-01) | durable adapter proof of outcome and restart recovery, G3, DDL and ACL |
 | `escrow_intents` | TV2 proposal (§2.2.1) | TV4: seam confirmed at `dd6138d`; TV1: direction and version semantics accepted | exact DDL and ACL from TV2, `PATCH` DTO, lock order with B-ADMIT, G3 |
@@ -379,4 +384,4 @@ Open, not yet confirmed:
 
 1. **Provider actions: ownership decided** (DEC-P3-PARALLEL-EXECUTION-01, #189, confirming TV3's proposal). The Manager enqueues the action row in the same transaction as the provider state change, with a stable `actionId`, fingerprint, wallet and version; A-RELAY owns the Gateway registrar lease, `authorize_send`, nonce, stored signed bytes and rebroadcast; TV3 owns the contract invariants and writes no provider row. This is not approval of a grant or of the DDL.
 2. **Intent and version contract: decided** (TV4 at `dd6138d`, TV1 D1 to D3). Open: the funded DTO, routing and error mapping, exact DDL, constraints and ACL, and the lock order against Worker fence, Listing and Job, fixed with B-ADMIT.
-3. **B04A is open:** TV3's corrections on #231 (purpose `BIND`, stored message text, binding version at issue, current-binding read, consume results, faucet claim fields and readback) will change §2.1, §4 and §5.3 together with the port.
+3. **B04A:** TV3's `ACK_WITH_ACTIONS` corrections are applied in #231 and here; TV3's confirmation is pending.
