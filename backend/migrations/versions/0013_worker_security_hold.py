@@ -52,7 +52,7 @@ FENCE = "0010_settlement_fence"  # the last revision of the runtime privileges a
 READER = "0008_manager_revision_read"  # its ``check_privileges`` compares an arbitrary grant list, column by column
 MATRIX = "0007_phase2b_r2_grants"
 # A later revision adds its exact id here; no descendant is accepted automatically.
-APPROVED_HEADS = (revision, "0014_gate_b_recovery", "0015_job_purge", "0016_dispute_schema")
+APPROVED_HEADS = (revision, "0014_gate_b_recovery", "0015_job_purge", "0016_dispute_schema", "0017_admin_aggregate_grants")
 TABLE = "workers"
 # Every table the revision reads, alters or names in a function; the unqualified DDL must find these in ``public``.
 FENCE_TABLES = (TABLE, "jobs", "execution_attempts", "worker_public_keys")
