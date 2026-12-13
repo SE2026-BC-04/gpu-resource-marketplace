@@ -1,0 +1,381 @@
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey
+from gpu_marketplace.chain_index.indexer import (
+    BoundedEscrowIndexer,
+    ChainIndexFault,
+    IndexerConfig,
+    _hex,
+    _quantity,
+    _decode_log,
+    event_topics_from_cabi,
+)
+from gpu_marketplace.chain_index.ports import (
+    ApplyResult, BatchReadback, Checkpoint, FinalizedBlock, QuarantineResult, StartResult,
+)
+
+
+T_FUND = bytes.fromhex("63cae80cc4541de4a37d810d00a443300dead56fa9efff73ca8b0fa0a38d1959")
+T_BOUND = bytes.fromhex("198cd5aaf5d839c90a9da3754b800116e6a2737eaa6a3fa3b845cf024e9d9091")
+T_PAID = bytes.fromhex("9465c3ae57b54440b22ec997d9354188b77eb9e7a71b35f6a3db1b885ab1f5e9")
+T_REFUNDED = bytes.fromhex("400c02415ccb75291cb0e59a4704fdd6ae8343d3edccfe02fcec68685666aac1")
+T_RECLAIMED = bytes.fromhex("1121a860343683cd1a6d81d4cc79e0fb0cbcc156c95a5ef94a6c9368cb278df2")
+CONTRACT = bytes.fromhex("22" * 20)
+STREAM = DeploymentKey(31337, CONTRACT, bytes.fromhex("dd" * 32))
+
+
+def hx(raw: bytes) -> str:
+    return "0x" + raw.hex()
+
+
+def word(n: int) -> bytes:
+    return n.to_bytes(32, "big")
+
+
+def config(**kwargs):
+    values = dict(
+        stream=STREAM, deploy_block=1, finality_depth=1,
+        max_block_span=8, max_logs_per_range=100,
+        event_topics={T_FUND: "Funded", T_BOUND: "Bound", T_PAID: "Paid",
+                      T_REFUNDED: "Refunded", T_RECLAIMED: "Reclaimed"},
+        block_by_number_method=object(),
+    )
+    values.update(kwargs)
+    return IndexerConfig(**values)
+
+
+def log(topic: bytes, number: int, topics: list[bytes], data: bytes = b"") -> dict:
+    return {
+        "address": hx(CONTRACT), "blockNumber": hex(number), "blockHash": hx(word(number)),
+        "transactionHash": hx(word(100 + number)), "logIndex": "0x0",
+        "topics": [hx(topic), *(hx(x) for x in topics)], "data": hx(data),
+    }
+
+
+class Rpc:
+    def __init__(self, logs=()):
+        self.logs = list(logs)
+        self.filters = []
+        self.block_requests = []
+
+    async def get_chain_id(self):
+        return 31337
+
+    async def request(self, method, params):
+        self.block_requests.append(params[0])
+        number = 4 if params[0] == "latest" else int(params[0], 16)
+        return {"number": hex(number), "hash": hx(word(number)), "parentHash": hx(word(max(0, number-1))), "timestamp": hex(1000+number)}
+
+    async def get_logs(self, filter_):
+        self.filters.append(filter_)
+        lo, hi = int(filter_["fromBlock"], 16), int(filter_["toBlock"], 16)
+        return [entry for entry in self.logs if lo <= int(entry["blockNumber"], 16) <= hi]
+
+
+class Store:
+    def __init__(self):
+        self.checkpoint = None
+        self.calls = []
+        self.quarantines = []
+        self.unknown_once = False
+
+    def read_checkpoint(self, stream):
+        return self.checkpoint
+
+    def start_stream(self, stream, deploy_block, block_hash):
+        self.checkpoint = Checkpoint(stream, deploy_block, block_hash, 0, None)
+        return StartResult.CREATED
+
+    def apply_finalized(self, stream, expected_generation, expected_block, blocks, events, projection_changes):
+        self.calls.append((blocks, events, projection_changes))
+        if self.unknown_once:
+            self.unknown_once = False
+            raise CommitOutcomeUnknown()
+        self.checkpoint = Checkpoint(stream, blocks[-1].number, blocks[-1].block_hash, expected_generation, None)
+        return ApplyResult.APPLIED
+
+    def read_batch(self, stream, first_block, last_block):
+        return BatchReadback(self.checkpoint, (), ())
+
+    def quarantine(self, stream, expected_generation, reason):
+        self.quarantines.append(reason)
+        cp = self.checkpoint
+        self.checkpoint = Checkpoint(stream, cp.block_number, cp.block_hash, cp.generation + 1, reason)
+        return QuarantineResult.QUARANTINED
+
+
+def test_fetch_is_bounded_and_only_finalized_blocks_are_applied():
+    fund = log(T_FUND, 2, [word(1), word(2), word(3)], word(500) + word(2000))
+    paid = log(T_PAID, 3, [word(1), word(2), word(7)], word(500) + word(8))
+    rpc, store = Rpc([fund, paid]), Store()
+    indexer = BoundedEscrowIndexer(rpc, store, config(max_block_span=2, max_logs_per_range=1))
+    result = asyncio.run(indexer.run_once())
+    assert result.checkpoint == 3
+    assert [int(c["toBlock"], 16)-int(c["fromBlock"], 16)+1 for c in rpc.filters] == [2, 1, 1]
+    assert all(int(c["toBlock"], 16) <= 3 for c in rpc.filters)
+    assert [e.block_number for e in store.calls[0][1]] == [2, 3]
+    assert len(store.calls[0][2]) == 2
+
+
+def test_unknown_commit_is_reconciled_by_exact_range_then_same_batch_retry():
+    rpc, store = Rpc(), Store()
+    store.unknown_once = True
+    result = asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+    assert result.checkpoint == 3
+    assert len(store.calls) == 2
+    assert store.calls[0] == store.calls[1]
+
+
+def test_unknown_start_commit_exact_checkpoint_readback_recovers_without_restarting():
+    class AppliedThenUnknownStart(Store):
+        def start_stream(self, stream, deploy_block, block_hash):
+            super().start_stream(stream, deploy_block, block_hash)
+            raise CommitOutcomeUnknown()
+
+    rpc, store = Rpc(), AppliedThenUnknownStart()
+    result = asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+    assert result.checkpoint == 3
+    assert store.checkpoint.block_number == 3
+    assert len(store.calls) == 1
+
+
+def test_unknown_start_without_conclusive_readback_does_not_retry():
+    class UnresolvedStart(Store):
+        def __init__(self):
+            super().__init__()
+            self.start_calls = 0
+        def start_stream(self, stream, deploy_block, block_hash):
+            self.start_calls += 1
+            raise CommitOutcomeUnknown()
+
+    store = UnresolvedStart()
+    with pytest.raises(ChainIndexFault, match="START_OUTCOME_UNRESOLVED"):
+        asyncio.run(BoundedEscrowIndexer(Rpc(), store, config()).run_once())
+    assert store.start_calls == 1
+    assert store.calls == []
+
+
+def test_conflicting_unknown_commit_readback_quarantines_without_retry():
+    class ConflictingReadback(Store):
+        def apply_finalized(self, stream, expected_generation, expected_block, blocks, events, projection_changes):
+            self.calls.append((blocks, events, projection_changes))
+            raise CommitOutcomeUnknown()
+        def read_batch(self, stream, first_block, last_block):
+            cp = self.checkpoint
+            return BatchReadback(cp, (FinalizedBlock(first_block, word(999), word(998), 1),), ())
+
+    store = ConflictingReadback()
+    with pytest.raises(ChainIndexFault, match="UNKNOWN_COMMIT_CONFLICT"):
+        asyncio.run(BoundedEscrowIndexer(Rpc(), store, config()).run_once())
+    assert len(store.calls) == 1
+    assert store.quarantines == ["UNKNOWN_COMMIT_CONFLICT"]
+
+
+def test_stale_generation_never_advances_or_retries_batch():
+    class StaleStore(Store):
+        def apply_finalized(self, stream, expected_generation, expected_block, blocks, events, projection_changes):
+            self.calls.append((blocks, events, projection_changes))
+            return ApplyResult.STALE_CHECKPOINT
+
+    store = StaleStore()
+    with pytest.raises(ChainIndexFault, match="STALE_GENERATION"):
+        asyncio.run(BoundedEscrowIndexer(Rpc(), store, config()).run_once())
+    assert store.checkpoint.block_number == 1
+    assert len(store.calls) == 1
+
+
+def test_event_block_hash_mismatch_is_quarantined_before_apply():
+    item = log(T_FUND, 2, [word(1), word(2), word(3)], word(9) + word(10))
+    item["blockHash"] = hx(word(999))
+    rpc, store = Rpc([item]), Store()
+    with pytest.raises(ChainIndexFault, match="MALFORMED_FINALIZED_BATCH"):
+        asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+    assert store.calls == []
+    assert store.quarantines == ["MALFORMED_FINALIZED_BATCH"]
+
+
+def test_single_block_over_log_limit_fails_without_persistence():
+    first = log(T_FUND, 2, [word(1), word(2), word(3)], word(9) + word(10))
+    second = log(T_FUND, 2, [word(4), word(2), word(3)], word(9) + word(10))
+    second["transactionHash"] = hx(word(999))
+    rpc, store = Rpc([first, second]), Store()
+    indexer = BoundedEscrowIndexer(rpc, store, config(max_logs_per_range=1))
+    with pytest.raises(ChainIndexFault, match="BLOCK_LOG_LIMIT_EXCEEDED"):
+        asyncio.run(indexer.run_once())
+    assert store.calls == []
+
+
+def test_paid_and_refunded_decode_action_digest_word_exactly():
+    action, digest = word(7), word(8)
+    p = _decode_log(log(T_PAID, 2, [word(1), word(2), action], word(9)+digest), config())
+    r = _decode_log(log(T_REFUNDED, 2, [word(1), word(2), action], word(9)+digest), config())
+    assert p.event.action_id == action and p.event.action_digest == digest
+    assert r.event.action_id == action and r.event.action_digest == digest
+    assert p.change.change.__class__.__name__ == "Paid"
+    assert r.change.change.__class__.__name__ == "Refunded"
+
+
+@pytest.mark.parametrize(
+    "topic,topics,data",
+    [
+        (T_PAID, [word(1), b"\x01" + bytes(31), word(7)], word(9) + word(8)),
+        (T_REFUNDED, [word(1), b"\x01" + bytes(31), word(7)], word(9) + word(8)),
+        (T_RECLAIMED, [word(1), b"\x01" + bytes(31)], word(9)),
+        (T_PAID, [word(1), word(2), word(7)], word(0) + word(8)),
+        (T_RECLAIMED, [word(1), word(2)], word(0)),
+        (T_FUND, [word(1), word(2), word(3)], word(9) + word(0)),
+    ],
+)
+def test_terminal_event_rejects_bad_counterparty_topic_or_zero_amount(topic, topics, data):
+    with pytest.raises(ChainIndexFault):
+        _decode_log(log(topic, 2, topics, data), config())
+
+
+def test_reclaimed_projects_to_supported_refunded_state():
+    reclaimed = _decode_log(log(T_RECLAIMED, 2, [word(1), word(2)], word(10)), config())
+    assert reclaimed.change.change.__class__.__name__ == "Refunded"
+
+
+@pytest.mark.parametrize("mutation", ["wrong_address", "bad_hash", "wrong_topic", "bad_number"])
+def test_malformed_or_untrusted_logs_are_rejected(mutation):
+    item = log(T_FUND, 2, [word(1), word(2), word(3)], word(1)+word(2))
+    if mutation == "wrong_address": item["address"] = hx(bytes.fromhex("33"*20))
+    if mutation == "bad_hash": item["blockHash"] = "0x00"
+    if mutation == "wrong_topic": item["topics"][0] = hx(word(99))
+    if mutation == "bad_number": item["blockNumber"] = "0xGG"
+    with pytest.raises(ChainIndexFault):
+        _decode_log(item, config())
+
+
+def test_unknown_commit_with_exact_readback_is_not_resubmitted():
+    class AppliedThenUnknown(Store):
+        def __init__(self):
+            super().__init__()
+            self.once = True
+        def apply_finalized(self, stream, expected_generation, expected_block, blocks, events, projection_changes):
+            self.calls.append((blocks, events, projection_changes))
+            self.checkpoint = Checkpoint(stream, blocks[-1].number, blocks[-1].block_hash, expected_generation, None)
+            if self.once:
+                self.once = False
+                raise CommitOutcomeUnknown()
+            return ApplyResult.APPLIED
+        def read_batch(self, stream, first_block, last_block):
+            blocks, events, _ = self.calls[-1]
+            return BatchReadback(self.checkpoint, blocks, events)
+
+    rpc, store = Rpc(), AppliedThenUnknown()
+    result = asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+    assert result.checkpoint == 3
+    assert len(store.calls) == 1
+
+
+def test_checkpoint_reorg_is_quarantined_before_fetching_or_applying():
+    class ForkedRpc(Rpc):
+        async def request(self, method, params):
+            if params[0] == "0x2":
+                return {"number": "0x2", "hash": hx(word(99)), "parentHash": hx(word(1)), "timestamp": "0x3"}
+            return await super().request(method, params)
+
+    store = Store()
+    store.checkpoint = Checkpoint(STREAM, 2, word(2), 4, None)
+    rpc = ForkedRpc()
+    with pytest.raises(ChainIndexFault, match="FINALIZED_REORG"):
+        asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+    assert store.quarantines == ["FINALIZED_REORG"]
+    assert store.calls == []
+
+
+def test_pending_height_is_never_submitted_to_persistent_store():
+    rpc, store = Rpc(), Store()
+    result = asyncio.run(BoundedEscrowIndexer(rpc, store, config(finality_depth=2)).run_once())
+    assert result.checkpoint == 2
+    assert result.pending_from == 3
+    assert store.calls[0][0][-1].number == 2
+    assert store.calls[0][0][-1].number < 4
+
+
+def test_unfinalized_deployment_block_does_not_initialize_checkpoint():
+    class EarlyHeadRpc(Rpc):
+        async def request(self, method, params):
+            if params[0] == "latest":
+                number = 1
+                return {"number": hex(number), "hash": hx(word(number)),
+                        "parentHash": hx(word(0)), "timestamp": hex(1000+number)}
+            return await super().request(method, params)
+
+    store = Store()
+    result = asyncio.run(BoundedEscrowIndexer(EarlyHeadRpc(), store, config(deploy_block=2)).run_once())
+    assert result.checkpoint is None
+    assert result.pending_from is None
+    assert store.checkpoint is None
+    assert store.calls == []
+
+
+def test_complete_event_inventory_comes_from_verified_cabi_shape():
+    from types import SimpleNamespace
+    signatures = {"contracts": {"JobEscrow": {"events": [
+        {"signature": "EscrowFunded(bytes32,address,address,uint256,uint64)", "topic0": hx(T_FUND)},
+        {"signature": "EscrowBound(bytes32,bytes32,bytes32)", "topic0": hx(T_BOUND)},
+        {"signature": "FundingPaused(address)", "topic0": hx(word(901))},
+    ]}}}
+    topics = event_topics_from_cabi(SimpleNamespace(signatures=signatures))
+    assert topics[T_FUND] == "Funded"
+    assert topics[T_BOUND] == "Bound"
+    assert topics[word(901)] == "Other"
+
+
+def test_supported_non_projection_event_is_retained_without_escrow_projection():
+    topic = word(901)
+    raw = {
+        "address": hx(CONTRACT), "blockNumber": "0x2", "blockHash": hx(word(2)),
+        "transactionHash": hx(word(102)), "logIndex": "0x0",
+        "topics": [hx(topic), hx(word(5))], "data": "0x",
+    }
+    decoded = _decode_log(raw, config(event_topics={topic: "Other"}))
+    assert decoded.change is None
+    assert decoded.event.topics == (topic, word(5))
+
+
+def test_topic_only_non_projection_event_is_retained_without_escrow_identity():
+    topic = bytes.fromhex("0a6387c9ea3628b88a633bb4f3b151770f70085117a15f9bf3787cda53f13d31")
+    raw = {
+        "address": hx(CONTRACT), "blockNumber": "0x2", "blockHash": hx(word(2)),
+        "transactionHash": hx(word(102)), "logIndex": "0x0",
+        "topics": [hx(topic)], "data": "0x",
+    }
+    decoded = _decode_log(raw, config(event_topics={topic: "Other"}))
+    assert decoded.change is None
+    assert decoded.event.topics == (topic,)
+
+
+@pytest.mark.parametrize("value", ["0x00", "0x 1", "0x1 ", "0xGG"])
+def test_noncanonical_rpc_quantities_are_rejected(value):
+    with pytest.raises(ChainIndexFault):
+        _quantity(value)
+
+
+def test_rpc_byte_strings_reject_embedded_whitespace():
+    with pytest.raises(ChainIndexFault):
+        _hex("0x" + "aa " + "a" * 61, 32)
+
+
+def test_checksumming_case_does_not_change_log_contract_identity():
+    item = log(T_FUND, 2, [word(1), word(2), word(3)], word(1)+word(2))
+    item["address"] = "0x" + item["address"][2:].upper()
+    assert _decode_log(item, config()).change is not None
+
+
+def test_funded_golden_projection_preserves_terms_and_event_identity():
+    payer, payee = bytes.fromhex("11"*20), bytes.fromhex("22"*20)
+    raw = log(T_FUND, 2, [word(8), b"\x00"*12+payer, b"\x00"*12+payee], word(123)+word(456))
+    decoded = _decode_log(raw, config())
+    change = decoded.change
+    assert change.escrow_id == word(8)
+    assert (change.tx_hash, change.log_index) == (word(102), 0)
+    assert change.change.payer == payer
+    assert change.change.payee == payee
+    assert (change.change.amount, change.change.expires_at) == (123, 456)
