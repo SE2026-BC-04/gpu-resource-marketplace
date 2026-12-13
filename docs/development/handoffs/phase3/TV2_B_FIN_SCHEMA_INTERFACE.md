@@ -230,7 +230,7 @@ All ports run on the existing unit of work, `READ COMMITTED`. Arguments and resu
 
 ### 5.2.1 Consumer handoff for B04B (PROPOSED, not acknowledged)
 
-Answers TV1's A-IDX preparation follow-up on #215. It names paths and value types for the calls above and authorizes nothing: there is **no G3** for B04B, and neither file below exists on `main`.
+Answers TV1's A-IDX preparation follow-up on #215. It names paths and value types for the calls above and authorizes nothing: there is **no G3** for B04B, and neither file below exists on `main` (the port is now in #231).
 
 | Item | Proposal |
 |---|---|
@@ -245,14 +245,14 @@ Value types, all frozen dataclasses. `bytes32` and `address` are `bytes` of exac
 | Type | Fields |
 |---|---|
 | `StreamKey` | `chain_id: int`, `contract: bytes`, `deployment_id: bytes` (the deployment key) |
-| `Checkpoint` | `stream: StreamKey`, `block_number: int`, `block_hash: bytes`, `generation: int`, `quarantine_reason: QuarantineReason \| None` |
+| `Checkpoint` | `stream: StreamKey`, `block_number: int`, `block_hash: bytes`, `generation: int`, `quarantine_reason: str \| None` |
 | `FinalizedBlock` | `number: int`, `block_hash: bytes`, `parent_hash: bytes`, `timestamp: int` |
 | `FinalizedEvent` | `tx_hash: bytes`, `log_index: int`, `block_number: int`, `block_hash: bytes`, `topics: tuple[bytes, ...]` (1 to 4), `data: bytes`, `action_id: bytes \| None`, `action_digest: bytes \| None` |
-| `EscrowChange` | `escrow_id: bytes`, `event: tuple[bytes, int]` (`tx_hash`, `log_index`), and one of `Funded(payer, payee, amount: int, expires_at: int)`, `Bound()`, `Paid()`, `Refunded()` |
+| `EscrowChange` | `escrow_id: bytes`, `event: tuple[bytes, int]` (`tx_hash`, `log_index`), and one of `Funded(payer, payee, amount: int, expires_at: int)`, `Bound()`, `Paid()`, `Refunded()`; in #231 the event key is the two fields `tx_hash` and `log_index` |
 
 - `apply_finalized(stream, expected_generation: int, expected_block: int, blocks: tuple[FinalizedBlock, ...], events: tuple[FinalizedEvent, ...], projection_changes: tuple[EscrowChange, ...]) -> ApplyResult`. `expected_block` is the checkpoint the batch was built on; `blocks` starts at `expected_block + 1` and is contiguous; events are in `(block_number, log_index)` order.
 - `ApplyResult` is the `StrEnum` `APPLIED`, `STALE_CHECKPOINT`, `GAP`, `CONFLICT`, `QUARANTINED`. `StartResult` is `CREATED`, `ALREADY_RECORDED`, `CONFLICT`. `QuarantineResult` is `QUARANTINED`, `STALE_CHECKPOINT`.
-- `QuarantineReason` values are not fixed by this document; A-IDX proposes them and TV2 adds the column check.
+- Quarantine reason values are not fixed; the port takes a `str`, A-IDX proposes the values and TV2 adds the column check.
 - Provider-registration changes are not typed here: they wait for the provider action ownership in section 8.
 
 **Compatibility with A-RPC (#221, `aa35e22`, not merged).** `BlockRef` carries `block_hash` as a string, `get_logs` returns raw mappings and the verifier reports finality as `NOT_ESTABLISHED`. This port therefore takes its own byte types: A-IDX converts and validates, and decides finality before it builds a batch. The port does not import A-RPC.
@@ -269,6 +269,17 @@ Value types, all frozen dataclasses. `bytes32` and `address` are `bytes` of exac
 - Signature verification happens before `consume_and_bind`, outside the transaction; the call re-checks expiry, ownership and consumption under lock.
 - `reserve_claim` inserts the claim and enqueues `MINT_CLAIM` atomically.
 - `limits` (amount, cooldown, daily cap) are the caller's configuration, not constants of this schema.
+
+### 5.4 Typed ports and ACK ledger
+
+The signatures live in code, in [#231](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/231): `chain_accounts/ports.py` (B04A), `chain_index/ports.py` (B04B), `chain_relay/ports.py` (B04D), with `common/chain_values.py`. Where §5.1 to §5.3 list an operation's arguments, the code bundles them into value types (`LaneClaim` carries the lane version, `SignedAttempt` the attempt fields); the results and invariants are those above.
+
+| Slice | Source | Consumer ACK | Still missing |
+|---|---|---|---|
+| B04A | TV2 (path and port) | TV3: pending | ACK, G3, DDL and ACL |
+| B04B | TV2 (path and port) | TV1: pending on exact types in #231 | ACK, G3, DDL and ACL |
+| B04D | TV2 (path and port) | TV1: operation direction only (#189) | ACK of types and proof types, G3, DDL and ACL |
+| `escrow_intents` | TV2 proposal | TV4: pending | ACK before any admission or pin code |
 
 ## 6. Outside this interface
 
@@ -326,5 +337,5 @@ TV1 decided on [#215](https://github.com/SE2026-BC-04/gpu-resource-marketplace/p
 
 Open, not yet confirmed:
 
-1. **TV3: provider actions.** That the Manager durably enqueues provider actions, and who owns the Gateway registrar transaction. The Manager's provider insert stays unapproved until then. TV3 answered on [#215](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/215) with a proposal that **TV1 has not yet confirmed**: the Manager writes the action row (new `actionId`, call fingerprint, intended wallet and version) in the same transaction as the provider state change; A-RELAY (TV1) owns the Gateway registrar transaction (lease, `authorize_send`, nonce, rebroadcast); TV3 owns only the contract-side invariants. This is a coordination answer, not an ACK of this DDL or ACL.
+1. **Provider actions: ownership decided** (DEC-P3-PARALLEL-EXECUTION-01, #189, confirming TV3's proposal). The Manager enqueues the action row in the same transaction as the provider state change, with a stable `actionId`, fingerprint, wallet and version; A-RELAY owns the Gateway registrar lease, `authorize_send`, nonce, stored signed bytes and rebroadcast; TV3 owns the contract invariants and writes no provider row. This is not approval of a grant or of the DDL.
 2. **TV4: one intent table.** That `escrow_intents` is the only authoritative intent record, extended by D-QUOTE where needed, with no `job_intents` table. B-STORE ([#216](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/216)) needs an intent row before any quote exists, to pin an attachment. Proposed: the row starts with `intent_id`, owner, request key, admission deadline and decision, and the escrow terms are written once, together, at quote time.
