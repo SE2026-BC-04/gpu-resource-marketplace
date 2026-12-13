@@ -56,6 +56,9 @@ contract JobEscrow is AccessControlDefaultAdminRules, EIP712, ReentrancyGuard {
         "Quote(bytes32 escrowId,address payer,address payee,uint256 amount,uint64 expiresAt,bytes32 providerRef,uint64 providerVersion,bytes32 deploymentId)"
     );
 
+    uint8 private constant DECISION_PAY = 1;
+    uint8 private constant DECISION_REFUND = 2;
+
     address public immutable token;
     address public immutable registry;
     bytes32 public immutable deploymentId;
@@ -98,6 +101,14 @@ contract JobEscrow is AccessControlDefaultAdminRules, EIP712, ReentrancyGuard {
     error TransferAmountMismatch();
     error ActionIdUsed();
     error QuoteSignerRetired();
+
+    /// Order of checks in the privileged calls (CONTRACTS.md section 10.2): role, non-zero action ID, unused action
+    /// ID, then the function's conditions.
+    modifier unusedAction(bytes32 actionId) {
+        if (actionId == bytes32(0)) revert ZeroValue();
+        if (_actionDigests[actionId] != bytes32(0)) revert ActionIdUsed();
+        _;
+    }
 
     constructor(
         address token_,
@@ -145,16 +156,54 @@ contract JobEscrow is AccessControlDefaultAdminRules, EIP712, ReentrancyGuard {
         if (IERC20(token).balanceOf(address(this)) - balanceBefore != quote.amount) revert TransferAmountMismatch();
     }
 
-    function bind(bytes32, bytes32) external pure {
-        revert("NOT_IMPLEMENTED");
+    function bind(bytes32 escrowId, bytes32 actionId) external onlyRole(BINDER_ROLE) unusedAction(actionId) {
+        if (fundingPaused) revert FundingIsPaused();
+        Escrow storage escrow = _escrows[escrowId];
+        if (escrow.state != EscrowState.FUNDED) revert WrongEscrowState();
+        if (block.timestamp >= escrow.expiresAt) revert QuoteExpired();
+        _checkProvider(escrow.providerRef, escrow.providerVersion, escrow.payee);
+
+        bytes32 digest = keccak256(abi.encode(ACTION_DOMAIN, deploymentId, address(this), this.bind.selector, escrowId));
+        _actionDigests[actionId] = digest;
+        escrow.state = EscrowState.BOUND;
+        emit EscrowBound(escrowId, actionId, digest);
     }
 
-    function reclaimExpired(bytes32) external pure {
-        revert("NOT_IMPLEMENTED");
+    /// The stored payer takes back an unbound deposit from `expiresAt` on. Open while funding is paused.
+    function reclaimExpired(bytes32 escrowId) external {
+        Escrow storage escrow = _escrows[escrowId];
+        if (msg.sender != escrow.payer) revert PayerMismatch();
+        if (escrow.state != EscrowState.FUNDED) revert WrongEscrowState();
+        if (block.timestamp < escrow.expiresAt) revert NotYetExpired();
+
+        uint256 amount = escrow.amount;
+        escrow.state = EscrowState.REFUNDED;
+        totalHeld -= amount;
+        emit EscrowReclaimed(escrowId, msg.sender, amount);
+        IERC20(token).safeTransfer(msg.sender, amount);
     }
 
-    function settle(bytes32, uint8, bytes32) external pure {
-        revert("NOT_IMPLEMENTED");
+    /// `decision` 1 pays the stored payee, 2 refunds the stored payer. Open while funding is paused.
+    function settle(bytes32 escrowId, uint8 decision, bytes32 actionId)
+        external
+        onlyRole(SETTLEMENT_ROLE)
+        unusedAction(actionId)
+    {
+        Escrow storage escrow = _escrows[escrowId];
+        if (escrow.state != EscrowState.BOUND) revert WrongEscrowState();
+        if (decision != DECISION_PAY && decision != DECISION_REFUND) revert InvalidDecision();
+
+        bytes32 digest =
+            keccak256(abi.encode(ACTION_DOMAIN, deploymentId, address(this), this.settle.selector, escrowId, decision));
+        _actionDigests[actionId] = digest;
+        bool pay = decision == DECISION_PAY;
+        address recipient = pay ? escrow.payee : escrow.payer;
+        uint256 amount = escrow.amount;
+        escrow.state = pay ? EscrowState.PAID : EscrowState.REFUNDED;
+        totalHeld -= amount;
+        if (pay) emit EscrowPaid(escrowId, recipient, amount, actionId, digest);
+        else emit EscrowRefunded(escrowId, recipient, amount, actionId, digest);
+        IERC20(token).safeTransfer(recipient, amount);
     }
 
     /// Idempotent: pausing while paused succeeds without an event. The role is checked either way.
