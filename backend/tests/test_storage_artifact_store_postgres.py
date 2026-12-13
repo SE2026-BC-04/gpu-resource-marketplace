@@ -14,6 +14,7 @@ from typing import BinaryIO
 from uuid import UUID
 
 import pytest
+from botocore.exceptions import ClientError, EndpointConnectionError
 
 from gpu_marketplace.storage.artifact_store import S3ArtifactStore
 from gpu_marketplace.storage.ports import ArtifactErrorCode, ArtifactPurpose, ArtifactState, ReserveUpload
@@ -41,6 +42,7 @@ class FakeObjects:
         self.writes = 0
         self.lose_next_answer = False
         self.refuse_next = False
+        self.fail_next_read = False
 
     def _store(self, key: str, body: bytes) -> str:
         if self.refuse_next:
@@ -63,6 +65,9 @@ class FakeObjects:
         return self._store(key, b"".join(self.read(source_key, source_version)))
 
     def read(self, key: str, version: str):  # noqa: ANN201
+        if self.fail_next_read and key.startswith("final/"):
+            self.fail_next_read = False
+            raise StoreUnknown()
         yield dict(self.data[key])[version]
 
     def versions(self, key: str) -> list[str]:
@@ -159,6 +164,44 @@ def test_an_interrupted_promotion_reconciles_to_one_final_version(store, client,
 
     assert manifest.state is ArtifactState.AVAILABLE
     assert len(objects.versions(f"final/{reservation.object_id}")) == 1
+
+
+def test_a_failed_verification_read_does_not_block_delete(database, store, client, objects) -> None:  # noqa: ANN001, F811
+    reservation = reserve(store, client)
+    upload(store, client, reservation)
+    objects.fail_next_read = True  # the copy was answered; only the read after it fails
+    rejected(lambda: finalize(store, client, reservation), ArtifactErrorCode.STORAGE_UNAVAILABLE)
+
+    assert finalize(store, client, reservation).state is ArtifactState.AVAILABLE
+    assert store.delete(principal=client, object_id=reservation.object_id) is ArtifactState.DELETED
+    assert ledger(database) == (0, 0, 0)
+
+
+def test_a_digest_mismatch_is_never_published_and_can_be_deleted(database, store, client, objects) -> None:  # noqa: ANN001, F811
+    reservation = reserve(store, client)
+    upload(store, client, reservation)
+    key = f"staging/{reservation.object_id}"
+    objects.data[key] = [(objects.data[key][0][0], b"y" * 100)]
+
+    for _ in range(2):
+        rejected(lambda: finalize(store, client, reservation), ArtifactErrorCode.DIGEST_MISMATCH)
+
+    assert store.delete(principal=client, object_id=reservation.object_id) is ArtifactState.DELETED
+    assert ledger(database) == (0, 0, 0)
+
+
+def test_a_refused_copy_stays_refused_when_the_listing_fails() -> None:
+    class Client:
+        def copy_object(self, **_: object) -> dict[str, object]:
+            raise ClientError(
+                {"ResponseMetadata": {"HTTPStatusCode": 412}, "Error": {"Code": "PreconditionFailed"}}, "CopyObject"
+            )
+
+        def get_paginator(self, _: str) -> object:
+            raise EndpointConnectionError(endpoint_url="http://store.invalid")
+
+    with pytest.raises(StoreRejected):
+        S3ObjectStore(Client(), "bucket").copy_once("staging/x", "v1", "final/x")
 
 
 def test_delete_removes_every_version_and_hides_the_object(database, store, client, objects) -> None:  # noqa: ANN001, F811

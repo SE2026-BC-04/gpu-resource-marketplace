@@ -99,8 +99,11 @@ class S3ObjectStore:
                     IfNoneMatch="*",
                 )
             )
-        except StoreRejected:
-            existing = self.versions(key)
+        except StoreRejected as refused:
+            try:
+                existing = self.versions(key)
+            except (StoreRejected, StoreUnknown):
+                raise refused from None  # the copy itself created nothing
             if len(existing) != 1:
                 raise
             return existing[0]

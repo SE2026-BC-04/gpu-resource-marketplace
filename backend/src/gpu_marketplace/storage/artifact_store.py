@@ -83,17 +83,29 @@ class S3ArtifactStore:
             version = self._objects.copy_once(
                 _staging(step.object_id), step.staging_version_id, _final(step.object_id)
             )
-            digest = hashlib.sha256()
-            for chunk in self._objects.read(_final(step.object_id), version):
-                digest.update(chunk)
         except StoreRejected:
             self._repository.close_failed(step)
             raise _fail(ArtifactErrorCode.STORAGE_UNAVAILABLE) from None
         except StoreUnknown:
             raise _fail(ArtifactErrorCode.STORAGE_UNAVAILABLE) from None
-        if digest.hexdigest() != step.sha256:  # never publish it; the open operation keeps the object charged
-            raise _fail(ArtifactErrorCode.DIGEST_MISMATCH)
+        # The copy was answered, so this writer creates nothing more. A failed verification must close the operation,
+        # otherwise the object could never be deleted.
+        try:
+            self._verify(step, version)
+        except BaseException:
+            self._repository.close_failed(step)
+            raise
         return self._repository.complete_finalize(step, version)
+
+    def _verify(self, step: OperationTicket, version: str) -> None:
+        digest = hashlib.sha256()
+        try:
+            for chunk in self._objects.read(_final(step.object_id), version):
+                digest.update(chunk)
+        except (StoreRejected, StoreUnknown):
+            raise _fail(ArtifactErrorCode.STORAGE_UNAVAILABLE) from None
+        if digest.hexdigest() != step.sha256:  # never publish it
+            raise _fail(ArtifactErrorCode.DIGEST_MISMATCH)
 
     def get_manifest(self, *, principal: ArtifactPrincipal, object_id: UUID) -> ObjectManifest:
         return self._repository.get_manifest(principal.user_id, object_id)

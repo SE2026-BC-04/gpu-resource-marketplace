@@ -394,7 +394,7 @@ class PostgresStorageRepository:
         return manifest
 
     def close_failed(self, ticket: OperationTicket) -> None:
-        """Only for a definite failure: the writer knows the store created and will create nothing."""
+        """Only for a definite result: the store answered the write, and this writer will create nothing more."""
 
         def body(tx: Transaction) -> None:
             _lock_object(tx, ticket.object_id)
