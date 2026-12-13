@@ -2388,9 +2388,10 @@ class _R11Runtime:
         self._write_case(record)
 
     def create_listing(self, *, worker_token: str | None = None) -> str:
+        owner_token = worker_token or self.worker_token
         listing = _request_json(
             self.api_base, "/api/v1/gpu-listings", expected=(201,), method="POST",
-            token=worker_token or self.worker_token,
+            token=owner_token,
             body={"gpu_model": "R11 disposable test GPU", "vram_gb": 16, "total_gpu_count": 1},
         )
         listing_id = listing.get("id")
@@ -2398,7 +2399,7 @@ class _R11Runtime:
             raise AssertionError("R11 Listing API returned no identity")
         if listing.get("status") != "ACTIVE":
             listing = _request_json(self.api_base, f"/api/v1/gpu-listings/{listing_id}/resume",
-                                    expected=(200,), method="POST", token=self.worker_token)
+                                    expected=(200,), method="POST", token=owner_token)
             if listing.get("status") != "ACTIVE":
                 raise AssertionError("R11 Listing did not become active")
         return listing_id
