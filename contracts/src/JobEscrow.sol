@@ -67,6 +67,8 @@ contract JobEscrow is AccessControlDefaultAdminRules, EIP712, ReentrancyGuard {
     bool public fundingPaused;
     uint256 public totalHeld;
 
+    /// Accounts that lost QUOTE_SIGNER_ROLE. A mark is never cleared.
+    mapping(address account => bool) private _retiredQuoteSigners;
     /// Terms are written by `fund` and never changed; only `state` moves afterwards.
     mapping(bytes32 escrowId => Escrow) private _escrows;
     /// An entry is written once and never changed.
@@ -128,7 +130,7 @@ contract JobEscrow is AccessControlDefaultAdminRules, EIP712, ReentrancyGuard {
     }
 
     /// The signature is checked before the deployment ID, as quote vector Q-009 expects.
-    function fund(Quote calldata quote, bytes calldata signature) external {
+    function fund(Quote calldata quote, bytes calldata signature) external nonReentrant {
         if (msg.sender != quote.payer) revert PayerMismatch();
         if (fundingPaused) revert FundingIsPaused();
         if (quote.escrowId == bytes32(0) || quote.amount == 0) revert ZeroValue();
@@ -156,7 +158,12 @@ contract JobEscrow is AccessControlDefaultAdminRules, EIP712, ReentrancyGuard {
         if (IERC20(token).balanceOf(address(this)) - balanceBefore != quote.amount) revert TransferAmountMismatch();
     }
 
-    function bind(bytes32 escrowId, bytes32 actionId) external onlyRole(BINDER_ROLE) unusedAction(actionId) {
+    function bind(bytes32 escrowId, bytes32 actionId)
+        external
+        onlyRole(BINDER_ROLE)
+        nonReentrant
+        unusedAction(actionId)
+    {
         if (fundingPaused) revert FundingIsPaused();
         Escrow storage escrow = _escrows[escrowId];
         if (escrow.state != EscrowState.FUNDED) revert WrongEscrowState();
@@ -170,7 +177,7 @@ contract JobEscrow is AccessControlDefaultAdminRules, EIP712, ReentrancyGuard {
     }
 
     /// The stored payer takes back an unbound deposit from `expiresAt` on. Open while funding is paused.
-    function reclaimExpired(bytes32 escrowId) external {
+    function reclaimExpired(bytes32 escrowId) external nonReentrant {
         Escrow storage escrow = _escrows[escrowId];
         if (msg.sender != escrow.payer) revert PayerMismatch();
         if (escrow.state != EscrowState.FUNDED) revert WrongEscrowState();
@@ -187,6 +194,7 @@ contract JobEscrow is AccessControlDefaultAdminRules, EIP712, ReentrancyGuard {
     function settle(bytes32 escrowId, uint8 decision, bytes32 actionId)
         external
         onlyRole(SETTLEMENT_ROLE)
+        nonReentrant
         unusedAction(actionId)
     {
         Escrow storage escrow = _escrows[escrowId];
@@ -229,8 +237,20 @@ contract JobEscrow is AccessControlDefaultAdminRules, EIP712, ReentrancyGuard {
         return _actionDigests[actionId];
     }
 
-    function isRetiredQuoteSigner(address) external pure returns (bool) {
-        revert("NOT_IMPLEMENTED");
+    function isRetiredQuoteSigner(address account) external view returns (bool) {
+        return _retiredQuoteSigners[account];
+    }
+
+    /// A retired quote signer is never granted the role again (CONTRACTS.md section 5.5, INV-17).
+    function _grantRole(bytes32 role, address account) internal override returns (bool) {
+        if (role == QUOTE_SIGNER_ROLE && _retiredQuoteSigners[account]) revert QuoteSignerRetired();
+        return super._grantRole(role, account);
+    }
+
+    /// Both `revokeRole` and `renounceRole` come here; only an actual loss of the role retires the account.
+    function _revokeRole(bytes32 role, address account) internal override returns (bool revoked) {
+        revoked = super._revokeRole(role, account);
+        if (revoked && role == QUOTE_SIGNER_ROLE) _retiredQuoteSigners[account] = true;
     }
 
     /// Canonical 65-byte signature of an account that holds QUOTE_SIGNER_ROLE now.
