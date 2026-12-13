@@ -69,6 +69,9 @@ class OperationTicket:
     object_id: UUID
     generation: int
     size_bytes: int
+    sha256: str
+    content_type: str
+    staging_version_id: str | None  # what a promotion copies
 
 
 _OBJECT = """
@@ -154,7 +157,9 @@ class PostgresStorageRepository:
         return result.value
 
     def _start(self, tx: Transaction, row: Any, *, kind: str, state: str, charged: int) -> OperationTicket:
-        ticket = OperationTicket(uuid4(), row.id, row.generation + 1, row.size_bytes)
+        ticket = OperationTicket(
+            uuid4(), row.id, row.generation + 1, row.size_bytes, row.sha256, row.content_type, row.staging_version_id
+        )
         tx.execute(
             text(
                 "INSERT INTO storage_operations (id, object_id, generation, kind, lease_expires_at, charged_bytes)"
