@@ -78,6 +78,7 @@ R11_SERVICES = SERVICES | {"simulator-secondary"}
 _MAX_PROXY_BODY = 32 * 1024
 _RECOVERY_LIMIT_SECONDS = 120.0
 _R11_TEST_WATCHDOG_SECONDS = 120.0
+_EXECUTION_PATH = "/internal/v1/executions"
 _SAFE_CALLBACK_OBSERVATION_FIELDS = (
     "body_bytes", "body_sha256", "phase", "upstream_status", "upstream_content_type",
     "upstream_response_bytes", "upstream_response_sha256", "response_receipt_status",
@@ -118,9 +119,18 @@ def _execution_ack_for_scenario(
     return next((
         item for item in observations
         if item.get("scenario") == scenario
-        and item.get("request_path") == "/internal/v1/executions"
+        and item.get("request_path") == _EXECUTION_PATH
         and item.get("phase") == "upstream-response"
     ), None)
+
+
+def _arm_execution_success_barrier(state: _RemoteProxyState, *, scenario: str) -> None:
+    """Hold only the execution ACK, leaving signer-proof requests unblocked."""
+    state.arm(
+        "hold-dispatch-success",
+        scenario=scenario,
+        expected_path=_EXECUTION_PATH,
+    )
 
 
 def _api_process_generation(container_id: str, process: str, started_at: str) -> str:
@@ -2116,7 +2126,7 @@ class _R11Runtime:
         reputation_before = {
             worker_id: self._worker_reputation(worker_id) for worker_id in worker_ids
         }
-        self.dispatch_state.arm("hold-dispatch-success", scenario="R11-F06")
+        _arm_execution_success_barrier(self.dispatch_state, scenario="R11-F06")
         self.execution_state.arm("hold-simulation", scenario="R11-F06")
         identities: list[dict[str, str]] = []
         for listing_id, worker_id in zip(listing_ids, worker_ids, strict=True):
@@ -2251,7 +2261,7 @@ class _R11Runtime:
         self._write_case(record)
 
     def case_f07_active_shutdown_recovery(self) -> None:
-        self.dispatch_state.arm("hold-dispatch-success", scenario="R11-F07")
+        _arm_execution_success_barrier(self.dispatch_state, scenario="R11-F07")
         self.execution_state.arm("hold-simulation", scenario="R11-F07")
         listing_id, job_id, details = self._listing_and_job(duration=2)
         self.dispatch_state.wait_reached()

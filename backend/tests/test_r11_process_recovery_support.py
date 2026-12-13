@@ -22,6 +22,7 @@ from tools.r11_fault_proxy import R11FaultProxy, _Barrier, _select_simulator_ups
 from tools.r11_process_recovery import (
     _MANAGER_SIGNER_PROBE,
     _PROXY_CONTROL_PROBE,
+    _arm_execution_success_barrier,
     _callback_observations_for_scenario,
     _execute_case,
     _execution_ack_for_scenario,
@@ -329,6 +330,24 @@ def test_f06_execution_ack_selection_ignores_signer_proof_response():
     ]
 
     assert _execution_ack_for_scenario(observations, "R11-F06") == observations[1]
+
+
+@pytest.mark.parametrize("scenario", ["R11-F06", "R11-F07"])
+def test_f06_f07_dispatch_barrier_is_scoped_to_execution_path(scenario):
+    calls = []
+
+    class DispatchState:
+        def arm(self, mode, *, scenario=None, expected_path=None):
+            calls.append((mode, scenario, expected_path))
+
+    state = DispatchState()
+    _arm_execution_success_barrier(state, scenario=scenario)
+
+    assert calls == [(
+        "hold-dispatch-success",
+        scenario,
+        "/internal/v1/executions",
+    )]
 
 
 def test_r11_secondary_simulator_routing_requires_exact_worker_identity():
