@@ -122,6 +122,27 @@ def test_restart_after_unknown_open(relay, committed):
         relay.send.assert_called_once_with(b"signed")
 
 
+@pytest.mark.parametrize("readback", ["missing", "different_bytes"])
+def test_send_requires_exact_persisted_attempt_readback(relay, readback):
+    persist = relay.store.open_attempt.side_effect
+
+    def commit_then_corrupt_readback(claim, attempt):
+        opened = persist(claim, attempt)
+        saved = relay.store.read_attempt.return_value
+        relay.store.read_attempt.return_value = (
+            None if readback == "missing" else replace(saved, signed_tx=b"other-bytes")
+        )
+        return opened
+
+    relay.store.open_attempt.side_effect = commit_then_corrupt_readback
+    assert relay.step(ITEM, VIEW) == "WAIT"
+    relay.store.read_attempt.assert_called_once_with(
+        LANE.chain_id, transaction_hash(b"signed")
+    )
+    relay.store.authorize_send.assert_not_called()
+    relay.send.assert_not_called()
+
+
 @pytest.mark.parametrize("refusal", list(p.SendRefusal))
 def test_reauthorize_after_timeout(relay, refusal):
     relay.send.side_effect = TimeoutError
