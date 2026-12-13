@@ -345,6 +345,23 @@ class RelayStore(Protocol):
         """Readback for ``record_outcome``."""
         ...
 
+    def read_attempts(self, action_ref: UUID) -> tuple[StoredAttempt, ...]:
+        """Every stored attempt of the action, oldest first. Needs no identifier a process held before a restart."""
+        ...
+
     def read_action_state(self, action_ref: UUID) -> ActionState | None:
         """Readback for ``close_action`` and ``quarantine_action``."""
         ...
+
+
+def recover_open_attempts(store: RelayStore, lane: LaneKey) -> tuple[StoredAttempt, ...]:
+    """The attempts of the lane's open nonce, oldest first; the last one is the newest replacement.
+
+    For a process that holds only its configured lane. It gives the ids for ``authorize_send`` and ``record_outcome``
+    and authorizes no send by itself. A mined nonce leaves the lane free: the action is still ``PENDING``, so
+    ``next_pending`` returns it and ``read_attempts`` gives its evidence for ``close_action``.
+    """
+    state = store.read_lane(lane)
+    if state is None or state.open_action_ref is None:
+        return ()
+    return tuple(row for row in store.read_attempts(state.open_action_ref) if row.nonce == state.open_nonce)

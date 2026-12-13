@@ -123,7 +123,7 @@ def test_every_kind_belongs_to_exactly_one_signer_role() -> None:
         (relay.ChainActionStore, ("enqueue", "read_action")),
         (relay.RelayStore, ("ensure_lane", "claim_lane", "next_pending", "open_attempt", "authorize_send",
                             "record_outcome", "close_action", "quarantine_lane", "quarantine_action",
-                            "read_lane", "read_attempt", "read_attempt_by_id",
+                            "read_lane", "read_attempt", "read_attempt_by_id", "read_attempts",
                             "read_action_state")),
         (accounts.WalletStore, ("issue_challenge", "load_challenge", "read_binding", "consume_and_bind", "read_challenge")),
         (accounts.FaucetStore, ("reserve_claim", "finish_claim", "read_claim", "read_claim_by_id")),
@@ -263,3 +263,50 @@ def test_a_claim_readback_takes_the_token_deployment_and_carries_the_whole_claim
         "binding_id", "recipient", "claim_epoch", "expires_at",
     }
     assert [status.value for status in accounts.ClaimStatus] == ["RESERVED", "MINTED", "RELEASED"]
+
+
+# --- B04D: recovery after a restart --------------------------------------------------
+
+class PersistedRelay:
+    """Only what survives a restart: the lane row and the attempt rows, answered by the two reads recovery uses."""
+
+    def __init__(self, lane: relay.LaneState, attempts: tuple[relay.StoredAttempt, ...]) -> None:
+        self.lane, self.attempts = lane, attempts
+
+    def read_lane(self, lane: relay.LaneKey) -> relay.LaneState | None:
+        return self.lane if lane == self.lane.lane else None
+
+    def read_attempts(self, action_ref):  # noqa: ANN001, ANN201
+        return tuple(row for row in self.attempts if row.action_ref == action_ref)
+
+
+LANE = relay.LaneKey(31337, ADDRESS)
+
+
+def lane_state(open_nonce: int | None, open_action_ref) -> relay.LaneState:  # noqa: ANN001
+    return relay.LaneState(LANE, relay.SignerRole.SETTLEMENT, 9, open_nonce, open_action_ref, None, 2, None, None, 4)
+
+
+def stored(action_ref, nonce: int, tx: bytes) -> relay.StoredAttempt:  # noqa: ANN001
+    return relay.StoredAttempt(uuid4(), action_ref, nonce, tx, B32, "UNRESOLVED", None, None)
+
+
+def test_a_restart_finds_the_open_attempts_from_the_lane_key_alone() -> None:
+    action_ref = uuid4()
+    reverted, first, replacement = (
+        stored(action_ref, 7, b"old"), stored(action_ref, 8, b"first"), stored(action_ref, 8, b"replacement"),
+    )
+    store = PersistedRelay(lane_state(8, action_ref), (reverted, first, replacement))
+
+    # nothing but the configured lane is passed in: no attempt id, hash or action ref from the old process
+    found = relay.recover_open_attempts(store, relay.LaneKey(31337, ADDRESS))  # type: ignore[arg-type]
+
+    assert found == (first, replacement)
+    assert [row.signed_tx for row in found] == [b"first", b"replacement"]
+
+
+def test_a_free_or_unknown_lane_has_nothing_to_recover() -> None:
+    store = PersistedRelay(lane_state(None, None), (stored(uuid4(), 8, b"mined"),))
+
+    assert relay.recover_open_attempts(store, LANE) == ()  # type: ignore[arg-type]
+    assert relay.recover_open_attempts(store, relay.LaneKey(1, ADDRESS)) == ()  # type: ignore[arg-type]
