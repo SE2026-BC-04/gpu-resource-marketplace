@@ -119,7 +119,7 @@ def test_every_kind_belongs_to_exactly_one_signer_role() -> None:
 @pytest.mark.parametrize(
     ("port", "operations"),
     (
-        (index.ChainIndexStore, ("read_checkpoint", "start_stream", "apply_finalized", "quarantine", "read_batch")),
+        (index.ChainIndexStore, ("read_checkpoint", "start_stream", "read_initialization", "apply_finalized", "quarantine", "read_batch")),
         (relay.ChainActionStore, ("enqueue", "read_action")),
         (relay.RelayStore, ("ensure_lane", "claim_lane", "next_pending", "open_attempt", "authorize_send",
                             "record_outcome", "close_action", "quarantine_lane", "quarantine_action",
