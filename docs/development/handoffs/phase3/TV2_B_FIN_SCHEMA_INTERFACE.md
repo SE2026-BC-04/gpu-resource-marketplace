@@ -56,6 +56,19 @@ Foreign keys to `users` and `workers` are `RESTRICT`. No role below receives `DE
 - Only `RESERVED` to `MINTED` (its action is `SUCCEEDED`) or to `RELEASED` (its action is `NOT_APPLICABLE`). A `CONFLICT` or unresolved action keeps the reservation. Expiry alone never releases it.
 - **Cap and cooldown:** every `RESERVED` and `MINTED` row counts. Reservation takes one transaction-scoped advisory lock per token deployment key, then checks the account cooldown, the wallet cooldown and the day's sum, then inserts, in `READ COMMITTED`. The lock uses a key space disjoint from the Worker locks. No extra counter table.
 
+### 2.1.1 B04A wallet binding as implemented by `0021_wallet_binding_schema`
+
+PROPOSED: built on the B04A port and the tables of §2.1, ahead of TV3's confirmation and of a G3 decision for this DDL and ACL (DEC-P3-BFIN-B04B-G3-01 covers B04B only). It is not for landing until both exist. `provider_registrations` and `faucet_claims` are not part of it.
+
+- `wallet_bindings` and `wallet_challenges` with the columns and unique keys of §2.1, grants as in the matrix of §3. No runtime role holds `DELETE`.
+- Guards (`SECURITY INVOKER`): a binding is inserted `ACTIVE` with version one above the account's highest and only changes to `REVOKED`; a challenge is consumed once, while `clock_timestamp() < expires_at`, and nothing else in it changes.
+- `issued_at` and `expires_at` are whole milliseconds (`CHECK`), the precision of the signed message; the adapter truncates the lifetime to milliseconds too.
+- Adapter `repositories/wallet.PostgresWalletStore(unit_of_work)` as `API_IDENTITY`. Lock order: nonce advisory lock, account-and-chain advisory lock, challenge row. `read_challenge` and `read_binding` take those locks, so they settle an unknown COMMIT.
+- An address already `ACTIVE` for another account gives `AddressInUse` and leaves the challenge unused. A disabled or foreign account gives `NotFound`.
+- `consume_and_bind` requires purpose `BIND` when the account has no `ACTIVE` binding on the chain and `REBIND` when it has one; otherwise `PurposeMismatch`, with the challenge unused and no binding changed.
+- `read_challenge` of a consumed challenge returns the binding that consumption made (account, chain, address, version = stored `binding_version` + 1), even if it was revoked later. It is commit evidence; `read_binding` gives the current state. This relies on a binding being revoked only by the rebind that replaces it; an unbind path would have to revisit it.
+- The downgrade refuses while either table holds a row. No cleanup or retention of expired challenges is implemented.
+
 ### 2.2 B04B: finalized projection (A-IDX)
 
 **`indexer_checkpoints`**: primary key = deployment key (emitting contract); `block_number`; `block_hash`; `generation`; `quarantine_reason` (null when healthy).
@@ -95,6 +108,7 @@ Authorized by TV1 decision DEC-P3-BFIN-B04B-G3-01 on [#252](https://github.com/S
 - **Sealing.** `start_stream` inserts the deployment block, its ordered events, the initialization changes, the initial escrows and the generation-0 checkpoint in one transaction. The checkpoint seals the proof: afterwards no initialization change, and no event or block at or below the checkpoint, is accepted. At `COMMIT`, a deferred guard refuses a change whose event is not in the block named by `deploy_block_number`.
 - **Proof reconstruction** (`InitializationProof`, [#242](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/242)): the block is `chain_blocks` at `deploy_block_number`; the events are `chain_events` of that block in `log_index` order; the changes are `indexer_initialization_changes` of the deployment key in `log_index` order; the deployment-time escrow snapshots are derived from those changes. The live `chain_escrows` rows are never used.
 - A stream that was never initialized has no checkpoint row, so there is nothing to quarantine.
+- **Adapter** (`repositories/chain_index.py`, identity `gpm_indexer_app`; runtime wiring is not part of it). Behind a checkpoint, `apply_finalized` returns `STALE_CHECKPOINT` when the stored blocks and events equal the batch up to the checkpoint and `CONFLICT` when they differ; ahead of it, or with a wrong parent hash, `GAP`. Quarantining a quarantined stream at its current generation returns `QUARANTINED` and keeps the first reason. A lost `COMMIT` raises `CommitOutcomeUnknown`; any other database failure raises `ChainIndexUnavailable` with nothing durable.
 - **Downgrade** refuses while any of the five tables holds a row.
 
 ### 2.2.1 `escrow_intents` with its pre-quote row (PROPOSED)
@@ -323,7 +337,7 @@ Value types, all frozen dataclasses. `bytes32` and `address` are `bytes` of exac
 |---|---|
 | `issue_challenge(user, chain, address, domain, purpose, binding_version, nonce_digest, render, ttl)` | `Issued` with the stored message |
 | `load_challenge(challenge_id, user)`; `read_binding(user, chain)` | the stored challenge; the active binding, or none |
-| `consume_and_bind(challenge_id, user)` | `Bound(version)`, `NotFound`, `Expired`, `Consumed` (every second submission), `AddressInUse`, `StaleVersion` |
+| `consume_and_bind(challenge_id, user)` | `Bound(version)`, `NotFound`, `Expired`, `Consumed` (every second submission), `AddressInUse`, `StaleVersion`, `PurposeMismatch` (proposed) |
 | `reserve_claim(user, request_key, fingerprint, binding_id, recipient, claim_epoch, expires_at, limits, action)` | `Reserved`, `AlreadyReserved`, `KeyReused` (other fingerprint), `Cooldown(until)`, `CapReached`, `BindingStale` (also a recipient or chain that does not match the binding) |
 | `finish_claim(claim_id, expected_version)` | `Minted`, `Released`, `StillOpen` |
 

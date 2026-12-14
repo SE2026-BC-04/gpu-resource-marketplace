@@ -26,7 +26,7 @@ function job(id: string, status: JobResponse["status"]): JobResponse {
 }
 
 function apiWith(listJobs: JobsApi["listJobs"]): JobsApi {
-  return { listJobs, getJob: vi.fn(), submitJob: vi.fn(), cancelJob: vi.fn() };
+  return { listJobs, getJob: vi.fn(), getSignedResult: vi.fn(), submitJob: vi.fn(), cancelJob: vi.fn() };
 }
 
 function disputesApiWith(getForJob: DisputesApi["getForJob"] = vi.fn()): DisputesApi {

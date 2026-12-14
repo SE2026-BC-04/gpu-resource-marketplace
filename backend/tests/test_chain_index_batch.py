@@ -90,6 +90,7 @@ class Store:
         self.initialization_reads = []
         self.calls = []
         self.quarantines = []
+        self.quarantine_calls = []
         self.unknown_once = False
 
     def read_checkpoint(self, stream):
@@ -131,12 +132,62 @@ class Store:
         return BatchReadback(self.checkpoint, (), ())
 
     def quarantine(self, stream, expected_generation, reason):
-        self.quarantines.append(reason)
+        self.quarantine_calls.append((stream, expected_generation, reason))
         cp = self.checkpoint
         if cp is None:
-            cp = Checkpoint(STREAM, 0, word(0), expected_generation, None)
+            return QuarantineResult.STALE_CHECKPOINT
+        if cp.generation != expected_generation:
+            return QuarantineResult.STALE_CHECKPOINT
+        self.quarantines.append(reason)
         self.checkpoint = Checkpoint(stream, cp.block_number, cp.block_hash, cp.generation + 1, reason)
         return QuarantineResult.QUARANTINED
+
+
+class AwaitableStore:
+    """Test bridge matching Manager's per-operation async store facade."""
+
+    _METHODS = {
+        "read_checkpoint", "start_stream", "read_initialization", "apply_finalized",
+        "read_batch", "quarantine",
+    }
+
+    def __init__(self, store, *, unknown_after=None):
+        self.store = store
+        self.unknown_after = unknown_after
+        self.calls = []
+        self.active_calls = 0
+        self.max_active_calls = 0
+
+    def __getattr__(self, name):
+        target = getattr(self.store, name)
+        if name not in self._METHODS:
+            return target
+
+        async def invoke(*args):
+            self.calls.append(name)
+            self.active_calls += 1
+            self.max_active_calls = max(self.max_active_calls, self.active_calls)
+            try:
+                await asyncio.sleep(0)
+                result = target(*args)
+                if self.unknown_after == name:
+                    self.unknown_after = None
+                    raise CommitOutcomeUnknown()
+                return result
+            finally:
+                self.active_calls -= 1
+
+        return invoke
+
+
+class ExactBatchReadbackStore(Store):
+    def read_batch(self, stream, first_block, last_block):
+        blocks, events, _ = self.calls[-1]
+        return BatchReadback(
+            self.checkpoint,
+            tuple(block for block in blocks if first_block <= block.number <= last_block),
+            tuple(event for event in events if first_block <= event.block_number <= last_block),
+        )
 
 def test_fetch_is_bounded_and_only_finalized_blocks_are_applied():
     fund = log(T_FUND, 2, [word(1), word(2), word(3)], word(500) + word(2000))
@@ -340,6 +391,59 @@ def test_deployment_block_zero_is_initialized_without_skipping_it():
     assert store.start_calls[0][1].number == 0
     assert store.initialization.proof.events[0].block_number == 0
     assert store.initialization.proof.escrow_projections[0].state is EscrowState.FUNDED
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["REMOVED_FINALIZED_LOG", "MALFORMED_DEPLOYMENT_INITIALIZATION", "FINALIZED_REORG"],
+)
+@pytest.mark.parametrize("awaitable", [False, True], ids=["sync-store", "awaitable-store"])
+def test_preinitialization_fault_preserves_chain_reason_without_checkpoint(fault, awaitable):
+    inner_store = Store()
+    store = AwaitableStore(inner_store) if awaitable else inner_store
+    if fault == "REMOVED_FINALIZED_LOG":
+        removed = log(T_FUND, 1, [word(17), word(2), word(3)], word(500) + word(2000))
+        removed["removed"] = True
+        rpc = Rpc([removed], head=2)
+    elif fault == "MALFORMED_DEPLOYMENT_INITIALIZATION":
+        # A binding with no deployment-block funding is an invalid initialization projection.
+        binding = log(T_BOUND, 1, [word(17), word(99)], word(123))
+        rpc = Rpc([binding], head=2)
+    else:
+        class ForkedDeploymentRpc(Rpc):
+            def __init__(self):
+                super().__init__(head=2)
+                self.deployment_reads = 0
+
+            async def request(self, method, params):
+                if params[0] == "0x1":
+                    self.deployment_reads += 1
+                    if self.deployment_reads == 2:
+                        return {
+                            "number": "0x1",
+                            "hash": hx(word(999)),
+                            "parentHash": hx(word(0)),
+                            "timestamp": "0x3",
+                        }
+                return await super().request(method, params)
+
+        rpc = ForkedDeploymentRpc()
+
+    indexer = BoundedEscrowIndexer(rpc, store, config())
+    with pytest.raises(ChainIndexFault) as caught:
+        asyncio.run(indexer.run_once())
+
+    assert caught.value.reason == fault
+    assert inner_store.checkpoint is None
+    assert inner_store.quarantine_calls == []
+    assert inner_store.quarantines == []
+    assert inner_store.start_calls == []
+    assert inner_store.calls == []
+    if awaitable:
+        assert "quarantine" not in store.calls
+        assert "start_stream" not in store.calls
+        assert "apply_finalized" not in store.calls
+        assert store.active_calls == 0
 
 
 def test_already_recorded_with_incomplete_projection_readback_is_quarantined():
@@ -778,6 +882,76 @@ def test_noncanonical_rpc_quantities_are_rejected(value):
 def test_rpc_byte_strings_reject_embedded_whitespace():
     with pytest.raises(ChainIndexFault):
         _hex("0x" + "aa " + "a" * 61, 32)
+
+
+def test_run_once_awaits_each_manager_owned_store_operation():
+    rpc, inner = Rpc(), Store()
+    store = AwaitableStore(inner)
+
+    result = asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+
+    assert result.checkpoint == 3
+    assert store.calls[0] == "read_checkpoint"
+    assert "start_stream" in store.calls
+    assert "read_initialization" in store.calls
+    assert "apply_finalized" in store.calls
+    assert store.calls[-1] == "read_checkpoint"
+    assert store.max_active_calls == 1
+    assert store.active_calls == 0
+
+
+def test_awaitable_store_unknown_initialization_commit_uses_exact_readback_once():
+    rpc, inner = Rpc(), Store()
+    store = AwaitableStore(inner, unknown_after="start_stream")
+
+    result = asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+
+    assert result.checkpoint == 3
+    assert store.calls.count("start_stream") == 1
+    assert store.calls.index("read_initialization") > store.calls.index("start_stream")
+    assert len(inner.start_calls) == 1
+
+
+def test_awaitable_store_unknown_batch_commit_uses_exact_readback_without_retry():
+    rpc, inner = Rpc(), ExactBatchReadbackStore()
+    store = AwaitableStore(inner, unknown_after="apply_finalized")
+
+    result = asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+
+    assert result.checkpoint == 3
+    assert store.calls.count("apply_finalized") == 1
+    assert store.calls.count("read_batch") == 1
+    assert store.calls.index("read_batch") > store.calls.index("apply_finalized")
+    assert len(inner.calls) == 1
+
+
+def test_awaitable_store_unknown_batch_rollback_readback_precedes_single_retry():
+    rpc, inner = Rpc(), Store()
+    inner.unknown_once = True
+    store = AwaitableStore(inner)
+
+    result = asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+
+    assert result.checkpoint == 3
+    apply_positions = [i for i, name in enumerate(store.calls) if name == "apply_finalized"]
+    readback_position = store.calls.index("read_batch")
+    assert len(apply_positions) == 2
+    assert apply_positions[0] < readback_position < apply_positions[1]
+    assert len(inner.calls) == 2
+
+
+def test_awaitable_store_unknown_quarantine_commit_is_read_back_before_fault_returns():
+    removed = log(T_FUND, 2, [word(1), word(2), word(3)], word(5) + word(6))
+    removed["removed"] = True
+    rpc, inner = Rpc([removed]), Store()
+    store = AwaitableStore(inner, unknown_after="quarantine")
+
+    with pytest.raises(ChainIndexFault, match="REMOVED_FINALIZED_LOG"):
+        asyncio.run(BoundedEscrowIndexer(rpc, store, config()).run_once())
+
+    assert store.calls.count("quarantine") == 1
+    assert store.calls[-1] == "read_checkpoint"
+    assert inner.checkpoint.quarantine_reason == "REMOVED_FINALIZED_LOG"
 
 
 def test_checksumming_case_does_not_change_log_contract_identity():

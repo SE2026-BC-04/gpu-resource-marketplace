@@ -18,6 +18,19 @@ class ActorTokenInventoryError(RuntimeError):
     """Redacted error for failed disposable authentication or workload smoke."""
 
 
+_READ_ROUTE_TEMPLATES = {
+    "browse_listings": "/api/v1/gpu-listings?scope=marketplace&limit=20",
+    "read_job": "/api/v1/jobs/{job_id}",
+    "read_signed_result": "/api/v1/jobs/{job_id}/signed-result",
+    "read_owned_listings": "/api/v1/gpu-listings?scope=mine&limit=20",
+    "read_assigned_jobs": "/api/v1/jobs?scope=assigned&limit=20",
+    "read_reputation": "/api/v1/workers/{worker_id}/reputation",
+    "read_dashboard": "/api/v1/dashboard/admin",
+    "read_all_jobs": "/api/v1/jobs?scope=all&limit=20",
+    "review_dispute_or_reputation": "/api/v1/workers/{worker_id}/reputation",
+}
+
+
 def _validate_api_base(base_url: str) -> str:
     parsed = urlsplit(base_url)
     if (
@@ -75,18 +88,42 @@ async def authenticate_test_cohort(
     actors = _actors_by_role(plan)
     tokens: dict[str, list[dict[str, Any]]] = {role: [] for role in actors}
     routes = {
-        "CLIENT": ("/api/v1/gpu-listings?limit=1", "/api/v1/jobs?limit=1"),
-        "WORKER": ("/api/v1/gpu-listings?scope=mine&limit=1", "/api/v1/jobs?limit=1"),
-        "ADMIN": ("/api/v1/gpu-listings?scope=all&limit=1", "/api/v1/jobs?limit=1"),
+        "CLIENT": (("browse_listings", _READ_ROUTE_TEMPLATES["browse_listings"]),),
+        "WORKER": (
+            ("read_owned_listings", _READ_ROUTE_TEMPLATES["read_owned_listings"]),
+            ("read_assigned_jobs", _READ_ROUTE_TEMPLATES["read_assigned_jobs"]),
+        ),
+        "ADMIN": (
+            ("read_all_jobs", _READ_ROUTE_TEMPLATES["read_all_jobs"]),
+            ("read_dashboard", _READ_ROUTE_TEMPLATES["read_dashboard"]),
+        ),
     }
     active_worker_ids = [worker["id"] for worker in actors["WORKER"] if isinstance(worker.get("id"), str) and worker["id"]]
     if not active_worker_ids:
         raise ActorTokenInventoryError("fixture plan has no active Worker reputation targets")
+    first_client = actors["CLIENT"][0]
+    signed_result_job = next(
+        (
+            job
+            for job in plan["terminal_jobs"]
+            if job.get("client_id") == first_client["user_id"]
+            and job.get("lifecycle") == "terminal_with_signed_result"
+        ),
+        None,
+    )
+    if signed_result_job is None:
+        raise ActorTokenInventoryError(
+            "fixture plan has no owned retained Signed Result for Client smoke"
+        )
+    signed_result_job_id = signed_result_job.get("id")
+    if not isinstance(signed_result_job_id, str) or not signed_result_job_id:
+        raise ActorTokenInventoryError("fixture plan Signed Result Job identity is invalid")
     admin_worker_targets = {
         admin["user_id"]: active_worker_ids[index % len(active_worker_ids)]
         for index, admin in enumerate(actors["ADMIN"])
     }
     smoke_statuses: dict[str, list[int]] = {role: [] for role in actors}
+    smoke_routes: dict[str, list[dict[str, Any]]] = {role: [] for role in actors}
     try:
         async with AsyncExitStack() as stack:
             clients = [
@@ -124,16 +161,44 @@ async def authenticate_test_cohort(
                         raise ActorTokenInventoryError("real current-identity route rejected a freshly issued token")
                     if first_for_role:
                         role_routes = list(routes[role])
-                        if role == "WORKER":
-                            role_routes.append(f"/api/v1/workers/{identity['id']}/reputation")
+                        if role == "CLIENT":
+                            role_routes.extend(
+                                (
+                                    ("read_job", f"/api/v1/jobs/{signed_result_job_id}"),
+                                    (
+                                        "read_signed_result",
+                                        f"/api/v1/jobs/{signed_result_job_id}/signed-result",
+                                    ),
+                                )
+                            )
+                        elif role == "WORKER":
+                            role_routes.append(
+                                (
+                                    "read_reputation",
+                                    f"/api/v1/workers/{identity['id']}/reputation",
+                                )
+                            )
                         elif role == "ADMIN":
                             worker_id = admin_worker_targets[identity["user_id"]]
-                            role_routes.append(f"/api/v1/workers/{worker_id}/reputation")
-                        for route in role_routes:
+                            role_routes.append(
+                                (
+                                    "review_dispute_or_reputation",
+                                    f"/api/v1/workers/{worker_id}/reputation",
+                                )
+                            )
+                        for action_id, route in role_routes:
                             read = await client.get(route, headers={"Authorization": f"Bearer {token}"})
                             if read.status_code != 200:
                                 raise ActorTokenInventoryError(f"authenticated {role} read smoke failed on an existing API route ({read.status_code})")
                             smoke_statuses[role].append(read.status_code)
+                            smoke_routes[role].append(
+                                {
+                                    "action_id": action_id,
+                                    "method": "GET",
+                                    "route_template": _READ_ROUTE_TEMPLATES[action_id],
+                                    "status": read.status_code,
+                                }
+                            )
                     return {"profile_id": identity["user_id"], "access_token": token}, expires_at
 
             requests: list[tuple[str, Mapping[str, Any], bool, int]] = []
@@ -173,7 +238,11 @@ async def authenticate_test_cohort(
         "minimum_token_runway_seconds": minimum_remaining,
         "provisioning_duration_seconds": round(time.monotonic() - started_at, 3),
         "api_replica_count": len(apis),
-        "smoke": {"login_and_me_verified": {role: len(items) for role, items in tokens.items()}, "read_route_statuses": smoke_statuses},
+        "smoke": {
+            "login_and_me_verified": {role: len(items) for role, items in tokens.items()},
+            "read_route_statuses": smoke_statuses,
+            "read_routes": smoke_routes,
+        },
     }
 
 
@@ -214,7 +283,7 @@ def main() -> int:
             minimum_token_runway_seconds=args.minimum_token_runway_seconds,
         ))
         write_private_json(args.output, result, repository_root=root)
-        print(json.dumps({"status": "AUTHENTICATED_TEST_COHORT_READY", "counts": result["smoke"]["login_and_me_verified"], "read_route_statuses": result["smoke"]["read_route_statuses"], "output": str(args.output)}))
+        print(json.dumps({"status": "AUTHENTICATED_TEST_COHORT_READY", "counts": result["smoke"]["login_and_me_verified"], "read_routes": result["smoke"]["read_routes"], "output": str(args.output)}))
         return 0
     except ActorTokenInventoryError as error:
         print(f"ERROR: {error}", file=sys.stderr)

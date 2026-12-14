@@ -3,7 +3,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { AuthUser, UserRole } from "../../api/auth";
 import { JobsApiError } from "../../api/jobs";
+import { ListingsApiError } from "../../api/listings";
 import type { JobCollectionResponse, JobResponse, JobsApi } from "../../api/jobs";
+import type { Listing, ListingPage, ListingsApi } from "../../api/listings";
 import { JobsPage } from "./JobsPage";
 
 const JOB_ID = "33333333-3333-4333-8333-333333333333";
@@ -11,6 +13,9 @@ const JOB_A = "33333333-3333-4333-8333-333333333331";
 const JOB_B = "33333333-3333-4333-8333-333333333332";
 const LISTING_ID = "22222222-2222-4222-8222-222222222222";
 const WORKER_ID = "11111111-1111-4111-8111-111111111111";
+const RESULT_ID = "44444444-4444-4444-8444-444444444444";
+const ATTEMPT_ID = "55555555-5555-4555-8555-555555555555";
+const KEY_ID = "66666666-6666-4666-8666-666666666666";
 
 function job(status: JobResponse["status"] = "QUEUED", id = JOB_ID): JobResponse {
   return {
@@ -31,6 +36,39 @@ function user(role: UserRole): AuthUser {
   return { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", loginName: `test_${role.toLowerCase()}`, role };
 }
 
+function listing(id = LISTING_ID, overrides: Partial<Listing> = {}): Listing {
+  return {
+    id,
+    worker: {
+      id: WORKER_ID,
+      display_name: "GPU Worker",
+      reputation: { successful_jobs: 7, worker_fault_jobs: 1, success_rate: "0.8750" },
+    },
+    gpu_model: "NVIDIA A100",
+    vram_gb: 80,
+    total_gpu_count: 4,
+    allocated_gpu_count: 1,
+    available_gpu_count: 3,
+    status: "ACTIVE",
+    accepting_jobs: true,
+    mock_price_per_hour: "2.50",
+    created_at: "2026-12-14T08:00:00.000000Z",
+    updated_at: "2026-12-14T08:00:00.000000Z",
+    ...overrides,
+  };
+}
+
+function listingsApi(list: ListingsApi["list"]): ListingsApi {
+  return {
+    list,
+    get: vi.fn(),
+    create: vi.fn(),
+    patch: vi.fn(),
+    pause: vi.fn(),
+    resume: vi.fn(),
+  };
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason?: unknown) => void;
@@ -41,15 +79,16 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function setup(role: UserRole = "CLIENT", overrides: Partial<JobsApi> = {}) {
+function setup(role: UserRole = "CLIENT", overrides: Partial<JobsApi> = {}, listings?: ListingsApi) {
   const api: JobsApi = {
     listJobs: vi.fn().mockResolvedValue({ items: [job()], next_cursor: null } satisfies JobCollectionResponse),
     getJob: vi.fn().mockResolvedValue(job()),
+    getSignedResult: vi.fn(),
     submitJob: vi.fn().mockResolvedValue(job()),
     cancelJob: vi.fn().mockResolvedValue(job("CANCELLED")),
     ...overrides,
   };
-  render(<JobsPage api={api} user={user(role)} />);
+  render(<JobsPage api={api} user={user(role)} listingsApi={listings} />);
   return api;
 }
 
@@ -60,6 +99,132 @@ afterEach(() => {
 });
 
 describe("GPU-005 Jobs frontend foundation", () => {
+  it("loads active marketplace Listings and submits the selected Listing ID", async () => {
+    const active = listing();
+    const list = vi.fn().mockResolvedValue({ items: [active], next_cursor: null } satisfies ListingPage);
+    const submitJob = vi.fn().mockResolvedValue(job("QUEUED"));
+    const api = setup("CLIENT", { submitJob }, listingsApi(list));
+
+    const listingSelect = await screen.findByRole("combobox", { name: "Listing có thể nhận Job" });
+    expect(list).toHaveBeenCalledWith(
+      { scope: "marketplace", status: "ACTIVE", limit: 20, cursor: undefined },
+      expect.any(AbortSignal),
+    );
+    expect(screen.getByText(/Danh sách và số GPU còn trống chỉ là ảnh chụp/)).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /GPU Worker · NVIDIA A100 · 80 GB · 3 GPU còn trống/ })).toBeInTheDocument();
+
+    fireEvent.change(listingSelect, { target: { value: LISTING_ID } });
+    fireEvent.click(screen.getByRole("button", { name: "Gửi công việc" }));
+
+    await waitFor(() => expect(submitJob).toHaveBeenCalledWith(expect.objectContaining({
+      request: expect.objectContaining({ listing_id: LISTING_ID, gpu_count: 1, duration_seconds: 60 }),
+    })));
+    expect(await screen.findByText(new RegExp(`Đã gửi công việc ${JOB_ID}`))).toBeInTheDocument();
+    expect(api.submitJob).toHaveBeenCalledOnce();
+  });
+
+  it("allows queued submission on an ACTIVE Listing with no free GPUs", async () => {
+    const fullyAllocated = listing(LISTING_ID, {
+      allocated_gpu_count: 4,
+      available_gpu_count: 0,
+    });
+    const list = vi.fn().mockResolvedValue({ items: [fullyAllocated], next_cursor: null } satisfies ListingPage);
+    const submitJob = vi.fn().mockResolvedValue(job("QUEUED"));
+    const api = setup("CLIENT", { submitJob }, listingsApi(list));
+
+    const select = await screen.findByRole("combobox", { name: "Listing có thể nhận Job" });
+    expect(await screen.findByRole("option", {
+      name: /GPU Worker · NVIDIA A100 · 80 GB · 0 GPU còn trống/,
+    })).toBeInTheDocument();
+
+    fireEvent.change(select, { target: { value: LISTING_ID } });
+    fireEvent.click(screen.getByRole("button", { name: "Gửi công việc" }));
+
+    await waitFor(() => expect(submitJob).toHaveBeenCalledWith(expect.objectContaining({
+      request: expect.objectContaining({ listing_id: LISTING_ID, gpu_count: 1, duration_seconds: 60 }),
+    })));
+    expect(await screen.findByText(new RegExp(`Đã gửi công việc ${JOB_ID}`))).toBeInTheDocument();
+    expect(api.submitJob).toHaveBeenCalledOnce();
+  });
+
+  it("filters unavailable Listings and paginates with the opaque cursor unchanged", async () => {
+    const secondId = "22222222-2222-4222-8222-222222222223";
+    const cursor = "opaque/+cursor==";
+    const list = vi.fn()
+      .mockResolvedValueOnce({ items: [
+        listing(LISTING_ID, {
+          status: "PAUSED",
+          accepting_jobs: false,
+          worker: { ...listing().worker, display_name: "Paused Worker" },
+        }),
+        listing("22222222-2222-4222-8222-222222222224", {
+          allocated_gpu_count: 4,
+          available_gpu_count: 0,
+          worker: { ...listing().worker, display_name: "Fully Allocated Worker" },
+        }),
+      ], next_cursor: cursor })
+      .mockResolvedValueOnce({ items: [listing(secondId, { worker: { ...listing().worker, display_name: "Second Worker" } })], next_cursor: null });
+    setup("CLIENT", {}, listingsApi(list));
+
+    const select = await screen.findByRole("combobox", { name: "Listing có thể nhận Job" });
+    expect(screen.queryByRole("option", { name: /Paused Worker/ })).not.toBeInTheDocument();
+    expect(await screen.findByRole("option", {
+      name: /Fully Allocated Worker · NVIDIA A100 · 80 GB · 0 GPU còn trống/,
+    })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Tải thêm Listing" }));
+    await screen.findByRole("option", { name: /Second Worker/ });
+    expect(list).toHaveBeenNthCalledWith(2,
+      { scope: "marketplace", status: "ACTIVE", limit: 20, cursor },
+      expect.any(AbortSignal),
+    );
+    fireEvent.change(select, { target: { value: secondId } });
+    expect(select).toHaveValue(secondId);
+  });
+
+  it("restarts Listing pagination from page one after an invalid cursor", async () => {
+    const recoveredId = "22222222-2222-4222-8222-222222222223";
+    const invalidatedCursor = "opaque/+cursor==";
+    const firstPage = listing(LISTING_ID, {
+      worker: { ...listing().worker, display_name: "Old first-page Worker" },
+    });
+    const recoveredFirstPage = listing(recoveredId, {
+      worker: { ...listing().worker, display_name: "Recovered first-page Worker" },
+    });
+    const list = vi.fn()
+      .mockResolvedValueOnce({ items: [firstPage], next_cursor: invalidatedCursor })
+      .mockRejectedValueOnce(new ListingsApiError("INVALID_CURSOR", 400))
+      .mockResolvedValueOnce({ items: [recoveredFirstPage], next_cursor: null });
+    setup("CLIENT", {}, listingsApi(list));
+
+    const select = await screen.findByRole("combobox", { name: "Listing có thể nhận Job" });
+    await screen.findByRole("option", { name: /Old first-page Worker/ });
+    fireEvent.click(screen.getByRole("button", { name: "Tải thêm Listing" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Không thể tải danh sách Listing.");
+    fireEvent.click(screen.getByRole("button", { name: "Tải lại từ đầu" }));
+
+    await screen.findByRole("option", { name: /Recovered first-page Worker/ });
+    expect(list).toHaveBeenNthCalledWith(3,
+      { scope: "marketplace", status: "ACTIVE", limit: 20, cursor: undefined },
+      expect.any(AbortSignal),
+    );
+    expect(screen.queryByRole("option", { name: /Old first-page Worker/ })).not.toBeInTheDocument();
+    expect(select).toHaveValue("");
+  });
+
+  it("reports Listing read failures safely, retries, and keeps empty submission disabled", async () => {
+    const list = vi.fn()
+      .mockRejectedValueOnce(new Error("provider secret must not reach the page"))
+      .mockResolvedValueOnce({ items: [], next_cursor: null });
+    setup("CLIENT", {}, listingsApi(list));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Không thể tải danh sách Listing.");
+    expect(screen.queryByText(/provider secret/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Thử tải lại Listing" }));
+    expect(await screen.findByText("Chưa có Listing đang nhận Job.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Gửi công việc" })).toBeDisabled();
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+
   it("shows loading then empty state and keeps retry available on list error", async () => {
     let resolve!: (value: JobCollectionResponse) => void;
     const listJobs = vi.fn(() => new Promise<JobCollectionResponse>((done) => { resolve = done; }));
@@ -97,6 +262,7 @@ describe("GPU-005 Jobs frontend foundation", () => {
         .mockResolvedValueOnce({ items: [job()], next_cursor: null })
         .mockImplementationOnce(() => new Promise((resolve) => { finishWorkerList = resolve; })),
       getJob: vi.fn().mockResolvedValue(job()),
+      getSignedResult: vi.fn(),
       submitJob: vi.fn().mockResolvedValue(job()),
       cancelJob: vi.fn().mockResolvedValue(job("CANCELLED")),
     };
@@ -157,6 +323,106 @@ describe("GPU-005 Jobs frontend foundation", () => {
     fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
     expect(await screen.findByText("Đang chạy")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Hủy công việc" })).not.toBeInTheDocument();
+  });
+
+  it("lets a Client load and inspect the accepted Signed Result for a terminal Job", async () => {
+    const receipt = {
+      verified: true,
+      accepted_at: "2026-10-26T08:02:00.123456Z",
+      payload: {
+        schema_version: "1",
+        result_id: RESULT_ID,
+        job_id: JOB_ID,
+        attempt_id: ATTEMPT_ID,
+        worker_id: WORKER_ID,
+        listing_id: LISTING_ID,
+        outcome: "SUCCESS",
+        failure_reason: null,
+        result_digest: `sha256:${"a".repeat(64)}`,
+        finished_at: "2026-10-26T08:01:00.123456Z",
+        key_id: KEY_ID,
+      },
+      signature: "A".repeat(86),
+      signature_encoding: "base64url-no-padding",
+    };
+    const getSignedResult = vi.fn().mockResolvedValue(receipt);
+    setup("CLIENT", {
+      getJob: vi.fn().mockResolvedValue(job("COMPLETED")),
+      getSignedResult,
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
+    expect(await screen.findByText("Hoàn tất")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Xem kết quả đã ký" }));
+
+    expect(await screen.findByText(RESULT_ID)).toBeInTheDocument();
+    expect(screen.getByText(ATTEMPT_ID)).toBeInTheDocument();
+    expect(screen.getByText("Biên nhận đã được Manager chấp nhận; kết quả mô phỏng không phải ground truth.")).toBeInTheDocument();
+    expect(screen.getByText("SUCCESS")).toBeInTheDocument();
+    expect(screen.getByText(`sha256:${"a".repeat(64)}`)).toBeInTheDocument();
+    expect(screen.getByText("A".repeat(86))).toBeInTheDocument();
+    expect(getSignedResult).toHaveBeenCalledOnce();
+    expect(getSignedResult).toHaveBeenCalledWith(JOB_ID, expect.any(AbortSignal));
+  });
+
+  it("does not offer signed-result reads for nonterminal or non-Client Jobs", async () => {
+    const getSignedResult = vi.fn();
+    setup("CLIENT", {
+      getJob: vi.fn().mockResolvedValue(job("RUNNING")),
+      getSignedResult,
+    });
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
+    expect(await screen.findByText("Đang chạy")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Xem kết quả đã ký" })).not.toBeInTheDocument();
+
+    cleanup();
+    setup("WORKER", {
+      getJob: vi.fn().mockResolvedValue(job("COMPLETED")),
+      getSignedResult,
+    });
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
+    expect(await screen.findByText("Hoàn tất")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Xem kết quả đã ký" })).not.toBeInTheDocument();
+    expect(getSignedResult).not.toHaveBeenCalled();
+
+    cleanup();
+    setup("CLIENT", {
+      getJob: vi.fn().mockResolvedValue({ ...job("FAILED"), failure_reason: "SYSTEM_FAULT" }),
+      getSignedResult,
+    });
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
+    expect(await screen.findByText("Lỗi hệ thống")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Xem kết quả đã ký" })).not.toBeInTheDocument();
+    expect(getSignedResult).not.toHaveBeenCalled();
+  });
+
+  it("does not offer a signed-result read for a FAILED Job without a definitive failure reason", async () => {
+    const getSignedResult = vi.fn();
+    setup("CLIENT", {
+      getJob: vi.fn().mockResolvedValue({ ...job("FAILED"), failure_reason: null }),
+      getSignedResult,
+    });
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
+    expect(await screen.findByText("Thất bại")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Xem kết quả đã ký" })).not.toBeInTheDocument();
+    expect(getSignedResult).not.toHaveBeenCalled();
+  });
+
+  it("shows an explicit no-accepted-receipt state for a terminal Job without V1 evidence", async () => {
+    const getSignedResult = vi.fn().mockRejectedValue(new JobsApiError("SIGNED_RESULT_NOT_FOUND", 404));
+    setup("CLIENT", {
+      getJob: vi.fn().mockResolvedValue(job("FAILED")),
+      getSignedResult,
+    });
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
+    expect(await screen.findByText("Thất bại")).toBeInTheDocument();
+    expect(getSignedResult).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Xem kết quả đã ký" }));
+    expect(await screen.findByText("Chưa có kết quả đã ký được chấp nhận cho công việc này.")).toBeInTheDocument();
+    expect(screen.queryByText("API xác nhận biên nhận Signed Result V1 đã được chấp nhận.")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Thử lại kết quả đã ký" })).toBeInTheDocument();
+    expect(getSignedResult).toHaveBeenCalledOnce();
   });
 
   it("P2-02C preserves successful cancellation behavior and refreshes the list", async () => {
@@ -253,7 +519,8 @@ describe("GPU-005 Jobs frontend foundation", () => {
 
     expect(await within(screen.getByRole("region", { name: "Chi tiết công việc" })).findByText("Đang chạy")).toBeInTheDocument();
     expect(getJob).toHaveBeenCalledTimes(2);
-    expect(listJobs).toHaveBeenCalledTimes(2);
+    // Detail reconciliation can render before the list refresh effect runs.
+    await waitFor(() => expect(listJobs).toHaveBeenCalledTimes(2));
     expect(cancelJob).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: "Hủy công việc" })).not.toBeInTheDocument();
   });

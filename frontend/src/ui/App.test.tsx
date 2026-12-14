@@ -34,6 +34,7 @@ function fillAndSubmit(loginName: string, password = PASSWORD) {
 }
 
 afterEach(() => {
+  window.location.hash = "";
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -103,6 +104,72 @@ describe("App shell with Login", () => {
     }
   });
 
+  it("lets the authenticated Client choose a live marketplace Listing from the Jobs route", async () => {
+    const listingId = "22222222-2222-4222-8222-222222222222";
+    const workerId = "11111111-1111-4111-8111-111111111111";
+    const jobId = "33333333-3333-4333-8333-333333333333";
+    const listing = {
+      id: listingId,
+      worker: {
+        id: workerId,
+        display_name: "GPU Worker",
+        reputation: { successful_jobs: 7, worker_fault_jobs: 1, success_rate: "0.8750" },
+      },
+      gpu_model: "NVIDIA A100",
+      vram_gb: 80,
+      total_gpu_count: 4,
+      allocated_gpu_count: 1,
+      available_gpu_count: 3,
+      status: "ACTIVE",
+      accepting_jobs: true,
+      mock_price_per_hour: "2.50",
+      created_at: "2026-12-14T08:00:00.000000Z",
+      updated_at: "2026-12-14T08:00:00.000000Z",
+    };
+    const createdJob = {
+      id: jobId,
+      listing_id: listingId,
+      worker_id: workerId,
+      gpu_count: 1,
+      duration_seconds: 60,
+      status: "QUEUED",
+      failure_reason: null,
+      submitted_at: "2026-12-14T08:01:00.000000Z",
+      started_at: null,
+      terminal_at: null,
+    };
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/v1/gpu-listings?")) return Response.json({ items: [listing], next_cursor: null });
+      if (url.includes("/api/v1/jobs") && init?.method === "POST") return Response.json(createdJob, { status: 201 });
+      if (url.includes("/api/v1/jobs?")) return Response.json({ items: [], next_cursor: null });
+      throw new Error("Unexpected test request");
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const { user } = setup({}, "CLIENT");
+
+    fillAndSubmit(user.loginName);
+    expect(await screen.findByRole("heading", { name: "Client Dashboard" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "View Jobs" }));
+    const selector = await screen.findByRole("combobox", { name: "Listing có thể nhận Job" });
+    expect(fetcher).toHaveBeenCalledWith(expect.stringContaining(
+      "/api/v1/gpu-listings?scope=marketplace&limit=20&status=ACTIVE",
+    ), expect.objectContaining({
+      headers: expect.objectContaining({ Authorization: `Bearer ${TOKEN}` }),
+      cache: "no-store",
+      credentials: "omit",
+    }));
+
+    fireEvent.change(selector, { target: { value: listingId } });
+    fireEvent.click(screen.getByRole("button", { name: "Gửi công việc" }));
+    expect(await screen.findByText(new RegExp(`Đã gửi công việc ${jobId}`))).toBeInTheDocument();
+    const post = fetcher.mock.calls.find(([input, init]) => String(input).includes("/api/v1/jobs") && init?.method === "POST");
+    const headers = new Headers(post?.[1]?.headers);
+    expect(headers.get("Authorization")).toBe(`Bearer ${TOKEN}`);
+    expect(headers.get("Content-Type")).toBe("application/json");
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({ listing_id: listingId, gpu_count: 1, duration_seconds: 60 });
+  });
+
   it("mounts the Admin Dashboard through the authenticated canonical API", async () => {
     const dashboardCounts = {
       worker_count: 147,
@@ -115,9 +182,18 @@ describe("App shell with Login", () => {
       rejected_inbox_results: 2,
       open_disputes: 1,
     };
-    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(JSON.stringify(dashboardCounts), { status: 200, headers: { "Content-Type": "application/json" } }),
-    );
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      if (String(input).endsWith("/health/ready")) {
+        return new Response(JSON.stringify({ status: "ready", components: { database: "ok" } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(dashboardCounts), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
     vi.stubGlobal("fetch", fetcher);
     const { user } = setup({}, "ADMIN");
 
@@ -125,10 +201,16 @@ describe("App shell with Login", () => {
 
     expect(await screen.findByRole("heading", { name: "Admin Dashboard" })).toBeInTheDocument();
     expect(await screen.findByText("11,998")).toBeInTheDocument();
+    expect(await screen.findByText("API reports ready.")).toBeInTheDocument();
     expect(fetcher).toHaveBeenCalledWith(
       expect.stringContaining("/api/v1/dashboard/admin"),
       expect.objectContaining({ method: "GET", cache: "no-store", credentials: "omit" }),
     );
+    expect(fetcher).toHaveBeenCalledWith("http://localhost:8000/health/ready", {
+      signal: expect.any(AbortSignal),
+      cache: "no-store",
+      credentials: "omit",
+    });
     const request = fetcher.mock.calls[0]?.[1];
     expect(new Headers(request?.headers).get("Authorization")).toBe(`Bearer ${TOKEN}`);
   });

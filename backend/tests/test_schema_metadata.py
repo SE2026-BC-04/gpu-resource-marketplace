@@ -359,13 +359,29 @@ CHAIN_CHECKS = {
 CHAIN_UNIQUES = {"uq_chain_blocks_hash", "uq_chain_events_stream"}
 CHAIN_INDEXES = {"ix_chain_events_block", "ix_indexer_initialization_changes_stream"}
 
-ALL_TABLES = EXPECTED_TABLES | PHASE2_TABLES | PHASE3_TABLES | STORAGE_TABLES | CHAIN_TABLES
+WALLET_TABLES = {"wallet_bindings", "wallet_challenges"}
+WALLET_FOREIGN_KEYS = {
+    "fk_wallet_bindings_user_id": ("wallet_bindings", ("user_id",), "users", ("id",), "RESTRICT"),
+    "fk_wallet_challenges_user_id": ("wallet_challenges", ("user_id",), "users", ("id",), "RESTRICT"),
+}
+WALLET_CHECKS = {
+    "ck_wallet_bindings_values",
+    "ck_wallet_bindings_state",
+    "ck_wallet_challenges_values",
+    "ck_wallet_challenges_purpose",
+    "ck_wallet_challenges_times",
+}
+WALLET_UNIQUES = {"uq_wallet_bindings_version", "uq_wallet_challenges_nonce_digest"}
+WALLET_INDEXES = {"uq_wallet_bindings_active_user", "uq_wallet_bindings_active_address", "ix_wallet_challenges_user"}
+
+ALL_TABLES = EXPECTED_TABLES | PHASE2_TABLES | PHASE3_TABLES | STORAGE_TABLES | CHAIN_TABLES | WALLET_TABLES
 ALL_FOREIGN_KEYS = {
     **EXPECTED_FOREIGN_KEYS,
     **PHASE2_FOREIGN_KEYS,
     **PHASE3_FOREIGN_KEYS,
     **STORAGE_FOREIGN_KEYS,
     **CHAIN_FOREIGN_KEYS,
+    **WALLET_FOREIGN_KEYS,
 }
 OUTBOX_REPAIR_CHECKS = {
     "ck_execution_outbox_repair_version_nonneg",
@@ -373,9 +389,9 @@ OUTBOX_REPAIR_CHECKS = {
     "ck_execution_outbox_repair_lease_pair",
     "ck_execution_outbox_repair_state_lease",
 }
-ALL_CHECKS = (EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS | FENCE_CHECKS | PHASE3_CHECKS | STORAGE_CHECKS | CHAIN_CHECKS) - SUPERSEDED_CHECKS
-ALL_UNIQUES = EXPECTED_UNIQUES | PHASE2_UNIQUES | PHASE3_UNIQUES | STORAGE_UNIQUES | CHAIN_UNIQUES
-ALL_INDEXES = EXPECTED_INDEXES | PHASE2_INDEXES | PHASE3_INDEXES | STORAGE_INDEXES | CHAIN_INDEXES
+ALL_CHECKS = (EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS | FENCE_CHECKS | PHASE3_CHECKS | STORAGE_CHECKS | CHAIN_CHECKS | WALLET_CHECKS) - SUPERSEDED_CHECKS
+ALL_UNIQUES = EXPECTED_UNIQUES | PHASE2_UNIQUES | PHASE3_UNIQUES | STORAGE_UNIQUES | CHAIN_UNIQUES | WALLET_UNIQUES
+ALL_INDEXES = EXPECTED_INDEXES | PHASE2_INDEXES | PHASE3_INDEXES | STORAGE_INDEXES | CHAIN_INDEXES | WALLET_INDEXES
 
 
 def _constraint_names(kind: type) -> set[str]:
@@ -387,9 +403,9 @@ def _constraint_names(kind: type) -> set[str]:
     }
 
 
-def test_metadata_contains_exactly_the_ten_phase_1b_six_phase_2b_and_ten_phase_3_tables() -> None:
+def test_metadata_contains_exactly_the_ten_phase_1b_six_phase_2b_and_twelve_phase_3_tables() -> None:
     assert set(Base.metadata.tables) == ALL_TABLES
-    assert len(ALL_TABLES) == 26
+    assert len(ALL_TABLES) == 28
 
 
 def test_every_table_has_a_named_primary_key() -> None:
