@@ -1,4 +1,5 @@
-"""PROPOSED escrow intent port for D-QUOTE and E-INTENT (interface §2.2.1, ``DEC-P3-EINTENT-IMPLEMENTATION-01``).
+"""PROPOSED escrow intent port for D-QUOTE and E-INTENT (interface §2.2.1, ``DEC-P3-EINTENT-IMPLEMENTATION-01``,
+``DEC-P3-EINTENT-CONTRACT-02``).
 
 No table, adapter or grant exists yet. TV4 computes the fingerprint and the quote terms and signs outside database
 locks; TV5 orchestrates create, publish and recovery; TV2 implements this port.
@@ -9,8 +10,13 @@ locks; TV5 orchestrates create, publish and recovery; TV2 implements this port.
   ``publish_quote`` and ``release_quote``, and only while the intent is PENDING, before ``admit_by`` and with a current
   payer binding.
 * ``intent_id`` and ``admit_by`` come from the server and the database clock.
-* Every write raises ``CommitOutcomeUnknown`` when its commit cannot be confirmed. Never resend blindly and never sign
-  again: read back. A readback takes the lock the write holds, so ``None`` means rolled back, also when no row exists.
+* Every write raises ``CommitOutcomeUnknown`` when its commit cannot be confirmed. Never resend blindly: read back
+  first. A readback takes the lock the write holds, so ``None`` means rolled back, also when no row exists. A published
+  quote is recovered with ``release_quote``. Committed terms with no signature may be signed again, exactly as stored,
+  after the caller's policy checks.
+* Not fenced yet (CONTRACT-02 D2): price, ``price_version`` and ``listing_version`` are stored as the caller states them
+  and are not compared with the current Listing, provider or payee. Until D-LIST persistence and those locked checks
+  exist, no funded quote route or runtime may use this port.
 * Any other store failure raises ``IntentStoreUnavailable`` with nothing durable.
 * Passing ``admit_by`` decides nothing by itself: no pin is released and nothing is refunded.
 """
