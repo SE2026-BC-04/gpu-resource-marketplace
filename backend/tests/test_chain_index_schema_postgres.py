@@ -6,7 +6,9 @@ trigger names are asserted because the adapter will map database errors by them.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from alembic import command
@@ -388,15 +390,23 @@ def test_a_quarantined_stream_takes_no_escrow_change(indexer: Connection) -> Non
 # --- the immutable initialization proof -----------------------------------------------
 
 
+CHANGE_INSERT = (
+    "INSERT INTO indexer_initialization_changes (chain_id, contract, deployment_id, tx_hash, log_index, escrow_id,"
+    " change, payer, payee, amount, expires_at) VALUES (:chain, :contract, :deployment, :tx, :log, :escrow,"
+    " :change, :payer, :payee, :amount, :expires)"
+)
+TERMS = {"payer": b"\x44" * 20, "payee": b"\x55" * 20, "amount": 5, "expires": 100}
+
+
+def change_values(event: dict[str, object], change: str = "FUNDED") -> dict[str, object]:
+    terms = TERMS if change == "FUNDED" else dict.fromkeys(TERMS)
+    return KEY | terms | {"escrow": ESCROW, "tx": event["tx"], "log": event["log"], "change": change}
+
+
 def test_initialization_changes_are_written_only_before_the_checkpoint(indexer: Connection) -> None:
     add_block(indexer, 10)
     first, second = add_event(indexer, 10, 0), add_event(indexer, 10, 1)
-    insert = (
-        "INSERT INTO indexer_initialization_changes (chain_id, contract, deployment_id, tx_hash, log_index, escrow_id,"
-        " change, payer, payee, amount, expires_at) VALUES (:chain, :contract, :deployment, :tx, :log, :escrow,"
-        " :change, :payer, :payee, :amount, :expires)"
-    )
-    terms = {"payer": b"\x44" * 20, "payee": b"\x55" * 20, "amount": 5, "expires": 100}
+    insert, terms = CHANGE_INSERT, TERMS
     base = KEY | {"escrow": ESCROW, "tx": first["tx"]}
 
     indexer.execute(text(insert), base | terms | {"log": 0, "change": "FUNDED"})
@@ -407,3 +417,68 @@ def test_initialization_changes_are_written_only_before_the_checkpoint(indexer: 
     closed = base | dict.fromkeys(terms) | {"log": second["log"], "change": "BOUND"}
     assert violated(indexer, insert, **closed) == "trg_indexer_initialization_changes_guard_insert"
     assert violated(indexer, "UPDATE indexer_initialization_changes SET change = 'PAID'") == "42501"
+
+
+def test_an_initialization_fact_outside_the_deployment_block_cannot_commit(migrated: Engine) -> None:
+    with pytest.raises(DBAPIError) as caught:
+        with migrated.begin() as connection:
+            connection.execute(text(f"SET LOCAL ROLE {INDEXER}"))
+            add_block(connection, 10)
+            add_block(connection, 11)
+            connection.execute(text(CHANGE_INSERT), change_values(add_event(connection, 11)))
+            connection.execute(text(CHECKPOINT), KEY | {"deploy": 10, "number": 10, "hash": h(10)})
+            advance(connection, 11)
+    assert caught.value.orig.diag.constraint_name == "trg_indexer_initialization_changes_deploy_block"
+
+
+def test_a_deployment_block_proof_commits(migrated: Engine) -> None:
+    with migrated.begin() as connection:
+        connection.execute(text(f"SET LOCAL ROLE {INDEXER}"))
+        add_block(connection, 10)
+        connection.execute(text(CHANGE_INSERT), change_values(add_event(connection, 10)))
+        connection.execute(text(CHECKPOINT), KEY | {"deploy": 10, "number": 10, "hash": h(10)})
+
+
+def _waits_for_the_stream(owner: Engine, attempt) -> bool:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not attempt.done():
+        with owner.connect() as connection:
+            if connection.execute(
+                text("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)")
+            ).scalar_one():
+                return True
+        time.sleep(0.05)
+    return False
+
+
+@pytest.mark.parametrize(
+    ("write", "constraint"),
+    (
+        (
+            lambda c, event: c.execute(text(CHANGE_INSERT), change_values(event, "BOUND")),
+            "trg_indexer_initialization_changes_guard_insert",
+        ),
+        (lambda c, event: add_event(c, 10, 1), "trg_chain_events_guard_insert"),
+    ),
+    ids=("fact", "event"),
+)
+def test_a_concurrent_writer_waits_for_initialization_and_is_then_refused(
+    migrated: Engine, write, constraint: str
+) -> None:
+    def late() -> str | None:
+        with pytest.raises(DBAPIError) as caught:
+            with migrated.begin() as connection:
+                connection.execute(text(f"SET LOCAL ROLE {INDEXER}"))
+                write(connection, event)
+        return caught.value.orig.diag.constraint_name
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with migrated.begin() as connection:
+            connection.execute(text(f"SET LOCAL ROLE {INDEXER}"))
+            add_block(connection, 10)
+            event = add_event(connection, 10)
+            connection.execute(text(CHECKPOINT), KEY | {"deploy": 10, "number": 10, "hash": h(10)})
+            attempt = pool.submit(late)
+            waited = _waits_for_the_stream(migrated, attempt)
+        assert attempt.result(timeout=30) == constraint
+    assert waited

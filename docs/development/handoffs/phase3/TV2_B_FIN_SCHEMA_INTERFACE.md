@@ -73,6 +73,30 @@ Foreign keys to `users` and `workers` are `RESTRICT`. No role below receives `DE
 
 **`escrow_intents`** (backend terms, so a projection can be compared with what was quoted): `intent_id`; deployment key; `escrow_id` (unique with the key); `payer`; `payee`; `amount`; `expires_at`; `provider_ref`; `provider_version`; `payer_binding_id`. Written once and immutable after (see open point 2 on the pre-quote row). A mismatch with `chain_escrows` quarantines; neither row is rewritten.
 
+**`indexer_initialization_changes`**: primary key `(chain_id, tx_hash, log_index)`; deployment key; `escrow_id`; `change` (`FUNDED`, `BOUND`, `PAID`, `REFUNDED`); `payer`, `payee`, `amount`, `expires_at`, all set for `FUNDED` and all null otherwise; foreign key (deployment key, `tx_hash`, `log_index`) to `chain_events`. The original projection changes of the deployment block, append-only.
+
+### 2.2.2 B04B as implemented by `0020_chain_index_schema`
+
+Authorized by TV1 decision DEC-P3-BFIN-B04B-G3-01 on [#252](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/252), for this escrow-only slice. It accepts no B-FIN-SCHEMA or A-IDX runtime, creates no login and authorizes no deployment. The status text at the top of this file still applies to every other part.
+
+`checkpoints` below is `indexer_checkpoints`, which also holds the fixed `deploy_block_number`.
+
+| Table | `gpm_indexer_rw` | `gpm_api_rw`, `gpm_manager_rw` |
+|---|---|---|
+| `indexer_checkpoints` | S, I, U(`block_number`, `block_hash`, `generation`, `quarantine_reason`) | S |
+| `chain_blocks` | S, I | - |
+| `chain_events` | S, I | - |
+| `chain_escrows` | S, I, U(`state`, `binding_tx_hash`, `binding_log_index`, `terminal_tx_hash`, `terminal_log_index`, `version`) | S |
+| `indexer_initialization_changes` | S, I | - |
+
+- All grants are column grants. `gpm_indexer_rw` also has `CONNECT` and schema `USAGE`. No role has `DELETE` or `TRUNCATE`.
+- The `gpm_relay_rw` read grants of section 3 come with B04D, which creates that role. Provider registration stays in B04B-P.
+- **Serialization.** One transaction advisory lock per deployment key: `pg_advisory_xact_lock(hashtextextended('chain_index:' || chain_id || ':' || encode(contract, 'hex') || ':' || encode(deployment_id, 'hex'), 0))`. The insert guards of blocks, events, initialization changes and checkpoints and the escrow guard take it. The adapter takes it before it writes, and `read_initialization` takes it before it reads, so "absent" means rolled back.
+- **Sealing.** `start_stream` inserts the deployment block, its ordered events, the initialization changes, the initial escrows and the generation-0 checkpoint in one transaction. The checkpoint seals the proof: afterwards no initialization change, and no event or block at or below the checkpoint, is accepted. At `COMMIT`, a deferred guard refuses a change whose event is not in the block named by `deploy_block_number`.
+- **Proof reconstruction** (`InitializationProof`, [#242](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/242)): the block is `chain_blocks` at `deploy_block_number`; the events are `chain_events` of that block in `log_index` order; the changes are `indexer_initialization_changes` of the deployment key in `log_index` order; the deployment-time escrow snapshots are derived from those changes. The live `chain_escrows` rows are never used.
+- A stream that was never initialized has no checkpoint row, so there is nothing to quarantine.
+- **Downgrade** refuses while any of the five tables holds a row.
+
 ### 2.2.1 `escrow_intents` with its pre-quote row (PROPOSED)
 
 TV4 answered `ACK_WITH_ACTIONS` on #215 at `7cfa475`: `escrow_intents` is the single authoritative off-chain intent record, no `job_intents` table exists, an owned `PENDING` row may exist before an attachment is pinned, and the escrow terms are set together once, at quote publication, with a one-to-one deployment-scoped `escrow_id`. It does not approve DDL, grants, admission or runtime. The proposal below answers TV4's actions and needs TV4's confirmation.

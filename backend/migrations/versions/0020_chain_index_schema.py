@@ -234,8 +234,17 @@ CREATE TABLE public.indexer_initialization_changes (
 )
 
 _SAME_STREAM = "chain_id = NEW.chain_id AND contract = NEW.contract AND deployment_id = NEW.deployment_id"
+# One lock per deployment key, held to the end of the transaction. The adapter takes the same one. Without it a writer
+# that cannot yet see the checkpoint of a committing initialization could still append to the deployment block: its
+# foreign key is checked after this guard and would find the block or event committed in between.
+_LOCK_STREAM = (
+    "PERFORM pg_advisory_xact_lock(hashtextextended('chain_index:' || NEW.chain_id::text || ':'"
+    " || encode(NEW.contract, 'hex') || ':' || encode(NEW.deployment_id, 'hex'), 0));"
+)
 # FOR SHARE: a writer waits for a concurrent quarantine or advance, even if the adapter did not lock the row first.
-_READ_CHECKPOINT = f"SELECT * INTO stream FROM public.indexer_checkpoints WHERE {_SAME_STREAM} FOR SHARE;"
+_READ_CHECKPOINT = (
+    f"{_LOCK_STREAM}\n    SELECT * INTO stream FROM public.indexer_checkpoints WHERE {_SAME_STREAM} FOR SHARE;"
+)
 _FROZEN_HISTORY = "FOUND AND (stream.quarantine_reason IS NOT NULL OR NEW.block_number <= stream.block_number)"
 
 
@@ -279,8 +288,14 @@ GUARDS = (
         "indexer_initialization_changes",
         "BEFORE INSERT",
     ),
+    (
+        "fn_indexer_initialization_changes_deploy_block",
+        "trg_indexer_initialization_changes_deploy_block",
+        "indexer_initialization_changes",
+        "AFTER INSERT",
+    ),
 )
-DEFERRED = "trg_chain_blocks_require_checkpoint"
+DEFERRED = ("trg_chain_blocks_require_checkpoint", "trg_indexer_initialization_changes_deploy_block")
 
 FUNCTIONS = (
     *_function(
@@ -310,7 +325,8 @@ FUNCTIONS = (
     *_function(
         "fn_indexer_checkpoints_guard",
         "indexer_checkpoint_refused",
-        """IF TG_OP = 'INSERT' THEN
+        f"""IF TG_OP = 'INSERT' THEN
+        {_LOCK_STREAM}
         refused := NEW.generation <> 0 OR NEW.quarantine_reason IS NOT NULL
             OR NEW.block_number <> NEW.deploy_block_number;
     ELSE
@@ -347,7 +363,18 @@ FUNCTIONS = (
     *_function(
         "fn_indexer_initialization_changes_guard_insert",
         "indexer_initialization_closed",
-        f"""refused := EXISTS (SELECT 1 FROM public.indexer_checkpoints WHERE {_SAME_STREAM});""",
+        f"""{_LOCK_STREAM}
+    refused := EXISTS (SELECT 1 FROM public.indexer_checkpoints WHERE {_SAME_STREAM});""",
+    ),
+    # At COMMIT, when the checkpoint fixes the deployment block: every initialization fact comes from that block.
+    *_function(
+        "fn_indexer_initialization_changes_deploy_block",
+        "indexer_initialization_outside_deployment_block",
+        """refused := NOT EXISTS (SELECT 1 FROM public.chain_events AS e
+        JOIN public.indexer_checkpoints AS c ON c.chain_id = e.chain_id AND c.contract = e.contract
+            AND c.deployment_id = e.deployment_id AND c.deploy_block_number = e.block_number
+        WHERE e.chain_id = NEW.chain_id AND e.contract = NEW.contract AND e.deployment_id = NEW.deployment_id
+            AND e.tx_hash = NEW.tx_hash AND e.log_index = NEW.log_index);""",
     ),
 )
 
@@ -355,7 +382,7 @@ FUNCTIONS = (
 def trigger_statements() -> list[str]:
     statements = []
     for function, trigger, table, timing in GUARDS:
-        kind, deferral = ("CONSTRAINT TRIGGER", " DEFERRABLE INITIALLY DEFERRED") if trigger == DEFERRED else ("TRIGGER", "")
+        kind, deferral = ("CONSTRAINT TRIGGER", " DEFERRABLE INITIALLY DEFERRED") if trigger in DEFERRED else ("TRIGGER", "")
         statements.append(
             f"CREATE {kind} {trigger} {timing} ON public.{table}{deferral}"
             f" FOR EACH ROW EXECUTE FUNCTION public.{function}()"
