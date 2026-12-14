@@ -36,6 +36,7 @@ from gpu_marketplace.escrow_intents.ports import (
 from gpu_marketplace.storage.ports import (
     ArtifactErrorCode,
     ArtifactPrincipal,
+    ArtifactPurpose,
     IntentState,
 )
 
@@ -197,7 +198,7 @@ class EscrowIntentConsumer:
             )
         else:
             try:
-                source = self._attachments.read_owned_durable_attachment(
+                source = self._attachments.read_owned_intent_attachment(
                     principal=principal, object_id=selected_object_id
                 )
             except AttachmentStoreFailure as source_failure:
@@ -216,36 +217,43 @@ class EscrowIntentConsumer:
                     ref=recovered,
                 )
             else:
-                try:
-                    pin = self._attachments.snapshot_durable_and_pin(
-                        principal=principal,
-                        server_owned_intent_id=expected.intent_id,
-                        source=source,
-                        request_key=request_key,
-                    )
-                except AttachmentStoreFailure as snapshot_failure:
-                    if (
-                        snapshot_failure.operation
-                        is not AttachmentStoreOperation.SNAPSHOT_TO_TEMP
-                        or snapshot_failure.code
-                        not in {
-                            ArtifactErrorCode.OBJECT_NOT_FOUND,
-                            ArtifactErrorCode.STORAGE_UNAVAILABLE,
-                        }
-                    ):
-                        raise
-                    recovered = self._attachments.find_snapshot(
-                        principal=principal,
-                        source_object_id=selected_object_id,
-                        request_key=request_key,
-                    )
-                    if recovered is None:
-                        raise
+                if source.purpose is ArtifactPurpose.TEMP_JOB:
                     pin = self._attachments.pin_attachment(
                         principal=principal,
                         server_owned_intent_id=expected.intent_id,
-                        ref=recovered,
+                        ref=source.ref,
                     )
+                else:
+                    try:
+                        pin = self._attachments.snapshot_durable_and_pin(
+                            principal=principal,
+                            server_owned_intent_id=expected.intent_id,
+                            source=source.ref,
+                            request_key=request_key,
+                        )
+                    except AttachmentStoreFailure as snapshot_failure:
+                        if (
+                            snapshot_failure.operation
+                            is not AttachmentStoreOperation.SNAPSHOT_TO_TEMP
+                            or snapshot_failure.code
+                            not in {
+                                ArtifactErrorCode.OBJECT_NOT_FOUND,
+                                ArtifactErrorCode.STORAGE_UNAVAILABLE,
+                            }
+                        ):
+                            raise
+                        recovered = self._attachments.find_snapshot(
+                            principal=principal,
+                            source_object_id=selected_object_id,
+                            request_key=request_key,
+                        )
+                        if recovered is None:
+                            raise
+                        pin = self._attachments.pin_attachment(
+                            principal=principal,
+                            server_owned_intent_id=expected.intent_id,
+                            ref=recovered,
+                        )
         persisted = self._store.read_intent(
             intent_id=expected.intent_id, client_id=principal.user_id
         )

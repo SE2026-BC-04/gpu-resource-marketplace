@@ -241,6 +241,52 @@ class AttachmentConsumer:
             expected_object_id=object_id,
         )
 
+    def read_owned_intent_attachment(
+        self, *, principal: ArtifactPrincipal, object_id: UUID
+    ) -> ObjectManifest:
+        """Read an owned durable source or an already-temporary Job attachment.
+
+        A selected ``TEMP_JOB`` object is already in the immutable attachment
+        form required by ``pin_attachment``; copying it again would create an
+        unnecessary second snapshot. Durable objects still go through the
+        snapshot path. Other purposes, owners, states and malformed refs fail
+        closed.
+        """
+        self._require_client(principal)
+        if not isinstance(object_id, UUID):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.INVALID_ATTACHMENT
+            )
+        manifest = _store_call(
+            AttachmentStoreOperation.GET_MANIFEST,
+            lambda: self._store.get_manifest(principal=principal, object_id=object_id),
+        )
+        if not isinstance(manifest, ObjectManifest):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
+        try:
+            purpose = manifest.purpose
+        except AttributeError:
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            ) from None
+        if not isinstance(purpose, ArtifactPurpose):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
+        if purpose not in {ArtifactPurpose.DURABLE_USER, ArtifactPurpose.TEMP_JOB}:
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.INVALID_ATTACHMENT
+            )
+        self._validate_manifest(
+            principal=principal,
+            manifest=manifest,
+            expected_purpose=purpose,
+            expected_object_id=object_id,
+        )
+        return manifest
+
     def find_snapshot(
         self,
         *,

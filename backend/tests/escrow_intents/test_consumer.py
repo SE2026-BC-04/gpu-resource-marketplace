@@ -14,7 +14,6 @@ from threading import RLock
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import pytest
-
 from gpu_marketplace.attachments.consumer import (
     AttachmentConsumer,
     AttachmentConsumerError,
@@ -184,6 +183,18 @@ class MemoryArtifactStore:
             ref=ref,
             owner_id=owner_id,
             purpose=ArtifactPurpose.DURABLE_USER,
+            state=ArtifactState.AVAILABLE,
+            content_type="application/octet-stream",
+            created_at=_NOW,
+        )
+        return ref
+
+    def add_temp_job(self, *, owner_id: UUID) -> AttachmentRef:
+        ref = AttachmentRef(uuid4(), "temp-job-v1", _DIGEST, len(_CONTENT))
+        self.manifests[ref.object_id] = ObjectManifest(
+            ref=ref,
+            owner_id=owner_id,
+            purpose=ArtifactPurpose.TEMP_JOB,
             state=ArtifactState.AVAILABLE,
             content_type="application/octet-stream",
             created_at=_NOW,
@@ -521,6 +532,24 @@ def test_attachment_pin_replay_uses_full_immutable_ref_and_stable_snapshot_key()
     assert record.pinned.sha256 == source.sha256
     assert record.pinned.size_bytes == source.size_bytes
     assert artifacts.snapshot_calls == artifacts.pin_calls == 1
+
+
+def test_preexisting_temp_job_attachment_is_pinned_without_snapshot() -> None:
+    store = MemoryIntentStore()
+    artifacts = MemoryArtifactStore(intents=store)
+    consumer, _, _ = _service(store=store, artifacts=artifacts)
+    client = _principal()
+    selected = artifacts.add_temp_job(owner_id=client.user_id)
+
+    created = _create(consumer, client, attachment_object_id=selected.object_id)
+
+    assert created.result is CreateResult.CREATED
+    assert created.intent is not None
+    record = consumer.read_intent(principal=client, intent_id=created.intent.intent_id)
+    assert record is not None and record.pinned == selected
+    assert artifacts.find_snapshot_calls == 1
+    assert artifacts.snapshot_calls == 0
+    assert artifacts.pin_calls == 1
 
 
 def test_existing_snapshot_is_found_and_pinned_without_reading_deleted_source() -> None:
