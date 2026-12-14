@@ -13,6 +13,7 @@
 .client-dashboard__section-heading, .client-dashboard__activity-heading {
   display: flex; align-items: center; justify-content: space-between; gap: var(--fx-space-4);
 }
+.client-dashboard__snapshot-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fx-space-3); }
 .client-dashboard__section-heading h2, .client-dashboard__activity-heading h3 { margin: 0; color: var(--fx-text); }
 .client-dashboard__scope {
   padding: 6px 10px; border: 1px solid var(--fx-border); border-radius: 999px;
@@ -41,6 +42,8 @@
 .client-dashboard__error { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; padding: 14px; border: 1px solid rgb(255 124 133 / 40%); border-radius: var(--fx-radius-sm); background: rgb(255 124 133 / 8%); }
 .client-dashboard__error p { margin: 0; color: var(--fx-error); }
 .client-dashboard__error button { min-height: 44px; padding: 0 13px; border: 1px solid var(--fx-border); border-radius: var(--fx-radius-sm); color: var(--fx-text); background: var(--fx-surface-raised); cursor: pointer; }
+.client-dashboard__refresh { min-height: 44px; padding: 0 13px; border: 1px solid var(--fx-border); border-radius: var(--fx-radius-sm); color: var(--fx-text); background: var(--fx-surface-raised); cursor: pointer; }
+.client-dashboard__refresh:disabled { color: var(--fx-subtle); cursor: not-allowed; }
 .client-dashboard a:focus-visible, .client-dashboard button:focus-visible { outline: 3px solid var(--fx-info); outline-offset: 3px; }
 @media (max-width: 900px) { .client-dashboard__metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 620px) {
