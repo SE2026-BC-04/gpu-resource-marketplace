@@ -115,7 +115,16 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
     expect((await response.json() as { status: string }).status).toBe(expectedStatus);
     await expect(listingCard.getByRole("button", { name: nextAction })).toBeVisible();
     await expect(listingCard).toContainText(expectedStatus);
+    const refreshResponsePromise = page.waitForResponse((candidate) =>
+      candidate.request().method() === "GET" &&
+      new URL(candidate.url()).pathname === "/api/v1/gpu-listings" &&
+      new URL(candidate.url()).searchParams.get("scope") === "mine",
+    );
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    const refreshResponse = await refreshResponsePromise;
+    expect(refreshResponse.status()).toBe(200);
+    const refreshed = await refreshResponse.json() as { items: { id: string; status: string }[] };
+    expect(refreshed.items).toContainEqual(expect.objectContaining({ id: listing.id, status: expectedStatus }));
     await expect(listingCard.getByRole("button", { name: nextAction })).toBeVisible();
     await expect(listingCard).toContainText(expectedStatus);
   }
