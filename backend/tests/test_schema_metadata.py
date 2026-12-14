@@ -425,6 +425,7 @@ INTENT_CHECKS = {
     "ck_escrow_intents_request",
     "ck_escrow_intents_quote_together",
     "ck_escrow_intents_quote_values",
+    "ck_escrow_intents_signature",
     "ck_escrow_intents_state",
     "ck_escrow_intents_decision",
     "ck_storage_attachment_pins_content",

@@ -39,13 +39,14 @@ class EscrowIntent(Base):
             "requested_gpu_count > 0 AND duration_seconds > 0 AND admit_by > created_at",
             name="ck_escrow_intents_request",
         ),
-        CheckConstraint("(quoted_at IS NULL) = (signature IS NULL)", name="ck_escrow_intents_quote_together"),
+        CheckConstraint("(quote_committed_at IS NULL) = (escrow_id IS NULL)", name="ck_escrow_intents_quote_together"),
         CheckConstraint("price_version > 0 AND listing_version > 0", name="ck_escrow_intents_quote_values"),
+        CheckConstraint("(signature IS NULL) = (quote_published_at IS NULL)", name="ck_escrow_intents_signature"),
         CheckConstraint("state IN ('PENDING', 'ADMITTED', 'ABORTED_NO_JOB')", name="ck_escrow_intents_state"),
         CheckConstraint("(state = 'PENDING') = (decided_at IS NULL)", name="ck_escrow_intents_decision"),
         Index(
             "uq_escrow_intents_escrow", "chain_id", "contract", "deployment_id", "escrow_id",
-            unique=True, postgresql_where=text("quoted_at IS NOT NULL"),
+            unique=True, postgresql_where=text("quote_committed_at IS NOT NULL"),
         ),
     )
 
@@ -58,7 +59,7 @@ class EscrowIntent(Base):
     attachment_object_id: Mapped[uuid.UUID | None] = mapped_column(UUID_PK)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ)
     admit_by: Mapped[datetime] = mapped_column(TIMESTAMPTZ)
-    quoted_at: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ)
+    quote_committed_at: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ)
     request_sha256: Mapped[bytes | None] = mapped_column(LargeBinary)
     price_per_gpu_second_base_units: Mapped[int | None] = mapped_column(Numeric)
     price_version: Mapped[int | None] = mapped_column(BigInteger)
@@ -74,7 +75,9 @@ class EscrowIntent(Base):
     provider_ref: Mapped[bytes | None] = mapped_column(LargeBinary)
     provider_version: Mapped[int | None] = mapped_column(BigInteger)
     payer_binding_id: Mapped[uuid.UUID | None] = mapped_column(UUID_PK)
+    payer_binding_version: Mapped[int | None] = mapped_column(BigInteger)
     signature: Mapped[bytes | None] = mapped_column(LargeBinary)
+    quote_published_at: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ)
     state: Mapped[str] = mapped_column(Text, server_default=text("'PENDING'"))
     decided_at: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ)
     job_id: Mapped[uuid.UUID | None] = mapped_column(UUID_PK)

@@ -7,8 +7,10 @@ the disposable cluster that passes ``db_safety.py`` is used; otherwise these tes
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
+from time import sleep
 from uuid import UUID, uuid4
 
 import pytest
@@ -23,7 +25,7 @@ from gpu_marketplace.common.chain_values import DeploymentKey
 from gpu_marketplace.escrow_intents.ports import (
     CreateResult,
     NewIntent,
-    PublishResult,
+    QuoteResult,
     QuoteTerms,
 )
 from gpu_marketplace.repositories.escrow_intents import PostgresEscrowIntentStore
@@ -43,7 +45,7 @@ from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins, rol
     script,
 )
 from test_schema_constraints import add_listing, add_user, add_worker
-from test_storage_repository_postgres import LIMITS, _race, finished, rejected
+from test_storage_repository_postgres import LIMITS, _race, finished, finished_durable, rejected
 
 REVISION = "0023_escrow_intent_schema"
 STREAM = DeploymentKey(31337, b"\x22" * 20, b"\xdd" * 32)
@@ -111,13 +113,28 @@ def terms(**overrides: object) -> QuoteTerms:
         provider_ref=b"\x06" * 32,
         provider_version=1,
         payer_binding_id=UUID(int=7),
+        payer_binding_version=1,
         attachment=None,
     )
     return replace(base, **overrides)  # type: ignore[arg-type]
 
 
+def commit(store: PostgresEscrowIntentStore, client: UUID, intent_id: UUID, value: QuoteTerms):  # noqa: ANN201
+    return store.commit_quote(intent_id=intent_id, client_id=client, terms=value)
+
+
+def sign(store: PostgresEscrowIntentStore, client: UUID, intent_id: UUID, signature: bytes = SIGNATURE):  # noqa: ANN201
+    return store.publish_quote(intent_id=intent_id, client_id=client, signature=signature)
+
+
+def release(store: PostgresEscrowIntentStore, client: UUID, intent_id: UUID):  # noqa: ANN201
+    return store.release_quote(intent_id=intent_id, client_id=client)
+
+
 def publish(store: PostgresEscrowIntentStore, client: UUID, intent_id: UUID, value: QuoteTerms):  # noqa: ANN201
-    return store.publish_quote(intent_id=intent_id, client_id=client, terms=value, signature=SIGNATURE)
+    """Both writes; the refusal of the first one when it refuses."""
+    committed = commit(store, client, intent_id, value)
+    return committed if committed.quote is None else sign(store, client, intent_id)
 
 
 def abort(database: Engine, intent_id: UUID) -> None:
@@ -160,41 +177,42 @@ def test_concurrent_creates_of_one_key_make_one_intent(store, market) -> None:  
         assert outcomes[0].intent == outcomes[1].intent
 
 
-def test_a_quote_is_published_once_and_replayed_by_its_terms(store, market) -> None:  # noqa: ANN001
+def test_terms_are_committed_before_a_signature_and_both_are_written_once(store, market) -> None:  # noqa: ANN001
     client = market[0]
     intent_id = store.create_intent(new_intent(market)).intent.intent_id
+    assert sign(store, client, intent_id).result is QuoteResult.NOT_COMMITTED
 
-    published = publish(store, client, intent_id, terms())
+    committed = commit(store, client, intent_id, terms())
 
-    assert published.result is PublishResult.PUBLISHED
+    assert committed.result is QuoteResult.COMMITTED
+    assert committed.quote.terms == terms() and not committed.quote.published
+    assert store.read_intent(intent_id=intent_id, client_id=client).quote == committed.quote
+    assert release(store, client, intent_id).result is QuoteResult.NOT_PUBLISHED
+
+    published = sign(store, client, intent_id)
+
+    assert published.result is QuoteResult.PUBLISHED
     assert published.quote.terms == terms() and published.quote.signature == SIGNATURE
-    other_signature = store.publish_quote(
-        intent_id=intent_id, client_id=client, terms=terms(), signature=b"\x08" * 65
-    )
-    assert (other_signature.result, other_signature.quote) == (PublishResult.ALREADY_PUBLISHED, published.quote)
-    assert publish(store, client, intent_id, terms(amount=1)).result is PublishResult.QUOTE_CONFLICT
-    assert publish(store, uuid4(), intent_id, terms()).result is PublishResult.INTENT_NOT_FOUND
-    assert store.read_intent(intent_id=intent_id, client_id=client).quote == published.quote
+    for again in (sign(store, client, intent_id, b"\x08" * 65), release(store, client, intent_id)):
+        assert (again.result, again.quote) == (QuoteResult.ALREADY_PUBLISHED, published.quote)
+    replay = commit(store, client, intent_id, terms())
+    assert replay.result is QuoteResult.ALREADY_COMMITTED and replay.quote.published
+    assert commit(store, client, intent_id, terms(amount=1)).result is QuoteResult.QUOTE_CONFLICT
+    for call in (
+        commit(store, uuid4(), intent_id, terms()),
+        sign(store, uuid4(), intent_id),
+        release(store, uuid4(), intent_id),
+    ):
+        assert (call.result, call.quote) == (QuoteResult.INTENT_NOT_FOUND, None)
 
 
 def test_one_escrow_id_serves_one_intent(store, market) -> None:  # noqa: ANN001
     client = market[0]
     ids = [store.create_intent(new_intent(market, request_key=f"request-key-{n}")).intent.intent_id for n in (1, 2)]
 
-    outcomes = _race(*[lambda intent_id=intent_id: publish(store, client, intent_id, terms()) for intent_id in ids])
+    outcomes = _race(*[lambda intent_id=intent_id: commit(store, client, intent_id, terms()) for intent_id in ids])
 
-    assert sorted(outcome.result for outcome in outcomes) == [PublishResult.PUBLISHED, PublishResult.QUOTE_CONFLICT]
-
-
-def test_publish_refuses_a_late_or_decided_intent(database, unit, store, market) -> None:  # noqa: ANN001
-    client = market[0]
-    late = PostgresEscrowIntentStore(unit, admission_ttl=timedelta(microseconds=1))
-    expired = late.create_intent(new_intent(market)).intent.intent_id
-    decided = store.create_intent(new_intent(market, request_key="request-key-2")).intent.intent_id
-    abort(database, decided)
-
-    assert publish(store, client, expired, terms()).result is PublishResult.DEADLINE_PASSED
-    assert publish(store, client, decided, terms()).result is PublishResult.NOT_PENDING
+    assert sorted(outcome.result for outcome in outcomes) == [QuoteResult.COMMITTED, QuoteResult.QUOTE_CONFLICT]
 
 
 def revoke_binding(database: Engine) -> None:
@@ -203,37 +221,75 @@ def revoke_binding(database: Engine) -> None:
         connection.execute(text("UPDATE wallet_bindings SET state = 'REVOKED', revoked_at = clock_timestamp()"))
 
 
-def test_a_quote_needs_the_current_payer_binding(database, store, market) -> None:  # noqa: ANN001
+@pytest.mark.parametrize(
+    ("event", "refused"),
+    (
+        ("expire", QuoteResult.DEADLINE_PASSED),
+        ("abort", QuoteResult.NOT_PENDING),
+        ("rebind", QuoteResult.PAYER_BINDING_STALE),
+    ),
+)
+def test_no_quote_call_returns_a_quote_once_the_intent_is_stale(  # noqa: ANN001
+    database, unit, market, event: str, refused: QuoteResult
+) -> None:
     client = market[0]
-    first = store.create_intent(new_intent(market)).intent.intent_id
-    second = store.create_intent(new_intent(market, request_key="request-key-2")).intent.intent_id
-    for wrong in ({"payer_binding_id": uuid4()}, {"payer": b"\x09" * 20}):
-        assert publish(store, client, first, terms(**wrong)).result is PublishResult.PAYER_BINDING_STALE
-    assert publish(store, client, first, terms()).result is PublishResult.PUBLISHED
+    store = PostgresEscrowIntentStore(unit, admission_ttl=timedelta(seconds=3))
+    intent_id = store.create_intent(new_intent(market)).intent.intent_id
+    assert publish(store, client, intent_id, terms()).result is QuoteResult.PUBLISHED
 
-    revoke_binding(database)
+    if event == "expire":
+        sleep(3.1)
+    elif event == "abort":
+        abort(database, intent_id)
+    else:
+        revoke_binding(database)
 
-    for intent_id, escrow_id in ((first, b"\x03" * 32), (second, b"\x0a" * 32)):
-        outcome = publish(store, client, intent_id, terms(escrow_id=escrow_id))
-        assert (outcome.result, outcome.quote) == (PublishResult.PAYER_BINDING_STALE, None)
-    assert store.read_intent(intent_id=second, client_id=client).quote is None
-    abort(database, first)
-    assert publish(store, client, first, terms()).result is PublishResult.ALREADY_PUBLISHED
+    for call in (
+        commit(store, client, intent_id, terms()),
+        sign(store, client, intent_id),
+        release(store, client, intent_id),
+    ):
+        assert (call.result, call.quote) == (refused, None)
+    assert store.read_intent(intent_id=intent_id, client_id=client).quote.published
+
+
+def test_the_deadline_is_read_after_the_wallet_lock_wait(database, unit, market) -> None:  # noqa: ANN001
+    client = market[0]
+    store = PostgresEscrowIntentStore(unit, admission_ttl=timedelta(seconds=2))
+    intent_id = store.create_intent(new_intent(market)).intent.intent_id
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with database.begin() as rebind:  # holds the account lock a rebind takes
+            rebind.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:name, 0))"),
+                {"name": f"wallet:{client}:31337"},
+            )
+            waiting = pool.submit(commit, store, client, intent_id, terms())
+            sleep(3)
+
+        assert waiting.result().result is QuoteResult.DEADLINE_PASSED
+
+
+def test_a_quote_needs_the_current_payer_binding(store, market) -> None:  # noqa: ANN001
+    client = market[0]
+    intent_id = store.create_intent(new_intent(market)).intent.intent_id
+    for wrong in ({"payer_binding_id": uuid4()}, {"payer": b"\x09" * 20}, {"payer_binding_version": 2}):
+        assert commit(store, client, intent_id, terms(**wrong)).result is QuoteResult.PAYER_BINDING_STALE
+    assert commit(store, client, intent_id, terms()).result is QuoteResult.COMMITTED
 
 
 def test_a_pin_holds_the_chosen_object_and_fixes_the_quote(database, store, storage, market) -> None:  # noqa: ANN001
     client = market[0]
     ref = finished(storage, client).ref
     intent_id = store.create_intent(new_intent(market, attachment_object_id=ref.object_id)).intent.intent_id
-    assert publish(store, client, intent_id, terms(attachment=ref)).result is PublishResult.PIN_MISMATCH
+    assert commit(store, client, intent_id, terms(attachment=ref)).result is QuoteResult.PIN_MISMATCH
 
     pin = storage.pin(client, intent_id, ref)
 
     assert (pin.intent_id, pin.ref) == (intent_id, ref)
     assert storage.pin(client, intent_id, ref) == pin
     rejected(lambda: storage.mark_delete(client, ref.object_id), ArtifactErrorCode.OBJECT_HELD)
-    assert publish(store, client, intent_id, terms()).result is PublishResult.PIN_MISMATCH
-    assert publish(store, client, intent_id, terms(attachment=ref)).result is PublishResult.PUBLISHED
+    assert commit(store, client, intent_id, terms()).result is QuoteResult.PIN_MISMATCH
+    assert publish(store, client, intent_id, terms(attachment=ref)).result is QuoteResult.PUBLISHED
     record = store.read_intent(intent_id=intent_id, client_id=client)
     assert record.pinned == ref and record.quote.terms.attachment == ref
     assert storage.pin(client, intent_id, ref) == pin
@@ -242,6 +298,26 @@ def test_a_pin_holds_the_chosen_object_and_fixes_the_quote(database, store, stor
 
     rejected(lambda: storage.pin(client, intent_id, ref), ArtifactErrorCode.ATTACHMENT_RELEASED)
     storage.mark_delete(client, ref.object_id)
+
+
+def test_a_snapshot_of_the_chosen_object_is_pinned_after_the_original_is_deleted(  # noqa: ANN001
+    store, storage, market
+) -> None:
+    client = market[0]
+    original = finished_durable(storage, client).ref
+    intent_id = store.create_intent(new_intent(market, attachment_object_id=original.object_id)).intent.intent_id
+    key = f"eintent-snapshot:{intent_id}"
+    copy = storage.complete_snapshot(storage.begin_snapshot(client, original, key), "final-2")
+    unrelated = finished(storage, client, "upload-key-9").ref
+    rejected(lambda: storage.pin(client, intent_id, unrelated), ArtifactErrorCode.IDEMPOTENCY_CONFLICT)
+    rejected(lambda: storage.pin(client, intent_id, original), ArtifactErrorCode.OBJECT_VERSION_CONFLICT)
+
+    storage.mark_delete(client, original.object_id)
+    found = storage.find_snapshot(client, original.object_id, key)
+
+    assert found == copy
+    assert storage.pin(client, intent_id, found.ref).ref == copy.ref
+    assert publish(store, client, intent_id, terms(attachment=copy.ref)).result is QuoteResult.PUBLISHED
 
 
 def test_pin_refusals(store, storage, market) -> None:  # noqa: ANN001
@@ -256,7 +332,7 @@ def test_pin_refusals(store, storage, market) -> None:  # noqa: ANN001
     rejected(lambda: storage.pin(client, uuid4(), ref), ArtifactErrorCode.INTENT_NOT_FOUND)
     rejected(lambda: storage.pin(uuid4(), chosen, ref), ArtifactErrorCode.INTENT_NOT_FOUND)
     rejected(lambda: storage.pin(client, plain, ref), ArtifactErrorCode.IDEMPOTENCY_CONFLICT)
-    rejected(lambda: storage.pin(client, chosen, other), ArtifactErrorCode.IDEMPOTENCY_CONFLICT)
+    rejected(lambda: storage.pin(client, chosen, other), ArtifactErrorCode.OBJECT_NOT_FOUND)
     rejected(
         lambda: storage.pin(client, chosen, replace(ref, content_version="other")),
         ArtifactErrorCode.OBJECT_VERSION_CONFLICT,
@@ -296,3 +372,5 @@ def test_the_api_cannot_decide_or_rewrite_an_intent(database, unit, store, marke
             unit.write(lambda tx: tx.execute(text(statement)))
     with pytest.raises(DBAPIError), database.begin() as connection:  # even the owner cannot reprice
         connection.execute(text("UPDATE escrow_intents SET amount = 1"))
+    with pytest.raises(DBAPIError), database.begin() as connection:  # nor replace the signature
+        connection.execute(text("UPDATE escrow_intents SET signature = decode(repeat('08', 65), 'hex')"))

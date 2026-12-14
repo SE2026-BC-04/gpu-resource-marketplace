@@ -1,8 +1,8 @@
 """E-INTENT persistence: the ``EscrowIntentStore`` port over ``0023_escrow_intent_schema``.
 
 Every call is one ``READ COMMITTED`` unit of work as ``gpm_api_app``; signing happens outside it. Lock order: the
-request-key or ``escrow_id`` advisory lock, or the intent row; publication takes the intent row, then the lock a
-wallet rebind takes, then the ``escrow_id``. A rebind takes no intent lock.
+request-key advisory lock or the intent row, then the lock a wallet rebind takes, then the ``escrow_id``. A rebind
+takes no intent lock. The clock is read after the last of them.
 A readback takes the same lock as the write it reads back. Admission and abort are B-ADMIT and are not here.
 """
 
@@ -17,6 +17,8 @@ from sqlalchemy import text
 
 from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey, require
 from gpu_marketplace.escrow_intents.ports import (
+    CommitQuoteOutcome,
+    CommittedQuote,
     CreateOutcome,
     CreateResult,
     Intent,
@@ -24,9 +26,9 @@ from gpu_marketplace.escrow_intents.ports import (
     IntentStoreUnavailable,
     NewIntent,
     PublishOutcome,
-    PublishResult,
+    QuoteResult,
     QuoteTerms,
-    StoredQuote,
+    SignedQuote,
     require_request_key,
     require_signature,
 )
@@ -43,7 +45,7 @@ T = TypeVar("T")
 _INTENT = "SELECT * FROM escrow_intents WHERE "
 _TERMS = (
     "request_sha256 price_per_gpu_second_base_units price_version listing_version chain_id contract deployment_id"
-    " escrow_id payer payee amount expires_at provider_ref provider_version payer_binding_id signature"
+    " escrow_id payer payee amount expires_at provider_ref provider_version payer_binding_id payer_binding_version"
 ).split()
 
 
@@ -65,23 +67,47 @@ def _lock_intent(tx: Transaction, intent_id: UUID, client_id: UUID) -> Any:
 
 
 def _binding_current(tx: Transaction, client_id: UUID, terms: QuoteTerms) -> bool:
-    """Under the account lock of ``consume_and_bind`` (``repositories/wallet.py``), held to the commit."""
-    _lock(tx, f"wallet:{client_id}:{terms.deployment.chain_id}")
     return (
         tx.execute(
             text(
                 "SELECT 1 FROM wallet_bindings WHERE id = :id AND user_id = :user AND chain_id = :chain"
-                " AND address = :address AND state = 'ACTIVE'"
+                " AND address = :address AND version = :version AND state = 'ACTIVE'"
             ),
             {
                 "id": terms.payer_binding_id,
                 "user": client_id,
                 "chain": terms.deployment.chain_id,
                 "address": terms.payer,
+                "version": terms.payer_binding_version,
             },
         ).first()
         is not None
     )
+
+
+def _escrow_lock(tx: Transaction, terms: QuoteTerms) -> None:
+    deployment = terms.deployment
+    _lock(tx, f"escrow_id:{deployment.chain_id}:{deployment.contract.hex()}:{terms.escrow_id.hex()}")
+
+
+def _refusal(
+    tx: Transaction, row: Any, terms: QuoteTerms | None, *, new_escrow_id: bool = False
+) -> QuoteResult | None:
+    """The fence of a quote call, under the intent row lock. Takes every further lock before it reads the clock.
+
+    The wallet lock is the account lock of ``consume_and_bind`` (``repositories/wallet.py``), held to the commit.
+    """
+    if row.state != IntentState.PENDING:
+        return QuoteResult.NOT_PENDING
+    if terms is not None:
+        _lock(tx, f"wallet:{row.client_id}:{terms.deployment.chain_id}")
+        if new_escrow_id:
+            _escrow_lock(tx, terms)
+    if tx.execute(text("SELECT clock_timestamp() >= :deadline"), {"deadline": row.admit_by}).scalar():
+        return QuoteResult.DEADLINE_PASSED
+    if terms is not None and not _binding_current(tx, row.client_id, terms):
+        return QuoteResult.PAYER_BINDING_STALE
+    return None
 
 
 def _intent(row: Any) -> Intent:
@@ -106,10 +132,10 @@ def _pinned(tx: Transaction, intent_id: UUID) -> AttachmentRef | None:
     return None if row is None else AttachmentRef(row.object_id, row.content_version, row.sha256, row.size_bytes)
 
 
-def _quote(row: Any, pinned: AttachmentRef | None) -> StoredQuote | None:
-    if row.quoted_at is None:
+def _terms(row: Any, pinned: AttachmentRef | None) -> QuoteTerms | None:
+    if row.quote_committed_at is None:
         return None
-    terms = QuoteTerms(
+    return QuoteTerms(
         request_sha256=bytes(row.request_sha256),
         price_per_gpu_second_base_units=int(row.price_per_gpu_second_base_units),
         price_version=row.price_version,
@@ -123,14 +149,25 @@ def _quote(row: Any, pinned: AttachmentRef | None) -> StoredQuote | None:
         provider_ref=bytes(row.provider_ref),
         provider_version=row.provider_version,
         payer_binding_id=row.payer_binding_id,
+        payer_binding_version=row.payer_binding_version,
         attachment=pinned,
     )
-    return StoredQuote(terms, bytes(row.signature), row.quoted_at)
+
+
+def _committed(row: Any, pinned: AttachmentRef | None) -> CommittedQuote | None:
+    terms = _terms(row, pinned)
+    if terms is None:
+        return None
+    return CommittedQuote(terms, row.quote_committed_at, row.signature is not None)
+
+
+def _signed(row: Any, terms: QuoteTerms) -> SignedQuote:
+    return SignedQuote(terms, bytes(row.signature), row.quote_committed_at, row.quote_published_at)
 
 
 def _record(tx: Transaction, row: Any) -> IntentRecord:
     pinned = _pinned(tx, row.intent_id)
-    return IntentRecord(_intent(row), pinned, _quote(row, pinned))
+    return IntentRecord(_intent(row), pinned, _committed(row, pinned))
 
 
 class PostgresEscrowIntentStore:
@@ -186,32 +223,22 @@ class PostgresEscrowIntentStore:
 
         return self._write(body)
 
-    def publish_quote(
-        self, *, intent_id: UUID, client_id: UUID, terms: QuoteTerms, signature: bytes
-    ) -> PublishOutcome:
-        require_signature(signature)
-
-        def body(tx: Transaction) -> PublishOutcome:
+    def commit_quote(self, *, intent_id: UUID, client_id: UUID, terms: QuoteTerms) -> CommitQuoteOutcome:
+        def body(tx: Transaction) -> CommitQuoteOutcome:
             row = _lock_intent(tx, intent_id, client_id)
             if row is None:
-                return PublishOutcome(PublishResult.INTENT_NOT_FOUND, None)
+                return CommitQuoteOutcome(QuoteResult.INTENT_NOT_FOUND, None)
             pinned = _pinned(tx, intent_id)
-            stored = _quote(row, pinned)
+            stored = _terms(row, pinned)
+            if stored is not None and stored != terms:
+                return CommitQuoteOutcome(QuoteResult.QUOTE_CONFLICT, None)
+            refused = _refusal(tx, row, terms, new_escrow_id=stored is None)
+            if refused is not None:
+                return CommitQuoteOutcome(refused, None)
             if stored is not None:
-                if stored.terms != terms:
-                    return PublishOutcome(PublishResult.QUOTE_CONFLICT, None)
-                if row.state == IntentState.PENDING and not _binding_current(tx, client_id, terms):
-                    return PublishOutcome(PublishResult.PAYER_BINDING_STALE, None)
-                return PublishOutcome(PublishResult.ALREADY_PUBLISHED, stored)
-            if row.state != IntentState.PENDING:
-                return PublishOutcome(PublishResult.NOT_PENDING, None)
-            if tx.execute(text("SELECT clock_timestamp() >= :deadline"), {"deadline": row.admit_by}).scalar():
-                return PublishOutcome(PublishResult.DEADLINE_PASSED, None)
-            chosen = None if pinned is None else pinned.object_id
-            if terms.attachment != pinned or chosen != row.attachment_object_id:
-                return PublishOutcome(PublishResult.PIN_MISMATCH, None)
-            if not _binding_current(tx, client_id, terms):
-                return PublishOutcome(PublishResult.PAYER_BINDING_STALE, None)
+                return CommitQuoteOutcome(QuoteResult.ALREADY_COMMITTED, _committed(row, pinned))
+            if terms.attachment != pinned or (pinned is None) != (row.attachment_object_id is None):
+                return CommitQuoteOutcome(QuoteResult.PIN_MISMATCH, None)
             values: dict[str, Any] = {
                 "request_sha256": terms.request_sha256,
                 "price_per_gpu_second_base_units": terms.price_per_gpu_second_base_units,
@@ -228,25 +255,61 @@ class PostgresEscrowIntentStore:
                 "provider_ref": terms.provider_ref,
                 "provider_version": terms.provider_version,
                 "payer_binding_id": terms.payer_binding_id,
-                "signature": signature,
+                "payer_binding_version": terms.payer_binding_version,
             }
-            _lock(tx, f"escrow_id:{terms.deployment.chain_id}:{terms.deployment.contract.hex()}:{terms.escrow_id.hex()}")
             taken = tx.execute(
                 text(
-                    "SELECT 1 FROM escrow_intents WHERE quoted_at IS NOT NULL AND chain_id = :chain_id"
+                    "SELECT 1 FROM escrow_intents WHERE quote_committed_at IS NOT NULL AND chain_id = :chain_id"
                     " AND contract = :contract AND deployment_id = :deployment_id AND escrow_id = :escrow_id"
                 ),
                 {name: values[name] for name in ("chain_id", "contract", "deployment_id", "escrow_id")},
             ).first()
             if taken is not None:
-                return PublishOutcome(PublishResult.QUOTE_CONFLICT, None)
+                return CommitQuoteOutcome(QuoteResult.QUOTE_CONFLICT, None)
             assignments = ", ".join(f"{name} = :{name}" for name in _TERMS)
             tx.execute(
-                text(f"UPDATE escrow_intents SET quoted_at = clock_timestamp(), {assignments} WHERE intent_id = :id"),
+                text(
+                    f"UPDATE escrow_intents SET quote_committed_at = clock_timestamp(), {assignments}"
+                    " WHERE intent_id = :id"
+                ),
                 {**values, "id": intent_id},
             )
             written = tx.execute(text(_INTENT + "intent_id = :id"), {"id": intent_id}).one()
-            return PublishOutcome(PublishResult.PUBLISHED, _quote(written, pinned))
+            return CommitQuoteOutcome(QuoteResult.COMMITTED, _committed(written, pinned))
+
+        return self._write(body)
+
+    def publish_quote(self, *, intent_id: UUID, client_id: UUID, signature: bytes) -> PublishOutcome:
+        require_signature(signature)
+        return self._release(intent_id, client_id, signature)
+
+    def release_quote(self, *, intent_id: UUID, client_id: UUID) -> PublishOutcome:
+        return self._release(intent_id, client_id, None)
+
+    def _release(self, intent_id: UUID, client_id: UUID, signature: bytes | None) -> PublishOutcome:
+        def body(tx: Transaction) -> PublishOutcome:
+            row = _lock_intent(tx, intent_id, client_id)
+            if row is None:
+                return PublishOutcome(QuoteResult.INTENT_NOT_FOUND, None)
+            terms = _terms(row, _pinned(tx, intent_id))
+            refused = _refusal(tx, row, terms)
+            if refused is not None:
+                return PublishOutcome(refused, None)
+            if terms is None:
+                return PublishOutcome(QuoteResult.NOT_COMMITTED, None)
+            if row.signature is not None:
+                return PublishOutcome(QuoteResult.ALREADY_PUBLISHED, _signed(row, terms))
+            if signature is None:
+                return PublishOutcome(QuoteResult.NOT_PUBLISHED, None)
+            tx.execute(
+                text(
+                    "UPDATE escrow_intents SET signature = :signature, quote_published_at = clock_timestamp()"
+                    " WHERE intent_id = :id"
+                ),
+                {"signature": signature, "id": intent_id},
+            )
+            written = tx.execute(text(_INTENT + "intent_id = :id"), {"id": intent_id}).one()
+            return PublishOutcome(QuoteResult.PUBLISHED, _signed(written, terms))
 
         return self._write(body)
 

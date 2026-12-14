@@ -95,6 +95,11 @@ class S3ArtifactStore:
     def pin_attachment(self, *, principal: ArtifactPrincipal, intent_id: UUID, ref: AttachmentRef) -> AttachmentPin:
         return self._repository.pin(principal.user_id, intent_id, ref)
 
+    def find_snapshot(
+        self, *, principal: ArtifactPrincipal, source_object_id: UUID, request_key: str
+    ) -> ObjectManifest | None:
+        return self._repository.find_snapshot(principal.user_id, source_object_id, request_key)
+
     def _copy(self, step: OperationTicket, source_key: str, source_version: str) -> str:
         """Create and verify the final version of ``step``'s object from one exact source version."""
         try:

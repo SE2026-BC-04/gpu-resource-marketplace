@@ -140,10 +140,12 @@ TV4 answered `ACK_WITH_ACTIONS` on #215 at `7cfa475`: `escrow_intents` is the si
 
 **As implemented by `0023_escrow_intent_schema` (PROPOSED, no G3).** Port: `escrow_intents/ports.py`; adapter: `repositories/escrow_intents.py`; pins: `storage_attachment_pins` with `pin_attachment` in the storage repository. Differences from the table above and still open:
 
-- A `signature` column (65 bytes) is stored with the quote.
+- The quote group is written in two steps (`SIGNING.md` section 1.3): `commit_quote` sets `quote_committed_at` and the terms, which now include `payer_binding_version`; TV4 signs outside any transaction; `publish_quote` sets `signature` (65 bytes) and `quote_published_at`. Both are written once. "Quoted" in the rules above means committed.
+- `commit_quote`, `publish_quote` and `release_quote` refuse alike (`NOT_PENDING`, `DEADLINE_PASSED`, `PAYER_BINDING_STALE`) and then return no quote, so a signature is never handed out for an expired, decided or stale intent. The deadline and the binding are read after every lock wait; the binding under the account lock of `consume_and_bind`. `read_intent` never carries the signature. The re-check at admission belongs to B-ADMIT, and the payee side is TV4's.
+- `attachment_object_id` is the client's chosen object. The pin names it, or a `TEMP_JOB` snapshot whose `source_object_id` is it; `find_snapshot` recovers a finished snapshot after the original is deleted.
+- Open: `gpu_listings` has no version or funded price columns yet, so nothing in these calls re-checks `listing_version` or `price_version`. TV4's Listing comparison runs before `publish_quote` without a fence until that revision exists.
 - `listing_id` has no foreign key, so deleting a legacy Listing behaves as before; `create_intent` checks that it exists.
 - Only `gpm_api_rw` has grants. Reads for the Indexer, Relayer and Manager and `UPDATE` of the decision columns wait for their consumers and B-ADMIT.
-- `publish_quote` is the fenced re-check of the payer binding (`SIGNING.md`, intents that are not admitted yet): it takes the account lock of `consume_and_bind` and answers `PAYER_BINDING_STALE`. The re-check at admission belongs to B-ADMIT, and the payee side is TV4's.
 
 ### 2.3 B04D: actions, attempts, nonce lanes (A-RELAY)
 

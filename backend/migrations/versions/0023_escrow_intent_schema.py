@@ -4,8 +4,8 @@
 ``DEC-P3-EINTENT-IMPLEMENTATION-01``; the exact DDL and ACL still need G3. Applying it to a deployment is not
 authorized.
 
-Runtime privileges: ``gpm_api_rw`` only. It inserts identity and request columns, updates the quote columns once and
-inserts pins; nobody gets ``DELETE``. The decision columns get no ``UPDATE`` grant until B-ADMIT names the admission
+Runtime privileges: ``gpm_api_rw`` only. It inserts identity and request columns, writes the quote terms once and then the
+signature once, and inserts pins; nobody gets ``DELETE``. The decision columns get no ``UPDATE`` grant until B-ADMIT names the admission
 role. Reads for the Indexer, Relayer and Manager wait for their consumers. No new role. The downgrade refuses while a
 table of this revision holds a row.
 
@@ -40,18 +40,20 @@ _REQUEST = (
     " created_at admit_by"
 )
 _QUOTE = (
-    "quoted_at request_sha256 price_per_gpu_second_base_units price_version listing_version chain_id contract"
-    " deployment_id escrow_id payer payee amount expires_at provider_ref provider_version payer_binding_id signature"
+    "quote_committed_at request_sha256 price_per_gpu_second_base_units price_version listing_version chain_id contract"
+    " deployment_id escrow_id payer payee amount expires_at provider_ref provider_version payer_binding_id"
+    " payer_binding_version"
 )
+_SIGNATURE = "signature quote_published_at"
 _DECISION = "state decided_at job_id"
 _PIN = "intent_id object_id content_version sha256 size_bytes"
 
 RUNTIME_GRANTS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = tuple(
     (API_GROUP, privilege, table, tuple(columns.split()))
     for privilege, table, columns in (
-        ("SELECT", "escrow_intents", f"{_REQUEST} {_QUOTE} {_DECISION}"),
+        ("SELECT", "escrow_intents", f"{_REQUEST} {_QUOTE} {_SIGNATURE} {_DECISION}"),
         ("INSERT", "escrow_intents", _REQUEST),
-        ("UPDATE", "escrow_intents", _QUOTE),
+        ("UPDATE", "escrow_intents", f"{_QUOTE} {_SIGNATURE}"),
         ("SELECT", "storage_attachment_pins", f"{_PIN} pinned_at"),
         ("INSERT", "storage_attachment_pins", _PIN),
     )
@@ -81,7 +83,7 @@ CREATE TABLE public.escrow_intents (
     attachment_object_id uuid,
     created_at timestamptz(6) NOT NULL,
     admit_by timestamptz(6) NOT NULL,
-    quoted_at timestamptz(6),
+    quote_committed_at timestamptz(6),
     request_sha256 bytea,
     price_per_gpu_second_base_units numeric,
     price_version bigint,
@@ -97,7 +99,9 @@ CREATE TABLE public.escrow_intents (
     provider_ref bytea,
     provider_version bigint,
     payer_binding_id uuid,
+    payer_binding_version bigint,
     signature bytea,
+    quote_published_at timestamptz(6),
     state text NOT NULL DEFAULT 'PENDING',
     decided_at timestamptz(6),
     job_id uuid,
@@ -108,21 +112,24 @@ CREATE TABLE public.escrow_intents (
     CONSTRAINT ck_escrow_intents_request CHECK (
         requested_gpu_count > 0 AND duration_seconds > 0 AND admit_by > created_at),
     CONSTRAINT ck_escrow_intents_quote_together CHECK (num_nonnulls(
-        quoted_at, request_sha256, price_per_gpu_second_base_units, price_version, listing_version, chain_id,
+        quote_committed_at, request_sha256, price_per_gpu_second_base_units, price_version, listing_version, chain_id,
         contract, deployment_id, escrow_id, payer, payee, amount, expires_at, provider_ref, provider_version,
-        payer_binding_id, signature) IN (0, 17)),
+        payer_binding_id, payer_binding_version) IN (0, 17)),
     CONSTRAINT ck_escrow_intents_quote_values CHECK (
         octet_length(request_sha256) = 32 AND {_uint256("price_per_gpu_second_base_units")}
         AND price_version > 0 AND listing_version > 0 AND chain_id >= 0 AND {_nonzero("contract", 20)}
         AND {_nonzero("deployment_id", 32)} AND {_nonzero("escrow_id", 32)} AND {_nonzero("payer", 20)}
         AND {_nonzero("payee", 20)} AND {_uint256("amount")} AND expires_at > 0 AND {_nonzero("provider_ref", 32)}
-        AND provider_version > 0 AND {_nonzero("signature", 65)}),
+        AND provider_version > 0 AND payer_binding_version > 0),
+    CONSTRAINT ck_escrow_intents_signature CHECK (
+        num_nonnulls(signature, quote_published_at) IN (0, 2)
+        AND (signature IS NULL OR quote_committed_at IS NOT NULL AND {_nonzero("signature", 65)})),
     CONSTRAINT ck_escrow_intents_state CHECK (state IN ('PENDING', 'ADMITTED', 'ABORTED_NO_JOB')),
     CONSTRAINT ck_escrow_intents_decision CHECK (
         (state = 'PENDING') = (decided_at IS NULL) AND (state = 'ADMITTED') = (job_id IS NOT NULL))
 )""",
     "CREATE UNIQUE INDEX uq_escrow_intents_escrow ON public.escrow_intents"
-    " (chain_id, contract, deployment_id, escrow_id) WHERE quoted_at IS NOT NULL",
+    " (chain_id, contract, deployment_id, escrow_id) WHERE quote_committed_at IS NOT NULL",
     """
 CREATE TABLE public.storage_attachment_pins (
     intent_id uuid NOT NULL,
@@ -142,7 +149,7 @@ CREATE TABLE public.storage_attachment_pins (
     "CREATE INDEX ix_storage_attachment_pins_object ON public.storage_attachment_pins (object_id)",
 )
 
-# Identity and request never change, the quote is set once and a decided row is frozen.
+# Identity and request never change, the terms and then the signature are set once and a decided row is frozen.
 GUARD_FUNCTION = f"""
 CREATE FUNCTION public.fn_escrow_intents_guard_update() RETURNS trigger
 LANGUAGE plpgsql
@@ -152,8 +159,10 @@ AS $intent$
 BEGIN
     IF OLD.state <> 'PENDING' AND NEW IS DISTINCT FROM OLD
         OR (NEW.{", NEW.".join(_REQUEST.split())}) IS DISTINCT FROM (OLD.{", OLD.".join(_REQUEST.split())})
-        OR OLD.quoted_at IS NOT NULL
-        AND (NEW.{", NEW.".join(_QUOTE.split())}) IS DISTINCT FROM (OLD.{", OLD.".join(_QUOTE.split())}) THEN
+        OR OLD.quote_committed_at IS NOT NULL
+        AND (NEW.{", NEW.".join(_QUOTE.split())}) IS DISTINCT FROM (OLD.{", OLD.".join(_QUOTE.split())})
+        OR OLD.signature IS NOT NULL
+        AND (NEW.{", NEW.".join(_SIGNATURE.split())}) IS DISTINCT FROM (OLD.{", OLD.".join(_SIGNATURE.split())}) THEN
         RAISE EXCEPTION 'escrow_intent_frozen' USING ERRCODE = 'integrity_constraint_violation',
             CONSTRAINT = 'trg_escrow_intents_guard_update';
     END IF;
