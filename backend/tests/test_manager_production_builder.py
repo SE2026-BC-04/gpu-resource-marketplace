@@ -23,6 +23,9 @@ def test_builder_rejects_incomplete_runner_factories_before_constructing_resourc
             probe_engine=None, migration_script=None, probe_budgets=None,
             outcome_owner_drain=None, on_outcome=None,
             candidate_observation_seconds=1, deadline_observation_seconds=1,
+            phase3_runner_factories=None,
+            phase3_drain_budget_seconds=None,
+            phase3_drain_deadline_waiter=None,
         )
 
 
@@ -47,6 +50,9 @@ def test_builder_uses_injected_owner_and_real_readiness_operation():
             probe_budgets=ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=1, lock_timeout_ms=1),
             outcome_owner_drain=drain, on_outcome=lambda _: None,
             candidate_observation_seconds=1, deadline_observation_seconds=1,
+            phase3_runner_factories=None,
+            phase3_drain_budget_seconds=None,
+            phase3_drain_deadline_waiter=None,
         )
         assert built.resources._admission is owner
         assert built.phase2_readiness_probe._admission is owner
@@ -99,6 +105,9 @@ def test_builder_readiness_cleanup_controls_shutdown(case, monkeypatch):
             probe_budgets=ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=1, lock_timeout_ms=1),
             outcome_owner_drain=drain, on_outcome=lambda _: None,
             candidate_observation_seconds=1, deadline_observation_seconds=1,
+            phase3_runner_factories=None,
+            phase3_drain_budget_seconds=None,
+            phase3_drain_deadline_waiter=None,
         )
         if case in {'missing', 'unresolved'}:
             with pytest.raises(ManagerResourceOwnershipError):
@@ -197,6 +206,9 @@ def test_builder_retains_probe_engine_for_entrypoint_shutdown():
             probe_budgets=ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=1, lock_timeout_ms=1),
             outcome_owner_drain=drain, on_outcome=lambda _: None,
             candidate_observation_seconds=1, deadline_observation_seconds=1,
+            phase3_runner_factories=None,
+            phase3_drain_budget_seconds=None,
+            phase3_drain_deadline_waiter=None,
         )
         assert built.probe_engine is engine
         await built.resource_lifecycle.cleanup_before_start()
@@ -287,6 +299,9 @@ def test_partial_factory_failure_closes_canonical_owner(monkeypatch):
             probe_budgets=ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=1, lock_timeout_ms=1),
             outcome_owner_drain=drain, on_outcome=lambda _: None,
             candidate_observation_seconds=1, deadline_observation_seconds=1,
+            phase3_runner_factories=None,
+            phase3_drain_budget_seconds=None,
+            phase3_drain_deadline_waiter=None,
         )
         with pytest.raises(RuntimeError, match='factory failed'):
             await run_manager(settings=SimpleNamespace(), database_probe=lambda: pytest.fail('probe must not run'), composition=built)
@@ -307,6 +322,9 @@ def test_runtime_assembly_rejects_mismatched_readiness_database():
                 runtime_engine=runtime, probe_engine=probe, purge_engine=purge, admission=None,
                 migration_script=None, probe_budgets=None, outcome_owner_drain=None,
                 on_outcome=None, candidate_observation_seconds=1, deadline_observation_seconds=1,
+            phase3_runner_factories=None,
+            phase3_drain_budget_seconds=None,
+            phase3_drain_deadline_waiter=None,
                 lock_timeout_ms=1, statement_timeout_ms=1,
                 purge_lock_timeout_ms=1, purge_statement_timeout_ms=2,
                 purge_scan_bound=2, purge_max_per_cycle=1, signer_inputs={},
@@ -332,6 +350,9 @@ def test_runtime_assembly_binds_all_database_ports_to_one_engine(monkeypatch):
             runtime_engine=engine, probe_engine=probe, purge_engine=purge, admission=None,
             migration_script=None, probe_budgets=None, outcome_owner_drain=None,
             on_outcome=None, candidate_observation_seconds=1, deadline_observation_seconds=1,
+            phase3_runner_factories=None,
+            phase3_drain_budget_seconds=None,
+            phase3_drain_deadline_waiter=None,
             lock_timeout_ms=1, statement_timeout_ms=1,
             purge_lock_timeout_ms=1, purge_statement_timeout_ms=2,
             purge_scan_bound=2, purge_max_per_cycle=1, signer_inputs={},
@@ -458,6 +479,9 @@ def test_engine_bound_assembly_constructs_all_landed_runners():
             probe_budgets=ProbeBudgets(connect_timeout_seconds=1, pool_timeout_seconds=1, statement_timeout_ms=1, lock_timeout_ms=1),
             outcome_owner_drain=drain, on_outcome=lambda _: None,
             candidate_observation_seconds=1, deadline_observation_seconds=1,
+            phase3_runner_factories=None,
+            phase3_drain_budget_seconds=None,
+            phase3_drain_deadline_waiter=None,
             lock_timeout_ms=1, statement_timeout_ms=1,
             purge_lock_timeout_ms=1, purge_statement_timeout_ms=2,
             purge_scan_bound=2, purge_max_per_cycle=1,
@@ -492,6 +516,9 @@ def test_engine_bound_assembly_rejects_manager_config_for_another_database():
             composition.build_engine_bound_manager(runtime_engine=runtime, probe_engine=probe, purge_engine=purge,
                 admission=None, migration_script=None, probe_budgets=None, outcome_owner_drain=None,
                 on_outcome=None, candidate_observation_seconds=1, deadline_observation_seconds=1,
+            phase3_runner_factories=None,
+            phase3_drain_budget_seconds=None,
+            phase3_drain_deadline_waiter=None,
                 lock_timeout_ms=1, statement_timeout_ms=1,
                 purge_lock_timeout_ms=1, purge_statement_timeout_ms=2,
                 purge_scan_bound=2, purge_max_per_cycle=1, signer_inputs={}, scheduler_inputs={},
@@ -525,6 +552,9 @@ def test_engine_bound_assembly_rejects_uncredentialed_or_mismatched_purge_connec
                 admission=object(), migration_script=object(), probe_budgets=object(),
                 outcome_owner_drain=lambda: None, on_outcome=lambda _: None,
                 candidate_observation_seconds=1, deadline_observation_seconds=1,
+            phase3_runner_factories=None,
+            phase3_drain_budget_seconds=None,
+            phase3_drain_deadline_waiter=None,
                 lock_timeout_ms=1, statement_timeout_ms=2,
                 purge_lock_timeout_ms=1, purge_statement_timeout_ms=2,
                 purge_scan_bound=2, purge_max_per_cycle=1,

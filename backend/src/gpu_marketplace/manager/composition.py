@@ -2333,8 +2333,17 @@ def build_postgres_manager_composition(
     on_outcome,
     candidate_observation_seconds,
     deadline_observation_seconds,
+    phase3_runner_factories,
+    phase3_drain_budget_seconds,
+    phase3_drain_deadline_waiter,
 ):
-    """Build the managed boundary from explicit, externally owned dependencies."""
+    """Build the managed boundary from explicit, externally owned dependencies.
+
+    Phase 3 is opt-in through the complete trusted factory set and its
+    explicit drain budget; this builder supplies no Phase 3 defaults.
+    AdmissionManagerComposition validates the factories and lane topology
+    before it invokes any runner factory.
+    """
     from alembic.script import ScriptDirectory
     from sqlalchemy.engine import Engine
     from gpu_marketplace.common.rollout_readiness import ProbeBudgets
@@ -2365,6 +2374,9 @@ def build_postgres_manager_composition(
         on_outcome=on_outcome,
         candidate_observation_seconds=candidate_observation_seconds,
         deadline_observation_seconds=deadline_observation_seconds,
+        phase3_runner_factories=phase3_runner_factories,
+        phase3_drain_budget_seconds=phase3_drain_budget_seconds,
+        phase3_drain_deadline_waiter=phase3_drain_deadline_waiter,
     )
     result.probe_engine = probe_engine
     return result
@@ -2412,6 +2424,8 @@ def build_production_manager(
     outcome_owner_drain, on_outcome, candidate_observation_seconds,
     deadline_observation_seconds, signer_inputs, scheduler_inputs,
     outbox_inputs, finalization_inputs,
+    phase3_runner_factories, phase3_drain_budget_seconds,
+    phase3_drain_deadline_waiter,
 ):
     """Assemble the landed runners with one admission owner and real readiness."""
     factories = postgres_runner_factories(
@@ -2430,6 +2444,9 @@ def build_production_manager(
         on_outcome=on_outcome,
         candidate_observation_seconds=candidate_observation_seconds,
         deadline_observation_seconds=deadline_observation_seconds,
+        phase3_runner_factories=phase3_runner_factories,
+        phase3_drain_budget_seconds=phase3_drain_budget_seconds,
+        phase3_drain_deadline_waiter=phase3_drain_deadline_waiter,
     )
 
 
@@ -2440,6 +2457,8 @@ def build_engine_bound_manager(
     purge_lock_timeout_ms, purge_statement_timeout_ms, purge_scan_bound,
     purge_max_per_cycle,
     signer_inputs, scheduler_inputs, outbox_inputs, finalization_inputs,
+    phase3_runner_factories, phase3_drain_budget_seconds,
+    phase3_drain_deadline_waiter,
 ):
     """Bind Manager/readiness ports plus retention purge's separate identity."""
     from sqlalchemy.engine import Engine, make_url
@@ -2513,6 +2532,9 @@ def build_engine_bound_manager(
         on_outcome=on_outcome, candidate_observation_seconds=candidate_observation_seconds,
         deadline_observation_seconds=deadline_observation_seconds, signer_inputs=signer,
         scheduler_inputs=scheduler, outbox_inputs=outbox, finalization_inputs=finalization,
+        phase3_runner_factories=phase3_runner_factories,
+        phase3_drain_budget_seconds=phase3_drain_budget_seconds,
+        phase3_drain_deadline_waiter=phase3_drain_deadline_waiter,
     )
     if isinstance(result, AdmissionManagerComposition):
         result.purge_engine = purge_engine

@@ -118,6 +118,159 @@ class EscrowChange:
         require(isinstance(self.change, Funded | Bound | Paid | Refunded), "change")
 
 
+class EscrowState(StrEnum):
+    FUNDED = "FUNDED"
+    BOUND = "BOUND"
+    PAID = "PAID"
+    REFUNDED = "REFUNDED"
+
+
+@dataclass(frozen=True)
+class EscrowProjection:
+    """Exact persisted escrow row used to reconcile atomic deployment initialization."""
+
+    escrow_id: bytes
+    payer: bytes
+    payee: bytes
+    amount: int
+    expires_at: int
+    state: EscrowState
+    funding_event: tuple[bytes, int]
+    binding_event: tuple[bytes, int] | None
+    terminal_event: tuple[bytes, int] | None
+    version: int
+
+    def __post_init__(self) -> None:
+        require_bytes(self.escrow_id, 32, "escrow_id", nonzero=True)
+        require_bytes(self.payer, 20, "payer", nonzero=True)
+        require_bytes(self.payee, 20, "payee", nonzero=True)
+        require_int(self.amount, "amount", minimum=1, maximum=MAX_UINT256)
+        require_int(self.expires_at, "expires_at")
+        require(isinstance(self.state, EscrowState), "state")
+        for name in ("funding_event", "binding_event", "terminal_event"):
+            key = getattr(self, name)
+            if key is not None:
+                require(type(key) is tuple and len(key) == 2, name)
+                require_bytes(key[0], 32, f"{name}.tx_hash")
+                require_int(key[1], f"{name}.log_index")
+        require(self.funding_event is not None, "funding_event")
+        require_int(self.version, "version", minimum=1)
+        require(
+            (self.state is EscrowState.FUNDED and self.binding_event is None and self.terminal_event is None)
+            or (self.state is EscrowState.BOUND and self.binding_event is not None and self.terminal_event is None)
+            or (self.state is EscrowState.PAID and self.binding_event is not None and self.terminal_event is not None)
+            or (self.state is EscrowState.REFUNDED and self.terminal_event is not None),
+            "state_events",
+        )
+
+
+def initial_escrow_projections(changes: tuple[EscrowChange, ...]) -> tuple[EscrowProjection, ...]:
+    """Derive exact escrow rows from an ordered deployment-block transition sequence."""
+    projections: dict[bytes, EscrowProjection] = {}
+    for change in changes:
+        key = (change.tx_hash, change.log_index)
+        current = projections.get(change.escrow_id)
+        if isinstance(change.change, Funded):
+            require(current is None, "duplicate_funding")
+            fact = change.change
+            projections[change.escrow_id] = EscrowProjection(
+                change.escrow_id, fact.payer, fact.payee, fact.amount, fact.expires_at,
+                EscrowState.FUNDED, key, None, None, 1,
+            )
+        elif isinstance(change.change, Bound):
+            require(current is not None and current.state is EscrowState.FUNDED, "invalid_binding")
+            projections[change.escrow_id] = EscrowProjection(
+                current.escrow_id, current.payer, current.payee, current.amount, current.expires_at,
+                EscrowState.BOUND, current.funding_event, key, None, current.version + 1,
+            )
+        elif isinstance(change.change, Paid):
+            require(current is not None and current.state is EscrowState.BOUND, "invalid_payment")
+            projections[change.escrow_id] = EscrowProjection(
+                current.escrow_id, current.payer, current.payee, current.amount, current.expires_at,
+                EscrowState.PAID, current.funding_event, current.binding_event, key, current.version + 1,
+            )
+        else:
+            require(current is not None and current.state in {EscrowState.FUNDED, EscrowState.BOUND}, "invalid_refund")
+            projections[change.escrow_id] = EscrowProjection(
+                current.escrow_id, current.payer, current.payee, current.amount, current.expires_at,
+                EscrowState.REFUNDED, current.funding_event, current.binding_event, key, current.version + 1,
+            )
+    return tuple(projections[key] for key in sorted(projections))
+
+
+def check_initialization_shape(
+    block: FinalizedBlock, events: tuple[FinalizedEvent, ...], changes: tuple[EscrowChange, ...]
+) -> None:
+    """Validate complete, ordered deployment-block facts before atomic initialization."""
+    check_batch_shape(block.number - 1, (block,), events)
+    event_keys = {(event.tx_hash, event.log_index) for event in events}
+    change_keys = [(change.tx_hash, change.log_index) for change in changes]
+    require(len(change_keys) == len(set(change_keys)) and all(key in event_keys for key in change_keys), "changes")
+    event_blocks = {(event.tx_hash, event.log_index): event.block_number for event in events}
+    positions = [(event_blocks[key], key[1]) for key in change_keys]
+    require(positions == sorted(positions), "changes")
+    initial_escrow_projections(changes)
+
+
+@dataclass(frozen=True)
+class InitializationProof:
+    """Immutable deployment-time facts and projections committed atomically at initialization."""
+
+    stream: DeploymentKey
+    block: FinalizedBlock
+    events: tuple[FinalizedEvent, ...]
+    projection_changes: tuple[EscrowChange, ...]
+    escrow_projections: tuple[EscrowProjection, ...]
+
+
+def expected_initialization_proof(
+    stream: DeploymentKey,
+    block: FinalizedBlock,
+    events: tuple[FinalizedEvent, ...],
+    changes: tuple[EscrowChange, ...],
+) -> InitializationProof:
+    """Build the exact immutable initialization proof expected from the provider."""
+    return InitializationProof(stream, block, events, changes, initial_escrow_projections(changes))
+
+
+@dataclass(frozen=True)
+class InitializationReadback:
+    """Current checkpoint plus immutable initialization proof, unaffected by later escrow transitions."""
+
+    checkpoint: Checkpoint | None
+    proof: InitializationProof | None
+
+
+def initialization_applied(
+    stored: InitializationReadback,
+    stream: DeploymentKey,
+    block: FinalizedBlock,
+    events: tuple[FinalizedEvent, ...],
+    changes: tuple[EscrowChange, ...],
+) -> bool:
+    """Accept exact immutable initialization facts at a healthy checkpoint that may have advanced."""
+    checkpoint = stored.checkpoint
+    return (
+        checkpoint is not None
+        and checkpoint.stream == stream
+        and checkpoint.block_number >= block.number
+        and checkpoint.generation == 0
+        and checkpoint.quarantine_reason is None
+        and (checkpoint.block_number != block.number or checkpoint.block_hash == block.block_hash)
+        and stored.proof == expected_initialization_proof(stream, block, events, changes)
+    )
+
+
+def initialization_escrow_ids(changes: tuple[EscrowChange, ...]) -> tuple[bytes, ...]:
+    """The exact projection-key set required in the immutable initialization proof."""
+    return tuple(sorted({change.escrow_id for change in changes}))
+
+
+def initialization_absent(stored: InitializationReadback) -> bool:
+    """An empty checkpoint/proof snapshot proves that atomic initialization did not commit."""
+    return stored.checkpoint is None and stored.proof is None
+
+
 class StartResult(StrEnum):
     CREATED = "CREATED"
     ALREADY_RECORDED = "ALREADY_RECORDED"
@@ -152,7 +305,7 @@ def check_batch_shape(
 
 @dataclass(frozen=True)
 class BatchReadback:
-    """Stored facts for a block range, read after taking the checkpoint lock."""
+    """Stored facts for an apply_finalized block range, read after taking the checkpoint lock."""
 
     checkpoint: Checkpoint | None
     blocks: tuple[FinalizedBlock, ...]  # by number
@@ -174,7 +327,31 @@ def batch_applied(
 class ChainIndexStore(Protocol):
     def read_checkpoint(self, stream: DeploymentKey) -> Checkpoint | None: ...
 
-    def start_stream(self, stream: DeploymentKey, deploy_block: int, block_hash: bytes) -> StartResult: ...
+    def start_stream(
+        self,
+        stream: DeploymentKey,
+        block: FinalizedBlock,
+        events: tuple[FinalizedEvent, ...],
+        projection_changes: tuple[EscrowChange, ...],
+    ) -> StartResult:
+        """Atomically create generation-0 checkpoint, deployment block, events and escrow rows.
+
+        The adapter serializes initialization by deployment key. All facts are committed in one transaction or
+        rolled back together. Exact repeats return ALREADY_RECORDED without reapplying projections; differing facts
+        return CONFLICT. Raises CommitOutcomeUnknown; reconcile with read_initialization before any retry.
+        """
+        ...
+
+    def read_initialization(
+        self, stream: DeploymentKey, deploy_block: int, escrow_ids: tuple[bytes, ...]
+    ) -> InitializationReadback:
+        """Read current checkpoint and exact immutable initialization proof under one lock.
+
+        The proof includes the block, ordered events, original projection changes and deployment-time escrow
+        snapshots for the requested escrow_ids. It is committed atomically with initial checkpoint, block, events
+        and live projections, and is never rewritten by later transitions. Do not reconstruct it from mutable rows.
+        """
+        ...
 
     def apply_finalized(
         self,
@@ -196,5 +373,5 @@ class ChainIndexStore(Protocol):
         ...
 
     def read_batch(self, stream: DeploymentKey, first_block: int, last_block: int) -> BatchReadback:
-        """Readback for ``start_stream`` (the deploy block alone) and ``apply_finalized``."""
+        """Readback for an ``apply_finalized`` block range."""
         ...
