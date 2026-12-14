@@ -1,5 +1,7 @@
 import type { JobResponse } from "../../api/jobs";
 
+const SPREADSHEET_FORMULA_PREFIX = /^[\x00-\x20\uFEFF]*[=+\-@]/;
+
 const columns = [
   "Job ID",
   "Listing ID",
@@ -13,7 +15,8 @@ const columns = [
 ] as const;
 
 function csvCell(value: string | number | null): string {
-  const text = value === null ? "" : String(value);
+  const rawText = value === null ? "" : String(value);
+  const text = SPREADSHEET_FORMULA_PREFIX.test(rawText) ? "'" + rawText : rawText;
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 

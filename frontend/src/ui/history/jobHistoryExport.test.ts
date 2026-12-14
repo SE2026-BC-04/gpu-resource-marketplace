@@ -68,4 +68,20 @@ describe("Job history CSV export", () => {
       else Reflect.deleteProperty(URL, "revokeObjectURL");
     }
   });
+  it.each(["=1+1", "+1/1/2026", "-1+1", "@SUM(A1:A2)"])(
+    "neutralizes spreadsheet formula prefix %s in exported text cells",
+    (value) => {
+      // The Jobs API timestamp parser currently accepts this legacy date expression.
+      const csv = serializeJobHistoryCsv([job({ submitted_at: value })]);
+      const submittedAt = csv.split("\r\n")[1].split(",")[6];
+      expect(submittedAt).toBe("'" + value);
+    },
+  );
+
+  it("neutralizes formulas after leading whitespace or control characters", () => {
+    const value = "\t=1+1";
+    const csv = serializeJobHistoryCsv([job({ submitted_at: value })]);
+    const submittedAt = csv.split("\r\n")[1].split(",")[6];
+    expect(submittedAt).toBe("'" + value);
+  });
 });
