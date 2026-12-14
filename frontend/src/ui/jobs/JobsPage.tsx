@@ -9,6 +9,7 @@ import {
   JOB_STATUSES,
 } from "../../api/jobs";
 import type { JobCollectionResponse, JobFailureReason, JobResponse, JobStatus, JobsApi, SignedResultResponse, SubmitJobRequest } from "../../api/jobs";
+import { ListingsApiError } from "../../api/listings";
 import type { Listing, ListingsApi } from "../../api/listings";
 import { jobDetailsHref } from "../shell/routes";
 import "./jobs.css";
@@ -278,6 +279,7 @@ export function SubmitJobForm({ onSubmit, onSubmitted, listingsApi }: {
   const [availableListings, setAvailableListings] = useState<Listing[]>([]);
   const [listingCursor, setListingCursor] = useState<string | null>(null);
   const [listingLoadError, setListingLoadError] = useState(false);
+  const [listingCursorInvalid, setListingCursorInvalid] = useState(false);
   const [listingsLoading, setListingsLoading] = useState(false);
   const [gpuCount, setGpuCount] = useState("1");
   const [duration, setDuration] = useState("60");
@@ -315,8 +317,12 @@ export function SubmitJobForm({ onSubmit, onSubmitted, listingsApi }: {
         return [...byId.values()];
       });
       setListingCursor(page.next_cursor);
-    } catch {
-      if (!controller.signal.aborted && generation === listingGeneration.current) setListingLoadError(true);
+      setListingCursorInvalid(false);
+    } catch (error) {
+      if (!controller.signal.aborted && generation === listingGeneration.current) {
+        setListingCursorInvalid(error instanceof ListingsApiError && error.code === "INVALID_CURSOR");
+        setListingLoadError(true);
+      }
     } finally {
       if (listingRequest.current === controller) {
         listingRequest.current = null;
@@ -409,8 +415,10 @@ export function SubmitJobForm({ onSubmit, onSubmitted, listingsApi }: {
           {listingsLoading && <p role="status">Đang tải Listing…</p>}
           {listingLoadError && <div className="jobs-error" role="alert">
             <span>Không thể tải danh sách Listing.</span>
-            <button type="button" disabled={listingsLoading} onClick={() => void loadListingPage(listingCursor ?? undefined, availableListings.length > 0)}>
-              {availableListings.length > 0 ? "Thử tải thêm Listing" : "Thử tải lại Listing"}
+            <button type="button" disabled={listingsLoading} onClick={() => void (listingCursorInvalid
+              ? loadListingPage(undefined, false)
+              : loadListingPage(listingCursor ?? undefined, availableListings.length > 0))}>
+              {listingCursorInvalid ? "Tải lại từ đầu" : availableListings.length > 0 ? "Thử tải thêm Listing" : "Thử tải lại Listing"}
             </button>
           </div>}
           {!listingsLoading && !listingLoadError && availableListings.length === 0 && listingCursor === null &&

@@ -9,24 +9,32 @@ import stat
 import subprocess
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from types import SimpleNamespace
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from uuid import UUID
 
 import pytest
 
-from tools.r11_fault_proxy import R11FaultProxy, _Barrier
+from tools.r11_fault_proxy import R11FaultProxy, _Barrier, _select_simulator_upstream
 from tools.r11_process_recovery import (
     _MANAGER_SIGNER_PROBE,
     _PROXY_CONTROL_PROBE,
-    _make_container_readable_profile,
+    _R04_DIAGNOSTIC_PREFIX,
+    _arm_execution_success_barrier,
     _callback_observations_for_scenario,
-    _safe_callback_observations,
     _execute_case,
+    _execution_ack_for_scenario,
+    _f06_backpressure_observation,
+    _make_container_readable_profile,
+    _r04_finalization_diagnostic,
     _R11Runtime,
     _RemoteProxyState,
+    _remove_r11_test_material,
+    _safe_callback_observations,
 )
 
 
@@ -62,6 +70,9 @@ def test_r11_fault_proxy_is_reachable_inside_the_disposable_compose_network():
     harness = (root / "tools/r11_process_recovery.py").read_text(encoding="utf-8")
 
     assert "  r11-proxy:" in overlay
+    assert "  simulator-secondary:" in overlay
+    assert "R11_PROXY_SECONDARY_WORKER_ID" in overlay
+    assert "R11_SECONDARY_SIGNER_BUNDLE_HOST_PATH" in overlay
     assert "networks: [app]" in overlay
     assert "http://r11-proxy:8080" in harness
     assert "host.docker.internal" not in overlay
@@ -216,8 +227,153 @@ def test_once_only_business_failure_names_the_failed_durable_invariant():
 
     with pytest.raises(AssertionError, match="invariant failed: attempt_count"):
         runtime._assert_once_only_business_effects(
-            state, reputation_before={"successful_jobs": 0, "worker_fault_jobs": 0}
+            state,
+            reputation_before={"successful_jobs": 0, "worker_fault_jobs": 0},
+            signed_result_verification=_verified_result("SUCCESS", None),
         )
+
+
+def _verified_result(outcome, failure_reason):
+    return {
+        "signature_verified_by_production_v1_verifier": True,
+        "protected_reference_outcome_match": True,
+        "outcome": outcome,
+        "failure_reason": failure_reason,
+    }
+
+
+def _once_only_state(status, failure_reason, category, reputation_delta):
+    return {
+        "job_status": status, "job_failure_reason": failure_reason,
+        "terminal_at": "terminal", "attempt_count": 1,
+        "allocation_count": 1, "outbox_count": 1, "inbox_count": 1,
+        "signed_result_count": 1, "reputation_count": 1, "reference_count": 1,
+        "outbox_state": "ACKED", "inbox_state": "ACCEPTED",
+        "allocation_state": "RELEASED", "allocation_released_at": "released",
+        "listing_allocated_gpu_count": 0, "listing_active_gpu_sum": 0,
+        "listing_active_allocation_count": 0, "listing_total_gpu_count": 1,
+        "reputation_successful_jobs": reputation_delta["successful_jobs"],
+        "reputation_worker_fault_jobs": reputation_delta["worker_fault_jobs"],
+        "reputation_category": category,
+    }
+
+
+@pytest.mark.parametrize(
+    ("outcome", "failure_reason", "status", "category", "delta"),
+    [
+        ("SUCCESS", None, "COMPLETED", "SUCCESS", {"successful_jobs": 1, "worker_fault_jobs": 0}),
+        ("FAILED", "WORKER_FAULT", "FAILED", "WORKER_FAULT", {"successful_jobs": 0, "worker_fault_jobs": 1}),
+        ("FAILED", "JOB_FAULT", "FAILED", "NONE", {"successful_jobs": 0, "worker_fault_jobs": 0}),
+    ],
+)
+def test_once_only_reputation_delta_matches_verified_signed_outcome(
+    outcome, failure_reason, status, category, delta
+):
+    runtime = object.__new__(_R11Runtime)
+    state = _once_only_state(status, failure_reason, category, delta)
+
+    observed = runtime._assert_once_only_business_effects(
+        state,
+        reputation_before={"successful_jobs": 0, "worker_fault_jobs": 0},
+        signed_result_verification=_verified_result(outcome, failure_reason),
+    )
+
+    assert observed["reputation_category"] == category
+    assert observed["reputation_aggregate_delta"] == delta
+    assert observed["protected_outcome"] == outcome
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        (("SUCCESS", None), ("FAILED", "WORKER_FAULT")),
+        (("SUCCESS", None), ("FAILED", "JOB_FAULT")),
+        (("FAILED", "WORKER_FAULT"), ("FAILED", "JOB_FAULT")),
+    ],
+)
+def test_f06_once_only_oracle_accepts_mixed_outcomes_across_two_jobs(outcomes):
+    runtime = object.__new__(_R11Runtime)
+    expected_categories = {
+        ("SUCCESS", None): ("COMPLETED", "SUCCESS", {"successful_jobs": 1, "worker_fault_jobs": 0}),
+        ("FAILED", "WORKER_FAULT"): ("FAILED", "WORKER_FAULT", {"successful_jobs": 0, "worker_fault_jobs": 1}),
+        ("FAILED", "JOB_FAULT"): ("FAILED", "NONE", {"successful_jobs": 0, "worker_fault_jobs": 0}),
+    }
+    observed_deltas = []
+    for outcome, failure_reason in outcomes:
+        status, category, delta = expected_categories[(outcome, failure_reason)]
+        state = _once_only_state(status, failure_reason, category, delta)
+        observed = runtime._assert_once_only_business_effects(
+            state,
+            reputation_before={"successful_jobs": 0, "worker_fault_jobs": 0},
+            signed_result_verification=_verified_result(outcome, failure_reason),
+        )
+        observed_deltas.append(observed["reputation_aggregate_delta"])
+
+    assert observed_deltas == [expected_categories[outcome][2] for outcome in outcomes]
+
+
+def test_durable_runnable_failure_records_exact_predicates_and_safe_state():
+    written = []
+    runtime = SimpleNamespace(
+        _submission_count=lambda _key: 1,
+        _write_case=written.append,
+        _json_state=_R11Runtime._json_state,
+    )
+    state = {
+        "job_id": "job-id",
+        "job_listing_id": "listing-id",
+        "job_status": "RUNNING",
+        "terminal_at": None,
+        "started_at": "started",
+        "attempt_count": 1,
+        "allocation_count": 2,
+        "outbox_count": 1,
+        "inbox_count": 0,
+        "signed_result_count": 0,
+        "reputation_count": 0,
+        "reference_count": 1,
+        "allocation_state": "ACTIVE",
+        "allocation_listing_id": "listing-id",
+        "allocation_gpu_count": 1,
+        "outbox_state": "CLAIMED",
+        "listing_allocated_gpu_count": 1,
+        "listing_active_gpu_sum": 1,
+        "listing_active_allocation_count": 1,
+        "listing_total_gpu_count": 1,
+        "attempt_id": "attempt-id",
+        "event_id": "event-id",
+        "finish_due_at": datetime(2026, 1, 1, tzinfo=UTC),
+        "hard_deadline_at": datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=120),
+        "outbox_delivery_attempts": 0,
+    }
+
+    with pytest.raises(AssertionError, match="failed predicates: one_allocation"):
+        _R11Runtime._assert_durable_runnable(
+            runtime, state, job_id="job-id", listing_id="listing-id", idempotency_key="key"
+        )
+
+    assert written == [{
+        "case": "R11 durable runnable predicate diagnostic",
+        "status": "FAIL",
+        "job_id": "job-id",
+        "listing_id": "listing-id",
+        "failed_predicates": ["one_allocation"],
+        "state": _R11Runtime._json_state(state),
+    }]
+
+
+def test_r11_cleanup_removes_nested_test_signer_material(tmp_path):
+    generated = tmp_path / "generated"
+    nested = generated / "secondary-worker"
+    nested.mkdir(parents=True)
+    (nested / "registration.json").write_text("test-only material", encoding="utf-8")
+    env_file = tmp_path / "r11.env"
+    env_file.write_text("TEST_ONLY=1\n", encoding="utf-8")
+
+    _remove_r11_test_material(generated, env_file)
+
+    assert not generated.exists()
+    assert not env_file.exists()
 
 
 def test_r11_case_artifact_retains_only_allowlisted_invariant_diagnostics():
@@ -240,6 +396,354 @@ def test_r11_case_artifact_retains_only_allowlisted_invariant_diagnostics():
         "error_type": "AssertionError",
         "failed_invariants": "attempt_count, allocation_count",
     }]
+
+
+def test_r04_finalization_diagnostic_accepts_original_on_time_receipt():
+    deadline = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    running = {"attempt_id": "attempt-1", "event_id": "event-1"}
+    receipt = {"result_id": "result-1"}
+    final = {
+        "job_status": "COMPLETED",
+        "job_failure_reason": None,
+        "attempt_id": "attempt-1",
+        "event_id": "event-1",
+        "result_id": "result-1",
+        "inbox_received_at": deadline - timedelta(microseconds=1),
+        "hard_deadline_at": deadline,
+        "signed_result_verification": {
+            **_verified_result("SUCCESS", None),
+            "result_id": "result-1",
+        },
+        "once_only_business_effects": {
+            "reputation_category": "SUCCESS",
+            "reputation_aggregate_delta": {"successful_jobs": 1, "worker_fault_jobs": 0},
+        },
+    }
+
+    diagnostic = _r04_finalization_diagnostic(final, running, receipt, deadline)
+
+    assert diagnostic["failed_predicates"] == []
+    assert diagnostic["observed"]["inbox_received_at"] == (
+        deadline - timedelta(microseconds=1)
+    ).isoformat()
+
+
+def test_r04_finalization_diagnostic_compares_result_uuid_representations_by_identity():
+    deadline = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    result_id = UUID("2f6f2db1-d5c1-4d2b-9641-d67eb77c8322")
+    running = {"attempt_id": "attempt-1", "event_id": "event-1"}
+    receipt = {"result_id": result_id}
+    final = {
+        "job_status": "COMPLETED",
+        "job_failure_reason": None,
+        "attempt_id": "attempt-1",
+        "event_id": "event-1",
+        "result_id": result_id,
+        "inbox_received_at": deadline - timedelta(microseconds=1),
+        "hard_deadline_at": deadline,
+        "signed_result_verification": {
+            **_verified_result("SUCCESS", None),
+            "result_id": str(result_id),
+        },
+        "once_only_business_effects": {
+            "reputation_category": "SUCCESS",
+            "reputation_aggregate_delta": {"successful_jobs": 1, "worker_fault_jobs": 0},
+        },
+    }
+
+    diagnostic = _r04_finalization_diagnostic(final, running, receipt, deadline)
+
+    assert diagnostic["failed_predicates"] == []
+    assert diagnostic["expected"]["result_id"] == str(result_id)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "failure_reason", "job_status", "category", "reputation_delta"),
+    [
+        ("SUCCESS", None, "COMPLETED", "SUCCESS", {"successful_jobs": 1, "worker_fault_jobs": 0}),
+        ("FAILED", "WORKER_FAULT", "FAILED", "WORKER_FAULT", {"successful_jobs": 0, "worker_fault_jobs": 1}),
+        ("FAILED", "JOB_FAULT", "FAILED", "NONE", {"successful_jobs": 0, "worker_fault_jobs": 0}),
+    ],
+)
+def test_r04_finalization_diagnostic_accepts_each_protected_reference_outcome(
+    outcome, failure_reason, job_status, category, reputation_delta
+):
+    deadline = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    running = {"attempt_id": "attempt-1", "event_id": "event-1"}
+    receipt = {"result_id": "result-1"}
+    final = {
+        "job_status": job_status,
+        "job_failure_reason": failure_reason,
+        "attempt_id": "attempt-1",
+        "event_id": "event-1",
+        "result_id": "result-1",
+        "inbox_received_at": deadline - timedelta(microseconds=1),
+        "hard_deadline_at": deadline,
+        "signed_result_verification": {
+            "signature_verified_by_production_v1_verifier": True,
+            "protected_reference_outcome_match": True,
+            "outcome": outcome,
+            "failure_reason": failure_reason,
+            "result_id": "result-1",
+        },
+        "once_only_business_effects": {
+            "reputation_category": category,
+            "reputation_aggregate_delta": reputation_delta,
+        },
+    }
+
+    diagnostic = _r04_finalization_diagnostic(final, running, receipt, deadline)
+
+    assert diagnostic["failed_predicates"] == []
+    assert diagnostic["expected"]["outcome"] == outcome
+    assert diagnostic["expected"]["failure_reason"] == failure_reason
+    assert diagnostic["expected"]["job_status"] == job_status
+    assert diagnostic["expected"]["job_failure_reason"] == failure_reason
+    assert diagnostic["expected"]["reputation_category"] == category
+    assert diagnostic["expected"]["reputation_aggregate_delta"] == reputation_delta
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "failed_predicate"),
+    [
+        ("job_status", "FAILED", "terminal_mapping_matches_protected_outcome"),
+        ("job_failure_reason", "JOB_FAULT", "terminal_mapping_matches_protected_outcome"),
+    ],
+)
+def test_r04_finalization_diagnostic_rejects_terminal_mapping_drift(field, value, failed_predicate):
+    deadline = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    running = {"attempt_id": "attempt-1", "event_id": "event-1"}
+    receipt = {"result_id": "result-1"}
+    final = {
+        "job_status": "COMPLETED",
+        "job_failure_reason": None,
+        "attempt_id": "attempt-1",
+        "event_id": "event-1",
+        "result_id": "result-1",
+        "inbox_received_at": deadline - timedelta(microseconds=1),
+        "hard_deadline_at": deadline,
+        "signed_result_verification": {
+            **_verified_result("SUCCESS", None),
+            "result_id": "result-1",
+        },
+        "once_only_business_effects": {
+            "reputation_category": "SUCCESS",
+            "reputation_aggregate_delta": {"successful_jobs": 1, "worker_fault_jobs": 0},
+        },
+    }
+    final[field] = value
+
+    diagnostic = _r04_finalization_diagnostic(final, running, receipt, deadline)
+
+    assert diagnostic["failed_predicates"] == [failed_predicate]
+
+
+def test_r04_failure_artifact_identifies_only_failed_allowlisted_predicates():
+    written = []
+    runtime = SimpleNamespace(_write_case=written.append)
+    deadline = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    running = {"attempt_id": "attempt-1", "event_id": "event-1"}
+    receipt = {"result_id": "result-1"}
+    final = {
+        "job_status": "FAILED",
+        "job_failure_reason": "SYSTEM_FAULT",
+        "attempt_id": "attempt-1",
+        "event_id": "event-1",
+        "result_id": "different-result",
+        "inbox_received_at": deadline + timedelta(microseconds=1),
+        "hard_deadline_at": deadline,
+        "signed_result_verification": {
+            **_verified_result("SUCCESS", None),
+            "result_id": "different-result",
+        },
+        "once_only_business_effects": {
+            "reputation_category": "SUCCESS",
+            "reputation_aggregate_delta": {"successful_jobs": 1, "worker_fault_jobs": 0},
+        },
+    }
+    diagnostic = _r04_finalization_diagnostic(final, running, receipt, deadline)
+
+    def fail_case():
+        raise AssertionError(
+            _R04_DIAGNOSTIC_PREFIX
+            + json.dumps(diagnostic, sort_keys=True, separators=(",", ":"))
+        )
+
+    with pytest.raises(AssertionError, match="R04 authoritative on-time receipt"):
+        _execute_case(runtime, "R04-RESTART-AFTER-DEADLINE", fail_case)
+
+    assert written == [{
+        "case": "R04-RESTART-AFTER-DEADLINE",
+        "status": "FAIL",
+        "error_type": "AssertionError",
+        "finalization_diagnostic": {
+            **diagnostic,
+            "failed_predicates": [
+                "accepted_signed_result_matches_original_result",
+                "terminal_mapping_matches_protected_outcome",
+                "result_identity_preserved",
+                "authoritative_inbox_time_before_deadline",
+            ],
+        },
+    }]
+
+
+def test_f06_accepts_bounded_backpressure_with_durable_job_still_queued():
+    states = (
+        {
+            "job_status": "RUNNING", "attempt_count": 1, "allocation_count": 1,
+            "outbox_count": 1, "outbox_state": "CLAIMED", "terminal_at": None,
+            "worker_id": "worker-1",
+        },
+        {
+            "job_status": "QUEUED", "attempt_count": 0, "allocation_count": 0,
+            "outbox_count": 0, "outbox_state": None, "terminal_at": None,
+            "worker_id": "worker-2",
+        },
+    )
+
+    assert _f06_backpressure_observation(states, outbox_limit=1) == {
+        "claimed_outbox_operations": 1,
+        "pending_outbox_operations": 0,
+        "queued_before_allocation": 1,
+        "durable_backlog_operations": 1,
+    }
+
+
+def test_f06_accepts_pending_outbox_backlog_and_rejects_excess_claims():
+    claimed = {
+        "job_status": "RUNNING", "attempt_count": 1, "allocation_count": 1,
+        "outbox_count": 1, "outbox_state": "CLAIMED", "terminal_at": None,
+    }
+    pending = {
+        "job_status": "RUNNING", "attempt_count": 1, "allocation_count": 1,
+        "outbox_count": 1, "outbox_state": "PENDING", "terminal_at": None,
+    }
+
+    assert _f06_backpressure_observation((claimed, pending), outbox_limit=1) == {
+        "claimed_outbox_operations": 1,
+        "pending_outbox_operations": 1,
+        "queued_before_allocation": 0,
+        "durable_backlog_operations": 1,
+    }
+    assert _f06_backpressure_observation((claimed, claimed), outbox_limit=1) is None
+
+
+def test_f06_execution_ack_selection_ignores_signer_proof_response():
+    observations = [
+        {
+            "scenario": "R11-F06",
+            "phase": "upstream-response",
+            "request_path": "/internal/v1/signer-proof",
+            "upstream_status": 200,
+        },
+        {
+            "scenario": "R11-F06",
+            "phase": "upstream-response",
+            "request_path": "/internal/v1/executions",
+            "upstream_status": 202,
+        },
+    ]
+
+    assert _execution_ack_for_scenario(observations, "R11-F06") == observations[1]
+
+
+@pytest.mark.parametrize("scenario", ["R11-F06", "R11-F07"])
+def test_f06_f07_dispatch_barrier_is_scoped_to_execution_path(scenario):
+    calls = []
+
+    class DispatchState:
+        def arm(self, mode, *, scenario=None, expected_path=None):
+            calls.append((mode, scenario, expected_path))
+
+    state = DispatchState()
+    _arm_execution_success_barrier(state, scenario=scenario)
+
+    assert calls == [(
+        "hold-dispatch-success",
+        scenario,
+        "/internal/v1/executions",
+    )]
+
+
+def test_r11_secondary_simulator_routing_requires_exact_worker_identity():
+    primary = ("simulator", 8080)
+    secondary = ("simulator-secondary", 8080)
+    worker_id = "2f1a2b3c-4d5e-4f60-8a7b-9c0d1e2f3a4b"
+
+    assert _select_simulator_upstream(
+        "/internal/v1/executions",
+        json.dumps({"worker_id": worker_id}).encode(),
+        primary=primary,
+        secondary=secondary,
+        secondary_worker_id=worker_id,
+    ) == secondary
+    assert _select_simulator_upstream(
+        "/internal/v1/signer-proof",
+        json.dumps({"worker_id": worker_id}).encode(),
+        primary=primary,
+        secondary=secondary,
+        secondary_worker_id=worker_id,
+    ) == secondary
+    assert _select_simulator_upstream(
+        "/internal/v1/executions",
+        json.dumps({"worker_id": worker_id.upper()}).encode(),
+        primary=primary,
+        secondary=secondary,
+        secondary_worker_id=worker_id,
+    ) == primary
+    assert _select_simulator_upstream(
+        "/internal/v1/results/callback",
+        json.dumps({"worker_id": worker_id}).encode(),
+        primary=primary,
+        secondary=secondary,
+        secondary_worker_id=worker_id,
+    ) == primary
+
+
+def test_failed_r11_case_releases_all_fault_barriers():
+    written = []
+
+    class Release:
+        def __init__(self):
+            self.calls = 0
+
+        def set(self):
+            self.calls += 1
+
+    runtime = SimpleNamespace(
+        _write_case=written.append,
+        dispatch_state=SimpleNamespace(release=Release()),
+        callback_state=SimpleNamespace(release=Release()),
+        execution_state=SimpleNamespace(release=Release()),
+    )
+
+    def fail_case():
+        raise RuntimeError("synthetic case failure")
+
+    with pytest.raises(RuntimeError, match="synthetic case failure"):
+        _execute_case(runtime, "R11-F06", fail_case)
+
+    assert [state.release.calls for state in (
+        runtime.dispatch_state, runtime.callback_state, runtime.execution_state,
+    )] == [1, 1, 1]
+    assert written == [{"case": "R11-F06", "status": "FAIL", "error_type": "RuntimeError"}]
+
+
+def test_r11_case_artifact_uses_portable_filename_for_diagnostic_case(tmp_path):
+    runtime = object.__new__(_R11Runtime)
+    runtime.evidence_dir = tmp_path
+    runtime.results = []
+
+    runtime._write_case({"case": "terminal:33333333-3333-4333-8333-333333333333", "status": "FAIL"})
+
+    artifact_paths = list(tmp_path.iterdir())
+    assert len(artifact_paths) == 1
+    assert artifact_paths[0].name == "terminal_33333333-3333-4333-8333-333333333333.json"
+    assert json.loads(artifact_paths[0].read_text(encoding="utf-8")) == {
+        "case": "terminal:33333333-3333-4333-8333-333333333333",
+        "status": "FAIL",
+    }
 
 
 def test_f02_waits_for_terminal_outbox_settlement_before_final_business_invariants():
@@ -273,7 +777,8 @@ def test_f02_waits_for_terminal_outbox_settlement_before_final_business_invarian
 def test_once_only_business_effects_accept_contractual_terminal_outbox_states(outbox_state):
     runtime = object.__new__(_R11Runtime)
     state = {
-        "job_status": "COMPLETED", "terminal_at": "terminal", "attempt_count": 1,
+        "job_status": "COMPLETED", "job_failure_reason": None,
+        "terminal_at": "terminal", "attempt_count": 1,
         "allocation_count": 1, "outbox_count": 1, "inbox_count": 1,
         "signed_result_count": 1, "reputation_count": 1, "reference_count": 1,
         "outbox_state": outbox_state, "inbox_state": "ACCEPTED",
@@ -285,7 +790,9 @@ def test_once_only_business_effects_accept_contractual_terminal_outbox_states(ou
     }
 
     observed = runtime._assert_once_only_business_effects(
-        state, reputation_before={"successful_jobs": 0, "worker_fault_jobs": 0}
+        state,
+        reputation_before={"successful_jobs": 0, "worker_fault_jobs": 0},
+        signed_result_verification=_verified_result("SUCCESS", None),
     )
 
     assert observed["outbox_state"] == outbox_state
@@ -664,6 +1171,90 @@ def test_dispatch_ack_barrier_does_not_hold_signer_proof_route():
         ]
     finally:
         state.release_barrier()
+        proxy.close()
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=2)
+
+
+def test_dispatch_success_barrier_releases_the_original_upstream_ack():
+    requests_seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, _format, *_args):
+            return
+
+        def do_POST(self):
+            requests_seen.append(self.path)
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = b'{"accepted":true}'
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    proxy = R11FaultProxy(
+        control_token="r11-test-control-token",
+        simulator_origin=f"http://127.0.0.1:{upstream.server_port}",
+        api_origin=f"http://127.0.0.1:{upstream.server_port}",
+        data_port=_free_port(),
+        control_port=_free_port(),
+        listen_host="127.0.0.1",
+    )
+    proxy.start()
+    control_url = f"http://127.0.0.1:{proxy._control_server.server_port}"
+    data_url = f"http://127.0.0.1:{proxy._data_server.server_port}"
+    result = []
+
+    def control(action, payload):
+        request = Request(
+            control_url + f"/__r11/control/v1/dispatch/{action}",
+            data=json.dumps(payload).encode(),
+            headers={
+                "Authorization": "Bearer r11-test-control-token",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            return json.loads(response.read())
+
+    def dispatch():
+        request = Request(
+            data_url + "/internal/v1/executions",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(request, timeout=3) as response:
+            result.append((response.status, response.read()))
+
+    sender = threading.Thread(target=dispatch, daemon=True)
+    try:
+        assert control("arm", {
+            "mode": "hold-dispatch-success",
+            "scenario": "R11-F06",
+        }) == {"armed": True}
+        sender.start()
+        state = proxy._states["dispatch"]
+        assert state.reached.wait(timeout=2)
+        held = state.snapshot()["observations"]
+        assert requests_seen == ["/internal/v1/executions"]
+        assert result == [], "Manager must still be waiting at the controlled ACK boundary"
+        assert len(held) == 1 and held[0]["upstream_status"] == 202
+        assert held[0]["scenario"] == "R11-F06"
+        assert "client_response_status" not in held[0]
+
+        assert control("release", {}) == {"released": True}
+        sender.join(timeout=2)
+        assert not sender.is_alive()
+        assert result == [(202, b'{"accepted":true}')]
+    finally:
+        proxy._states["dispatch"].release_barrier()
         proxy.close()
         upstream.shutdown()
         upstream.server_close()
@@ -1070,6 +1661,75 @@ def test_callback_ack_loss_status_stays_attached_to_its_request_under_concurrenc
         upstream.shutdown()
         upstream.server_close()
         upstream_thread.join(timeout=2)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "R11-F01",
+        "R11-F02",
+        "R11-F03",
+        "R11-F04",
+        "R11-F05",
+        "R04-RESTART-AFTER-DEADLINE",
+        "R11-F06",
+        "R11-F07",
+        "R11-F08",
+    ],
+)
+def test_r11_proxy_control_accepts_registered_recovery_scenarios(scenario):
+    proxy = R11FaultProxy(
+        control_token="r11-test-control-token",
+        simulator_origin="http://127.0.0.1:9",
+        api_origin="http://127.0.0.1:9",
+        data_port=_free_port(),
+        control_port=_free_port(),
+        listen_host="127.0.0.1",
+    )
+    proxy.start()
+    control_url = f"http://127.0.0.1:{proxy._control_server.server_port}"
+    try:
+        arm = Request(
+            control_url + "/__r11/control/v1/execution/arm",
+            data=json.dumps({"mode": "hold-simulation", "scenario": scenario}).encode(),
+            headers={
+                "Authorization": "Bearer r11-test-control-token",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urlopen(arm, timeout=2) as response:
+            assert json.loads(response.read()) == {"armed": True}
+    finally:
+        proxy.close()
+
+
+def test_r11_proxy_control_rejects_unregistered_recovery_scenario():
+    proxy = R11FaultProxy(
+        control_token="r11-test-control-token",
+        simulator_origin="http://127.0.0.1:9",
+        api_origin="http://127.0.0.1:9",
+        data_port=_free_port(),
+        control_port=_free_port(),
+        listen_host="127.0.0.1",
+    )
+    proxy.start()
+    control_url = f"http://127.0.0.1:{proxy._control_server.server_port}"
+    try:
+        arm = Request(
+            control_url + "/__r11/control/v1/execution/arm",
+            data=json.dumps({"mode": "hold-simulation", "scenario": "R11-UNREGISTERED"}).encode(),
+            headers={
+                "Authorization": "Bearer r11-test-control-token",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as failure:
+            urlopen(arm, timeout=2)
+        assert failure.value.code == 400
+    finally:
+        proxy.close()
 
 
 def test_r11_execution_barrier_proves_original_job_entered_simulation_before_release():

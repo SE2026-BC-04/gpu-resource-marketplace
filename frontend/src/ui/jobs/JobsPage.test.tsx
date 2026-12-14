@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { AuthUser, UserRole } from "../../api/auth";
 import { JobsApiError } from "../../api/jobs";
+import { ListingsApiError } from "../../api/listings";
 import type { JobCollectionResponse, JobResponse, JobsApi } from "../../api/jobs";
 import type { Listing, ListingPage, ListingsApi } from "../../api/listings";
 import { JobsPage } from "./JobsPage";
@@ -143,6 +144,36 @@ describe("GPU-005 Jobs frontend foundation", () => {
     );
     fireEvent.change(select, { target: { value: secondId } });
     expect(select).toHaveValue(secondId);
+  });
+
+  it("restarts Listing pagination from page one after an invalid cursor", async () => {
+    const recoveredId = "22222222-2222-4222-8222-222222222223";
+    const invalidatedCursor = "opaque/+cursor==";
+    const firstPage = listing(LISTING_ID, {
+      worker: { ...listing().worker, display_name: "Old first-page Worker" },
+    });
+    const recoveredFirstPage = listing(recoveredId, {
+      worker: { ...listing().worker, display_name: "Recovered first-page Worker" },
+    });
+    const list = vi.fn()
+      .mockResolvedValueOnce({ items: [firstPage], next_cursor: invalidatedCursor })
+      .mockRejectedValueOnce(new ListingsApiError("INVALID_CURSOR", 400))
+      .mockResolvedValueOnce({ items: [recoveredFirstPage], next_cursor: null });
+    setup("CLIENT", {}, listingsApi(list));
+
+    const select = await screen.findByRole("combobox", { name: "Listing có thể nhận Job" });
+    await screen.findByRole("option", { name: /Old first-page Worker/ });
+    fireEvent.click(screen.getByRole("button", { name: "Tải thêm Listing" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Không thể tải danh sách Listing.");
+    fireEvent.click(screen.getByRole("button", { name: "Tải lại từ đầu" }));
+
+    await screen.findByRole("option", { name: /Recovered first-page Worker/ });
+    expect(list).toHaveBeenNthCalledWith(3,
+      { scope: "marketplace", status: "ACTIVE", limit: 20, cursor: undefined },
+      expect.any(AbortSignal),
+    );
+    expect(screen.queryByRole("option", { name: /Old first-page Worker/ })).not.toBeInTheDocument();
+    expect(select).toHaveValue("");
   });
 
   it("reports Listing read failures safely, retries, and keeps empty submission disabled", async () => {
@@ -453,7 +484,8 @@ describe("GPU-005 Jobs frontend foundation", () => {
 
     expect(await within(screen.getByRole("region", { name: "Chi tiết công việc" })).findByText("Đang chạy")).toBeInTheDocument();
     expect(getJob).toHaveBeenCalledTimes(2);
-    expect(listJobs).toHaveBeenCalledTimes(2);
+    // Detail reconciliation can render before the list refresh effect runs.
+    await waitFor(() => expect(listJobs).toHaveBeenCalledTimes(2));
     expect(cancelJob).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: "Hủy công việc" })).not.toBeInTheDocument();
   });
