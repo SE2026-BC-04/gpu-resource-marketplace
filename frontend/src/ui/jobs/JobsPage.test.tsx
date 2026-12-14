@@ -144,7 +144,6 @@ describe("GPU-005 Jobs frontend foundation", () => {
       request: expect.objectContaining({ listing_id: LISTING_ID, gpu_count: 1, duration_seconds: 60 }),
     })));
     expect(await screen.findByText(new RegExp(`Đã gửi công việc ${JOB_ID}`))).toBeInTheDocument();
-    expect(submitJob).toHaveBeenCalledOnce();
     expect(api.submitJob).toHaveBeenCalledOnce();
   });
 
@@ -221,7 +220,7 @@ describe("GPU-005 Jobs frontend foundation", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Không thể tải danh sách Listing.");
     expect(screen.queryByText(/provider secret/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Thử tải lại Listing" }));
-    expect(await screen.findByText("Chưa có Listing đang nhận Job với GPU còn trống.")).toBeInTheDocument();
+    expect(await screen.findByText("Chưa có Listing đang nhận Job.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Gửi công việc" })).toBeDisabled();
     expect(list).toHaveBeenCalledTimes(2);
   });

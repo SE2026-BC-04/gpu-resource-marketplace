@@ -308,7 +308,7 @@ export function SubmitJobForm({ onSubmit, onSubmitted, listingsApi }: {
       );
       if (controller.signal.aborted || generation !== listingGeneration.current) return;
       const eligible = page.items.filter((listing) =>
-        listing.status === "ACTIVE" && listing.accepting_jobs && listing.available_gpu_count > 0,
+        listing.status === "ACTIVE" && listing.accepting_jobs,
       );
       setAvailableListings((current) => {
         if (!append) return eligible;
@@ -422,7 +422,7 @@ export function SubmitJobForm({ onSubmit, onSubmitted, listingsApi }: {
             </button>
           </div>}
           {!listingsLoading && !listingLoadError && availableListings.length === 0 && listingCursor === null &&
-            <p role="status">Chưa có Listing đang nhận Job với GPU còn trống.</p>}
+            <p role="status">Chưa có Listing đang nhận Job.</p>}
           {listingCursor !== null && <button
             type="button"
             disabled={listingsLoading || !!uncertainAttempt}
