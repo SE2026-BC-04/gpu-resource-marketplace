@@ -1,6 +1,92 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { K6_IMAGE, validateHostManifest } from "../campaign-plan.mjs";
+
+function validHostManifest(revision) {
+  const image = (character) => "registry.example/service@sha256:" + character.repeat(64);
+  return {
+    schema: "perf736.host-manifest.v1",
+    source_revision: revision,
+    load_host: {
+      identity: "generator",
+      machine_id: "load-01",
+      os_kernel: "Linux 6.8",
+      cpu_model: "Load CPU",
+      vcpus: 4,
+      memory_gib: 8,
+    },
+    sut_host: {
+      identity: "server",
+      machine_id: "sut-01",
+      os_kernel: "Linux 6.8",
+      cpu_model: "SUT CPU",
+      vcpus: 8,
+      memory_gib: 16,
+      ssd: true,
+      no_competing_workloads: true,
+    },
+    runtime: {
+      api: { execution_units: 2, version: "api-v1", db_pool_size: 10, db_max_overflow: 0 },
+      manager: { processes: 1, poll_interval_seconds: 2, version: "manager-v1", db_pool_size: 10, db_max_overflow: 0 },
+      simulator: { processes: 1, max_in_flight_attempts: 128, version: "simulator-v1" },
+      postgres: { instances: 1, version: "PostgreSQL 16", settings_sha256: "c".repeat(64), max_connections: 100 },
+    },
+    network_time: {
+      isolated_lan: true,
+      identity: "test-lan-01",
+      ntp_source: "time-source-01",
+      rtt_ms: { min_ms: 0.1, p50_ms: 1, p95_ms: 2, max_ms: 5 },
+      rtt_samples_sha256: "d".repeat(64),
+    },
+    container_limits: {
+      api: { cpus: 2, memory_bytes: 1024 },
+      manager: { cpus: 1, memory_bytes: 1024 },
+      simulator: { cpus: 1, memory_bytes: 1024 },
+      postgres: { cpus: 2, memory_bytes: 2048 },
+    },
+    configuration_sha256: "b".repeat(64),
+    container_images: {
+      api: image("1"),
+      manager: image("2"),
+      simulator: image("3"),
+      postgres: image("4"),
+      k6: K6_IMAGE,
+    },
+  };
+}
+
+test("LDCFG-04 requires exact ADR-007 hosts, runtime topology, limits, images, network, and time evidence", () => {
+  const revision = "a".repeat(40);
+  const manifest = validHostManifest(revision);
+  validateHostManifest(manifest, revision);
+
+  for (const change of [
+    { source_revision: "main" },
+    { load_host: { ...manifest.load_host, identity: manifest.sut_host.identity } },
+    { load_host: { ...manifest.load_host, machine_id: manifest.sut_host.machine_id } },
+    { load_host: { ...manifest.load_host, os_kernel: "" } },
+    { sut_host: { ...manifest.sut_host, ssd: "true" } },
+    { sut_host: { ...manifest.sut_host, no_competing_workloads: false } },
+    { sut_host: { ...manifest.sut_host, memory_gib: 8 } },
+    { runtime: { ...manifest.runtime, api: { ...manifest.runtime.api, execution_units: 1 } } },
+    { runtime: { ...manifest.runtime, manager: { ...manifest.runtime.manager, poll_interval_seconds: 1 } } },
+    { runtime: { ...manifest.runtime, simulator: { ...manifest.runtime.simulator, max_in_flight_attempts: 127 } } },
+    { runtime: { ...manifest.runtime, postgres: { ...manifest.runtime.postgres, instances: 2 } } },
+    { runtime: { ...manifest.runtime, postgres: { ...manifest.runtime.postgres, settings_sha256: "bad" } } },
+    { runtime: { ...manifest.runtime, api: { ...manifest.runtime.api, db_pool_size: 0 } } },
+    { container_limits: { ...manifest.container_limits, manager: { ...manifest.container_limits.manager, cpus: 0 } } },
+    { container_images: { ...manifest.container_images, api: "latest" } },
+    { container_images: { ...manifest.container_images, k6: "latest" } },
+    { network_time: { ...manifest.network_time, isolated_lan: false } },
+    { network_time: { ...manifest.network_time, ntp_source: "" } },
+    { network_time: { ...manifest.network_time, rtt_ms: { min_ms: 3, p50_ms: 1, p95_ms: 2, max_ms: 5 } } },
+    { network_time: { ...manifest.network_time, rtt_samples_sha256: "bad" } },
+    { configuration_sha256: [manifest.configuration_sha256] },
+  ]) {
+    assert.throws(() => validateHostManifest({ ...manifest, ...change }, revision), TypeError);
+  }
+});
 import { PROFILE, ACTIONS, cohortIdentity, deterministicUnit, selectAction, selectFixtureItem, scenarioOptions, validateAccountsManifest } from "../profile.mjs";
 import {
   buildFixturePlan,
@@ -16,8 +102,28 @@ import { evaluateOracleReport, REQUIRED_CHECKS, compareSnapshotCounts } from "..
 import { REQUIRED_TELEMETRY, validateTelemetryContract, validateTelemetrySamples } from "../telemetry.mjs";
 import { ACCEPTANCE_SUITES, planAcceptance, summarizeJUnitXml } from "../acceptance.mjs";
 import { analyzeRun, GENERATOR_LIMITS } from "../analyze-run.mjs";
+import { buildResourceConstrainedProfile, CONTROLLED_STAGE_TARGETS, RESOURCE_CONSTRAINED_PROFILE, stageScenarioOptions, validateResourceConstrainedProfile } from "../resource-constrained-profile.mjs";
+import { pinBenchmarkCandidate } from "../candidate-manifest.mjs";
 
 const perf736Source = await readFile(new URL("../perf736.js", import.meta.url), "utf8");
+
+function constrainedHost(identity = "docker-host-local") {
+  return {
+    profile: RESOURCE_CONSTRAINED_PROFILE,
+    sut_host_identity: identity,
+    load_host_identity: identity,
+    physical_cpu_model: "explicit test CPU",
+    physical_logical_cpu_count: 12,
+    physical_memory_bytes: 16 * 1024 ** 3,
+    physical_available_memory_bytes: 8 * 1024 ** 3,
+    docker_version: "29.10.1",
+    docker_memory_limit_bytes: 8 * 1024 ** 3,
+    docker_swap_limit_bytes: 8 * 1024 ** 3,
+    docker_swap_used_bytes: 0,
+    container_memory_limit_bytes: 8 * 1024 ** 3,
+    container_memory_current_bytes: 1024 ** 3,
+  };
+}
 
 function completeRunEvidence({ selectedActions = 1500, completedActions = 1500, failedChecks = 0 } = {}) {
   const startMs = 100_000;
@@ -664,6 +770,161 @@ test("paired datasets require correct sizes and the same exact source revision",
   const one = buildFixturePlan("SCA-1X", args);
   const five = buildFixturePlan("SCA-5X", args);
   assert.equal(compareBaselinePreserved(one, five), true);
+  assert.equal(one.listings.filter(({ status }) => status === "ACTIVE").length, 600);
+  assert.equal(five.listings.filter(({ status }) => status === "ACTIVE").length, 3000);
+  assert.equal(one.listings.every(({ status }) => status === "ACTIVE"), true);
+  assert.equal(five.listings.every(({ status }) => status === "ACTIVE"), true);
   assert.equal(compareBaselinePreserved(one, { ...five, source_revision: "b".repeat(40) }), false);
   assert.equal(compareBaselinePreserved(one, one), false);
+});
+
+test("resource-constrained profile is explicitly non-normative and pins exact source and measured host", () => {
+  const profile = buildResourceConstrainedProfile({
+    sourceRevision: "a".repeat(40), sourceTree: "b".repeat(40), dataset: "SCA-1X",
+    fixtureSha256: "c".repeat(64), fixtureEpochUtc: "2026-12-10T00:00:00.000Z",
+    rampSeconds: 120, holdSeconds: 600,
+    hostObservation: constrainedHost(),
+  });
+  assert.equal(profile.classification, "RESOURCE_CONSTRAINED_BENCHMARK");
+  assert.equal(profile.normative_acceptance, "NOT_EVALUATED");
+  assert.deepEqual(profile.stage_policy.targets_vus, [50, 100, 200, 400, 736]);
+  assert.equal(profile.measured_profile.read_p95_ms, PROFILE.targets.readP95Ms);
+  assert.equal(profile.measured_profile.submit_p95_ms, PROFILE.targets.submitP95Ms);
+  assert.equal(profile.measured_profile.unexpected_5xx_rate, PROFILE.targets.unexpected5xxRate);
+  assert.equal(validateResourceConstrainedProfile(profile), profile);
+  for (const change of [
+    { source_revision: ["a".repeat(40)] },
+    { source_tree: "main" },
+    { fixture_sha256: "" },
+    { fixture_epoch_utc: "invalid" },
+    { stage_policy: { ...profile.stage_policy, ramp_seconds: 0 } },
+    { stage_policy: { ...profile.stage_policy, hold_seconds: -1 } },
+    { measured_profile: { ...profile.measured_profile, ramp_seconds: 1 } },
+    { measured_profile: { ...profile.measured_profile, plateau_seconds: 1 } },
+  ]) {
+    assert.throws(() => stageScenarioOptions({ ...profile, ...change }, 50), TypeError);
+  }
+});
+
+test("resource-constrained profile preserves unavailable swap measurements as null", () => {
+  const host = constrainedHost("native-linux-without-swap-metrics");
+  host.docker_swap_limit_bytes = null;
+  host.docker_swap_used_bytes = null;
+  const profile = buildResourceConstrainedProfile({
+    sourceRevision: "8".repeat(40), sourceTree: "9".repeat(40), dataset: "SCA-1X",
+    fixtureSha256: "a".repeat(64), fixtureEpochUtc: "2026-12-10T00:00:00Z", rampSeconds: 30, holdSeconds: 60,
+    hostObservation: host,
+  });
+  assert.equal(profile.host_observation.docker_swap_limit_bytes, null);
+  assert.equal(profile.host_observation.docker_swap_used_bytes, null);
+  assert.equal(validateResourceConstrainedProfile(profile), profile);
+  assert.doesNotThrow(() => stageScenarioOptions(profile, 50));
+
+  for (const [limit, used] of [[null, 0], [null, 128], [1024, null]]) {
+    const partiallyAvailable = { ...host, docker_swap_limit_bytes: limit, docker_swap_used_bytes: used };
+    const partialProfile = buildResourceConstrainedProfile({
+      sourceRevision: "8".repeat(40), sourceTree: "9".repeat(40), dataset: "SCA-1X",
+      fixtureSha256: "a".repeat(64), fixtureEpochUtc: "2026-12-10T00:00:00Z", rampSeconds: 30, holdSeconds: 60,
+      hostObservation: partiallyAvailable,
+    });
+    assert.equal(validateResourceConstrainedProfile(partialProfile), partialProfile);
+  }
+
+  for (const invalidHost of [
+    { ...host, docker_swap_limit_bytes: -1 },
+    { ...host, docker_swap_used_bytes: 1.5 },
+    { ...host, docker_swap_limit_bytes: 10, docker_swap_used_bytes: 11 },
+  ]) {
+    assert.throws(() => buildResourceConstrainedProfile({
+      sourceRevision: "8".repeat(40), sourceTree: "9".repeat(40), dataset: "SCA-1X",
+      fixtureSha256: "a".repeat(64), fixtureEpochUtc: "2026-12-10T00:00:00Z", rampSeconds: 30, holdSeconds: 60,
+      hostObservation: invalidHost,
+    }), /complete measured resource observation/);
+  }
+});
+
+test("resource-constrained stages preserve the approved sequence and thresholds", () => {
+  const profile = buildResourceConstrainedProfile({
+    sourceRevision: "d".repeat(40), sourceTree: "e".repeat(40), dataset: "SCA-1X",
+    fixtureSha256: "f".repeat(64), fixtureEpochUtc: "2026-12-10T00:00:00Z", rampSeconds: 30, holdSeconds: 60,
+    hostObservation: constrainedHost("same"),
+  });
+  assert.deepEqual(CONTROLLED_STAGE_TARGETS, [50, 100, 200, 400, 736]);
+  for (const target of CONTROLLED_STAGE_TARGETS) {
+    const options = stageScenarioOptions(profile, target);
+    assert.deepEqual(options.scenarios.mixed.stages.map(({ target: vus }) => vus), [target, target]);
+    assert.deepEqual(options.thresholds.perf736_read_latency_ms, [`p(95)<=${PROFILE.targets.readP95Ms}`]);
+    assert.deepEqual(options.thresholds.perf736_submit_latency_ms, [`p(95)<=${PROFILE.targets.submitP95Ms}`]);
+    assert.deepEqual(options.thresholds.perf736_unexpected_5xx, [`rate<${PROFILE.targets.unexpected5xxRate}`]);
+  }
+  assert.throws(() => stageScenarioOptions(profile, 300), /approved ramp sequence/);
+});
+
+test("resource-constrained classification rejects separated hosts or normative reclassification", () => {
+  const valid = buildResourceConstrainedProfile({
+    sourceRevision: "1".repeat(40), sourceTree: "2".repeat(40), dataset: "SCA-1X",
+    fixtureSha256: "3".repeat(64), fixtureEpochUtc: "2026-12-10T00:00:00Z", rampSeconds: 1, holdSeconds: 1,
+    hostObservation: constrainedHost("same"),
+  });
+  assert.throws(() => validateResourceConstrainedProfile({ ...valid, host_observation: { ...valid.host_observation, load_host_identity: "separate" } }), /shared host/);
+  assert.throws(() => validateResourceConstrainedProfile({ ...valid, normative_acceptance: "ACCEPTED" }), /incomplete or misclassified/);
+  assert.throws(() => validateResourceConstrainedProfile({ ...valid, measured_profile: { ...valid.measured_profile, read_p95_ms: 1 } }), /retain normative/);
+  const missing = constrainedHost("same");
+  delete missing.physical_available_memory_bytes;
+  assert.throws(() => buildResourceConstrainedProfile({
+    sourceRevision: "1".repeat(40), sourceTree: "2".repeat(40), dataset: "SCA-1X",
+    fixtureSha256: "3".repeat(64), fixtureEpochUtc: "2026-12-10T00:00:00Z", rampSeconds: 1, holdSeconds: 1,
+    hostObservation: missing,
+  }), /complete measured resource observation/);
+});
+
+test("resource-constrained profile CLI writes a separate exact-source non-normative manifest", async () => {
+  const { mkdtemp, writeFile, readFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const dir = await mkdtemp(join(tmpdir(), "perf736-constrained-profile-"));
+  try {
+    const hostPath = join(dir, "host.json");
+    const outputPath = join(dir, "resource-constrained-profile.json");
+    const host = constrainedHost("measured-shared-host");
+    host.docker_swap_limit_bytes = null;
+    host.docker_swap_used_bytes = null;
+    await writeFile(hostPath, JSON.stringify(host), { flag: "wx" });
+    const cli = fileURLToPath(new URL("../build-resource-constrained-profile.mjs", import.meta.url));
+    const result = spawnSync(process.execPath, [
+      cli,
+      `--source-revision=${"a".repeat(40)}`,
+      `--source-tree=${"b".repeat(40)}`,
+      "--dataset=SCA-1X",
+      `--fixture-sha256=${"c".repeat(64)}`,
+      "--fixture-epoch-utc=2026-12-10T00:00:00Z",
+      "--ramp-seconds=30",
+      "--hold-seconds=60",
+      `--host-observation=${hostPath}`,
+      `--output=${outputPath}`,
+    ], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    const profile = JSON.parse(await readFile(outputPath, "utf8"));
+    assert.equal(profile.classification, RESOURCE_CONSTRAINED_PROFILE);
+    assert.equal(profile.normative_acceptance, "NOT_EVALUATED");
+    assert.equal(profile.source_revision, "a".repeat(40));
+    assert.equal(profile.source_tree, "b".repeat(40));
+    assert.equal(profile.host_observation.docker_swap_limit_bytes, null);
+    assert.equal(profile.host_observation.docker_swap_used_bytes, null);
+    assert.deepEqual(profile.stage_policy.targets_vus, [50, 100, 200, 400, 736]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("exact-source candidate pin preserves only the existing BENCHMARK_CANDIDATE parameter values", async () => {
+  const template = JSON.parse(await readFile(new URL("../../../docs/development/handoffs/phase2/manifests/benchmark_candidate.example.json", import.meta.url), "utf8"));
+  const pinned = pinBenchmarkCandidate(template, { sourceRevision: "a".repeat(40), sourceTree: "b".repeat(40) });
+  assert.equal(pinned.profile, "BENCHMARK_CANDIDATE");
+  assert.equal(pinned.source_revision, "a".repeat(40));
+  assert.equal(pinned.source_tree, "b".repeat(40));
+  assert.deepEqual(pinned.parameters, template.parameters);
+  assert.throws(() => pinBenchmarkCandidate(template, { sourceRevision: "bad", sourceTree: "b".repeat(40) }), /exact source/);
 });

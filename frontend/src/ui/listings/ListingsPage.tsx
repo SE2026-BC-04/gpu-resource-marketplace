@@ -24,6 +24,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
   const [scope, setScope] = useState<ListingScope>(initialScope);
   const [status, setStatus] = useState<ListingStatus | "">("");
   const [modelFilter, setModelFilter] = useState("");
+  const [providerFilter, setProviderFilter] = useState("");
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [items, setItems] = useState<Listing[]>([]);
@@ -38,7 +39,9 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
   const mutationLock = useRef(false);
   const mutationController = useRef<AbortController | null>(null);
   const cursor = cursors[cursors.length - 1];
-  const visibleItems = items.filter(item => item.gpu_model.toLocaleLowerCase().includes(modelFilter.trim().toLocaleLowerCase()));
+  const visibleItems = items.filter(item =>
+    item.gpu_model.toLocaleLowerCase().includes(modelFilter.trim().toLocaleLowerCase())
+    && item.worker.display_name.toLocaleLowerCase().includes(providerFilter.trim().toLocaleLowerCase()));
   const isProvider = session.role === "WORKER" && scope === "mine";
   const activeOnPage = items.filter(item => item.status === "ACTIVE").length;
   const pausedOnPage = items.length - activeOnPage;
@@ -129,7 +132,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         <p>Based on {items.length} Listings on this loaded page, not your account total.</p>
       </section>}
       {scope === "marketplace" && <Surface className="listings-future">
-        <div><p className="fx-eyebrow">Marketplace preview</p><h2>Pricing, readiness & quote</h2><p>The current mock Listing price is not a payment quote. Quote and Provider Readiness will be available after their API contracts are approved.</p></div>
+        <div><p className="fx-eyebrow">Marketplace preview</p><h2>Funded pricing and quote</h2><p>These Listings use the current API. Mock price is for simulation only, not a payment quote. Funded readiness and quote are unavailable until their providers are connected.</p></div>
         <StatusPill tone="pending" dot>Integration pending</StatusPill>
       </Surface>}
       <Surface className="listings-toolbar" aria-label="Listing filters">
@@ -142,19 +145,21 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
           <option value="">All statuses</option><option value="ACTIVE">ACTIVE</option><option value="PAUSED">PAUSED</option>
         </select></label>}
         <label>GPU model on this page<input type="search" value={modelFilter} onChange={event => setModelFilter(event.target.value)} placeholder="Search loaded page" /></label>
+        <label>Provider on this page<input type="search" value={providerFilter} onChange={event => setProviderFilter(event.target.value)} placeholder="Search loaded page" /></label>
         <button type="button" disabled={loading || busy} onClick={resetPage}>Refresh</button>
       </Surface>
       {editor && <ListingForm key={editor.kind === "edit" ? editor.listing.id : "new"} listing={editor.kind === "edit" ? editor.listing : undefined} busy={busy} onSubmit={save} onCancel={() => setEditor(null)} />}
       {error && <p role="alert" className="listings-error">{error}</p>}
       {loading && <p role="status">Loading Listings…</p>}
       {!loading && !error && items.length === 0 && <p>No matching Listings.</p>}
-      {!loading && !error && items.length > 0 && visibleItems.length === 0 && <p>No matching GPU model on this page. Clear the filter or switch pages.</p>}
+      {!loading && !error && items.length > 0 && visibleItems.length === 0 && <p>No matching Listing on this page. Clear the filters or switch pages.</p>}
       <section className="listings-grid" aria-label="GPU Listings" aria-busy={loading}>
         {visibleItems.map(item => <article className="listings-card" key={item.id}>
           <div className="listings-card-heading"><h2>{item.gpu_model}</h2><StatusPill tone={item.status === "ACTIVE" ? "success" : "pending"} dot>{item.status}</StatusPill></div>
-          <p className="listings-provider-name">{item.worker.display_name}</p>
+          <p className="listings-provider-name">Provider: {item.worker.display_name}</p>
           <div className="listings-capacity" role="img" aria-label={`${item.available_gpu_count} of ${item.total_gpu_count} GPUs available`}><span style={{ width: `${Math.min(100, item.available_gpu_count / item.total_gpu_count * 100)}%` }} /></div>
-          <dl><dt>VRAM</dt><dd>{item.vram_gb} GB</dd><dt>Available GPUs</dt><dd>{item.available_gpu_count} / {item.total_gpu_count}</dd><dt>Mock price/hour</dt><dd>{item.mock_price_per_hour ?? "Not set"}</dd></dl>
+          <dl><dt>VRAM</dt><dd>{item.vram_gb} GB</dd><dt>Available GPUs</dt><dd>{item.available_gpu_count} / {item.total_gpu_count}</dd><dt>Provider success rate</dt><dd>{item.worker.reputation.success_rate ?? "No rated jobs"}</dd><dt>Mock price/hour</dt><dd>{item.mock_price_per_hour ?? "Not set"}</dd></dl>
+          <p className="listings-muted">{item.status === "PAUSED" ? "Paused for new jobs." : item.available_gpu_count === 0 ? "No unallocated GPUs in this snapshot." : "Unallocated GPUs shown are a snapshot, not a reservation."}</p>
           <button type="button" onClick={() => setSelectedId(item.id)}>View details</button>
           {actions(item)}
         </article>)}
