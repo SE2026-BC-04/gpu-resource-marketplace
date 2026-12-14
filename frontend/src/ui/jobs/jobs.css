@@ -22,6 +22,7 @@
   box-shadow: var(--fx-shadow-panel);
 }
 .submit-job > p { max-width: 720px; }
+.submit-job .jobs-listing-note { margin: -8px 0 0; font-size: .85rem; }
 .submit-job form { display: grid; gap: 16px; max-width: 760px; }
 .submit-job label, .jobs-section-heading label { display: grid; gap: 7px; color: var(--fx-muted); font-size: .9rem; }
 .submit-job-numbers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
