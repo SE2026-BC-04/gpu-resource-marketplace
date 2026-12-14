@@ -56,6 +56,17 @@ Foreign keys to `users` and `workers` are `RESTRICT`. No role below receives `DE
 - Only `RESERVED` to `MINTED` (its action is `SUCCEEDED`) or to `RELEASED` (its action is `NOT_APPLICABLE`). A `CONFLICT` or unresolved action keeps the reservation. Expiry alone never releases it.
 - **Cap and cooldown:** every `RESERVED` and `MINTED` row counts. Reservation takes one transaction-scoped advisory lock per token deployment key, then checks the account cooldown, the wallet cooldown and the day's sum, then inserts, in `READ COMMITTED`. The lock uses a key space disjoint from the Worker locks. No extra counter table.
 
+### 2.1.1 B04A wallet binding as implemented by `0021_wallet_binding_schema`
+
+PROPOSED: built on the B04A port and the tables of §2.1, ahead of TV3's confirmation and of a G3 decision for this DDL and ACL (DEC-P3-BFIN-B04B-G3-01 covers B04B only). It is not for landing until both exist. `provider_registrations` and `faucet_claims` are not part of it.
+
+- `wallet_bindings` and `wallet_challenges` with the columns and unique keys of §2.1, grants as in the matrix of §3. No runtime role holds `DELETE`.
+- Guards (`SECURITY INVOKER`): a binding is inserted `ACTIVE` with version one above the account's highest and only changes to `REVOKED`; a challenge is consumed once, while `clock_timestamp() < expires_at`, and nothing else in it changes.
+- `issued_at` and `expires_at` are whole milliseconds (`CHECK`), the precision of the signed message; the adapter truncates the lifetime to milliseconds too.
+- Adapter `repositories/wallet.PostgresWalletStore(unit_of_work)` as `API_IDENTITY`. Lock order: nonce advisory lock, account-and-chain advisory lock, challenge row. `read_challenge` and `read_binding` take those locks, so they settle an unknown COMMIT.
+- An address already `ACTIVE` for another account gives `AddressInUse` and leaves the challenge unused. A disabled or foreign account gives `NotFound`.
+- The downgrade refuses while either table holds a row. No cleanup or retention of expired challenges is implemented.
+
 ### 2.2 B04B: finalized projection (A-IDX)
 
 **`indexer_checkpoints`**: primary key = deployment key (emitting contract); `block_number`; `block_hash`; `generation`; `quarantine_reason` (null when healthy).
