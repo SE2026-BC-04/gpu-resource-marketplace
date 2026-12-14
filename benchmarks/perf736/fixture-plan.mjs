@@ -87,6 +87,8 @@ export function buildFixturePlan(dataset, { sourceRevision, fixtureEpochUtc }) {
     worker_id: activeWorkerIds[i % activeWorkerIds.length],
     listing_id: listings[(i % activeWorkerIds.length) * 3].id,
     lifecycle: "terminal_with_signed_result",
+      gpu_count: fixtureGpuCountForOrdinal(i),
+      duration_seconds: fixtureDurationForOrdinal(i),
     outcome_bucket: ["SUCCESS", "SUCCESS", "SUCCESS", "SUCCESS", "SUCCESS", "SUCCESS", "SUCCESS", "SUCCESS", "JOB_FAULT", "WORKER_FAULT"][
       ratioBucket(PROFILE.seed, `outcome|${i}`, 10)
     ],
