@@ -37,7 +37,7 @@ def test_the_results_a_consumer_must_map() -> None:
     }
     assert {item.value for item in PublishResult} == {
         "PUBLISHED", "ALREADY_PUBLISHED", "QUOTE_CONFLICT", "INTENT_NOT_FOUND", "NOT_PENDING", "DEADLINE_PASSED",
-        "PIN_MISMATCH",
+        "PIN_MISMATCH", "PAYER_BINDING_STALE",
     }
 
 
