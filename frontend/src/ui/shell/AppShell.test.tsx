@@ -58,6 +58,7 @@ describe("Foxism route foundation", () => {
   it("shows the App Shell and truthful Explorer setup state, then navigates locally", async () => {
     signIn();
     await screen.findByRole("heading", { name: "Client Dashboard" });
+    expect(screen.getByRole("button", { name: "Export Job History (CSV)" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("link", { name: "Explorer" }));
 
     expect(await screen.findByRole("heading", { name: "Blockchain Explorer" })).toBeInTheDocument();
