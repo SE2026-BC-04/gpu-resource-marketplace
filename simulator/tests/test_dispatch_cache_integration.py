@@ -250,7 +250,8 @@ class FakeProducerRegistrar:
 
 def make_app(*, max_entries: int = 32, concurrency: int = 32,
              ttl: float = 60.0, registrar: FakeProducerRegistrar | None = None,
-             executor_workers: int = 4, max_outstanding: int = 16):
+             executor_workers: int = 4, max_outstanding: int = 16,
+             retained_replay=None):
     producer = registrar or FakeProducerRegistrar()
     settings = Settings(
         manager_dispatch_token=SecretStr(MANAGER_TOKEN),
@@ -262,8 +263,60 @@ def make_app(*, max_entries: int = 32, concurrency: int = 32,
         admission_max_outstanding=max_outstanding,
         shutdown_drain_timeout_seconds=0.05,
     )
-    app = create_app(settings, producer_registrar=producer)
+    app = create_app(
+        settings, producer_registrar=producer, retained_replay=retained_replay
+    )
     return app, producer, LocalASGIClient(app)
+
+
+@pytest.mark.parametrize("_round", range(10))
+def test_fast_completed_first_admission_is_not_replayed_as_duplicate(_round: int) -> None:
+    replayed: list[str] = []
+
+    class FastCompletingRegistrar(FakeProducerRegistrar):
+        def register(
+            self, request: DispatchRequest, admission: Admission,
+            lifecycle: ProducerLifecycle,
+        ) -> bool:
+            assert super().register(request, admission, lifecycle)
+            completed = Event()
+            errors: list[BaseException] = []
+
+            def finish_receipt() -> None:
+                try:
+                    lifecycle.complete(make_receipt())
+                except BaseException as error:
+                    errors.append(error)
+                finally:
+                    completed.set()
+
+            worker = Thread(target=finish_receipt, name="fast-test-producer")
+            worker.start()
+            assert completed.wait(timeout=2)
+            worker.join(timeout=2)
+            assert not worker.is_alive()
+            assert errors == []
+            return True
+
+    def retained_replay(request: DispatchRequest, _receipt: Receipt) -> bool:
+        replayed.append(request.attempt_id)
+        return True
+
+    app, producer, client = make_app(
+        registrar=FastCompletingRegistrar(),
+        retained_replay=retained_replay,
+    )
+
+    first = client.post("/internal/v1/executions")
+    assert first.status_code == 202
+    assert producer.calls == 1
+    assert replayed == []
+
+    duplicate = client.post("/internal/v1/executions")
+    assert duplicate.status_code == 202
+    assert producer.calls == 1
+    assert replayed == [ATTEMPT]
+    assert app.state.attempt_cache.snapshot(UUID(ATTEMPT)).state is AttemptState.FINISHED
 
 
 def test_first_admission_registers_one_producer_before_202_and_preserves_ten_fields() -> None:
