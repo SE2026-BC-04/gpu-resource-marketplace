@@ -87,6 +87,7 @@ class BindResult(StrEnum):
     CONSUMED = "CONSUMED"  # every second submission, also the same proof again
     ADDRESS_IN_USE = "ADDRESS_IN_USE"
     STALE_VERSION = "STALE_VERSION"
+    PURPOSE_MISMATCH = "PURPOSE_MISMATCH"  # BIND needs no ACTIVE binding, REBIND needs one
 
 
 @dataclass(frozen=True)
@@ -110,7 +111,7 @@ class ChallengeState:
     challenge: IssuedChallenge
     user_id: UUID
     consumed_at: datetime | None
-    binding_id: UUID | None  # ACTIVE binding of this user, chain and address, if consumed
+    binding_id: UUID | None  # the binding this consumption made, even if revoked since; ``read_binding`` is current
     version: int | None
 
 
@@ -130,8 +131,9 @@ class WalletStore(Protocol):
     def consume_and_bind(self, challenge_id: UUID, user_id: UUID) -> Binding:
         """Valid only while the database clock is before ``expires_at``; at or after it the result is ``EXPIRED``.
 
-        The stored ``binding_version`` must equal the current one. Raises ``CommitOutcomeUnknown``: ``read_challenge``
-        shows whether it was consumed and the binding it made.
+        The stored ``binding_version`` must equal the current one and the stored purpose must fit it; a refusal
+        consumes nothing. Raises ``CommitOutcomeUnknown``: ``read_challenge`` shows whether it was consumed and the
+        binding it made.
         """
         ...
 

@@ -216,6 +216,7 @@ def test_consume_takes_the_stored_version_and_has_no_replay_success() -> None:
     ]
     assert {result.value for result in accounts.BindResult} == {
         "BOUND", "NOT_FOUND", "EXPIRED", "CONSUMED", "ADDRESS_IN_USE", "STALE_VERSION",
+        "PURPOSE_MISMATCH",
     }
 
 
