@@ -317,6 +317,8 @@ FUNCTIONS = (
                     AND GREATEST(block_number, cleared_block_number) > NEW.close_block_number);
             IF NEW.state = 'SUCCEEDED' THEN
                 refused := refused OR NEW.close_digest IS DISTINCT FROM NEW.expected_digest
+                    OR EXISTS (SELECT 1 FROM public.chain_tx_attempts WHERE action_ref = NEW.id
+                        AND outcome = 'UNRESOLVED')
                     OR NOT EXISTS (SELECT 1 FROM public.chain_events WHERE {_STREAM_OF_ACTION}
                         AND tx_hash = NEW.event_tx_hash AND log_index = NEW.event_log_index
                         AND action_id = NEW.action_id AND action_digest = NEW.expected_digest
@@ -363,7 +365,9 @@ FUNCTIONS = (
             refused := refused OR NOT COALESCE(clock_timestamp() < OLD.lease_expires_at, false);
             IF OLD.open_nonce IS NULL THEN
                 refused := refused OR NEW.open_nonce IS DISTINCT FROM OLD.next_nonce
-                    OR NEW.next_nonce <> OLD.next_nonce + 1;
+                    OR NEW.next_nonce <> OLD.next_nonce + 1
+                    OR NOT EXISTS (SELECT 1 FROM public.chain_actions WHERE id = NEW.open_action_ref
+                        AND state = 'PENDING' AND quarantine_reason IS NULL);
             ELSE
                 refused := refused OR NEW.open_nonce IS NOT NULL OR NEW.next_nonce <> OLD.next_nonce
                     OR NOT EXISTS (SELECT 1 FROM public.chain_tx_attempts WHERE chain_id = OLD.chain_id
@@ -381,7 +385,7 @@ FUNCTIONS = (
             OR NOT EXISTS (SELECT 1 FROM public.chain_nonce_lanes l JOIN public.chain_actions a ON a.id = NEW.action_ref
                 WHERE l.chain_id = NEW.chain_id AND l.signer = NEW.signer AND l.open_nonce = NEW.nonce
                     AND l.open_action_ref = NEW.action_ref AND l.quarantine_reason IS NULL
-                    AND clock_timestamp() < l.lease_expires_at AND a.state = 'PENDING'
+                    AND clock_timestamp() < l.lease_expires_at AND a.state = 'PENDING' AND a.quarantine_reason IS NULL
                     AND l.signer_role = CASE
                         WHEN a.kind = 'MINT_CLAIM' THEN 'FAUCET_MINTER'
                         WHEN a.kind IN ({_PROVIDER}) THEN 'REGISTRAR'

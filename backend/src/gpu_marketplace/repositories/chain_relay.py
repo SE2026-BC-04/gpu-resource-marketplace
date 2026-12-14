@@ -4,6 +4,7 @@ Every call is one ``READ COMMITTED`` unit of work and no RPC, signing or send ru
 
 * Lock order: the lane, the action, the transaction hash (advisory locks), then rows. A readback takes the lock the
   in-doubt write would hold, so "absent" means rolled back.
+* A lease is judged again, by the database clock, after the last lock wait of each call that needs it.
 * A lost COMMIT answer is :class:`CommitOutcomeUnknown` and is never retried here. Any other database failure is
   :class:`ChainStoreUnavailable` with nothing durable. Neither carries calldata or signed bytes.
 * PostgreSQL cannot decode a transaction. ``signed_bytes_match`` is required: it decodes ``signed_tx`` and judges chain,
@@ -524,6 +525,8 @@ class PostgresRelayStore(_Store):
             )
         if digest != expected or proof.event is None or proof.precondition_code is not None:
             return False
+        if any(a.outcome == "UNRESOLVED" for a in attempts):  # reconcile the nonce first
+            return False
         found = tx.execute(
             text(
                 f"SELECT 1 FROM chain_events WHERE {_STREAM} AND tx_hash = :tx AND log_index = :log"
@@ -562,6 +565,8 @@ class PostgresRelayStore(_Store):
             row = tx.execute(text(f"{_ACTION} WHERE id = :id FOR UPDATE"), {"id": attempt.action_ref}).first()
             if row is None or row.state != "PENDING":
                 return refused(OpenAttemptResult.ACTION_CLOSED)
+            if row.quarantine_reason is not None:
+                return refused(OpenAttemptResult.ACTION_QUARANTINED)
             action = _new_action(row)
             require(action.deployment.chain_id == lane.chain_id, "chain")
             require(SIGNER_ROLE_OF[action.kind].value == held.signer_role, "role")
@@ -576,6 +581,8 @@ class PostgresRelayStore(_Store):
             ).first()
             if used is not None:
                 return refused(OpenAttemptResult.BYTES_MISMATCH)
+            if not _holds(_lane_row(tx, lane), claim):  # the waits above may have outlived the lease
+                return refused(OpenAttemptResult.STALE_LANE)
             if attempt.replaces is None:
                 if held.open_nonce is not None:
                     return refused(OpenAttemptResult.LANE_BUSY)
@@ -669,6 +676,8 @@ class PostgresRelayStore(_Store):
                 or replaced is not None
             ):
                 return refused(SendRefusal.SUPERSEDED)
+            if not _holds(_lane_row(tx, claim.lane), claim):  # the action lock may have outlived the lease
+                return refused(SendRefusal.STALE_LANE)
             return SendAuthorization(bytes(stored.signed_tx), None)
 
         return self._write(body)
@@ -689,6 +698,8 @@ class PostgresRelayStore(_Store):
             if stored is None:
                 return RecordResult.STALE
             _lock_action(tx, stored.action_ref)
+            if not _holds(_lane_row(tx, claim.lane), claim):
+                return RecordResult.STALE
             if stored.outcome != "UNRESOLVED":
                 same = _attempt(stored).records_outcome(finality)
                 return RecordResult.ALREADY_RECORDED if same else RecordResult.STALE
