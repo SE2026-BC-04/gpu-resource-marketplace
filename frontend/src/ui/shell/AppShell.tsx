@@ -4,6 +4,7 @@ import type { AuthUser } from "../../api/auth";
 import type { SessionStore } from "../../api/session";
 import { AccountPanel } from "../auth/AccountPanel";
 import { StatusPill } from "../design-system/components";
+import { JobHistoryExportAction } from "../history/JobHistoryExportAction";
 import type { AppRoute } from "./routes";
 import { ROUTE_LABELS, routeHref } from "./routes";
 import "./app-shell.css";
@@ -59,6 +60,7 @@ export function AppShell({
             </a>
           ))}
         </nav>
+        <JobHistoryExportAction session={session} user={user} />
         <div className="fx-sidebar-foot">
           <StatusPill tone="info" dot>Development preview</StatusPill>
           <p>Explore the marketplace workspace.</p>
