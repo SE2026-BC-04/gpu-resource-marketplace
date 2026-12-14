@@ -73,6 +73,8 @@ function parseDispute(value: unknown, expectedJobId: string): DisputeReadRespons
     typeof value.id !== "string" || !UUID_V4.test(value.id) ||
     value.job_id !== expectedJobId ||
     (value.status !== "OPEN" && value.status !== "RESOLVED") ||
+    (value.status === "OPEN" && (value.decision !== null || value.resolved_at !== null)) ||
+    (value.status === "RESOLVED" && (value.decision === null || value.resolved_at === null)) ||
     !(value.decision === null || value.decision === "UPHELD" || value.decision === "REJECTED") ||
     !(value.reason === null || typeof value.reason === "string") ||
     !validTimestamp(value.filed_at) ||

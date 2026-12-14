@@ -58,6 +58,16 @@ describe("Disputes API client", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it.each(["UPHELD", "REJECTED"] as const)("accepts a consistent RESOLVED projection with decision %s", async (decision) => {
+    const payload = dispute({
+      status: "RESOLVED",
+      decision,
+      resolved_at: "2026-12-14T09:00:00.000000Z",
+    });
+    const api = createDisputesApiFromAuthorizedFetch(vi.fn().mockResolvedValue(response(payload)));
+    await expect(api.getForJob(JOB_ID)).resolves.toEqual(payload);
+  });
+
   it.each([
     [404, "DISPUTE_NOT_FOUND"],
     [503, "DEPENDENCY_UNAVAILABLE"],
@@ -82,6 +92,11 @@ describe("Disputes API client", () => {
     [{ ...dispute(), unexpected: "field" }, "extra response field"],
     [dispute({ status: "PENDING" as DisputeReadResponse["status"] }), "unsupported status"],
     [dispute({ resolved_at: "invalid timestamp" }), "invalid timestamp"],
+    [dispute({ decision: "UPHELD" }), "OPEN cannot have a decision"],
+    [dispute({ resolved_at: "2026-12-14T09:00:00.000000Z" }), "OPEN cannot have resolved_at"],
+    [dispute({ status: "RESOLVED", decision: "UPHELD", resolved_at: null }), "RESOLVED requires resolved_at"],
+    [dispute({ status: "RESOLVED", decision: null, resolved_at: "2026-12-14T09:00:00.000000Z" }), "RESOLVED requires a decision"],
+    [dispute({ status: "RESOLVED", decision: "UPHELD", resolved_at: "invalid timestamp" }), "RESOLVED requires valid resolved_at"],
   ])("rejects malformed projections: %s", async (payload, _scenario) => {
     const api = createDisputesApiFromAuthorizedFetch(vi.fn().mockResolvedValue(response(payload)));
     await expect(api.getForJob(JOB_ID)).rejects.toMatchObject({ code: "INVALID_RESPONSE", status: 502 });
