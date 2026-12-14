@@ -104,13 +104,19 @@ def acl_snapshot(connection):
                 "ORDER BY relname"
             )
         ).all(),
+        # Database and schema ACL entries follow grant order, and database grants outlive the schema reset between
+        # tests, so the order depends on what ran earlier. Compare the entries, not their order.
         connection.execute(
             text(
-                "SELECT datacl::text FROM pg_database WHERE datname=current_database()"
+                'SELECT ARRAY(SELECT a::text FROM unnest(datacl) a ORDER BY a::text COLLATE "C")::text '
+                "FROM pg_database WHERE datname=current_database()"
             )
         ).scalar_one(),
         connection.execute(
-            text("SELECT nspacl::text FROM pg_namespace WHERE nspname='public'")
+            text(
+                'SELECT ARRAY(SELECT a::text FROM unnest(nspacl) a ORDER BY a::text COLLATE "C")::text '
+                "FROM pg_namespace WHERE nspname='public'"
+            )
         ).scalar_one(),
     )
 
