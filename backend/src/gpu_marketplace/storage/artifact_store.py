@@ -101,7 +101,7 @@ class S3ArtifactStore:
         return self._repository.complete_snapshot(step, version)
 
     def pin_attachment(self, *, principal: ArtifactPrincipal, intent_id: UUID, ref: AttachmentRef) -> AttachmentPin:
-        return self._repository.pin(principal.user_id, intent_id, ref)
+        return self._repository.pin(_client(principal), intent_id, ref)
 
     def find_snapshot(
         self, *, principal: ArtifactPrincipal, source_object_id: UUID, request_key: str
