@@ -13,6 +13,31 @@ const JOB_ID = "33333333-3333-4333-8333-333333333333";
 const LISTING_ID = "22222222-2222-4222-8222-222222222222";
 const WORKER_ID = "11111111-1111-4111-8111-111111111111";
 const REQUEST_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const RESULT_ID = "44444444-4444-4444-8444-444444444444";
+const ATTEMPT_ID = "55555555-5555-4555-8555-555555555555";
+const KEY_ID = "66666666-6666-4666-8666-666666666666";
+
+function signedResult(jobId = JOB_ID) {
+  return {
+    verified: true,
+    accepted_at: "2026-10-26T08:02:00.123456Z",
+    payload: {
+      schema_version: "1",
+      result_id: RESULT_ID,
+      job_id: jobId,
+      attempt_id: ATTEMPT_ID,
+      worker_id: WORKER_ID,
+      listing_id: LISTING_ID,
+      outcome: "SUCCESS",
+      failure_reason: null,
+      result_digest: `sha256:${"a".repeat(64)}`,
+      finished_at: "2026-10-26T08:01:00.123456Z",
+      key_id: KEY_ID,
+    },
+    signature: "A".repeat(86),
+    signature_encoding: "base64url-no-padding",
+  };
+}
 
 function job(status = "QUEUED") {
   return {
@@ -85,6 +110,53 @@ describe("Jobs API client", () => {
     expect(new URL(String(fetcher.mock.calls[1][0])).pathname).toBe(`/api/v1/jobs/${JOB_ID}/cancel`);
     expect(fetcher.mock.calls[1][1]).toMatchObject({ method: "POST" });
     expect(fetcher.mock.calls[1][1]?.body).toBeUndefined();
+  });
+
+  it("loads the exact authenticated read-only Signed Result V1 endpoint", async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(response(signedResult()));
+    const api = createJobsApi(session(), fetcher);
+    const result = await api.getSignedResult(JOB_ID);
+
+    expect(result.payload.result_id).toBe(RESULT_ID);
+    expect(result.verified).toBe(true);
+    const [url, init] = fetcher.mock.calls[0];
+    expect(new URL(String(url)).pathname).toBe(`/api/v1/jobs/${JOB_ID}/signed-result`);
+    expect(init?.method).toBe("GET");
+    expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer test-only-token");
+    expect(init?.credentials).toBe("omit");
+    expect(init?.cache).toBe("no-store");
+    expect(init?.body).toBeUndefined();
+
+    const failed = signedResult();
+    failed.payload.outcome = "FAILED";
+    (failed.payload as { failure_reason: string | null }).failure_reason = "WORKER_FAULT";
+    const failedApi = createJobsApiFromAuthorizedFetch(vi.fn().mockResolvedValue(response(failed)));
+    expect((await failedApi.getSignedResult(JOB_ID)).payload.failure_reason).toBe("WORKER_FAULT");
+  });
+
+  it.each([
+    ["wrong Job identity", (value: ReturnType<typeof signedResult>) => { value.payload.job_id = "77777777-7777-4777-8777-777777777777"; }],
+    ["extra payload field", (value: ReturnType<typeof signedResult>) => { Object.assign(value.payload, { client_id: "private" }); }],
+    ["noncanonical signature bits", (value: ReturnType<typeof signedResult>) => { value.signature = `${value.signature.slice(0, -1)}B`; }],
+    ["invalid V1 outcome", (value: ReturnType<typeof signedResult>) => { value.payload.outcome = "PENDING" as "SUCCESS"; }],
+    ["inconsistent failure reason", (value: ReturnType<typeof signedResult>) => { (value.payload as { failure_reason: string | null }).failure_reason = "JOB_FAULT"; }],
+    ["invalid Gregorian timestamp", (value: ReturnType<typeof signedResult>) => { value.payload.finished_at = "2026-02-30T08:01:00.123456Z"; }],
+    ["year zero timestamp", (value: ReturnType<typeof signedResult>) => { value.accepted_at = "0000-01-01T00:00:00.000000Z"; }],
+  ])("rejects a Signed Result response with %s", async (_name, mutate) => {
+    const malformed = signedResult();
+    mutate(malformed);
+    const api = createJobsApiFromAuthorizedFetch(vi.fn().mockResolvedValue(response(malformed)));
+    await expect(api.getSignedResult(JOB_ID)).rejects.toMatchObject({ code: "INVALID_RESPONSE", status: 502 });
+  });
+
+  it("maps a missing accepted receipt without exposing API response text", async () => {
+    const api = createJobsApiFromAuthorizedFetch(vi.fn().mockResolvedValue(response({
+      error: { code: "SIGNED_RESULT_NOT_FOUND", message: "internal storage detail", request_id: REQUEST_ID },
+    }, 404, { "X-Request-ID": REQUEST_ID })));
+    await expect(api.getSignedResult(JOB_ID)).rejects.toMatchObject({
+      code: "SIGNED_RESULT_NOT_FOUND", status: 404, requestId: REQUEST_ID,
+      message: "Chưa có kết quả đã ký được chấp nhận cho công việc này.",
+    });
   });
 
   it("keeps the same frozen key and payload when an uncertain submit is retried", async () => {
