@@ -21,7 +21,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
 
-from gpu_marketplace.common.chain_values import DeploymentKey
+from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey
 from gpu_marketplace.escrow_intents.ports import (
     CreateResult,
     NewIntent,
@@ -30,7 +30,12 @@ from gpu_marketplace.escrow_intents.ports import (
 )
 from gpu_marketplace.repositories.escrow_intents import PostgresEscrowIntentStore
 from gpu_marketplace.repositories.storage import PostgresStorageRepository
-from gpu_marketplace.repositories.unit_of_work import API_IDENTITY, PostgresUnitOfWork
+from gpu_marketplace.repositories.unit_of_work import (
+    API_IDENTITY,
+    Abandon,
+    CommitUnknown,
+    PostgresUnitOfWork,
+)
 from gpu_marketplace.storage.ports import (
     ArtifactErrorCode,
     AttachmentRef,
@@ -311,6 +316,12 @@ def test_a_snapshot_of_the_chosen_object_is_pinned_after_the_original_is_deleted
     unrelated = finished(storage, client, "upload-key-9").ref
     rejected(lambda: storage.pin(client, intent_id, unrelated), ArtifactErrorCode.IDEMPOTENCY_CONFLICT)
     rejected(lambda: storage.pin(client, intent_id, original), ArtifactErrorCode.OBJECT_VERSION_CONFLICT)
+    another = finished_durable(storage, client, "durable-key-2").ref
+    foreign = storage.complete_snapshot(storage.begin_snapshot(client, another, "other-snapshot-1"), "final-3")
+    rejected(lambda: storage.pin(client, intent_id, foreign.ref), ArtifactErrorCode.IDEMPOTENCY_CONFLICT)
+    for wrong in ({"sha256": "0" * 64}, {"content_version": "other"}, {"size_bytes": 99}):
+        altered = replace(copy.ref, **wrong)
+        rejected(lambda: storage.pin(client, intent_id, altered), ArtifactErrorCode.OBJECT_VERSION_CONFLICT)
 
     storage.mark_delete(client, original.object_id)
     found = storage.find_snapshot(client, original.object_id, key)
@@ -374,3 +385,86 @@ def test_the_api_cannot_decide_or_rewrite_an_intent(database, unit, store, marke
         connection.execute(text("UPDATE escrow_intents SET amount = 1"))
     with pytest.raises(DBAPIError), database.begin() as connection:  # nor replace the signature
         connection.execute(text("UPDATE escrow_intents SET signature = decode(repeat('08', 65), 'hex')"))
+
+
+@pytest.mark.parametrize("call", ("publish", "release"))
+def test_the_deadline_is_read_after_the_intent_lock_wait(database, unit, market, call: str) -> None:  # noqa: ANN001
+    client = market[0]
+    store = PostgresEscrowIntentStore(unit, admission_ttl=timedelta(seconds=2))
+    intent_id = store.create_intent(new_intent(market)).intent.intent_id
+    assert commit(store, client, intent_id, terms()).result is QuoteResult.COMMITTED
+    if call == "release":
+        assert sign(store, client, intent_id).result is QuoteResult.PUBLISHED
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with database.begin() as holder:
+            holder.execute(text("SELECT 1 FROM escrow_intents WHERE intent_id = :id FOR UPDATE"), {"id": intent_id})
+            waiting = pool.submit(sign if call == "publish" else release, store, client, intent_id)
+            sleep(3)
+            assert not waiting.done()
+
+        outcome = waiting.result()
+
+    assert (outcome.result, outcome.quote) == (QuoteResult.DEADLINE_PASSED, None)
+    assert store.read_intent(intent_id=intent_id, client_id=client).quote.published is (call == "release")
+
+
+class _LostAfterCommit(PostgresUnitOfWork):
+    def write(self, work, *, report=None):  # noqa: ANN001, ANN201
+        return CommitUnknown(None, super().write(work, report=report).value)
+
+
+class _LostWithRollback(PostgresUnitOfWork):
+    """Runs every statement, rolls back and reports an unknown answer (simulated, not a network fault)."""
+
+    def write(self, work, *, report=None):  # noqa: ANN001, ANN201
+        return CommitUnknown(None, super().write(lambda tx: Abandon(work(tx)), report=report).value)
+
+
+@pytest.mark.parametrize("unit_class", (_LostAfterCommit, _LostWithRollback), ids=("committed", "rolled-back"))
+def test_an_unknown_commit_is_settled_by_the_readback(  # noqa: ANN001
+    database, logins: Logins, store, market, unit_class: type[PostgresUnitOfWork]  # noqa: F811
+) -> None:
+    committed = unit_class is _LostAfterCommit
+    client = market[0]
+    engine = logins.track(create_engine(logins.url(API_LOGIN)))
+    lost = PostgresEscrowIntentStore(
+        unit_class(sessionmaker(engine), identity=API_IDENTITY, lock_timeout_ms=5000, statement_timeout_ms=5000),
+        admission_ttl=timedelta(minutes=60),
+    )
+
+    with pytest.raises(CommitOutcomeUnknown):
+        lost.create_intent(new_intent(market))
+    assert (store.read_intent_by_key(client_id=client, request_key="request-key-1") is not None) is committed
+    intent_id = store.create_intent(new_intent(market)).intent.intent_id
+
+    with pytest.raises(CommitOutcomeUnknown):
+        commit(lost, client, intent_id, terms())
+    assert (store.read_intent(intent_id=intent_id, client_id=client).quote is not None) is committed
+    assert commit(store, client, intent_id, terms()).quote.terms == terms()
+
+    with pytest.raises(CommitOutcomeUnknown):
+        sign(lost, client, intent_id)
+    assert store.read_intent(intent_id=intent_id, client_id=client).quote.published is committed
+    if not committed:
+        assert release(store, client, intent_id).result is QuoteResult.NOT_PUBLISHED
+        assert sign(store, client, intent_id).result is QuoteResult.PUBLISHED
+    again = release(store, client, intent_id)
+    assert (again.result, again.quote.signature) == (QuoteResult.ALREADY_PUBLISHED, SIGNATURE)
+
+
+
+def test_a_pin_reads_the_deadline_after_the_object_lock_wait(database, unit, storage, market) -> None:  # noqa: ANN001
+    client = market[0]
+    store = PostgresEscrowIntentStore(unit, admission_ttl=timedelta(seconds=2))
+    ref = finished(storage, client).ref
+    intent_id = store.create_intent(new_intent(market, attachment_object_id=ref.object_id)).intent.intent_id
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with database.begin() as holder:
+            holder.execute(text("SELECT 1 FROM storage_objects WHERE id = :id FOR UPDATE"), {"id": ref.object_id})
+            waiting = pool.submit(storage.pin, client, intent_id, ref)
+            sleep(3)
+            assert not waiting.done()
+
+        rejected(waiting.result, ArtifactErrorCode.INTENT_NOT_PINNABLE)
+
+    assert store.read_intent(intent_id=intent_id, client_id=client).pinned is None
