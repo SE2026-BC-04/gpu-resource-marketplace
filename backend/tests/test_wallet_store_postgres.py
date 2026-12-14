@@ -22,7 +22,7 @@ from sqlalchemy.orm import sessionmaker
 
 from gpu_marketplace.chain_accounts.ports import BindResult, ChallengePurpose, NewChallenge
 from gpu_marketplace.common.chain_values import CommitOutcomeUnknown
-from gpu_marketplace.repositories.unit_of_work import API_IDENTITY, CommitUnknown, PostgresUnitOfWork
+from gpu_marketplace.repositories.unit_of_work import API_IDENTITY, Abandon, CommitUnknown, PostgresUnitOfWork
 from gpu_marketplace.repositories.wallet import PostgresWalletStore
 from test_admin_aggregate_grants_postgres import API_LOGIN
 from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins, rolled_out and script are fixtures
@@ -184,6 +184,37 @@ def test_an_address_is_active_for_one_account_and_the_loser_keeps_its_challenge(
     assert store.read_binding(other, CHAIN) is None
 
 
+# --- purpose and history --------------------------------------------------------------
+
+
+def test_the_stored_purpose_must_match_the_binding_state(store, database: Engine, user: UUID) -> None:  # noqa: ANN001
+    early = store.issue_challenge(request(user, purpose=ChallengePurpose.REBIND))
+    refused_early = store.consume_and_bind(early.challenge_id, user)
+    assert (refused_early.result, refused_early.binding_id) == (BindResult.PURPOSE_MISMATCH, None)
+    assert store.load_challenge(early.challenge_id, user).consumed_at is None
+    assert count(database, "wallet_bindings") == 0
+
+    first = bind(store, user)
+    late = store.issue_challenge(request(user, OTHER, 1, purpose=ChallengePurpose.BIND))
+    assert store.consume_and_bind(late.challenge_id, user).result is BindResult.PURPOSE_MISMATCH
+    assert store.load_challenge(late.challenge_id, user).consumed_at is None
+    current = store.read_binding(user, CHAIN)
+    assert (current.binding_id, current.address, current.version) == (first.binding_id, ADDRESS, 1)
+    assert count(database, "wallet_bindings") == 1
+
+
+@pytest.mark.parametrize("later", (ADDRESS, OTHER), ids=("same-address", "other-address"))
+def test_a_later_rebind_does_not_change_what_a_consumed_challenge_made(store, user: UUID, later: bytes) -> None:  # noqa: ANN001
+    wanted = request(user)
+    first = store.consume_and_bind(store.issue_challenge(wanted).challenge_id, user)
+    second = bind(store, user, later, 1)
+    assert second.result is BindResult.BOUND
+
+    state = store.read_challenge(wanted.nonce_digest)
+    assert (state.binding_id, state.version) == (first.binding_id, 1)  # history
+    assert store.read_binding(user, CHAIN).binding_id == second.binding_id  # current state
+
+
 # --- concurrency ----------------------------------------------------------------------
 
 
@@ -235,6 +266,38 @@ class _LostAfterCommit(PostgresUnitOfWork):
         return CommitUnknown(None, result.value)
 
 
+class _LostWithRollback(PostgresUnitOfWork):
+    """Runs every statement, rolls back and reports an unknown answer (simulated, not a network fault)."""
+
+    def write(self, work, *, report=None):  # noqa: ANN001, ANN201
+        def then_abandon(tx):  # noqa: ANN001, ANN202
+            value = work(tx)
+            return value if isinstance(value, Abandon) else Abandon(value)
+
+        return CommitUnknown(None, super().write(then_abandon, report=report).value)
+
+
+def test_an_unknown_answer_after_a_rollback_leaves_nothing_and_the_retry_binds_once(
+    make_store, database: Engine, user: UUID  # noqa: ANN001
+) -> None:
+    lost, retry = make_store(_LostWithRollback), make_store()
+    wanted = request(user)
+    with pytest.raises(CommitOutcomeUnknown):
+        lost.issue_challenge(wanted)
+    assert retry.read_challenge(wanted.nonce_digest) is None
+    issued = retry.issue_challenge(wanted)
+
+    with pytest.raises(CommitOutcomeUnknown):
+        lost.consume_and_bind(issued.challenge_id, user)
+    state = retry.read_challenge(wanted.nonce_digest)
+    assert (state.consumed_at, state.binding_id, state.version) == (None, None, None)
+    assert count(database, "wallet_bindings") == 0
+
+    assert retry.consume_and_bind(issued.challenge_id, user).result is BindResult.BOUND
+    assert retry.consume_and_bind(issued.challenge_id, user).result is BindResult.CONSUMED
+    assert count(database, "wallet_bindings") == 1
+
+
 def test_an_unknown_commit_is_raised_and_the_readback_settles_it(make_store, user: UUID) -> None:  # noqa: ANN001
     lost, reader = make_store(_LostAfterCommit), make_store()
     wanted = request(user)
@@ -245,6 +308,7 @@ def test_an_unknown_commit_is_raised_and_the_readback_settles_it(make_store, use
         lost.consume_and_bind(issued.challenge_id, user)
     state = reader.read_challenge(wanted.nonce_digest)
     assert state.consumed_at is not None and state.version == 1
+    assert reader.consume_and_bind(issued.challenge_id, user).result is BindResult.CONSUMED
     assert reader.read_challenge(b"\x99" * 32) is None
 
 

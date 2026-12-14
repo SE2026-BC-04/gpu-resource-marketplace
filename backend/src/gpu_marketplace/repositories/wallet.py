@@ -190,6 +190,8 @@ class PostgresWalletStore:
             current = tx.execute(text(_ACTIVE), account).first()
             if row.binding_version != (0 if current is None else current.version):
                 return refused(BindResult.STALE_VERSION)
+            if row.purpose != (ChallengePurpose.BIND if current is None else ChallengePurpose.REBIND):
+                return refused(BindResult.PURPOSE_MISMATCH)
             tx.execute(text("UPDATE wallet_challenges SET consumed_at = clock_timestamp() WHERE id = :id"), owned)
             if current is not None:
                 tx.execute(
@@ -225,9 +227,18 @@ class PostgresWalletStore:
                 return None
             binding = None
             if row.consumed_at is not None:
+                # The row this consumption inserted, whatever its state is now; a later rebind does not change it.
                 binding = tx.execute(
-                    text(f"{_ACTIVE} AND address = :address"),
-                    {"user": row.user_id, "chain": row.chain_id, "address": bytes(row.address)},
+                    text(
+                        "SELECT id, version FROM wallet_bindings WHERE user_id = :user AND chain_id = :chain"
+                        " AND address = :address AND version = :version"
+                    ),
+                    {
+                        "user": row.user_id,
+                        "chain": row.chain_id,
+                        "address": bytes(row.address),
+                        "version": row.binding_version + 1,
+                    },
                 ).first()
             return ChallengeState(
                 _issued(row),

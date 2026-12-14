@@ -65,6 +65,8 @@ PROPOSED: built on the B04A port and the tables of §2.1, ahead of TV3's confirm
 - `issued_at` and `expires_at` are whole milliseconds (`CHECK`), the precision of the signed message; the adapter truncates the lifetime to milliseconds too.
 - Adapter `repositories/wallet.PostgresWalletStore(unit_of_work)` as `API_IDENTITY`. Lock order: nonce advisory lock, account-and-chain advisory lock, challenge row. `read_challenge` and `read_binding` take those locks, so they settle an unknown COMMIT.
 - An address already `ACTIVE` for another account gives `AddressInUse` and leaves the challenge unused. A disabled or foreign account gives `NotFound`.
+- `consume_and_bind` requires purpose `BIND` when the account has no `ACTIVE` binding on the chain and `REBIND` when it has one; otherwise `PurposeMismatch`, with the challenge unused and no binding changed.
+- `read_challenge` of a consumed challenge returns the binding that consumption made (account, chain, address, version = stored `binding_version` + 1), even if it was revoked later. It is commit evidence; `read_binding` gives the current state. This relies on a binding being revoked only by the rebind that replaces it; an unbind path would have to revisit it.
 - The downgrade refuses while either table holds a row. No cleanup or retention of expired challenges is implemented.
 
 ### 2.2 B04B: finalized projection (A-IDX)
@@ -335,7 +337,7 @@ Value types, all frozen dataclasses. `bytes32` and `address` are `bytes` of exac
 |---|---|
 | `issue_challenge(user, chain, address, domain, purpose, binding_version, nonce_digest, render, ttl)` | `Issued` with the stored message |
 | `load_challenge(challenge_id, user)`; `read_binding(user, chain)` | the stored challenge; the active binding, or none |
-| `consume_and_bind(challenge_id, user)` | `Bound(version)`, `NotFound`, `Expired`, `Consumed` (every second submission), `AddressInUse`, `StaleVersion` |
+| `consume_and_bind(challenge_id, user)` | `Bound(version)`, `NotFound`, `Expired`, `Consumed` (every second submission), `AddressInUse`, `StaleVersion`, `PurposeMismatch` (proposed) |
 | `reserve_claim(user, request_key, fingerprint, binding_id, recipient, claim_epoch, expires_at, limits, action)` | `Reserved`, `AlreadyReserved`, `KeyReused` (other fingerprint), `Cooldown(until)`, `CapReached`, `BindingStale` (also a recipient or chain that does not match the binding) |
 | `finish_claim(claim_id, expected_version)` | `Minted`, `Released`, `StillOpen` |
 
