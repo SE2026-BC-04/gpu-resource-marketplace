@@ -5,6 +5,7 @@ from the object id only.
 * A definite refusal closes the operation. An unknown outcome leaves it open, so the object stays charged.
 * Promotion copies the recorded staged version to the final key once, then verifies the final bytes by SHA-256.
 * Delete removes the visible versions. The object becomes ``DELETED`` only when no operation is open.
+* Only a ``CLIENT`` principal is served. Any other role is ``OBJECT_NOT_FOUND`` before the database or the store.
 """
 
 from __future__ import annotations
@@ -44,6 +45,13 @@ def _fail(code: ArtifactErrorCode) -> ArtifactError:
     return ArtifactError(code)
 
 
+def _client(principal: ArtifactPrincipal) -> UUID:
+    """The owner id of a Client; B-STORE §3 gives every other role the same answer as a missing object."""
+    if principal.role != "CLIENT":
+        raise _fail(ArtifactErrorCode.OBJECT_NOT_FOUND)
+    return principal.user_id
+
+
 class S3ArtifactStore:
     def __init__(self, repository: PostgresStorageRepository, objects: Any) -> None:
         """``objects`` is an ``S3ObjectStore`` or anything with the same five methods."""
@@ -51,10 +59,10 @@ class S3ArtifactStore:
         self._objects = objects
 
     def reserve_upload(self, *, principal: ArtifactPrincipal, request: ReserveUpload) -> UploadReservation:
-        return self._repository.reserve(principal.user_id, request)
+        return self._repository.reserve(_client(principal), request)
 
     def upload(self, *, principal: ArtifactPrincipal, reservation_id: UUID, chunks: Iterable[bytes]) -> None:
-        ticket = self._repository.begin_upload(principal.user_id, reservation_id)
+        ticket = self._repository.begin_upload(_client(principal), reservation_id)
         with tempfile.SpooledTemporaryFile(max_size=_IN_MEMORY) as body:
             self._spool(ticket, chunks, body)
             try:
@@ -77,7 +85,7 @@ class S3ArtifactStore:
         self._repository.complete_upload(ticket, version)
 
     def finalize_upload(self, *, principal: ArtifactPrincipal, reservation_id: UUID) -> ObjectManifest:
-        step = self._repository.begin_finalize(principal.user_id, reservation_id)
+        step = self._repository.begin_finalize(_client(principal), reservation_id)
         if isinstance(step, ObjectManifest):
             return step
         version = self._copy(step, _staging(step.object_id), step.staging_version_id)
@@ -86,7 +94,7 @@ class S3ArtifactStore:
     def snapshot_to_temp(
         self, *, principal: ArtifactPrincipal, source: AttachmentRef, request_key: str
     ) -> ObjectManifest:
-        step = self._repository.begin_snapshot(principal.user_id, source, request_key)
+        step = self._repository.begin_snapshot(_client(principal), source, request_key)
         if isinstance(step, ObjectManifest):
             return step
         version = self._copy(step, _final(source.object_id), source.content_version)
@@ -98,7 +106,7 @@ class S3ArtifactStore:
     def find_snapshot(
         self, *, principal: ArtifactPrincipal, source_object_id: UUID, request_key: str
     ) -> ObjectManifest | None:
-        return self._repository.find_snapshot(principal.user_id, source_object_id, request_key)
+        return self._repository.find_snapshot(_client(principal), source_object_id, request_key)
 
     def _copy(self, step: OperationTicket, source_key: str, source_version: str) -> str:
         """Create and verify the final version of ``step``'s object from one exact source version."""
@@ -129,11 +137,11 @@ class S3ArtifactStore:
             raise _fail(ArtifactErrorCode.DIGEST_MISMATCH)
 
     def get_manifest(self, *, principal: ArtifactPrincipal, object_id: UUID) -> ObjectManifest:
-        return self._repository.get_manifest(principal.user_id, object_id)
+        return self._repository.get_manifest(_client(principal), object_id)
 
     def download(self, *, principal: ArtifactPrincipal, object_id: UUID) -> Iterator[bytes]:
         """Ownership and state are checked before the first byte; the digest is checked after the last."""
-        manifest = self._repository.get_manifest(principal.user_id, object_id)
+        manifest = self._repository.get_manifest(_client(principal), object_id)
         if manifest.state is not ArtifactState.AVAILABLE:
             raise _fail(ArtifactErrorCode.OBJECT_NOT_FOUND)
 
@@ -151,7 +159,7 @@ class S3ArtifactStore:
         return stream()
 
     def delete(self, *, principal: ArtifactPrincipal, object_id: UUID) -> ArtifactState:
-        self._repository.mark_delete(principal.user_id, object_id)
+        self._repository.mark_delete(_client(principal), object_id)
         checkpoint = self._repository.delete_checkpoint(object_id)  # before the listing
         keys = (_staging(object_id), _final(object_id))
         try:

@@ -1,7 +1,8 @@
 """``storage/artifact_store.py`` over the real repository and PostgreSQL, with an in-memory object store.
 
-The fake keeps versions like a versioned bucket and can lose an answer after writing. The same adapter against the
-pinned SeaweedFS is in ``test_storage_s3_store.py``.
+The fake keeps versions like a versioned bucket and can lose an answer after writing. The ``seaweedfs`` cases run the
+same tests over ``S3ObjectStore`` and are NOT_RUN without the ``GPM_STORAGE_TEST_S3_*`` variables; point them at the
+pinned SeaweedFS of ``storage/s3-compat`` with its non-Admin ``service`` identity and a versioned, disposable bucket.
 """
 
 from __future__ import annotations
@@ -84,9 +85,52 @@ class Principal:
     role: str = "CLIENT"
 
 
+def real_backend() -> tuple[object, str]:
+    names = ("ENDPOINT", "ACCESS_KEY", "SECRET_KEY", "BUCKET")
+    if any(f"GPM_STORAGE_TEST_S3_{name}" not in os.environ for name in names):
+        pytest.skip("NOT_RUN: no disposable S3 backend configured")
+    values = {name: os.environ[f"GPM_STORAGE_TEST_S3_{name}"] for name in names}
+    connection = s3_client(
+        endpoint_url=values["ENDPOINT"], access_key=values["ACCESS_KEY"], secret_key=values["SECRET_KEY"]
+    )
+    return connection, values["BUCKET"]
+
+
+class FaultyObjects(S3ObjectStore):
+    """The real store with the fake's faults: a refusal before the write, or an answer lost after it."""
+
+    writes = 0
+    lose_next_answer = False
+    refuse_next = False
+
+    def _faulty(self, write):  # noqa: ANN001, ANN202
+        if self.refuse_next:
+            self.refuse_next = False
+            raise StoreRejected()
+        self.writes += 1
+        version = write()
+        if self.lose_next_answer:
+            self.lose_next_answer = False
+            raise StoreUnknown()
+        return version
+
+    def put(self, key: str, body: BinaryIO, *, size: int, sha256: str, content_type: str) -> str:
+        write = super().put
+        return self._faulty(lambda: write(key, body, size=size, sha256=sha256, content_type=content_type))
+
+    def copy_once(self, source_key: str, source_version: str, key: str) -> str:
+        write = super().copy_once
+        return self._faulty(lambda: write(source_key, source_version, key))
+
+
 @pytest.fixture
-def objects() -> FakeObjects:
-    return FakeObjects()
+def objects(request: pytest.FixtureRequest):  # noqa: ANN201
+    if getattr(request, "param", "fake") == "fake":
+        return FakeObjects()
+    return FaultyObjects(*real_backend())
+
+
+on_both_stores = pytest.mark.parametrize("objects", ("fake", "seaweedfs"), indirect=True)
 
 
 @pytest.fixture
@@ -224,14 +268,7 @@ def test_delete_removes_every_version_and_hides_the_object(database, store, clie
 
 def test_round_trip_on_the_real_backend(database, make_repository, client) -> None:  # noqa: ANN001, F811
     """The same adapter over ``S3ObjectStore``; NOT_RUN without a disposable S3 backend."""
-    names = ("ENDPOINT", "ACCESS_KEY", "SECRET_KEY", "BUCKET")
-    if any(f"GPM_STORAGE_TEST_S3_{name}" not in os.environ for name in names):
-        pytest.skip("NOT_RUN: no disposable S3 backend configured")
-    values = {name: os.environ[f"GPM_STORAGE_TEST_S3_{name}"] for name in names}
-    connection = s3_client(
-        endpoint_url=values["ENDPOINT"], access_key=values["ACCESS_KEY"], secret_key=values["SECRET_KEY"]
-    )
-    objects = S3ObjectStore(connection, values["BUCKET"])
+    objects = S3ObjectStore(*real_backend())
     store = S3ArtifactStore(make_repository(), objects)
 
     reservation = reserve(store, client)
@@ -243,6 +280,35 @@ def test_round_trip_on_the_real_backend(database, make_repository, client) -> No
     assert store.delete(principal=client, object_id=reservation.object_id) is ArtifactState.DELETED
     assert objects.versions(f"final/{reservation.object_id}") == []
     assert ledger(database) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("role", ("WORKER", "ADMIN"))
+def test_only_a_client_is_served_even_with_the_owners_id(database, store, client, objects, role) -> None:  # noqa: ANN001, F811
+    reservation = reserve(store, client)
+    upload(store, client, reservation)
+    ref = finalize(store, client, reservation).ref
+    intruder = Principal(client.user_id, role)
+    before = (ledger(database), objects.writes, {key: list(rows) for key, rows in objects.data.items()})
+    request = ReserveUpload(ArtifactPurpose.TEMP_JOB, 100, SHA, "text/plain", "request-key-9")
+
+    # with no repository and no object store any access would raise something else
+    for target in (S3ArtifactStore(None, None), store):
+        for call in (
+            lambda: target.reserve_upload(principal=intruder, request=request),
+            lambda: upload(target, intruder, reservation),
+            lambda: finalize(target, intruder, reservation),
+            lambda: target.get_manifest(principal=intruder, object_id=ref.object_id),
+            lambda: target.download(principal=intruder, object_id=ref.object_id),
+            lambda: snapshot(target, intruder, ref),
+            lambda: target.find_snapshot(
+                principal=intruder, source_object_id=ref.object_id, request_key="snapshot-key-1"
+            ),
+            lambda: target.delete(principal=intruder, object_id=ref.object_id),
+        ):
+            rejected(call, ArtifactErrorCode.OBJECT_NOT_FOUND)
+
+    assert (ledger(database), objects.writes, {key: list(rows) for key, rows in objects.data.items()}) == before
+    assert download(store, client, ref.object_id) == DATA
 
 
 # --- snapshot_to_temp -----------------------------------------------------------------
@@ -268,6 +334,7 @@ def used_bytes(database, client: Principal) -> dict[str, int]:  # noqa: ANN001
     return {row.purpose: row.total for row in rows}
 
 
+@on_both_stores
 def test_a_snapshot_is_a_separately_charged_temporary_copy(database, store, client, objects) -> None:  # noqa: ANN001, F811
     source = durable(store, client)
 
@@ -289,6 +356,7 @@ def test_a_snapshot_is_a_separately_charged_temporary_copy(database, store, clie
     rejected(lambda: snapshot(store, client, source.ref), ArtifactErrorCode.OBJECT_NOT_FOUND)
 
 
+@on_both_stores
 def test_only_the_owners_durable_object_can_be_snapshotted(database, store, client, objects) -> None:  # noqa: ANN001, F811
     source = durable(store, client)
     temporary = reserve(store, client)
@@ -308,6 +376,7 @@ def test_only_the_owners_durable_object_can_be_snapshotted(database, store, clie
     assert ledger(database)[2] == 400
 
 
+@on_both_stores
 def test_one_request_key_names_one_source(store, client) -> None:  # noqa: ANN001
     first = durable(store, client)
     second = durable(store, client, "durable-key-2")
@@ -316,6 +385,7 @@ def test_one_request_key_names_one_source(store, client) -> None:  # noqa: ANN00
     rejected(lambda: snapshot(store, client, second.ref), ArtifactErrorCode.IDEMPOTENCY_CONFLICT)
 
 
+@on_both_stores
 def test_an_unknown_copy_holds_the_source_and_reconciles_to_one_version(database, store, client, objects) -> None:  # noqa: ANN001, F811
     source = durable(store, client)
     objects.lose_next_answer = True
@@ -332,6 +402,7 @@ def test_an_unknown_copy_holds_the_source_and_reconciles_to_one_version(database
     assert store.delete(principal=client, object_id=source.ref.object_id) is ArtifactState.DELETED
 
 
+@on_both_stores
 def test_a_refused_copy_can_be_retried_under_the_same_key(store, client, objects) -> None:  # noqa: ANN001
     source = durable(store, client)
     objects.refuse_next = True
@@ -340,6 +411,7 @@ def test_a_refused_copy_can_be_retried_under_the_same_key(store, client, objects
     assert snapshot(store, client, source.ref).state is ArtifactState.AVAILABLE
 
 
+@on_both_stores
 def test_an_expired_snapshot_releases_the_source_and_keeps_its_key(make_repository, store, client, objects) -> None:  # noqa: ANN001, F811
     source = durable(store, client)
     short = S3ArtifactStore(make_repository(replace(LIMITS, reservation_ttl=timedelta(microseconds=1))), objects)
@@ -350,6 +422,7 @@ def test_an_expired_snapshot_releases_the_source_and_keeps_its_key(make_reposito
     assert store.delete(principal=client, object_id=source.ref.object_id) is ArtifactState.DELETED
 
 
+@on_both_stores
 def test_a_snapshot_is_not_an_upload_reservation(make_repository, store, client, objects) -> None:  # noqa: ANN001, F811
     source = durable(store, client)
     objects.refuse_next = True
