@@ -90,6 +90,7 @@ class Store:
         self.initialization_reads = []
         self.calls = []
         self.quarantines = []
+        self.quarantine_calls = []
         self.unknown_once = False
 
     def read_checkpoint(self, stream):
@@ -131,10 +132,13 @@ class Store:
         return BatchReadback(self.checkpoint, (), ())
 
     def quarantine(self, stream, expected_generation, reason):
-        self.quarantines.append(reason)
+        self.quarantine_calls.append((stream, expected_generation, reason))
         cp = self.checkpoint
         if cp is None:
-            cp = Checkpoint(STREAM, 0, word(0), expected_generation, None)
+            return QuarantineResult.STALE_CHECKPOINT
+        if cp.generation != expected_generation:
+            return QuarantineResult.STALE_CHECKPOINT
+        self.quarantines.append(reason)
         self.checkpoint = Checkpoint(stream, cp.block_number, cp.block_hash, cp.generation + 1, reason)
         return QuarantineResult.QUARANTINED
 
@@ -387,6 +391,59 @@ def test_deployment_block_zero_is_initialized_without_skipping_it():
     assert store.start_calls[0][1].number == 0
     assert store.initialization.proof.events[0].block_number == 0
     assert store.initialization.proof.escrow_projections[0].state is EscrowState.FUNDED
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["REMOVED_FINALIZED_LOG", "MALFORMED_DEPLOYMENT_INITIALIZATION", "FINALIZED_REORG"],
+)
+@pytest.mark.parametrize("awaitable", [False, True], ids=["sync-store", "awaitable-store"])
+def test_preinitialization_fault_preserves_chain_reason_without_checkpoint(fault, awaitable):
+    inner_store = Store()
+    store = AwaitableStore(inner_store) if awaitable else inner_store
+    if fault == "REMOVED_FINALIZED_LOG":
+        removed = log(T_FUND, 1, [word(17), word(2), word(3)], word(500) + word(2000))
+        removed["removed"] = True
+        rpc = Rpc([removed], head=2)
+    elif fault == "MALFORMED_DEPLOYMENT_INITIALIZATION":
+        # A binding with no deployment-block funding is an invalid initialization projection.
+        binding = log(T_BOUND, 1, [word(17), word(99)], word(123))
+        rpc = Rpc([binding], head=2)
+    else:
+        class ForkedDeploymentRpc(Rpc):
+            def __init__(self):
+                super().__init__(head=2)
+                self.deployment_reads = 0
+
+            async def request(self, method, params):
+                if params[0] == "0x1":
+                    self.deployment_reads += 1
+                    if self.deployment_reads == 2:
+                        return {
+                            "number": "0x1",
+                            "hash": hx(word(999)),
+                            "parentHash": hx(word(0)),
+                            "timestamp": "0x3",
+                        }
+                return await super().request(method, params)
+
+        rpc = ForkedDeploymentRpc()
+
+    indexer = BoundedEscrowIndexer(rpc, store, config())
+    with pytest.raises(ChainIndexFault) as caught:
+        asyncio.run(indexer.run_once())
+
+    assert caught.value.reason == fault
+    assert inner_store.checkpoint is None
+    assert inner_store.quarantine_calls == []
+    assert inner_store.quarantines == []
+    assert inner_store.start_calls == []
+    assert inner_store.calls == []
+    if awaitable:
+        assert "quarantine" not in store.calls
+        assert "start_stream" not in store.calls
+        assert "apply_finalized" not in store.calls
+        assert store.active_calls == 0
 
 
 def test_already_recorded_with_incomplete_projection_readback_is_quarantined():
