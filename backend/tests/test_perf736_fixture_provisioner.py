@@ -370,6 +370,8 @@ def test_actor_inventory_uses_login_me_and_existing_role_read_routes(tmp_path: P
     value = plan(tmp_path)
     issued: dict[str, dict[str, str]] = {}
     reputation_reads: list[tuple[str, str]] = []
+    client_job_reads: list[str] = []
+    admin_dashboard_reads: list[str] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/v1/auth/login":
@@ -393,6 +395,23 @@ def test_actor_inventory_uses_login_me_and_existing_role_read_routes(tmp_path: P
             return httpx.Response(200, json=issued[token])
         if request.url.path in {"/api/v1/gpu-listings", "/api/v1/jobs"}:
             return httpx.Response(200, json={"items": [], "next_cursor": None})
+        terminal_job_id = value["terminal_jobs"][0]["id"]
+        client_job_routes = {
+            f"/api/v1/jobs/{terminal_job_id}",
+            f"/api/v1/jobs/{terminal_job_id}/signed-result",
+        }
+        if request.url.path in client_job_routes:
+            token = request.headers["authorization"].removeprefix("Bearer ")
+            if issued[token]["role"] != "CLIENT":
+                return httpx.Response(403)
+            client_job_reads.append(request.url.path)
+            return httpx.Response(200, json={})
+        if request.url.path == "/api/v1/dashboard/admin":
+            token = request.headers["authorization"].removeprefix("Bearer ")
+            if issued[token]["role"] != "ADMIN":
+                return httpx.Response(403)
+            admin_dashboard_reads.append(token)
+            return httpx.Response(200, json={})
         if request.url.path.startswith("/api/v1/workers/") and request.url.path.endswith("/reputation"):
             token = request.headers["authorization"].removeprefix("Bearer ")
             worker_id = request.url.path.split("/")[-2]
@@ -414,7 +433,14 @@ def test_actor_inventory_uses_login_me_and_existing_role_read_routes(tmp_path: P
     )
     assert result["smoke"]["login_and_me_verified"] == {"CLIENT": 552, "WORKER": 147, "ADMIN": 37}
     assert all(len(result["accounts"][role]) == count for role, count in {"CLIENT": 552, "WORKER": 147, "ADMIN": 37}.items())
-    assert result["smoke"]["read_route_statuses"] == {"CLIENT": [200, 200], "WORKER": [200, 200, 200], "ADMIN": [200, 200, 200]}
+    assert result["smoke"]["read_route_statuses"] == {"CLIENT": [200, 200, 200], "WORKER": [200, 200, 200], "ADMIN": [200, 200, 200]}
+    terminal_job_id = value["terminal_jobs"][0]["id"]
+    assert client_job_reads == [
+        f"/api/v1/jobs/{terminal_job_id}",
+        f"/api/v1/jobs/{terminal_job_id}/signed-result",
+    ]
+    assert len(admin_dashboard_reads) == 1
+    assert issued[admin_dashboard_reads[0]]["role"] == "ADMIN"
     worker_ids = [row["id"] for row in value["workers"] if row["active_test_worker"]]
     assert ("WORKER", worker_ids[0]) in reputation_reads
     assert ("ADMIN", worker_ids[0]) in reputation_reads
