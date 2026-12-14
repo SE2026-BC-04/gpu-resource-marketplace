@@ -249,8 +249,30 @@ class Relay:
                 None,
                 item.action_ref,
             ):
-                return self.step(item, observe(item))
+                view = observe(item)
+                result = self.step(item, view)
+                if result != "WAIT" or not self._can_advance_after_wait(item, view):
+                    return result
         return "WAIT"
+
+    def _can_advance_after_wait(self, pending: p.PendingAction, view: Observation) -> bool:
+        """Advance the pending scan only after proving this action owns no lane nonce."""
+        state = self.store.read_lane(self.lane)
+        if (
+            not state
+            or state.lane != self.lane
+            or state.role is not self.role
+            or state.quarantine_reason is not None
+            or state.open_action_ref is not None
+            or state.open_nonce is not None
+        ):
+            return False
+        rows = self.store.read_attempts(pending.action_ref)
+        return (
+            all(row.action_ref == pending.action_ref for row in rows)
+            and _consistent_history(rows, view.proof)
+            and all(row.outcome != "UNRESOLVED" for row in rows)
+        )
 
     def step(
         self,
@@ -408,22 +430,24 @@ class Relay:
                 if not proof.event:
                     db.quarantine_action(ref, "MISSING_FINALIZED_EVENT")
                     return "WAIT"
-                if live or proof.precondition_code is not None:
-                    return "WAIT"
-                return db.close_action(
-                    ref, p.ClosedState.SUCCEEDED, proof, current.version
-                )
+                if not live:
+                    if proof.precondition_code is not None:
+                        return "WAIT"
+                    return db.close_action(
+                        ref, p.ClosedState.SUCCEEDED, proof, current.version
+                    )
             if proof.precondition_code is not None:
-                if live or not isinstance(proof.precondition_code, p.PreconditionCode):
+                if not isinstance(proof.precondition_code, p.PreconditionCode):
                     return "WAIT"
-                if proof.precondition_code not in _ALLOWED.get(action.kind, ()) or any(
-                    r.outcome not in ("MINED_REVERTED", "CANNOT_TAKE_EFFECT")
-                    for r in rows
-                ):
-                    return "WAIT"
-                return db.close_action(
-                    ref, p.ClosedState.NOT_APPLICABLE, proof, current.version
-                )
+                if not live:
+                    if proof.precondition_code not in _ALLOWED.get(action.kind, ()) or any(
+                        r.outcome not in ("MINED_REVERTED", "CANNOT_TAKE_EFFECT")
+                        for r in rows
+                    ):
+                        return "WAIT"
+                    return db.close_action(
+                        ref, p.ClosedState.NOT_APPLICABLE, proof, current.version
+                    )
             latest = live[-1] if live else None
             if replace_hash is not None and (
                 not latest or latest.tx_hash != replace_hash
