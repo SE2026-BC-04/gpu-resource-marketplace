@@ -4,6 +4,10 @@ No table, adapter or grant exists yet. TV4 computes the fingerprint and the quot
 locks; TV5 orchestrates create, publish and recovery; TV2 implements this port.
 
 * The client id comes from the authenticated Client principal, never from a request body.
+* A quote has two writes: ``commit_quote`` stores the terms, TV4 signs them outside any transaction, and
+  ``publish_quote`` stores the signature after a fenced re-check. A signature leaves the store only through
+  ``publish_quote`` and ``release_quote``, and only while the intent is PENDING, before ``admit_by`` and with a current
+  payer binding.
 * ``intent_id`` and ``admit_by`` come from the server and the database clock.
 * Every write raises ``CommitOutcomeUnknown`` when its commit cannot be confirmed. Never resend blindly and never sign
   again: read back. A readback takes the lock the write holds, so ``None`` means rolled back, also when no row exists.
@@ -50,7 +54,8 @@ class NewIntent:
     listing_id: UUID
     requested_gpu_count: int
     duration_seconds: int
-    attachment_object_id: UUID | None  # the client's chosen object; content identity comes later from the pin
+    # The client's chosen object. The pin names it, or a TEMP_JOB snapshot copied from it.
+    attachment_object_id: UUID | None
 
     def __post_init__(self) -> None:
         require(isinstance(self.client_id, UUID), "client_id")
@@ -85,7 +90,7 @@ class CreateOutcome:
 
 @dataclass(frozen=True)
 class QuoteTerms:
-    """What is stored once per intent. All of it is the replay identity; the signature alone is not.
+    """The quote snapshot, stored once per intent before signing. All of it is the replay identity.
 
     ``request_sha256`` is TV4's canonical quote request fingerprint. ``expires_at`` is chain time in Unix seconds and is
     never compared with ``admit_by``.
@@ -104,6 +109,7 @@ class QuoteTerms:
     provider_ref: bytes
     provider_version: int
     payer_binding_id: UUID
+    payer_binding_version: int
     attachment: AttachmentRef | None  # must equal the pin of the intent
 
     def __post_init__(self) -> None:
@@ -122,6 +128,7 @@ class QuoteTerms:
         require_bytes(self.provider_ref, 32, "provider_ref", nonzero=True)
         require_int(self.provider_version, "provider_version", minimum=1)
         require(isinstance(self.payer_binding_id, UUID), "payer_binding_id")
+        require_int(self.payer_binding_version, "payer_binding_version", minimum=1)
         require(self.attachment is None or isinstance(self.attachment, AttachmentRef), "attachment")
 
 
@@ -130,53 +137,80 @@ def require_signature(signature: object) -> None:
 
 
 @dataclass(frozen=True)
-class StoredQuote:
+class CommittedQuote:
+    """The stored snapshot as a readback shows it. It never carries the signature."""
+
+    terms: QuoteTerms
+    committed_at: datetime
+    published: bool  # a signature is stored; get it with ``release_quote``
+
+
+@dataclass(frozen=True)
+class SignedQuote:
     terms: QuoteTerms
     signature: bytes
-    quoted_at: datetime
+    committed_at: datetime
+    published_at: datetime
 
 
-class PublishResult(StrEnum):
+class QuoteResult(StrEnum):
+    COMMITTED = "COMMITTED"
+    ALREADY_COMMITTED = "ALREADY_COMMITTED"  # equal terms
     PUBLISHED = "PUBLISHED"
-    ALREADY_PUBLISHED = "ALREADY_PUBLISHED"  # equal terms; the stored quote and signature are returned
+    ALREADY_PUBLISHED = "ALREADY_PUBLISHED"  # the stored terms and signature, whatever signature was passed
     QUOTE_CONFLICT = "QUOTE_CONFLICT"  # other terms are stored, or the escrow_id belongs to another intent
     INTENT_NOT_FOUND = "INTENT_NOT_FOUND"  # unknown or another client's
     NOT_PENDING = "NOT_PENDING"
     DEADLINE_PASSED = "DEADLINE_PASSED"
-    PIN_MISMATCH = "PIN_MISMATCH"  # the pin is missing or differs from terms.attachment or the chosen object
-    # terms.payer and payer_binding_id are not the client's ACTIVE binding on the chain; no quote is returned
+    # terms.payer, payer_binding_id and payer_binding_version are not the client's ACTIVE binding on the chain
     PAYER_BINDING_STALE = "PAYER_BINDING_STALE"
+    PIN_MISMATCH = "PIN_MISMATCH"  # the pin is missing or differs from terms.attachment
+    NOT_COMMITTED = "NOT_COMMITTED"  # no terms are stored
+    NOT_PUBLISHED = "NOT_PUBLISHED"  # no signature is stored
+
+
+@dataclass(frozen=True)
+class CommitQuoteOutcome:
+    result: QuoteResult
+    quote: CommittedQuote | None  # set for COMMITTED and ALREADY_COMMITTED
 
 
 @dataclass(frozen=True)
 class PublishOutcome:
-    result: PublishResult
-    quote: StoredQuote | None  # set for PUBLISHED and ALREADY_PUBLISHED
+    result: QuoteResult
+    quote: SignedQuote | None  # set for PUBLISHED and ALREADY_PUBLISHED
 
 
 @dataclass(frozen=True)
 class IntentRecord:
     intent: Intent
     pinned: AttachmentRef | None
-    quote: StoredQuote | None
+    quote: CommittedQuote | None
 
 
 class EscrowIntentStore(Protocol):
+    """The three quote calls refuse in this order: ``INTENT_NOT_FOUND``, ``QUOTE_CONFLICT`` (commit only),
+    ``NOT_PENDING``, ``DEADLINE_PASSED``, ``PAYER_BINDING_STALE``. The clock and the binding are read after every lock
+    wait, and a refusal returns no quote. Nothing is repriced.
+    """
+
     def create_intent(self, new: NewIntent) -> CreateOutcome: ...
 
-    def publish_quote(
-        self, *, intent_id: UUID, client_id: UUID, terms: QuoteTerms, signature: bytes
-    ) -> PublishOutcome:
-        """Write once, after rechecking PENDING, ``admit_by``, the pin and the payer binding. Never reprices.
-
-        This is the fenced re-check of ``SIGNING.md`` before a quote is returned: the binding is read under the lock a
-        rebind takes. An equal replay answers ``ALREADY_PUBLISHED`` also after the deadline or the decision, except
-        that a ``PENDING`` intent with a stale binding answers ``PAYER_BINDING_STALE``. So return a signature to the
-        client only from ``publish_quote``, also after recovering the stored quote with a readback.
-        """
+    def commit_quote(self, *, intent_id: UUID, client_id: UUID, terms: QuoteTerms) -> CommitQuoteOutcome:
+        """Store the snapshot once, before signing."""
         ...
 
-    def read_intent(self, *, intent_id: UUID, client_id: UUID) -> IntentRecord | None: ...
+    def publish_quote(self, *, intent_id: UUID, client_id: UUID, signature: bytes) -> PublishOutcome:
+        """Store the signature over the committed terms once. The fenced re-check of ``SIGNING.md``."""
+        ...
+
+    def release_quote(self, *, intent_id: UUID, client_id: UUID) -> PublishOutcome:
+        """The published quote again, under the same re-check. The way to repeat or recover a publication."""
+        ...
+
+    def read_intent(self, *, intent_id: UUID, client_id: UUID) -> IntentRecord | None:
+        """For recovery and reconciliation, also after a deadline or a decision."""
+        ...
 
     def read_intent_by_key(self, *, client_id: UUID, request_key: str) -> IntentRecord | None:
         """Waits for a concurrent ``create_intent`` of the same key, also when no row exists yet."""
