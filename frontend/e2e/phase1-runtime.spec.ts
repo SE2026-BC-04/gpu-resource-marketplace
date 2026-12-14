@@ -144,7 +144,7 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   await page.getByRole("link", { name: "My Jobs" }).click();
   await expect(page).toHaveURL(/#\/jobs$/);
   await expect(page.getByRole("heading", { name: "My Jobs" })).toBeVisible();
-  await page.getByLabel("Listing ID (UUIDv4)").fill(listing.id);
+  await page.getByLabel("Listing có thể nhận Job").selectOption(listing.id);
   await page.getByLabel("Số GPU").fill("1");
   await page.getByLabel("Thời lượng (giây)").fill("60");
   const submitResponsePromise = page.waitForResponse((response) =>
