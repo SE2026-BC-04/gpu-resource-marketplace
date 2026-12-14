@@ -413,7 +413,13 @@ class ManagerSupervisor:
         state = self._states[group]
         state.lifecycle = GroupLifecycle.RUNNING
         state.dependency_status = None
-        logger.info("manager_group_running", extra={"manager_group": group.value})
+        logger.info(
+            "manager_group_running",
+            extra={
+                "manager_group": group.value,
+                "manager_lifecycle": state.lifecycle.value,
+            },
+        )
         started.set()
         context = ManagerGroupContext(self, group)
         try:
@@ -430,6 +436,13 @@ class ManagerSupervisor:
             raise
         finally:
             state.lifecycle = GroupLifecycle.STOPPED
+            logger.info(
+                "manager_group_stopped",
+                extra={
+                    "manager_group": group.value,
+                    "manager_lifecycle": state.lifecycle.value,
+                },
+            )
 
     def _start_drain(self) -> asyncio.Task[None]:
         """Close claims and return the single Supervisor-owned drain task."""
@@ -539,8 +552,18 @@ class ManagerSupervisor:
 
     def _record_progress(self, group: ManagerRunnerGroup) -> None:
         state = self._states[group]
+        now = time.monotonic()
+        previous = state.last_progress_monotonic
         state.progress_count += 1
-        state.last_progress_monotonic = time.monotonic()
+        state.last_progress_monotonic = now
+        fields = {
+            "manager_group": group.value,
+            "manager_lifecycle": state.lifecycle.value,
+            "progress_count": state.progress_count,
+        }
+        if previous is not None:
+            fields["progress_interval_ms"] = max(0.0, (now - previous) * 1000)
+        logger.info("manager_group_progress", extra=fields)
 
     def _record_transient(self, group: ManagerRunnerGroup, error: BaseException) -> None:
         state = self._states[group]
@@ -552,6 +575,7 @@ class ManagerSupervisor:
             extra={
                 "manager_group": group.value,
                 "error_type": type(error).__name__,
+                "manager_lifecycle": state.lifecycle.value,
             },
         )
 
@@ -560,7 +584,13 @@ class ManagerSupervisor:
         if self._can_change_lifecycle(group) and self._failure is None:
             state.lifecycle = GroupLifecycle.RUNNING
             state.diagnostic_type = None
-            logger.info("manager_group_recovered", extra={"manager_group": group.value})
+            logger.info(
+                "manager_group_recovered",
+                extra={
+                    "manager_group": group.value,
+                    "manager_lifecycle": state.lifecycle.value,
+                },
+            )
 
     def _can_change_lifecycle(self, group: ManagerRunnerGroup) -> bool:
         return (
@@ -584,5 +614,9 @@ class ManagerSupervisor:
             self._failure_event.set()
             logger.error(
                 "manager_group_fatal",
-                extra={"manager_group": group.value, "error_type": type(error).__name__},
+                extra={
+                    "manager_group": group.value,
+                    "error_type": type(error).__name__,
+                    "manager_lifecycle": state.lifecycle.value,
+                },
             )

@@ -29,6 +29,7 @@ function apiWith(listJobs: JobsApi["listJobs"]): JobsApi {
   return {
     listJobs,
     getJob: vi.fn(),
+    getSignedResult: vi.fn(),
     submitJob: vi.fn(),
     cancelJob: vi.fn(),
   };

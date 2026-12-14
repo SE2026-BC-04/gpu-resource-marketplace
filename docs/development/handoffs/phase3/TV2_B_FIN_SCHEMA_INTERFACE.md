@@ -73,6 +73,31 @@ Foreign keys to `users` and `workers` are `RESTRICT`. No role below receives `DE
 
 **`escrow_intents`** (backend terms, so a projection can be compared with what was quoted): `intent_id`; deployment key; `escrow_id` (unique with the key); `payer`; `payee`; `amount`; `expires_at`; `provider_ref`; `provider_version`; `payer_binding_id`. Written once and immutable after (see open point 2 on the pre-quote row). A mismatch with `chain_escrows` quarantines; neither row is rewritten.
 
+**`indexer_initialization_changes`**: primary key `(chain_id, tx_hash, log_index)`; deployment key; `escrow_id`; `change` (`FUNDED`, `BOUND`, `PAID`, `REFUNDED`); `payer`, `payee`, `amount`, `expires_at`, all set for `FUNDED` and all null otherwise; foreign key (deployment key, `tx_hash`, `log_index`) to `chain_events`. The original projection changes of the deployment block, append-only.
+
+### 2.2.2 B04B as implemented by `0020_chain_index_schema`
+
+Authorized by TV1 decision DEC-P3-BFIN-B04B-G3-01 on [#252](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/252), for this escrow-only slice. It accepts no B-FIN-SCHEMA or A-IDX runtime, creates no login and authorizes no deployment. The status text at the top of this file still applies to every other part.
+
+`checkpoints` below is `indexer_checkpoints`, which also holds the fixed `deploy_block_number`.
+
+| Table | `gpm_indexer_rw` | `gpm_api_rw`, `gpm_manager_rw` |
+|---|---|---|
+| `indexer_checkpoints` | S, I, U(`block_number`, `block_hash`, `generation`, `quarantine_reason`) | S |
+| `chain_blocks` | S, I | - |
+| `chain_events` | S, I | - |
+| `chain_escrows` | S, I, U(`state`, `binding_tx_hash`, `binding_log_index`, `terminal_tx_hash`, `terminal_log_index`, `version`) | S |
+| `indexer_initialization_changes` | S, I | - |
+
+- All grants are column grants. `gpm_indexer_rw` also has `CONNECT` and schema `USAGE`. No role has `DELETE` or `TRUNCATE`.
+- The `gpm_relay_rw` read grants of section 3 come with B04D, which creates that role. Provider registration stays in B04B-P.
+- **Serialization.** One transaction advisory lock per deployment key: `pg_advisory_xact_lock(hashtextextended('chain_index:' || chain_id || ':' || encode(contract, 'hex') || ':' || encode(deployment_id, 'hex'), 0))`. The insert guards of blocks, events, initialization changes and checkpoints and the escrow guard take it. The adapter takes it before it writes, and `read_initialization` takes it before it reads, so "absent" means rolled back.
+- **Sealing.** `start_stream` inserts the deployment block, its ordered events, the initialization changes, the initial escrows and the generation-0 checkpoint in one transaction. The checkpoint seals the proof: afterwards no initialization change, and no event or block at or below the checkpoint, is accepted. At `COMMIT`, a deferred guard refuses a change whose event is not in the block named by `deploy_block_number`.
+- **Proof reconstruction** (`InitializationProof`, [#242](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/242)): the block is `chain_blocks` at `deploy_block_number`; the events are `chain_events` of that block in `log_index` order; the changes are `indexer_initialization_changes` of the deployment key in `log_index` order; the deployment-time escrow snapshots are derived from those changes. The live `chain_escrows` rows are never used.
+- A stream that was never initialized has no checkpoint row, so there is nothing to quarantine.
+- **Adapter** (`repositories/chain_index.py`, identity `gpm_indexer_app`; runtime wiring is not part of it). Behind a checkpoint, `apply_finalized` returns `STALE_CHECKPOINT` when the stored blocks and events equal the batch up to the checkpoint and `CONFLICT` when they differ; ahead of it, or with a wrong parent hash, `GAP`. Quarantining a quarantined stream at its current generation returns `QUARANTINED` and keeps the first reason. A lost `COMMIT` raises `CommitOutcomeUnknown`; any other database failure raises `ChainIndexUnavailable` with nothing durable.
+- **Downgrade** refuses while any of the five tables holds a row.
+
 ### 2.2.1 `escrow_intents` with its pre-quote row (PROPOSED)
 
 TV4 answered `ACK_WITH_ACTIONS` on #215 at `7cfa475`: `escrow_intents` is the single authoritative off-chain intent record, no `job_intents` table exists, an owned `PENDING` row may exist before an attachment is pinned, and the escrow terms are set together once, at quote publication, with a one-to-one deployment-scoped `escrow_id`. It does not approve DDL, grants, admission or runtime. The proposal below answers TV4's actions and needs TV4's confirmation.
@@ -243,12 +268,15 @@ All ports run on the existing unit of work, `READ COMMITTED`. Arguments and resu
 | Call | Results |
 |---|---|
 | `read_checkpoint(stream)` | the row, or none |
-| `start_stream(stream, deploy_block, block_hash)` | `Created`, `AlreadyRecorded`, `Conflict` |
+| `start_stream(stream, deployment_block, ordered_events, projection_changes)` | `Created`, `AlreadyRecorded`, `Conflict` |
 | `apply_finalized(stream, expected_generation, expected_block, blocks, events, projection_changes)` | `Applied`, `StaleCheckpoint`, `Gap` (not contiguous or parent hash differs), `Conflict` (same key, other content), `Quarantined` |
 | `quarantine(stream, expected_generation, reason)` | `Quarantined`, `StaleCheckpoint` |
 
 - A stream is one deployment key. `chain_events` has a foreign key (deployment key, `block_number`, `block_hash`) to `chain_blocks`, so an event cannot name another block or deployment.
-- Blocks, events, projections and the checkpoint commit together. The checkpoint row is locked first.
+- Initial deployment state is an atomic batch. `start_stream` receives the complete finalized deployment `FinalizedBlock`, all its ordered events, and all escrow projection changes from that block. Under a serialization lock keyed by deployment, the adapter inserts generation-0 checkpoint, block, events and escrow rows in one transaction; commit or rollback covers all of them. Block number 0 is valid. An exact repeat returns `AlreadyRecorded` without replaying projections; different initialization facts return `Conflict`.
+- For `apply_finalized`, blocks, events, projections and checkpoint commit together with the checkpoint row locked first.
+- Readback of initialization is one locking snapshot: `read_initialization(stream, deploy_block, escrow_ids)` returns the current checkpoint and an immutable `InitializationProof` for that deployment, including the exact block, ordered events, original projection changes, and deployment-time escrow snapshots for exactly the requested ids. The proof is written in the same transaction as generation-0 checkpoint, block, events and live escrow projections, and later binding/settlement transitions never rewrite it. Readback uses this immutable proof, not current escrow rows. `Created` and `AlreadyRecorded` are accepted only when the proof exactly matches all expected initialization facts and the current checkpoint is healthy at or beyond deployment. Unknown COMMIT is reconciled against the same proof; checkpoint height/hash alone is insufficient. An empty checkpoint/proof snapshot proves no initialization; partial or differing facts are a conflict and quarantine. No projection is replayed by reconciliation.
+- For every write, the database adapter must realize the port's transaction guarantee; readback alone cannot substitute for the native PostgreSQL atomicity regression.
 - The Indexer's `UPDATE` on checkpoints is limited by guard: `block_number` and `generation` only increase, `quarantine_reason` goes only from null to a value, and a quarantined stream accepts no block, event or projection.
 - A block is refused unless its `parent_hash` is the stored hash of the previous block.
 - Readback of `apply_finalized`: a checkpoint ahead of the batch is not enough. Read the `chain_blocks` hash at **each** block of the batch and compare every event column; applied only if all match.
@@ -256,9 +284,9 @@ All ports run on the existing unit of work, `READ COMMITTED`. Arguments and resu
 - A finalized fact that changes is a quarantine, never an update. Releasing a quarantine is an operator procedure that no runtime role can perform. `generation` increases on every quarantine.
 - Only finalized facts are stored; pending observations stay in process memory.
 
-### 5.2.1 Consumer handoff for B04B (PROPOSED, not acknowledged)
+### 5.2.1 Consumer handoff for B04B (TV1-approved port amendment; TV2 adapter handoff)
 
-Answers TV1's A-IDX preparation follow-up on #215. It names paths and value types for the calls above and authorizes nothing: there is **no G3** for B04B, and neither file below exists on `main` (the port is now in #231).
+Answers TV1's A-IDX preparation follow-up on #215 and the approved atomic deployment-initialization amendment. It names paths and value types for the calls below. This does not grant G3 or authorize adapter, schema, grants or runtime implementation.
 
 | Item | Proposal |
 |---|---|
@@ -274,10 +302,15 @@ Value types, all frozen dataclasses. `bytes32` and `address` are `bytes` of exac
 |---|---|
 | `StreamKey` | `chain_id: int`, `contract: bytes`, `deployment_id: bytes` (the deployment key) |
 | `Checkpoint` | `stream: StreamKey`, `block_number: int`, `block_hash: bytes`, `generation: int`, `quarantine_reason: str \| None` |
+| `EscrowProjection` | `escrow_id: bytes32`, immutable `payer/payee: address`, `amount/expires_at: int`, `state: FUNDED \| BOUND \| PAID \| REFUNDED`, `funding_event: (tx_hash: bytes32, log_index: int)`, optional `binding_event` and `terminal_event` of the same type, and exact row `version: int` |
+| `InitializationProof` | `stream: StreamKey`, exact `block: FinalizedBlock`, ordered `events: tuple[FinalizedEvent, ...]`, original `projection_changes: tuple[EscrowChange, ...]`, and immutable deployment-time `escrow_projections: tuple[EscrowProjection, ...]` for the requested ids |
+| `InitializationReadback` | `checkpoint: Checkpoint \| None`, `proof: InitializationProof \| None`; proof remains immutable after current projection advances |
 | `FinalizedBlock` | `number: int`, `block_hash: bytes`, `parent_hash: bytes`, `timestamp: int` |
 | `FinalizedEvent` | `tx_hash: bytes`, `log_index: int`, `block_number: int`, `block_hash: bytes`, `topics: tuple[bytes, ...]` (1 to 4), `data: bytes`, `action_id: bytes \| None`, `action_digest: bytes \| None` |
 | `EscrowChange` | `escrow_id: bytes`, `event: tuple[bytes, int]` (`tx_hash`, `log_index`), and one of `Funded(payer, payee, amount: int, expires_at: int)`, `Bound()`, `Paid()`, `Refunded()`; in #231 the event key is the two fields `tx_hash` and `log_index` |
 
+- `start_stream(stream, block: FinalizedBlock, events: tuple[FinalizedEvent, ...], projection_changes: tuple[EscrowChange, ...]) -> StartResult`. It initializes the complete deployment block including empty blocks. Events are ordered by `(block_number, log_index)`; every projection change references exactly one event in that block and changes are in event order. Start generation is exactly 0. The adapter serializes starts by deployment key and atomically persists checkpoint, block, events and escrow projections. Exact duplicate initialization is idempotent and must not apply projection changes twice.
+- `read_initialization(stream, deploy_block: int, escrow_ids: tuple[bytes, ...]) -> InitializationReadback` returns the current checkpoint and immutable initialization proof for that deployment in one locking snapshot. The proof contains exactly those escrow ids and their initial terms/state/event references/version as committed at deployment; it is independent of mutable current escrow rows. The consumer compares a healthy generation-0 checkpoint at or beyond deployment (and the deployment hash if still at that height) plus exact proof equality for `CREATED`, `ALREADY_RECORDED` and unknown COMMIT. The proof must be durable and atomically committed with the initial checkpoint, block, events and live projections. No current row is used to reconstruct the proof.
 - `apply_finalized(stream, expected_generation: int, expected_block: int, blocks: tuple[FinalizedBlock, ...], events: tuple[FinalizedEvent, ...], projection_changes: tuple[EscrowChange, ...]) -> ApplyResult`. `expected_block` is the checkpoint the batch was built on; `blocks` starts at `expected_block + 1` and is contiguous; events are in `(block_number, log_index)` order.
 - `ApplyResult` is the `StrEnum` `APPLIED`, `STALE_CHECKPOINT`, `GAP`, `CONFLICT`, `QUARANTINED`. `StartResult` is `CREATED`, `ALREADY_RECORDED`, `CONFLICT`. `QuarantineResult` is `QUARANTINED`, `STALE_CHECKPOINT`.
 - Quarantine reason values are not fixed; the port takes a `str`, A-IDX proposes the values and TV2 adds the column check.
@@ -310,7 +343,8 @@ The signatures live in code, in [#231](https://github.com/SE2026-BC-04/gpu-resou
 
 | Write | Readback in #231 |
 |---|---|
-| `start_stream`, `apply_finalized` | `read_batch`, compared with `batch_applied` |
+| `start_stream` | `read_initialization`, compared with healthy checkpoint plus exact immutable initialization proof; unknown COMMIT never compares checkpoint hash alone |
+| `apply_finalized` | `read_batch`, compared with `batch_applied` |
 | `quarantine` | `read_checkpoint` |
 | `enqueue` | `read_action`; `StoredAction.records` decides already recorded or conflict |
 | `ensure_lane`, `claim_lane`, `quarantine_lane` | `read_lane` |

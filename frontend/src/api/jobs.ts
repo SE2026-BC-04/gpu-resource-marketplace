@@ -29,6 +29,28 @@ export interface JobResponse {
   terminal_at: string | null;
 }
 
+export interface SignedResultV1Payload {
+  schema_version: "1";
+  result_id: string;
+  job_id: string;
+  attempt_id: string;
+  worker_id: string;
+  listing_id: string;
+  outcome: "SUCCESS" | "FAILED";
+  failure_reason: "WORKER_FAULT" | "JOB_FAULT" | null;
+  result_digest: string;
+  finished_at: string;
+  key_id: string;
+}
+
+export interface SignedResultResponse {
+  verified: true;
+  accepted_at: string;
+  payload: SignedResultV1Payload;
+  signature: string;
+  signature_encoding: "base64url-no-padding";
+}
+
 export interface JobCollectionResponse {
   items: JobResponse[];
   next_cursor: string | null;
@@ -49,6 +71,7 @@ export interface JobSubmissionAttempt {
 export interface JobsApi {
   listJobs(query?: JobListQuery, signal?: AbortSignal): Promise<JobCollectionResponse>;
   getJob(jobId: string, signal?: AbortSignal): Promise<JobResponse>;
+  getSignedResult(jobId: string, signal?: AbortSignal): Promise<SignedResultResponse>;
   submitJob(attempt: JobSubmissionAttempt, signal?: AbortSignal): Promise<JobResponse>;
   cancelJob(jobId: string, signal?: AbortSignal): Promise<JobResponse>;
 }
@@ -72,6 +95,7 @@ const errorMessages: Record<string, string> = {
   JOB_NOT_FOUND: "Không tìm thấy công việc.",
   LISTING_PAUSED: "GPU Listing đang tạm dừng, chưa thể gửi công việc.",
   JOB_NOT_CANCELLABLE: "Chỉ có thể hủy công việc đang QUEUED.",
+  SIGNED_RESULT_NOT_FOUND: "Chưa có kết quả đã ký được chấp nhận cho công việc này.",
   IDEMPOTENCY_KEY_REUSED: "Khóa gửi đã được dùng với nội dung khác.",
   VALIDATION_ERROR: "Thông tin công việc không hợp lệ.",
   JOB_GPU_EXCEEDS_LISTING_TOTAL: "Số GPU yêu cầu vượt tổng GPU của Listing.",
@@ -175,6 +199,55 @@ function parseCollection(value: unknown): JobCollectionResponse {
   return { items: value.items.map(parseJob), next_cursor: value.next_cursor };
 }
 
+function validCanonicalUtcTimestamp(value: unknown): value is string {
+  if (
+    typeof value !== "string" || value.startsWith("0000-") ||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(value)
+  ) {
+    return false;
+  }
+  const millisecondTimestamp = `${value.slice(0, 19)}.${value.slice(20, 23)}Z`;
+  const parsed = new Date(millisecondTimestamp);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 19) === value.slice(0, 19);
+}
+
+const SIGNED_RESULT_PAYLOAD_KEYS = [
+  "schema_version", "result_id", "job_id", "attempt_id", "worker_id", "listing_id",
+  "outcome", "failure_reason", "result_digest", "finished_at", "key_id",
+] as const;
+
+function parseSignedResult(value: unknown, expectedJobId: string): SignedResultResponse {
+  if (!isObject(value) || !exactKeys(value, ["verified", "accepted_at", "payload", "signature", "signature_encoding"])) {
+    throw invalidResponse();
+  }
+  const payload = value.payload;
+  if (
+    value.verified !== true ||
+    !validCanonicalUtcTimestamp(value.accepted_at) ||
+    value.signature_encoding !== "base64url-no-padding" ||
+    typeof value.signature !== "string" || !/^[A-Za-z0-9_-]{85}[AQgw]$/.test(value.signature) ||
+    !isObject(payload) || !exactKeys(payload, SIGNED_RESULT_PAYLOAD_KEYS) ||
+    payload.schema_version !== "1" || payload.job_id !== expectedJobId ||
+    !["result_id", "job_id", "attempt_id", "worker_id", "listing_id", "key_id"].every(
+      (field) => typeof payload[field] === "string" && UUID_V4.test(payload[field] as string),
+    ) ||
+    (payload.outcome !== "SUCCESS" && payload.outcome !== "FAILED") ||
+    !(payload.failure_reason === null || payload.failure_reason === "WORKER_FAULT" || payload.failure_reason === "JOB_FAULT") ||
+    (payload.outcome === "SUCCESS" ? payload.failure_reason !== null : payload.failure_reason === null) ||
+    typeof payload.result_digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(payload.result_digest) ||
+    !validCanonicalUtcTimestamp(payload.finished_at)
+  ) {
+    throw invalidResponse();
+  }
+  return {
+    verified: true,
+    accepted_at: value.accepted_at,
+    payload: payload as unknown as SignedResultV1Payload,
+    signature: value.signature,
+    signature_encoding: "base64url-no-padding",
+  };
+}
+
 function requestId(response: Response, payload: unknown): string | undefined {
   const headerId = response.headers.get("X-Request-ID");
   if (headerId && UUID_V4.test(headerId)) return headerId;
@@ -234,6 +307,11 @@ export function createJobsApiFromAuthorizedFetch(send: AuthorizedFetch): JobsApi
     async getJob(jobId, signal) {
       if (!UUID_V4.test(jobId)) throw new TypeError("job_id must be a canonical lowercase UUIDv4");
       return parseJob(await jsonSuccess(await authorizedRequest(`/api/v1/jobs/${jobId}`, { method: "GET", signal })));
+    },
+    async getSignedResult(jobId, signal) {
+      if (!UUID_V4.test(jobId)) throw new TypeError("job_id must be a canonical lowercase UUIDv4");
+      const value = await jsonSuccess(await authorizedRequest(`/api/v1/jobs/${jobId}/signed-result`, { method: "GET", signal }));
+      return parseSignedResult(value, jobId);
     },
     async submitJob(attempt, signal) {
       const request = validateSubmitJobRequest(attempt.request);
