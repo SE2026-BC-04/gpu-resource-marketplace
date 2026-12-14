@@ -84,19 +84,22 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         "0017_admin_aggregate_grants",
         "0018_signed_result_read_grants",
         "0019_storage_schema",
+        "0020_chain_index_schema",
     )
-    assert script.get_heads() == ["0019_storage_schema"]
+    assert script.get_heads() == ["0020_chain_index_schema"]
     graph = readiness.load_rollout_graph(script)
     assert graph is not None
     dispute = script.get_revision("0016_dispute_schema").module.RUNTIME_GRANTS
     admin = script.get_revision("0017_admin_aggregate_grants").module.RUNTIME_GRANTS
     receipt = script.get_revision("0018_signed_result_read_grants").module.RUNTIME_GRANTS
     storage = script.get_revision("0019_storage_schema").module.RUNTIME_GRANTS
+    chain_index = script.get_revision("0020_chain_index_schema").module.RUNTIME_GRANTS
     assert graph.descendants == {
         "0016_dispute_schema": dispute,
         "0017_admin_aggregate_grants": dispute + admin,
         "0018_signed_result_read_grants": dispute + admin + receipt,
         "0019_storage_schema": dispute + admin + receipt + storage,
+        "0020_chain_index_schema": dispute + admin + receipt + storage + chain_index,
     }
     assert script.get_revision("0016_dispute_schema").down_revision == PHASE2_ROLLOUT_REVISION
 
