@@ -10,7 +10,7 @@ import threading
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
@@ -369,3 +369,21 @@ def test_concurrent_snapshots_of_two_sources_under_one_key_conflict(database, re
     )
 
     assert outcomes.count(ArtifactErrorCode.IDEMPOTENCY_CONFLICT) == 1
+
+
+def test_a_finished_snapshot_is_found_after_its_source_is_deleted(database, repository) -> None:  # noqa: ANN001
+    client = new_client(database)
+    source = finished_durable(repository, client).ref
+    key = "snapshot-key-1"
+    assert repository.find_snapshot(client, source.object_id, key) is None
+    copy = repository.begin_snapshot(client, source, key)
+    assert repository.find_snapshot(client, source.object_id, key) is None  # not finished
+    manifest = repository.complete_snapshot(copy, "final-2")
+
+    repository.mark_delete(client, source.object_id)
+
+    assert repository.find_snapshot(client, source.object_id, key) == manifest
+    assert repository.find_snapshot(new_client(database), source.object_id, key) is None
+    rejected(lambda: repository.find_snapshot(client, uuid4(), key), ArtifactErrorCode.IDEMPOTENCY_CONFLICT)
+    repository.mark_delete(client, manifest.ref.object_id)
+    rejected(lambda: repository.find_snapshot(client, source.object_id, key), ArtifactErrorCode.OBJECT_NOT_FOUND)

@@ -92,6 +92,11 @@ class S3ArtifactStore:
         version = self._copy(step, _final(source.object_id), source.content_version)
         return self._repository.complete_snapshot(step, version)
 
+    def find_snapshot(
+        self, *, principal: ArtifactPrincipal, source_object_id: UUID, request_key: str
+    ) -> ObjectManifest | None:
+        return self._repository.find_snapshot(principal.user_id, source_object_id, request_key)
+
     def _copy(self, step: OperationTicket, source_key: str, source_version: str) -> str:
         """Create and verify the final version of ``step``'s object from one exact source version."""
         try:

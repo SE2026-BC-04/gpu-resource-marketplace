@@ -477,6 +477,36 @@ class PostgresStorageRepository:
         row = tx.execute(text(_OBJECT), {"id": copy_id}).one()
         return self._start(tx, row, kind="SNAPSHOT_COPY", state="VERIFYING", charged=source.size_bytes)
 
+    def find_snapshot(self, owner_id: UUID, source_object_id: UUID, request_key: str) -> ObjectManifest | None:
+        """The finished copy recorded under ``request_key``, also when its source is deleted.
+
+        ``None`` when there is no finished copy; ``snapshot_to_temp`` then decides, and an open copy still holds its
+        source against delete.
+        """
+        policy.validate_request_key(request_key)
+
+        def body(tx: Transaction) -> ObjectManifest | None:
+            row = tx.execute(
+                text(
+                    "SELECT id FROM storage_objects WHERE owner_id = :owner AND origin = 'SNAPSHOT'"
+                    " AND request_key = :key"
+                ),
+                {"owner": owner_id, "key": request_key},
+            ).first()
+            if row is None:
+                return None
+            row = tx.execute(text(_OBJECT), {"id": row.id}).one()
+            if row.source_object_id != source_object_id:
+                raise _fail(ArtifactErrorCode.IDEMPOTENCY_CONFLICT)
+            if row.state in (ArtifactState.DELETE_PENDING, ArtifactState.DELETED):
+                raise _fail(ArtifactErrorCode.OBJECT_NOT_FOUND)
+            return _manifest(row) if row.state == ArtifactState.AVAILABLE else None
+
+        try:
+            return self._unit.read(body)
+        except DependencyUnavailable:
+            raise _fail(ArtifactErrorCode.STORAGE_UNAVAILABLE) from None
+
     def complete_snapshot(self, ticket: OperationTicket, content_version: str) -> ObjectManifest:
         return self._publish(ticket, content_version, kind="SNAPSHOT_COPY")
 
