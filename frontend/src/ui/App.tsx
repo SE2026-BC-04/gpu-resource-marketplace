@@ -2,6 +2,7 @@ import { useMemo, useSyncExternalStore } from "react";
 
 import type { AuthUser } from "../api/auth";
 import { createAdminDashboardApi } from "../api/adminDashboard";
+import { getApiReadiness } from "../api/client";
 import { createJobsApi } from "../api/jobs";
 import type { SessionStore } from "../api/session";
 import { PageIntro, StatusPill, Surface } from "./design-system/components";
@@ -56,7 +57,7 @@ function WorkspaceContent({ route, session, user, selectedJobId, listingScope }:
   if (route === "history") return <JobHistoryPage api={jobsApi} user={user} />;
 
   if (user.role === "CLIENT") return <ClientDashboard api={jobsApi} user={user} />;
-  if (user.role === "ADMIN") return <AdminDashboard api={adminDashboardApi} />;
+  if (user.role === "ADMIN") return <AdminDashboard api={adminDashboardApi} readinessApi={getApiReadiness} />;
 
   return (
     <div className="fx-workspace-grid">
