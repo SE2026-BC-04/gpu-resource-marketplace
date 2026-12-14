@@ -81,6 +81,13 @@ def market(database: Engine) -> tuple[UUID, UUID]:
         client = UUID(add_user(connection, "CLIENT"))
         worker = add_worker(connection, add_user(connection, "WORKER"))
         listing = UUID(add_listing(connection, worker))
+        connection.execute(
+            text(
+                "INSERT INTO wallet_bindings (id, user_id, chain_id, address, version)"
+                " VALUES (:id, :user, 31337, :address, 1)"
+            ),
+            {"id": UUID(int=7), "user": client, "address": b"\x04" * 20},
+        )
     return client, listing
 
 
@@ -188,6 +195,30 @@ def test_publish_refuses_a_late_or_decided_intent(database, unit, store, market)
 
     assert publish(store, client, expired, terms()).result is PublishResult.DEADLINE_PASSED
     assert publish(store, client, decided, terms()).result is PublishResult.NOT_PENDING
+
+
+def revoke_binding(database: Engine) -> None:
+    """What a rebind does to the old binding."""
+    with database.begin() as connection:
+        connection.execute(text("UPDATE wallet_bindings SET state = 'REVOKED', revoked_at = clock_timestamp()"))
+
+
+def test_a_quote_needs_the_current_payer_binding(database, store, market) -> None:  # noqa: ANN001
+    client = market[0]
+    first = store.create_intent(new_intent(market)).intent.intent_id
+    second = store.create_intent(new_intent(market, request_key="request-key-2")).intent.intent_id
+    for wrong in ({"payer_binding_id": uuid4()}, {"payer": b"\x09" * 20}):
+        assert publish(store, client, first, terms(**wrong)).result is PublishResult.PAYER_BINDING_STALE
+    assert publish(store, client, first, terms()).result is PublishResult.PUBLISHED
+
+    revoke_binding(database)
+
+    for intent_id, escrow_id in ((first, b"\x03" * 32), (second, b"\x0a" * 32)):
+        outcome = publish(store, client, intent_id, terms(escrow_id=escrow_id))
+        assert (outcome.result, outcome.quote) == (PublishResult.PAYER_BINDING_STALE, None)
+    assert store.read_intent(intent_id=second, client_id=client).quote is None
+    abort(database, first)
+    assert publish(store, client, first, terms()).result is PublishResult.ALREADY_PUBLISHED
 
 
 def test_a_pin_holds_the_chosen_object_and_fixes_the_quote(database, store, storage, market) -> None:  # noqa: ANN001

@@ -1,7 +1,8 @@
 """E-INTENT persistence: the ``EscrowIntentStore`` port over ``0023_escrow_intent_schema``.
 
 Every call is one ``READ COMMITTED`` unit of work as ``gpm_api_app``; signing happens outside it. Lock order: the
-request-key or ``escrow_id`` advisory lock, or the intent row; publication takes the intent row, then the ``escrow_id``.
+request-key or ``escrow_id`` advisory lock, or the intent row; publication takes the intent row, then the lock a
+wallet rebind takes, then the ``escrow_id``. A rebind takes no intent lock.
 A readback takes the same lock as the write it reads back. Admission and abort are B-ADMIT and are not here.
 """
 
@@ -61,6 +62,26 @@ def _lock_intent(tx: Transaction, intent_id: UUID, client_id: UUID) -> Any:
     if tx.execute(text(f"SELECT 1 FROM escrow_intents WHERE {where} FOR UPDATE"), key).first() is None:
         return None
     return tx.execute(text(_INTENT + where), key).one()
+
+
+def _binding_current(tx: Transaction, client_id: UUID, terms: QuoteTerms) -> bool:
+    """Under the account lock of ``consume_and_bind`` (``repositories/wallet.py``), held to the commit."""
+    _lock(tx, f"wallet:{client_id}:{terms.deployment.chain_id}")
+    return (
+        tx.execute(
+            text(
+                "SELECT 1 FROM wallet_bindings WHERE id = :id AND user_id = :user AND chain_id = :chain"
+                " AND address = :address AND state = 'ACTIVE'"
+            ),
+            {
+                "id": terms.payer_binding_id,
+                "user": client_id,
+                "chain": terms.deployment.chain_id,
+                "address": terms.payer,
+            },
+        ).first()
+        is not None
+    )
 
 
 def _intent(row: Any) -> Intent:
@@ -179,6 +200,8 @@ class PostgresEscrowIntentStore:
             if stored is not None:
                 if stored.terms != terms:
                     return PublishOutcome(PublishResult.QUOTE_CONFLICT, None)
+                if row.state == IntentState.PENDING and not _binding_current(tx, client_id, terms):
+                    return PublishOutcome(PublishResult.PAYER_BINDING_STALE, None)
                 return PublishOutcome(PublishResult.ALREADY_PUBLISHED, stored)
             if row.state != IntentState.PENDING:
                 return PublishOutcome(PublishResult.NOT_PENDING, None)
@@ -187,6 +210,8 @@ class PostgresEscrowIntentStore:
             chosen = None if pinned is None else pinned.object_id
             if terms.attachment != pinned or chosen != row.attachment_object_id:
                 return PublishOutcome(PublishResult.PIN_MISMATCH, None)
+            if not _binding_current(tx, client_id, terms):
+                return PublishOutcome(PublishResult.PAYER_BINDING_STALE, None)
             values: dict[str, Any] = {
                 "request_sha256": terms.request_sha256,
                 "price_per_gpu_second_base_units": terms.price_per_gpu_second_base_units,

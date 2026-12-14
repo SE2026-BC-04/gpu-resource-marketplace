@@ -143,7 +143,7 @@ TV4 answered `ACK_WITH_ACTIONS` on #215 at `7cfa475`: `escrow_intents` is the si
 - A `signature` column (65 bytes) is stored with the quote.
 - `listing_id` has no foreign key, so deleting a legacy Listing behaves as before; `create_intent` checks that it exists.
 - Only `gpm_api_rw` has grants. Reads for the Indexer, Relayer and Manager and `UPDATE` of the decision columns wait for their consumers and B-ADMIT.
-- `publish_quote` does not re-check that the payer binding is still current; who does that, and in which transaction, is open (`SIGNING.md`, intents that are not admitted yet).
+- `publish_quote` is the fenced re-check of the payer binding (`SIGNING.md`, intents that are not admitted yet): it takes the account lock of `consume_and_bind` and answers `PAYER_BINDING_STALE`. The re-check at admission belongs to B-ADMIT, and the payee side is TV4's.
 
 ### 2.3 B04D: actions, attempts, nonce lanes (A-RELAY)
 
