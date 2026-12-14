@@ -1,7 +1,7 @@
 """Reserve one faucet claim of an authenticated account against the B04A and B04D ports (PROPOSED).
 
-No adapter exists. The caller authenticates the account and supplies the request key, the request fingerprint and the
-chain time; nothing here reads a clock. ``FaucetStore.reserve_claim`` inserts the claim and enqueues its ``MINT_CLAIM``
+No adapter exists. The caller authenticates and authorizes the account and supplies the request key and the chain time
+of the pinned chain; the request fingerprint is derived here from the configured token. Nothing here reads a clock. ``FaucetStore.reserve_claim`` inserts the claim and enqueues its ``MINT_CLAIM``
 in one transaction and calls the eligibility rule under its lock, so this module decides no eligibility of its own.
 The claim id is the ``action_id`` and ``business_id`` of the call (C-ABI ``CONTRACTS.md`` section 10.1), and the
 expected digest is the one of ``SIGNING.md`` section 8. Minting, ``finish_claim`` and reconciliation are not here.
@@ -19,16 +19,20 @@ from uuid import UUID, uuid4
 from gpu_marketplace.chain_accounts.ports import (
     ClaimRequest,
     ClaimState,
+    ClaimStatus,
     FaucetLimits,
     FaucetStore,
+    Reservation,
     ReserveResult,
     WalletStore,
     check_claim_action,
+    claim_request_fingerprint,
 )
 from gpu_marketplace.chain_accounts.siwe_v1 import keccak256
 from gpu_marketplace.chain_relay.ports import ActionKind, NewAction
 from gpu_marketplace.common.chain_values import (
     MAX_BIGINT,
+    ChainValueError,
     CommitOutcomeUnknown,
     DeploymentKey,
     require,
@@ -64,6 +68,10 @@ class FaucetUnavailable(Exception):
 
     def __init__(self) -> None:
         super().__init__("faucet unavailable")
+
+
+class FaucetStoreConflict(FaucetUnavailable):
+    """A store answered with something malformed or contradicting the call. Whether a claim exists is not known."""
 
 
 @dataclass(frozen=True)
@@ -121,6 +129,46 @@ def _call[T](operation: Callable[[], T]) -> T:
         raise FaucetUnavailable from None
 
 
+def _checked_state(state: ClaimState) -> ClaimState:
+    """A readback that is not a complete, well-formed claim is evidence of nothing, a rollback included."""
+    try:
+        require(isinstance(state, ClaimState), "state")
+        require_bytes(state.claim_id, 32, "claim_id", nonzero=True)
+        require_bytes(state.request_fingerprint, 32, "request_fingerprint")
+        require(isinstance(state.state, ClaimStatus), "state")
+        require_int(state.version, "version")
+        require(isinstance(state.binding_id, UUID), "binding_id")
+        require_bytes(state.recipient, 20, "recipient", nonzero=True)
+        require_int(state.claim_epoch, "claim_epoch")
+        start = state.claim_epoch * _SECONDS_PER_DAY
+        require_int(state.expires_at, "expires_at", minimum=start + 1, maximum=start + _SECONDS_PER_DAY)
+    except ChainValueError:
+        raise FaucetStoreConflict from None
+    return state
+
+
+def _reserved(reservation: Reservation, claim_id: bytes) -> ClaimOutcome:
+    """The outcome of ``reserve_claim`` for the call that drew ``claim_id``."""
+    try:
+        require(isinstance(reservation, Reservation), "reservation")
+        result = reservation.result
+        require(isinstance(result, ReserveResult), "result")
+        if result is ReserveResult.RESERVED:
+            require(reservation.claim_id == claim_id, "claim_id")
+        elif result is ReserveResult.ALREADY_RESERVED:
+            require_bytes(reservation.claim_id, 32, "claim_id", nonzero=True)
+            require(reservation.claim_id != claim_id, "claim_id")
+        else:
+            require(reservation.claim_id is None, "claim_id")
+        if result is ReserveResult.COOLDOWN:
+            require(isinstance(reservation.cooldown_until, datetime), "cooldown_until")
+        else:
+            require(reservation.cooldown_until is None, "cooldown_until")
+    except ChainValueError:
+        raise FaucetStoreConflict from None
+    return ClaimOutcome(ClaimOutcomeStatus(result.value), reservation.claim_id, reservation.cooldown_until)
+
+
 def _existing(state: ClaimState, request_fingerprint: bytes) -> ClaimOutcome:
     if state.request_fingerprint != request_fingerprint:
         return ClaimOutcome(ClaimOutcomeStatus.KEY_REUSED)
@@ -143,21 +191,26 @@ class FaucetService:
         self._new_claim_id = new_claim_id
         self._new_obligation_id = new_obligation_id
 
-    def claim(self, user_id: UUID, request_key: UUID, request_fingerprint: bytes, chain_time: int) -> ClaimOutcome:
+    def _read(self, user_id: UUID, request_key: UUID) -> ClaimState | None:
+        state = _call(lambda: self._claims.read_claim(self._config.token, user_id, request_key))
+        return None if state is None else _checked_state(state)
+
+    def claim(self, user_id: UUID, request_key: UUID, chain_time: int) -> ClaimOutcome:
         """``user_id`` is the authenticated account; ``chain_time`` is a chain block timestamp in unix seconds.
 
-        Raises ``ChainValueError`` for a value of another type and ``FaucetUnavailable`` when a store does not answer.
+        Raises ``ChainValueError`` for a value of another type, ``FaucetUnavailable`` when a store does not answer and
+        its subclass ``FaucetStoreConflict`` when the answer cannot be true.
         """
         require(isinstance(user_id, UUID), "user_id")
         require(isinstance(request_key, UUID), "request_key")
-        require_bytes(request_fingerprint, 32, "request_fingerprint")
         require_int(chain_time, "chain_time", maximum=MAX_BIGINT - _SECONDS_PER_DAY)
         token = self._config.token
+        request_fingerprint = claim_request_fingerprint(token)
 
         binding = _call(lambda: self._wallets.read_binding(user_id, token.chain_id))
         if binding is None:
             # A replay must still find its claim after the wallet has gone.
-            state = _call(lambda: self._claims.read_claim(token, user_id, request_key))
+            state = self._read(user_id, request_key)
             if state is None:
                 return ClaimOutcome(ClaimOutcomeStatus.WALLET_NOT_BOUND)
             return _existing(state, request_fingerprint)
@@ -182,15 +235,18 @@ class FaucetService:
             reservation = self._claims.reserve_claim(request, self._config.limits, action)
         except CommitOutcomeUnknown:
             # Read back once; never resend and never draw another claim id.
-            state = _call(lambda: self._claims.read_claim(token, user_id, request_key))
+            state = self._read(user_id, request_key)
             if state is None:
                 return ClaimOutcome(ClaimOutcomeStatus.NOT_RECORDED)
-            if state.claim_id == action.action_id:
-                return ClaimOutcome(ClaimOutcomeStatus.RESERVED, state.claim_id)
-            return _existing(state, request_fingerprint)
+            if state.claim_id != action.action_id:
+                # Another call's claim: its recipient and epoch are history, not compared with what was read now.
+                return _existing(state, request_fingerprint)
+            stored = (state.request_fingerprint, state.binding_id, state.recipient, state.claim_epoch, state.expires_at)
+            sent = (request.request_fingerprint, request.binding_id, request.recipient, claim_epoch, expires_at)
+            if stored != sent:
+                raise FaucetStoreConflict from None
+            return ClaimOutcome(ClaimOutcomeStatus.RESERVED, state.claim_id)
         except Exception:  # noqa: BLE001 - no store or driver detail leaves the service
             raise FaucetUnavailable from None
 
-        if reservation.result is ReserveResult.COOLDOWN:
-            return ClaimOutcome(ClaimOutcomeStatus.COOLDOWN, cooldown_until=reservation.cooldown_until)
-        return ClaimOutcome(ClaimOutcomeStatus(reservation.result.value), reservation.claim_id)
+        return _reserved(reservation, action.action_id)

@@ -8,8 +8,10 @@ claims, cooldown and cap under lock and real roles are NOT_RUN until the TV2 ``F
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -25,6 +27,7 @@ from gpu_marketplace.chain_accounts.ports import (
     Reservation,
     ReserveResult,
     check_claim_action,
+    claim_request_fingerprint,
 )
 from gpu_marketplace.chain_relay.ports import ActionKind, NewAction
 from gpu_marketplace.common.chain_values import ChainValueError, CommitOutcomeUnknown, DeploymentKey
@@ -34,6 +37,7 @@ from gpu_marketplace.faucet.service import (
     ClaimOutcomeStatus,
     FaucetConfig,
     FaucetService,
+    FaucetStoreConflict,
     FaucetUnavailable,
     mint_claim_action,
 )
@@ -48,8 +52,8 @@ NOON = DAY_START + 43200
 TOKEN = DeploymentKey(chain_id=31337, contract=b"\x11" * 20, deployment_id=b"\xdd" * 32)
 LIMITS = FaucetLimits(amount=AMOUNT, cooldown=timedelta(hours=24), daily_cap=CAP)
 ADDRESS = bytes.fromhex("70997970c51812dc3a010c7d01b50e0d17dc79c8")
-FINGERPRINT = b"\x01" * 32
-OTHER_FINGERPRINT = b"\x02" * 32
+FINGERPRINT = claim_request_fingerprint(TOKEN)
+OTHER_TOKEN = DeploymentKey(chain_id=31337, contract=TOKEN.contract, deployment_id=b"\xee" * 32)
 VECTORS = Path(__file__).resolve().parents[3] / "docs/architecture/phases/phase3-mvp/c-abi/vectors"
 
 
@@ -162,10 +166,13 @@ class Bench:
         *,
         user: UUID | None = None,
         key: UUID | None = None,
-        fingerprint: bytes = FINGERPRINT,
         chain_time: int = NOON,
     ) -> ClaimOutcome:
-        return self.service.claim(user or self.user, key or uuid4(), fingerprint, chain_time)
+        return self.service.claim(user or self.user, key or uuid4(), chain_time)
+
+    def other_deployment(self, key: UUID) -> ClaimOutcome:
+        service = FaucetService(self.wallets, self.store, FaucetConfig(OTHER_TOKEN, LIMITS, LIFETIME))
+        return service.claim(self.user, key, NOON)
 
 
 @pytest.fixture
@@ -257,10 +264,31 @@ def test_a_replay_returns_the_first_claim(bench: Bench) -> None:
     assert len(bench.store.claims) == 1
 
 
-def test_the_same_key_with_another_request_is_refused(bench: Bench) -> None:
+def test_the_same_key_for_another_deployment_makes_no_second_claim(bench: Bench) -> None:
     key = uuid4()
     bench.claim(key=key)
-    assert bench.claim(key=key, fingerprint=OTHER_FINGERPRINT) == outcome(ClaimOutcomeStatus.KEY_REUSED)
+    assert bench.other_deployment(key) == outcome(ClaimOutcomeStatus.KEY_REUSED)
+    assert len(bench.store.claims) == 1
+
+
+def test_request_fingerprint_golden_vector() -> None:
+    preimage = bytes.fromhex(
+        "464f5849534d3a4641554345542d524551554553543a563100"  # domain and its zero byte
+        "0000000000007a69"  # chain 31337
+        + "11" * 20
+        + "dd" * 32
+    )
+    golden = "583ae2b0879705cc0f1d80fd86e3161cfec5ca702bdab5d1a368888474af1c95"
+    assert sha256(preimage).hexdigest() == golden
+    assert claim_request_fingerprint(TOKEN).hex() == golden
+
+
+@pytest.mark.parametrize(
+    "token",
+    [replace(TOKEN, chain_id=1), replace(TOKEN, contract=b"\x12" * 20), replace(TOKEN, deployment_id=b"\xee" * 32)],
+)
+def test_every_field_of_the_deployment_is_in_the_fingerprint(token: DeploymentKey) -> None:
+    assert claim_request_fingerprint(token) != claim_request_fingerprint(TOKEN)
 
 
 def test_a_replay_after_the_wallet_is_gone_still_returns_the_claim(bench: Bench) -> None:
@@ -269,7 +297,7 @@ def test_a_replay_after_the_wallet_is_gone_still_returns_the_claim(bench: Bench)
     bench.wallets.bindings.clear()
 
     assert bench.claim(key=key) == outcome(ClaimOutcomeStatus.ALREADY_RESERVED, first.claim_id)
-    assert bench.claim(key=key, fingerprint=OTHER_FINGERPRINT) == outcome(ClaimOutcomeStatus.KEY_REUSED)
+    assert bench.other_deployment(key) == outcome(ClaimOutcomeStatus.KEY_REUSED)
     assert bench.claim() == outcome(ClaimOutcomeStatus.WALLET_NOT_BOUND)
     assert bench.store.reads[0] == (TOKEN, bench.user, key)
     assert len(bench.store.reserved) == 1
@@ -308,7 +336,7 @@ def test_a_recipient_that_no_longer_matches_the_binding(bench: Bench) -> None:
     wallets.bindings[(bench.user, TOKEN.chain_id)] = stale  # the service read it just before the rebind
     service = FaucetService(wallets, bench.store, FaucetConfig(TOKEN, LIMITS, LIFETIME))
 
-    assert service.claim(bench.user, uuid4(), FINGERPRINT, NOON) == outcome(ClaimOutcomeStatus.BINDING_STALE)
+    assert service.claim(bench.user, uuid4(), NOON) == outcome(ClaimOutcomeStatus.BINDING_STALE)
     assert bench.store.claims == {}
 
 
@@ -330,21 +358,114 @@ def test_unknown_commit_that_was_rolled_back_is_not_resent(bench: Bench) -> None
 
 
 @pytest.mark.parametrize(
-    ("fingerprint", "status"),
-    [(FINGERPRINT, ClaimOutcomeStatus.ALREADY_RESERVED), (OTHER_FINGERPRINT, ClaimOutcomeStatus.KEY_REUSED)],
+    ("other", "status"), [(False, ClaimOutcomeStatus.ALREADY_RESERVED), (True, ClaimOutcomeStatus.KEY_REUSED)]
 )
 def test_unknown_commit_that_finds_the_claim_of_another_call(
-    bench: Bench, fingerprint: bytes, status: ClaimOutcomeStatus
+    bench: Bench, other: bool, status: ClaimOutcomeStatus
 ) -> None:
     key = uuid4()
     first = bench.claim(key=key)
+    bench.wallets.bind(bench.user, b"\x22" * 20)  # the stored claim keeps its old recipient and day
 
     def unknown(*_: object) -> Reservation:
         raise CommitOutcomeUnknown
 
     bench.store.reserve_claim = unknown  # type: ignore[method-assign]
-    expected_id = first.claim_id if status is ClaimOutcomeStatus.ALREADY_RESERVED else None
-    assert bench.claim(key=key, fingerprint=fingerprint) == outcome(status, expected_id)
+    if other:
+        assert bench.other_deployment(key) == outcome(status)
+    else:
+        assert bench.claim(key=key, chain_time=NOON + 86400) == outcome(status, first.claim_id)
+
+
+def _read_returns(bench: Bench, change: Callable[[ClaimState], object]) -> None:
+    read = bench.store.read_claim
+
+    def changed(deployment: DeploymentKey, user_id: UUID, request_key: UUID) -> object:
+        return change(read(deployment, user_id, request_key))
+
+    bench.store.read_claim = changed  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"request_fingerprint": b"\x02" * 32},
+        {"binding_id": UUID(int=1)},
+        {"recipient": b"\x22" * 20},
+        {"claim_epoch": EPOCH + 1, "expires_at": DAY_START + 86400 + 1},
+        {"expires_at": NOON + LIFETIME + 1},
+    ],
+)
+def test_unknown_commit_with_the_own_claim_id_and_other_fields_is_no_success(
+    bench: Bench, change: dict[str, object]
+) -> None:
+    bench.store.unknown_commit = "applied"
+    _read_returns(bench, lambda state: replace(state, **change))
+
+    with pytest.raises(FaucetStoreConflict) as raised:
+        bench.claim()
+
+    assert str(raised.value) == "faucet unavailable" and raised.value.__suppress_context__
+    assert (len(bench.store.reserved), len(bench.drawn)) == (1, 1)
+
+
+MALFORMED = [
+    {"claim_id": b"\x01" * 31},
+    {"claim_id": bytes(32)},
+    {"claim_id": None},
+    {"request_fingerprint": None},
+    {"state": "RESERVED"},
+    {"version": -1},
+    {"binding_id": None},
+    {"recipient": bytes(20)},
+    {"claim_epoch": None},
+    {"expires_at": DAY_START},
+    {"expires_at": DAY_START + 86400 + 1},
+]
+
+
+@pytest.mark.parametrize("change", [*MALFORMED, None])
+@pytest.mark.parametrize("path", ["unknown commit", "unbound replay"])
+def test_a_malformed_readback_is_neither_a_claim_nor_a_rollback(
+    bench: Bench, path: str, change: dict[str, object] | None
+) -> None:
+    key = uuid4()
+    if path == "unknown commit":
+        bench.store.unknown_commit = "applied"
+    else:
+        bench.claim(key=key)
+        bench.wallets.bindings.clear()
+    _read_returns(bench, lambda state: object() if change is None else replace(state, **change))
+
+    with pytest.raises(FaucetStoreConflict):
+        bench.claim(key=key)
+    assert len(bench.store.reserved) == 1
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        lambda own: None,
+        lambda own: Reservation("RESERVED", own, None),  # type: ignore[arg-type]
+        lambda own: Reservation(ReserveResult.RESERVED, None, None),
+        lambda own: Reservation(ReserveResult.RESERVED, b"\x05" * 32, None),
+        lambda own: Reservation(ReserveResult.ALREADY_RESERVED, None, None),
+        lambda own: Reservation(ReserveResult.ALREADY_RESERVED, own, None),
+        lambda own: Reservation(ReserveResult.KEY_REUSED, own, None),
+        lambda own: Reservation(ReserveResult.COOLDOWN, None, None),
+        lambda own: Reservation(ReserveResult.CAP_REACHED, None, datetime.fromtimestamp(NOON, UTC)),
+    ],
+)
+def test_a_reservation_that_cannot_be_true_is_no_success(
+    bench: Bench, answer: Callable[[bytes], Reservation]
+) -> None:
+    def reserve(request: ClaimRequest, limits: FaucetLimits, action: NewAction) -> Reservation:
+        return answer(action.action_id)
+
+    bench.store.reserve_claim = reserve  # type: ignore[method-assign]
+    with pytest.raises(FaucetStoreConflict):
+        bench.claim()
+    assert len(bench.drawn) == 1
 
 
 @pytest.mark.parametrize("broken", ["binding", "reserve", "readback", "unbound readback"])
@@ -373,8 +494,6 @@ def test_a_store_failure_surfaces_as_fixed_text(bench: Bench, broken: str) -> No
     [
         ("user_id", "7f0c"),
         ("request_key", 1),
-        ("request_fingerprint", b"\x01" * 31),
-        ("request_fingerprint", "1" * 32),
         ("chain_time", float(NOON)),
         ("chain_time", str(NOON)),
         ("chain_time", True),
@@ -383,7 +502,7 @@ def test_a_store_failure_surfaces_as_fixed_text(bench: Bench, broken: str) -> No
     ],
 )
 def test_a_value_of_another_type_reaches_no_store(bench: Bench, field: str, value: object) -> None:
-    arguments = {"user_id": bench.user, "request_key": uuid4(), "request_fingerprint": FINGERPRINT, "chain_time": NOON}
+    arguments = {"user_id": bench.user, "request_key": uuid4(), "chain_time": NOON}
     arguments[field] = value
     with pytest.raises(ChainValueError, match=field):
         bench.service.claim(**arguments)  # type: ignore[arg-type]
@@ -412,7 +531,7 @@ def test_default_claim_ids_are_random_32_bytes() -> None:
     for address in (ADDRESS, b"\x22" * 20):
         user = uuid4()
         wallets.bind(user, address)
-        service.claim(user, uuid4(), FINGERPRINT, NOON)
+        service.claim(user, uuid4(), NOON)
 
     ids = [action.action_id for _, _, action in store.reserved]
     obligations = [action.obligation_id for _, _, action in store.reserved]

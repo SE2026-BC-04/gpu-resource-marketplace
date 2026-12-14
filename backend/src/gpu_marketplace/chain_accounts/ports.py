@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
+from hashlib import sha256
 from typing import Protocol
 from uuid import UUID
 
@@ -183,6 +184,20 @@ def check_claim_action(action: NewAction) -> None:
     require(action.business_id == action.action_id, "business_id")
 
 
+_REQUEST_DOMAIN = b"FOXISM:FAUCET-REQUEST:V1\x00"
+
+
+def claim_request_fingerprint(token: DeploymentKey) -> bytes:
+    """The ``request_fingerprint`` of a faucet claim, version 1 (DEC-P3-CFAUCET-SERVICE-01, D1).
+
+    SHA-256 of these bytes: the ASCII ``FOXISM:FAUCET-REQUEST:V1`` and one zero byte, ``chain_id`` as 8 bytes
+    big-endian, the 20 bytes of ``contract``, the 32 bytes of ``deployment_id``. The server derives it; a claim request
+    has no business payload. Another set of fields needs another version.
+    """
+    preimage = _REQUEST_DOMAIN + token.chain_id.to_bytes(8, "big") + token.contract + token.deployment_id
+    return sha256(preimage).digest()
+
+
 class ReserveResult(StrEnum):
     RESERVED = "RESERVED"
     ALREADY_RESERVED = "ALREADY_RESERVED"
@@ -254,16 +269,25 @@ class FaucetStore(Protocol):
     def reserve_claim(self, request: ClaimRequest, limits: FaucetLimits, action: NewAction) -> Reservation:
         """Insert the claim and enqueue its ``MINT_CLAIM`` in one transaction.
 
-        The claim id is ``action.action_id`` (``check_claim_action``) and ``action.deployment`` is the token. A recipient
-        or chain that does not match the binding is ``BINDING_STALE``. Eligibility is the ``EligibilityRule`` the store
-        was built with.
+        The claim id is ``action.action_id`` (``check_claim_action``), ``action.deployment`` is the token and
+        ``action.obligation_id`` is the id of the claim row.
+
+        ``(user_id, request_key)`` is unique across deployments. A claim already stored under it is answered first,
+        before binding, cooldown and cap: ``ALREADY_RESERVED`` for the same fingerprint, ``KEY_REUSED`` for another.
+        A new claim needs an active account and its active binding, both checked in this transaction; a recipient or
+        chain that does not match the binding is ``BINDING_STALE``. Eligibility is the ``EligibilityRule`` the store was
+        built with.
         """
         ...
 
     def finish_claim(self, claim_id: bytes, expected_version: int) -> FinishResult: ...
 
     def read_claim(self, deployment: DeploymentKey, user_id: UUID, request_key: UUID) -> ClaimState | None:
-        """Readback for ``reserve_claim``; the token deployment gives the lock that call holds."""
+        """Readback for ``reserve_claim``: the claim of ``(user_id, request_key)``, whichever deployment reserved it.
+
+        It serializes on that key, so ``None`` after ``CommitOutcomeUnknown`` means the commit did not happen. A lock on
+        ``deployment`` alone is not enough for that.
+        """
         ...
 
     def read_claim_by_id(self, claim_id: bytes) -> ClaimState | None:
