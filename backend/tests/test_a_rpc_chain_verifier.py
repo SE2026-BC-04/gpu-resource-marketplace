@@ -11,7 +11,7 @@ import pytest
 import rfc8785
 from Crypto.Hash import keccak
 
-from gpu_marketplace.common.a_rpc_chain_verifier import verify_manifest_snapshot
+from gpu_marketplace.common.a_rpc_chain_verifier import _normal, verify_manifest_snapshot
 from gpu_marketplace.common.a_rpc_manifest import (
     ManifestPurpose,
     PinnedPriorManifest,
@@ -37,8 +37,10 @@ def _keccak(data: bytes) -> str:
     return "0x" + digest.hexdigest()
 
 
-def _manifest() -> Any:
+def _manifest(*, token_name: str | None = None) -> Any:
     raw = json.loads(FIXTURE.read_text())
+    if token_name is not None:
+        raw["config"]["token"]["name"] = token_name
     for contract in raw["contracts"].values():
         contract["provenance"]["build"]["runtimeBytecodeKeccak256"] = _keccak(CODE)
     return load_and_validate_manifest_json(
@@ -311,6 +313,8 @@ async def test_manifest_snapshot_reads_all_contracts_and_roles_at_one_exact_bloc
     assert observed.manifest_matches is True
     assert set(observed.code_hashes) == set(result.manifest["contracts"])
     assert set(observed.getter_values) == set(result.manifest["contracts"])
+    assert observed.getter_values["JobEscrow"]["pendingDefaultAdmin"] == (ZERO_ADDRESS, 0)
+    assert observed.getter_values["JobEscrow"]["eip712Domain"][-1] == ()
     assert "ready" not in {field.name for field in observed.__dataclass_fields__.values()}
     assert all(call["method"] in {"eth_chainId", "eth_getBlockByNumber", "eth_getCode", "eth_call", "eth_getLogs"} for call in calls)
     pinned = [call for call in calls if call["method"] in {"eth_getCode", "eth_call"}]
@@ -381,6 +385,78 @@ async def test_code_hash_or_configuration_mismatch_fails_closed() -> None:
         with pytest.raises(RpcFailure) as raised:
             await verify_manifest_snapshot(rpc, result, block_number=5, max_role_events=64)
     assert raised.value.kind is RpcErrorKind.CONTRACT_MISMATCH
+
+
+@pytest.mark.anyio
+async def test_hex_looking_immutable_string_is_compared_exactly() -> None:
+    result = _manifest(token_name="0xAbC")
+    transport, _, _ = _rpc_fixture(
+        result,
+        getter_override=("ComputeToken", "name", "0xabc"),
+    )
+
+    async with JsonRpcReadClient("http://rpc.invalid", _policy(), transport=transport) as rpc:
+        with pytest.raises(RpcFailure) as raised:
+            await verify_manifest_snapshot(rpc, result, block_number=5, max_role_events=64)
+
+    assert raised.value.kind is RpcErrorKind.CONTRACT_MISMATCH
+
+    matching_transport, _, _ = _rpc_fixture(result)
+    async with JsonRpcReadClient("http://rpc.invalid", _policy(), transport=matching_transport) as rpc:
+        observed = await verify_manifest_snapshot(rpc, result, block_number=5, max_role_events=64)
+    assert observed.getter_values["ComputeToken"]["name"] == "0xAbC"
+
+
+@pytest.mark.anyio
+async def test_address_and_bytes_getters_keep_case_insensitive_hex_semantics() -> None:
+    result = _manifest()
+    expected_address = result.manifest["config"]["escrow"]["token"]
+    mixed_address = "0x" + expected_address[2:].upper()
+    transport, _, _ = _rpc_fixture(
+        result,
+        getter_override=("JobEscrow", "token", mixed_address),
+    )
+    async with JsonRpcReadClient("http://rpc.invalid", _policy(), transport=transport) as rpc:
+        observed = await verify_manifest_snapshot(rpc, result, block_number=5, max_role_events=64)
+    assert observed.getter_values["JobEscrow"]["token"] == expected_address.lower()
+
+    result = _manifest()
+    expected_hash = result.manifest["eip712"]["quoteTypeHash"]
+    transport, _, _ = _rpc_fixture(
+        result,
+        getter_override=("JobEscrow", "quoteTypeHash", "0x" + expected_hash[2:].upper()),
+    )
+    async with JsonRpcReadClient("http://rpc.invalid", _policy(), transport=transport) as rpc:
+        observed = await verify_manifest_snapshot(rpc, result, block_number=5, max_role_events=64)
+    assert observed.getter_values["JobEscrow"]["quoteTypeHash"] == expected_hash.lower()
+
+
+def test_abi_tuple_normalization_uses_component_types() -> None:
+    escrow_abi = next(
+        entry
+        for entry in load_cabi_artifacts().abis["JobEscrow"]
+        if entry.get("type") == "function" and entry.get("name") == "getEscrow"
+    )
+    output = escrow_abi["outputs"][0]
+    observed = (
+        2,
+        "0x" + "AB" * 20,
+        "0x" + "CD" * 20,
+        10,
+        11,
+        bytes.fromhex("EF" * 32),
+        12,
+    )
+
+    assert _normal(observed, output) == (
+        2,
+        "0x" + "ab" * 20,
+        "0x" + "cd" * 20,
+        10,
+        11,
+        "0x" + "ef" * 32,
+        12,
+    )
 
 
 @pytest.mark.anyio
