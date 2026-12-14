@@ -8,18 +8,22 @@ canonical owners; this module has no Job/admission or release/refund capability.
 
 from __future__ import annotations
 
+from datetime import datetime
 from uuid import UUID
 
 from gpu_marketplace.attachments.consumer import (
     AttachmentConsumer,
     AttachmentConsumerError,
     AttachmentConsumerErrorCode,
+    AttachmentStoreFailure,
+    AttachmentStoreOperation,
 )
 from gpu_marketplace.common.chain_values import (
     ChainValueError,
     CommitOutcomeUnknown,
 )
 from gpu_marketplace.escrow_intents.ports import (
+    CommittedQuote,
     CreateOutcome,
     CreateResult,
     EscrowIntentStore,
@@ -28,10 +32,12 @@ from gpu_marketplace.escrow_intents.ports import (
     IntentStoreUnavailable,
     NewIntent,
     QuoteTerms,
-    StoredQuote,
-    require_signature,
 )
-from gpu_marketplace.storage.ports import ArtifactPrincipal, AttachmentRef, IntentState
+from gpu_marketplace.storage.ports import (
+    ArtifactErrorCode,
+    ArtifactPrincipal,
+    IntentState,
+)
 
 
 class EscrowIntentConsumer:
@@ -76,10 +82,11 @@ class EscrowIntentConsumer:
     def read_intent(
         self, *, principal: ArtifactPrincipal, intent_id: UUID
     ) -> IntentRecord | None:
-        """Read the Client's intent without disclosing its stored quote signature.
+        """Read the Client's signature-free intent and quote metadata.
 
-        A quote signature is returned only by ``publish_quote``, where the
-        store applies its current payer-binding fence. Foreign IDs look absent.
+        ``CommittedQuote`` has no signature field. A published signature can
+        leave the store only through its fenced publication/release operations.
+        Foreign IDs look absent.
         """
         self._require_client(principal)
         if not isinstance(intent_id, UUID):
@@ -92,11 +99,7 @@ class EscrowIntentConsumer:
         validated = self._validate_record(
             record, client_id=principal.user_id, intent_id=intent_id
         )
-        return IntentRecord(
-            intent=validated.intent,
-            pinned=validated.pinned,
-            quote=None,
-        )
+        return validated
 
     def _create_with_recovery(self, request: NewIntent) -> CreateOutcome:
         try:
@@ -180,15 +183,69 @@ class EscrowIntentConsumer:
         ):
             return
 
-        source = self._attachments.read_owned_durable_attachment(
-            principal=principal, object_id=selected_object_id
-        )
-        pin = self._attachments.snapshot_durable_and_pin(
+        request_key = f"eintent-snapshot:{expected.intent_id}"
+        recovered = self._attachments.find_snapshot(
             principal=principal,
-            server_owned_intent_id=expected.intent_id,
-            source=source,
-            request_key=f"eintent-snapshot:{expected.intent_id}",
+            source_object_id=selected_object_id,
+            request_key=request_key,
         )
+        if recovered is not None:
+            pin = self._attachments.pin_attachment(
+                principal=principal,
+                server_owned_intent_id=expected.intent_id,
+                ref=recovered,
+            )
+        else:
+            try:
+                source = self._attachments.read_owned_durable_attachment(
+                    principal=principal, object_id=selected_object_id
+                )
+            except AttachmentStoreFailure as source_failure:
+                if source_failure.code is not ArtifactErrorCode.OBJECT_NOT_FOUND:
+                    raise
+                recovered = self._attachments.find_snapshot(
+                    principal=principal,
+                    source_object_id=selected_object_id,
+                    request_key=request_key,
+                )
+                if recovered is None:
+                    raise
+                pin = self._attachments.pin_attachment(
+                    principal=principal,
+                    server_owned_intent_id=expected.intent_id,
+                    ref=recovered,
+                )
+            else:
+                try:
+                    pin = self._attachments.snapshot_durable_and_pin(
+                        principal=principal,
+                        server_owned_intent_id=expected.intent_id,
+                        source=source,
+                        request_key=request_key,
+                    )
+                except AttachmentStoreFailure as snapshot_failure:
+                    if (
+                        snapshot_failure.operation
+                        is not AttachmentStoreOperation.SNAPSHOT_TO_TEMP
+                        or snapshot_failure.code
+                        not in {
+                            ArtifactErrorCode.OBJECT_NOT_FOUND,
+                            ArtifactErrorCode.STORAGE_UNAVAILABLE,
+                        }
+                    ):
+                        raise
+                    recovered = self._attachments.find_snapshot(
+                        principal=principal,
+                        source_object_id=selected_object_id,
+                        request_key=request_key,
+                    )
+                    if recovered is None:
+                        raise
+                    pin = self._attachments.pin_attachment(
+                        principal=principal,
+                        server_owned_intent_id=expected.intent_id,
+                        ref=recovered,
+                    )
         persisted = self._store.read_intent(
             intent_id=expected.intent_id, client_id=principal.user_id
         )
@@ -221,8 +278,8 @@ class EscrowIntentConsumer:
         ):
             raise AttachmentConsumerError(AttachmentConsumerErrorCode.FORBIDDEN)
 
-    @staticmethod
     def _validate_record(
+        self,
         record: IntentRecord,
         *,
         client_id: UUID,
@@ -240,8 +297,11 @@ class EscrowIntentConsumer:
             or (intent_id is not None and intent.intent_id != intent_id)
         ):
             raise IntentStoreUnavailable()
-        if record.pinned is not None and not isinstance(record.pinned, AttachmentRef):
-            raise IntentStoreUnavailable()
+        if record.pinned is not None:
+            try:
+                self._attachments.validate_reference(record.pinned)
+            except AttachmentConsumerError:
+                raise IntentStoreUnavailable() from None
         if (
             intent.request.attachment_object_id is None and record.pinned is not None
         ) or (
@@ -253,13 +313,26 @@ class EscrowIntentConsumer:
         if record.quote is not None:
             try:
                 quote = record.quote
-                if not isinstance(quote, StoredQuote) or not isinstance(
+                if not isinstance(quote, CommittedQuote) or not isinstance(
                     quote.terms, QuoteTerms
                 ):
                     raise IntentStoreUnavailable()
-                require_signature(quote.signature)
+                if (
+                    not isinstance(quote.committed_at, datetime)
+                    or quote.committed_at.tzinfo is None
+                    or quote.committed_at.utcoffset() is None
+                    or type(quote.published) is not bool
+                ):
+                    raise IntentStoreUnavailable()
+                if quote.terms.attachment is not None:
+                    self._attachments.validate_reference(quote.terms.attachment)
                 if quote.terms.attachment != record.pinned:
                     raise IntentStoreUnavailable()
-            except (AttributeError, ChainValueError, TypeError):
+            except (
+                AttributeError,
+                ChainValueError,
+                TypeError,
+                AttachmentConsumerError,
+            ):
                 raise IntentStoreUnavailable() from None
         return record

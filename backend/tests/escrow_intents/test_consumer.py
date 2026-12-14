@@ -14,6 +14,7 @@ from threading import RLock
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import pytest
+
 from gpu_marketplace.attachments.consumer import (
     AttachmentConsumer,
     AttachmentConsumerError,
@@ -23,6 +24,7 @@ from gpu_marketplace.attachments.consumer import (
 from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey
 from gpu_marketplace.escrow_intents.consumer import EscrowIntentConsumer
 from gpu_marketplace.escrow_intents.ports import (
+    CommittedQuote,
     CreateOutcome,
     CreateResult,
     Intent,
@@ -30,7 +32,6 @@ from gpu_marketplace.escrow_intents.ports import (
     IntentStoreUnavailable,
     NewIntent,
     QuoteTerms,
-    StoredQuote,
 )
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 from gpu_marketplace.storage.ports import (
@@ -169,9 +170,13 @@ class MemoryArtifactStore:
         self.pins: dict[UUID, AttachmentPin] = {}
         self.get_calls = 0
         self.snapshot_calls = 0
+        self.find_snapshot_calls = 0
         self.pin_calls = 0
         self.corrupt_returned_pin = False
         self.get_error_code: ArtifactErrorCode | None = None
+        self.pin_error_once: ArtifactErrorCode | None = None
+        self.snapshot_outcome_unknown = False
+        self.delete_source_on_first_find = False
 
     def add_durable(self, *, owner_id: UUID) -> AttachmentRef:
         ref = AttachmentRef(uuid4(), "durable-v1", _DIGEST, len(_CONTENT))
@@ -238,7 +243,37 @@ class MemoryArtifactStore:
             )
             self.manifests[temp_ref.object_id] = manifest
             self.snapshots[key] = (source, manifest)
+            if self.snapshot_outcome_unknown:
+                self.snapshot_outcome_unknown = False
+                self.manifests.pop(source.object_id, None)
+                raise ArtifactError(ArtifactErrorCode.STORAGE_UNAVAILABLE)
             return manifest
+
+    def find_snapshot(
+        self,
+        *,
+        principal: AuthenticatedPrincipal,
+        source_object_id: UUID,
+        request_key: str,
+    ) -> ObjectManifest | None:
+        with self._lock:
+            self.find_snapshot_calls += 1
+            key = (principal.user_id, request_key)
+            existing = self.snapshots.get(key)
+            if existing is not None:
+                source, snapshot = existing
+                if source.object_id != source_object_id:
+                    raise ArtifactError(ArtifactErrorCode.IDEMPOTENCY_CONFLICT)
+                if snapshot.state in {
+                    ArtifactState.DELETE_PENDING,
+                    ArtifactState.DELETED,
+                }:
+                    raise ArtifactError(ArtifactErrorCode.OBJECT_NOT_FOUND)
+                return snapshot if snapshot.state is ArtifactState.AVAILABLE else None
+            if self.delete_source_on_first_find:
+                self.delete_source_on_first_find = False
+                self.manifests.pop(source_object_id, None)
+            return None
 
     def pin_attachment(
         self,
@@ -249,6 +284,10 @@ class MemoryArtifactStore:
     ) -> AttachmentPin:
         with self._lock:
             self.pin_calls += 1
+            if self.pin_error_once is not None:
+                code = self.pin_error_once
+                self.pin_error_once = None
+                raise ArtifactError(code)
             existing = self.pins.get(intent_id)
             if existing is not None:
                 if existing.ref != ref:
@@ -322,8 +361,8 @@ def _create(
     )
 
 
-def _stored_quote() -> StoredQuote:
-    return StoredQuote(
+def _committed_quote(*, published: bool = False) -> CommittedQuote:
+    return CommittedQuote(
         terms=QuoteTerms(
             request_sha256=bytes(32),
             price_per_gpu_second_base_units=1,
@@ -338,19 +377,21 @@ def _stored_quote() -> StoredQuote:
             provider_ref=b"\x06" * 32,
             provider_version=1,
             payer_binding_id=uuid4(),
+            payer_binding_version=1,
             attachment=None,
         ),
-        signature=b"\x11" * 65,
-        quoted_at=_NOW,
+        committed_at=_NOW,
+        published=published,
     )
 
 
-def test_read_intent_never_discloses_stored_quote_signature() -> None:
+@pytest.mark.parametrize("published", [False, True])
+def test_read_intent_exposes_signature_free_quote_metadata(published: bool) -> None:
     consumer, store, _ = _service()
     client = _principal()
     created = _create(consumer, client)
     assert created.intent is not None
-    stored_quote = _stored_quote()
+    stored_quote = _committed_quote(published=published)
     with store._lock:
         record = store._records[created.intent.intent_id]
         store._records[created.intent.intent_id] = replace(record, quote=stored_quote)
@@ -361,7 +402,10 @@ def test_read_intent_never_discloses_stored_quote_signature() -> None:
 
     assert public_record is not None
     assert public_record.intent == created.intent
-    assert public_record.quote is None
+    assert public_record.quote == stored_quote
+    assert isinstance(public_record.quote, CommittedQuote)
+    assert public_record.quote.published is published
+    assert not hasattr(public_record.quote, "signature")
     assert (
         store.read_intent(
             intent_id=created.intent.intent_id, client_id=client.user_id
@@ -373,12 +417,13 @@ def test_read_intent_never_discloses_stored_quote_signature() -> None:
 @pytest.mark.parametrize(
     "malformed_quote",
     [
-        replace(_stored_quote(), terms=object()),
-        replace(_stored_quote(), signature=b"invalid"),
+        replace(_committed_quote(), terms=object()),
+        replace(_committed_quote(), committed_at="not-a-timestamp"),
+        replace(_committed_quote(), published="yes"),
     ],
 )
 def test_malformed_stored_quote_fails_closed(
-    malformed_quote: StoredQuote,
+    malformed_quote: CommittedQuote,
 ) -> None:
     consumer, store, _ = _service()
     client = _principal()
@@ -476,6 +521,153 @@ def test_attachment_pin_replay_uses_full_immutable_ref_and_stable_snapshot_key()
     assert record.pinned.sha256 == source.sha256
     assert record.pinned.size_bytes == source.size_bytes
     assert artifacts.snapshot_calls == artifacts.pin_calls == 1
+
+
+def test_existing_snapshot_is_found_and_pinned_without_reading_deleted_source() -> None:
+    store = MemoryIntentStore()
+    artifacts = MemoryArtifactStore(intents=store)
+    consumer, _, _ = _service(store=store, artifacts=artifacts)
+    client = _principal()
+    source = artifacts.add_durable(owner_id=client.user_id)
+    intent = store.create_intent(
+        NewIntent(
+            client.user_id,
+            "intent-key-01",
+            UUID("00000000-0000-4000-8000-000000000001"),
+            2,
+            300,
+            source.object_id,
+        )
+    ).intent
+    assert intent is not None
+    snapshot = artifacts.snapshot_to_temp(
+        principal=client,
+        source=source,
+        request_key=f"eintent-snapshot:{intent.intent_id}",
+    )
+    del artifacts.manifests[source.object_id]
+    prior_snapshot_calls = artifacts.snapshot_calls
+
+    replay = _create(consumer, client, attachment_object_id=source.object_id)
+
+    assert replay.result is CreateResult.REPLAYED
+    assert replay.intent == intent
+    assert (
+        store.read_by_id(intent_id=intent.intent_id, client_id=client.user_id).pinned
+        == snapshot.ref
+    )
+    assert snapshot.ref.object_id != source.object_id
+    assert artifacts.find_snapshot_calls == 1
+    assert artifacts.get_calls == 0
+    assert artifacts.snapshot_calls == prior_snapshot_calls
+    assert artifacts.pin_calls == 1
+
+
+def test_snapshot_source_deleted_after_lookup_gets_one_bounded_recovery_lookup() -> (
+    None
+):
+    consumer, store, artifacts = _service()
+    client = _principal()
+    source = artifacts.add_durable(owner_id=client.user_id)
+    artifacts.delete_source_on_first_find = True
+
+    with pytest.raises(AttachmentStoreFailure) as failure:
+        _create(consumer, client, attachment_object_id=source.object_id)
+
+    assert failure.value.operation is AttachmentStoreOperation.GET_MANIFEST
+    assert failure.value.code is ArtifactErrorCode.OBJECT_NOT_FOUND
+    record = store.read_by_key(client_id=client.user_id, request_key="intent-key-01")
+    assert record is not None and record.pinned is None
+    assert artifacts.find_snapshot_calls == 2
+    assert artifacts.get_calls == 1
+    assert artifacts.snapshot_calls == artifacts.pin_calls == 0
+
+
+def test_wrong_snapshot_source_lineage_fails_before_source_read_or_pin() -> None:
+    consumer, store, artifacts = _service()
+    client = _principal()
+    selected = artifacts.add_durable(owner_id=client.user_id)
+    other = artifacts.add_durable(owner_id=client.user_id)
+    intent = store.create_intent(
+        NewIntent(
+            client.user_id,
+            "intent-key-01",
+            UUID("00000000-0000-4000-8000-000000000001"),
+            2,
+            300,
+            selected.object_id,
+        )
+    ).intent
+    assert intent is not None
+    other_snapshot = artifacts.snapshot_to_temp(
+        principal=client,
+        source=other,
+        request_key=f"eintent-snapshot:{intent.intent_id}",
+    )
+    artifacts.manifests.pop(selected.object_id)
+
+    with pytest.raises(AttachmentStoreFailure) as failure:
+        _create(consumer, client, attachment_object_id=selected.object_id)
+
+    assert failure.value.operation is AttachmentStoreOperation.FIND_SNAPSHOT
+    assert failure.value.code is ArtifactErrorCode.IDEMPOTENCY_CONFLICT
+    assert other_snapshot.ref.object_id != selected.object_id
+    assert artifacts.get_calls == artifacts.pin_calls == 0
+    assert artifacts.snapshot_calls == 1
+    assert (
+        store.read_by_id(intent_id=intent.intent_id, client_id=client.user_id).pinned
+        is None
+    )
+
+
+def test_unknown_snapshot_commit_is_recovered_without_duplicate_copy() -> None:
+    consumer, store, artifacts = _service()
+    client = _principal()
+    source = artifacts.add_durable(owner_id=client.user_id)
+    artifacts.snapshot_outcome_unknown = True
+
+    result = _create(consumer, client, attachment_object_id=source.object_id)
+
+    assert result.result is CreateResult.CREATED
+    assert result.intent is not None
+    pinned = store.read_by_id(
+        intent_id=result.intent.intent_id, client_id=client.user_id
+    ).pinned
+    assert pinned is not None and pinned.object_id != source.object_id
+    assert pinned.sha256 == source.sha256 and pinned.size_bytes == source.size_bytes
+    assert artifacts.find_snapshot_calls == 2
+    assert artifacts.get_calls == 1
+    assert artifacts.snapshot_calls == artifacts.pin_calls == 1
+
+
+def test_snapshot_pin_failure_then_source_deletion_replays_same_full_ref() -> None:
+    consumer, store, artifacts = _service()
+    client = _principal()
+    source = artifacts.add_durable(owner_id=client.user_id)
+    artifacts.pin_error_once = ArtifactErrorCode.STORAGE_UNAVAILABLE
+
+    with pytest.raises(AttachmentStoreFailure):
+        _create(consumer, client, attachment_object_id=source.object_id)
+    snapshot = artifacts.snapshots[
+        (
+            client.user_id,
+            f"eintent-snapshot:{store.read_by_key(client_id=client.user_id, request_key='intent-key-01').intent.intent_id}",
+        )
+    ][1]
+    artifacts.manifests.pop(source.object_id)
+
+    replay = _create(consumer, client, attachment_object_id=source.object_id)
+
+    assert replay.result is CreateResult.REPLAYED
+    record = store.read_by_id(
+        intent_id=replay.intent.intent_id, client_id=client.user_id
+    )
+    assert record.pinned == snapshot.ref
+    assert record.pinned.object_id != source.object_id
+    assert artifacts.get_calls == 1
+    assert artifacts.find_snapshot_calls == 2
+    assert artifacts.snapshot_calls == 1
+    assert artifacts.pin_calls == 2
 
 
 def test_changed_selected_attachment_object_id_conflicts_without_second_pin() -> None:

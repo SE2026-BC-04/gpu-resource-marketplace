@@ -46,6 +46,7 @@ class AttachmentStoreOperation(StrEnum):
     UPLOAD = "upload"
     FINALIZE_UPLOAD = "finalize_upload"
     GET_MANIFEST = "get_manifest"
+    FIND_SNAPSHOT = "find_snapshot"
     SNAPSHOT_TO_TEMP = "snapshot_to_temp"
     PIN_ATTACHMENT = "pin_attachment"
     DELETE = "delete"
@@ -109,7 +110,9 @@ class AttachmentConsumer:
             lambda: self._store.reserve_upload(principal=principal, request=request),
         )
         if not isinstance(reservation, UploadReservation):
-            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
         try:
             reservation_id = reservation.reservation_id
             object_id = reservation.object_id
@@ -118,11 +121,15 @@ class AttachmentConsumer:
                 AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
             ) from None
         if not isinstance(reservation_id, UUID) or not isinstance(object_id, UUID):
-            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
         try:
             existing = _store_call(
                 AttachmentStoreOperation.GET_MANIFEST,
-                lambda: self._store.get_manifest(principal=principal, object_id=object_id),
+                lambda: self._store.get_manifest(
+                    principal=principal, object_id=object_id
+                ),
             )
         except AttachmentStoreFailure as failure:
             if failure.code is not ArtifactErrorCode.OBJECT_VERSION_CONFLICT:
@@ -135,8 +142,13 @@ class AttachmentConsumer:
                 expected_purpose=request.purpose,
                 expected_object_id=object_id,
             )
-            if existing_ref.sha256 != request.sha256 or existing_ref.size_bytes != request.size_bytes:
-                raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+            if (
+                existing_ref.sha256 != request.sha256
+                or existing_ref.size_bytes != request.size_bytes
+            ):
+                raise AttachmentConsumerError(
+                    AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+                )
             return existing_ref
 
         try:
@@ -175,7 +187,9 @@ class AttachmentConsumer:
             expected_object_id=object_id,
         )
         if ref.sha256 != request.sha256 or ref.size_bytes != request.size_bytes:
-            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
         return ref
 
     def pin_attachment(
@@ -227,6 +241,56 @@ class AttachmentConsumer:
             expected_object_id=object_id,
         )
 
+    def find_snapshot(
+        self,
+        *,
+        principal: ArtifactPrincipal,
+        source_object_id: UUID,
+        request_key: str,
+    ) -> AttachmentRef | None:
+        """Resolve the completed TEMP_JOB copy recorded for this source and key.
+
+        The storage port is supplied by the accepted B-STORE snapshot slice. A
+        missing method fails closed; this adapter does not create a fallback
+        lookup or a second persistence contract.
+        """
+        self._require_client(principal)
+        if not isinstance(source_object_id, UUID):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.INVALID_ATTACHMENT
+            )
+        _validate_request_key(request_key)
+        finder = getattr(self._store, "find_snapshot", None)
+        if not callable(finder):
+            raise AttachmentStoreFailure(
+                operation=AttachmentStoreOperation.FIND_SNAPSHOT, code=None
+            )
+        manifest = _store_call(
+            AttachmentStoreOperation.FIND_SNAPSHOT,
+            lambda: finder(
+                principal=principal,
+                source_object_id=source_object_id,
+                request_key=request_key,
+            ),
+        )
+        if manifest is None:
+            return None
+        ref = self._validate_manifest(
+            principal=principal,
+            manifest=manifest,
+            expected_purpose=ArtifactPurpose.TEMP_JOB,
+        )
+        if ref.object_id == source_object_id:
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
+        return ref
+
+    def validate_reference(self, ref: AttachmentRef) -> AttachmentRef:
+        """Validate the complete immutable reference shape from authoritative readback."""
+        _validate_ref(ref)
+        return ref
+
     def snapshot_durable_and_pin(
         self,
         *,
@@ -263,7 +327,9 @@ class AttachmentConsumer:
             or temp_ref.sha256 != source.sha256
             or temp_ref.size_bytes != source.size_bytes
         ):
-            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
         pin = _store_call(
             AttachmentStoreOperation.PIN_ATTACHMENT,
             lambda: self._store.pin_attachment(
@@ -279,7 +345,9 @@ class AttachmentConsumer:
         """Delegate deletion; the store remains authoritative for owner and holds."""
         self._require_client(principal)
         if not isinstance(object_id, UUID):
-            raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.INVALID_ATTACHMENT
+            )
         state = _store_call(
             AttachmentStoreOperation.DELETE,
             lambda: self._store.delete(principal=principal, object_id=object_id),
@@ -288,7 +356,9 @@ class AttachmentConsumer:
             ArtifactState.DELETE_PENDING,
             ArtifactState.DELETED,
         }:
-            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
         return state
 
     @staticmethod
@@ -306,7 +376,9 @@ class AttachmentConsumer:
         expected_ref: AttachmentRef | None = None,
     ) -> AttachmentRef:
         if not isinstance(manifest, ObjectManifest):
-            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
         try:
             owner_id = manifest.owner_id
             state = manifest.state
@@ -317,22 +389,40 @@ class AttachmentConsumer:
                 AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
             ) from None
         if not isinstance(owner_id, UUID) or owner_id != principal.user_id:
-            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
-        if not isinstance(state, ArtifactState) or not isinstance(purpose, ArtifactPurpose):
-            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
+        if not isinstance(state, ArtifactState) or not isinstance(
+            purpose, ArtifactPurpose
+        ):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
         if state is not ArtifactState.AVAILABLE or purpose is not expected_purpose:
-            raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.INVALID_ATTACHMENT
+            )
         _validate_ref(ref)
         if expected_object_id is not None and ref.object_id != expected_object_id:
-            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
-        if expected_ref is not None and _ref_identity(ref) != _ref_identity(expected_ref):
-            raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
+        if expected_ref is not None and _ref_identity(ref) != _ref_identity(
+            expected_ref
+        ):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.INVALID_ATTACHMENT
+            )
         return ref
 
     @staticmethod
-    def _validate_pin(pin: AttachmentPin, *, intent_id: UUID, ref: AttachmentRef) -> None:
+    def _validate_pin(
+        pin: AttachmentPin, *, intent_id: UUID, ref: AttachmentRef
+    ) -> None:
         if not isinstance(pin, AttachmentPin) or not _frozen_dataclass(pin):
-            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
         try:
             returned_intent_id = pin.intent_id
             returned_ref = pin.ref
@@ -341,8 +431,12 @@ class AttachmentConsumer:
                 AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
             ) from None
         _validate_ref(returned_ref)
-        if returned_intent_id != intent_id or _ref_identity(returned_ref) != _ref_identity(ref):
-            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+        if returned_intent_id != intent_id or _ref_identity(
+            returned_ref
+        ) != _ref_identity(ref):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
 
 
 def _validate_reserve_request(request: ReserveUpload) -> None:
@@ -390,7 +484,9 @@ def _validate_intent_id(intent_id: UUID) -> None:
 def _validated_chunks(chunks: Iterable[bytes]) -> Iterable[bytes]:
     for chunk in chunks:
         if not isinstance(chunk, bytes):
-            raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.INVALID_ATTACHMENT
+            )
         yield chunk
 
 
