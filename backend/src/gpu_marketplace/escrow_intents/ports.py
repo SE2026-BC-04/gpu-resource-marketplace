@@ -144,6 +144,8 @@ class PublishResult(StrEnum):
     NOT_PENDING = "NOT_PENDING"
     DEADLINE_PASSED = "DEADLINE_PASSED"
     PIN_MISMATCH = "PIN_MISMATCH"  # the pin is missing or differs from terms.attachment or the chosen object
+    # terms.payer and payer_binding_id are not the client's ACTIVE binding on the chain; no quote is returned
+    PAYER_BINDING_STALE = "PAYER_BINDING_STALE"
 
 
 @dataclass(frozen=True)
@@ -165,9 +167,12 @@ class EscrowIntentStore(Protocol):
     def publish_quote(
         self, *, intent_id: UUID, client_id: UUID, terms: QuoteTerms, signature: bytes
     ) -> PublishOutcome:
-        """Write once, after rechecking PENDING, ``admit_by`` and the pin under the intent lock. Never reprices.
+        """Write once, after rechecking PENDING, ``admit_by``, the pin and the payer binding. Never reprices.
 
-        An equal replay answers ``ALREADY_PUBLISHED`` also after the deadline or the decision.
+        This is the fenced re-check of ``SIGNING.md`` before a quote is returned: the binding is read under the lock a
+        rebind takes. An equal replay answers ``ALREADY_PUBLISHED`` also after the deadline or the decision, except
+        that a ``PENDING`` intent with a stale binding answers ``PAYER_BINDING_STALE``. So return a signature to the
+        client only from ``publish_quote``, also after recovering the stored quote with a readback.
         """
         ...
 
