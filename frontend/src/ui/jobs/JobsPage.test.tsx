@@ -253,7 +253,8 @@ describe("GPU-005 Jobs frontend foundation", () => {
 
     expect(await within(screen.getByRole("region", { name: "Chi tiết công việc" })).findByText("Đang chạy")).toBeInTheDocument();
     expect(getJob).toHaveBeenCalledTimes(2);
-    expect(listJobs).toHaveBeenCalledTimes(2);
+    // Detail reconciliation can render before the list refresh effect runs.
+    await waitFor(() => expect(listJobs).toHaveBeenCalledTimes(2));
     expect(cancelJob).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: "Hủy công việc" })).not.toBeInTheDocument();
   });
