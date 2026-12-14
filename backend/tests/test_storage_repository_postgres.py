@@ -58,7 +58,7 @@ def request(**overrides: object) -> ReserveUpload:
 
 @pytest.fixture
 def database(owner: Engine, alembic_config: Config) -> Engine:  # noqa: F811
-    command.upgrade(alembic_config, "0019_storage_schema")
+    command.upgrade(alembic_config, "0023_escrow_intent_schema")
     return owner
 
 

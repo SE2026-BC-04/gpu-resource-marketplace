@@ -1,8 +1,7 @@
 """B-STORE upload, finalize, download and delete over the repository and a versioned object store.
 
 The repository records each write before it starts; no database transaction is open during object I/O. Keys are derived
-from the object id only. ``pin_attachment`` of ``ArtifactStore`` is not implemented.
-
+from the object id only.
 * A definite refusal closes the operation. An unknown outcome leaves it open, so the object stays charged.
 * Promotion copies the recorded staged version to the final key once, then verifies the final bytes by SHA-256.
 * Delete removes the visible versions. The object becomes ``DELETED`` only when no operation is open.
@@ -22,6 +21,7 @@ from gpu_marketplace.storage.ports import (
     ArtifactErrorCode,
     ArtifactPrincipal,
     ArtifactState,
+    AttachmentPin,
     AttachmentRef,
     ObjectManifest,
     ReserveUpload,
@@ -91,6 +91,9 @@ class S3ArtifactStore:
             return step
         version = self._copy(step, _final(source.object_id), source.content_version)
         return self._repository.complete_snapshot(step, version)
+
+    def pin_attachment(self, *, principal: ArtifactPrincipal, intent_id: UUID, ref: AttachmentRef) -> AttachmentPin:
+        return self._repository.pin(principal.user_id, intent_id, ref)
 
     def _copy(self, step: OperationTicket, source_key: str, source_version: str) -> str:
         """Create and verify the final version of ``step``'s object from one exact source version."""

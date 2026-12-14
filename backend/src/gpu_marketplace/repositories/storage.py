@@ -17,8 +17,10 @@ Promotion is not charged again: the reservation already holds the final copy, an
 object conditionally, so a repeated promotion makes no second version.
 
 A snapshot is an object of origin ``SNAPSHOT``: it has no upload reservation, is charged its size once and is copied
-conditionally, so a retry charges nothing more. Its source cannot be deleted while the copy is unfinished. Pin and
-reconciliation of silent operations are not implemented.
+conditionally, so a retry charges nothing more. Its source cannot be deleted while the copy is unfinished.
+
+A pin takes the intent row first, then the object. A pinned object cannot be deleted until its intent is
+``ABORTED_NO_JOB``; the pin row stays as history. Reconciliation of silent operations is not implemented.
 """
 
 from __future__ import annotations
@@ -43,7 +45,10 @@ from gpu_marketplace.storage.ports import (
     ArtifactErrorCode,
     ArtifactPurpose,
     ArtifactState,
+    AttachmentPin,
     AttachmentRef,
+    IntentFacts,
+    IntentState,
     ObjectManifest,
     ReserveUpload,
     UploadReservation,
@@ -116,6 +121,33 @@ def _copy_source(tx: Transaction, object_id: UUID) -> bool:
         ),
         {"id": object_id},
     ).scalar()
+
+
+def _pinned(tx: Transaction, object_id: UUID) -> bool:
+    return tx.execute(
+        text(
+            "SELECT EXISTS (SELECT 1 FROM storage_attachment_pins p JOIN escrow_intents i ON i.intent_id = p.intent_id"
+            " WHERE p.object_id = :id AND i.state <> 'ABORTED_NO_JOB')"
+        ),
+        {"id": object_id},
+    ).scalar()
+
+
+def _intent_facts(tx: Transaction, intent_id: UUID) -> tuple[IntentFacts, UUID | None] | None:
+    """Lock the intent, then read it: the deadline must come from after the lock wait."""
+    key = {"id": intent_id}
+    locked = tx.execute(text("SELECT 1 FROM escrow_intents WHERE intent_id = :id FOR UPDATE"), key).first()
+    if locked is None:
+        return None
+    row = tx.execute(
+        text(
+            "SELECT client_id, state, quoted_at IS NOT NULL AS quoted, clock_timestamp() >= admit_by AS late,"
+            " attachment_object_id FROM escrow_intents WHERE intent_id = :id"
+        ),
+        key,
+    ).one()
+    facts = IntentFacts(intent_id, row.client_id, IntentState(row.state), row.quoted, row.late)
+    return facts, row.attachment_object_id
 
 
 def _operation_counts(tx: Transaction, object_id: UUID) -> Any:
@@ -521,11 +553,54 @@ class PostgresStorageRepository:
 
         self._write(body)
 
+    def pin(self, owner_id: UUID, intent_id: UUID, ref: AttachmentRef) -> AttachmentPin:
+        """Lock order: the intent, then the object. A replay of the same ``ref`` follows the intent decision."""
+        policy.validate_ref(ref)
+
+        def body(tx: Transaction) -> AttachmentPin:
+            found = _intent_facts(tx, intent_id)
+            facts, chosen = found if found is not None else (None, None)
+            pinned = tx.execute(
+                text(
+                    "SELECT object_id, content_version, sha256, size_bytes FROM storage_attachment_pins"
+                    " WHERE intent_id = :id"
+                ),
+                {"id": intent_id},
+            ).first()
+            existing = (
+                None
+                if pinned is None
+                else AttachmentRef(pinned.object_id, pinned.content_version, pinned.sha256, pinned.size_bytes)
+            )
+            if policy.check_pinnable(facts, client_id=owner_id, ref=ref, existing=existing):
+                return AttachmentPin(intent_id, ref)
+            if chosen != ref.object_id:  # the pin names the object chosen at create
+                raise _fail(ArtifactErrorCode.IDEMPOTENCY_CONFLICT)
+            row = _lock_object(tx, ref.object_id, owner_id)
+            policy.check_attachable(_manifest(row), client_id=owner_id, ref=ref)
+            tx.execute(
+                text(
+                    "INSERT INTO storage_attachment_pins (intent_id, object_id, content_version, sha256, size_bytes)"
+                    " VALUES (:intent, :object, :version, :sha, :size)"
+                ),
+                {
+                    "intent": intent_id,
+                    "object": ref.object_id,
+                    "version": ref.content_version,
+                    "sha": ref.sha256,
+                    "size": ref.size_bytes,
+                },
+            )
+            return AttachmentPin(intent_id, ref)
+
+        return self._write(body)
+
     def mark_delete(self, owner_id: UUID, object_id: UUID) -> ArtifactState:
         def body(tx: Transaction) -> ArtifactState:
             row = _lock_object(tx, object_id, owner_id)
-            # No pin writer exists yet; the revision that adds pins must check them here.
-            policy.check_delete(ArtifactState(row.state), pinned=False, copy_source=_copy_source(tx, object_id))
+            policy.check_delete(
+                ArtifactState(row.state), pinned=_pinned(tx, object_id), copy_source=_copy_source(tx, object_id)
+            )
             tx.execute(
                 text(
                     "UPDATE storage_objects SET state = 'DELETE_PENDING',"

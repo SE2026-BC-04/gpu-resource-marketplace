@@ -49,7 +49,7 @@ RECEIPT = "0018_signed_result_read_grants"
 STORAGE = "0019_storage_schema"
 CHAIN = "0020_chain_index_schema"
 WALLET = "0021_wallet_binding_schema"
-HEAD = "0022_chain_relay_schema"
+HEAD = "0023_escrow_intent_schema"
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
 

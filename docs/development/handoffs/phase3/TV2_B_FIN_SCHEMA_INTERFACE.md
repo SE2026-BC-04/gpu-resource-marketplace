@@ -138,6 +138,13 @@ TV4 answered `ACK_WITH_ACTIONS` on #215 at `7cfa475`: `escrow_intents` is the si
   - **`PATCH` direction (D3):** the new versioned commercial write takes `expected_listing_version` as a canonical decimal string. It is not mandatory for v1 Create or `PATCH`, and the mock price is not reinterpreted. A legacy edit that really changes a commercial field also bumps `listing_version`. API-LIST-01..08 and authorization are unchanged.
   - **Open for TV4 and TV2:** exact DTO, routing, error mapping and coexistence tests, before the public API is implemented.
 
+**As implemented by `0023_escrow_intent_schema` (PROPOSED, no G3).** Port: `escrow_intents/ports.py`; adapter: `repositories/escrow_intents.py`; pins: `storage_attachment_pins` with `pin_attachment` in the storage repository. Differences from the table above and still open:
+
+- A `signature` column (65 bytes) is stored with the quote.
+- `listing_id` has no foreign key, so deleting a legacy Listing behaves as before; `create_intent` checks that it exists.
+- Only `gpm_api_rw` has grants. Reads for the Indexer, Relayer and Manager and `UPDATE` of the decision columns wait for their consumers and B-ADMIT.
+- `publish_quote` does not re-check that the payer binding is still current; who does that, and in which transaction, is open (`SIGNING.md`, intents that are not admitted yet).
+
 ### 2.3 B04D: actions, attempts, nonce lanes (A-RELAY)
 
 **`chain_actions`** (D15-01, D15-02, D15-03, D15-05): `id`; deployment key (target); `action_id` (for `mintClaim` it is `claimId`); `kind`; `selector`; `calldata`; `call_fingerprint bytes32`; `decision` (1 or 2 exactly when `kind = 'SETTLE'`); `expected_digest`; `business_id` (`escrowId`, `anchorId`, `claimId` or `providerRef`); `obligation_id`; `state`; `quarantine_reason`; `due_at`; `close_block_number`; `close_block_hash`; `close_digest`; `precondition_code`; `event_tx_hash`; `event_log_index`; `version`; `purged_at`.
