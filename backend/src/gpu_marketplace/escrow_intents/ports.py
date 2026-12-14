@@ -1,0 +1,178 @@
+"""PROPOSED escrow intent port for D-QUOTE and E-INTENT (interface §2.2.1, ``DEC-P3-EINTENT-IMPLEMENTATION-01``).
+
+No table, adapter or grant exists yet. TV4 computes the fingerprint and the quote terms and signs outside database
+locks; TV5 orchestrates create, publish and recovery; TV2 implements this port.
+
+* The client id comes from the authenticated Client principal, never from a request body.
+* ``intent_id`` and ``admit_by`` come from the server and the database clock.
+* Every write raises ``CommitOutcomeUnknown`` when its commit cannot be confirmed. Never resend blindly and never sign
+  again: read back. A readback takes the lock the write holds, so ``None`` means rolled back, also when no row exists.
+* Any other store failure raises ``IntentStoreUnavailable`` with nothing durable.
+* Passing ``admit_by`` decides nothing by itself: no pin is released and nothing is refunded.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+from typing import Protocol
+from uuid import UUID
+
+from gpu_marketplace.common.chain_values import (
+    MAX_UINT256,
+    DeploymentKey,
+    require,
+    require_bytes,
+    require_int,
+)
+from gpu_marketplace.storage.ports import AttachmentRef, IntentState
+
+_REQUEST_KEY = re.compile(r"[ -~]{8,128}")  # same set as Job submission
+_MAX_INT32 = 2**31 - 1
+
+
+class IntentStoreUnavailable(Exception):
+    """The store failed with nothing durable. Carries no SQL, key or value."""
+
+
+def require_request_key(request_key: object) -> None:
+    require(type(request_key) is str and _REQUEST_KEY.fullmatch(request_key) is not None, "request_key")
+
+
+@dataclass(frozen=True)
+class NewIntent:
+    """Every field is compared on replay."""
+
+    client_id: UUID
+    request_key: str  # scoped to the client
+    listing_id: UUID
+    requested_gpu_count: int
+    duration_seconds: int
+    attachment_object_id: UUID | None  # the client's chosen object; content identity comes later from the pin
+
+    def __post_init__(self) -> None:
+        require(isinstance(self.client_id, UUID), "client_id")
+        require_request_key(self.request_key)
+        require(isinstance(self.listing_id, UUID), "listing_id")
+        require_int(self.requested_gpu_count, "requested_gpu_count", minimum=1, maximum=_MAX_INT32)
+        require_int(self.duration_seconds, "duration_seconds", minimum=1, maximum=_MAX_INT32)
+        require(self.attachment_object_id is None or isinstance(self.attachment_object_id, UUID), "attachment_object_id")
+
+
+@dataclass(frozen=True)
+class Intent:
+    intent_id: UUID
+    request: NewIntent
+    state: IntentState
+    created_at: datetime
+    admit_by: datetime  # database time; a quote and an admission are refused at or after it
+
+
+class CreateResult(StrEnum):
+    CREATED = "CREATED"
+    REPLAYED = "REPLAYED"  # the same request; the original intent, whatever its state
+    IDEMPOTENCY_CONFLICT = "IDEMPOTENCY_CONFLICT"  # the key holds another request; nothing changed
+    LISTING_NOT_FOUND = "LISTING_NOT_FOUND"
+
+
+@dataclass(frozen=True)
+class CreateOutcome:
+    result: CreateResult
+    intent: Intent | None  # set for CREATED and REPLAYED
+
+
+@dataclass(frozen=True)
+class QuoteTerms:
+    """What is stored once per intent. All of it is the replay identity; the signature alone is not.
+
+    ``request_sha256`` is TV4's canonical quote request fingerprint. ``expires_at`` is chain time in Unix seconds and is
+    never compared with ``admit_by``.
+    """
+
+    request_sha256: bytes
+    price_per_gpu_second_base_units: int
+    price_version: int
+    listing_version: int
+    deployment: DeploymentKey
+    escrow_id: bytes  # one intent only, never reused
+    payer: bytes
+    payee: bytes
+    amount: int
+    expires_at: int
+    provider_ref: bytes
+    provider_version: int
+    payer_binding_id: UUID
+    attachment: AttachmentRef | None  # must equal the pin of the intent
+
+    def __post_init__(self) -> None:
+        require_bytes(self.request_sha256, 32, "request_sha256")
+        require_int(
+            self.price_per_gpu_second_base_units, "price_per_gpu_second_base_units", minimum=1, maximum=MAX_UINT256
+        )
+        require_int(self.price_version, "price_version", minimum=1)
+        require_int(self.listing_version, "listing_version", minimum=1)
+        require(isinstance(self.deployment, DeploymentKey), "deployment")
+        require_bytes(self.escrow_id, 32, "escrow_id", nonzero=True)
+        require_bytes(self.payer, 20, "payer", nonzero=True)
+        require_bytes(self.payee, 20, "payee", nonzero=True)
+        require_int(self.amount, "amount", minimum=1, maximum=MAX_UINT256)
+        require_int(self.expires_at, "expires_at", minimum=1)
+        require_bytes(self.provider_ref, 32, "provider_ref", nonzero=True)
+        require_int(self.provider_version, "provider_version", minimum=1)
+        require(isinstance(self.payer_binding_id, UUID), "payer_binding_id")
+        require(self.attachment is None or isinstance(self.attachment, AttachmentRef), "attachment")
+
+
+def require_signature(signature: object) -> None:
+    require_bytes(signature, 65, "signature", nonzero=True)
+
+
+@dataclass(frozen=True)
+class StoredQuote:
+    terms: QuoteTerms
+    signature: bytes
+    quoted_at: datetime
+
+
+class PublishResult(StrEnum):
+    PUBLISHED = "PUBLISHED"
+    ALREADY_PUBLISHED = "ALREADY_PUBLISHED"  # equal terms; the stored quote and signature are returned
+    QUOTE_CONFLICT = "QUOTE_CONFLICT"  # other terms are stored, or the escrow_id belongs to another intent
+    INTENT_NOT_FOUND = "INTENT_NOT_FOUND"  # unknown or another client's
+    NOT_PENDING = "NOT_PENDING"
+    DEADLINE_PASSED = "DEADLINE_PASSED"
+    PIN_MISMATCH = "PIN_MISMATCH"  # the pin is missing or differs from terms.attachment or the chosen object
+
+
+@dataclass(frozen=True)
+class PublishOutcome:
+    result: PublishResult
+    quote: StoredQuote | None  # set for PUBLISHED and ALREADY_PUBLISHED
+
+
+@dataclass(frozen=True)
+class IntentRecord:
+    intent: Intent
+    pinned: AttachmentRef | None
+    quote: StoredQuote | None
+
+
+class EscrowIntentStore(Protocol):
+    def create_intent(self, new: NewIntent) -> CreateOutcome: ...
+
+    def publish_quote(
+        self, *, intent_id: UUID, client_id: UUID, terms: QuoteTerms, signature: bytes
+    ) -> PublishOutcome:
+        """Write once, after rechecking PENDING, ``admit_by`` and the pin under the intent lock. Never reprices.
+
+        An equal replay answers ``ALREADY_PUBLISHED`` also after the deadline or the decision.
+        """
+        ...
+
+    def read_intent(self, *, intent_id: UUID, client_id: UUID) -> IntentRecord | None: ...
+
+    def read_intent_by_key(self, *, client_id: UUID, request_key: str) -> IntentRecord | None:
+        """Waits for a concurrent ``create_intent`` of the same key, also when no row exists yet."""
+        ...

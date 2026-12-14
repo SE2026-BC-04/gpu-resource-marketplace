@@ -109,6 +109,16 @@ def finished(repository: PostgresStorageRepository, owner_id: UUID, key: str = "
     return repository.complete_finalize(promote, "final-1")
 
 
+def finished_durable(
+    repository: PostgresStorageRepository, owner_id: UUID, key: str = "durable-key-1"
+) -> ObjectManifest:
+    reservation = repository.reserve(owner_id, request(purpose=ArtifactPurpose.DURABLE_USER, request_key=key))
+    upload = repository.begin_upload(owner_id, reservation.object_id)
+    repository.complete_upload(upload, "staged-1")
+    promote = repository.begin_finalize(owner_id, reservation.object_id)
+    return repository.complete_finalize(promote, "final-1")
+
+
 def test_reserve_charges_both_ledgers_once_and_replays_by_request_key(database, repository) -> None:  # noqa: ANN001
     client = new_client(database)
 
@@ -286,3 +296,76 @@ def test_a_listing_taken_while_a_writer_was_open_cannot_confirm_the_delete(datab
     assert checkpoint == 1
     assert repository.confirm_deleted(object_id, checkpoint=checkpoint, remaining_versions=0)
     assert ledger(database) == (0, 0, 0)
+
+
+def _race(*calls) -> list[object]:  # noqa: ANN002
+    barrier = threading.Barrier(len(calls))
+    outcomes: list[object] = [None] * len(calls)
+
+    def run(index: int, call) -> None:  # noqa: ANN001
+        barrier.wait()
+        try:
+            outcomes[index] = call()
+        except ArtifactError as error:
+            outcomes[index] = error.code
+
+    threads = [threading.Thread(target=run, args=item) for item in enumerate(calls)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return outcomes
+
+
+def test_concurrent_snapshots_of_one_key_make_one_copy(database, repository) -> None:  # noqa: ANN001
+    client = new_client(database)
+    source = finished_durable(repository, client).ref
+
+    for attempt in range(5):
+        key = f"snapshot-key-{attempt}"
+        outcomes = _race(*[lambda: repository.begin_snapshot(client, source, key)] * 2)
+
+        assert outcomes.count(ArtifactErrorCode.UPLOAD_IN_PROGRESS) == 1
+        winner = next(outcome for outcome in outcomes if not isinstance(outcome, ArtifactErrorCode))
+        repository.close_failed(winner)
+        repository.mark_delete(client, winner.object_id)
+        assert repository.confirm_deleted(
+            winner.object_id, checkpoint=repository.delete_checkpoint(winner.object_id), remaining_versions=0
+        )
+
+
+def test_a_source_delete_and_a_snapshot_never_both_win(database, repository) -> None:  # noqa: ANN001
+    client = new_client(database)
+
+    for attempt in range(5):
+        source = finished_durable(repository, client, f"durable-key-{attempt}").ref
+        copied, deleted = _race(
+            lambda: repository.begin_snapshot(client, source, f"snapshot-key-{attempt}"),
+            lambda: repository.mark_delete(client, source.object_id),
+        )
+
+        if deleted is ArtifactErrorCode.OBJECT_HELD:  # the snapshot came first
+            repository.close_failed(copied)
+            repository.mark_delete(client, copied.object_id)
+            repository.mark_delete(client, source.object_id)
+            gone = (copied.object_id, source.object_id)
+        else:
+            assert (copied, deleted) == (ArtifactErrorCode.OBJECT_VERSION_CONFLICT, ArtifactState.DELETE_PENDING)
+            gone = (source.object_id,)
+        for object_id in gone:
+            assert repository.confirm_deleted(
+                object_id, checkpoint=repository.delete_checkpoint(object_id), remaining_versions=0
+            )
+
+
+def test_concurrent_snapshots_of_two_sources_under_one_key_conflict(database, repository) -> None:  # noqa: ANN001
+    client = new_client(database)
+    first = finished_durable(repository, client).ref
+    second = finished_durable(repository, client, "durable-key-2").ref
+
+    outcomes = _race(
+        lambda: repository.begin_snapshot(client, first, "snapshot-key-1"),
+        lambda: repository.begin_snapshot(client, second, "snapshot-key-1"),
+    )
+
+    assert outcomes.count(ArtifactErrorCode.IDEMPOTENCY_CONFLICT) == 1

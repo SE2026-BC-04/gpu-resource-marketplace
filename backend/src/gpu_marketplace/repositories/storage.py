@@ -14,8 +14,11 @@ calls ``begin_*``, performs the write outside any transaction and reports the re
 * Any failed or unconfirmed commit is ``STORAGE_UNAVAILABLE``: repeat the call with the same identifiers.
 
 Promotion is not charged again: the reservation already holds the final copy, and the adapter must create the final
-object conditionally, so a repeated promotion makes no second version. Snapshot, pin and reconciliation of silent
-operations are not implemented.
+object conditionally, so a repeated promotion makes no second version.
+
+A snapshot is an object of origin ``SNAPSHOT``: it has no upload reservation, is charged its size once and is copied
+conditionally, so a retry charges nothing more. Its source cannot be deleted while the copy is unfinished. Pin and
+reconciliation of silent operations are not implemented.
 """
 
 from __future__ import annotations
@@ -76,7 +79,7 @@ class OperationTicket:
 
 
 _OBJECT = """
-SELECT id, owner_id, purpose, state, size_bytes, sha256, content_type, staging_version_id, content_version, generation,
+SELECT id, owner_id, purpose, origin, state, source_object_id, source_content_version, size_bytes, sha256, content_type, staging_version_id, content_version, generation,
        attempts, created_at, available_at, reserved_until <= clock_timestamp() AS expired,
        EXISTS (SELECT 1 FROM storage_operations o WHERE o.object_id = storage_objects.id AND o.state = 'OPEN'
                AND o.lease_expires_at > clock_timestamp()) AS busy
@@ -94,6 +97,25 @@ def _lock_object(tx: Transaction, object_id: UUID, owner_id: UUID | None = None)
     if locked is None or (owner_id is not None and locked.owner_id != owner_id):
         raise _fail(ArtifactErrorCode.OBJECT_NOT_FOUND)
     return tx.execute(text(_OBJECT), {"id": object_id}).one()
+
+
+def _upload_reservation(row: Any) -> Any:
+    if row.origin != "UPLOAD":
+        raise _fail(ArtifactErrorCode.OBJECT_NOT_FOUND)
+    return row
+
+
+def _copy_source(tx: Transaction, object_id: UUID) -> bool:
+    """A snapshot of this object may still be copied: unfinished and retryable, or written under a live lease."""
+    return tx.execute(
+        text(
+            "SELECT EXISTS (SELECT 1 FROM storage_objects s WHERE s.source_object_id = :id"
+            " AND s.state IN ('RESERVED', 'STAGING', 'VERIFYING') AND (s.reserved_until > clock_timestamp()"
+            " OR EXISTS (SELECT 1 FROM storage_operations o WHERE o.object_id = s.id AND o.state = 'OPEN'"
+            " AND o.lease_expires_at > clock_timestamp())))"
+        ),
+        {"id": object_id},
+    ).scalar()
 
 
 def _operation_counts(tx: Transaction, object_id: UUID) -> Any:
@@ -114,6 +136,15 @@ def _owner_quota(tx: Transaction, owner_id: UUID, purpose: str) -> Any:
         ),
         {"owner": owner_id, "purpose": purpose},
     ).one()
+
+
+def _ensure_quota_rows(tx: Transaction, owner_id: UUID, purpose: str) -> None:
+    insert = (
+        "INSERT INTO storage_quotas (id, scope, owner_id, purpose) VALUES (:id, :scope, :owner, :purpose)"
+        " ON CONFLICT DO NOTHING"
+    )
+    tx.execute(text(insert), {"id": uuid4(), "scope": "OWNER", "owner": owner_id, "purpose": purpose})
+    tx.execute(text(insert), {"id": uuid4(), "scope": "GLOBAL", "owner": None, "purpose": None})
 
 
 def _global_quota(tx: Transaction) -> Any:
@@ -258,12 +289,7 @@ class PostgresStorageRepository:
         )
 
         def body(tx: Transaction) -> UploadReservation:
-            insert_quota = (
-                "INSERT INTO storage_quotas (id, scope, owner_id, purpose) VALUES (:id, :scope, :owner, :purpose)"
-                " ON CONFLICT DO NOTHING"
-            )
-            tx.execute(text(insert_quota), {"id": uuid4(), "scope": "OWNER", "owner": owner_id, "purpose": purpose})
-            tx.execute(text(insert_quota), {"id": uuid4(), "scope": "GLOBAL", "owner": None, "purpose": None})
+            _ensure_quota_rows(tx, owner_id, purpose)
             # The owner row serializes replays of one request key.
             owner = _owner_quota(tx, owner_id, purpose)
             existing = tx.execute(
@@ -318,7 +344,7 @@ class PostgresStorageRepository:
 
     def begin_upload(self, owner_id: UUID, object_id: UUID) -> OperationTicket:
         def body(tx: Transaction) -> OperationTicket:
-            row = _lock_object(tx, object_id, owner_id)
+            row = _upload_reservation(_lock_object(tx, object_id, owner_id))
             policy.check_upload(ArtifactState(row.state), expired=row.expired, busy=row.busy)
             policy.check_attempts(started=row.attempts, max_attempts=self._limits.max_attempts)
             if row.attempts:  # the reservation covers the first staged version
@@ -357,7 +383,7 @@ class PostgresStorageRepository:
         """An ``ObjectManifest`` is the replay of a finished finalize."""
 
         def body(tx: Transaction) -> OperationTicket | ObjectManifest:
-            row = _lock_object(tx, object_id, owner_id)
+            row = _upload_reservation(_lock_object(tx, object_id, owner_id))
             step = policy.check_finalize(
                 ArtifactState(row.state),
                 staged=row.staging_version_id is not None,
@@ -370,7 +396,94 @@ class PostgresStorageRepository:
 
         return self._write(body)
 
+    def begin_snapshot(
+        self, owner_id: UUID, source: AttachmentRef, request_key: str
+    ) -> OperationTicket | ObjectManifest:
+        """An ``ObjectManifest`` is the replay of a finished copy. The source is checked only for a new key."""
+        policy.validate_ref(source)
+        policy.validate_request_key(request_key)
+        purpose = ArtifactPurpose.TEMP_JOB.value
+        find = text(
+            "SELECT id FROM storage_objects WHERE owner_id = :owner AND origin = 'SNAPSHOT' AND request_key = :key"
+        )
+        key = {"owner": owner_id, "key": request_key}
+
+        def body(tx: Transaction) -> OperationTicket | ObjectManifest:
+            _ensure_quota_rows(tx, owner_id, purpose)
+            # Objects first (source, then an existing copy), then quota. The source lock serializes with its delete.
+            tx.execute(text("SELECT 1 FROM storage_objects WHERE id = :id FOR UPDATE"), {"id": source.object_id})
+            known = tx.execute(find, key).scalar()
+            if known is not None:
+                _lock_object(tx, known, owner_id)
+            owner = _owner_quota(tx, owner_id, purpose)  # serializes replays of one request key
+            existing = tx.execute(find, key).scalar()
+            if existing is None:
+                return self._new_snapshot(tx, owner, owner_id, source, request_key)
+            row = tx.execute(text(_OBJECT), {"id": existing}).one()
+            step = policy.check_snapshot_replay(
+                AttachmentRef(row.source_object_id, row.source_content_version, row.sha256, row.size_bytes),
+                source=source,
+                target=ArtifactState(row.state),
+                expired=row.expired,
+                busy=row.busy,
+            )
+            if step is policy.SnapshotStep.REPLAY:
+                return _manifest(row)
+            return self._start(tx, row, kind="SNAPSHOT_COPY", state="VERIFYING", charged=0)
+
+        return self._write(body)
+
+    def _new_snapshot(
+        self, tx: Transaction, owner: Any, owner_id: UUID, source: AttachmentRef, request_key: str
+    ) -> OperationTicket:
+        original = tx.execute(text(_OBJECT), {"id": source.object_id}).first()
+        if original is None or original.owner_id != owner_id or original.state == ArtifactState.DELETED:
+            raise _fail(ArtifactErrorCode.OBJECT_NOT_FOUND)
+        policy.check_snapshot_source(_manifest(original) if original.content_version else None, ref=source)
+        total = _global_quota(tx)
+        policy.check_quota(
+            limit=self._limits.temp_quota_bytes,
+            used=owner.used_bytes,
+            reserved=owner.reserved_bytes,
+            requested=source.size_bytes,
+        )
+        policy.check_quota(
+            limit=self._limits.global_physical_bytes,
+            used=total.physical_bytes,
+            reserved=0,
+            requested=source.size_bytes,
+        )
+        copy_id = uuid4()
+        tx.execute(
+            text(
+                "INSERT INTO storage_objects (id, owner_id, purpose, origin, request_key, size_bytes, sha256,"
+                " content_type, source_object_id, source_content_version, reserved_until) VALUES (:id, :owner,"
+                " 'TEMP_JOB', 'SNAPSHOT', :key, :size, :sha, :type, :source, :version, clock_timestamp() + :ttl)"
+            ),
+            {
+                "id": copy_id,
+                "owner": owner_id,
+                "key": request_key,
+                "size": source.size_bytes,
+                "sha": source.sha256,
+                "type": original.content_type,
+                "source": source.object_id,
+                "version": source.content_version,
+                "ttl": self._limits.reservation_ttl,
+            },
+        )
+        _add_logical(tx, owner.id, reserved=source.size_bytes)
+        _add_physical(tx, total.id, source.size_bytes)
+        row = tx.execute(text(_OBJECT), {"id": copy_id}).one()
+        return self._start(tx, row, kind="SNAPSHOT_COPY", state="VERIFYING", charged=source.size_bytes)
+
+    def complete_snapshot(self, ticket: OperationTicket, content_version: str) -> ObjectManifest:
+        return self._publish(ticket, content_version, kind="SNAPSHOT_COPY")
+
     def complete_finalize(self, ticket: OperationTicket, content_version: str) -> ObjectManifest:
+        return self._publish(ticket, content_version, kind="PROMOTE")
+
+    def _publish(self, ticket: OperationTicket, content_version: str, *, kind: str) -> ObjectManifest:
         def publish(tx: Transaction, row: Any) -> None:
             tx.execute(
                 text(
@@ -385,7 +498,7 @@ class PostgresStorageRepository:
         manifest = self._complete(
             ticket,
             content_version,
-            kind="PROMOTE",
+            kind=kind,
             expected=ArtifactState.VERIFYING,
             replayed=lambda row: row.content_version == content_version,
             apply=publish,
@@ -411,8 +524,8 @@ class PostgresStorageRepository:
     def mark_delete(self, owner_id: UUID, object_id: UUID) -> ArtifactState:
         def body(tx: Transaction) -> ArtifactState:
             row = _lock_object(tx, object_id, owner_id)
-            # No pin or snapshot writer exists yet; the revision that adds pins must check them here.
-            policy.check_delete(ArtifactState(row.state), pinned=False, copy_source=False)
+            # No pin writer exists yet; the revision that adds pins must check them here.
+            policy.check_delete(ArtifactState(row.state), pinned=False, copy_source=_copy_source(tx, object_id))
             tx.execute(
                 text(
                     "UPDATE storage_objects SET state = 'DELETE_PENDING',"
@@ -470,7 +583,11 @@ class PostgresStorageRepository:
                 _add_logical(tx, owner.id, reserved=-row.size_bytes)
             else:
                 _add_logical(tx, owner.id, used=-row.size_bytes)
-            charged = policy.reservation_physical_bytes(row.size_bytes) + max(row.attempts - 1, 0) * row.size_bytes
+            if row.origin == "SNAPSHOT":  # one conditional copy, charged once
+                charged = row.size_bytes
+            else:
+                charged = policy.reservation_physical_bytes(row.size_bytes)
+                charged += max(row.attempts - 1, 0) * row.size_bytes
             _add_physical(tx, total.id, -charged)
             return True
 

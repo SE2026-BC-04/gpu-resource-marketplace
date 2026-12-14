@@ -1,0 +1,390 @@
+"""TV5's adapter-free E-ATTACH consumer orchestration.
+
+The consumer uses the canonical ArtifactStore value types and protocol from
+``gpu_marketplace.storage.ports``. Store adapters, routes, and persistence
+remain owned by TV2.
+It preserves the complete immutable ref for the quote consumer; it does not
+define a competing fingerprint. Quote construction uses
+``gpu_marketplace.storage.policy.attachment_identity(ref)``.
+
+All methods receive the authenticated principal. They never accept an owner ID
+from a request. The caller supplies an already-created, server-owned intent ID;
+this module does not create or persist intents and does not transfer pins to
+Jobs. Storage owns atomic authorization, idempotency, and pin conflict checks.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from dataclasses import is_dataclass
+from enum import StrEnum
+import re
+from typing import TypeVar
+from uuid import UUID
+
+from gpu_marketplace.storage.ports import (
+    ArtifactError,
+    ArtifactErrorCode,
+    ArtifactPrincipal,
+    ArtifactPurpose,
+    ArtifactState,
+    ArtifactStore,
+    AttachmentPin,
+    AttachmentRef,
+    ObjectManifest,
+    ReserveUpload,
+    UploadReservation,
+)
+
+_LOWER_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_REQUEST_KEY = re.compile(r"[ -~]{8,128}\Z")
+_T = TypeVar("_T")
+
+
+class AttachmentStoreOperation(StrEnum):
+    RESERVE_UPLOAD = "reserve_upload"
+    UPLOAD = "upload"
+    FINALIZE_UPLOAD = "finalize_upload"
+    GET_MANIFEST = "get_manifest"
+    SNAPSHOT_TO_TEMP = "snapshot_to_temp"
+    PIN_ATTACHMENT = "pin_attachment"
+    DELETE = "delete"
+
+
+class AttachmentConsumerErrorCode(StrEnum):
+    FORBIDDEN = "FORBIDDEN"
+    INVALID_ATTACHMENT = "INVALID_ATTACHMENT"
+    STORE_CONTRACT_VIOLATION = "STORE_CONTRACT_VIOLATION"
+
+
+class AttachmentConsumerError(Exception):
+    """Redacted local consumer failure; contains no object or credential data."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+class AttachmentStoreFailure(Exception):
+    """Redacted operation/code for a failed injected store call.
+
+    Provider exception text and chaining are discarded. ``code`` retains the
+    canonical ArtifactErrorCode when supplied by the store, otherwise ``None``.
+    """
+
+    def __init__(
+        self, *, operation: AttachmentStoreOperation, code: ArtifactErrorCode | None
+    ) -> None:
+        self.operation = operation
+        self.code = code
+        code_value = code.value if isinstance(code, ArtifactErrorCode) else code
+        super().__init__(f"{operation.value}:{code_value or 'UNCLASSIFIED'}")
+
+
+class AttachmentConsumer:
+    """Orchestrate consumer calls while leaving durable semantics to the store."""
+
+    def __init__(self, *, store: ArtifactStore) -> None:
+        self._store = store
+
+    def prepare_upload(
+        self,
+        *,
+        principal: ArtifactPrincipal,
+        request: ReserveUpload,
+        chunks: Iterable[bytes],
+    ) -> AttachmentRef:
+        """Reserve, stream, and finalize using the caller's stable request key.
+
+        ``chunks`` must be the complete content. A retry resends it from the
+        beginning; the store replaces staging bytes rather than appending.
+        No automatic retry is attempted. The operation and recognized error
+        code are returned in ``AttachmentStoreFailure`` so the caller can retry
+        with the same request key and reservation identity after STORAGE_UNAVAILABLE.
+        """
+        self._require_client(principal)
+        _validate_reserve_request(request)
+        reservation = _store_call(
+            AttachmentStoreOperation.RESERVE_UPLOAD,
+            lambda: self._store.reserve_upload(principal=principal, request=request),
+        )
+        if not isinstance(reservation, UploadReservation):
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+        try:
+            reservation_id = reservation.reservation_id
+            object_id = reservation.object_id
+        except AttributeError:
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            ) from None
+        if not isinstance(reservation_id, UUID) or not isinstance(object_id, UUID):
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+        try:
+            existing = _store_call(
+                AttachmentStoreOperation.GET_MANIFEST,
+                lambda: self._store.get_manifest(principal=principal, object_id=object_id),
+            )
+        except AttachmentStoreFailure as failure:
+            if failure.code is not ArtifactErrorCode.OBJECT_VERSION_CONFLICT:
+                raise
+            existing = None
+        if existing is not None:
+            existing_ref = self._validate_manifest(
+                principal=principal,
+                manifest=existing,
+                expected_purpose=request.purpose,
+                expected_object_id=object_id,
+            )
+            if existing_ref.sha256 != request.sha256 or existing_ref.size_bytes != request.size_bytes:
+                raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+            return existing_ref
+
+        try:
+            _store_call(
+                AttachmentStoreOperation.UPLOAD,
+                lambda: self._store.upload(
+                    principal=principal,
+                    reservation_id=reservation_id,
+                    chunks=_validated_chunks(chunks),
+                ),
+            )
+        except AttachmentStoreFailure as failure:
+            if failure.code is not ArtifactErrorCode.OBJECT_VERSION_CONFLICT:
+                raise
+            # A prior finalize may have reached VERIFYING before its commit
+            # outcome became unknown. Upload cannot alter that recorded staged
+            # version; asking finalize again lets the store reconcile it or
+            # return the state-specific failure without copying another version.
+            manifest = _store_call(
+                AttachmentStoreOperation.FINALIZE_UPLOAD,
+                lambda: self._store.finalize_upload(
+                    principal=principal, reservation_id=reservation_id
+                ),
+            )
+        else:
+            manifest = _store_call(
+                AttachmentStoreOperation.FINALIZE_UPLOAD,
+                lambda: self._store.finalize_upload(
+                    principal=principal, reservation_id=reservation_id
+                ),
+            )
+        ref = self._validate_manifest(
+            principal=principal,
+            manifest=manifest,
+            expected_purpose=request.purpose,
+            expected_object_id=object_id,
+        )
+        if ref.sha256 != request.sha256 or ref.size_bytes != request.size_bytes:
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+        return ref
+
+    def pin_attachment(
+        self,
+        *,
+        principal: ArtifactPrincipal,
+        server_owned_intent_id: UUID,
+        ref: AttachmentRef,
+    ) -> AttachmentPin:
+        """Delegate pin/replay precedence to the store for this intent and ref.
+
+        In particular, a terminal historical pin must be resolved before any
+        object-manifest lookup; ADMITTED/ABORTED_NO_JOB pins are not active.
+        """
+        self._require_client(principal)
+        _validate_intent_id(server_owned_intent_id)
+        _validate_ref(ref)
+        pin = _store_call(
+            AttachmentStoreOperation.PIN_ATTACHMENT,
+            lambda: self._store.pin_attachment(
+                principal=principal, intent_id=server_owned_intent_id, ref=ref
+            ),
+        )
+        self._validate_pin(pin, intent_id=server_owned_intent_id, ref=ref)
+        return pin
+
+    def snapshot_durable_and_pin(
+        self,
+        *,
+        principal: ArtifactPrincipal,
+        server_owned_intent_id: UUID,
+        source: AttachmentRef,
+        request_key: str,
+    ) -> AttachmentPin:
+        """Snapshot an owned DURABLE_USER ref to TEMP_JOB, then pin it.
+
+        ``server_owned_intent_id`` must already be a stable server-owned identity.
+        The store checks the owner-scoped key and full source identity before
+        requiring a live source, so a committed snapshot can be replayed after
+        source deletion. Never generate a new key for an uncertain snapshot.
+        This method does not persist intent state or transfer/release Job pins.
+        """
+        self._require_client(principal)
+        _validate_intent_id(server_owned_intent_id)
+        _validate_ref(source)
+        _validate_request_key(request_key)
+        snapshot = _store_call(
+            AttachmentStoreOperation.SNAPSHOT_TO_TEMP,
+            lambda: self._store.snapshot_to_temp(
+                principal=principal, source=source, request_key=request_key
+            ),
+        )
+        temp_ref = self._validate_manifest(
+            principal=principal,
+            manifest=snapshot,
+            expected_purpose=ArtifactPurpose.TEMP_JOB,
+        )
+        if (
+            temp_ref.object_id == source.object_id
+            or temp_ref.sha256 != source.sha256
+            or temp_ref.size_bytes != source.size_bytes
+        ):
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+        pin = _store_call(
+            AttachmentStoreOperation.PIN_ATTACHMENT,
+            lambda: self._store.pin_attachment(
+                principal=principal, intent_id=server_owned_intent_id, ref=temp_ref
+            ),
+        )
+        self._validate_pin(pin, intent_id=server_owned_intent_id, ref=temp_ref)
+        return pin
+
+    def delete_owned_attachment(
+        self, *, principal: ArtifactPrincipal, object_id: UUID
+    ) -> ArtifactState:
+        """Delegate deletion; the store remains authoritative for owner and holds."""
+        self._require_client(principal)
+        if not isinstance(object_id, UUID):
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+        state = _store_call(
+            AttachmentStoreOperation.DELETE,
+            lambda: self._store.delete(principal=principal, object_id=object_id),
+        )
+        if not isinstance(state, ArtifactState) or state not in {
+            ArtifactState.DELETE_PENDING,
+            ArtifactState.DELETED,
+        }:
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+        return state
+
+    @staticmethod
+    def _require_client(principal: ArtifactPrincipal) -> None:
+        if not isinstance(principal.user_id, UUID) or principal.role != "CLIENT":
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.FORBIDDEN)
+
+    @staticmethod
+    def _validate_manifest(
+        *,
+        principal: ArtifactPrincipal,
+        manifest: ObjectManifest,
+        expected_purpose: ArtifactPurpose,
+        expected_object_id: UUID | None = None,
+        expected_ref: AttachmentRef | None = None,
+    ) -> AttachmentRef:
+        if not isinstance(manifest, ObjectManifest):
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+        try:
+            owner_id = manifest.owner_id
+            state = manifest.state
+            purpose = manifest.purpose
+            ref = manifest.ref
+        except AttributeError:
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            ) from None
+        if not isinstance(owner_id, UUID) or owner_id != principal.user_id:
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+        if not isinstance(state, ArtifactState) or not isinstance(purpose, ArtifactPurpose):
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+        if state is not ArtifactState.AVAILABLE or purpose is not expected_purpose:
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+        _validate_ref(ref)
+        if expected_object_id is not None and ref.object_id != expected_object_id:
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+        if expected_ref is not None and _ref_identity(ref) != _ref_identity(expected_ref):
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+        return ref
+
+    @staticmethod
+    def _validate_pin(pin: AttachmentPin, *, intent_id: UUID, ref: AttachmentRef) -> None:
+        if not isinstance(pin, AttachmentPin) or not _frozen_dataclass(pin):
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+        try:
+            returned_intent_id = pin.intent_id
+            returned_ref = pin.ref
+        except AttributeError:
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            ) from None
+        _validate_ref(returned_ref)
+        if returned_intent_id != intent_id or _ref_identity(returned_ref) != _ref_identity(ref):
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION)
+
+
+def _validate_reserve_request(request: ReserveUpload) -> None:
+    if not isinstance(request, ReserveUpload) or not _frozen_dataclass(request):
+        raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+    if (
+        type(request.size_bytes) is not int
+        or request.size_bytes <= 0
+        or not isinstance(request.sha256, str)
+        or _LOWER_SHA256.fullmatch(request.sha256) is None
+        or not isinstance(request.content_type, str)
+        or not request.content_type
+    ):
+        raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+    _validate_request_key(request.request_key)
+    if not isinstance(request.purpose, ArtifactPurpose):
+        raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+
+
+def _validate_request_key(value: str) -> None:
+    if not isinstance(value, str) or _REQUEST_KEY.fullmatch(value) is None:
+        raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+
+
+def _validate_ref(ref: AttachmentRef) -> None:
+    if not isinstance(ref, AttachmentRef) or not _frozen_dataclass(ref):
+        raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+    if (
+        not isinstance(ref.object_id, UUID)
+        or not isinstance(ref.content_version, str)
+        or not ref.content_version
+        or not isinstance(ref.sha256, str)
+        or _LOWER_SHA256.fullmatch(ref.sha256) is None
+        or type(ref.size_bytes) is not int
+        or ref.size_bytes <= 0
+    ):
+        raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+
+
+def _validate_intent_id(intent_id: UUID) -> None:
+    if not isinstance(intent_id, UUID):
+        raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+
+
+def _validated_chunks(chunks: Iterable[bytes]) -> Iterable[bytes]:
+    for chunk in chunks:
+        if not isinstance(chunk, bytes):
+            raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+        yield chunk
+
+
+def _store_call(operation: AttachmentStoreOperation, call: Callable[[], _T]) -> _T:
+    try:
+        return call()
+    except AttachmentConsumerError:
+        raise
+    except ArtifactError as exc:
+        code = exc.code if isinstance(exc.code, ArtifactErrorCode) else None
+        raise AttachmentStoreFailure(operation=operation, code=code) from None
+    except Exception as exc:
+        raise AttachmentStoreFailure(operation=operation, code=None) from None
+
+
+def _frozen_dataclass(value: object) -> bool:
+    params = getattr(type(value), "__dataclass_params__", None)
+    return is_dataclass(value) and bool(params and params.frozen)
+
+
+def _ref_identity(ref: AttachmentRef) -> tuple[UUID, str, str, int]:
+    return (ref.object_id, ref.content_version, ref.sha256, ref.size_bytes)

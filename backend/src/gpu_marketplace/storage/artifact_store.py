@@ -1,7 +1,7 @@
 """B-STORE upload, finalize, download and delete over the repository and a versioned object store.
 
 The repository records each write before it starts; no database transaction is open during object I/O. Keys are derived
-from the object id only. ``pin_attachment`` and ``snapshot_to_temp`` of ``ArtifactStore`` are not implemented.
+from the object id only. ``pin_attachment`` of ``ArtifactStore`` is not implemented.
 
 * A definite refusal closes the operation. An unknown outcome leaves it open, so the object stays charged.
 * Promotion copies the recorded staged version to the final key once, then verifies the final bytes by SHA-256.
@@ -22,6 +22,7 @@ from gpu_marketplace.storage.ports import (
     ArtifactErrorCode,
     ArtifactPrincipal,
     ArtifactState,
+    AttachmentRef,
     ObjectManifest,
     ReserveUpload,
     UploadReservation,
@@ -79,10 +80,22 @@ class S3ArtifactStore:
         step = self._repository.begin_finalize(principal.user_id, reservation_id)
         if isinstance(step, ObjectManifest):
             return step
+        version = self._copy(step, _staging(step.object_id), step.staging_version_id)
+        return self._repository.complete_finalize(step, version)
+
+    def snapshot_to_temp(
+        self, *, principal: ArtifactPrincipal, source: AttachmentRef, request_key: str
+    ) -> ObjectManifest:
+        step = self._repository.begin_snapshot(principal.user_id, source, request_key)
+        if isinstance(step, ObjectManifest):
+            return step
+        version = self._copy(step, _final(source.object_id), source.content_version)
+        return self._repository.complete_snapshot(step, version)
+
+    def _copy(self, step: OperationTicket, source_key: str, source_version: str) -> str:
+        """Create and verify the final version of ``step``'s object from one exact source version."""
         try:
-            version = self._objects.copy_once(
-                _staging(step.object_id), step.staging_version_id, _final(step.object_id)
-            )
+            version = self._objects.copy_once(source_key, source_version, _final(step.object_id))
         except StoreRejected:
             self._repository.close_failed(step)
             raise _fail(ArtifactErrorCode.STORAGE_UNAVAILABLE) from None
@@ -95,7 +108,7 @@ class S3ArtifactStore:
         except BaseException:
             self._repository.close_failed(step)
             raise
-        return self._repository.complete_finalize(step, version)
+        return version
 
     def _verify(self, step: OperationTicket, version: str) -> None:
         digest = hashlib.sha256()

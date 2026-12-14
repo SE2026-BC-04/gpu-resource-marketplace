@@ -99,6 +99,17 @@ def check_attachable(manifest: ObjectManifest, *, client_id: UUID, ref: Attachme
         raise ArtifactError(ArtifactErrorCode.OBJECT_VERSION_CONFLICT)
 
 
+def check_snapshot_source(manifest: ObjectManifest | None, *, ref: AttachmentRef) -> None:
+    """For a new snapshot of an object already known to be the client's and not deleted."""
+    if (
+        manifest is None
+        or manifest.state is not ArtifactState.AVAILABLE
+        or manifest.purpose is not ArtifactPurpose.DURABLE_USER
+        or manifest.ref != ref
+    ):
+        raise ArtifactError(ArtifactErrorCode.OBJECT_VERSION_CONFLICT)
+
+
 class FinalizeStep(StrEnum):
     PROMOTE = "PROMOTE"  # copy the recorded staged version to the final key
     RECONCILE = "RECONCILE"  # a promotion was interrupted: inspect the final key first

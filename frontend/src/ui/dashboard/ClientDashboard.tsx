@@ -77,7 +77,15 @@ export function ClientDashboard({ api, user }: { api: JobsApi; user: AuthUser })
             <p className="fx-eyebrow">Live API snapshot</p>
             <h2>Job status</h2>
           </div>
-          {currentResult?.error === null && <span className="client-dashboard__scope">Loaded results only</span>}
+          <div className="client-dashboard__snapshot-actions">
+            {currentResult?.error === null && <span className="client-dashboard__scope">Loaded results only</span>}
+            <button
+              type="button"
+              className="client-dashboard__refresh"
+              disabled={!currentResult || currentResult.error !== null}
+              onClick={() => setReload((version) => version + 1)}
+            >Refresh Jobs</button>
+          </div>
         </div>
 
         {!currentResult && <p role="status">Loading your Jobs…</p>}
