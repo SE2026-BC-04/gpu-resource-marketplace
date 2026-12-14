@@ -374,7 +374,46 @@ WALLET_CHECKS = {
 WALLET_UNIQUES = {"uq_wallet_bindings_version", "uq_wallet_challenges_nonce_digest"}
 WALLET_INDEXES = {"uq_wallet_bindings_active_user", "uq_wallet_bindings_active_address", "ix_wallet_challenges_user"}
 
-ALL_TABLES = EXPECTED_TABLES | PHASE2_TABLES | PHASE3_TABLES | STORAGE_TABLES | CHAIN_TABLES | WALLET_TABLES
+RELAY_TABLES = {"chain_actions", "chain_nonce_lanes", "chain_tx_attempts"}
+RELAY_FOREIGN_KEYS = {
+    "fk_chain_nonce_lanes_open_action": (
+        "chain_nonce_lanes", ("open_action_ref",), "chain_actions", ("id",), "RESTRICT",
+    ),
+    "fk_chain_tx_attempts_action": (
+        "chain_tx_attempts", ("action_ref", "chain_id", "target_contract"),
+        "chain_actions", ("id", "chain_id", "target_contract"), "RESTRICT",
+    ),
+    "fk_chain_tx_attempts_lane": (
+        "chain_tx_attempts", ("chain_id", "signer"), "chain_nonce_lanes", ("chain_id", "signer"), "RESTRICT",
+    ),
+    "fk_chain_tx_attempts_replaces": ("chain_tx_attempts", ("replaces",), "chain_tx_attempts", ("id",), "RESTRICT"),
+}
+RELAY_CHECKS = {
+    "ck_chain_actions_values",
+    "ck_chain_actions_kind",
+    "ck_chain_actions_state",
+    "ck_chain_nonce_lanes_values",
+    "ck_chain_nonce_lanes_open",
+    "ck_chain_nonce_lanes_lease",
+    "ck_chain_tx_attempts_values",
+    "ck_chain_tx_attempts_outcome",
+}
+RELAY_UNIQUES = {
+    "uq_chain_actions_action",
+    "uq_chain_actions_target",
+    "uq_chain_tx_attempts_hash",
+    "uq_chain_tx_attempts_replaces",
+}
+RELAY_INDEXES = {
+    "uq_chain_actions_obligation",
+    "ix_chain_actions_due",
+    "uq_chain_tx_attempts_mined",
+    "ix_chain_tx_attempts_action",
+}
+
+ALL_TABLES = (
+    EXPECTED_TABLES | PHASE2_TABLES | PHASE3_TABLES | STORAGE_TABLES | CHAIN_TABLES | WALLET_TABLES | RELAY_TABLES
+)
 ALL_FOREIGN_KEYS = {
     **EXPECTED_FOREIGN_KEYS,
     **PHASE2_FOREIGN_KEYS,
@@ -382,6 +421,7 @@ ALL_FOREIGN_KEYS = {
     **STORAGE_FOREIGN_KEYS,
     **CHAIN_FOREIGN_KEYS,
     **WALLET_FOREIGN_KEYS,
+    **RELAY_FOREIGN_KEYS,
 }
 OUTBOX_REPAIR_CHECKS = {
     "ck_execution_outbox_repair_version_nonneg",
@@ -389,9 +429,9 @@ OUTBOX_REPAIR_CHECKS = {
     "ck_execution_outbox_repair_lease_pair",
     "ck_execution_outbox_repair_state_lease",
 }
-ALL_CHECKS = (EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS | FENCE_CHECKS | PHASE3_CHECKS | STORAGE_CHECKS | CHAIN_CHECKS | WALLET_CHECKS) - SUPERSEDED_CHECKS
-ALL_UNIQUES = EXPECTED_UNIQUES | PHASE2_UNIQUES | PHASE3_UNIQUES | STORAGE_UNIQUES | CHAIN_UNIQUES | WALLET_UNIQUES
-ALL_INDEXES = EXPECTED_INDEXES | PHASE2_INDEXES | PHASE3_INDEXES | STORAGE_INDEXES | CHAIN_INDEXES | WALLET_INDEXES
+ALL_CHECKS = (EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS | FENCE_CHECKS | PHASE3_CHECKS | STORAGE_CHECKS | CHAIN_CHECKS | WALLET_CHECKS | RELAY_CHECKS) - SUPERSEDED_CHECKS
+ALL_UNIQUES = EXPECTED_UNIQUES | PHASE2_UNIQUES | PHASE3_UNIQUES | STORAGE_UNIQUES | CHAIN_UNIQUES | WALLET_UNIQUES | RELAY_UNIQUES
+ALL_INDEXES = EXPECTED_INDEXES | PHASE2_INDEXES | PHASE3_INDEXES | STORAGE_INDEXES | CHAIN_INDEXES | WALLET_INDEXES | RELAY_INDEXES
 
 
 def _constraint_names(kind: type) -> set[str]:
@@ -403,9 +443,9 @@ def _constraint_names(kind: type) -> set[str]:
     }
 
 
-def test_metadata_contains_exactly_the_ten_phase_1b_six_phase_2b_and_twelve_phase_3_tables() -> None:
+def test_metadata_contains_exactly_the_ten_phase_1b_six_phase_2b_and_fifteen_phase_3_tables() -> None:
     assert set(Base.metadata.tables) == ALL_TABLES
-    assert len(ALL_TABLES) == 28
+    assert len(ALL_TABLES) == 31
 
 
 def test_every_table_has_a_named_primary_key() -> None:
