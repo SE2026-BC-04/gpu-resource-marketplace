@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AuthUser, UserRole } from "../../api/auth";
 import { JobsApiError } from "../../api/jobs";
 import type { JobCollectionResponse, JobResponse, JobsApi } from "../../api/jobs";
+import type { Listing, ListingPage, ListingsApi } from "../../api/listings";
 import { JobsPage } from "./JobsPage";
 
 const JOB_ID = "33333333-3333-4333-8333-333333333333";
@@ -34,6 +35,39 @@ function user(role: UserRole): AuthUser {
   return { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", loginName: `test_${role.toLowerCase()}`, role };
 }
 
+function listing(id = LISTING_ID, overrides: Partial<Listing> = {}): Listing {
+  return {
+    id,
+    worker: {
+      id: WORKER_ID,
+      display_name: "GPU Worker",
+      reputation: { successful_jobs: 7, worker_fault_jobs: 1, success_rate: "0.8750" },
+    },
+    gpu_model: "NVIDIA A100",
+    vram_gb: 80,
+    total_gpu_count: 4,
+    allocated_gpu_count: 1,
+    available_gpu_count: 3,
+    status: "ACTIVE",
+    accepting_jobs: true,
+    mock_price_per_hour: "2.50",
+    created_at: "2026-12-14T08:00:00.000000Z",
+    updated_at: "2026-12-14T08:00:00.000000Z",
+    ...overrides,
+  };
+}
+
+function listingsApi(list: ListingsApi["list"]): ListingsApi {
+  return {
+    list,
+    get: vi.fn(),
+    create: vi.fn(),
+    patch: vi.fn(),
+    pause: vi.fn(),
+    resume: vi.fn(),
+  };
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason?: unknown) => void;
@@ -44,7 +78,7 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function setup(role: UserRole = "CLIENT", overrides: Partial<JobsApi> = {}) {
+function setup(role: UserRole = "CLIENT", overrides: Partial<JobsApi> = {}, listings?: ListingsApi) {
   const api: JobsApi = {
     listJobs: vi.fn().mockResolvedValue({ items: [job()], next_cursor: null } satisfies JobCollectionResponse),
     getJob: vi.fn().mockResolvedValue(job()),
@@ -53,7 +87,7 @@ function setup(role: UserRole = "CLIENT", overrides: Partial<JobsApi> = {}) {
     cancelJob: vi.fn().mockResolvedValue(job("CANCELLED")),
     ...overrides,
   };
-  render(<JobsPage api={api} user={user(role)} />);
+  render(<JobsPage api={api} user={user(role)} listingsApi={listings} />);
   return api;
 }
 
@@ -64,6 +98,67 @@ afterEach(() => {
 });
 
 describe("GPU-005 Jobs frontend foundation", () => {
+  it("loads active marketplace Listings and submits the selected Listing ID", async () => {
+    const active = listing();
+    const list = vi.fn().mockResolvedValue({ items: [active], next_cursor: null } satisfies ListingPage);
+    const submitJob = vi.fn().mockResolvedValue(job("QUEUED"));
+    const api = setup("CLIENT", { submitJob }, listingsApi(list));
+
+    const listingSelect = await screen.findByRole("combobox", { name: "Listing có thể nhận Job" });
+    expect(list).toHaveBeenCalledWith(
+      { scope: "marketplace", status: "ACTIVE", limit: 20, cursor: undefined },
+      expect.any(AbortSignal),
+    );
+    expect(screen.getByText(/Danh sách và số GPU còn trống chỉ là ảnh chụp/)).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /GPU Worker · NVIDIA A100 · 80 GB · 3 GPU còn trống/ })).toBeInTheDocument();
+
+    fireEvent.change(listingSelect, { target: { value: LISTING_ID } });
+    fireEvent.click(screen.getByRole("button", { name: "Gửi công việc" }));
+
+    await waitFor(() => expect(submitJob).toHaveBeenCalledWith(expect.objectContaining({
+      request: expect.objectContaining({ listing_id: LISTING_ID, gpu_count: 1, duration_seconds: 60 }),
+    })));
+    expect(await screen.findByText(new RegExp(`Đã gửi công việc ${JOB_ID}`))).toBeInTheDocument();
+    expect(api.submitJob).toHaveBeenCalledOnce();
+  });
+
+  it("filters unavailable Listings and paginates with the opaque cursor unchanged", async () => {
+    const secondId = "22222222-2222-4222-8222-222222222223";
+    const cursor = "opaque/+cursor==";
+    const list = vi.fn()
+      .mockResolvedValueOnce({ items: [
+        listing(LISTING_ID, { status: "PAUSED", accepting_jobs: false }),
+        listing("22222222-2222-4222-8222-222222222224", { available_gpu_count: 0 }),
+      ], next_cursor: cursor })
+      .mockResolvedValueOnce({ items: [listing(secondId, { worker: { ...listing().worker, display_name: "Second Worker" } })], next_cursor: null });
+    setup("CLIENT", {}, listingsApi(list));
+
+    const select = await screen.findByRole("combobox", { name: "Listing có thể nhận Job" });
+    expect(screen.queryByRole("option", { name: /GPU Worker/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Tải thêm Listing" }));
+    await screen.findByRole("option", { name: /Second Worker/ });
+    expect(list).toHaveBeenNthCalledWith(2,
+      { scope: "marketplace", status: "ACTIVE", limit: 20, cursor },
+      expect.any(AbortSignal),
+    );
+    fireEvent.change(select, { target: { value: secondId } });
+    expect(select).toHaveValue(secondId);
+  });
+
+  it("reports Listing read failures safely, retries, and keeps empty submission disabled", async () => {
+    const list = vi.fn()
+      .mockRejectedValueOnce(new Error("provider secret must not reach the page"))
+      .mockResolvedValueOnce({ items: [], next_cursor: null });
+    setup("CLIENT", {}, listingsApi(list));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Không thể tải danh sách Listing.");
+    expect(screen.queryByText(/provider secret/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Thử tải lại Listing" }));
+    expect(await screen.findByText("Chưa có Listing đang nhận Job với GPU còn trống.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Gửi công việc" })).toBeDisabled();
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+
   it("shows loading then empty state and keeps retry available on list error", async () => {
     let resolve!: (value: JobCollectionResponse) => void;
     const listJobs = vi.fn(() => new Promise<JobCollectionResponse>((done) => { resolve = done; }));
