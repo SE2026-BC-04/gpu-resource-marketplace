@@ -15,7 +15,10 @@ from gpu_marketplace.attachments.consumer import (
     AttachmentConsumerError,
     AttachmentConsumerErrorCode,
 )
-from gpu_marketplace.common.chain_values import CommitOutcomeUnknown
+from gpu_marketplace.common.chain_values import (
+    ChainValueError,
+    CommitOutcomeUnknown,
+)
 from gpu_marketplace.escrow_intents.ports import (
     CreateOutcome,
     CreateResult,
@@ -24,7 +27,9 @@ from gpu_marketplace.escrow_intents.ports import (
     IntentRecord,
     IntentStoreUnavailable,
     NewIntent,
+    QuoteTerms,
     StoredQuote,
+    require_signature,
 )
 from gpu_marketplace.storage.ports import ArtifactPrincipal, AttachmentRef, IntentState
 
@@ -71,7 +76,11 @@ class EscrowIntentConsumer:
     def read_intent(
         self, *, principal: ArtifactPrincipal, intent_id: UUID
     ) -> IntentRecord | None:
-        """Read only the authenticated Client's intent; foreign IDs look absent."""
+        """Read the Client's intent without disclosing its stored quote signature.
+
+        A quote signature is returned only by ``publish_quote``, where the
+        store applies its current payer-binding fence. Foreign IDs look absent.
+        """
         self._require_client(principal)
         if not isinstance(intent_id, UUID):
             raise TypeError("intent_id")
@@ -80,8 +89,13 @@ class EscrowIntentConsumer:
         )
         if record is None:
             return None
-        return self._validate_record(
+        validated = self._validate_record(
             record, client_id=principal.user_id, intent_id=intent_id
+        )
+        return IntentRecord(
+            intent=validated.intent,
+            pinned=validated.pinned,
+            quote=None,
         )
 
     def _create_with_recovery(self, request: NewIntent) -> CreateOutcome:
@@ -236,9 +250,16 @@ class EscrowIntentConsumer:
             and record.pinned is None
         ):
             raise IntentStoreUnavailable()
-        if record.quote is not None and (
-            not isinstance(record.quote, StoredQuote)
-            or record.quote.terms.attachment != record.pinned
-        ):
-            raise IntentStoreUnavailable()
+        if record.quote is not None:
+            try:
+                quote = record.quote
+                if not isinstance(quote, StoredQuote) or not isinstance(
+                    quote.terms, QuoteTerms
+                ):
+                    raise IntentStoreUnavailable()
+                require_signature(quote.signature)
+                if quote.terms.attachment != record.pinned:
+                    raise IntentStoreUnavailable()
+            except (AttributeError, ChainValueError, TypeError):
+                raise IntentStoreUnavailable() from None
         return record

@@ -20,7 +20,7 @@ from gpu_marketplace.attachments.consumer import (
     AttachmentStoreFailure,
     AttachmentStoreOperation,
 )
-from gpu_marketplace.common.chain_values import CommitOutcomeUnknown
+from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey
 from gpu_marketplace.escrow_intents.consumer import EscrowIntentConsumer
 from gpu_marketplace.escrow_intents.ports import (
     CreateOutcome,
@@ -29,6 +29,8 @@ from gpu_marketplace.escrow_intents.ports import (
     IntentRecord,
     IntentStoreUnavailable,
     NewIntent,
+    QuoteTerms,
+    StoredQuote,
 )
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 from gpu_marketplace.storage.ports import (
@@ -318,6 +320,78 @@ def _create(
         duration_seconds=duration,
         attachment_object_id=attachment_object_id,
     )
+
+
+def _stored_quote() -> StoredQuote:
+    return StoredQuote(
+        terms=QuoteTerms(
+            request_sha256=bytes(32),
+            price_per_gpu_second_base_units=1,
+            price_version=1,
+            listing_version=1,
+            deployment=DeploymentKey(31337, b"\x01" * 20, b"\x02" * 32),
+            escrow_id=b"\x03" * 32,
+            payer=b"\x04" * 20,
+            payee=b"\x05" * 20,
+            amount=60,
+            expires_at=1_800_000_000,
+            provider_ref=b"\x06" * 32,
+            provider_version=1,
+            payer_binding_id=uuid4(),
+            attachment=None,
+        ),
+        signature=b"\x11" * 65,
+        quoted_at=_NOW,
+    )
+
+
+def test_read_intent_never_discloses_stored_quote_signature() -> None:
+    consumer, store, _ = _service()
+    client = _principal()
+    created = _create(consumer, client)
+    assert created.intent is not None
+    stored_quote = _stored_quote()
+    with store._lock:
+        record = store._records[created.intent.intent_id]
+        store._records[created.intent.intent_id] = replace(record, quote=stored_quote)
+
+    public_record = consumer.read_intent(
+        principal=client, intent_id=created.intent.intent_id
+    )
+
+    assert public_record is not None
+    assert public_record.intent == created.intent
+    assert public_record.quote is None
+    assert (
+        store.read_intent(
+            intent_id=created.intent.intent_id, client_id=client.user_id
+        ).quote
+        == stored_quote
+    )
+
+
+@pytest.mark.parametrize(
+    "malformed_quote",
+    [
+        replace(_stored_quote(), terms=object()),
+        replace(_stored_quote(), signature=b"invalid"),
+    ],
+)
+def test_malformed_stored_quote_fails_closed(
+    malformed_quote: StoredQuote,
+) -> None:
+    consumer, store, _ = _service()
+    client = _principal()
+    created = _create(consumer, client)
+    assert created.intent is not None
+    with store._lock:
+        record = store._records[created.intent.intent_id]
+        store._records[created.intent.intent_id] = replace(
+            record, quote=malformed_quote
+        )
+
+    with pytest.raises(IntentStoreUnavailable):
+        consumer.read_intent(principal=client, intent_id=created.intent.intent_id)
 
 
 def test_create_derives_client_identity_and_scopes_same_key_per_client() -> None:
