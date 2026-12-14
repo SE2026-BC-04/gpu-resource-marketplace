@@ -15,6 +15,22 @@ async function mine() {
 }
 
 describe("Listings UI with injected session and test API", () => {
+  it("filters only the loaded page by provider and shows actual reputation and availability", async () => {
+    const api = fakeApi();
+    vi.mocked(api.list).mockResolvedValue({ items: [
+      sample(),
+      sample({ id: "44444444-4444-4444-8444-444444444444", gpu_model: "H100 simulated", available_gpu_count: 0, allocated_gpu_count: 8,
+        worker: { id: "55555555-5555-4555-8555-555555555555", display_name: "Second Provider", reputation: { successful_jobs: 0, worker_fault_jobs: 0, success_rate: null } } }),
+    ], next_cursor: null });
+    render(<ListingsPage session={{ userId: USER_ID, role: "CLIENT" }} api={api} />);
+    await screen.findByText("H100 simulated");
+    fireEvent.change(screen.getByLabelText("Provider on this page"), { target: { value: "second" } });
+    expect(screen.queryByText("A100 simulated")).not.toBeInTheDocument();
+    expect(screen.getByText("Provider: Second Provider")).toBeInTheDocument();
+    expect(screen.getByText("No rated jobs")).toBeInTheDocument();
+    expect(screen.getByText("No unallocated GPUs in this snapshot.")).toBeInTheDocument();
+    expect(api.list).toHaveBeenCalledTimes(1);
+  });
   it("opens a Worker provider deep link in My Listings without exposing mine to a Client", async () => {
     const workerApi = fakeApi();
     const view = render(<ListingsPage session={worker} api={workerApi} initialScope="mine" />);
