@@ -8,6 +8,8 @@ services:
     environment:
       R11_PROXY_CONTROL_TOKEN: ${R11_PROXY_CONTROL_TOKEN:?Set an ephemeral R11 control token}
       R11_PROXY_SIMULATOR_ORIGIN: http://simulator:8080
+      R11_PROXY_SECONDARY_SIMULATOR_ORIGIN: http://simulator-secondary:8080
+      R11_PROXY_SECONDARY_WORKER_ID: ${R11_SECONDARY_WORKER_ID:?Set the disposable secondary Worker identity}
       R11_PROXY_API_ORIGIN: http://api:8000
     networks: [app]
     volumes:
@@ -53,6 +55,40 @@ services:
           create_host_path: false
       - type: bind
         source: ${SIMULATOR_SIGNER_BUNDLE_HOST_PATH:?Set an ephemeral registered signer bundle path}
+        target: /run/simulator/signer-bundle.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./tools/r11_simulator_entry.py
+        target: /run/r11/r11_simulator_entry.py
+        read_only: true
+        bind:
+          create_host_path: false
+
+  simulator-secondary:
+    image: ${GPM_IMAGE_NAMESPACE:-gpu-resource-marketplace}/simulator:${GPM_IMAGE_TAG:-local}
+    pull_policy: never
+    command: ["python", "/run/r11/r11_simulator_entry.py"]
+    environment:
+      SIMULATOR_RUNTIME_PROFILE: /run/simulator/runtime.test-profile.json
+      SIMULATOR_DISPOSABLE_TEST_PROFILE: "1"
+      SIMULATOR_MANAGER_DISPATCH_TOKEN: ${GPU_MARKETPLACE_MANAGER_DISPATCH_TOKEN:?Set an ephemeral Manager dispatch token}
+      SIMULATOR_CALLBACK_TOKEN: ${SIMULATOR_CALLBACK_TOKEN:?Set an ephemeral Simulator callback token}
+      R11_PROXY_CONTROL_TOKEN: ${R11_PROXY_CONTROL_TOKEN:?Set an ephemeral R11 control token}
+    networks: [app]
+    depends_on:
+      r11-proxy:
+        condition: service_healthy
+    volumes:
+      - type: bind
+        source: ${R11_SIMULATOR_PROFILE:?Set the generated R11 Simulator test profile}
+        target: /run/simulator/runtime.test-profile.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${R11_SECONDARY_SIGNER_BUNDLE_HOST_PATH:?Set an ephemeral registered secondary signer bundle path}
         target: /run/simulator/signer-bundle.json
         read_only: true
         bind:
