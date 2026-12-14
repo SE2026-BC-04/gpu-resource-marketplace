@@ -321,17 +321,61 @@ STORAGE_INDEXES = {
     "uq_storage_quotas_global",
 }
 
-ALL_TABLES = EXPECTED_TABLES | PHASE2_TABLES | PHASE3_TABLES | STORAGE_TABLES
-ALL_FOREIGN_KEYS = {**EXPECTED_FOREIGN_KEYS, **PHASE2_FOREIGN_KEYS, **PHASE3_FOREIGN_KEYS, **STORAGE_FOREIGN_KEYS}
+# B04B (0020): the finalized escrow projection; no table references a domain row.
+CHAIN_TABLES = {"chain_blocks", "chain_events", "indexer_checkpoints", "chain_escrows", "indexer_initialization_changes"}
+_STREAM = ("chain_id", "contract", "deployment_id")
+_BLOCK = (*_STREAM, "block_number", "block_hash")
+_EVENT = (*_STREAM, "tx_hash", "log_index")
+
+
+def _event_reference(table: str, prefix: str = "") -> tuple:
+    return (table, (*_STREAM, f"{prefix}tx_hash", f"{prefix}log_index"), "chain_events", _EVENT, "RESTRICT")
+
+
+CHAIN_FOREIGN_KEYS = {
+    "fk_chain_events_block": ("chain_events", _BLOCK, "chain_blocks", _BLOCK, "RESTRICT"),
+    "fk_indexer_checkpoints_block": ("indexer_checkpoints", _BLOCK, "chain_blocks", _BLOCK, "RESTRICT"),
+    "fk_indexer_checkpoints_deploy_block": (
+        "indexer_checkpoints", (*_STREAM, "deploy_block_number"), "chain_blocks", (*_STREAM, "block_number"), "RESTRICT",
+    ),
+    "fk_chain_escrows_funding_event": _event_reference("chain_escrows", "funding_"),
+    "fk_chain_escrows_binding_event": _event_reference("chain_escrows", "binding_"),
+    "fk_chain_escrows_terminal_event": _event_reference("chain_escrows", "terminal_"),
+    "fk_indexer_initialization_changes_event": _event_reference("indexer_initialization_changes"),
+}
+CHAIN_CHECKS = {
+    "ck_chain_blocks_stream",
+    "ck_chain_blocks_values",
+    "ck_chain_events_values",
+    "ck_chain_events_topics",
+    "ck_chain_events_action",
+    "ck_indexer_checkpoints_stream",
+    "ck_indexer_checkpoints_position",
+    "ck_indexer_checkpoints_quarantine_reason",
+    "ck_chain_escrows_terms",
+    "ck_chain_escrows_state_events",
+    "ck_indexer_initialization_changes_terms",
+}
+CHAIN_UNIQUES = {"uq_chain_blocks_hash", "uq_chain_events_stream"}
+CHAIN_INDEXES = {"ix_chain_events_block", "ix_indexer_initialization_changes_stream"}
+
+ALL_TABLES = EXPECTED_TABLES | PHASE2_TABLES | PHASE3_TABLES | STORAGE_TABLES | CHAIN_TABLES
+ALL_FOREIGN_KEYS = {
+    **EXPECTED_FOREIGN_KEYS,
+    **PHASE2_FOREIGN_KEYS,
+    **PHASE3_FOREIGN_KEYS,
+    **STORAGE_FOREIGN_KEYS,
+    **CHAIN_FOREIGN_KEYS,
+}
 OUTBOX_REPAIR_CHECKS = {
     "ck_execution_outbox_repair_version_nonneg",
     "ck_execution_outbox_repair_count_nonneg",
     "ck_execution_outbox_repair_lease_pair",
     "ck_execution_outbox_repair_state_lease",
 }
-ALL_CHECKS = (EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS | FENCE_CHECKS | PHASE3_CHECKS | STORAGE_CHECKS) - SUPERSEDED_CHECKS
-ALL_UNIQUES = EXPECTED_UNIQUES | PHASE2_UNIQUES | PHASE3_UNIQUES | STORAGE_UNIQUES
-ALL_INDEXES = EXPECTED_INDEXES | PHASE2_INDEXES | PHASE3_INDEXES | STORAGE_INDEXES
+ALL_CHECKS = (EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS | FENCE_CHECKS | PHASE3_CHECKS | STORAGE_CHECKS | CHAIN_CHECKS) - SUPERSEDED_CHECKS
+ALL_UNIQUES = EXPECTED_UNIQUES | PHASE2_UNIQUES | PHASE3_UNIQUES | STORAGE_UNIQUES | CHAIN_UNIQUES
+ALL_INDEXES = EXPECTED_INDEXES | PHASE2_INDEXES | PHASE3_INDEXES | STORAGE_INDEXES | CHAIN_INDEXES
 
 
 def _constraint_names(kind: type) -> set[str]:
@@ -343,9 +387,9 @@ def _constraint_names(kind: type) -> set[str]:
     }
 
 
-def test_metadata_contains_exactly_the_ten_phase_1b_six_phase_2b_and_five_phase_3_tables() -> None:
+def test_metadata_contains_exactly_the_ten_phase_1b_six_phase_2b_and_ten_phase_3_tables() -> None:
     assert set(Base.metadata.tables) == ALL_TABLES
-    assert len(ALL_TABLES) == 21
+    assert len(ALL_TABLES) == 26
 
 
 def test_every_table_has_a_named_primary_key() -> None:
