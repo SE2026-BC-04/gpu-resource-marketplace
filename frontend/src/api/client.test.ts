@@ -47,6 +47,20 @@ describe("API client", () => {
     await expect(getApiReadiness()).resolves.toEqual(readiness);
   });
 
+  it.each([
+    ["array", ["unavailable"]],
+    ["object", {}],
+  ])("rejects a non-string $0 readiness component value", async (_kind, componentValue) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({
+        status: "not_ready",
+        components: { database: componentValue },
+      }), { status: 503, headers: { "Content-Type": "application/json" } }),
+    ));
+
+    await expect(getApiReadiness()).rejects.toThrow("API readiness response is invalid");
+  });
+
   it("rejects a status/body mismatch and unknown dependency names", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ status: "ready", components: { database: "ok", made_up: "ok" } }), { status: 200 }),

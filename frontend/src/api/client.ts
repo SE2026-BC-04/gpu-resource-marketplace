@@ -28,6 +28,7 @@ const READINESS_COMPONENTS: readonly ApiReadinessComponent[] = [
   "auth_schema",
   "callback_cleanup",
 ];
+const READINESS_STATES: readonly string[] = ["ok", "unavailable", "unresolved"];
 
 export async function getApiReadiness(signal?: AbortSignal): Promise<ApiReadiness> {
   const response = await fetch(`${config.apiBaseUrl}/health/ready`, {
@@ -65,7 +66,10 @@ export async function getApiReadiness(signal?: AbortSignal): Promise<ApiReadines
   if (
     !Object.hasOwn(componentRecord, "database") ||
     componentNames.some((name) => !READINESS_COMPONENTS.includes(name as ApiReadinessComponent)) ||
-    componentNames.some((name) => !["ok", "unavailable", "unresolved"].includes(String(componentRecord[name])))
+    componentNames.some((name) => {
+      const state = componentRecord[name];
+      return typeof state !== "string" || !READINESS_STATES.includes(state);
+    })
   ) {
     throw new Error("API readiness response is invalid");
   }
