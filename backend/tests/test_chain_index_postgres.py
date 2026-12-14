@@ -42,6 +42,7 @@ from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, Deployment
 from gpu_marketplace.repositories.chain_index import PostgresChainIndexStore
 from gpu_marketplace.repositories.unit_of_work import (
     INDEXER_IDENTITY,
+    Abandon,
     CommitUnknown,
     PostgresUnitOfWork,
 )
@@ -252,6 +253,36 @@ def test_fin10_transitions_without_an_escrow_and_after_a_terminal_state(started,
     assert apply(started, 12, (later,), (change(later, Bound()),)) is ApplyResult.CONFLICT
 
 
+@pytest.mark.parametrize(
+    "steps",
+    (
+        ((0, Bound()), (0, Paid())),  # one event proving two transitions
+        ((1, Bound()), (0, Paid())),  # the order of the changes is not the order of the logs
+    ),
+    ids=("repeated-event", "out-of-order"),
+)
+def test_changes_must_each_have_one_event_in_log_order(started, database: Engine, steps) -> None:  # noqa: ANN001
+    events = (event(11, 0), event(11, 1, tx_hash=w(8)))
+    changes = tuple(change(events[index], kind) for index, kind in steps)
+    stored = snapshot(database)
+    with pytest.raises(ValueError):
+        apply(started, 11, events, changes)
+    assert snapshot(database) == stored
+
+
+def test_change_order_is_by_block_before_log_index(started, database: Engine) -> None:  # noqa: ANN001
+    events = (event(11, 5), event(12, 0))
+    changes = (change(events[1], Bound()), change(events[0], Paid()))
+    stored = snapshot(database)
+    with pytest.raises(ValueError):
+        started.apply_finalized(STREAM, 0, 10, (block(11), block(12)), events, changes)
+    assert snapshot(database) == stored
+
+    changes = (change(events[0], Bound()), change(events[1], Paid()))
+    assert started.apply_finalized(STREAM, 0, 10, (block(11), block(12)), events, changes) is ApplyResult.APPLIED
+    assert escrow_row(database) == (3, 3)
+
+
 def test_a_whole_life_in_one_batch(started, database: Engine) -> None:  # noqa: ANN001
     events = (event(11, 0), event(11, 1, tx_hash=w(8)))
     changes = (change(events[0], Bound()), change(events[1], Paid()))
@@ -350,6 +381,65 @@ def test_an_unknown_commit_is_raised_and_the_readback_settles_it(make_store) -> 
     with pytest.raises(CommitOutcomeUnknown):
         lost.quarantine(STREAM, 0, "GAP")
     assert reader.read_checkpoint(STREAM).quarantine_reason == "GAP"
+
+
+class _LostWithRollback(PostgresUnitOfWork):
+    """Runs every statement, rolls back and reports that the answer was lost.
+
+    The rollback is real; the unknown answer is simulated, not a network fault.
+    """
+
+    def write(self, work, *, report=None):  # noqa: ANN001, ANN201
+        def then_abandon(tx):  # noqa: ANN001, ANN202
+            value = work(tx)
+            return value if isinstance(value, Abandon) else Abandon(value)
+
+        return CommitUnknown(None, super().write(then_abandon, report=report).value)
+
+
+def test_a_rolled_back_initialization_reads_back_absent_and_is_written_once(make_store, database: Engine) -> None:  # noqa: ANN001
+    lost, store = make_store(_LostWithRollback), make_store()
+    with pytest.raises(CommitOutcomeUnknown):
+        lost.start_stream(STREAM, DEPLOY, (DEPLOY_EVENT,), DEPLOY_CHANGES)
+    assert initialization_absent(store.read_initialization(STREAM, 10, (ESCROW,)))
+    assert snapshot(database) == ((), (), (), (), ())
+
+    assert store.start_stream(STREAM, DEPLOY, (DEPLOY_EVENT,), DEPLOY_CHANGES) is StartResult.CREATED
+    assert [len(rows) for rows in snapshot(database)] == [1, 1, 1, 1, 1]
+
+
+def test_a_rolled_back_batch_reads_back_absent_and_is_written_once(started, make_store, database: Engine) -> None:  # noqa: ANN001
+    of = event(11)
+    changes = (change(of, Bound()),)
+    stored = snapshot(database)
+    with pytest.raises(CommitOutcomeUnknown):
+        apply(make_store(_LostWithRollback), 11, (of,), changes)
+    readback = started.read_batch(STREAM, 11, 11)
+    assert (readback.checkpoint.block_number, readback.blocks, readback.events) == (10, (), ())
+    assert not batch_applied(readback, (block(11),), (of,))
+    assert snapshot(database) == stored
+
+    assert apply(started, 11, (of,), changes) is ApplyResult.APPLIED
+    assert escrow_row(database) == (2, 2)
+    assert apply(started, 11, (of,), changes) is ApplyResult.STALE_CHECKPOINT
+    assert [len(rows) for rows in snapshot(database)][1:3] == [2, 2]
+
+
+def test_a_lost_initialization_is_proven_after_the_escrow_was_bound_and_paid(make_store, database: Engine) -> None:  # noqa: ANN001
+    store = make_store()
+    with pytest.raises(CommitOutcomeUnknown):
+        make_store(_LostAfterCommit).start_stream(STREAM, DEPLOY, (DEPLOY_EVENT,), DEPLOY_CHANGES)
+    bound, paid = event(11), event(12)
+    assert apply(store, 11, (bound,), (change(bound, Bound()),)) is ApplyResult.APPLIED
+    assert apply(store, 12, (paid,), (change(paid, Paid()),)) is ApplyResult.APPLIED
+    assert escrow_row(database) == (3, 3)
+
+    stored = snapshot(database)
+    readback = store.read_initialization(STREAM, 10, (ESCROW,))
+    assert readback.checkpoint.block_number == 12
+    assert initialization_applied(readback, STREAM, DEPLOY, (DEPLOY_EVENT,), DEPLOY_CHANGES)
+    assert store.start_stream(STREAM, DEPLOY, (DEPLOY_EVENT,), DEPLOY_CHANGES) is StartResult.ALREADY_RECORDED
+    assert snapshot(database) == stored
 
 
 # --- the A-IDX consumer over the real store -------------------------------------------
