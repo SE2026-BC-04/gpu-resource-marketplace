@@ -507,6 +507,104 @@ def test_a_different_digest_is_a_conflict_with_a_quarantine(relay, manager, data
     assert (state.state, state.quarantine_reason) == ("CONFLICT", "DIGEST_CONFLICT")
 
 
+# --- review findings: quarantine, reconciliation, lease after a lock wait ------------------
+
+
+def test_a_quarantined_action_takes_no_nonce_and_no_replacement(  # noqa: ANN001
+    relay, manager, engines: dict, database: Engine
+) -> None:
+    fresh = pending(relay, manager)
+    claim = lane(relay)
+    relay.quarantine_action(fresh.action_ref, "OPERATOR_STOP")
+    assert relay.open_attempt(claim, attempt(fresh.action_ref)).result is OpenAttemptResult.ACTION_QUARANTINED
+    state = relay.read_lane(LANE)
+    assert (state.open_nonce, state.next_nonce) == (None, 0)
+    assert rows(database, "SELECT 1 FROM chain_tx_attempts") == []
+    direct = (
+        f"UPDATE chain_nonce_lanes SET open_nonce = 0, open_action_ref = '{fresh.action_ref}', next_nonce = 1,"
+        " version = version + 1"
+    )
+    assert refused(engines["relay"], direct) == "trg_chain_nonce_lanes_guard"
+
+    other = pending(relay, manager, 2)
+    claim, _, first_id = opened(relay, other.action_ref)
+    relay.quarantine_action(other.action_ref, "OPERATOR_STOP")
+    replacement = attempt(other.action_ref, 0, tag=1, replaces=first_id)
+    assert relay.open_attempt(claim, replacement).result is OpenAttemptResult.ACTION_QUARANTINED
+    direct = (
+        "INSERT INTO chain_tx_attempts (id, action_ref, chain_id, target_contract, signer, nonce, signed_tx, tx_hash,"
+        f" replaces) SELECT '{UUID(int=9)}', action_ref, chain_id, target_contract, signer, nonce, signed_tx,"
+        f" decode('{w(7).hex()}', 'hex'), id FROM chain_tx_attempts"
+    )
+    assert refused(engines["relay"], direct) == "trg_chain_tx_attempts_guard"
+    assert len(rows(database, "SELECT 1 FROM chain_tx_attempts")) == 1
+
+
+def test_success_waits_for_every_attempt_to_be_reconciled(  # noqa: ANN001
+    relay, manager, engines: dict, database: Engine
+) -> None:
+    item = pending(relay, manager)
+    claim, of, attempt_id = opened(relay, item.action_ref)
+    index(database, item.action)
+    good = proof(item.action, event=(w(900), 0))
+
+    assert relay.close_action(item.action_ref, ClosedState.SUCCEEDED, good, 1) is CloseResult.REFUSED
+    direct = (
+        "UPDATE chain_actions SET state = 'SUCCEEDED', close_block_number = 10,"
+        f" close_block_hash = decode('{w(10).hex()}', 'hex'), close_digest = expected_digest,"
+        f" event_tx_hash = decode('{w(900).hex()}', 'hex'), event_log_index = 0, version = version + 1"
+    )
+    assert refused(engines["relay"], direct) == "trg_chain_actions_guard"
+    assert relay.read_lane(LANE).open_nonce == 0
+
+    assert relay.record_outcome(claim, attempt_id, mined(of)) is RecordResult.RECORDED
+    assert relay.close_action(item.action_ref, ClosedState.SUCCEEDED, good, 1) is CloseResult.CLOSED
+
+
+def test_a_conflict_closure_keeps_the_nonce_until_its_attempt_is_reconciled(  # noqa: ANN001
+    relay, manager, database: Engine
+) -> None:
+    item = pending(relay, manager)
+    claim, of, attempt_id = opened(relay, item.action_ref)
+    index(database)
+    conflict = proof(item.action, digest=w(77))
+
+    assert relay.close_action(item.action_ref, ClosedState.CONFLICT, conflict, 1) is CloseResult.CLOSED
+
+    assert relay.read_lane(LANE).open_nonce == 0
+    assert relay.record_outcome(claim, attempt_id, mined(of, success=False)) is RecordResult.RECORDED
+    assert relay.read_lane(LANE).open_nonce is None
+
+
+@pytest.mark.parametrize("call", ("open", "authorize", "record"))
+def test_a_lease_that_runs_out_during_the_action_lock_wait_is_stale(  # noqa: ANN001
+    relay, manager, database: Engine, call: str
+) -> None:
+    item = pending(relay, manager)
+    if call == "open":
+        lane(relay)
+        of, attempt_id = attempt(item.action_ref), None
+    else:
+        _, of, attempt_id = opened(relay, item.action_ref)
+    claim = relay.claim_lane(LANE, "worker", timedelta(seconds=1))
+    run, expected = {
+        "open": (lambda: relay.open_attempt(claim, of).result, OpenAttemptResult.STALE_LANE),
+        "authorize": (lambda: relay.authorize_send(claim, attempt_id).refusal, SendRefusal.STALE_LANE),
+        "record": (lambda: relay.record_outcome(claim, attempt_id, mined(of)), RecordResult.STALE),
+    }[call]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with database.begin() as holder:
+            holder.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:name, 0))"),
+                {"name": f"chain_action:{item.action_ref}"},
+            )
+            waiting = pool.submit(run)
+            time.sleep(1.5)
+            assert not waiting.done()
+
+        assert waiting.result(timeout=30) is expected
+
+
 # --- concurrency and unknown COMMIT ---------------------------------------------------
 
 
