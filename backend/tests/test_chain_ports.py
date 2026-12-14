@@ -119,7 +119,7 @@ def test_every_kind_belongs_to_exactly_one_signer_role() -> None:
 @pytest.mark.parametrize(
     ("port", "operations"),
     (
-        (index.ChainIndexStore, ("read_checkpoint", "start_stream", "apply_finalized", "quarantine", "read_batch")),
+        (index.ChainIndexStore, ("read_checkpoint", "start_stream", "read_initialization", "apply_finalized", "quarantine", "read_batch")),
         (relay.ChainActionStore, ("enqueue", "read_action")),
         (relay.RelayStore, ("ensure_lane", "claim_lane", "next_pending", "open_attempt", "authorize_send",
                             "record_outcome", "close_action", "quarantine_lane", "quarantine_action",
@@ -329,3 +329,68 @@ def test_the_open_action_is_found_by_reference_when_it_is_outside_the_due_page()
 
     assert store.read_pending(attempt.action_ref) == wanted
     assert list(inspect.signature(relay.RelayStore.read_pending).parameters) == ["self", "action_ref"]
+
+
+# --- B04D: typed readback after an unknown commit of an attempt or an outcome ----------
+
+def signed_attempt(**overrides: object) -> relay.SignedAttempt:
+    values: dict[str, object] = {
+        "action_ref": uuid4(), "nonce": 8, "signed_tx": b"tx", "tx_hash": B32, "replaces": uuid4(),
+        "cleared_block_number": 12, "cleared_block_hash": B32,
+    }
+    return relay.SignedAttempt(**(values | overrides))  # type: ignore[arg-type]
+
+
+def stored_attempt(attempt: relay.SignedAttempt, **overrides: object) -> relay.StoredAttempt:
+    values: dict[str, object] = {
+        "attempt_id": uuid4(), "action_ref": attempt.action_ref, "nonce": attempt.nonce,
+        "signed_tx": attempt.signed_tx, "tx_hash": attempt.tx_hash, "outcome": "MINED_SUCCESS", "block_number": 20,
+        "block_hash": B32, "replaces": attempt.replaces, "cleared_block_number": attempt.cleared_block_number,
+        "cleared_block_hash": attempt.cleared_block_hash, "receipt_status": 1, "event": (B32, 0),
+    }
+    return relay.StoredAttempt(**(values | overrides))  # type: ignore[arg-type]
+
+
+def test_an_attempt_readback_compares_every_written_field() -> None:
+    wanted = signed_attempt()
+    inserted: dict[str, object] = {
+        "outcome": "UNRESOLVED", "block_number": None, "block_hash": None, "receipt_status": None, "event": None,
+    }
+    assert stored_attempt(wanted, **inserted).records_attempt(wanted)
+    for change in ({"action_ref": uuid4()}, {"nonce": 9}, {"signed_tx": b"other"}, {"tx_hash": b"\x07" * 32},
+                   {"replaces": None}, {"cleared_block_number": 13}, {"cleared_block_hash": b"\x07" * 32}):
+        assert not stored_attempt(wanted, **(inserted | change)).records_attempt(wanted)
+    # a row that is not as inserted is contradictory or already resolved, so it proves nothing here
+    for change in ({"outcome": "MINED_SUCCESS"}, {"outcome": "CANNOT_TAKE_EFFECT"}, {"block_number": 20},
+                   {"block_hash": B32}, {"receipt_status": 1}, {"event": (B32, 0)}):
+        assert not stored_attempt(wanted, **(inserted | change)).records_attempt(wanted)
+
+
+def test_an_outcome_readback_compares_the_whole_finality() -> None:
+    finality = relay.Finality(relay.MinedOutcome.MINED_SUCCESS, 20, B32, 1, (B32, 0))
+    wanted = signed_attempt()
+    assert stored_attempt(wanted).records_outcome(finality)
+    for change in ({"outcome": "UNRESOLVED"}, {"block_number": 21}, {"block_hash": b"\x07" * 32},
+                   {"receipt_status": 0}, {"event": (B32, 1)}, {"event": None}):
+        assert not stored_attempt(wanted, **change).records_outcome(finality)
+
+
+def test_an_adapter_that_omits_the_new_fields_proves_nothing() -> None:
+    wanted = signed_attempt()
+    bare = relay.StoredAttempt(
+        uuid4(), wanted.action_ref, wanted.nonce, wanted.signed_tx, wanted.tx_hash, "MINED_SUCCESS", 20, B32
+    )
+    assert not bare.records_attempt(wanted)
+    assert not bare.records_outcome(relay.Finality(relay.MinedOutcome.MINED_SUCCESS, 20, B32, 1, None))
+
+
+def test_a_legacy_readback_does_not_match_an_initial_attempt_whose_fields_are_all_null() -> None:
+    wanted = signed_attempt(replaces=None, cleared_block_number=None, cleared_block_hash=None)
+    legacy = relay.StoredAttempt(
+        uuid4(), wanted.action_ref, wanted.nonce, wanted.signed_tx, wanted.tx_hash, "UNRESOLVED", None, None
+    )
+    assert not legacy.records_attempt(wanted)
+    complete = replace(
+        legacy, replaces=None, cleared_block_number=None, cleared_block_hash=None, receipt_status=None, event=None
+    )
+    assert complete.records_attempt(wanted)

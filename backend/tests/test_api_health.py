@@ -1,3 +1,5 @@
+import json
+
 from fastapi.testclient import TestClient
 
 from gpu_marketplace.api.app import create_app
@@ -76,3 +78,39 @@ def test_unexpected_errors_do_not_expose_exception_details(capsys) -> None:
     assert response.status_code == 500
     assert response.json() == {"detail": "Internal server error"}
     assert "do-not-log-sensitive-details" not in capsys.readouterr().out
+
+
+def test_request_latency_log_uses_route_template_not_concrete_path(capsys) -> None:
+    app = create_app(settings(), database_probe=lambda: True)
+
+    @app.get("/ops/jobs/{job_id}")
+    def job(job_id: str):
+        return {"ok": bool(job_id)}
+
+    with TestClient(app) as client:
+        response = client.get("/ops/jobs/private-job-id")
+
+    assert response.status_code == 200
+    lines = capsys.readouterr().out.splitlines()
+    events = [json.loads(line) for line in lines if line.startswith("{")]
+    observation = next(event for event in events if event["event"] == "api_request_completed")
+    assert observation["http_method"] == "GET"
+    assert observation["http_route"] == "/ops/jobs/{job_id}"
+    assert observation["http_status"] == 200
+    assert observation["duration_ms"] >= 0
+    assert "private-job-id" not in json.dumps(observation)
+
+
+def test_readiness_logs_only_real_dependency_states(capsys) -> None:
+    app = create_app(settings(), database_probe=lambda: True, auth_schema_probe=lambda: False)
+
+    with TestClient(app) as client:
+        response = client.get("/health/ready")
+
+    assert response.status_code == 503
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    dependencies = [event for event in events if event["event"] == "api_dependency_health"]
+    assert [(event["dependency"], event["dependency_status"]) for event in dependencies] == [
+        ("database", "ok"),
+        ("auth_schema", "unavailable"),
+    ]
