@@ -23,6 +23,7 @@ from gpu_marketplace.domain.identity import (
 from gpu_marketplace.domain.jobs import Job, SimulationReference
 from gpu_marketplace.domain.listings import GpuListing
 from gpu_marketplace.domain.storage import StorageObject, StorageOperation, StorageQuota
+from gpu_marketplace.domain.wallet import WalletBinding, WalletChallenge
 
 __all__ = [
     "Allocation",
@@ -49,6 +50,8 @@ __all__ = [
     "StorageQuota",
     "User",
     "UserRole",
+    "WalletBinding",
+    "WalletChallenge",
     "Worker",
     "WorkerPublicKey",
     "WorkerReputationAggregate",

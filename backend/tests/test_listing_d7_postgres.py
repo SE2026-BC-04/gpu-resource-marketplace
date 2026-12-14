@@ -99,7 +99,8 @@ def acl_snapshot(connection):
                 "AND relname NOT IN ('execution_attempts','allocations','execution_outbox',"
                 "'result_inbox','signed_results','job_reputation_contributions','disputes','retention_exceptions',"
                 "'storage_objects','storage_operations','storage_quotas','chain_blocks','chain_events',"
-                "'indexer_checkpoints','chain_escrows','indexer_initialization_changes') "
+                "'indexer_checkpoints','chain_escrows','indexer_initialization_changes','wallet_bindings',"
+                "'wallet_challenges') "
                 "ORDER BY relname"
             )
         ).all(),
