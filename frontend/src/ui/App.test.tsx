@@ -133,6 +133,53 @@ describe("App shell with Login", () => {
     expect(new Headers(request?.headers).get("Authorization")).toBe(`Bearer ${TOKEN}`);
   });
 
+  it("loads a persisted dispute from Client Job History through the authenticated read endpoint", async () => {
+    const jobId = "33333333-3333-4333-8333-333333333355";
+    const historyJob = {
+      id: jobId,
+      listing_id: "11111111-1111-4111-8111-111111111111",
+      gpu_count: 1,
+      duration_seconds: 60,
+      status: "COMPLETED",
+      failure_reason: null,
+      submitted_at: "2026-12-01T10:00:00.000000Z",
+      started_at: "2026-12-01T10:01:00.000000Z",
+      terminal_at: "2026-12-01T10:02:00.000000Z",
+    };
+    const persistedDispute = {
+      id: "44444444-4444-4444-8444-444444444444",
+      job_id: jobId,
+      status: "RESOLVED",
+      decision: "REJECTED",
+      reason: "Persisted client reason",
+      filed_at: "2026-12-01T10:03:00.000000Z",
+      resolved_at: "2026-12-01T11:03:00.000000Z",
+      decision_reason: "Persisted reviewer reason",
+    };
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes(`/api/v1/jobs/${jobId}/dispute`)) return Response.json(persistedDispute);
+      if (url.includes("/api/v1/jobs?")) return Response.json({ items: [historyJob], next_cursor: null });
+      throw new Error("Unexpected test request");
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const { user } = setup({}, "CLIENT");
+
+    fillAndSubmit(user.loginName);
+    expect(await screen.findByRole("heading", { name: "Client Dashboard" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "View Job History" }));
+    expect(await screen.findByRole("heading", { name: "Job History" })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Check dispute status" }));
+
+    expect(await screen.findByText("Persisted reviewer reason")).toBeInTheDocument();
+    const disputeRequest = fetcher.mock.calls.find(([input]) => String(input).includes(`/api/v1/jobs/${jobId}/dispute`));
+    expect(disputeRequest).toBeDefined();
+    expect(disputeRequest?.[1]?.method).toBe("GET");
+    expect(new Headers(disputeRequest?.[1]?.headers).get("Authorization")).toBe(`Bearer ${TOKEN}`);
+    expect(disputeRequest?.[1]?.cache).toBe("no-store");
+    expect(disputeRequest?.[1]?.credentials).toBe("omit");
+  });
+
   it("opens a Job detail from its canonical hash deep link and exposes history navigation", async () => {
     const jobId = "33333333-3333-4333-8333-333333333351";
     const response = {

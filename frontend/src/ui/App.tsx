@@ -2,6 +2,7 @@ import { useMemo, useSyncExternalStore } from "react";
 
 import type { AuthUser } from "../api/auth";
 import { createAdminDashboardApi } from "../api/adminDashboard";
+import { createDisputesApi } from "../api/disputes";
 import { createJobsApi } from "../api/jobs";
 import type { SessionStore } from "../api/session";
 import { PageIntro, StatusPill, Surface } from "./design-system/components";
@@ -49,11 +50,12 @@ function ExplorerPage() {
 
 function WorkspaceContent({ route, session, user, selectedJobId, listingScope }: { route: AppRoute; session: SessionStore; user: AuthUser; selectedJobId: string | null; listingScope: "mine" | "marketplace" }) {
   const jobsApi = useMemo(() => createJobsApi(session), [session]);
+  const disputesApi = useMemo(() => createDisputesApi(session), [session]);
   const adminDashboardApi = useMemo(() => createAdminDashboardApi(session), [session]);
   if (route === "explorer") return <ExplorerPage />;
   if (route === "listings") return <SessionListingsPage key={listingScope} session={session} initialScope={listingScope} />;
   if (route === "jobs") return <SessionJobsPage session={session} selectedJobId={selectedJobId} />;
-  if (route === "history") return <JobHistoryPage api={jobsApi} user={user} />;
+  if (route === "history") return <JobHistoryPage api={jobsApi} disputesApi={disputesApi} user={user} />;
 
   if (user.role === "CLIENT") return <ClientDashboard api={jobsApi} user={user} />;
   if (user.role === "ADMIN") return <AdminDashboard api={adminDashboardApi} />;

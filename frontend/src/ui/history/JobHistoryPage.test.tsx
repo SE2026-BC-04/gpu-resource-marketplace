@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { AuthUser } from "../../api/auth";
 import type { JobCollectionResponse, JobResponse, JobsApi } from "../../api/jobs";
+import { DisputesApiError } from "../../api/disputes";
+import type { DisputeReadResponse, DisputesApi } from "../../api/disputes";
 import { JobHistoryPage } from "./JobHistoryPage";
 
 const CLIENT: AuthUser = { id: "8bf66294-daf8-42fa-a167-50a3a43b7b66", loginName: "client-one", role: "CLIENT" };
@@ -27,6 +29,24 @@ function apiWith(listJobs: JobsApi["listJobs"]): JobsApi {
   return { listJobs, getJob: vi.fn(), submitJob: vi.fn(), cancelJob: vi.fn() };
 }
 
+function disputesApiWith(getForJob: DisputesApi["getForJob"] = vi.fn()): DisputesApi {
+  return { getForJob };
+}
+
+function dispute(jobId: string, overrides: Partial<DisputeReadResponse> = {}): DisputeReadResponse {
+  return {
+    id: "44444444-4444-4444-8444-444444444444",
+    job_id: jobId,
+    status: "OPEN",
+    decision: null,
+    reason: "Capacity was not available",
+    filed_at: "2026-12-01T10:02:00.000000Z",
+    resolved_at: null,
+    decision_reason: null,
+    ...overrides,
+  };
+}
+
 describe("JobHistoryPage", () => {
   it("uses the server cursor and status filter, searches loaded IDs, and links to safe Job details", async () => {
     const failed = job("33333333-3333-4333-8333-333333333341", "FAILED");
@@ -34,7 +54,7 @@ describe("JobHistoryPage", () => {
       .mockResolvedValueOnce({ items: [failed, job("33333333-3333-4333-8333-333333333342", "RUNNING")], next_cursor: "cursor-2" })
       .mockResolvedValueOnce({ items: [job("33333333-3333-4333-8333-333333333343", "COMPLETED")], next_cursor: null })
       .mockResolvedValueOnce({ items: [failed], next_cursor: null });
-    render(<JobHistoryPage api={apiWith(listJobs)} user={CLIENT} />);
+    render(<JobHistoryPage api={apiWith(listJobs)} disputesApi={disputesApiWith()} user={CLIENT} />);
 
     expect(await screen.findByRole("heading", { name: "Job History" })).toBeInTheDocument();
     expect(listJobs).toHaveBeenNthCalledWith(1, { scope: "mine", limit: 20 }, expect.any(AbortSignal));
@@ -54,7 +74,7 @@ describe("JobHistoryPage", () => {
   });
 
   it("shows an explicit loaded-dataset search scope and an empty history state", async () => {
-    render(<JobHistoryPage api={apiWith(vi.fn().mockResolvedValue({ items: [job("33333333-3333-4333-8333-333333333344", "QUEUED")], next_cursor: null } satisfies JobCollectionResponse))} user={CLIENT} />);
+    render(<JobHistoryPage api={apiWith(vi.fn().mockResolvedValue({ items: [job("33333333-3333-4333-8333-333333333344", "QUEUED")], next_cursor: null } satisfies JobCollectionResponse))} disputesApi={disputesApiWith()} user={CLIENT} />);
     expect(await screen.findByText("No completed, failed or cancelled Jobs are in the loaded results.")).toBeInTheDocument();
     expect(screen.getByText(/Search and the All history view apply to loaded results/i)).toBeInTheDocument();
   });
@@ -62,13 +82,64 @@ describe("JobHistoryPage", () => {
   it("keeps the current page while an old identity response resolves late", async () => {
     const pending: Array<(value: JobCollectionResponse) => void> = [];
     const listJobs = vi.fn<JobsApi["listJobs"]>(() => new Promise((resolve) => pending.push(resolve)));
-    const view = render(<JobHistoryPage api={apiWith(listJobs)} user={CLIENT} />);
+    const disputesApi = disputesApiWith();
+    const view = render(<JobHistoryPage api={apiWith(listJobs)} disputesApi={disputesApi} user={CLIENT} />);
     const nextUser: AuthUser = { ...CLIENT, id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", loginName: "client-two" };
-    view.rerender(<JobHistoryPage api={apiWith(listJobs)} user={nextUser} />);
+    view.rerender(<JobHistoryPage api={apiWith(listJobs)} disputesApi={disputesApi} user={nextUser} />);
     await waitFor(() => expect(pending).toHaveLength(2));
     await act(async () => pending[1]({ items: [job("33333333-3333-4333-8333-333333333345", "COMPLETED")], next_cursor: null }));
     expect(await screen.findByText("33333333-3333-4333-8333-333333333345")).toBeInTheDocument();
     await act(async () => pending[0]({ items: [job("33333333-3333-4333-8333-333333333346", "FAILED")], next_cursor: null }));
     expect(screen.queryByText("33333333-3333-4333-8333-333333333346")).not.toBeInTheDocument();
+  });
+
+  it("loads and displays only the persisted dispute projection for a Client-owned history Job", async () => {
+    const completed = job("33333333-3333-4333-8333-333333333351", "COMPLETED");
+    const getForJob = vi.fn<DisputesApi["getForJob"]>().mockResolvedValue(dispute(completed.id));
+    render(<JobHistoryPage
+      api={apiWith(vi.fn().mockResolvedValue({ items: [completed], next_cursor: null }))}
+      disputesApi={disputesApiWith(getForJob)}
+      user={CLIENT}
+    />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Check dispute status" }));
+    expect(await screen.findByText("Persisted dispute record")).toBeInTheDocument();
+    expect(screen.getByText("Capacity was not available")).toBeInTheDocument();
+    expect(screen.getByText("No decision recorded")).toBeInTheDocument();
+    expect(getForJob).toHaveBeenCalledWith(completed.id, expect.any(AbortSignal));
+  });
+
+  it("shows an honest no-visible-record state and retries a temporarily unavailable projection", async () => {
+    const completed = job("33333333-3333-4333-8333-333333333352", "COMPLETED");
+    const getForJob = vi.fn<DisputesApi["getForJob"]>()
+      .mockRejectedValueOnce(new DisputesApiError("DISPUTE_NOT_FOUND", 404))
+      .mockRejectedValueOnce(new DisputesApiError("DEPENDENCY_UNAVAILABLE", 503))
+      .mockResolvedValueOnce(dispute(completed.id, { status: "RESOLVED", decision: "UPHELD", resolved_at: "2026-12-01T11:00:00.000000Z" }));
+    render(<JobHistoryPage
+      api={apiWith(vi.fn().mockResolvedValue({ items: [completed], next_cursor: null }))}
+      disputesApi={disputesApiWith(getForJob)}
+      user={CLIENT}
+    />);
+
+    const action = await screen.findByRole("button", { name: "Check dispute status" });
+    fireEvent.click(action);
+    expect(await screen.findByText("No visible dispute record exists for this Job.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh dispute status" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Dispute status is temporarily unavailable.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry dispute lookup" }));
+    expect(await screen.findByText("Resolved", { selector: "dd" })).toBeInTheDocument();
+    expect(screen.getByText("Upheld")).toBeInTheDocument();
+    expect(getForJob).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not expose the dispute lookup action to a non-Client role", async () => {
+    const worker: AuthUser = { ...CLIENT, role: "WORKER", id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" };
+    render(<JobHistoryPage
+      api={apiWith(vi.fn().mockResolvedValue({ items: [job("33333333-3333-4333-8333-333333333353", "FAILED")], next_cursor: null }))}
+      disputesApi={disputesApiWith()}
+      user={worker}
+    />);
+    await screen.findByText("33333333-3333-4333-8333-333333333353");
+    expect(screen.queryByRole("button", { name: "Check dispute status" })).not.toBeInTheDocument();
   });
 });
