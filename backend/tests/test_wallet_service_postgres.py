@@ -14,17 +14,6 @@ from uuid import UUID
 import pytest
 from coincurve import PrivateKey
 from sqlalchemy.engine import Engine
-
-from gpu_marketplace.chain_accounts.ports import BindResult, ChallengePurpose, IssuedChallenge
-from gpu_marketplace.chain_accounts.recovery_adapter import CoincurveAddressRecovery
-from gpu_marketplace.chain_accounts.siwe_v1 import ProofRefusal, erc191_digest, keccak256
-from gpu_marketplace.chain_accounts.wallet_service import (
-    ProofOutcome,
-    WalletConfig,
-    WalletService,
-    WalletUnavailable,
-)
-from gpu_marketplace.repositories.wallet import PostgresWalletStore
 from test_rollout_readiness_postgres import logins, owner, rolled_out, script  # noqa: F401 - fixtures
 from test_wallet_store_postgres import (  # noqa: F401 - database, make_store, store and user are fixtures
     CHAIN,
@@ -37,6 +26,17 @@ from test_wallet_store_postgres import (  # noqa: F401 - database, make_store, s
     store,
     user,
 )
+
+from gpu_marketplace.chain_accounts.ports import BindResult, ChallengePurpose, IssuedChallenge
+from gpu_marketplace.chain_accounts.recovery_adapter import CoincurveAddressRecovery
+from gpu_marketplace.chain_accounts.siwe_v1 import ProofRefusal, erc191_digest, keccak256
+from gpu_marketplace.chain_accounts.wallet_service import (
+    ProofOutcome,
+    WalletConfig,
+    WalletService,
+    WalletUnavailable,
+)
+from gpu_marketplace.repositories.wallet import PostgresWalletStore
 
 CONFIG = WalletConfig(
     chain_id=CHAIN,
@@ -88,7 +88,9 @@ def test_refusals_of_the_store_and_of_the_proof(store: PostgresWalletStore, data
 
 
 def test_before_and_after_expiry_by_the_database_clock(
-    store: PostgresWalletStore, database: Engine, user: UUID  # noqa: F811
+    store: PostgresWalletStore,  # noqa: F811
+    database: Engine,  # noqa: F811
+    user: UUID,  # noqa: F811
 ) -> None:
     before = _service(store)
     assert _prove(before, user, before.issue_challenge(user, _address(KEY))).status is BindResult.BOUND
@@ -105,7 +107,7 @@ def test_before_and_after_expiry_by_the_database_clock(
     assert count(database, "wallet_bindings") == 1
 
 
-def test_unknown_commits_are_settled_by_the_readback(make_store, database: Engine, user: UUID) -> None:  # noqa: ANN001, F811
+def test_unknown_commits_are_settled_by_the_readback(make_store, database: Engine, user: UUID) -> None:  # noqa: F811
     lost = _service(make_store(_LostAfterCommit))
     issued = lost.issue_challenge(user, _address(KEY))
     outcome = _prove(lost, user, issued)
@@ -116,7 +118,9 @@ def test_unknown_commits_are_settled_by_the_readback(make_store, database: Engin
 
 
 def test_an_unknown_consumption_that_rolled_back_leaves_the_challenge_usable(
-    make_store, database: Engine, user: UUID  # noqa: ANN001, F811
+    make_store,  # noqa: F811
+    database: Engine,  # noqa: F811
+    user: UUID,  # noqa: F811
 ) -> None:
     lost, retry = _service(make_store(_LostWithRollback)), _service(make_store())
     with pytest.raises(WalletUnavailable):

@@ -211,7 +211,7 @@ def test_configuration_is_validated(changes: dict) -> None:
 # --- issue ------------------------------------------------------------------------------
 
 
-def test_a_first_challenge_is_a_bind_with_the_configured_context(service, store, user: UUID) -> None:  # noqa: ANN001
+def test_a_first_challenge_is_a_bind_with_the_configured_context(service, store, user: UUID) -> None:
     issued = service.issue_challenge(user, ADDRESS)
 
     (request,) = store.requests
@@ -225,7 +225,7 @@ def test_a_first_challenge_is_a_bind_with_the_configured_context(service, store,
     assert f"Request ID: {issued.challenge_id}" in lines
 
 
-def test_the_nonce_is_fresh_and_only_its_digest_is_a_lookup_key(service, store, user: UUID) -> None:  # noqa: ANN001
+def test_the_nonce_is_fresh_and_only_its_digest_is_a_lookup_key(service, store, user: UUID) -> None:
     messages = [service.issue_challenge(user, ADDRESS).message for _ in range(3)]
     nonces = [_nonce(message) for message in messages]
 
@@ -235,7 +235,7 @@ def test_the_nonce_is_fresh_and_only_its_digest_is_a_lookup_key(service, store, 
     ]
 
 
-def test_an_account_with_a_binding_gets_a_rebind_of_its_version(service, store, user: UUID) -> None:  # noqa: ANN001
+def test_an_account_with_a_binding_gets_a_rebind_of_its_version(service, store, user: UUID) -> None:
     store.bindings[(user, 31337)] = CurrentBinding(uuid4(), OTHER_ADDRESS, 4)
     service.issue_challenge(user, ADDRESS)
 
@@ -245,13 +245,13 @@ def test_an_account_with_a_binding_gets_a_rebind_of_its_version(service, store, 
 @pytest.mark.parametrize(
     ("user_id", "address"), [("u", ADDRESS), (UUID(int=1), bytes(20)), (UUID(int=1), "0x" + "11" * 20)]
 )
-def test_issue_refuses_other_types_before_any_store_call(service, store, user_id, address) -> None:  # noqa: ANN001
+def test_issue_refuses_other_types_before_any_store_call(service, store, user_id, address) -> None:
     with pytest.raises(ChainValueError):
         service.issue_challenge(user_id, address)
     assert store.calls == []
 
 
-def test_an_unknown_issue_that_committed_returns_the_stored_challenge(service, store, user: UUID) -> None:  # noqa: ANN001
+def test_an_unknown_issue_that_committed_returns_the_stored_challenge(service, store, user: UUID) -> None:
     store.lost["issue_challenge"] = "committed"
     issued = service.issue_challenge(user, ADDRESS)
 
@@ -259,7 +259,7 @@ def test_an_unknown_issue_that_committed_returns_the_stored_challenge(service, s
     assert store.calls == ["read_binding", "issue_challenge", "read_challenge"]
 
 
-def test_an_unknown_issue_that_rolled_back_is_not_resent(service, store, user: UUID) -> None:  # noqa: ANN001
+def test_an_unknown_issue_that_rolled_back_is_not_resent(service, store, user: UUID) -> None:
     store.lost["issue_challenge"] = "rolled_back"
     with pytest.raises(WalletUnavailable):
         service.issue_challenge(user, ADDRESS)
@@ -269,7 +269,7 @@ def test_an_unknown_issue_that_rolled_back_is_not_resent(service, store, user: U
 # --- prove and bind ---------------------------------------------------------------------
 
 
-def test_a_valid_proof_binds_and_reports_the_purpose(service, user: UUID) -> None:  # noqa: ANN001
+def test_a_valid_proof_binds_and_reports_the_purpose(service, user: UUID) -> None:
     first = _prove(service, user, service.issue_challenge(user, ADDRESS))
     assert (first.status, first.version, first.purpose) == (BindResult.BOUND, 1, ChallengePurpose.BIND)
     assert isinstance(first.binding_id, UUID)
@@ -289,7 +289,7 @@ def test_a_valid_proof_binds_and_reports_the_purpose(service, user: UUID) -> Non
         BindResult.PURPOSE_MISMATCH,
     ],
 )
-def test_a_store_refusal_is_reported_with_its_own_label(service, store, user: UUID, result: BindResult) -> None:  # noqa: ANN001
+def test_a_store_refusal_is_reported_with_its_own_label(service, store, user: UUID, result: BindResult) -> None:
     issued = service.issue_challenge(user, ADDRESS)
     store.answer = Binding(result, None, None)
 
@@ -297,7 +297,7 @@ def test_a_store_refusal_is_reported_with_its_own_label(service, store, user: UU
 
 
 @pytest.mark.parametrize("stranger", [True, False], ids=("another-account", "unknown-id"))
-def test_a_challenge_that_is_not_the_accounts_is_not_found(service, store, user: UUID, stranger: bool) -> None:  # noqa: ANN001
+def test_a_challenge_that_is_not_the_accounts_is_not_found(service, store, user: UUID, stranger: bool) -> None:
     issued = service.issue_challenge(user, ADDRESS)
     who, challenge_id = (uuid4(), issued.challenge_id) if stranger else (user, uuid4())
 
@@ -307,7 +307,7 @@ def test_a_challenge_that_is_not_the_accounts_is_not_found(service, store, user:
 
 
 @pytest.mark.parametrize("changes", [{"chain_id": 1}, {"domain": "other.test"}], ids=("chain", "domain"))
-def test_a_challenge_of_another_configuration_is_not_found(store, clock, user: UUID, changes: dict) -> None:  # noqa: ANN001
+def test_a_challenge_of_another_configuration_is_not_found(store, clock, user: UUID, changes: dict) -> None:
     issued = WalletService(store, replace(CONFIG, **changes), RECOVERY, clock=clock).issue_challenge(user, ADDRESS)
     outcome = _prove(WalletService(store, CONFIG, RECOVERY, clock=clock), user, issued)
 
@@ -323,7 +323,7 @@ def test_a_challenge_of_another_configuration_is_not_found(store, clock, user: U
     ],
 )
 def test_a_refused_proof_consumes_nothing(
-    service, store, user: UUID, message: Callable, signature: Callable, refusal: ProofRefusal  # noqa: ANN001
+    service, store, user: UUID, message: Callable, signature: Callable, refusal: ProofRefusal
 ) -> None:
     issued = service.issue_challenge(user, ADDRESS)
     outcome = service.prove_and_bind(user, issued.challenge_id, message(issued.message), signature(issued.message))
@@ -340,14 +340,14 @@ def test_a_refused_proof_consumes_nothing(
     ],
     ids=("1ms-before", "at-expiry", "1ms-after"),
 )
-def test_the_expiry_boundary_by_the_injected_clock(service, clock, user: UUID, age: timedelta, status) -> None:  # noqa: ANN001
+def test_the_expiry_boundary_by_the_injected_clock(service, clock, user: UUID, age: timedelta, status) -> None:
     issued = service.issue_challenge(user, ADDRESS)
     clock.now = NOW + age
 
     assert _prove(service, user, issued).status is status
 
 
-def test_the_recovery_adapter_is_the_injected_one(store, clock, user: UUID) -> None:  # noqa: ANN001
+def test_the_recovery_adapter_is_the_injected_one(store, clock, user: UUID) -> None:
     class Recovery:
         def recover_address(self, digest: bytes, signature: bytes) -> bytes:
             raise ValueError("library detail")
@@ -360,7 +360,7 @@ def test_the_recovery_adapter_is_the_injected_one(store, clock, user: UUID) -> N
 # --- unknown COMMIT of the consumption --------------------------------------------------
 
 
-def test_an_unknown_consumption_is_settled_by_the_nonce_readback(service, store, user: UUID) -> None:  # noqa: ANN001
+def test_an_unknown_consumption_is_settled_by_the_nonce_readback(service, store, user: UUID) -> None:
     issued = service.issue_challenge(user, ADDRESS)
     store.lost["consume_and_bind"] = "committed"
     outcome = _prove(service, user, issued)
@@ -370,7 +370,7 @@ def test_an_unknown_consumption_is_settled_by_the_nonce_readback(service, store,
     assert store.calls[-3:] == ["load_challenge", "consume_and_bind", "read_challenge"]
 
 
-def test_an_unknown_consumption_that_rolled_back_leaves_the_proof_usable(service, store, user: UUID) -> None:  # noqa: ANN001
+def test_an_unknown_consumption_that_rolled_back_leaves_the_proof_usable(service, store, user: UUID) -> None:
     issued = service.issue_challenge(user, ADDRESS)
     store.lost["consume_and_bind"] = "rolled_back"
     with pytest.raises(WalletUnavailable):
@@ -392,7 +392,7 @@ def test_an_unknown_consumption_that_rolled_back_leaves_the_proof_usable(service
     ],
     ids=("absent", "other-account", "no-binding", "wrong-version", "other-challenge"),
 )
-def test_a_readback_that_cannot_be_true_is_not_an_outcome(service, store, user: UUID, broken: Callable) -> None:  # noqa: ANN001
+def test_a_readback_that_cannot_be_true_is_not_an_outcome(service, store, user: UUID, broken: Callable) -> None:
     issued = service.issue_challenge(user, ADDRESS)
     store.lost["consume_and_bind"] = "committed"
     read = store.read_challenge
@@ -412,7 +412,7 @@ def test_a_readback_that_cannot_be_true_is_not_an_outcome(service, store, user: 
         None,
     ],
 )
-def test_a_malformed_consumption_answer_is_a_conflict(service, store, user: UUID, answer: Binding | None) -> None:  # noqa: ANN001
+def test_a_malformed_consumption_answer_is_a_conflict(service, store, user: UUID, answer: Binding | None) -> None:
     issued = service.issue_challenge(user, ADDRESS)
     store.consume_and_bind = lambda challenge_id, user_id: answer
 
@@ -426,7 +426,7 @@ def test_a_malformed_consumption_answer_is_a_conflict(service, store, user: UUID
 @pytest.mark.parametrize(
     "operation", ["read_binding", "issue_challenge", "load_challenge", "consume_and_bind", "read_challenge"]
 )
-def test_a_store_failure_has_a_fixed_text(service, store, user: UUID, operation: str) -> None:  # noqa: ANN001
+def test_a_store_failure_has_a_fixed_text(service, store, user: UUID, operation: str) -> None:
     failure = {operation: RuntimeError("driver detail with a secret")}
     with pytest.raises(WalletUnavailable) as caught:
         if operation in ("read_binding", "issue_challenge"):
@@ -442,7 +442,7 @@ def test_a_store_failure_has_a_fixed_text(service, store, user: UUID, operation:
     assert "secret" not in "".join(traceback.format_exception(caught.value))
 
 
-def test_neither_the_message_nor_the_signature_is_logged_or_raised(service, store, user: UUID, caplog) -> None:  # noqa: ANN001
+def test_neither_the_message_nor_the_signature_is_logged_or_raised(service, store, user: UUID, caplog) -> None:
     caplog.set_level(logging.DEBUG)
     issued = service.issue_challenge(user, ADDRESS)
     signature = _sign(issued.message)
