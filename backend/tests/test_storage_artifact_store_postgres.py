@@ -282,6 +282,16 @@ def test_round_trip_on_the_real_backend(database, make_repository, client) -> No
     assert ledger(database) == (0, 0, 0)
 
 
+class Untouchable:
+    """A repository or object store that fails on any call."""
+
+    def __getattr__(self, name: str):  # noqa: ANN204
+        def call(*_: object, **__: object) -> None:
+            raise AssertionError(f"{name} was called")
+
+        return call
+
+
 @pytest.mark.parametrize("role", ("WORKER", "ADMIN"))
 def test_only_a_client_is_served_even_with_the_owners_id(database, store, client, objects, role) -> None:  # noqa: ANN001, F811
     reservation = reserve(store, client)
@@ -291,8 +301,7 @@ def test_only_a_client_is_served_even_with_the_owners_id(database, store, client
     before = (ledger(database), objects.writes, {key: list(rows) for key, rows in objects.data.items()})
     request = ReserveUpload(ArtifactPurpose.TEMP_JOB, 100, SHA, "text/plain", "request-key-9")
 
-    # with no repository and no object store any access would raise something else
-    for target in (S3ArtifactStore(None, None), store):
+    for target in (S3ArtifactStore(Untouchable(), Untouchable()), store):
         for call in (
             lambda: target.reserve_upload(principal=intruder, request=request),
             lambda: upload(target, intruder, reservation),
