@@ -1,0 +1,295 @@
+# TV2 proposal: D-LIST persistence and the commercial fence
+
+**Delivery ID:** D-LIST (persistence slice). **Change class:** L3 (schema, grants, transaction order).
+
+**Status: PROPOSED, for a scoped G3.** No migration, grant, port or adapter change exists for this proposal. It authorizes none, and it is not acceptance of D-LIST or D-QUOTE.
+
+**Asked for by:** `DEC-P3-EINTENT-CONTRACT-02` D2 ([#272 comment 7704569197](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/272#issuecomment-7704569197)): persistence for the authoritative funded unit price, `listing_version` and `price_version`; the locked current commercial, provider and payee checks at quote commit, publication, release and admission; typed refusal and replay behaviour; lock order.
+
+**Built on:**
+
+| Source | What it fixes |
+|---|---|
+| `TV2_B_FIN_SCHEMA_INTERFACE.md` §2.2.1, version contract (D2, D3 of `DEC-P3-BFIN-INTERFACE-04`) | types, start value, bump rule, `expected_listing_version` |
+| `UNITS_AND_AMOUNT.md` (C-ABI) | base units, `uint256`, amount inputs; price, GPU count, duration and versions stay off chain |
+| `SIGNING.md` §1.3, §2.3, §4 | sign outside locks, fenced re-check, issued quote never repriced |
+| #272 `escrow_intents/ports.py`, #273 `0023_escrow_intent_schema` and `repositories/escrow_intents.py` | the one intent and quote store. Read at `e6068229`, not landed |
+| TV4 [#272 comment 7704455971](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/272#issuecomment-7704455971) | commercial terms come from one trusted Listing snapshot with the merged D-PRICE calculator |
+
+## 1. Scope
+
+In: three columns on `gpu_listings`, their constraints, version trigger and grants; a commit-time guard on `escrow_intents`; the locked checks, refusals and lock order.
+
+Out: `provider_registrations` (B04B-P, §6), admission, funded `BIND`, Job funding link, HTTP route or DTO, quote signing, manifest loading, any new table, role or login, any second Listing or quote store.
+
+## 2. Migration
+
+One revision on TV2's single lane, provisionally `0024_listing_versions`, parent `0023_escrow_intent_schema`. The parent is re-verified at implementation time against the single accepted head of `main`; `0021`, `0022` (#271) and `0023` (#273) are not taken as landed here. It follows the `0023` pattern: live preflight, offline SQL refused, `lock_timeout = '10s'`, privilege read-back before and after.
+
+### 2.1 Columns and constraints
+
+```sql
+ALTER TABLE public.gpu_listings
+    ADD COLUMN price_per_gpu_second_base_units numeric,
+    ADD COLUMN listing_version bigint NOT NULL DEFAULT 1,
+    ADD COLUMN price_version bigint NOT NULL DEFAULT 1,
+    ADD CONSTRAINT ck_gpu_listings_price_base_units CHECK (
+        price_per_gpu_second_base_units IS NULL
+        OR (price_per_gpu_second_base_units > 0
+            AND price_per_gpu_second_base_units <= 115792089237316195423570985008687907853269984665640564039457584007913129639935
+            AND scale(price_per_gpu_second_base_units) = 0)),
+    ADD CONSTRAINT ck_gpu_listings_versions CHECK (listing_version > 0 AND price_version > 0);
+```
+
+- `numeric` without precision or scale, so nothing is rounded before the check. A fraction, `1.0`, zero, a negative value, `2^256`, `NaN` and `Infinity` are refused (`NaN` and `Infinity` compare above the upper bound).
+- Backfill is the column default: every existing Listing gets version 1 and 1 and a null price. No row is updated, so `updated_at` does not move. `mock_price_per_hour` is not converted or touched.
+- The database bound is `uint256` only. The token supply cap comes from the deployment manifest and is checked by the application.
+
+### 2.2 Version trigger
+
+The database owns both versions. No runtime role can write them, so the existing v1 writers bump them without any code change and cannot forget to.
+
+```sql
+CREATE FUNCTION public.fn_gpu_listings_versions() RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog
+AS $versions$
+DECLARE
+    refused text;
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.listing_version IS DISTINCT FROM 1 OR NEW.price_version IS DISTINCT FROM 1 THEN
+            refused := 'ck_gpu_listings_version_managed';
+        END IF;
+    ELSIF NEW.listing_version IS DISTINCT FROM OLD.listing_version
+            OR NEW.price_version IS DISTINCT FROM OLD.price_version THEN
+        refused := 'ck_gpu_listings_version_managed';
+    ELSE
+        IF (NEW.gpu_model, NEW.vram_gb, NEW.total_gpu_count, NEW.status, NEW.price_per_gpu_second_base_units)
+                IS DISTINCT FROM
+                (OLD.gpu_model, OLD.vram_gb, OLD.total_gpu_count, OLD.status, OLD.price_per_gpu_second_base_units) THEN
+            IF OLD.listing_version = 9223372036854775807 THEN
+                refused := 'ck_gpu_listings_version_overflow';
+            ELSE
+                NEW.listing_version := OLD.listing_version + 1;
+            END IF;
+        END IF;
+        IF refused IS NULL
+                AND NEW.price_per_gpu_second_base_units IS DISTINCT FROM OLD.price_per_gpu_second_base_units THEN
+            IF OLD.price_version = 9223372036854775807 THEN
+                refused := 'ck_gpu_listings_version_overflow';
+            ELSE
+                NEW.price_version := OLD.price_version + 1;
+            END IF;
+        END IF;
+    END IF;
+    IF refused IS NOT NULL THEN
+        RAISE EXCEPTION USING ERRCODE = '23514', CONSTRAINT = refused, SCHEMA = 'public', TABLE = 'gpu_listings',
+            MESSAGE = 'Listing version refused.';
+    END IF;
+    RETURN NEW;
+END;
+$versions$;
+
+REVOKE ALL ON FUNCTION public.fn_gpu_listings_versions() FROM PUBLIC;
+
+CREATE TRIGGER trg_gpu_listings_versions
+    BEFORE INSERT OR UPDATE ON public.gpu_listings
+    FOR EACH ROW EXECUTE FUNCTION public.fn_gpu_listings_versions();
+```
+
+Bump rule, as accepted:
+
+| Change | `listing_version` | `price_version` |
+|---|---|---|
+| `gpu_model`, `vram_gb`, `total_gpu_count` or `status` really changes | +1 | unchanged |
+| funded price set, changed or cleared | +1 | +1 |
+| `allocated_gpu_count`, `mock_price_per_hour`, `updated_at`, or a write of equal values | unchanged | unchanged |
+
+A new trigger is added; `fn_gpu_listings_guard_update` and its fingerprint in `0014` and readiness are not changed. The result matches TV4's `plan_legacy_change` and `plan_versioned_change` in `listings/commercial_versions.py`, which stay the application's precondition check. A native test must compare the two.
+
+### 2.3 Commit-time guard on `escrow_intents`
+
+A backstop so that no writer can store quote terms that differ from the current Listing, the adapter included.
+
+```sql
+CREATE FUNCTION public.fn_escrow_intents_guard_listing() RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog
+AS $fence$
+BEGIN
+    PERFORM 1 FROM public.gpu_listings l
+        WHERE l.id = NEW.listing_id
+          AND l.status = 'ACTIVE'
+          AND l.listing_version = NEW.listing_version
+          AND l.price_version = NEW.price_version
+          AND l.price_per_gpu_second_base_units = NEW.price_per_gpu_second_base_units
+          AND NEW.requested_gpu_count <= l.total_gpu_count
+          AND NEW.amount = NEW.price_per_gpu_second_base_units * NEW.requested_gpu_count * NEW.duration_seconds
+        FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = '23514', CONSTRAINT = 'trg_escrow_intents_guard_listing',
+            SCHEMA = 'public', TABLE = 'escrow_intents', MESSAGE = 'escrow_intent_listing_stale';
+    END IF;
+    RETURN NEW;
+END;
+$fence$;
+
+REVOKE ALL ON FUNCTION public.fn_escrow_intents_guard_listing() FROM PUBLIC;
+
+CREATE TRIGGER trg_escrow_intents_guard_listing
+    BEFORE UPDATE ON public.escrow_intents
+    FOR EACH ROW WHEN (OLD.quote_committed_at IS NULL AND NEW.quote_committed_at IS NOT NULL)
+    EXECUTE FUNCTION public.fn_escrow_intents_guard_listing();
+```
+
+`quote_committed_at` can only go from null to a value (`fn_escrow_intents_guard_update`), and `INSERT` on the quote columns is not granted, so this covers every runtime commit. Publication, release and admission have no equivalent trigger; they rely on §4.
+
+### 2.4 Grants
+
+| Role | Change on `gpu_listings` |
+|---|---|
+| `gpm_api_rw` | `UPDATE (price_per_gpu_second_base_units)`. `SELECT` already covers the table, so the three new columns become readable |
+| `gpm_manager_rw`, `gpm_indexer_rw`, `gpm_purge_rw`, relay and anchor groups | nothing |
+
+No `INSERT` on the price column (decision P1). No `INSERT` or `UPDATE` on `listing_version` or `price_version` for any role. No new role, no `DELETE`, no change on `escrow_intents` or `storage_attachment_pins` grants. The privilege matrix read-back includes the new column grant.
+
+### 2.5 Readiness and downgrade
+
+- Readiness gains the new head by name, both new triggers and their body fingerprints.
+- The funded price write in the Listing adapter fails closed when `trg_gpu_listings_versions` is missing or disabled, as `D7_READY` does today for the identity guard.
+- Downgrade refuses, with both tables locked `ACCESS EXCLUSIVE`, while any Listing has a non-null funded price or any intent has committed quote terms. Version counters alone do not block it. The second condition matters: a downgrade and upgrade restarts versions at 1, and an old stored quote could then match again.
+
+## 3. Listing writers
+
+- Every commercial write keeps the current shape: `get_for_update` (Listing row `FOR UPDATE`), checks, one `UPDATE`, audit, one `COMMIT`.
+- The funded price write compares `expected_listing_version` with the locked row before the `UPDATE`. A stale value rejects every field of the request. No new lock and no second unit of work.
+- v1 Create and `PATCH` are unchanged and need no precondition. A real commercial change through them, pause and resume included, now moves `listing_version`.
+- DTO, route and error mapping belong to TV4 and are not defined here.
+
+## 4. Locked checks on the quote path
+
+All in the existing `PostgresEscrowIntentStore` unit of work (`READ COMMITTED`, `gpm_api_app`). No RPC and no signing happens while a lock is held.
+
+### 4.1 Listing condition
+
+Read from the locked Listing row named by `intent.listing_id`, compared with the terms (passed at commit, stored afterwards):
+
+1. `status = 'ACTIVE'` and the funded price is not null, else `LISTING_UNAVAILABLE`.
+2. `listing_version`, `price_version` and the unit price are equal to the terms, else `LISTING_CHANGED`.
+3. At commit only: `requested_gpu_count <= total_gpu_count` and `amount = price x count x duration`, else `LISTING_CHANGED`. Later steps are covered by version equality and the immutable row.
+
+This checks no free capacity; a quote reserves nothing.
+
+### 4.2 Per step
+
+| Step | Listing check | On refusal |
+|---|---|---|
+| `commit_quote`, nothing stored | 4.1 | nothing written, intent stays `PENDING` |
+| `commit_quote`, equal terms stored | 4.1 | no quote returned |
+| `publish_quote` | 4.1 against stored terms | no signature stored, no quote returned |
+| `release_quote` | 4.1 against stored terms | no quote returned; stored terms and signature stay |
+| `publish_quote` on an already published intent | 4.1 | no quote returned |
+| `read_intent`, `read_intent_by_key` | none | evidence only, never a signature (unchanged) |
+| `create_intent` | existence only (unchanged) | decision P6 |
+| admission (B-ADMIT) | 4.1 against stored terms, plus `total_gpu_count` | no Job, no allocation; funds are handled by the existing bind and settle rules |
+
+Admission is specified here as a requirement on B-ADMIT only. A replay of an already decided intent returns its decision and re-checks nothing.
+
+### 4.3 Typed refusals and replay
+
+Two new `QuoteResult` values in the #272 port: `LISTING_UNAVAILABLE`, `LISTING_CHANGED`. Each returns no quote and writes nothing. The order of refusal becomes:
+
+`INTENT_NOT_FOUND`, `QUOTE_CONFLICT` (commit), `NOT_PENDING`, `DEADLINE_PASSED`, `PAYER_BINDING_STALE`, `LISTING_UNAVAILABLE`, `LISTING_CHANGED`, then `PIN_MISMATCH`, `NOT_COMMITTED` or `NOT_PUBLISHED` as today.
+
+- Stored terms are never rewritten. A committed or published quote whose Listing changed stays stored for audit and is unusable; new terms need a new intent.
+- A refusal is not sticky in the database, but a version never goes back, so `LISTING_CHANGED` on stored terms is permanent. `LISTING_UNAVAILABLE` after a pause is followed by `LISTING_CHANGED` after resume, because both writes moved the version.
+- `LISTING_CHANGED` with nothing stored lets TV4 read the Listing again and commit fresh terms on the same intent (decision P5).
+- `CommitOutcomeUnknown` is unchanged: read back first, never resend blindly.
+- The guard of §2.3 is never the normal refusal path. If it fires, the store raises `IntentStoreUnavailable` with nothing durable.
+- A released quote says nothing about a change after that `COMMIT`. A signature already handed out can still be funded on chain (`SIGNING.md` §4); admission is what stops it from becoming a Job.
+
+## 5. Lock order
+
+| Order | Lock | Taken by |
+|---|---|---|
+| 1 | Worker fence, shared advisory `gpm:worker-key:` | admission only (decision P7 may add quote calls) |
+| 2 | request-key advisory lock (create and readback by key), else the `escrow_intents` row `FOR UPDATE` | every intent call |
+| 3 | `gpu_listings` row `FOR UPDATE` | commit, publish, release, admission |
+| 4 | provider registration row (§6, after B04B-P) | same |
+| 5 | wallet advisory lock `wallet:{user}:{chain}` | commit, publish, release, admission |
+| 6 | `escrow_id` advisory lock | first commit |
+| 7 | Job and later rows | admission |
+
+The database clock and the payer binding are read after the last lock wait, as today.
+
+- **Why no cycle:** Listing writers, TX-SUBMIT, allocation and settlement take the Listing lock and never an intent lock. A wallet rebind takes only wallet and challenge locks. A rule follows from this and is binding on later slices: **no transaction that already holds a Worker row, Listing or Job lock may take an intent lock.**
+- `FOR UPDATE` is the mode every other Listing path uses. Quote calls on one Listing therefore serialize with each other and with allocation; each holds the lock for a few statements. No throughput figure is claimed.
+- The Worker fence stays first because `worker_fence.py` requires it before any row lock. Admission locates `worker_id` from the Listing without a lock first; `worker_id` is immutable (D7).
+
+This also proposes the answer to the open lock order in `TV2_B_FIN_SCHEMA_INTERFACE.md` §2.2.1.
+
+## 6. Provider and payee check: blocked on B04B-P
+
+`provider_registrations` does not exist: it is designed in §2.1 of the B-FIN interface, has no approved DDL or grants, and its projection (B04B-P) is a separate delivery. Terms carry `provider_ref`, `provider_version` and `payee` as the caller states them, and this revision cannot fence them.
+
+The required condition, to be added at the same four points and only with the accepted columns:
+
+- one row with the registry deployment key of the pinned deployment and `worker_id` equal to the locked Listing's `worker_id`;
+- `provider_ref` equal to the terms, `chain_active` true, `chain_version` equal to `provider_version`, projected `wallet` equal to `payee`;
+- locked in position 4 of §5, so a projection write and a quote release are ordered.
+
+Refusal name proposed: `PROVIDER_STALE`, after `LISTING_CHANGED`. The on-chain check at `fund` and `bind` stays; this does not replace it.
+
+**Until this lands, no funded quote route or runtime may use the store.** Landing this revision narrows the gap recorded in the port text to provider and payee; it does not close it.
+
+## 7. Work that follows G3 (not authorized by this file)
+
+1. Migration, ORM columns, privilege matrix and readiness pins.
+2. `ports.py`: two `QuoteResult` values and the updated "not fenced yet" text.
+3. `repositories/escrow_intents.py`: Listing lock and condition. #273 tests that commit quotes against an unpriced Listing need real priced fixtures.
+4. `repositories/listings.py`: read the new columns and add the gated price write; DTO with TV4.
+5. Native PostgreSQL tests with real logins, barriers rather than sleeps (all `NOT_RUN`):
+
+| ID | Oracle |
+|---|---|
+| DL-01 | upgrade gives one head, versions 1 and null price on existing rows, `updated_at` unchanged; downgrade refuses with a priced Listing or a committed quote |
+| DL-02 | `1.0`, a fraction, zero, negative, `2^256`, `NaN` and `Infinity` are refused; `2^256 - 1` is stored exactly |
+| DL-03 | each row of the bump table; the API login cannot write either version; overflow refuses the whole write |
+| DL-04 | price edit and `commit_quote` in both commit orders: the quote holds the current price or is refused |
+| DL-05 | price edit or pause and `publish_quote` or `release_quote` in both orders: no signature leaves after the edit committed |
+| DL-06 | a direct quote `UPDATE` with a stale version, price or amount is refused by the guard |
+| DL-07 | allocation, mock-price edit and a concurrent quote: versions unchanged, no deadlock |
+
+## 8. Decisions needed
+
+### TV1
+
+| ID | Question | TV2 proposal |
+|---|---|---|
+| T1 | Scoped G3 for §2: columns, constraints, two triggers, one column grant, number after `0023`? | approve as a slice after `0023` lands |
+| T2 | Database-owned versions by trigger, instead of application-computed versions with a column grant? | trigger |
+| T3 | Accept the `escrow_intents` commit guard of §2.3 as part of this slice? | yes |
+| T4 | Land the Listing fence without the provider and payee fence, which stays an activation blocker until B04B-P? Who schedules B04B-P? | yes; B04B-P as its own TV2 revision |
+| T5 | Lock order of §5, including `intent` before `Listing` and the rule against the reverse, as the B-ADMIT order? | yes |
+| T6 | Does a Listing change also withhold replay of a published quote? `SIGNING.md` §1.3 says the same request returns the same quote; D1 already withholds it for deadline, decision and stale payer. | yes, extend D1 |
+| T7 | Admission after funding, when the Listing changed in any way (price only included): refuse? Refusal means the Client waits for expiry or a settle refund, and a Provider can cause it by editing. Honouring the quoted terms would not be repricing either, but needs a snapshot the intent does not store (model, VRAM, total) to tell price changes from hardware changes. | refuse; fail closed (with TV4) |
+| T8 | Downgrade rule of §2.5? | as written |
+
+### TV4
+
+| ID | Question | TV2 proposal |
+|---|---|---|
+| P1 | May Create set the funded price, or only the versioned write? | versioned write only; no `INSERT` grant |
+| P2 | The manifest token cap is enforced by the application only; the database bounds `uint256`. Acceptable for both the price write and the quote? | yes |
+| P3 | Refusal names, their public mapping and their place after `PAYER_BINDING_STALE`? | §4.3 |
+| P4 | Is `amount = price x GPU count x duration`, with no other term, the rule the database may enforce (§2.3)? | yes, per `UNITS_AND_AMOUNT.md` |
+| P5 | After `LISTING_CHANGED` with nothing stored, may the same intent commit fresh terms? | yes; nothing was issued |
+| P6 | Should `create_intent` refuse a paused or unpriced Listing? | no change; refuse at commit |
+| P7 | Does quote commit or release refuse a Worker under security hold, or any other readiness condition? If yes, those calls take the Worker fence first. | not decided by TV2 |
+| P8 | Pause and resume move `listing_version` twice, so every outstanding quote for that Listing dies. Intended? | follows the accepted bump rule |
+| P9 | Funded DTO, route, `STALE_LISTING_VERSION` and overflow mapping, and coexistence tests (already open) | TV4 to propose |
+
+The condition on the provider's off-chain wallet binding (must the payee also still be the Worker's `ACTIVE` binding, or is the finalized projection enough) is not stated by any accepted document. It needs TV1 with TV3 when B04B-P is designed.
