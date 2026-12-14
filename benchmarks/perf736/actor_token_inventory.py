@@ -63,13 +63,16 @@ async def authenticate_test_cohort(
     timeout_seconds: float,
     login_concurrency: int,
     minimum_token_runway_seconds: int,
+    smoke_workload_mutations: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
     wall_clock: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
-    """Log in each planned identity with a bounded pool, confirm ``/me``, and smoke real read routes.
+    """Log in each planned identity, confirm ``/me``, and smoke exact PERF-736 reads.
 
     ``transport`` exists only for unit tests. The command-line path always uses
-    HTTP to the explicit local API endpoint and stores no password.
+    HTTP to the explicit local API endpoint and stores no password. Optional
+    workload mutation smoke creates one queued Job and changes one reserved
+    Listing price; use a disposable fixture that will be discarded afterward.
     """
     started_at = time.monotonic()
     if len(fixture_sha256) != 64 or any(c not in "0123456789abcdef" for c in fixture_sha256):
@@ -83,6 +86,7 @@ async def authenticate_test_cohort(
         or timeout_seconds <= 0
         or not 1 <= login_concurrency <= 32
         or not 1 <= minimum_token_runway_seconds <= 900
+        or type(smoke_workload_mutations) is not bool
     ):
         raise ActorTokenInventoryError("disposable authentication inputs are invalid")
     actors = _actors_by_role(plan)
@@ -124,6 +128,7 @@ async def authenticate_test_cohort(
     }
     smoke_statuses: dict[str, list[int]] = {role: [] for role in actors}
     smoke_routes: dict[str, list[dict[str, Any]]] = {role: [] for role in actors}
+    mutation_statuses: dict[str, int] | None = None
     try:
         async with AsyncExitStack() as stack:
             clients = [
@@ -222,6 +227,93 @@ async def authenticate_test_cohort(
                 raise ActorTokenInventoryError(
                     f"test tokens expire before the explicit workload runway ({minimum_remaining}s available)"
                 )
+            if smoke_workload_mutations:
+                worker_identity = actors["WORKER"][0]
+                worker_listings = [
+                    listing for listing in plan["listings"]
+                    if listing.get("worker_id") == worker_identity["id"]
+                ]
+                submit_listing = next(
+                    (listing for listing in worker_listings if listing.get("reserved_for_worker_price_edit") is False),
+                    None,
+                )
+                price_listing = next(
+                    (listing for listing in worker_listings if listing.get("reserved_for_worker_price_edit") is True),
+                    None,
+                )
+                if (
+                    submit_listing is None
+                    or price_listing is None
+                    or not isinstance(price_listing.get("worker_price_edit_value"), str)
+                    or price_listing["worker_price_edit_value"] == price_listing.get("mock_price_per_hour")
+                ):
+                    raise ActorTokenInventoryError("fixture plan lacks distinct submission and price-edit targets")
+                client_token = tokens["CLIENT"][0]["access_token"]
+                worker_token = tokens["WORKER"][0]["access_token"]
+                client_api = clients[0]
+                worker_api = clients[len(actors["CLIENT"]) % len(clients)]
+                request_key = f"perf736-smoke-{plan['dataset'].lower()}-{fixture_sha256[:32]}"
+                try:
+                    submit = await client_api.post(
+                        "/api/v1/jobs",
+                        headers={
+                            "Authorization": f"Bearer {client_token}",
+                            "Idempotency-Key": request_key,
+                        },
+                        json={
+                            "listing_id": submit_listing["id"],
+                            "gpu_count": 1,
+                            "duration_seconds": 2,
+                        },
+                    )
+                    if submit.status_code not in {200, 201}:
+                        raise ActorTokenInventoryError(
+                            f"workload mutation smoke failed ({submit.status_code}); fixture may have changed; discard and recreate it"
+                        )
+                    job = submit.json()
+                    if (
+                        not isinstance(job, dict)
+                        or not isinstance(job.get("id"), str)
+                        or job.get("status") != "QUEUED"
+                        or job.get("listing_id") != submit_listing["id"]
+                        or job.get("gpu_count") != 1
+                        or job.get("duration_seconds") != 2
+                    ):
+                        raise ActorTokenInventoryError(
+                            "workload mutation smoke returned an unexpected Job; discard and recreate the fixture"
+                        )
+                    price = await worker_api.patch(
+                        f"/api/v1/gpu-listings/{price_listing['id']}",
+                        headers={"Authorization": f"Bearer {worker_token}"},
+                        json={"mock_price_per_hour": price_listing["worker_price_edit_value"]},
+                    )
+                    if price.status_code != 200:
+                        raise ActorTokenInventoryError(
+                            f"workload mutation smoke failed ({price.status_code}); fixture may have changed; discard and recreate it"
+                        )
+                    listing = price.json()
+                    if (
+                        not isinstance(listing, dict)
+                        or listing.get("id") != price_listing["id"]
+                        or listing.get("mock_price_per_hour") != price_listing["worker_price_edit_value"]
+                    ):
+                        raise ActorTokenInventoryError(
+                            "workload mutation smoke returned an unexpected Listing; discard and recreate the fixture"
+                        )
+                    mutation_statuses = {
+                        "client_submit_job": submit.status_code,
+                        "worker_edit_mock_price": price.status_code,
+                    }
+                except ActorTokenInventoryError:
+                    raise
+                except asyncio.CancelledError:
+                    raise ActorTokenInventoryError(
+                        "workload mutation smoke outcome is unknown; discard and recreate the disposable fixture"
+                    ) from None
+                except Exception:
+                    raise ActorTokenInventoryError(
+                        "workload mutation smoke outcome is unknown; discard and recreate the disposable fixture"
+                    ) from None
     except ActorTokenInventoryError:
         raise
     except Exception as error:
@@ -243,6 +335,8 @@ async def authenticate_test_cohort(
             "read_route_statuses": smoke_statuses,
             "read_routes": smoke_routes,
         },
+        "workload_mutation_smoke": mutation_statuses,
+        "fixture_discard_required": smoke_workload_mutations,
     }
 
 
@@ -264,6 +358,11 @@ def main() -> int:
     parser.add_argument("--timeout-seconds", type=float, required=True)
     parser.add_argument("--login-concurrency", type=int, required=True)
     parser.add_argument("--minimum-token-runway-seconds", type=int, required=True)
+    parser.add_argument(
+        "--smoke-workload-mutations",
+        action="store_true",
+        help="opt in to one Job submit and one mock-price edit on a disposable fixture that will be discarded",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
@@ -281,15 +380,26 @@ def main() -> int:
             timeout_seconds=args.timeout_seconds,
             login_concurrency=args.login_concurrency,
             minimum_token_runway_seconds=args.minimum_token_runway_seconds,
+            smoke_workload_mutations=args.smoke_workload_mutations,
         ))
         write_private_json(args.output, result, repository_root=root)
-        print(json.dumps({"status": "AUTHENTICATED_TEST_COHORT_READY", "counts": result["smoke"]["login_and_me_verified"], "read_routes": result["smoke"]["read_routes"], "output": str(args.output)}))
+        status = "DISPOSABLE_FIXTURE_SMOKED_DISCARD_REQUIRED" if args.smoke_workload_mutations else "AUTHENTICATED_TEST_COHORT_READY"
+        print(json.dumps({"status": status, "counts": result["smoke"]["login_and_me_verified"], "read_routes": result["smoke"]["read_routes"], "workload_mutation_smoke": result["workload_mutation_smoke"], "fixture_discard_required": result["fixture_discard_required"], "output": str(args.output)}))
         return 0
     except ActorTokenInventoryError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
     except Exception as error:
-        print(f"ERROR: actor token provisioning failed ({type(error).__name__}); sensitive details were suppressed", file=sys.stderr)
+        suffix = (
+            "; discard and recreate the disposable fixture because a mutation may have reached the API"
+            if args.smoke_workload_mutations
+            else ""
+        )
+        print(
+            f"ERROR: actor token provisioning failed ({type(error).__name__}); "
+            f"sensitive details were suppressed{suffix}",
+            file=sys.stderr,
+        )
         return 1
 
 

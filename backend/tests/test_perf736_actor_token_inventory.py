@@ -117,7 +117,121 @@ def test_real_auth_inventory_uses_bounded_parallelism_and_smokes_each_role(monke
     assert result["accounts"]["ADMIN"][0]["review_targets"] == [{"kind": "reputation", "worker_id": "worker-id-1"}]
     assert result["accounts"]["ADMIN"][1]["review_targets"] == [{"kind": "reputation", "worker_id": "worker-id-2"}]
     assert result["minimum_token_runway_seconds"] >= 720
+    assert result["workload_mutation_smoke"] is None
+    assert result["fixture_discard_required"] is False
     assert "disposable-test-password" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(("patch_status", "expected_error"), [(200, False), (503, True)])
+def test_opt_in_mutation_smoke_submits_and_edits_only_reserved_disposable_targets(
+    monkeypatch, patch_status: int, expected_error: bool
+) -> None:
+    actors = {
+        "CLIENT": [{"user_id": "client-1", "login_name": "client-one"}],
+        "WORKER": [{"id": "worker-id-1", "user_id": "worker-1", "login_name": "worker-one"}],
+        "ADMIN": [{"user_id": "admin-1", "login_name": "admin-one"}],
+    }
+    monkeypatch.setattr(inventory, "_actors_by_role", lambda _plan: actors)
+    identities = {
+        account["login_name"]: {"id": account["user_id"], "login_name": account["login_name"], "role": role}
+        for role, records in actors.items()
+        for account in records
+    }
+    writes: list[tuple[str, str, dict[str, object], str | None]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/auth/login":
+            user = identities[json.loads(request.content)["login_name"]]
+            encode = lambda value: base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+            token = f"{encode({'alg': 'HS256'})}.{encode({'sub': user['id'], 'exp': int(time.time()) + 900})}.signature"
+            return httpx.Response(200, json={"user": user, "access_token": token, "expires_in": 900})
+        token = request.headers.get("Authorization", "").removeprefix("Bearer ")
+        payload = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "==="))
+        user = next(value for value in identities.values() if value["id"] == payload["sub"])
+        if request.url.path == "/api/v1/auth/me":
+            return httpx.Response(200, json=user)
+        if request.method == "POST" and request.url.path == "/api/v1/jobs":
+            body = json.loads(request.content)
+            writes.append((request.method, request.url.path, body, request.headers.get("Idempotency-Key")))
+            return httpx.Response(201, json={
+                "id": "smoke-job-id",
+                "listing_id": body["listing_id"],
+                "status": "QUEUED",
+                "gpu_count": body["gpu_count"],
+                "duration_seconds": body["duration_seconds"],
+            })
+        if request.method == "PATCH":
+            body = json.loads(request.content)
+            writes.append((request.method, request.url.path, body, None))
+            return httpx.Response(patch_status, json={"id": "price-listing-1", **body})
+        return httpx.Response(200, json=[])
+
+    plan = {
+        "source_revision": "a" * 40,
+        "fixture_epoch_utc": "2026-12-10T12:00:00Z",
+        "plan_sha256": "b" * 64,
+        "dataset": "SCA-1X",
+        "terminal_jobs": [{
+            "id": "terminal-job-1",
+            "client_id": "client-1",
+            "lifecycle": "terminal_with_signed_result",
+        }],
+        "listings": [
+            {
+                "id": "submit-listing-1",
+                "worker_id": "worker-id-1",
+                "reserved_for_worker_price_edit": False,
+                "mock_price_per_hour": "12.50",
+                "worker_price_edit_value": None,
+            },
+            {
+                "id": "price-listing-1",
+                "worker_id": "worker-id-1",
+                "reserved_for_worker_price_edit": True,
+                "mock_price_per_hour": "12.50",
+                "worker_price_edit_value": "13.50",
+            },
+        ],
+    }
+    def run() -> dict[str, object]:
+        return asyncio.run(inventory.authenticate_test_cohort(
+            plan,
+            fixture_sha256="c" * 64,
+            base_urls=["http://127.0.0.1:8000", "http://127.0.0.1:8001"],
+            password="disposable-test-password",
+            timeout_seconds=5,
+            login_concurrency=2,
+            minimum_token_runway_seconds=720,
+            smoke_workload_mutations=True,
+            transport=httpx.MockTransport(handler),
+        ))
+
+    expected_writes = [
+        (
+            "POST",
+            "/api/v1/jobs",
+            {"listing_id": "submit-listing-1", "gpu_count": 1, "duration_seconds": 2},
+            f"perf736-smoke-sca-1x-{'c' * 32}",
+        ),
+        (
+            "PATCH",
+            "/api/v1/gpu-listings/price-listing-1",
+            {"mock_price_per_hour": "13.50"},
+            None,
+        ),
+    ]
+    if expected_error:
+        with pytest.raises(inventory.ActorTokenInventoryError, match="fixture may have changed; discard and recreate it"):
+            run()
+        assert writes == expected_writes
+        return
+    result = run()
+    assert writes == expected_writes
+    assert result["workload_mutation_smoke"] == {
+        "client_submit_job": 201,
+        "worker_edit_mock_price": 200,
+    }
+    assert result["fixture_discard_required"] is True
 
 
 def test_auth_inventory_rejects_unbounded_login_concurrency() -> None:

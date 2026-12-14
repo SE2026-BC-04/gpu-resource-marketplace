@@ -225,7 +225,7 @@ def build_identity_records(plan: Mapping[str, Any], *, password_hash: str) -> di
             "id": UUID(listing["id"]), "worker_id": UUID(listing["worker_id"]),
             "gpu_model": "PERF736-DISPOSABLE", "vram_gb": 16,
             "total_gpu_count": listing["total_gpu_count"], "allocated_gpu_count": 0,
-            "status": listing["status"], "mock_price_per_hour": Decimal(listing["worker_price_edit_value"] or listing["mock_price_per_hour"]),
+            "status": listing["status"], "mock_price_per_hour": Decimal(listing["mock_price_per_hour"]),
         })
     return {"users": users, "user_roles": user_roles, "workers": workers, "listings": listings, "aggregates": aggregates}
 

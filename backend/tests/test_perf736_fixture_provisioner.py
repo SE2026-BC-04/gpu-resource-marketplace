@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
@@ -287,6 +288,10 @@ def test_identity_records_preserve_roles_worker_state_and_listing_capacity(tmp_p
     assert by_login["perf736-worker-0148"]["status"] == "DISABLED"
     assert all(row["total_gpu_count"] == 4 and row["allocated_gpu_count"] == 0 for row in records["listings"])
     assert all(row["gpu_model"] and row["vram_gb"] > 0 for row in records["listings"])
+    reserved = next(item for item in value["listings"] if item["reserved_for_worker_price_edit"])
+    listing_rows = {str(row["id"]): row for row in records["listings"]}
+    assert listing_rows[reserved["id"]]["mock_price_per_hour"] == Decimal("12.50")
+    assert reserved["worker_price_edit_value"] == "13.50"
     assert build_active_worker_manifest(value)["worker_ids"] == [item["id"] for item in value["workers"] if item["active_test_worker"]]
 
 
