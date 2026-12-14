@@ -8,7 +8,7 @@ import {
   JobsApiError,
   JOB_STATUSES,
 } from "../../api/jobs";
-import type { JobCollectionResponse, JobFailureReason, JobResponse, JobStatus, JobsApi, SubmitJobRequest } from "../../api/jobs";
+import type { JobCollectionResponse, JobFailureReason, JobResponse, JobStatus, JobsApi, SignedResultResponse, SubmitJobRequest } from "../../api/jobs";
 import { jobDetailsHref } from "../shell/routes";
 import "./jobs.css";
 
@@ -44,6 +44,67 @@ function ErrorNotice({ error, retry, retryLabel = "Thử lại" }: { error: unkn
 
 export function JobStatusBadge({ status }: { status: JobStatus }) {
   return <span className={`job-status job-status--${status.toLowerCase()}`} role="status">{statusLabels[status]}</span>;
+}
+
+function SignedResultPanel({ jobId, api }: { jobId: string; api: JobsApi }) {
+  const [receipt, setReceipt] = useState<SignedResultResponse | null>(null);
+  const [error, setError] = useState<unknown | null>(null);
+  const [loading, setLoading] = useState(false);
+  const activeRequest = useRef<AbortController | null>(null);
+
+  useEffect(() => () => {
+    activeRequest.current?.abort();
+    activeRequest.current = null;
+  }, []);
+
+  async function load() {
+    if (activeRequest.current) return;
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await api.getSignedResult(jobId, controller.signal);
+      if (!controller.signal.aborted) setReceipt(result);
+    } catch (caught) {
+      if (!controller.signal.aborted) setError(caught);
+    } finally {
+      if (activeRequest.current === controller) {
+        activeRequest.current = null;
+        setLoading(false);
+      }
+    }
+  }
+
+  const missing = error instanceof JobsApiError && error.code === "SIGNED_RESULT_NOT_FOUND";
+  return (
+    <section className="signed-result" aria-labelledby="signed-result-title">
+      <h4 id="signed-result-title">Kết quả đã ký</h4>
+      {!receipt && <button type="button" disabled={loading} onClick={() => void load()}>
+        {loading ? "Đang tải kết quả…" : missing ? "Thử lại kết quả đã ký" : "Xem kết quả đã ký"}
+      </button>}
+      {loading && <p role="status">Đang tải biên nhận Signed Result V1…</p>}
+      {missing && <p role="status">Chưa có kết quả đã ký được chấp nhận cho công việc này.</p>}
+      {error !== null && !missing && <ErrorNotice error={error} />}
+      {receipt && <>
+        <p role="status">API xác nhận biên nhận Signed Result V1 đã được chấp nhận.</p>
+        <p className="signed-result-note">Biên nhận đã được Manager chấp nhận; kết quả mô phỏng không phải ground truth.</p>
+        <dl>
+          <dt>Kết quả</dt><dd>{receipt.payload.outcome}</dd>
+          {receipt.payload.failure_reason && <><dt>Lý do</dt><dd>{failureLabels[receipt.payload.failure_reason]}</dd></>}
+          <dt>Result ID</dt><dd><code>{receipt.payload.result_id}</code></dd>
+          <dt>Attempt ID</dt><dd><code>{receipt.payload.attempt_id}</code></dd>
+          <dt>Worker ID</dt><dd><code>{receipt.payload.worker_id}</code></dd>
+          <dt>Listing ID</dt><dd><code>{receipt.payload.listing_id}</code></dd>
+          <dt>Key ID</dt><dd><code>{receipt.payload.key_id}</code></dd>
+          <dt>SHA-256</dt><dd><code>{receipt.payload.result_digest}</code></dd>
+          <dt>Hoàn tất lúc</dt><dd><time dateTime={receipt.payload.finished_at}>{receipt.payload.finished_at}</time></dd>
+          <dt>Chấp nhận lúc</dt><dd><time dateTime={receipt.accepted_at}>{receipt.accepted_at}</time></dd>
+          <dt>Chữ ký</dt><dd><code>{receipt.signature}</code></dd>
+        </dl>
+      </>}
+    </section>
+  );
 }
 
 export function JobsList({
@@ -185,6 +246,8 @@ export function JobDetail({ job, role, api, requestContext, cancelLifecycle, onC
         {job.terminal_at && <><dt>Kết thúc</dt><dd>{job.terminal_at}</dd></>}
         {job.status === "FAILED" && job.failure_reason && <><dt>Lý do</dt><dd>{failureLabels[job.failure_reason]}</dd></>}
       </dl>
+      {role === "CLIENT" && (job.status === "COMPLETED" || (job.status === "FAILED" && (job.failure_reason === "WORKER_FAULT" || job.failure_reason === "JOB_FAULT"))) &&
+        <SignedResultPanel jobId={job.id} api={api} />}
       {role === "CLIENT" && <CancelJobAction
         key={job.id}
         job={job}
