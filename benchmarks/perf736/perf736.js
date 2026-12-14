@@ -2,7 +2,8 @@ import http from "k6/http";
 import exec from "k6/execution";
 import { check, fail, sleep } from "k6";
 import { Counter, Rate, Trend } from "k6/metrics";
-import { ACTIONS, PROFILE, cohortIdentity, correlationId, scenarioOptions, selectAction, selectFixtureItem, validateAccountsManifest, weightedChoice } from "./profile.mjs";
+import { PROFILE, cohortIdentity, correlationId, scenarioOptions, selectAction, validateAccountsManifest, weightedChoice } from "./profile.mjs";
+import { mapWorkloadAction } from "./action-map.mjs";
 
 const plateauReadMs = new Trend("perf736_read_latency_ms", true);
 const plateauSubmitMs = new Trend("perf736_submit_latency_ms", true);
@@ -104,54 +105,37 @@ function choose(role, account) {
   return action;
 }
 
-function requireItem(items, label) {
-  if (!Array.isArray(items) || items.length === 0) fail(`fixture has no ${label}`);
-  return selectFixtureItem(items, exec.vu.iterationInScenario);
+function performMappedAction(account, action, submitValues = undefined) {
+  const spec = mapWorkloadAction(account.role, action.id, account, {
+    iterationIndex: exec.vu.iterationInScenario,
+    submitValues,
+  });
+  const expected = action.id === "submit_job" ? (status) => status === 201 || status === 200 : undefined;
+  return request(account, action, spec.method, spec.path, spec.body, expected);
 }
 
 export function runClient() {
   const account = currentAccount("CLIENT");
   const action = choose("CLIENT", account);
-  if (action.id === "browse_listings") return request(account, action, "GET", "/api/v1/gpu-listings?scope=marketplace&limit=20");
-  if (action.id === "read_job") return request(account, action, "GET", `/api/v1/jobs/${requireItem(account.job_ids, "owned client Job")}`);
-  if (action.id === "read_signed_result") return request(account, action, "GET", `/api/v1/jobs/${requireItem(account.signed_result_job_ids, "accepted signed-result Job")}/signed-result`);
   if (action.id === "submit_job") {
-    const fixture = requireItem(account.submit_listings, "submission Listing");
-    return request(account, action, "POST", "/api/v1/jobs", {
-      listing_id: fixture.listing_id,
+    return performMappedAction(account, action, {
       gpu_count: weightedChoice([1, 2, 4], [80, 15, 5], PROFILE.seed, account.profile_id, "CLIENT", exec.vu.idInTest, exec.vu.iterationInScenario, "gpu_count"),
       duration_seconds: weightedChoice([2, 5, 10], [50, 30, 20], PROFILE.seed, account.profile_id, "CLIENT", exec.vu.idInTest, exec.vu.iterationInScenario, "duration_seconds"),
-    }, (status) => status === 201 || status === 200);
+    });
   }
-  fail("unmapped Client action");
+  return performMappedAction(account, action);
 }
 
 export function runWorker() {
   const account = currentAccount("WORKER");
   const action = choose("WORKER", account);
-  if (action.id === "read_owned_listings") return request(account, action, "GET", "/api/v1/gpu-listings?scope=mine&limit=20");
-  if (action.id === "read_assigned_jobs") return request(account, action, "GET", "/api/v1/jobs?scope=assigned&limit=20");
-  if (action.id === "read_reputation") return request(account, action, "GET", `/api/v1/workers/${account.worker_id}/reputation`);
-  if (action.id === "edit_mock_price") {
-    const listing = requireItem(account.reserved_price_listings, "reserved Worker price-edit Listing");
-    return request(account, action, "PATCH", `/api/v1/gpu-listings/${listing.listing_id}`, { mock_price_per_hour: listing.next_price });
-  }
-  fail("unmapped Worker action");
+  return performMappedAction(account, action);
 }
 
 export function runAdmin() {
   const account = currentAccount("ADMIN");
   const action = choose("ADMIN", account);
-  if (action.id === "read_dashboard") return request(account, action, "GET", "/api/v1/dashboard/admin");
-  if (action.id === "read_all_jobs") return request(account, action, "GET", "/api/v1/jobs?scope=all&limit=20");
-  if (action.id === "review_dispute_or_reputation") {
-    // API-OPEN's approved read surface is per-Job dispute plus Worker reputation; no collection route is invented.
-    const item = requireItem(account.review_targets, "Admin dispute/reputation review target");
-    if (item.kind === "dispute") return request(account, action, "GET", `/api/v1/jobs/${item.job_id}/dispute`);
-    if (item.kind === "reputation") return request(account, action, "GET", `/api/v1/workers/${item.worker_id}/reputation`);
-    fail("Admin review target must name a documented dispute or reputation read");
-  }
-  fail("unmapped Admin action");
+  return performMappedAction(account, action);
 }
 
 export function runMixed() {
