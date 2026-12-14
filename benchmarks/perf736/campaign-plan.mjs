@@ -32,6 +32,59 @@ export function validateCandidateManifest(manifest, sourceRevision) {
   return manifest;
 }
 
+export function validateHostManifest(manifest, sourceRevision) {
+  const text = (value) => typeof value === "string" && value.trim().length > 0;
+  const sha256 = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+  const pinnedImage = (value) => typeof value === "string" && /^.+@sha256:[0-9a-f]{64}$/.test(value);
+  const positive = (value) => Number.isFinite(value) && value > 0;
+  const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
+
+  if (manifest?.schema !== "perf736.host-manifest.v1" || manifest.source_revision !== sourceRevision) {
+    throw new TypeError("host manifest revision mismatch");
+  }
+  const { load_host: load, sut_host: sut, runtime, network_time: network, configuration_sha256: digest } = manifest;
+  const hostIdentityComplete = (host) =>
+    text(host?.identity) && text(host?.machine_id) && text(host?.os_kernel) && text(host?.cpu_model);
+  if (!hostIdentityComplete(load) || !hostIdentityComplete(sut) ||
+      load.identity.trim() === sut.identity.trim() || load.machine_id.trim() === sut.machine_id.trim() ||
+      load.vcpus !== 4 || load.memory_gib !== 8 ||
+      sut.vcpus !== 8 || sut.memory_gib !== 16 || sut.ssd !== true ||
+      sut.no_competing_workloads !== true) {
+    throw new TypeError("load/SUT host identity and fixed ADR-007 resources are incomplete");
+  }
+  if (runtime?.api?.execution_units !== 2 || !text(runtime.api.version) ||
+      !positiveInteger(runtime.api.db_pool_size) || !Number.isSafeInteger(runtime.api.db_max_overflow) ||
+      runtime.api.db_max_overflow < 0 ||
+      runtime?.manager?.processes !== 1 || runtime.manager.poll_interval_seconds !== 2 ||
+      !text(runtime.manager.version) || !positiveInteger(runtime.manager.db_pool_size) ||
+      !Number.isSafeInteger(runtime.manager.db_max_overflow) || runtime.manager.db_max_overflow < 0 ||
+      runtime?.simulator?.processes !== 1 || runtime.simulator.max_in_flight_attempts !== 128 ||
+      !text(runtime.simulator.version) ||
+      runtime?.postgres?.instances !== 1 || !text(runtime.postgres.version) ||
+      !sha256(runtime.postgres.settings_sha256) || !positiveInteger(runtime.postgres.max_connections)) {
+    throw new TypeError("runtime topology, versions, PostgreSQL settings, or pool limits do not match ADR-007");
+  }
+  const services = ["api", "manager", "simulator", "postgres"];
+  if (!services.every((service) =>
+    positive(manifest.container_limits?.[service]?.cpus) &&
+    positiveInteger(manifest.container_limits?.[service]?.memory_bytes) &&
+    pinnedImage(manifest.container_images?.[service]))) {
+    throw new TypeError("each SUT service needs explicit container limits and a digest-pinned image");
+  }
+  if (!network || network.isolated_lan !== true || !text(network.identity) ||
+      !text(network.ntp_source) || !sha256(network.rtt_samples_sha256)) {
+    throw new TypeError("stable isolated LAN, NTP source, and RTT evidence are required");
+  }
+  const { min_ms: minRtt, p50_ms: p50Rtt, p95_ms: p95Rtt, max_ms: maxRtt } = network.rtt_ms || {};
+  if (![minRtt, p50Rtt, p95Rtt, maxRtt].every((value) => Number.isFinite(value) && value >= 0) ||
+      minRtt > p50Rtt || p50Rtt > p95Rtt || p95Rtt > maxRtt) {
+    throw new TypeError("network RTT distribution is missing or unordered");
+  }
+  if (!sha256(digest) || manifest.container_images?.k6 !== K6_IMAGE) {
+    throw new TypeError("host configuration hash or pinned k6 image is invalid");
+  }
+}
+
 export function requireCleanSource(porcelain) {
   if (typeof porcelain !== "string" || porcelain.length !== 0) {
     throw new TypeError("benchmark source worktree must be clean");
