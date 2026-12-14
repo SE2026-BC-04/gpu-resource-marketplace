@@ -296,8 +296,13 @@ class BoundedEscrowIndexer:
     async def _quarantine(self, generation: int | None, reason: str) -> CycleResult:
         self._pending = ()
         current = self._store.read_checkpoint(self._cfg.stream)
+        if current is None:
+            # Before initialization there is no durable checkpoint row to quarantine.
+            # Preserve the observed chain fault instead of translating the provider's
+            # expected stale-row result into STALE_GENERATION.
+            raise ChainIndexFault(reason)
         if generation is None:
-            generation = current.generation if current is not None else 0
+            generation = current.generation
         try:
             result = self._store.quarantine(self._cfg.stream, generation, reason)
         except CommitOutcomeUnknown:
