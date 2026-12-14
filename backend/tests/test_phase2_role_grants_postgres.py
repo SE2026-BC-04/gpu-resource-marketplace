@@ -29,6 +29,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.exc import DBAPIError
 
+from conftest import reset_schema
 from db_safety import TestDatabase
 from phase2_pg_support import (
     ENVELOPE,
@@ -221,9 +222,14 @@ def alembic_version(engine: Engine) -> list[str]:
 
 
 @pytest.fixture
-def r1_database(clean_database: Engine, alembic_config: Config) -> Engine:
+def r1_database(clean_database: Engine, alembic_config: Config, test_database: TestDatabase) -> Iterator[Engine]:
     command.upgrade(alembic_config, R1_REVISION)
-    return clean_database
+    try:
+        yield clean_database
+    finally:
+        # Rows seeded at an old revision can fail a later revision's preflight, and CI runs "upgrade head" on the
+        # database that the last test of a shard leaves behind.
+        reset_schema(clean_database, test_database)
 
 
 @pytest.fixture
