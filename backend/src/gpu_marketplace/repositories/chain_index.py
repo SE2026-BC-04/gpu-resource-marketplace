@@ -365,8 +365,12 @@ class PostgresChainIndexStore:
         projection_changes: tuple[EscrowChange, ...],
     ) -> ApplyResult:
         check_batch_shape(expected_block, blocks, events)
-        keys = {(event.tx_hash, event.log_index) for event in events}
-        require(all((change.tx_hash, change.log_index) in keys for change in projection_changes), "projection_changes")
+        # One event proves one change, and changes follow the logs. The life cycle is judged against the stored rows.
+        positions = {(event.tx_hash, event.log_index): (event.block_number, event.log_index) for event in events}
+        keys = [(change.tx_hash, change.log_index) for change in projection_changes]
+        require(len(keys) == len(set(keys)) and all(key in positions for key in keys), "projection_changes")
+        order = [positions[key] for key in keys]
+        require(order == sorted(order), "projection_changes")
 
         def body(tx: Transaction) -> ApplyResult | Abandon[ApplyResult]:
             row = _checkpoint(tx, stream, for_update=True)
