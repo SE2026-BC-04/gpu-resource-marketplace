@@ -134,6 +134,7 @@ class AttemptCacheAdmissionAdapter:
         *,
         newly_admitted: bool,
         producer_registered: bool,
+        cache_admission: Admission | None = None,
     ) -> AttemptAdmissionOutcome:
         return AttemptAdmissionOutcome(
             attempt_id=str(admission.attempt_id),
@@ -141,7 +142,9 @@ class AttemptCacheAdmissionAdapter:
             newly_admitted=newly_admitted,
             producer_registered=producer_registered,
             receipt=admission.receipt,
-            cache_admission=admission,
+            cache_admission=(
+                admission if cache_admission is None else cache_admission
+            ),
         )
 
     @staticmethod
@@ -186,6 +189,27 @@ class AttemptCacheAdmissionAdapter:
             del self._producer_slots[admission.attempt_id]
             return True
 
+    def _confirmed_new_admission(
+        self, admission: Admission, retained: Admission
+    ) -> AttemptAdmissionOutcome:
+        if retained.fingerprint != admission.fingerprint:
+            raise AttemptAdmissionUnavailable("producer ownership changed")
+        if retained.state is AttemptState.IN_FLIGHT:
+            return self._outcome(
+                admission, newly_admitted=True, producer_registered=True
+            )
+        if retained.state is AttemptState.FINISHED and retained.receipt is not None:
+            # The registration that created this cache owner may finish before
+            # register() returns. Keep the first admission distinct from a
+            # subsequent retained replay.
+            return self._outcome(
+                retained,
+                newly_admitted=False,
+                producer_registered=True,
+                cache_admission=admission,
+            )
+        return self._retained_outcome(retained)
+
     def _confirm_registered(self, admission: Admission) -> AttemptAdmissionOutcome:
         with self._lock:
             slot = self._producer_slots.get(admission.attempt_id)
@@ -194,12 +218,17 @@ class AttemptCacheAdmissionAdapter:
                 if self._closed:
                     raise AttemptAdmissionUnavailable("adapter is closing")
                 retained = self._cache.snapshot(admission.attempt_id)
-                if retained is not None and retained.state is AttemptState.IN_FLIGHT:
-                    return self._outcome(
-                        admission, newly_admitted=True, producer_registered=True
-                    )
                 if retained is not None:
-                    return self._retained_outcome(retained)
+                    if (
+                        retained.state is AttemptState.FINISHED
+                        and retained.fingerprint == admission.fingerprint
+                    ):
+                        # A producer can finish while register() is still
+                        # returning. Keep its slot until this confirmation so
+                        # the first request remains distinguishable from a
+                        # retained duplicate.
+                        del self._producer_slots[admission.attempt_id]
+                    return self._confirmed_new_admission(admission, retained)
                 raise AttemptAdmissionUnavailable("registered Attempt is no longer retained")
 
             # A very fast trusted producer may complete/fail while register()
@@ -207,8 +236,6 @@ class AttemptCacheAdmissionAdapter:
             retained = self._cache.snapshot(admission.attempt_id)
             if retained is None:
                 raise AttemptAdmissionUnavailable("registered Attempt is no longer retained")
-            if retained.fingerprint != admission.fingerprint:
-                raise AttemptAdmissionUnavailable("producer ownership changed")
             if self._closed:
                 raise AttemptAdmissionUnavailable("adapter is closing")
             return self._retained_outcome(retained)
@@ -314,7 +341,8 @@ class AttemptCacheAdmissionAdapter:
                 finished = self._cache.finish(admission, receipt)
             except Exception as error:
                 raise AttemptAdmissionUnavailable("producer completion was rejected") from error
-            del self._producer_slots[admission.attempt_id]
+            if slot.phase is not _RegistrationPhase.REGISTERING or self._closed:
+                del self._producer_slots[admission.attempt_id]
             return self._outcome(
                 finished, newly_admitted=False, producer_registered=True
             )
