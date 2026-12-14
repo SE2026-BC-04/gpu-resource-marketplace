@@ -64,11 +64,11 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
     response.request().method() === "POST" &&
     new URL(response.url()).pathname === "/api/v1/gpu-listings",
   );
-  await page.getByRole("button", { name: "Tạo Listing" }).click();
-  await page.getByLabel("Model GPU").fill("E2E Browser GPU");
-  await page.getByLabel("VRAM (GB)").fill("80");
-  await page.getByLabel("Tổng GPU").fill("4");
-  await page.getByRole("button", { name: "Lưu Listing" }).click();
+  await page.getByRole("button", { name: "Create Listing" }).click();
+  await page.getByRole("textbox", { name: "GPU model", exact: true }).fill("E2E Browser GPU");
+  await page.getByRole("textbox", { name: "VRAM (GB)", exact: true }).fill("80");
+  await page.getByRole("textbox", { name: "Total GPUs", exact: true }).fill("4");
+  await page.getByRole("button", { name: "Save Listing" }).click();
 
   const listingResponse = await listingResponsePromise;
   expect(listingResponse.status()).toBe(201);
@@ -77,6 +77,57 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   await expect(
     page.locator(".listings-grid").getByRole("heading", { name: "E2E Browser GPU" }),
   ).toBeVisible();
+
+  // D-ACC/U01 preparation: exercise the real Provider Listing at mobile widths.
+  // These are viewport/touch/browser assertions, not funded Quote acceptance.
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect(page.getByRole("region", { name: "Provider dashboard — current page" })).toBeVisible();
+    await expect(page.locator(".listings-grid").getByRole("heading", { name: "E2E Browser GPU" })).toBeVisible();
+    const layout = await page.evaluate(() => ({
+      documentWidth: document.documentElement.scrollWidth,
+      controlHeights: Array.from(document.querySelectorAll<HTMLElement>(
+        ".listings-shell button:not(:disabled), .listings-shell input, .listings-shell select",
+      )).filter((control) => control.getBoundingClientRect().height > 0)
+        .map((control) => control.getBoundingClientRect().height),
+    }));
+    expect(layout.documentWidth).toBeLessThanOrEqual(width);
+    expect(layout.controlHeights.length).toBeGreaterThan(0);
+    expect(layout.controlHeights.every((height) => height >= 44)).toBe(true);
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // Exercise the actual owner transitions before the Client submits a Job.
+  const listingCard = page.locator(".listings-grid article").filter({
+    has: page.getByRole("heading", { name: "E2E Browser GPU" }),
+  });
+  for (const [action, expectedStatus, nextAction] of [
+    ["pause", "PAUSED", "Resume"],
+    ["resume", "ACTIVE", "Pause"],
+  ] as const) {
+    const responsePromise = page.waitForResponse((response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname === `/api/v1/gpu-listings/${listing.id}/${action}`,
+    );
+    await listingCard.getByRole("button", { name: action === "pause" ? "Pause" : "Resume" }).click();
+    const response = await responsePromise;
+    expect(response.status()).toBe(200);
+    expect((await response.json() as { status: string }).status).toBe(expectedStatus);
+    await expect(listingCard.getByRole("button", { name: nextAction })).toBeVisible();
+    await expect(listingCard).toContainText(expectedStatus);
+    const refreshResponsePromise = page.waitForResponse((candidate) =>
+      candidate.request().method() === "GET" &&
+      new URL(candidate.url()).pathname === "/api/v1/gpu-listings" &&
+      new URL(candidate.url()).searchParams.get("scope") === "mine",
+    );
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    const refreshResponse = await refreshResponsePromise;
+    expect(refreshResponse.status()).toBe(200);
+    const refreshed = await refreshResponse.json() as { items: { id: string; status: string }[] };
+    expect(refreshed.items).toContainEqual(expect.objectContaining({ id: listing.id, status: expectedStatus }));
+    await expect(listingCard.getByRole("button", { name: nextAction })).toBeVisible();
+    await expect(listingCard).toContainText(expectedStatus);
+  }
 
   await page.getByRole("button", { name: "Đăng xuất" }).click();
   await expect(page.getByRole("heading", { name: "Đăng nhập" })).toBeVisible();
@@ -111,11 +162,37 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
     expect(shell.logoutTarget).toBeGreaterThanOrEqual(44);
   }
   await page.setViewportSize({ width: 1440, height: 900 });
+  const clientListRequest = page.waitForRequest((request) =>
+    request.method() === "GET" && new URL(request.url()).pathname === "/api/v1/gpu-listings",
+  );
   await page.getByRole("link", { name: "Browse GPU Listings" }).click();
+  const clientRequest = await clientListRequest;
   await expect(page).toHaveURL(/#\/listings$/);
   await expect(
     page.locator(".listings-grid").getByRole("heading", { name: "E2E Browser GPU" }),
   ).toBeVisible();
+  await page.setViewportSize({ width: 320, height: 900 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+  await expect(page.getByText(/not a payment quote/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Create Listing" })).toHaveCount(0);
+  const clientCard = page.locator(".listings-grid article").filter({
+    has: page.getByRole("heading", { name: "E2E Browser GPU" }),
+  });
+  await expect(clientCard.getByRole("button", { name: "Edit" })).toHaveCount(0);
+  await expect(clientCard.getByRole("button", { name: "Pause" })).toHaveCount(0);
+  await expect(clientCard.getByRole("button", { name: "Resume" })).toHaveCount(0);
+  const authorization = await clientRequest.headerValue("authorization");
+  expect(authorization).toBeTruthy();
+  const listingUrl = new URL(`/api/v1/gpu-listings/${listing.id}`, clientRequest.url()).toString();
+  const denied = await page.request.patch(listingUrl, {
+    headers: { Authorization: authorization! },
+    data: { total_gpu_count: 2 },
+  });
+  expect(denied.status()).toBe(403);
+  const unchanged = await page.request.get(listingUrl, { headers: { Authorization: authorization! } });
+  expect(unchanged.status()).toBe(200);
+  expect(await unchanged.json()).toMatchObject({ id: listing.id, status: "ACTIVE", total_gpu_count: 4 });
+  await page.setViewportSize({ width: 1440, height: 900 });
 
   await page.getByRole("link", { name: "My Jobs" }).click();
   await expect(page).toHaveURL(/#\/jobs$/);

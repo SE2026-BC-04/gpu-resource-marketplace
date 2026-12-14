@@ -5,6 +5,8 @@ description = "Shared API and Manager foundation for GPU Resource Marketplace"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "alembic>=1.14,<2",
+    "boto3==1.44.21",
+    "botocore==1.44.21",
     "coincurve==21.0.0",
     "cryptography>=50.0.2,<51",
     "fastapi>=0.115,<1",

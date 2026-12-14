@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 import logging
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -29,7 +30,9 @@ from gpu_marketplace.listings.models import ListingRecord, WorkerProfile
 from gpu_marketplace.listings.router import create_listing_router
 from gpu_marketplace.listings.service import ListingService
 from gpu_marketplace.repositories.accounts import PostgresAccountReader
+from gpu_marketplace.repositories.admin_dashboard import PostgresAdminDashboardReader
 from gpu_marketplace.repositories.audit import PostgresAuditWriter
+from gpu_marketplace.repositories.disputes import PostgresDisputeReader
 from gpu_marketplace.repositories.jobs import (
     PostgresJobCancelUnitOfWork,
     PostgresJobLocatorReader,
@@ -38,8 +41,12 @@ from gpu_marketplace.repositories.jobs import (
 from gpu_marketplace.repositories.job_submit import PostgresJobSubmissionStore
 from gpu_marketplace.repositories.listings import PostgresListingUnitOfWork
 from gpu_marketplace.repositories.worker_reputation import PostgresWorkerReputationReader
+from gpu_marketplace.results.router import create_signed_result_router
+from gpu_marketplace.results.signed_result_read import PostgresSignedResultReader
 from gpu_marketplace.api.callback_cleanup_owner import CallbackCleanupOwner
 from gpu_marketplace.api.disposable_callback_profile import DisposableCallbackProfile
+from gpu_marketplace.api.admin_dashboard import create_admin_dashboard_router
+from gpu_marketplace.api.dispute_read import create_dispute_read_router
 from gpu_marketplace.repositories.result_ingress import PostgresResultIngress
 from gpu_marketplace.result_ingress.callback_router import make_callback_router
 from gpu_marketplace.workers import create_worker_reputation_router
@@ -171,6 +178,28 @@ def create_app(
     app.state.callback_cleanup_owner = callback_owner
     app.include_router(create_auth_router(service=auth_service))
     app.include_router(
+        create_admin_dashboard_router(
+            reader=PostgresAdminDashboardReader(
+                account_sessions,
+                # Reuse the explicit bounded API read window already used by Dispute reads.
+                lock_timeout_ms=5_000,
+                statement_timeout_ms=10_000,
+            ),
+            principal_dependency=principal_dependency,
+        )
+    )
+    app.include_router(
+        create_dispute_read_router(
+            # Reuse the existing bounded API transaction budget used for Job cancellation.
+            reader=PostgresDisputeReader(
+                account_sessions,
+                lock_timeout_ms=5_000,
+                statement_timeout_ms=10_000,
+            ),
+            principal_provider=principal_dependency,
+        )
+    )
+    app.include_router(
         create_worker_reputation_router(
             reader=PostgresWorkerReputationReader(account_sessions),
             principal_dependency=principal_dependency,
@@ -188,6 +217,12 @@ def create_app(
             cancel_service=jobs_cancel_service,
             submit_service=jobs_submit_service,
             principal_provider=principal_dependency,
+        )
+    )
+    app.include_router(
+        create_signed_result_router(
+            reader=PostgresSignedResultReader(account_sessions),
+            principal_dependency=principal_dependency,
         )
     )
     if disposable_callback_profile is not None:
@@ -221,6 +256,31 @@ def create_app(
             del response.headers["Access-Control-Expose-Headers"]
         return response
 
+    @app.middleware("http")
+    async def observe_request_latency(request: Request, call_next):
+        started = time.perf_counter()
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            return response
+        finally:
+            route_template = getattr(request.scope.get("route"), "path", None)
+            if not isinstance(route_template, str) or not route_template.startswith("/"):
+                route_template = "unmatched"
+            method = request.method.upper()
+            if method not in {"GET", "POST", "PATCH", "PUT", "DELETE", "HEAD", "OPTIONS"}:
+                method = "OTHER"
+            logger.info(
+                "api_request_completed",
+                extra={
+                    "http_method": method,
+                    "http_route": route_template,
+                    "http_status": status,
+                    "duration_ms": (time.perf_counter() - started) * 1000,
+                },
+            )
+
     @app.get("/health/live", include_in_schema=False)
     def live() -> dict[str, str]:
         return {"status": "ok"}
@@ -228,16 +288,36 @@ def create_app(
     @app.get("/health/ready", include_in_schema=False, response_model=None)
     def ready() -> JSONResponse | dict[str, Any]:
         if not database_probe():
+            logger.info(
+                "api_dependency_health",
+                extra={"dependency": "database", "dependency_status": "unavailable"},
+            )
             return JSONResponse(
                 status_code=503,
                 content={"status": "not_ready", "components": {"database": "unavailable"}},
             )
+        logger.info(
+            "api_dependency_health",
+            extra={"dependency": "database", "dependency_status": "ok"},
+        )
         if not auth_schema_probe():
+            logger.info(
+                "api_dependency_health",
+                extra={"dependency": "auth_schema", "dependency_status": "unavailable"},
+            )
             return JSONResponse(
                 status_code=503,
                 content={"status": "not_ready", "components": {"database": "ok", "auth_schema": "unavailable"}},
             )
+        logger.info(
+            "api_dependency_health",
+            extra={"dependency": "auth_schema", "dependency_status": "ok"},
+        )
         if callback_owner is not None and not callback_owner.is_ready():
+            logger.info(
+                "api_dependency_health",
+                extra={"dependency": "callback_cleanup", "dependency_status": "unresolved"},
+            )
             return JSONResponse(
                 status_code=503,
                 content={"status": "not_ready", "components": {"database": "ok", "callback_cleanup": "unresolved"}},
@@ -245,6 +325,10 @@ def create_app(
         components = {"database": "ok"}
         if callback_owner is not None:
             components["callback_cleanup"] = "ok"
+            logger.info(
+                "api_dependency_health",
+                extra={"dependency": "callback_cleanup", "dependency_status": "ok"},
+            )
         return {"status": "ready", "components": components}
 
     @app.exception_handler(Exception)

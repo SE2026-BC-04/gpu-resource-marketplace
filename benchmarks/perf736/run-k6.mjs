@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildCampaignPlan, K6_IMAGE, validateCandidateManifest, requireCleanSource } from "./campaign-plan.mjs";
+import { buildCampaignPlan, K6_IMAGE, validateCandidateManifest, validateHostManifest, requireCleanSource } from "./campaign-plan.mjs";
 import { classifyK6Result } from "./k6-result.mjs";
 import { validateAccountsManifest } from "./profile.mjs";
 
@@ -50,12 +50,7 @@ validateAccountsManifest(accountManifest, dataset);
 if (accountManifest.source_revision !== sourceRevision || accountManifest.fixture_epoch_utc !== epoch) throw new TypeError("account fixture source/epoch must match this run");
 validateCandidateManifest(candidateManifest, sourceRevision);
 if (telemetryContract.schema !== "perf736.telemetry-contract.v1" || telemetryContract.source_revision !== sourceRevision) throw new TypeError("telemetry contract revision mismatch");
-if (actualHostManifest.schema !== "perf736.host-manifest.v1" || actualHostManifest.source_revision !== sourceRevision) throw new TypeError("host manifest revision mismatch");
-if (actualHostManifest.load_host?.vcpus !== 4 || actualHostManifest.load_host?.memory_gib !== 8 || actualHostManifest.sut_host?.vcpus !== 8 || actualHostManifest.sut_host?.memory_gib !== 16 || actualHostManifest.load_host?.identity === actualHostManifest.sut_host?.identity) {
-  throw new TypeError("load host and SUT must satisfy the approved separate-host ADR-007 profile");
-}
-if (!actualHostManifest.sut_host?.ssd || !actualHostManifest.container_images || !/^[0-9a-f]{64}$/.test(actualHostManifest.configuration_sha256 || "")) throw new TypeError("host/image/configuration provenance is incomplete");
-if (actualHostManifest.container_images.k6 !== K6_IMAGE) throw new TypeError("host manifest must pin the exact k6 container image used by this runner");
+validateHostManifest(actualHostManifest, sourceRevision);
 
 const campaign = buildCampaignPlan({ sourceRevision, fixtureEpochUtc: epoch, runtimeManifestRevision: candidateManifest.source_revision });
 const run = campaign.runs.find((item) => item.dataset === dataset && item.repetition === repetition);

@@ -83,6 +83,19 @@ The stable PostgreSQL volume must already exist under its approved name. If the 
 
 After all five Compose services report `running` and `healthy`, one external smoke check verifies HTTPS `GET /` on the configured origin and `OPTIONS /api/v1/auth/login`. The latter sends the required authorization, content-type, idempotency and request-ID headers and verifies that the response preserves the same HTTPS origin and API path. Both probes share the explicit `readiness_timeout_seconds` budget. The smoke is an acceptance check of the preconfigured ingress; this repository does not configure the host, DNS, TLS or reverse proxy.
 
+### Runtime health and telemetry signals
+
+API and Manager processes emit newline-delimited JSON to stdout through the allowlisted formatter. Use the approved host/container log access path; keep production log-size and retention inputs measured and explicitly configured through the protected deployment environment. The log driver does not create a central metrics store or alert policy.
+
+| Event | Fields and source | Operational meaning and limits |
+|---|---|---|
+| `api_request_completed` | HTTP method, route template, response status, measured `duration_ms`; API middleware | Per-request latency observation grouped by route template/status. Route templates omit concrete path identifiers. This is not an SLO or percentile calculation. |
+| `api_dependency_health` | Dependency label (`database`, `auth_schema`, or `callback_cleanup`) and observed status; `/health/ready` | A point-in-time readiness result for the named probe. A healthy database probe does not prove schema/grant compatibility beyond the checks performed by readiness. |
+| `manager_group_running`, `manager_group_stopped`, `manager_group_progress`, `manager_group_degraded`, `manager_group_recovered`, `manager_group_fatal` | Bounded Manager group/lifecycle labels; progress count and measured interval where applicable; Supervisor | Lifecycle and loop-progress observations. `progress_interval_ms` is an observed interval, not a deadline, threshold, or SLO. Progress does not prove a business operation or database cleanup completed. |
+| `admin_job_state_snapshot` | PostgreSQL-backed queued, running, completed, and failed counts; emitted during an authorized Admin Dashboard read | A real aggregate snapshot at request time, not a continuously sampled queue metric. It contains no Job or Worker identifiers. |
+
+The formatter emits only explicitly allowlisted scalar fields and omits request bodies, concrete URLs, domain identifiers, credentials, and exception text. Do not infer an alert threshold, percentile, continuous scrape, or missing metric from absent events. The repository defines no metrics backend, retention duration, alert thresholds, or production SLO; these require separately measured and approved operational policy.
+
 ## 8. Recovery
 
 Application rollback is issued as a single targeted Compose command for `frontend api manager simulator` with `--no-deps`; PostgreSQL is never a target of recovery. Immediately before and after that command, the controller compares PostgreSQL container ID and image ID plus the configured image reference and the approved named volume's name, creation time, driver, and scope. It also requires the PostgreSQL container to remain mounted on that exact volume. Any difference stops recovery and records `RECOVERY_REQUIRED`. Recovery is not reported complete until the four application services are healthy on the previous release's exact image IDs and the database revision, configuration identity, and ingress checks pass. No PostgreSQL container replacement, volume replacement, database restore, downgrade, or volume deletion is attempted.
