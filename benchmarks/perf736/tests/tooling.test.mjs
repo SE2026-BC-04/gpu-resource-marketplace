@@ -2,6 +2,70 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { K6_IMAGE, validateHostManifest } from "../campaign-plan.mjs";
+import { mapWorkloadAction } from "../action-map.mjs";
+
+test("PERF-736 role/action map covers every approved action and preserves its exact API request", () => {
+  const client = {
+    job_ids: ["client-job-1", "client-job-2"],
+    signed_result_job_ids: ["signed-job-1", "signed-job-2"],
+    submit_listings: [{ listing_id: "listing-1" }, { listing_id: "listing-2" }],
+  };
+  const worker = {
+    worker_id: "worker-1",
+    reserved_price_listings: [
+      { listing_id: "price-listing-1", next_price: "13.50" },
+      { listing_id: "price-listing-2", next_price: "14.25" },
+    ],
+  };
+  const adminDispute = { review_targets: [{ kind: "dispute", job_id: "dispute-job-1" }] };
+  const adminReputation = { review_targets: [{ kind: "reputation", worker_id: "worker-1" }] };
+  const expected = {
+    CLIENT: {
+      browse_listings: ["GET", "/api/v1/gpu-listings?scope=marketplace&limit=20"],
+      read_job: ["GET", "/api/v1/jobs/client-job-2"],
+      read_signed_result: ["GET", "/api/v1/jobs/signed-job-2/signed-result"],
+      submit_job: ["POST", "/api/v1/jobs", { listing_id: "listing-2", gpu_count: 2, duration_seconds: 5 }],
+    },
+    WORKER: {
+      read_owned_listings: ["GET", "/api/v1/gpu-listings?scope=mine&limit=20"],
+      read_assigned_jobs: ["GET", "/api/v1/jobs?scope=assigned&limit=20"],
+      read_reputation: ["GET", "/api/v1/workers/worker-1/reputation"],
+      edit_mock_price: ["PATCH", "/api/v1/gpu-listings/price-listing-2", { mock_price_per_hour: "14.25" }],
+    },
+    ADMIN: {
+      read_dashboard: ["GET", "/api/v1/dashboard/admin"],
+      read_all_jobs: ["GET", "/api/v1/jobs?scope=all&limit=20"],
+      review_dispute_or_reputation: ["GET", "/api/v1/jobs/dispute-job-1/dispute"],
+    },
+  };
+  const accounts = { CLIENT: client, WORKER: worker, ADMIN: adminDispute };
+
+  for (const [role, actions] of Object.entries(ACTIONS)) {
+    assert.deepEqual(Object.keys(expected[role]).sort(), actions.map(({ id }) => id).sort(), `${role} actions must stay complete`);
+    for (const action of actions) {
+      const submitValues = action.id === "submit_job" ? { gpu_count: 2, duration_seconds: 5 } : undefined;
+      const request = mapWorkloadAction(role, action.id, accounts[role], { iterationIndex: 1, submitValues });
+      assert.deepEqual([request.method, request.path, ...(request.body ? [request.body] : [])], expected[role][action.id]);
+    }
+  }
+
+  assert.deepEqual(mapWorkloadAction("ADMIN", "review_dispute_or_reputation", adminReputation), {
+    method: "GET",
+    path: "/api/v1/workers/worker-1/reputation",
+  });
+});
+
+test("PERF-736 action mapping rejects cross-role, unknown, and out-of-profile submission requests", () => {
+  assert.throws(() => mapWorkloadAction("WORKER", "submit_job", {}), /not approved for this role/);
+  assert.throws(() => mapWorkloadAction("CLIENT", "unmapped_action", {}), /not approved for this role/);
+  assert.throws(() => mapWorkloadAction("CLIENT", "submit_job", { submit_listings: [{ listing_id: "listing-1" }] }), /bounded Job submission values/);
+  assert.throws(() => mapWorkloadAction(
+    "CLIENT",
+    "submit_job",
+    { submit_listings: [{ listing_id: "listing-1" }] },
+    { submitValues: { gpu_count: 3, duration_seconds: 5 } },
+  ), /bounded Job submission values/);
+});
 
 function validHostManifest(revision) {
   const image = (character) => "registry.example/service@sha256:" + character.repeat(64);
@@ -106,6 +170,7 @@ import { buildResourceConstrainedProfile, CONTROLLED_STAGE_TARGETS, RESOURCE_CON
 import { pinBenchmarkCandidate } from "../candidate-manifest.mjs";
 
 const perf736Source = await readFile(new URL("../perf736.js", import.meta.url), "utf8");
+const actionMapSource = await readFile(new URL("../action-map.mjs", import.meta.url), "utf8");
 
 function constrainedHost(identity = "docker-host-local") {
   return {
@@ -240,8 +305,9 @@ test("fixture selection uses k6's zero-based iteration ordinal", () => {
 });
 
 test("real k6 workload imports and applies the fixture selector to its zero-based iteration", () => {
-  assert.match(perf736Source, /import\s*\{[^}]*\bselectFixtureItem\b[^}]*\}\s*from\s*["']\.\/profile\.mjs["']/s);
-  assert.match(perf736Source, /selectFixtureItem\(items,\s*exec\.vu\.iterationInScenario\)/);
+  assert.match(perf736Source, /import\s*\{[^}]*\bmapWorkloadAction\b[^}]*\}\s*from\s*["']\.\/action-map\.mjs["']/s);
+  assert.match(perf736Source, /iterationIndex:\s*exec\.vu\.iterationInScenario/);
+  assert.match(actionMapSource, /selectFixtureItem\(items,\s*iterationIndex\)/);
   const fixtures = [{ id: "first" }, { id: "last" }];
   assert.equal(selectFixtureItem(fixtures, 0), fixtures[0]);
   assert.equal(selectFixtureItem(fixtures, 1), fixtures[1]);
