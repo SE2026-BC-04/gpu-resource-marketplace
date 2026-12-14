@@ -79,7 +79,7 @@ def market(database: Engine) -> tuple[UUID, UUID]:
     """A Client and a Listing."""
     with database.begin() as connection:
         client = UUID(add_user(connection, "CLIENT"))
-        worker = add_worker(connection, add_user(connection, "WORKER"))
+        _, worker = add_worker(connection)
         listing = UUID(add_listing(connection, worker))
         connection.execute(
             text(
