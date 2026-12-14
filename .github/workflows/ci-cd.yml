@@ -567,6 +567,10 @@ jobs:
           token="$(openssl rand -hex 16)"
           echo "::add-mask::$password"
           echo "::add-mask::$token"
+          # Tracebacks in the report may carry the database URL; redact before it is uploaded, also on failure.
+          trap 'test ! -f artifacts/storage-backend.xml ||
+            sed -i "s/$password/[REDACTED]/g; s/$token/[REDACTED]/g" artifacts/storage-backend.xml' EXIT
+          mkdir -p artifacts
           image="$(sed -n 's/^ *image: \(postgres:[^ ]*\)$/\1/p' compose.yaml)"
           POSTGRES_PASSWORD="$password" docker run --detach --name "$GPM_S3_POSTGRES" \
             --env POSTGRES_PASSWORD --publish 127.0.0.1::5432 "$image"
@@ -606,6 +610,13 @@ jobs:
         with:
           name: storage-s3-compat-junit-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/storage-s3-compat.xml
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: storage-backend-junit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/storage-backend.xml
           if-no-files-found: error
           retention-days: 7
 
