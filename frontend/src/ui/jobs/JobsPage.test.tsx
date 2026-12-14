@@ -11,6 +11,9 @@ const JOB_A = "33333333-3333-4333-8333-333333333331";
 const JOB_B = "33333333-3333-4333-8333-333333333332";
 const LISTING_ID = "22222222-2222-4222-8222-222222222222";
 const WORKER_ID = "11111111-1111-4111-8111-111111111111";
+const RESULT_ID = "44444444-4444-4444-8444-444444444444";
+const ATTEMPT_ID = "55555555-5555-4555-8555-555555555555";
+const KEY_ID = "66666666-6666-4666-8666-666666666666";
 
 function job(status: JobResponse["status"] = "QUEUED", id = JOB_ID): JobResponse {
   return {
@@ -45,6 +48,7 @@ function setup(role: UserRole = "CLIENT", overrides: Partial<JobsApi> = {}) {
   const api: JobsApi = {
     listJobs: vi.fn().mockResolvedValue({ items: [job()], next_cursor: null } satisfies JobCollectionResponse),
     getJob: vi.fn().mockResolvedValue(job()),
+    getSignedResult: vi.fn(),
     submitJob: vi.fn().mockResolvedValue(job()),
     cancelJob: vi.fn().mockResolvedValue(job("CANCELLED")),
     ...overrides,
@@ -97,6 +101,7 @@ describe("GPU-005 Jobs frontend foundation", () => {
         .mockResolvedValueOnce({ items: [job()], next_cursor: null })
         .mockImplementationOnce(() => new Promise((resolve) => { finishWorkerList = resolve; })),
       getJob: vi.fn().mockResolvedValue(job()),
+      getSignedResult: vi.fn(),
       submitJob: vi.fn().mockResolvedValue(job()),
       cancelJob: vi.fn().mockResolvedValue(job("CANCELLED")),
     };
@@ -157,6 +162,106 @@ describe("GPU-005 Jobs frontend foundation", () => {
     fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
     expect(await screen.findByText("Đang chạy")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Hủy công việc" })).not.toBeInTheDocument();
+  });
+
+  it("lets a Client load and inspect the accepted Signed Result for a terminal Job", async () => {
+    const receipt = {
+      verified: true,
+      accepted_at: "2026-10-26T08:02:00.123456Z",
+      payload: {
+        schema_version: "1",
+        result_id: RESULT_ID,
+        job_id: JOB_ID,
+        attempt_id: ATTEMPT_ID,
+        worker_id: WORKER_ID,
+        listing_id: LISTING_ID,
+        outcome: "SUCCESS",
+        failure_reason: null,
+        result_digest: `sha256:${"a".repeat(64)}`,
+        finished_at: "2026-10-26T08:01:00.123456Z",
+        key_id: KEY_ID,
+      },
+      signature: "A".repeat(86),
+      signature_encoding: "base64url-no-padding",
+    };
+    const getSignedResult = vi.fn().mockResolvedValue(receipt);
+    setup("CLIENT", {
+      getJob: vi.fn().mockResolvedValue(job("COMPLETED")),
+      getSignedResult,
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
+    expect(await screen.findByText("Hoàn tất")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Xem kết quả đã ký" }));
+
+    expect(await screen.findByText(RESULT_ID)).toBeInTheDocument();
+    expect(screen.getByText(ATTEMPT_ID)).toBeInTheDocument();
+    expect(screen.getByText("Biên nhận đã được Manager chấp nhận; kết quả mô phỏng không phải ground truth.")).toBeInTheDocument();
+    expect(screen.getByText("SUCCESS")).toBeInTheDocument();
+    expect(screen.getByText(`sha256:${"a".repeat(64)}`)).toBeInTheDocument();
+    expect(screen.getByText("A".repeat(86))).toBeInTheDocument();
+    expect(getSignedResult).toHaveBeenCalledOnce();
+    expect(getSignedResult).toHaveBeenCalledWith(JOB_ID, expect.any(AbortSignal));
+  });
+
+  it("does not offer signed-result reads for nonterminal or non-Client Jobs", async () => {
+    const getSignedResult = vi.fn();
+    setup("CLIENT", {
+      getJob: vi.fn().mockResolvedValue(job("RUNNING")),
+      getSignedResult,
+    });
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
+    expect(await screen.findByText("Đang chạy")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Xem kết quả đã ký" })).not.toBeInTheDocument();
+
+    cleanup();
+    setup("WORKER", {
+      getJob: vi.fn().mockResolvedValue(job("COMPLETED")),
+      getSignedResult,
+    });
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
+    expect(await screen.findByText("Hoàn tất")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Xem kết quả đã ký" })).not.toBeInTheDocument();
+    expect(getSignedResult).not.toHaveBeenCalled();
+
+    cleanup();
+    setup("CLIENT", {
+      getJob: vi.fn().mockResolvedValue({ ...job("FAILED"), failure_reason: "SYSTEM_FAULT" }),
+      getSignedResult,
+    });
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
+    expect(await screen.findByText("Lỗi hệ thống")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Xem kết quả đã ký" })).not.toBeInTheDocument();
+    expect(getSignedResult).not.toHaveBeenCalled();
+  });
+
+  it("does not offer a signed-result read for a FAILED Job without a definitive failure reason", async () => {
+    const getSignedResult = vi.fn();
+    setup("CLIENT", {
+      getJob: vi.fn().mockResolvedValue({ ...job("FAILED"), failure_reason: null }),
+      getSignedResult,
+    });
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
+    expect(await screen.findByText("Thất bại")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Xem kết quả đã ký" })).not.toBeInTheDocument();
+    expect(getSignedResult).not.toHaveBeenCalled();
+  });
+
+  it("shows an explicit no-accepted-receipt state for a terminal Job without V1 evidence", async () => {
+    const getSignedResult = vi.fn().mockRejectedValue(new JobsApiError("SIGNED_RESULT_NOT_FOUND", 404));
+    setup("CLIENT", {
+      getJob: vi.fn().mockResolvedValue(job("FAILED")),
+      getSignedResult,
+    });
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
+    expect(await screen.findByText("Thất bại")).toBeInTheDocument();
+    expect(getSignedResult).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Xem kết quả đã ký" }));
+    expect(await screen.findByText("Chưa có kết quả đã ký được chấp nhận cho công việc này.")).toBeInTheDocument();
+    expect(screen.queryByText("API xác nhận biên nhận Signed Result V1 đã được chấp nhận.")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Thử lại kết quả đã ký" })).toBeInTheDocument();
+    expect(getSignedResult).toHaveBeenCalledOnce();
   });
 
   it("P2-02C preserves successful cancellation behavior and refreshes the list", async () => {
@@ -253,7 +358,8 @@ describe("GPU-005 Jobs frontend foundation", () => {
 
     expect(await within(screen.getByRole("region", { name: "Chi tiết công việc" })).findByText("Đang chạy")).toBeInTheDocument();
     expect(getJob).toHaveBeenCalledTimes(2);
-    expect(listJobs).toHaveBeenCalledTimes(2);
+    // Detail reconciliation can render before the list refresh effect runs.
+    await waitFor(() => expect(listJobs).toHaveBeenCalledTimes(2));
     expect(cancelJob).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: "Hủy công việc" })).not.toBeInTheDocument();
   });
