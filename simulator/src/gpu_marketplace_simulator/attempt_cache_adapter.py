@@ -99,6 +99,7 @@ class _ProducerSlot:
     lifecycle: ProducerLifecycle
     receipt_identity: _ReceiptIdentity
     execution_future: Future[object] | None = None
+    receipt_completed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +153,17 @@ class AttemptCacheAdmissionAdapter:
         return (slot is not None
                 and slot.admission._producer_token is admission._producer_token
                 and slot.admission.fingerprint == admission.fingerprint)
+
+    def _release_completed_slot(self, admission: Admission) -> bool:
+        """Release only this token's producer slot after receipt completion."""
+        with self._lock:
+            slot = self._producer_slots.get(admission.attempt_id)
+            if not self._same_owner(slot, admission) or not slot.receipt_completed:
+                return False
+            # A successfully retained receipt proves this producer completed.
+            # Its terminal cache entry may since have expired or been evicted.
+            del self._producer_slots[admission.attempt_id]
+            return True
 
     def _retained_outcome(self, admission: Admission) -> AttemptAdmissionOutcome:
         if admission.state is AttemptState.IN_FLIGHT:
@@ -216,6 +228,7 @@ class AttemptCacheAdmissionAdapter:
             if self._same_owner(slot, admission):
                 slot.phase = _RegistrationPhase.REGISTERED
                 if self._closed:
+                    self._release_completed_slot(admission)
                     raise AttemptAdmissionUnavailable("adapter is closing")
                 retained = self._cache.snapshot(admission.attempt_id)
                 if retained is not None:
@@ -229,6 +242,7 @@ class AttemptCacheAdmissionAdapter:
                         # retained duplicate.
                         del self._producer_slots[admission.attempt_id]
                     return self._confirmed_new_admission(admission, retained)
+                self._release_completed_slot(admission)
                 raise AttemptAdmissionUnavailable("registered Attempt is no longer retained")
 
             # A very fast trusted producer may complete/fail while register()
@@ -290,11 +304,13 @@ class AttemptCacheAdmissionAdapter:
             with self._lock:
                 slot = self._producer_slots.get(attempt_id)
                 if self._same_owner(slot, admission):
-                    slot.phase = _RegistrationPhase.UNCERTAIN
+                    if not self._release_completed_slot(admission):
+                        slot.phase = _RegistrationPhase.UNCERTAIN
             logger.warning("attempt_producer_registration_uncertain")
             raise AttemptAdmissionUnavailable("producer registration is uncertain") from None
         except Exception as error:
-            if not self._rollback_prestart(admission):
+            if (not self._release_completed_slot(admission)
+                    and not self._rollback_prestart(admission)):
                 logger.warning("attempt_producer_prestart_rollback_fenced")
                 raise AttemptAdmissionUnavailable(
                     "pre-start rollback could not be proven"
@@ -306,7 +322,8 @@ class AttemptCacheAdmissionAdapter:
             raise AttemptAdmissionUnavailable("producer registration failed") from None
 
         if registered is not True:
-            if self._rollback_prestart(admission):
+            if (self._release_completed_slot(admission)
+                    or self._rollback_prestart(admission)):
                 raise AttemptAdmissionUnavailable("producer rejected handoff")
             logger.warning("attempt_producer_prestart_rollback_fenced")
             raise AttemptAdmissionUnavailable(
@@ -343,6 +360,8 @@ class AttemptCacheAdmissionAdapter:
                 raise AttemptAdmissionUnavailable("producer completion was rejected") from error
             if slot.phase is not _RegistrationPhase.REGISTERING or self._closed:
                 del self._producer_slots[admission.attempt_id]
+            else:
+                slot.receipt_completed = True
             return self._outcome(
                 finished, newly_admitted=False, producer_registered=True
             )
