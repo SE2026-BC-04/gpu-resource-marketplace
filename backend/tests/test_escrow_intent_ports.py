@@ -7,7 +7,7 @@ from gpu_marketplace.common.chain_values import ChainValueError, DeploymentKey
 from gpu_marketplace.escrow_intents.ports import (
     CreateResult,
     NewIntent,
-    PublishResult,
+    QuoteResult,
     QuoteTerms,
     require_signature,
 )
@@ -27,6 +27,7 @@ TERMS = QuoteTerms(
     provider_ref=b"\x06" * 32,
     provider_version=1,
     payer_binding_id=uuid4(),
+    payer_binding_version=1,
     attachment=None,
 )
 
@@ -35,9 +36,9 @@ def test_the_results_a_consumer_must_map() -> None:
     assert {item.value for item in CreateResult} == {
         "CREATED", "REPLAYED", "IDEMPOTENCY_CONFLICT", "LISTING_NOT_FOUND",
     }
-    assert {item.value for item in PublishResult} == {
-        "PUBLISHED", "ALREADY_PUBLISHED", "QUOTE_CONFLICT", "INTENT_NOT_FOUND", "NOT_PENDING", "DEADLINE_PASSED",
-        "PIN_MISMATCH", "PAYER_BINDING_STALE",
+    assert {item.value for item in QuoteResult} == {
+        "COMMITTED", "ALREADY_COMMITTED", "PUBLISHED", "ALREADY_PUBLISHED", "QUOTE_CONFLICT", "INTENT_NOT_FOUND",
+        "NOT_PENDING", "DEADLINE_PASSED", "PAYER_BINDING_STALE", "PIN_MISMATCH", "NOT_COMMITTED", "NOT_PUBLISHED",
     }
 
 
@@ -67,6 +68,7 @@ def test_an_intent_refuses_values_outside_its_columns(change: dict[str, object])
         {"escrow_id": bytes(32)},
         {"payer": b"\x04" * 19},
         {"provider_version": 0},
+        {"payer_binding_version": 0},
         {"attachment": "object"},
     ),
 )
