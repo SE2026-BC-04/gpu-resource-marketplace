@@ -15,10 +15,10 @@ Jobs. Storage owns atomic authorization, idempotency, and pin conflict checks.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import is_dataclass
 from enum import StrEnum
-import re
 from typing import TypeVar
 from uuid import UUID
 
@@ -202,6 +202,31 @@ class AttachmentConsumer:
         self._validate_pin(pin, intent_id=server_owned_intent_id, ref=ref)
         return pin
 
+    def read_owned_durable_attachment(
+        self, *, principal: ArtifactPrincipal, object_id: UUID
+    ) -> AttachmentRef:
+        """Resolve an owned durable object ID to its authoritative immutable ref.
+
+        This is the server-side lookup used before intent snapshot/pin. Callers
+        supply only the selected object ID; owner, purpose, state and complete
+        content identity are verified from the store manifest.
+        """
+        self._require_client(principal)
+        if not isinstance(object_id, UUID):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.INVALID_ATTACHMENT
+            )
+        manifest = _store_call(
+            AttachmentStoreOperation.GET_MANIFEST,
+            lambda: self._store.get_manifest(principal=principal, object_id=object_id),
+        )
+        return self._validate_manifest(
+            principal=principal,
+            manifest=manifest,
+            expected_purpose=ArtifactPurpose.DURABLE_USER,
+            expected_object_id=object_id,
+        )
+
     def snapshot_durable_and_pin(
         self,
         *,
@@ -377,7 +402,7 @@ def _store_call(operation: AttachmentStoreOperation, call: Callable[[], _T]) -> 
     except ArtifactError as exc:
         code = exc.code if isinstance(exc.code, ArtifactErrorCode) else None
         raise AttachmentStoreFailure(operation=operation, code=code) from None
-    except Exception as exc:
+    except Exception:  # noqa: BLE001 -- redact provider exception details at this boundary.
         raise AttachmentStoreFailure(operation=operation, code=None) from None
 
 
