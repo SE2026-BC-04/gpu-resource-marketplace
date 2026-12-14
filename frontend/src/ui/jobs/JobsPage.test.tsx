@@ -123,19 +123,55 @@ describe("GPU-005 Jobs frontend foundation", () => {
     expect(api.submitJob).toHaveBeenCalledOnce();
   });
 
+  it("allows queued submission on an ACTIVE Listing with no free GPUs", async () => {
+    const fullyAllocated = listing(LISTING_ID, {
+      allocated_gpu_count: 4,
+      available_gpu_count: 0,
+    });
+    const list = vi.fn().mockResolvedValue({ items: [fullyAllocated], next_cursor: null } satisfies ListingPage);
+    const submitJob = vi.fn().mockResolvedValue(job("QUEUED"));
+    const api = setup("CLIENT", { submitJob }, listingsApi(list));
+
+    const select = await screen.findByRole("combobox", { name: "Listing có thể nhận Job" });
+    expect(await screen.findByRole("option", {
+      name: /GPU Worker · NVIDIA A100 · 80 GB · 0 GPU còn trống/,
+    })).toBeInTheDocument();
+
+    fireEvent.change(select, { target: { value: LISTING_ID } });
+    fireEvent.click(screen.getByRole("button", { name: "Gửi công việc" }));
+
+    await waitFor(() => expect(submitJob).toHaveBeenCalledWith(expect.objectContaining({
+      request: expect.objectContaining({ listing_id: LISTING_ID, gpu_count: 1, duration_seconds: 60 }),
+    })));
+    expect(await screen.findByText(new RegExp(`Đã gửi công việc ${JOB_ID}`))).toBeInTheDocument();
+    expect(submitJob).toHaveBeenCalledOnce();
+    expect(api.submitJob).toHaveBeenCalledOnce();
+  });
+
   it("filters unavailable Listings and paginates with the opaque cursor unchanged", async () => {
     const secondId = "22222222-2222-4222-8222-222222222223";
     const cursor = "opaque/+cursor==";
     const list = vi.fn()
       .mockResolvedValueOnce({ items: [
-        listing(LISTING_ID, { status: "PAUSED", accepting_jobs: false }),
-        listing("22222222-2222-4222-8222-222222222224", { available_gpu_count: 0 }),
+        listing(LISTING_ID, {
+          status: "PAUSED",
+          accepting_jobs: false,
+          worker: { ...listing().worker, display_name: "Paused Worker" },
+        }),
+        listing("22222222-2222-4222-8222-222222222224", {
+          allocated_gpu_count: 4,
+          available_gpu_count: 0,
+          worker: { ...listing().worker, display_name: "Fully Allocated Worker" },
+        }),
       ], next_cursor: cursor })
       .mockResolvedValueOnce({ items: [listing(secondId, { worker: { ...listing().worker, display_name: "Second Worker" } })], next_cursor: null });
     setup("CLIENT", {}, listingsApi(list));
 
     const select = await screen.findByRole("combobox", { name: "Listing có thể nhận Job" });
-    expect(screen.queryByRole("option", { name: /GPU Worker/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /Paused Worker/ })).not.toBeInTheDocument();
+    expect(await screen.findByRole("option", {
+      name: /Fully Allocated Worker · NVIDIA A100 · 80 GB · 0 GPU còn trống/,
+    })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Tải thêm Listing" }));
     await screen.findByRole("option", { name: /Second Worker/ });
     expect(list).toHaveBeenNthCalledWith(2,
