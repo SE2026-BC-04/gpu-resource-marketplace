@@ -7,8 +7,8 @@ password, an attribute or a membership. Changing a password is a separate, expli
 
 The Worker key provisioning identity is a ``NOLOGIN`` group that holds the grants and one reserved login name. The
 bootstrap creates only the group: a login for it is a real operator credential, created under a separate deployment
-authorization. A login that exists is verified like any other. The retention purge identity follows the same
-rule: the ``NOLOGIN`` group is created here, its reserved login never.
+authorization. A login that exists is verified like any other. The retention purge and chain Indexer identities follow
+the same rule: the ``NOLOGIN`` group is created here, its reserved login never.
 """
 
 import argparse
@@ -54,6 +54,8 @@ class RoleNames:
     recovery_executor: str = "gpm_recovery_executor"
     purge_group: str = "gpm_purge_rw"
     purge_login: str = "gpm_purge_app"
+    indexer_group: str = "gpm_indexer_rw"
+    indexer_login: str = "gpm_indexer_app"
 
     def __post_init__(self) -> None:
         for name in (
@@ -61,6 +63,7 @@ class RoleNames:
             self.provision_group, self.provision_login,
             self.recovery_owner, self.recovery_approver, self.recovery_executor,
             self.purge_group, self.purge_login,
+            self.indexer_group, self.indexer_login,
         ):
             if not ROLE_NAME_PATTERN.fullmatch(name):
                 raise ValueError("role name must match ^[a-z][a-z0-9_]{0,62}$")
@@ -162,6 +165,8 @@ def _definitions(names: RoleNames) -> tuple[tuple[str, bool, set[str], set[str] 
         (names.recovery_executor, False, set(), None),
         (names.purge_group, False, set(), {names.purge_login}),
         (names.purge_login, True, {names.purge_group}, set()),
+        (names.indexer_group, False, set(), {names.indexer_login}),
+        (names.indexer_login, True, {names.indexer_group}, set()),
     )
 
 
@@ -202,7 +207,7 @@ def bootstrap_roles(
 ) -> None:
     """Create missing roles, verify existing ones, optionally rotate login passwords.
 
-    The provisioning login, the purge login and every recovery login are never created and no password of theirs is
+    The provisioning login, the purge login, the Indexer login and every recovery login are never created and no password of theirs is
     changed here.
     The three recovery roles are created as ``NOLOGIN`` groups without members.
 
