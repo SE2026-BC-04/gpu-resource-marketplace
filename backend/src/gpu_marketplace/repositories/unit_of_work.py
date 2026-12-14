@@ -204,7 +204,8 @@ API_IDENTITY = RuntimeIdentity("gpm_api_app", frozenset({"gpm_api_app", "gpm_api
 PURGE_IDENTITY = RuntimeIdentity(
     "gpm_purge_app", frozenset({"gpm_purge_app", "gpm_purge_rw"}), search_path="pg_catalog, pg_temp"
 )
-_APPROVED_IDENTITIES = (API_IDENTITY, MANAGER_IDENTITY, PURGE_IDENTITY)
+INDEXER_IDENTITY = RuntimeIdentity("gpm_indexer_app", frozenset({"gpm_indexer_app", "gpm_indexer_rw"}))
+_APPROVED_IDENTITIES = (API_IDENTITY, MANAGER_IDENTITY, PURGE_IDENTITY, INDEXER_IDENTITY)
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,7 +290,7 @@ class PostgresUnitOfWork:
     """Runs each call in a fresh restricted-role ``READ COMMITTED`` Session.
 
     ``sessions`` must connect as the native login of ``identity``, never as an owner, and
-    ``identity`` is one of ``API_IDENTITY``, ``MANAGER_IDENTITY`` or ``PURGE_IDENTITY``. Timeouts are required:
+    ``identity`` is one of ``API_IDENTITY``, ``MANAGER_IDENTITY``, ``PURGE_IDENTITY`` or ``INDEXER_IDENTITY``. Timeouts are required:
     their values belong to the runtime budget, not to this module.
     """
 
