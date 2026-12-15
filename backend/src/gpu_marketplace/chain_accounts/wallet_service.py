@@ -42,6 +42,7 @@ from gpu_marketplace.common.chain_values import (
 
 _NONCE_BYTES = 16  # 128 bits, 32 hex characters
 _NONCE_LINE = re.compile(r"^Nonce: ([A-Za-z0-9]{22,})$", re.MULTILINE)
+_URI_LINE = re.compile(r"^URI: ([!-~]+)$", re.MULTILINE)
 _CONTEXT_TEXT = re.compile(r"[!-~]+")  # what the signed message accepts as domain and URI
 _DOMAIN_LENGTH = 255  # wallet_challenges.domain
 
@@ -191,8 +192,13 @@ class WalletService:
             and stored.user_id == user_id
             and stored.challenge.challenge_id == challenge_id
         )
-        # A challenge of another chain or domain is not one of this service.
+        # A challenge of another chain, domain or URI is not one of this service. The table has no uri column, so the
+        # URI is read from the stored message, as the signed text has it.
         if (stored.chain_id, stored.domain) != (self._config.chain_id, self._config.domain):
+            return ProofOutcome(BindResult.NOT_FOUND)
+        uris = _URI_LINE.findall(stored.challenge.message)
+        _checked(len(uris) == 1)
+        if uris[0] != self._config.uri:
             return ProofOutcome(BindResult.NOT_FOUND)
         if stored.consumed_at is not None:
             # The store answers CONSUMED to every second submission, before it looks at the expiry. So does the service,
