@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -54,6 +55,32 @@ def test_window_is_168_hours() -> None:
 )
 def test_window_boundaries(offset: timedelta, expected: bool) -> None:
     assert window_open(T0, T0 + offset) is expected
+
+
+NEW_YORK = ZoneInfo("America/New_York")
+
+
+def test_window_counts_elapsed_hours_across_a_daylight_saving_change() -> None:
+    """Spring forward (2027-03-14 in New York) falls inside the window: 168 ELAPSED hours is not 7 wall-clock days."""
+    terminal = datetime(2027, 3, 10, 12, 0, tzinfo=NEW_YORK)
+    cutoff = terminal.astimezone(UTC) + DISPUTE_WINDOW
+    assert terminal + DISPUTE_WINDOW != cutoff.astimezone(NEW_YORK)  # wall-clock arithmetic would be an hour off
+    assert window_open(terminal, (cutoff - US).astimezone(NEW_YORK)) is True
+    assert window_open(terminal, cutoff.astimezone(NEW_YORK)) is False
+    assert window_open(terminal, (terminal + DISPUTE_WINDOW).astimezone(NEW_YORK)) is True  # 167 elapsed hours
+
+
+def test_window_counts_elapsed_hours_across_the_autumn_change() -> None:
+    terminal = datetime(2027, 11, 3, 12, 0, tzinfo=NEW_YORK)  # fall back is 2027-11-07
+    cutoff = terminal.astimezone(UTC) + DISPUTE_WINDOW
+    assert window_open(terminal, (cutoff - US).astimezone(NEW_YORK)) is True
+    assert window_open(terminal, cutoff.astimezone(NEW_YORK)) is False
+
+
+def test_the_same_instant_in_other_offsets_decides_the_same() -> None:
+    plus7 = datetime(2026, 12, 1, 19, 0, tzinfo=timezone(timedelta(hours=7)))  # equals T0
+    for offset in (-US, DISPUTE_WINDOW - US, DISPUTE_WINDOW):
+        assert window_open(plus7, (T0 + offset).astimezone(NEW_YORK)) is window_open(T0, T0 + offset)
 
 
 def test_naive_datetimes_are_refused() -> None:

@@ -10,7 +10,7 @@ The window is the same half-open 168 hour interval the settlement policy uses (`
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from uuid import UUID
 
@@ -47,13 +47,15 @@ class FilingFacts:
 
 
 def _aware(value: object, name: str) -> datetime:
+    """The instant in UTC. A naive value is refused. Elapsed time is always computed on UTC, never on wall-clock
+    fields, so a zone with daylight saving time cannot shift the 168 hour cutoff by an hour."""
     if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{name} must be a timezone-aware datetime")
-    return value
+    return value.astimezone(UTC)
 
 
 def window_open(terminal_at: datetime, now: datetime) -> bool:
-    """``terminal_at <= now < terminal_at + 168 hours``."""
+    """``terminal_at <= now < terminal_at + 168 elapsed hours``, both instants normalized to UTC."""
     start = _aware(terminal_at, "terminal_at")
     instant = _aware(now, "now")
     return start <= instant < start + DISPUTE_WINDOW

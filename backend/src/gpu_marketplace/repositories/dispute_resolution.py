@@ -7,8 +7,13 @@ One ``READ COMMITTED`` unit of work under the native Manager login. Order (datab
 2. the Worker lock SHARED, then the hold read in a LATER statement; a held Worker leaves the Dispute ``OPEN`` and
    writes nothing (D02);
 3. Listing, Job, Dispute locks, then the locator is rechecked; a ``RESOLVED`` Dispute is a no-op;
-4. the verdict of the protected capability (``ProtectedVerdictPort``); a refusal rolls back and a NEW short
-   transaction records the 15 minute retry (``attempts + 1``, ``next_retry_at = now + 15 minutes``);
+4. the Dispute must be DUE: ``next_retry_at`` is ``NULL`` (first attempt, immediately due) or not after the database
+   clock sampled under the locks; otherwise the call is ``NOT_DUE`` and writes nothing (R291-02). Then the verdict of
+   the protected capability (``ProtectedVerdictPort``); its subject must be exactly the subject asked for, for a
+   verdict and for a refusal alike. A refusal records the 15 minute retry IN THE SAME transaction
+   (``attempts + 1``, ``next_retry_at = now + 15 minutes``) and commits it: no verdict-dependent write precedes it, and
+   the retry can be recorded only while the Dispute is due, so replays, concurrent callers and an unknown COMMIT can
+   neither burst nor postpone the due time;
 5. ``MISMATCH`` is ``UPHELD``: the contribution row, then the aggregate row, are locked; the contribution is corrected
    once (``correction_version 0 -> 1``) and the single net delta is applied once; ``MATCH`` is ``REJECTED`` and
    touches no reputation;
@@ -91,10 +96,15 @@ _CLOSE_EXCEPTION = text(
 )
 _SCHEDULE_RETRY = text(
     "UPDATE public.disputes SET next_retry_at = pg_catalog.clock_timestamp() + CAST(:interval AS pg_catalog.interval), "
-    "resolution_attempts = resolution_attempts + 1 WHERE id = :dispute AND status = 'OPEN' RETURNING id"
+    "resolution_attempts = resolution_attempts + 1 "
+    "WHERE id = :dispute AND status = 'OPEN' AND (next_retry_at IS NULL OR next_retry_at <= pg_catalog.clock_timestamp()) "
+    "RETURNING id"
 )
 
-_RETRY_NEEDED = object()
+_IS_DUE = text(
+    "SELECT next_retry_at IS NULL OR next_retry_at <= pg_catalog.clock_timestamp() "
+    "FROM public.disputes WHERE id = :dispute"
+)
 
 
 class _Locked:
@@ -130,6 +140,8 @@ def _lock_prefix(tx: Transaction, dispute_id: UUID) -> _Locked | Abandon[Resolut
         raise DependencyUnavailable()  # the locator changed: nothing may be written on a stale view
     if dispute.status == "RESOLVED":
         return Abandon(Resolution(ResolutionState.ALREADY_RESOLVED, dispute_id, decision=dispute.decision))
+    if not tx.execute(_IS_DUE, {"dispute": dispute_id}).scalar_one():  # sampled after the locks
+        return Abandon(Resolution(ResolutionState.NOT_DUE, dispute_id))
     return _Locked(dispute.job_id, dispute.signed_result_id, dispute.status, dispute.decision, located.worker_id)
 
 
@@ -139,10 +151,13 @@ def _resolve(tx: Transaction, dispute_id: UUID, verdicts: ProtectedVerdictPort) 
         return locked
     subject = DisputeSubject(dispute_id=dispute_id, job_id=locked.job_id, result_id=locked.result_id)
     verdict = verdicts.verdict(subject)
+    if type(verdict) not in (ProtectedVerdict, Refused) or verdict.subject != subject:
+        raise DependencyUnavailable()  # a verdict or refusal about another subject must never schedule or decide
     if isinstance(verdict, Refused):
-        return Abandon(_RETRY_NEEDED)
-    if type(verdict) is not ProtectedVerdict or verdict.subject != subject:
-        raise DependencyUnavailable()
+        interval = f"{int(ADJUDICATION_RETRY.total_seconds())} seconds"
+        if tx.execute(_SCHEDULE_RETRY, {"interval": interval, "dispute": dispute_id}).one_or_none() is None:
+            raise DependencyUnavailable()
+        return Resolution(ResolutionState.RETRY_SCHEDULED, dispute_id)
     corrected = False
     if verdict.comparison is Comparison.MISMATCH:
         contribution = tx.execute(_LOCK_CONTRIBUTION, {"job": locked.job_id}).one_or_none()
@@ -175,16 +190,6 @@ def _resolve(tx: Transaction, dispute_id: UUID, verdicts: ProtectedVerdictPort) 
     return Resolution(ResolutionState.RESOLVED, dispute_id, decision=decision, correction_applied=corrected)
 
 
-def _schedule_retry(tx: Transaction, dispute_id: UUID) -> Resolution | Abandon:
-    locked = _lock_prefix(tx, dispute_id)
-    if isinstance(locked, Abandon):
-        return locked
-    interval = f"{int(ADJUDICATION_RETRY.total_seconds())} seconds"
-    if tx.execute(_SCHEDULE_RETRY, {"interval": interval, "dispute": dispute_id}).one_or_none() is None:
-        raise DependencyUnavailable()
-    return Resolution(ResolutionState.RETRY_SCHEDULED, dispute_id)
-
-
 class PostgresDisputeResolution:
     """``sessions`` must connect as the native login ``gpm_manager_app``; any other login is ``DependencyUnavailable``."""
 
@@ -205,13 +210,9 @@ class PostgresDisputeResolution:
         )
 
     def resolve(self, dispute_id: UUID, *, report: UowCleanupReportSink | None = None) -> Resolution:
-        outcome = self._write(lambda tx: _resolve(tx, dispute_id, self._verdicts), report)
-        if outcome is not _RETRY_NEEDED:
-            return outcome
-        # The verdict was refused and the first transaction is rolled back; record the retry in a new short one.
-        return self._write(lambda tx: _schedule_retry(tx, dispute_id), report)
+        return self._write(lambda tx: _resolve(tx, dispute_id, self._verdicts), report)
 
-    def _write(self, work: Callable[[Transaction], Resolution | Abandon], report: UowCleanupReportSink | None):
+    def _write(self, work: Callable[[Transaction], Resolution | Abandon], report: UowCleanupReportSink | None) -> Resolution:
         result = self._uow.write(work, report=report)
         if isinstance(result, CommitUnknown):
             raise CommitOutcomeUnknown()

@@ -68,6 +68,21 @@ def test_owner_files_one_open_dispute(owner: Engine, filing: PostgresDisputeFili
     assert row.reason == "the signed outcome is wrong"
 
 
+def test_stored_filing_instant_is_inside_the_window(owner: Engine, filing: PostgresDisputeFiling) -> None:
+    """R291-01: the persisted evidence lies in ``[terminal_at, terminal_at + 168h)``, even for a late filing."""
+    seeded = seed_job(owner, terminal_age=DISPUTE_WINDOW - timedelta(seconds=30))
+    assert isinstance(filing.file(request_for(seeded.client_id, seeded.job_id)), Filed)
+    with owner.connect() as c:
+        inside = c.execute(
+            text(
+                "SELECT d.filed_at >= j.terminal_at AND d.filed_at < j.terminal_at + interval '168 hours' "
+                "FROM disputes AS d JOIN jobs AS j ON j.id = d.job_id WHERE d.job_id = :j"
+            ),
+            {"j": seeded.job_id},
+        ).scalar_one()
+    assert inside is True
+
+
 def test_failed_job_with_receipt_is_eligible(owner: Engine, filing: PostgresDisputeFiling) -> None:
     seeded = seed_job(owner, status="FAILED", category="WORKER_FAULT")
     assert isinstance(filing.file(request_for(seeded.client_id, seeded.job_id)), Filed)

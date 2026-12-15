@@ -41,6 +41,7 @@ class ResolutionState(StrEnum):
     ALREADY_RESOLVED = "ALREADY_RESOLVED"  # a replay: committed no-op
     DEFERRED_HELD = "DEFERRED_HELD"  # Worker security hold (D02): OPEN stays OPEN, nothing written
     RETRY_SCHEDULED = "RETRY_SCHEDULED"  # the verdict was refused: OPEN stays OPEN, next retry in 15 minutes
+    NOT_DUE = "NOT_DUE"  # next_retry_at is still in the future: nothing is asked or written
     NOT_FOUND = "NOT_FOUND"
 
 

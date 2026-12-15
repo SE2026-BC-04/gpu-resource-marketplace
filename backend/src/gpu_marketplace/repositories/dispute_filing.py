@@ -6,7 +6,9 @@ One ``READ COMMITTED`` unit of work under the native API login, in the order of 
 2. Listing lock, then Job lock; the locator is rechecked under the Job lock;
 3. the trusted database instant, read in a statement AFTER the Job lock;
 4. the facts (Job status, terminal time, accepted receipt, existing Dispute) read under the locks;
-5. the pure decision (``disputes.policy.decide_filing``), then one ``INSERT`` or nothing.
+5. the pure decision (``disputes.policy.decide_filing``), then one ``INSERT`` or nothing;
+6. the stored ``filed_at`` returned by the INSERT is checked against the same window (R291-01); outside it the
+   transaction is abandoned and rolled back.
 
 A stranger's request ends at step 1 without taking a lock. ``UNIQUE (disputes.job_id)`` stays the decisive backstop.
 No receipt column other than the identifiers is read, and nothing of ``simulation_references``.
@@ -25,7 +27,7 @@ from sqlalchemy.orm import Session
 
 from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
 from gpu_marketplace.disputes.filing_ports import Filed, FilingRefused, FilingRequest
-from gpu_marketplace.disputes.policy import FilingFacts, FilingRefusal, decide_filing
+from gpu_marketplace.disputes.policy import FilingFacts, FilingRefusal, decide_filing, window_open
 from gpu_marketplace.jobs.cancel_ports import CommitOutcomeUnknown
 from gpu_marketplace.repositories.unit_of_work import (
     API_IDENTITY,
@@ -49,7 +51,7 @@ _RECEIPT = text("SELECT result_id FROM public.signed_results WHERE job_id = :job
 _EXISTING = text("SELECT id FROM public.disputes WHERE job_id = :job")
 _INSERT = text(
     "INSERT INTO public.disputes (job_id, signed_result_id, client_id, reason) "
-    "VALUES (:job, :receipt, :client, :reason) RETURNING id"
+    "VALUES (:job, :receipt, :client, :reason) RETURNING id, filed_at"
 )
 
 
@@ -80,11 +82,16 @@ def _file(tx: Transaction, request: FilingRequest) -> Filed | FilingRefused | Ab
     )
     if refusal is not None:
         return refuse(refusal)
-    dispute_id = tx.execute(
+    inserted = tx.execute(
         _INSERT,
         {"job": request.job_id, "receipt": receipt_id, "client": request.requester_id, "reason": request.reason},
-    ).scalar_one()
-    return Filed(dispute_id=dispute_id, job_id=request.job_id)
+    ).one()
+    # The stored ``filed_at`` is the database default sampled by the INSERT itself; the API holds no privilege to set it
+    # (0016) and none is added. The decision above used an earlier sample, so the stored evidence is checked against the
+    # same half-open window: a filing whose stored instant falls outside it is rolled back, never committed.
+    if job.terminal_at is None or not window_open(job.terminal_at, inserted.filed_at):
+        return refuse(FilingRefusal.WINDOW_CLOSED)
+    return Filed(dispute_id=inserted.id, job_id=request.job_id)
 
 
 class PostgresDisputeFiling:

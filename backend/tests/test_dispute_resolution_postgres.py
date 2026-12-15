@@ -10,7 +10,7 @@ from __future__ import annotations
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import text
@@ -42,9 +42,12 @@ class FakeVerdicts:
     entered: threading.Event = field(default_factory=threading.Event)
     gate: threading.Event | None = None
     calls: int = 0
+    other_subject: bool = False  # answer about a subject that was not asked for
 
     def verdict(self, subject: DisputeSubject) -> ProtectedVerdict | Refused:
         self.calls += 1
+        if self.other_subject:
+            subject = DisputeSubject(uuid4(), uuid4(), uuid4())
         self.entered.set()
         if self.gate is not None:
             assert self.gate.wait(30), "the test never released the verdict"
@@ -175,29 +178,121 @@ def test_unknown_dispute_is_not_found(owner: Engine, native) -> None:  # noqa: F
     assert verdicts.calls == 0
 
 
+def retry_state(owner: Engine, dispute_id: str):  # type: ignore[no-untyped-def]
+    with owner.connect() as c:
+        return c.execute(
+            text(
+                "SELECT status, resolution_attempts, next_retry_at, "
+                "next_retry_at - clock_timestamp() BETWEEN interval '14 minutes' AND interval '15 minutes' AS in_window "
+                "FROM disputes WHERE id = :d"
+            ),
+            {"d": dispute_id},
+        ).one()
+
+
+def make_due(owner: Engine, dispute_id: str) -> None:
+    with owner.begin() as c:
+        c.execute(text("UPDATE disputes SET next_retry_at = clock_timestamp() - interval '1 second' WHERE id = :d"), {"d": dispute_id})
+
+
 def test_refused_verdict_leaves_open_and_schedules_the_retry(owner: Engine, native) -> None:  # noqa: F811
     seeded = seed_job(owner)
     dispute_id = insert_open_dispute(owner, seeded)
     before = snapshot(owner, seeded)
-    adapter = resolver(native, FakeVerdicts(refuse=Refusal.REFERENCE_UNAVAILABLE))
-    for attempt in (1, 2):
+    verdicts = FakeVerdicts(refuse=Refusal.REFERENCE_UNAVAILABLE)
+    adapter = resolver(native, verdicts)
+    for attempt in (1, 2):  # the first attempt is due immediately; the second only once its due time has passed
         assert adapter.resolve(UUID(dispute_id)) == Resolution(ResolutionState.RETRY_SCHEDULED, UUID(dispute_id))
-        with owner.connect() as c:
-            row = c.execute(
-                text(
-                    "SELECT status, resolution_attempts, "
-                    "next_retry_at - clock_timestamp() BETWEEN interval '14 minutes' AND interval '15 minutes' "
-                    "FROM disputes WHERE id = :d"
-                ),
-                {"d": dispute_id},
-            ).one()
-        assert tuple(row) == ("OPEN", attempt, True)
+        state = retry_state(owner, dispute_id)
+        assert (state.status, state.resolution_attempts, state.in_window) == ("OPEN", attempt, True)
+        make_due(owner, dispute_id)
     after = snapshot(owner, seeded)
     assert (after["contribution"], after["aggregate"], after["receipt"]) == (
         before["contribution"],
         before["aggregate"],
         before["receipt"],
     )
+
+
+def test_a_dispute_that_is_not_due_is_neither_asked_nor_written(owner: Engine, native) -> None:  # noqa: F811
+    """R291-02: an immediate replay after a refusal neither calls the verdict nor postpones the due time."""
+    seeded = seed_job(owner)
+    dispute_id = insert_open_dispute(owner, seeded)
+    verdicts = FakeVerdicts(refuse=Refusal.REFERENCE_UNAVAILABLE)
+    adapter = resolver(native, verdicts)
+    assert adapter.resolve(UUID(dispute_id)).state is ResolutionState.RETRY_SCHEDULED
+    scheduled = retry_state(owner, dispute_id)
+    for _ in range(3):
+        assert adapter.resolve(UUID(dispute_id)) == Resolution(ResolutionState.NOT_DUE, UUID(dispute_id))
+    unchanged = retry_state(owner, dispute_id)
+    assert (unchanged.resolution_attempts, unchanged.next_retry_at) == (1, scheduled.next_retry_at)
+    assert verdicts.calls == 1
+
+
+def test_a_future_due_time_blocks_even_a_resolving_verdict(owner: Engine, native) -> None:  # noqa: F811
+    seeded = seed_job(owner, aggregate=(1, 0))
+    dispute_id = insert_open_dispute(owner, seeded)
+    with owner.begin() as c:
+        c.execute(text("UPDATE disputes SET next_retry_at = clock_timestamp() + interval '10 minutes' WHERE id = :d"), {"d": dispute_id})
+    verdicts = mismatch(C.WORKER_FAULT)
+    before = snapshot(owner, seeded)
+    assert resolver(native, verdicts).resolve(UUID(dispute_id)) == Resolution(ResolutionState.NOT_DUE, UUID(dispute_id))
+    assert verdicts.calls == 0
+    assert snapshot(owner, seeded) == before
+
+
+def test_concurrent_refusals_schedule_exactly_one_retry(owner: Engine, native) -> None:  # noqa: F811
+    """R291-02: simultaneous callers serialize on the Dispute lock; the second one finds it not due."""
+    seeded = seed_job(owner)
+    dispute_id = insert_open_dispute(owner, seeded)
+    verdicts = FakeVerdicts(refuse=Refusal.REFERENCE_UNAVAILABLE)
+    adapter = resolver(native, verdicts)
+    barrier = threading.Barrier(3)
+
+    def attempt() -> Resolution:
+        barrier.wait(15)
+        return adapter.resolve(UUID(dispute_id))
+
+    with ThreadPoolExecutor(3) as pool:
+        results = [future.result(60) for future in [pool.submit(attempt) for _ in range(3)]]
+    assert sorted(result.state.value for result in results) == ["NOT_DUE", "NOT_DUE", "RETRY_SCHEDULED"]
+    state = retry_state(owner, dispute_id)
+    assert (state.resolution_attempts, state.in_window) == (1, True)
+    assert verdicts.calls == 1
+
+
+def test_a_refusal_about_another_subject_schedules_nothing(owner: Engine, native) -> None:  # noqa: F811
+    """R291-03: the subject is validated for a refusal as well as for a verdict."""
+    seeded = seed_job(owner)
+    dispute_id = insert_open_dispute(owner, seeded)
+    verdicts = FakeVerdicts(refuse=Refusal.REFERENCE_UNAVAILABLE, other_subject=True)
+    with pytest.raises(DependencyUnavailable):
+        resolver(native, verdicts).resolve(UUID(dispute_id))
+    state = retry_state(owner, dispute_id)
+    assert (state.status, state.resolution_attempts, state.next_retry_at) == ("OPEN", 0, None)
+
+
+def test_a_verdict_about_another_subject_decides_nothing(owner: Engine, native) -> None:  # noqa: F811
+    seeded = seed_job(owner, aggregate=(1, 0))
+    dispute_id = insert_open_dispute(owner, seeded)
+    verdicts = mismatch(C.WORKER_FAULT)
+    verdicts.other_subject = True
+    before = snapshot(owner, seeded)
+    with pytest.raises(DependencyUnavailable):
+        resolver(native, verdicts).resolve(UUID(dispute_id))
+    assert snapshot(owner, seeded) == before
+
+
+def test_a_fault_after_the_correction_rolls_the_whole_resolution_back(owner: Engine, native) -> None:  # noqa: F811
+    """R291-04 atomic rollback: the aggregate would go negative, the CHECK fires after the contribution was corrected."""
+    seeded = seed_job(owner, category="SUCCESS", aggregate=(0, 0))
+    dispute_id = insert_open_dispute(owner, seeded, marker=True)
+    before = snapshot(owner, seeded)
+    with pytest.raises(DependencyUnavailable):
+        resolver(native, mismatch(C.WORKER_FAULT)).resolve(UUID(dispute_id))
+    assert snapshot(owner, seeded) == before
+    with owner.connect() as c:
+        assert c.execute(text("SELECT status FROM retention_exceptions WHERE dispute_id = :d"), {"d": dispute_id}).scalar_one() == "OPEN"
 
 
 def test_held_worker_defers_without_a_verdict_or_a_write(owner: Engine, native) -> None:  # noqa: F811
