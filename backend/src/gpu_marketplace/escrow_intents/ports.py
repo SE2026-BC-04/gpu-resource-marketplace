@@ -1,7 +1,7 @@
 """PROPOSED escrow intent port for D-QUOTE and E-INTENT (interface §2.2.1, ``DEC-P3-EINTENT-IMPLEMENTATION-01``,
 ``DEC-P3-EINTENT-CONTRACT-02``).
 
-No table, adapter or grant exists yet. TV4 computes the fingerprint and the quote terms and signs outside database
+``0023_escrow_intent_schema`` and ``repositories/escrow_intents.py`` implement it. TV4 computes the fingerprint and the quote terms and signs outside database
 locks; TV5 orchestrates create, publish and recovery; TV2 implements this port.
 
 * The client id comes from the authenticated Client principal, never from a request body.

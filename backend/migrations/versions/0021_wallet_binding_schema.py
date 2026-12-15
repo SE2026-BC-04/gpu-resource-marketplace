@@ -30,7 +30,7 @@ RECEIPT = "0018_signed_result_read_grants"
 MATRIX = "0012_key_provisioning_grants"  # report()
 
 LOCK_TIMEOUT = "5s"
-APPROVED_HEADS = (revision, "0022_chain_relay_schema")
+APPROVED_HEADS = (revision, "0022_chain_relay_schema", "0023_escrow_intent_schema")
 TABLES = ("wallet_bindings", "wallet_challenges")
 
 _BINDING_COLUMNS = "id user_id chain_id address version state verified_at revoked_at"
