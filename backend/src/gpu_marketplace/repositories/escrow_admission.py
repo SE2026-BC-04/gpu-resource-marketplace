@@ -15,7 +15,10 @@ Lock order of ``admit`` (``READ COMMITTED``, every fact re-read after the last w
 6. the ``escrow_id`` lock;
 7. the new Job row (an insert, no existing Job is locked).
 
-``abort`` takes the intent row and nothing else, so a Worker hold never blocks a safe exit.
+``PostgresIntentAbort`` is a separate capability for the Manager/Maintenance login. It takes the intent row and nothing
+else, so a Worker hold never blocks a safe exit, and it rechecks the caller's eligibility predicate inside the
+decision transaction. The database, not this module, refuses ``ABORTED_NO_JOB`` from the API login and ``ADMITTED`` from
+the Manager login (the role-aware guard, C-1 of the G3 candidate).
 """
 
 from __future__ import annotations
@@ -48,6 +51,8 @@ from gpu_marketplace.repositories.escrow_intents import (
 )
 from gpu_marketplace.repositories.job_submit import _INSERT_REFERENCE_SQL
 from gpu_marketplace.repositories.unit_of_work import (
+    Abandoned,
+    CommitRolledBack,
     Committed,
     DependencyUnavailable,
     PostgresUnitOfWork,
@@ -63,7 +68,7 @@ _ESCROW = (
     " WHERE chain_id = :chain AND contract = :contract AND deployment_id = :deployment AND escrow_id = :escrow"
 )
 _CHECKPOINT = (
-    "SELECT quarantine_reason FROM indexer_checkpoints"
+    "SELECT quarantine_reason, block_number, generation FROM indexer_checkpoints"
     " WHERE chain_id = :chain AND contract = :contract AND deployment_id = :deployment"
 )
 _INSERT_JOB = text(
@@ -95,6 +100,30 @@ class ProviderFence(Protocol):
         ...
 
 
+class AbortEligibility(Protocol):
+    """The maintenance predicate that makes an abort legal now, read inside the decision transaction.
+
+    ``admit_by`` passed is a candidate only. The owner of the predicate (Manager/Maintenance, TV1 Q20) decides what else
+    counts, for example that no first BIND attempt is in flight. No default exists.
+    """
+
+    def eligible(self, tx: Transaction, *, intent: Any) -> bool: ...
+
+
+class EscrowEventAuthority(Protocol):
+    """The narrow verification of the finalized BIND event, instead of a ``chain_events`` grant.
+
+    The production implementation is a G3 candidate (a minimal read of exactly one event of the pinned stream).
+    ``None`` accepts the event as the BIND that moved this escrow to BOUND: right stream, right event kind, the action
+    provenance of the relay, on the checkpoint's canonical chain. ``ESCROW_NOT_FINALIZED`` is a retryable absence. A
+    wrong event, kind, deployment or block raises ``TrustedStateFailure``. It reads only and takes no lock.
+    """
+
+    def verify_bind(
+        self, tx: Transaction, *, stream: DeploymentKey, tx_hash: bytes, log_index: int, checkpoint_block: int
+    ) -> AdmitResult | None: ...
+
+
 def _stream_name(stream: DeploymentKey) -> str:
     return f"chain_index:{stream.chain_id}:{stream.contract.hex()}:{stream.deployment_id.hex()}"
 
@@ -103,20 +132,39 @@ def _lock_shared(tx: Transaction, name: str) -> None:
     tx.execute(text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:name, 0))"), {"name": name})
 
 
+def _write(unit: PostgresUnitOfWork, body: Callable[[Transaction], T]) -> T:
+    try:
+        result = unit.write(body)
+    except DependencyUnavailable:
+        raise IntentStoreUnavailable from None
+    if isinstance(result, Committed):
+        return result.value
+    if isinstance(result, (CommitRolledBack, Abandoned)):
+        raise IntentStoreUnavailable  # proven rolled back: nothing durable, the decision is still open
+    raise CommitOutcomeUnknown  # read the decision back with ``read_intent``; never resend blindly
+
+
 class PostgresIntentAdmission:
-    def __init__(self, unit_of_work: PostgresUnitOfWork, *, fence: ProviderFence) -> None:
-        require(fence is not None, "fence")
+    """ADMIT only. Build it on the API unit of work; the Manager login cannot write ``ADMITTED`` (database guard)."""
+
+    def __init__(
+        self,
+        unit_of_work: PostgresUnitOfWork,
+        *,
+        fence: ProviderFence,
+        escrow_stream: DeploymentKey,
+        events: EscrowEventAuthority,
+    ) -> None:
+        """``escrow_stream`` is the manifest-pinned JobEscrow deployment, never read from the quote."""
+        require(fence is not None and events is not None, "fence")
+        require(isinstance(escrow_stream, DeploymentKey), "escrow_stream")
         self._unit = unit_of_work
         self._fence = fence
+        self._escrow_stream = escrow_stream
+        self._events = events
 
     def _write(self, body: Callable[[Transaction], T]) -> T:
-        try:
-            result = self._unit.write(body)
-        except DependencyUnavailable:
-            raise IntentStoreUnavailable from None
-        if not isinstance(result, Committed):
-            raise CommitOutcomeUnknown
-        return result.value
+        return _write(self._unit, body)
 
     def admit(self, *, intent_id: UUID, client_id: UUID, correlation_id: UUID) -> AdmitOutcome:
         require(isinstance(intent_id, UUID) and isinstance(client_id, UUID), "ids")
@@ -152,6 +200,8 @@ class PostgresIntentAdmission:
                 raise TrustedStateFailure  # the locator columns are immutable: a change is a contradiction
             pinned = _pinned(tx, intent_id)
             terms = _terms(row, pinned)
+            if terms is not None and terms.deployment != self._escrow_stream:
+                raise TrustedStateFailure  # the quote names a stream the manifest does not pin
             if terms is not None:
                 streams = sorted({_stream_name(self._fence.registry_stream()), _stream_name(terms.deployment)})
                 for name in streams:
@@ -178,7 +228,7 @@ class PostgresIntentAdmission:
             refused = self._fence.check(tx, intent=row, listing=listing, terms=terms)
             if refused is not None:
                 return AdmitOutcome(refused, None)
-            evidence = _escrow_evidence(tx, terms)
+            evidence = _escrow_evidence(tx, terms, self._events)
             if evidence is not None:
                 return AdmitOutcome(evidence, None)
             if not _attachment_authority(tx, row, pinned, terms):
@@ -239,23 +289,35 @@ class PostgresIntentAdmission:
 
         return self._write(body)
 
+
+class PostgresIntentAbort:
+    """ABORT only. Build it on the Manager unit of work; the API login cannot write ``ABORTED_NO_JOB`` (database guard)."""
+
+    def __init__(self, unit_of_work: PostgresUnitOfWork, *, eligibility: AbortEligibility) -> None:
+        require(eligibility is not None, "eligibility")
+        self._unit = unit_of_work
+        self._eligibility = eligibility
+
     def abort(self, *, intent_id: UUID) -> AbortOutcome:
         require(isinstance(intent_id, UUID), "intent_id")
 
         def body(tx: Transaction) -> AbortOutcome:
             # The intent row and nothing else: no Worker fence, Listing, stream, wallet or Job lock.
-            locked = tx.execute(
-                text("SELECT client_id FROM escrow_intents WHERE intent_id = :id FOR UPDATE"), {"id": intent_id}
-            ).first()
-            if locked is None:
-                return AbortOutcome(AbortResult.INTENT_NOT_FOUND, None)
             row = tx.execute(
-                text("SELECT state, job_id FROM escrow_intents WHERE intent_id = :id"), {"id": intent_id}
-            ).one()
+                text(
+                    "SELECT intent_id, client_id, listing_id, state, job_id, created_at, admit_by, quote_committed_at"
+                    " FROM escrow_intents WHERE intent_id = :id FOR UPDATE"
+                ),
+                {"id": intent_id},
+            ).first()
+            if row is None:
+                return AbortOutcome(AbortResult.INTENT_NOT_FOUND, None)
             if row.state == "ADMITTED":
                 return AbortOutcome(AbortResult.ALREADY_ADMITTED, row.job_id)
             if row.state == "ABORTED_NO_JOB":
                 return AbortOutcome(AbortResult.ALREADY_ABORTED, None)
+            if not self._eligibility.eligible(tx, intent=row):
+                return AbortOutcome(AbortResult.NOT_ELIGIBLE, None)
             decided = tx.execute(
                 text(
                     "UPDATE escrow_intents SET state = 'ABORTED_NO_JOB', decided_at = clock_timestamp()"
@@ -267,13 +329,15 @@ class PostgresIntentAdmission:
                 raise TrustedStateFailure
             return AbortOutcome(AbortResult.ABORTED, None)
 
-        return self._write(body)
+        return _write(self._unit, body)
 
 
-def _escrow_evidence(tx: Transaction, terms: QuoteTerms) -> AdmitResult | None:
-    """The finalized ``BOUND`` row and an unquarantined checkpoint, read under the JobEscrow stream fence.
+def _escrow_evidence(tx: Transaction, terms: QuoteTerms, events: EscrowEventAuthority) -> AdmitResult | None:
+    """The finalized ``BOUND`` row, its BIND event and an unquarantined checkpoint, read under the stream fences.
 
-    ``None`` admits. A retryable absence is a result; a contradiction or an unverifiable stream raises.
+    ``None`` admits. A retryable absence is a result; a contradiction or an unverifiable stream raises. The deployment
+    was already compared with the manifest pin. The checkpoint's ``generation`` cannot change while the shared fence is
+    held, so one read of it covers the event check; a ``chain_escrows`` row carries no generation of its own.
     """
     stream = {
         "chain": terms.deployment.chain_id,
@@ -295,7 +359,13 @@ def _escrow_evidence(tx: Transaction, terms: QuoteTerms) -> AdmitResult | None:
         or escrow.expires_at != terms.expires_at
     ):
         raise TrustedStateFailure
-    return None
+    return events.verify_bind(
+        tx,
+        stream=terms.deployment,
+        tx_hash=bytes(escrow.binding_tx_hash),
+        log_index=escrow.binding_log_index,
+        checkpoint_block=checkpoint.block_number,
+    )
 
 
 def _attachment_authority(tx: Transaction, row: Any, pinned: Any, terms: QuoteTerms) -> bool:
@@ -318,11 +388,18 @@ def _attachment_authority(tx: Transaction, row: Any, pinned: Any, terms: QuoteTe
     if stored != (pinned.content_version, pinned.sha256, pinned.size_bytes):
         return False
     if obj.origin == "SNAPSHOT":
-        # A DURABLE_USER snapshot: the chosen object is the source, which the same owner must still own.
-        if obj.source_object_id != row.attachment_object_id:
+        # A DURABLE_USER snapshot: the chosen object is the source, which the same owner must have owned. The source
+        # may lawfully be deleted already (the copy is the attachment; the FK keeps its row), so its state is not read.
+        if obj.source_object_id != row.attachment_object_id or not obj.source_content_version:
             return False
         source = tx.execute(
-            text("SELECT owner_id, purpose FROM storage_objects WHERE id = :id"), {"id": obj.source_object_id}
+            text("SELECT owner_id, purpose, content_version, sha256, size_bytes FROM storage_objects WHERE id = :id"),
+            {"id": obj.source_object_id},
         ).first()
-        return source is not None and source.owner_id == row.client_id and source.purpose == "DURABLE_USER"
+        if source is None or source.owner_id != row.client_id or source.purpose != "DURABLE_USER":
+            return False
+        if source.content_version == obj.source_content_version:
+            # Still the version that was copied: the copy must be that content, byte for byte by hash and size.
+            return (source.sha256.strip(), source.size_bytes) == (obj.sha256.strip(), obj.size_bytes)
+        return True  # the source moved on after the copy; the copy's own pinned hash and size already match
     return obj.origin == "UPLOAD" and pinned.object_id == row.attachment_object_id

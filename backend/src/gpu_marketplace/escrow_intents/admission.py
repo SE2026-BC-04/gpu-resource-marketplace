@@ -6,8 +6,8 @@ Manager loop or a composition root, and no funded runtime may use it before the 
 
 * ``admit`` is the ADMIT write point: one ``QUEUED`` Job, one simulation reference, one ``JOB_SUBMIT`` audit event and
   one immutable ``ADMITTED`` decision in one commit. It allocates nothing and writes no ``BIND``.
-* ``abort`` is the durable no-Job decision. It never runs on expiry alone: ``admit_by`` passed is a candidate predicate
-  for the caller, not a release.
+* ``abort`` is the durable no-Job decision of a separate capability. It never runs on expiry alone: ``admit_by``
+  passed is a candidate predicate for the caller, not a release; the eligibility is rechecked inside the transaction.
 * A decided intent replays its stored decision without a fresh commercial check.
 * A retryable "not finalized yet" is a result. A verified mismatch, a quarantined or unverifiable stream, or a store
   failure is ``TrustedStateFailure`` (an ``IntentStoreUnavailable``): never a Client validation error and never a
@@ -51,6 +51,7 @@ class AbortResult(StrEnum):
     ALREADY_ABORTED = "ALREADY_ABORTED"
     ALREADY_ADMITTED = "ALREADY_ADMITTED"  # a Job exists: nothing is aborted
     INTENT_NOT_FOUND = "INTENT_NOT_FOUND"
+    NOT_ELIGIBLE = "NOT_ELIGIBLE"  # the maintenance predicate does not hold now: nothing is decided
 
 
 @dataclass(frozen=True)
@@ -66,10 +67,18 @@ class AbortOutcome:
 
 
 class IntentAdmission(Protocol):
+    """The ADMIT capability: the Client API login only. The Manager never admits or reprices."""
+
     def admit(self, *, intent_id: UUID, client_id: UUID, correlation_id: UUID) -> AdmitOutcome:
         """The client id comes from the authenticated principal, never from a request body."""
         ...
 
-    def abort(self, *, intent_id: UUID) -> AbortOutcome:
-        """The maintenance decision path. Held back from the Client API by the capability that may call it."""
-        ...
+
+class IntentAbort(Protocol):
+    """The ABORT capability: the Manager/Maintenance login only, a separate object from ``IntentAdmission``.
+
+    The database refuses ``ABORTED_NO_JOB`` from any other login (the role-aware guard of the G3 candidate), and the
+    caller's eligibility predicate is re-read inside the decision transaction.
+    """
+
+    def abort(self, *, intent_id: UUID) -> AbortOutcome: ...
