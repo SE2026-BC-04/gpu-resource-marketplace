@@ -18,6 +18,10 @@ A skip below names the missing delivery and is also NOT_RUN.
 
 from __future__ import annotations
 
+import dataclasses
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from decimal import Decimal
 
 import pytest
@@ -27,8 +31,8 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 
-from test_admin_aggregate_grants_postgres import API_GROUP, API_LOGIN, OTHER_ROLES, run_as_api
-from test_key_provisioning_role_postgres import privileges
+from gpu_marketplace.common.db_roles import RoleNames
+from test_admin_aggregate_grants_postgres import API_GROUP, API_LOGIN, run_as_api
 from test_rollout_readiness_postgres import (  # noqa: F401 - owner and logins are fixtures
     MANAGER_LOGIN,
     Logins,
@@ -75,6 +79,27 @@ QUOTE_VALUES: dict[str, object] = {
     "payer_binding_version": 1,
 }
 UINT256_MAX = 2**256 - 1
+
+# The canonical runtime role set is ``RoleNames`` (the one definition the role bootstrap and the migrations use). Every
+# group, every login and the three recovery roles are judged, so a role added there is judged here without an edit.
+NAMES = RoleNames()
+ALL_ROLES = tuple(dataclasses.astuple(NAMES))
+LOGIN_GROUP = {
+    NAMES.api_login: NAMES.api_group,
+    NAMES.manager_login: NAMES.manager_group,
+    NAMES.provision_login: NAMES.provision_group,
+    NAMES.purge_login: NAMES.purge_group,
+    NAMES.indexer_login: NAMES.indexer_group,
+    NAMES.relay_login: NAMES.relay_group,
+}
+# Groups that earlier migrations grant to, so they must exist at this revision; the rest are created inside the
+# rolled-back probe transaction when the disposable cluster does not hold them.
+REQUIRED_GROUPS = tuple(LOGIN_GROUP.values())
+STRANGER = "gpm_b_acc_stranger"  # holds nothing but what PUBLIC holds
+GUARD_FUNCTION_SIGNATURE = "public.fn_escrow_intents_guard_update()"
+TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
+COLUMN_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "REFERENCES")
+TABLE_OIDS = "ARRAY['public.escrow_intents'::regclass, 'public.storage_attachment_pins'::regclass]"
 
 
 @pytest.fixture
@@ -127,6 +152,102 @@ def run_as(logins: Logins, login: str, statement: str) -> None:  # noqa: F811
         connection.rollback()
 
 
+def snapshot(engine: Engine) -> dict[str, object]:
+    """Everything a refused downgrade must leave exactly as it was: revision, rows, ACLs, guard and constraint text."""
+    with engine.connect() as connection:
+        rows = {
+            table: connection.execute(
+                text(f"SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM public.{table} t")
+            ).scalar_one()
+            for table in TABLES
+        }
+        return {
+            "revision": list(connection.execute(text("SELECT version_num FROM public.alembic_version")).scalars()),
+            "rows": rows,
+            "relation_acl": [
+                tuple(row)
+                for row in connection.execute(
+                    text(f"SELECT relname, relacl::text FROM pg_class WHERE oid = ANY({TABLE_OIDS}) ORDER BY relname")
+                )
+            ],
+            "column_acl": [
+                tuple(row)
+                for row in connection.execute(
+                    text(
+                        "SELECT c.relname, a.attname, a.attacl::text FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid"
+                        f" WHERE a.attrelid = ANY({TABLE_OIDS}) AND a.attacl IS NOT NULL ORDER BY 1, 2"
+                    )
+                )
+            ],
+            "function": [
+                tuple(row)
+                for row in connection.execute(
+                    text(
+                        "SELECT pg_get_functiondef(oid), proacl::text FROM pg_proc"
+                        " WHERE proname = 'fn_escrow_intents_guard_update' ORDER BY oid"
+                    )
+                )
+            ],
+            "triggers": [
+                tuple(row)
+                for row in connection.execute(
+                    text(
+                        "SELECT tgname, pg_get_triggerdef(oid) FROM pg_trigger"
+                        f" WHERE tgrelid = ANY({TABLE_OIDS}) AND NOT tgisinternal ORDER BY 1"
+                    )
+                )
+            ],
+            "constraints": [
+                tuple(row)
+                for row in connection.execute(
+                    text(
+                        "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint"
+                        f" WHERE conrelid = ANY({TABLE_OIDS}) ORDER BY 1"
+                    )
+                )
+            ],
+            "indexes": [
+                tuple(row)
+                for row in connection.execute(
+                    text("SELECT indexname, indexdef FROM pg_indexes WHERE tablename = ANY(:t) ORDER BY 1"), {"t": list(TABLES)}
+                )
+            ],
+        }
+
+
+def snapshot_parent_acl(engine: Engine) -> list[tuple[str, ...]]:
+    """Every column ACL and relation ACL of the schema without the 0023 tables: what a clean downgrade must restore."""
+    with engine.connect() as connection:
+        return [
+            tuple(row)
+            for row in connection.execute(
+                text(
+                    "SELECT c.relname, a.attname, a.attacl::text, c.relacl::text FROM pg_class c"
+                    " JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped"
+                    " WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r','p')"
+                    " AND c.relname <> ALL(:t) ORDER BY 1, 2"
+                ),
+                {"t": list(TABLES)},
+            )
+        ]
+
+
+def assert_downgrade_refused_whole(engine: Engine, alembic_config: Config, table: str) -> None:
+    """The downgrade must stop at the retention guard itself, then change nothing at all."""
+    before = snapshot(engine)
+    assert before["revision"] == [REVISION]
+
+    with pytest.raises(RuntimeError) as refused:
+        command.downgrade(alembic_config, PARENT)
+
+    # The guard's own words: an unrelated environment or preflight error is not evidence of the retention guard.
+    message = str(refused.value)
+    assert message.startswith("Escrow intent schema refused: "), message
+    assert re.search(rf"{table} holds rows; they are evidence and there is no override", message), message
+    assert message.endswith("nothing was changed"), message
+    assert snapshot(engine) == before, "a refused downgrade changed the schema, the rows, an ACL or a guard"
+
+
 # --- environment: the version the evidence may claim ----------------------------------
 
 
@@ -145,18 +266,13 @@ def test_fin01_0023_downgrade_refuses_data_changes_nothing_then_removes_everythi
     owner: Engine, alembic_config: Config  # noqa: F811
 ) -> None:
     command.upgrade(alembic_config, PARENT)
-    before = privileges(owner, API_GROUP)
+    parent_state = snapshot_parent_acl(owner)
     command.upgrade(alembic_config, REVISION)
     with owner.begin() as connection:
         intent_id = add_intent(connection, add_user(connection, "CLIENT"))
 
-    with pytest.raises(RuntimeError):
-        command.downgrade(alembic_config, PARENT)
+    assert_downgrade_refused_whole(owner, alembic_config, "escrow_intents")
 
-    with owner.connect() as connection:
-        present = set(connection.execute(text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")).scalars())
-        assert set(TABLES) <= present
-        assert connection.execute(text("SELECT count(*) FROM escrow_intents")).scalar_one() == 1
     with owner.begin() as connection:
         connection.execute(text("DELETE FROM escrow_intents WHERE intent_id = :id"), {"id": intent_id})
 
@@ -167,9 +283,11 @@ def test_fin01_0023_downgrade_refuses_data_changes_nothing_then_removes_everythi
         functions = connection.execute(
             text("SELECT count(*) FROM pg_proc WHERE proname = 'fn_escrow_intents_guard_update'")
         ).scalar_one()
+        revision = list(connection.execute(text("SELECT version_num FROM public.alembic_version")).scalars())
     assert not set(TABLES) & present
     assert functions == 0
-    assert privileges(owner, API_GROUP) == before
+    assert revision == [PARENT]
+    assert snapshot_parent_acl(owner) == parent_state
 
     command.upgrade(alembic_config, REVISION)
     with owner.connect() as connection:
@@ -190,9 +308,9 @@ def test_fin01_a_pin_row_also_blocks_the_downgrade(migrated: Engine, alembic_con
             {"intent": intent_id, "object": object_id, "sha": "a" * 64},
         )
 
-    with pytest.raises(RuntimeError):
-        command.downgrade(alembic_config, PARENT)
-
+    # A pin needs its intent (foreign key), so the guard meets escrow_intents first and names it. What this test adds
+    # is that a database holding a pin is refused whole and the pin survives untouched.
+    assert_downgrade_refused_whole(migrated, alembic_config, "escrow_intents")
     with migrated.connect() as connection:
         assert connection.execute(text("SELECT count(*) FROM storage_attachment_pins")).scalar_one() == 1
 
@@ -200,7 +318,66 @@ def test_fin01_a_pin_row_also_blocks_the_downgrade(migrated: Engine, alembic_con
 # --- FIN-02: the grant matrix for every login, membership and PUBLIC ------------------
 
 
-def test_fin02_the_api_holds_exactly_the_listed_columns_and_nobody_else_holds_anything(migrated: Engine) -> None:
+@contextmanager
+def role_matrix(owner: Engine) -> Iterator:  # noqa: ANN001, F811
+    """One rolled-back transaction in which every canonical group and login exists, so no role can be skipped.
+
+    A login or recovery role that the disposable cluster does not hold is created here and disappears with the
+    rollback; the groups earlier migrations grant to must already exist.
+    """
+    connection = owner.connect()
+    transaction = connection.begin()
+    try:
+        existing = set(connection.execute(text("SELECT rolname FROM pg_roles")).scalars())
+        assert not set(REQUIRED_GROUPS) - existing, "a group that earlier migrations grant to is missing"
+        for role in ALL_ROLES:
+            if role in existing:
+                continue
+            if role in LOGIN_GROUP:
+                connection.execute(text(f'CREATE ROLE "{role}" LOGIN IN ROLE "{LOGIN_GROUP[role]}"'))
+            else:
+                connection.execute(text(f'CREATE ROLE "{role}" NOLOGIN'))
+        connection.execute(text(f'CREATE ROLE "{STRANGER}" NOLOGIN'))
+        yield connection
+    finally:
+        transaction.rollback()
+        connection.close()
+
+
+def holdings(connection, role: str) -> set[tuple[str, str, str]]:  # noqa: ANN001
+    """What the role can do with the two tables and the guard function, through any membership or PUBLIC."""
+    found: set[tuple[str, str, str]] = {
+        (privilege, table, column)
+        for privilege, table, column in connection.execute(
+            text(
+                "SELECT p.privilege, c.relname, a.attname FROM pg_class c"
+                " JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped"
+                " CROSS JOIN unnest(CAST(:privileges AS text[])) AS p(privilege)"
+                f" WHERE c.oid = ANY({TABLE_OIDS}) AND has_column_privilege(CAST(:role AS name), c.oid, a.attnum, p.privilege)"
+            ),
+            {"role": role, "privileges": list(COLUMN_PRIVILEGES)},
+        )
+    }
+    found |= {
+        (f"TABLE {privilege}", table, "*")
+        for privilege, table in connection.execute(
+            text(
+                "SELECT p.privilege, c.relname FROM pg_class c"
+                " CROSS JOIN unnest(CAST(:privileges AS text[])) AS p(privilege)"
+                f" WHERE c.oid = ANY({TABLE_OIDS}) AND has_table_privilege(CAST(:role AS name), c.oid, p.privilege)"
+            ),
+            {"role": role, "privileges": list(TABLE_PRIVILEGES)},
+        )
+    }
+    if connection.execute(
+        text("SELECT has_function_privilege(CAST(:role AS name), CAST(:fn AS regprocedure), 'EXECUTE')"),
+        {"role": role, "fn": GUARD_FUNCTION_SIGNATURE},
+    ).scalar_one():
+        found.add(("EXECUTE", "fn_escrow_intents_guard_update", "*"))
+    return found
+
+
+def test_fin02_the_api_holds_exactly_the_listed_columns_and_every_other_role_holds_nothing(migrated: Engine) -> None:
     with migrated.connect() as connection:
         columns = {
             table: set(
@@ -214,43 +391,42 @@ def test_fin02_the_api_holds_exactly_the_listed_columns_and_nobody_else_holds_an
     assert columns["escrow_intents"] == set(REQUEST + QUOTE + SIGNATURE + DECISION), "a column has no grant decision"
     assert columns["storage_attachment_pins"] == set(PIN + ["pinned_at"]), "a column has no grant decision"
 
-    expected = {("SELECT", "escrow_intents", column) for column in columns["escrow_intents"]}
-    expected |= {("INSERT", "escrow_intents", column) for column in REQUEST}
-    expected |= {("UPDATE", "escrow_intents", column) for column in QUOTE + SIGNATURE}
-    expected |= {("SELECT", "storage_attachment_pins", column) for column in columns["storage_attachment_pins"]}
-    expected |= {("INSERT", "storage_attachment_pins", column) for column in PIN}
+    api = {("SELECT", "escrow_intents", column) for column in columns["escrow_intents"]}
+    api |= {("INSERT", "escrow_intents", column) for column in REQUEST}
+    api |= {("UPDATE", "escrow_intents", column) for column in QUOTE + SIGNATURE}
+    api |= {("SELECT", "storage_attachment_pins", column) for column in columns["storage_attachment_pins"]}
+    api |= {("INSERT", "storage_attachment_pins", column) for column in PIN}
 
-    def held(role: str) -> set[tuple[str, str, str]]:
-        return {item for item in privileges(migrated, role) if item[1] in TABLES}
+    with role_matrix(migrated) as connection:
+        # Every non-superuser, non-owner role of the cluster is judged, not only the names listed here, so a role
+        # that inherits the API group or holds a stray grant is found. The predefined pg_* roles are not ours.
+        judged = set(
+            connection.execute(
+                text(
+                    "SELECT r.rolname FROM pg_roles r WHERE NOT r.rolsuper AND left(r.rolname, 3) <> 'pg_'"
+                    f" AND r.oid NOT IN (SELECT relowner FROM pg_class WHERE oid = ANY({TABLE_OIDS}))"
+                )
+            ).scalars()
+        )
+        assert {*ALL_ROLES, STRANGER} <= judged, "a canonical role is a superuser or the table owner: nothing is proved"
+        found = {role: holdings(connection, role) for role in sorted(judged)}
 
-    assert held(API_GROUP) == expected
-    assert held(API_LOGIN) == expected
-    for role in OTHER_ROLES:
-        assert held(role) == set(), role
+    expected = {role: api if role in (API_GROUP, API_LOGIN) else set() for role in judged}
+    assert found == expected
 
 
-def test_fin02_no_login_holds_delete_truncate_or_trigger_and_public_holds_nothing(migrated: Engine) -> None:
+def test_fin02_public_holds_nothing_on_the_tables_their_columns_or_the_guard_function(migrated: Engine) -> None:
     with migrated.connect() as connection:
-        for role in (API_GROUP, API_LOGIN, *OTHER_ROLES):
-            for table in TABLES:
-                for privilege in ("DELETE", "TRUNCATE", "TRIGGER"):
-                    granted = connection.execute(
-                        text("SELECT has_table_privilege(CAST(:role AS name), CAST(:table AS regclass), :privilege)"),
-                        {"role": role, "table": f"public.{table}", "privilege": privilege},
-                    ).scalar_one()
-                    assert granted is False, f"{role} holds {privilege} on {table}"
         relation_public = connection.execute(
             text(
-                "SELECT count(*) FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a "
-                "WHERE c.oid = ANY(ARRAY['public.escrow_intents'::regclass, 'public.storage_attachment_pins'::regclass]) "
-                "AND a.grantee = 0"
+                f"SELECT count(*) FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a WHERE c.oid = ANY({TABLE_OIDS})"
+                " AND a.grantee = 0"
             )
         ).scalar_one()
         column_public = connection.execute(
             text(
-                "SELECT count(*) FROM pg_attribute t CROSS JOIN LATERAL aclexplode(t.attacl) a "
-                "WHERE t.attrelid = ANY(ARRAY['public.escrow_intents'::regclass, 'public.storage_attachment_pins'::regclass]) "
-                "AND t.attacl IS NOT NULL AND a.grantee = 0"
+                f"SELECT count(*) FROM pg_attribute t CROSS JOIN LATERAL aclexplode(t.attacl) a WHERE t.attrelid = ANY({TABLE_OIDS})"
+                " AND t.attacl IS NOT NULL AND a.grantee = 0"
             )
         ).scalar_one()
         function_public = connection.execute(
@@ -261,6 +437,95 @@ def test_fin02_no_login_holds_delete_truncate_or_trigger_and_public_holds_nothin
             )
         ).scalar_one()
     assert (relation_public, column_public, function_public) == (0, 0, 0)
+
+
+NOT_FOR_OTHERS = (
+    "SELECT intent_id FROM escrow_intents",
+    "SELECT intent_id FROM storage_attachment_pins",
+    "INSERT INTO escrow_intents (intent_id, client_id, request_key, listing_id, requested_gpu_count,"
+    " duration_seconds, created_at, admit_by) VALUES (gen_random_uuid(), gen_random_uuid(), 'k',"
+    " gen_random_uuid(), 1, 1, now(), now() + interval '1 hour')",
+    "INSERT INTO storage_attachment_pins (intent_id, object_id, content_version, sha256, size_bytes)"
+    " VALUES (gen_random_uuid(), gen_random_uuid(), 'v', repeat('a', 64), 1)",
+    "UPDATE escrow_intents SET signature = NULL",
+    "DELETE FROM escrow_intents",
+    "DELETE FROM storage_attachment_pins",
+    "TRUNCATE escrow_intents",
+)
+
+
+def test_fin02_the_server_refuses_every_group_login_and_stranger_other_than_the_api(migrated: Engine) -> None:
+    """Enforced, not only listed: each role, acting as itself, is refused with 42501 before any constraint runs."""
+    others = [role for role in (*ALL_ROLES, STRANGER) if role not in (API_GROUP, API_LOGIN)]
+    with role_matrix(migrated) as connection:
+        for role in others:
+            for statement in NOT_FOR_OTHERS:
+                savepoint = connection.begin_nested()
+                try:
+                    connection.execute(text(f'SET LOCAL ROLE "{role}"'))
+                    with pytest.raises(DBAPIError) as refused:
+                        connection.execute(text(statement))
+                finally:
+                    savepoint.rollback()
+                assert getattr(refused.value.orig, "sqlstate", None) == DENIED, (role, statement)
+
+
+# --- FIN-02 at the head: every public table, every role (TV1 decision Q4/Q5 on PR 288) -----------------------------
+# Derived from the approved cumulative posture only: no runtime role holds TRUNCATE, TRIGGER or REFERENCES on any table,
+# the one table-level DELETE is the purge group's on ``jobs`` (0015_job_purge ``DELETE_TABLE``), and PUBLIC holds nothing
+# on a table or column. The per-column SELECT/INSERT/UPDATE matrix of 0017 to 0023 stays with each revision's own
+# verifier and tests; classifying it table by table is the open decision recorded in the matrix document.
+
+
+def test_fin02_at_head_no_role_holds_truncate_trigger_references_or_an_unlisted_delete_and_public_holds_nothing(
+    migrated: Engine,
+) -> None:
+    expected_delete = {(NAMES.purge_group, "jobs"), (NAMES.purge_login, "jobs")}
+    with role_matrix(migrated) as connection:
+        judged = sorted(
+            connection.execute(
+                text(
+                    "SELECT r.rolname FROM pg_roles r WHERE NOT r.rolsuper AND left(r.rolname, 3) <> 'pg_'"
+                    " AND r.oid NOT IN (SELECT relowner FROM pg_class WHERE relnamespace = 'public'::regnamespace)"
+                )
+            ).scalars()
+        )
+        assert {*ALL_ROLES, STRANGER} <= set(judged), "a canonical role is a superuser or a table owner: nothing is proved"
+        tables = sorted(
+            connection.execute(
+                text("SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p')")
+            ).scalars()
+        )
+        assert {*TABLES, "jobs", "users"} <= set(tables)
+        found: set[tuple[str, str, str]] = set()
+        for role in judged:
+            for privilege, table in connection.execute(
+                text(
+                    "SELECT p.privilege, c.relname FROM pg_class c"
+                    " CROSS JOIN unnest(ARRAY['DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) AS p(privilege)"
+                    " WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p')"
+                    " AND has_table_privilege(CAST(:role AS name), c.oid, p.privilege)"
+                ),
+                {"role": role},
+            ):
+                found.add((role, privilege, table))
+        public_relation = connection.execute(
+            text(
+                "SELECT c.relname FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a"
+                " WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p') AND a.grantee = 0 ORDER BY 1"
+            )
+        ).scalars().all()
+        public_column = connection.execute(
+            text(
+                "SELECT c.relname || '.' || t.attname FROM pg_attribute t JOIN pg_class c ON c.oid = t.attrelid"
+                " CROSS JOIN LATERAL aclexplode(t.attacl) a"
+                " WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p') AND t.attacl IS NOT NULL"
+                " AND a.grantee = 0 ORDER BY 1"
+            )
+        ).scalars().all()
+
+    assert found == {(role, "DELETE", table) for role, table in expected_delete}
+    assert (public_relation, public_column) == ([], [])
 
 
 @pytest.mark.parametrize(

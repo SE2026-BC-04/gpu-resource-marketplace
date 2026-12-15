@@ -1,6 +1,6 @@
 # TV2 B-ACC: native acceptance matrix for modules already merged
 
-**Status: slice 1 and slice 2 of B-ACC, written but not verified.** No test in this slice has run. CI on the exact PR head is the only test run. B-ACC stays `NOT_RUN` in the tracker until all of its landing prerequisites exist; this document does not change a checkbox, a gate or a status.
+**Status: slice 1 and slice 2 of B-ACC, revision 2 after TV1 review R288 (HOLD), written but not verified.** No test in this slice has run locally. CI on the exact PR head is the only test run. B-ACC stays `NOT_RUN` in the tracker until all of its landing prerequisites exist; this document does not change a checkbox, a gate or a status.
 **Owner:** TV2. **Base:** `main@112a42ab4c17378986af63592a11f6910ec798ce`. **Change class:** L1* (tests and documentation only; no migration, grant or role change).
 
 ## 1. What B-ACC is, and where it is defined
@@ -53,7 +53,7 @@ Exact-main Full CI [#49508091602](https://github.com/SE2026-BC-04/gpu-resource-m
 |---|---|---|---|---|---|
 | BACC-01 | environment | tracker B-ACC row ("PostgreSQL16") | none | New: `test_bacc_the_disposable_cluster_is_postgresql_16` | no |
 | BACC-02 | 0023 | FIN-01 | none for 0023 | New: `test_fin01_0023_downgrade_refuses_data_changes_nothing_then_removes_everything`, `test_fin01_a_pin_row_also_blocks_the_downgrade` | no |
-| BACC-03 | 0023 | FIN-02, interface 2.2.1 "Only `gpm_api_rw` has grants" | partial (one denial) | New: `test_fin02_the_api_holds_exactly_the_listed_columns_and_nobody_else_holds_anything`, `test_fin02_no_login_holds_delete_truncate_or_trigger_and_public_holds_nothing`, `test_fin02_the_api_login_cannot_decide_delete_or_rewrite` (12 statements), `test_fin02_the_manager_login_has_no_access_until_its_consumer_names_it` (5 statements) | no |
+| BACC-03 | 0023 | FIN-02, interface 2.2.1 "Only `gpm_api_rw` has grants" | partial (one denial) | New: `test_fin02_the_api_holds_exactly_the_listed_columns_and_every_other_role_holds_nothing` (canonical `RoleNames` set plus a stranger role plus every other non-superuser role of the cluster; groups, native logins, inherited membership, table-level and column-level privileges, EXECUTE on the guard function), `test_fin02_public_holds_nothing_on_the_tables_their_columns_or_the_guard_function`, `test_fin02_the_server_refuses_every_group_login_and_stranger_other_than_the_api` (every role other than the API acting as itself, 8 statements, 42501), `test_fin02_the_api_login_cannot_decide_delete_or_rewrite` (12 statements), `test_fin02_the_manager_login_has_no_access_until_its_consumer_names_it` (5 statements) | no |
 | BACC-04 | 0023 | FIN-03, DDL contract in the revision docstring | none | New: `test_fin03_the_largest_uint256_amount_is_stored_exactly`, `test_fin03_a_quote_term_that_is_not_exact_is_refused_never_rounded` (25 cases) | no |
 | BACC-05 | 0023 | interface 2.2.1 (unique `(client_id, request_key)`, unique `job_id`, unique escrow id once quoted, state and decision rules) | metadata names only | New: request, key, quote-together, escrow, signature, decision tests | no |
 | BACC-06 | 0023 | interface 2.2.1 ("immutable", "set once", "A decided row never changes") | adapter-level only | New: `test_the_request_never_changes`, `test_the_quote_is_written_once_and_the_signature_once`, `test_a_decided_row_is_frozen` | no |
@@ -64,6 +64,7 @@ Exact-main Full CI [#49508091602](https://github.com/SE2026-BC-04/gpu-resource-m
 | BACC-11 | dispute | tracker R06/R07; AGENTS.md half-open 168h, one correction | schema only (0016) | Skip: `test_bacc_r06_r07_dispute_cutoff_race_and_one_effective_correction` | **B-DIS**, C-COMPARE |
 | BACC-12 | settlement | tracker R05/B06; AGENTS.md one terminal, one release, one transfer | Phase 2 finalization covers terminal and release | Skip: `test_bacc_r05_b06_terminal_obligations_are_atomic_and_nothing_transfers_or_releases_twice` | **B-SETTLE**, C-ANCHOR |
 | BACC-13 | retention | tracker R08; DoD line 65 | purge tests cover 0015 purge only | Skip: `test_bacc_r08_retention_open_hold_and_restore_keep_lifetime_reputation` | **B-CLEAN** (also B-DIS, B-SETTLE, B-STORE acceptance) |
+| BACC-16 | all public tables | FIN-02 oracle; 0002/0015 posture; TV1 Q4/Q5 | per-revision tests only | New: `test_fin02_at_head_no_role_holds_truncate_trigger_references_or_an_unlisted_delete_and_public_holds_nothing` | no (per-column head matrix still open, Q4) |
 | BACC-14 | integrated DB and chain proof | tracker B-ACC row | none | not started | A-COMP, C-ESCROW, D-QUOTE, E-JOB; not a test this slice can write |
 | BACC-15 | **B04B-P** proposal | n/a | n/a | not started | B04B-P has not landed; no accepted contract to test |
 
@@ -72,14 +73,54 @@ Not duplicated on purpose: everything in section 3 marked "none", and the files 
 ## 5. Slices
 
 1. **This document.**
-2. **`backend/tests/test_b_acc_native_acceptance_postgres.py`**: 7 groups of new native tests for 0023 plus BACC-01, and 6 explicit skips (BACC-08 to BACC-13). No change to `escrow_intents.py`, `0023_escrow_intent_schema.py`, any migration, grant or role.
-3. **Not started, needs dependencies or TV1 input:** BACC-08 to BACC-15 as real tests once their modules land (replace the skip, do not add a second test); a head-wide ACL sweep (see Q4).
+2. **`backend/tests/test_b_acc_native_acceptance_postgres.py`**: native tests for 0023, BACC-01 and the head-wide BACC-16, and 6 explicit skips (BACC-08 to BACC-13). No change to `escrow_intents.py`, `0023_escrow_intent_schema.py`, any migration, grant or role.
+3. **Not started, needs dependencies or TV1 input:** BACC-08 to BACC-15 as real tests once their modules land (replace the skip, do not add a second test); the per-column head-wide ACL matrix (see Q4).
 
-## 6. Open questions for TV1
+## 6. TV1 decisions on Q1 to Q6 (review of `afcf6dbb`) and what is still open
 
-1. **Oracle source.** Groups R02, R03, R05, R06, R07, R08, R12, B01, B02, B05, B06 and S01 are defined only in the pinned #95 File14, not on `main`. Which sub-cases are B-ACC's? Until answered, this PR derives tests only from FIN-01/02/03 and the 0023 interface text, and writes the rest as skips.
-2. **0023 is `PROPOSED`.** Its exact DDL and ACL still need G3. The new tests pin the shape that merged in #273 (31 columns of `escrow_intents`, the listed grants, the constraint names). If G3 changes any of it, these tests must change in the same PR. Is that acceptable, or should they wait for G3?
-3. **Skips in PostgreSQL shards.** The six skips will show as `skipped` in the shard JUnit. `verify_junit_evidence.py` does not run on those shards, so CI stays green. Do you want B-ACC to be a separate evidence job that fails on any skip when B-ACC is declared ready?
-4. **Head-wide ACL evidence.** `PHASE2_ROLLOUT_REVISION` is `0015_job_purge`, so the readiness probe does not check the Phase 3 revisions (0016 to 0023) together; each revision is tested alone (and `test_rollout_readiness.py` pins the cumulative grant map as data). A sweep of every table at head (runtime roles, `PUBLIC`, `DELETE`/`TRUNCATE`/`TRIGGER`) would be a real B-ACC test, but it must classify every table, and the classification is an accepted decision I cannot derive. Is a head matrix owed to B-ACC, and who approves its table list?
-5. **FIN-02 for 0019 to 0022.** Their tests use `has_column_privilege`, which includes inherited membership, but only 0023 now also checks `PUBLIC`, table-level `DELETE`/`TRUNCATE`/`TRIGGER` and the trigger function's ACL. Extending the same checks to 0019 to 0022 would modify tests owned by other deliveries. Should that be a later slice with the owners' agreement?
-6. **Evidence record.** Which exact run should B-ACC cite: the PR head run now, or a post-merge exact-main run? The tracker says CI green alone is not acceptance.
+The questions below are kept as asked; each carries TV1's answer. Only the items marked **Open** still need a person.
+
+1. **Oracle source.** *TV1: use File14 `PHASE3_ACCEPTANCE_CRITERIA.md` of #95 at pinned revision `752aa307`, plus the approved Phase 3 MVP deltas.* Section 7 maps the groups. Groups R02, R03, R05, R06, R07, R08, R12, B01, B02, B05, B06 and S01 are defined only in the pinned #95 File14, not on `main`. Which sub-cases are B-ACC's? Until answered, this PR derives tests only from FIN-01/02/03 and the 0023 interface text, and writes the rest as skips.
+2. **0023 G3.** Resolved: TV1 approved the exact DDL and ACL at [#273 G3](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/273#issuecomment-7728978157) and it is on `main`. The tests pin that merged shape (31 columns of `escrow_intents`, the listed grants, the constraint names); no new G3 is asked for an unchanged contract.
+3. **Skips in PostgreSQL shards.** *TV1: skips with a reason are allowed during preparation; when B-ACC is declared ready, the evidence gate must reject a missing or skipped required test, reusing existing CI before any new workflow.* **Open:** the gate itself is not written. Original question:  The six skips will show as `skipped` in the shard JUnit. `verify_junit_evidence.py` does not run on those shards, so CI stays green. Do you want B-ACC to be a separate evidence job that fails on any skip when B-ACC is declared ready?
+4. **Head-wide ACL evidence.** *TV1: mandatory on the exact candidate, built by TV2 from the cumulative approved grant matrix, security-reviewed by TV3, closed by TV1.* Slice 2 now adds the derivable part (`test_fin02_at_head_...`: no runtime role holds TRUNCATE, TRIGGER or REFERENCES on any public table, the only table-level DELETE is the purge group's on `jobs`, PUBLIC holds nothing on a table or column). **Open:** the per-column SELECT/INSERT/UPDATE matrix of every table at head needs the cumulative matrix approved table by table (TV3 review, TV1 decision); it is not guessed here. Original question:  `PHASE2_ROLLOUT_REVISION` is `0015_job_purge`, so the readiness probe does not check the Phase 3 revisions (0016 to 0023) together; each revision is tested alone (and `test_rollout_readiness.py` pins the cumulative grant map as data). A sweep of every table at head (runtime roles, `PUBLIC`, `DELETE`/`TRUNCATE`/`TRIGGER`) would be a real B-ACC test, but it must classify every table, and the classification is an accepted decision I cannot derive. Is a head matrix owed to B-ACC, and who approves its table list?
+5. **FIN-02 for 0019 to 0022.** *TV1: extend it inside B-ACC, reuse helpers, coordinate with the owners, no runtime change just for tests.* The head-wide test covers the `PUBLIC`, `TRUNCATE`, `TRIGGER`, `REFERENCES` and `DELETE` checks for the tables of 0019 to 0022 without editing their owners' test files. Original question:  Their tests use `has_column_privilege`, which includes inherited membership, but only 0023 now also checks `PUBLIC`, table-level `DELETE`/`TRUNCATE`/`TRIGGER` and the trigger function's ACL. Extending the same checks to 0019 to 0022 would modify tests owned by other deliveries. Should that be a later slice with the owners' agreement?
+6. **Evidence record.** *TV1: PR-head CI is preparation and landing evidence only; final acceptance uses the exact integrated candidate or main, executed tests and the real JUnit, not a green check.* **Open:** the JUnit extraction for the candidate. Original question:  Which exact run should B-ACC cite: the PR head run now, or a post-merge exact-main run? The tracker says CI green alone is not acceptance.
+
+## 7. Coverage by acceptance group (File14 groups at `752aa307`, as directed by TV1)
+
+This table says what is covered natively **today**. Nothing here is accepted; a skip or a gap is not a pass. Group definitions are File14's, which this repository does not hold; the cells name the evidence, not a restatement of File14.
+
+| Group | Meaning (tracker) | Covered natively now | Skipped or missing, and why |
+|---|---|---|---|
+| R02, R03 | FIFO, capacity, exactly-once admission | Phase 2 allocation and cancel races (section 3) | BACC-08, BACC-09: need B-ADMIT |
+| R05 | Signed result, atomic effects | Phase 2 finalization tests (section 3), 0018 read grants | BACC-12: terminal obligations need B-SETTLE and C-ANCHOR |
+| R06, R07 | Dispute, correction, lifetime reputation | 0016 schema tests, dispute read and reputation read tests | BACC-11: cutoff race and one correction need B-DIS and C-COMPARE |
+| R08 | Retention, marker, hold, cleanup | 0015 purge tests | BACC-13: OPEN hold and restore need B-CLEAN |
+| R12 | ACL, RBAC, oracle isolation | per-revision grant matrices, BACC-03, BACC-16 | per-column head matrix (Q4) |
+| B01, B02 | Wallet, provider, escrow, admission, no unfunded bypass | 0021 and 0023 schema tests, BACC-02 to BACC-07 | BACC-10: version recheck under the Listing lock needs D-LIST and B-ADMIT; no admission path exists yet to prove "no unfunded bypass" |
+| B05, B06 | Reconciliation, settlement, no double transfer | 0020 and 0022 schema and store tests | BACC-12: needs B-SETTLE and C-ANCHOR |
+| S01 | Storage ownership, quota, pin-delete race, restore | 0019 and B-STORE tests, 0023 pin tests (BACC-07) | restore coordination needs B-CLEAN |
+
+## 8. Landing packet for the independent native regression (revision 2)
+
+Prepared for TV1 re-review. This is not an acceptance claim and B-ACC stays `NOT_RUN`.
+
+| Item | Value |
+|---|---|
+| Base | `main@112a42ab4c17378986af63592a11f6910ec798ce` |
+| Reviewed head | `afcf6dbb` (revision 1) |
+| Revision 2 head and tree | recorded in the PR after the push; the exact head must then pass CI |
+| Files | this document; `backend/tests/test_b_acc_native_acceptance_postgres.py`. No migration, grant, role or runtime change. |
+| CI and JUnit | PR-head CI is preparation evidence only (Q6). The JUnit of the exact candidate has not been extracted. |
+
+Finding to test mapping:
+
+| Finding | Closed by |
+|---|---|
+| R288-01 (role matrix) | `test_fin02_the_api_holds_exactly_the_listed_columns_and_every_other_role_holds_nothing` and `test_fin02_the_server_refuses_every_group_login_and_stranger_other_than_the_api` use the full `RoleNames` set (API, Manager, provisioning, purge, Indexer, Relayer groups and logins, three recovery roles), create missing logins inside a rolled-back transaction so none is skipped, and judge every non-superuser role of the cluster. `OTHER_ROLES` is no longer used. |
+| R288-02 (downgrade) | `assert_downgrade_refused_whole` compares revision, rows, relation and column ACLs, guard function text, trigger and constraint definitions and indexes before and after, and requires the guard's own refusal text; used by both FIN-01 tests. The pin case names `escrow_intents` because a pin needs its intent, so the guard meets that table first. |
+| R288-03 (G3 wording) | Section 6 Q2 and the status line. |
+| R288-04 (head-wide) | BACC-16 for the derivable part; the per-column matrix is Open under Q4. |
+
+Remaining skips and dependencies: BACC-08 to BACC-13 (B-ADMIT, D-LIST, B-DIS, C-COMPARE, B-SETTLE, C-ANCHOR, B-CLEAN), BACC-14 and BACC-15. Source and test landing does not make B-ACC accepted.
