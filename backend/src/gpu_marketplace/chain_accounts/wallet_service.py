@@ -78,8 +78,9 @@ class ProofOutcome:
 class WalletUnavailable(Exception):
     """The call has no known result. Fixed text.
 
-    A challenge that was asked for is requested again. A proof may be submitted again: it binds if nothing was
-    committed and is ``CONSUMED`` if something was, in which case ``read_binding`` shows the current binding.
+    A challenge that was asked for is requested again. A proof may be submitted again: if the challenge was consumed
+    the answer is ``CONSUMED`` and ``read_binding`` shows the current binding; if it was not, the proof is judged as
+    for a first submission and is refused, for instance as expired, once its time has passed.
     """
 
     def __init__(self) -> None:
@@ -193,6 +194,10 @@ class WalletService:
         # A challenge of another chain or domain is not one of this service.
         if (stored.chain_id, stored.domain) != (self._config.chain_id, self._config.domain):
             return ProofOutcome(BindResult.NOT_FOUND)
+        if stored.consumed_at is not None:
+            # The store answers CONSUMED to every second submission, before it looks at the expiry. So does the service,
+            # whatever the clock says, and it writes nothing.
+            return ProofOutcome(BindResult.CONSUMED)
 
         try:
             verify_wallet_proof(

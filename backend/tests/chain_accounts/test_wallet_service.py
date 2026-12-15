@@ -348,7 +348,9 @@ def test_the_expiry_boundary_by_the_injected_clock(service, clock, user: UUID, a
 
 
 @pytest.mark.parametrize(
-    "age", [timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=5, milliseconds=1)], ids=("before", "at", "after")
+    "age",
+    [timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=5, milliseconds=1)],
+    ids=("before", "at", "after"),
 )
 def test_a_consumed_challenge_is_consumed_whatever_the_clock_says(service, store, clock, user: UUID, age) -> None:
     issued = service.issue_challenge(user, ADDRESS)

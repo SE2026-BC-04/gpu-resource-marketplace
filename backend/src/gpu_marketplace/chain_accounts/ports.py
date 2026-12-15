@@ -138,7 +138,11 @@ class WalletStore(Protocol):
         ...
 
     def read_challenge(self, nonce_digest: bytes) -> ChallengeState | None:
-        """Readback for ``issue_challenge`` and ``consume_and_bind``."""
+        """Readback for ``issue_challenge`` and ``consume_and_bind``.
+
+        It takes the lock of the nonce that both calls hold, so it returns only after a transaction in doubt has ended:
+        a challenge that is unused then was rolled back, and a consumed one shows the binding it made.
+        """
         ...
 
 
