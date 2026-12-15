@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import text
 
 from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey, require
+from gpu_marketplace.common.rollout_readiness import LISTING_VERSION_FINGERPRINTS
 from gpu_marketplace.escrow_intents.ports import (
     CommitQuoteOutcome,
     CommittedQuote,
@@ -106,6 +107,21 @@ def _locate(tx: Transaction, intent_id: UUID, client_id: UUID) -> Any:
     ).first()
 
 
+# The version trigger of 0024 as reviewed. Stored terms match a Listing again if a broken guard let a commercial change
+# through without a bump, so no quote call goes on unless the guard is intact (checked after the Listing lock).
+_VERSION_GUARD = text(
+    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger AS t JOIN pg_catalog.pg_proc AS p ON p.oid = t.tgfoid"
+    " JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace"
+    " WHERE t.tgrelid = 'public.gpu_listings'::pg_catalog.regclass AND t.tgname = 'trg_gpu_listings_versions'"
+    " AND NOT t.tgisinternal AND t.tgenabled IN ('O', 'A') AND t.tgtype = 23 AND t.tgqual IS NULL"
+    " AND t.tgattr = ''::pg_catalog.int2vector AND n.nspname = 'public' AND p.proname = 'fn_gpu_listings_versions'"
+    " AND p.pronargs = 0 AND NOT p.prosecdef AND 'search_path=pg_catalog' = ANY(p.proconfig)"
+    " AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc, 'UTF8')), 'hex')"
+    f" = '{LISTING_VERSION_FINGERPRINTS['fn_gpu_listings_versions']}'"
+    " AND pg_catalog.current_setting('session_replication_role') = 'origin')"
+)
+
+
 def _lock_listing(tx: Transaction, listing_id: UUID, worker_id: UUID | None) -> Any:
     """The Listing row ``FOR UPDATE``, the mode every other Listing path uses; the Worker locator is compared again."""
     listing = tx.execute(
@@ -117,6 +133,8 @@ def _lock_listing(tx: Transaction, listing_id: UUID, worker_id: UUID | None) -> 
     ).first()
     if listing is not None and listing.worker_id != worker_id:
         raise DependencyUnavailable  # the locator is immutable; a difference is an integrity failure
+    if not tx.execute(_VERSION_GUARD).scalar_one():
+        raise DependencyUnavailable  # fail closed: nothing durable, no quote
     return listing
 
 

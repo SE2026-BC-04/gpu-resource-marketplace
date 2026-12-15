@@ -27,7 +27,9 @@ class GpuListing(Base):
         ),
         CheckConstraint(
             "price_per_gpu_second_base_units IS NULL OR (price_per_gpu_second_base_units > 0"
-            " AND price_per_gpu_second_base_units <= 2^256 - 1 AND scale(price_per_gpu_second_base_units) = 0)",
+            " AND price_per_gpu_second_base_units <= "
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+            " AND scale(price_per_gpu_second_base_units) = 0)",
             name="ck_gpu_listings_price_base_units",
         ),
         CheckConstraint("listing_version > 0 AND price_version > 0", name="ck_gpu_listings_versions"),

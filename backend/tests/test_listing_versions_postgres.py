@@ -8,7 +8,7 @@ otherwise these tests are NOT_RUN. DL-09 needs ``provider_registrations`` (B04B-
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from time import monotonic, sleep
@@ -22,7 +22,9 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
 
-from gpu_marketplace.escrow_intents.ports import QuoteResult, QuoteTerms
+from gpu_marketplace.common import rollout_readiness as readiness
+from gpu_marketplace.common.rollout_readiness import Problem, ProblemCode
+from gpu_marketplace.escrow_intents.ports import IntentStoreUnavailable, QuoteResult, QuoteTerms
 from gpu_marketplace.listings.commercial_versions import CommercialTerms, plan_legacy_change
 from gpu_marketplace.listings.models import ListingRecord, WorkerProfile
 from gpu_marketplace.listings.ports import ListingVersionExhausted, StaleListingVersion
@@ -690,10 +692,25 @@ def test_dl08_a_decided_intent_keeps_its_own_refusal_while_the_worker_is_held(da
     assert store.read_intent(intent_id=intent_id, client_id=client).quote.terms == terms()
 
 
-def test_dl08_a_hold_in_flight_makes_the_waiting_commit_refuse(database, store, market) -> None:  # noqa: ANN001, F811
+def prepare_call(store, client, intent_id, call: str):  # noqa: ANN001, ANN201
+    """The state a call starts from, and the call itself."""
+    if call != "commit":
+        assert commit(store, client, intent_id, terms()).result is QuoteResult.COMMITTED
+    if call == "release":
+        assert sign(store, client, intent_id).result is QuoteResult.PUBLISHED
+    return {
+        "commit": lambda: commit(store, client, intent_id, terms()),
+        "publish": lambda: sign(store, client, intent_id),
+        "release": lambda: release(store, client, intent_id),
+    }[call]
+
+
+@pytest.mark.parametrize("call", ("commit", "publish", "release"))
+def test_dl08_a_hold_in_flight_makes_the_waiting_call_refuse(database, store, market, call: str) -> None:  # noqa: ANN001, F811
     client, listing = market
     worker = worker_of(database, listing)
     intent_id = store.create_intent(new_intent(market)).intent.intent_id
+    attempt = prepare_call(store, client, intent_id, call)
     with ThreadPoolExecutor(max_workers=1) as pool, database.connect() as setter:
         setter.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended('gpm:worker-key:' || CAST(:w AS text), 0))"),
@@ -707,7 +724,7 @@ def test_dl08_a_hold_in_flight_makes_the_waiting_commit_refuse(database, store, 
             {"w": worker},
         )
         pid = setter.execute(text("SELECT pg_backend_pid()")).scalar_one()
-        waiting = pool.submit(commit, store, client, intent_id, terms())
+        waiting = pool.submit(attempt)
         blocked_by(database, pid)  # the shared fence waits for the setter's exclusive lock
         setter.commit()
 
@@ -716,20 +733,206 @@ def test_dl08_a_hold_in_flight_makes_the_waiting_commit_refuse(database, store, 
     assert (outcome.result, outcome.quote) == (QuoteResult.LISTING_UNAVAILABLE, None)
 
 
-def test_dl08_a_call_in_flight_finishes_and_the_hold_waits_behind_it(database, store, market) -> None:  # noqa: ANN001, F811
+@pytest.mark.parametrize(
+    ("call", "expected"),
+    (
+        ("commit", QuoteResult.COMMITTED),
+        ("publish", QuoteResult.PUBLISHED),
+        ("release", QuoteResult.ALREADY_PUBLISHED),
+    ),
+)
+def test_dl08_a_call_in_flight_finishes_and_the_hold_waits_behind_it(  # noqa: ANN001, F811
+    database, store, market, call: str, expected: QuoteResult
+) -> None:
     client, listing = market
     worker = worker_of(database, listing)
     intent_id = store.create_intent(new_intent(market)).intent.intent_id
+    attempt = prepare_call(store, client, intent_id, call)
     with ThreadPoolExecutor(max_workers=2) as pool, held(database, wallet_lock(client)) as (_, holder):
-        calling = pool.submit(commit, store, client, intent_id, terms())
+        calling = pool.submit(attempt)
         backend = blocked_by(database, holder)  # holds the shared Worker fence
         setting = pool.submit(set_hold, database, worker)
         blocked_by(database, backend)
 
-    assert calling.result(WAIT).result is QuoteResult.COMMITTED
+    assert calling.result(WAIT).result is expected
     setting.result(WAIT)
     after = release(store, client, intent_id)
     assert (after.result, after.quote) == (QuoteResult.LISTING_UNAVAILABLE, None)
+
+
+# ------------------------------------------------------------------------- R289-01: exact guard identity
+def test_dl10_the_pinned_definitions_are_what_postgres_prints(database: Engine) -> None:  # noqa: F811
+    with database.connect() as connection:
+        definitions = {
+            row.conname: " ".join(row.definition.split())
+            for row in connection.execute(
+                text(
+                    "SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_constraint"
+                    " WHERE conrelid = 'public.gpu_listings'::regclass AND contype = 'c'"
+                    " AND conname IN ('ck_gpu_listings_price_base_units', 'ck_gpu_listings_versions')"
+                )
+            )
+        }
+        predicate = connection.execute(
+            text(
+                "SELECT pg_get_expr(tgqual, tgrelid) FROM pg_trigger"
+                " WHERE tgname = 'trg_escrow_intents_guard_listing' AND NOT tgisinternal"
+            )
+        ).scalar_one()
+    assert definitions == readiness.LISTING_CHECK_DEFINITIONS
+    assert " ".join(predicate.split()) == readiness.QUOTE_GUARD_PREDICATE
+    with database.connect() as connection:
+        assert readiness.listing_version_problems(connection) == []
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    (
+        (
+            "ALTER TABLE public.gpu_listings DROP CONSTRAINT ck_gpu_listings_versions,"
+            " ADD CONSTRAINT ck_gpu_listings_versions CHECK (true)",
+            Problem(ProblemCode.LISTING_CHECK_SHAPE, "ck_gpu_listings_versions"),
+        ),
+        (
+            "ALTER TABLE public.gpu_listings DROP CONSTRAINT ck_gpu_listings_price_base_units,"
+            " ADD CONSTRAINT ck_gpu_listings_price_base_units CHECK (true)",
+            Problem(ProblemCode.LISTING_CHECK_SHAPE, "ck_gpu_listings_price_base_units"),
+        ),
+        (
+            "DROP TRIGGER trg_escrow_intents_guard_listing ON public.escrow_intents;"
+            " CREATE TRIGGER trg_escrow_intents_guard_listing BEFORE UPDATE ON public.escrow_intents"
+            " FOR EACH ROW WHEN (false) EXECUTE FUNCTION public.fn_escrow_intents_guard_listing()",
+            Problem(ProblemCode.GUARD_SHAPE, "trg_escrow_intents_guard_listing"),
+        ),
+        (
+            "DROP TRIGGER trg_escrow_intents_guard_listing ON public.escrow_intents;"
+            " CREATE TRIGGER trg_escrow_intents_guard_listing BEFORE UPDATE ON public.escrow_intents"
+            " FOR EACH ROW WHEN (OLD.quote_committed_at IS NULL) EXECUTE FUNCTION"
+            " public.fn_escrow_intents_guard_listing()",
+            Problem(ProblemCode.GUARD_SHAPE, "trg_escrow_intents_guard_listing"),
+        ),
+    ),
+    ids=("versions-check-true", "price-check-true", "when-false", "when-wider"),
+)
+def test_dl10_a_same_name_wrong_definition_is_drift(database: Engine, statement: str, expected: Problem) -> None:  # noqa: F811
+    with database.connect() as connection:
+        for part in statement.split(";"):
+            connection.execute(text(part))
+        found = readiness.listing_version_problems(connection)
+        connection.rollback()  # the original definitions are back
+    assert expected in found
+    with database.connect() as connection:
+        assert readiness.listing_version_problems(connection) == []
+
+
+# -------------------------------------------------------------- R289-02: no commercial path over a broken guard
+def break_guard(owner: Engine, mode: str) -> Callable[[], None]:
+    with owner.connect() as connection:
+        body = connection.execute(
+            text("SELECT prosrc FROM pg_proc WHERE proname = 'fn_gpu_listings_versions'")
+        ).scalar_one()
+    with owner.begin() as connection:
+        if mode == "disabled":
+            connection.execute(text("ALTER TABLE public.gpu_listings DISABLE TRIGGER trg_gpu_listings_versions"))
+        else:
+            connection.execute(
+                text(
+                    "CREATE OR REPLACE FUNCTION public.fn_gpu_listings_versions() RETURNS trigger LANGUAGE plpgsql"
+                    " SECURITY INVOKER SET search_path = pg_catalog AS $x$ BEGIN RETURN NEW; END; $x$"
+                )
+            )
+
+    def restore() -> None:
+        with owner.begin() as connection:
+            connection.execute(text("ALTER TABLE public.gpu_listings ENABLE TRIGGER trg_gpu_listings_versions"))
+            connection.execute(
+                text(
+                    "CREATE OR REPLACE FUNCTION public.fn_gpu_listings_versions() RETURNS trigger LANGUAGE plpgsql"
+                    f" SECURITY INVOKER SET search_path = pg_catalog AS $restore${body}$restore$"
+                )
+            )
+
+    return restore
+
+
+@pytest.mark.parametrize("mode", ("disabled", "substituted"))
+def test_dl11_no_listing_write_goes_through_a_broken_version_guard(  # noqa: F811
+    database: Engine, api_engine: Engine, mode: str
+) -> None:
+    _, listing = fresh(database, price=3)
+    before = versions(database, listing)
+    restore = break_guard(database, mode)
+    try:
+        for write in (
+            lambda uow: uow.listings.set_status(listing, "PAUSED"),
+            lambda uow: uow.listings.update(listing, {"total_gpu_count": 6}),
+            lambda uow: uow.listings.set_funded_price(listing, expected_listing_version=before[0], price_per_gpu_second_base_units=4),
+            lambda uow: uow.listings.set_funded_price(listing, expected_listing_version=before[0], price_per_gpu_second_base_units=3),
+            lambda uow: uow.listings.set_funded_price(listing, expected_listing_version=99, price_per_gpu_second_base_units=3),
+        ):
+            with listing_unit(api_engine) as uow:
+                uow.listings.get_for_update(listing)
+                with pytest.raises(RuntimeError, match="unavailable"):
+                    write(uow)
+        with database.connect() as connection:
+            row = connection.execute(
+                text("SELECT status, total_gpu_count FROM gpu_listings WHERE id = :id"), {"id": listing}
+            ).one()
+        assert tuple(row) == ("ACTIVE", 4) and versions(database, listing) == before  # no partial change
+    finally:
+        restore()
+    with listing_unit(api_engine) as uow:  # the same writes work again once the guard is whole
+        uow.listings.get_for_update(listing)
+        uow.listings.set_status(listing, "PAUSED")
+        uow.commit()
+    assert versions(database, listing)[:2] == (before[0] + 1, before[1])
+
+
+@pytest.mark.parametrize("mode", ("disabled", "substituted"))
+@pytest.mark.parametrize("call", ("commit", "publish", "release"))
+def test_dl11_stale_terms_never_yield_a_quote_over_a_broken_version_guard(  # noqa: ANN001, F811
+    database, store, market, mode: str, call: str
+) -> None:
+    client, listing = market
+    intent_id = store.create_intent(new_intent(market)).intent.intent_id
+    attempt = prepare_call(store, client, intent_id, call)
+    restore = break_guard(database, mode)
+    try:
+        with database.begin() as connection:  # a commercial change that moves no version because the guard is broken
+            connection.execute(text("UPDATE gpu_listings SET vram_gb = 40 WHERE id = :id"), {"id": listing})
+        assert versions(database, listing) == (2, 2, 2)
+        with pytest.raises(IntentStoreUnavailable):
+            attempt()
+        record = store.read_intent(intent_id=intent_id, client_id=client)  # nothing durable was written by the call
+        assert (record.quote is None) is (call == "commit") and (call != "publish" or not record.quote.published)
+    finally:
+        restore()
+
+
+def test_dl11_the_real_role_works_over_the_correct_guard(database, api_engine, store, market) -> None:  # noqa: ANN001, F811
+    client, listing = market
+    with listing_unit(api_engine) as uow:
+        uow.listings.get_for_update(listing)
+        uow.listings.set_status(listing, "PAUSED")
+        uow.listings.set_status(listing, "ACTIVE")
+        uow.listings.update(listing, {"total_gpu_count": 8})
+        uow.commit()
+    assert versions(database, listing) == (5, 2, 2)  # three commercial changes after the funded price (2, 2)
+    intent_id = store.create_intent(new_intent(market)).intent.intent_id
+    fresh_terms = terms(listing_version=5)
+    assert commit(store, client, intent_id, fresh_terms).result is QuoteResult.COMMITTED
+
+
+def test_dl11_the_supported_pre_0024_path_needs_no_version_trigger(  # noqa: F811
+    owner: Engine, alembic_config: Config, logins: Logins
+) -> None:
+    command.upgrade(alembic_config, PRIOR)
+    _, listing = fresh(owner)
+    engine = logins.track(create_engine(logins.url(API_LOGIN)))
+    with listing_unit(engine) as uow:
+        uow.listings.get_for_update(listing)
+        assert uow.listings.update(listing, {"total_gpu_count": 6}).total_gpu_count == 6
+        uow.commit()
 
 
 # ------------------------------------------------------------------------------------------------------ DL-09

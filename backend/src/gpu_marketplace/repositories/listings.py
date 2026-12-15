@@ -19,6 +19,7 @@ from sqlalchemy import func, insert, select, text, tuple_, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from gpu_marketplace.common.rollout_readiness import LISTING_VERSION_FINGERPRINTS
 from gpu_marketplace.domain.identity import Worker, WorkerReputationAggregate
 from gpu_marketplace.domain.jobs import Job
 from gpu_marketplace.domain.listings import GpuListing
@@ -54,8 +55,10 @@ D7_READY = text("""
 """)
 
 
-# The version trigger of 0024: BEFORE INSERT OR UPDATE (tgtype 23), plain, SECURITY INVOKER, pinned search_path.
-VERSIONS_READY = text("""
+# The version trigger of 0024 as the reviewed migration installed it: enabled, BEFORE INSERT OR UPDATE (tgtype 23), plain,
+# SECURITY INVOKER, pinned search_path and the exact function body (SHA-256 of ``prosrc``). A disabled or substituted
+# trigger is refused on every statement that checks it, not only at startup.
+_VERSIONS_EXACT = f"""
     EXISTS (
         SELECT 1 FROM pg_catalog.pg_trigger AS t
         JOIN pg_catalog.pg_proc AS p ON p.oid = t.tgfoid
@@ -69,9 +72,17 @@ VERSIONS_READY = text("""
           AND p.pronargs = 0 AND NOT p.prosecdef
           AND p.prorettype = 'pg_catalog.trigger'::pg_catalog.regtype
           AND 'search_path=pg_catalog' = ANY(p.proconfig)
+          AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc, 'UTF8')), 'hex')
+              = '{LISTING_VERSION_FINGERPRINTS["fn_gpu_listings_versions"]}'
           AND pg_catalog.current_setting('session_replication_role') = 'origin'
     )
-""")
+"""
+VERSIONS_READY = text(_VERSIONS_EXACT)
+# The supported pre-0024 path has no version columns and needs no version trigger; from 0024 on it is required.
+VERSIONS_OR_PRE_0024 = text(
+    "(NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.gpu_listings'::pg_catalog.regclass"
+    " AND attname = 'listing_version' AND NOT attisdropped) OR " + _VERSIONS_EXACT + ")"
+)
 MAX_VERSION = 2**63 - 1
 
 
@@ -418,6 +429,9 @@ class PostgresListingRepository(Generic[W, L]):
             raise ValueError("Invalid internal expected version")
         if price is not None and (type(price) is not int or not 1 <= price <= 2**256 - 1):
             raise ValueError("Invalid internal funded price")
+        # Before any early return: a stale or equal-price call must not look fine over a broken version guard.
+        if not self._uow._execute(select(VERSIONS_READY)).scalar_one():
+            self._uow._fail()
         record = self.funded_price(listing_id)
         if record is None:
             self._uow._fail()
@@ -445,7 +459,7 @@ class PostgresListingRepository(Generic[W, L]):
         # complete ORM row, allocation/owner or a caller-computed timestamp.
         changed_id = self._uow._execute(
             update(GpuListing.__table__)
-            .where(GpuListing.id == listing_id, D7_READY)
+            .where(GpuListing.id == listing_id, D7_READY, VERSIONS_OR_PRE_0024)
             .values(**changes)
             .returning(GpuListing.id)
         ).scalar_one_or_none()

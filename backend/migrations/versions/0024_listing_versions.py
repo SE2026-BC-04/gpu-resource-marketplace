@@ -209,7 +209,7 @@ def upgrade() -> None:
         op.execute(f"REVOKE ALL ON FUNCTION public.{name}() FROM PUBLIC")
     for statement in TRIGGER_SQL:
         op.execute(statement)
-    problems = rollout_readiness.listing_version_problems(bind)
+    problems = rollout_readiness.listing_version_problems(bind, exact=False)
     if problems:
         raise refuse("the columns, CHECKs or guards differ from the reviewed definition: " + ", ".join(map(str, problems)))
 

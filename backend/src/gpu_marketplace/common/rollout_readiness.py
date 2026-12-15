@@ -944,7 +944,18 @@ LISTING_COLUMNS = {
     "listing_version": ("bigint", True, "1"),
     "price_version": ("bigint", True, "1"),
 }
-LISTING_CHECKS = ("ck_gpu_listings_price_base_units", "ck_gpu_listings_versions")
+_UINT256 = 2**256 - 1
+# ``pg_get_constraintdef`` of the two CHECKs of 0024, whitespace normalized. A same-name CHECK with another body is drift.
+LISTING_CHECK_DEFINITIONS = {
+    "ck_gpu_listings_price_base_units": (
+        "CHECK (((price_per_gpu_second_base_units IS NULL) OR ((price_per_gpu_second_base_units > (0)::numeric)"
+        f" AND (price_per_gpu_second_base_units <= {_UINT256}) AND (scale(price_per_gpu_second_base_units) = 0))))"
+    ),
+    "ck_gpu_listings_versions": "CHECK (((listing_version > 0) AND (price_version > 0)))",
+}
+LISTING_CHECKS = tuple(LISTING_CHECK_DEFINITIONS)
+# ``pg_get_expr`` of the WHEN clause of ``trg_escrow_intents_guard_listing``, whitespace normalized.
+QUOTE_GUARD_PREDICATE = "((old.quote_committed_at IS NULL) AND (new.quote_committed_at IS NOT NULL))"
 
 _LISTING_COLUMN_QUERY = text("""
     SELECT a.attname AS name,
@@ -958,24 +969,32 @@ _LISTING_COLUMN_QUERY = text("""
       AND a.attname = ANY(CAST(:names AS pg_catalog.text[]))
 """)
 _LISTING_CHECK_QUERY = text("""
-    SELECT c.conname AS name, c.convalidated AS validated
+    SELECT c.conname AS name, c.convalidated AS validated, pg_catalog.pg_get_constraintdef(c.oid) AS definition
     FROM pg_catalog.pg_constraint AS c
     WHERE c.conrelid = pg_catalog.to_regclass('public.gpu_listings') AND c.contype = 'c'
       AND c.conname = ANY(CAST(:names AS pg_catalog.text[]))
 """)
+_QUOTE_PREDICATE_QUERY = text("""
+    SELECT pg_catalog.pg_get_expr(t.tgqual, t.tgrelid) AS predicate
+    FROM pg_catalog.pg_trigger AS t
+    WHERE t.tgrelid = pg_catalog.to_regclass('public.escrow_intents') AND t.tgname = :name AND NOT t.tgisinternal
+""")
 
 
-def listing_version_problems(connection: Connection) -> list[Problem]:
-    """Everything 0024 adds, for that revision's readback (catalog reads only)."""
+def listing_version_problems(connection: Connection, *, exact: bool = True) -> list[Problem]:
+    """Everything 0024 adds, for that revision's readback (catalog reads only).
+
+    ``exact`` also compares the CHECK definitions and the WHEN predicate of the quote guard with the pinned text.
+    """
     found: list[Problem] = []
     # Every trigger on gpu_listings is judged together, so a bystander is drift and the new guard is not.
     listing_guards = tuple(guard for guard in GUARDS if guard[0] == "gpu_listings") + LISTING_VERSION_GUARDS
     _guard_checks(connection, found, listing_guards + QUOTE_GUARDS)
-    _listing_version_shape(connection, found)
+    _listing_version_shape(connection, found, exact=exact)
     return found
 
 
-def _listing_version_shape(connection: Connection, found: list[Problem]) -> None:
+def _listing_version_shape(connection: Connection, found: list[Problem], *, exact: bool = True) -> None:
     """Columns and CHECK names of 0024. Its guards are judged by the one guard pass. Targeted, not a schema audit."""
     columns = {
         row["name"]: row
@@ -994,5 +1013,11 @@ def _listing_version_shape(connection: Connection, found: list[Problem]) -> None
         row = checks.get(name)
         if row is None:
             found.append(Problem(ProblemCode.LISTING_CHECK_MISSING, name))
-        elif not row["validated"]:
+        elif not row["validated"] or (exact and " ".join(row["definition"].split()) != LISTING_CHECK_DEFINITIONS[name]):
             found.append(Problem(ProblemCode.LISTING_CHECK_SHAPE, name))
+    if exact:
+        trigger = "trg_escrow_intents_guard_listing"
+        predicate = connection.execute(_QUOTE_PREDICATE_QUERY, {"name": trigger}).scalar_one_or_none()
+        # A missing trigger is already reported by the guard pass; a present one must carry exactly the pinned WHEN.
+        if predicate is not None and " ".join(predicate.split()) != QUOTE_GUARD_PREDICATE:
+            found.append(Problem(ProblemCode.GUARD_SHAPE, trigger))
