@@ -1,36 +1,47 @@
-"""Deterministic R11-F08 reproduction at the Manager supervision boundary.
-
-Barriers force a scheduler UoW to overlap a typed PostgreSQL outage. The
-callback is delivered only after database recovery, so this does not depend on
-a probabilistic Compose restart window.
-"""
+"""Deterministic R11-F08 regression through the owned Manager UoW boundary."""
 
 import asyncio
+import threading
 
-import pytest
-
-from gpu_marketplace.manager.scheduler_runtime import create_scheduler_group_runner
-from gpu_marketplace.manager.supervisor import (
-    ManagerGroup,
-    ManagerSupervisor,
-    ManagerSupervisorError,
+from gpu_marketplace.common.uow_cleanup import (
+    CleanupDisposition,
+    CleanupEvidence,
+    UowCleanupReport,
 )
+from gpu_marketplace.manager.bounded_executor import BoundedExecutor
+from gpu_marketplace.manager.composition import SchedulerResourceAdapter
+from gpu_marketplace.manager.resource_admission import ManagerResourceVector
+from gpu_marketplace.manager.scheduler import SchedulerUowRetryExhausted
+from gpu_marketplace.manager.scheduler_runtime import create_scheduler_group_runner
+from gpu_marketplace.manager.supervisor import ManagerGroup, ManagerSupervisor
 from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
+from test_manager_resource_admission import _admission, _budget
 
 
-def test_r11_f08_transient_scheduler_uow_does_not_strand_original_attempt() -> None:
+def _report_clean(report_sink) -> None:
+    report_sink(
+        UowCleanupReport(
+            CleanupDisposition.CLEAN,
+            frozenset({CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED}),
+        )
+    )
+
+
+def test_r11_f08_recovers_original_attempt_after_transient_scheduler_uow() -> None:
     async def scenario() -> None:
         stop_event = asyncio.Event()
-        scheduler_uow_entered = asyncio.Event()
-        release_database_fault = asyncio.Event()
-        typed_failure_emitted = asyncio.Event()
+        scheduler_uow_entered = threading.Event()
+        release_database_fault = threading.Event()
+        typed_failure_emitted = threading.Event()
         database_recovered = asyncio.Event()
+        scheduler_recovered = asyncio.Event()
         callback_persisted = asyncio.Event()
         inbox_started = asyncio.Event()
         outbox_started = asyncio.Event()
         finalized = asyncio.Event()
         retry_release = asyncio.Event()
-        interval_waits = 0
+        retry_waiting = asyncio.Event()
+        interval_waits: list[float] = []
         scheduler_calls = 0
 
         state = {
@@ -46,42 +57,80 @@ def test_r11_f08_transient_scheduler_uow_does_not_strand_original_attempt() -> N
             "allocation_releases": 0,
         }
 
-        async def scheduler_cycle() -> None:
+        general_executor = BoundedExecutor(max_workers=2, max_pending=2)
+        deadline_executor = BoundedExecutor(max_workers=1, max_pending=1)
+        admission = _admission(
+            _budget(capacity=ManagerResourceVector(5, 5, 5)),
+            general_executor,
+            deadline_executor,
+        )
+        adapter = SchedulerResourceAdapter(admission, lambda _completion: None)
+
+        def scheduler_uow(report_sink) -> str:
             nonlocal scheduler_calls
             scheduler_calls += 1
-            if scheduler_calls == 1:
-                scheduler_uow_entered.set()
-                await release_database_fault.wait()
-                # DependencyUnavailable guarantees this UoW did not COMMIT.
-                typed_failure_emitted.set()
-                raise DependencyUnavailable(sqlstate="08006")
+            try:
+                if scheduler_calls == 1:
+                    scheduler_uow_entered.set()
+                    assert release_database_fault.wait(3)
+                    typed_failure_emitted.set()
+                    raise DependencyUnavailable(sqlstate="08006")
+                assert database_recovered.is_set()
+                return "authoritative-discovery-complete"
+            finally:
+                _report_clean(report_sink)
 
-            assert database_recovered.is_set()
-            return None
+        async def scheduler_cycle() -> bool:
+            try:
+                result = await adapter.observe_uow(
+                    lambda: adapter.submit(scheduler_uow),
+                    repeatable=True,
+                    operation_kind="listing-discovery",
+                )
+            except SchedulerUowRetryExhausted:
+                return False
+            assert result == "authoritative-discovery-complete"
+            scheduler_recovered.set()
+            return True
 
         async def wait_for_interval(
-            runner_stop_event: asyncio.Event, _interval_seconds: float
+            runner_stop_event: asyncio.Event, interval_seconds: float
         ) -> bool:
-            nonlocal interval_waits
-            interval_waits += 1
-            signal = retry_release if interval_waits == 1 else runner_stop_event
-            signal_waiter = asyncio.create_task(signal.wait())
-            stop_waiter = asyncio.create_task(runner_stop_event.wait())
-            done, pending = await asyncio.wait(
-                {signal_waiter, stop_waiter},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            return stop_waiter in done or runner_stop_event.is_set()
+            interval_waits.append(interval_seconds)
+            if len(interval_waits) == 1:
+                retry_waiting.set()
+                retry_waiter = asyncio.create_task(retry_release.wait())
+                stop_waiter = asyncio.create_task(runner_stop_event.wait())
+                done, pending = await asyncio.wait(
+                    {retry_waiter, stop_waiter},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                return stop_waiter in done or runner_stop_event.is_set()
+            await runner_stop_event.wait()
+            return True
 
-        scheduler_runner = create_scheduler_group_runner(
+        base_scheduler_runner = create_scheduler_group_runner(
             cycle=scheduler_cycle,
             initial_scan_immediately=True,
-            is_transient_failure=lambda error: type(error) is DependencyUnavailable,
+            is_transient_failure=lambda _error: False,
+            scan_interval_seconds=7.5,
             wait_for_interval=wait_for_interval,
         )
+
+        async def scheduler_runner(context) -> None:
+            adapter.configure_recovery(
+                stop_event=context.stop_event,
+                claims_allowed=lambda: context.claims_allowed,
+                wait_for_interval=wait_for_interval,
+                scan_interval_seconds=7.5,
+            )
+            try:
+                await base_scheduler_runner(context)
+            finally:
+                adapter.clear_recovery()
 
         async def outbox_runner(context) -> None:
             outbox_started.set()
@@ -113,13 +162,6 @@ def test_r11_f08_transient_scheduler_uow_does_not_strand_original_attempt() -> N
 
             await context.stop_event.wait()
 
-        async def simulator_callback() -> None:
-            await database_recovered.wait()
-            # The external callback is durably accepted after PostgreSQL returns.
-            state["inbox"] = "PENDING"
-            callback_persisted.set()
-
-        callback_task = asyncio.create_task(simulator_callback())
         manager = ManagerSupervisor(
             runners={
                 ManagerGroup.SCHEDULING_ALLOCATION: scheduler_runner,
@@ -129,51 +171,30 @@ def test_r11_f08_transient_scheduler_uow_does_not_strand_original_attempt() -> N
             stop_event=stop_event,
         )
         manager_task = asyncio.create_task(manager.run())
-        finalization_waiter = None
 
         try:
             await asyncio.wait_for(
                 asyncio.gather(
-                    scheduler_uow_entered.wait(),
+                    asyncio.to_thread(scheduler_uow_entered.wait, 2),
                     inbox_started.wait(),
                     outbox_started.wait(),
                 ),
-                timeout=2,
+                timeout=3,
             )
             release_database_fault.set()
-            await asyncio.wait_for(typed_failure_emitted.wait(), timeout=2)
+            assert await asyncio.wait_for(
+                asyncio.to_thread(typed_failure_emitted.wait, 2), timeout=3
+            )
 
-            # Recover PostgreSQL and deliver the callback after the UoW failure.
+            # The simulator callback becomes durable after PostgreSQL returns.
             database_recovered.set()
-            await asyncio.wait_for(callback_persisted.wait(), timeout=2)
+            state["inbox"] = "PENDING"
+            callback_persisted.set()
+            await asyncio.wait_for(retry_waiting.wait(), timeout=2)
             retry_release.set()
 
-            finalization_waiter = asyncio.create_task(finalized.wait())
-            done, _ = await asyncio.wait(
-                {manager_task, finalization_waiter},
-                timeout=2,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-
-            if manager_task in done and not finalized.is_set():
-                error = manager_task.exception()
-                if isinstance(error, ManagerSupervisorError):
-                    assert error.group is ManagerGroup.SCHEDULING_ALLOCATION
-                    assert error.cause_type == "DependencyUnavailable"
-                    pytest.fail(
-                        "R11-F08 reproduced: the typed transient scheduler failure "
-                        "stopped peer groups before the recovered callback could be "
-                        f"finalized; durable state={state}",
-                        pytrace=False,
-                    )
-                pytest.fail(
-                    f"Manager exited before the original Attempt was finalized: {error!r}",
-                    pytrace=False,
-                )
-
-            assert finalization_waiter in done, (
-                "Manager neither failed closed nor finalized the recovered callback"
-            )
+            await asyncio.wait_for(finalized.wait(), timeout=3)
+            await asyncio.wait_for(scheduler_recovered.wait(), timeout=3)
             assert state == {
                 "job_id": "job-original",
                 "attempt_id": "attempt-original",
@@ -187,20 +208,21 @@ def test_r11_f08_transient_scheduler_uow_does_not_strand_original_attempt() -> N
                 "allocation_releases": 1,
             }
             assert scheduler_calls == 2
+            assert interval_waits == [7.5, 7.5]
+            assert manager.snapshot()[ManagerGroup.SCHEDULING_ALLOCATION].progress_count == 1
+            stop_event.set()
+            await asyncio.wait_for(manager_task, timeout=3)
+            assert manager.cleanup_complete
         finally:
-            database_recovered.set()
-            if not callback_task.done():
-                await asyncio.wait_for(callback_task, timeout=2)
+            release_database_fault.set()
+            retry_release.set()
             if not manager_task.done():
                 stop_event.set()
-                try:
-                    await asyncio.wait_for(manager_task, timeout=2)
-                except ManagerSupervisorError:
-                    pass
-            if finalization_waiter is not None and not finalization_waiter.done():
-                finalization_waiter.cancel()
-                await asyncio.gather(finalization_waiter, return_exceptions=True)
-
-        assert manager.cleanup_complete
+                await asyncio.gather(manager_task, return_exceptions=True)
+            adapter.clear_recovery()
+            admission.close_admission()
+            await admission.drain()
+            for executor in admission.executors:
+                await executor.shutdown()
 
     asyncio.run(scenario())

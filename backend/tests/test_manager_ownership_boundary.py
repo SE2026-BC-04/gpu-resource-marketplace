@@ -661,6 +661,8 @@ def test_postgres_scheduler_runner_uses_operation_bound_cleanup_and_reconciles_u
             stop_event=stop,
             claims_allowed=True,
             heartbeat=heartbeat,
+            report_transient=lambda _error: None,
+            report_recovered=lambda: None,
         )
         try:
             await runner(context)
@@ -785,6 +787,8 @@ def test_scheduler_skips_unready_signers_and_advances_cursor_for_other_listings(
             stop_event=stop,
             claims_allowed=True,
             heartbeat=heartbeat,
+            report_transient=lambda _error: None,
+            report_recovered=lambda: None,
         )
         try:
             await runner(context)
@@ -885,6 +889,8 @@ def test_scheduler_security_hold_alerts_and_continues_unrelated_listing(
             stop_event=stop,
             claims_allowed=True,
             heartbeat=heartbeat,
+            report_transient=lambda _error: None,
+            report_recovered=lambda: None,
         )
         try:
             with caplog.at_level(logging.WARNING):
