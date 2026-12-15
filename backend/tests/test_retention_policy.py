@@ -18,8 +18,10 @@ from gpu_marketplace.jobs.retention_policy import (
     CleanupCategory,
     CleanupResult,
     JobRetentionFacts,
+    HoldReport,
     MarkerAction,
     MarkerFacts,
+    MarkerObligation,
     RetentionDecision,
     RetentionHold,
     SweepSummary,
@@ -28,9 +30,10 @@ from gpu_marketplace.jobs.retention_policy import (
     cleanup_due_by,
     evaluate_job,
     expiry_at,
-    independent_holds,
+    facts_problem,
+    hold_report,
     marker_due,
-    marker_required,
+    marker_obligation,
     next_adjudication_retry,
 )
 from gpu_marketplace.manager import job_purge_runtime
@@ -125,27 +128,56 @@ def test_the_security_hold_is_checked_before_everything_else() -> None:
         {"status": "QUEUED", "terminal_at": None, "dispute_status": "OPEN"},
         {"dispute_status": "CLOSED"},
         {"dispute_status": "open"},
+        {"dispute_status": ["OPEN"]},  # unhashable: must not reach a set membership test (R287-06)
+        {"dispute_status": {"OPEN": True}},
+        {"dispute_status": {"OPEN"}},
+        {"dispute_status": b"OPEN"},
+        {"dispute_status": 1},
+        {"status": {"COMPLETED"}},
+        {"status": {"a": 1}},
+        {"status": b"COMPLETED"},
+        {"security_hold": ["x"]},
+        {"settlement_settled": {}},
+        {"allocation_released": []},
+        {"terminal_at": []},
+        {"terminal_at": {}},
     ],
 )
 def test_untrusted_facts_keep_the_evidence_and_are_a_typed_anomaly(overrides: dict[str, object]) -> None:
     bad = facts(**overrides)
-    assert evaluate_job(bad, EXPIRY + timedelta(days=30)) is RetentionDecision.INVALID_FACTS
-    assert independent_holds(bad) == frozenset()
-    assert not marker_required(bad, EXPIRY + timedelta(days=30))
+    now = EXPIRY + timedelta(days=30)
+    assert type(facts_problem(bad)) is str  # a fixed code, never a raise
+    assert evaluate_job(bad, now) is RetentionDecision.INVALID_FACTS
+    assert hold_report(bad).unverifiable  # the bad evidence is named, not dropped
+    assert marker_obligation(bad, now) in set(MarkerObligation)  # total
+
+
+def test_a_wrong_type_facts_object_is_a_typed_anomaly_not_a_crash() -> None:
+    for junk in (None, {}, [], "facts", 7):
+        assert facts_problem(junk) == "facts_type"  # type: ignore[arg-type]
+        assert evaluate_job(junk, EXPIRY) is RetentionDecision.INVALID_FACTS  # type: ignore[arg-type]
+        assert hold_report(junk) == HoldReport(frozenset(), frozenset(RetentionHold))  # type: ignore[arg-type]
+        assert marker_obligation(junk, EXPIRY) is MarkerObligation.UNVERIFIABLE  # type: ignore[arg-type]
+
+
+def test_the_reason_code_never_echoes_the_value() -> None:
+    secret = "token-4f9a-not-for-logs"
+    assert secret not in str(facts_problem(facts(dispute_status=secret)))
+    assert secret not in str(facts_problem(facts(status=secret)))
 
 
 def test_a_naive_or_wrong_type_clock_is_refused() -> None:
     assert evaluate_job(facts(), datetime(2027, 1, 1)) is RetentionDecision.INVALID_FACTS
     assert evaluate_job(facts(), "2027-01-01") is RetentionDecision.INVALID_FACTS  # type: ignore[arg-type]
-    assert not marker_required(facts(dispute_status="OPEN"), datetime(2027, 1, 1))
+    assert marker_obligation(facts(dispute_status="OPEN"), datetime(2027, 1, 1)) is MarkerObligation.UNVERIFIABLE
     with pytest.raises(ValueError):
         expiry_at(datetime(2026, 1, 1))
     with pytest.raises(ValueError):
         cleanup_due_by(T0, resolved_at=datetime(2026, 1, 1))
     with pytest.raises(ValueError):
         next_adjudication_retry(datetime(2026, 1, 1))
-    with pytest.raises(ValueError):
-        marker_due(marker(detected_at=datetime(2026, 1, 1)), EXPIRY)
+    assert marker_due(marker(detected_at=datetime(2026, 1, 1)), EXPIRY) == (MarkerAction.RECONCILE,)
+    assert marker_due(marker(), datetime(2027, 1, 1)) == (MarkerAction.RECONCILE,)
 
 
 def test_the_retention_is_elapsed_time_across_a_dst_change() -> None:
@@ -165,11 +197,20 @@ def test_the_retention_is_elapsed_time_across_a_dst_change() -> None:
     assert next_adjudication_retry(sunday) - sunday.astimezone(timezone.utc) == timedelta(minutes=15)
 
 
-def test_independent_holds_are_each_reported() -> None:
-    assert independent_holds(facts()) == frozenset()
+def test_holds_are_each_reported() -> None:
+    assert hold_report(facts()) == HoldReport(frozenset(), frozenset())
     every = facts(security_hold=True, settlement_settled=False, allocation_released=False, dispute_status="OPEN")
-    assert independent_holds(every) == frozenset(RetentionHold)
-    assert independent_holds(facts(security_hold=None)) == frozenset({RetentionHold.SECURITY})
+    assert hold_report(every) == HoldReport(frozenset(RetentionHold), frozenset())
+    assert hold_report(facts(security_hold=None)) == HoldReport(frozenset({RetentionHold.SECURITY}), frozenset())
+
+
+def test_a_malformed_field_does_not_hide_the_other_holds() -> None:
+    report = hold_report(facts(settlement_settled="yes", security_hold=True, dispute_status="OPEN"))
+    assert report.holds == frozenset({RetentionHold.SECURITY, RetentionHold.OPEN_DISPUTE})
+    assert report.unverifiable == frozenset({RetentionHold.SETTLEMENT})
+    report = hold_report(facts(dispute_status=["OPEN"], allocation_released=False))
+    assert report.holds == frozenset({RetentionHold.ALLOCATION})
+    assert report.unverifiable == frozenset({RetentionHold.OPEN_DISPUTE})
 
 
 @pytest.mark.parametrize(
@@ -179,12 +220,50 @@ def test_independent_holds_are_each_reported() -> None:
 )
 def test_the_open_dispute_marker_is_owed_whatever_other_hold_refuses_the_purge(overrides: dict[str, object]) -> None:
     job = facts(dispute_status="OPEN", **overrides)
-    assert marker_required(job, EXPIRY)
-    assert not marker_required(job, EXPIRY - timedelta(microseconds=1))
-    assert not marker_required(facts(dispute_status="RESOLVED", **overrides), EXPIRY)
-    assert not marker_required(facts(**overrides), EXPIRY)
+    assert marker_obligation(job, EXPIRY) is MarkerObligation.REQUIRED
+    assert marker_obligation(job, EXPIRY - timedelta(microseconds=1)) is MarkerObligation.NONE
+    assert marker_obligation(facts(dispute_status="RESOLVED", **overrides), EXPIRY) is MarkerObligation.NONE
+    assert marker_obligation(facts(**overrides), EXPIRY) is MarkerObligation.NONE
     if overrides:
         assert evaluate_job(job, EXPIRY) is not RetentionDecision.DISPUTE_HELD  # the purge reports the first refusal
+
+
+@pytest.mark.parametrize(
+    "unrelated",
+    [
+        {"settlement_settled": "yes"},
+        {"settlement_settled": None},
+        {"allocation_released": []},
+        {"allocation_released": 1},
+        {"security_hold": "maybe"},
+        {"security_hold": {}},
+    ],
+)
+def test_a_malformed_unrelated_fact_does_not_erase_the_marker_obligation(unrelated: dict[str, object]) -> None:
+    job = facts(dispute_status="OPEN", **unrelated)
+    assert evaluate_job(job, EXPIRY) is RetentionDecision.INVALID_FACTS  # the purge gate stays strict
+    assert marker_obligation(job, EXPIRY) is MarkerObligation.REQUIRED  # the monitor's own evidence is sound
+    assert marker_obligation(job, EXPIRY - timedelta(seconds=1)) is MarkerObligation.NONE
+
+
+@pytest.mark.parametrize(
+    "own",
+    [
+        {"dispute_status": ["OPEN"]},
+        {"dispute_status": "open"},
+        {"terminal_at": None},
+        {"terminal_at": datetime(2026, 1, 1)},
+        {"status": "RESUMED"},
+        {"status": "RUNNING", "terminal_at": None},  # a live Job with an OPEN Dispute contradicts itself
+    ],
+)
+def test_bad_evidence_for_the_marker_itself_is_unverifiable_never_no_work(own: dict[str, object]) -> None:
+    job = facts(dispute_status="OPEN", **own)
+    assert marker_obligation(job, EXPIRY + timedelta(days=5)) is MarkerObligation.UNVERIFIABLE
+
+
+def test_a_live_job_without_a_dispute_owes_no_marker() -> None:
+    assert marker_obligation(facts(status="RUNNING", terminal_at=None), EXPIRY) is MarkerObligation.NONE
 
 
 def test_cleanup_is_due_an_hour_after_the_latest_of_expiry_resolution_and_hold_release() -> None:
@@ -230,6 +309,42 @@ def test_a_resolved_dispute_closes_the_marker_and_a_closed_one_is_owed_nothing()
     late = EXPIRY + timedelta(days=5)
     assert marker_due(marker(dispute_status="RESOLVED"), late) == (MarkerAction.CLOSE,)
     assert marker_due(marker(status="CLOSED", dispute_status="RESOLVED"), late) == ()
+
+
+def test_a_closed_marker_with_an_open_dispute_is_a_contradiction_that_keeps_the_hold() -> None:
+    late = EXPIRY + timedelta(days=5)
+    assert marker_due(marker(status="CLOSED", dispute_status="OPEN"), late) == (MarkerAction.RECONCILE,)
+    assert MarkerAction.CLOSE not in marker_due(marker(status="CLOSED", dispute_status="OPEN"), late)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"status": "PENDING"},
+        {"status": None},
+        {"status": ["OPEN"]},
+        {"dispute_status": "CLOSED"},
+        {"dispute_status": ["OPEN"]},
+        {"dispute_status": {}},
+        {"detected_at": None},
+        {"detected_at": "2026-01-01"},
+        {"detected_at": datetime(2026, 1, 1)},
+        {"detected_at": EXPIRY + timedelta(days=9)},  # in the future
+        {"warning_raised_at": datetime(2026, 1, 1)},
+        {"warning_raised_at": "x"},
+        {"warning_raised_at": EXPIRY - timedelta(hours=1)},  # before detection
+        {"warning_raised_at": EXPIRY + timedelta(days=9)},  # in the future
+        {"critical_raised_at": EXPIRY + timedelta(hours=30)},  # a CRITICAL without a WARNING
+        {"warning_raised_at": EXPIRY + timedelta(hours=3), "critical_raised_at": EXPIRY + timedelta(hours=2)},
+    ],
+)
+def test_a_malformed_or_contradictory_marker_is_reconciled_without_raising(overrides: dict[str, object]) -> None:
+    assert marker_due(marker(**overrides), EXPIRY + timedelta(days=5)) == (MarkerAction.RECONCILE,)
+
+
+def test_a_wrong_type_marker_is_reconciled() -> None:
+    for junk in (None, {}, "row", 3):
+        assert marker_due(junk, EXPIRY) == (MarkerAction.RECONCILE,)  # type: ignore[arg-type]
 
 
 def test_the_adjudication_retry_keeps_its_schedule_after_a_late_restart() -> None:

@@ -75,11 +75,25 @@ Written, not verified until CI passes on the exact head. Still HOLD until re-rev
 |---|---|---|
 | R287-01 UTC | Every instant is normalized to UTC before arithmetic; a naive datetime raises `ValueError` (arithmetic functions) or gives `INVALID_FACTS` (`evaluate_job`). 552 hours is elapsed time. | `test_the_retention_is_elapsed_time_across_a_dst_change` (New York, 2026-03-08 shift: wall-clock arithmetic would expire an hour early), `test_a_naive_or_wrong_type_clock_is_refused` |
 | R287-02 strict facts | `JobRetentionFacts` is plain data judged by `facts_problem`: strict `bool` (no strings, no `0/1`), known job status, aware `terminal_at` exactly for terminal Jobs, Dispute status `OPEN`/`RESOLVED`, no Dispute on a live Job. Bad facts give `INVALID_FACTS`, no hold list and no marker obligation, and the reason code never echoes a value. | `test_untrusted_facts_keep_the_evidence_and_are_a_typed_anomaly` (17 cases) |
-| R287-03 monitoring apart from purge | `independent_holds` reports every hold on its own and `marker_required` depends only on terminal, expired and OPEN Dispute. `evaluate_job` still reports the first refusal for the purge. | `test_independent_holds_are_each_reported`, `test_the_open_dispute_marker_is_owed_whatever_other_hold_refuses_the_purge` (security, settlement, allocation, unreadable fence) |
+| R287-03 monitoring apart from purge | Superseded by revision 3 (`hold_report`, `marker_obligation`). | `test_holds_are_each_reported`, `test_the_open_dispute_marker_is_owed_whatever_other_hold_refuses_the_purge` (security, settlement, allocation, unreadable fence) |
 | R287-04 funded cleanup | Documented dependency and activation fence, section 9. Nothing implemented. | placeholder `funded_cleanup_obligations` (skipped, NOT_RUN) |
 | R287-05 enum and retry burst | `classify` accepts only a real `PurgeRefusal` and fails closed otherwise. `adjudication_retry_plan` runs at most `max_burst` (default 1) attempts after a restart and resumes on the original 900 second grid. | `test_a_refusal_that_is_not_a_port_enum_fails_closed`, `test_the_retry_catch_up_is_bounded_and_stays_on_the_grid` |
 
 **Q1 implemented.** `PurgeRefusal.DISPUTE_HELD` is added to the closed outcomes (`purge_ports.py`) and the provider maps only `trg_disputes_guard_delete` to it; `trg_jobs_guard_delete` stays `GUARD_REFUSED`; any other constraint stays `UNAVAILABLE`. No grant, no schema. The policy classifies it as `HELD` without an alert. `TV2_PURGE_PROVIDER.md` section 4 is the Phase 2 text and lists the earlier set; this section extends it. TV3 owns the closed outcomes and should confirm. Tests: `test_each_delete_guard_has_its_own_refusal` (no database) and the native `test_dispute_purge_postgres.py` updated to `DISPUTE_HELD`.
+
+### Revision 3: response to the TV1 re-review of `a6f5cead` (R287-06, 07, 08)
+
+Written, not verified until CI passes on the exact head. Still HOLD. No G3, no migration, no funded activation, no Manager wiring.
+
+| Finding | Resolution | Regression |
+|---|---|---|
+| R287-06 total malformed-fact contract | Every membership test runs after a strict `type(x) is str` check, so an unhashable list, dict or set never reaches a frozenset. `facts_problem` is total: any input gives a fixed code or `None`, never raises and never echoes a value. A datetime subclass that cannot report an offset is untrusted. | `test_untrusted_facts_keep_the_evidence_and_are_a_typed_anomaly` (list, dict, set, bytes, int and mistyped bool and datetime fields), `test_a_wrong_type_facts_object_is_a_typed_anomaly_not_a_crash`, `test_the_reason_code_never_echoes_the_value` |
+| R287-07 monitor independence | `independent_holds` and `marker_required` are replaced. `hold_report` judges each hold on its own evidence and returns `HoldReport(holds, unverifiable)`; `marker_obligation` returns `NONE`, `REQUIRED` or `UNVERIFIABLE` and reads only status, `terminal_at`, `dispute_status` and the clock. A malformed settlement, allocation or security field cannot erase a `REQUIRED` marker; bad evidence for the marker itself is `UNVERIFIABLE`, never `NONE`. `evaluate_job` stays the strict aggregate purge gate. | `test_a_malformed_unrelated_fact_does_not_erase_the_marker_obligation`, `test_bad_evidence_for_the_marker_itself_is_unverifiable_never_no_work`, `test_a_malformed_field_does_not_hide_the_other_holds` |
+| R287-07 marker state | `marker_due` is total. A CLOSED marker whose Dispute is OPEN, an unrecognized status, a malformed or naive clock, a detection or raise time in the future, a raise before detection, a CRITICAL without a WARNING or before it all return `RECONCILE`. `RECONCILE` never closes the marker and never releases the hold. | `test_a_closed_marker_with_an_open_dispute_is_a_contradiction_that_keeps_the_hold`, `test_a_malformed_or_contradictory_marker_is_reconciled_without_raising` (16 cases), `test_a_wrong_type_marker_is_reconciled` |
+| R287-07 durable retry | Not solved here and not claimed. `adjudication_retry_plan` is pure and bounded; durable due and claim state (`next_retry_at`, `resolution_attempts`, the claim under the Job lock) belongs to B-DIS R291-02. The B-CLEAN driver will call that, not keep its own copy. | placeholder `retention_marker_writer_and_monitor` (skipped, NOT_RUN) |
+| R287-08 overlapping ACL | Section 10 is rebased on the cumulative B-DIS and B-SETTLE matrix. The delta is the single column `SELECT (resolved_at)`; preferred form is to fold it into the B-DIS grant revision, with a standalone form and a downgrade that revokes only that column. | native tests listed in section 10 are PROPOSED and NOT_RUN until G3 |
+
+Marker reports for the Q-series: an unverifiable monitor input is a typed anomaly for the operator. It is not an alert policy decision: the severity and routing stay with TV1 Maintenance wiring.
 
 ## 9. TV1 decisions Q2 to Q6 and what stays HOLD
 
@@ -93,46 +107,59 @@ Written, not verified until CI passes on the exact head. Still HOLD until re-rev
 
 Activation fences, all unchanged and all closed: no funded cleanup (R287-04 requires settlement/obligation preservation, no attachment pin release on expiry alone, no unbounded receipt hold for an unfinished anchor, minimal durable D15 obligation kept, lifetime reputation unchanged); no migration or grant; no Manager wiring; no restore into a serving system.
 
-## 10. G3 candidate: Manager read of Dispute lifecycle columns (PROPOSED, not authorized, no revision number)
+## 10. G3 candidate: Manager read of Dispute lifecycle (PROPOSED, not authorized, no revision number; revision 3)
 
-TV1 Q2 on PR #287 chose a narrow Manager read of the Dispute lifecycle columns, never `reason`, the receipt or the protected oracle, and said the exact ACL needs G3. This section is the complete candidate. No file under `backend/migrations` is added; the revision number is assigned by TV1 when authorized (`NNNN_manager_dispute_lifecycle_read` is a placeholder). No new role or login.
+TV1 Q2 on PR #287 chose a narrow Manager read of the Dispute lifecycle columns, never `reason`, the receipt or the protected oracle. TV1 R287-08 then asked that the candidate start from the accepted cumulative ACL instead of from `0016` alone, grant only what is missing and revoke only its own delta. This section is that candidate. No file under `backend/migrations` is added. The revision number and `down_revision` are assigned by TV1 at G3. No new role or login.
 
-**Why.** The retention marker monitor must find OPEN Disputes of expired Jobs and read their `status`, `resolved_at` and `next_retry_at`. `gpm_manager_rw` has `SELECT`, `INSERT` and the progress `UPDATE` on `retention_exceptions` since `0016`, and nothing on `disputes`. Detecting a Dispute by the marker alone would be circular.
+**Cumulative ACL on `public.disputes` for `gpm_manager_rw`, by source.**
 
-**Grant matrix (the only change).**
+| Source | State | Manager privilege on `disputes` |
+|---|---|---|
+| `0016_dispute_schema` (on `main`) | landed | none |
+| B-DIS grants (PR #291, `TV2_B_DIS_IMPLEMENTATION.md` section 5) | PROPOSED, order: D-LIST `0024`, B04B-P, B-ADMIT, B-SETTLE, then B-DIS | `SELECT (id, job_id, signed_result_id, client_id, status, decision, next_retry_at, resolution_attempts)`; `UPDATE (status, decision, resolved_at, decision_reason, next_retry_at, resolution_attempts)` |
+| B-SETTLE grants (PR #290, `TV2_B_SETTLE_G3_CANDIDATE.md` section 3) | PROPOSED | `SELECT (id, job_id, status, decision)`, a subset of the B-DIS read |
 
-| Group | Privilege | Table | Columns |
+**What the retention monitor needs** (all read-only): `id, job_id, status, resolved_at, next_retry_at`. Against the cumulative matrix above, `id, job_id, status, next_retry_at` are already granted by B-DIS. The only column missing is `resolved_at`: B-DIS grants `UPDATE` on it, which allows `FOR UPDATE` but not a `SELECT`. The post-resolution bound `cleanup_due_by` reads it (B-DIS Q6 says the same: B-CLEAN reads `disputes.resolved_at`, not the marker).
+
+**The delta (the whole candidate).**
+
+| Group | Privilege | Table | Column |
 |---|---|---|---|
-| `gpm_manager_rw` | `SELECT` | `disputes` | `id, job_id, status, resolved_at, next_retry_at` |
+| `gpm_manager_rw` | `SELECT` | `disputes` | `resolved_at` |
 
-Not granted: `reason`, `decision`, `decision_reason`, `signed_result_id`, `client_id`, `filed_at`, `resolution_attempts`, any `INSERT`/`UPDATE`/`DELETE`, anything on `simulation_references`, `gpm_purge_rw` and `gpm_api_rw` unchanged. If the monitor must advance `next_retry_at` or `resolution_attempts`, that is a separate `UPDATE (next_retry_at, resolution_attempts)` decision tied to B-DIS adjudication and is not part of this candidate.
+**Preferred consolidation (recommended, no migration of its own).** Add `resolved_at` to the `SELECT` list of the B-DIS grant revision (`PROVISIONAL_b_dis_open_resolve_grants`) before it gets its number. That avoids a second revision, a second preflight and a second readiness pin for one column. It changes only the SELECT list of a PROPOSED, not yet numbered revision, owned by TV2 and not by this PR; this PR does not edit #291. If B-DIS lands first without it, the standalone form below applies.
 
-**Exact SQL.**
+**Standalone form (only if B-DIS has landed without `resolved_at`).**
 
 ```sql
--- upgrade, after the preflight of 0016 and inside its lock and READ COMMITTED discipline
-GRANT SELECT (id, job_id, status, resolved_at, next_retry_at) ON public.disputes TO gpm_manager_rw;
+-- upgrade
+GRANT SELECT (resolved_at) ON public.disputes TO gpm_manager_rw;
 
 -- downgrade
-REVOKE SELECT (id, job_id, status, resolved_at, next_retry_at) ON public.disputes FROM gpm_manager_rw;
+REVOKE SELECT (resolved_at) ON public.disputes FROM gpm_manager_rw;
 ```
 
-**Preflight.** Refuse unless the database is at `0016_dispute_schema` or an approved descendant, `gpm_manager_rw` holds no privilege on `disputes` at all, and no other role of the runtime set holds one that is not in the `0016` matrix.
+The downgrade revokes only the column this revision granted. The B-DIS and B-SETTLE `SELECT` and `UPDATE` grants are left exactly as they were. A column `REVOKE SELECT (resolved_at)` does not touch the `UPDATE (resolved_at)` grant.
 
-**Readiness pins.** Append the five-column grant to the expected Manager grants of `rollout_readiness.py` at the new revision only, and keep the `0016` matrix for databases that are not yet at it; a drift in either direction is a mismatch. The revision runs the same check before it commits, as `0016` does.
+**Not granted (negative tests):** `reason`, `decision_reason`, `decision`, `signed_result_id`, `client_id`, `filed_at` beyond what B-DIS already grants, any `INSERT` or `DELETE` on `disputes`, anything on `simulation_references` or the signed receipt bytes, and no change for `gpm_purge_rw` or `gpm_api_rw`. This candidate grants nothing the cumulative B-DIS matrix does not already show except `resolved_at`.
 
-**Downgrade.** Plain `REVOKE` of the same five columns; no data is touched, so no row guard. It refuses if the grant is not exactly the one the upgrade made.
+**Preflight (fails closed).** The exact parent revision and one approved head. The Manager holds on `disputes` exactly the cumulative matrix at that point: the B-DIS read and update columns, the B-SETTLE read columns, and not `SELECT (resolved_at)`. No other runtime group holds anything not in that matrix. If the parent grants differ in either direction, refuse; never grant to repair a drift.
 
-**Tests (all native, disposable cluster, real logins).** Upgrade, downgrade, upgrade again; the Manager login reads exactly the five columns and is refused `reason`, `decision_reason`, `decision` and `signed_result_id`; no write on `disputes`; the purge and API groups are unchanged; a drifted starting grant refuses the revision as a whole; readiness reports a missing or an extra column; the monitor query returns an OPEN Dispute of an expired Job and ignores a RESOLVED one.
+**Readiness pins.** The expected Manager grants of `rollout_readiness.py` for the descendant gain `SELECT (resolved_at)` and nothing else; databases not yet at the revision keep the parent matrix. A missing or an extra column is a mismatch. The revision reads the grants back before it commits.
+
+**Downgrade preservation.** Native test: after upgrade then downgrade, the Manager's privileges equal the parent's cumulative matrix byte for byte (not merely "the column is gone"), including both the B-DIS `UPDATE (resolved_at)` and the B-SETTLE reads.
+
+**Native tests (disposable cluster, real logins).** Upgrade, downgrade, upgrade again; the Manager login reads `resolved_at` and the other lifecycle columns and is refused `reason`, `decision_reason`, `signed_result_id` and `client_id` unless the parent already granted them (assert against the parent matrix, not against a hard-coded list); no write beyond the parent's; purge and API groups unchanged; a drifted parent grant refuses the revision as a whole; readiness reports a missing or an extra column; the monitor query returns an OPEN Dispute of an expired Job and ignores a RESOLVED one.
 
 ## 11. Disposition and blockers (for TV1 re-review)
 
 | Item | State | Owner and condition to continue |
 |---|---|---|
-| R287-01, 02, 03, 05, Q1 | Fixed in revision 2; CI on the exact head decides | TV1 re-review |
+| R287-01, 02, 03, 05, Q1 | Fixed in revision 2; CI passed on `a6f5cead` per TV1 | TV1 re-review |
+| R287-06, 07, 08 | Fixed in revision 3 (pure) and section 10 (ACL candidate); CI on the exact head decides | TV1 re-review; R287-07 durable retry waits for B-DIS R291-02 |
 | R287-04 funded cleanup | Blocked, fence closed | TV2 with B-SETTLE (#290) and B-ADMIT (#286) once they land; D15 minimal obligation shape needs TV1 |
 | Q2 Manager read | G3 candidate, section 10 | TV1 authorizes G3 and a revision number; then TV2 writes the revision and the monitor on top |
-| Marker writer, 15 minute retry driver | Pure rules done (`marker_required`, `marker_due`, `adjudication_retry_plan`); driver blocked | Q2 grant; B-DIS (#291) for `TX-RESOLVE-DISPUTE` |
+| Marker writer, 15 minute retry driver | Pure rules done (`marker_obligation`, `marker_due`, `adjudication_retry_plan`); driver blocked | Q2 grant; B-DIS (#291) for `TX-RESOLVE-DISPUTE` |
 | Storage cleanup, TEMP_JOB lifetime | Blocked | TV3 scoped credential and ACL; TV1 lifetime parameter (`PENDING_PARAMS`); TV2 writes persistence after both |
 | DB/S3 coordinated restore | Blocked | Needs the storage cleanup port and the encryption key decision (TV3); rule recorded: isolated restore, reconcile before activation, purged data never restored into a serving system |
 | Audit and unbound Inbox cleanup | Blocked | Needs a table/grant proposal and the Inbox policy figure (TV1) |

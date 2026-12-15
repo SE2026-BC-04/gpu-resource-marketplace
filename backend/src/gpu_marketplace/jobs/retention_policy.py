@@ -8,8 +8,9 @@ rules and of the figures, and the tests tie it to the provider, the discovery qu
 Two questions are kept apart (R287-03):
 
 * ``evaluate_job``: may the purge be offered this Job now? It reports the first refusal, in the provider's order.
-* ``monitoring_due`` / ``independent_holds``: which retention holds apply and what must be monitored. These look at
-  each hold on its own, so a Job that is also security held still owes the OPEN Dispute marker.
+* ``hold_report`` / ``marker_obligation``: which retention holds apply and what must be monitored. Each judges its own
+  evidence, so a Job that is also security held still owes the OPEN Dispute marker, and a malformed unrelated field
+  does not erase it. Evidence that cannot be trusted is reported as unverifiable, never as "nothing owed".
 
 All time arithmetic is done on UTC instants (R287-01): 552 hours is elapsed time, never a local-calendar 23 days. A
 naive datetime is refused. Facts that are missing, mistyped or contradictory keep the evidence and are reported as
@@ -78,30 +79,54 @@ class JobRetentionFacts:
     dispute_status: object  # None, "OPEN" or "RESOLVED"
 
 
-def facts_problem(facts: JobRetentionFacts) -> str | None:
-    """A fixed reason code when the facts cannot be trusted, else ``None``. The reason never echoes a value."""
-    if type(facts) is not JobRetentionFacts:
-        return "facts_type"
-    if not isinstance(facts.status, str) or (
-        facts.status not in TERMINAL_STATUSES and facts.status not in LIVE_STATUSES
-    ):
+def _aware(value: object) -> bool:
+    try:
+        return isinstance(value, datetime) and value.utcoffset() is not None
+    except Exception:  # a datetime subclass that cannot report its offset is not trusted
+        return False
+
+
+def _dispute_status_problem(facts: JobRetentionFacts) -> str | None:
+    """Type first, then membership: an unhashable value must never reach the frozenset (R287-06)."""
+    value = facts.dispute_status
+    if value is None:
+        return None
+    if type(value) is not str or value not in _DISPUTE_STATUSES:
+        return "dispute_status"
+    if facts.status in LIVE_STATUSES:
+        return "dispute_on_live_job"  # a Dispute needs a terminal Job
+    return None
+
+
+def _status_problem(facts: JobRetentionFacts) -> str | None:
+    status = facts.status
+    if type(status) is not str or (status not in TERMINAL_STATUSES and status not in LIVE_STATUSES):
         return "status"
-    if facts.status in TERMINAL_STATUSES:
-        if not isinstance(facts.terminal_at, datetime) or facts.terminal_at.utcoffset() is None:
+    if status in TERMINAL_STATUSES:
+        if not _aware(facts.terminal_at):
             return "terminal_at"
     elif facts.terminal_at is not None:
         return "terminal_at_on_live_job"
+    return None
+
+
+def facts_problem(facts: JobRetentionFacts) -> str | None:
+    """A fixed reason code when the facts cannot be trusted, else ``None``. Total: it never raises for any input and
+    never echoes a value. This is the strict gate for purge eligibility; the monitors judge their own evidence
+    (:func:`hold_report`, :func:`marker_obligation`) and do not depend on every field being valid.
+    """
+    if type(facts) is not JobRetentionFacts:
+        return "facts_type"
+    problem = _status_problem(facts)
+    if problem is not None:
+        return problem
     if facts.security_hold is not None and type(facts.security_hold) is not bool:
         return "security_hold"
     if type(facts.settlement_settled) is not bool:
         return "settlement_settled"
     if type(facts.allocation_released) is not bool:
         return "allocation_released"
-    if facts.dispute_status is not None and facts.dispute_status not in _DISPUTE_STATUSES:
-        return "dispute_status"
-    if facts.dispute_status is not None and facts.status in LIVE_STATUSES:
-        return "dispute_on_live_job"  # a Dispute needs a terminal Job
-    return None
+    return _dispute_status_problem(facts)
 
 
 def expiry_at(terminal_at: datetime) -> datetime:
@@ -109,20 +134,39 @@ def expiry_at(terminal_at: datetime) -> datetime:
     return _utc(terminal_at) + JOB_RETENTION
 
 
-def independent_holds(facts: JobRetentionFacts) -> frozenset[RetentionHold]:
-    """Every retention hold that applies, each on its own. Empty for facts that are not trusted (see ``facts_problem``)."""
-    if facts_problem(facts) is not None:
-        return frozenset()
+@dataclass(frozen=True, slots=True)
+class HoldReport:
+    """Holds that are proven, and holds whose own evidence cannot be trusted. A hold in ``unverifiable`` is not
+    released: the caller reports a typed anomaly and keeps the evidence."""
+
+    holds: frozenset[RetentionHold]
+    unverifiable: frozenset[RetentionHold]
+
+
+def hold_report(facts: JobRetentionFacts) -> HoldReport:
+    """Each retention hold judged on its own evidence, so one malformed field does not hide the others (R287-07)."""
+    everything = frozenset(RetentionHold)
+    if type(facts) is not JobRetentionFacts:
+        return HoldReport(frozenset(), everything)
     holds: set[RetentionHold] = set()
-    if facts.security_hold is not False:  # True, or None (unreadable) fails closed
+    bad: set[RetentionHold] = set()
+    if facts.security_hold is None or facts.security_hold is True:  # None: the fence was unreadable, fail closed
         holds.add(RetentionHold.SECURITY)
-    if not facts.settlement_settled:
-        holds.add(RetentionHold.SETTLEMENT)
-    if not facts.allocation_released:
-        holds.add(RetentionHold.ALLOCATION)
-    if facts.dispute_status == "OPEN":
+    elif facts.security_hold is not False:
+        bad.add(RetentionHold.SECURITY)
+    for hold, value in (
+        (RetentionHold.SETTLEMENT, facts.settlement_settled),
+        (RetentionHold.ALLOCATION, facts.allocation_released),
+    ):
+        if type(value) is not bool:
+            bad.add(hold)
+        elif not value:
+            holds.add(hold)
+    if _status_problem(facts) is not None or _dispute_status_problem(facts) is not None:
+        bad.add(RetentionHold.OPEN_DISPUTE)
+    elif facts.dispute_status == "OPEN":
         holds.add(RetentionHold.OPEN_DISPUTE)
-    return frozenset(holds)
+    return HoldReport(frozenset(holds), frozenset(bad))
 
 
 def evaluate_job(facts: JobRetentionFacts, now: datetime) -> RetentionDecision:
@@ -150,18 +194,26 @@ def evaluate_job(facts: JobRetentionFacts, now: datetime) -> RetentionDecision:
     return RetentionDecision.ELIGIBLE
 
 
-def marker_required(facts: JobRetentionFacts, now: datetime) -> bool:
-    """An expired Job with an OPEN Dispute owes a retention-exception marker whatever other holds apply.
+class MarkerObligation(StrEnum):
+    NONE = "NONE"
+    REQUIRED = "REQUIRED"  # an expired Job with an OPEN Dispute: raise or keep the retention exception
+    UNVERIFIABLE = "UNVERIFIABLE"  # the monitor's own evidence is bad: typed anomaly, hold kept, never "no work"
 
-    Independent of :func:`evaluate_job`: a security or settlement hold does not hide this obligation (R287-03). Facts
-    that are not trusted owe nothing here and are reported by ``evaluate_job`` instead.
+
+def marker_obligation(facts: JobRetentionFacts, now: datetime) -> MarkerObligation:
+    """Whether the OPEN Dispute marker is owed, from the evidence the monitor itself needs: status, ``terminal_at``,
+    ``dispute_status`` and the clock. Security, settlement and allocation facts are not read, so a malformed unrelated
+    field cannot erase the obligation (R287-07). Bad evidence is ``UNVERIFIABLE``, never ``NONE``.
     """
-    if facts_problem(facts) is not None or facts.status not in TERMINAL_STATUSES:
-        return False
-    try:
-        return facts.dispute_status == "OPEN" and _utc(now) >= expiry_at(facts.terminal_at)
-    except ValueError:
-        return False
+    if type(facts) is not JobRetentionFacts or not _aware(now):
+        return MarkerObligation.UNVERIFIABLE
+    if _status_problem(facts) is not None or _dispute_status_problem(facts) is not None:
+        return MarkerObligation.UNVERIFIABLE
+    if facts.status in LIVE_STATUSES or facts.dispute_status != "OPEN":
+        return MarkerObligation.NONE
+    if _utc(now) >= expiry_at(facts.terminal_at):
+        return MarkerObligation.REQUIRED
+    return MarkerObligation.NONE
 
 
 def cleanup_due_by(
@@ -184,41 +236,75 @@ class MarkerAction(StrEnum):
     RAISE_WARNING = "RAISE_WARNING"
     RAISE_CRITICAL = "RAISE_CRITICAL"
     CLOSE = "CLOSE"
+    RECONCILE = "RECONCILE"  # contradictory or unreadable marker state: report, keep the hold, never close
 
 
 @dataclass(frozen=True, slots=True)
 class MarkerFacts:
     """One ``retention_exceptions`` row and the status of its Dispute, as the schema of ``0016`` stores them."""
 
-    status: str  # OPEN or CLOSED
-    detected_at: datetime
-    warning_raised_at: datetime | None
-    critical_raised_at: datetime | None
-    dispute_status: str  # OPEN or RESOLVED
+    status: object  # OPEN or CLOSED
+    detected_at: object
+    warning_raised_at: object  # an aware datetime or None
+    critical_raised_at: object  # an aware datetime or None
+    dispute_status: object  # OPEN or RESOLVED
+
+
+_RECONCILE = (MarkerAction.RECONCILE,)
+
+
+def _marker_state(marker: object, now: object) -> tuple[datetime, datetime, datetime | None, datetime | None] | None:
+    """Detected, now, warning, critical as UTC instants, or ``None`` for any malformed or contradictory clock."""
+    if type(marker) is not MarkerFacts or not _aware(now) or not _aware(marker.detected_at):
+        return None
+    raised = []
+    for value in (marker.warning_raised_at, marker.critical_raised_at):
+        if value is not None and not _aware(value):
+            return None
+        raised.append(None if value is None else _utc(value))
+    detected, instant = _utc(marker.detected_at), _utc(now)
+    warning, critical = raised
+    if detected > instant:
+        return None
+    if critical is not None and warning is None:
+        return None  # both are owed together at 86400s; a CRITICAL without a WARNING was not written by this policy
+    for moment in (warning, critical):
+        if moment is not None and not detected <= moment <= instant:
+            return None
+    if warning is not None and critical is not None and critical < warning:
+        return None
+    return detected, instant, warning, critical
 
 
 def marker_due(marker: MarkerFacts, now: datetime) -> tuple[MarkerAction, ...]:
-    """What is owed on a retention exception at ``now``. Escalation never implies an adjudication.
+    """What is owed on a retention exception at ``now``. Total: it never raises. Escalation never implies an
+    adjudication, and nothing here releases a hold.
 
-    A marker whose Dispute is RESOLVED is closed, not escalated. A CLOSED marker is owed nothing. The warning is due
-    from ``detected_at + 3600s`` and the CRITICAL from ``detected_at + 86400s``; both are raised once. A marker that
-    is not well formed raises ``ValueError`` instead of being guessed at.
+    A marker whose Dispute is RESOLVED is closed, not escalated. A CLOSED marker with a RESOLVED Dispute is owed
+    nothing. A CLOSED marker with an OPEN Dispute is a contradiction (the hold must continue) and is ``RECONCILE``, as
+    is any unrecognized status or malformed clock. The warning is due from ``detected_at + 3600s`` and the CRITICAL
+    from ``detected_at + 86400s``; both are raised once.
     """
-    if marker.status not in ("OPEN", "CLOSED") or marker.dispute_status not in _DISPUTE_STATUSES:
-        raise ValueError("marker status is not recognized")
-    detected = _utc(marker.detected_at)
-    instant = _utc(now)
-    for raised in (marker.warning_raised_at, marker.critical_raised_at):
-        if raised is not None:
-            _utc(raised)
+    if (
+        type(marker) is not MarkerFacts
+        or type(marker.status) is not str
+        or marker.status not in ("OPEN", "CLOSED")
+        or type(marker.dispute_status) is not str
+        or marker.dispute_status not in _DISPUTE_STATUSES
+    ):
+        return _RECONCILE
+    state = _marker_state(marker, now)
+    if state is None:
+        return _RECONCILE
+    detected, instant, warning, critical = state
     if marker.status == "CLOSED":
-        return ()
+        return _RECONCILE if marker.dispute_status == "OPEN" else ()
     if marker.dispute_status == "RESOLVED":
         return (MarkerAction.CLOSE,)
     owed: list[MarkerAction] = []
-    if marker.warning_raised_at is None and instant >= detected + EXCEPTION_WARNING_AFTER:
+    if warning is None and instant >= detected + EXCEPTION_WARNING_AFTER:
         owed.append(MarkerAction.RAISE_WARNING)
-    if marker.critical_raised_at is None and instant >= detected + EXCEPTION_CRITICAL_AFTER:
+    if critical is None and instant >= detected + EXCEPTION_CRITICAL_AFTER:
         owed.append(MarkerAction.RAISE_CRITICAL)
     return tuple(owed)
 
