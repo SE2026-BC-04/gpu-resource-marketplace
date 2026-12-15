@@ -159,6 +159,12 @@ class ArtifactStore(Protocol):
 
     def download(self, *, principal: ArtifactPrincipal, object_id: UUID) -> Iterator[bytes]: ...
 
+    def find_snapshot(
+        self, *, principal: ArtifactPrincipal, source_object_id: UUID, request_key: str
+    ) -> ObjectManifest | None:
+        """The finished copy recorded under ``request_key``, also after its source is deleted. Read only."""
+        ...
+
     def snapshot_to_temp(
         self, *, principal: ArtifactPrincipal, source: AttachmentRef, request_key: str
     ) -> ObjectManifest: ...
