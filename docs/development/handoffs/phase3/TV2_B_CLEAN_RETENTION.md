@@ -92,3 +92,48 @@ Written, not verified until CI passes on the exact head. Still HOLD until re-rev
 | Q6 TV2 prepares audit cleanup and unbound Inbox cleanup; audit TTL 23 days | Not started: placeholder `audit_and_unbound_inbox_cleanup`. Needs its own table/grant proposal before code. |
 
 Activation fences, all unchanged and all closed: no funded cleanup (R287-04 requires settlement/obligation preservation, no attachment pin release on expiry alone, no unbounded receipt hold for an unfinished anchor, minimal durable D15 obligation kept, lifetime reputation unchanged); no migration or grant; no Manager wiring; no restore into a serving system.
+
+## 10. G3 candidate: Manager read of Dispute lifecycle columns (PROPOSED, not authorized, no revision number)
+
+TV1 Q2 on PR #287 chose a narrow Manager read of the Dispute lifecycle columns, never `reason`, the receipt or the protected oracle, and said the exact ACL needs G3. This section is the complete candidate. No file under `backend/migrations` is added; the revision number is assigned by TV1 when authorized (`NNNN_manager_dispute_lifecycle_read` is a placeholder). No new role or login.
+
+**Why.** The retention marker monitor must find OPEN Disputes of expired Jobs and read their `status`, `resolved_at` and `next_retry_at`. `gpm_manager_rw` has `SELECT`, `INSERT` and the progress `UPDATE` on `retention_exceptions` since `0016`, and nothing on `disputes`. Detecting a Dispute by the marker alone would be circular.
+
+**Grant matrix (the only change).**
+
+| Group | Privilege | Table | Columns |
+|---|---|---|---|
+| `gpm_manager_rw` | `SELECT` | `disputes` | `id, job_id, status, resolved_at, next_retry_at` |
+
+Not granted: `reason`, `decision`, `decision_reason`, `signed_result_id`, `client_id`, `filed_at`, `resolution_attempts`, any `INSERT`/`UPDATE`/`DELETE`, anything on `simulation_references`, `gpm_purge_rw` and `gpm_api_rw` unchanged. If the monitor must advance `next_retry_at` or `resolution_attempts`, that is a separate `UPDATE (next_retry_at, resolution_attempts)` decision tied to B-DIS adjudication and is not part of this candidate.
+
+**Exact SQL.**
+
+```sql
+-- upgrade, after the preflight of 0016 and inside its lock and READ COMMITTED discipline
+GRANT SELECT (id, job_id, status, resolved_at, next_retry_at) ON public.disputes TO gpm_manager_rw;
+
+-- downgrade
+REVOKE SELECT (id, job_id, status, resolved_at, next_retry_at) ON public.disputes FROM gpm_manager_rw;
+```
+
+**Preflight.** Refuse unless the database is at `0016_dispute_schema` or an approved descendant, `gpm_manager_rw` holds no privilege on `disputes` at all, and no other role of the runtime set holds one that is not in the `0016` matrix.
+
+**Readiness pins.** Append the five-column grant to the expected Manager grants of `rollout_readiness.py` at the new revision only, and keep the `0016` matrix for databases that are not yet at it; a drift in either direction is a mismatch. The revision runs the same check before it commits, as `0016` does.
+
+**Downgrade.** Plain `REVOKE` of the same five columns; no data is touched, so no row guard. It refuses if the grant is not exactly the one the upgrade made.
+
+**Tests (all native, disposable cluster, real logins).** Upgrade, downgrade, upgrade again; the Manager login reads exactly the five columns and is refused `reason`, `decision_reason`, `decision` and `signed_result_id`; no write on `disputes`; the purge and API groups are unchanged; a drifted starting grant refuses the revision as a whole; readiness reports a missing or an extra column; the monitor query returns an OPEN Dispute of an expired Job and ignores a RESOLVED one.
+
+## 11. Disposition and blockers (for TV1 re-review)
+
+| Item | State | Owner and condition to continue |
+|---|---|---|
+| R287-01, 02, 03, 05, Q1 | Fixed in revision 2; CI on the exact head decides | TV1 re-review |
+| R287-04 funded cleanup | Blocked, fence closed | TV2 with B-SETTLE (#290) and B-ADMIT (#286) once they land; D15 minimal obligation shape needs TV1 |
+| Q2 Manager read | G3 candidate, section 10 | TV1 authorizes G3 and a revision number; then TV2 writes the revision and the monitor on top |
+| Marker writer, 15 minute retry driver | Pure rules done (`marker_required`, `marker_due`, `adjudication_retry_plan`); driver blocked | Q2 grant; B-DIS (#291) for `TX-RESOLVE-DISPUTE` |
+| Storage cleanup, TEMP_JOB lifetime | Blocked | TV3 scoped credential and ACL; TV1 lifetime parameter (`PENDING_PARAMS`); TV2 writes persistence after both |
+| DB/S3 coordinated restore | Blocked | Needs the storage cleanup port and the encryption key decision (TV3); rule recorded: isolated restore, reconcile before activation, purged data never restored into a serving system |
+| Audit and unbound Inbox cleanup | Blocked | Needs a table/grant proposal and the Inbox policy figure (TV1) |
+| Sweep cadence and budget | Not chosen | TV1 Maintenance wiring |
