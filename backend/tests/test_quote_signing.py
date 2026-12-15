@@ -6,9 +6,12 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+from Crypto.Hash import keccak
+from coincurve import PublicKey
 
 from gpu_marketplace.common.chain_values import DeploymentKey
-from gpu_marketplace.escrow_intents.ports import QuoteTerms
+from gpu_marketplace.escrow_intents.ports import NewIntent, QuoteTerms
+from gpu_marketplace.escrow_intents.quote_fingerprint import quote_request_sha256
 from gpu_marketplace.escrow_intents.quote_signing import QuoteSigner, quote_digest
 
 
@@ -45,7 +48,17 @@ def test_exact_cabi_digest_and_signature():
     case, terms, key = _case()
     assert quote_digest(terms).hex() == case["digest"][2:]
     signer = QuoteSigner(private_key=key, deployment=terms.deployment)
-    assert signer.sign(terms).hex() == case["signature"][2:]
+    signature = signer.sign(terms)
+    assert signature.hex() == case["signature"][2:]
+    assert signature[64] in (27, 28)
+    assert 0 < int.from_bytes(signature[32:64], "big") <= (
+        0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141 // 2
+    )
+    public_key = PublicKey.from_signature_and_message(
+        signature[:64] + bytes((signature[64] - 27,)), quote_digest(terms), hasher=None
+    )
+    address = keccak.new(digest_bits=256, data=public_key.format(compressed=False)[1:]).digest()[-20:]
+    assert address.hex() == case["recoveredAddress"][2:].lower()
     assert "ac0974" not in repr(signer)
 
 
@@ -58,15 +71,52 @@ def test_refuses_wrong_deployment_or_untyped_digest():
         signer.sign(b"\x00" * 32)
 
 
-def test_quote_digest_binds_only_eight_on_chain_fields():
+@pytest.mark.parametrize("field,value", [
+    ("escrow_id", b"\x02" * 32),
+    ("payer", b"\x02" * 20),
+    ("payee", b"\x03" * 20),
+    ("amount", 2),
+    ("expires_at", 1_893_456_001),
+    ("provider_ref", b"\x03" * 32),
+    ("provider_version", 4),
+])
+def test_each_mutated_quote_field_changes_digest(field, value):
     _, terms, _ = _case()
-    assert quote_digest(replace(terms, request_sha256=b"\xff" * 32)) == quote_digest(terms)
+    assert quote_digest(replace(terms, **{field: value})) != quote_digest(terms)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("chain_id", 999_999_998),
+    ("contract", b"\x34" * 20),
+    ("deployment_id", b"\xee" * 32),
+])
+def test_each_deployment_component_changes_digest_and_signer_rejects(field, value):
+    _, terms, key = _case()
+    changed = replace(terms, deployment=replace(terms.deployment, **{field: value}))
+    assert quote_digest(changed) != quote_digest(terms)
+    with pytest.raises(ValueError, match="deployment"):
+        QuoteSigner(private_key=key, deployment=terms.deployment).sign(changed)
+
+
+def test_off_chain_fingerprint_is_distinct_from_eip712_digest():
+    _, terms, _ = _case()
+    request = NewIntent(
+        client_id=UUID("22222222-2222-4222-8222-222222222222"),
+        request_key="quote-request-1",
+        listing_id=UUID("33333333-3333-4333-8333-333333333333"),
+        requested_gpu_count=1,
+        duration_seconds=60,
+        attachment_object_id=None,
+    )
+    intent_id = UUID("44444444-4444-4444-8444-444444444444")
+    fingerprint = quote_request_sha256(intent_id=intent_id, request=request, terms=terms)
+    assert fingerprint != quote_digest(terms)
+    assert quote_digest(replace(terms, request_sha256=fingerprint)) == quote_digest(terms)
     assert quote_digest(replace(terms, price_version=2)) == quote_digest(terms)
-    assert quote_digest(replace(terms, amount=terms.amount + 1)) != quote_digest(terms)
-    assert quote_digest(replace(terms, payee=b"\x01" * 20)) != quote_digest(terms)
+    assert quote_request_sha256(intent_id=intent_id, request=request, terms=replace(terms, price_version=2)) != fingerprint
 
 
-def test_quote_digest_rejects_out_of_range_uint64():
+def test_quote_terms_rejects_out_of_range_expiry_before_digest():
     _, terms, _ = _case()
     with pytest.raises(ValueError, match="expires_at"):
         quote_digest(replace(terms, expires_at=2**64))
