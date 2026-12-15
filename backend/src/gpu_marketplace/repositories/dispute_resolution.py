@@ -57,8 +57,8 @@ _LOCATOR = text(
     "SELECT d.job_id, j.listing_id, j.worker_id FROM public.disputes AS d "
     "JOIN public.jobs AS j ON j.id = d.job_id WHERE d.id = :dispute"
 )
-_LOCK_LISTING = text("SELECT id FROM public.gpu_listings WHERE id = :listing FOR UPDATE")
-_LOCK_JOB = text("SELECT listing_id, worker_id FROM public.jobs WHERE id = :job FOR UPDATE")
+_LOCK_LISTING = text("SELECT id FROM gpu_listings WHERE id = :listing FOR UPDATE")
+_LOCK_JOB = text("SELECT listing_id, worker_id FROM jobs WHERE id = :job FOR UPDATE")
 _LOCK_DISPUTE = text(
     "SELECT job_id, signed_result_id, status, decision FROM public.disputes WHERE id = :dispute FOR UPDATE"
 )
