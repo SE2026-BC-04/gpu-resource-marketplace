@@ -1,14 +1,29 @@
-"""PROPOSED B-SETTLE store port (``TV2_B_SETTLE_PREPARATION.md`` sections 5 and 9).
+"""PROPOSED B-SETTLE store port (``TV2_B_SETTLE_PREPARATION.md`` sections 3, 5 and 9).
 
-No adapter, table or grant exists. One ``decide_for_job`` call is one transaction owned by the adapter. It takes the
-locks of section 5.1 of the preparation document, reads the facts, runs ``policy.decide_settlement`` and enqueues the
-``SETTLE`` action in the same transaction. No RPC call, signing, send or sleep happens inside it.
+No adapter, table or grant exists. The canonical settlement identity is the funded ``escrow_intents.intent_id``
+(DEC-P3-BSETTLE-PREPARATION-01, Q4): ``SETTLE.obligation_id = intent_id`` and ``SETTLE.business_id = escrow_id``. The
+same identity covers an admitted Job and a proven no-Job abort (Q7, R290-03), so there is one SETTLE authority and one
+unique ``(kind, obligation_id)``; no second store exists for an abort refund.
 
-* The caller draws ``action_id`` (32 random non-zero bytes) once per obligation, before the first call, and passes the
-  same value to every retry. After ``CommitOutcomeUnknown`` it calls ``read_settlement`` and never draws another.
-* ``SettleActionFactory`` builds the ``NewAction``: selector, calldata and the expected digest of ``SIGNING.md``
-  section 8. Its owner is open (question Q6); the port only fixes its shape.
-* The escrow, its deployment key and its payer and payee come from the stored intent, never from the caller.
+One ``decide`` call is one transaction owned by the adapter. It takes the locks of section 5.1 of the preparation
+document, reads the facts, runs ``policy.decide_settlement`` and enqueues the ``SETTLE`` action in the same transaction.
+No RPC call, signing, send or sleep happens inside it.
+
+Idempotency has two layers and they are not mixed (R290-02):
+
+* Domain replay, decided here. The store serializes on the canonical obligation first and reads a previously committed
+  action. If one exists with the same decision, the result is ``ALREADY_DECIDED`` and it carries the CANONICAL identity
+  that is stored. The action id the caller proposed is ignored, so two deciders that proposed different ids both end with
+  the winner's id and exactly one action. A different decision, or a stored identity that does not match the obligation,
+  is ``CONFLICT``: an incident, never rewritten and never retried with a new id.
+* Exact immutable action replay stays in A-RELAY (``enqueue_action``): ``ALREADY_RECORDED`` there still needs equal
+  deployment, ``action_id``, kind, digest, obligation and ``call_fingerprint``. This port does not weaken it.
+
+After ``CommitOutcomeUnknown`` the caller calls ``read_settlement`` and uses what it finds; the readback takes the lock
+the in-doubt transaction held, so ``None`` means rolled back. It does not draw a second id before that readback.
+
+``SettleActionFactory`` builds the ``NewAction``. TV3 owns the pure frozen-ABI builder (Q6); the port only fixes its
+shape. The escrow, its deployment key, payer and payee come from the stored intent, never from the caller.
 """
 
 from __future__ import annotations
@@ -45,38 +60,36 @@ class SettleActionFactory(Protocol):
         ...
 
 
+class ObligationKind(StrEnum):
+    ADMITTED_JOB = "ADMITTED_JOB"  # escrow_intents.state = ADMITTED, Job reached a terminal state
+    NO_JOB_ABORT = "NO_JOB_ABORT"  # escrow_intents.state = ABORTED_NO_JOB with a finalized BOUND escrow
+
+
+@dataclass(frozen=True)
+class UndecidedObligation:
+    """A discovery hint. It is never a decision: ``decide`` re-reads every fact under its locks."""
+
+    intent_id: UUID
+    kind: ObligationKind
+
+    def __post_init__(self) -> None:
+        require(isinstance(self.intent_id, UUID) and isinstance(self.kind, ObligationKind), "obligation")
+
+
 class SettleOutcome(StrEnum):
-    ENQUEUED = "ENQUEUED"  # a new SETTLE action committed with this decision
-    ALREADY_RECORDED = "ALREADY_RECORDED"  # the stored action has the same identity and the same decision
+    ENQUEUED = "ENQUEUED"  # this call committed the one SETTLE action
+    ALREADY_DECIDED = "ALREADY_DECIDED"  # a committed action with the same decision exists; its identity is returned
     HELD = "HELD"  # the policy waits; nothing was written
-    NOT_FUNDED = "NOT_FUNDED"  # legacy or unfunded Job: no obligation exists
-    NOT_TERMINAL = "NOT_TERMINAL"  # the Job has no terminal state yet
+    NOT_FUNDED = "NOT_FUNDED"  # no finalized BOUND escrow: unbound FUNDED, unknown chain state or legacy Job
+    NOT_TERMINAL = "NOT_TERMINAL"  # the intent is not admitted to a terminal Job or a proven no-Job abort
     NOT_FOUND = "NOT_FOUND"
-    # A different decision or action identity is already stored for this obligation. A defect: nothing is rewritten.
+    # A different decision, or a stored identity that does not match the obligation. An incident: nothing is rewritten.
     CONFLICT = "CONFLICT"
 
 
 @dataclass(frozen=True)
-class SettleResult:
-    outcome: SettleOutcome
-    decision: Decision | None = None  # ENQUEUED, ALREADY_RECORDED; the stored decision for CONFLICT
-    hold: HoldReason | None = None  # HELD only
-
-    def __post_init__(self) -> None:
-        require(isinstance(self.outcome, SettleOutcome), "outcome")
-        outcome = self.outcome
-        if outcome in (SettleOutcome.ENQUEUED, SettleOutcome.ALREADY_RECORDED):
-            require(isinstance(self.decision, Decision), "decision")
-        elif outcome is SettleOutcome.CONFLICT:
-            require(self.decision is None or isinstance(self.decision, Decision), "decision")
-        else:
-            require(self.decision is None, "decision")
-        require(isinstance(self.hold, HoldReason) if outcome is SettleOutcome.HELD else self.hold is None, "hold")
-
-
-@dataclass(frozen=True)
 class StoredSettlement:
-    """Readback of a committed SETTLE action; ``calldata`` is not part of it."""
+    """The committed SETTLE action of an obligation; ``calldata`` is not part of it."""
 
     obligation_id: UUID
     action_ref: UUID
@@ -89,15 +102,51 @@ class StoredSettlement:
         require(isinstance(self.decision, Decision), "decision")
 
 
+@dataclass(frozen=True)
+class SettleResult:
+    outcome: SettleOutcome
+    settlement: StoredSettlement | None = None  # ENQUEUED and ALREADY_DECIDED; the stored one for CONFLICT if readable
+    hold: HoldReason | None = None  # HELD only
+
+    def __post_init__(self) -> None:
+        require(isinstance(self.outcome, SettleOutcome), "outcome")
+        outcome = self.outcome
+        if outcome in (SettleOutcome.ENQUEUED, SettleOutcome.ALREADY_DECIDED):
+            require(isinstance(self.settlement, StoredSettlement), "settlement")
+        elif outcome is SettleOutcome.CONFLICT:
+            require(self.settlement is None or isinstance(self.settlement, StoredSettlement), "settlement")
+        else:
+            require(self.settlement is None, "settlement")
+        require(isinstance(self.hold, HoldReason) if outcome is SettleOutcome.HELD else self.hold is None, "hold")
+
+
+def replay_outcome(
+    stored: StoredSettlement | None, *, intent_id: UUID, verdict: Decision
+) -> SettleOutcome | None:
+    """The domain-replay rule of the module docstring, pure so the adapter and its fakes share one reading.
+
+    ``None`` means no action is stored and the caller may enqueue its own. A stored action for another obligation is
+    never accepted as this one.
+    """
+    require(isinstance(intent_id, UUID) and isinstance(verdict, Decision), "replay")
+    if stored is None:
+        return None
+    if stored.obligation_id != intent_id or stored.decision is not verdict:
+        return SettleOutcome.CONFLICT
+    return SettleOutcome.ALREADY_DECIDED
+
+
 class SettlementStore(Protocol):
     """Raises ``CommitOutcomeUnknown`` when a commit cannot be confirmed and ``SettlementStoreUnavailable`` otherwise."""
 
-    def decide_for_job(self, *, job_id: UUID, action_id: bytes) -> SettleResult: ...
-
-    def read_settlement(self, *, job_id: UUID) -> StoredSettlement | None:
-        """Takes the Listing and Job locks the in-doubt transaction holds, then reads, so ``None`` means rolled back."""
+    def decide(self, *, intent_id: UUID, proposed_action_id: bytes) -> SettleResult:
+        """``proposed_action_id`` is used only if this call is the first to commit a SETTLE for the intent."""
         ...
 
-    def find_undecided(self, *, limit: int) -> tuple[UUID, ...]:
-        """Read only, no lock: terminal funded Jobs with no SETTLE action. A hint, never a decision."""
+    def read_settlement(self, *, intent_id: UUID) -> StoredSettlement | None:
+        """Takes the canonical obligation lock the in-doubt transaction holds, then reads, so ``None`` means rolled back."""
+        ...
+
+    def find_undecided(self, *, limit: int) -> tuple[UndecidedObligation, ...]:
+        """Read only, no lock: funded obligations with no SETTLE action, admitted and no-Job abort alike."""
         ...

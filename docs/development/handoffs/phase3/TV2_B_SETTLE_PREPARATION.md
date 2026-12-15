@@ -2,16 +2,18 @@
 
 **Delivery ID:** B-SETTLE (legacy ID `B04E`). **Change class:** L3 (money, transaction order).
 
-**Status: PROPOSED. Preparation only.** No migration, grant, role, login, DDL, adapter or runtime exists for this delivery, and this file authorizes none. It is not acceptance of B-SETTLE, B-ADMIT or B-DIS, and every native oracle in section 11 is `NOT_RUN`. Anything that is not fixed by an accepted decision is an open question in section 12, addressed to its owner; nothing here fills a gap with new policy.
+**Status: PROPOSED. Preparation and inert scaffolding only.** No migration, grant, role, login, DDL, adapter or runtime exists for this delivery, and this file authorizes none. It is not acceptance of B-SETTLE, B-ADMIT or B-DIS. Every native oracle that needs code or DDL that is not on `main` is `NOT_RUN` and is skipped by name in `backend/tests/settlement/test_settlement_dependencies.py`; a skipped test is not a pass.
 
-**Landing predecessors** (Phase 3 README, dependency table): `B-ADMIT`, `B-DIS`, `B-FIN-SCHEMA`, `C-ANCHOR`. Legacy `B04E` also lists `B02B`, `B03A`, `B04C`, `B04D`, `C03C`. Conditional preparation does not remove any of them from landing.
+**Revision 2 (this file).** TV1 answered Q1 to Q12 and required R290-01 to R290-04 in `DEC-P3-BSETTLE-PREPARATION-01` (comment on PR #290, 2026-12-15). This revision applies them and does not reopen any decided question. Where the decision leaves a point to an affected owner (Q3: TV3; Q2 and Q10: TV5 and TV2 seam; Q6: TV3), the point is stated as a coordination item in section 12, not as a policy.
+
+**Landing predecessors** (Phase 3 README, dependency table): `B-ADMIT`, `B-DIS`, `B-FIN-SCHEMA`, `C-ANCHOR`. Legacy `B04E` also lists `B02B`, `B03A`, `B04C`, `B04D`, `C03C`. Conditional preparation does not remove any of them from landing. Only a separately reviewed, compatible, inert slice may land early.
 
 ## 0. What this change contains
 
 | Part | Content | Depends on |
 |---|---|---|
-| **1. Independent** (this PR, runnable now) | this document; `settlement/policy.py` (pure policy: decision, 168 hour window, anchor eligibility); `settlement/ports.py` (typed values and the proposed store port, no adapter); unit tests that need no database (`BSET-P-*`, `BSET-T-*`) | nothing unfinished |
-| **2. Blocked** (listed, not built) | the native transaction, SETTLE enqueue, terminal-transaction obligations, anchor obligation tables, grants, purge guard, settle calldata/digest builder | `B-ADMIT`, `B-DIS`, `C-ANCHOR`, C-ABI freeze, scoped G3; section 9. Each has a skipped placeholder test in `backend/tests/settlement/test_settlement_dependencies.py` that names its missing dependency. A skipped test is not a pass |
+| **1. Independent** (runnable now) | this document; [`TV2_B_SETTLE_G3_CANDIDATE.md`](TV2_B_SETTLE_G3_CANDIDATE.md); `settlement/policy.py` (pure policy: UTC-normalized 168 elapsed hour window, correction provenance, anchor eligibility); `settlement/ports.py` (intent-keyed typed port and the pure replay rule, no adapter); DB-free tests `BSET-P-*`, `BSET-T-*` and the executable port contract `BSET-C-*` against an in-memory reference model; native tests `BSET-N-15..20` on real PostgreSQL that need nothing that is not on `main` | nothing unfinished |
+| **2. Blocked** (listed, not built) | the PostgreSQL store adapter, the SETTLE decision transaction, the terminal-writer obligation facts, the anchor obligation tables, the guard and grants (G3 candidate), the purge guard, the settle calldata/digest builder | `B-ADMIT`, `B-DIS`, `C-ANCHOR`, TV3's builder, a scoped G3, `B-CLEAN`; section 9. Each has a skipped placeholder in `test_settlement_dependencies.py` that names its missing dependency |
 
 ## 1. Sources read
 
@@ -28,7 +30,7 @@
 | `TV2_D_LIST_PERSISTENCE.md` §5 (branch `docs/p3-d-list-persistence`, not yet on `main`; decisions in #277) | Phase 3 lock order that this document stays consistent with |
 | Code at `112a42ab`: `chain_relay/ports.py`, `anchoring/commitment_v1.py`, `jobs/reputation_policy.py`, `domain/disputes.py`, `domain/evidence.py`, `escrow_intents/ports.py` | existing seams that must not be duplicated |
 
-C-ABI is `PROPOSED, NOT FROZEN` (`FREEZE_RECORD.md`), and the action-domain string is marked "not frozen" in `SIGNING.md` §8. This document therefore treats everything that depends on calldata or digest bytes as blocked.
+Decision source for revision 2: TV1, `DEC-P3-BSETTLE-PREPARATION-01` on PR #290. It records that C-ABI is frozen by TV1's recorded decision and accepted evidence, despite the historical `PROPOSED` text in `FREEZE_RECORD.md`; this document does not wait for another freeze. The calldata, selector and digest builder is still not code on `main` and is TV3's (Q6), so everything that needs its bytes stays blocked on that code, not on a freeze.
 
 Name clash to avoid: Phase 2 code uses "settlement" for the Gate B finalization **fence** (`execution_attempts.settlement_*`, `fn_settlement_effect_guard`, `0009`, `0014` recovery). That is unrelated to this delivery. This document means the payout or refund of a `BOUND` escrow.
 
@@ -53,27 +55,29 @@ Name clash to avoid: Phase 2 code uses "settlement" for the Gate B finalization 
 | S-15 | The settlement authority is trusted and the contract cannot check a decision. A wrong decision is final once finalized, so the database path is the only check | CONTRACTS §5.4 |
 | S-16 | `SETTLE` inserts only with B-SETTLE; the inserting role is the Manager | interface §3 matrix and last bullet |
 
-## 3. Obligation identity and state (proposal; Q4)
+## 3. Obligation identity and state (decided: Q4, Q7)
 
-**No new table is proposed.** The `chain_actions` row of `kind = 'SETTLE'` is the persisted decision. Two existing constraints already give exactly-once and an immutable decision (`0022`): unique `(kind, obligation_id)` for `SETTLE`, and `decision` set exactly for `SETTLE` (1 or 2), with everything the call is made of immutable.
+**No new table.** The `chain_actions` row of `kind = 'SETTLE'` is the persisted decision. Two existing constraints give exactly-once and an immutable decision (`0022`): unique `(kind, obligation_id)` for `SETTLE`, and `decision` set exactly for `SETTLE` (1 or 2), with every column of the call immutable.
 
-- `obligation_id` of a `SETTLE` action = the `intent_id` of the funded `escrow_intents` row. Every funded escrow has exactly one intent, a Job exists only after admission, and a no-Job abort has an intent but no Job, so the intent is the one identity that covers every path. (The same UUID may identify the `BIND` action of that intent, since the unique key includes `kind`. Q4 asks B-ADMIT to confirm.)
-- The target deployment is the one **stored on the intent** (the escrow's own deployment key), not the currently pinned one: an escrow admitted on a retired deployment still settles there (CONTRACTS §11.3 keeps the settlement lane until everything is reconciled). Q6 asks TV3 to confirm.
-- `business_id` of the action = the `escrow_id`.
+- `obligation_id` of a `SETTLE` action = the `intent_id` of the funded `escrow_intents` row; `business_id` = the `escrow_id` (Q4). One canonical obligation covers an admitted Job **and** a no-Job abort (Q7, R290-03). The same UUID may identify the `BIND` action because the unique key includes `kind`; a native test pins it (BSET-N-16).
+- The target deployment is the one **stored on the intent**, with the approved historical-drain configuration and authority, never a caller target and never a silent repin (Q6).
+- The port is keyed by `intent_id` everywhere: `decide`, `read_settlement` and `find_undecided` (which returns the intent and whether it is an admitted Job or a no-Job abort).
+- No `SETTLE` for a `FUNDED` but unbound escrow (the payer reclaims) and none for an unknown or late chain state: `NOT_FUNDED` until a verified finalized `BOUND` is read (Q7).
 
-Derived state of one obligation. It is read from existing rows; no status column is added.
+Derived state of one obligation, read from existing rows; no status column:
 
 | State | Evidence |
 |---|---|
-| `NOT_FUNDED` | no funded intent for the Job: nothing exists |
-| `UNDECIDED` | funded intent, Job not terminal or policy returns `Hold`; no `SETTLE` row |
+| `NOT_FUNDED` | no finalized `BOUND` escrow for the intent (unbound, unknown, legacy) |
+| `NOT_TERMINAL` | intent `PENDING`, or admitted Job not terminal |
+| `UNDECIDED` | funded and terminal or aborted, policy returns `Hold`, or no `SETTLE` row yet |
 | `DECIDED` | a `SETTLE` row exists; its `decision` never changes |
-| `SENT` / in flight | the relay owns it (lanes, attempts); not B-SETTLE's |
-| `DONE` | the action is `SUCCEEDED` **and** the projected escrow state matches the decision (`PAID` for 1, `REFUNDED` for 2) |
-| `NOT_APPLICABLE` | the action closed with `ESCROW_STATE_PASSED`: the escrow left `BOUND` some other way. Needs an operator look; nothing is marked paid or refunded (S-10) |
-| `CONFLICT` | quarantined by the relay (S-11). Needs an operator |
+| `SENT` | the relay owns it (A-RELAY) |
+| `DONE` | the action is `SUCCEEDED` **and** the projected escrow state matches (`PAID` for 1, `REFUNDED` for 2) |
+| `NOT_APPLICABLE` | closed with `ESCROW_STATE_PASSED`; **not** payment completion (Q8); an operator looks; nothing is marked paid or refunded |
+| `CONFLICT` | quarantined by A-IDX/A-RELAY (Q8) |
 
-Transitions only move forward. A `DONE` whose escrow state disagrees with the decision (`PAID` for 2, `REFUNDED` for 1) is an incident, not a state: it raises an operator alert and writes nothing.
+Contradictory finalized escrow or action facts are detected and quarantined by A-IDX and A-RELAY (TV1). This delivery provides typed durable evidence and readback and the existing operator-alert seam, never marks `DONE`, never releases evidence and never retries with a new action because state conflicts.
 
 ## 4. Decision policy (pure, in this PR)
 
@@ -84,67 +88,97 @@ Transitions only move forward. A `DONE` whose escrow state disagrees with the de
 | `COMPLETED` (signed `SUCCESS`) | none, window closed | `PAY` |
 | `FAILED` signed `WORKER_FAULT` or `JOB_FAULT` | none, window closed | `REFUND` |
 | any signed end | `OPEN` | `Hold(DISPUTE_OPEN)` (S-02) |
-| any signed end | none, window still open | `Hold(DISPUTE_WINDOW_OPEN)` **(proposed, Q1)** |
-| any signed end | `REJECTED` | the signed outcome: `PAY` if effective `SUCCESS`, else `REFUND` |
-| any signed end | `UPHELD` | by the corrected **effective** category: `SUCCESS` pays, `WORKER_FAULT` and `NONE` refund (so a signed `FAILED` can become `PAY`, a signed `SUCCESS` can become `REFUND`) |
+| any signed end | none, window still open | `Hold(DISPUTE_WINDOW_OPEN)` (Q1, decided: both `PAY` and `REFUND` wait) |
+| any signed end | `REJECTED` (final, no correction) | the signed outcome: `PAY` if effective `SUCCESS`, else `REFUND`; may decide before the cutoff (Q1) |
+| any signed end | `UPHELD` with `correction_version = 1` by this Job's own Dispute | by the corrected **effective** category; may decide before the cutoff (Q1) |
 | `FAILED` / `SYSTEM_FAULT` | not disputable | `REFUND` at once (S-09) |
 | `CANCELLED` (QUEUED cancel by the Client) | not disputable | `REFUND` at once |
 | no-Job abort of a `BOUND` escrow | not disputable | `REFUND` at once (S-07) |
 
-- The filing window is `[terminal_at, terminal_at + 168 hours)` by the trusted database clock; at the cutoff it is closed. This is the same interval `TX-OPEN-DISPUTE` uses.
-- Input facts are validated, not trusted: only an `UPHELD` Dispute may carry an effective category different from the one the signed outcome implies (`correction_version = 0` means `effective = initial` in `0016`), an unsigned end has no category and no Dispute, and a decision time before `terminal_at` is refused.
+- **R290-01.** The filing window is `[terminal_at, terminal_at + 168 ELAPSED hours)` by the trusted database clock; at the cutoff it is closed. Every trusted timestamp is normalized to UTC before any addition or comparison, including `SettlementFacts` validation, so a daylight-saving offset change cannot make the window 167 or 169 hours and a repeated wall-clock hour cannot reorder two instants (Python compares two aware values of one `tzinfo` by wall time alone). In SQL the predicate is `terminal_at + interval '168 hours'`, never `'7 days'` or a calendar-day expression, so the session `TimeZone` cannot move the cutoff. Tests: `BSET-P-01` spring forward, fall back, exact cutoff, ambiguous repeated time, normalization; `BSET-G-06` in the database.
+- **R290-04.** Facts are read, not supplied. `SettlementFacts` carries the contribution's `initial_category`, `effective_category`, `correction_version`, `corrected_by_dispute_id` and the Job's own `dispute_id`; a caller-supplied `effective_category` alone is refused. `UPHELD` requires `correction_version = 1` and `corrected_by_dispute_id` equal to this Job's Dispute; no Dispute, `OPEN` and `REJECTED` require version 0, no correction and `effective = initial`. An unsigned end has no category, no Dispute and no correction. A decision time before `terminal_at` is refused.
 - The decision codes are the contract's: 1 pay, 2 refund (DEC-P3-CABI-01).
-- `UPHELD` means a proven discrepancy, which can leave the category unchanged (`database-design.md` `TX-RESOLVE-DISPUTE`); `PAY` then stays `PAY`.
+- `UPHELD` means a proven discrepancy that can leave the category unchanged; `PAY` then stays `PAY`.
+- No early transfer and no accelerated production cutoff (Q1). The only pre-cutoff decision is after a lawfully final resolution.
 
-**What is decided and what is only proposed.** Every row follows accepted text except the row "signed end, no Dispute, window still open". Holding there is the conservative reading of "no early transfer" together with "OPEN blocks settlement"; the README does not say whether `PAY` or `REFUND` waits for the 7-day window to close. That is Q1, and the tests that encode it carry its name.
+## 5. Transaction contract (decided shape; the native adapter is blocked)
 
-## 5. Transaction contract (proposal; the native part is blocked)
+### 5.0 Durable obligation versus sendable decision (R290-04, Q2, Q10)
+
+Two things are kept apart. The **durable obligation** is a set of immutable committed facts that exist whenever the Job reaches its terminal state, whether or not a chain read, the dispute window or anchoring allows a decision yet. The **sendable decision** is the single `SETTLE` action the Manager records later, only when the policy allows it. GPU release and the terminal commit never wait on RPC, anchoring or SETTLE eligibility.
+
+No competing settlement table is added. The existing immutable rows are the obligation **if** the following hold, and the delivery is not complete until each is proven by a test that does not exist yet:
+
+| Need | Existing row | Proof required |
+|---|---|---|
+| stable identity | `escrow_intents.intent_id` with the stored deployment key and `escrow_id` | immutable once decided: `0023` guard; B-ADMIT writes the decision atomically with the Job link |
+| admitted Job terminal fact | `jobs.status`, `failure_reason`, `terminal_at`; contribution row for a signed end | written by the existing terminal transaction, atomically with GPU release (Phase 2); `BSET-N-09`, `BSET-N-10` assert it with the chain unavailable, and that a forced rollback loses none of it |
+| no-Job abort fact | `escrow_intents.state = 'ABORTED_NO_JOB'` | B-ADMIT decides it atomically and preserves it (Q7); `BSET-N-08` |
+| resolution fact | `disputes` row, the single correction on the contribution | B-DIS resolver commits resolution, one correction and readiness atomically (Q10); the resolver gets no settlement authority and there is no second enqueuer |
+| discovery and non-loss | the discovery query of 5.4 | B-CLEAN purge guard keeps these rows until a `SETTLE` exists or reconciliation is recorded (Q12); `BSET-N-11` |
+
+The unsigned ends (QUEUED cancel by the Client, `SYSTEM_FAULT`, no-Job abort) are durable obligations at their terminal transition; the Manager owns the later enqueue (Q2). The API cancel path gets no `chain_actions` `INSERT` (the Manager is the only `SETTLE` inserter). TV2 and TV5 align the terminal writers and the existing unit of work; TV1 owns the maintenance composition. A best-effort post-commit callback is not an obligation.
 
 ### 5.1 `TX-SETTLE-DECIDE` (Manager, one transaction, `READ COMMITTED`)
 
+Admitted Job path. It never takes an intent lock after a Worker, Listing or Job lock.
+
 | Order | Lock or read | Why |
 |---|---|---|
-| 0 | read `jobs.listing_id` and the Listing's `worker_id` locator, no lock | locators are immutable |
-| 1 | Worker fence, shared advisory (`worker_fence.lock_worker_shared`) | uniform with `TX-RESOLVE-DISPUTE` and D-LIST position 1; lets the hold be read later in a separate statement. Whether a hold blocks settlement is Q3 |
-| 2 | no intent lock | D-LIST binding rule: no transaction that holds a Worker, Listing or Job lock takes an intent lock |
-| 3 | `gpu_listings` row `FOR UPDATE`; compare the Worker locator again | every Job writer takes Listing before Job |
-| 4 | `jobs` row `FOR UPDATE` | serializes with `TX-OPEN-DISPUTE`, `TX-RESOLVE-DISPUTE`, finalization and cancel |
-| 5 | `disputes` row `FOR UPDATE` if one exists | same order as `TX-RESOLVE-DISPUTE`: Listing, Job, Dispute |
-| 6 | contribution row: plain read | resolution holds the Job lock for its whole transaction, so ours excludes it |
-| 7 | funded intent by `job_id`: plain read, no lock | immutable once `ADMITTED` ("a decided row never changes") |
-| 8 | database clock, read after the last lock wait | the filing window and the cutoff race are decided by this one instant |
-| 9 | action advisory lock, then `chain_actions` insert | the relay tier comes after the domain tiers (interface §4 lock order) |
+| 0 | read `intent_id`, then the Job and Listing locators, no lock | immutable locators |
+| 1 | canonical stream fence, shared, **before** any domain lock that would reverse an established edge (R290-04) | serializes with stream quarantine and purge; uniform with `TX-RESOLVE-DISPUTE` and D-LIST position 1 |
+| 2 | Worker fence, shared (`worker_fence.lock_worker_shared`) | uniform with the resolver; lets a held Worker be read in a separate statement (Q3) |
+| 3 | `gpu_listings` row `FOR UPDATE` | every Job writer takes Listing before Job |
+| 4 | `jobs` row `FOR UPDATE` | serializes with `TX-OPEN-DISPUTE`, `TX-RESOLVE-DISPUTE`, finalization, cancel, purge |
+| 5 | `disputes` row `FOR UPDATE` if present | same order as `TX-RESOLVE-DISPUTE` |
+| 6 | contribution row and funded intent: plain reads, no lock | resolution holds the Job lock for its whole transaction; an `ADMITTED` intent is immutable, which is acceptable **only with** the B-CLEAN retention protection of Q12 |
+| 7 | database clock, read after the last lock wait | the filing window and the cutoff race are decided by this one instant |
+| 8 | canonical obligation advisory lock `settle:{intent_id}`, then read any stored `SETTLE`, then `enqueue_action` | the relay tier comes after the domain tiers; this is the single serialization point of R290-02 |
 
-**Consistency with `TV2_D_LIST_PERSISTENCE.md` §5.** The D-LIST table orders Worker (1), intent (2), Listing (3), provider row (4), wallet locks (5), `escrow_id` (6), Job and later (7). This transaction uses 1, 3 and 7 in that relative order, never position 2, 4, 5 or 6, and adds only Dispute and the action lock after the Job. D-LIST's own sentence "Listing writers, TX-SUBMIT, allocation and settlement take the Listing lock and never an intent lock" holds. Settlement never takes a wallet lock: it signs and sends nothing for a payer. No new edge can close a cycle, because everything it adds is taken after the Job lock and nothing takes a Job-or-later lock before a Listing, Worker or intent lock.
+No-Job abort path. The canonical intent is the only authority and nothing below it is taken: **no Worker, Listing or Job lock** (Q7, R290-04).
 
-**Window race.** `TX-OPEN-DISPUTE` samples its decision instant after the Job lock, and so does this transaction. Both hold the Job lock while they sample. A filing at `terminal_at + 168h - 1 us` that commits first is visible to the decision (Hold or Decided from the dispute); a decision that commits first at or after the cutoff has no filing to race, because a filing at or after the cutoff is rejected. There is no interleaving in which a `PAY` is enqueued and a Dispute is then accepted.
+| Order | Lock or read | Why |
+|---|---|---|
+| 1 | plain read of the committed intent (`ABORTED_NO_JOB`, no `job_id`); a decided intent never changes | the proof; the **absence of a Job row is never the proof**, especially after purge |
+| 2 | verified finalized `BOUND` escrow for the intent's stored deployment and `escrow_id`, stream not quarantined | no `SETTLE` for unbound `FUNDED` or unknown chain state |
+| 3 | canonical obligation advisory lock `settle:{intent_id}`, read stored `SETTLE`, `enqueue_action` | as above |
 
-### 5.2 Enqueue and exactly-once
+Neither path performs an RPC, signing, a send, a nested independent unit of work or a sleep under a lock.
 
-- The decision and the `SETTLE` action commit in one transaction (S-04). The caller draws `action_id` once, passes it to every retry, and the action factory (Q6) builds `calldata`, selector, `expected_digest` and `business_id`. The writer compares `call_fingerprint` as interface §4 describes.
-- The relay's unique `(kind, obligation_id)` is the arbiter. Same identity and same decision: `ALREADY_RECORDED`. A different decision or identity: `CONFLICT`, nothing is overwritten, an operator is alerted (the port returns it; it must not happen).
-- `Hold` writes nothing.
-- A `SETTLE` row is never updated by this delivery. Only the relay changes `state`, quarantine and close columns.
+**Consistency with `TV2_D_LIST_PERSISTENCE.md` §5.** The path uses positions 1, 3 and 7 in that relative order and never position 2 (intent), 4, 5 or 6 after a Listing or Job lock, and adds only Dispute and the advisory lock after the Job. Settlement takes no wallet lock. Everything it adds is taken after the Job lock and nothing takes a Job-or-later lock before a Listing, Worker or intent lock, so no new edge can close a cycle. The stream fence is taken first, in the agreed position, so it cannot reverse an edge.
+
+**Window race.** `TX-OPEN-DISPUTE` samples its decision instant after the Job lock and so does this transaction. A filing at `terminal_at + 168h - 1 us` that commits first is visible to the decision; a decision that commits first at or after the cutoff has no filing to race, because a filing at or after the cutoff is rejected. There is no interleaving in which a `PAY` is enqueued and a Dispute is then accepted. The database backstop (G3 candidate §2.2) repeats the rule with a `FOR SHARE` Job lock for any writer that skipped the application.
+
+### 5.2 Idempotency (R290-02, replaces the earlier contradictory §5.2 and §5.3)
+
+Two layers, not mixed:
+
+1. **Domain-obligation replay (this port).** Serialize on the canonical obligation (`settle:{intent_id}`), then read a previously committed action. If it exists with the same decision, return `ALREADY_DECIDED` carrying the **canonical stored identity** (`StoredSettlement`), never the losing proposed `action_id`. If it exists with a different decision, or its identity does not match this obligation or the intent's stored deployment, return `CONFLICT`: an incident, never overwritten, never retried with a new id. The rule is the pure function `replay_outcome(stored, intent_id, verdict)`; it has no action-id parameter, so a proposed id cannot reach the answer. `Hold` writes nothing. A committed verdict is never reversed when facts later change; a hold or different verdict against a stored action is `CONFLICT`.
+2. **Exact immutable action replay (A-RELAY, unchanged).** `enqueue_action` still returns `ALREADY_RECORDED` only when deployment, `action_id`, kind, digest, obligation and `call_fingerprint` are all equal. This delivery does not weaken it. The relay's `ON CONFLICT DO NOTHING` reports a different id on the same obligation as `ACTION_CONFLICT`, which is exactly why layer 1 must read the obligation first.
+
+The stable action id is chosen once under the canonical obligation authority: the first committer's proposed id becomes the identity and every later decider adopts it. The stored decision is recovered without any new grant by comparing the stored `call_fingerprint` with the actions rebuilt for `PAY` and `REFUND` from the stored `action_id` (BSET-N-19).
 
 ### 5.3 Unknown COMMIT
 
-`CommitOutcomeUnknown` is raised when a commit cannot be confirmed. Recovery is `read_settlement(job_id)`: it takes steps 1 to 4 above (the in-doubt transaction still holds the Job lock until its outcome is known), then reads `chain_actions` for `(SETTLE, intent_id)`. `None` means rolled back, because "absent" is only read after the lock. The caller then retries with the **same** `action_id`. A different stored `action_id` means another actor enqueued first and is `ALREADY_RECORDED` if the decision is the same. Nothing is sent, and no new ID is drawn, before the readback. `40001` and `40P01` retry the whole transaction with the same IDs, bounded.
+`CommitOutcomeUnknown` is raised when a commit cannot be confirmed. Recovery is `read_settlement(intent_id)`: it takes the canonical obligation lock the in-doubt transaction still holds, then reads the action for `(SETTLE, intent_id)`. A found action is conclusive (adopt its identity); `None` is conclusive too (rolled back), and only then may the caller decide again, with the **same** proposed id. Nothing is sent and no new id is drawn before the readback. `40001` and `40P01` retry the whole transaction with the same ids, bounded. Tests: `BSET-C-03/04` (reference model), `BSET-N-04` (native, blocked).
 
 ### 5.4 Discovery
 
-`find_undecided(limit)` is a read-only hint (terminal funded Jobs with no `SETTLE` row), run without a lock, ordered by `terminal_at`. Each hit is decided through 5.1, which re-reads everything. A stale hit is harmless: the transaction returns `ALREADY_RECORDED` or `HELD`. Where the loop runs is A-RUN's (TV1) and Q2/Q10. A partial index on funded Jobs by `terminal_at` with no action would be DDL and needs G3.
+`find_undecided(limit)` is a read-only hint, no lock, ordered by `decided_at`: every funded intent that is `ADMITTED` with a terminal Job, or `ABORTED_NO_JOB` with a finalized `BOUND` escrow, and has no `SETTLE` row. It returns `(intent_id, kind)` for both. Each hit is decided through 5.1, which re-reads everything; a stale hit returns `ALREADY_DECIDED` or `HELD`. A held obligation stays discoverable. A discovery index is G3 candidate §2.3. The loop runs in A-RUN (TV1).
 
-### 5.5 Refund paths
+### 5.5 Paths
 
 | Path | Who decides | Notes |
 |---|---|---|
-| Signed `FAILED` or `SUCCESS`, no Dispute | `TX-SETTLE-DECIDE` after the window closes (Q1) | |
-| Dispute resolved | `TX-SETTLE-DECIDE`, or the resolver in its own transaction (Q10) | one decision either way, by the unique key |
-| `SYSTEM_FAULT` fallback | terminal transaction (Q2 option A) or the decider (option B) | no contribution, no Worker penalty |
-| QUEUED cancel | terminal transaction (A) or decider (B) | |
-| No-Job abort of a `BOUND` escrow | B-ADMIT's abort path, or this delivery (Q7) | `settle(2)` is "the only way" |
-| `FUNDED` and expired | **not B-SETTLE.** The payer calls `reclaimExpired`; no `SETTLE` exists | CONTRACTS §11.2 |
-| Admission refused after funding (no Job) | B-ADMIT (`ABORTED_NO_JOB`); funds follow the no-Job rows above | D-LIST §8 T7 |
+| Signed `FAILED` or `SUCCESS`, no Dispute | Manager decider after the exact cutoff (Q1) | both `PAY` and `REFUND` wait |
+| Dispute resolved | the resolver commits resolution and correction; the Manager decider enqueues (Q10) | no second resolver or enqueuer |
+| `SYSTEM_FAULT` fallback, QUEUED cancel | durable at the terminal transition, Manager enqueues (Q2) | no contribution, no Worker penalty |
+| No-Job abort of a `BOUND` escrow | B-ADMIT decides `ABORTED_NO_JOB`; this delivery discovers and decides `REFUND` once verified finalized `BOUND` is available (Q7) | `settle(2)` is "the only way"; unknown or late `BIND` reconciles before any transfer |
+| `FUNDED` and expired | **not B-SETTLE.** The payer calls `reclaimExpired` | CONTRACTS §11.2; no `SETTLE` for unbound `FUNDED` |
+
+### 5.6 Held Worker (Q3, pending TV3 confirmation)
+
+Preserve ADR-006 independent incident, dispute and retention holds and the safe exits for admitted escrow. The refinement TV1 proposes: defer a **new `PAY`** while the Worker `security_hold` is set or unverifiable; a valid `REFUND` is not blocked by that hold; an `OPEN` Dispute blocks both. Never recheck the current payer or provider wallet to strand a valid exit, never reverse a committed verdict, never invent a quarantine release rule, never blindly cancel an in-flight settlement. TV3 must confirm compatibility before it is activated, so the pure policy has no hold input today and the database backstop omits the clause; unresolved scope stays `HOLD` for that path only (`BSET-N-07` is blocked on this).
 
 ## 6. Anchor obligation (blocked on DDL)
 
@@ -156,113 +190,108 @@ Fixed by interface §2.4 and `SIGNING.md` §3, restated so the dependency is vis
 - The `PUBLISH` action is enqueued later by the anchoring path, with a role named `gpm_anchor_rw` that **does not exist yet** (`0022` excludes it and the anchor tables).
 - The funded marker that the insert guard requires arrives with B-ADMIT, so until then the guard would refuse every insert (interface §2.4).
 - Publication retries independently; nothing waits for settlement (S-14).
+- Q11 (decided): a separate `gpm_anchor_rw` capability under D15-04. The terminal writer atomically inserts the anchor obligation and its salt for an accepted funded signed receipt, with no `SELECT` or `RETURNING` of the salt. Anchor enqueue and retry are independent of settlement retry. The exact role, bootstrap, grants and negative tests need their own G3 and TV3 compatibility; they are **not** in the settlement G3 candidate.
 
 None of this is buildable before B-ADMIT's funded marker, C-ANCHOR's commit and a scoped G3 for the anchor DDL and role.
 
-## 7. DB-side versus application enforcement
+## 7. DB-side versus application enforcement (Q5, decided: both)
 
-| Rule | Where it holds now | Where it would hold under this proposal | Needs |
-|---|---|---|---|
-| One decision per obligation | database: unique `(kind, obligation_id)` | same | nothing new |
-| `decision` is 1 or 2, set exactly for `SETTLE` | database: `ck_chain_actions_kind` | same | nothing new |
-| Action identity and decision immutable | database: guard + column grants | same | nothing new |
-| Insert only as `PENDING`, call fingerprint set by the guard | database | same | nothing new |
-| Role may insert only `SETTLE` rows | database: RLS + grants | Manager only | G3: `SETTLE` insert grant is final "only with B-SETTLE" (interface §3) |
-| Verdict is right (PAY or REFUND, not held) | nowhere | **application**: `policy.decide_settlement`, inside the locked transaction | pure code (this PR) |
-| No `PAY` while a Dispute is `OPEN` or the window is open | nowhere | application, **or** an optional insert guard on `chain_actions` for `kind = 'SETTLE'` | Q5, G3 |
-| Settlement only for a funded, terminal Job | nowhere | application, **or** the same optional guard | Q5, G3 |
-| Escrow terms (payer, payee, amount) come from the stored intent | adapter | adapter | nothing new |
-| Calldata and digest match the escrow, decision and deployment | A-RELAY adapter recomputes the digest from calldata | factory computes, adapter re-checks | Q6 |
+One pure policy and a database backstop. The policy is implemented once in `settlement/policy.py`; the guard text in the G3 candidate is written from it and a parity test runs both on the same fact matrix.
 
-**Q5 in one paragraph.** CONTRACTS §5.4 says the contract cannot judge a decision and a wrong one is final. A database backstop would be a `BEFORE INSERT` guard on `chain_actions` for `kind = 'SETTLE'` that re-derives the verdict from `jobs`, `disputes` and the contribution, in the style of D-LIST's commit-time guard on `escrow_intents`. As `SECURITY INVOKER` the guard needs `SELECT` on `disputes` and the contribution columns for the inserting role, which `0016` deliberately does not grant. As `SECURITY DEFINER` it widens the privilege boundary. Both are L3 DDL and ACL that need TV1's decision and a scoped G3. This proposal does not choose; the policy is implemented once, in pure code, and a guard would have to be written from it, not beside it.
-
-## 8. Grants and rows this delivery would need (all need a scoped G3; none is granted)
-
-| Item | Why | Current state |
+| Rule | Where it holds | Needs |
 |---|---|---|
-| `gpm_manager_rw`: `INSERT` of `SETTLE` rows (RLS policy) | enqueue | interface §3: "only with B-ADMIT and B-SETTLE" |
-| `gpm_manager_rw`: `SELECT` on `disputes` (status, decision, filed_at) and the contribution `effective_category` | the policy facts | `0016` states the Manager cannot read `disputes` |
-| `gpm_manager_rw`: `SELECT` on funded `escrow_intents` columns (escrow, deployment, `job_id`, state) | the escrow reference | interface §3 gives the Manager `SELECT` on `escrow_intents`; D-LIST §2.4 and `0023` grant only `gpm_api_rw`. The decision columns come with B-ADMIT |
-| `gpm_manager_rw`: `SELECT` on `chain_escrows` | the projected state for `DONE` and the incident alert | interface §3 |
-| anchor tables and `gpm_anchor_rw` | section 6 | do not exist |
-| a funded-marker column or link on `jobs` | policy and anchor eligibility | arrives with B-ADMIT |
-| a partial index to find terminal funded Jobs with no `SETTLE` row | 5.4 | does not exist |
+| One decision per obligation, whatever the action id | database: unique `(kind, obligation_id)` | on `main` (BSET-N-15) |
+| `decision` is 1 or 2 and set exactly for `SETTLE` | database: `ck_chain_actions_kind` | on `main` (BSET-N-17) |
+| Action identity and decision immutable once stored | database: guard and column grants | on `main` (BSET-N-18) |
+| Only the Manager inserts `SETTLE`; the API and Anchor groups cannot | database: RLS policy and grants | G3 (the Manager is refused today: BSET-N-20) |
+| Verdict is right; no `PAY` or `REFUND` before the exact cutoff or during an `OPEN` Dispute; no unfunded or nonterminal Job; consistent correction; wrong escrow, deployment or decision; unproven no-Job abort | application (`decide_settlement`) **and** database backstop (`fn_chain_actions_settle_backstop`) | G3 candidate §2.2 |
+| Escrow terms (payer, payee, amount) and deployment come from the stored intent | adapter, and the guard's escrow and deployment equality | G3 candidate |
+| Calldata and digest equal the frozen ABI encoding | A-RELAY adapter, with TV3's builder | Q6 |
 
-No `DELETE`, no new login, no change to the oracle isolation (`simulation_references` stays unreadable by every runtime role).
+The backstop is `SECURITY INVOKER` with narrow column reads only. No blanket read of oracle, dispute, receipt or key data, and no `SECURITY DEFINER` widening without an explicit scoped review.
+
+## 8. Grants, rows and DDL this delivery needs
+
+All of it is in [`TV2_B_SETTLE_G3_CANDIDATE.md`](TV2_B_SETTLE_G3_CANDIDATE.md): exact SQL, grant matrix, readiness pins, downgrade rule and tests, under a provisional revision id and the lane order D-LIST `0024` -> B04B-P -> B-ADMIT -> B-SETTLE. Nothing is granted or created by this PR.
 
 ## 9. Dependencies
 
 | Dependency | Needed for | State at `112a42ab` |
 |---|---|---|
-| `B-ADMIT` (TV2, proposal in progress on `docs/p3-b-admit-preparation`) | funded Job link and marker, `ADMITTED` decision columns and their grants, the abort path, `BIND` obligation | not merged; this document does not read an unwritten file and states each need as a question |
+| `B-ADMIT` (TV2, proposal PR #286 and its implementation branch) | funded Job link and marker, `ADMITTED` and `ABORTED_NO_JOB` decision writer and its grants, the atomic abort decision, `BIND` obligation | not merged; this delivery edits none of its files and states each need as a coordination item |
 | `B-DIS` (TV2; `B-DIS-SCHEMA` `0016` is landed schema only) | `TX-OPEN-DISPUTE` and `TX-RESOLVE-DISPUTE`, corrections, the Manager's read of `disputes` | no adapter on `main` |
 | `B-FIN-SCHEMA` | `chain_actions`, `escrow_intents`, `chain_escrows` | landed: `0020`, `0022`, `0023`. Anchor tables and `gpm_anchor_rw` are not |
 | `C-ANCHOR` (TV3) | anchor contract and commitment vectors | `commitment_v1.py` exists; contract and ABI not frozen |
-| `C-ABI` freeze (TV3, TV1) | `settle` calldata, selector, `SETTLE` digest, domain string | `PROPOSED, NOT FROZEN` |
+| TV3's settle builder (Q6) | `settle` calldata, selector, `SETTLE` digest, domain string, the stored-deployment target | C-ABI frozen by TV1's decision; the builder is not code on `main` |
 | `A-RELAY` (TV1) | sends and closes the `SETTLE` action; `FinalizedProof` | port and `0022` adapter landed; no `SETTLE` inserting role is exercised |
-| `A-RUN` (TV1) | the maintenance loop that calls the decider | not in this delivery |
+| `A-RUN` (TV1) | the maintenance loop that calls the decider and owns maintenance composition (Q2) | not in this delivery |
+| `A-IDX` / `A-RELAY` (TV1) | detection and quarantine of contradictory finalized escrow or action facts (Q8) | consumer of this delivery's typed evidence |
 | `B-CLEAN` (TV2) | purge must not delete the facts of a funded Job with no `SETTLE` row yet; retention of the action tombstone | blocked; a placeholder test exists |
 | `E-JOB`, `E-DIS` (TV5) | the terminal writers that call the obligation writers; the filing route | consumers |
 
 ## 10. Needs scoped G3
 
-Every item of section 8, the optional guard of Q5, the index of 5.4 and the anchor DDL and role of section 6. Each is DDL or ACL, so each needs TV1's scoped G3 on exact SQL, and the migration lane is TV2's single serial lane, with a parent chosen when the revision is implemented.
+Everything in the G3 candidate (policy, guard, discovery index and six narrow `SELECT` grants to `gpm_manager_rw`), plus, separately, the anchor DDL and `gpm_anchor_rw` of section 6. Each is DDL or ACL and each needs TV1's scoped G3 on the exact SQL. The migration lane is TV2's single serial lane; the revision number and parent are assigned at G3, after D-LIST `0024`, B04B-P and B-ADMIT, and this PR chooses none. The candidate must be re-read against B-ADMIT's final writer before any file is created.
 
 ## 11. Test plan
 
-All native oracles are `NOT_RUN`: PostgreSQL 16, real logins, barriers rather than sleeps, with the dependency each waits for. The pure ones run in CI without a database.
+PostgreSQL 16, real logins, barriers rather than sleeps. State is `CI` only after CI passes on the exact head; until then every row below is **written, not verified**.
 
 | ID | Type | Oracle | State |
 |---|---|---|---|
-| BSET-P-01 | pure | window `[terminal_at, terminal_at + 168h)`: first instant open, one microsecond before the cutoff open, cutoff closed; naive time and a clock before `terminal_at` refused; zone independent | in this PR |
-| BSET-P-02 | pure | signed `COMPLETED` pays; signed `FAILED` refunds, after a closed window | in this PR |
-| BSET-P-03 | pure | `SYSTEM_FAULT`, `CANCELLED`, no-Job abort refund at once | in this PR |
-| BSET-P-04 | pure | `OPEN` Dispute holds at any time | in this PR |
-| BSET-P-05 | pure | open window holds a signed outcome without a Dispute (Q1) | in this PR |
-| BSET-P-06 | pure | `REJECTED` keeps the signed outcome | in this PR |
-| BSET-P-07 | pure | `UPHELD` follows the effective category, including `FAILED` to `PAY` and an unchanged category | in this PR |
-| BSET-P-08 | pure | deterministic | in this PR |
-| BSET-P-09 | pure | inconsistent facts fail closed, without a value in the error | in this PR |
-| BSET-P-10 | pure | decision codes are 1 and 2 | in this PR |
-| BSET-P-11 | pure | anchor obligation only for funded and accepted signed result; flags must be `bool` | in this PR |
-| BSET-P-12 | pure | the policy module imports only the standard library and reads no clock or environment | in this PR |
-| BSET-T-01..04 | pure | port values validate; `SettleResult` shapes per outcome; the port imports no persistence, network or `domain` | in this PR |
-| BSET-A-01 | pure | settle action equals the action-digest vectors | skipped: C-ABI freeze, Q6 |
-| BSET-N-01 | native | lock order of 5.1 against `TX-RESOLVE-DISPUTE`, both commit orders | skipped: B-ADMIT, B-DIS, G3 |
-| BSET-N-02 | native | two deciders: one `ENQUEUED`, one `ALREADY_RECORDED`; unique key holds | skipped: same |
-| BSET-N-03 | native | filing against decision at the cutoff: never both | skipped: same |
-| BSET-N-04 | native | lost COMMIT, both outcomes: readback is conclusive, no second ID | skipped: same |
-| BSET-N-05 | native | unfunded legacy Job: no action, no anchor obligation, Phase 2 behaviour unchanged | skipped: B-ADMIT, G3 |
-| BSET-N-06 | native | `OPEN` blocks; resolution releases; effective category used once | skipped: B-DIS, G3 |
-| BSET-N-07 | native | held Worker against the decision, both orders, per Q3 | skipped: Q3 |
-| BSET-N-08 | native | no-Job abort refund enqueued once, per Q7 | skipped: B-ADMIT, Q7 |
-| BSET-N-09 | native | terminal writer: anchor obligation and salt atomic (FIN-22, FIN-26) | skipped: B-ADMIT, C-ANCHOR |
-| BSET-N-10 | native | terminal and unsigned refund atomic, if Q2 chooses A | skipped: Q2 |
-| BSET-N-11 | native | purge refuses a funded Job with no `SETTLE` row | skipped: B-CLEAN |
-| BSET-N-12 | native | real-login matrix for `SETTLE` rows (FIN-15 extended) | skipped: G3 |
+| BSET-P-01 | pure | window `[terminal_at, terminal_at + 168h)`; spring forward is 168 elapsed hours not 167, fall back not 169, exact cutoff closed, ambiguous repeated wall time resolved by `fold`, facts normalized to UTC; naive time and a clock before `terminal_at` refused (R290-01) | in this PR |
+| BSET-P-02 to 08 | pure | signed outcomes after a closed window; unsigned ends refund at once; `OPEN` holds; open window holds (Q1); `REJECTED` keeps the outcome; `UPHELD` follows the effective category; deterministic | in this PR |
+| BSET-P-09 | pure | inconsistent facts fail closed with no value in the error, including correction provenance (`correction_version`, `corrected_by_dispute_id`, Dispute id) (R290-04) | in this PR |
+| BSET-P-10 to 12 | pure | codes 1 and 2; anchor eligibility with `bool` flags; the module imports only the standard library, reads no clock or environment | in this PR |
+| BSET-T-01 to 06 | pure | port values; `SettleResult` shapes per outcome; `UndecidedObligation` covers both kinds; `replay_outcome` has no action-id input, returns the canonical identity, and a divergent decision or foreign obligation is `CONFLICT` (R290-02); the port imports no persistence | in this PR |
+| BSET-C-01 to 08 | contract | against an in-memory reference model: two deciders with different proposed ids and eight barrier-joined threads end with one canonical action; lost ACK after commit and before commit settled by readback with the same id; no-Job abort refunds once under the same obligation; unbound, unknown and non-terminal get no action; holds write nothing and stay discoverable; a stored divergent decision is `CONFLICT` and unchanged; a resolved Dispute decides before the cutoff | in this PR; proves the contract, not an adapter |
+| BSET-N-15 | native | unique `(kind, obligation_id)` refuses a second `SETTLE` whatever its action id and decision; two sessions racing with different ids commit exactly one | in this PR, needs only `main` |
+| BSET-N-16 | native | `BIND` and `SETTLE` may share the intent id as obligation | in this PR |
+| BSET-N-17 | native | `decision` is 1 or 2 and only for `SETTLE` | in this PR |
+| BSET-N-18 | native | a stored `SETTLE` cannot be rewritten (decision, obligation, business id) | in this PR |
+| BSET-N-19 | native | real Manager login reads the identity and recovers the stored decision from the fingerprint with no new grant; the API cannot see the row | in this PR |
+| BSET-N-20 | native | G3 gap pinned fail-closed: the real Manager cannot insert `SETTLE` and cannot read `decision`, `calldata` or `business_id`; replaced by BSET-G at G3 | in this PR |
+| BSET-A-01 | pure | settle action equals the frozen action-digest vectors | skipped: TV3 builder (Q6) |
+| BSET-N-01 to 14 | native | lock order against filing and resolution in both commit orders; two deciders on the real adapter; cutoff race across a DST change; lost COMMIT readback; unfunded Job gets none; `OPEN` and resolution with validated provenance; Q3 hold; no-Job refund once and no race with admission; terminal obligation atomic with anchor and with a forced rollback; unsigned obligations recoverable with chain verification down; purge keeps an undecided obligation; real-login matrix; direct-SQL backstop; escrow mismatch and quarantine races | skipped, each naming B-ADMIT, B-DIS, G3, TV3, B-CLEAN, C-ANCHOR or the terminal-writer alignment |
+| BSET-G-01 to 10 | native | the G3 candidate's own tests (section 8 of that file), including parity with the pure policy and the elapsed cutoff under a DST session `TimeZone` | `NOT_RUN`, written at G3 |
 
-Existing oracles this delivery inherits and must keep green: FIN-11 (duplicate action identity), FIN-14 and FIN-20 (`CONFLICT` releases nothing), FIN-29 (identity and fingerprint). No performance number is claimed.
+Inherited oracles that must stay green: FIN-11, FIN-14, FIN-20, FIN-29. No performance number is claimed.
 
-## 12. Open questions
+## 12. Decisions and coordination
 
-| ID | To | Question | Why it blocks |
-|---|---|---|---|
-| Q1 | TV1 | Does a decision for a Job that can still be disputed (signed `SUCCESS`, signed `FAILED`) wait until its 168 hour window has closed, for `PAY` and for `REFUND` alike? This document assumes yes. | the central timing rule; changes `BSET-P-05` and the discovery query |
-| Q2 | TV1, TV5 | Are the unsigned refunds (QUEUED cancel, `SYSTEM_FAULT`) enqueued by the terminal transaction itself (A, atomic with the terminal state, README "terminal and obligations atomic") or by the decider loop (B)? | A changes Phase 2 terminal writers owned elsewhere; B adds a delay but no cross-owner change |
-| Q3 | TV1, TV3 | Does a Worker security hold defer settlement? D-LIST §5 says a hold never blocks "a safe exit of an escrow admitted earlier", while ADR-006 defers dispute resolution. Does that include a `PAY` to a held Worker's provider? | policy input and step 1 of 5.1 |
-| Q4 | TV1, B-ADMIT | Confirm: `obligation_id` of `SETTLE` = `intent_id`, and no `settlement_obligations` table. | alternative is a new table, which is DDL, a G3 and a 19th-table-style decision |
-| Q5 | TV1 | Application-only verdict, or also a DB insert guard on `SETTLE` rows (section 7)? | grants and the definer question |
-| Q6 | TV3, TV1 (A-RELAY) | Who owns the pure builder of `settle` calldata, selector and `expected_digest`, and does it use the escrow's stored deployment key rather than the pinned one? When does C-ABI freeze? | the factory is a Protocol only until then |
-| Q7 | TV2 (B-ADMIT), TV5 | Who enqueues the refund of a `BOUND` escrow that has no Job (abort after funding)? | otherwise it is nobody's, and `settle(2)` is the only exit |
-| Q8 | TV1 (A-RELAY, A-IDX) | A `DONE` whose projected escrow state contradicts the decision, or a `NOT_APPLICABLE` close: which component alerts, and where is it recorded? | no table is proposed for it |
-| Q9 | TV1 | Scoped G3 for the grants and index of section 8, and whether they ride with B-ADMIT's migration or a later one | single lane, serial parents |
-| Q10 | TV1 | Does the dispute resolver enqueue the `SETTLE` in its own transaction (one more atomic path), or only the decider? Both are safe by the unique key | owner of `TX-RESOLVE-DISPUTE` is B-DIS, also TV2 |
-| Q11 | TV3, TV1 | Anchor: confirm the `gpm_anchor_rw` role name, the grants of §3 and that `anchor_obligations` is inserted by the terminal writer, not by this delivery | section 6 |
-| Q12 | TV1 | Retention of a `SETTLE` action detail and its tombstone is `PENDING_PARAMS`; confirm `B-CLEAN` owns the purge guard of `BSET-N-11` | cleanup |
+### 12.1 Decided by TV1 (`DEC-P3-BSETTLE-PREPARATION-01`); not reopened
+
+| Q | Decision applied here |
+|---|---|
+| Q1 | 168-hour half-open window for both `PAY` and `REFUND` of signed disputable outcomes; no dispute waits until the exact cutoff; `OPEN` always blocks; a lawfully final resolution may decide earlier; no early transfer |
+| Q2 | durable obligations at the terminal transition (unsigned ends too); the Manager owns the later enqueue; no unrestricted `chain_actions` insert for the API cancel path; TV2 and TV5 align the terminal writers; TV1 owns maintenance composition |
+| Q3 | preserve ADR-006 holds and safe exits; defer a new `PAY` under a Worker `security_hold`, never block a valid `REFUND`; TV3 confirmation required before activation |
+| Q4 | `obligation_id = intent_id`, `business_id = escrow_id`; one canonical obligation; no settlement table |
+| Q5 | DB backstop required in addition to one pure policy; least privilege; real-login negative tests; parity |
+| Q6 | TV3 owns the pure settle builder; TV2 consumes and verifies canonical identity; TV1 owns manifest-bound signed-transaction validation; stored deployment with approved historical-drain authority |
+| Q7 | TV2/B-SETTLE owns the no-Job refund; B-ADMIT atomically decides `ABORTED_NO_JOB` and preserves its obligation and readback; unbound `FUNDED` is payer exit, no `SETTLE` |
+| Q8 | A-IDX/A-RELAY own detection and quarantine of contradictions; TV2 provides typed evidence and the existing alert seam; `NOT_APPLICABLE` is not payment |
+| Q9 | scoped G3 after the accepted predecessors, single TV2 lane, no competing revision |
+| Q10 | B-DIS resolver atomically persists resolution, one correction and readiness; the Manager enqueues; no adjudicator authority, no second enqueuer |
+| Q11 | separate `gpm_anchor_rw`; terminal writer inserts anchor obligation and salt atomically; independent retry |
+| Q12 | B-CLEAN owns the retention and purge guard and the replay tombstone lifecycle; action, tombstone and backup horizons stay `PENDING_PARAMS`; no invented TTL |
+
+### 12.2 Open coordination items (no policy is invented for them)
+
+| Item | To | What is needed |
+|---|---|---|
+| C1 | TV3 | confirm the Q3 PAY-specific refinement is compatible with the prior safe-exit policy; until then no hold input exists in the policy or the guard |
+| C2 | TV3 | the pure frozen-ABI settle builder (selector, calldata, `expected_digest`, `business_id`), its use of the stored deployment, and the vectors it reuses; its output feeds `SettleActionFactory` |
+| C3 | TV5 | terminal writers (`E-JOB`) write no extra table today; confirm which existing rows serve as the durable obligation (5.0) and that no chain call joins the terminal transaction; cancel path gets no `chain_actions` insert |
+| C4 | TV2 (B-ADMIT, #286 and its implementation branch) | `ABORTED_NO_JOB` decision, the `intent_id` shared with `BIND`, and the writer grant on `escrow_intents` decision columns; this delivery edits none of those files |
+| C5 | TV2 (B-DIS) | the resolver commits resolution, the single correction and readiness atomically; its adapter and the Manager's read of `disputes` |
+| C6 | TV2 (B-CLEAN) | the retention guard that keeps an undecided obligation's facts (BSET-N-11) |
+| C7 | TV1 | G3 review of the candidate and the revision number and parent at G3 |
 
 ## 13. What this change does not do
 
-- No migration, role, grant, login, DDL, workflow, Docker or Compose file.
-- No change to `escrow_intents.py`, `0023`, D-LIST, B04B-P, B-ADMIT, the Phase 2 terminal writers, or any adapter.
+- No migration, role, grant, login, DDL, workflow, Docker or Compose file. The SQL in the G3 candidate is text for review and has not been run.
+- No change to `escrow_intents.py`, `0023`, D-LIST, B04B-P, B-ADMIT, B-DIS, B-CLEAN, the Phase 2 terminal writers, or any existing adapter, and no edit to the files of PRs #285, #286 or #289.
 - No settle calldata, digest or ABI helper, and no copy of the C-ABI vectors.
-- No claim that a test passed: nothing was run locally. CI on the exact head is the only run, and the skipped tests in section 11 are skipped.
+- No PostgreSQL store adapter: it would need grants that do not exist, and the Manager is refused `SETTLE` today (BSET-N-20).
+- No claim that a test passed. Nothing was run locally; CI on the exact head is the only run, and skipped tests stay skipped.
