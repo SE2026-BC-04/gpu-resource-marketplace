@@ -13,7 +13,7 @@
 | `TV2_B_FIN_SCHEMA_INTERFACE.md` §2.2.1, version contract (D2, D3 of `DEC-P3-BFIN-INTERFACE-04`) | types, start value, bump rule, `expected_listing_version` |
 | `UNITS_AND_AMOUNT.md` (C-ABI) | base units, `uint256`, amount inputs; price, GPU count, duration and versions stay off chain |
 | `SIGNING.md` §1.3, §2.3, §4 | sign outside locks, fenced re-check, issued quote never repriced |
-| #272 `escrow_intents/ports.py`, #273 `0023_escrow_intent_schema` and `repositories/escrow_intents.py` | the one intent and quote store. Read at `e6068229`, not landed |
+| #272 `escrow_intents/ports.py`, #273 `0023_escrow_intent_schema` and `repositories/escrow_intents.py` | the one intent and quote store. Landed on `main` at `112a42ab` (#273); read at `e6068229` before landing |
 | TV4 [#272 comment 7704455971](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/272#issuecomment-7704455971) | commercial terms come from one trusted Listing snapshot with the merged D-PRICE calculator |
 
 ## 1. Scope
@@ -24,7 +24,7 @@ Out: `provider_registrations` (B04B-P, §6), admission, funded `BIND`, Job fundi
 
 ## 2. Migration
 
-One revision on TV2's single lane, provisionally `0024_listing_versions`, parent `0023_escrow_intent_schema`. The parent is re-verified at implementation time against the single accepted head of `main`; At `8b823253`, `0022` (#271) is on `main`; `0023` (#273, head `ea400e33`) is still open, so this revision cannot be reviewed as a head until it lands or is re-parented. It follows the `0023` pattern: live preflight, offline SQL refused, `lock_timeout = '10s'`, privilege read-back before and after.
+One revision on TV2's single lane, provisionally `0024_listing_versions`, parent `0023_escrow_intent_schema`. The parent is re-verified at implementation time against the single accepted head of `main`. At `112a42ab`, `0022` (#271) and `0023` (#273) are both on `main`, so this revision has a landed parent and a single head to be reviewed against. It follows the `0023` pattern: live preflight, offline SQL refused, `lock_timeout = '10s'`, privilege read-back before and after.
 
 ### 2.1 Columns and constraints
 
@@ -250,11 +250,20 @@ TV1 decided what the check requires (a new usable quote and every funded admissi
 
 An escrow already admitted keeps its payer and payee snapshot; a changed binding after admission does not strand a safe exit. The on-chain check at `fund` and `bind` stays.
 
+### 6.1 What consumers can rely on (handoff for TV4 and TV5)
+
+Proposed, for TV4 and TV5 to align; no port or adapter exists for it yet.
+
+- The provider and payee check runs only inside the locked, fenced transaction of the store. A caller never supplies a Worker, wallet, binding or registry value to it, and there is no separate read port that returns provider or payee state for the mapper to trust.
+- The mapper (TV4) therefore prepares terms from the trusted Listing snapshot and the manifest-pinned GPURegistry and JobEscrow deployment keys (two keys from one validated manifest, same chain and generation, distinct contracts). The store re-checks terms against the locked rows and refuses on any mismatch.
+- Unavailable, stale, quarantined or unverifiable provider or binding state refuses with `PROVIDER_STALE`; an unreadable store or projection is a dependency failure (§9, 503), never a Client validation error.
+- Until B04B-P lands there is no provider-registration projection on `main`, so every funded quote refuses. This is the intended state of the inert slice.
+
 **Until this lands, no funded quote route or runtime may use the store.** The Listing slice is inert; B04B-P is a mandatory predecessor of funded activation.
 
 ## 7. Work that follows G3 (not authorized by this file)
 
-TV1 asks for the inert Listing slice once #273 lands and exact G3 closes. Pure preparation by TV4 and TV5 may start now; nothing here lets a funded runtime run before the locked fences.
+TV1 asks for the inert Listing slice now that #273 has landed (`112a42ab`) and once exact G3 closes. Pure preparation by TV4 and TV5 may start now; nothing here lets a funded runtime run before the locked fences.
 
 1. Migration, ORM columns, privilege matrix and readiness pins.
 2. `ports.py`: two `QuoteResult` values and the updated "not fenced yet" text.
@@ -280,7 +289,7 @@ Closed by TV1 in `DEC-P3-DLIST-COMMERCIAL-FENCE-02` (#277), with TV4's response 
 
 | ID | Outcome |
 |---|---|
-| T1 | scoped G3 still to be granted on exact SQL, after `0023` lands |
+| T1 | scoped G3 still to be granted on exact SQL; `0023` has landed (`112a42ab`) |
 | T2, T3 | database-owned versions and the commit guard accepted |
 | T4 | inert Listing slice may land; B04B-P stays mandatory before funded activation |
 | T5 | order of §5 accepted, with the extended P7 form |
