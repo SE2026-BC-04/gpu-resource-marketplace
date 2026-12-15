@@ -127,8 +127,17 @@ class Events:
         self.checkpoint_blocks: list[int] = []
 
     def verify_bind(  # noqa: ANN201
-        self, tx: Any, *, stream: DeploymentKey, tx_hash: bytes, log_index: int, checkpoint_block: int  # noqa: ARG002
+        self,
+        tx: Any,  # noqa: ARG002
+        *,
+        intent_id: UUID,  # noqa: ARG002 - the canonical action identity of the intent is the production seam's
+        terms: QuoteTerms,
+        tx_hash: bytes,
+        log_index: int,
+        checkpoint_block: int,
+        checkpoint_generation: int,  # noqa: ARG002
     ):
+        stream = terms.deployment
         self.checkpoint_blocks.append(checkpoint_block)
         if self.refusal is not None:
             return self.refusal
@@ -147,6 +156,7 @@ class Events:
             return AdmitResult.ESCROW_NOT_FINALIZED
         if (
             bytes(row.topics[0]) != BOUND_TOPIC
+            or bytes(row.topics[1]) != terms.escrow_id  # a BIND of another escrow of the same stream
             or bytes(row.block_hash) != bytes(row.canonical)
             or row.block_number > checkpoint_block
         ):
@@ -233,7 +243,7 @@ def _chain_block(connection: Connection, stream: DeploymentKey, number: int) -> 
     )
 
 
-def _chain_event(connection: Connection, stream: DeploymentKey, number: int, topic: bytes) -> bytes:
+def _chain_event(connection: Connection, stream: DeploymentKey, number: int, topic: bytes, escrow: bytes) -> bytes:
     tx = (1000 + number).to_bytes(32, "big")
     connection.execute(
         text(
@@ -241,7 +251,7 @@ def _chain_event(connection: Connection, stream: DeploymentKey, number: int, top
             " topics, data) VALUES (:chain, :tx, 0, :contract, :deployment, :number, :hash, :topics, :data)"
         ),
         _key(stream)
-        | {"tx": tx, "number": number, "hash": number.to_bytes(32, "big"), "topics": [topic], "data": b""},
+        | {"tx": tx, "number": number, "hash": number.to_bytes(32, "big"), "topics": [topic, escrow], "data": b""},
     )
     return tx
 
@@ -257,6 +267,7 @@ def seed_escrow(
     state: int = 2,
     checkpoint: bool = True,
     binding_topic: bytes = BOUND_TOPIC,
+    binding_escrow: bytes | None = None,
     **override: object  # noqa: F811
 ) -> None:
     """What the Indexer would have projected: a started stream and one escrow, ``FUNDED`` or finalized ``BOUND``.
@@ -277,7 +288,7 @@ def seed_escrow(
         if state == 0:
             return
         _chain_block(connection, stream, 11)
-        funding = _chain_event(connection, stream, 11, FUNDED_TOPIC)
+        funding = _chain_event(connection, stream, 11, FUNDED_TOPIC, value.escrow_id)
         values = {
             "escrow": value.escrow_id,
             "payer": value.payer,
@@ -297,7 +308,7 @@ def seed_escrow(
         advanced = 11
         if state == 2:
             _chain_block(connection, stream, 12)
-            binding = _chain_event(connection, stream, 12, binding_topic)
+            binding = _chain_event(connection, stream, 12, binding_topic, binding_escrow or value.escrow_id)
             connection.execute(
                 text(
                     "UPDATE chain_escrows SET state = 2, binding_tx_hash = :tx, binding_log_index = 0,"
@@ -919,18 +930,110 @@ def test_the_readback_shows_the_exact_job_and_the_decision_time(  # noqa: ANN001
     assert (gone.state, gone.job_id) == ("ABORTED_NO_JOB", None) and gone.decided_at is not None
 
 
+def test_a_binding_event_of_another_escrow_is_an_integrity_failure(candidate, store, admission, market) -> None:  # noqa: ANN001
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms(), binding_escrow=b"\x99" * 32)  # a valid BIND, but of another escrow
+
+    with pytest.raises(TrustedStateFailure):
+        admit(admission, market, intent_id)
+    _unchanged(candidate, intent_id)
+
+
+# --- BA-05b: the quote must still be the current offer ----------------------------------------
+
+
+@pytest.mark.parametrize("change", ("price", "total"), ids=("price-and-versions", "listing-version"))
+def test_ba05b_a_changed_price_or_listing_version_refuses(candidate, store, admission, market, change: str) -> None:  # noqa: ANN001
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms())
+    column = "price_per_gpu_second_base_units = 3" if change == "price" else "total_gpu_count = 5"
+    with candidate.begin() as connection:
+        connection.execute(text(f"UPDATE gpu_listings SET {column}"))  # the version trigger moves the versions
+
+    assert admit(admission, market, intent_id).result is AdmitResult.LISTING_CHANGED
+    _unchanged(candidate, intent_id)
+
+
+def test_ba05b_an_unchanged_offer_admits(candidate, store, admission, market) -> None:  # noqa: ANN001
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms())
+
+    assert admit(admission, market, intent_id).result is AdmitResult.ADMITTED
+
+
+# --- R292-05: lineage negatives on a disposable fixture (the owner engine forges what no runtime role can write) ---
+
+
+def _snapshot_intent(store, storage, market, candidate):  # noqa: ANN001, ANN202
+    client = market[0]
+    original = finished_durable(storage, client).ref
+    intent_id = store.create_intent(new_intent(market, attachment_object_id=original.object_id)).intent.intent_id
+    copy = storage.complete_snapshot(storage.begin_snapshot(client, original, f"eintent-snapshot:{intent_id}"), "final-2")
+    storage.pin(client, intent_id, copy.ref)
+    assert publish(store, client, intent_id, terms(attachment=copy.ref)).result is QuoteResult.PUBLISHED
+    seed_escrow(candidate, terms(attachment=copy.ref))
+    return intent_id, original, copy
+
+
+@pytest.mark.parametrize(
+    "forge",
+    (
+        "UPDATE storage_objects SET source_content_version = 'forged-version' WHERE id = :copy",
+        "UPDATE storage_objects SET content_version = 'moved-on-version' WHERE id = :original",
+        "UPDATE storage_objects SET sha256 = repeat('a', 64) WHERE id = :original",
+        "UPDATE storage_objects SET size_bytes = size_bytes + 1 WHERE id = :original",
+        "UPDATE storage_objects SET owner_id = (SELECT id FROM users WHERE id <> :client LIMIT 1) WHERE id = :original",
+        "UPDATE storage_objects SET purpose = 'TEMP_JOB' WHERE id = :original",
+    ),
+    ids=("version-forged", "source-moved-on", "source-hash", "source-size", "source-owner", "source-purpose"),
+)
+def test_r292_05_a_wrong_lineage_is_refused_and_the_decision_is_preserved(  # noqa: ANN001
+    candidate, store, storage, admission, market, forge: str
+) -> None:
+    intent_id, original, copy = _snapshot_intent(store, storage, market, candidate)
+    with candidate.begin() as connection:
+        connection.execute(
+            text(forge), {"copy": copy.ref.object_id, "original": original.object_id, "client": market[0]}
+        )
+
+    assert admit(admission, market, intent_id).result is AdmitResult.PIN_MISMATCH
+    _unchanged(candidate, intent_id)
+
+
+def test_r292_05_admission_and_a_delete_of_the_pinned_object_serialize(  # noqa: ANN001
+    candidate, unit, store, storage, market, fence, events
+) -> None:
+    client = market[0]
+    ref = finished(storage, client).ref
+    intent_id = store.create_intent(new_intent(market, attachment_object_id=ref.object_id)).intent.intent_id
+    storage.pin(client, intent_id, ref)
+    assert publish(store, client, intent_id, terms(attachment=ref)).result is QuoteResult.PUBLISHED
+    seed_escrow(candidate, terms(attachment=ref))
+    first = build(unit, fence, events)
+
+    admitted, deleted = race(
+        lambda: admit(first, market, intent_id), lambda: storage.mark_delete(client, ref.object_id)
+    )
+
+    state = decision(candidate, intent_id)[0]
+    if state == "ADMITTED":  # the pin is transferred: the delete was refused
+        assert admitted.result is AdmitResult.ADMITTED and isinstance(deleted, Exception)
+    else:  # the delete won: the object is no longer what the pin says, nothing was written
+        assert admitted.result is AdmitResult.PIN_MISMATCH and not isinstance(deleted, Exception)
+        _unchanged(candidate, intent_id)
+
+
 # --- placeholders: each names what it waits for -----------------------------------------------
 
 _WAITING = {
     "BA-01": "G3 candidate DDL (guard extension, deferred checks, readiness pin): TV2_B_ADMIT_G3_CANDIDATE.md",
-    "BA-05b": "D-LIST #289: listing_version, price_version and price are not columns of main",
     "BA-07": "B04B-P #285: provider projection, registry stream and provider wallet lock",
     "BA-08": "the Worker hold writer fixtures of test_worker_security_hold_postgres, in a follow-up",
     "BA-17": "G3 candidate G-3: the Manager BIND path and its RLS policy",
     "BA-18": "G3 candidate CUT-1..CUT-4: the funded-mode backstop on jobs INSERT",
     "BA-22": "B04B-P #285: the registry stream, and a quarantine writer for both streams",
     "BA-25": "Agent B relay seam (Q18) and B-SETTLE #290: first-attempt authorization and the refund obligation",
-    "BA-26b": "a forged-lineage fixture: a source mutated in place changes its content_version, so it is not a lineage fault",
+    "BA-23b": "the production BIND-event seam: canonical action id and digest of the intent's BIND (G3 candidate C-6, relay seam)",
     "BA-27": "B-CLEAN and the G3 candidate G-6: the admitted pin lifecycle and purge",
     "BA-29": "G3 candidate G-4: the Manager/Maintenance abort capability and discovery",
 }

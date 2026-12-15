@@ -1,14 +1,14 @@
 # TV2 G3 candidate: B-ADMIT DDL and ACL (PROPOSED, not applied, not a migration)
 
-**Revision 2** (response to `HOLD_P2` review of head `51ba384c`, findings R292-01 to R292-05). **Delivery ID:** B-ADMIT. **Change class:** L3. **Status: PROPOSED G3 candidate.** This file is review material. It is **not** a migration, it creates no revision file, it grants nothing, and it authorizes nothing: no DDL, ACL, cutover, funded activation or runtime change follows from it (`DEC-P3-BADMIT-PREPARATION-01`: exact B-ADMIT DDL, ACL, cutover mechanism and authority changes need a scoped G3 on a candidate based on the accepted predecessor; runtime activation stays HOLD).
+**Revision 3** (response to `PARTIAL_REMEDIATION_ACCEPTED / HOLD_G3` at head `c1832aff`; revision 2 answered `HOLD_P2` at `51ba384c`). Based on `main` at `5bf8fb0e` (0024 landed). **Delivery ID:** B-ADMIT. **Change class:** L3. **Status: PROPOSED G3 candidate.** This file is review material. It is **not** a migration, it creates no revision file, it grants nothing, and it authorizes nothing: no DDL, ACL, cutover, funded activation or runtime change follows from it (`DEC-P3-BADMIT-PREPARATION-01`: exact B-ADMIT DDL, ACL, cutover mechanism and authority changes need a scoped G3 on a candidate based on the accepted predecessor; runtime activation stays HOLD).
 
 Companion documents: `TV2_B_ADMIT_PREPARATION.md` (the design, on the #286 branch), the inert adapter `backend/src/gpu_marketplace/repositories/escrow_admission.py` and its tests `backend/tests/test_escrow_admission_postgres.py` (this PR).
 
 ## 0. Migration lane and chain order
 
 - **Provisional revision id: `PROVISIONAL_b_admit_funded_admission`.** No final number is chosen. The number and the parent are assigned at G3 by TV2 and TV1 against the single accepted head.
-- **Chain order (one head, one lane):** `0023_escrow_intent_schema` (landed) -> D-LIST `0024` (#289, on HOLD) -> B04B-P (#285, preparation) -> **B-ADMIT (this)** -> B-SETTLE (#290).
-- The candidate is written against `0023` objects as they are on `main` at `112a42ab` and against nothing from the unlanded revisions. Where a statement would touch an object that D-LIST or B04B-P adds, it says so and is left out (section 8).
+- **Chain order (one head, one lane):** `0023_escrow_intent_schema` -> D-LIST `0024_listing_versions` (**landed**, #289) -> B04B-P (#295, not landed) -> **B-ADMIT (this)** -> B-SETTLE (#290).
+- The candidate is written against `0023` and `0024` objects as they are on `main` at `5bf8fb0e` and against nothing from the unlanded revisions. D-LIST's `listing_version`, `price_version` and unit price are therefore **in scope now** (the adapter compares them, test BA-05b); the provider and payee projection still waits for B04B-P. Where a statement would touch an object that D-LIST or B04B-P adds, it says so and is left out (section 8).
 - If B-ADMIT is reviewed before an earlier revision lands, the file is rebased onto the then-accepted head; the SQL below does not depend on the number.
 
 ## 1. Candidate summary
@@ -76,7 +76,7 @@ CREATE TRIGGER trg_escrow_intents_guard_decision BEFORE UPDATE ON public.escrow_
 
 **Tests (native, real logins):** the API login: direct abort refused, direct decision with wrong shape refused (job alone, time alone, abort with a job, admit without job, admit for an unquoted or unsigned intent); the Manager login: direct admit refused, no `job_id` column; both capabilities through their adapters; both race orders; the stale and late `BIND` safe exit stays B-SETTLE and Agent B (BA-25, `NOT_RUN`).
 
-## 3. C-2: API admission grant (G-1)
+## 3. C-2: API admission grant (G-1) (superseded by the function of section 4.4 if TV1 accepts it)
 
 ```sql
 GRANT UPDATE (state, decided_at, job_id) ON public.escrow_intents TO gpm_api_rw;
@@ -98,11 +98,11 @@ A column grant is not statement-shape authority: the API login can issue any `UP
 
 ### 4.0 The invariant
 
-> **A funded Job exists if and only if, in one transaction, the same transaction inserted that Job and decided its intent `ADMITTED`, and the escrow of the intent is a matching finalized `BOUND` row at commit.**
+> **A funded Job exists if and only if the one authorized admission boundary created it and decided its intent `ADMITTED` in the same transaction, and the escrow of the intent is a matching finalized `BOUND` row at commit.**
 
-"The same transaction" is what the review asked for: linking an **existing** matching Job to an intent, or writing the decision columns without creating the Job, must fail. Both triggers below therefore compare the row's creating transaction with the committing transaction: `j.xmin = pg_current_xact_id()::xid` for the Job and `i.xmin = pg_current_xact_id()::xid` for the intent (a row's `xmin` is the transaction that wrote its current version; a subtransaction rollback or a frozen row does not equal the current transaction's id). A legacy, absent or mismatching Job fails the first; an intent decided in another transaction fails the second.
+Revision 2 tried to prove "same transaction" with `xmin`. That is **withdrawn**: `xmin` is the writer of the *current row version*, so a pre-existing Job that is merely `UPDATE`d in the transaction also carries the current transaction id. A trigger cannot tell a created row from an updated one. The proof is by **capability**, not by row metadata: only one object may write the decision columns, and that object inserts the Job itself and links the id it just returned (`INSERT ... RETURNING id`). With no other role holding `UPDATE (state, decided_at, job_id)`, a pre-existing Job can never be linked (section 4.4). The two triggers below are the commit-time consistency backstop around that boundary, not the boundary.
 
-### 4.1 C-3a. An `ADMITTED` intent has a matching Job created in this transaction and a matching finalized `BOUND` escrow (CUT-2)
+### 4.1 C-3a. An `ADMITTED` intent has a matching QUEUED Job and a matching finalized `BOUND` escrow (CUT-2)
 
 ```sql
 CREATE FUNCTION public.fn_escrow_intents_admitted_consistency() RETURNS trigger
@@ -115,8 +115,7 @@ BEGIN
         SELECT 1 FROM public.jobs j
          WHERE j.id = NEW.job_id AND j.client_id = NEW.client_id AND j.listing_id = NEW.listing_id
            AND j.requested_gpu_count = NEW.requested_gpu_count AND j.duration_seconds = NEW.duration_seconds
-           AND j.idempotency_key IS NULL AND j.request_sha256 IS NULL
-           AND j.xmin = pg_current_xact_id()::xid) THEN
+           AND j.idempotency_key IS NULL AND j.request_sha256 IS NULL AND j.status = 'QUEUED') THEN
         RAISE EXCEPTION 'escrow_intent_admitted_without_job' USING ERRCODE = 'integrity_constraint_violation',
             CONSTRAINT = 'trg_escrow_intents_admitted_consistency';
     END IF;
@@ -144,7 +143,7 @@ CREATE CONSTRAINT TRIGGER trg_escrow_intents_admitted_consistency
 
 This fires at `COMMIT`, so the Job insert and the decision of one transaction satisfy it and a decision without a Job fails the commit. The Job's two idempotency columns must be `NULL` (Q5). It checks the finalized escrow row; stream health, quarantine and freshness are **not** a trigger matter and stay in the adapter under the stream fences (a trigger cannot take the shared fence in the required order).
 
-### 4.2 C-3b. A new Job in funded mode has exactly one canonical admitted intent decided in this transaction (CUT-1)
+### 4.2 C-3b. A new Job in funded mode has exactly one canonical admitted intent (CUT-1)
 
 ```sql
 CREATE FUNCTION public.fn_funded_cutover_seq() RETURNS bigint
@@ -167,7 +166,7 @@ BEGIN
         SELECT 1 FROM public.escrow_intents i
          WHERE i.job_id = NEW.id AND i.state = 'ADMITTED' AND i.client_id = NEW.client_id
            AND i.listing_id = NEW.listing_id AND i.requested_gpu_count = NEW.requested_gpu_count
-           AND i.duration_seconds = NEW.duration_seconds AND i.xmin = pg_current_xact_id()::xid) THEN
+           AND i.duration_seconds = NEW.duration_seconds) THEN
         RAISE EXCEPTION 'job_without_admitted_intent' USING ERRCODE = 'integrity_constraint_violation',
             CONSTRAINT = 'trg_jobs_funded_consistency';
     END IF;
@@ -200,26 +199,19 @@ An observed `max(enqueue_seq)` is **not** a safe cutover value: an in-flight ins
 
 **Restore and downgrade.** The function body is the whole state. A restore that returns an older sequence position would let a new Job allocate at or below the marker and bypass the trigger, so readiness must report the marker and **require `pg_sequence_last_value() >= marker`**; a restore that violates it blocks the rollout. The downgrade refuses while the marker is not `NULL`, while an `ADMITTED` intent exists, or while a `BIND` action exists. Legacy preservation: nothing at or below the marker is read or changed. Tests for this paragraph need the activation revision and stay `NOT_RUN`; the serialization test (an in-flight insert holding an identity value while the activation waits) is the first one to write when it exists.
 
-### 4.4 What the database proves and what it does not (TV1 decision needed)
+### 4.4 The capability boundary (TV1 rejected Option A; Option B is specified here)
 
-The two triggers prove, at `COMMIT`: the intent and its Job were created in one transaction and agree on client, Listing, count and duration; the escrow is a finalized `BOUND` row that agrees on payer, payee, amount and expiry; and C-1 proves the decision came from the API role, with a quote that was committed and signed. They do **not** prove the deadline, the Worker hold, the Listing and provider currency, the payer binding, the stream fences or the BIND provenance, because a trigger cannot take the fences in the required order. Those stay in the adapter.
+The database now proves, at `COMMIT`, the consistency above; C-1 proves the decision's shape and role. What a trigger cannot prove is the commercial boundary (deadline, Worker hold, Listing and version and price, provider, wallet, stream fences). If the API login could `UPDATE` the decision columns and `INSERT` a Job directly, it could satisfy the triggers while skipping those checks. TV1 rejected trusting the adapter alone. **The smallest enforceable boundary is a narrow function, and the direct rights are removed:**
 
-Consequence: a **compromised API login** (SQL access with its own grants) could create a Job and decide the intent in one transaction and satisfy the triggers while skipping the adapter's checks. This is the same class of risk every role-level control carries; it cannot move or create funds (the chain moves funds), but it can create a QUEUED Job for a `BOUND` escrow outside the adapter's fences. There are two ways to narrow it:
+* `public.fn_admit_intent(p_intent uuid, p_client uuid, p_correlation uuid)` returns `(result text, job_id uuid)`; `SECURITY DEFINER`, `SET search_path = pg_catalog, public`, `EXECUTE` for `gpm_api_rw` only (revoked from `PUBLIC`). It takes the locks in the canonical order (Worker fence shared, intent row, Listing, both stream fences shared in ascending key order, sorted wallet locks, escrow lock), re-reads every fact after the waits, applies the refusal order of `TV2_B_ADMIT_PREPARATION.md` section 7.3, and on success performs the one write set: one `QUEUED` Job, one `simulation_references`, one `JOB_SUBMIT` audit event, one `ADMITTED` decision with the id it just inserted.
+* `gpm_api_rw` **does not receive** `UPDATE (state, decided_at, job_id)`: **C-2 is replaced** by `EXECUTE` on this function. After activation `INSERT INTO jobs` by the API login is refused at commit by C-3b (the function is the only way to satisfy it).
+* **Why this is narrow:** one function, no table-wide privilege, no new role, no dynamic SQL, no caller-controlled identifier other than the three ids it validates, an owner that already exists (the migration owner; `NOLOGIN` ownership is part of the readiness pin), and a body that is the adapter's SQL written down once. The adapter then becomes a thin call plus typed mapping and the readback; its existing tests become the semantics tests of the function.
+* The abort gets the same form: `public.fn_abort_intent(p_intent uuid)`, `EXECUTE` for `gpm_manager_rw` only, and **C-4's `UPDATE` grant is replaced** by it (the Manager keeps column `SELECT` without `signature`). The function re-reads the eligibility predicate under the intent row lock, so an arbitrary direct Manager `UPDATE` cannot decide an ineligible `PENDING` intent and the API cannot abort.
+* **What this revision does not write:** the function bodies. They depend on the provider fence of B04B-P (#295, not landed) and on the eligibility predicate (Q18, Q20), and TV1 forbade inventing them. They are the first deliverable of the G3 candidate once those land. Until then the adapter is the executable specification, run by the native tests.
 
-* **Option A (this candidate):** accept it; the adapter is the only code path, the API login is trusted code, and the triggers stop every accident and every non-API actor.
-* **Option B:** replace the direct `UPDATE` and `INSERT` rights by one `SECURITY DEFINER` function `admit_intent(...)` that performs the whole boundary in SQL (fences, clock, currentness). This removes the direct-SQL path but moves the commercial checks into SQL, adds a definer surface (against Q16) and would need the provider fence, the Listing versions and the stream locks written in plpgsql.
+What stays application-side even then: building the typed result, the readback and `CommitOutcomeUnknown` mapping.
 
-Option A is proposed; **Option B is TV1's to choose.** Either way the real-login negatives above stay mandatory.
-
-**Grant matrix:** one new: `EXECUTE` on `fn_funded_cutover_seq()` for `gpm_api_rw`, nothing to `PUBLIC` and no other role. The API already holds `SELECT` on `jobs` columns read by C-3a and on `escrow_intents` and `chain_escrows` (F11). The `xmin` and `pg_current_xact_id()` reads need no privilege.
-
-**Readiness pin:** for both trigger functions and `fn_funded_cutover_seq`: exact `pg_get_functiondef` fingerprint, `prosecdef = false`, `proconfig`, no `PUBLIC` execute, the `EXECUTE` ACL of the marker (exactly `gpm_api_rw` and the owner); for both triggers: exact `pg_get_triggerdef` (including the `WHEN` predicate), `tgdeferrable`, `tginitdeferred`, `tgenabled = 'O'`, and the table. A same-name substitute (a `WHEN (false)`, an always-true check, `tgenabled` changed) fails readiness (the R289-01 lesson), and a pin test substitutes each and expects the failure. Readiness also reports whether `fn_funded_cutover_seq()` is `NULL` (inert) or a value (active).
-
-**Downgrade rule:** drop the two triggers, then the three functions. Refuse while `fn_funded_cutover_seq()` is not `NULL`, while any `escrow_intents` row is `ADMITTED`, or while any `chain_actions` row of kind `BIND` exists. Restore from backup is checked by the same pin.
-
-**Tests (real API login):** inert mode inserts a Phase 2 Job; a missing `EXECUTE` is refused at insert; after activation a bare `INSERT INTO jobs` fails at `COMMIT`; an existing matching Job linked to an intent fails; the decision columns written without a Job fail; an absent, mismatching or legacy Job fails; an intent of another client, Listing, count or duration fails; a Job named by two intents fails; a non-`BOUND` or unequal escrow fails; no partial Job, reference, audit event or decision survives any failure; a legacy Job is untouched; pin-substitution negatives; downgrade refusals; activation serialization against an in-flight insert and sequence allocation; restore with a lower sequence blocks readiness. Everything that needs the activation revision is `NOT_RUN` until it exists; the triggers themselves are applied to the disposable database by their own native tests once the candidate is accepted.
-
-## 5. C-4: Manager abort capability (G-4, Q11, Q20, R292-03)
+## 5. C-4: Manager abort capability (G-4, Q11, Q20, R292-03) (the `UPDATE` grant is superseded by `fn_abort_intent` of section 4.4)
 
 **Proposal, pending TV1 Q20 (the owner of the eligibility predicate).**
 
@@ -262,7 +254,7 @@ ALTER POLICY pl_chain_actions_manager_insert ON public.chain_actions
 
 ## 7. C-6: narrow BIND-event verification (R292-02)
 
-The admission must prove the `BOUND` row's event is **the** finalized `BIND` of this obligation, not only that two identifiers are non-null. The adapter now takes a required `EscrowEventAuthority` and a manifest-pinned `escrow_stream`; it checks, under the shared stream fences, that the quote's deployment equals the pin, that the checkpoint exists, is not quarantined and was read in the same transaction, and then asks the authority to verify the one event. The authority must confirm, for that exact `(chain, contract, deployment, tx_hash, log_index)`: the stream is the pinned one, the event kind is the `BIND`-to-`BOUND` kind, the relay provenance (`action_id`, `action_digest`) is the one the existing `chain_relay` read already trusts (`repositories/chain_relay.py` reads `chain_events` by those columns), the block is on the checkpoint's canonical chain (`chain_blocks` block hash equals the event's) and not beyond the checkpoint block.
+The admission must prove the `BOUND` row's event is **the** finalized `BIND` of this obligation, not only that two identifiers are non-null. The adapter takes a required `EscrowEventAuthority` and a manifest-pinned `escrow_stream`; it checks, under the shared stream fences, that the quote's deployment equals the pin, that the checkpoint exists, is not quarantined and was read in the same transaction, and then asks the authority to verify the one event **against the expected identities**: the intent (the obligation of the `BIND` action), the quote terms (deployment and escrow id), the event key the `BOUND` row names, and the checkpoint block and generation. A valid `BIND` of another escrow of the same stream must not satisfy it. The authority must confirm, for that exact `(chain, contract, deployment, tx_hash, log_index)`: the stream is the pinned one, the event kind is the `BIND`-to-`BOUND` kind, the relay provenance (`action_id`, `action_digest`) is the one the existing `chain_relay` read already trusts (`repositories/chain_relay.py` reads `chain_events` by those columns), the block is on the checkpoint's canonical chain (`chain_blocks` block hash equals the event's) and not beyond the checkpoint block.
 
 No role of the admission path holds `SELECT` on `chain_events`, and this candidate does **not** grant it. Two narrow forms are possible, TV1 to choose:
 
@@ -302,6 +294,7 @@ Every pin uses the repository's catalog and deparse approach (`common/rollout_re
 | Candidate | Native tests (IDs of `TV2_B_ADMIT_PREPARATION.md` section 13) |
 |---|---|
 | C-1 | BA-15 (the guard text is applied to the disposable database by the native tests of this PR), BA-01 (the deferred pair, with C-3) |
+| D-LIST versions | BA-05b (price and listing version, now a real test) |
 | C-2 | BA-15, BA-21, grant matrix |
 | C-3 | BA-18, BA-19, BA-20, BA-21 and pin-substitution negatives |
 | C-4 | BA-11, BA-24, BA-28, BA-29 and direct-role negatives |

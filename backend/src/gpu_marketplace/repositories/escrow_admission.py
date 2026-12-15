@@ -114,13 +114,25 @@ class EscrowEventAuthority(Protocol):
     """The narrow verification of the finalized BIND event, instead of a ``chain_events`` grant.
 
     The production implementation is a G3 candidate (a minimal read of exactly one event of the pinned stream).
-    ``None`` accepts the event as the BIND that moved this escrow to BOUND: right stream, right event kind, the action
-    provenance of the relay, on the checkpoint's canonical chain. ``ESCROW_NOT_FINALIZED`` is a retryable absence. A
-    wrong event, kind, deployment or block raises ``TrustedStateFailure``. It reads only and takes no lock.
+    The expected identities arrive with the call: the intent (the obligation of the ``BIND`` action), ``terms`` (the
+    deployment and the escrow id), the event key the ``BOUND`` row names, and the checkpoint block and generation read
+    under the same fence. ``None`` accepts the event as **the** BIND of **this** escrow and obligation: right stream,
+    right event kind, this escrow id, the canonical action id and digest of this intent's ``BIND``, on the
+    checkpoint's canonical chain. A valid BIND of another escrow in the same stream must not satisfy it.
+    ``ESCROW_NOT_FINALIZED`` is a retryable absence. A wrong event, kind, escrow, action, deployment or block raises
+    ``TrustedStateFailure``. It reads only, takes no lock and makes no RPC or nested unit of work.
     """
 
     def verify_bind(
-        self, tx: Transaction, *, stream: DeploymentKey, tx_hash: bytes, log_index: int, checkpoint_block: int
+        self,
+        tx: Transaction,
+        *,
+        intent_id: UUID,
+        terms: QuoteTerms,
+        tx_hash: bytes,
+        log_index: int,
+        checkpoint_block: int,
+        checkpoint_generation: int,
     ) -> AdmitResult | None: ...
 
 
@@ -191,7 +203,8 @@ class PostgresIntentAdmission:
                 return AdmitOutcome(AdmitResult.ALREADY_ABORTED, None)
             listing = tx.execute(
                 text(
-                    "SELECT id, worker_id, status, total_gpu_count FROM gpu_listings WHERE id = :id"
+                    "SELECT id, worker_id, status, total_gpu_count, listing_version, price_version,"
+                    " price_per_gpu_second_base_units FROM gpu_listings WHERE id = :id"
                     " FOR UPDATE OF gpu_listings"
                 ),
                 {"id": row.listing_id},
@@ -225,10 +238,17 @@ class PostgresIntentAdmission:
                 return AdmitOutcome(AdmitResult.LISTING_UNAVAILABLE, None)
             if row.requested_gpu_count > listing.total_gpu_count:
                 return AdmitOutcome(AdmitResult.LISTING_CHANGED, None)
+            if (
+                listing.listing_version != terms.listing_version
+                or listing.price_version != terms.price_version
+                or listing.price_per_gpu_second_base_units is None
+                or int(listing.price_per_gpu_second_base_units) != terms.price_per_gpu_second_base_units
+            ):
+                return AdmitOutcome(AdmitResult.LISTING_CHANGED, None)  # D-LIST: the quote is not the current offer
             refused = self._fence.check(tx, intent=row, listing=listing, terms=terms)
             if refused is not None:
                 return AdmitOutcome(refused, None)
-            evidence = _escrow_evidence(tx, terms, self._events)
+            evidence = _escrow_evidence(tx, intent_id, terms, self._events)
             if evidence is not None:
                 return AdmitOutcome(evidence, None)
             if not _attachment_authority(tx, row, pinned, terms):
@@ -332,7 +352,9 @@ class PostgresIntentAbort:
         return _write(self._unit, body)
 
 
-def _escrow_evidence(tx: Transaction, terms: QuoteTerms, events: EscrowEventAuthority) -> AdmitResult | None:
+def _escrow_evidence(
+    tx: Transaction, intent_id: UUID, terms: QuoteTerms, events: EscrowEventAuthority
+) -> AdmitResult | None:
     """The finalized ``BOUND`` row, its BIND event and an unquarantined checkpoint, read under the stream fences.
 
     ``None`` admits. A retryable absence is a result; a contradiction or an unverifiable stream raises. The deployment
@@ -361,10 +383,12 @@ def _escrow_evidence(tx: Transaction, terms: QuoteTerms, events: EscrowEventAuth
         raise TrustedStateFailure
     return events.verify_bind(
         tx,
-        stream=terms.deployment,
+        intent_id=intent_id,
+        terms=terms,
         tx_hash=bytes(escrow.binding_tx_hash),
         log_index=escrow.binding_log_index,
         checkpoint_block=checkpoint.block_number,
+        checkpoint_generation=checkpoint.generation,
     )
 
 
@@ -398,8 +422,10 @@ def _attachment_authority(tx: Transaction, row: Any, pinned: Any, terms: QuoteTe
         ).first()
         if source is None or source.owner_id != row.client_id or source.purpose != "DURABLE_USER":
             return False
-        if source.content_version == obj.source_content_version:
-            # Still the version that was copied: the copy must be that content, byte for byte by hash and size.
-            return (source.sha256.strip(), source.size_bytes) == (obj.sha256.strip(), obj.size_bytes)
-        return True  # the source moved on after the copy; the copy's own pinned hash and size already match
+        # The recorded source version must be the source's exact version and the copy must be that content, by hash
+        # and size. A source that moved on is not a proven lineage: no approved immutable historical proof exists.
+        return source.content_version == obj.source_content_version and (
+            source.sha256.strip(),
+            source.size_bytes,
+        ) == (obj.sha256.strip(), obj.size_bytes)
     return obj.origin == "UPLOAD" and pinned.object_id == row.attachment_object_id
