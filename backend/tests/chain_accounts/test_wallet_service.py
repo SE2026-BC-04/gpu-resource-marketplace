@@ -347,6 +347,20 @@ def test_the_expiry_boundary_by_the_injected_clock(service, clock, user: UUID, a
     assert _prove(service, user, issued).status is status
 
 
+@pytest.mark.parametrize(
+    "age", [timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=5, milliseconds=1)], ids=("before", "at", "after")
+)
+def test_a_consumed_challenge_is_consumed_whatever_the_clock_says(service, store, clock, user: UUID, age) -> None:
+    issued = service.issue_challenge(user, ADDRESS)
+    assert _prove(service, user, issued).status is BindResult.BOUND
+    clock.now = NOW + age
+    writes = store.calls.count("consume_and_bind")
+
+    # The store answers CONSUMED before it looks at the expiry; the service does the same and writes nothing.
+    assert _prove(service, user, issued) == ProofOutcome(BindResult.CONSUMED)
+    assert store.calls.count("consume_and_bind") == writes
+
+
 def test_the_recovery_adapter_is_the_injected_one(store, clock, user: UUID) -> None:
     class Recovery:
         def recover_address(self, digest: bytes, signature: bytes) -> bytes:
