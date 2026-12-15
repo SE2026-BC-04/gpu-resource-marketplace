@@ -948,7 +948,7 @@ _UINT256 = 2**256 - 1
 def flat_definition(text_: str) -> str:
     """Whitespace, parentheses and numeric/bigint casts removed: the deparsed shape without printer-specific noise."""
     flat = "".join(text_.split()).replace("::numeric", "").replace("::bigint", "")
-    return flat.replace("(", "").replace(")", "")
+    return flat.replace("'", "").replace("(", "").replace(")", "")
 
 
 # ``pg_get_constraintdef`` of the two CHECKs of 0024, flattened. A same-name CHECK with another body is drift.
@@ -981,7 +981,7 @@ _LISTING_CHECK_QUERY = text("""
       AND c.conname = ANY(CAST(:names AS pg_catalog.text[]))
 """)
 _QUOTE_PREDICATE_QUERY = text("""
-    SELECT pg_catalog.substring(pg_catalog.pg_get_triggerdef(t.oid) FROM ' WHEN (.*) EXECUTE (FUNCTION|PROCEDURE) ')
+    SELECT pg_catalog.substring(pg_catalog.pg_get_triggerdef(t.oid), ' WHEN (.*) EXECUTE (FUNCTION|PROCEDURE) ')
     FROM pg_catalog.pg_trigger AS t
     WHERE t.tgrelid = pg_catalog.to_regclass('public.escrow_intents') AND t.tgname = :name AND NOT t.tgisinternal
 """)

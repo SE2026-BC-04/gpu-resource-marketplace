@@ -775,7 +775,7 @@ def test_dl10_the_pinned_definitions_are_what_postgres_prints(database: Engine) 
         }
         predicate = connection.execute(
             text(
-                "SELECT substring(pg_get_triggerdef(oid) FROM ' WHEN (.*) EXECUTE (FUNCTION|PROCEDURE) ')"
+                "SELECT substring(pg_get_triggerdef(oid), ' WHEN (.*) EXECUTE (FUNCTION|PROCEDURE) ')"
                 " FROM pg_trigger WHERE tgname = 'trg_escrow_intents_guard_listing' AND NOT tgisinternal"
             )
         ).scalar_one()
