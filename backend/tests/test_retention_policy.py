@@ -258,7 +258,7 @@ def test_a_malformed_unrelated_fact_does_not_erase_the_marker_obligation(unrelat
     ],
 )
 def test_bad_evidence_for_the_marker_itself_is_unverifiable_never_no_work(own: dict[str, object]) -> None:
-    job = facts(dispute_status="OPEN", **own)
+    job = facts(**{"dispute_status": "OPEN", **own})  # an override of dispute_status itself must win
     assert marker_obligation(job, EXPIRY + timedelta(days=5)) is MarkerObligation.UNVERIFIABLE
 
 
