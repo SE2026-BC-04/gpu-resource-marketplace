@@ -252,14 +252,23 @@ An escrow already admitted keeps its payer and payee snapshot; a changed binding
 
 ### 6.1 What consumers can rely on (handoff for TV4 and TV5)
 
-Proposed, for TV4 and TV5 to align; no port or adapter exists for it yet.
+Proposed, for TV2 and TV4 to agree and TV5 to consume; no port or adapter exists for it yet. Direction recorded by TV1 in [#189 comment 7735341464](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7735341464) and `DEC-P3-DLIST-DESIGN-CLOSEOUT-03` (R277-01).
 
-- The provider and payee check runs only inside the locked, fenced transaction of the store. A caller never supplies a Worker, wallet, binding or registry value to it, and there is no separate read port that returns provider or payee state for the mapper to trust.
-- The mapper (TV4) therefore prepares terms from the trusted Listing snapshot and the manifest-pinned GPURegistry and JobEscrow deployment keys (two keys from one validated manifest, same chain and generation, distinct contracts). The store re-checks terms against the locked rows and refuses on any mismatch.
-- Unavailable, stale, quarantined or unverifiable provider or binding state refuses with `PROVIDER_STALE`; an unreadable store or projection is a dependency failure (ยง9, 503), never a Client validation error.
-- Until B04B-P lands there is no provider-registration projection on `main`, so every funded quote refuses. This is the intended state of the inert slice.
+- **One narrowly typed provisional preparation snapshot**, or an equivalent seam from the same authoritative store (no second provider store), that TV4's pure mapper reads to prepare terms. It carries only what the mapper needs and nothing a caller could substitute:
+  - the locked Listing and Worker identity: `listing_id`, `worker_id`, `listing_version`, `price_version`, the funded unit price, `status` and `total_gpu_count`;
+  - the finalized registry identity: the pinned GPURegistry deployment key, `provider_ref`, `provider_version` and the projected payee wallet;
+  - the current `ACTIVE` provider binding: binding ID, binding version and address on the same chain.
+- No caller-supplied authority: a caller never supplies a Worker, wallet, binding or registry value, and there is no separate read port that returns provider or payee state for the mapper to trust beyond this snapshot.
+- The registry deployment key and the JobEscrow `DeploymentKey` are separate, both pinned from one validated manifest (same chain and generation, distinct contracts). The snapshot carries the registry key; the mapper takes the escrow key from the manifest.
+- **The snapshot is not issuance authorization.** Every commercial, provider, payer, Worker hold and deadline predicate is revalidated under the decided transaction fences at commit, publish, release and admission (sections 4 and 5). The store re-checks the terms against the locked rows and refuses on any mismatch.
+- Unavailable, stale, quarantined or unverifiable provider or binding state refuses with `PROVIDER_STALE`; an unreadable store or projection is a dependency failure (ง9, 503), never a Client validation error.
+- The minimal typed input (field names and types) is agreed by TV2 and TV4 together before B04B-P; this file does not fix it. No change to the frozen C-ABI or the #279 fingerprint.
 
-**Until this lands, no funded quote route or runtime may use the store.** The Listing slice is inert; B04B-P is a mandatory predecessor of funded activation.
+### 6.2 State of the inert slice
+
+The inert Listing slice (#289, `0024` and the store changes of section 7) fences the Listing only. Provider and payee are not fenced and there is no provider-registration projection, so the store can return committed and published outcomes (including in its tests) without a provider fence. It does not refuse every funded quote.
+
+**No funded route or runtime may consume this incomplete store.** B04B-P and admission remain mandatory gates for funded activation; the inert slice authorizes neither.
 
 ## 7. Work that follows G3 (not authorized by this file)
 
