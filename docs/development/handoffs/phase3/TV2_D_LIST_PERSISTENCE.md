@@ -218,21 +218,23 @@ Decided in TV1's `DEC-P3-DLIST-COMMERCIAL-FENCE-02` (P7), `READ COMMITTED`:
 
 | Order | Lock | Taken by |
 |---|---|---|
-| 1 | Worker fence, shared advisory `gpm:worker-key:`, through `worker_fence.lock_worker_shared` | commit, publish, release, admission. The `worker_id` is the Listing's immutable locator, read without a row lock |
+| 1 | Worker fence, shared advisory `gpm:worker-key:`, through `worker_fence.lock_worker_shared` | commit, publish, release, admission, and the Manager's provider preparation (shared). The Indexer takes no Worker lock. The `worker_id` is the Listing's immutable locator, read without a row lock |
 | 2 | request-key advisory lock (create and readback by key), else the `escrow_intents` row `FOR UPDATE` | every intent call |
 | 3 | `gpu_listings` row `FOR UPDATE`; the `worker_id` locator is compared again under it | commit, publish, release, admission |
-| 4 | provider registration row (after B04B-P) | same |
-| 5 | wallet advisory locks `wallet:{user}:{chain}` of the payer and of the provider's account, identical keys taken once, the others in one fixed common order (sorted by key text) | same |
+| 4 | registry stream fence, advisory `chain_index:{chain}:{contract}:{deployment}`: shared for quote, publish, release and admission; exclusive for the Indexer, quarantine and the Manager's registry writes (after B04B-P). No provider-row lock | same |
+| 5 | wallet advisory locks `wallet:{user}:{chain}` of the payer and of the provider's account, identical keys taken once, the others in one fixed common order (sorted by key text). The provider's wallet binding (id, version, address) is read after these locks | same |
 | 6 | `escrow_id` advisory lock | first commit |
 | 7 | Job and later rows | admission |
 
 - The Worker hold is read by `worker_is_held` in a statement after the fence and the Listing lock. The database clock and every current binding are read after the last lock wait.
-- **Why no cycle:** Listing writers, TX-SUBMIT, allocation and settlement take the Listing lock and never an intent lock. A wallet rebind takes only wallet and challenge locks. The hold setter and key writers take the Worker lock exclusively and no intent lock. Binding rules for later slices: no transaction that already holds a Worker row, Listing or Job lock may take an intent lock; wallet rebind and registry writers take no intent, Listing or Worker lock after a wallet lock.
+- **Why no cycle:** Listing writers, TX-SUBMIT, allocation and settlement take the Listing lock and never an intent lock. A wallet rebind takes only wallet and challenge locks. The hold setter and key writers take the Worker lock exclusively and no intent lock. Binding rules for later slices: no transaction that already holds a Worker row, Listing or Job lock may take an intent lock; wallet rebind and registry writers take no intent or Listing lock after a wallet lock, and the Manager takes the Worker fence (shared) before the exclusive stream fence, never the reverse. The Indexer never waits on positions 1 to 3.
 - `FOR UPDATE` is the mode every other Listing path uses. Quote calls on one Listing serialize with each other and with allocation for a few statements. No throughput figure is claimed.
 - No signing, chain RPC or nested independent unit of work while a lock is held.
 - A hold never blocks signature-free readback, an already-decided outcome, or a safe exit of an escrow admitted earlier; those paths are not changed by it. A disclosed signature and an admitted escrow snapshot are never rewritten.
 
 Native competing-lock tests with barriers, both commit orders, are required for: hold set against commit, publish, release and admission; payer rebind and provider rebind against the same calls (the two wallet keys in both orders); registry write against a quote; Listing edit against each call.
+
+Position 4 and the binding read follow `DEC-P3-B04BP-PREPARATION-01` (B04B-P, `TV2_B04B_P_PROVIDER_REGISTRATION.md` ง5.1 and ง6), which replaced the earlier provider-row lock by the registry stream fence.
 
 This also answers the open lock order in `TV2_B_FIN_SCHEMA_INTERFACE.md` ยง2.2.1.
 
