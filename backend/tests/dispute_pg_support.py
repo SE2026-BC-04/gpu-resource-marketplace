@@ -109,11 +109,19 @@ $g$""",
     FOR EACH ROW EXECUTE FUNCTION public.fn_job_reputation_contributions_check_correction()""",
     """CREATE FUNCTION public.fn_worker_reputation_aggregates_guard_update() RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $g$
+DECLARE
+    writer xid8;
 BEGIN
     -- One write per aggregate row per transaction. A resolution transaction writes the aggregate exactly once, through the
-    -- correction; any other aggregate write in it, before or after, is a second write and is refused. Finalization writes
-    -- one aggregate row once per transaction and is unchanged. ``OLD.xmin`` is the transaction that wrote the old version.
-    IF OLD.xmin = pg_current_xact_id()::xid THEN
+    -- correction; any other aggregate write in it, before or after, is a second write and is refused. Finalization writes one
+    -- aggregate row once per transaction and is unchanged.
+    -- ``OLD.xmin`` is the transaction that wrote the old version, and inside a SAVEPOINT that is the SUBTRANSACTION id, which
+    -- never equals the top-level id of ``pg_current_xact_id()``. So the test is not an id comparison: the old version was
+    -- written by this very transaction exactly when its writer is still ``in progress`` (a released savepoint stays in
+    -- progress until the top-level COMMIT; a rolled-back one is aborted and leaves no visible version). A version written
+    -- by another transaction that we can see has committed.
+    writer := (((pg_current_xact_id()::text::bigint >> 32) << 32) | OLD.xmin::text::bigint)::text::xid8;
+    IF pg_xact_status(writer) = 'in progress' THEN
         RAISE EXCEPTION 'aggregate_second_write_in_transaction'
             USING ERRCODE = 'integrity_constraint_violation',
                   CONSTRAINT = 'trg_worker_reputation_aggregates_guard_update';

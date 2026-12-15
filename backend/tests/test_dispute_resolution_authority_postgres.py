@@ -38,6 +38,27 @@ def manager_script(native, statements: Sequence[str], **params: object) -> None:
             session.execute(text(statement), params)
 
 
+def manager_nested(native, steps: Sequence[tuple[str, Sequence[str]]], **params: object) -> None:  # noqa: F811
+    """Statements as the real Manager login in ONE top-level transaction, grouped by SAVEPOINT scope.
+
+    A step is ``(scope, statements)``: ``plain`` runs in the top-level transaction, ``release`` runs inside a savepoint that
+    is RELEASEd, ``rollback`` runs inside a savepoint that is ROLLED BACK TO. The COMMIT follows the last step."""
+    with native(MANAGER_LOGIN)() as session, session.begin():
+        for scope, statements in steps:
+            if scope == "plain":
+                for statement in statements:
+                    session.execute(text(statement), params)
+            elif scope == "release":
+                with session.begin_nested():
+                    for statement in statements:
+                        session.execute(text(statement), params)
+            else:
+                nested = session.begin_nested()
+                for statement in statements:
+                    session.execute(text(statement), params)
+                nested.rollback()
+
+
 def manager_sql(native, sql: str, **params: object) -> None:  # noqa: F811
     manager_script(native, [sql], **params)
 
@@ -300,6 +321,57 @@ def test_an_additional_aggregate_write_in_the_resolution_transaction_is_refused(
     refused(native, statements, "aggregate_second_write_in_transaction", d=dispute_id, j=seeded.job_id, w=seeded.worker_id)
     assert snapshot(owner, seeded) == before
     assert marker_status(owner, dispute_id) == "OPEN"
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        pytest.param([("release", [EXTRA_DELTA]), ("release", ["CORRECT"]), ("plain", ["RESOLVE", "CLOSE"])], id="extra-then-correction-released-savepoints"),
+        pytest.param([("release", ["CORRECT"]), ("release", [EXTRA_DELTA]), ("plain", ["RESOLVE", "CLOSE"])], id="correction-then-extra-released-savepoints"),
+        pytest.param([("release", [EXTRA_DELTA, "CORRECT"]), ("plain", ["RESOLVE", "CLOSE"])], id="both-in-one-savepoint"),
+        pytest.param([("release", [EXTRA_DELTA]), ("plain", ["CORRECT", "RESOLVE", "CLOSE"])], id="extra-in-savepoint-correction-top-level"),
+        pytest.param([("plain", ["CORRECT"]), ("release", [EXTRA_DELTA]), ("plain", ["RESOLVE", "CLOSE"])], id="correction-top-level-extra-in-savepoint"),
+        pytest.param([("release", [EXTRA_DELTA]), ("rollback", ["CORRECT"]), ("plain", ["CORRECT", "RESOLVE", "CLOSE"])], id="correction-retried-after-rollback-still-sees-the-extra"),
+    ],
+)
+def test_savepoint_scopes_do_not_hide_an_additional_aggregate_write(owner: Engine, native, steps) -> None:  # noqa: F811
+    """The writer of the old aggregate version inside a SAVEPOINT is a subtransaction id, not the top-level id. Every
+    forbidden combined write set is still refused, and nothing of it survives."""
+    seeded = seed_job(owner, aggregate=(1, 0))
+    dispute_id = insert_open_dispute(owner, seeded, marker=True)
+    before = snapshot(owner, seeded)
+    sql = {"CORRECT": correct("WORKER_FAULT"), "RESOLVE": RESOLVE_UPHELD, "CLOSE": CLOSE_MARKER}
+    resolved = [(scope, [sql.get(item, item) for item in statements]) for scope, statements in steps]
+    with pytest.raises(DBAPIError) as caught:
+        manager_nested(native, resolved, d=dispute_id, j=seeded.job_id, w=seeded.worker_id)
+    assert sqlstate(caught.value) == "23000"
+    assert "aggregate_second_write_in_transaction" in str(caught.value), str(caught.value)
+    assert snapshot(owner, seeded) == before
+    assert marker_status(owner, dispute_id) == "OPEN"
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        pytest.param([("rollback", [EXTRA_DELTA]), ("plain", ["CORRECT", "RESOLVE", "CLOSE"])], id="extra-rolled-back-then-correction"),
+        pytest.param([("rollback", ["CORRECT"]), ("plain", ["CORRECT", "RESOLVE", "CLOSE"])], id="correction-rolled-back-then-retried"),
+        pytest.param([("release", ["CORRECT"]), ("release", ["RESOLVE", "CLOSE"])], id="canonical-pair-in-released-savepoints"),
+        pytest.param([("rollback", [EXTRA_DELTA]), ("rollback", ["CORRECT"]), ("release", ["CORRECT", "RESOLVE", "CLOSE"])], id="two-rolled-back-attempts-then-one-write"),
+    ],
+)
+def test_a_rolled_back_write_does_not_count_and_the_canonical_pair_still_commits(owner: Engine, native, steps) -> None:  # noqa: F811
+    """After ROLLBACK TO SAVEPOINT the aborted version is gone, so the retry is the first write and applies exactly
+    its net delta once."""
+    seeded = seed_job(owner, aggregate=(1, 0))
+    dispute_id = insert_open_dispute(owner, seeded, marker=True)
+    sql = {"CORRECT": correct("WORKER_FAULT"), "RESOLVE": RESOLVE_UPHELD, "CLOSE": CLOSE_MARKER}
+    resolved = [(scope, [sql.get(item, item) for item in statements]) for scope, statements in steps]
+    manager_nested(native, resolved, d=dispute_id, j=seeded.job_id, w=seeded.worker_id)
+    after = snapshot(owner, seeded)
+    assert after["aggregate"] == (0, 1)  # exactly (1,0) + the net delta of SUCCESS -> WORKER_FAULT, once
+    assert after["dispute"][:2] == ("RESOLVED", "UPHELD")  # type: ignore[index]
+    assert after["contribution"] == ("SUCCESS", "WORKER_FAULT", 1, dispute_id)
+    assert marker_status(owner, dispute_id) == "CLOSED"
 
 
 def test_one_aggregate_write_per_transaction_leaves_finalization_alone(owner: Engine, native) -> None:  # noqa: F811
