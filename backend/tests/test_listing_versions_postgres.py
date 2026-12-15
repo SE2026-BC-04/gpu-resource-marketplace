@@ -764,7 +764,7 @@ def test_dl08_a_call_in_flight_finishes_and_the_hold_waits_behind_it(  # noqa: A
 def test_dl10_the_pinned_definitions_are_what_postgres_prints(database: Engine) -> None:  # noqa: F811
     with database.connect() as connection:
         definitions = {
-            row.conname: " ".join(row.definition.split())
+            row.conname: readiness.flat_definition(row.definition)
             for row in connection.execute(
                 text(
                     "SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_constraint"
@@ -775,12 +775,12 @@ def test_dl10_the_pinned_definitions_are_what_postgres_prints(database: Engine) 
         }
         predicate = connection.execute(
             text(
-                "SELECT pg_get_expr(tgqual, tgrelid) FROM pg_trigger"
-                " WHERE tgname = 'trg_escrow_intents_guard_listing' AND NOT tgisinternal"
+                "SELECT substring(pg_get_triggerdef(oid) FROM ' WHEN (.*) EXECUTE (FUNCTION|PROCEDURE) ')"
+                " FROM pg_trigger WHERE tgname = 'trg_escrow_intents_guard_listing' AND NOT tgisinternal"
             )
         ).scalar_one()
     assert definitions == readiness.LISTING_CHECK_DEFINITIONS
-    assert " ".join(predicate.split()) == readiness.QUOTE_GUARD_PREDICATE
+    assert readiness.flat_definition(predicate) == readiness.QUOTE_GUARD_PREDICATE
     with database.connect() as connection:
         assert readiness.listing_version_problems(connection) == []
 
