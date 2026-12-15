@@ -67,6 +67,14 @@ RESOLVE_UPHELD = (
     "WHERE id = CAST(:d AS uuid)"
 )
 RESOLVE_REJECTED = RESOLVE_UPHELD.replace("'UPHELD'", "'REJECTED'")
+CLOSE_MARKER = (
+    "UPDATE retention_exceptions SET status = 'CLOSED', resolved_at = now(), closed_at = now() "
+    "WHERE dispute_id = CAST(:d AS uuid)"
+)
+EXTRA_DELTA = (
+    "UPDATE worker_reputation_aggregates SET successful_jobs = successful_jobs + 5, worker_fault_jobs = worker_fault_jobs + 3 "
+    "WHERE worker_id = CAST(:w AS uuid)"
+)
 
 
 # ---- enforced -------------------------------------------------------------------------------------------------
@@ -187,6 +195,7 @@ def test_rejected_with_a_correction_is_refused_at_commit(owner: Engine, native) 
         native,
         [CORRECT, RESOLVE_REJECTED],
         "dispute_rejected_with_correction",
+        "dispute_resolved_with_open_marker",
         "contribution_correction_without_upheld_dispute",
         d=dispute_id,
         j=seeded.job_id,
@@ -220,12 +229,88 @@ def test_the_canonical_pair_commits_with_exactly_its_net_delta(
     start = AGGREGATE[signed.value]
     seeded = seed_job(owner, category=signed.value, aggregate=start)
     dispute_id = insert_open_dispute(owner, seeded, marker=True)
-    manager_script(native, [correct(expected.value), RESOLVE_UPHELD], d=dispute_id, j=seeded.job_id)
+    manager_script(native, [correct(expected.value), RESOLVE_UPHELD, CLOSE_MARKER], d=dispute_id, j=seeded.job_id)
     delta = correction_delta(signed, expected)
+    assert marker_status(owner, dispute_id) == "CLOSED"
     after = snapshot(owner, seeded)
     assert after["dispute"][:2] == ("RESOLVED", "UPHELD")  # type: ignore[index]
     assert after["contribution"] == (signed.value, expected.value, 1, dispute_id)
     assert after["aggregate"] == (start[0] + delta.successful_jobs, start[1] + delta.worker_fault_jobs)
+
+
+@pytest.mark.parametrize("decision", ["UPHELD", "REJECTED"])
+def test_resolution_with_an_open_marker_is_refused_at_commit(owner: Engine, native, decision: str) -> None:  # noqa: F811
+    """An existing retention marker closes atomically with the resolution, for either decision."""
+    seeded = seed_job(owner, aggregate=(1, 0))
+    dispute_id = insert_open_dispute(owner, seeded, marker=True)
+    before = snapshot(owner, seeded)
+    statements = [correct("WORKER_FAULT"), RESOLVE_UPHELD] if decision == "UPHELD" else [RESOLVE_REJECTED]
+    refused(native, statements, "dispute_resolved_with_open_marker", d=dispute_id, j=seeded.job_id)
+    assert snapshot(owner, seeded) == before
+    assert marker_status(owner, dispute_id) == "OPEN"
+
+
+def test_rejected_with_its_marker_closed_commits_and_touches_no_reputation(owner: Engine, native) -> None:  # noqa: F811
+    seeded = seed_job(owner, aggregate=(1, 0))
+    dispute_id = insert_open_dispute(owner, seeded, marker=True)
+    before = snapshot(owner, seeded)
+    manager_script(native, [RESOLVE_REJECTED, CLOSE_MARKER], d=dispute_id)
+    after = snapshot(owner, seeded)
+    assert after["dispute"][:2] == ("RESOLVED", "REJECTED")  # type: ignore[index]
+    assert (after["contribution"], after["aggregate"]) == (before["contribution"], before["aggregate"])
+    assert marker_status(owner, dispute_id) == "CLOSED"
+
+
+def test_a_resolution_without_a_marker_needs_none(owner: Engine, native) -> None:  # noqa: F811
+    """No marker is fabricated: a Dispute that never had one resolves with the pair alone."""
+    seeded = seed_job(owner, aggregate=(1, 0))
+    dispute_id = insert_open_dispute(owner, seeded)
+    manager_script(native, [correct("WORKER_FAULT"), RESOLVE_UPHELD], d=dispute_id, j=seeded.job_id)
+    assert snapshot(owner, seeded)["aggregate"] == (0, 1)
+    with owner.connect() as c:
+        assert c.execute(text("SELECT count(*) FROM retention_exceptions WHERE dispute_id = :d"), {"d": dispute_id}).scalar_one() == 0
+
+
+def test_the_adapter_closes_the_marker_atomically_and_its_replay_is_a_noop(owner: Engine, native) -> None:  # noqa: F811
+    seeded = seed_job(owner, aggregate=(1, 0))
+    dispute_id = insert_open_dispute(owner, seeded, marker=True)
+    adapter = resolver(native, mismatch(C.WORKER_FAULT))
+    assert adapter.resolve(UUID(dispute_id)).state.value == "RESOLVED"
+    settled = snapshot(owner, seeded)
+    assert marker_status(owner, dispute_id) == "CLOSED"
+    assert adapter.resolve(UUID(dispute_id)).state.value == "ALREADY_RESOLVED"
+    assert snapshot(owner, seeded) == settled and settled["aggregate"] == (0, 1)
+
+
+@pytest.mark.parametrize(
+    "order", ["extra-after", "extra-before", "extra-with-zero-delta"], ids=lambda value: value
+)
+def test_an_additional_aggregate_write_in_the_resolution_transaction_is_refused(
+    owner: Engine, native, order: str  # noqa: F811
+) -> None:
+    """The Manager keeps its aggregate UPDATE for finalization, but a resolution transaction writes the aggregate once,
+    through the correction. An extra non-negative delta (it violates no CHECK) before or after it, or next to a zero-delta
+    correction, is a second write and the whole transaction is refused."""
+    seeded = seed_job(owner, aggregate=(1, 0))
+    dispute_id = insert_open_dispute(owner, seeded, marker=True)
+    before = snapshot(owner, seeded)
+    category = "SUCCESS" if order == "extra-with-zero-delta" else "WORKER_FAULT"
+    pair = [correct(category), RESOLVE_UPHELD, CLOSE_MARKER]
+    statements = [EXTRA_DELTA, *pair] if order == "extra-before" else [*pair[:1], EXTRA_DELTA, *pair[1:]]
+    refused(native, statements, "aggregate_second_write_in_transaction", d=dispute_id, j=seeded.job_id, w=seeded.worker_id)
+    assert snapshot(owner, seeded) == before
+    assert marker_status(owner, dispute_id) == "OPEN"
+
+
+def test_one_aggregate_write_per_transaction_leaves_finalization_alone(owner: Engine, native) -> None:  # noqa: F811
+    """A single aggregate write outside a resolution is the existing finalization capability and still commits; a second
+    write to the same row in one transaction does not."""
+    seeded = seed_job(owner, aggregate=(1, 0))
+    manager_script(native, [EXTRA_DELTA], w=seeded.worker_id)
+    assert snapshot(owner, seeded)["aggregate"] == (6, 3)
+    before = snapshot(owner, seeded)
+    refused(native, [EXTRA_DELTA, EXTRA_DELTA], "aggregate_second_write_in_transaction", w=seeded.worker_id)
+    assert snapshot(owner, seeded) == before
 
 
 def test_a_replayed_or_repeated_correction_cannot_apply_a_second_delta(owner: Engine, native) -> None:  # noqa: F811

@@ -202,6 +202,8 @@ Every case is an executed negative; there are no expected failures.
 | A correction commits only with the same Dispute `RESOLVED` as `UPHELD` | NEW deferred constraint trigger on `job_reputation_contributions` (checked at `COMMIT`) | `test_a_correction_that_is_never_resolved_is_refused_at_commit` |
 | `UPHELD` commits only with exactly its correction; `REJECTED` commits with none | NEW deferred constraint trigger on `disputes` (checked at `COMMIT`) | `test_upheld_without_its_correction_is_refused_at_commit`, `test_rejected_with_a_correction_is_refused_at_commit` |
 | The canonical transaction is not refused | n/a | `test_the_canonical_pair_in_one_transaction_commits` and every resolution test |
+| No additional or wrong aggregate delta in a resolution transaction: the aggregate row is written once per transaction (by the correction, also for a zero delta); a second write before or after it is refused | NEW aggregate row guard `BEFORE UPDATE` (`OLD.xmin` is the current transaction). Finalization writes one aggregate row once per transaction and still commits (`test_one_aggregate_write_per_transaction_leaves_finalization_alone`); no full-history recount is assumed | `test_an_additional_aggregate_write_in_the_resolution_transaction_is_refused` (extra non-negative delta after, before, and next to a zero-delta correction) |
+| An existing retention marker is CLOSED in the same transaction as the resolution, for UPHELD and REJECTED; none is fabricated | NEW check in `fn_disputes_check_resolution` (`dispute_resolved_with_open_marker`, at COMMIT) | `test_resolution_with_an_open_marker_is_refused_at_commit`, `test_rejected_with_its_marker_closed_commits_and_touches_no_reputation`, `test_a_resolution_without_a_marker_needs_none`, `test_the_adapter_closes_the_marker_atomically_and_its_replay_is_a_noop`, canonical pair asserts CLOSED |
 | The correction's net delta is applied exactly once, with no stale or double aggregate | the row guard applies it inside the correction statement; a correction exists once, so a second delta is impossible; the adapter re-reads the aggregate and fails closed unless it is exactly `before + delta` | `test_the_canonical_pair_commits_with_exactly_its_net_delta` (five category pairs incl. zero), `test_a_replayed_or_repeated_correction_cannot_apply_a_second_delta`, `test_a_correction_without_an_aggregate_row_is_refused_whole`, `test_aggregate_equals_the_recount_...`, replays in `test_replay_is_a_noop` |
 | Full rollback of decision, correction, aggregate and marker | one transaction | `test_a_fault_after_the_correction_rolls_the_whole_resolution_back` |
 | Manager reads no `reason`, `decision_reason`, `client_id`, `filed_at` of a Dispute | column-level `SELECT` | `test_the_manager_reads_only_the_lifecycle_columns_of_a_dispute` |
@@ -210,17 +212,18 @@ The aggregate has no new writer: the guard runs `SECURITY INVOKER` with the Mana
 added by the guards (they run `SECURITY INVOKER` and read only columns the Manager already holds).
 
 The guards (candidate, the same G3 revision; applied by the test fixture, installed nowhere). Exact SQL is
-`CANDIDATE_G3_GUARDS` in `backend/tests/dispute_pg_support.py`: three functions and three triggers. The row guard also carries the net aggregate delta (R291-04, third round); the resolver no longer issues a delta statement of its own.
+`CANDIDATE_G3_GUARDS` in `backend/tests/dispute_pg_support.py`: four functions and four triggers. The row guard also carries the net aggregate delta (R291-04, third round); the resolver no longer issues a delta statement of its own.
 
 | Trigger | Table | Timing | Raises |
 |---|---|---|---|
 | `trg_job_reputation_contributions_guard_update` | `job_reputation_contributions` | `BEFORE UPDATE` row | `contribution_correction_immutable`, `contribution_correction_without_open_dispute`, `contribution_correction_without_aggregate` |
 | `trg_job_reputation_contributions_check_correction` | `job_reputation_contributions` | `AFTER UPDATE`, `DEFERRABLE INITIALLY DEFERRED` | `contribution_correction_without_upheld_dispute` |
-| `trg_disputes_check_resolution` | `disputes` | `AFTER UPDATE`, `DEFERRABLE INITIALLY DEFERRED`, `WHEN (OLD.status = 'OPEN' AND NEW.status = 'RESOLVED')` | `dispute_upheld_without_correction`, `dispute_rejected_with_correction` |
+| `trg_worker_reputation_aggregates_guard_update` | `worker_reputation_aggregates` | `BEFORE UPDATE` row | `aggregate_second_write_in_transaction` |
+| `trg_disputes_check_resolution` | `disputes` | `AFTER UPDATE`, `DEFERRABLE INITIALLY DEFERRED`, `WHEN (OLD.status = 'OPEN' AND NEW.status = 'RESOLVED')` | `dispute_upheld_without_correction`, `dispute_rejected_with_correction`, `dispute_resolved_with_open_marker` |
 
 All raise `integrity_constraint_violation` (`23000`) with the trigger as `CONSTRAINT`. The canonical order (correct while
-`OPEN`, then resolve) satisfies the row guard at statement time and both deferred checks at `COMMIT`. Downgrade drops the three
-triggers then the three functions. The readiness probe and exact-grant readback gain the three function and trigger names
+`OPEN`, then resolve) satisfies the row guard at statement time and both deferred checks at `COMMIT`. Downgrade drops the four
+triggers then the four functions. The aggregate guard is the one place that reads a system column of a trigger row (`OLD.xmin`); it needs no privilege and no grant, and is the part to challenge first at G3 review. Remaining stated limit: two aggregate writes of the same row in ONE transaction are refused for every Manager writer, which matches finalization (one job, one write) and must be re-confirmed when B-SETTLE or a batch writer is added. The readiness probe and exact-grant readback gain the three function and trigger names
 (`SECURITY INVOKER`, `search_path = pg_catalog`, no `PUBLIC` `EXECUTE`, `tgenabled = 'O'`, deferrable flags). TV1 decides
 whether the guards are wanted; the grants of 5.1 are the same with or without them, but without them the invariant is
 adapter discipline only, which R291-04 does not accept.

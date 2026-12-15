@@ -65,22 +65,22 @@ BEGIN
                       CONSTRAINT = 'trg_job_reputation_contributions_guard_update';
         END IF;
         -- The net lifetime delta is part of the correction: the same statement moves the aggregate, once, because a
-        -- correction can only be written once. A missing aggregate row refuses the whole correction.
-        IF NEW.effective_category IS DISTINCT FROM OLD.effective_category THEN
-            UPDATE public.worker_reputation_aggregates a
-               SET successful_jobs = a.successful_jobs
-                       + (CASE WHEN NEW.effective_category = 'SUCCESS' THEN 1 ELSE 0 END)
-                       - (CASE WHEN OLD.effective_category = 'SUCCESS' THEN 1 ELSE 0 END),
-                   worker_fault_jobs = a.worker_fault_jobs
-                       + (CASE WHEN NEW.effective_category = 'WORKER_FAULT' THEN 1 ELSE 0 END)
-                       - (CASE WHEN OLD.effective_category = 'WORKER_FAULT' THEN 1 ELSE 0 END),
-                   updated_at = clock_timestamp()
-             WHERE a.worker_id = NEW.worker_id;
-            IF NOT FOUND THEN
-                RAISE EXCEPTION 'contribution_correction_without_aggregate'
-                    USING ERRCODE = 'integrity_constraint_violation',
-                          CONSTRAINT = 'trg_job_reputation_contributions_guard_update';
-            END IF;
+        -- correction can only be written once. The aggregate is written even for a zero delta, so that the single
+        -- write per transaction below also fences a separate aggregate UPDATE next to a zero-delta correction. A missing
+        -- aggregate row refuses the whole correction.
+        UPDATE public.worker_reputation_aggregates a
+           SET successful_jobs = a.successful_jobs
+                   + (CASE WHEN NEW.effective_category = 'SUCCESS' THEN 1 ELSE 0 END)
+                   - (CASE WHEN OLD.effective_category = 'SUCCESS' THEN 1 ELSE 0 END),
+               worker_fault_jobs = a.worker_fault_jobs
+                   + (CASE WHEN NEW.effective_category = 'WORKER_FAULT' THEN 1 ELSE 0 END)
+                   - (CASE WHEN OLD.effective_category = 'WORKER_FAULT' THEN 1 ELSE 0 END),
+               updated_at = clock_timestamp()
+         WHERE a.worker_id = NEW.worker_id;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'contribution_correction_without_aggregate'
+                USING ERRCODE = 'integrity_constraint_violation',
+                      CONSTRAINT = 'trg_job_reputation_contributions_guard_update';
         END IF;
     END IF;
     RETURN NEW;
@@ -107,6 +107,23 @@ $g$""",
     AFTER UPDATE ON public.job_reputation_contributions
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION public.fn_job_reputation_contributions_check_correction()""",
+    """CREATE FUNCTION public.fn_worker_reputation_aggregates_guard_update() RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $g$
+BEGIN
+    -- One write per aggregate row per transaction. A resolution transaction writes the aggregate exactly once, through the
+    -- correction; any other aggregate write in it, before or after, is a second write and is refused. Finalization writes
+    -- one aggregate row once per transaction and is unchanged. ``OLD.xmin`` is the transaction that wrote the old version.
+    IF OLD.xmin = pg_current_xact_id()::xid THEN
+        RAISE EXCEPTION 'aggregate_second_write_in_transaction'
+            USING ERRCODE = 'integrity_constraint_violation',
+                  CONSTRAINT = 'trg_worker_reputation_aggregates_guard_update';
+    END IF;
+    RETURN NEW;
+END;
+$g$""",
+    """CREATE TRIGGER trg_worker_reputation_aggregates_guard_update
+    BEFORE UPDATE ON public.worker_reputation_aggregates
+    FOR EACH ROW EXECUTE FUNCTION public.fn_worker_reputation_aggregates_guard_update()""",
     """CREATE FUNCTION public.fn_disputes_check_resolution() RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $g$
 BEGIN
@@ -114,6 +131,10 @@ BEGIN
            SELECT 1 FROM public.job_reputation_contributions c
             WHERE c.job_id = NEW.job_id AND c.correction_version = 1 AND c.corrected_by_dispute_id = NEW.id) THEN
         RAISE EXCEPTION 'dispute_upheld_without_correction'
+            USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = 'trg_disputes_check_resolution';
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.retention_exceptions e WHERE e.dispute_id = NEW.id AND e.status = 'OPEN') THEN
+        RAISE EXCEPTION 'dispute_resolved_with_open_marker'
             USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = 'trg_disputes_check_resolution';
     END IF;
     IF NEW.decision = 'REJECTED' AND EXISTS (
