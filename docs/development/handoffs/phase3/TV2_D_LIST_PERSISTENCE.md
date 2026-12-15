@@ -24,7 +24,7 @@ Out: `provider_registrations` (B04B-P, §6), admission, funded `BIND`, Job fundi
 
 ## 2. Migration
 
-One revision on TV2's single lane, provisionally `0024_listing_versions`, parent `0023_escrow_intent_schema`. The parent is re-verified at implementation time against the single accepted head of `main`; `0021`, `0022` (#271) and `0023` (#273) are not taken as landed here. It follows the `0023` pattern: live preflight, offline SQL refused, `lock_timeout = '10s'`, privilege read-back before and after.
+One revision on TV2's single lane, provisionally `0024_listing_versions`, parent `0023_escrow_intent_schema`. The parent is re-verified at implementation time against the single accepted head of `main`; At `8b823253`, `0022` (#271) is on `main`; `0023` (#273, head `ea400e33`) is still open, so this revision cannot be reviewed as a head until it lands or is re-parented. It follows the `0023` pattern: live preflight, offline SQL refused, `lock_timeout = '10s'`, privilege read-back before and after.
 
 ### 2.1 Columns and constraints
 
@@ -160,7 +160,7 @@ No `INSERT` on the price column (decision P1). No `INSERT` or `UPDATE` on `listi
 
 - Readiness gains the new head by name, both new triggers and their body fingerprints.
 - The funded price write in the Listing adapter fails closed when `trg_gpu_listings_versions` is missing or disabled, as `D7_READY` does today for the identity guard.
-- Downgrade refuses, with both tables locked `ACCESS EXCLUSIVE`, while any Listing has a non-null funded price or any intent has committed quote terms. Version counters alone do not block it. The second condition matters: a downgrade and upgrade restarts versions at 1, and an old stored quote could then match again.
+- Downgrade refuses, with both tables locked `ACCESS EXCLUSIVE`, while any Listing has a non-null funded price, a `listing_version` or `price_version` other than 1, or any intent has committed quote terms. Versions never decrease (P2-01 of TV1's review): a downgrade and upgrade would restart them at 1, so an old `expected_listing_version` or stored quote could match again. Only a pristine database (no edit, no price, no quote since the upgrade) can downgrade. A rollback that must keep versions is a separate mechanism and is not proposed here.
 
 ## 3. Listing writers
 
@@ -255,7 +255,7 @@ Refusal name proposed: `PROVIDER_STALE`, after `LISTING_CHANGED`. The on-chain c
 
 | ID | Oracle |
 |---|---|
-| DL-01 | upgrade gives one head, versions 1 and null price on existing rows, `updated_at` unchanged; downgrade refuses with a priced Listing or a committed quote |
+| DL-01 | upgrade gives one head, versions 1 and null price on existing rows, `updated_at` unchanged; downgrade refuses with a priced Listing, a committed quote, or any Listing edited once since the upgrade (including an unpriced one); a pristine downgrade is allowed |
 | DL-02 | `1.0`, a fraction, zero, negative, `2^256`, `NaN` and `Infinity` are refused; `2^256 - 1` is stored exactly |
 | DL-03 | each row of the bump table; the API login cannot write either version; overflow refuses the whole write |
 | DL-04 | price edit and `commit_quote` in both commit orders: the quote holds the current price or is refused |
@@ -266,6 +266,8 @@ Refusal name proposed: `PROVIDER_STALE`, after `LISTING_CHANGED`. The on-chain c
 ## 8. Decisions needed
 
 ### TV1
+
+Direction recorded by TV1 on #277 (`DESIGN_DIRECTION_ACCEPTED / HOLD_G3_REMEDIATION`, static review of `3244e24f`): T1 conditional on landed `0023`, corrected design and exact DDL/ACL review; T2 and T3 accepted in direction; T4 accepted (inert slice, B04B-P mandatory before funded activation, no competing revision); T5 accepted in direction subject to native competing-lock tests and a check against existing writer paths; T6 accepted; T7 accepted (refuse, follow the no-Job, reclaim and settle rules, a database change cannot revoke a disclosed signature); T8 revised as P2-01 above. Not a final G3.
 
 | ID | Question | TV2 proposal |
 |---|---|---|
@@ -279,6 +281,8 @@ Refusal name proposed: `PROVIDER_STALE`, after `LISTING_CHANGED`. The on-chain c
 | T8 | Downgrade rule of §2.5? | as written |
 
 ### TV4
+
+TV1's proposed direction for P1 to P9: funded price by the versioned write only; legacy Create and `PATCH` kept; canonical integer amount and cap checks; typed refusals with an agreed public mapping; fresh terms on the same intent only while none are committed; create reserves no capacity; pause and resume invalidate stored quotes; worker security hold and readiness policy, with its fence order, and provider and payee currentness to be settled with TV3. TV4's agreement is still to be recorded.
 
 | ID | Question | TV2 proposal |
 |---|---|---|
