@@ -1,0 +1,220 @@
+"""PostgreSQL provider of :class:`~gpu_marketplace.disputes.resolution_ports.DisputeResolution`
+(``TX-RESOLVE-DISPUTE``).
+
+One ``READ COMMITTED`` unit of work under the native Manager login. Order (database design 9.5 C, fence delta 3.4.1):
+
+1. unlocked locator read (Job, Listing, Worker of the Dispute);
+2. the Worker lock SHARED, then the hold read in a LATER statement; a held Worker leaves the Dispute ``OPEN`` and
+   writes nothing (D02);
+3. Listing, Job, Dispute locks, then the locator is rechecked; a ``RESOLVED`` Dispute is a no-op;
+4. the verdict of the protected capability (``ProtectedVerdictPort``); a refusal rolls back and a NEW short
+   transaction records the 15 minute retry (``attempts + 1``, ``next_retry_at = now + 15 minutes``);
+5. ``MISMATCH`` is ``UPHELD``: the contribution row, then the aggregate row, are locked; the contribution is corrected
+   once (``correction_version 0 -> 1``) and the single net delta is applied once; ``MATCH`` is ``REJECTED`` and
+   touches no reputation;
+6. the Dispute becomes ``RESOLVED`` and an existing retention exception is closed; one COMMIT.
+
+The reference, its seed and its expected values never enter this module. The signed receipt is never updated.
+
+NEEDS G3: the Manager holds none of the Dispute or correction privileges below at ``0023``
+(``TV2_B_DIS_IMPLEMENTATION.md`` section 5). Without them this provider fails closed with ``DependencyUnavailable``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from uuid import UUID
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
+from gpu_marketplace.disputes.comparison_ports import Comparison, DisputeSubject, Refused
+from gpu_marketplace.disputes.policy import ADJUDICATION_RETRY, correction_delta
+from gpu_marketplace.disputes.resolution_ports import (
+    ProtectedVerdict,
+    ProtectedVerdictPort,
+    Resolution,
+    ResolutionState,
+)
+from gpu_marketplace.jobs.cancel_ports import CommitOutcomeUnknown
+from gpu_marketplace.jobs.reputation_policy import ReputationCategory
+from gpu_marketplace.repositories.unit_of_work import (
+    MANAGER_IDENTITY,
+    Abandon,
+    CommitRolledBack,
+    CommitUnknown,
+    DependencyUnavailable,
+    PostgresUnitOfWork,
+    Transaction,
+)
+from gpu_marketplace.repositories.worker_fence import lock_worker_shared, worker_is_held
+
+UPHELD_REASON = "The signed outcome differs from the protected reference."
+REJECTED_REASON = "The signed outcome matches the protected reference."
+
+_LOCATOR = text(
+    "SELECT d.job_id, j.listing_id, j.worker_id FROM public.disputes AS d "
+    "JOIN public.jobs AS j ON j.id = d.job_id WHERE d.id = :dispute"
+)
+_LOCK_LISTING = text("SELECT id FROM public.gpu_listings WHERE id = :listing FOR UPDATE")
+_LOCK_JOB = text("SELECT listing_id, worker_id FROM public.jobs WHERE id = :job FOR UPDATE")
+_LOCK_DISPUTE = text(
+    "SELECT job_id, signed_result_id, status, decision FROM public.disputes WHERE id = :dispute FOR UPDATE"
+)
+_LOCK_CONTRIBUTION = text(
+    "SELECT worker_id, effective_category, correction_version FROM public.job_reputation_contributions "
+    "WHERE job_id = :job FOR UPDATE"
+)
+_LOCK_AGGREGATE = text(
+    "SELECT successful_jobs, worker_fault_jobs FROM public.worker_reputation_aggregates "
+    "WHERE worker_id = :worker FOR UPDATE"
+)
+_CORRECT = text(
+    "UPDATE public.job_reputation_contributions SET effective_category = :category, correction_version = 1, "
+    "corrected_by_dispute_id = :dispute, updated_at = pg_catalog.clock_timestamp() "
+    "WHERE job_id = :job AND correction_version = 0 RETURNING job_id"
+)
+_APPLY_DELTA = text(
+    "UPDATE public.worker_reputation_aggregates SET successful_jobs = successful_jobs + :successful, "
+    "worker_fault_jobs = worker_fault_jobs + :fault, updated_at = pg_catalog.clock_timestamp() "
+    "WHERE worker_id = :worker RETURNING worker_id"
+)
+_RESOLVE = text(
+    "UPDATE public.disputes SET status = 'RESOLVED', decision = :decision, "
+    "resolved_at = pg_catalog.clock_timestamp(), decision_reason = :reason, next_retry_at = NULL "
+    "WHERE id = :dispute AND status = 'OPEN' RETURNING id"
+)
+_CLOSE_EXCEPTION = text(
+    "UPDATE public.retention_exceptions SET status = 'CLOSED', resolved_at = pg_catalog.clock_timestamp(), "
+    "closed_at = pg_catalog.clock_timestamp() WHERE dispute_id = :dispute AND status = 'OPEN'"
+)
+_SCHEDULE_RETRY = text(
+    "UPDATE public.disputes SET next_retry_at = pg_catalog.clock_timestamp() + CAST(:interval AS pg_catalog.interval), "
+    "resolution_attempts = resolution_attempts + 1 WHERE id = :dispute AND status = 'OPEN' RETURNING id"
+)
+
+_RETRY_NEEDED = object()
+
+
+class _Locked:
+    __slots__ = ("job_id", "result_id", "status", "decision", "worker_id")
+
+    def __init__(self, job_id: UUID, result_id: UUID, status: str, decision: str | None, worker_id: UUID) -> None:
+        self.job_id, self.result_id, self.status, self.decision, self.worker_id = (
+            job_id,
+            result_id,
+            status,
+            decision,
+            worker_id,
+        )
+
+
+def _lock_prefix(tx: Transaction, dispute_id: UUID) -> _Locked | Abandon[Resolution]:
+    """Steps 1 to 3. Returns the locked Dispute, or the Abandon that ends the transaction."""
+    located = tx.execute(_LOCATOR, {"dispute": dispute_id}).one_or_none()
+    if located is None:
+        return Abandon(Resolution(ResolutionState.NOT_FOUND, dispute_id))
+    lock_worker_shared(tx, located.worker_id)
+    if worker_is_held(tx, located.worker_id):
+        return Abandon(Resolution(ResolutionState.DEFERRED_HELD, dispute_id))
+    tx.execute(_LOCK_LISTING, {"listing": located.listing_id})
+    job = tx.execute(_LOCK_JOB, {"job": located.job_id}).one_or_none()
+    dispute = tx.execute(_LOCK_DISPUTE, {"dispute": dispute_id}).one_or_none()
+    if (
+        job is None
+        or dispute is None
+        or (job.listing_id, job.worker_id) != (located.listing_id, located.worker_id)
+        or dispute.job_id != located.job_id
+    ):
+        raise DependencyUnavailable()  # the locator changed: nothing may be written on a stale view
+    if dispute.status == "RESOLVED":
+        return Abandon(Resolution(ResolutionState.ALREADY_RESOLVED, dispute_id, decision=dispute.decision))
+    return _Locked(dispute.job_id, dispute.signed_result_id, dispute.status, dispute.decision, located.worker_id)
+
+
+def _resolve(tx: Transaction, dispute_id: UUID, verdicts: ProtectedVerdictPort) -> Resolution | Abandon:
+    locked = _lock_prefix(tx, dispute_id)
+    if isinstance(locked, Abandon):
+        return locked
+    subject = DisputeSubject(dispute_id=dispute_id, job_id=locked.job_id, result_id=locked.result_id)
+    verdict = verdicts.verdict(subject)
+    if isinstance(verdict, Refused):
+        return Abandon(_RETRY_NEEDED)
+    if type(verdict) is not ProtectedVerdict or verdict.subject != subject:
+        raise DependencyUnavailable()
+    corrected = False
+    if verdict.comparison is Comparison.MISMATCH:
+        contribution = tx.execute(_LOCK_CONTRIBUTION, {"job": locked.job_id}).one_or_none()
+        aggregate = tx.execute(_LOCK_AGGREGATE, {"worker": locked.worker_id}).one_or_none()
+        if (
+            contribution is None
+            or aggregate is None
+            or contribution.worker_id != locked.worker_id
+            or contribution.correction_version != 0
+        ):
+            raise DependencyUnavailable()
+        assert verdict.expected_category is not None
+        delta = correction_delta(ReputationCategory(contribution.effective_category), verdict.expected_category)
+        if tx.execute(
+            _CORRECT,
+            {"category": verdict.expected_category.value, "dispute": dispute_id, "job": locked.job_id},
+        ).one_or_none() is None:
+            raise DependencyUnavailable()
+        if not delta.is_zero and tx.execute(
+            _APPLY_DELTA,
+            {"successful": delta.successful_jobs, "fault": delta.worker_fault_jobs, "worker": locked.worker_id},
+        ).one_or_none() is None:
+            raise DependencyUnavailable()
+        decision, reason, corrected = "UPHELD", UPHELD_REASON, True
+    else:
+        decision, reason = "REJECTED", REJECTED_REASON
+    if tx.execute(_RESOLVE, {"decision": decision, "reason": reason, "dispute": dispute_id}).one_or_none() is None:
+        raise DependencyUnavailable()
+    tx.execute(_CLOSE_EXCEPTION, {"dispute": dispute_id})
+    return Resolution(ResolutionState.RESOLVED, dispute_id, decision=decision, correction_applied=corrected)
+
+
+def _schedule_retry(tx: Transaction, dispute_id: UUID) -> Resolution | Abandon:
+    locked = _lock_prefix(tx, dispute_id)
+    if isinstance(locked, Abandon):
+        return locked
+    interval = f"{int(ADJUDICATION_RETRY.total_seconds())} seconds"
+    if tx.execute(_SCHEDULE_RETRY, {"interval": interval, "dispute": dispute_id}).one_or_none() is None:
+        raise DependencyUnavailable()
+    return Resolution(ResolutionState.RETRY_SCHEDULED, dispute_id)
+
+
+class PostgresDisputeResolution:
+    """``sessions`` must connect as the native login ``gpm_manager_app``; any other login is ``DependencyUnavailable``."""
+
+    def __init__(
+        self,
+        sessions: Callable[[], Session],
+        verdicts: ProtectedVerdictPort,
+        *,
+        lock_timeout_ms: int,
+        statement_timeout_ms: int,
+    ) -> None:
+        self._verdicts = verdicts
+        self._uow = PostgresUnitOfWork(
+            sessions,
+            identity=MANAGER_IDENTITY,
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=statement_timeout_ms,
+        )
+
+    def resolve(self, dispute_id: UUID, *, report: UowCleanupReportSink | None = None) -> Resolution:
+        outcome = self._write(lambda tx: _resolve(tx, dispute_id, self._verdicts), report)
+        if outcome is not _RETRY_NEEDED:
+            return outcome
+        # The verdict was refused and the first transaction is rolled back; record the retry in a new short one.
+        return self._write(lambda tx: _schedule_retry(tx, dispute_id), report)
+
+    def _write(self, work: Callable[[Transaction], Resolution | Abandon], report: UowCleanupReportSink | None):
+        result = self._uow.write(work, report=report)
+        if isinstance(result, CommitUnknown):
+            raise CommitOutcomeUnknown()
+        if isinstance(result, CommitRolledBack):
+            raise DependencyUnavailable(sqlstate=result.sqlstate)
+        return result.value
