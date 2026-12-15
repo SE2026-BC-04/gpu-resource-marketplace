@@ -413,9 +413,8 @@ def test_ba10_only_a_finalized_matching_bound_row_admits(  # noqa: ANN001
     elif setup == "quarantined":
         seed_escrow(candidate, value)
         with candidate.begin() as connection:
-            connection.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = 'TEST_FAULT'"))
-    else:
-        seed_escrow(candidate, value, checkpoint=False)
+            connection.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = 'TEST_FAULT', generation = generation + 1"))
+    # else: no stream at all (blocks cannot exist without a checkpoint), so there is no checkpoint to read
 
     if isinstance(expected, AdmitResult):
         assert admit(admission, market, intent_id).result is expected
