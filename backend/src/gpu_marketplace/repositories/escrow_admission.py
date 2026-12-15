@@ -12,8 +12,11 @@ fail with ``IntentStoreUnavailable`` and write nothing.
   intent row lock.
 
 What stays here, because it cannot be computed in the database: the simulation reference (the oracle algorithm), the
-Job id it is derived from, the typed result and the unknown-``COMMIT`` mapping. Nothing is read from the caller that the
-function does not re-verify: the Listing, its Worker, the count and the duration are compared with the locked rows.
+Job id it is derived from, the typed result and the unknown-``COMMIT`` mapping. The reference fields are confined to the
+existing approved contract of Phase 2 ``POST /jobs`` (the same trusted API process computes them with
+``create_simulation_reference``; the table CHECKs fix their shape; no protected oracle material is read or exposed). The
+caller supplies no deployment or kind: both come from the database pin. The Listing, its Worker, the count and the
+duration the caller passes are compared with the locked rows.
 
 Not here yet, and named so: the provider and payee fence and the registry stream fence (B04B-P #295).
 """
@@ -26,7 +29,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import text
 
-from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey, require
+from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, require
 from gpu_marketplace.escrow_intents.admission import (
     AbortOutcome,
     AbortResult,
@@ -52,8 +55,8 @@ _LOCATE = text(
     " JOIN gpu_listings l ON l.id = i.listing_id WHERE i.intent_id = :id AND i.client_id = :client"
 )
 _ADMIT = text(
-    "SELECT r_result, r_job FROM public.fn_admit_intent(:intent, :client, :correlation, :job, :worker, :chain,"
-    " :contract, :deployment, :count, :duration, :seed, :algorithm, :outcome, :reason, :digest)"
+    "SELECT r_result, r_job FROM public.fn_admit_intent(:intent, :client, :correlation, :job, :worker,"
+    " :count, :duration, :seed, :algorithm, :outcome, :reason, :digest)"
 )
 _ABORT = text("SELECT r_result, r_job FROM public.fn_abort_intent(:intent)")
 
@@ -82,11 +85,9 @@ def _result(kind: type[Any], name: str) -> Any:
 class PostgresIntentAdmission:
     """ADMIT only. Build it on the API unit of work."""
 
-    def __init__(self, unit_of_work: PostgresUnitOfWork, *, escrow_stream: DeploymentKey) -> None:
-        """``escrow_stream`` is the manifest-pinned JobEscrow deployment, never read from the quote."""
-        require(isinstance(escrow_stream, DeploymentKey), "escrow_stream")
+    def __init__(self, unit_of_work: PostgresUnitOfWork) -> None:
+        """The pinned JobEscrow deployment is a database fact (``fn_job_escrow_pin``), never an argument."""
         self._unit = unit_of_work
-        self._stream = escrow_stream
 
     def admit(self, *, intent_id: UUID, client_id: UUID, correlation_id: UUID) -> AdmitOutcome:
         require(isinstance(intent_id, UUID) and isinstance(client_id, UUID), "ids")
@@ -112,9 +113,6 @@ class PostgresIntentAdmission:
                     "correlation": correlation_id,
                     "job": job_id,
                     "worker": located.worker_id,
-                    "chain": self._stream.chain_id,
-                    "contract": self._stream.contract,
-                    "deployment": self._stream.deployment_id,
                     "count": located.requested_gpu_count,
                     "duration": located.duration_seconds,
                     "seed": reference.seed_value,

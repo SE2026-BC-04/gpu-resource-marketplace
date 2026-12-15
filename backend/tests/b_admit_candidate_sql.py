@@ -22,8 +22,7 @@ from __future__ import annotations
 import re
 
 ADMIT_SIGNATURE = (
-    "public.fn_admit_intent(uuid, uuid, uuid, uuid, uuid, bigint, bytea, bytea, integer, integer, bigint, text, text,"
-    " text, text)"
+    "public.fn_admit_intent(uuid, uuid, uuid, uuid, uuid, integer, integer, bigint, text, text, text, text)"
 )
 ABORT_SIGNATURE = "public.fn_abort_intent(uuid)"
 
@@ -63,9 +62,119 @@ CREATE TRIGGER trg_escrow_intents_guard_decision BEFORE UPDATE ON public.escrow_
 """
 
 # The guard reads the two functions, so it is created after them (see ``INSTALL`` order).
+# The manifest pin of the JobEscrow stream and of the EscrowBound kind topic. No table: the body is installed by the
+# deployment from the validated manifest, like the cutover marker. Shipped inert: no row means "not pinned", and the
+# admit function then fails closed. Only the definer owner calls it; no runtime role holds ``EXECUTE``.
+PIN_FUNCTION = """
+CREATE FUNCTION public.fn_job_escrow_pin() RETURNS TABLE (p_chain bigint, p_contract bytea, p_deployment bytea,
+    p_bound_topic bytea)
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $pin$ SELECT NULL::bigint, NULL::bytea, NULL::bytea, NULL::bytea WHERE false $pin$;
+REVOKE ALL ON FUNCTION public.fn_job_escrow_pin() FROM PUBLIC;
+"""
+
+
+def pin_body(chain: int, contract: bytes, deployment: bytes, bound_topic: bytes) -> str:
+    """The deployment's replacement of the inert body (fixture authority in the tests)."""
+    return (
+        "CREATE OR REPLACE FUNCTION public.fn_job_escrow_pin() RETURNS TABLE (p_chain bigint, p_contract bytea,"
+        " p_deployment bytea, p_bound_topic bytea) LANGUAGE sql STABLE SECURITY INVOKER"
+        " SET search_path = pg_catalog, pg_temp AS $pin$ SELECT "
+        f"{chain}::bigint, '\\x{contract.hex()}'::bytea, '\\x{deployment.hex()}'::bytea, "
+        f"'\\x{bound_topic.hex()}'::bytea $pin$"
+    )
+
+
+# C-3: the inert funded-cutover marker and the deferred consistency pair. The marker is ``NULL`` (inert): the ``WHEN``
+# predicate of the Job trigger is false and a Phase 2 insert is unchanged. A deployment's G4 revision replaces the body.
+CUTOVER_MARKER = """
+CREATE FUNCTION public.fn_funded_cutover_seq() RETURNS bigint
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $cutover$ SELECT NULL::bigint $cutover$;
+REVOKE ALL ON FUNCTION public.fn_funded_cutover_seq() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.fn_funded_cutover_seq() TO gpm_api_rw
+"""
+
+ADMITTED_CONSISTENCY = """
+CREATE FUNCTION public.fn_escrow_intents_admitted_consistency() RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $consistency$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM public.jobs j
+         WHERE j.id = NEW.job_id AND j.client_id = NEW.client_id AND j.listing_id = NEW.listing_id
+           AND j.requested_gpu_count = NEW.requested_gpu_count AND j.duration_seconds = NEW.duration_seconds
+           AND j.idempotency_key IS NULL AND j.request_sha256 IS NULL AND j.status = 'QUEUED') THEN
+        RAISE EXCEPTION 'escrow_intent_admitted_without_job' USING ERRCODE = 'integrity_constraint_violation',
+            CONSTRAINT = 'trg_escrow_intents_admitted_consistency';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM public.chain_escrows e
+         WHERE e.chain_id = NEW.chain_id AND e.contract = NEW.contract AND e.deployment_id = NEW.deployment_id
+           AND e.escrow_id = NEW.escrow_id AND e.state = 2 AND e.payer = NEW.payer AND e.payee = NEW.payee
+           AND e.amount = NEW.amount AND e.expires_at = NEW.expires_at) THEN
+        RAISE EXCEPTION 'escrow_intent_admitted_without_bound_escrow'
+            USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = 'trg_escrow_intents_admitted_consistency';
+    END IF;
+    RETURN NULL;
+END;
+$consistency$;
+REVOKE ALL ON FUNCTION public.fn_escrow_intents_admitted_consistency() FROM PUBLIC;
+CREATE CONSTRAINT TRIGGER trg_escrow_intents_admitted_consistency
+    AFTER UPDATE OF state ON public.escrow_intents
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW WHEN (NEW.state = 'ADMITTED' AND OLD.state = 'PENDING')
+    EXECUTE FUNCTION public.fn_escrow_intents_admitted_consistency();
+"""
+
+FUNDED_JOB_CONSISTENCY = """
+CREATE FUNCTION public.fn_jobs_funded_consistency() RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $funded$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM public.escrow_intents i
+         WHERE i.job_id = NEW.id AND i.state = 'ADMITTED' AND i.client_id = NEW.client_id
+           AND i.listing_id = NEW.listing_id AND i.requested_gpu_count = NEW.requested_gpu_count
+           AND i.duration_seconds = NEW.duration_seconds) THEN
+        RAISE EXCEPTION 'job_without_admitted_intent' USING ERRCODE = 'integrity_constraint_violation',
+            CONSTRAINT = 'trg_jobs_funded_consistency';
+    END IF;
+    RETURN NULL;
+END;
+$funded$;
+REVOKE ALL ON FUNCTION public.fn_jobs_funded_consistency() FROM PUBLIC;
+CREATE CONSTRAINT TRIGGER trg_jobs_funded_consistency
+    AFTER INSERT ON public.jobs
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW WHEN (public.fn_funded_cutover_seq() IS NOT NULL
+                       AND NEW.enqueue_seq > public.fn_funded_cutover_seq())
+    EXECUTE FUNCTION public.fn_jobs_funded_consistency();
+"""
+
+
+def marker_body(value: int | None) -> str:
+    """The G4 activation replaces the marker body; the tests use it as fixture authority only."""
+    literal = "NULL::bigint" if value is None else f"{value}::bigint"
+    return (
+        "CREATE OR REPLACE FUNCTION public.fn_funded_cutover_seq() RETURNS bigint LANGUAGE sql STABLE"
+        " SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $cutover$ SELECT " + literal + " $cutover$"
+    )
+
+
 ADMIT_FUNCTION = f"""
 CREATE FUNCTION public.fn_admit_intent(p_intent uuid, p_client uuid, p_correlation uuid, p_job uuid, p_worker uuid,
-    p_chain bigint, p_contract bytea, p_deployment bytea, p_count integer, p_duration integer, p_seed bigint, p_algorithm text, p_outcome text, p_reason text, p_digest text)
+    p_count integer, p_duration integer, p_seed bigint, p_algorithm text, p_outcome text, p_reason text, p_digest text)
 RETURNS TABLE (r_result text, r_job uuid)
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -83,6 +192,7 @@ DECLARE
     v_s RECORD;
     v_held boolean;
     v_stream text;
+    v_pin RECORD;
 BEGIN
     -- 1. the Worker fence, from an unlocked locator read (the Listing's Worker is immutable)
     SELECT l.worker_id INTO v_worker FROM public.escrow_intents i
@@ -109,9 +219,11 @@ BEGIN
        OR p_count <> v_i.requested_gpu_count OR p_duration <> v_i.duration_seconds THEN
         RETURN QUERY SELECT 'TRUSTED_STATE_FAILURE'::text, NULL::uuid; RETURN;
     END IF;
-    IF v_i.quote_committed_at IS NOT NULL AND (v_i.chain_id, v_i.contract, v_i.deployment_id)
-       IS DISTINCT FROM (p_chain, p_contract, p_deployment) THEN
-        RETURN QUERY SELECT 'TRUSTED_STATE_FAILURE'::text, NULL::uuid; RETURN;  -- not the manifest-pinned deployment
+    -- the manifest pin is a database fact the caller cannot choose; no row means "not pinned": fail closed
+    SELECT * INTO v_pin FROM public.fn_job_escrow_pin();
+    IF NOT FOUND OR (v_i.quote_committed_at IS NOT NULL AND (v_i.chain_id, v_i.contract, v_i.deployment_id)
+       IS DISTINCT FROM (v_pin.p_chain, v_pin.p_contract, v_pin.p_deployment)) THEN
+        RETURN QUERY SELECT 'TRUSTED_STATE_FAILURE'::text, NULL::uuid; RETURN;
     END IF;
     -- 4. the JobEscrow stream fence (shared), 5. the payer wallet lock, 6. the escrow lock
     IF v_i.quote_committed_at IS NOT NULL THEN
@@ -190,6 +302,9 @@ BEGIN
          WHERE ev.chain_id = v_i.chain_id AND ev.contract = v_i.contract AND ev.deployment_id = v_i.deployment_id
            AND ev.tx_hash = v_e.binding_tx_hash AND ev.log_index = v_e.binding_log_index
            AND ev.action_id = v_a.action_id AND ev.action_digest = v_a.expected_digest
+           -- the decoded EscrowBound: pinned kind topic, this escrow, this action, the action digest as data
+           AND pg_catalog.cardinality(ev.topics) = 3 AND ev.topics[1] = v_pin.p_bound_topic
+           AND ev.topics[2] = v_i.escrow_id AND ev.topics[3] = v_a.action_id AND ev.data = v_a.expected_digest
            AND ev.block_number <= v_c.block_number) THEN
         RETURN QUERY SELECT 'TRUSTED_STATE_FAILURE'::text, NULL::uuid; RETURN;
     END IF;
@@ -272,9 +387,10 @@ BEGIN
     ELSIF v_i.state = 'ABORTED_NO_JOB' THEN
         RETURN QUERY SELECT 'ALREADY_ABORTED'::text, NULL::uuid; RETURN;
     END IF;
-    -- Eligibility, read under the intent lock. ``admit_by`` passed is necessary and never sufficient: an in-flight
-    -- (PENDING) BIND attempt must be reconciled first, because it may still become a finalized BOUND.
-    IF v_i.quote_committed_at IS NOT NULL AND pg_catalog.clock_timestamp() < v_i.admit_by THEN
+    -- Eligibility, read under the intent lock, for every intent (quoted or not): ``admit_by`` passed is necessary and
+    -- never sufficient, and there is no early abort. An in-flight (PENDING) BIND attempt must be reconciled first,
+    -- because it may still become a finalized BOUND.
+    IF pg_catalog.clock_timestamp() < v_i.admit_by THEN
         RETURN QUERY SELECT 'NOT_ELIGIBLE'::text, NULL::uuid; RETURN;
     END IF;
     IF EXISTS (SELECT 1 FROM public.chain_actions a WHERE a.kind = 'BIND' AND a.obligation_id = p_intent
@@ -299,9 +415,12 @@ def _statements(*blocks: str) -> tuple[str, ...]:
     """One statement each: a function body never has REVOKE, GRANT or CREATE TRIGGER at the start of a line."""
     parts: list[str] = []
     for block in blocks:
-        parts += [part.strip().rstrip(";") for part in re.split(r";\n(?=REVOKE|GRANT|CREATE TRIGGER)", block.strip())]
+        parts += [part.strip().rstrip(";") for part in re.split(r";\n(?=REVOKE|GRANT|CREATE TRIGGER|CREATE CONSTRAINT TRIGGER)", block.strip())]
     return tuple(part for part in parts if part)
 
 
 # The functions first, then the guard that names them.
-INSTALL = _statements(ADMIT_FUNCTION, ABORT_FUNCTION, DECISION_GUARD)
+INSTALL = _statements(
+    PIN_FUNCTION, CUTOVER_MARKER, ADMIT_FUNCTION, ABORT_FUNCTION, DECISION_GUARD, ADMITTED_CONSISTENCY,
+    FUNDED_JOB_CONSISTENCY,
+)

@@ -20,7 +20,7 @@ from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
-from b_admit_candidate_sql import INSTALL
+from b_admit_candidate_sql import ADMIT_SIGNATURE, ABORT_SIGNATURE, INSTALL, marker_body, pin_body
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import DBAPIError
@@ -68,6 +68,8 @@ from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins, rol
 from test_storage_repository_postgres import finished, finished_durable, rejected
 
 CORRELATION = UUID(int=99)
+FUNDED_TOPIC = (0xF1).to_bytes(32, "big")  # stand-ins for the pinned topic0 of EscrowFunded and EscrowBound
+BOUND_TOPIC = (0xB0).to_bytes(32, "big")
 ACTION_ID = b"\xa1" * 32  # the canonical identity and digest the BIND action of an intent carries
 ACTION_DIGEST = b"\xa2" * 32
 
@@ -85,11 +87,17 @@ def candidate(database: Engine) -> Engine:  # noqa: F811
     with database.begin() as connection:
         for statement in INSTALL:
             connection.exec_driver_sql(statement)
+        set_pin(connection, terms().deployment)
     return database
 
 
-def build(unit: PostgresUnitOfWork, stream: DeploymentKey | None = None) -> PostgresIntentAdmission:  # noqa: F811
-    return PostgresIntentAdmission(unit, escrow_stream=stream or terms().deployment)
+def set_pin(connection: Connection, stream: DeploymentKey) -> None:
+    """The deployment's installation of the manifest pin (fixture authority; the shipped body pins nothing)."""
+    connection.exec_driver_sql(pin_body(stream.chain_id, stream.contract, stream.deployment_id, BOUND_TOPIC))
+
+
+def build(unit: PostgresUnitOfWork) -> PostgresIntentAdmission:  # noqa: F811
+    return PostgresIntentAdmission(unit)
 
 
 def manager_unit(logins: Logins, unit_class: type[PostgresUnitOfWork] = PostgresUnitOfWork) -> PostgresUnitOfWork:  # noqa: F811
@@ -118,7 +126,12 @@ def _chain_block(connection: Connection, stream: DeploymentKey, number: int) -> 
 
 
 def _chain_event(
-    connection: Connection, stream: DeploymentKey, number: int, *, action: tuple[bytes, bytes] | None = None
+    connection: Connection,
+    stream: DeploymentKey,
+    number: int,
+    topics: list[bytes],
+    *,
+    action: tuple[bytes, bytes] | None = None,
 ) -> bytes:
     tx = (1000 + number).to_bytes(32, "big")
     connection.execute(
@@ -132,8 +145,8 @@ def _chain_event(
             "tx": tx,
             "number": number,
             "hash": number.to_bytes(32, "big"),
-            "topics": [(number).to_bytes(32, "big")],
-            "data": b"",
+            "topics": topics,
+            "data": b"" if action is None else action[1],
             "action_id": None if action is None else action[0],
             "action_digest": None if action is None else action[1],
         },
@@ -164,7 +177,8 @@ def seed_escrow(
     ``BOUND``) and, for a bound escrow, the ``BIND`` action of the intent that the binding event closed.
 
     ``bind`` is ``ok``, ``none`` (no action), ``pending`` (an in-flight attempt, no closing event), ``other-escrow`` (the
-    action's business id is another escrow) or ``digest`` (the event carries another digest than the action).
+    action's business id is another escrow), ``digest`` (the event carries another digest than the action) or
+    ``wrong-kind`` (the matching key, action and digest, but the topic of another event kind).
     ``override`` changes a stored escrow column (``payee``, ``amount``). Chain rows are written by the owner with triggers
     off: fixture authority, not a production path.
     """
@@ -184,7 +198,7 @@ def seed_escrow(
         if state == 0:
             return
         _chain_block(connection, stream, 11)
-        funding = _chain_event(connection, stream, 11)
+        funding = _chain_event(connection, stream, 11, [FUNDED_TOPIC, value.escrow_id])
         values = {
             "escrow": value.escrow_id,
             "payer": value.payer,
@@ -205,7 +219,10 @@ def seed_escrow(
         if state == 2:
             _chain_block(connection, stream, 12)
             event_digest = b"\xff" * 32 if bind == "digest" else ACTION_DIGEST
-            binding = _chain_event(connection, stream, 12, action=(ACTION_ID, event_digest))
+            kind = FUNDED_TOPIC if bind == "wrong-kind" else BOUND_TOPIC  # same key, action and digest, other kind
+            binding = _chain_event(
+                connection, stream, 12, [kind, value.escrow_id, ACTION_ID], action=(ACTION_ID, event_digest)
+            )
             connection.execute(
                 text(
                     "UPDATE chain_escrows SET state = 2, binding_tx_hash = :tx, binding_log_index = 0,"
@@ -467,6 +484,7 @@ def test_ba09_the_deadline_is_read_after_the_intent_lock_wait(candidate, unit, m
         ("bind-missing", TrustedStateFailure),
         ("bind-other-escrow", TrustedStateFailure),
         ("bind-digest", TrustedStateFailure),
+        ("bind-wrong-kind", TrustedStateFailure),
         ("bind-pending", AdmitResult.ESCROW_NOT_FINALIZED),
     ),
 )
@@ -485,6 +503,8 @@ def test_ba10_only_a_finalized_matching_bound_row_admits(  # noqa: ANN001
         seed_escrow(candidate, value, bind="other-escrow")
     elif setup == "bind-digest":
         seed_escrow(candidate, value, bind="digest")
+    elif setup == "bind-wrong-kind":
+        seed_escrow(candidate, value, bind="wrong-kind")
     elif setup == "bind-pending":
         seed_escrow(candidate, value, bind="pending")
     elif setup == "other-payee":
@@ -549,6 +569,7 @@ def test_ba28_an_intent_without_terms_can_be_aborted_and_a_held_lock_elsewhere_d
     candidate, store, aborter, market
 ) -> None:
     intent_id = store.create_intent(new_intent(market)).intent.intent_id
+    expire(candidate, intent_id)  # no early abort: even an unquoted intent waits for its deadline
     with candidate.begin() as holder:  # the Worker fence, exclusively: a hold setter would hold it
         holder.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended('gpm:worker-key:' || w::text, 0)) FROM"
@@ -711,13 +732,29 @@ def test_ba14_an_admitted_job_is_queued_behind_an_earlier_one_and_allocates_noth
 # --- R292-02: the evidence of the finalized BIND --------------------------------------------
 
 
-def test_a_quote_for_a_stream_the_manifest_does_not_pin_is_an_integrity_failure(candidate, unit, store, market) -> None:  # noqa: ANN001
+def test_a_quote_for_a_stream_the_manifest_does_not_pin_is_an_integrity_failure(candidate, admission, store, market) -> None:  # noqa: ANN001
     intent_id = funded_intent(store, market)
     seed_escrow(candidate, terms())
-    other = DeploymentKey(31337, b"\x77" * 20, b"\x88" * 32)
+    with candidate.begin() as connection:
+        set_pin(connection, DeploymentKey(31337, b"\x77" * 20, b"\x88" * 32))
 
     with pytest.raises(TrustedStateFailure):
-        admit(build(unit, other), market, intent_id)
+        admit(admission, market, intent_id)
+    _unchanged(candidate, intent_id)
+
+
+def test_an_unpinned_deployment_fails_closed(candidate, admission, store, market) -> None:  # noqa: ANN001
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms())
+    with candidate.begin() as connection:  # the shipped, inert body of the pin: no row
+        connection.exec_driver_sql(
+            "CREATE OR REPLACE FUNCTION public.fn_job_escrow_pin() RETURNS TABLE (p_chain bigint, p_contract bytea,"
+            " p_deployment bytea, p_bound_topic bytea) LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp"
+            " AS $pin$ SELECT NULL::bigint, NULL::bytea, NULL::bytea, NULL::bytea WHERE false $pin$"
+        )
+
+    with pytest.raises(TrustedStateFailure):
+        admit(admission, market, intent_id)
     _unchanged(candidate, intent_id)
 
 
@@ -814,10 +851,11 @@ def test_the_decision_columns_never_move_alone(candidate, store, market, stateme
     _unchanged(candidate, intent_id)
 
 
-def test_an_abort_is_ineligible_before_the_deadline_of_a_quoted_intent(candidate, store, aborter, market) -> None:  # noqa: ANN001
-    intent_id = funded_intent(store, market)
+@pytest.mark.parametrize("quoted", (True, False), ids=("quoted", "unquoted"))
+def test_an_abort_is_ineligible_before_the_deadline(candidate, store, aborter, market, quoted: bool) -> None:  # noqa: ANN001
+    intent_id = funded_intent(store, market) if quoted else store.create_intent(new_intent(market)).intent.intent_id
 
-    assert aborter.abort(intent_id=intent_id).result is AbortResult.NOT_ELIGIBLE
+    assert aborter.abort(intent_id=intent_id).result is AbortResult.NOT_ELIGIBLE  # there is no early abort
     _unchanged(candidate, intent_id)
     expire(candidate, intent_id)
     assert aborter.abort(intent_id=intent_id).result is AbortResult.ABORTED
@@ -848,6 +886,7 @@ def test_the_readback_shows_the_exact_job_and_the_decision_time(  # noqa: ANN001
     seen = store.read_intent(intent_id=admitted_id, client_id=market[0]).intent
     assert (seen.state, seen.job_id) == ("ADMITTED", outcome.job_id) and seen.decided_at is not None
     aborted_id = store.create_intent(new_intent(market, request_key="request-key-2")).intent.intent_id
+    expire(candidate, aborted_id)
     assert aborter.abort(intent_id=aborted_id).result is AbortResult.ABORTED
     gone = store.read_intent(intent_id=aborted_id, client_id=market[0]).intent
     assert (gone.state, gone.job_id) == ("ABORTED_NO_JOB", None) and gone.decided_at is not None
@@ -937,14 +976,197 @@ def test_r292_05_admission_and_a_delete_of_the_pinned_object_serialize(  # noqa:
         _unchanged(candidate, intent_id)
 
 
+# --- trusted inputs: a direct call with substituted arguments --------------------------------
+
+
+def _direct_admit(engine: Engine, intent_id: UUID, client: UUID, worker: UUID, **override: object) -> object:  # noqa: F811
+    arguments = {
+        "i": intent_id,
+        "c": client,
+        "corr": uuid4(),
+        "job": uuid4(),
+        "w": worker,
+        "n": 1,
+        "d": 60,
+        "seed": 1,
+        "alg": "demo-v1",
+        "out": "SUCCESS",
+        "reason": None,
+        "digest": "sha256:" + "0" * 64,
+    } | override
+    with engine.begin() as connection:
+        return connection.execute(
+            text("SELECT r_result FROM public.fn_admit_intent(:i, :c, :corr, :job, :w, :n, :d, :seed, :alg, :out, :reason, :digest)"),
+            arguments,
+        ).scalar_one()
+
+
+def _worker_of(owner: Engine) -> UUID:  # noqa: F811
+    with owner.connect() as connection:
+        return connection.execute(text("SELECT worker_id FROM gpu_listings")).scalar_one()
+
+
+def test_a_direct_call_with_substituted_inputs_fails_closed_and_writes_nothing(  # noqa: ANN001
+    candidate, logins, store, market
+) -> None:
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms())
+    api = logins.track(create_engine(logins.url(API_LOGIN)))
+    worker = _worker_of(candidate)
+
+    assert _direct_admit(api, intent_id, market[0], uuid4()) == "TRUSTED_STATE_FAILURE"  # another Worker
+    assert _direct_admit(api, intent_id, market[0], worker, n=2) == "TRUSTED_STATE_FAILURE"  # another count
+    assert _direct_admit(api, intent_id, market[0], worker, d=61) == "TRUSTED_STATE_FAILURE"  # another duration
+    assert _direct_admit(api, intent_id, uuid4(), worker) == "INTENT_NOT_FOUND"  # another client
+    _unchanged(candidate, intent_id)
+    for bad in ({"digest": "not-a-digest"}, {"out": "MAYBE"}, {"out": "FAILED", "reason": None}):
+        with pytest.raises(DBAPIError):
+            _direct_admit(api, intent_id, market[0], worker, **bad)  # the table CHECKs refuse; the whole call rolls back
+        _unchanged(candidate, intent_id)
+
+
+def test_a_reused_job_id_rolls_the_whole_admission_back(candidate, logins, store, market) -> None:  # noqa: ANN001
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms())
+    existing = _stray_job(candidate, market[0])
+    api = logins.track(create_engine(logins.url(API_LOGIN)))
+
+    with pytest.raises(DBAPIError):
+        _direct_admit(api, intent_id, market[0], _worker_of(candidate), job=existing)
+
+    assert decision(candidate, intent_id) == ("PENDING", None, False)
+    assert counts(candidate)["simulation_references"] == 0
+    with candidate.connect() as connection:
+        assert connection.execute(text("SELECT count(*) FROM audit_events WHERE subject_type = 'JOB'")).scalar_one() == 0
+
+
+# --- the pinned boundary of the capability ---------------------------------------------------
+
+
+def _function_facts(owner: Engine, signature: str) -> dict[str, object]:  # noqa: F811
+    with owner.connect() as connection:
+        row = connection.execute(
+            text(
+                "SELECT p.prosecdef, p.proconfig, pg_get_userbyid(p.proowner) AS owner, p.proacl::text AS acl"
+                " FROM pg_proc p WHERE p.oid = CAST(:sig AS regprocedure)"
+            ),
+            {"sig": signature},
+        ).one()
+    return {"definer": row.prosecdef, "config": list(row.proconfig or []), "owner": row.owner, "acl": row.acl}
+
+
+def test_the_capability_boundary_is_pinned_in_the_catalog(candidate) -> None:  # noqa: ANN001
+    with candidate.connect() as connection:
+        database_owner = connection.execute(
+            text("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = current_database()")
+        ).scalar_one()
+    for signature, group in ((ADMIT_SIGNATURE, "gpm_api_rw"), (ABORT_SIGNATURE, "gpm_manager_rw")):
+        facts = _function_facts(candidate, signature)
+        assert facts["definer"] is True and facts["config"] == ["search_path=pg_catalog, pg_temp"]
+        assert facts["owner"] == database_owner  # no least-privilege owner role exists for admission (see the candidate)
+        assert f"{group}=X/" in str(facts["acl"]) and "=X/" not in str(facts["acl"]).replace(f"{group}=X/", "")
+    with candidate.connect() as connection:
+        grants = {
+            (role, function): connection.execute(
+                text("SELECT has_function_privilege(:role, CAST(:function AS regprocedure), 'EXECUTE')"),
+                {"role": role, "function": function},
+            ).scalar_one()
+            for role in ("gpm_api_rw", "gpm_manager_rw", "gpm_api_app", "gpm_manager_app")
+            for function in (ADMIT_SIGNATURE, ABORT_SIGNATURE, "public.fn_job_escrow_pin()", "public.fn_funded_cutover_seq()")
+        }
+        decision_updates = connection.execute(
+            text(
+                "SELECT count(*) FROM information_schema.column_privileges WHERE table_name = 'escrow_intents'"
+                " AND privilege_type = 'UPDATE' AND column_name IN ('state', 'decided_at', 'job_id')"
+                " AND grantee IN ('gpm_api_rw', 'gpm_manager_rw', 'gpm_api_app', 'gpm_manager_app', 'PUBLIC')"
+            )
+        ).scalar_one()
+    assert grants[("gpm_api_rw", ADMIT_SIGNATURE)] and not grants[("gpm_manager_rw", ADMIT_SIGNATURE)]
+    assert grants[("gpm_manager_rw", ABORT_SIGNATURE)] and not grants[("gpm_api_rw", ABORT_SIGNATURE)]
+    assert not any(value for (role, function), value in grants.items() if function == "public.fn_job_escrow_pin()")
+    assert grants[("gpm_api_rw", "public.fn_funded_cutover_seq()")]  # the Job trigger's WHEN needs it for the API login
+    assert not grants[("gpm_manager_rw", "public.fn_funded_cutover_seq()")]
+    assert decision_updates == 0  # no runtime role holds a direct decision-column UPDATE
+
+
+# --- C-3: the inert deferred pair and the marker ---------------------------------------------
+
+_API_JOB = (
+    "INSERT INTO jobs (client_id, listing_id, worker_id, requested_gpu_count, duration_seconds, submitted_at,"
+    " correlation_id) SELECT :c, id, worker_id, 1, 60, clock_timestamp(), :corr FROM gpu_listings"
+)
+
+
+def _activate(owner: Engine) -> None:  # noqa: F811
+    """Fixture authority: what the G4 revision would do under a table lock (the serialization proof is G4)."""
+    with owner.begin() as connection:
+        last = connection.execute(
+            text("SELECT pg_sequence_last_value(pg_get_serial_sequence('jobs', 'enqueue_seq'))")
+        ).scalar()
+        connection.exec_driver_sql(marker_body(int(last or 0)))
+
+
+def test_inert_the_api_login_still_creates_a_phase2_job_and_the_pair_changes_nothing(  # noqa: ANN001
+    candidate, logins, store, admission, market
+) -> None:
+    api = logins.track(create_engine(logins.url(API_LOGIN)))
+    with api.begin() as connection:  # the marker is NULL: the WHEN predicate runs as the API login and is false
+        connection.execute(text(_API_JOB), {"c": market[0], "corr": uuid4()})
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms())
+
+    assert admit(admission, market, intent_id).result is AdmitResult.ADMITTED  # the deferred checks pass at COMMIT
+    assert counts(candidate)["jobs"] == 2
+
+
+def test_active_a_bare_job_insert_fails_at_commit_and_leaves_nothing(candidate, logins, store, market) -> None:  # noqa: ANN001
+    _activate(candidate)
+    api = logins.track(create_engine(logins.url(API_LOGIN)))
+
+    with pytest.raises(DBAPIError), api.begin() as connection:
+        connection.execute(text(_API_JOB), {"c": market[0], "corr": uuid4()})
+
+    assert counts(candidate)["jobs"] == 0 and counts(candidate)["simulation_references"] == 0
+
+
+def test_active_the_admission_function_still_admits_and_a_legacy_job_is_untouched(  # noqa: ANN001
+    candidate, store, admission, market
+) -> None:
+    legacy = _stray_job(candidate, market[0])  # below the marker: no retrocharge
+    _activate(candidate)
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms())
+
+    outcome = admit(admission, market, intent_id)
+
+    assert outcome.result is AdmitResult.ADMITTED and outcome.job_id != legacy
+    assert counts(candidate)["jobs"] == 2
+
+
+def test_the_admitted_pair_refuses_a_decision_without_a_job_or_without_a_bound_escrow(candidate, store, market) -> None:  # noqa: ANN001
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms(), state=1)  # FUNDED only: not BOUND
+    job = _stray_job(candidate, market[0])  # the owner stands in for the function owner: the guard accepts it
+    decide = (
+        "UPDATE escrow_intents SET state = 'ADMITTED', decided_at = clock_timestamp(), job_id = :job"
+        " WHERE intent_id = :id"
+    )
+
+    with pytest.raises(DBAPIError), candidate.begin() as connection:  # a Job that matches, an escrow that is not BOUND
+        connection.execute(text(decide), {"job": job, "id": intent_id})
+    with pytest.raises(DBAPIError), candidate.begin() as connection:  # no Job at all
+        connection.execute(text(decide), {"job": uuid4(), "id": intent_id})
+    assert decision(candidate, intent_id) == ("PENDING", None, False)
+
+
 # --- placeholders: each names what it waits for -----------------------------------------------
 
 _WAITING = {
-    "BA-01": "G3 candidate C-3 (the deferred Job/intent consistency pair) and its activation revision, TV2_B_ADMIT_G3_CANDIDATE.md",
+    "BA-01": "the G4 activation revision of the cutover marker (serialization against in-flight inserts, restore): the inert pair is tested above",
     "BA-07": "B04B-P #295: provider projection, registry stream fence and provider wallet lock (not in the function yet)",
     "BA-08": "the Worker hold writer fixtures of test_worker_security_hold_postgres, in a follow-up",
     "BA-17": "G3 candidate G-3: the Manager BIND path and its RLS policy",
-    "BA-18": "G3 candidate CUT-1..CUT-4: the funded-mode backstop on jobs INSERT",
+    "BA-18": "the G4 activation revision: live activation, restore and readiness of the cutover value",
     "BA-22": "B04B-P #285: the registry stream, and a quarantine writer for both streams",
     "BA-25": "Agent B relay seam (Q18) and B-SETTLE #290: first-attempt authorization and the refund obligation",
     "BA-23b": "approved trusted freshness evidence of the checkpoint: no verification-time column exists, an Indexer-owner decision",
