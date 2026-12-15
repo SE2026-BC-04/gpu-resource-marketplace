@@ -404,7 +404,7 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     added = graph.descendants.get(deployed, ()) if deployed is not None else ()
     _matrix_checks(connection, graph.matrix, graph.delta + added, graph.widened, found)
     versioned = _has_listing_versions(deployed)
-    _guard_checks(connection, found, GUARDS + LISTING_VERSION_GUARDS if versioned else GUARDS)
+    _guard_checks(connection, found, GUARDS + LISTING_VERSION_GUARDS + QUOTE_GUARDS if versioned else GUARDS)
     _unique_key_checks(connection, found)
     _hold_checks(connection, found)
     _provisioning_checks(connection, graph.provisioning, graph.provision_grants, found)
@@ -970,13 +970,13 @@ def listing_version_problems(connection: Connection) -> list[Problem]:
     found: list[Problem] = []
     # Every trigger on gpu_listings is judged together, so a bystander is drift and the new guard is not.
     listing_guards = tuple(guard for guard in GUARDS if guard[0] == "gpu_listings") + LISTING_VERSION_GUARDS
-    _guard_checks(connection, found, listing_guards)
+    _guard_checks(connection, found, listing_guards + QUOTE_GUARDS)
     _listing_version_shape(connection, found)
     return found
 
 
 def _listing_version_shape(connection: Connection, found: list[Problem]) -> None:
-    """Columns, CHECK names and the two ``escrow_intents`` guards. Targeted invariants, not a schema audit."""
+    """Columns and CHECK names of 0024. Its guards are judged by the one guard pass. Targeted, not a schema audit."""
     columns = {
         row["name"]: row
         for row in connection.execute(_LISTING_COLUMN_QUERY, {"names": list(LISTING_COLUMNS)}).mappings()
@@ -996,4 +996,3 @@ def _listing_version_shape(connection: Connection, found: list[Problem]) -> None
             found.append(Problem(ProblemCode.LISTING_CHECK_MISSING, name))
         elif not row["validated"]:
             found.append(Problem(ProblemCode.LISTING_CHECK_SHAPE, name))
-    _guard_checks(connection, found, QUOTE_GUARDS)

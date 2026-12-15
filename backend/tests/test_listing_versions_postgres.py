@@ -277,11 +277,11 @@ def test_dl01_a_pristine_database_can_downgrade_and_upgrade_again(owner: Engine,
 # ------------------------------------------------------------------------------------------------------ DL-02
 def test_dl02_only_an_exact_positive_uint256_integer_is_stored(database: Engine) -> None:  # noqa: F811
     _, listing = fresh(database)
-    for refused in ("1.0", "0.5", "1.5", "0", "-1", str(2**256), "NaN", "Infinity", "-Infinity"):
+    for bad in ("1.0", "0.5", "1.5", "0", "-1", str(2**256), "NaN", "Infinity", "-Infinity"):
         with refused("ck_gpu_listings_price_base_units"), database.begin() as connection:
             connection.execute(
                 text(f"UPDATE gpu_listings SET {PRICE} = CAST(:value AS numeric) WHERE id = :id"),
-                {"value": refused, "id": listing},
+                {"value": bad, "id": listing},
             )
     assert versions(database, listing) == (1, 1, None)
 
