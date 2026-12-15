@@ -15,9 +15,15 @@ PENDING = (
         "(0016 grants, TV2_B_DIS_SCHEMA.md 'Runtime privileges'). DDL/ACL proposal needs G3: TV2_B_CLEAN_RETENTION.md.",
     ),
     (
-        "typed_dispute_held_refusal",
-        "PurgeRefusal has no DISPUTE_HELD and the purge login has no privilege on disputes; the hold surfaces as "
-        "GUARD_REFUSED. A new closed outcome needs TV1/TV3 acceptance (TV2_B_CLEAN_RETENTION.md question 1).",
+        "funded_cleanup_obligations",
+        "Needs the #286/#290 funded settlement and D15 minimal durable obligation: no settlement reconciliation lost, "
+        "no attachment pin released by expiry alone, no receipt held forever for an unfinished anchor. Activation "
+        "fence: funded cleanup stays off (R287-04, TV1 HOLD).",
+    ),
+    (
+        "audit_and_unbound_inbox_cleanup",
+        "TV1 Q6 assigns preparation to B-CLEAN; no accepted table/grant shape or Inbox policy figure is available to "
+        "implement it without inventing one. Needs its own proposal.",
     ),
     (
         "post_resolution_cleanup_within_3600s",

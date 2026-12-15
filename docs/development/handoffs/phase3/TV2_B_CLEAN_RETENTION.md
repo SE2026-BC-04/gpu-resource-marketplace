@@ -18,7 +18,7 @@
 
 ## 2. What already exists on `main`
 
-The Job purge itself is not new: a least-privilege provider, its closed outcomes, the Manager scan and the OPEN Dispute hold by the database delete guard (`trg_disputes_guard_delete`, reported as `GUARD_REFUSED`) are all landed and tested. This slice does not change them.
+The Job purge itself is not new: a least-privilege provider, its closed outcomes, the Manager scan and the OPEN Dispute hold by the database delete guard (`trg_disputes_guard_delete`, reported as `GUARD_REFUSED` at the first revision of this PR, as `DISPUTE_HELD` since revision 2, section 8) are all landed and tested.
 
 ## 3. What this slice adds
 
@@ -56,7 +56,7 @@ No accepted decision fixes these shapes, so no revision is added. Each option is
 
 For TV1 and TV3 unless noted.
 
-1. Accept a distinct `DISPUTE_HELD` outcome (section 5.2)? Until then every OPEN Dispute raises the `GUARD_REFUSED` alert flag, which the provider document already marks as an alert-worthy outcome.
+1. Accept a distinct `DISPUTE_HELD` outcome (section 5.2)? **Answered by TV1 (Q1): yes, mapped from the Dispute delete guard, no purge privilege added. Implemented in revision 2.**
 2. Which read gives the Manager the OPEN Disputes of expired Jobs (section 5.1), and does TV3 accept it?
 3. NFR-D02 proposes an hourly cleanup within one hour of expiry; the Phase 2 purge document leaves scheduling to TV1. Which cadence and which Job order?
 4. Backups are not an MVP feature (NFR section 5) while G5 requires an encrypted coordinated restore. What is the restore scope, what expiry policy covers a backup, and does a restore of a snapshot older than a purge, which brings purged Jobs back, count as acceptable until the next sweep?
@@ -66,3 +66,29 @@ For TV1 and TV3 unless noted.
 ## 7. Evidence
 
 Written, not run. Verification is the exact-head CI run. Native tests run only on the disposable cluster that passes `backend/tests/db_safety.py`; otherwise they are NOT_RUN and are never reported as passes. The placeholders are skips, not passes.
+
+## 8. Revision 2: response to the TV1 review (PR #287, `e1d51f01`)
+
+Written, not verified until CI passes on the exact head. Still HOLD until re-review; nothing here activates funded cleanup.
+
+| Finding | Resolution | Regression |
+|---|---|---|
+| R287-01 UTC | Every instant is normalized to UTC before arithmetic; a naive datetime raises `ValueError` (arithmetic functions) or gives `INVALID_FACTS` (`evaluate_job`). 552 hours is elapsed time. | `test_the_retention_is_elapsed_time_across_a_dst_change` (New York, 2026-03-08 shift: wall-clock arithmetic would expire an hour early), `test_a_naive_or_wrong_type_clock_is_refused` |
+| R287-02 strict facts | `JobRetentionFacts` is plain data judged by `facts_problem`: strict `bool` (no strings, no `0/1`), known job status, aware `terminal_at` exactly for terminal Jobs, Dispute status `OPEN`/`RESOLVED`, no Dispute on a live Job. Bad facts give `INVALID_FACTS`, no hold list and no marker obligation, and the reason code never echoes a value. | `test_untrusted_facts_keep_the_evidence_and_are_a_typed_anomaly` (17 cases) |
+| R287-03 monitoring apart from purge | `independent_holds` reports every hold on its own and `marker_required` depends only on terminal, expired and OPEN Dispute. `evaluate_job` still reports the first refusal for the purge. | `test_independent_holds_are_each_reported`, `test_the_open_dispute_marker_is_owed_whatever_other_hold_refuses_the_purge` (security, settlement, allocation, unreadable fence) |
+| R287-04 funded cleanup | Documented dependency and activation fence, section 9. Nothing implemented. | placeholder `funded_cleanup_obligations` (skipped, NOT_RUN) |
+| R287-05 enum and retry burst | `classify` accepts only a real `PurgeRefusal` and fails closed otherwise. `adjudication_retry_plan` runs at most `max_burst` (default 1) attempts after a restart and resumes on the original 900 second grid. | `test_a_refusal_that_is_not_a_port_enum_fails_closed`, `test_the_retry_catch_up_is_bounded_and_stays_on_the_grid` |
+
+**Q1 implemented.** `PurgeRefusal.DISPUTE_HELD` is added to the closed outcomes (`purge_ports.py`) and the provider maps only `trg_disputes_guard_delete` to it; `trg_jobs_guard_delete` stays `GUARD_REFUSED`; any other constraint stays `UNAVAILABLE`. No grant, no schema. The policy classifies it as `HELD` without an alert. `TV2_PURGE_PROVIDER.md` section 4 is the Phase 2 text and lists the earlier set; this section extends it. TV3 owns the closed outcomes and should confirm. Tests: `test_each_delete_guard_has_its_own_refusal` (no database) and the native `test_dispute_purge_postgres.py` updated to `DISPUTE_HELD`.
+
+## 9. TV1 decisions Q2 to Q6 and what stays HOLD
+
+| Decision | Status here |
+|---|---|
+| Q2 narrow Manager read of Dispute lifecycle columns, never reason, receipt or oracle; exact ACL needs G3 | Section 5.1 stays the proposal. Candidate columns are `id, job_id, status, resolved_at, next_retry_at` and nothing else. No migration until G3. |
+| Q3 bounded, fair cleanup using the existing cursor; cadence meets the one hour SLO; no production budget chosen here | Existing `ManagerJobPurgeOwner` cursor is unchanged. No cadence chosen (`PENDING_PARAMS`, TV1 wiring). |
+| Q4 coordinated encrypted DB/S3 backup and restore is Phase 3; restore in isolation, reconcile before activation, purged data never restored into a serving system | Design rule recorded (section 5.3 and here). No procedure, tooling or test yet: needs the B-STORE cleanup port, the TEMP_JOB lifetime and the encryption-key decision. Placeholder `storage_cleanup_and_db_s3_restore`. |
+| Q5 TV2 storage cleanup persistence; TV1 Maintenance wiring; TV3 credential/ACL; lifetimes `PENDING_PARAMS` | Not started: the storage cleanup port needs a scoped credential and ACL decision (TV3) first. |
+| Q6 TV2 prepares audit cleanup and unbound Inbox cleanup; audit TTL 23 days | Not started: placeholder `audit_and_unbound_inbox_cleanup`. Needs its own table/grant proposal before code. |
+
+Activation fences, all unchanged and all closed: no funded cleanup (R287-04 requires settlement/obligation preservation, no attachment pin release on expiry alone, no unbounded receipt hold for an unfinished anchor, minimal durable D15 obligation kept, lifetime reputation unchanged); no migration or grant; no Manager wiring; no restore into a serving system.

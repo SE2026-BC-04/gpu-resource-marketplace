@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -15,15 +16,21 @@ from gpu_marketplace.jobs import retention_policy as policy
 from gpu_marketplace.jobs.purge_ports import PurgeOutcome, PurgeRefusal, PurgeStatus
 from gpu_marketplace.jobs.retention_policy import (
     CleanupCategory,
+    CleanupResult,
     JobRetentionFacts,
     MarkerAction,
     MarkerFacts,
     RetentionDecision,
+    RetentionHold,
     SweepSummary,
+    adjudication_retry_plan,
     classify,
     cleanup_due_by,
     evaluate_job,
+    expiry_at,
+    independent_holds,
     marker_due,
+    marker_required,
     next_adjudication_retry,
 )
 from gpu_marketplace.manager import job_purge_runtime
@@ -80,8 +87,6 @@ def test_an_open_dispute_holds_an_expired_job_and_only_that() -> None:
     [
         ({"security_hold": None}, RetentionDecision.FENCE_UNREADABLE),
         ({"security_hold": True}, RetentionDecision.SECURITY_HELD),
-        ({"status": "RUNNING"}, RetentionDecision.NOT_TERMINAL),
-        ({"terminal_at": None}, RetentionDecision.NOT_TERMINAL),
         ({"settlement_settled": False}, RetentionDecision.SETTLEMENT_HELD),
         ({"allocation_released": False}, RetentionDecision.ALLOCATION_ACTIVE),
     ],
@@ -90,14 +95,96 @@ def test_every_hold_wins_over_expiry_and_a_resolved_dispute(overrides: dict[str,
     assert evaluate_job(facts(dispute_status="RESOLVED", **overrides), EXPIRY + timedelta(days=1)) is expected
 
 
+def test_a_live_job_is_not_terminal() -> None:
+    live = facts(status="RUNNING", terminal_at=None)
+    assert evaluate_job(live, EXPIRY + timedelta(days=9)) is RetentionDecision.NOT_TERMINAL
+
+
 def test_the_security_hold_is_checked_before_everything_else() -> None:
-    held = facts(security_hold=True, status="RUNNING", settlement_settled=False, dispute_status="OPEN")
+    held = facts(security_hold=True, settlement_settled=False, dispute_status="OPEN")
     assert evaluate_job(held, EXPIRY) is RetentionDecision.SECURITY_HELD
 
 
-def test_a_bad_dispute_status_is_refused_at_construction() -> None:
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"security_hold": "false"},
+        {"security_hold": 0},
+        {"settlement_settled": "true"},
+        {"settlement_settled": 1},
+        {"settlement_settled": None},
+        {"allocation_released": "yes"},
+        {"allocation_released": None},
+        {"status": "RESUMED"},
+        {"status": None},
+        {"status": ["COMPLETED"]},
+        {"terminal_at": None},  # a terminal status without terminal_at
+        {"terminal_at": "2026-01-01"},
+        {"terminal_at": datetime(2026, 1, 1)},  # naive
+        {"status": "RUNNING"},  # a live Job that still carries terminal_at
+        {"status": "QUEUED", "terminal_at": None, "dispute_status": "OPEN"},
+        {"dispute_status": "CLOSED"},
+        {"dispute_status": "open"},
+    ],
+)
+def test_untrusted_facts_keep_the_evidence_and_are_a_typed_anomaly(overrides: dict[str, object]) -> None:
+    bad = facts(**overrides)
+    assert evaluate_job(bad, EXPIRY + timedelta(days=30)) is RetentionDecision.INVALID_FACTS
+    assert independent_holds(bad) == frozenset()
+    assert not marker_required(bad, EXPIRY + timedelta(days=30))
+
+
+def test_a_naive_or_wrong_type_clock_is_refused() -> None:
+    assert evaluate_job(facts(), datetime(2027, 1, 1)) is RetentionDecision.INVALID_FACTS
+    assert evaluate_job(facts(), "2027-01-01") is RetentionDecision.INVALID_FACTS  # type: ignore[arg-type]
+    assert not marker_required(facts(dispute_status="OPEN"), datetime(2027, 1, 1))
     with pytest.raises(ValueError):
-        facts(dispute_status="CLOSED")
+        expiry_at(datetime(2026, 1, 1))
+    with pytest.raises(ValueError):
+        cleanup_due_by(T0, resolved_at=datetime(2026, 1, 1))
+    with pytest.raises(ValueError):
+        next_adjudication_retry(datetime(2026, 1, 1))
+    with pytest.raises(ValueError):
+        marker_due(marker(detected_at=datetime(2026, 1, 1)), EXPIRY)
+
+
+def test_the_retention_is_elapsed_time_across_a_dst_change() -> None:
+    zone = ZoneInfo("America/New_York")
+    terminal = datetime(2026, 3, 1, 12, 0, tzinfo=zone)  # EST; DST starts on 2026-03-08
+    elapsed = datetime(2026, 3, 24, 17, 0, tzinfo=timezone.utc)  # 552 elapsed hours after 17:00 UTC
+    assert expiry_at(terminal) == elapsed
+    assert expiry_at(terminal).utcoffset() == timedelta(0)
+    # Wall-clock arithmetic would expire one hour early, at 16:00 UTC.
+    early = (elapsed - timedelta(hours=1)).astimezone(zone)
+    assert evaluate_job(facts(terminal_at=terminal), early) is RetentionDecision.NOT_EXPIRED
+    assert evaluate_job(facts(terminal_at=terminal), elapsed.astimezone(zone)) is RetentionDecision.ELIGIBLE
+    assert cleanup_due_by(terminal) == elapsed + timedelta(hours=1)
+    detected = datetime(2026, 3, 7, 23, 30, tzinfo=zone)  # 04:30 UTC; the warning must not cross a wall-clock shift
+    assert marker_due(marker(detected_at=detected), detected + timedelta(hours=1)) == (MarkerAction.RAISE_WARNING,)
+    sunday = datetime(2026, 3, 8, 1, 30, tzinfo=zone)  # one hour before the clocks jump
+    assert next_adjudication_retry(sunday) - sunday.astimezone(timezone.utc) == timedelta(minutes=15)
+
+
+def test_independent_holds_are_each_reported() -> None:
+    assert independent_holds(facts()) == frozenset()
+    every = facts(security_hold=True, settlement_settled=False, allocation_released=False, dispute_status="OPEN")
+    assert independent_holds(every) == frozenset(RetentionHold)
+    assert independent_holds(facts(security_hold=None)) == frozenset({RetentionHold.SECURITY})
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{}, {"security_hold": True}, {"settlement_settled": False}, {"allocation_released": False}, {"security_hold": None}],
+    ids=["clear", "security", "settlement", "allocation", "fence_unreadable"],
+)
+def test_the_open_dispute_marker_is_owed_whatever_other_hold_refuses_the_purge(overrides: dict[str, object]) -> None:
+    job = facts(dispute_status="OPEN", **overrides)
+    assert marker_required(job, EXPIRY)
+    assert not marker_required(job, EXPIRY - timedelta(microseconds=1))
+    assert not marker_required(facts(dispute_status="RESOLVED", **overrides), EXPIRY)
+    assert not marker_required(facts(**overrides), EXPIRY)
+    if overrides:
+        assert evaluate_job(job, EXPIRY) is not RetentionDecision.DISPUTE_HELD  # the purge reports the first refusal
 
 
 def test_cleanup_is_due_an_hour_after_the_latest_of_expiry_resolution_and_hold_release() -> None:
@@ -173,6 +260,7 @@ def test_every_port_outcome_has_a_category() -> None:
         (PurgeOutcome.refused(PurgeRefusal.NOT_EXPIRED), CleanupCategory.NOT_DUE, False),
         (PurgeOutcome.refused(PurgeRefusal.SECURITY_HELD), CleanupCategory.HELD, False),
         (PurgeOutcome.refused(PurgeRefusal.SETTLEMENT_HELD), CleanupCategory.HELD, False),
+        (PurgeOutcome.refused(PurgeRefusal.DISPUTE_HELD), CleanupCategory.HELD, False),
         (PurgeOutcome.refused(PurgeRefusal.GUARD_REFUSED), CleanupCategory.ANOMALY, True),
         (PurgeOutcome.refused(PurgeRefusal.ALLOCATION_ACTIVE), CleanupCategory.ANOMALY, True),
         (PurgeOutcome.refused(PurgeRefusal.LOCATOR_CHANGED), CleanupCategory.ANOMALY, True),
@@ -181,6 +269,30 @@ def test_every_port_outcome_has_a_category() -> None:
 def test_classification_of_the_closed_outcomes(outcome: PurgeOutcome, category: CleanupCategory, alert: bool) -> None:
     result = classify(outcome)
     assert (result.category, result.alert) == (category, alert)
+
+
+def test_the_retry_catch_up_is_bounded_and_stays_on_the_grid() -> None:
+    quarter = timedelta(minutes=15)
+    assert adjudication_retry_plan(EXPIRY, EXPIRY - timedelta(seconds=1)).runs == 0
+    assert adjudication_retry_plan(EXPIRY, EXPIRY - timedelta(seconds=1)).next_due == EXPIRY
+    on_time = adjudication_retry_plan(EXPIRY, EXPIRY)
+    assert (on_time.runs, on_time.next_due) == (1, EXPIRY + quarter)
+    outage = adjudication_retry_plan(EXPIRY, EXPIRY + timedelta(days=3, minutes=7))  # 288 + 28 missed instants
+    assert outage.runs == 1  # no burst
+    assert outage.next_due > EXPIRY + timedelta(days=3, minutes=7)
+    assert (outage.next_due - EXPIRY) % quarter == timedelta(0)  # still on the original grid
+    assert outage.next_due - (EXPIRY + timedelta(days=3, minutes=7)) <= quarter
+    assert adjudication_retry_plan(EXPIRY, EXPIRY + 3 * quarter, max_burst=2).runs == 2
+    for bad in (0, -1, True, 1.5):
+        with pytest.raises(ValueError):
+            adjudication_retry_plan(EXPIRY, EXPIRY, max_burst=bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        adjudication_retry_plan(EXPIRY, datetime(2027, 1, 1))
+
+
+def test_a_refusal_that_is_not_a_port_enum_fails_closed() -> None:
+    forged = PurgeOutcome(PurgeStatus.REFUSED, "SECURITY_HELD")  # type: ignore[arg-type]
+    assert classify(forged) == CleanupResult(CleanupCategory.ANOMALY, None, True)
 
 
 def test_an_unknown_outcome_fails_closed() -> None:

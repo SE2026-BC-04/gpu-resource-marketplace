@@ -75,9 +75,9 @@ def test_an_open_dispute_is_held_by_the_policy_and_by_the_provider(owner: Engine
     assert evaluate_job(job_facts, now) is RetentionDecision.DISPUTE_HELD
 
     outcome = provider(purge_engine).purge(job_id)
-    assert outcome == PurgeOutcome.refused(PurgeRefusal.GUARD_REFUSED)
+    assert outcome == PurgeOutcome.refused(PurgeRefusal.DISPUTE_HELD)
     result = classify(outcome)
-    assert (result.category, result.alert) == (CleanupCategory.ANOMALY, True)
+    assert (result.category, result.alert) == (CleanupCategory.HELD, False)
     assert graph_rows(owner, job_id) == before
 
 
