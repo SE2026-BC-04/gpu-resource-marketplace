@@ -306,12 +306,37 @@ def test_a_challenge_that_is_not_the_accounts_is_not_found(service, store, user:
     assert "consume_and_bind" not in store.calls
 
 
-@pytest.mark.parametrize("changes", [{"chain_id": 1}, {"domain": "other.test"}], ids=("chain", "domain"))
+@pytest.mark.parametrize(
+    "changes",
+    [{"chain_id": 1}, {"domain": "other.test"}, {"uri": "https://marketplace.test/other"}],
+    ids=("chain", "domain", "uri"),
+)
 def test_a_challenge_of_another_configuration_is_not_found(store, clock, user: UUID, changes: dict) -> None:
     issued = WalletService(store, replace(CONFIG, **changes), RECOVERY, clock=clock).issue_challenge(user, ADDRESS)
     outcome = _prove(WalletService(store, CONFIG, RECOVERY, clock=clock), user, issued)
 
     assert outcome == ProofOutcome(BindResult.NOT_FOUND) and "consume_and_bind" not in store.calls
+
+
+@pytest.mark.parametrize(
+    "rewrite",
+    [
+        lambda m: "\n".join(line for line in m.split("\n") if not line.startswith("URI: ")),
+        lambda m: m.replace("\nVersion: ", "\nURI: https://marketplace.test/wallet\nVersion: "),
+    ],
+    ids=("no-uri-line", "two-uri-lines"),
+)
+def test_a_stored_message_without_exactly_one_uri_line_is_a_conflict(
+    service, store, user: UUID, rewrite: Callable
+) -> None:
+    issued = service.issue_challenge(user, ADDRESS)
+    stored = store.challenges[issued.challenge_id]
+    store.challenges[issued.challenge_id] = replace(stored, challenge=replace(issued, message=rewrite(issued.message)))
+    assert len(re.findall(r"^URI: ", store.challenges[issued.challenge_id].challenge.message, re.MULTILINE)) in (0, 2)
+
+    with pytest.raises(WalletStoreConflict):
+        _prove(service, user, issued)
+    assert "consume_and_bind" not in store.calls
 
 
 @pytest.mark.parametrize(
