@@ -1365,14 +1365,14 @@ def test_a_ready_rollout_returns_after_one_repeatable_read_only_transaction_and_
     seen: list[tuple[str, str]] = []
     original = readiness._guard_checks
 
-    def observing(connection, found) -> None:
+    def observing(connection, found, *guards) -> None:
         seen.append(
             tuple(
                 connection.execute(text(f"SHOW {name}")).scalar_one()
                 for name in ("transaction_isolation", "transaction_read_only")
             )
         )
-        original(connection, found)
+        original(connection, found, *guards)
 
     monkeypatch.setattr(readiness, "_guard_checks", observing)
     operation = operation_on(engine, script)
@@ -1464,7 +1464,7 @@ def test_an_interrupted_readiness_read_propagates_after_releasing_and_reporting(
 ) -> None:
     engine = logins.engine()
 
-    def interrupted(connection, found) -> None:
+    def interrupted(connection, found, *guards) -> None:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(readiness, "_guard_checks", interrupted)

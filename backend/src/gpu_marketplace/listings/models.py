@@ -43,6 +43,15 @@ class WorkerProfile:
 
 
 @dataclass(frozen=True)
+class FundedPrice:
+    """The funded unit price and both versions of a Listing (migration 0024). Internal: no public DTO carries them."""
+
+    price_per_gpu_second_base_units: int | None
+    listing_version: int
+    price_version: int
+
+
+@dataclass(frozen=True)
 class ListingRecord:
     id: UUID
     worker: WorkerProfile
