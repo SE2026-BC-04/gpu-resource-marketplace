@@ -1,0 +1,286 @@
+"""C-FAUCET persistence: the ``FaucetStore`` port over ``faucet_claims`` (PROPOSED, ``TV2_FAUCET_STORE.md``).
+
+The table, its guard and its grants are a candidate for their own G3; no migration carries them yet. Every call is one
+``READ COMMITTED`` unit of work as ``gpm_api_app``.
+
+* ``reserve_claim`` takes, in this order: the request-key lock ``faucet-key:{user}:{key}``, the wallet lock
+  ``wallet:{user}:{chain}`` (the key ``repositories/wallet.py`` takes), the token-deployment lock
+  ``faucet:{chain}:{contract}:{deployment}``, then ``enqueue_action``'s own lock. A claim already stored under
+  ``(user, key)``, of any deployment, is answered before the second lock. A refusal abandons the transaction, so it
+  leaves no row and no action.
+* ``read_claim`` takes the request-key lock, which an in-doubt reservation still holds: ``None`` then means the commit
+  did not happen. ``read_claim_by_id`` is a plain read.
+* A lost COMMIT answer is :class:`CommitOutcomeUnknown` and is never retried here. Any other database failure is
+  :class:`FaucetStoreUnavailable` with nothing durable. Neither carries an address, a key or a claim.
+* ``finish_claim`` is not implemented: see the handoff, open question Q5.
+
+Limits (cooldown, daily cap, amount) are the caller's per-call configuration; nothing here has a default.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import datetime, timezone
+from typing import Any, TypeVar
+from uuid import UUID
+
+from sqlalchemy import text
+
+from gpu_marketplace.chain_accounts.ports import (
+    ClaimFacts,
+    ClaimRequest,
+    ClaimState,
+    ClaimStatus,
+    EligibilityRule,
+    FaucetLimits,
+    FinishResult,
+    Reservation,
+    ReserveResult,
+    check_claim_action,
+)
+from gpu_marketplace.chain_relay.ports import EnqueueResult, NewAction
+from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey, require
+from gpu_marketplace.repositories.chain_relay import enqueue_action
+from gpu_marketplace.repositories.unit_of_work import (
+    Abandon,
+    Abandoned,
+    Committed,
+    CommitUnknown,
+    DependencyUnavailable,
+    PostgresUnitOfWork,
+    Transaction,
+)
+
+T = TypeVar("T")
+
+_CALLDATA_LENGTH = 4 + 4 * 32  # selector, claimId, recipient, claimEpoch, expiresAt
+
+_COLUMNS = (
+    "id, user_id, request_key, request_fingerprint, wallet_binding_id, chain_id, token_contract, deployment_id,"
+    " claim_id, recipient, amount, claim_epoch, expires_at, state, version, created_at"
+)
+_CLAIM = f"SELECT {_COLUMNS} FROM faucet_claims"
+_ACTIVE = (
+    "SELECT id, address, version FROM wallet_bindings"
+    " WHERE user_id = :user AND chain_id = :chain AND state = 'ACTIVE'"
+)
+_LIVE = "state <> 'RELEASED'"  # RESERVED and MINTED count against cooldown and cap
+
+
+class FaucetStoreUnavailable(Exception):
+    """The database did not complete the call and nothing is durable."""
+
+
+class FaucetStoreConflict(FaucetStoreUnavailable):
+    """The stored claim of this call's own claim id contradicts the call. Nothing was written."""
+
+
+def _lock(tx: Transaction, name: str) -> None:
+    tx.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:name, 0))"), {"name": name})
+
+
+def _lock_key(tx: Transaction, user_id: UUID, request_key: UUID) -> None:
+    _lock(tx, f"faucet-key:{user_id}:{request_key}")
+
+
+def _lock_wallet(tx: Transaction, user_id: UUID, chain_id: int) -> None:
+    _lock(tx, f"wallet:{user_id}:{chain_id}")
+
+
+def _lock_token(tx: Transaction, token: DeploymentKey) -> None:
+    _lock(tx, f"faucet:{token.chain_id}:{token.contract.hex()}:{token.deployment_id.hex()}")
+
+
+def _utc(value: datetime) -> datetime:
+    return value.astimezone(timezone.utc)
+
+
+def _state(row: Any) -> ClaimState:
+    return ClaimState(
+        bytes(row.claim_id),
+        bytes(row.request_fingerprint),
+        ClaimStatus(row.state),
+        row.version,
+        row.wallet_binding_id,
+        bytes(row.recipient),
+        row.claim_epoch,
+        row.expires_at,
+    )
+
+
+def _check_call(request: ClaimRequest, action: NewAction) -> None:
+    """Refuse a call whose action does not say what the request says. Nothing is written for it."""
+    check_claim_action(action)
+    require(isinstance(action.obligation_id, UUID), "obligation_id")
+    data = action.calldata
+    require(len(data) == _CALLDATA_LENGTH, "calldata")
+    require(data[4:36] == action.action_id, "calldata")
+    require(data[36:68] == request.recipient.rjust(32, b"\0"), "calldata")
+    require(int.from_bytes(data[68:100], "big") == request.claim_epoch, "calldata")
+    require(int.from_bytes(data[100:132], "big") == request.expires_at, "calldata")
+
+
+class PostgresFaucetStore:
+    """``FaucetStore`` for the API login. ``rule`` is C-FAUCET's pure ``EligibilityRule``."""
+
+    def __init__(self, unit_of_work: PostgresUnitOfWork, rule: EligibilityRule) -> None:
+        self._unit = unit_of_work
+        self._rule = rule
+
+    # --- units of work --------------------------------------------------------------
+
+    def _read(self, body: Callable[[Transaction], T]) -> T:
+        try:
+            return self._unit.read(body)
+        except DependencyUnavailable:
+            raise FaucetStoreUnavailable from None
+
+    def _write(self, body: Callable[[Transaction], T | Abandon[T]]) -> T:
+        try:
+            result = self._unit.write(body)
+        except DependencyUnavailable:
+            raise FaucetStoreUnavailable from None
+        if isinstance(result, Committed | Abandoned):
+            return result.value
+        if isinstance(result, CommitUnknown):
+            raise CommitOutcomeUnknown
+        raise FaucetStoreUnavailable
+
+    # --- port -----------------------------------------------------------------------
+
+    def reserve_claim(self, request: ClaimRequest, limits: FaucetLimits, action: NewAction) -> Reservation:
+        require(isinstance(request, ClaimRequest), "request")
+        require(isinstance(limits, FaucetLimits), "limits")
+        require(isinstance(action, NewAction), "action")
+        _check_call(request, action)
+        token = action.deployment
+        claim_id = action.action_id
+
+        def refused(result: ReserveResult, *, until: datetime | None = None) -> Abandon[Reservation]:
+            return Abandon(Reservation(result, None, until))
+
+        def stored_answer(row: Any) -> Reservation:
+            if bytes(row.request_fingerprint) != request.request_fingerprint:
+                return Reservation(ReserveResult.KEY_REUSED, None, None)
+            if bytes(row.claim_id) != claim_id:
+                return Reservation(ReserveResult.ALREADY_RESERVED, bytes(row.claim_id), None)
+            # This very call's id: the same reservation seen again. Anything that differs is not a replay.
+            sent = (
+                row.id,
+                row.wallet_binding_id,
+                bytes(row.recipient),
+                row.claim_epoch,
+                row.expires_at,
+                (row.chain_id, bytes(row.token_contract), bytes(row.deployment_id)),
+            )
+            wanted = (
+                action.obligation_id,
+                request.binding_id,
+                request.recipient,
+                request.claim_epoch,
+                request.expires_at,
+                (token.chain_id, token.contract, token.deployment_id),
+            )
+            if sent != wanted:
+                raise FaucetStoreConflict
+            return Reservation(ReserveResult.RESERVED, claim_id, None)
+
+        def body(tx: Transaction) -> Reservation | Abandon[Reservation]:
+            _lock_key(tx, request.user_id, request.request_key)
+            stored = tx.execute(
+                text(f"{_CLAIM} WHERE user_id = :user AND request_key = :key"),
+                {"user": request.user_id, "key": request.request_key},
+            ).first()
+            if stored is not None:
+                return Abandon(stored_answer(stored))
+
+            _lock_wallet(tx, request.user_id, token.chain_id)
+            status = tx.execute(text("SELECT status FROM users WHERE id = :user"), {"user": request.user_id}).scalar()
+            binding = tx.execute(text(_ACTIVE), {"user": request.user_id, "chain": token.chain_id}).first()
+            if (
+                status != "ACTIVE"
+                or binding is None
+                or binding.id != request.binding_id
+                or bytes(binding.address) != request.recipient
+            ):
+                return refused(ReserveResult.BINDING_STALE)
+
+            _lock_token(tx, token)
+            now = _utc(tx.execute(text("SELECT clock_timestamp()")).scalar_one())
+            scope = {"chain": token.chain_id, "contract": token.contract, "deployment": token.deployment_id}
+            where = " WHERE chain_id = :chain AND token_contract = :contract AND deployment_id = :deployment"
+            facts = tx.execute(
+                text(
+                    f"SELECT (SELECT max(created_at) FROM faucet_claims{where} AND user_id = :user AND {_LIVE})"
+                    f" AS account_last, (SELECT max(created_at) FROM faucet_claims{where} AND recipient = :recipient"
+                    f" AND {_LIVE}) AS wallet_last, (SELECT COALESCE(sum(amount), 0) FROM faucet_claims{where}"
+                    f" AND claim_epoch = :epoch AND {_LIVE}) AS epoch_total"
+                ),
+                scope | {"user": request.user_id, "recipient": request.recipient, "epoch": request.claim_epoch},
+            ).one()
+            verdict = self._rule(
+                ClaimFacts(
+                    None if facts.account_last is None else _utc(facts.account_last),
+                    None if facts.wallet_last is None else _utc(facts.wallet_last),
+                    int(facts.epoch_total),
+                ),
+                limits,
+                now,
+            )
+            if verdict.result is not ReserveResult.RESERVED:
+                return refused(verdict.result, until=verdict.cooldown_until)
+
+            if enqueue_action(tx, action) is not EnqueueResult.CREATED:
+                raise FaucetStoreConflict
+            tx.execute(
+                text(
+                    "INSERT INTO faucet_claims (id, user_id, request_key, request_fingerprint, wallet_binding_id,"
+                    " chain_id, token_contract, deployment_id, claim_id, recipient, amount, claim_epoch, expires_at)"
+                    " VALUES (:id, :user, :key, :fingerprint, :binding, :chain, :contract, :deployment, :claim,"
+                    " :recipient, :amount, :epoch, :expires)"
+                ),
+                {
+                    "id": action.obligation_id,
+                    "user": request.user_id,
+                    "key": request.request_key,
+                    "fingerprint": request.request_fingerprint,
+                    "binding": request.binding_id,
+                    "chain": token.chain_id,
+                    "contract": token.contract,
+                    "deployment": token.deployment_id,
+                    "claim": claim_id,
+                    "recipient": request.recipient,
+                    "amount": limits.amount,
+                    "epoch": request.claim_epoch,
+                    "expires": request.expires_at,
+                },
+            )
+            return Reservation(ReserveResult.RESERVED, claim_id, None)
+
+        return self._write(body)
+
+    def read_claim(self, deployment: DeploymentKey, user_id: UUID, request_key: UUID) -> ClaimState | None:
+        """The claim of ``(user_id, request_key)`` whichever deployment reserved it; ``deployment`` is not a filter.
+
+        It waits for the request-key lock of an in-doubt reservation, so ``None`` means that commit did not happen.
+        """
+        require(isinstance(deployment, DeploymentKey), "deployment")
+
+        def body(tx: Transaction) -> ClaimState | None:
+            _lock_key(tx, user_id, request_key)
+            row = tx.execute(
+                text(f"{_CLAIM} WHERE user_id = :user AND request_key = :key"), {"user": user_id, "key": request_key}
+            ).first()
+            return None if row is None else _state(row)
+
+        return self._read(body)
+
+    def read_claim_by_id(self, claim_id: bytes) -> ClaimState | None:
+        def body(tx: Transaction) -> ClaimState | None:
+            row = tx.execute(text(f"{_CLAIM} WHERE claim_id = :claim"), {"claim": claim_id}).first()
+            return None if row is None else _state(row)
+
+        return self._read(body)
+
+    def finish_claim(self, claim_id: bytes, expected_version: int) -> FinishResult:
+        raise NotImplementedError("finish_claim is blocked: TV2_FAUCET_STORE.md, open question Q5")

@@ -1,0 +1,860 @@
+"""``repositories/faucet.py`` and the ``faucet_claims`` DDL of ``TV2_FAUCET_STORE.md`` on real PostgreSQL (FS-01 to FS-14).
+
+No migration carries the table yet: the database is upgraded to ``0023_escrow_intent_schema`` and the SQL blocks between
+the ``faucet-ddl`` markers of the handoff are executed as the owner, so the text that is reviewed is the text that is
+tested. ``gpm_api_app`` does every store call and ``gpm_manager_app`` every Manager statement. Waiting is by a barrier on
+``pg_locks`` (every contender is blocked), never by a fixed sleep. Only the disposable cluster that passes
+``db_safety.py`` is used; otherwise these tests are NOT_RUN. The migration, readiness and downgrade oracle (FS-15) and
+``finish_claim`` (FS-16) are not here: they wait for the numbered revision and for open question Q5.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from datetime import timedelta
+from hashlib import sha256
+from itertools import count as counter
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import sessionmaker
+
+from gpu_marketplace.chain_accounts.ports import (
+    ClaimRequest,
+    ClaimStatus,
+    FaucetLimits,
+    ReserveResult,
+)
+from gpu_marketplace.chain_relay.ports import ActionKind, NewAction
+from gpu_marketplace.common.chain_values import ChainValueError, CommitOutcomeUnknown, DeploymentKey
+from gpu_marketplace.faucet.eligibility import decide
+from gpu_marketplace.repositories.faucet import FaucetStoreConflict, FaucetStoreUnavailable, PostgresFaucetStore
+from gpu_marketplace.repositories.unit_of_work import API_IDENTITY, Abandon, CommitUnknown, PostgresUnitOfWork
+from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins, rolled_out and script are fixtures
+    API_LOGIN,
+    MANAGER_LOGIN,
+    Logins,
+    logins,
+    owner,
+    rolled_out,
+    script,
+)
+from test_schema_constraints import add_user
+
+REVISION = "0023_escrow_intent_schema"
+HANDOFF = Path(__file__).resolve().parents[2] / "docs/development/handoffs/phase3/TV2_FAUCET_STORE.md"
+CHAIN = 31337
+TOKEN = DeploymentKey(CHAIN, b"\x22" * 20, b"\xdd" * 32)
+OTHER_TOKEN = DeploymentKey(CHAIN, b"\x23" * 20, b"\xde" * 32)
+EPOCH = 20_000
+EXPIRES = EPOCH * 86400 + 3600
+LIMITS = FaucetLimits(amount=10, cooldown=timedelta(hours=1), daily_cap=25)
+SELECTOR = b"\x01\x02\x03\x04"
+COLUMNS = (
+    "id user_id request_key request_fingerprint wallet_binding_id chain_id token_contract deployment_id claim_id"
+    " recipient amount claim_epoch expires_at state created_at version"
+)
+INSERTED = (
+    "id user_id request_key request_fingerprint wallet_binding_id chain_id token_contract deployment_id claim_id"
+    " recipient amount claim_epoch expires_at"
+)
+
+
+def handoff_ddl() -> list[str]:
+    document = HANDOFF.read_text(encoding="utf-8")
+    begin, end = document.index("<!-- faucet-ddl:begin -->"), document.index("<!-- faucet-ddl:end -->")
+    blocks = re.findall(r"```sql\n(.*?)\n```", document[begin:end], flags=re.DOTALL)
+    assert len(blocks) == 10, "the DDL block list of the handoff changed; update this test with it"
+    return blocks
+
+
+@pytest.fixture
+def database(owner: Engine, logins: Logins, alembic_config: Config) -> Engine:  # noqa: F811
+    command.upgrade(alembic_config, REVISION)
+    with owner.begin() as connection:
+        for statement in handoff_ddl():
+            connection.exec_driver_sql(statement)
+    return owner
+
+
+@pytest.fixture
+def make_store(database: Engine, logins: Logins) -> Iterator[Callable[..., PostgresFaucetStore]]:  # noqa: F811
+    engine = logins.track(create_engine(logins.url(API_LOGIN)))
+
+    def build(unit_class: type[PostgresUnitOfWork] = PostgresUnitOfWork) -> PostgresFaucetStore:
+        unit = unit_class(sessionmaker(engine), identity=API_IDENTITY, lock_timeout_ms=15000, statement_timeout_ms=15000)
+        return PostgresFaucetStore(unit, decide)
+
+    yield build
+
+
+@pytest.fixture
+def store(make_store: Callable[..., PostgresFaucetStore]) -> PostgresFaucetStore:
+    return make_store()
+
+
+@pytest.fixture
+def manager(database: Engine, logins: Logins) -> Engine:  # noqa: F811
+    return logins.track(create_engine(logins.url(MANAGER_LOGIN)))
+
+
+# --- fixtures of data -----------------------------------------------------------------
+
+_address = counter(1)
+
+
+@dataclass(frozen=True)
+class Account:
+    user: UUID
+    binding: UUID
+    address: bytes
+
+
+def new_account(database: Engine, address: bytes | None = None) -> Account:
+    with database.begin() as connection:
+        user = UUID(add_user(connection, "CLIENT"))
+        address = address or next(_address).to_bytes(20, "big")
+        binding = uuid4()
+        connection.execute(
+            text(
+                "INSERT INTO wallet_bindings (id, user_id, chain_id, address, version)"
+                " VALUES (:id, :user, :chain, :address, 1)"
+            ),
+            {"id": binding, "user": user, "chain": CHAIN, "address": address},
+        )
+    return Account(user, binding, address)
+
+
+def fingerprint(token: DeploymentKey) -> bytes:
+    return sha256(b"test-fingerprint" + token.chain_id.to_bytes(8, "big") + token.contract + token.deployment_id).digest()
+
+
+@dataclass(frozen=True)
+class Call:
+    request: ClaimRequest
+    action: NewAction
+
+
+_claim_ids = counter(1)
+
+
+def call(
+    account: Account,
+    *,
+    key: UUID | None = None,
+    token: DeploymentKey = TOKEN,
+    claim_id: bytes | None = None,
+    expires: int = EXPIRES,
+    recipient: bytes | None = None,
+) -> Call:
+    claim_id = claim_id or next(_claim_ids).to_bytes(32, "big")
+    recipient = recipient or account.address
+    request = ClaimRequest(account.user, key or uuid4(), fingerprint(token), account.binding, recipient, EPOCH, expires)
+    arguments = recipient.rjust(32, b"\0") + EPOCH.to_bytes(32, "big") + expires.to_bytes(32, "big")
+    action = NewAction(
+        deployment=token,
+        action_id=claim_id,
+        kind=ActionKind.MINT_CLAIM,
+        selector=SELECTOR,
+        calldata=SELECTOR + claim_id + arguments,
+        decision=None,
+        expected_digest=b"\x55" * 32,
+        business_id=claim_id,
+        obligation_id=uuid4(),
+    )
+    return Call(request, action)
+
+
+def reserve(store: PostgresFaucetStore, made: Call, limits: FaucetLimits = LIMITS):  # noqa: ANN201
+    return store.reserve_claim(made.request, limits, made.action)
+
+
+def rows(database: Engine, table: str) -> int:
+    with database.connect() as connection:
+        return connection.execute(text(f"SELECT count(*) FROM {table}")).scalar_one()
+
+
+def counts(database: Engine) -> tuple[int, int]:
+    return rows(database, "faucet_claims"), rows(database, "chain_actions")
+
+
+def refused(engine: Engine, statement: str, **parameters: object) -> DBAPIError:
+    with pytest.raises(DBAPIError) as caught:
+        with engine.begin() as connection:
+            connection.execute(text(statement), parameters)
+    return caught.value
+
+
+def constraint(error: DBAPIError) -> str | None:
+    return error.orig.diag.constraint_name
+
+
+def set_guard(database: Engine, enabled: bool) -> None:
+    with database.begin() as connection:
+        connection.exec_driver_sql(f"ALTER TABLE faucet_claims {'ENABLE' if enabled else 'DISABLE'} TRIGGER trg_faucet_claims_guard")
+
+
+def close_action(database: Engine, claim_id: bytes, state: str) -> None:
+    """Fixture bypass of A-RELAY's close proof (FIN-14 and FIN-20 cover the proof): put the action in ``state``."""
+    pending = state == "PENDING"
+    with database.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE chain_actions DISABLE TRIGGER USER")
+        connection.execute(
+            text(
+                "UPDATE chain_actions SET state = :state, close_block_number = :block, close_block_hash = :hash,"
+                " close_digest = :hash, event_tx_hash = :event, event_log_index = :log, precondition_code = :code,"
+                " quarantine_reason = :reason WHERE action_id = :claim"
+            ),
+            {
+                "state": state,
+                "block": None if pending else 1,
+                "hash": None if pending else b"\x66" * 32,
+                "event": b"\x77" * 32 if state == "SUCCEEDED" else None,
+                "log": 0 if state == "SUCCEEDED" else None,
+                "code": "CLAIM_EXPIRED" if state == "NOT_APPLICABLE" else None,
+                "reason": "test" if state == "CONFLICT" else None,
+                "claim": claim_id,
+            },
+        )
+        connection.exec_driver_sql("ALTER TABLE chain_actions ENABLE TRIGGER USER")
+
+
+# --- barrier --------------------------------------------------------------------------
+
+
+def wait_until_blocked(database: Engine, contenders: int, timeout: float = 20.0) -> None:
+    """Return once ``contenders`` lock requests are waiting. ``pg_locks`` is readable by every role."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with database.connect() as connection:
+            waiting = connection.execute(text("SELECT count(*) FROM pg_locks WHERE NOT granted")).scalar_one()
+        if waiting >= contenders:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"fewer than {contenders} requests are waiting for a lock")
+
+
+def race(database: Engine, calls: list[Callable[[], object]]) -> list[object]:
+    """Start every call while ``faucet_claims`` is locked against writers; all of them are waiting when it is released."""
+    with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+        with database.begin() as blocker:
+            blocker.execute(text("LOCK TABLE faucet_claims IN SHARE MODE"))
+            attempts = [pool.submit(work) for work in calls]
+            wait_until_blocked(database, len(calls))
+            assert not any(attempt.done() for attempt in attempts)
+        return [attempt.result(timeout=60) for attempt in attempts]
+
+
+# --- FS-01 grants ---------------------------------------------------------------------
+
+
+def test_fs01_the_grant_matrix_is_exact(database: Engine) -> None:
+    held = (
+        "SELECT p.privilege, string_agg(a.attname, ' ' ORDER BY a.attname) FROM pg_attribute a"
+        " CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','REFERENCES']) AS p(privilege)"
+        " WHERE a.attrelid = 'public.faucet_claims'::regclass AND a.attnum > 0 AND NOT a.attisdropped"
+        " AND has_column_privilege(:role, 'public.faucet_claims'::regclass, a.attnum, p.privilege) GROUP BY 1"
+    )
+    every = " ".join(sorted(COLUMNS.split()))
+    expected = {
+        "gpm_api_rw": {"SELECT": every, "INSERT": " ".join(sorted(INSERTED.split()))},
+        "gpm_manager_rw": {"SELECT": every, "UPDATE": "state version"},
+    }
+    with database.connect() as connection:
+        roles = list(connection.execute(text(
+                    "SELECT rolname FROM pg_roles WHERE rolname LIKE 'gpm\\_%' AND NOT rolsuper AND rolname <> ("
+                    "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'public.faucet_claims'::regclass)"
+                )).scalars())
+        assert {"gpm_api_rw", "gpm_manager_rw", "gpm_api_app", "gpm_manager_app"} <= set(roles)
+        for role in roles:
+            group = role.removesuffix("_app") + "_rw" if role.endswith("_app") else role
+            got = {privilege: columns for privilege, columns in connection.execute(text(held), {"role": role})}
+            assert got == expected.get(group, {}), role
+            for privilege in ("DELETE", "TRUNCATE"):
+                assert not connection.execute(
+                    text("SELECT has_table_privilege(:role, 'public.faucet_claims', :privilege)"),
+                    {"role": role, "privilege": privilege},
+                ).scalar_one(), (role, privilege)
+        public = connection.execute(
+            text(
+                "SELECT (SELECT count(*) FROM pg_class c, aclexplode(c.relacl) x WHERE c.oid = 'public.faucet_claims'::regclass"
+                " AND x.grantee = 0) + (SELECT count(*) FROM pg_attribute a, aclexplode(a.attacl) x"
+                " WHERE a.attrelid = 'public.faucet_claims'::regclass AND x.grantee = 0)"
+            )
+        ).scalar_one()
+        assert public == 0
+
+
+# --- FS-02 values ---------------------------------------------------------------------
+
+_INSERT = (
+    "INSERT INTO faucet_claims (id, user_id, request_key, request_fingerprint, wallet_binding_id, chain_id,"
+    " token_contract, deployment_id, claim_id, recipient, amount, claim_epoch, expires_at) VALUES (:id, :user, :key,"
+    " :fp, :binding, :chain, :contract, :deployment, :claim, :recipient, CAST(:amount AS numeric), :epoch, :expires)"
+)
+
+
+def baseline(**overrides: object) -> dict[str, object]:
+    values: dict[str, object] = {
+        "id": uuid4(),
+        "user": uuid4(),
+        "key": uuid4(),
+        "fp": b"\x01" * 32,
+        "binding": uuid4(),
+        "chain": CHAIN,
+        "contract": b"\x22" * 20,
+        "deployment": b"\xdd" * 32,
+        "claim": b"\x07" * 32,
+        "recipient": b"\x44" * 20,
+        "amount": "10",
+        "epoch": EPOCH,
+        "expires": EXPIRES,
+    }
+    return values | overrides
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "name"),
+    [
+        ("amount", "1.5", "ck_faucet_claims_values"),
+        ("amount", "NaN", "ck_faucet_claims_values"),
+        ("amount", "0", "ck_faucet_claims_values"),
+        ("amount", "-1", "ck_faucet_claims_values"),
+        ("amount", str(2**256), "ck_faucet_claims_values"),
+        ("claim", b"\x00" * 32, "ck_faucet_claims_values"),
+        ("claim", b"\x07" * 31, "ck_faucet_claims_values"),
+        ("recipient", b"\x00" * 20, "ck_faucet_claims_values"),
+        ("recipient", b"\x44" * 19, "ck_faucet_claims_values"),
+        ("contract", b"\x22" * 21, "ck_faucet_claims_values"),
+        ("deployment", b"\x00" * 32, "ck_faucet_claims_values"),
+        ("fp", b"\x01" * 31, "ck_faucet_claims_values"),
+        ("chain", -1, "ck_faucet_claims_values"),
+        ("expires", EPOCH * 86400, "ck_faucet_claims_expiry"),
+        ("expires", (EPOCH + 1) * 86400 + 1, "ck_faucet_claims_expiry"),
+    ],
+)
+def test_fs02_the_table_refuses_values_outside_their_type(database: Engine, field: str, value: object, name: str) -> None:
+    set_guard(database, False)  # the guard would answer first; the checks are what is tested here
+    assert constraint(refused(database, _INSERT, **baseline(**{field: value}))) == name
+
+
+def test_fs02_the_largest_amount_and_the_last_second_of_the_epoch_pass_the_checks(database: Engine) -> None:
+    set_guard(database, False)
+    for values in (baseline(amount=str(2**256 - 1)), baseline(expires=(EPOCH + 1) * 86400)):
+        assert constraint(refused(database, _INSERT, **values)).startswith("fk_faucet_claims_")  # only the references fail
+
+
+# --- FS-03 reservation ----------------------------------------------------------------
+
+
+def test_fs03_a_reservation_makes_one_claim_and_one_action(store: PostgresFaucetStore, database: Engine) -> None:
+    account = new_account(database)
+    made = call(account)
+    reservation = reserve(store, made)
+    assert (reservation.result, reservation.claim_id, reservation.cooldown_until) == (
+        ReserveResult.RESERVED,
+        made.action.action_id,
+        None,
+    )
+    assert counts(database) == (1, 1)
+    with database.connect() as connection:
+        claim = connection.execute(text("SELECT * FROM faucet_claims")).one()
+        action = connection.execute(text("SELECT * FROM chain_actions")).one()
+    assert (claim.id, bytes(claim.claim_id), claim.state, claim.version) == (
+        made.action.obligation_id,
+        made.action.action_id,
+        "RESERVED",
+        1,
+    )
+    assert (claim.user_id, claim.request_key, claim.wallet_binding_id, bytes(claim.recipient)) == (
+        account.user,
+        made.request.request_key,
+        account.binding,
+        account.address,
+    )
+    assert (claim.claim_epoch, claim.expires_at, int(claim.amount)) == (EPOCH, EXPIRES, LIMITS.amount)
+    assert (action.kind, action.obligation_id, bytes(action.business_id), action.state) == (
+        "MINT_CLAIM",
+        claim.id,
+        made.action.action_id,
+        "PENDING",
+    )
+    assert bytes(action.call_fingerprint) == made.action.call_fingerprint()
+    state = store.read_claim_by_id(made.action.action_id)
+    assert (state.state, state.version, state.binding_id, state.recipient) == (
+        ClaimStatus.RESERVED,
+        1,
+        account.binding,
+        account.address,
+    )
+    assert store.read_claim_by_id(b"\x09" * 32) is None
+
+
+# --- FS-04 replay ---------------------------------------------------------------------
+
+
+def test_fs04_a_replay_returns_the_original_claim_and_writes_nothing(store: PostgresFaucetStore, database: Engine) -> None:
+    account = new_account(database)
+    first = call(account)
+    assert reserve(store, first).result is ReserveResult.RESERVED
+    again = call(account, key=first.request.request_key)  # a new claim id for the same key
+    replay = reserve(store, again)
+    assert (replay.result, replay.claim_id) == (ReserveResult.ALREADY_RESERVED, first.action.action_id)
+    assert counts(database) == (1, 1)
+    other = replace(call(account, key=first.request.request_key).request, request_fingerprint=fingerprint(OTHER_TOKEN))
+    changed = store.reserve_claim(other, LIMITS, call(account, key=first.request.request_key).action)
+    assert (changed.result, changed.claim_id) == (ReserveResult.KEY_REUSED, None)
+    assert counts(database) == (1, 1)
+
+
+def test_fs04_the_same_call_seen_again_is_the_same_reservation(store: PostgresFaucetStore, database: Engine) -> None:
+    account = new_account(database)
+    first = call(account)
+    assert reserve(store, first).result is ReserveResult.RESERVED
+    assert reserve(store, first).result is ReserveResult.RESERVED
+    assert counts(database) == (1, 1)
+    moved = call(account, key=first.request.request_key, claim_id=first.action.action_id, expires=EXPIRES + 60)
+    moved = replace(moved, action=replace(moved.action, obligation_id=first.action.obligation_id))
+    with pytest.raises(FaucetStoreConflict):
+        reserve(store, moved)
+    assert counts(database) == (1, 1)
+
+
+def test_fs04_a_replay_survives_a_rebind_a_disabled_account_and_a_full_cap(
+    store: PostgresFaucetStore, database: Engine
+) -> None:
+    account = new_account(database)
+    first = call(account)
+    assert reserve(store, first).result is ReserveResult.RESERVED
+    with database.begin() as connection:
+        connection.execute(
+            text("UPDATE wallet_bindings SET state = 'REVOKED', revoked_at = clock_timestamp() WHERE id = :id"),
+            {"id": account.binding},
+        )
+        connection.execute(text("UPDATE users SET status = 'DISABLED' WHERE id = :id"), {"id": account.user})
+    tight = replace(LIMITS, daily_cap=LIMITS.amount)  # the cap is full and the account is in cooldown
+    replay = reserve(store, call(account, key=first.request.request_key), tight)
+    assert (replay.result, replay.claim_id) == (ReserveResult.ALREADY_RESERVED, first.action.action_id)
+    assert counts(database) == (1, 1)
+
+
+def test_fs13_the_same_key_under_another_deployment_is_key_reused(store: PostgresFaucetStore, database: Engine) -> None:
+    account = new_account(database)
+    first = call(account)
+    assert reserve(store, first).result is ReserveResult.RESERVED
+    other = call(account, key=first.request.request_key, token=OTHER_TOKEN)
+    result = reserve(store, other)
+    assert (result.result, result.claim_id) == (ReserveResult.KEY_REUSED, None)
+    assert counts(database) == (1, 1)
+    claim = store.read_claim(OTHER_TOKEN, account.user, first.request.request_key)
+    assert claim.claim_id == first.action.action_id  # whichever deployment reserved it
+
+
+# --- FS-05 same key race --------------------------------------------------------------
+
+
+def test_fs05_two_reservations_with_one_key_make_one_claim(
+    make_store: Callable[..., PostgresFaucetStore], database: Engine
+) -> None:
+    account = new_account(database)
+    key = uuid4()
+    calls = [call(account, key=key) for _ in range(2)]
+    results = race(database, [lambda s=make_store(), c=c: reserve(s, c) for c in calls])
+    assert sorted(r.result for r in results) == [ReserveResult.ALREADY_RESERVED, ReserveResult.RESERVED]
+    winner = next(r for r in results if r.result is ReserveResult.RESERVED)
+    assert next(r for r in results if r.result is ReserveResult.ALREADY_RESERVED).claim_id == winner.claim_id
+    assert counts(database) == (1, 1)
+
+
+# --- FS-06 binding fence --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("case", ["binding", "recipient", "revoked", "disabled"])
+def test_fs06_a_stale_binding_or_account_is_refused_and_nothing_is_written(
+    store: PostgresFaucetStore, database: Engine, case: str
+) -> None:
+    account = new_account(database)
+    made = call(account)
+    if case == "binding":
+        made = replace(made, request=replace(made.request, binding_id=uuid4()))
+    elif case == "recipient":
+        made = call(account, recipient=b"\x99" * 20)
+        made = replace(made, request=replace(made.request, binding_id=account.binding))
+    elif case == "revoked":
+        with database.begin() as connection:
+            connection.execute(
+                text("UPDATE wallet_bindings SET state = 'REVOKED', revoked_at = clock_timestamp() WHERE id = :id"),
+                {"id": account.binding},
+            )
+    else:
+        with database.begin() as connection:
+            connection.execute(text("UPDATE users SET status = 'DISABLED' WHERE id = :id"), {"id": account.user})
+    result = reserve(store, made)
+    assert (result.result, result.claim_id) == (ReserveResult.BINDING_STALE, None)
+    assert counts(database) == (0, 0)
+
+
+def test_fs06_a_rebind_that_holds_the_wallet_lock_decides_the_reservation(
+    make_store: Callable[..., PostgresFaucetStore], database: Engine
+) -> None:
+    account = new_account(database)
+    made = call(account)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with database.begin() as rebind:
+            rebind.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:name, 0))"), {"name": f"wallet:{account.user}:{CHAIN}"}
+            )
+            attempt = pool.submit(lambda: reserve(make_store(), made))
+            wait_until_blocked(database, 1)
+            assert not attempt.done()
+            rebind.execute(
+                text("UPDATE wallet_bindings SET state = 'REVOKED', revoked_at = clock_timestamp() WHERE id = :id"),
+                {"id": account.binding},
+            )
+            rebind.execute(
+                text(
+                    "INSERT INTO wallet_bindings (id, user_id, chain_id, address, version)"
+                    " VALUES (:id, :user, :chain, :address, 2)"
+                ),
+                {"id": uuid4(), "user": account.user, "chain": CHAIN, "address": b"\x98" * 20},
+            )
+        assert attempt.result(timeout=60).result is ReserveResult.BINDING_STALE
+    assert counts(database) == (0, 0)
+
+
+# --- FS-07 cooldown -------------------------------------------------------------------
+
+
+def backdate(database: Engine, hours: int) -> None:
+    set_guard(database, False)
+    with database.begin() as connection:
+        connection.execute(
+            text("UPDATE faucet_claims SET created_at = created_at - make_interval(hours => :hours)"), {"hours": hours}
+        )
+    set_guard(database, True)
+
+
+def test_fs07_the_account_cooldown_and_what_ends_it(store: PostgresFaucetStore, database: Engine) -> None:
+    account = new_account(database)
+    assert reserve(store, call(account)).result is ReserveResult.RESERVED
+    second = reserve(store, call(account))
+    assert (second.result, second.claim_id) == (ReserveResult.COOLDOWN, None)
+    assert second.cooldown_until is not None
+    assert counts(database) == (1, 1)
+    backdate(database, 2)
+    assert reserve(store, call(account)).result is ReserveResult.RESERVED
+    assert counts(database) == (2, 2)
+
+
+def test_fs07_the_wallet_cooldown_follows_the_address_to_another_account(
+    store: PostgresFaucetStore, database: Engine
+) -> None:
+    first = new_account(database)
+    assert reserve(store, call(first)).result is ReserveResult.RESERVED
+    with database.begin() as connection:
+        connection.execute(
+            text("UPDATE wallet_bindings SET state = 'REVOKED', revoked_at = clock_timestamp() WHERE id = :id"),
+            {"id": first.binding},
+        )
+    second = new_account(database, first.address)
+    refusal = reserve(store, call(second))
+    assert (refusal.result, refusal.claim_id) == (ReserveResult.COOLDOWN, None)
+    assert counts(database) == (1, 1)
+
+
+def test_fs07_a_released_claim_counts_for_neither_cooldown_nor_cap(store: PostgresFaucetStore, database: Engine) -> None:
+    account = new_account(database)
+    assert reserve(store, call(account), replace(LIMITS, daily_cap=LIMITS.amount)).result is ReserveResult.RESERVED
+    set_guard(database, False)
+    with database.begin() as connection:
+        connection.execute(text("UPDATE faucet_claims SET state = 'RELEASED', version = 2"))
+    assert reserve(store, call(account), replace(LIMITS, daily_cap=LIMITS.amount)).result is ReserveResult.RESERVED
+
+
+# --- FS-08 cap ------------------------------------------------------------------------
+
+
+def test_fs08_concurrent_reservations_never_pass_the_daily_cap(
+    make_store: Callable[..., PostgresFaucetStore], database: Engine
+) -> None:
+    accounts = [new_account(database) for _ in range(4)]  # 4 x 10 against a cap of 25: two fit
+    results = race(database, [lambda s=make_store(), a=a: reserve(s, call(a)) for a in accounts])
+    assert sorted(r.result for r in results) == [ReserveResult.CAP_REACHED] * 2 + [ReserveResult.RESERVED] * 2
+    with database.connect() as connection:
+        total = connection.execute(text("SELECT COALESCE(sum(amount), 0) FROM faucet_claims")).scalar_one()
+    assert total == 20 and counts(database) == (2, 2)
+
+
+def test_fs08_a_pending_reservation_counts_and_another_deployment_does_not(
+    store: PostgresFaucetStore, database: Engine
+) -> None:
+    first, second, third = (new_account(database) for _ in range(3))
+    tight = replace(LIMITS, daily_cap=LIMITS.amount)
+    assert reserve(store, call(first), tight).result is ReserveResult.RESERVED  # RESERVED, not minted: counted
+    assert reserve(store, call(second), tight).result is ReserveResult.CAP_REACHED
+    assert reserve(store, call(third, token=OTHER_TOKEN), tight).result is ReserveResult.RESERVED
+
+
+# --- FS-09 and FS-10 unknown COMMIT ---------------------------------------------------
+
+
+class _LostAfterCommit(PostgresUnitOfWork):
+    """Commits for real and then reports that the answer was lost."""
+
+    def write(self, work, *, report=None):  # noqa: ANN001, ANN201
+        result = super().write(work, report=report)
+        return CommitUnknown(None, result.value)
+
+
+class _LostWithRollback(PostgresUnitOfWork):
+    """Runs every statement, rolls back and reports an unknown answer (simulated, not a network fault)."""
+
+    def write(self, work, *, report=None):  # noqa: ANN001, ANN201
+        def then_abandon(tx):  # noqa: ANN001, ANN202
+            value = work(tx)
+            return value if isinstance(value, Abandon) else Abandon(value)
+
+        return CommitUnknown(None, super().write(then_abandon, report=report).value)
+
+
+def test_fs09_after_a_lost_answer_that_committed_the_readback_finds_the_claim(
+    make_store: Callable[..., PostgresFaucetStore], database: Engine
+) -> None:
+    account = new_account(database)
+    made = call(account)
+    with pytest.raises(CommitOutcomeUnknown):
+        reserve(make_store(_LostAfterCommit), made)
+    state = make_store().read_claim(TOKEN, account.user, made.request.request_key)
+    assert state is not None and state.claim_id == made.action.action_id
+    assert (state.request_fingerprint, state.binding_id, state.recipient, state.claim_epoch, state.expires_at) == (
+        made.request.request_fingerprint,
+        account.binding,
+        account.address,
+        EPOCH,
+        EXPIRES,
+    )
+    assert counts(database) == (1, 1)
+
+
+def test_fs09_after_a_lost_answer_that_rolled_back_nothing_exists_and_the_same_ids_reserve_once(
+    make_store: Callable[..., PostgresFaucetStore], database: Engine
+) -> None:
+    account = new_account(database)
+    made = call(account)
+    with pytest.raises(CommitOutcomeUnknown):
+        reserve(make_store(_LostWithRollback), made)
+    reader = make_store()
+    assert reader.read_claim(TOKEN, account.user, made.request.request_key) is None
+    assert counts(database) == (0, 0)
+    assert reserve(reader, made).result is ReserveResult.RESERVED
+    assert reserve(reader, made).result is ReserveResult.RESERVED
+    assert counts(database) == (1, 1)
+
+
+def test_fs10_the_readback_waits_for_the_lock_an_in_doubt_reservation_holds(
+    make_store: Callable[..., PostgresFaucetStore], database: Engine
+) -> None:
+    account = new_account(database)
+    key = uuid4()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with database.begin() as in_doubt:
+            in_doubt.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:name, 0))"),
+                {"name": f"faucet-key:{account.user}:{key}"},
+            )
+            attempt = pool.submit(lambda: make_store().read_claim(TOKEN, account.user, key))
+            wait_until_blocked(database, 1)
+            assert not attempt.done()  # not "absent" while the other transaction is undecided
+        assert attempt.result(timeout=60) is None  # decided without a claim: rolled back
+
+
+# --- FS-11 the update guard -----------------------------------------------------------
+
+
+def reserved_claim(store: PostgresFaucetStore, database: Engine) -> bytes:
+    made = call(new_account(database))
+    assert reserve(store, made).result is ReserveResult.RESERVED
+    return made.action.action_id
+
+
+_UPDATE = "UPDATE faucet_claims SET state = :state, version = :version WHERE claim_id = :claim"
+
+
+@pytest.mark.parametrize(
+    ("action_state", "target", "allowed"),
+    [
+        ("SUCCEEDED", "MINTED", True),
+        ("SUCCEEDED", "RELEASED", False),
+        ("NOT_APPLICABLE", "RELEASED", True),
+        ("NOT_APPLICABLE", "MINTED", False),
+        ("PENDING", "MINTED", False),
+        ("PENDING", "RELEASED", False),
+        ("CONFLICT", "MINTED", False),
+        ("CONFLICT", "RELEASED", False),
+    ],
+)
+def test_fs11_a_claim_moves_only_with_its_closed_action(
+    store: PostgresFaucetStore, database: Engine, manager: Engine, action_state: str, target: str, allowed: bool
+) -> None:
+    claim = reserved_claim(store, database)
+    close_action(database, claim, action_state)
+    parameters = {"state": target, "version": 2, "claim": claim}
+    if allowed:
+        with manager.begin() as connection:
+            connection.execute(text(_UPDATE), parameters)
+        assert store.read_claim_by_id(claim).state is ClaimStatus(target)
+    else:
+        assert constraint(refused(manager, _UPDATE, **parameters)) == "trg_faucet_claims_guard"
+        assert store.read_claim_by_id(claim).state is ClaimStatus.RESERVED
+
+
+def test_fs11_a_terminal_claim_is_frozen_and_its_identity_never_changes(
+    store: PostgresFaucetStore, database: Engine, manager: Engine
+) -> None:
+    claim = reserved_claim(store, database)
+    close_action(database, claim, "SUCCEEDED")
+    assert constraint(refused(manager, _UPDATE, state="MINTED", version=3, claim=claim)) == "trg_faucet_claims_guard"
+    with manager.begin() as connection:
+        connection.execute(text(_UPDATE), {"state": "MINTED", "version": 2, "claim": claim})
+    assert constraint(refused(manager, _UPDATE, state="RELEASED", version=3, claim=claim)) == "trg_faucet_claims_guard"
+    assert constraint(refused(manager, _UPDATE, state="MINTED", version=3, claim=claim)) == "trg_faucet_claims_guard"
+
+
+def test_fs11_the_version_goes_up_by_one_and_only_state_and_version_can_be_written(
+    store: PostgresFaucetStore, database: Engine, manager: Engine, logins: Logins  # noqa: F811
+) -> None:
+    claim = reserved_claim(store, database)
+    close_action(database, claim, "SUCCEEDED")
+    assert constraint(refused(manager, _UPDATE, state="MINTED", version=5, claim=claim)) == "trg_faucet_claims_guard"
+    assert refused(manager, "UPDATE faucet_claims SET amount = 1 WHERE claim_id = :claim", claim=claim).orig.sqlstate == "42501"
+    assert refused(manager, "DELETE FROM faucet_claims WHERE claim_id = :claim", claim=claim).orig.sqlstate == "42501"
+    api = logins.track(create_engine(logins.url(API_LOGIN)))
+    assert refused(api, _UPDATE, state="MINTED", version=2, claim=claim).orig.sqlstate == "42501"
+
+
+def claim_values(account: Account, made: Call) -> dict[str, object]:
+    return baseline(
+        id=made.action.obligation_id,
+        user=account.user,
+        binding=account.binding,
+        claim=made.action.action_id,
+        recipient=account.address,
+        contract=TOKEN.contract,
+        deployment=TOKEN.deployment_id,
+    )
+
+
+def api_action(api: Engine, made: Call, obligation: UUID) -> None:
+    with api.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO chain_actions (id, chain_id, target_contract, deployment_id, action_id, kind, selector,"
+                " calldata, expected_digest, business_id, obligation_id) VALUES (:id, :chain, :contract, :deployment,"
+                " :claim, 'MINT_CLAIM', :selector, :calldata, :digest, :claim, :obligation)"
+            ),
+            {
+                "id": uuid4(),
+                "chain": CHAIN,
+                "contract": TOKEN.contract,
+                "deployment": TOKEN.deployment_id,
+                "claim": made.action.action_id,
+                "selector": SELECTOR,
+                "calldata": made.action.calldata,
+                "digest": made.action.expected_digest,
+                "obligation": obligation,
+            },
+        )
+
+
+def test_fs11_a_claim_needs_its_pending_action_with_its_own_obligation_id(
+    database: Engine, logins: Logins  # noqa: F811
+) -> None:
+    api = logins.track(create_engine(logins.url(API_LOGIN)))
+    accounts = [new_account(database) for _ in range(4)]
+    none, wrong, closed, good = (call(account) for account in accounts)
+
+    assert constraint(refused(api, _INSERT, **claim_values(accounts[0], none))) == "trg_faucet_claims_guard"
+
+    api_action(api, wrong, uuid4())  # an action of another obligation
+    assert constraint(refused(api, _INSERT, **claim_values(accounts[1], wrong))) == "trg_faucet_claims_guard"
+
+    api_action(api, closed, closed.action.obligation_id)
+    close_action(database, closed.action.action_id, "SUCCEEDED")  # no longer PENDING
+    assert constraint(refused(api, _INSERT, **claim_values(accounts[2], closed))) == "trg_faucet_claims_guard"
+
+    api_action(api, good, good.action.obligation_id)
+    with api.begin() as connection:
+        connection.execute(text(_INSERT), claim_values(accounts[3], good))
+    assert rows(database, "faucet_claims") == 1
+
+
+# --- FS-12 arguments ------------------------------------------------------------------
+
+
+def test_fs12_a_call_that_disagrees_with_itself_is_refused_before_any_write(
+    store: PostgresFaucetStore, database: Engine
+) -> None:
+    account = new_account(database)
+    good = call(account)
+    other_recipient = call(account, recipient=b"\x97" * 20)
+    wrong_calldata = replace(
+        good,
+        action=replace(other_recipient.action, action_id=good.action.action_id, business_id=good.action.action_id),
+    )
+    wrong_kind = replace(good, action=replace(good.action, kind=ActionKind.REGISTER_PROVIDER))
+    wrong_business = replace(good, action=replace(good.action, business_id=b"\x08" * 32))
+    for bad in (wrong_calldata, wrong_kind, wrong_business):
+        with pytest.raises(ChainValueError):
+            reserve(store, bad)
+    assert counts(database) == (0, 0)
+
+
+# --- FS-14 atomicity ------------------------------------------------------------------
+
+
+class _Injected(Exception):
+    pass
+
+
+class _FailsAfterTheBody(PostgresUnitOfWork):
+    """Runs every statement of the call and then fails before COMMIT."""
+
+    def write(self, work, *, report=None):  # noqa: ANN001, ANN201
+        def failing(tx):  # noqa: ANN001, ANN202
+            work(tx)
+            raise _Injected
+
+        return super().write(failing, report=report)
+
+
+def test_fs14_a_failure_after_both_inserts_leaves_neither(
+    make_store: Callable[..., PostgresFaucetStore], database: Engine
+) -> None:
+    account = new_account(database)
+    made = call(account)
+    with pytest.raises(_Injected):
+        reserve(make_store(_FailsAfterTheBody), made)
+    assert counts(database) == (0, 0)
+    assert reserve(make_store(), made).result is ReserveResult.RESERVED
+    assert counts(database) == (1, 1)
+
+
+def test_fs14_a_claim_id_that_is_already_an_action_is_refused_and_leaves_nothing_new(
+    store: PostgresFaucetStore, database: Engine
+) -> None:
+    first = call(new_account(database))
+    assert reserve(store, first).result is ReserveResult.RESERVED
+    clash = call(new_account(database), claim_id=first.action.action_id)
+    with pytest.raises(FaucetStoreUnavailable):
+        reserve(store, clash)
+    assert counts(database) == (1, 1)
