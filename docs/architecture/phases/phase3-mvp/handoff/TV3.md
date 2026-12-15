@@ -26,3 +26,24 @@ Recorded from [TV1 on #269](https://github.com/SE2026-BC-04/gpu-resource-marketp
 - **D4, lifetime.** `expires_at = min(chain_time + lifetime, end of the UTC day)`, with no minimum remaining lifetime. `chain_time` comes from the pinned chain; its freshness is checked at runtime composition. Daily cap and lifetime stay `PENDING_PARAMS`. Expiry alone releases no reservation.
 
 **Open for TV2 (port contract):** `(user_id, request_key)` unique across deployments; `read_claim` serialized on that key; stored claims answered before binding, cooldown and cap; `obligation_id` as the claim row id. Atomic reserve and enqueue, roles and concurrency are `NOT_RUN` until the adapter exists; new faucet DDL/ACL needs its own G3.
+
+## C-FAUCET finish: proposed close contract (not accepted)
+Source: [#293 review, R293-03 and Q5](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/293#issuecomment-7745337929). `faucet/finish.py` is a proposal with stub tests only; no adapter, no DDL and no relay close exists for it. `FaucetStore.finish_claim`, `FinishResult` and `FaucetService` are unchanged.
+
+**Identity to agree with TV2 and Agent B.** The action of a claim is `(token DeploymentKey, action_id = claim_id)` with `kind = MINT_CLAIM` and `business_id = claim_id`. Its `obligation_id` is the id of the `faucet_claims` row. The finisher refuses evidence unless the stored action has this deployment, `action_id`, kind and `obligation_id`, and the action state has this `action_ref`. Any other action is `EVIDENCE_MISMATCH` and the reservation stays.
+
+**Close rule.** Evidence is `ChainActionStore.read_action` then `RelayStore.read_action_state` (`chain_relay/ports.py`); the state is `PENDING` or a `ClosedState`. `SUCCEEDED` gives MINTED, `NOT_APPLICABLE` gives RELEASED. `PENDING`, `CONFLICT`, an unknown state, a quarantine, a missing row, a failed read and claim expiry keep the reservation.
+
+**Who does what (proposal).**
+- TV3: the finisher, its narrow `ClaimCloseStore` and `CloseEvidenceReader` protocols, the pure close rule and the stub tests.
+- TV2: an adapter for `ClaimCloseStore` and its DDL/ACL: compare and set on the claim version, an unknown COMMIT readback that takes the lock, a terminal claim never moved, and `obligation_id` readable from the claim row. Own G3.
+- Relay / Agent B: the canonical close evidence. `close_action` is the only writer of `SUCCEEDED` and `NOT_APPLICABLE`, from a `FinalizedProof`.
+
+**Open questions.**
+1. TV2: may `read_claim_for_close` expose the claim row id as `obligation_id`? `ClaimState` carries none today.
+2. Agent B: is `ActionState.state` after `close_action` enough as evidence, or must the finisher also read the `FinalizedProof` (for example its event and block)? `read_action_state` returns no proof. This module does not read one.
+3. Agent B: is a lawful no-mint (`NOT_APPLICABLE` for a `MINT_CLAIM`) defined for a claim that expired unmined, and which `PreconditionCode` (`CLAIM_EXPIRED`) backs it? The finisher relies on the state only.
+4. TV1: which Manager process calls `finish`, and when does it retry a `KEPT_RESERVED` claim? No schedule is set here.
+5. TV2 / TV1: how `FinishStatus` is mapped, if at all, to the old `FinishResult`; the existing port is left as it is.
+
+**PENDING.** The adapter, the DDL, a real compare and set and competing close on PostgreSQL, integration with real relay evidence, and the orphan `MINT_CLAIM` backstop of R293-01. All are NOT_RUN.
