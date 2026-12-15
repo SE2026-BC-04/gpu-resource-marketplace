@@ -2,7 +2,7 @@
 
 **Delivery ID:** D-LIST (persistence slice). **Change class:** L3 (schema, grants, transaction order).
 
-**Status: PROPOSED, for a scoped G3.** No migration, grant, port or adapter change exists for this proposal. It authorizes none, and it is not acceptance of D-LIST or D-QUOTE.
+**Status: PROPOSED, for a scoped G3. Design decisions closed by TV1 in `DEC-P3-DLIST-COMMERCIAL-FENCE-02` (#277); exact DDL and ACL still need G3, which this does not grant.** No migration, grant, port or adapter change exists for this proposal. It authorizes none, and it is not acceptance of D-LIST or D-QUOTE.
 
 **Asked for by:** `DEC-P3-EINTENT-CONTRACT-02` D2 ([#272 comment 7704569197](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/272#issuecomment-7704569197)): persistence for the authoritative funded unit price, `listing_version` and `price_version`; the locked current commercial, provider and payee checks at quote commit, publication, release and admission; typed refusal and replay behaviour; lock order.
 
@@ -177,6 +177,7 @@ All in the existing `PostgresEscrowIntentStore` unit of work (`READ COMMITTED`, 
 
 Read from the locked Listing row named by `intent.listing_id`, compared with the terms (passed at commit, stored afterwards):
 
+0. The Listing's Worker is not under `security_hold`, else `LISTING_UNAVAILABLE`. This applies to commit, publish, release and admission, with the same typed refusal and no quote, signature, Job or allocation.
 1. `status = 'ACTIVE'` and the funded price is not null, else `LISTING_UNAVAILABLE`.
 2. `listing_version`, `price_version` and the unit price are equal to the terms, else `LISTING_CHANGED`.
 3. At commit only: `requested_gpu_count <= total_gpu_count` and `amount = price x count x duration`, else `LISTING_CHANGED`. Later steps are covered by version equality and the immutable row.
@@ -192,9 +193,9 @@ This checks no free capacity; a quote reserves nothing.
 | `publish_quote` | 4.1 against stored terms | no signature stored, no quote returned |
 | `release_quote` | 4.1 against stored terms | no quote returned; stored terms and signature stay |
 | `publish_quote` on an already published intent | 4.1 | no quote returned |
-| `read_intent`, `read_intent_by_key` | none | evidence only, never a signature (unchanged) |
+| `read_intent`, `read_intent_by_key` | none | evidence only, never a signature (unchanged); a Worker hold does not block it |
 | `create_intent` | existence only (unchanged) | decision P6 |
-| admission (B-ADMIT) | 4.1 against stored terms, plus `total_gpu_count` | no Job, no allocation; funds are handled by the existing bind and settle rules |
+| admission (B-ADMIT) | Worker hold, 4.1 against stored terms, plus `total_gpu_count` | no Job, no allocation; funds are handled by the existing bind and settle rules |
 
 Admission is specified here as a requirement on B-ADMIT only. A replay of an already decided intent returns its decision and re-checks nothing.
 
@@ -202,7 +203,7 @@ Admission is specified here as a requirement on B-ADMIT only. A replay of an alr
 
 Two new `QuoteResult` values in the #272 port: `LISTING_UNAVAILABLE`, `LISTING_CHANGED`. Each returns no quote and writes nothing. The order of refusal becomes:
 
-`INTENT_NOT_FOUND`, `QUOTE_CONFLICT` (commit), `NOT_PENDING`, `DEADLINE_PASSED`, `PAYER_BINDING_STALE`, `LISTING_UNAVAILABLE`, `LISTING_CHANGED`, then `PIN_MISMATCH`, `NOT_COMMITTED` or `NOT_PUBLISHED` as today.
+`INTENT_NOT_FOUND`, `QUOTE_CONFLICT` (commit), `NOT_PENDING`, `DEADLINE_PASSED`, `PAYER_BINDING_STALE`, then the Worker hold (typed `LISTING_UNAVAILABLE`, so the hold flag is not exposed), `LISTING_UNAVAILABLE`, `LISTING_CHANGED`, `PROVIDER_STALE`, then `PIN_MISMATCH`, `NOT_COMMITTED` or `NOT_PUBLISHED` as today.
 
 - Stored terms are never rewritten. A committed or published quote whose Listing changed stays stored for audit and is unusable; new terms need a new intent.
 - A refusal is not sticky in the database, but a version never goes back, so `LISTING_CHANGED` on stored terms is permanent. `LISTING_UNAVAILABLE` after a pause is followed by `LISTING_CHANGED` after resume, because both writes moved the version.
@@ -213,39 +214,47 @@ Two new `QuoteResult` values in the #272 port: `LISTING_UNAVAILABLE`, `LISTING_C
 
 ## 5. Lock order
 
+Decided in TV1's `DEC-P3-DLIST-COMMERCIAL-FENCE-02` (P7), `READ COMMITTED`:
+
 | Order | Lock | Taken by |
 |---|---|---|
-| 1 | Worker fence, shared advisory `gpm:worker-key:` | admission only (decision P7 may add quote calls) |
+| 1 | Worker fence, shared advisory `gpm:worker-key:`, through `worker_fence.lock_worker_shared` | commit, publish, release, admission. The `worker_id` is the Listing's immutable locator, read without a row lock |
 | 2 | request-key advisory lock (create and readback by key), else the `escrow_intents` row `FOR UPDATE` | every intent call |
-| 3 | `gpu_listings` row `FOR UPDATE` | commit, publish, release, admission |
-| 4 | provider registration row (§6, after B04B-P) | same |
-| 5 | wallet advisory lock `wallet:{user}:{chain}` | commit, publish, release, admission |
+| 3 | `gpu_listings` row `FOR UPDATE`; the `worker_id` locator is compared again under it | commit, publish, release, admission |
+| 4 | provider registration row (after B04B-P) | same |
+| 5 | wallet advisory locks `wallet:{user}:{chain}` of the payer and of the provider's account, identical keys taken once, the others in one fixed common order (sorted by key text) | same |
 | 6 | `escrow_id` advisory lock | first commit |
 | 7 | Job and later rows | admission |
 
-The database clock and the payer binding are read after the last lock wait, as today.
+- The Worker hold is read by `worker_is_held` in a statement after the fence and the Listing lock. The database clock and every current binding are read after the last lock wait.
+- **Why no cycle:** Listing writers, TX-SUBMIT, allocation and settlement take the Listing lock and never an intent lock. A wallet rebind takes only wallet and challenge locks. The hold setter and key writers take the Worker lock exclusively and no intent lock. Binding rules for later slices: no transaction that already holds a Worker row, Listing or Job lock may take an intent lock; wallet rebind and registry writers take no intent, Listing or Worker lock after a wallet lock.
+- `FOR UPDATE` is the mode every other Listing path uses. Quote calls on one Listing serialize with each other and with allocation for a few statements. No throughput figure is claimed.
+- No signing, chain RPC or nested independent unit of work while a lock is held.
+- A hold never blocks signature-free readback, an already-decided outcome, or a safe exit of an escrow admitted earlier; those paths are not changed by it. A disclosed signature and an admitted escrow snapshot are never rewritten.
 
-- **Why no cycle:** Listing writers, TX-SUBMIT, allocation and settlement take the Listing lock and never an intent lock. A wallet rebind takes only wallet and challenge locks. A rule follows from this and is binding on later slices: **no transaction that already holds a Worker row, Listing or Job lock may take an intent lock.**
-- `FOR UPDATE` is the mode every other Listing path uses. Quote calls on one Listing therefore serialize with each other and with allocation; each holds the lock for a few statements. No throughput figure is claimed.
-- The Worker fence stays first because `worker_fence.py` requires it before any row lock. Admission locates `worker_id` from the Listing without a lock first; `worker_id` is immutable (D7).
+Native competing-lock tests with barriers, both commit orders, are required for: hold set against commit, publish, release and admission; payer rebind and provider rebind against the same calls (the two wallet keys in both orders); registry write against a quote; Listing edit against each call.
 
-This also proposes the answer to the open lock order in `TV2_B_FIN_SCHEMA_INTERFACE.md` §2.2.1.
+This also answers the open lock order in `TV2_B_FIN_SCHEMA_INTERFACE.md` §2.2.1.
 
 ## 6. Provider and payee check: blocked on B04B-P
 
-`provider_registrations` does not exist: it is designed in §2.1 of the B-FIN interface, has no approved DDL or grants, and its projection (B04B-P) is a separate delivery. Terms carry `provider_ref`, `provider_version` and `payee` as the caller states them, and this revision cannot fence them.
+`provider_registrations` does not exist: it is designed in §2.1 of the B-FIN interface, has no approved DDL or grants, and its projection (B04B-P) is a separate delivery with TV2 and TV3, in the single migration lane. Terms carry `provider_ref`, `provider_version` and `payee` as the caller states them, and this revision cannot fence them.
 
-The required condition, to be added at the same four points and only with the accepted columns:
+TV1 decided what the check requires (a new usable quote and every funded admission), at the same four points and under the lock of position 4:
 
-- one row with the registry deployment key of the pinned deployment and `worker_id` equal to the locked Listing's `worker_id`;
-- `provider_ref` equal to the terms, `chain_active` true, `chain_version` equal to `provider_version`, projected `wallet` equal to `payee`;
-- locked in position 4 of §5, so a projection write and a quote release are ordered.
+- the registry deployment key (chain ID, registry contract, deployment ID) is the pinned GPURegistry one. It is **not** compared with the JobEscrow `DeploymentKey` of the terms: both come from one validated manifest, same chain and generation, with distinct contract addresses;
+- the Worker is the locked Listing's Worker; its authorized account comes from authoritative ownership, never from caller input;
+- a finalized, active registry row matches `provider_ref`, `provider_version` and the quoted `payee` (the projected wallet);
+- the row's `wallet_binding_id` is that account's `ACTIVE` binding on the same chain, checked by binding ID, version and address (no ABA after a rebind), holding the provider's wallet lock together with the payer's;
+- a missing, quarantined, stale or unverifiable projection or binding refuses with `PROVIDER_STALE`.
 
-Refusal name proposed: `PROVIDER_STALE`, after `LISTING_CHANGED`. The on-chain check at `fund` and `bind` stays; this does not replace it.
+An escrow already admitted keeps its payer and payee snapshot; a changed binding after admission does not strand a safe exit. The on-chain check at `fund` and `bind` stays.
 
-**Until this lands, no funded quote route or runtime may use the store.** Landing this revision narrows the gap recorded in the port text to provider and payee; it does not close it.
+**Until this lands, no funded quote route or runtime may use the store.** The Listing slice is inert; B04B-P is a mandatory predecessor of funded activation.
 
 ## 7. Work that follows G3 (not authorized by this file)
+
+TV1 asks for the inert Listing slice once #273 lands and exact G3 closes. Pure preparation by TV4 and TV5 may start now; nothing here lets a funded runtime run before the locked fences.
 
 1. Migration, ORM columns, privilege matrix and readiness pins.
 2. `ports.py`: two `QuoteResult` values and the updated "not fenced yet" text.
@@ -262,38 +271,36 @@ Refusal name proposed: `PROVIDER_STALE`, after `LISTING_CHANGED`. The on-chain c
 | DL-05 | price edit or pause and `publish_quote` or `release_quote` in both orders: no signature leaves after the edit committed |
 | DL-06 | a direct quote `UPDATE` with a stale version, price or amount is refused by the guard |
 | DL-07 | allocation, mock-price edit and a concurrent quote: versions unchanged, no deadlock |
+| DL-08 | Worker hold against commit, publish, release and admission in both orders; readback and a decided outcome stay available |
+| DL-09 | payer and provider wallet rebind, and a registry write, against the same calls in both orders (after B04B-P); no rebind ABA |
 
-## 8. Decisions needed
+## 8. Decisions
 
-### TV1
+Closed by TV1 in `DEC-P3-DLIST-COMMERCIAL-FENCE-02` (#277), with TV4's response to P1 to P9. This is design closure for preparation, not a G3 for DDL or ACL.
 
-Direction recorded by TV1 on #277 (`DESIGN_DIRECTION_ACCEPTED / HOLD_G3_REMEDIATION`, static review of `3244e24f`): T1 conditional on landed `0023`, corrected design and exact DDL/ACL review; T2 and T3 accepted in direction; T4 accepted (inert slice, B04B-P mandatory before funded activation, no competing revision); T5 accepted in direction subject to native competing-lock tests and a check against existing writer paths; T6 accepted; T7 accepted (refuse, follow the no-Job, reclaim and settle rules, a database change cannot revoke a disclosed signature); T8 revised as P2-01 above. Not a final G3.
+| ID | Outcome |
+|---|---|
+| T1 | scoped G3 still to be granted on exact SQL, after `0023` lands |
+| T2, T3 | database-owned versions and the commit guard accepted |
+| T4 | inert Listing slice may land; B04B-P stays mandatory before funded activation |
+| T5 | order of §5 accepted, with the extended P7 form |
+| T6 | stale Listing terms withhold release and replay of a published signature; history is retained |
+| T7 | admission refuses on any changed commercial version, even after funding; no Job, recovery by the existing no-Job, reclaim and settle rules |
+| T8 | downgrade as §2.5 (P2-01) |
+| P1 | funded price by the versioned write only; no `INSERT` grant |
+| P2 | database bounds `uint256`; the application checks canonical syntax and the manifest cap, and fails closed if the cap is absent |
+| P3 | typed names of §4.3; public mapping in §9 |
+| P4 | `amount = price x GPU count x duration`, enforced by the guard as a backstop |
+| P5 | fresh terms on the same intent only while none are committed |
+| P6 | `create_intent` checks existence only |
+| P7 | Worker hold fails closed at commit, publish, release and admission; fence first (§5) |
+| P8 | pause and resume each bump `listing_version`; stored terms stay but cannot be released |
+| P9 | contract of §9 |
+| payee | finalized projection and the Worker account's `ACTIVE` binding must both match (§6) |
 
-| ID | Question | TV2 proposal |
-|---|---|---|
-| T1 | Scoped G3 for §2: columns, constraints, two triggers, one column grant, number after `0023`? | approve as a slice after `0023` lands |
-| T2 | Database-owned versions by trigger, instead of application-computed versions with a column grant? | trigger |
-| T3 | Accept the `escrow_intents` commit guard of §2.3 as part of this slice? | yes |
-| T4 | Land the Listing fence without the provider and payee fence, which stays an activation blocker until B04B-P? Who schedules B04B-P? | yes; B04B-P as its own TV2 revision |
-| T5 | Lock order of §5, including `intent` before `Listing` and the rule against the reverse, as the B-ADMIT order? | yes |
-| T6 | Does a Listing change also withhold replay of a published quote? `SIGNING.md` §1.3 says the same request returns the same quote; D1 already withholds it for deadline, decision and stale payer. | yes, extend D1 |
-| T7 | Admission after funding, when the Listing changed in any way (price only included): refuse? Refusal means the Client waits for expiry or a settle refund, and a Provider can cause it by editing. Honouring the quoted terms would not be repricing either, but needs a snapshot the intent does not store (model, VRAM, total) to tell price changes from hardware changes. | refuse; fail closed (with TV4) |
-| T8 | Downgrade rule of §2.5? | as written |
+## 9. Public contract direction (TV1, for TV4 and TV5 to align; no implementation authority)
 
-### TV4
-
-TV1's proposed direction for P1 to P9: funded price by the versioned write only; legacy Create and `PATCH` kept; canonical integer amount and cap checks; typed refusals with an agreed public mapping; fresh terms on the same intent only while none are committed; create reserves no capacity; pause and resume invalidate stored quotes; worker security hold and readiness policy, with its fence order, and provider and payee currentness to be settled with TV3. TV4's agreement is still to be recorded.
-
-| ID | Question | TV2 proposal |
-|---|---|---|
-| P1 | May Create set the funded price, or only the versioned write? | versioned write only; no `INSERT` grant |
-| P2 | The manifest token cap is enforced by the application only; the database bounds `uint256`. Acceptable for both the price write and the quote? | yes |
-| P3 | Refusal names, their public mapping and their place after `PAYER_BINDING_STALE`? | §4.3 |
-| P4 | Is `amount = price x GPU count x duration`, with no other term, the rule the database may enforce (§2.3)? | yes, per `UNITS_AND_AMOUNT.md` |
-| P5 | After `LISTING_CHANGED` with nothing stored, may the same intent commit fresh terms? | yes; nothing was issued |
-| P6 | Should `create_intent` refuse a paused or unpriced Listing? | no change; refuse at commit |
-| P7 | Does quote commit or release refuse a Worker under security hold, or any other readiness condition? If yes, those calls take the Worker fence first. | not decided by TV2 |
-| P8 | Pause and resume move `listing_version` twice, so every outstanding quote for that Listing dies. Intended? | follows the accepted bump rule |
-| P9 | Funded DTO, route, `STALE_LISTING_VERSION` and overflow mapping, and coexistence tests (already open) | TV4 to propose |
-
-The condition on the provider's off-chain wallet binding (must the payee also still be the Worker's `ACTIVE` binding, or is the finalized projection enough) is not stated by any accepted document. It needs TV1 with TV3 when B04B-P is designed.
+- Separate Worker-owned `PATCH /api/v1/gpu-listings/{listing_id}/funded-price`. Required canonical decimal-string `expected_listing_version`; required nullable canonical decimal-string `price_per_gpu_second_base_units` (null clears). No client-written versions, owner or capacity fields, no conversion from the mock price. The response returns both versions and the nullable price as strings. v1 Create, `PATCH` and the mock price are unchanged.
+- Errors, existing envelope with `request_id`: `409 STALE_LISTING_VERSION`, `409 LISTING_VERSION_EXHAUSTED` (managed overflow, nothing partially written), `422 VALIDATION_ERROR` (malformed, noncanonical, out of range or above the cap), `404 LISTING_NOT_FOUND` for a missing or foreign target.
+- Client quote calls: `409 LISTING_UNAVAILABLE`, `LISTING_CHANGED`, `PROVIDER_STALE` (generic text; a held Worker maps to unavailable or not ready without revealing the hold), `409 PAYER_BINDING_STALE` and the existing state, deadline, conflict and pin refusals, `404 INTENT_NOT_FOUND`, `422 VALIDATION_ERROR` for user input only, `503 DEPENDENCY_UNAVAILABLE` for an unavailable trusted store, configuration, projection or fence, or an integrity failure. Malformed trusted state is never a Client validation error.
+- The Client need not own the Listing. The port and store results stay typed and independent of HTTP; no SQL, private registry or wallet ID, or incident detail leaves.
