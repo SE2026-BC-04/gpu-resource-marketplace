@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from gpu_marketplace.domain.identity import Worker, WorkerReputationAggregate
 from gpu_marketplace.domain.jobs import Job
 from gpu_marketplace.domain.listings import GpuListing
+from gpu_marketplace.listings.models import FundedPrice
 from gpu_marketplace.listings.ports import ListingVersionExhausted, StaleListingVersion
 from gpu_marketplace.repositories.audit import append_audit_event
 from gpu_marketplace.repositories.commit_outcome import is_definite_commit_rollback
@@ -286,9 +287,6 @@ class PostgresListingRepository(Generic[W, L]):
                 GpuListing.allocated_gpu_count,
                 GpuListing.status,
                 GpuListing.mock_price_per_hour,
-                GpuListing.price_per_gpu_second_base_units,
-                GpuListing.listing_version,
-                GpuListing.price_version,
                 GpuListing.created_at,
                 GpuListing.updated_at,
                 func.coalesce(WorkerReputationAggregate.successful_jobs, 0).label(
@@ -310,9 +308,6 @@ class PostgresListingRepository(Generic[W, L]):
         values = dict(row._mapping)
         worker_id = values.pop("worker_id")
         display_name = values.pop("display_name")
-        price = values["price_per_gpu_second_base_units"]
-        if price is not None:  # numeric without scale: the database holds an exact integer
-            values["price_per_gpu_second_base_units"] = int(price)
         return self._uow._listing_record(
             **values,
             worker=self._uow._worker_record(id=worker_id, display_name=display_name),
@@ -403,16 +398,27 @@ class PostgresListingRepository(Generic[W, L]):
             return record
         return self._write(listing_id, {"status": status})
 
+    def funded_price(self, listing_id: UUID) -> FundedPrice | None:
+        row = self._uow._execute(
+            select(
+                GpuListing.price_per_gpu_second_base_units, GpuListing.listing_version, GpuListing.price_version
+            ).where(GpuListing.id == listing_id)
+        ).one_or_none()
+        if row is None:
+            return None
+        # numeric without scale: the database holds an exact integer
+        return FundedPrice(None if row[0] is None else int(row[0]), row[1], row[2])
+
     def set_funded_price(
         self, listing_id: UUID, *, expected_listing_version: int, price_per_gpu_second_base_units: int | None
-    ) -> L:
+    ) -> FundedPrice:
         self._uow._require_lock(listing_id)
         price = price_per_gpu_second_base_units
         if type(expected_listing_version) is not int or not 1 <= expected_listing_version <= MAX_VERSION:
             raise ValueError("Invalid internal expected version")
         if price is not None and (type(price) is not int or not 1 <= price <= 2**256 - 1):
             raise ValueError("Invalid internal funded price")
-        record = self.get(listing_id)
+        record = self.funded_price(listing_id)
         if record is None:
             self._uow._fail()
         if record.listing_version != expected_listing_version:
@@ -429,7 +435,7 @@ class PostgresListingRepository(Generic[W, L]):
         ).scalar_one_or_none()
         if changed_id is None:
             self._uow._fail()
-        written = self.get(changed_id)
+        written = self.funded_price(changed_id)
         if written is None:
             self._uow._fail()
         return written

@@ -13,6 +13,7 @@ from typing import Protocol
 from uuid import UUID
 
 from .models import (
+    FundedPrice,
     ListingChanges,
     ListingPosition,
     ListingQuery,
@@ -62,7 +63,7 @@ class ListingRepository(Protocol):
 
     def set_funded_price(
         self, listing_id: UUID, *, expected_listing_version: int, price_per_gpu_second_base_units: int | None
-    ) -> ListingRecord:
+    ) -> FundedPrice:
         """The only writer of the funded unit price (null clears). Needs the row lock.
 
         Compares ``expected_listing_version`` with the locked row (``StaleListingVersion``, nothing written), refuses

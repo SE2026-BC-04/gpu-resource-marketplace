@@ -43,6 +43,15 @@ class WorkerProfile:
 
 
 @dataclass(frozen=True)
+class FundedPrice:
+    """The funded unit price and both versions of a Listing (migration 0024). Internal: no public DTO carries them."""
+
+    price_per_gpu_second_base_units: int | None
+    listing_version: int
+    price_version: int
+
+
+@dataclass(frozen=True)
 class ListingRecord:
     id: UUID
     worker: WorkerProfile
@@ -56,10 +65,6 @@ class ListingRecord:
     updated_at: datetime
     successful_jobs: int = 0
     worker_fault_jobs: int = 0
-    # Migration 0024 (D-LIST). Internal only: no public DTO carries them until TV4's route exists.
-    price_per_gpu_second_base_units: int | None = None
-    listing_version: int = 1
-    price_version: int = 1
 
 
 class ListingChanges(TypedDict, total=False):

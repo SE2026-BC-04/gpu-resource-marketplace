@@ -425,7 +425,7 @@ def test_dl03_the_funded_price_write_compares_the_expected_version(database: Eng
     _, listing = fresh(database)
 
     with listing_unit(api_engine) as uow:
-        assert uow.listings.get_for_update(listing).listing_version == 1
+        assert uow.listings.get_for_update(listing) is not None
         with pytest.raises(StaleListingVersion):
             uow.listings.set_funded_price(listing, expected_listing_version=7, price_per_gpu_second_base_units=5)
         written = uow.listings.set_funded_price(listing, expected_listing_version=1, price_per_gpu_second_base_units=5)
