@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from gpu_marketplace.domain.identity import Worker, WorkerReputationAggregate
 from gpu_marketplace.domain.jobs import Job
 from gpu_marketplace.domain.listings import GpuListing
+from gpu_marketplace.listings.ports import ListingVersionExhausted, StaleListingVersion
 from gpu_marketplace.repositories.audit import append_audit_event
 from gpu_marketplace.repositories.commit_outcome import is_definite_commit_rollback
 
@@ -50,6 +51,27 @@ D7_READY = text("""
           AND pg_catalog.current_setting('session_replication_role') = 'origin'
     )
 """)
+
+
+# The version trigger of 0024: BEFORE INSERT OR UPDATE (tgtype 23), plain, SECURITY INVOKER, pinned search_path.
+VERSIONS_READY = text("""
+    EXISTS (
+        SELECT 1 FROM pg_catalog.pg_trigger AS t
+        JOIN pg_catalog.pg_proc AS p ON p.oid = t.tgfoid
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+        WHERE t.tgrelid = 'public.gpu_listings'::pg_catalog.regclass
+          AND t.tgname = 'trg_gpu_listings_versions'
+          AND NOT t.tgisinternal AND t.tgenabled IN ('O', 'A')
+          AND t.tgtype = 23 AND t.tgqual IS NULL
+          AND t.tgattr = ''::pg_catalog.int2vector
+          AND n.nspname = 'public' AND p.proname = 'fn_gpu_listings_versions'
+          AND p.pronargs = 0 AND NOT p.prosecdef
+          AND p.prorettype = 'pg_catalog.trigger'::pg_catalog.regtype
+          AND 'search_path=pg_catalog' = ANY(p.proconfig)
+          AND pg_catalog.current_setting('session_replication_role') = 'origin'
+    )
+""")
+MAX_VERSION = 2**63 - 1
 
 
 class TransactionOutcome(StrEnum):
@@ -264,6 +286,9 @@ class PostgresListingRepository(Generic[W, L]):
                 GpuListing.allocated_gpu_count,
                 GpuListing.status,
                 GpuListing.mock_price_per_hour,
+                GpuListing.price_per_gpu_second_base_units,
+                GpuListing.listing_version,
+                GpuListing.price_version,
                 GpuListing.created_at,
                 GpuListing.updated_at,
                 func.coalesce(WorkerReputationAggregate.successful_jobs, 0).label(
@@ -285,6 +310,9 @@ class PostgresListingRepository(Generic[W, L]):
         values = dict(row._mapping)
         worker_id = values.pop("worker_id")
         display_name = values.pop("display_name")
+        price = values["price_per_gpu_second_base_units"]
+        if price is not None:  # numeric without scale: the database holds an exact integer
+            values["price_per_gpu_second_base_units"] = int(price)
         return self._uow._listing_record(
             **values,
             worker=self._uow._worker_record(id=worker_id, display_name=display_name),
@@ -374,6 +402,37 @@ class PostgresListingRepository(Generic[W, L]):
         if record.status == status:
             return record
         return self._write(listing_id, {"status": status})
+
+    def set_funded_price(
+        self, listing_id: UUID, *, expected_listing_version: int, price_per_gpu_second_base_units: int | None
+    ) -> L:
+        self._uow._require_lock(listing_id)
+        price = price_per_gpu_second_base_units
+        if type(expected_listing_version) is not int or not 1 <= expected_listing_version <= MAX_VERSION:
+            raise ValueError("Invalid internal expected version")
+        if price is not None and (type(price) is not int or not 1 <= price <= 2**256 - 1):
+            raise ValueError("Invalid internal funded price")
+        record = self.get(listing_id)
+        if record is None:
+            self._uow._fail()
+        if record.listing_version != expected_listing_version:
+            raise StaleListingVersion
+        if record.price_per_gpu_second_base_units == price:
+            return record
+        if MAX_VERSION in (record.listing_version, record.price_version):
+            raise ListingVersionExhausted
+        changed_id = self._uow._execute(
+            update(GpuListing.__table__)
+            .where(GpuListing.id == listing_id, D7_READY, VERSIONS_READY)
+            .values(price_per_gpu_second_base_units=price)
+            .returning(GpuListing.id)
+        ).scalar_one_or_none()
+        if changed_id is None:
+            self._uow._fail()
+        written = self.get(changed_id)
+        if written is None:
+            self._uow._fail()
+        return written
 
     def _write(self, listing_id: UUID, changes: Mapping[str, Any]) -> L:
         # Column allowlists are validated by update/set_status. Never send the

@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, Numeric, String, UniqueConstraint, text
+from sqlalchemy import BigInteger, CheckConstraint, ForeignKey, Index, Integer, Numeric, String, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from gpu_marketplace.domain.base import Base
@@ -25,6 +25,12 @@ class GpuListing(Base):
             "mock_price_per_hour IS NULL OR mock_price_per_hour >= 0",
             name="ck_gpu_listings_price_nonnegative",
         ),
+        CheckConstraint(
+            "price_per_gpu_second_base_units IS NULL OR (price_per_gpu_second_base_units > 0"
+            " AND price_per_gpu_second_base_units <= 2^256 - 1 AND scale(price_per_gpu_second_base_units) = 0)",
+            name="ck_gpu_listings_price_base_units",
+        ),
+        CheckConstraint("listing_version > 0 AND price_version > 0", name="ck_gpu_listings_versions"),
         Index("ix_gpu_listings_worker_id_status", "worker_id", "status"),
     )
 
@@ -38,5 +44,9 @@ class GpuListing(Base):
     allocated_gpu_count: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     status: Mapped[str] = mapped_column(String(8), server_default=text("'ACTIVE'"))
     mock_price_per_hour: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    # Migration 0024. The funded unit price is written only by the versioned write; the versions are database-owned.
+    price_per_gpu_second_base_units: Mapped[Decimal | None] = mapped_column(Numeric)
+    listing_version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
+    price_version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
     created_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, server_default=NOW)
     updated_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, server_default=NOW)

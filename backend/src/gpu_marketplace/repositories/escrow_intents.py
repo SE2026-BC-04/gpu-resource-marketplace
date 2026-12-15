@@ -1,8 +1,9 @@
 """E-INTENT persistence: the ``EscrowIntentStore`` port over ``0023_escrow_intent_schema``.
 
-Every call is one ``READ COMMITTED`` unit of work as ``gpm_api_app``; signing happens outside it. Lock order: the
-request-key advisory lock or the intent row, then the lock a wallet rebind takes, then the ``escrow_id``. A rebind
-takes no intent lock. The clock is read after the last of them.
+Every call is one ``READ COMMITTED`` unit of work as ``gpm_api_app``; signing happens outside it. Lock order (D-LIST,
+``TV2_D_LIST_PERSISTENCE.md`` section 5): the Worker fence (shared), the request-key advisory lock or the intent row,
+the Listing row, the lock a wallet rebind takes, then the ``escrow_id``. A rebind takes no intent lock. The Worker hold,
+the clock, the binding and the Listing are read after the last of them. Provider and payee are not fenced (B04B-P).
 A readback takes the same lock as the write it reads back. Admission and abort are B-ADMIT and are not here.
 """
 
@@ -32,6 +33,7 @@ from gpu_marketplace.escrow_intents.ports import (
     require_request_key,
     require_signature,
 )
+from gpu_marketplace.repositories.worker_fence import lock_worker_shared, worker_is_held
 from gpu_marketplace.repositories.unit_of_work import (
     Committed,
     DependencyUnavailable,
@@ -90,16 +92,74 @@ def _escrow_lock(tx: Transaction, terms: QuoteTerms) -> None:
     _lock(tx, f"escrow_id:{deployment.chain_id}:{deployment.contract.hex()}:{terms.escrow_id.hex()}")
 
 
+def _locate(tx: Transaction, intent_id: UUID, client_id: UUID) -> Any:
+    """The Listing's immutable Worker, read without a lock so the Worker fence can be taken first.
+
+    ``None`` when the client has no such intent; ``worker_id`` is ``None`` when the Listing row is missing.
+    """
+    return tx.execute(
+        text(
+            "SELECT l.worker_id FROM escrow_intents AS i LEFT JOIN gpu_listings AS l ON l.id = i.listing_id"
+            " WHERE i.intent_id = :id AND i.client_id = :client"
+        ),
+        {"id": intent_id, "client": client_id},
+    ).first()
+
+
+def _lock_listing(tx: Transaction, listing_id: UUID, worker_id: UUID | None) -> Any:
+    """The Listing row ``FOR UPDATE``, the mode every other Listing path uses; the Worker locator is compared again."""
+    listing = tx.execute(
+        text(
+            "SELECT worker_id, status, total_gpu_count, price_per_gpu_second_base_units AS price, listing_version,"
+            " price_version FROM gpu_listings WHERE id = :id FOR UPDATE"
+        ),
+        {"id": listing_id},
+    ).first()
+    if listing is not None and listing.worker_id != worker_id:
+        raise DependencyUnavailable  # the locator is immutable; a difference is an integrity failure
+    return listing
+
+
+def _listing_refusal(
+    tx: Transaction, row: Any, listing: Any, terms: QuoteTerms, *, commit: bool
+) -> QuoteResult | None:
+    """``TV2_D_LIST_PERSISTENCE.md`` 4.1 on the locked Listing, after the Worker fence and the Listing lock."""
+    if listing is None or worker_is_held(tx, listing.worker_id) or listing.status != "ACTIVE" or listing.price is None:
+        return QuoteResult.LISTING_UNAVAILABLE
+    price = int(listing.price)
+    if (listing.listing_version, listing.price_version, price) != (
+        terms.listing_version,
+        terms.price_version,
+        terms.price_per_gpu_second_base_units,
+    ):
+        return QuoteResult.LISTING_CHANGED
+    if commit and (
+        row.requested_gpu_count > listing.total_gpu_count
+        or terms.amount != price * row.requested_gpu_count * row.duration_seconds
+    ):
+        return QuoteResult.LISTING_CHANGED
+    return None
+
+
 def _refusal(
-    tx: Transaction, row: Any, terms: QuoteTerms | None, *, new_escrow_id: bool = False
+    tx: Transaction,
+    row: Any,
+    terms: QuoteTerms | None,
+    worker_id: UUID | None,
+    *,
+    new_escrow_id: bool = False,
+    commit: bool = False,
 ) -> QuoteResult | None:
     """The fence of a quote call, under the intent row lock. Takes every further lock before it reads the clock.
 
-    The wallet lock is the account lock of ``consume_and_bind`` (``repositories/wallet.py``), held to the commit.
+    The wallet lock is the account lock of ``consume_and_bind`` (``repositories/wallet.py``), held to the commit. The
+    Listing row is locked before it (D-LIST lock order); the Worker fence was taken before the intent.
     """
     if row.state != IntentState.PENDING:
         return QuoteResult.NOT_PENDING
+    listing = None
     if terms is not None:
+        listing = _lock_listing(tx, row.listing_id, worker_id)
         _lock(tx, f"wallet:{row.client_id}:{terms.deployment.chain_id}")
         if new_escrow_id:
             _escrow_lock(tx, terms)
@@ -107,6 +167,8 @@ def _refusal(
         return QuoteResult.DEADLINE_PASSED
     if terms is not None and not _binding_current(tx, row.client_id, terms):
         return QuoteResult.PAYER_BINDING_STALE
+    if terms is not None:
+        return _listing_refusal(tx, row, listing, terms, commit=commit)
     return None
 
 
@@ -225,6 +287,11 @@ class PostgresEscrowIntentStore:
 
     def commit_quote(self, *, intent_id: UUID, client_id: UUID, terms: QuoteTerms) -> CommitQuoteOutcome:
         def body(tx: Transaction) -> CommitQuoteOutcome:
+            located = _locate(tx, intent_id, client_id)
+            if located is None:
+                return CommitQuoteOutcome(QuoteResult.INTENT_NOT_FOUND, None)
+            if located.worker_id is not None:
+                lock_worker_shared(tx, located.worker_id)
             row = _lock_intent(tx, intent_id, client_id)
             if row is None:
                 return CommitQuoteOutcome(QuoteResult.INTENT_NOT_FOUND, None)
@@ -232,7 +299,7 @@ class PostgresEscrowIntentStore:
             stored = _terms(row, pinned)
             if stored is not None and stored != terms:
                 return CommitQuoteOutcome(QuoteResult.QUOTE_CONFLICT, None)
-            refused = _refusal(tx, row, terms, new_escrow_id=stored is None)
+            refused = _refusal(tx, row, terms, located.worker_id, new_escrow_id=stored is None, commit=True)
             if refused is not None:
                 return CommitQuoteOutcome(refused, None)
             if stored is not None:
@@ -288,11 +355,16 @@ class PostgresEscrowIntentStore:
 
     def _release(self, intent_id: UUID, client_id: UUID, signature: bytes | None) -> PublishOutcome:
         def body(tx: Transaction) -> PublishOutcome:
+            located = _locate(tx, intent_id, client_id)
+            if located is None:
+                return PublishOutcome(QuoteResult.INTENT_NOT_FOUND, None)
+            if located.worker_id is not None:
+                lock_worker_shared(tx, located.worker_id)
             row = _lock_intent(tx, intent_id, client_id)
             if row is None:
                 return PublishOutcome(QuoteResult.INTENT_NOT_FOUND, None)
             terms = _terms(row, _pinned(tx, intent_id))
-            refused = _refusal(tx, row, terms)
+            refused = _refusal(tx, row, terms, located.worker_id)
             if refused is not None:
                 return PublishOutcome(refused, None)
             if terms is None:
