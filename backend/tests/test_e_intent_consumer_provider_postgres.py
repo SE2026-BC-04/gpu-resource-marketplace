@@ -1,10 +1,9 @@
-"""TV5 consumer composition with #273's PostgreSQL and SeaweedFS providers.
+"""TV5 consumer composition with the landed #273 PostgreSQL and SeaweedFS providers.
 
-The provider implementation is intentionally not vendored into this PR. The
-module skips on main until ``repositories.escrow_intents`` lands in #273. Once
-available, PostgreSQL fixtures are reused from the provider suite and object
-bytes use the configured disposable SeaweedFS bucket; these are consumer to
-provider regressions, not replacements for TV2's adapter tests.
+Provider fixtures remain owned by TV2 and are imported from its PostgreSQL
+suite. Storage-backed cases use the configured disposable SeaweedFS bucket;
+run this module through ``storage/s3-compat/run_with_backend.py`` for native
+verification. A missing provider is a collection error, not a passing skip.
 """
 
 from __future__ import annotations
@@ -14,12 +13,6 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
-
-pytest.importorskip(
-    "gpu_marketplace.repositories.escrow_intents",
-    reason="NOT_RUN: native consumer/provider regression requires pending PR #273",
-)
-
 from gpu_marketplace.attachments.consumer import (
     AttachmentConsumer,
     AttachmentStoreFailure,
