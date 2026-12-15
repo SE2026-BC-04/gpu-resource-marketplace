@@ -116,7 +116,7 @@ TV1 Q2 on PR #287 chose a narrow Manager read of the Dispute lifecycle columns, 
 | Source | State | Manager privilege on `disputes` |
 |---|---|---|
 | `0016_dispute_schema` (on `main`) | landed | none |
-| B-DIS grants (PR #291, `TV2_B_DIS_IMPLEMENTATION.md` section 5) | PROPOSED, order: D-LIST `0024`, B04B-P, B-ADMIT, B-SETTLE, then B-DIS | `SELECT (id, job_id, signed_result_id, client_id, status, decision, next_retry_at, resolution_attempts)`; `UPDATE (status, decision, resolved_at, decision_reason, next_retry_at, resolution_attempts)` |
+| B-DIS grants (PR #291, `TV2_B_DIS_IMPLEMENTATION.md` section 5) | PROPOSED, still unnumbered. D-LIST `0024_listing_versions` has landed on `main` and grants nothing on `disputes`; the proposed order after it is B04B-P, B-ADMIT, B-SETTLE, then B-DIS | `SELECT (id, job_id, signed_result_id, client_id, status, decision, next_retry_at, resolution_attempts)`; `UPDATE (status, decision, resolved_at, decision_reason, next_retry_at, resolution_attempts)` |
 | B-SETTLE grants (PR #290, `TV2_B_SETTLE_G3_CANDIDATE.md` section 3) | PROPOSED | `SELECT (id, job_id, status, decision)`, a subset of the B-DIS read |
 
 **What the retention monitor needs** (all read-only): `id, job_id, status, resolved_at, next_retry_at`. Against the cumulative matrix above, `id, job_id, status, next_retry_at` are already granted by B-DIS. The only column missing is `resolved_at`: B-DIS grants `UPDATE` on it, which allows `FOR UPDATE` but not a `SELECT`. The post-resolution bound `cleanup_due_by` reads it (B-DIS Q6 says the same: B-CLEAN reads `disputes.resolved_at`, not the marker).
