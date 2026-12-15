@@ -50,4 +50,11 @@
   .job-history__dispute { justify-items: start; width: 100%; max-width: 100%; }
   .job-history__dispute-result { max-width: 100%; }
 }
+@media (min-width: 681px) and (max-width: 900px) {
+  .job-history__list li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+  .job-history__identity { grid-column: 1; }
+  .job-history__meta { grid-column: 2; justify-content: end; }
+  .job-history__dispute { grid-column: 1 / -1; justify-items: start; width: 100%; max-width: none; }
+  .job-history__dispute-result { width: min(100%, 520px); }
+}
 @media (max-width: 380px) { .job-history__footer { align-items: flex-start; flex-direction: column; } }

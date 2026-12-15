@@ -15,30 +15,58 @@ import { jobDetailsHref } from "../shell/routes";
 import "./jobs.css";
 
 const statusLabels: Record<JobStatus, string> = {
-  QUEUED: "Đang chờ",
-  RUNNING: "Đang chạy",
-  COMPLETED: "Hoàn tất",
-  FAILED: "Thất bại",
-  CANCELLED: "Đã hủy",
+  QUEUED: "Queued",
+  RUNNING: "Running",
+  COMPLETED: "Completed",
+  FAILED: "Failed",
+  CANCELLED: "Cancelled",
 };
 
 const failureLabels: Record<JobFailureReason, string> = {
-  WORKER_FAULT: "Lỗi Worker",
-  JOB_FAULT: "Lỗi công việc",
-  SYSTEM_FAULT: "Lỗi hệ thống",
+  WORKER_FAULT: "Worker fault",
+  JOB_FAULT: "Job fault",
+  SYSTEM_FAULT: "System fault",
 };
 
-function safeError(error: unknown): { message: string; requestId?: string } {
-  if (error instanceof JobsApiError) return { message: error.message, requestId: error.requestId };
-  return { message: "Không thể xử lý yêu cầu lúc này." };
+const jobErrorMessages: Record<string, string> = {
+  IDEMPOTENCY_KEY_REQUIRED: "The request is missing its idempotency key.",
+  INVALID_JSON: "The request data is invalid.",
+  UNKNOWN_FIELD: "The request contains an unsupported field.",
+  INVALID_CURSOR: "This page cursor is no longer valid. Reload the list.",
+  INVALID_FILTER: "The Job filter is invalid.",
+  UNAUTHENTICATED: "Your session is invalid or has expired.",
+  UNAUTHORIZED: "Your session is invalid or has expired.",
+  FORBIDDEN: "You are not allowed to perform this action.",
+  LISTING_NOT_FOUND: "The GPU Listing could not be found.",
+  JOB_NOT_FOUND: "The Job could not be found.",
+  LISTING_PAUSED: "This GPU Listing is paused and cannot accept Jobs.",
+  JOB_NOT_CANCELLABLE: "Only queued Jobs can be cancelled.",
+  SIGNED_RESULT_NOT_FOUND: "No accepted signed result is available for this Job.",
+  IDEMPOTENCY_KEY_REUSED: "This request key was already used with different input.",
+  VALIDATION_ERROR: "The Job details are invalid.",
+  JOB_GPU_EXCEEDS_LISTING_TOTAL: "The requested GPU count exceeds the Listing total.",
+  DEPENDENCY_UNAVAILABLE: "The service is temporarily unavailable.",
+  NETWORK_ERROR: "The server could not be reached. Check your connection and try again.",
+  INVALID_RESPONSE: "The server returned an invalid response.",
+};
+
+export function safeJobErrorMessage(error: JobsApiError): string {
+  return jobErrorMessages[error.code] ?? "The request could not be completed right now.";
 }
 
-function ErrorNotice({ error, retry, retryLabel = "Thử lại" }: { error: unknown; retry?: () => void; retryLabel?: string }) {
+function safeError(error: unknown): { message: string; requestId?: string } {
+  if (error instanceof JobsApiError) {
+    return { message: safeJobErrorMessage(error), requestId: error.requestId };
+  }
+  return { message: "The request could not be completed right now." };
+}
+
+function ErrorNotice({ error, retry, retryLabel = "Try again" }: { error: unknown; retry?: () => void; retryLabel?: string }) {
   const detail = safeError(error);
   return (
     <div className="jobs-error" role="alert">
       <span>{detail.message}</span>
-      {detail.requestId && <small>Mã yêu cầu: <code>{detail.requestId}</code></small>}
+      {detail.requestId && <small>Request ID: <code>{detail.requestId}</code></small>}
       {retry && <button type="button" onClick={retry}>{retryLabel}</button>}
     </div>
   );
@@ -81,28 +109,28 @@ function SignedResultPanel({ jobId, api }: { jobId: string; api: JobsApi }) {
   const missing = error instanceof JobsApiError && error.code === "SIGNED_RESULT_NOT_FOUND";
   return (
     <section className="signed-result" aria-labelledby="signed-result-title">
-      <h4 id="signed-result-title">Kết quả đã ký</h4>
+      <h4 id="signed-result-title">Signed Result</h4>
       {!receipt && <button type="button" disabled={loading} onClick={() => void load()}>
-        {loading ? "Đang tải kết quả…" : missing ? "Thử lại kết quả đã ký" : "Xem kết quả đã ký"}
+        {loading ? "Loading result…" : missing ? "Retry Signed Result" : "View Signed Result"}
       </button>}
-      {loading && <p role="status">Đang tải biên nhận Signed Result V1…</p>}
-      {missing && <p role="status">Chưa có kết quả đã ký được chấp nhận cho công việc này.</p>}
+      {loading && <p role="status">Loading the Signed Result V1 receipt…</p>}
+      {missing && <p role="status">No accepted signed result is available for this Job.</p>}
       {error !== null && !missing && <ErrorNotice error={error} />}
       {receipt && <>
-        <p role="status">API xác nhận biên nhận Signed Result V1 đã được chấp nhận.</p>
-        <p className="signed-result-note">Biên nhận đã được Manager chấp nhận; kết quả mô phỏng không phải ground truth.</p>
+        <p role="status">The API confirms that this Signed Result V1 receipt was accepted.</p>
+        <p className="signed-result-note">The Manager accepted this receipt; it is not simulation ground truth.</p>
         <dl>
-          <dt>Kết quả</dt><dd>{receipt.payload.outcome}</dd>
-          {receipt.payload.failure_reason && <><dt>Lý do</dt><dd>{failureLabels[receipt.payload.failure_reason]}</dd></>}
+          <dt>Outcome</dt><dd>{receipt.payload.outcome}</dd>
+          {receipt.payload.failure_reason && <><dt>Failure reason</dt><dd>{failureLabels[receipt.payload.failure_reason]}</dd></>}
           <dt>Result ID</dt><dd><code>{receipt.payload.result_id}</code></dd>
           <dt>Attempt ID</dt><dd><code>{receipt.payload.attempt_id}</code></dd>
           <dt>Worker ID</dt><dd><code>{receipt.payload.worker_id}</code></dd>
           <dt>Listing ID</dt><dd><code>{receipt.payload.listing_id}</code></dd>
           <dt>Key ID</dt><dd><code>{receipt.payload.key_id}</code></dd>
           <dt>SHA-256</dt><dd><code>{receipt.payload.result_digest}</code></dd>
-          <dt>Hoàn tất lúc</dt><dd><time dateTime={receipt.payload.finished_at}>{receipt.payload.finished_at}</time></dd>
-          <dt>Chấp nhận lúc</dt><dd><time dateTime={receipt.accepted_at}>{receipt.accepted_at}</time></dd>
-          <dt>Chữ ký</dt><dd><code>{receipt.signature}</code></dd>
+          <dt>Finished at</dt><dd><time dateTime={receipt.payload.finished_at}>{receipt.payload.finished_at}</time></dd>
+          <dt>Accepted at</dt><dd><time dateTime={receipt.accepted_at}>{receipt.accepted_at}</time></dd>
+          <dt>Signature</dt><dd><code>{receipt.signature}</code></dd>
         </dl>
       </>}
     </section>
@@ -120,10 +148,10 @@ export function JobsList({
   selectedId: string | null;
   onSelect: (id: string) => void;
 }) {
-  if (loading) return <p role="status">Đang tải danh sách công việc…</p>;
-  if (jobs.length === 0) return <p className="jobs-empty">Chưa có công việc nào.</p>;
+  if (loading) return <p role="status">Loading Jobs…</p>;
+  if (jobs.length === 0) return <p className="jobs-empty">No Jobs are available on this page.</p>;
   return (
-    <ul className="jobs-list" aria-label="Danh sách công việc">
+    <ul className="jobs-list" aria-label="Job list">
       {jobs.map((job) => (
         <li key={job.id}>
           <button
@@ -214,9 +242,9 @@ export function CancelJobAction({ job, api, requestContext, lifecycle, onLifecyc
 
   return (
     <div className="jobs-action">
-      {lifecycle.error !== null && <ErrorNotice error={lifecycle.error} retry={lifecycle.needsReconciliation ? reconcile : undefined} retryLabel="Tải lại trạng thái" />}
+      {lifecycle.error !== null && <ErrorNotice error={lifecycle.error} retry={lifecycle.needsReconciliation ? reconcile : undefined} retryLabel="Reload status" />}
       <button type="button" className="jobs-danger" disabled={lifecycle.busy || lifecycle.needsReconciliation} onClick={cancel}>
-        {lifecycle.busy ? "Đang hủy…" : "Hủy công việc"}
+        {lifecycle.busy ? "Cancelling…" : "Cancel Job"}
       </button>
     </div>
   );
@@ -235,18 +263,18 @@ export function JobDetail({ job, role, api, requestContext, cancelLifecycle, onC
   onConflict: () => void;
 }) {
   return (
-    <section className="job-detail" aria-label="Chi tiết công việc">
-      <div className="job-detail-heading"><h3>Chi tiết công việc</h3><JobStatusBadge status={job.status} /></div>
+    <section className="job-detail" aria-label="Job details">
+      <div className="job-detail-heading"><h3>Job details</h3><JobStatusBadge status={job.status} /></div>
       <dl>
         <dt>Job ID</dt><dd><code>{job.id}</code></dd>
         <dt>Listing ID</dt><dd><code>{job.listing_id}</code></dd>
         {role === "CLIENT" && job.worker_id && <><dt>Worker ID</dt><dd><code>{job.worker_id}</code></dd></>}
         <dt>GPU</dt><dd>{job.gpu_count}</dd>
-        <dt>Thời lượng</dt><dd>{job.duration_seconds} giây</dd>
-        <dt>Gửi lúc</dt><dd>{job.submitted_at}</dd>
-        {job.started_at && <><dt>Bắt đầu</dt><dd>{job.started_at}</dd></>}
-        {job.terminal_at && <><dt>Kết thúc</dt><dd>{job.terminal_at}</dd></>}
-        {job.status === "FAILED" && job.failure_reason && <><dt>Lý do</dt><dd>{failureLabels[job.failure_reason]}</dd></>}
+        <dt>Duration</dt><dd>{job.duration_seconds} seconds</dd>
+        <dt>Submitted</dt><dd>{job.submitted_at}</dd>
+        {job.started_at && <><dt>Started</dt><dd>{job.started_at}</dd></>}
+        {job.terminal_at && <><dt>Finished</dt><dd>{job.terminal_at}</dd></>}
+        {job.status === "FAILED" && job.failure_reason && <><dt>Failure reason</dt><dd>{failureLabels[job.failure_reason]}</dd></>}
       </dl>
       {role === "CLIENT" && (job.status === "COMPLETED" || (job.status === "FAILED" && (job.failure_reason === "WORKER_FAULT" || job.failure_reason === "JOB_FAULT"))) &&
         <SignedResultPanel jobId={job.id} api={api} />}
@@ -353,7 +381,7 @@ export function SubmitJobForm({ onSubmit, onSubmitted, listingsApi }: {
       const job = await onSubmit(attempt);
       setLastAttempt(null);
       setUncertainAttempt(null);
-      setSuccess(`Đã gửi công việc ${job.id}. Trạng thái hiện tại: ${statusLabels[job.status]}.`);
+      setSuccess(`Job ${job.id} submitted. Current status: ${statusLabels[job.status]}.`);
       onSubmitted(job);
     } catch (caught) {
       setError(caught);
@@ -394,62 +422,62 @@ export function SubmitJobForm({ onSubmit, onSubmitted, listingsApi }: {
 
   return (
     <section className="submit-job" aria-labelledby="submit-job-title">
-      <h2 id="submit-job-title">Gửi công việc</h2>
-      <p>API sẽ kiểm tra lại trạng thái Listing, quyền và dung lượng hiện tại khi nhận yêu cầu.</p>
+      <h2 id="submit-job-title">Submit a Job</h2>
+      <p>The API rechecks Listing status, permissions and current capacity when it receives the request.</p>
       <form onSubmit={submit} noValidate>
         {listingsApi ? <>
-          <label>Listing có thể nhận Job
+          <label>Accepting Listings
             <select
               value={listingId}
               onChange={(event) => setListingId(event.target.value)}
               disabled={busy || !!uncertainAttempt || listingsLoading || availableListings.length === 0}
               required
             >
-              <option value="">Chọn Listing</option>
+              <option value="">Select a Listing</option>
               {availableListings.map((listing) => <option key={listing.id} value={listing.id}>
-                {listing.worker.display_name} · {listing.gpu_model} · {listing.vram_gb} GB · {listing.available_gpu_count} GPU còn trống
+                {listing.worker.display_name} · {listing.gpu_model} · {listing.vram_gb} GB · {listing.available_gpu_count} free GPU{listing.available_gpu_count === 1 ? "" : "s"}
               </option>)}
             </select>
           </label>
-          <p className="jobs-listing-note">Danh sách và số GPU còn trống chỉ là ảnh chụp; không giữ chỗ. Máy chủ kiểm tra lại trước khi tạo Job.</p>
-          {listingsLoading && <p role="status">Đang tải Listing…</p>}
+          <p className="jobs-listing-note">Listings and free GPU counts are a snapshot; they do not reserve capacity. The server checks again before creating a Job.</p>
+          {listingsLoading && <p role="status">Loading Listings…</p>}
           {listingLoadError && <div className="jobs-error" role="alert">
-            <span>Không thể tải danh sách Listing.</span>
+            <span>Listings could not be loaded.</span>
             <button type="button" disabled={listingsLoading} onClick={() => void (listingCursorInvalid
               ? loadListingPage(undefined, false)
               : loadListingPage(listingCursor ?? undefined, availableListings.length > 0))}>
-              {listingCursorInvalid ? "Tải lại từ đầu" : availableListings.length > 0 ? "Thử tải thêm Listing" : "Thử tải lại Listing"}
+              {listingCursorInvalid ? "Restart from first page" : availableListings.length > 0 ? "Try loading more Listings" : "Retry loading Listings"}
             </button>
           </div>}
           {!listingsLoading && !listingLoadError && availableListings.length === 0 && listingCursor === null &&
-            <p role="status">Chưa có Listing đang nhận Job.</p>}
+            <p role="status">No Listings are currently accepting Jobs.</p>}
           {listingCursor !== null && <button
             type="button"
             disabled={listingsLoading || !!uncertainAttempt}
             onClick={() => void loadListingPage(listingCursor, true)}
-          >{listingsLoading ? "Đang tải Listing…" : "Tải thêm Listing"}</button>}
+          >{listingsLoading ? "Loading Listings…" : "Load more Listings"}</button>}
         </> : <label>Listing ID (UUIDv4)
           <input value={listingId} onChange={(event) => setListingId(event.target.value)} disabled={busy || !!uncertainAttempt} required />
         </label>}
         <div className="submit-job-numbers">
-          <label>Số GPU
+          <label>GPU count
             <input type="number" min="1" max="2147483647" step="1" value={gpuCount} onChange={(event) => setGpuCount(event.target.value)} disabled={busy || !!uncertainAttempt} required />
           </label>
-          <label>Thời lượng (giây)
+          <label>Duration (seconds)
             <input type="number" min="1" max="2147483647" step="1" value={duration} onChange={(event) => setDuration(event.target.value)} disabled={busy || !!uncertainAttempt} required />
           </label>
         </div>
         <button type="submit" disabled={busy || !!uncertainAttempt || (!!listingsApi && !availableListings.some((listing) => listing.id === listingId))}>
-          {busy ? "Đang gửi…" : "Gửi công việc"}
+          {busy ? "Submitting…" : "Submit Job"}
         </button>
       </form>
       {error !== null && <ErrorNotice error={error} />}
       {success && <p className="jobs-success" role="status">{success}</p>}
       {uncertainAttempt && (
-        <div className="jobs-uncertain" role="group" aria-label="Gửi lại cùng yêu cầu">
-          <p>Chưa xác định máy chủ đã ghi nhận yêu cầu hay chưa. Giữ nguyên trang và gửi lại đúng nội dung với cùng khóa để tránh tạo Job trùng.</p>
+        <div className="jobs-uncertain" role="group" aria-label="Retry the same request">
+          <p>It is unclear whether the server recorded this request. Keep this page open and retry the same input with the same key to avoid creating a duplicate Job.</p>
           <button type="button" disabled={busy} onClick={() => void sendAttempt(uncertainAttempt)}>
-            {busy ? "Đang thử lại…" : "Thử lại cùng yêu cầu"}
+            {busy ? "Retrying…" : "Retry same request"}
           </button>
         </div>
       )}
@@ -640,12 +668,12 @@ export function JobsPage({ api, user, allowSubmit = true, selectedJobId, listing
         <span className="jobs-role">{user.role}</span>
       </header>
       {user.role === "CLIENT" && allowSubmit && <SubmitJobForm key={user.id} listingsApi={listingsApi} onSubmit={(attempt) => api.submitJob(attempt)} onSubmitted={submitSucceeded} />}
-      {user.role === "CLIENT" && !allowSubmit && <p className="jobs-muted">Gửi Job đang chờ hoàn tất các gate TX-SUBMIT đã được ghi trong handoff.</p>}
+      {user.role === "CLIENT" && !allowSubmit && <p className="jobs-muted">Job submission is unavailable until the required submission gates are complete.</p>}
       <section className="jobs-browser" aria-labelledby="jobs-list-title">
-        <div className="jobs-section-heading"><h2 id="jobs-list-title">Công việc</h2>
-          <label>Lọc trạng thái
+        <div className="jobs-section-heading"><h2 id="jobs-list-title">Jobs</h2>
+          <label>Filter by status
             <select value={statusFilter} onChange={(event) => changeFilter(event.target.value as JobStatus | "")}>
-              <option value="">Tất cả</option>
+              <option value="">All statuses</option>
               {JOB_STATUSES.map((status) => <option key={status} value={status}>{statusLabels[status]}</option>)}
             </select>
           </label>
@@ -659,16 +687,16 @@ export function JobsPage({ api, user, allowSubmit = true, selectedJobId, listing
             }
             setReloadVersion((version) => version + 1);
           }}
-          retryLabel={listError instanceof JobsApiError && listError.code === "INVALID_CURSOR" ? "Tải lại từ đầu" : undefined}
+          retryLabel={listError instanceof JobsApiError && listError.code === "INVALID_CURSOR" ? "Restart from first page" : undefined}
         />}
         <JobsList jobs={collection.items} loading={listLoading} selectedId={selectedId} onSelect={selectJob} />
-        <nav className="jobs-pagination" aria-label="Phân trang công việc">
-          <button type="button" onClick={previousPage} disabled={listLoading || previousCursors.length === 0}>Trang trước</button>
-          <button type="button" onClick={nextPage} disabled={listLoading || !collection.next_cursor}>Trang tiếp</button>
+        <nav className="jobs-pagination" aria-label="Jobs pagination">
+          <button type="button" onClick={previousPage} disabled={listLoading || previousCursors.length === 0}>Previous page</button>
+          <button type="button" onClick={nextPage} disabled={listLoading || !collection.next_cursor}>Next page</button>
         </nav>
       </section>
       <section className="jobs-detail-panel" aria-live="polite">
-        {detailLoading && <p role="status">Đang tải chi tiết…</p>}
+        {detailLoading && <p role="status">Loading Job details…</p>}
         {detailError !== null && <ErrorNotice error={detailError} retry={reloadSelectedDetail} />}
         {detail && <JobDetail
           key={detail.id}
