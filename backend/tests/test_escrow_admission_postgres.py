@@ -47,7 +47,13 @@ from test_escrow_intent_store_postgres import (  # noqa: F401 - fixtures and hel
     terms,
     unit,
 )
-from test_rollout_readiness_postgres import Logins, logins  # noqa: F401
+from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins, rolled_out and script are fixtures
+    Logins,
+    logins,
+    owner,
+    rolled_out,
+    script,
+)
 from test_storage_repository_postgres import finished, finished_durable, rejected
 
 REGISTRY = DeploymentKey(31337, b"\x33" * 20, b"\xee" * 32)
