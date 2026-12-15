@@ -251,7 +251,13 @@ def _key(stream: DeploymentKey) -> dict[str, object]:
 
 
 def seed_escrow(
-    owner: Engine, value: QuoteTerms, *, state: int = 2, checkpoint: bool = True, **override: object  # noqa: F811
+    owner: Engine,
+    value: QuoteTerms,
+    *,
+    state: int = 2,
+    checkpoint: bool = True,
+    binding_topic: bytes = BOUND_TOPIC,
+    **override: object  # noqa: F811
 ) -> None:
     """What the Indexer would have projected: a started stream and one escrow, ``FUNDED`` or finalized ``BOUND``.
 
@@ -291,7 +297,7 @@ def seed_escrow(
         advanced = 11
         if state == 2:
             _chain_block(connection, stream, 12)
-            binding = _chain_event(connection, stream, 12, BOUND_TOPIC)
+            binding = _chain_event(connection, stream, 12, binding_topic)
             connection.execute(
                 text(
                     "UPDATE chain_escrows SET state = 2, binding_tx_hash = :tx, binding_log_index = 0,"
@@ -768,11 +774,7 @@ def test_a_binding_event_of_the_wrong_kind_is_an_integrity_failure(  # noqa: ANN
     candidate, store, admission, market
 ) -> None:
     intent_id = funded_intent(store, market)
-    seed_escrow(candidate, terms())
-    with candidate.begin() as connection:  # the BOUND row now points at the funding event
-        connection.execute(
-            text("UPDATE chain_escrows SET binding_tx_hash = funding_tx_hash, binding_log_index = funding_log_index")
-        )
+    seed_escrow(candidate, terms(), binding_topic=FUNDED_TOPIC)  # the BOUND row's event is not a binding event
 
     with pytest.raises(TrustedStateFailure):
         admit(admission, market, intent_id)
@@ -917,28 +919,6 @@ def test_the_readback_shows_the_exact_job_and_the_decision_time(  # noqa: ANN001
     assert (gone.state, gone.job_id) == ("ABORTED_NO_JOB", None) and gone.decided_at is not None
 
 
-# --- R292-05: lineage of a snapshot ----------------------------------------------------------
-
-
-def test_a_snapshot_whose_source_changed_under_the_same_version_is_refused(  # noqa: ANN001
-    candidate, store, storage, admission, market
-) -> None:
-    client = market[0]
-    original = finished_durable(storage, client).ref
-    intent_id = store.create_intent(new_intent(market, attachment_object_id=original.object_id)).intent.intent_id
-    copy = storage.complete_snapshot(storage.begin_snapshot(client, original, f"eintent-snapshot:{intent_id}"), "final-2")
-    storage.pin(client, intent_id, copy.ref)
-    assert publish(store, client, intent_id, terms(attachment=copy.ref)).result is QuoteResult.PUBLISHED
-    seed_escrow(candidate, terms(attachment=copy.ref))
-    with candidate.begin() as connection:  # the recorded version of the source now carries other content
-        connection.execute(
-            text("UPDATE storage_objects SET sha256 = repeat('a', 64) WHERE id = :id"), {"id": original.object_id}
-        )
-
-    assert admit(admission, market, intent_id).result is AdmitResult.PIN_MISMATCH
-    _unchanged(candidate, intent_id)
-
-
 # --- placeholders: each names what it waits for -----------------------------------------------
 
 _WAITING = {
@@ -950,6 +930,7 @@ _WAITING = {
     "BA-18": "G3 candidate CUT-1..CUT-4: the funded-mode backstop on jobs INSERT",
     "BA-22": "B04B-P #285: the registry stream, and a quarantine writer for both streams",
     "BA-25": "Agent B relay seam (Q18) and B-SETTLE #290: first-attempt authorization and the refund obligation",
+    "BA-26b": "a forged-lineage fixture: a source mutated in place changes its content_version, so it is not a lineage fault",
     "BA-27": "B-CLEAN and the G3 candidate G-6: the admitted pin lifecycle and purge",
     "BA-29": "G3 candidate G-4: the Manager/Maintenance abort capability and discovery",
 }
