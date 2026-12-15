@@ -7,7 +7,7 @@ Manager loop or a composition root, and no funded runtime may use it before the 
 * ``admit`` is the ADMIT write point: one ``QUEUED`` Job, one simulation reference, one ``JOB_SUBMIT`` audit event and
   one immutable ``ADMITTED`` decision in one commit. It allocates nothing and writes no ``BIND``.
 * ``abort`` is the durable no-Job decision of a separate capability. It never runs on expiry alone: ``admit_by``
-  passed is a candidate predicate for the caller, not a release; the eligibility is rechecked inside the transaction.
+  passed is necessary and never sufficient; the eligibility is evaluated inside the decision transaction by the database.
 * A decided intent replays its stored decision without a fresh commercial check.
 * A retryable "not finalized yet" is a result. A verified mismatch, a quarantined or unverifiable stream, or a store
   failure is ``TrustedStateFailure`` (an ``IntentStoreUnavailable``): never a Client validation error and never a
@@ -78,7 +78,7 @@ class IntentAbort(Protocol):
     """The ABORT capability: the Manager/Maintenance login only, a separate object from ``IntentAdmission``.
 
     The database refuses ``ABORTED_NO_JOB`` from any other login (the role-aware guard of the G3 candidate), and the
-    caller's eligibility predicate is re-read inside the decision transaction.
+    eligibility predicate (the deadline of a quoted intent and no in-flight BIND attempt) is evaluated by the database under the intent row lock.
     """
 
     def abort(self, *, intent_id: UUID) -> AbortOutcome: ...
