@@ -41,8 +41,8 @@ CANDIDATE_G3_GRANTS = (
     "ON public.job_reputation_contributions TO gpm_manager_rw",
 )
 
-# Candidate guards of section 5.6: a BEFORE UPDATE row guard (a correction is written once, while its Dispute is OPEN, and
-# never changes again) and two DEFERRED constraint triggers that make the two-way invariant a COMMIT-time fact: a
+# Candidate guards of section 5.6: a BEFORE UPDATE row guard (a correction is written once, while its Dispute is OPEN, carries its
+# net aggregate delta in the same statement, and never changes again) and two DEFERRED constraint triggers that make the two-way invariant a COMMIT-time fact: a
 # correction commits only with the same Dispute RESOLVED as UPHELD, and an UPHELD resolution commits only with exactly its
 # correction. Like the grants they are applied by the owner inside the disposable database only.
 CANDIDATE_G3_GUARDS = (
@@ -63,6 +63,24 @@ BEGIN
             RAISE EXCEPTION 'contribution_correction_without_open_dispute'
                 USING ERRCODE = 'integrity_constraint_violation',
                       CONSTRAINT = 'trg_job_reputation_contributions_guard_update';
+        END IF;
+        -- The net lifetime delta is part of the correction: the same statement moves the aggregate, once, because a
+        -- correction can only be written once. A missing aggregate row refuses the whole correction.
+        IF NEW.effective_category IS DISTINCT FROM OLD.effective_category THEN
+            UPDATE public.worker_reputation_aggregates a
+               SET successful_jobs = a.successful_jobs
+                       + (CASE WHEN NEW.effective_category = 'SUCCESS' THEN 1 ELSE 0 END)
+                       - (CASE WHEN OLD.effective_category = 'SUCCESS' THEN 1 ELSE 0 END),
+                   worker_fault_jobs = a.worker_fault_jobs
+                       + (CASE WHEN NEW.effective_category = 'WORKER_FAULT' THEN 1 ELSE 0 END)
+                       - (CASE WHEN OLD.effective_category = 'WORKER_FAULT' THEN 1 ELSE 0 END),
+                   updated_at = clock_timestamp()
+             WHERE a.worker_id = NEW.worker_id;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'contribution_correction_without_aggregate'
+                    USING ERRCODE = 'integrity_constraint_violation',
+                          CONSTRAINT = 'trg_job_reputation_contributions_guard_update';
+            END IF;
         END IF;
     END IF;
     RETURN NEW;

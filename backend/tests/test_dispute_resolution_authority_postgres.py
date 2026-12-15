@@ -19,6 +19,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 
 from dispute_pg_support import MANAGER_LOGIN, apply_candidate_grants, insert_open_dispute, seed_job
+from gpu_marketplace.disputes.policy import correction_delta
 from gpu_marketplace.jobs.reputation_policy import ReputationCategory as C
 from test_dispute_resolution_postgres import mismatch, resolver, snapshot  # noqa: F401
 from test_outbox_delivery_postgres import native  # noqa: F401 - fixture
@@ -45,10 +46,22 @@ def sqlstate(error: DBAPIError) -> str | None:
     return getattr(error.orig, "sqlstate", None)
 
 
-CORRECT = (
-    "UPDATE job_reputation_contributions SET effective_category = 'NONE', correction_version = 1, "
-    "corrected_by_dispute_id = CAST(:d AS uuid) WHERE job_id = CAST(:j AS uuid)"
-)
+def correct(category: str = "NONE") -> str:
+    return (
+        f"UPDATE job_reputation_contributions SET effective_category = '{category}', correction_version = 1, "
+        "corrected_by_dispute_id = CAST(:d AS uuid) WHERE job_id = CAST(:j AS uuid)"
+    )
+
+
+CORRECT = correct()
+AGGREGATE = {"SUCCESS": (1, 0), "WORKER_FAULT": (0, 1), "NONE": (0, 0)}
+
+
+def marker_status(owner: Engine, dispute_id: str) -> str:
+    with owner.connect() as c:
+        return c.execute(
+            text("SELECT status FROM retention_exceptions WHERE dispute_id = :d"), {"d": dispute_id}
+        ).scalar_one()
 RESOLVE_UPHELD = (
     "UPDATE disputes SET status = 'RESOLVED', decision = 'UPHELD', resolved_at = now(), decision_reason = 'direct' "
     "WHERE id = CAST(:d AS uuid)"
@@ -148,21 +161,28 @@ def refused(native, statements: Sequence[str], *messages: str, **params: object)
 
 def test_upheld_without_its_correction_is_refused_at_commit(owner: Engine, native) -> None:  # noqa: F811
     seeded = seed_job(owner, aggregate=(1, 0))
-    dispute_id = insert_open_dispute(owner, seeded)
+    dispute_id = insert_open_dispute(owner, seeded, marker=True)
+    before = snapshot(owner, seeded)
     refused(native, [RESOLVE_UPHELD], "dispute_upheld_without_correction", d=dispute_id)
-    assert snapshot(owner, seeded)["dispute"][:2] == ("OPEN", None)  # type: ignore[index]
+    assert snapshot(owner, seeded) == before
+    assert marker_status(owner, dispute_id) == "OPEN"
 
 
 def test_a_correction_that_is_never_resolved_is_refused_at_commit(owner: Engine, native) -> None:  # noqa: F811
     seeded = seed_job(owner, aggregate=(1, 0))
-    dispute_id = insert_open_dispute(owner, seeded)
+    dispute_id = insert_open_dispute(owner, seeded, marker=True)
+    before = snapshot(owner, seeded)
     refused(native, [CORRECT], "contribution_correction_without_upheld_dispute", d=dispute_id, j=seeded.job_id)
-    assert snapshot(owner, seeded)["contribution"] == ("SUCCESS", "SUCCESS", 0, None)
+    # the correction AND its aggregate delta are one write set: the refused COMMIT leaves neither
+    assert snapshot(owner, seeded) == before
+    assert before["aggregate"] == (1, 0)
+    assert marker_status(owner, dispute_id) == "OPEN"
 
 
 def test_rejected_with_a_correction_is_refused_at_commit(owner: Engine, native) -> None:  # noqa: F811
     seeded = seed_job(owner, aggregate=(1, 0))
-    dispute_id = insert_open_dispute(owner, seeded)
+    dispute_id = insert_open_dispute(owner, seeded, marker=True)
+    before = snapshot(owner, seeded)
     refused(
         native,
         [CORRECT, RESOLVE_REJECTED],
@@ -171,8 +191,8 @@ def test_rejected_with_a_correction_is_refused_at_commit(owner: Engine, native) 
         d=dispute_id,
         j=seeded.job_id,
     )
-    after = snapshot(owner, seeded)
-    assert (after["dispute"][:2], after["contribution"]) == (("OPEN", None), ("SUCCESS", "SUCCESS", 0, None))  # type: ignore[index]
+    assert snapshot(owner, seeded) == before
+    assert marker_status(owner, dispute_id) == "OPEN"
 
 
 def test_a_correction_cannot_be_committed_after_the_dispute_is_rejected(owner: Engine, native) -> None:  # noqa: F811
@@ -182,14 +202,74 @@ def test_a_correction_cannot_be_committed_after_the_dispute_is_rejected(owner: E
     refused(native, [CORRECT], "contribution_correction_without_open_dispute", d=dispute_id, j=seeded.job_id)
 
 
-def test_the_canonical_pair_in_one_transaction_commits(owner: Engine, native) -> None:  # noqa: F811
-    """The guards must not refuse what the resolution transaction does: correct while OPEN, then resolve UPHELD."""
-    seeded = seed_job(owner, aggregate=(1, 0))
-    dispute_id = insert_open_dispute(owner, seeded)
-    manager_script(native, [CORRECT, RESOLVE_UPHELD], d=dispute_id, j=seeded.job_id)
+@pytest.mark.parametrize(
+    ("signed", "expected"),
+    [
+        (C.SUCCESS, C.WORKER_FAULT),
+        (C.SUCCESS, C.NONE),
+        (C.WORKER_FAULT, C.SUCCESS),
+        (C.NONE, C.WORKER_FAULT),
+        (C.SUCCESS, C.SUCCESS),  # a zero net delta
+    ],
+)
+def test_the_canonical_pair_commits_with_exactly_its_net_delta(
+    owner: Engine, native, signed: C, expected: C  # noqa: F811
+) -> None:
+    """The statement that writes the correction also applies its net delta, once. The direct pair therefore cannot leave a
+    stale aggregate: there is no statement that corrects without moving the aggregate."""
+    start = AGGREGATE[signed.value]
+    seeded = seed_job(owner, category=signed.value, aggregate=start)
+    dispute_id = insert_open_dispute(owner, seeded, marker=True)
+    manager_script(native, [correct(expected.value), RESOLVE_UPHELD], d=dispute_id, j=seeded.job_id)
+    delta = correction_delta(signed, expected)
     after = snapshot(owner, seeded)
     assert after["dispute"][:2] == ("RESOLVED", "UPHELD")  # type: ignore[index]
-    assert after["contribution"] == ("SUCCESS", "NONE", 1, dispute_id)
+    assert after["contribution"] == (signed.value, expected.value, 1, dispute_id)
+    assert after["aggregate"] == (start[0] + delta.successful_jobs, start[1] + delta.worker_fault_jobs)
+
+
+def test_a_replayed_or_repeated_correction_cannot_apply_a_second_delta(owner: Engine, native) -> None:  # noqa: F811
+    seeded = seed_job(owner, aggregate=(1, 0))
+    dispute_id = insert_open_dispute(owner, seeded)
+    manager_script(native, [correct("WORKER_FAULT"), RESOLVE_UPHELD], d=dispute_id, j=seeded.job_id)
+    settled = snapshot(owner, seeded)
+    assert settled["aggregate"] == (0, 1)
+    refused(native, [correct("NONE")], "contribution_correction_immutable", d=dispute_id, j=seeded.job_id)
+    refused(native, [correct("SUCCESS")], "contribution_correction_immutable", d=dispute_id, j=seeded.job_id)
+    refused(native, [RESOLVE_UPHELD], "dispute_resolved_immutable", d=dispute_id)
+    resolver(native, mismatch(C.WORKER_FAULT)).resolve(UUID(dispute_id))  # the adapter replay is a no-op too
+    assert snapshot(owner, seeded) == settled
+
+
+def test_a_correction_without_an_aggregate_row_is_refused_whole(owner: Engine, native) -> None:  # noqa: F811
+    """An incomplete write set: the aggregate the delta needs does not exist, so no part of the correction commits."""
+    seeded = seed_job(owner, aggregate=(1, 0))
+    dispute_id = insert_open_dispute(owner, seeded, marker=True)
+    with owner.begin() as c:
+        c.execute(text("SET LOCAL session_replication_role = replica"))
+        c.execute(text("DELETE FROM worker_reputation_aggregates WHERE worker_id = :w"), {"w": seeded.worker_id})
+    with owner.connect() as c:
+        contribution_before = c.execute(
+            text("SELECT effective_category, correction_version FROM job_reputation_contributions WHERE job_id = :j"),
+            {"j": seeded.job_id},
+        ).one()
+    refused(
+        native,
+        [correct("WORKER_FAULT"), RESOLVE_UPHELD],
+        "contribution_correction_without_aggregate",
+        d=dispute_id,
+        j=seeded.job_id,
+    )
+    with owner.connect() as c:
+        assert (
+            c.execute(
+                text("SELECT effective_category, correction_version FROM job_reputation_contributions WHERE job_id = :j"),
+                {"j": seeded.job_id},
+            ).one()
+            == contribution_before
+        )
+        assert c.execute(text("SELECT status FROM disputes WHERE id = :d"), {"d": dispute_id}).scalar_one() == "OPEN"
+    assert marker_status(owner, dispute_id) == "OPEN"
 
 
 def test_a_corrected_contribution_cannot_change_again(owner: Engine, native) -> None:  # noqa: F811

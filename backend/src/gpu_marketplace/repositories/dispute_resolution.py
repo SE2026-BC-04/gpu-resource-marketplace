@@ -15,7 +15,7 @@ One ``READ COMMITTED`` unit of work under the native Manager login. Order (datab
    the retry can be recorded only while the Dispute is due, so replays, concurrent callers and an unknown COMMIT can
    neither burst nor postpone the due time;
 5. ``MISMATCH`` is ``UPHELD``: the contribution row, then the aggregate row, are locked; the contribution is corrected
-   once (``correction_version 0 -> 1``) and the single net delta is applied once; ``MATCH`` is ``REJECTED`` and
+   once (``correction_version 0 -> 1``); the row guard of that UPDATE applies the single net delta in the same statement; ``MATCH`` is ``REJECTED`` and
    touches no reputation;
 6. the Dispute becomes ``RESOLVED`` and an existing retention exception is closed; one COMMIT.
 
@@ -80,10 +80,8 @@ _CORRECT = text(
     "corrected_by_dispute_id = :dispute, updated_at = pg_catalog.clock_timestamp() "
     "WHERE job_id = :job AND correction_version = 0 RETURNING job_id"
 )
-_APPLY_DELTA = text(
-    "UPDATE public.worker_reputation_aggregates SET successful_jobs = successful_jobs + :successful, "
-    "worker_fault_jobs = worker_fault_jobs + :fault, updated_at = pg_catalog.clock_timestamp() "
-    "WHERE worker_id = :worker RETURNING worker_id"
+_READ_AGGREGATE = text(
+    "SELECT successful_jobs, worker_fault_jobs FROM public.worker_reputation_aggregates WHERE worker_id = :worker"
 )
 _RESOLVE = text(
     "UPDATE public.disputes SET status = 'RESOLVED', decision = :decision, "
@@ -181,10 +179,15 @@ def _resolve(tx: Transaction, dispute_id: UUID, verdicts: ProtectedVerdictPort) 
             {"category": verdict.expected_category.value, "dispute": dispute_id, "job": locked.job_id},
         ).one_or_none() is None:
             raise DependencyUnavailable()
-        if not delta.is_zero and tx.execute(
-            _APPLY_DELTA,
-            {"successful": delta.successful_jobs, "fault": delta.worker_fault_jobs, "worker": locked.worker_id},
-        ).one_or_none() is None:
+        # The net delta is applied BY the correction itself: the candidate row guard (``TV2_B_DIS_IMPLEMENTATION.md`` 5.6)
+        # updates the aggregate in the same statement, so the correction and its delta cannot be separated. The resolver
+        # does not apply a delta of its own; it proves the effect and fails closed (full rollback) if the guard is absent
+        # or the aggregate is not exactly ``before + delta``.
+        after = tx.execute(_READ_AGGREGATE, {"worker": locked.worker_id}).one()
+        if (
+            after.successful_jobs != aggregate.successful_jobs + delta.successful_jobs
+            or after.worker_fault_jobs != aggregate.worker_fault_jobs + delta.worker_fault_jobs
+        ):
             raise DependencyUnavailable()
         decision, reason, corrected = "UPHELD", UPHELD_REASON, True
     else:

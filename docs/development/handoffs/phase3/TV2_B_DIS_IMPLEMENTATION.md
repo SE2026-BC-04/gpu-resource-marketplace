@@ -198,23 +198,23 @@ Every case is an executed negative; there are no expected failures.
 | `RESOLVED` has a decision and `resolved_at`; `OPEN` has neither | `ck_disputes_state` (`23514`) | same |
 | A `RESOLVED` Dispute never changes again | `0016` guard `dispute_resolved_immutable` | `test_a_resolved_dispute_is_immutable_even_for_the_manager` |
 | Correction version is 0 or 1; the naming Dispute exists, same Job | CHECKs and composite foreign key of `0016` (second line behind the row guard) | `test_a_correction_cannot_name_the_dispute_of_another_job` |
-| A correction is written once, only while its Dispute is `OPEN`, never changed or undone | NEW row guard (`BEFORE UPDATE`) | `test_a_corrected_contribution_cannot_change_again`, `test_a_correction_cannot_be_undone`, `test_a_correction_cannot_be_committed_after_the_dispute_is_rejected` |
+| A correction is written once, only while its Dispute is `OPEN`, never changed or undone; **its net lifetime delta is applied by the same statement** | NEW row guard (`BEFORE UPDATE`), which also updates the Worker aggregate and refuses a missing aggregate row | `test_a_corrected_contribution_cannot_change_again`, `test_a_correction_cannot_be_undone`, `test_a_correction_cannot_be_committed_after_the_dispute_is_rejected` |
 | A correction commits only with the same Dispute `RESOLVED` as `UPHELD` | NEW deferred constraint trigger on `job_reputation_contributions` (checked at `COMMIT`) | `test_a_correction_that_is_never_resolved_is_refused_at_commit` |
 | `UPHELD` commits only with exactly its correction; `REJECTED` commits with none | NEW deferred constraint trigger on `disputes` (checked at `COMMIT`) | `test_upheld_without_its_correction_is_refused_at_commit`, `test_rejected_with_a_correction_is_refused_at_commit` |
 | The canonical transaction is not refused | n/a | `test_the_canonical_pair_in_one_transaction_commits` and every resolution test |
-| Aggregate equals the recount of effective contributions, delta applied once | single writer path under the lock order; a row trigger cannot derive it | `test_aggregate_equals_the_recount_of_the_effective_contributions_after_a_resolution`, replays in `test_replay_is_a_noop` |
+| The correction's net delta is applied exactly once, with no stale or double aggregate | the row guard applies it inside the correction statement; a correction exists once, so a second delta is impossible; the adapter re-reads the aggregate and fails closed unless it is exactly `before + delta` | `test_the_canonical_pair_commits_with_exactly_its_net_delta` (five category pairs incl. zero), `test_a_replayed_or_repeated_correction_cannot_apply_a_second_delta`, `test_a_correction_without_an_aggregate_row_is_refused_whole`, `test_aggregate_equals_the_recount_...`, replays in `test_replay_is_a_noop` |
 | Full rollback of decision, correction, aggregate and marker | one transaction | `test_a_fault_after_the_correction_rolls_the_whole_resolution_back` |
 | Manager reads no `reason`, `decision_reason`, `client_id`, `filed_at` of a Dispute | column-level `SELECT` | `test_the_manager_reads_only_the_lifecycle_columns_of_a_dispute` |
 
-The aggregate has no second writer: it is the existing `UPDATE` grant of `0007`. No oracle access is widened and no grant is
+The aggregate has no new writer: the guard runs `SECURITY INVOKER` with the Manager's existing `UPDATE` grant of `0007` (counters and `updated_at`). The boundary is per correction, not a full-history recount, so retained or purged contributions are not assumed. A direct Manager `UPDATE` of the aggregate counters outside a correction is the existing finalization writer and is not changed or widened here. No oracle access is widened and no grant is
 added by the guards (they run `SECURITY INVOKER` and read only columns the Manager already holds).
 
 The guards (candidate, the same G3 revision; applied by the test fixture, installed nowhere). Exact SQL is
-`CANDIDATE_G3_GUARDS` in `backend/tests/dispute_pg_support.py`: three functions and three triggers.
+`CANDIDATE_G3_GUARDS` in `backend/tests/dispute_pg_support.py`: three functions and three triggers. The row guard also carries the net aggregate delta (R291-04, third round); the resolver no longer issues a delta statement of its own.
 
 | Trigger | Table | Timing | Raises |
 |---|---|---|---|
-| `trg_job_reputation_contributions_guard_update` | `job_reputation_contributions` | `BEFORE UPDATE` row | `contribution_correction_immutable`, `contribution_correction_without_open_dispute` |
+| `trg_job_reputation_contributions_guard_update` | `job_reputation_contributions` | `BEFORE UPDATE` row | `contribution_correction_immutable`, `contribution_correction_without_open_dispute`, `contribution_correction_without_aggregate` |
 | `trg_job_reputation_contributions_check_correction` | `job_reputation_contributions` | `AFTER UPDATE`, `DEFERRABLE INITIALLY DEFERRED` | `contribution_correction_without_upheld_dispute` |
 | `trg_disputes_check_resolution` | `disputes` | `AFTER UPDATE`, `DEFERRABLE INITIALLY DEFERRED`, `WHEN (OLD.status = 'OPEN' AND NEW.status = 'RESOLVED')` | `dispute_upheld_without_correction`, `dispute_rejected_with_correction` |
 
