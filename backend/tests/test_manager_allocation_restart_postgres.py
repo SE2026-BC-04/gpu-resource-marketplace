@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
+from collections.abc import Iterator
 from uuid import UUID
 
+from alembic import command
+from alembic.config import Config
 import pytest
-from sqlalchemy import text
-from sqlalchemy.engine import Engine
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import sessionmaker
 
 from gpu_marketplace.manager.allocation_ports import Allocated, CommitOutcomeUnknown, Noop
@@ -23,10 +27,46 @@ from gpu_marketplace.repositories.unit_of_work import (
     Committed,
     PostgresUnitOfWork,
 )
+from conftest import reset_schema
+from db_safety import TestDatabase
 from phase2_pg_support import seed_phase1
+from role_credentials import restored_login_role_credentials
 from test_allocation_transaction_postgres import signer
 from test_manager_scheduler_recovery import _close_admission, _new_adapter, _report_clean
-from test_phase2_role_grants_postgres import native_engines, r2_database
+from test_phase2_role_grants_postgres import MANAGER_LOGIN, R1_REVISION, R2_REVISION
+
+
+@pytest.fixture
+def r1_database(clean_database: Engine, alembic_config: Config, test_database: TestDatabase) -> Iterator[Engine]:
+    command.upgrade(alembic_config, R1_REVISION)
+    try:
+        yield clean_database
+    finally:
+        reset_schema(clean_database, test_database)
+
+
+@pytest.fixture
+def r2_database(r1_database: Engine, alembic_config: Config) -> Engine:
+    command.upgrade(alembic_config, R2_REVISION)
+    return r1_database
+
+
+@pytest.fixture
+def native_engines(r2_database: Engine, test_database: TestDatabase) -> Iterator[dict[str, Engine]]:
+    with restored_login_role_credentials(r2_database):
+        password = secrets.token_hex(16)
+        with r2_database.begin() as connection:
+            connection.exec_driver_sql(f'ALTER ROLE "{MANAGER_LOGIN}" LOGIN PASSWORD \'{password}\'')
+        manager = create_engine(
+            make_url(test_database.url)
+            .set(username=MANAGER_LOGIN, password=password)
+            .render_as_string(hide_password=False),
+            connect_args={"application_name": "gpm-manager-restart-recovery", "connect_timeout": 5},
+        )
+        try:
+            yield {MANAGER_LOGIN: manager}
+        finally:
+            manager.dispose()
 
 
 def _manager_uow(engine: Engine) -> PostgresUnitOfWork:
