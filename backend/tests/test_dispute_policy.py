@@ -15,6 +15,7 @@ from gpu_marketplace.disputes.policy import (
     FilingRefusal,
     correction_delta,
     decide_filing,
+    next_retry_due,
     window_open,
 )
 from gpu_marketplace.jobs.reputation_policy import ReputationCategory as C
@@ -150,3 +151,30 @@ def test_correction_delta_is_single_net_change(signed: C, expected: C, successfu
 def test_correction_delta_rejects_untyped_categories() -> None:
     with pytest.raises(TypeError):
         correction_delta("SUCCESS", C.NONE)  # type: ignore[arg-type]
+
+
+GRID = timedelta(seconds=900)
+
+
+@pytest.mark.parametrize(
+    ("late", "expected_steps"),
+    [
+        (timedelta(0), 1),  # exactly due
+        (timedelta(seconds=1), 1),
+        (GRID - US, 1),
+        (GRID, 2),  # a whole step late: the grid instant after now, not now + 900 s
+        (timedelta(hours=10), 41),  # long outage: back on the original grid, no catch-up burst of due times
+    ],
+)
+def test_retry_stays_on_the_900_second_grid_of_the_previous_due_instant(late: timedelta, expected_steps: int) -> None:
+    due = T0
+    assert next_retry_due(due, due + late) == due + expected_steps * GRID
+
+
+def test_the_first_refusal_starts_the_grid_at_now() -> None:
+    assert next_retry_due(None, T0) == T0 + GRID
+
+
+def test_retry_before_it_is_due_is_refused() -> None:
+    with pytest.raises(ValueError):
+        next_retry_due(T0, T0 - US)

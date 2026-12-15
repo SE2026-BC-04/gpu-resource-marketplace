@@ -41,15 +41,19 @@ Review round R291 (TV1, head `ad188496`) changed four things:
   new grant. The decision instant and the stored evidence can therefore no longer disagree about the cutoff.
 - **R291-02.** The resolver checks that the Dispute is due after it holds the locks: `next_retry_at IS NULL` (first
   attempt, due immediately) or not after the database clock. A Dispute that is not due returns `NOT_DUE` and neither asks
-  for a verdict nor writes. A refused verdict now records `resolution_attempts + 1` and `next_retry_at = now + 900 s` in
+  for a verdict nor writes. A refused verdict now records `resolution_attempts + 1` and the next instant of the 900 second grid (section 7) in
   the same transaction and commits it (no verdict-dependent write precedes it), and that update is itself guarded by
   the due condition. Concurrent callers serialize on the Dispute lock and the later ones see `NOT_DUE`; a replay after an
   unknown `COMMIT` is either the first scheduling or `NOT_DUE`. The due time can move at most once per 900 seconds, so there
   is no burst and no unbounded postponement.
 - **R291-03.** The returned subject is compared with the asked subject for a `Refused` as well as for a verdict; any other
   subject raises `DependencyUnavailable` and schedules nothing.
-- **R291-04.** See 5.6: direct-role negatives, the enforced-versus-gap table, an atomic rollback test, and the smallest
-  guard proposal.
+- **R291-04.** See 5.6: executed direct-role negatives and a COMMIT-time two-way invariant.
+
+Second round (TV1, head `d1beee5b`): the retry moves on the 900 second grid shared with #287 (section 7) and an
+unknown-COMMIT regression pins no duplicate attempt and no postponement; the four expected failures are now executed
+negatives against deferred constraint triggers (5.6); the Manager Dispute reads are consolidated with #287 and #290 (5.7);
+the real provider stays an explicit dependency (section 6). Merged with `main` at `0024`.
 
 Native tests (real `gpm_api_app` and `gpm_manager_app` logins, lock-state waits and thread barriers, no sleeps):
 `test_dispute_open_postgres.py` (owner, stranger, ineligible Jobs, window inside and outside, duplicate, simultaneous
@@ -113,7 +117,7 @@ on `simulation_references`, nothing for `gpm_purge_rw`.
 ```sql
 -- Part A: grants
 GRANT SELECT (result_id) ON public.signed_results TO gpm_api_rw;
-GRANT SELECT (id, job_id, signed_result_id, client_id, status, decision, next_retry_at, resolution_attempts)
+GRANT SELECT (id, job_id, signed_result_id, status, decision, resolved_at, next_retry_at, resolution_attempts)
     ON public.disputes TO gpm_manager_rw;
 GRANT UPDATE (status, decision, resolved_at, decision_reason, next_retry_at, resolution_attempts)
     ON public.disputes TO gpm_manager_rw;
@@ -132,7 +136,7 @@ REVOKE UPDATE (effective_category, correction_version, corrected_by_dispute_id, 
     ON public.job_reputation_contributions FROM gpm_manager_rw;
 REVOKE UPDATE (status, decision, resolved_at, decision_reason, next_retry_at, resolution_attempts)
     ON public.disputes FROM gpm_manager_rw;
-REVOKE SELECT (id, job_id, signed_result_id, client_id, status, decision, next_retry_at, resolution_attempts)
+REVOKE SELECT (id, job_id, signed_result_id, status, decision, resolved_at, next_retry_at, resolution_attempts)
     ON public.disputes FROM gpm_manager_rw;
 REVOKE SELECT (result_id) ON public.signed_results FROM gpm_api_rw;
 ```
@@ -142,7 +146,7 @@ REVOKE SELECT (result_id) ON public.signed_results FROM gpm_api_rw;
 | Group | Privilege | Table | Columns | Used by |
 |---|---|---|---|---|
 | `gpm_api_rw` | SELECT | `signed_results` | `result_id` (`job_id` is already granted by `0017`) | filing: the receipt id |
-| `gpm_manager_rw` | SELECT | `disputes` | `id, job_id, signed_result_id, client_id, status, decision, next_retry_at, resolution_attempts` | locator, row lock, replay |
+| `gpm_manager_rw` | SELECT | `disputes` | `id, job_id, signed_result_id, status, decision, resolved_at, next_retry_at, resolution_attempts` | locator, row lock, replay, due check, retention monitor |
 | `gpm_manager_rw` | UPDATE | `disputes` | `status, decision, resolved_at, decision_reason, next_retry_at, resolution_attempts` | resolution, retry, `FOR UPDATE` |
 | `gpm_manager_rw` | UPDATE | `job_reputation_contributions` | `effective_category, correction_version, corrected_by_dispute_id, updated_at` | the correction, `FOR UPDATE` |
 
@@ -181,85 +185,76 @@ API cannot `SELECT` `next_retry_at`, `resolution_attempts`, `signed_results` col
 the `0016` guards still refuse identity changes and a second resolution; rollout readiness accepts the new head and
 rejects a drifted grant; the tests of this change then run against the real revision instead of the in-test grants.
 
-### 5.6 Authority proof for correction and resolution (R291-04) and the smallest guard
+### 5.6 Authority proof for correction and resolution (R291-04)
 
-What a direct writer holding the candidate Manager grants can and cannot do, as proven by
-`test_dispute_resolution_authority_postgres.py` (real `gpm_manager_app` login, owner-applied grants).
+What a direct writer holding the candidate Manager grants can and cannot do, proven by
+`test_dispute_resolution_authority_postgres.py` (real `gpm_manager_app` login, owner-applied candidate grants AND guards).
+Every case is an executed negative; there are no expected failures.
 
-| Invariant | State | By |
+| Invariant | Enforced by | Test |
 |---|---|---|
-| Dispute identity, `reason`, `filed_at` unchanged by the Manager | enforced | no `UPDATE` grant on those columns (`42501`); `0016` guard as a second line |
-| Manager cannot delete a Dispute or write a receipt | enforced | no `DELETE` / `UPDATE` grant (`42501`) |
-| `RESOLVED` needs a decision and `resolved_at`; `OPEN` has neither | enforced | `ck_disputes_state` (`23514`) |
-| A `RESOLVED` Dispute never changes again | enforced | `0016` guard `dispute_resolved_immutable` |
-| Correction version is 0 or 1; version 1 names a Dispute | enforced | `ck_job_reputation_contributions_correction(_version)` |
-| The naming Dispute exists and belongs to the same Job | enforced | composite foreign key `(job_id, corrected_by_dispute_id)` to `(job_id, id)` |
-| `UPHELD` implies the contribution of that Job was corrected by this Dispute | **gap** | nothing; only the transaction keeps it |
-| A correction is written only by a Dispute that is being resolved | **gap** | nothing (an `OPEN` or later `REJECTED` Dispute can be named) |
-| A corrected contribution never changes again, and a correction is never undone | **gap** | nothing (`effective_category` is free at version 1; version 1 can be set back to 0) |
-| Aggregate equals the sum of the effective contributions | **not row-guardable** | single writer path, exactly-once transaction; checked by the native tests after each resolution |
+| Dispute identity, `reason`, `filed_at` unchanged by the Manager | no `UPDATE` grant (`42501`); `0016` guard as second line | `test_direct_manager_statement_is_refused` |
+| No Dispute delete, no receipt write | no `DELETE` / `UPDATE` grant (`42501`) | same |
+| `RESOLVED` has a decision and `resolved_at`; `OPEN` has neither | `ck_disputes_state` (`23514`) | same |
+| A `RESOLVED` Dispute never changes again | `0016` guard `dispute_resolved_immutable` | `test_a_resolved_dispute_is_immutable_even_for_the_manager` |
+| Correction version is 0 or 1; the naming Dispute exists, same Job | CHECKs and composite foreign key of `0016` (second line behind the row guard) | `test_a_correction_cannot_name_the_dispute_of_another_job` |
+| A correction is written once, only while its Dispute is `OPEN`, never changed or undone | NEW row guard (`BEFORE UPDATE`) | `test_a_corrected_contribution_cannot_change_again`, `test_a_correction_cannot_be_undone`, `test_a_correction_cannot_be_committed_after_the_dispute_is_rejected` |
+| A correction commits only with the same Dispute `RESOLVED` as `UPHELD` | NEW deferred constraint trigger on `job_reputation_contributions` (checked at `COMMIT`) | `test_a_correction_that_is_never_resolved_is_refused_at_commit` |
+| `UPHELD` commits only with exactly its correction; `REJECTED` commits with none | NEW deferred constraint trigger on `disputes` (checked at `COMMIT`) | `test_upheld_without_its_correction_is_refused_at_commit`, `test_rejected_with_a_correction_is_refused_at_commit` |
+| The canonical transaction is not refused | n/a | `test_the_canonical_pair_in_one_transaction_commits` and every resolution test |
+| Aggregate equals the recount of effective contributions, delta applied once | single writer path under the lock order; a row trigger cannot derive it | `test_aggregate_equals_the_recount_of_the_effective_contributions_after_a_resolution`, replays in `test_replay_is_a_noop` |
+| Full rollback of decision, correction, aggregate and marker | one transaction | `test_a_fault_after_the_correction_rolls_the_whole_resolution_back` |
+| Manager reads no `reason`, `decision_reason`, `client_id`, `filed_at` of a Dispute | column-level `SELECT` | `test_the_manager_reads_only_the_lifecycle_columns_of_a_dispute` |
 
-The four gap rows are strict expected failures in the test file: each states the protection that is missing and flips to a
-failing XPASS once a guard exists. The aggregate has no second writer: it is the existing `UPDATE` grant of `0007`, used by
-the same lock order. No oracle access is widened.
+The aggregate has no second writer: it is the existing `UPDATE` grant of `0007`. No oracle access is widened and no grant is
+added by the guards (they run `SECURITY INVOKER` and read only columns the Manager already holds).
 
-Smallest guard that closes the three row-level gaps (candidate, part of the same G3 revision; not applied anywhere yet):
+The guards (candidate, the same G3 revision; applied by the test fixture, installed nowhere). Exact SQL is
+`CANDIDATE_G3_GUARDS` in `backend/tests/dispute_pg_support.py`: three functions and three triggers.
 
-```sql
-CREATE FUNCTION public.fn_job_reputation_contributions_guard_update() RETURNS trigger
-LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $g$
-BEGIN
-    IF NEW.correction_version IS DISTINCT FROM OLD.correction_version
-       OR NEW.corrected_by_dispute_id IS DISTINCT FROM OLD.corrected_by_dispute_id
-       OR NEW.effective_category IS DISTINCT FROM OLD.effective_category THEN
-        IF OLD.correction_version <> 0 THEN
-            RAISE EXCEPTION 'contribution_correction_immutable'
-                USING ERRCODE = 'integrity_constraint_violation',
-                      CONSTRAINT = 'trg_job_reputation_contributions_guard_update';
-        END IF;
-        IF NEW.correction_version <> 1 OR NOT EXISTS (
-               SELECT 1 FROM public.disputes d
-                WHERE d.id = NEW.corrected_by_dispute_id AND d.job_id = NEW.job_id AND d.status = 'OPEN') THEN
-            RAISE EXCEPTION 'contribution_correction_without_open_dispute'
-                USING ERRCODE = 'integrity_constraint_violation',
-                      CONSTRAINT = 'trg_job_reputation_contributions_guard_update';
-        END IF;
-    END IF;
-    RETURN NEW;
-END;
-$g$;
-CREATE TRIGGER trg_job_reputation_contributions_guard_update
-    BEFORE UPDATE ON public.job_reputation_contributions
-    FOR EACH ROW EXECUTE FUNCTION public.fn_job_reputation_contributions_guard_update();
+| Trigger | Table | Timing | Raises |
+|---|---|---|---|
+| `trg_job_reputation_contributions_guard_update` | `job_reputation_contributions` | `BEFORE UPDATE` row | `contribution_correction_immutable`, `contribution_correction_without_open_dispute` |
+| `trg_job_reputation_contributions_check_correction` | `job_reputation_contributions` | `AFTER UPDATE`, `DEFERRABLE INITIALLY DEFERRED` | `contribution_correction_without_upheld_dispute` |
+| `trg_disputes_check_resolution` | `disputes` | `AFTER UPDATE`, `DEFERRABLE INITIALLY DEFERRED`, `WHEN (OLD.status = 'OPEN' AND NEW.status = 'RESOLVED')` | `dispute_upheld_without_correction`, `dispute_rejected_with_correction` |
 
-CREATE FUNCTION public.fn_disputes_guard_resolution() RETURNS trigger
-LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $g$
-BEGIN
-    IF OLD.status = 'OPEN' AND NEW.status = 'RESOLVED' THEN
-        IF NEW.decision = 'UPHELD' AND NOT EXISTS (
-               SELECT 1 FROM public.job_reputation_contributions c
-                WHERE c.job_id = NEW.job_id AND c.correction_version = 1 AND c.corrected_by_dispute_id = NEW.id) THEN
-            RAISE EXCEPTION 'dispute_upheld_without_correction'
-                USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = 'trg_disputes_guard_resolution';
-        END IF;
-        IF NEW.decision = 'REJECTED' AND EXISTS (
-               SELECT 1 FROM public.job_reputation_contributions c
-                WHERE c.job_id = NEW.job_id AND c.corrected_by_dispute_id = NEW.id) THEN
-            RAISE EXCEPTION 'dispute_rejected_with_correction'
-                USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = 'trg_disputes_guard_resolution';
-        END IF;
-    END IF;
-    RETURN NEW;
-END;
-$g$;
-CREATE TRIGGER trg_disputes_guard_resolution
-    BEFORE UPDATE ON public.disputes
-    FOR EACH ROW EXECUTE FUNCTION public.fn_disputes_guard_resolution();
-```
+All raise `integrity_constraint_violation` (`23000`) with the trigger as `CONSTRAINT`. The canonical order (correct while
+`OPEN`, then resolve) satisfies the row guard at statement time and both deferred checks at `COMMIT`. Downgrade drops the three
+triggers then the three functions. The readiness probe and exact-grant readback gain the three function and trigger names
+(`SECURITY INVOKER`, `search_path = pg_catalog`, no `PUBLIC` `EXECUTE`, `tgenabled = 'O'`, deferrable flags). TV1 decides
+whether the guards are wanted; the grants of 5.1 are the same with or without them, but without them the invariant is
+adapter discipline only, which R291-04 does not accept.
 
-The canonical transaction already satisfies both functions: it corrects while the Dispute is `OPEN` (before `_RESOLVE`), and it
-resolves `UPHELD` only after the correction. Downgrade drops both triggers and both functions. Readiness pins and the
-exact-grant readback gain the two function names and trigger names. Tests the revision adds: the four gap tests above
-change from strict expected failures to refusals with the SQLSTATE `23000` and the named constraint, and the canonical
-resolution tests stay green unchanged. TV1/TV2 decide whether this guard is wanted; the Manager `UPDATE` grants of section 5.1
-are the same with or without it.
+### 5.7 Cumulative Manager Dispute reads (consolidation with #287 and #290)
+
+| Source | Manager read of `disputes` |
+|---|---|
+| #290 B-SETTLE (lands before B-DIS in the order) | `id, job_id, status, decision` |
+| #287 B-CLEAN monitor | `id, job_id, status, resolved_at, next_retry_at` |
+| #291 B-DIS resolver and guards | `id, job_id, signed_result_id, status, decision, resolved_at, next_retry_at, resolution_attempts` |
+
+The union is exactly the B-DIS list; `client_id` was dropped because nothing reads it. B-DIS is the lifecycle owner, so it
+carries `resolved_at`, and the separate `GRANT SELECT (resolved_at)` of #287 becomes redundant. If B-SETTLE lands first the
+B-DIS statement is the delta `SELECT (signed_result_id, resolved_at, next_retry_at, resolution_attempts)`; its downgrade
+revokes only that delta. I cannot edit #287 or #290: TV1 and the owners of those two candidates must drop the overlapping
+grant and the overlapping revoke, or the revision order must make one the parent. The contribution correction columns #290
+lists as NEW for `SELECT` are already readable by the Manager under the table-level read of `0007` (the native resolution tests
+read `correction_version` as the Manager); this change asks for no further read of them.
+
+## 6. Integration state of the protected verdict (R291-03)
+
+Not proven here, by design: the real C-COMPARE provider. TV2-owned tests that exist are against an in-process fake, and they
+are labelled as such. The contract the adapter must meet is: `ProtectedVerdictPort.verdict(subject)` returns a
+`ProtectedVerdict` or `Refused` whose `subject` equals the one asked for (checked by the resolver for both); `MISMATCH`
+carries only the category needed for the correction, never the reference, seed or digest; the call is a database read with no
+network and no nested independent locking unit of work while the Listing, Job and Dispute locks are held; the adapter needs
+no additional oracle grant for the Manager. Cases that need the real provider stay `NOT_RUN` in
+`test_dispute_pending_dependencies.py::protected_verdict_adapter`.
+
+## 7. Retry ownership (R291-02)
+
+The due time is owned by `disputes.next_retry_at`. `TX-RESOLVE-DISPUTE` is the only writer after a refusal and moves it
+along the 900 second grid of `policy.next_retry_due`, which is the grid `jobs.retention_policy.adjudication_retry_plan` of #287
+uses (successive instants of the previous due time, a bounded catch-up, no `now + 900 s` slide). A driver that claims due
+Disputes (not in this change, `adjudication_retry_driver` placeholder) calls the resolver; it must not write `next_retry_at`
+itself, so there is one schedule and no competing one. The native tests pin SQL to the pure function.

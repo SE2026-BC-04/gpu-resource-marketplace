@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from dataclasses import dataclass, field
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session, sessionmaker
 
 from dispute_pg_support import (
     MANAGER_LOGIN,
@@ -29,6 +32,8 @@ from dispute_pg_support import (
 from gpu_marketplace.disputes.comparison_ports import Comparison, DisputeSubject, Refusal, Refused
 from gpu_marketplace.disputes.resolution_ports import ProtectedVerdict, Resolution, ResolutionState
 from gpu_marketplace.jobs.reputation_policy import ReputationCategory as C
+from gpu_marketplace.disputes.policy import next_retry_due
+from gpu_marketplace.jobs.cancel_ports import CommitOutcomeUnknown
 from gpu_marketplace.repositories.dispute_resolution import PostgresDisputeResolution
 from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
 from test_outbox_delivery_postgres import native  # noqa: F401 - fixture
@@ -212,6 +217,70 @@ def test_refused_verdict_leaves_open_and_schedules_the_retry(owner: Engine, nati
         before["aggregate"],
         before["receipt"],
     )
+
+
+def test_retry_schedule_equals_the_pure_grid_and_does_not_slide(owner: Engine, native) -> None:  # noqa: F811
+    """R291-02 alignment with PR #287: the next due instant is the previous due instant plus whole 900 second steps."""
+    seeded = seed_job(owner)
+    dispute_id = insert_open_dispute(owner, seeded)
+    with owner.begin() as c:  # due 40 minutes ago: two whole steps are missed
+        c.execute(text("UPDATE disputes SET next_retry_at = clock_timestamp() - interval '40 minutes' WHERE id = :d"), {"d": dispute_id})
+        previous = c.execute(text("SELECT next_retry_at, clock_timestamp() FROM disputes WHERE id = :d"), {"d": dispute_id}).one()
+    adapter = resolver(native, FakeVerdicts(refuse=Refusal.REFERENCE_UNAVAILABLE))
+    assert adapter.resolve(UUID(dispute_id)).state is ResolutionState.RETRY_SCHEDULED
+    stored = retry_state(owner, dispute_id).next_retry_at
+    earliest = next_retry_due(previous[0], previous[1])
+    latest = next_retry_due(previous[0], previous[1] + timedelta(seconds=30))
+    assert earliest <= stored <= latest
+    assert (stored - previous[0]) % timedelta(seconds=900) == timedelta(0), "must sit on the original grid"
+
+
+def _losing_the_ack(sessions: sessionmaker[Session], *, durable: bool) -> sessionmaker[Session]:
+    class LostAck(Session):
+        def commit(self) -> None:
+            if durable:
+                super().commit()
+            raise OperationalError(None, None, ConnectionError("lost"))
+
+    return sessionmaker(sessions.kw["bind"], class_=LostAck)
+
+
+@pytest.mark.parametrize("durable", [True, False], ids=["committed", "lost"])
+def test_an_unknown_commit_of_the_retry_schedule_is_reconciled_without_a_second_attempt(
+    owner: Engine, native, durable: bool  # noqa: F811
+) -> None:
+    """R291-02: the acknowledgement of the scheduling COMMIT is lost. A replay is either the first scheduling (the commit
+    was not durable) or NOT_DUE (it was): never a second increment and never a postponed due time."""
+    seeded = seed_job(owner)
+    dispute_id = insert_open_dispute(owner, seeded)
+    losing = PostgresDisputeResolution(
+        _losing_the_ack(native(MANAGER_LOGIN), durable=durable),
+        FakeVerdicts(refuse=Refusal.REFERENCE_UNAVAILABLE),
+        lock_timeout_ms=10_000,
+        statement_timeout_ms=15_000,
+    )
+    with pytest.raises(CommitOutcomeUnknown):
+        losing.resolve(UUID(dispute_id))
+    after_unknown = retry_state(owner, dispute_id)
+    assert (after_unknown.status, after_unknown.resolution_attempts) == ("OPEN", 1 if durable else 0)
+    assert (after_unknown.next_retry_at is not None) is durable
+
+    replay_verdicts = FakeVerdicts(refuse=Refusal.REFERENCE_UNAVAILABLE)
+    replay = resolver(native, replay_verdicts)
+    expected = (
+        [ResolutionState.NOT_DUE, ResolutionState.NOT_DUE]
+        if durable
+        else [ResolutionState.RETRY_SCHEDULED, ResolutionState.NOT_DUE]
+    )
+    assert [replay.resolve(UUID(dispute_id)).state for _ in expected] == expected
+    settled = retry_state(owner, dispute_id)
+    assert settled.resolution_attempts == 1, "exactly one attempt is recorded however the acknowledgement was lost"
+    assert settled.in_window is True
+    if durable:
+        assert settled.next_retry_at == after_unknown.next_retry_at, "the durable due time must not move"
+        assert replay_verdicts.calls == 0
+    else:
+        assert replay_verdicts.calls == 1
 
 
 def test_a_dispute_that_is_not_due_is_neither_asked_nor_written(owner: Engine, native) -> None:  # noqa: F811

@@ -33,7 +33,7 @@ MANAGER_LOGIN = "gpm_manager_app"
 
 CANDIDATE_G3_GRANTS = (
     "GRANT SELECT (result_id) ON public.signed_results TO gpm_api_rw",
-    "GRANT SELECT (id, job_id, signed_result_id, client_id, status, decision, next_retry_at, resolution_attempts) "
+    "GRANT SELECT (id, job_id, signed_result_id, status, decision, resolved_at, next_retry_at, resolution_attempts) "
     "ON public.disputes TO gpm_manager_rw",
     "GRANT UPDATE (status, decision, resolved_at, decision_reason, next_retry_at, resolution_attempts) "
     "ON public.disputes TO gpm_manager_rw",
@@ -41,10 +41,83 @@ CANDIDATE_G3_GRANTS = (
     "ON public.job_reputation_contributions TO gpm_manager_rw",
 )
 
+# Candidate guards of section 5.6: a BEFORE UPDATE row guard (a correction is written once, while its Dispute is OPEN, and
+# never changes again) and two DEFERRED constraint triggers that make the two-way invariant a COMMIT-time fact: a
+# correction commits only with the same Dispute RESOLVED as UPHELD, and an UPHELD resolution commits only with exactly its
+# correction. Like the grants they are applied by the owner inside the disposable database only.
+CANDIDATE_G3_GUARDS = (
+    """CREATE FUNCTION public.fn_job_reputation_contributions_guard_update() RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $g$
+BEGIN
+    IF NEW.correction_version IS DISTINCT FROM OLD.correction_version
+       OR NEW.corrected_by_dispute_id IS DISTINCT FROM OLD.corrected_by_dispute_id
+       OR NEW.effective_category IS DISTINCT FROM OLD.effective_category THEN
+        IF OLD.correction_version <> 0 THEN
+            RAISE EXCEPTION 'contribution_correction_immutable'
+                USING ERRCODE = 'integrity_constraint_violation',
+                      CONSTRAINT = 'trg_job_reputation_contributions_guard_update';
+        END IF;
+        IF NEW.correction_version <> 1 OR NOT EXISTS (
+               SELECT 1 FROM public.disputes d
+                WHERE d.id = NEW.corrected_by_dispute_id AND d.job_id = NEW.job_id AND d.status = 'OPEN') THEN
+            RAISE EXCEPTION 'contribution_correction_without_open_dispute'
+                USING ERRCODE = 'integrity_constraint_violation',
+                      CONSTRAINT = 'trg_job_reputation_contributions_guard_update';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$g$""",
+    """CREATE TRIGGER trg_job_reputation_contributions_guard_update
+    BEFORE UPDATE ON public.job_reputation_contributions
+    FOR EACH ROW EXECUTE FUNCTION public.fn_job_reputation_contributions_guard_update()""",
+    """CREATE FUNCTION public.fn_job_reputation_contributions_check_correction() RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $g$
+BEGIN
+    IF NEW.correction_version = 1 AND NOT EXISTS (
+           SELECT 1 FROM public.disputes d
+            WHERE d.id = NEW.corrected_by_dispute_id AND d.job_id = NEW.job_id
+              AND d.status = 'RESOLVED' AND d.decision = 'UPHELD') THEN
+        RAISE EXCEPTION 'contribution_correction_without_upheld_dispute'
+            USING ERRCODE = 'integrity_constraint_violation',
+                  CONSTRAINT = 'trg_job_reputation_contributions_check_correction';
+    END IF;
+    RETURN NULL;
+END;
+$g$""",
+    """CREATE CONSTRAINT TRIGGER trg_job_reputation_contributions_check_correction
+    AFTER UPDATE ON public.job_reputation_contributions
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION public.fn_job_reputation_contributions_check_correction()""",
+    """CREATE FUNCTION public.fn_disputes_check_resolution() RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $g$
+BEGIN
+    IF NEW.decision = 'UPHELD' AND NOT EXISTS (
+           SELECT 1 FROM public.job_reputation_contributions c
+            WHERE c.job_id = NEW.job_id AND c.correction_version = 1 AND c.corrected_by_dispute_id = NEW.id) THEN
+        RAISE EXCEPTION 'dispute_upheld_without_correction'
+            USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = 'trg_disputes_check_resolution';
+    END IF;
+    IF NEW.decision = 'REJECTED' AND EXISTS (
+           SELECT 1 FROM public.job_reputation_contributions c WHERE c.corrected_by_dispute_id = NEW.id) THEN
+        RAISE EXCEPTION 'dispute_rejected_with_correction'
+            USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = 'trg_disputes_check_resolution';
+    END IF;
+    RETURN NULL;
+END;
+$g$""",
+    """CREATE CONSTRAINT TRIGGER trg_disputes_check_resolution
+    AFTER UPDATE ON public.disputes
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW WHEN (OLD.status = 'OPEN' AND NEW.status = 'RESOLVED')
+    EXECUTE FUNCTION public.fn_disputes_check_resolution()""",
+)
+
 
 def apply_candidate_grants(engine: Engine) -> None:
+    """The candidate authority: the grants, then the guards. The name is kept for the existing fixtures."""
     with engine.begin() as connection:
-        for statement in CANDIDATE_G3_GRANTS:
+        for statement in CANDIDATE_G3_GRANTS + CANDIDATE_G3_GUARDS:
             connection.exec_driver_sql(statement)
 
 

@@ -11,7 +11,7 @@ One ``READ COMMITTED`` unit of work under the native Manager login. Order (datab
    clock sampled under the locks; otherwise the call is ``NOT_DUE`` and writes nothing (R291-02). Then the verdict of
    the protected capability (``ProtectedVerdictPort``); its subject must be exactly the subject asked for, for a
    verdict and for a refusal alike. A refusal records the 15 minute retry IN THE SAME transaction
-   (``attempts + 1``, ``next_retry_at = now + 15 minutes``) and commits it: no verdict-dependent write precedes it, and
+   (``attempts + 1``, the next instant of the 900 second grid of ``policy.next_retry_due``) and commits it: no verdict-dependent write precedes it, and
    the retry can be recorded only while the Dispute is due, so replays, concurrent callers and an unknown COMMIT can
    neither burst nor postpone the due time;
 5. ``MISMATCH`` is ``UPHELD``: the contribution row, then the aggregate row, are locked; the contribution is corrected
@@ -94,11 +94,17 @@ _CLOSE_EXCEPTION = text(
     "UPDATE public.retention_exceptions SET status = 'CLOSED', resolved_at = pg_catalog.clock_timestamp(), "
     "closed_at = pg_catalog.clock_timestamp() WHERE dispute_id = :dispute AND status = 'OPEN'"
 )
+_RETRY_SECONDS = int(ADJUDICATION_RETRY.total_seconds())
+# The same grid as ``policy.next_retry_due``: the previous due instant plus whole 900 second steps past now; the first
+# refusal (``NULL`` due) starts the grid at now. The WHERE clause is the due condition again, under the row lock.
 _SCHEDULE_RETRY = text(
-    "UPDATE public.disputes SET next_retry_at = pg_catalog.clock_timestamp() + CAST(:interval AS pg_catalog.interval), "
+    "UPDATE public.disputes SET next_retry_at = CASE WHEN next_retry_at IS NULL "
+    f"THEN pg_catalog.clock_timestamp() + interval '{_RETRY_SECONDS} seconds' "
+    f"ELSE next_retry_at + interval '{_RETRY_SECONDS} seconds' * "
+    f"CAST(pg_catalog.floor(EXTRACT(EPOCH FROM (pg_catalog.clock_timestamp() - next_retry_at)) / {_RETRY_SECONDS}) + 1 AS double precision) END, "
     "resolution_attempts = resolution_attempts + 1 "
-    "WHERE id = :dispute AND status = 'OPEN' AND (next_retry_at IS NULL OR next_retry_at <= pg_catalog.clock_timestamp()) "
-    "RETURNING id"
+    "WHERE id = :dispute AND status = 'OPEN' "
+    "AND (next_retry_at IS NULL OR next_retry_at <= pg_catalog.clock_timestamp()) RETURNING id"
 )
 
 _IS_DUE = text(
@@ -154,8 +160,7 @@ def _resolve(tx: Transaction, dispute_id: UUID, verdicts: ProtectedVerdictPort) 
     if type(verdict) not in (ProtectedVerdict, Refused) or verdict.subject != subject:
         raise DependencyUnavailable()  # a verdict or refusal about another subject must never schedule or decide
     if isinstance(verdict, Refused):
-        interval = f"{int(ADJUDICATION_RETRY.total_seconds())} seconds"
-        if tx.execute(_SCHEDULE_RETRY, {"interval": interval, "dispute": dispute_id}).one_or_none() is None:
+        if tx.execute(_SCHEDULE_RETRY, {"dispute": dispute_id}).one_or_none() is None:
             raise DependencyUnavailable()
         return Resolution(ResolutionState.RETRY_SCHEDULED, dispute_id)
     corrected = False

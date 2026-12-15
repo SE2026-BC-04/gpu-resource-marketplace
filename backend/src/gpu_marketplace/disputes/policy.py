@@ -77,6 +77,22 @@ def decide_filing(facts: FilingFacts) -> FilingRefusal | None:
     return None
 
 
+def next_retry_due(previous_due: datetime | None, now: datetime) -> datetime:
+    """The due instant recorded after a refused verdict, on the SAME 900 second grid ``jobs.retention_policy`` uses
+    (``next_adjudication_retry`` and ``adjudication_retry_plan``, PR #287): successive instants of the previous due time, not
+    ``now + 900 s``, so a late or restarted caller does not push the schedule out. The first refusal has no previous due
+    instant (``NULL`` means due immediately) and starts the grid at ``now``. ``TX-RESOLVE-DISPUTE`` computes the same
+    value in SQL; a native test pins the two together.
+    """
+    instant = _aware(now, "now")
+    if previous_due is None:
+        return instant + ADJUDICATION_RETRY
+    due = _aware(previous_due, "previous_due")
+    if instant < due:
+        raise ValueError("a Dispute is only retried once it is due")
+    return due + ((instant - due) // ADJUDICATION_RETRY + 1) * ADJUDICATION_RETRY
+
+
 @dataclass(frozen=True, slots=True)
 class CorrectionDelta:
     """The single net change of the lifetime counters. Either field may be zero or negative."""
