@@ -204,7 +204,8 @@ class AttemptCacheAdmissionAdapter:
     def _confirmed_new_admission(
         self, admission: Admission, retained: Admission
     ) -> AttemptAdmissionOutcome:
-        if retained.fingerprint != admission.fingerprint:
+        if (retained.fingerprint != admission.fingerprint
+                or retained._producer_token is not admission._producer_token):
             raise AttemptAdmissionUnavailable("producer ownership changed")
         if retained.state is AttemptState.IN_FLIGHT:
             return self._outcome(
@@ -250,6 +251,9 @@ class AttemptCacheAdmissionAdapter:
             retained = self._cache.snapshot(admission.attempt_id)
             if retained is None:
                 raise AttemptAdmissionUnavailable("registered Attempt is no longer retained")
+            if (retained.fingerprint != admission.fingerprint
+                    or retained._producer_token is not admission._producer_token):
+                raise AttemptAdmissionUnavailable("producer registration is stale")
             if self._closed:
                 raise AttemptAdmissionUnavailable("adapter is closing")
             return self._retained_outcome(retained)
