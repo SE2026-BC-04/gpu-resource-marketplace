@@ -167,7 +167,7 @@ This section describes what B04B-P must make possible; it defines no port, DTO o
 6. **No pending provider action is open** for the row (3.3, Q4).
 7. Anything missing, quarantined, stale, open or unverifiable refuses (5.2).
 
-All of these are read in statements issued after the registry-stream fence is held (section 6), so a wait cannot leave a stale read behind: after every relevant wait the facts are read again in a later `READ COMMITTED` statement.
+All of these are read in statements issued after the registry-stream fence is held (section 6), so a wait cannot leave a stale read behind: after every relevant wait the facts are read again in a later `READ COMMITTED` statement. The binding id, version and address (item 4) and the current deadline are read after the wallet locks of position 5, not only after the stream fence (DEC-02 P7; `TV2_D_LIST_PERSISTENCE.md` §5). The caller's `provider_ref`, `provider_version` and `payee` are compare-only against the locked row and never a source of it.
 
 ### 5.2 Refusals (decided)
 
@@ -207,10 +207,10 @@ No reverse checkpoint-then-provider locking and no dummy `UPDATE` grant.
 Writers:
 
 - **Indexer** (`apply_finalized`, quarantine): takes the exclusive stream fence first, then the checkpoint, then the provider row. It takes no Worker, Listing, intent or wallet lock (`TV2_B_FIN_SCHEMA_INTERFACE.md` §4). It never waits on positions 1 to 3, so it forms no cycle with the quote path.
-- **Manager** (provider preparation and action enqueue): takes the Worker fence (position 1) before the exclusive stream fence, then the wallet lock, and never the reverse. It takes no domain row lock after a wallet lock.
+- **Manager** (provider preparation and action enqueue): takes the Worker fence (position 1) in shared mode (`worker_fence.lock_worker_shared`) before the exclusive stream fence, then the wallet lock, and never the reverse. It reads the security hold (`worker_is_held`) in a statement after the Worker fence, so the hold setter (exclusive Worker lock) and the registrar cannot interleave on a stale read. The Indexer takes no Worker lock, so a hold never stalls the projection of an already finalized event. It takes no domain row lock after a wallet lock.
 - **Quote, publish, release, admission:** take the shared stream fence at position 4 and then read the provider row, checkpoint and evidence in later statements. No RPC, signing or nested unit of work under any of these locks.
 
-If any auxiliary lock turns out to be needed, the complete lock graph must be proved first. **UNVERIFIED:** whether `gpm_api_rw` may execute `pg_advisory_xact_lock_shared` (default `PUBLIC` execute in stock PostgreSQL, but `0020` and the others do not show a revoke; verify against the live role in native test BP-16). The advisory function lock does not need a table privilege, so no `UPDATE` grant is needed for the fence.
+If any auxiliary lock turns out to be needed, the complete lock graph must be proved first. `repositories/worker_fence.py` already calls `pg_advisory_xact_lock_shared` under the API login, so the API can execute it today; BP-16 still checks it under the real login for this key. The advisory function lock does not need a table privilege, so no `UPDATE` grant is needed for the fence.
 
 Native both-order barriers are required for: quote versus projection, quote versus quarantine, quote versus the Manager registrar, and quote versus rebind (section 8).
 
@@ -259,7 +259,7 @@ PostgreSQL 16, a real login per group, barriers rather than sleeps, as `TV2_B_FI
 | BP-12 | rebind ABA and same-address rebind: revoke and re-bind the same address; a pending action prepared against the old binding cannot make the row adopt the new one; an unrelated event cannot either |
 | BP-13 | pending action: success (matching event clears it), refusal (the action fails and the state resolves canonically), ambiguous outcome and unknown COMMIT (same action identity kept, unresolved fence kept, no new blind action); an RPC acknowledgement alone does not clear it |
 | BP-14 | while a pending action is open: new quote commit, publish, release and funded `BIND` or admission refuse; authorized readback and safe exits for an already admitted escrow, and the incident, dispute and settlement guards, still work |
-| BP-15 | both-order barriers for the stream fence: quote versus projection, versus quarantine, versus the Manager registrar, versus payer and provider rebind (both wallet keys in both orders); Indexer against commit, publish, release and admission; no deadlock; facts re-read after each wait. Under the real logins |
+| BP-15 | both-order barriers for the stream fence: quote versus projection, versus quarantine, versus the Manager registrar, versus payer and provider rebind (both wallet keys in both orders); Indexer against commit, publish, release and admission; no deadlock; facts re-read after each wait, with bindings and deadline read after the wallet locks. Under the real logins |
 | BP-16 | real-role denials: a role without the grant cannot write pending, projection, immutable or evidence columns; the shared fence works under the real API login without a table `UPDATE` grant |
 | BP-17 | Manager preconditions: register, update and reactivate need an eligible Worker, no security hold, a current `ACTIVE` binding and the exact deployment and expected version; deactivate succeeds without an active wallet or a cleared hold; no registration or binding is created from caller input |
 
@@ -286,7 +286,7 @@ Static checks that need no database (later code slice): the event decoder and th
 1. A narrow Manager `UPDATE` on the pending-action columns of `provider_registrations` (the matrix gives the Manager `S, I`).
 2. An Indexer `UPDATE` on the pending-action columns, and its narrow read of the pending-action correlation (the matrix gives the Indexer `U(projection, version)`).
 3. Freshness-evidence storage: new columns or a companion record, who writes them, and the clock-skew rule.
-4. Whether the shared stream fence by the API login needs an explicit `EXECUTE` check or revoke handling (UNVERIFIED, §6).
+4. Whether the shared stream fence needs any explicit `EXECUTE` handling for the API login (the API already calls the shared advisory function in `worker_fence.py`; BP-16 confirms it for this key).
 5. Whether the cross-table agreement with `wallet_bindings` (chain agreement) is a guard or a key.
 
 ### 9.3 Still open, by owner
@@ -303,8 +303,7 @@ For the **G3 owner**: scope of the exact-SQL candidate, and its order after `002
 
 ## 10. What could not be verified from the repository
 
-- Whether `gpm_api_rw` has a column grant on `workers` that allows reading `workers.user_id`.
-- PostgreSQL 16 behavior of `pg_advisory_xact_lock_shared` under the real API login (default execute is stated from PostgreSQL documentation, not run).
+- The exact `workers` read for `gpm_api_rw`: `0002` `API_SELECT_TABLES` gives whole-table `SELECT` on `workers` in this checkout (TV3 review of this PR), so the read exists today; the G3 ACL packet must still pin it.
 - Whether the A-IDX decoder (TV1) already exists in a branch for registry events. Only `chain_index/ports.py` and the pure batch tests named in `§5.2.1` were read.
 - The final text of `DEC-P3-DLIST-COMMERCIAL-FENCE-02` itself: this file relies on its restatement in `TV2_D_LIST_PERSISTENCE.md` (#277), and on the comment text of `DEC-P3-B04BP-PREPARATION-01` as posted on this PR.
 - Any `0024` file. It is described only by `TV2_D_LIST_PERSISTENCE.md` §2.
