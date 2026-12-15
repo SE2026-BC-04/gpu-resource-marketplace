@@ -467,7 +467,8 @@ def test_fin02_the_server_refuses_every_group_login_and_stranger_other_than_the_
                         connection.execute(text(statement))
                 finally:
                     savepoint.rollback()
-                assert getattr(refused.value.orig, "sqlstate", None) == DENIED, (role, statement)
+                # A role without USAGE on schema public cannot even see the table (42P01); one with it is refused 42501.
+                assert getattr(refused.value.orig, "sqlstate", None) in (DENIED, "42P01"), (role, statement)
 
 
 # --- FIN-02 at the head: every public table, every role (TV1 decision Q4/Q5 on PR 288) -----------------------------
