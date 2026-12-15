@@ -1,22 +1,27 @@
 # TV2 proposal: B-ADMIT preparation (atomic funded admission)
 
-**Delivery ID:** B-ADMIT (preparation). **Change class:** L3 (schema, grants, transaction order).
+**Delivery ID:** B-ADMIT (preparation). **Change class:** L3 (schema, grants, transaction order). **Revision 2**, which applies `DEC-P3-BADMIT-PREPARATION-01` (TV1, PR comment on #286 at head `616ec8ba`).
 
-**Status: PROPOSED, preparation only. This document authorizes nothing.** It is not acceptance of B-ADMIT, D-LIST, D-QUOTE or E-INTENT. Admission, abort, `BIND` enqueue, settlement or refund, pin transfer or release on expiry alone, new grants or roles, migration execution and runtime activation are **not** authorized by it (`DEC-P3-EINTENT-PERSISTENCE-G3-FINAL-02`, `DEC-P3-DLIST-COMMERCIAL-FENCE-02`). Any DDL or ACL named below, and any code, needs its own scoped G3 on exact SQL or exact code. No migration, grant, port or adapter change exists for this proposal.
+**Status: PROPOSED, preparation only. This document authorizes nothing.** It is not acceptance of B-ADMIT, D-LIST, D-QUOTE or E-INTENT, and it is not exact-SQL G3, source landing approval, production migration authority or B-ADMIT acceptance. Admission, abort, `BIND` enqueue, settlement or refund, pin transfer or release on expiry alone, new grants or roles, migration execution, funded activation and runtime activation are **not** authorized by it. Any DDL or ACL named below, and any code, needs its own scoped G3 on exact SQL or exact code, on a candidate based on the accepted predecessor. No migration, grant, port or adapter change exists for this proposal. Runtime activation stays HOLD.
 
-**Reads against:** `origin/main` at `112a42ab` (the merge of #273) and, for the D-LIST text, `origin/docs/p3-d-list-persistence` at `9aa97816`, which is a proposal and not on `main`. Where this file cites a path it names the file read at that revision. Anything not verified is marked `UNVERIFIED` and listed in section 10.
+**Reads against:** `origin/main` at `112a42ab` (the merge of #273). D-LIST text is read from `origin/docs/p3-d-list-persistence` (#277, proposal, not on `main`). The decisions recorded on #277 (`DEC-P3-DLIST-COMMERCIAL-FENCE-02`, `DEC-P3-DLIST-DESIGN-CLOSEOUT-03`), #285 (`DEC-P3-B04BP-PREPARATION-01`) and #289 (`DEC-P3-DLIST-0024-REVIEW-01`) are cited by their decision ids. Where this file cites a path it names the file read at that revision. Anything not verified is marked `UNVERIFIED` and listed in section 14.
+
+B-ADMIT and B-SETTLE remain separate deliveries. This file designs admission and the no-Job decision only.
 
 ## 1. Scope and non-scope
 
 In scope (as a design the later implementation must follow):
 
-- the single admission transaction: what it reads, locks, checks and writes, and what makes it exactly-once (section 4);
-- how the Job, the `BIND` obligation and the intent link, and how an unknown `COMMIT` is read back (sections 4.4 to 4.6);
-- the decision states `ADMITTED` and `ABORTED_NO_JOB` as `0023` already defines them, abort and expiry behaviour and the pin consequences (sections 5 and 6);
-- what the database must enforce and what the application checks (section 7), the grants and DDL that would be forced, listed as `needs-G3` (section 8);
-- a native test plan with IDs (section 9) and the open questions (section 10).
+- the funded cutover and the database backstop that stops a Job being created without an admitted intent (section 5);
+- the two TV2 write points, the domain-authorized `BIND` attempt boundary and the late-`BOUND` no-Job exit (section 6);
+- the single admission transaction: reads, locks including both stream fences, checks, writes, exactly-once mechanisms, linkage and unknown-`COMMIT` readback (section 7);
+- decision states, abort and its discovery (section 8);
+- the admitted pin lifecycle and Job purge (section 9);
+- the typed port contract (section 10);
+- database enforcement versus application checks, grants and DDL as `needs-G3` (sections 11 and 12);
+- a native test plan with IDs (section 13) and the questions that remain (section 14).
 
-Out of scope: any code, migration, grant or test file; the provider registry projection (B04B-P) and the Listing versions (D-LIST), which are separate deliveries; the wallet challenge flow (C-WALLET); the quote path and signing (D-QUOTE, `SIGNING.md`); `BIND` and `SETTLE` signing and relay (A-RELAY); settlement and refund (B-SETTLE); the public route, DTO and error mapping (TV4, TV5); a second intent, pin, wallet or relay store; a new table, role or service; any parameter value (`admit_by` lifetime stays `PENDING_PARAMS`).
+Out of scope: any code, migration, grant or test file; the Listing versions (D-LIST), the provider registration projection (B04B-P), the wallet challenge flow (C-WALLET), the quote path and signing (D-QUOTE, `SIGNING.md`), relay signing and broadcast (A-RELAY), settlement and refund execution (B-SETTLE), cleanup execution (B-CLEAN), the public route, DTO and error mapping (TV4, TV5); a second intent, pin, wallet or relay store; a new table, role or service; any parameter value (`admit_by` lifetime and the chain-expiry margin stay `PENDING_PARAMS`).
 
 Reused stores, not duplicated:
 
@@ -25,25 +30,26 @@ Reused stores, not duplicated:
 | intent, quote terms, decision columns | `escrow_intents`, `PostgresEscrowIntentStore`, port `EscrowIntentStore` | `backend/migrations/versions/0023_escrow_intent_schema.py`, `backend/src/gpu_marketplace/repositories/escrow_intents.py`, `backend/src/gpu_marketplace/escrow_intents/ports.py` |
 | attachment pin | `storage_attachment_pins` (one pin per intent, never rewritten) | `0023_escrow_intent_schema.py`, `repositories/storage.py` |
 | payer binding | `wallet_bindings` and its account lock | `0021_wallet_binding_schema.py`, `repositories/wallet.py` |
-| finalized escrow state, `BIND` action | `chain_escrows` (0020), `chain_actions` (0022, `BIND` kind and unique obligation) | `0020_chain_index_schema.py`, `0022_chain_relay_schema.py` |
-| Job, reference, FIFO, cancel | `jobs`, `simulation_references`, TX-SUBMIT recipe, `fn_jobs_guard_update` | `repositories/job_submit.py`, `jobs/reference.py`, `0003_phase1b_jobs_guard_update.py`, `docs/design/database-design.md` section 11 |
+| finalized escrow state, stream fence, `BIND` action | `chain_escrows`, `indexer_checkpoints` (0020); `chain_actions` (0022) | `0020_chain_index_schema.py`, `0022_chain_relay_schema.py`, `repositories/chain_index.py` |
+| Job, reference, FIFO, cancel, purge | `jobs`, `simulation_references`, TX-SUBMIT recipe, `fn_jobs_guard_update`, `fn_jobs_guard_delete` | `repositories/job_submit.py`, `jobs/reference.py`, `0003`, `0004`, `0015_job_purge.py`, `docs/design/database-design.md` section 11 |
 | Worker fence | `repositories/worker_fence.py` | same path |
 
 ## 2. Dependencies and order
 
-B-ADMIT is a later position on TV2's single migration lane, after the revisions it depends on. The order below is the one the existing documents imply; this file does not reserve a revision id (the parent is verified against the single accepted head at implementation time, as in `TV2_B_FIN_SCHEMA_INTERFACE.md` section "Migration parent").
+B-ADMIT is a later position on TV2's single migration lane, after the revisions it depends on. This file reserves no revision id (the parent is verified against the single accepted head when the candidate is made, as in `TV2_B_FIN_SCHEMA_INTERFACE.md` section "Migration parent").
 
 | Predecessor | Why B-ADMIT needs it | State (as read) |
 |---|---|---|
 | `0023_escrow_intent_schema` (#273) | intent, terms, decision columns, pin | on `main` |
-| D-LIST Listing slice, provisionally `0024_listing_versions` | `listing_version`, `price_version`, funded price, Listing commit guard; admission step 4.1 | proposal only (`TV2_D_LIST_PERSISTENCE.md` sections 2 to 5); implemented by a separate session, not on `main` |
-| B04B-P provider registration projection | payee and `provider_ref`/`provider_version` check of D-LIST section 6; the registry stream | proposal being written by a separate session; no table on `main` |
-| C-WALLET (#280) | wallet binding flow that produces `wallet_bindings` rows | other owner's PR; `0021` store is on `main` |
-| #281 / #282 quote path | commit and publish of terms that admission re-reads | other owners' PRs; the quote calls already exist in `repositories/escrow_intents.py` |
-| A-IDX / A-RELAY | finalized `BOUND` rows in `chain_escrows`, the `BIND` action lifecycle | schemas on `main` (0020, 0022); no runtime wired |
-| D-PRICE (merged calculator) | `amount = price x count x duration`, checked at commit | per D-LIST section 1 |
+| D-LIST Listing slice, provisionally `0024` (#289) | `listing_version`, `price_version`, funded price, Listing commit guard | candidate on HOLD for G3 (`DEC-P3-DLIST-0024-REVIEW-01`); not on `main` |
+| B04B-P provider registration projection (#285) | payee, `provider_ref` and version, provider binding, the registry stream, pending-provider-change fence | proposal, preparation authorized (`DEC-P3-B04BP-PREPARATION-01`); no table on `main` |
+| C-WALLET (#280) | wallet binding flow that produces `wallet_bindings` rows | other owner's PR; the `0021` store is on `main` |
+| #281 / #282 quote path | commit and publish of terms that admission re-reads | other owners' PRs |
+| A-IDX / A-RELAY | finalized `FUNDED` and `BOUND` rows in `chain_escrows`, `BIND` action lifecycle, relay authorization seam (R286-02) | schemas on `main` (0020, 0022); no runtime wired; the relay seam is Agent B's |
+| B-STORE / B-CLEAN | attachment authority and lawful cleanup after a Job (R286-04) | B-STORE in Draft; B-CLEAN separate |
+| D-PRICE (merged calculator) | `amount = price x count x duration` checked at commit | per D-LIST section 1 |
 
-Until D-LIST and B04B-P land, a funded admission cannot be complete: the Listing version and payee fences it must apply do not exist. Anything built earlier is an inert slice (compare D-LIST section 6.1: "every funded quote refuses").
+TV1's direction is not to wait for every dependency: independent pure preparation, the `BIND` action factory integration and transaction scaffolding can start now, and B-DIS, FaucetStore and settlement preparation proceed in parallel. A funded admission is still not complete or activatable until D-LIST, B04B-P and the cutover mechanism of section 5 land.
 
 ## 3. Facts the design rests on
 
@@ -51,233 +57,346 @@ All read at `112a42ab` unless noted.
 
 | # | Fact | Path |
 |---|---|---|
-| F1 | `escrow_intents.state` is `PENDING`, `ADMITTED` or `ABORTED_NO_JOB`; `ck_escrow_intents_decision` ties `decided_at` to a non-`PENDING` state and `job_id` to `ADMITTED` exactly; `uq_escrow_intents_job` makes `job_id` unique | `0023_escrow_intent_schema.py` (`ck_escrow_intents_state`, `ck_escrow_intents_decision`, `uq_escrow_intents_job`) |
+| F1 | `escrow_intents.state` is `PENDING`, `ADMITTED` or `ABORTED_NO_JOB`; `ck_escrow_intents_decision` ties `decided_at` to a non-`PENDING` state and `job_id` to `ADMITTED` exactly; `uq_escrow_intents_job` makes `job_id` unique | `0023_escrow_intent_schema.py` |
 | F2 | The update guard freezes any row whose `OLD.state <> 'PENDING'`, the request columns, committed terms and the signature. It does **not** check what a `PENDING` row may change into | `0023_escrow_intent_schema.py` (`fn_escrow_intents_guard_update`) |
-| F3 | `job_id` has no foreign key to `jobs` | `0023_escrow_intent_schema.py` (DDL: only `fk_escrow_intents_client`) |
-| F4 | `gpm_api_rw` holds `UPDATE` only on quote and signature columns; the decision columns (`state`, `decided_at`, `job_id`) are `SELECT`-only; no other role has any grant on `escrow_intents` | `0023_escrow_intent_schema.py` (`RUNTIME_GRANTS`); test `test_the_api_cannot_decide_or_rewrite_an_intent` in `backend/tests/test_escrow_intent_store_postgres.py` |
-| F5 | The port has no admission or abort call and `Intent` carries no `job_id` or `decided_at`; `QuoteResult` lacks `LISTING_UNAVAILABLE`, `LISTING_CHANGED`, `PROVIDER_STALE` | `escrow_intents/ports.py` |
-| F6 | Quote calls lock the request-key advisory lock or the intent row, then the account lock `wallet:{user}:{chain}`, then the `escrow_id` lock, then read the clock; refusal order is `INTENT_NOT_FOUND`, `QUOTE_CONFLICT`, `NOT_PENDING`, `DEADLINE_PASSED`, `PAYER_BINDING_STALE` | `repositories/escrow_intents.py` (`_lock_intent`, `_refusal`, `_binding_current`, `_escrow_lock`) |
-| F7 | The Worker fence is `lock_worker_shared` (advisory, shared), then row locks and the locator recheck, then `worker_is_held` in a later statement. TX-ALLOCATE uses exactly that order | `repositories/worker_fence.py`, `repositories/allocation.py` |
-| F8 | TX-SUBMIT locks the Listing `FOR UPDATE`, reads idempotency, takes the time from the database after the lock, inserts the Job, inserts the single `simulation_references` row from `create_simulation_reference`, appends an audit event, commits once. It does not take the Worker fence today | `repositories/job_submit.py`, `jobs/reference.py` |
-| F9 | `jobs` INSERT is granted to the API on nine columns (`client_id`, `listing_id`, `worker_id`, `requested_gpu_count`, `duration_seconds`, `submitted_at`, `idempotency_key`, `request_sha256`, `correlation_id`). `enqueue_seq` is `GENERATED ALWAYS AS IDENTITY`. `(client_id, idempotency_key)` is unique (`uq_jobs_client_idempotency`). There is no funding column on `jobs` | `0002_phase1b_grants.py`, `0001_phase1b_baseline.py` |
+| F3 | `job_id` has no foreign key to `jobs` | `0023_escrow_intent_schema.py` (only `fk_escrow_intents_client`) |
+| F4 | `gpm_api_rw` holds `UPDATE` only on quote and signature columns; the decision columns are `SELECT`-only; no other role has a grant on `escrow_intents` | `0023_escrow_intent_schema.py` (`RUNTIME_GRANTS`); `test_the_api_cannot_decide_or_rewrite_an_intent` in `backend/tests/test_escrow_intent_store_postgres.py` |
+| F5 | The port has no admission or abort call; `Intent` carries no `job_id` or `decided_at`; `QuoteResult` lacks `LISTING_UNAVAILABLE`, `LISTING_CHANGED`, `PROVIDER_STALE` | `escrow_intents/ports.py` |
+| F6 | Quote calls lock the request-key advisory lock or the intent row, then the account lock `wallet:{user}:{chain}`, then the `escrow_id` lock, then read the clock; refusal order is `INTENT_NOT_FOUND`, `QUOTE_CONFLICT`, `NOT_PENDING`, `DEADLINE_PASSED`, `PAYER_BINDING_STALE` | `repositories/escrow_intents.py` |
+| F7 | The Worker fence is `lock_worker_shared` (advisory, shared), then row locks and the locator recheck, then `worker_is_held` in a later statement. TX-ALLOCATE uses that order. `fn_jobs_guard_delete` refuses a non-owner delete without that shared lock | `repositories/worker_fence.py`, `repositories/allocation.py`, `0015_job_purge.py` |
+| F8 | TX-SUBMIT locks the Listing `FOR UPDATE`, reads idempotency, takes the time from the database after the lock, inserts the Job, inserts the one `simulation_references` row from `create_simulation_reference`, appends an audit event, commits once. It does not take the Worker fence today | `repositories/job_submit.py`, `jobs/reference.py` |
+| F9 | `jobs` INSERT is granted to the API on nine columns (`client_id`, `listing_id`, `worker_id`, `requested_gpu_count`, `duration_seconds`, `submitted_at`, `idempotency_key`, `request_sha256`, `correlation_id`). `enqueue_seq` is `GENERATED ALWAYS AS IDENTITY`. `(client_id, idempotency_key)` is unique. The pair `idempotency_key`/`request_sha256` has a CHECK permitting both NULL (TV1, Q5). There is no funding column on `jobs` | `0002_phase1b_grants.py`, `0001_phase1b_baseline.py` |
 | F10 | `fn_jobs_guard_update` allows only `QUEUED>RUNNING`, `QUEUED>CANCELLED`, `RUNNING>COMPLETED`, `RUNNING>FAILED`; the API owns only `QUEUED>CANCELLED` | `0003_phase1b_jobs_guard_update.py` |
-| F11 | `gpm_api_rw` has column-level `SELECT` on every column of `chain_escrows` (finalized facts only) | `0020_chain_index_schema.py` (`RUNTIME_GRANTS`) |
-| F12 | `chain_actions` has a unique `(kind, obligation_id)` for `BIND`, `SETTLE`, `PUBLISH`, `obligation_id` is a `uuid`; the Manager is the group with insert rights on `BIND` rows by row level security, but "no inserting role yet" for `BIND` and `SETTLE`; `BIND` takes `ESCROW_STATE_PASSED` or `ESCROW_EXPIRED` as a close precondition | `0022_chain_relay_schema.py` (header, `uq_chain_actions_obligation`, precondition CASE); `TV2_B_FIN_SCHEMA_INTERFACE.md` section 3 |
-| F13 | A pin is attached to an intent and is never rewritten. `_pinned` counts a pin as holding its object while the intent is not `ABORTED_NO_JOB`; `check_pinnable` returns `ATTACHMENT_TRANSFERRED` for an `ADMITTED` intent and `ATTACHMENT_RELEASED` for an aborted one. "Moves to the Job" therefore means the intent state, not a pin row change | `repositories/storage.py` (`_pinned`), `storage/policy.py` (`check_pinnable`) |
+| F11 | `gpm_api_rw` has column-level `SELECT` on `chain_escrows` (finalized facts only) | `0020_chain_index_schema.py` (`RUNTIME_GRANTS`) |
+| F12 | `chain_actions` has a unique `(kind, obligation_id)` for `BIND`, `SETTLE`, `PUBLISH`; `obligation_id` is a `uuid`; the Manager group has the insert policy but "no inserting role yet" for `BIND`/`SETTLE`; the relay lock order is lane, action, transaction hash, then rows | `0022_chain_relay_schema.py` (header, `uq_chain_actions_obligation`); `repositories/chain_relay.py` (module text, `_lock_lane`, `_lock_action`); `TV2_B_FIN_SCHEMA_INTERFACE.md` section 3 |
+| F13 | A pin is attached to an intent and never rewritten. `_pinned` counts a pin as holding its object while the intent is not `ABORTED_NO_JOB`, so an `ADMITTED` intent retains it even after the Job is gone; `check_pinnable` returns `ATTACHMENT_TRANSFERRED` for `ADMITTED` and `ATTACHMENT_RELEASED` for aborted | `repositories/storage.py` (`_pinned`), `storage/policy.py` (`check_pinnable`) |
 | F14 | Passing `admit_by` decides nothing and releases no pin or refund | `escrow_intents/ports.py` (module text); `B-STORE_attachment_port_PROPOSED.md` section 5 |
-| F15 | Lock order D-LIST section 5 (TV1 P7): Worker fence, request-key lock or intent row, Listing, provider registration (after B04B-P), wallet advisory locks of payer and provider sorted by key text, `escrow_id`, Job | `TV2_D_LIST_PERSISTENCE.md` section 5 (read at `9aa97816`) |
-| F16 | Chain facts for the sequence: funded `expiresAt` is chain time, `admit_by` is database time, they are never compared; `bind` needs `FUNDED` and `block.timestamp < expiresAt`; a bind made in time may be admitted after `expiresAt` if finalized and before the admission deadline; a `BOUND` escrow with a proven no-Job outcome exits only through `settle(.., 2, ..)`; an unbound one is reclaimed by the payer from `expiresAt` | `docs/architecture/phases/phase3-mvp/c-abi/SIGNING.md` sections 4 and 5; `c-abi/CONTRACTS.md` sections 5.2 (function table) and 11.2 |
+| F15 | Canonical lock order after `DEC-P3-DLIST-COMMERCIAL-FENCE-02` P7 and `DEC-P3-B04BP-PREPARATION-01` Q1: Worker fence (shared, first), intent row, Listing, **registry stream fence**, sorted and deduplicated wallet locks, escrow identity, Job and later rows. `READ COMMITTED`; the Worker hold and every currentness fact are re-read in later statements after the waits | decisions on #277 and #285; `TV2_D_LIST_PERSISTENCE.md` section 5 |
+| F16 | Chain facts: funded `expiresAt` is chain time, `admit_by` is database time, never compared; `bind` needs `FUNDED` and `block.timestamp < expiresAt`; a bind made in time may be admitted after `expiresAt` if finalized and before the admission deadline; a `BOUND` escrow with a proven no-Job outcome exits only through `settle(.., 2, ..)`; an unbound one is reclaimed by the payer from `expiresAt` | `docs/architecture/phases/phase3-mvp/c-abi/SIGNING.md` sections 4 and 5; `c-abi/CONTRACTS.md` sections 5.2 and 11.2 |
+| F17 | The stream fence is the transaction advisory lock `chain_index:{chain}:{contract}:{deployment}`, taken **exclusively** (`pg_advisory_xact_lock`) by the indexer adapter, by `close_action` and by the `0020` guard functions. There is no shared variant today. A checkpoint can be quarantined with only `indexer_checkpoints` changing | `repositories/chain_index.py` (`_lock`), `repositories/chain_relay.py` (`close_action`), `0020_chain_index_schema.py` (`_LOCK_STREAM`, `quarantine_reason`) |
+| F18 | `repositories/job_purge.py` and `0015_job_purge.py` read `jobs`, `allocations`, `execution_attempts`, `workers`; neither names `escrow_intents`. Purging a Job that an intent names is therefore not blocked and leaves `job_id` dangling | `repositories/job_purge.py`, `0015_job_purge.py` (`READ_NAMES`, grants) |
+| F19 | `authorize_send` of the relay checks action, lane and stream, not intent eligibility | `TV2_B_FIN_SCHEMA_INTERFACE.md` section 5.1 (not re-read in code at `112a42ab`; `UNVERIFIED` against `chain_relay.py`, see section 14) |
 
-## 4. The admission transaction
+## 4. Record of TV1 decisions applied
 
-### 4.1 Reading of the sequence, and a discrepancy to settle first
+Every item of `DEC-P3-BADMIT-PREPARATION-01` is applied once. Nothing here changes an accepted decision.
 
-The sources I read put `BIND` **before** admission:
-
-- the phase plan: "Canonical finalized BOUND and locked recheck of listing/version/wallet/provider/attachment/deadline before exactly one QUEUED Job/reference" (`docs/architecture/phases/phase3-mvp/README.md`, scope paragraph);
-- TV5's confirmed S22 semantics: "finalized `BOUND` before admission" (`NORMATIVE_DELTA_C_ABI.md`, TV5 line);
-- `SIGNING.md` section 4: the backend "never admits a Job for a stale or aborted intent and should not bind it"; section 5: "A bind made in time can be admitted after `expiresAt`".
-
-The same plan assigns "Admission control, funded Job link, `BIND` obligation" to B-ADMIT (`TV2_B_FIN_SCHEMA_INTERFACE.md` section 6). The brief for this document spoke of one transaction in which the Job and a `BIND` intent link. Read together, the sources give **two** TV2 write points that must not be merged:
-
-| Write point | What it writes | When |
+| Item | Applied in | Short form |
 |---|---|---|
-| **BIND-ENQUEUE** | one `chain_actions` row of kind `BIND` (`obligation_id` = intent, `business_id` = escrow) | after the escrow is finalized `FUNDED` in `chain_escrows`, under the fence of section 4.3 |
-| **ADMIT** (this section) | Job, reference, audit, intent decision `ADMITTED` with `job_id` | after the escrow is finalized `BOUND`, under the same fence |
+| R286-01 (P2) | section 5 | funded cutover with a database backstop, no unfunded bypass |
+| R286-02 (P2) | section 6 | domain-authorized first or new `BIND` attempt; reconcile in-flight; late `BOUND` keeps a refund obligation |
+| R286-03 (P2) | section 7 | both stream fences, finalized escrow and attachment authority re-proved under locks |
+| R286-04 (P2) | section 9 | admitted pin lifecycle and purge, with B-CLEAN |
+| Q1 | sections 6, 7 | two write points; one ADMIT transaction creates one Job, one reference, one `JOB_SUBMIT` audit event, one immutable decision; no allocation, no second `BIND` |
+| Q2 | sections 6, 12 | Manager owns `BIND` enqueue; narrow read/insert grants and RLS on existing `chain_actions`; no broad relay access; frozen C-ABI action identity; one `BIND` per intent |
+| Q3 | section 6 | see R286-02 |
+| Q4 | sections 7, 12 | Client ADMIT through the existing API/Admission unit of work with DB-enforced decision and Job consistency; abort maintenance may need a separately scoped existing Manager/Maintenance capability |
+| Q5 | section 7.4 | NULL for both `jobs.idempotency_key` and `jobs.request_sha256`; the intent and its immutable committed quote are the exactly-once key |
+| Q6 | sections 5, 7.5 | `escrow_intents.job_id` is the funded marker; no duplicate marker |
+| Q7 | section 9 | decided state immutable; no `ON DELETE SET NULL`; B-CLEAN defines cleanup and minimal readback |
+| Q8 | section 7.2 | escrow identity lock retained in the approved order |
+| Q9 | section 10 | typed port extension; retryable not-finalized distinguished from mismatch, quarantine, dependency failure; decided replay without fresh commercial checks |
+| Q10 | section 8 | durable atomic `ABORTED_NO_JOB` on an uncommitted intent allowed |
+| Q11 | section 8 | Manager/Maintenance owns abort discovery; `admit_by` is a candidate predicate only |
+| Q12 | section 9.3 | existing pin provided through the admitted Job to the authorized identity; TV5 owns consumer wiring |
+| Q13 | section 7.3 | reuse `JOB_SUBMIT` audit event, minimal correlation metadata |
+| Q14 | section 14 | `admit_by` lifetime and chain-expiry margin stay `PENDING_PARAMS` |
 
-This is open question Q1 for TV1. If TV1 instead intends the Job and the `BIND` row to be created together, that contradicts the three sources above and changes the RLS and the inserting role; this file does not design it. Everything below assumes the two write points.
+## 5. Funded cutover and the database backstop (R286-01)
 
-### 4.2 ADMIT: the one atomic transaction
+### 5.1 The gap
 
-`READ COMMITTED`, login `gpm_api_app` (the identity `API_IDENTITY` of `repositories/unit_of_work.py`; the role question is Q4). One unit of work, one `COMMIT`. No signing, RPC, HTTP, sleep or independent nested unit of work while a lock is held.
+TX-SUBMIT and the nine-column API `INSERT` on `jobs` (F8, F9) can create a `QUEUED` Job with no escrow. A new admission route does not change that: any API-login statement can still insert a Job. A column grant lists columns, not statement shape, so it cannot say "only as part of an admission". The S22 and S24 rules (a Job in funded mode has exactly one admitted intent) therefore cannot rest on HTTP routing, on a convention, or on the grant alone.
 
-Input: `intent_id` and the authenticated `client_id` (never from a request body; F6 pattern). A correlation id for the audit event.
+### 5.2 Required behaviour (decided by TV1; mechanism is a G3 matter)
 
-**Locks, in the decided order (F15), each taken once:**
+- **Before the approved cutover:** existing Phase 2 behaviour is preserved exactly. The backstop is inert and `POST /jobs` is unchanged.
+- **After the cutover:** every **new** Job has exactly one canonical admitted intent (`escrow_intents.job_id = jobs.id`, `state = 'ADMITTED'`) and matching finalized escrow evidence, and it can only be created through the authorized atomic admission path.
+- **Legacy Jobs** created before the cutover stay as they are and are never retro-charged or retro-funded.
+- **No funded activation** before safe exits, cutover verification and G4.
+
+### 5.3 Proposed backstop (all `needs-G3`, named so the G3 request is exact)
+
+| ID | Element | Intent |
+|---|---|---|
+| CUT-1 | A deferred commit-time check on `jobs` `INSERT` (a `DEFERRABLE INITIALLY DEFERRED` constraint trigger, the pattern `0010_settlement_fence.py` already uses) that, in funded mode, requires at commit exactly one `escrow_intents` row with `job_id = NEW.id`, `state = 'ADMITTED'`, matching client, Listing, GPU count and duration, and a `chain_escrows` row in state `BOUND` equal to the intent's committed terms | closes the direct-`INSERT` bypass for every login that can insert a Job; it fires at `COMMIT`, so the Job insert and the decision of the same transaction satisfy it, and a Job inserted alone fails the commit |
+| CUT-2 | The mirror: a deferred check on the `ADMITTED` transition that requires the Job to exist, with the intent's client, Listing, GPU count, duration and a non-purged Job | closes the other direction (an intent that claims a Job that was never created); this is condition E2 of section 11 |
+| CUT-3 | A funded-mode marker the API login **cannot write** and the check reads. Where the marker lives and how legacy Jobs are separated (for example a one-time boundary on `jobs.enqueue_seq`, which is database-owned and monotonic) is **not decided here**. A new table is not allowed; an existing owned object or catalog setting must carry it | the mode must not be a request-time or caller-supplied value |
+| CUT-4 | A readiness pin for the exact deferred-trigger definition, its `WHEN` predicate and the marker, in the style `DEC-P3-DLIST-0024-REVIEW-01` R289-01 demands: exact deparsed definition, not just a name | a same-name substituted trigger must not pass readiness |
+| CUT-5 | Downgrade refuses while any funded Job, `ADMITTED` intent or `BIND` exists; restore from a backup is checked by the same readiness pin | the safe-exit and no-retro-fund properties must survive downgrade and restore |
+
+The check must not depend on a role: it is a database-boundary rule that applies to the admission login, the API login's `POST /jobs` statement, and any other login that can insert into `jobs`. The deferred form is chosen because the Job must exist **before** the intent's `job_id` can point at it (ordering of section 7.2), and an immediate trigger would refuse the Job insert.
+
+Native negatives under **real runtime logins** (section 13, BA-18 to BA-21): after the cutover a direct `INSERT INTO jobs` by `gpm_api_app` with no intent fails at `COMMIT`; an insert with an intent of another client, another Listing, another count or another duration fails; two Jobs named by one intent fail (also by `uq_escrow_intents_job`); a Job whose escrow is not `BOUND` or not equal to the terms fails; before the cutover the same insert succeeds as today; a legacy Job is untouched.
+
+Open: the exact marker, the exact legacy boundary, and whether CUT-1 runs `SECURITY INVOKER` (the API holds `SELECT` on `chain_escrows`, F11) or `SECURITY DEFINER`; all in Q15 and Q16.
+
+## 6. The two write points, the `BIND` attempt boundary and late `BOUND`
+
+### 6.1 Sequence (Q1, accepted)
+
+The sources put `BIND` before admission (phase plan README scope paragraph; TV5's S22 confirmation in `NORMATIVE_DELTA_C_ABI.md`; `SIGNING.md` sections 4 and 5). TV1 confirms two separate write points and no merged transaction:
+
+| Write point | Condition | What it writes |
+|---|---|---|
+| **BIND-ENQUEUE** | canonical finalized `FUNDED` in `chain_escrows` plus the complete fence of section 7 | one `chain_actions` row of kind `BIND`, `obligation_id` = intent, `business_id` = escrow, frozen C-ABI action identity |
+| **ADMIT** | canonical finalized `BOUND` plus full locked revalidation | one `QUEUED` Job, one `simulation_references`, one `JOB_SUBMIT` audit event, one immutable `ADMITTED` decision with `job_id` |
+
+ADMIT does not allocate and does not enqueue a second `BIND`. Existing FIFO allocation stays authoritative.
+
+### 6.2 Manager owns `BIND` enqueue (Q2)
+
+The Manager is the owner. It needs only what the fence reads: narrow `SELECT` on the intent, binding, Listing, provider and escrow evidence columns it checks, plus the `BIND` insert policy and grant on the existing `chain_actions` (F12). No broad relay access, no new role or login. One `BIND` per intent comes from `uq_chain_actions_obligation`; the action identity follows the frozen C-ABI encoding and is not designed here.
+
+### 6.3 New attempt versus reconciliation of an existing attempt (R286-02)
+
+The relay's `authorize_send` does not inspect intent eligibility (F19), so enqueue under the fence alone is necessary but not sufficient: a `PENDING` `BIND` row can outlive the intent state that made it legitimate. Two cases are distinguished and must not be merged:
+
+| Case | Rule |
+|---|---|
+| **A first or new attempt** (an action with no persisted attempt yet, or a request for a fresh attempt) | A domain-authorized boundary must refuse a stale, expired, held or aborted intent **before** any new binding work starts (before signing or broadcasting). This boundary is a read decision made from the domain fence, not a lock held across the relay |
+| **Reconciliation of an existing attempt** (an unknown, in-flight or broadcast attempt) | Uses its **original action id, nonce and persisted bytes** under the existing relay rules. No blind cancellation, no nonce release, no new action id, no domain refusal. The intent state is irrelevant to reconciling bytes already authorized |
+
+Constraints on the seam, all from TV1's text:
+
+- It runs **before** the relay lane and action locks. Domain locks are never acquired after a relay lane or action lock (F12 order), so the check is a separate short transaction in the domain order of section 7.2 and releases its locks before the relay starts.
+- No database lock is held over signing or RPC.
+- It promises no revocation of bytes already authorized or broadcast. The window between the check and signing is accepted and is covered by the refund obligation below.
+- The smallest seam is coordinated by TV1/Agent B (relay), TV3 (ABI and security semantics) and TV2 (the read and its fence). This file names the requirement and the lock order only; it does not design `authorize_send`.
+
+### 6.4 A late `BOUND` after a no-Job decision
+
+Expiry proves neither a rollback nor the absence of funds, and an abort moves no money (F16, F13). If a `BIND` was authorized before an abort and finalizes `BOUND` after `ABORTED_NO_JOB` is durable:
+
+- the intent is never admitted: the decision is immutable and admission refuses a decided intent;
+- the escrow is `BOUND` with no Job, whose only exit is `settle(.., 2, ..)`; the **exactly-once refund obligation** must therefore exist and be derivable from the durable pair (`ABORTED_NO_JOB`, finalized `BOUND`), keyed by the intent so it is created once;
+- creating the settle action and executing it is B-SETTLE and is not authorized here. B-ADMIT's contribution is that the aborted decision is durable, immutable, readable without a Job, and survives the cleanup of section 9.
+
+If instead the `BIND` was never authorized and the escrow stays `FUNDED`, the payer reclaims it from `expiresAt`; nothing in B-ADMIT acts on that.
+
+## 7. ADMIT: the one atomic transaction
+
+### 7.1 Shape
+
+`READ COMMITTED`, one unit of work, one `COMMIT`, login per Q4 (the API/Admission unit of work, sections 11 and 12). No signing, RPC, HTTP, sleep or independent nested unit of work while a lock is held. Input: `intent_id` and the authenticated `client_id` (never from a request body), and a correlation id for the audit event.
+
+### 7.2 Locks, in the decided order, each taken once
+
+The BIND-ENQUEUE check (section 6) takes the same locks 0 to 6 with the escrow in `FUNDED` and writes the `BIND` row instead of the Job.
 
 | Order | Lock | Notes |
 |---|---|---|
-| 0 | unlocked locator read: `listing_id` from the intent, `worker_id` from the Listing | immutable columns; every condition is rechecked under the locks (`database-design.md` section 11.1, "unlocked locator read") |
-| 1 | `lock_worker_shared(worker_id)` | F7 |
-| 2 | `escrow_intents` row `FOR UPDATE` by `(intent_id, client_id)` | the same helper pattern as `_lock_intent`; the request-key advisory lock belongs to create and readback by key only |
+| 0 | unlocked locator read: `listing_id` from the intent, `worker_id` from the Listing | immutable columns; every condition is rechecked under the locks |
+| 1 | `lock_worker_shared(worker_id)` | F7; the one `gpm:worker-key:` namespace, no second one |
+| 2 | `escrow_intents` row `FOR UPDATE` by `(intent_id, client_id)` | the helper pattern of `_lock_intent` |
 | 3 | `gpu_listings` row `FOR UPDATE`; `worker_id` compared with the locator | |
-| 4 | provider registration row | only after B04B-P; absent until then |
+| 4 | **stream fences**, shared mode, for **both** streams the evidence comes from: the registry stream (provider, payee) and the JobEscrow stream (finalized escrow), keyed `chain_index:{chain}:{contract}:{deployment}` with each stream's own pinned deployment, taken in a **deterministic common order** (ascending by the key text, so two operations with the same two streams cannot cross). Registry and escrow deployment keys come from one validated manifest and are never compared with each other | R286-03; F15, F17. A shared variant of the fence does not exist today (F17); it is a G-list item (section 12) |
 | 5 | wallet advisory locks of the payer (`wallet:{client}:{chain}`) and of the provider's account, identical keys once, sorted by key text | the payer key is the one `consume_and_bind` takes (F6) |
-| 6 | `escrow_id` advisory lock | the decided order lists it; admission does not assign an `escrow_id` (the unique index `uq_escrow_intents_escrow` already protects it), so the lock is for order uniformity. See Q8 |
+| 6 | the escrow identity advisory lock (`escrow_id`) | retained (Q8) for operations competing on the same escrow, in the approved order; the unique index `uq_escrow_intents_escrow` is the storage-level guard and the lock keeps the order uniform and the lock graph complete |
 | 7 | Job rows | admission inserts one new Job and locks no existing one |
 
-The database clock and every read of a binding, projection or Worker hold come **after the last lock wait**. The Job's `submitted_at` is `clock_timestamp()` taken after the Listing lock, as in TX-SUBMIT (F8), so `enqueue_seq` and `submitted_at` are assigned under the Listing lock and FIFO is unchanged.
+The indexer takes its stream fence first and no Worker, Listing, intent or wallet lock; `close_action` takes the stream fence after the relay lane and action locks and holds no domain lock (F12, F17); wallet rebind and registry writers take the stream fence before wallet locks and never an intent lock after a Listing or Job lock (`DEC-P3-B04BP-PREPARATION-01` Q1 graph). The complete graph, including the new shared mode, is proven in the G3 candidate and by BA-07, BA-22 and BA-23.
 
-**Checks, in refusal order** (reusing the E-INTENT order of F6, extended as in D-LIST section 4.3):
+The database clock and every read of a binding, projection, checkpoint, Worker hold and escrow row come **after the last lock wait**, in later `READ COMMITTED` statements. The Job's `submitted_at` is `clock_timestamp()` taken after the Listing lock, as in TX-SUBMIT (F8), so `enqueue_seq` and `submitted_at` are assigned under the Listing lock and FIFO is unchanged.
+
+### 7.3 Checks, in refusal order, and the evidence they need
+
+After all waits, re-read and recheck. Refusals before 7 write nothing and leave the intent `PENDING`; a refusal is not an abort.
 
 1. intent missing or another client's: `INTENT_NOT_FOUND`;
-2. `ADMITTED`: replay, return the stored decision and re-check nothing (D-LIST section 4.2 last line); `ABORTED_NO_JOB`: `NOT_PENDING`;
+2. `ADMITTED`: **decided replay**, return the stored decision with **no fresh commercial checks**; `ABORTED_NO_JOB`: return the stored decision (a decided intent never re-enters admission, Q9). Both return before any of the checks below;
 3. `admit_by` reached by the database clock: `DEADLINE_PASSED`;
-4. payer binding current by id, version, address and `ACTIVE` state: `PAYER_BINDING_STALE`;
-5. terms not committed: `NOT_COMMITTED`; no signature stored: `NOT_PUBLISHED`. (Admission of an unpublished quote is not possible on chain; this is a guard against a caller fault.)
-6. Worker held: typed `LISTING_UNAVAILABLE`, so the hold flag is not exposed (D-LIST P7);
-7. Listing not `ACTIVE`, or funded price null: `LISTING_UNAVAILABLE`; `listing_version`, `price_version` or unit price different from the stored terms, or `requested_gpu_count` above `total_gpu_count`: `LISTING_CHANGED` (T7: any changed commercial version refuses, even after funding);
-8. provider and payee fence of D-LIST section 6: `PROVIDER_STALE`;
-9. pin differs from `terms.attachment`: `PIN_MISMATCH`;
-10. escrow evidence: a `chain_escrows` row for `(chain_id, contract, deployment_id, escrow_id)` in state `BOUND` (2) whose `payer`, `payee`, `amount` and `expires_at` equal the stored terms. Not present or not `BOUND`: not admissible yet (a retryable outcome, not a decision). Present but with other terms: an integrity failure (`IntentStoreUnavailable` family, D-LIST section 9 "503 for an integrity failure"), never a Client validation error and never a decision.
+4. payer binding current by id, version, address and `ACTIVE`: `PAYER_BINDING_STALE`;
+5. terms not committed: `NOT_COMMITTED`; no signature stored: `NOT_PUBLISHED`;
+6. Worker held, or its currentness cannot be established: `LISTING_UNAVAILABLE` (the hold flag is not exposed);
+7. Listing not `ACTIVE`, funded price null, `listing_version` or `price_version` or unit price different from the stored terms, or `requested_gpu_count` above `total_gpu_count`: `LISTING_UNAVAILABLE` or `LISTING_CHANGED`;
+8. provider and payee fence: registry deployment key, exact Worker identity, finalized active ref and version, wallet matching the terms, provider binding id matching the current `ACTIVE` binding, both streams not quarantined and their freshness evidence valid (`DEC-P3-B04BP-PREPARATION-01` Q2): `PROVIDER_STALE`; an unverifiable, missing or quarantined stream or projection is a trusted-state dependency failure and not a Client validation error;
+9. **escrow evidence (R286-03).** A `BOUND` row alone is insufficient. Recheck, after the waits and under the JobEscrow stream fence: the pinned JobEscrow deployment (chain, contract, deployment id); the exact finalized event and projection provenance of the `BOUND` transition; the checkpoint is not quarantined and its finality and currentness evidence is verifiable; and the complete immutable escrow identity and terms (`escrow_id`, payer, payee, amount, `expires_at`, deployment) equal the intent's committed terms. Not yet present or not yet `BOUND`: **retryable, not finalized yet**. Present with other terms, or quarantined, or unverifiable: **verified integrity failure or dependency failure**, never a Client validation error and never a decision. No RPC under locks: the evidence is the already-indexed finalized row;
+10. **attachment authority (R286-03).** Revalidate the actual pin authority, not the quote's reconstruction of it: the owner, the **immutable full object reference** (including the version the pin recorded), the expected content version, hash and size, and the source lineage, with the TEMP_JOB direct pin distinguished from the DURABLE_USER snapshot (`snapshot_to_temp`, `B-STORE_attachment_port_PROPOSED.md`, `attachments/consumer.py`). Comparing the quote's attachment terms with the same pin from which they were reconstructed proves nothing independent and is not accepted as validity: the check must read the object and lineage rows. Mismatch: `PIN_MISMATCH`. Pin and delete stay serialized through the existing object locks; **no object-store I/O under any lock**.
 
-Refusals 1 to 10 write nothing and leave the intent `PENDING` (a permanent refusal is not an abort; abort is its own decision, section 5).
+Refusal 8 uses the typed names of D-LIST section 4.3 and `DEC-P3-DLIST-COMMERCIAL-FENCE-02`; the final names and mapping are in section 10.
 
-**Writes, in this order, inside the same transaction:**
+### 7.4 Writes, in this order, inside the same transaction
 
-1. `INSERT INTO jobs` with the nine granted columns (F9). `worker_id` comes from the locked Listing row, never from the caller; `requested_gpu_count` and `duration_seconds` come from the intent; `idempotency_key` and `request_sha256`: see Q5.
+1. `INSERT INTO jobs` with the nine granted columns (F9). `worker_id` comes from the locked Listing, never from the caller; `requested_gpu_count` and `duration_seconds` come from the intent. **`idempotency_key` and `request_sha256` are both NULL** (Q5), which the existing pair CHECK permits. The Client's legacy request key is not reused and no second request fingerprint is invented. Exactly-once is the intent plus its immutable committed quote.
 2. `INSERT INTO simulation_references` from `create_simulation_reference(job_id=..., listing_id, worker_id, requested_gpu_count, duration_seconds)`, with `simulation_input` unchanged (`{"workload_profile":"demo-v1"}`, `jobs/reference.py`).
-3. `append_audit_event` for the Job, as TX-SUBMIT does (`repositories/audit.py`).
-4. `UPDATE escrow_intents SET state = 'ADMITTED', decided_at = clock_timestamp(), job_id = :job` where `state = 'PENDING'`. Zero rows updated is an integrity failure and rolls back everything.
+3. `append_audit_event` for the Job as TX-SUBMIT does (`repositories/audit.py`): the existing `JOB_SUBMIT` type with GPU count and duration, plus only minimal approved correlation metadata (the intent id) if the G3 candidate needs one (Q13). No raw quote signature, wallet secret or sensitive storage detail in the event or any log; no new event type for naming.
+4. `UPDATE escrow_intents SET state = 'ADMITTED', decided_at = clock_timestamp(), job_id = :job WHERE state = 'PENDING'`. Zero rows updated is an integrity failure and rolls back the whole transaction.
 
-Nothing else is written: no allocation, no capacity change, no `BIND` row, no pin row, no chain action. Admission reserves no GPU: the Job is `QUEUED` and the Manager's TX-ALLOCATE allocates by FIFO as before (F7).
+Nothing else is written: no allocation, no capacity change, no `BIND` row, no pin row, no chain action.
 
-### 4.3 BIND-ENQUEUE (named, not designed)
-
-The same fence (items 1 to 9 of section 4.2, with the escrow finalized `FUNDED` instead of `BOUND`) must hold before a `BIND` action is written, because `SIGNING.md` section 4 says a stale intent should not be bound. Its write is one `chain_actions` row, inserted with the existing atomic-enqueue identity rules (`TV2_B_FIN_SCHEMA_INTERFACE.md` section 4): `kind = BIND`, `business_id` = `escrow_id`, `obligation_id` = `intent_id` (proposed; a `uuid` column, F12), exactly once by `uq_chain_actions_obligation`. The inserting role, the reads that role needs and the shape of the transaction are open (Q2, Q3). No `BIND` insert is authorized by this file.
-
-### 4.4 What makes it exactly-once
+### 7.5 Exactly-once and linkage
 
 | Effect | Mechanism | Source |
 |---|---|---|
-| one decision per intent | intent row lock first, `WHERE state = 'PENDING'`, once-only transition checked by the guard (section 7), frozen after | F1, F2 |
-| one Job per intent | `uq_escrow_intents_job`; the Job insert and the decision share one `COMMIT`; the replay path returns the stored `job_id` | F1 |
+| one decision per intent | intent row lock first, `WHERE state = 'PENDING'`, frozen after | F1, F2 |
+| one Job per intent | `uq_escrow_intents_job`; the Job insert and the decision share one `COMMIT`; replay returns the stored `job_id` | F1 |
+| no Job without an admitted intent | deferred commit-time check CUT-1 | section 5 |
+| no `ADMITTED` without a matching Job | deferred check CUT-2 | section 5 |
 | one intent per escrow | `uq_escrow_intents_escrow` on committed terms | `0023` |
 | one reference per Job | one insert in the same transaction; `simulation_references.job_id` is the key | F8 |
-| one Job per admission request even under a second admission path | `(client_id, idempotency_key)` if the key is chosen (Q5) | F9 |
-| one `BIND` per intent | `uq_chain_actions_obligation` | F12 |
-| no Job for a stale commercial state | locked reads after the last wait; the commit guard of D-LIST section 2.3 does not cover admission (section 7, option E3) | D-LIST section 4.2 |
+| no collision with the legacy request key | both Job idempotency columns NULL | Q5, F9 |
+| one `BIND` per intent | `uq_chain_actions_obligation`, `obligation_id = intent_id` | F12 |
+| no Job for a stale commercial or chain state | locked reads after the last wait (section 7.2) | F15 |
 
-### 4.5 Where the Job links
+`escrow_intents.job_id` is the funded marker and the link (Q6); `chain_actions.obligation_id = intent_id` is the `BIND` side. No column on `jobs` and no second marker are added without a proven need. Anchor eligibility and cutover guards read this authority (S24; B-FIN section 2.4 "that marker arrives with B-ADMIT").
 
-`escrow_intents.job_id` is the link, and `chain_actions.obligation_id = intent_id` gives the `BIND` row's side. There is no column on `jobs`. A "funded Job" is one that some intent references; the anchor obligation's "funded marker" (B-FIN section 2.4, which says "that marker arrives with B-ADMIT") can be that same join, so no `jobs` column is forced. Whether the project prefers an explicit marker is Q6. `job_id` has no foreign key (F3); the effect of a Job purge on it is Q7.
+### 7.6 Unknown `COMMIT` and readback
 
-### 4.6 Unknown COMMIT and readback
-
-The admission call raises `CommitOutcomeUnknown` when the unit of work cannot confirm the commit (the `_write` pattern in `repositories/escrow_intents.py`). The caller never resends blindly. The readback is `read_intent`, which locks the intent row, the lock the in-doubt transaction holds, so "absent" means rolled back:
+The admission call raises `CommitOutcomeUnknown` when the unit of work cannot confirm the commit (the `_write` pattern of `repositories/escrow_intents.py`). The caller never resends blindly. The readback takes the intent row lock, the lock the in-doubt transaction holds, so "absent" means rolled back:
 
 | Readback shows | Meaning | Next step |
 |---|---|---|
 | `ADMITTED` with `job_id` | the transaction committed | return that decision; the Job is read by `job_id` |
 | `PENDING` | rolled back, nothing durable | repeat the admission with the same ids; every check runs again |
-| `ABORTED_NO_JOB` | an abort won the race | no Job exists; the refund path is B-SETTLE |
+| `ABORTED_NO_JOB` | an abort won the race | no Job exists; the refund obligation of section 6.4 applies |
 
-This needs `IntentRecord` to expose the decision (F5): `job_id` and `decided_at` are not on `Intent` today. That is a port amendment, not a new store (Q9).
+The same applies to an abort whose commit is unknown: the readback shows `ABORTED_NO_JOB` (committed; a Job cannot exist) or `PENDING` (rolled back). Both outcomes are test oracles (BA-13, BA-24). Readback is signature-free and owner-only, and a hold never blocks it.
 
-A crash after `COMMIT` and before the reply leaves a `QUEUED` Job and an `ADMITTED` intent; a repeat returns the same decision. A crash before `COMMIT` leaves nothing. Both are test oracles (section 9).
+## 8. Decision states, abort and discovery
 
-## 5. Decision states reached
+No new state. `0023` has the three and nothing in the sources needs a fourth.
 
-No new state is proposed. `0023` already has the three, and nothing in the sources read requires a fourth.
-
-| Transition | Reached by | Guard conditions needed beyond today's (section 7) |
+| Transition | Reached by | Guard conditions needed beyond today's (section 11) |
 |---|---|---|
-| `PENDING -> ADMITTED` | the transaction of section 4.2 | quote committed and signature stored; `job_id` set; `decided_at` set |
-| `PENDING -> ABORTED_NO_JOB` | an abort decision (not authorized; section 6) | `job_id` null (already forced by `ck_escrow_intents_decision`) |
+| `PENDING -> ADMITTED` | the transaction of section 7.4 | quote committed and signature stored; `job_id` and `decided_at` set; Job exists and matches |
+| `PENDING -> ABORTED_NO_JOB` | an abort decision (not authorized here) | `job_id` null (already `ck_escrow_intents_decision`) |
 | any decided state -> anything | never | frozen by `fn_escrow_intents_guard_update` (F2) |
 
-Open: whether `ABORTED_NO_JOB` may be reached for an intent whose terms were never committed (an intent with no quote has no escrow; abort then only releases a pin). This follows from the state machine as written and I propose to keep it, but it is Q10.
+- **Abort on an uncommitted intent (Q10):** allowed. A durable atomic `ABORTED_NO_JOB` on an intent whose terms were never committed or never signed is a lawful decision, taken under the same ownership and decision lock with a conclusive readback. No Job and no escrow are invented; the pin is released only through this authorized decision.
+- **Lock order of abort:** the intent row `FOR UPDATE` and nothing from the Worker fence, Listing or Job rows, so a Worker hold never blocks a safe exit (`DEC-P3-DLIST-COMMERCIAL-FENCE-02`). It is serialized against ADMIT and against `BIND` authorization on the intent row and the shared stream state; the exact interaction with the first-attempt boundary (section 6.3) is part of the G3 candidate and BA-25. No Worker hold may prevent a lawful no-Job abort or its refund.
+- **Discovery (Q11):** Manager/Maintenance owns bounded abort discovery and the decision path. `admit_by` expiry is a **candidate predicate only** and never an automatic release (F14): the sweeper selects intents past `admit_by` and runs the same decision transaction, which rechecks that no Job and no admissible state exist. The sweeper preserves committed terms, ongoing chain watch and reconciliation, and safe exits. Its capability is separately scoped and existing (Manager or Maintenance); no unrestricted state `UPDATE` and no arbitrary new login (Q4). The new eligibility and authority predicates need exact review in G3.
+- **Cancel after admission:** a Client cancels its own `QUEUED` Job (F10); refund on cancel is B-SETTLE and unchanged here.
 
-## 6. Abort, expiry and pin lifecycle
+## 9. Admitted pin lifecycle and purge (R286-04)
 
-Abort is described so that its consequences are fixed, not so that it can be built.
+### 9.1 The gap
 
-- **Expiry alone decides nothing.** An intent past `admit_by` stays `PENDING`; its pin stays; the object stays undeletable (F13, F14). Admission refuses it with `DEADLINE_PASSED`. A sweeper or an operator that turns expired intents into `ABORTED_NO_JOB` does not exist and is not proposed here (Q11: owner and trigger).
-- **Abort lock order.** An abort takes the intent row `FOR UPDATE` and nothing from the Worker fence, Listing or Job rows: a Worker hold must never block a safe exit (D-LIST section 5, last bullets). Because admission takes the fence **before** the intent row and abort never takes the fence, there is no cycle; both serialize on the intent row, and exactly one decision commits. A binding rule for the later slice: abort takes no Worker, Listing or Job lock after the intent lock.
-- **Pin.** After `ABORTED_NO_JOB`, `_pinned` stops counting the pin, so the object becomes deletable and a same-ref replay of the pin returns `ATTACHMENT_RELEASED` (F13). The pin row stays as history. After `ADMITTED`, the pin stays and means "attached to the Job through `job_id`"; a same-ref replay returns `ATTACHMENT_TRANSFERRED`. Neither case rewrites a pin row, so B-ADMIT writes no pin DDL or grant. (Whether the Worker or the Manager ever needs the attachment through the Job is a consumer question, Q12.)
-- **Funds after abort.** An abort moves no money and calls no chain. A signed quote can still be funded after an abort (`SIGNING.md` section 4). A funded and unbound escrow is reclaimed by the payer from `expiresAt`; a `BOUND` escrow of an intent proven to have no Job exits only through `settle(.., 2, ..)` (F16). The durable `ABORTED_NO_JOB` is the "proof that no Job exists" B-SETTLE needs; the settlement itself is B-SETTLE.
-- **A pending `BIND` after abort.** `authorize_send` of the relay checks the action, lane and stream, not the intent (`TV2_B_FIN_SCHEMA_INTERFACE.md` section 5.1). Nothing in `0022` withdraws a `PENDING` `BIND` when its intent is aborted; the only closes are by finalized proof (F12). So an aborted intent can still end with a `BOUND` escrow and no Job, which the settle path then refunds. Whether that is acceptable or an abort must also stop a `BIND` is Q3.
-- **Cancel after admission.** A Client can cancel its own `QUEUED` Job (F10). A funded Job's refund on cancel is B-SETTLE and is not changed here.
+`_pinned` counts every intent except `ABORTED_NO_JOB`, so an `ADMITTED` intent holds its pin for ever, even after the Job is lawfully purged (F13, F18). The purge neither reads `escrow_intents` nor is blocked by it, and `job_id` has no foreign key (F3, F18). So today the pin and the intent both outlive the Job with no lifecycle.
 
-## 7. Database enforcement versus application checks
+### 9.2 Required lifecycle (decided direction; mechanism is G3)
 
-Database side, forced or strongly indicated (all `needs-G3`, none designed beyond the condition):
+- An `ADMITTED` intent's pin is **durably transferred** to the Job (state meaning, not a pin row rewrite, F13). It is released by the **canonical durable path agreed with B-CLEAN**, after lawful Job cleanup, and **never** by expiry alone or by a silently missing Job.
+- An `ADMITTED` row is **never rewritten into `ABORTED_NO_JOB`**, and no pin is silently released on expiry or on a missing Job.
+- All independent holds survive: dispute or evidence hold, safe-exit and reconciliation evidence, and any other retention hold. Eligible attachment **cleanup is allowed** after lawful Job cleanup.
+- What is retained after cleanup is the **approved minimal replay and obligation facts** only: the decided state, `decided_at`, the minimal identifiers needed to replay a decided result and to key the refund or settlement obligation. No indefinite new detail-retention policy is implied (D15). Whether even those can be pruned after the obligation closes is Q17.
+- A decided replay after cleanup returns the canonical decision with explicit **retained/purged** semantics and **does not fabricate a live Job** (Q7, Q9): the intent can say a Job was admitted and has since been purged, not return a Job that is gone.
+- The dangling `job_id` of F18 must be resolved by the G3 candidate without `ON DELETE SET NULL` (it would violate `(state = 'ADMITTED') = (job_id IS NOT NULL)`), for example by a purge-time step owned by B-CLEAN that moves the intent to an explicit retained marker the decision CHECK permits. The exact schema, ACL, the constraint change and the D15 retention bounds are **needs-G3 and are not designed here**.
+
+### 9.3 Consumer access to the pinned attachment (Q12)
+
+The existing pin is provided through the admitted Job to the **authorized** Client, Worker or execution identity as appropriate. It is not exposed by arbitrary Job lookup and not by public object access. TV5 owns the consumer wiring. The full object reference and lineage proof are kept, and no secret or public storage URL is exposed.
+
+## 10. Typed port contract (Q9)
+
+This extends the existing `escrow_intents` port. It is a proposal for TV4 and TV5 to align; working labels are not a final naming and no port change is made by this file.
+
+| Need | Direction |
+|---|---|
+| `Intent` / record fields | add `job_id` and `decided_at` (F5); decided replay returns the canonical decision |
+| admit | one call keyed by `(intent_id, client_id)` returning a typed result: admitted (with `job_id`), already admitted (replay), already aborted (replay), or a refusal |
+| refusals | reuse `INTENT_NOT_FOUND`, `NOT_PENDING` (not used for a decided replay), `DEADLINE_PASSED`, `PAYER_BINDING_STALE`, `NOT_COMMITTED`, `NOT_PUBLISHED`, `PIN_MISMATCH`; adopt `LISTING_UNAVAILABLE`, `LISTING_CHANGED`, `PROVIDER_STALE` as D-LIST proposes (not in `ports.py` at `112a42ab`, F5) |
+| escrow evidence | a typed **retryable "escrow not finalized yet"** outcome, distinct from a typed **verified mismatch, quarantine or dependency failure** (the latter maps to a trusted-state failure, not a Client validation error) |
+| abort | an abort call and result, for the Manager/Maintenance capability only; not reachable from the Client API |
+| readback | signature-free, owner-only; carries state, `decided_at`, `job_id` or the retained/purged marker |
+| errors | `CommitOutcomeUnknown` remains the single unknown-outcome type; no SQL, private wallet or registry id, or incident detail leaks |
+
+TV2 with TV4/TV5 aligns the smallest public mapping (precedence from `DEC-P3-DLIST-COMMERCIAL-FENCE-02`: owner, conflict, state, deadline, payer first; then Worker availability, Listing, provider, pin and publication). The Browser never calls the Manager or the database.
+
+## 11. Database enforcement versus application checks
+
+Database side (all `needs-G3`, none designed beyond the condition):
 
 | ID | Condition | Why it cannot be application-only |
 |---|---|---|
-| E1 | The `PENDING -> ADMITTED` transition requires `quote_committed_at` and `signature` not null, `job_id` and `decided_at` set; `PENDING -> ABORTED_NO_JOB` requires `job_id` null (the last is already a check) | the current guard only freezes decided rows (F2), so any role that later receives `UPDATE` on the decision columns could write an `ADMITTED` state for an unquoted intent |
-| E2 | `job_id` names a Job of the same client, Listing, GPU count and duration as the intent | cross-row condition; F3 shows no foreign key. A foreign key `ON DELETE SET NULL` is **not** an option, because it would violate `(state = 'ADMITTED') = (job_id IS NOT NULL)` when the Job is purged (Q7) |
-| E3 | Optional backstop: extend the D-LIST commit guard (`fn_escrow_intents_guard_listing`, section 2.3 there) to the decision transition, so that no writer can admit against a changed Listing | D-LIST section 4.2 says admission relies on the locked checks alone; a backstop like the quote one is possible but is a choice for TV1, not forced |
-| E4 | Decision columns `UPDATE` for the admission login only | grants are the one enforcement a bug in the adapter cannot bypass (F4) |
+| E1 | `PENDING -> ADMITTED` requires `quote_committed_at` and `signature` not null, `job_id` and `decided_at` set; `PENDING -> ABORTED_NO_JOB` requires `job_id` null (already a check) | the guard only freezes decided rows (F2); any role later granted `UPDATE` on the decision columns could otherwise write `ADMITTED` for an unquoted intent |
+| E2 | `job_id` names a Job of the same client, Listing, GPU count and duration, and a deferred check proves it at commit (CUT-2) | cross-row condition; no foreign key (F3); `ON DELETE SET NULL` is impossible |
+| E3 | the funded-mode backstop on `jobs` insert (CUT-1) | column grants do not restrict statement shape; the admission login is the same login that can run TX-SUBMIT |
+| E4 | decision columns `UPDATE` for the admission capability only, with no direct arbitrary state write by any role | grants are the one enforcement a bug in the adapter cannot bypass, **but** they are not enough on their own for E3 |
+| E5 | extend the D-LIST commit guard to the decision transition as an optional backstop for a changed Listing | D-LIST section 4.2 relies on the locked checks alone; this is TV1's choice and is not forced |
 
-Application side:
+Application side: every comparison of stored terms with the locked Listing, binding, provider row, stream evidence and attachment authority (section 7.3, checks 4 to 10); the deadline read after the last wait; the refusal order; the `simulation_input` shape and the reference computation; readback and unknown-`COMMIT` handling. The admission method belongs on the same adapter class as `_lock_intent`, `_binding_current` and `_refusal` (`repositories/escrow_intents.py`), not on a second store. A decided replay is checked before any commercial check.
 
-- every comparison of stored terms with the locked Listing, binding, provider row and `chain_escrows` row (section 4.2 checks 4 to 10);
-- the deadline read after the last lock wait, the Worker hold read after the Listing lock, the refusal order;
-- the `simulation_input` shape, the reference computation and the audit event;
-- readback and the unknown-`COMMIT` handling.
+## 12. Grants and DDL that would be forced (needs-G3, not designed)
 
-Reuse of the E-INTENT helpers keeps these in one place: `_lock_intent`, `_binding_current` and `_refusal` of `repositories/escrow_intents.py`. The admission method belongs on the same adapter class, not a second store.
-
-## 8. Grants and DDL that would be forced (needs-G3, not designed)
-
-Listed so the G3 request is exact; none is requested or granted here.
+Listed so the G3 request is exact; none is requested or granted here. TV2 owns the serial migration lane, and the G3 is a candidate based on the accepted predecessor, not a revision reserved here.
 
 | ID | Item | Basis |
 |---|---|---|
-| G-1 | `UPDATE (state, decided_at, job_id)` on `escrow_intents` for the one role that owns admission. Q4: the API login (the `jobs` and `simulation_references` insert grants of F9 are the API's, and TX-SUBMIT is an API transaction) is the obvious owner, but the decision is TV1's | F4; `TV2_B_FIN_SCHEMA_INTERFACE.md` section 2.2.1 ("granted only with B-ADMIT, to the role that owns admission") |
-| G-2 | Guard extension E1 (and optionally E2, E3) | section 7 |
-| G-3 | For BIND-ENQUEUE (if the Manager is the inserter, F12): `SELECT` on `escrow_intents`, `wallet_bindings`, the provider registrations and Listing columns for the Manager, plus a `BIND` insert policy and grant. The `gpm_manager_rw` read of `escrow_intents` is already listed in the B-FIN section 3 matrix but not granted by `0023` | F12; `0023` header text |
-| G-4 | ADMIT reads `chain_escrows`: already granted to the API (F11); no change | F11 |
-| G-5 | A readiness pin for the new head, the new guard and the new grants; downgrade refuses while a row would be lost, as `0023` does | pattern of `0023` |
-| G-6 | If TV1 wants an explicit funded marker on `jobs` (Q6) | S24 in `NORMATIVE_DELTA_C_ABI.md` |
+| G-1 | the admission capability: `UPDATE (state, decided_at, job_id)` on `escrow_intents` for the unit of work that owns Client ADMIT (the API/Admission boundary, Q4), narrowed by the guard of E1 and the deferred checks of section 5; no new login | F4; `TV2_B_FIN_SCHEMA_INTERFACE.md` section 2.2.1 |
+| G-2 | guard extension E1; deferred checks CUT-1 and CUT-2; exact readiness pin CUT-4; funded-mode marker CUT-3 (an existing owned object; no new table) | sections 5, 11 |
+| G-3 | Manager `BIND` path: narrow `SELECT` on the intent, binding, Listing, provider and escrow evidence columns it reads, the `BIND` insert policy and grant on `chain_actions`, no broad relay access; read-grant check against the B-FIN section 3 matrix | F12; `0022` header |
+| G-4 | Manager/Maintenance abort capability (Q4, Q11): the decision `UPDATE` for `ABORTED_NO_JOB` only, narrowed by E1, no unrestricted state `UPDATE` | section 8 |
+| G-5 | a **shared** mode of the stream fence for readers (admission, quote, publish, release), exclusive for the indexer, registry projection, quarantine and Manager provider mutation (`DEC-P3-B04BP-PREPARATION-01` Q1); same key text, no second namespace | F17 |
+| G-6 | admitted pin lifecycle and purge interaction with B-CLEAN: the retained/purged marker, the constraint that permits it, the purge-time step and its ACL, D15 retention bounds | section 9, F18 |
+| G-7 | readiness pin for the new head, guards, deferred checks and grants; downgrade refuses while a funded Job, `ADMITTED` intent or `BIND` exists | pattern of `0023`, R289-01 |
+| G-8 | ADMIT reads `chain_escrows` and the stream checkpoint under the stream fence: `chain_escrows` already granted (F11); checkpoint read grant to the admission capability is a G3 item | F11, F17 |
 
 No new role, login, table or service is proposed. Applying any migration to a deployment stays unauthorized.
 
-## 9. Native test plan (all `NOT_RUN`)
+## 13. Native test plan (all `NOT_RUN`)
 
-Real PostgreSQL 16 on the disposable cluster that passes `db_safety.py`, real login `gpm_api_app` for the API path, barriers rather than sleeps, both commit orders for every race, as in `backend/tests/test_escrow_intent_store_postgres.py`. Fixtures need real priced Listings (D-LIST) and a provider row (B04B-P) before the funded cases can run. The existing test `test_the_api_cannot_decide_or_rewrite_an_intent` currently asserts that `UPDATE escrow_intents SET state = 'ADMITTED'` is refused; the G3'd slice must replace it with the narrower statement that only the admission path may.
+Real PostgreSQL 16 on the disposable cluster that passes `db_safety.py`, **real runtime logins** for the API/Admission and Manager paths, barriers rather than sleeps, both commit orders for every race, as in `backend/tests/test_escrow_intent_store_postgres.py`. Fixtures need priced Listings (D-LIST) and a provider row and stream (B04B-P) before the funded cases can run. **No fake acceptance for unimplemented native tests:** a test with no implementation is `NOT_RUN` in every report. The existing `test_the_api_cannot_decide_or_rewrite_an_intent` currently asserts that an `UPDATE ... SET state = 'ADMITTED'` is refused; the G3'd slice must replace it with the narrower statement that only the authorized capability may and only through the guarded shape.
 
 | ID | Oracle |
 |---|---|
-| BA-01 | upgrade from `0023` (or the then-head) gives one head; the guard rejects a `PENDING -> ADMITTED` for an unquoted or unsigned intent; downgrade refuses with a decided row |
-| BA-02 | a successful admission writes exactly one Job (`QUEUED`), one reference, one audit event and the `ADMITTED` decision with that `job_id`, in one commit; nothing else changes (no allocation, no pin row, no chain action) |
+| BA-01 | upgrade from the then-head gives one head; the guard rejects `PENDING -> ADMITTED` for an unquoted or unsigned intent; downgrade refuses with a decided row, a funded Job or a `BIND` |
+| BA-02 | a successful admission writes exactly one `QUEUED` Job, one reference, one `JOB_SUBMIT` audit event, the `ADMITTED` decision with that `job_id`, both Job idempotency columns NULL, in one commit; nothing else changes (no allocation, no pin row, no chain action, no second `BIND`) |
 | BA-03 | double admission, two sessions on one intent: one Job; the other returns the stored decision; `jobs` count is 1 |
-| BA-04 | admission replay after commit returns the same `job_id` and re-checks nothing, even after the Listing changed afterwards |
-| BA-05 | Listing price edit, pause or resume, and capacity edit against admission, both orders: admission refuses with `LISTING_CHANGED` or `LISTING_UNAVAILABLE` and no Job when the edit committed first; a committed admission is not undone by a later edit |
-| BA-06 | payer wallet rebind against admission, both orders: `PAYER_BINDING_STALE` and no Job when the rebind committed first |
-| BA-07 | provider wallet rebind and a registry write against admission, both orders; both wallet keys in both lock orders; no deadlock (after B04B-P) |
-| BA-08 | Worker hold set against admission, both orders: no Job when the hold committed first; readback and an already decided intent stay available |
-| BA-09 | `admit_by` boundary: the clock is read after the intent and Listing lock waits; an admission that waited past the deadline refuses `DEADLINE_PASSED` |
-| BA-10 | escrow evidence: no row, `FUNDED` only, and a `BOUND` row with another payer, payee, amount or `expires_at` each write nothing; the mismatch is an integrity failure, not a decision |
-| BA-11 | admission against abort, both orders, with the barrier on the intent row: exactly one of `ADMITTED` and `ABORTED_NO_JOB`; never a Job with an aborted intent |
-| BA-12 | admission against `pin_attachment` and against object delete: a pin is either taken before the decision or refused after it; a pinned object cannot be deleted while the intent is `ADMITTED` |
-| BA-13 | crash before `COMMIT` (connection lost, rolled back) and crash after `COMMIT` (lost reply), the unknown-`COMMIT` fixtures of `test_an_unknown_commit_is_settled_by_the_readback`: readback is conclusive, no second Job, no lost Job |
-| BA-14 | admission against TX-SUBMIT and TX-ALLOCATE on the same Listing: FIFO by `enqueue_seq` holds, no GPU over-allocation, no deadlock; the admitted Job is allocated only through the normal path |
-| BA-15 | the API login cannot write the decision columns outside the admission statement shape; no other login can; no login can rewrite a decided row |
+| BA-04 | replay after commit returns the same `job_id` with **no fresh commercial check**, even after the Listing, binding, provider or Worker hold changed afterwards |
+| BA-05 | Listing price edit, pause or resume, capacity edit and version bump against admission, both orders: no Job when the edit committed first; a committed admission is not undone |
+| BA-06 | payer wallet rebind against admission, both orders: `PAYER_BINDING_STALE`, no Job when the rebind committed first |
+| BA-07 | provider wallet rebind, registrar and registry projection against admission, both orders, both wallet keys in both orders: no deadlock; same-address rebind (ABA) caught by binding id and version |
+| BA-08 | Worker hold against admission, both orders: no Job when the hold committed first; readback and a decided intent stay available; a hold does not block abort |
+| BA-09 | `admit_by` boundary: the clock is read after the intent and Listing waits; an admission that waited past the deadline refuses `DEADLINE_PASSED`; chain `expiresAt` and database time are never compared |
+| BA-10 | escrow evidence: no row, `FUNDED` only, and a `BOUND` row with another payer, payee, amount, `expires_at`, deployment or provenance each write nothing; not-yet-finalized is retryable; mismatch is an integrity failure and not a decision |
+| BA-11 | admission against abort, both orders, barrier on the intent row: exactly one of `ADMITTED` and `ABORTED_NO_JOB`; never a Job with an aborted intent |
+| BA-12 | admission against `pin_attachment` and object delete: a pin is taken before the decision or refused after it; a pinned object cannot be deleted while the intent is `ADMITTED` |
+| BA-13 | crash before `COMMIT` and crash after `COMMIT` for admission: readback conclusive; no second Job; no lost Job |
+| BA-14 | admission against TX-SUBMIT and TX-ALLOCATE on the same Listing: FIFO by `enqueue_seq`, no GPU over-allocation, no deadlock; the admitted Job is allocated only through the normal path |
+| BA-15 | the API login and no other login can write the decision columns outside the guarded shape; no login can rewrite a decided row |
 | BA-16 | an `ABORTED_NO_JOB` intent releases the object for delete and refuses a same-ref pin with `ATTACHMENT_RELEASED`; an `ADMITTED` one refuses with `ATTACHMENT_TRANSFERRED` |
-| BA-17 | one `BIND` per intent: a second enqueue of the same obligation is `AlreadyRecorded`, not a second row (only when BIND-ENQUEUE has its own G3) |
+| BA-17 | one `BIND` per intent: a second enqueue of the same obligation is `AlreadyRecorded`; Manager enqueue only under the fence (stale, expired, held, aborted intent refuses) |
+| BA-18 | **unfunded bypass:** after the cutover, a direct `INSERT INTO jobs` under the real API login with no intent fails at `COMMIT`; before the cutover the same insert succeeds as in Phase 2 |
+| BA-19 | **bypass variants:** an intent of another client, another Listing, another count or another duration; a Job named by two intents; a Job whose escrow is not `BOUND` or differs from the terms: each fails at `COMMIT` under the real login |
+| BA-20 | **legacy and cutover:** a Job created before the cutover is untouched and never retro-funded; downgrade and restore keep the exact trigger, `WHEN` predicate and marker (a same-name wrong trigger fails readiness) |
+| BA-21 | **column grant is not statement shape:** the admission login cannot create an unfunded Job or an `ADMITTED` intent without a Job by any statement the grants allow |
+| BA-22 | **both stream fences:** admission against registry projection, JobEscrow quarantine and registrar write in both orders; quarantine committed first means refusal; shared fences do not block each other; the key order is deterministic for two streams (no cross-order deadlock) |
+| BA-23 | stale or unverifiable checkpoint evidence, missing manifest-pinned deployment, or a wrong deployment generation refuses; no RPC is made under a lock |
+| BA-24 | unknown `COMMIT` of an **abort**: both outcomes (committed, rolled back) read back conclusively and a Job never exists with `ABORTED_NO_JOB` |
+| BA-25 | **stale `BIND` and late finalization:** an intent held, expired or aborted before the first attempt refuses a new attempt; an in-flight or unknown attempt is reconciled with its original action id, nonce and bytes; a `BOUND` that finalizes after `ABORTED_NO_JOB` is never admitted and leaves exactly one refund obligation |
+| BA-26 | **attachment authority:** owner, full object reference, content version, hash, size and lineage rechecked after waits; TEMP_JOB direct and DURABLE_USER snapshot distinguished; a changed or deleted object refuses; the check is independent of the quote's own reconstruction; no object I/O under locks |
+| BA-27 | **admitted pin and purge:** after lawful Job cleanup the attachment becomes cleanable, independent holds survive, an `ADMITTED` row is never rewritten to `ABORTED_NO_JOB`, and a decided replay returns the retained/purged decision with no fabricated Job (needs B-CLEAN and its G3) |
+| BA-28 | **abort on an uncommitted intent** is durable, atomic and readable; no Job, no escrow invented; a Worker hold does not prevent it |
+| BA-29 | **expiry sweeper:** expired intents are candidates only; the decision transaction rechecks; no automatic release; it serializes against admission and `BIND` authorization (needs the Manager/Maintenance G3) |
+| BA-30 | audit and logs: `JOB_SUBMIT` only, no quote signature, wallet secret, token or storage detail; no new event type |
 
-## 10. Open questions and what is unverified
+## 14. Questions that remain and what is unverified
 
-For TV1 (decisions), TV3 (C-WALLET, registrar policy), TV4 (D-LIST, D-QUOTE), TV5 (E-INTENT, API):
+TV1's direction closes Q1 to Q14 as design direction. The items below are new or become exact only at the G3 candidate. They are for TV1, TV3, TV4 and TV5 and do not block pure preparation or scaffolding.
 
 | # | Question | Owner |
 |---|---|---|
-| Q1 | Is the sequence two write points (BIND-ENQUEUE after finalized `FUNDED`, ADMIT after finalized `BOUND`, section 4.1), or one transaction that writes the Job and the `BIND` row together? The sources I read say the former | TV1 |
-| Q2 | Which role inserts `BIND`? `0022` gives the Manager the policy but "no inserting role yet" for `BIND`; the fence needs Listing, wallet and intent reads that the Manager does not hold today | TV1, TV3 |
-| Q3 | Must an abort stop a pending `BIND` (no transition for that exists in `0022`), or is a late `BOUND` with no Job acceptable and refunded by `settle`? | TV1, TV3 |
-| Q4 | Which login owns the decision columns: the API login (my proposal, as TX-SUBMIT already is one) or a dedicated one? No new role without a decision | TV1 |
-| Q5 | What is the Job's `idempotency_key`/`request_sha256` for an admitted Job: the intent `request_key` (same character set as Job submission, `ports.py`), a derived value, or null? Reuse would collide with a Client's legacy `POST /jobs` key in `uq_jobs_client_idempotency`; null leaves exactly-once to the intent alone | TV1, TV5 |
-| Q6 | Is a join through `escrow_intents.job_id` enough as the "funded Job" marker for the anchor guard and for legacy classification (S24), or does TV1 want a column on `jobs`? | TV1 |
-| Q7 | `job_id` has no foreign key. How does a Job purge (`0015_job_purge`) interact with an intent that names it, given that `ON DELETE SET NULL` is impossible under the decision check? `UNVERIFIED`: I did not read the purge path against this column | TV1 |
-| Q8 | Is the `escrow_id` lock taken at admission only for order uniformity? I see no hazard in taking it and none in omitting it | TV1 |
-| Q9 | Port amendment: `IntentRecord`/`Intent` must expose `job_id` and `decided_at`; an admission result type and a typed "escrow not yet bound" outcome are needed. Names and shape are TV4's and TV5's to align; working labels in this file are not a proposal. `LISTING_UNAVAILABLE`, `LISTING_CHANGED`, `PROVIDER_STALE` come from D-LIST section 4.3 and are not in `ports.py` at `112a42ab` | TV4, TV5, TV1 |
-| Q10 | May `ABORTED_NO_JOB` apply to an intent with no committed terms (it then only releases a pin)? | TV1 |
-| Q11 | Who aborts an intent that stays `PENDING` past `admit_by` and when? Nothing may release its pin until then. No sweeper is proposed | TV1 |
-| Q12 | Does any consumer need the attachment through the Job (Worker, Manager) rather than through the intent? This design adds no such path | TV1, TV5 |
-| Q13 | Does admission add an audit event type beyond `JOB_SUBMIT`, and does its metadata carry the intent id? TX-SUBMIT's event is `JOB_SUBMIT` with GPU count and duration only | TV1 |
-| Q14 | `admit_by` lifetime, and the margin between `expires_at` (chain time) and `admit_by` (database time) are `PENDING_PARAMS` and are not decided here | TV1 |
+| Q14 | `admit_by` lifetime and the margin between `expires_at` (chain time) and `admit_by` (database time) stay `PENDING_PARAMS`. Implement validated configuration and boundary tests without production values. A timely finalized bind may be admitted after `expiresAt` only while the DB deadline and all fences still hold | TV1 |
+| Q15 | Where the funded-mode marker lives and how the legacy boundary is recorded (an existing owned object; no new table); who sets it and when | TV1, TV2 |
+| Q16 | Whether CUT-1 runs `SECURITY INVOKER` or `SECURITY DEFINER`, and the exact check shape that survives restore and downgrade | TV1, TV2 |
+| Q17 | After the refund or settlement obligation closes, which minimal replay facts of a decided intent may be pruned, and when (D15) | TV1, TV2, B-CLEAN owner |
+| Q18 | The exact first-attempt authorization seam for the relay (`authorize_send` or a pre-signing read) | TV1/Agent B, TV3, TV2 |
+| Q19 | The final typed port names and public mapping for the new refusals, abort and retained/purged readback | TV4, TV5, TV2 |
+| Q20 | The exact capability for abort discovery (Manager or Maintenance) and its predicates | TV1 |
 
 Not verified:
 
-- the exact row level security text for `BIND` inserts and the Manager's present grants beyond what the `0022` header and `TV2_B_FIN_SCHEMA_INTERFACE.md` section 3 say (I did not read the policy bodies);
-- the interaction of `0015_job_purge` with `escrow_intents.job_id` (Q7);
-- the contents of #280, #281, #282 and the B04B-P proposal, which were not read; their only use here is the dependency order of section 2;
-- `TV2_D_LIST_PERSISTENCE.md` is read from its proposal branch, not from `main`; if it changes before it lands, sections 4.2 and 7 follow it;
-- whether `admit_by` and the deployment's `MAX_QUOTE_TTL` margin can ever make a finalized `BOUND` arrive after `admit_by` (`SIGNING.md` section 5 says "at the deadline or later there is no admission"; the practical rate is a parameter question, Q14);
+- `authorize_send` is described from `TV2_B_FIN_SCHEMA_INTERFACE.md` section 5.1 and not found by name in `repositories/chain_relay.py` at `112a42ab`; the relay authorization seam is Agent B's and unchanged by this file (F19);
+- the RLS policy bodies for `BIND` inserts and the Manager's present grants beyond the `0022` header and `TV2_B_FIN_SCHEMA_INTERFACE.md` section 3;
+- how `0015_job_purge` and B-CLEAN will write the retained/purged marker (F18 shows the gap; the mechanism is G3);
+- the contents of #280, #281, #282, the D-LIST Listing slice (#289, HOLD) and the B04B-P provider store beyond the decision text cited; their use here is the dependency order of section 2 and the decision text;
+- `TV2_D_LIST_PERSISTENCE.md` is read from its proposal branch, not from `main`; if it changes before it lands, sections 7 and 11 follow it;
+- a shared mode of the stream fence does not exist (F17); its interaction with `0020` guard functions and `close_action` is proved only in the G3 candidate;
 - no test was run and no command was executed against a database for this file.
 
-## 11. Authority and next gate
+## 15. Authority and next gate
 
-This document is documentation only. It authorizes no admission, abort, `BIND` enqueue, settlement or refund, pin transfer or release on expiry alone, no new grant or role, no migration execution and no runtime activation. The next gate is TV1's answer to Q1 to Q4, then a scoped G3 naming the exact DDL and ACL for the first B-ADMIT slice (section 8), after the D-LIST Listing slice and B04B-P have landed. Code starts only after that G3.
+This document is documentation only. It authorizes no admission, abort, `BIND` enqueue, settlement or refund, pin transfer or release on expiry alone, no new grant or role, no migration execution, no funded activation and no runtime activation. TV1's comment is a preparation and design decision, not exact-SQL G3, source landing approval, production migration authority or B-ADMIT acceptance.
+
+Next steps allowed by `DEC-P3-BADMIT-PREPARATION-01`: independent pure preparation, `BIND` action factory integration and transaction scaffolding now, and parallel preparation of B-DIS, FaucetStore and settlement. TV4 and TV5 review the actual consumer seam; TV3 verifies registrar, `BIND`, ABI and security semantics; Agent B owns the relay authorization integration. The next gate for DDL and ACL is a scoped G3 naming the exact B-ADMIT DDL, ACL and cutover mechanism on a candidate based on the accepted predecessor. Code follows that G3.
