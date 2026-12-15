@@ -205,7 +205,8 @@ PURGE_IDENTITY = RuntimeIdentity(
     "gpm_purge_app", frozenset({"gpm_purge_app", "gpm_purge_rw"}), search_path="pg_catalog, pg_temp"
 )
 INDEXER_IDENTITY = RuntimeIdentity("gpm_indexer_app", frozenset({"gpm_indexer_app", "gpm_indexer_rw"}))
-_APPROVED_IDENTITIES = (API_IDENTITY, MANAGER_IDENTITY, PURGE_IDENTITY, INDEXER_IDENTITY)
+RELAY_IDENTITY = RuntimeIdentity("gpm_relay_app", frozenset({"gpm_relay_app", "gpm_relay_rw"}))
+_APPROVED_IDENTITIES = (API_IDENTITY, MANAGER_IDENTITY, PURGE_IDENTITY, INDEXER_IDENTITY, RELAY_IDENTITY)
 
 
 @dataclass(frozen=True, slots=True)

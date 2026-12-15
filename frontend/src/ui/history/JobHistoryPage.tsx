@@ -3,6 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import type { AuthUser } from "../../api/auth";
 import { jobsScopeForRole, JobsApiError } from "../../api/jobs";
 import type { JobResponse, JobsApi } from "../../api/jobs";
+import { DisputesApiError } from "../../api/disputes";
+import type { DisputeReadResponse, DisputesApi } from "../../api/disputes";
 import { JobStatusBadge } from "../jobs/JobsPage";
 import { PageIntro, Surface } from "../design-system/components";
 import "./job-history.css";
@@ -11,6 +13,8 @@ const HISTORY_STATUSES = ["COMPLETED", "FAILED", "CANCELLED"] as const;
 type HistoryFilter = "all" | typeof HISTORY_STATUSES[number];
 type LoadedPages = { queryKey: string; jobs: JobResponse[] };
 type PageResult = { requestKey: string; nextCursor: string | null; error: unknown | null };
+type DisputeLookup = { jobId: string; generation: number; ownerId: string };
+type DisputeResult = { requestKey: string; dispute: DisputeReadResponse | null; error: unknown | null };
 
 const statusOptions: Record<HistoryFilter, string> = {
   all: "All history",
@@ -24,7 +28,15 @@ function safeError(error: unknown): string {
   return "Job history could not be loaded. Please try again.";
 }
 
-export function JobHistoryPage({ api, user }: { api: JobsApi; user: AuthUser }) {
+function safeDisputeError(error: unknown): string {
+  if (error instanceof DisputesApiError) return error.message;
+  return "Dispute status could not be loaded. Please try again.";
+}
+
+const disputeStatusLabels = { OPEN: "Open", RESOLVED: "Resolved" } as const;
+const disputeDecisionLabels = { UPHELD: "Upheld", REJECTED: "Rejected" } as const;
+
+export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; disputesApi: DisputesApi; user: AuthUser }) {
   const [filter, setFilter] = useState<HistoryFilter>("all");
   const [search, setSearch] = useState("");
   const [cursor, setCursor] = useState<string | undefined>();
@@ -34,10 +46,19 @@ export function JobHistoryPage({ api, user }: { api: JobsApi; user: AuthUser }) 
   const requestKeyRef = useRef(requestKey);
   const [loaded, setLoaded] = useState<LoadedPages>({ queryKey: "", jobs: [] });
   const [pageResult, setPageResult] = useState<PageResult | null>(null);
+  const [disputeLookup, setDisputeLookup] = useState<DisputeLookup | null>(null);
+  const [disputeResult, setDisputeResult] = useState<DisputeResult | null>(null);
+  const disputeGeneration = useRef(0);
   requestKeyRef.current = requestKey;
   const jobs = loaded.queryKey === queryKey ? loaded.jobs : [];
   const result = pageResult?.requestKey === requestKey ? pageResult : null;
   const loading = result === null;
+  const disputeRequestKey = disputeLookup === null
+    ? null
+    : JSON.stringify([disputeLookup.ownerId, disputeLookup.jobId, disputeLookup.generation]);
+  const disputeRequestKeyRef = useRef(disputeRequestKey);
+  disputeRequestKeyRef.current = disputeRequestKey;
+  const currentDisputeResult = disputeResult?.requestKey === disputeRequestKey ? disputeResult : null;
   const terminalJobs = jobs.filter((job) => HISTORY_STATUSES.includes(job.status as typeof HISTORY_STATUSES[number]));
   const matchingJobs = terminalJobs.filter((job) => job.id.toLowerCase().includes(search.trim().toLowerCase()));
 
@@ -68,6 +89,35 @@ export function JobHistoryPage({ api, user }: { api: JobsApi; user: AuthUser }) 
       });
     return () => controller.abort();
   }, [api, user.id, user.role, filter, cursor, reload, queryKey, requestKey]);
+
+  useEffect(() => {
+    setDisputeLookup(null);
+    setDisputeResult(null);
+  }, [user.id]);
+
+  useEffect(() => {
+    if (disputeLookup === null || disputeLookup.ownerId !== user.id || user.role !== "CLIENT") return;
+    const controller = new AbortController();
+    const expectedKey = disputeRequestKey;
+    const expectedJobId = disputeLookup.jobId;
+    disputesApi.getForJob(expectedJobId, controller.signal)
+      .then((dispute) => {
+        if (!controller.signal.aborted && disputeRequestKeyRef.current === expectedKey) {
+          setDisputeResult({ requestKey: expectedKey!, dispute, error: null });
+        }
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted && disputeRequestKeyRef.current === expectedKey) {
+          setDisputeResult({ requestKey: expectedKey!, dispute: null, error });
+        }
+      });
+    return () => controller.abort();
+  }, [disputesApi, disputeLookup, disputeRequestKey, user.id, user.role]);
+
+  function checkDispute(jobId: string) {
+    setDisputeResult(null);
+    setDisputeLookup({ jobId, generation: ++disputeGeneration.current, ownerId: user.id });
+  }
 
   function changeFilter(value: HistoryFilter) {
     setFilter(value);
@@ -133,6 +183,46 @@ export function JobHistoryPage({ api, user }: { api: JobsApi; user: AuthUser }) 
                   <span>{job.gpu_count} GPU · {job.duration_seconds}s</span>
                   <time dateTime={job.terminal_at ?? job.submitted_at}>{new Date(job.terminal_at ?? job.submitted_at).toLocaleString()}</time>
                 </div>
+                {user.role === "CLIENT" && (
+                  <div className="job-history__dispute">
+                    <button
+                      type="button"
+                      aria-expanded={disputeLookup?.ownerId === user.id && disputeLookup.jobId === job.id}
+                      aria-controls={`job-dispute-${job.id}`}
+                      onClick={() => checkDispute(job.id)}
+                    >{disputeLookup?.ownerId === user.id && disputeLookup.jobId === job.id ? "Refresh dispute status" : "Check dispute status"}</button>
+                    <div id={`job-dispute-${job.id}`} className="job-history__dispute-result" hidden={disputeLookup?.ownerId !== user.id || disputeLookup.jobId !== job.id} aria-live="polite">
+                      {disputeLookup?.ownerId === user.id && disputeLookup.jobId === job.id && !currentDisputeResult && <p role="status">Loading dispute record…</p>}
+                      {disputeLookup?.ownerId === user.id && disputeLookup.jobId === job.id && currentDisputeResult?.dispute && (
+                        <>
+                          <p className="job-history__dispute-heading">Persisted dispute record</p>
+                          <dl>
+                            <div><dt>Status</dt><dd>{disputeStatusLabels[currentDisputeResult.dispute.status]}</dd></div>
+                            <div><dt>Decision</dt><dd>{currentDisputeResult.dispute.decision
+                              ? disputeDecisionLabels[currentDisputeResult.dispute.decision]
+                              : "No decision recorded"}</dd></div>
+                            <div><dt>Reason</dt><dd>{currentDisputeResult.dispute.reason ?? "Not provided"}</dd></div>
+                            <div><dt>Decision reason</dt><dd>{currentDisputeResult.dispute.decision_reason ?? "Not provided"}</dd></div>
+                            <div><dt>Filed</dt><dd><time dateTime={currentDisputeResult.dispute.filed_at}>{new Date(currentDisputeResult.dispute.filed_at).toLocaleString()}</time></dd></div>
+                            {currentDisputeResult.dispute.resolved_at !== null && <div>
+                              <dt>Resolved</dt><dd><time dateTime={currentDisputeResult.dispute.resolved_at}>{new Date(currentDisputeResult.dispute.resolved_at).toLocaleString()}</time></dd>
+                            </div>}
+                          </dl>
+                        </>
+                      )}
+                      {disputeLookup?.ownerId === user.id && disputeLookup.jobId === job.id && currentDisputeResult?.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND" && (
+                        <p role="status">No visible dispute record exists for this Job.</p>
+                      )}
+                      {disputeLookup?.ownerId === user.id && disputeLookup.jobId === job.id && currentDisputeResult?.error !== null && currentDisputeResult?.error !== undefined &&
+                        !(currentDisputeResult.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND") && (
+                          <div role="alert">
+                            <span>{safeDisputeError(currentDisputeResult.error)}</span>
+                            <button type="button" onClick={() => checkDispute(job.id)}>Retry dispute lookup</button>
+                          </div>
+                        )}
+                    </div>
+                  </div>
+                )}
               </li>
             ))}
           </ul>
