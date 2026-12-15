@@ -56,6 +56,19 @@ Foreign keys to `users` and `workers` are `RESTRICT`. No role below receives `DE
 - Only `RESERVED` to `MINTED` (its action is `SUCCEEDED`) or to `RELEASED` (its action is `NOT_APPLICABLE`). A `CONFLICT` or unresolved action keeps the reservation. Expiry alone never releases it.
 - **Cap and cooldown:** every `RESERVED` and `MINTED` row counts. Reservation takes one transaction-scoped advisory lock per token deployment key, then checks the account cooldown, the wallet cooldown and the day's sum, then inserts, in `READ COMMITTED`. The lock uses a key space disjoint from the Worker locks. No extra counter table.
 
+### 2.1.1 B04A wallet binding as implemented by `0021_wallet_binding_schema`
+
+PROPOSED: built on the B04A port and the tables of §2.1, ahead of TV3's confirmation and of a G3 decision for this DDL and ACL (DEC-P3-BFIN-B04B-G3-01 covers B04B only). It is not for landing until both exist. `provider_registrations` and `faucet_claims` are not part of it.
+
+- `wallet_bindings` and `wallet_challenges` with the columns and unique keys of §2.1, grants as in the matrix of §3. No runtime role holds `DELETE`.
+- Guards (`SECURITY INVOKER`): a binding is inserted `ACTIVE` with version one above the account's highest and only changes to `REVOKED`; a challenge is consumed once, while `clock_timestamp() < expires_at`, and nothing else in it changes.
+- `issued_at` and `expires_at` are whole milliseconds (`CHECK`), the precision of the signed message; the adapter truncates the lifetime to milliseconds too.
+- Adapter `repositories/wallet.PostgresWalletStore(unit_of_work)` as `API_IDENTITY`. Lock order: nonce advisory lock, account-and-chain advisory lock, challenge row. `read_challenge` and `read_binding` take those locks, so they settle an unknown COMMIT.
+- An address already `ACTIVE` for another account gives `AddressInUse` and leaves the challenge unused. A disabled or foreign account gives `NotFound`.
+- `consume_and_bind` requires purpose `BIND` when the account has no `ACTIVE` binding on the chain and `REBIND` when it has one; otherwise `PurposeMismatch`, with the challenge unused and no binding changed.
+- `read_challenge` of a consumed challenge returns the binding that consumption made (account, chain, address, version = stored `binding_version` + 1), even if it was revoked later. It is commit evidence; `read_binding` gives the current state. This relies on a binding being revoked only by the rebind that replaces it; an unbind path would have to revisit it.
+- The downgrade refuses while either table holds a row. No cleanup or retention of expired challenges is implemented.
+
 ### 2.2 B04B: finalized projection (A-IDX)
 
 **`indexer_checkpoints`**: primary key = deployment key (emitting contract); `block_number`; `block_hash`; `generation`; `quarantine_reason` (null when healthy).
@@ -170,6 +183,21 @@ TV4 answered `ACK_WITH_ACTIONS` on #215 at `7cfa475`: `escrow_intents` is the si
 - Enforced by guard, not only by the port: `open_nonce` and `open_action_ref` are cleared only together, and only when an attempt with exactly that `(chain_id, signer, nonce = open_nonce, action_ref = open_action_ref)` is `MINED_*`; an attempt becomes `CANNOT_TAKE_EFFECT` only when a sibling of the same chain, signer, nonce and action is `MINED_*`.
 - A new lease needs the previous one to be null or expired by the database clock, and increments `lease_generation`.
 - **Expiry fences by itself (R215-06).** A lane write or an attempt write is accepted only while `lease_owner` and `lease_generation` match and `clock_timestamp() < lease_expires_at`, checked under the lane row lock. An expired holder gets `StaleLane` even if nobody has claimed the lane; it claims again, which raises the generation. A guard enforces the expiry check, not only the port.
+
+### 2.3.1 B04D as implemented by `0022_chain_relay_schema`
+
+PROPOSED: built on the A-RELAY port and the tables of §2.3, ahead of a G3 decision for this DDL and ACL (DEC-P3-BFIN-B04B-G3-01 covers B04B only). It is not for landing until that decision exists.
+
+- `chain_actions` (row level security), `chain_nonce_lanes`, `chain_tx_attempts`, with `SECURITY INVOKER` guards for the rules of §2.3. The insert guard computes `call_fingerprint`. No runtime role holds `DELETE`.
+- New group `gpm_relay_rw` for the login `gpm_relay_app` (identity `RELAY_IDENTITY`). The migration creates no login. The group also gets the deferred reads on `indexer_checkpoints`, `chain_blocks`, `chain_events` and `chain_escrows`.
+- Inserts: API `MINT_CLAIM`, Manager the four provider kinds. `BIND`, `SETTLE` and `PUBLISH` have no inserting role yet. `gpm_anchor_rw`, the anchor tables and `escrow_intents` are not part of it.
+- A writer enqueues inside its own transaction with `repositories.chain_relay.enqueue_action(tx, action)`; `PostgresChainActionStore(unit_of_work)` is the stand-alone writer and readback. A key already used by an action the writer cannot see answers `ActionConflict`.
+- Adapter `PostgresRelayStore(unit_of_work, signed_bytes_match=...)`. It checks that `tx_hash` is Keccak-256 of `signed_tx`. The rest of the binding (chain, signer, nonce, recipient, data, value, digest) is the injected `signed_bytes_match(action, lane_key, nonce, signed_tx)`, because no transaction decoder is an approved backend dependency. **Open:** which component owns that decoder; proposed: the adapter, once C-WALLET's `coincurve` is on `main`.
+- Lock order: lane advisory lock, action advisory lock, transaction-hash advisory lock, then rows. Every readback takes the lock of the write it settles.
+- A lane owner may renew its own live lease; another owner waits for expiry, as the port states. Every claim raises the generation, so this narrows the sentence of §2.3 about a new lease.
+- `close_action` also requires a checkpoint of the stream at or above the proof block that is not quarantined, and a proof block not older than any block recorded on the action's attempts.
+- A stored `tx_hash` presented again to `open_attempt` answers `BytesMismatch`; the readback is `read_attempt`.
+- The downgrade refuses while any of the three tables holds a row.
 
 ### 2.4 Anchor obligation and salt (D15-01, D15-04)
 
@@ -324,7 +352,7 @@ Value types, all frozen dataclasses. `bytes32` and `address` are `bytes` of exac
 |---|---|
 | `issue_challenge(user, chain, address, domain, purpose, binding_version, nonce_digest, render, ttl)` | `Issued` with the stored message |
 | `load_challenge(challenge_id, user)`; `read_binding(user, chain)` | the stored challenge; the active binding, or none |
-| `consume_and_bind(challenge_id, user)` | `Bound(version)`, `NotFound`, `Expired`, `Consumed` (every second submission), `AddressInUse`, `StaleVersion` |
+| `consume_and_bind(challenge_id, user)` | `Bound(version)`, `NotFound`, `Expired`, `Consumed` (every second submission), `AddressInUse`, `StaleVersion`, `PurposeMismatch` (proposed) |
 | `reserve_claim(user, request_key, fingerprint, binding_id, recipient, claim_epoch, expires_at, limits, action)` | `Reserved`, `AlreadyReserved`, `KeyReused` (other fingerprint), `Cooldown(until)`, `CapReached`, `BindingStale` (also a recipient or chain that does not match the binding) |
 | `finish_claim(claim_id, expected_version)` | `Minted`, `Released`, `StillOpen` |
 
