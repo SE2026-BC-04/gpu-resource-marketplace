@@ -9,6 +9,7 @@ from gpu_marketplace.domain.chain_index import (
     IndexerCheckpoint,
     IndexerInitializationChange,
 )
+from gpu_marketplace.domain.chain_relay import ChainAction, ChainNonceLane, ChainTxAttempt
 from gpu_marketplace.domain.disputes import Dispute, RetentionException
 from gpu_marketplace.domain.evidence import JobReputationContribution, ResultInbox, SignedResult
 from gpu_marketplace.domain.execution import Allocation, ExecutionAttempt, ExecutionOutbox
@@ -29,9 +30,12 @@ __all__ = [
     "Allocation",
     "AuditEvent",
     "Base",
+    "ChainAction",
     "ChainBlock",
     "ChainEscrow",
     "ChainEvent",
+    "ChainNonceLane",
+    "ChainTxAttempt",
     "Dispute",
     "ExecutionAttempt",
     "ExecutionOutbox",

@@ -48,7 +48,8 @@ ADMIN = "0017_admin_aggregate_grants"
 RECEIPT = "0018_signed_result_read_grants"
 STORAGE = "0019_storage_schema"
 CHAIN = "0020_chain_index_schema"
-HEAD = "0021_wallet_binding_schema"
+WALLET = "0021_wallet_binding_schema"
+HEAD = "0022_chain_relay_schema"
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -599,8 +600,8 @@ def test_each_revision_names_its_approved_heads_and_the_fence_keeps_the_parent_g
 
     assert list(script.get_heads()) == [HEAD]
     assert script.get_revision(REVISION).down_revision == PARENT
-    assert parent.APPROVED_HEADS == (PARENT, REVISION, UNIQUE_KEY, PROVISIONING, HOLD, RECOVERY, PURGE, DISPUTE, ADMIN, RECEIPT, STORAGE, CHAIN, HEAD)
-    assert fence.APPROVED_HEADS == (REVISION, UNIQUE_KEY, PROVISIONING, HOLD, RECOVERY, PURGE, DISPUTE, ADMIN, RECEIPT, STORAGE, CHAIN, HEAD)
+    assert parent.APPROVED_HEADS == (PARENT, REVISION, UNIQUE_KEY, PROVISIONING, HOLD, RECOVERY, PURGE, DISPUTE, ADMIN, RECEIPT, STORAGE, CHAIN, WALLET, HEAD)
+    assert fence.APPROVED_HEADS == (REVISION, UNIQUE_KEY, PROVISIONING, HOLD, RECOVERY, PURGE, DISPUTE, ADMIN, RECEIPT, STORAGE, CHAIN, WALLET, HEAD)
     assert fence.METADATA_GRANTS == parent.METADATA_GRANTS + fence.FENCE_GRANTS
 
 

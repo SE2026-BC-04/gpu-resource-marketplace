@@ -184,6 +184,21 @@ TV4 answered `ACK_WITH_ACTIONS` on #215 at `7cfa475`: `escrow_intents` is the si
 - A new lease needs the previous one to be null or expired by the database clock, and increments `lease_generation`.
 - **Expiry fences by itself (R215-06).** A lane write or an attempt write is accepted only while `lease_owner` and `lease_generation` match and `clock_timestamp() < lease_expires_at`, checked under the lane row lock. An expired holder gets `StaleLane` even if nobody has claimed the lane; it claims again, which raises the generation. A guard enforces the expiry check, not only the port.
 
+### 2.3.1 B04D as implemented by `0022_chain_relay_schema`
+
+PROPOSED: built on the A-RELAY port and the tables of §2.3, ahead of a G3 decision for this DDL and ACL (DEC-P3-BFIN-B04B-G3-01 covers B04B only). It is not for landing until that decision exists.
+
+- `chain_actions` (row level security), `chain_nonce_lanes`, `chain_tx_attempts`, with `SECURITY INVOKER` guards for the rules of §2.3. The insert guard computes `call_fingerprint`. No runtime role holds `DELETE`.
+- New group `gpm_relay_rw` for the login `gpm_relay_app` (identity `RELAY_IDENTITY`). The migration creates no login. The group also gets the deferred reads on `indexer_checkpoints`, `chain_blocks`, `chain_events` and `chain_escrows`.
+- Inserts: API `MINT_CLAIM`, Manager the four provider kinds. `BIND`, `SETTLE` and `PUBLISH` have no inserting role yet. `gpm_anchor_rw`, the anchor tables and `escrow_intents` are not part of it.
+- A writer enqueues inside its own transaction with `repositories.chain_relay.enqueue_action(tx, action)`; `PostgresChainActionStore(unit_of_work)` is the stand-alone writer and readback. A key already used by an action the writer cannot see answers `ActionConflict`.
+- Adapter `PostgresRelayStore(unit_of_work, signed_bytes_match=...)`. It checks that `tx_hash` is Keccak-256 of `signed_tx`. The rest of the binding (chain, signer, nonce, recipient, data, value, digest) is the injected `signed_bytes_match(action, lane_key, nonce, signed_tx)`, because no transaction decoder is an approved backend dependency. **Open:** which component owns that decoder; proposed: the adapter, once C-WALLET's `coincurve` is on `main`.
+- Lock order: lane advisory lock, action advisory lock, transaction-hash advisory lock, then rows. Every readback takes the lock of the write it settles.
+- A lane owner may renew its own live lease; another owner waits for expiry, as the port states. Every claim raises the generation, so this narrows the sentence of §2.3 about a new lease.
+- `close_action` also requires a checkpoint of the stream at or above the proof block that is not quarantined, and a proof block not older than any block recorded on the action's attempts.
+- A stored `tx_hash` presented again to `open_attempt` answers `BytesMismatch`; the readback is `read_attempt`.
+- The downgrade refuses while any of the three tables holds a row.
+
 ### 2.4 Anchor obligation and salt (D15-01, D15-04)
 
 **`anchor_obligations`**: `id`; `job_id` (unique, nullable); `anchor_id`; `publish_action_id`; `scheme_version`; deployment key (anchor); `evidence_digest`; `commitment`.
