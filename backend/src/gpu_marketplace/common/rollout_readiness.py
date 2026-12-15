@@ -945,23 +945,23 @@ LISTING_COLUMNS = {
     "price_version": ("bigint", True, "1"),
 }
 _UINT256 = 2**256 - 1
-def flat_definition(text_: str) -> str:
-    """Whitespace, parentheses and numeric/bigint casts removed: the deparsed shape without printer-specific noise."""
-    flat = "".join(text_.split()).replace("::numeric", "").replace("::bigint", "")
-    return flat.replace("'", "").replace("(", "").replace(")", "")
+def squash(text_: str) -> str:
+    """Whitespace runs collapsed, nothing else: casts, quotes and grouping are part of the pinned PostgreSQL 16 deparse."""
+    return " ".join(text_.split())
 
 
-# ``pg_get_constraintdef`` of the two CHECKs of 0024, flattened. A same-name CHECK with another body is drift.
+# ``pg_get_constraintdef`` of the two CHECKs of 0024 as PostgreSQL 16 prints them. A same-name CHECK with another body
+# (a dropped cast, other grouping, a different bound) is drift.
 LISTING_CHECK_DEFINITIONS = {
-    "ck_gpu_listings_price_base_units": flat_definition(
-        "CHECK (price_per_gpu_second_base_units IS NULL OR (price_per_gpu_second_base_units > 0"
-        f" AND price_per_gpu_second_base_units <= {_UINT256} AND scale(price_per_gpu_second_base_units) = 0))"
+    "ck_gpu_listings_price_base_units": (
+        "CHECK (((price_per_gpu_second_base_units IS NULL) OR ((price_per_gpu_second_base_units > (0)::numeric)"
+        f" AND (price_per_gpu_second_base_units <= '{_UINT256}'::numeric) AND (scale(price_per_gpu_second_base_units) = 0))))"
     ),
-    "ck_gpu_listings_versions": flat_definition("CHECK (listing_version > 0 AND price_version > 0)"),
+    "ck_gpu_listings_versions": "CHECK (((listing_version > 0) AND (price_version > 0)))",
 }
 LISTING_CHECKS = tuple(LISTING_CHECK_DEFINITIONS)
 # The WHEN clause of ``trg_escrow_intents_guard_listing`` (read from ``pg_get_triggerdef``), flattened.
-QUOTE_GUARD_PREDICATE = flat_definition("old.quote_committed_at IS NULL AND new.quote_committed_at IS NOT NULL")
+QUOTE_GUARD_PREDICATE = "(((old.quote_committed_at IS NULL) AND (new.quote_committed_at IS NOT NULL)))"
 
 _LISTING_COLUMN_QUERY = text("""
     SELECT a.attname AS name,
@@ -987,20 +987,21 @@ _QUOTE_PREDICATE_QUERY = text("""
 """)
 
 
-def listing_version_problems(connection: Connection, *, exact: bool = True) -> list[Problem]:
+def listing_version_problems(connection: Connection) -> list[Problem]:
     """Everything 0024 adds, for that revision's readback (catalog reads only).
 
-    ``exact`` also compares the CHECK definitions and the WHEN predicate of the quote guard with the pinned text.
+    The CHECK definitions and the WHEN predicate of the quote guard are compared with the pinned PostgreSQL 16 text, at
+    the migration readback and at startup readiness alike.
     """
     found: list[Problem] = []
     # Every trigger on gpu_listings is judged together, so a bystander is drift and the new guard is not.
     listing_guards = tuple(guard for guard in GUARDS if guard[0] == "gpu_listings") + LISTING_VERSION_GUARDS
     _guard_checks(connection, found, listing_guards + QUOTE_GUARDS)
-    _listing_version_shape(connection, found, exact=exact)
+    _listing_version_shape(connection, found)
     return found
 
 
-def _listing_version_shape(connection: Connection, found: list[Problem], *, exact: bool = True) -> None:
+def _listing_version_shape(connection: Connection, found: list[Problem]) -> None:
     """Columns and CHECK names of 0024. Its guards are judged by the one guard pass. Targeted, not a schema audit."""
     columns = {
         row["name"]: row
@@ -1019,11 +1020,10 @@ def _listing_version_shape(connection: Connection, found: list[Problem], *, exac
         row = checks.get(name)
         if row is None:
             found.append(Problem(ProblemCode.LISTING_CHECK_MISSING, name))
-        elif not row["validated"] or (exact and flat_definition(row["definition"]) != LISTING_CHECK_DEFINITIONS[name]):
+        elif not row["validated"] or (squash(row["definition"]) != LISTING_CHECK_DEFINITIONS[name]):
             found.append(Problem(ProblemCode.LISTING_CHECK_SHAPE, name))
-    if exact:
-        trigger = "trg_escrow_intents_guard_listing"
-        predicate = connection.execute(_QUOTE_PREDICATE_QUERY, {"name": trigger}).scalar_one_or_none()
-        # A missing trigger is already reported by the guard pass; a present one must carry exactly the pinned WHEN.
-        if predicate is not None and flat_definition(predicate) != QUOTE_GUARD_PREDICATE:
-            found.append(Problem(ProblemCode.GUARD_SHAPE, trigger))
+    trigger = "trg_escrow_intents_guard_listing"
+    predicate = connection.execute(_QUOTE_PREDICATE_QUERY, {"name": trigger}).scalar_one_or_none()
+    # A missing trigger is already reported by the guard pass; a present one must carry exactly the pinned WHEN.
+    if predicate is not None and squash(predicate) != QUOTE_GUARD_PREDICATE:
+        found.append(Problem(ProblemCode.GUARD_SHAPE, trigger))

@@ -764,7 +764,7 @@ def test_dl08_a_call_in_flight_finishes_and_the_hold_waits_behind_it(  # noqa: A
 def test_dl10_the_pinned_definitions_are_what_postgres_prints(database: Engine) -> None:  # noqa: F811
     with database.connect() as connection:
         definitions = {
-            row.conname: readiness.flat_definition(row.definition)
+            row.conname: readiness.squash(row.definition)
             for row in connection.execute(
                 text(
                     "SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_constraint"
@@ -780,7 +780,7 @@ def test_dl10_the_pinned_definitions_are_what_postgres_prints(database: Engine) 
             )
         ).scalar_one()
     assert definitions == readiness.LISTING_CHECK_DEFINITIONS
-    assert readiness.flat_definition(predicate) == readiness.QUOTE_GUARD_PREDICATE
+    assert readiness.squash(predicate) == readiness.QUOTE_GUARD_PREDICATE
     with database.connect() as connection:
         assert readiness.listing_version_problems(connection) == []
 
@@ -799,6 +799,21 @@ def test_dl10_the_pinned_definitions_are_what_postgres_prints(database: Engine) 
             Problem(ProblemCode.LISTING_CHECK_SHAPE, "ck_gpu_listings_price_base_units"),
         ),
         (
+            # Collides with the canonical text under a lossy normalization (casts and grouping dropped), yet it lets
+            # fractional prices through after the double conversion.
+            "ALTER TABLE public.gpu_listings DROP CONSTRAINT ck_gpu_listings_price_base_units,"
+            " ADD CONSTRAINT ck_gpu_listings_price_base_units CHECK (price_per_gpu_second_base_units IS NULL OR"
+            " (price_per_gpu_second_base_units > 0 AND price_per_gpu_second_base_units <= "
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+            " AND scale(price_per_gpu_second_base_units::bigint::numeric) = 0))",
+            Problem(ProblemCode.LISTING_CHECK_SHAPE, "ck_gpu_listings_price_base_units"),
+        ),
+        (
+            "ALTER TABLE public.gpu_listings DROP CONSTRAINT ck_gpu_listings_versions,"
+            " ADD CONSTRAINT ck_gpu_listings_versions CHECK (listing_version > 0 OR price_version > 0)",
+            Problem(ProblemCode.LISTING_CHECK_SHAPE, "ck_gpu_listings_versions"),
+        ),
+        (
             "DROP TRIGGER trg_escrow_intents_guard_listing ON public.escrow_intents;"
             " CREATE TRIGGER trg_escrow_intents_guard_listing BEFORE UPDATE ON public.escrow_intents"
             " FOR EACH ROW WHEN (false) EXECUTE FUNCTION public.fn_escrow_intents_guard_listing()",
@@ -812,7 +827,7 @@ def test_dl10_the_pinned_definitions_are_what_postgres_prints(database: Engine) 
             Problem(ProblemCode.GUARD_SHAPE, "trg_escrow_intents_guard_listing"),
         ),
     ),
-    ids=("versions-check-true", "price-check-true", "when-false", "when-wider"),
+    ids=("versions-check-true", "price-check-true", "price-lossy-cast", "versions-or", "when-false", "when-wider"),
 )
 def test_dl10_a_same_name_wrong_definition_is_drift(database: Engine, statement: str, expected: Problem) -> None:  # noqa: F811
     with database.connect() as connection:
