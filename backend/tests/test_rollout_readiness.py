@@ -85,8 +85,11 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         "0018_signed_result_read_grants",
         "0019_storage_schema",
         "0020_chain_index_schema",
+        "0021_wallet_binding_schema",
+        "0022_chain_relay_schema",
+        "0023_escrow_intent_schema",
     )
-    assert script.get_heads() == ["0020_chain_index_schema"]
+    assert script.get_heads() == ["0023_escrow_intent_schema"]
     graph = readiness.load_rollout_graph(script)
     assert graph is not None
     dispute = script.get_revision("0016_dispute_schema").module.RUNTIME_GRANTS
@@ -94,12 +97,18 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
     receipt = script.get_revision("0018_signed_result_read_grants").module.RUNTIME_GRANTS
     storage = script.get_revision("0019_storage_schema").module.RUNTIME_GRANTS
     chain_index = script.get_revision("0020_chain_index_schema").module.RUNTIME_GRANTS
+    wallet = script.get_revision("0021_wallet_binding_schema").module.RUNTIME_GRANTS
+    relay = script.get_revision("0022_chain_relay_schema").module.RUNTIME_GRANTS
+    intent = script.get_revision("0023_escrow_intent_schema").module.RUNTIME_GRANTS
     assert graph.descendants == {
         "0016_dispute_schema": dispute,
         "0017_admin_aggregate_grants": dispute + admin,
         "0018_signed_result_read_grants": dispute + admin + receipt,
         "0019_storage_schema": dispute + admin + receipt + storage,
         "0020_chain_index_schema": dispute + admin + receipt + storage + chain_index,
+        "0021_wallet_binding_schema": dispute + admin + receipt + storage + chain_index + wallet,
+        "0022_chain_relay_schema": dispute + admin + receipt + storage + chain_index + wallet + relay,
+        "0023_escrow_intent_schema": dispute + admin + receipt + storage + chain_index + wallet + relay + intent,
     }
     assert script.get_revision("0016_dispute_schema").down_revision == PHASE2_ROLLOUT_REVISION
 

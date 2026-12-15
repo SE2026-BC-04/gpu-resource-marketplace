@@ -219,6 +219,9 @@ def test_preflight_accepts_the_approved_graph(at_r2: Engine, script: ScriptDirec
         "0018_signed_result_read_grants",
         "0019_storage_schema",
         "0020_chain_index_schema",
+        "0021_wallet_binding_schema",
+        "0022_chain_relay_schema",
+        "0023_escrow_intent_schema",
     )
     with at_r2.connect() as connection:
         module.run_preflight(connection, [REVISION], script.get_revision(R2_REVISION).module)

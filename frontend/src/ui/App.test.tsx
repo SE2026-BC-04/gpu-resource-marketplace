@@ -34,6 +34,7 @@ function fillAndSubmit(loginName: string, password = PASSWORD) {
 }
 
 afterEach(() => {
+  window.location.hash = "";
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -103,6 +104,72 @@ describe("App shell with Login", () => {
     }
   });
 
+  it("lets the authenticated Client choose a live marketplace Listing from the Jobs route", async () => {
+    const listingId = "22222222-2222-4222-8222-222222222222";
+    const workerId = "11111111-1111-4111-8111-111111111111";
+    const jobId = "33333333-3333-4333-8333-333333333333";
+    const listing = {
+      id: listingId,
+      worker: {
+        id: workerId,
+        display_name: "GPU Worker",
+        reputation: { successful_jobs: 7, worker_fault_jobs: 1, success_rate: "0.8750" },
+      },
+      gpu_model: "NVIDIA A100",
+      vram_gb: 80,
+      total_gpu_count: 4,
+      allocated_gpu_count: 1,
+      available_gpu_count: 3,
+      status: "ACTIVE",
+      accepting_jobs: true,
+      mock_price_per_hour: "2.50",
+      created_at: "2026-12-14T08:00:00.000000Z",
+      updated_at: "2026-12-14T08:00:00.000000Z",
+    };
+    const createdJob = {
+      id: jobId,
+      listing_id: listingId,
+      worker_id: workerId,
+      gpu_count: 1,
+      duration_seconds: 60,
+      status: "QUEUED",
+      failure_reason: null,
+      submitted_at: "2026-12-14T08:01:00.000000Z",
+      started_at: null,
+      terminal_at: null,
+    };
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/v1/gpu-listings?")) return Response.json({ items: [listing], next_cursor: null });
+      if (url.includes("/api/v1/jobs") && init?.method === "POST") return Response.json(createdJob, { status: 201 });
+      if (url.includes("/api/v1/jobs?")) return Response.json({ items: [], next_cursor: null });
+      throw new Error("Unexpected test request");
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const { user } = setup({}, "CLIENT");
+
+    fillAndSubmit(user.loginName);
+    expect(await screen.findByRole("heading", { name: "Client Dashboard" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "View Jobs" }));
+    const selector = await screen.findByRole("combobox", { name: "Listing có thể nhận Job" });
+    expect(fetcher).toHaveBeenCalledWith(expect.stringContaining(
+      "/api/v1/gpu-listings?scope=marketplace&limit=20&status=ACTIVE",
+    ), expect.objectContaining({
+      headers: expect.objectContaining({ Authorization: `Bearer ${TOKEN}` }),
+      cache: "no-store",
+      credentials: "omit",
+    }));
+
+    fireEvent.change(selector, { target: { value: listingId } });
+    fireEvent.click(screen.getByRole("button", { name: "Gửi công việc" }));
+    expect(await screen.findByText(new RegExp(`Đã gửi công việc ${jobId}`))).toBeInTheDocument();
+    const post = fetcher.mock.calls.find(([input, init]) => String(input).includes("/api/v1/jobs") && init?.method === "POST");
+    const headers = new Headers(post?.[1]?.headers);
+    expect(headers.get("Authorization")).toBe(`Bearer ${TOKEN}`);
+    expect(headers.get("Content-Type")).toBe("application/json");
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({ listing_id: listingId, gpu_count: 1, duration_seconds: 60 });
+  });
+
   it("mounts the Admin Dashboard through the authenticated canonical API", async () => {
     const dashboardCounts = {
       worker_count: 147,
@@ -146,6 +213,53 @@ describe("App shell with Login", () => {
     });
     const request = fetcher.mock.calls[0]?.[1];
     expect(new Headers(request?.headers).get("Authorization")).toBe(`Bearer ${TOKEN}`);
+  });
+
+  it("loads a persisted dispute from Client Job History through the authenticated read endpoint", async () => {
+    const jobId = "33333333-3333-4333-8333-333333333355";
+    const historyJob = {
+      id: jobId,
+      listing_id: "11111111-1111-4111-8111-111111111111",
+      gpu_count: 1,
+      duration_seconds: 60,
+      status: "COMPLETED",
+      failure_reason: null,
+      submitted_at: "2026-12-01T10:00:00.000000Z",
+      started_at: "2026-12-01T10:01:00.000000Z",
+      terminal_at: "2026-12-01T10:02:00.000000Z",
+    };
+    const persistedDispute = {
+      id: "44444444-4444-4444-8444-444444444444",
+      job_id: jobId,
+      status: "RESOLVED",
+      decision: "REJECTED",
+      reason: "Persisted client reason",
+      filed_at: "2026-12-01T10:03:00.000000Z",
+      resolved_at: "2026-12-01T11:03:00.000000Z",
+      decision_reason: "Persisted reviewer reason",
+    };
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes(`/api/v1/jobs/${jobId}/dispute`)) return Response.json(persistedDispute);
+      if (url.includes("/api/v1/jobs?")) return Response.json({ items: [historyJob], next_cursor: null });
+      throw new Error("Unexpected test request");
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const { user } = setup({}, "CLIENT");
+
+    fillAndSubmit(user.loginName);
+    expect(await screen.findByRole("heading", { name: "Client Dashboard" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "View Job History" }));
+    expect(await screen.findByRole("heading", { name: "Job History" })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Check dispute status" }));
+
+    expect(await screen.findByText("Persisted reviewer reason")).toBeInTheDocument();
+    const disputeRequest = fetcher.mock.calls.find(([input]) => String(input).includes(`/api/v1/jobs/${jobId}/dispute`));
+    expect(disputeRequest).toBeDefined();
+    expect(disputeRequest?.[1]?.method).toBe("GET");
+    expect(new Headers(disputeRequest?.[1]?.headers).get("Authorization")).toBe(`Bearer ${TOKEN}`);
+    expect(disputeRequest?.[1]?.cache).toBe("no-store");
+    expect(disputeRequest?.[1]?.credentials).toBe("omit");
   });
 
   it("opens a Job detail from its canonical hash deep link and exposes history navigation", async () => {
