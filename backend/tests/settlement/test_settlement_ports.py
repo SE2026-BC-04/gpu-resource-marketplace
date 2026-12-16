@@ -54,7 +54,7 @@ def test_bset_t_02_held_outcome_carries_only_its_reason():
 
 
 @pytest.mark.parametrize(
-    "outcome", [SettleOutcome.NOT_FUNDED, SettleOutcome.NOT_TERMINAL, SettleOutcome.NOT_FOUND]
+    "outcome", [SettleOutcome.NOT_FUNDED, SettleOutcome.NOT_TERMINAL, SettleOutcome.NOT_FOUND, SettleOutcome.EVIDENCE_UNAVAILABLE]
 )
 def test_bset_t_02_refusals_carry_nothing(outcome):
     assert SettleResult(outcome).settlement is None

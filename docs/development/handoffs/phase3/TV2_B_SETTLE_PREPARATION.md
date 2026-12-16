@@ -119,33 +119,28 @@ No competing settlement table is added. The existing immutable rows are the obli
 
 The unsigned ends (QUEUED cancel by the Client, `SYSTEM_FAULT`, no-Job abort) are durable obligations at their terminal transition; the Manager owns the later enqueue (Q2). The API cancel path gets no `chain_actions` `INSERT` (the Manager is the only `SETTLE` inserter). TV2 and TV5 align the terminal writers and the existing unit of work; TV1 owns the maintenance composition. A best-effort post-commit callback is not an obligation.
 
-### 5.1 `TX-SETTLE-DECIDE` (Manager, one transaction, `READ COMMITTED`)
+### 5.1 `TX-SETTLE-DECIDE` (Manager, one transaction, `READ COMMITTED`; implemented in `repositories/settlement.py`)
 
-Admitted Job path. It never takes an intent lock after a Worker, Listing or Job lock.
+Order, `DEC-P3-BSETTLE-HANDOFF-03` (the earlier stream-first order is withdrawn): **Worker -> intent -> Listing -> stream -> Job**, where applicable.
 
-| Order | Lock or read | Why |
+Admitted Job path:
+
+| Tier | Lock or read | Why |
 |---|---|---|
-| 0 | read `intent_id`, then the Job and Listing locators, no lock | immutable locators |
-| 1 | canonical stream fence, shared, **before** any domain lock that would reverse an established edge (R290-04) | serializes with stream quarantine and purge; uniform with `TX-RESOLVE-DISPUTE` and D-LIST position 1 |
-| 2 | Worker fence, shared (`worker_fence.lock_worker_shared`) | uniform with the resolver; lets a held Worker be read in a separate statement (Q3) |
-| 3 | `gpu_listings` row `FOR UPDATE` | every Job writer takes Listing before Job |
-| 4 | `jobs` row `FOR UPDATE` | serializes with `TX-OPEN-DISPUTE`, `TX-RESOLVE-DISPUTE`, finalization, cancel, purge |
-| 5 | `disputes` row `FOR UPDATE` if present | same order as `TX-RESOLVE-DISPUTE` |
-| 6 | contribution row and funded intent: plain reads, no lock | resolution holds the Job lock for its whole transaction; an `ADMITTED` intent is immutable, which is acceptable **only with** the B-CLEAN retention protection of Q12 |
-| 7 | database clock, read after the last lock wait | the filing window and the cutoff race are decided by this one instant |
-| 8 | canonical obligation advisory lock `settle:{intent_id}`, then read any stored `SETTLE`, then `enqueue_action` | the relay tier comes after the domain tiers; this is the single serialization point of R290-02 |
+| 0 | plain read of the committed intent and of the Job's `worker_id`/`listing_id` locators | immutable once decided; a missing Job row is `EVIDENCE_UNAVAILABLE`, never proof |
+| 1 | Worker fence, shared (`lock_worker_shared`, namespace `gpm:worker-key:`, no second namespace) | first lock of a fenced transaction; the hold is read in a LATER statement (`worker_is_held`) |
+| 2 | canonical intent obligation, advisory `settle:{intent_id}` | the Manager has no `UPDATE` on `escrow_intents`, so no row lock exists without a new decision-column grant, which TV1 forbade; this is the single serialization point of replay |
+| 3 | `gpu_listings` row `FOR UPDATE`; worker locator compared again | Listing before Job, as every Job writer |
+| 4 | stream, advisory shared on the Indexer's own key (`chain_index:...`) | waits for an Indexer write or a quarantine in progress, so the evidence read afterwards is consistent |
+| 5 | `jobs` row `FOR UPDATE`; worker locator compared again | serializes with `TX-OPEN-DISPUTE`, `TX-RESOLVE-DISPUTE`, finalization, cancel, purge. Dispute and contribution rows need this lock to change, so they are plain reads |
+| 6 | the Worker hold, the evidence, the facts, the database clock (sampled last) | every fact is read after the last lock wait |
+| 7 | read any stored `SETTLE` (replay) before anything else is judged, then `enqueue_action` | replay is separate from current send eligibility |
 
-No-Job abort path. The canonical intent is the only authority and nothing below it is taken: **no Worker, Listing or Job lock** (Q7, R290-04).
+No-Job abort path: tier 0 (plain read), tier 2 (obligation), tier 4 (stream). It never takes a Worker, Listing or Job lock afterwards.
 
-| Order | Lock or read | Why |
-|---|---|---|
-| 1 | plain read of the committed intent (`ABORTED_NO_JOB`, no `job_id`); a decided intent never changes | the proof; the **absence of a Job row is never the proof**, especially after purge |
-| 2 | verified finalized `BOUND` escrow for the intent's stored deployment and `escrow_id`, stream not quarantined | no `SETTLE` for unbound `FUNDED` or unknown chain state |
-| 3 | canonical obligation advisory lock `settle:{intent_id}`, read stored `SETTLE`, `enqueue_action` | as above |
+No RPC, signing, send, nested unit of work or sleep runs under a lock. The direct-INSERT path (a Manager that skips the application) meets the same boundary in the database: the backstop takes the Worker fence (shared), then the stream (shared), then the Job `FOR SHARE`, in that relative order, reads the hold after the fence, and refuses what the pure policy would not decide. It takes no Listing lock; the relative order is unchanged so no cycle can close. Both commit orders against filing, against a stream write and against the hold setter are native tests (BSET-N-22 to 30; the filing race needs the B-DIS adapter and stays skipped).
 
-Neither path performs an RPC, signing, a send, a nested independent unit of work or a sleep under a lock.
-
-**Consistency with `TV2_D_LIST_PERSISTENCE.md` §5.** The path uses positions 1, 3 and 7 in that relative order and never position 2 (intent), 4, 5 or 6 after a Listing or Job lock, and adds only Dispute and the advisory lock after the Job. Settlement takes no wallet lock. Everything it adds is taken after the Job lock and nothing takes a Job-or-later lock before a Listing, Worker or intent lock, so no new edge can close a cycle. The stream fence is taken first, in the agreed position, so it cannot reverse an edge.
+**Consistency with `TV2_D_LIST_PERSISTENCE.md` §5 and the Worker-first rule of DEC-P3-DLIST-COMMERCIAL-FENCE-02 P7.** Worker is first and the intent obligation second, as in quote, BIND and admission; the stream follows the Listing and precedes the Job. Settlement takes no wallet or `escrow_id` lock and no row lock on the intent. Nothing it holds is ever requested by a path that already holds a later tier, so no new edge can close a cycle.
 
 **Window race.** `TX-OPEN-DISPUTE` samples its decision instant after the Job lock and so does this transaction. A filing at `terminal_at + 168h - 1 us` that commits first is visible to the decision; a decision that commits first at or after the cutoff has no filing to race, because a filing at or after the cutoff is rejected. There is no interleaving in which a `PAY` is enqueued and a Dispute is then accepted. The database backstop (G3 candidate §2.2) repeats the rule with a `FOR SHARE` Job lock for any writer that skipped the application.
 
@@ -176,9 +171,9 @@ The stable action id is chosen once under the canonical obligation authority: th
 | No-Job abort of a `BOUND` escrow | B-ADMIT decides `ABORTED_NO_JOB`; this delivery discovers and decides `REFUND` once verified finalized `BOUND` is available (Q7) | `settle(2)` is "the only way"; unknown or late `BIND` reconciles before any transfer |
 | `FUNDED` and expired | **not B-SETTLE.** The payer calls `reclaimExpired` | CONTRACTS §11.2; no `SETTLE` for unbound `FUNDED` |
 
-### 5.6 Held Worker (Q3, pending TV3 confirmation)
+### 5.6 Held Worker (Q3; DEC-P3-BSETTLE-HANDOFF-03 closes the execution decision)
 
-Preserve ADR-006 independent incident, dispute and retention holds and the safe exits for admitted escrow. The refinement TV1 proposes: defer a **new `PAY`** while the Worker `security_hold` is set or unverifiable; a valid `REFUND` is not blocked by that hold; an `OPEN` Dispute blocks both. Never recheck the current payer or provider wallet to strand a valid exit, never reverse a committed verdict, never invent a quarantine release rule, never blindly cancel an in-flight settlement. TV3 must confirm compatibility before it is activated, so the pure policy has no hold input today and the database backstop omits the clause; unresolved scope stays `HOLD` for that path only (`BSET-N-07` is blocked on this).
+Preserve ADR-006 independent incident, dispute and retention holds and the safe exits for admitted escrow. The refinement TV1 proposes: defer a **new `PAY`** while the Worker `security_hold` is set or unverifiable; a valid `REFUND` is not blocked by that hold; an `OPEN` Dispute blocks both. Never recheck the current payer or provider wallet to strand a valid exit, never reverse a committed verdict, never invent a quarantine release rule, never blindly cancel an in-flight settlement. Implemented as a fail-closed fence: the pure policy takes `worker_held` and defers only a new `PAY` (`HoldReason.WORKER_SECURITY_HOLD`); the backstop refuses a `PAY` for a held Worker; the obligation stays durable and discoverable, is never converted to `REFUND` and gets no timeout or lift authority; a stored action is still replayed. **Open blocker for activation:** a hold has no lift path and a `BOUND` escrow has no timeout, so a held Worker's `PAY` can stay undecided indefinitely. That is an unresolved lifecycle and availability risk, not an accepted product behavior; the hold-resolution policy is TV1/TV3's and is recorded in the dependency matrix.
 
 ## 6. Anchor obligation (blocked on DDL)
 

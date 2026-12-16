@@ -96,7 +96,7 @@ class ReferenceStore:
         with self.gate:  # takes the lock the in-doubt transaction held, so absent means rolled back
             return self.actions.get(intent_id)
 
-    def find_undecided(self, *, limit: int) -> tuple[UndecidedObligation, ...]:
+    def find_undecided(self, *, limit: int, after=None) -> tuple[UndecidedObligation, ...]:
         with self.gate:
             found = [
                 UndecidedObligation(intent_id, obligation.kind)

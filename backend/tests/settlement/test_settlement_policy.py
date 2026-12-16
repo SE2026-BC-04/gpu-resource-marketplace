@@ -339,3 +339,29 @@ def test_bset_p_12_module_is_pure():
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
     }
     assert not calls & {"now", "utcnow", "today", "getenv", "urandom"}
+
+
+def test_bset_p_13_worker_security_hold_defers_a_new_pay_only():
+    held = {"worker_held": True}
+    assert decide_settlement(facts(JobEnd.COMPLETED, **held)) == Hold(HoldReason.WORKER_SECURITY_HOLD)
+    assert decide_settlement(facts(JobEnd.FAILED_WORKER_FAULT, **held)) == Decided(Decision.REFUND)
+    assert decide_settlement(facts(JobEnd.FAILED_SYSTEM_FAULT, **held)) == Decided(Decision.REFUND)
+    assert decide_settlement(facts(JobEnd.NO_JOB_ABORT, **held)) == Decided(Decision.REFUND)
+    # an upheld correction to a refund is not deferred; a correction to a pay is
+    assert decide_settlement(
+        facts(JobEnd.COMPLETED, dispute=DisputeState.UPHELD, category=Category.WORKER_FAULT, now=T0, **held)
+    ) == Decided(Decision.REFUND)
+    assert decide_settlement(
+        facts(JobEnd.FAILED_JOB_FAULT, dispute=DisputeState.UPHELD, category=Category.SUCCESS, now=T0, **held)
+    ) == Hold(HoldReason.WORKER_SECURITY_HOLD)
+    # an OPEN Dispute and an open window report themselves first
+    assert decide_settlement(facts(JobEnd.COMPLETED, dispute=DisputeState.OPEN, **held)) == Hold(
+        HoldReason.DISPUTE_OPEN
+    )
+    assert decide_settlement(facts(JobEnd.COMPLETED, now=T0, **held)) == Hold(HoldReason.DISPUTE_WINDOW_OPEN)
+
+
+def test_bset_p_13_worker_held_must_be_bool():
+    for bad in (1, None, "true"):
+        with pytest.raises(SettlementInputError):
+            facts(JobEnd.COMPLETED, worker_held=bad)

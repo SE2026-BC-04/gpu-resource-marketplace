@@ -4,15 +4,18 @@ The ids are those of ``TV2_B_SETTLE_PREPARATION.md`` section 11. Native tests us
 ``gpm_api_app``, ``gpm_relay_app``) and barriers, never sleeps. When the dependency lands the body is written against
 the accepted interface and the skip is removed in the same change.
 
-DEC-P3-BSETTLE-PREPARATION-01 (TV1) answered Q1 to Q12 and froze C-ABI, so neither C-ABI nor the Q1 to Q12 answers
-block anything below. What blocks is code or DDL that is not on main.
+DEC-P3-BSETTLE-PREPARATION-01 answered Q1 to Q12. DEC-P3-BSETTLE-G3-02 and DEC-P3-BSETTLE-HANDOFF-03 granted scoped G3
+implementation. The store, the provisional delta, the backstop, replay, lost-acknowledgement, evidence, hold fence and
+fair discovery tests are now native in ``tests/test_settlement_store_postgres.py`` (BSET-N-21 to 33) and no longer appear
+here. What remains is blocked by code that is not on main: a B-DIS adapter and resolver, the B-ADMIT writer, TV3's builder,
+the terminal-writer and anchor alignment, and B-CLEAN.
 """
 
 import pytest
 
-B_ADMIT = "B-ADMIT: nothing on main writes escrow_intents.state/decided_at/job_id or links a funded Job (0023 grants no decision UPDATE)"
+B_ADMIT = "B-ADMIT (#292): no production writer of escrow_intents.state/decided_at/job_id on main; native tests seed disposable fixture rows instead"
 B_DIS = "B-DIS: no TX-OPEN-DISPUTE / TX-RESOLVE-DISPUTE adapter on main, and the Manager has no SELECT on disputes"
-G3 = "a scoped G3: the SETTLE insert policy, the read set, the decision-record guard and the backstop are not on main (G3 candidate section)"
+G3 = "the final revision number and parent (assigned after the accepted predecessor lands); the delta itself is provisional in migrations/provisional"
 BUILDER = "TV3: the pure frozen-ABI settle calldata/selector/digest builder is not on main (Q6)"
 C_ANCHOR = "C-ANCHOR: no anchor obligation and salt DDL, no gpm_anchor_rw role"
 B_CLEAN = "B-CLEAN: the retention guard for an undecided funded obligation is not on main (Q12)"
@@ -35,20 +38,10 @@ def test_bset_n_01_decide_takes_the_locks_in_the_agreed_order_against_filing_and
     and TX-RESOLVE-DISPUTE, joined by a barrier."""
 
 
-@blocked(B_ADMIT, G3)
-def test_bset_n_02_two_deciders_with_different_proposed_ids_leave_one_canonical_action():
-    """Two real sessions, different proposed ids: one ENQUEUED, one ALREADY_DECIDED with the winner's id (R290-02)."""
-
-
 @blocked(B_ADMIT, B_DIS, G3)
 def test_bset_n_03_dispute_filing_races_the_decision_at_the_exact_cutoff():
     """Filing and decision at terminal_at + 168 elapsed hours across a daylight-saving offset change: the database clock
     sampled after the last lock decides, never both."""
-
-
-@blocked(B_ADMIT, G3)
-def test_bset_n_04_lost_commit_is_settled_by_readback_and_keeps_the_identity():
-    """Connection lost at COMMIT, committed and rolled-back cases: read_settlement is conclusive and no new id is drawn."""
 
 
 @blocked(B_ADMIT, G3)
@@ -60,11 +53,6 @@ def test_bset_n_05_unfunded_legacy_job_gets_no_settle_action_and_no_anchor_oblig
 def test_bset_n_06_open_dispute_blocks_and_resolution_releases_with_validated_correction_provenance():
     """HELD while OPEN; after TX-RESOLVE-DISPUTE the decision uses the corrected category once; a wrong
     corrected_by_dispute_id, correction_version or Job is refused (R290-04)."""
-
-
-@blocked(B_ADMIT, G3, Q3)
-def test_bset_n_07_security_hold_defers_pay_but_not_refund_in_both_commit_orders():
-    """Q3: a Worker security_hold defers a new PAY and never a valid REFUND; an OPEN dispute blocks both."""
 
 
 @blocked(B_ADMIT, G3)
@@ -97,12 +85,6 @@ def test_bset_n_11_purge_keeps_the_facts_of_an_undecided_funded_obligation():
 @blocked(B_ADMIT, G3)
 def test_bset_n_12_real_logins_matrix_for_settle_rows():
     """Manager inserts and reads SETTLE only; API and Anchor roles cannot; the relay closes it (FIN-15 extended)."""
-
-
-@blocked(G3)
-def test_bset_n_13_direct_sql_backstop_refuses_a_settle_without_a_lawful_decision_record():
-    """Real manager login, direct INSERT: unfunded or nonterminal Job, open dispute or window, wrong escrow or
-    decision, unproven no-Job abort and inconsistent correction are each refused; parity with decide_settlement (Q5)."""
 
 
 @blocked(B_ADMIT, G3)

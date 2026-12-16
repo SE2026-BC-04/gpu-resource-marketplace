@@ -29,6 +29,7 @@ shape. The escrow, its deployment key, payer and payee come from the stored inte
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
@@ -71,9 +72,26 @@ class UndecidedObligation:
 
     intent_id: UUID
     kind: ObligationKind
+    decided_at: datetime | None = None  # the intent's decision time: the discovery cursor position
 
     def __post_init__(self) -> None:
         require(isinstance(self.intent_id, UUID) and isinstance(self.kind, ObligationKind), "obligation")
+        require(self.decided_at is None or isinstance(self.decided_at, datetime), "decided_at")
+
+    def cursor(self) -> "DiscoveryCursor":
+        return DiscoveryCursor(self.decided_at, self.intent_id)
+
+
+@dataclass(frozen=True)
+class DiscoveryCursor:
+    """Keyset position ``(decided_at, intent_id)``. The caller advances it past every row it examined, eligible or not,
+    so a held prefix cannot starve a later eligible obligation (R290-07)."""
+
+    decided_at: datetime
+    intent_id: UUID
+
+    def __post_init__(self) -> None:
+        require(isinstance(self.decided_at, datetime) and isinstance(self.intent_id, UUID), "cursor")
 
 
 class SettleOutcome(StrEnum):
@@ -81,6 +99,9 @@ class SettleOutcome(StrEnum):
     ALREADY_DECIDED = "ALREADY_DECIDED"  # a committed action with the same decision exists; its identity is returned
     HELD = "HELD"  # the policy waits; nothing was written
     NOT_FUNDED = "NOT_FUNDED"  # no finalized BOUND escrow: unbound FUNDED, unknown chain state or legacy Job
+    # Required evidence is absent, stale, quarantined or contradictory. Nothing is written. A missing or stale
+    # checkpoint is retryable; the obligation stays discoverable. Never a proof that the obligation does not exist.
+    EVIDENCE_UNAVAILABLE = "EVIDENCE_UNAVAILABLE"
     NOT_TERMINAL = "NOT_TERMINAL"  # the intent is not admitted to a terminal Job or a proven no-Job abort
     NOT_FOUND = "NOT_FOUND"
     # A different decision, or a stored identity that does not match the obligation. An incident: nothing is rewritten.
@@ -147,6 +168,7 @@ class SettlementStore(Protocol):
         """Takes the canonical obligation lock the in-doubt transaction holds, then reads, so ``None`` means rolled back."""
         ...
 
-    def find_undecided(self, *, limit: int) -> tuple[UndecidedObligation, ...]:
-        """Read only, no lock: funded obligations with no SETTLE action, admitted and no-Job abort alike."""
+    def find_undecided(self, *, limit: int, after: DiscoveryCursor | None = None) -> tuple[UndecidedObligation, ...]:
+        """Read only, no lock: obligations with no SETTLE action, admitted and no-Job abort alike, in ``(decided_at,
+        intent_id)`` order strictly after ``after``. Held ones are returned too; the caller rotates the cursor."""
         ...

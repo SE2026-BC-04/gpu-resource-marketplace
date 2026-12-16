@@ -76,7 +76,11 @@ class DisputeState(StrEnum):
 
 class HoldReason(StrEnum):
     DISPUTE_OPEN = "DISPUTE_OPEN"
-    DISPUTE_WINDOW_OPEN = "DISPUTE_WINDOW_OPEN"  # proposed, open question Q1
+    DISPUTE_WINDOW_OPEN = "DISPUTE_WINDOW_OPEN"  # Q1, decided
+    # DEC-P3-BSETTLE-HANDOFF-03: a NEW PAY stays fenced while the Worker's security hold is set. The obligation stays
+    # durable and discoverable; it is never discarded, converted to REFUND or timed out. Indefinite delay is an open
+    # integration/activation blocker, not a product behavior.
+    WORKER_SECURITY_HOLD = "WORKER_SECURITY_HOLD"
 
 
 def _utc(value: object, field: str) -> datetime:
@@ -120,6 +124,8 @@ class SettlementFacts:
     # ``job_reputation_contributions.correction_version`` (0 or 1) and ``corrected_by_dispute_id``.
     correction_version: int = 0
     corrected_by_dispute_id: UUID | None = None
+    # ``workers.security_hold`` read in a statement AFTER the shared Worker fence. Only a PAY is deferred by it.
+    worker_held: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.end, JobEnd):
@@ -135,6 +141,8 @@ class SettlementFacts:
             object.__setattr__(self, "terminal_at", _utc(self.terminal_at, "terminal_at"))
             if self.decided_at < self.terminal_at:
                 raise SettlementInputError("decided_at")
+        if type(self.worker_held) is not bool:
+            raise SettlementInputError("worker_held")
         if type(self.correction_version) is not int or self.correction_version not in (0, 1):
             raise SettlementInputError("correction_version")
         if self.end in _SIGNED_ENDS:
@@ -193,7 +201,9 @@ def decide_settlement(facts: SettlementFacts) -> Verdict:
         return Hold(HoldReason.DISPUTE_OPEN)
     if facts.dispute is DisputeState.NONE and filing_window_open(facts.terminal_at, facts.decided_at):
         return Hold(HoldReason.DISPUTE_WINDOW_OPEN)
-    return Decided(Decision.PAY if facts.effective_category is Category.SUCCESS else Decision.REFUND)
+    if facts.effective_category is Category.SUCCESS:
+        return Hold(HoldReason.WORKER_SECURITY_HOLD) if facts.worker_held else Decided(Decision.PAY)
+    return Decided(Decision.REFUND)
 
 
 def anchor_obligation_required(*, funded: bool, accepted_signed_result: bool) -> bool:

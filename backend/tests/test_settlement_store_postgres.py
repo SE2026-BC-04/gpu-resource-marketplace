@@ -1,0 +1,553 @@
+"""The PostgreSQL settlement store and the provisional B-SETTLE schema delta on real PostgreSQL (BSET-N-21 to 40).
+
+Real logins: ``gpm_manager_app`` runs the store and the direct-INSERT cases, ``gpm_api_app`` the negative role case. The
+owner seeds what B-ADMIT, B-DIS and the Indexer would write; every such row is DISPOSABLE FIXTURE EVIDENCE, not a proof
+of a production path (the funded admission and the Indexer writer are not on ``main``). The action factory below is a
+DISPOSABLE FIXTURE, not the frozen C-ABI builder (TV3's, not yet written). The provisional delta of
+``migrations/provisional/b_settle_provisional.py`` is applied by the test, outside the Alembic graph. Threads meet at
+barriers; nothing sleeps. Only the disposable cluster that passes ``db_safety.py`` is used; otherwise NOT_RUN.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import threading
+import time
+from collections.abc import Iterator
+from datetime import timedelta
+from itertools import count
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import sessionmaker
+
+from gpu_marketplace.chain_relay.ports import ActionKind, NewAction
+from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey
+from gpu_marketplace.repositories.settlement import PostgresSettlementStore
+from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, Abandon, CommitUnknown, PostgresUnitOfWork
+from gpu_marketplace.settlement.policy import Decision, HoldReason
+from gpu_marketplace.settlement.ports import DiscoveryCursor, EscrowRef, ObligationKind, SettleOutcome
+from phase2_pg_support import seed_phase1
+from test_admin_aggregate_grants_postgres import API_LOGIN
+from test_rollout_readiness_postgres import MANAGER_LOGIN, Logins, logins, owner  # noqa: F401
+
+PARENT = "0024_listing_versions"
+PROVISIONAL = Path(__file__).resolve().parents[1] / "migrations" / "provisional" / "b_settle_provisional.py"
+INDEXER = "gpm_indexer_rw"
+AGE = timedelta(hours=1)
+NUMBERS = count(1)
+
+
+def load_delta():  # noqa: ANN201
+    spec = importlib.util.spec_from_file_location("b_settle_provisional", PROVISIONAL)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class FixtureFactory:
+    """DISPOSABLE FIXTURE. Not the frozen ABI: the selector, calldata and digest below mean nothing on a chain."""
+
+    def build(self, *, escrow: EscrowRef, decision: Decision, action_id: bytes, obligation_id: UUID) -> NewAction:
+        selector = b"\xfe\xed\xfa\xce"
+        calldata = selector + escrow.escrow_id + bytes([int(decision)]) + action_id
+        return NewAction(
+            deployment=escrow.deployment,
+            action_id=action_id,
+            kind=ActionKind.SETTLE,
+            selector=selector,
+            calldata=calldata,
+            decision=int(decision),
+            expected_digest=hashlib.sha256(b"fixture" + calldata).digest(),
+            business_id=escrow.escrow_id,
+            obligation_id=obligation_id,
+        )
+
+
+@pytest.fixture
+def database(owner: Engine, logins: Logins, alembic_config: Config) -> Engine:  # noqa: F811
+    command.upgrade(alembic_config, PARENT)
+    with owner.begin() as connection:
+        load_delta().apply_upgrade(connection, ScriptDirectory.from_config(alembic_config))
+    return owner
+
+
+@pytest.fixture
+def manager_engine(database: Engine, logins: Logins) -> Engine:  # noqa: F811
+    return logins.track(create_engine(logins.url(MANAGER_LOGIN)))
+
+
+def make_unit(engine: Engine, unit_class: type[PostgresUnitOfWork] = PostgresUnitOfWork) -> PostgresUnitOfWork:
+    return unit_class(sessionmaker(engine), identity=MANAGER_IDENTITY, lock_timeout_ms=10000, statement_timeout_ms=10000)
+
+
+@pytest.fixture
+def store(manager_engine: Engine) -> PostgresSettlementStore:
+    return PostgresSettlementStore(make_unit(manager_engine), factory=FixtureFactory(), max_checkpoint_age=AGE)
+
+
+def h(number: int) -> bytes:
+    return number.to_bytes(32, "big")
+
+
+class World:
+    def __init__(self, intent_id: UUID, worker_id: UUID | None, job_id: UUID | None, stream: DeploymentKey, escrow: bytes):
+        self.intent_id, self.worker_id, self.job_id, self.stream, self.escrow = intent_id, worker_id, job_id, stream, escrow
+
+
+def index_stream(
+    connection: Connection, stream: DeploymentKey, escrow: bytes, *, amount: int, bound: bool, age_seconds: int
+) -> None:
+    """Disposable fixture evidence as the Indexer group: a started stream, a funded and optionally bound escrow."""
+    key = {"chain": stream.chain_id, "contract": stream.contract, "deployment": stream.deployment_id}
+    stamp = int(time.time()) - age_seconds
+
+    def block(number: int) -> None:
+        connection.execute(
+            text(
+                "INSERT INTO chain_blocks (chain_id, contract, deployment_id, block_number, block_hash, parent_hash,"
+                " block_timestamp) VALUES (:chain, :contract, :deployment, :n, :hash, :parent, :ts)"
+            ),
+            key | {"n": number, "hash": h(number), "parent": h(number - 1), "ts": stamp},
+        )
+
+    def event(number: int) -> None:
+        connection.execute(
+            text(
+                "INSERT INTO chain_events (chain_id, tx_hash, log_index, contract, deployment_id, block_number,"
+                " block_hash, topics, data) VALUES (:chain, :tx, 0, :contract, :deployment, :n, :hash,"
+                " ARRAY[CAST(:topic AS bytea)], ''::bytea)"
+            ),
+            key | {"n": number, "hash": h(number), "tx": h(1000 + number), "topic": h(1)},
+        )
+
+    def advance(number: int) -> None:
+        connection.execute(
+            text(
+                "UPDATE indexer_checkpoints SET block_number = :n, block_hash = :hash WHERE chain_id = :chain"
+                " AND contract = :contract AND deployment_id = :deployment"
+            ),
+            key | {"n": number, "hash": h(number)},
+        )
+
+    block(10)
+    connection.execute(
+        text(
+            "INSERT INTO indexer_checkpoints (chain_id, contract, deployment_id, deploy_block_number, block_number,"
+            " block_hash) VALUES (:chain, :contract, :deployment, 10, 10, :hash)"
+        ),
+        key | {"hash": h(10)},
+    )
+    block(11)
+    event(11)
+    connection.execute(
+        text(
+            "INSERT INTO chain_escrows (chain_id, contract, deployment_id, escrow_id, payer, payee, amount, expires_at,"
+            " state, funding_tx_hash, funding_log_index) VALUES (:chain, :contract, :deployment, :escrow, :payer,"
+            " :payee, :amount, 1800000000, 1, :tx, 0)"
+        ),
+        key | {"escrow": escrow, "payer": b"\x04" * 20, "payee": b"\x05" * 20, "amount": amount, "tx": h(1011)},
+    )
+    advance(11)
+    if bound:
+        block(12)
+        event(12)
+        connection.execute(
+            text(
+                "UPDATE chain_escrows SET state = 2, binding_tx_hash = :tx, binding_log_index = 0, version = version + 1"
+                " WHERE chain_id = :chain AND contract = :contract AND deployment_id = :deployment AND escrow_id = :escrow"
+            ),
+            key | {"tx": h(1012), "escrow": escrow},
+        )
+        advance(12)
+
+
+def world(
+    database: Engine,
+    *,
+    state: str = "ADMITTED",
+    status: str = "COMPLETED",
+    failure: str | None = None,
+    age: timedelta = timedelta(days=8),
+    categories: tuple[str, str] | None = ("SUCCESS", "SUCCESS"),
+    bound: bool = True,
+    stamp_age: int = 0,
+    intent_amount: int = 120,
+    indexed: bool = True,
+    decided_offset: int = 0,
+) -> World:
+    number = next(NUMBERS)
+    stream = DeploymentKey(31337, b"\x22" * 20, number.to_bytes(32, "big"))
+    escrow = (b"\x30" + number.to_bytes(31, "big"))
+    intent_id = uuid4()
+    with database.begin() as connection:
+        if state == "ADMITTED":
+            seed = seed_phase1(connection, status="QUEUED" if status == "CANCELLED" else "RUNNING")
+            client, worker_id, job_id, listing = (UUID(seed.client_id), UUID(seed.worker_id), UUID(seed.job_id), seed.listing_id)
+            connection.execute(
+                text(
+                    "UPDATE jobs SET status = :s, failure_reason = :f,"
+                    " terminal_at = clock_timestamp() - make_interval(secs => CAST(:secs AS double precision))"
+                    " WHERE id = :j"
+                ),
+                {"s": status, "f": failure, "secs": age.total_seconds(), "j": job_id},
+            )
+            if categories is not None:
+                connection.execute(
+                    text(
+                        "INSERT INTO job_reputation_contributions (job_id, worker_id, initial_category,"
+                        " effective_category, applied_at, updated_at) VALUES (:j, :w, :i, :e, now(), now())"
+                    ),
+                    {"j": job_id, "w": worker_id, "i": categories[0], "e": categories[1]},
+                )
+        else:
+            from test_schema_constraints import add_listing, add_user, add_worker
+
+            client = UUID(add_user(connection, "CLIENT"))
+            _, wid = add_worker(connection)
+            listing, worker_id, job_id = add_listing(connection, wid), None, None
+        connection.execute(
+            text(
+                "INSERT INTO escrow_intents (intent_id, client_id, request_key, listing_id, requested_gpu_count,"
+                " duration_seconds, created_at, admit_by, quote_committed_at, request_sha256,"
+                " price_per_gpu_second_base_units, price_version, listing_version, chain_id, contract, deployment_id,"
+                " escrow_id, payer, payee, amount, expires_at, provider_ref, provider_version, payer_binding_id,"
+                " payer_binding_version, signature, quote_published_at, state, decided_at, job_id) VALUES (:i, :c,"
+                " :key, :l, 1, 60, now() - interval '9 days', now() + interval '1 day', now() - interval '9 days',"
+                " :sha, 2, 2, 2, :chain, :contract, :deployment, :escrow, :payer, :payee, :amount, 1800000000,"
+                " :provider, 1, :binding, 1, :sig, now() - interval '9 days', :state,"
+                " timestamptz '2026-01-01 00:00:00+00' + make_interval(secs => CAST(:offset AS double precision)), :job)"
+            ),
+            {
+                "i": intent_id, "c": client, "key": f"k-{intent_id}", "l": listing, "sha": b"\x01" * 32,
+                "chain": stream.chain_id, "contract": stream.contract, "deployment": stream.deployment_id,
+                "escrow": escrow, "payer": b"\x04" * 20, "payee": b"\x05" * 20, "amount": intent_amount,
+                "provider": b"\x06" * 32, "binding": uuid4(), "sig": b"\x07" * 65, "state": state,
+                "offset": decided_offset or number, "job": job_id,
+            },
+        )
+    if indexed:
+        with database.begin() as connection:
+            connection.execute(text(f"SET LOCAL ROLE {INDEXER}"))
+            index_stream(connection, stream, escrow, amount=120, bound=bound, age_seconds=stamp_age)
+    return World(intent_id, worker_id, job_id, stream, escrow)
+
+
+def actions(database: Engine) -> list:
+    with database.connect() as connection:
+        return [tuple(r) for r in connection.execute(text("SELECT kind, decision, obligation_id FROM chain_actions"))]
+
+
+def new_id() -> bytes:
+    return uuid4().bytes * 2
+
+
+# --- decisions ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "decision"),
+    [
+        ({}, Decision.PAY),
+        ({"status": "FAILED", "failure": "WORKER_FAULT", "categories": ("WORKER_FAULT", "WORKER_FAULT")}, Decision.REFUND),
+        ({"status": "FAILED", "failure": "JOB_FAULT", "categories": ("NONE", "NONE")}, Decision.REFUND),
+        ({"status": "CANCELLED", "categories": None, "age": timedelta(0)}, Decision.REFUND),
+        ({"status": "FAILED", "failure": "SYSTEM_FAULT", "categories": None, "age": timedelta(0)}, Decision.REFUND),
+        ({"state": "ABORTED_NO_JOB", "categories": None}, Decision.REFUND),
+    ],
+    ids=("pay", "worker-fault", "job-fault", "cancelled", "system-fault", "no-job-abort"),
+)
+def test_bset_n_21_each_lawful_end_enqueues_one_settle_with_its_decision(database, store, kwargs, decision) -> None:  # noqa: ANN001
+    one = world(database, **kwargs)
+    result = store.decide(intent_id=one.intent_id, proposed_action_id=new_id())
+    assert result.outcome is SettleOutcome.ENQUEUED and result.settlement.decision is decision
+    assert actions(database) == [("SETTLE", int(decision), one.intent_id)]
+
+
+def test_bset_n_22_r290_01_an_open_window_holds_and_stays_discoverable(database, store) -> None:  # noqa: ANN001
+    one = world(database, age=timedelta(hours=167))
+    result = store.decide(intent_id=one.intent_id, proposed_action_id=new_id())
+    assert (result.outcome, result.hold) == (SettleOutcome.HELD, HoldReason.DISPUTE_WINDOW_OPEN)
+    assert actions(database) == []
+    assert [o.intent_id for o in store.find_undecided(limit=10)] == [one.intent_id]
+
+
+def test_bset_n_23_r290_02_a_later_decider_gets_the_first_committed_identity(database, store) -> None:  # noqa: ANN001
+    one = world(database)
+    first = store.decide(intent_id=one.intent_id, proposed_action_id=new_id())
+    second = store.decide(intent_id=one.intent_id, proposed_action_id=new_id())
+    assert first.outcome is SettleOutcome.ENQUEUED and second.outcome is SettleOutcome.ALREADY_DECIDED
+    assert second.settlement == first.settlement == store.read_settlement(intent_id=one.intent_id)
+    assert len(actions(database)) == 1
+    assert store.find_undecided(limit=10) == ()
+
+
+def test_bset_n_24_r290_02_eight_barrier_joined_deciders_commit_one_action(database, manager_engine) -> None:  # noqa: ANN001
+    one = world(database)
+    barrier = threading.Barrier(8)
+    results = []
+
+    def decider() -> None:
+        own = PostgresSettlementStore(make_unit(manager_engine), factory=FixtureFactory(), max_checkpoint_age=AGE)
+        barrier.wait(timeout=30)
+        results.append(own.decide(intent_id=one.intent_id, proposed_action_id=new_id()))
+
+    threads = [threading.Thread(target=decider) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(r.outcome.value for r in results) == ["ALREADY_DECIDED"] * 7 + ["ENQUEUED"]
+    assert len({r.settlement.action_id for r in results}) == 1 and len(actions(database)) == 1
+
+
+class _LostAfterCommit(PostgresUnitOfWork):
+    def write(self, work, *, report=None):  # noqa: ANN001, ANN201
+        return CommitUnknown(None, super().write(work, report=report).value)
+
+
+class _LostWithRollback(PostgresUnitOfWork):
+    def write(self, work, *, report=None):  # noqa: ANN001, ANN201
+        return CommitUnknown(None, super().write(lambda tx: Abandon(work(tx)), report=report).value)
+
+
+@pytest.mark.parametrize("unit_class", (_LostAfterCommit, _LostWithRollback), ids=("committed", "rolled-back"))
+def test_bset_n_25_r290_07_a_lost_acknowledgement_is_settled_by_readback_and_keeps_the_id(  # noqa: ANN001
+    database, store, manager_engine, unit_class
+) -> None:
+    one = world(database)
+    committed = unit_class is _LostAfterCommit
+    lost = PostgresSettlementStore(make_unit(manager_engine, unit_class), factory=FixtureFactory(), max_checkpoint_age=AGE)
+    proposed = new_id()
+    with pytest.raises(CommitOutcomeUnknown):
+        lost.decide(intent_id=one.intent_id, proposed_action_id=proposed)
+    stored = store.read_settlement(intent_id=one.intent_id)
+    assert (stored is not None) is committed
+    again = store.decide(intent_id=one.intent_id, proposed_action_id=proposed if not committed else new_id())
+    assert again.outcome is (SettleOutcome.ALREADY_DECIDED if committed else SettleOutcome.ENQUEUED)
+    assert again.settlement.action_id == (stored.action_id if committed else proposed)
+
+
+# --- evidence -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "outcome"),
+    [
+        ({"indexed": False}, SettleOutcome.EVIDENCE_UNAVAILABLE),  # no checkpoint
+        ({"stamp_age": 7200}, SettleOutcome.EVIDENCE_UNAVAILABLE),  # stale checkpoint block
+        ({"bound": False}, SettleOutcome.NOT_FUNDED),  # FUNDED, not BOUND
+        ({"intent_amount": 121}, SettleOutcome.CONFLICT),  # stored terms differ from the finalized escrow
+    ],
+    ids=("no-checkpoint", "stale", "unbound", "terms-differ"),
+)
+def test_bset_n_26_r290_05_missing_stale_unbound_or_contradicting_evidence_writes_nothing(database, store, kwargs, outcome) -> None:  # noqa: ANN001
+    one = world(database, **kwargs)
+    assert store.decide(intent_id=one.intent_id, proposed_action_id=new_id()).outcome is outcome
+    assert actions(database) == []
+    assert [o.intent_id for o in store.find_undecided(limit=10)] == [one.intent_id]  # still discoverable
+
+
+def test_bset_n_27_r290_05_a_quarantined_stream_refuses_a_new_decision_but_not_the_replay(database, store) -> None:  # noqa: ANN001
+    refused = world(database)
+    decided = world(database)
+    assert store.decide(intent_id=decided.intent_id, proposed_action_id=new_id()).outcome is SettleOutcome.ENQUEUED
+    with database.begin() as connection:
+        connection.execute(text(f"SET LOCAL ROLE {INDEXER}"))
+        connection.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = 'FIXTURE_QUARANTINE'"))
+    assert store.decide(intent_id=refused.intent_id, proposed_action_id=new_id()).outcome is SettleOutcome.EVIDENCE_UNAVAILABLE
+    assert store.decide(intent_id=decided.intent_id, proposed_action_id=new_id()).outcome is SettleOutcome.ALREADY_DECIDED
+    assert len(actions(database)) == 1
+
+
+# --- Worker hold ----------------------------------------------------------------------
+
+
+def hold(database: Engine, worker_id: UUID) -> None:
+    with database.begin() as connection:
+        connection.execute(
+            text("UPDATE workers SET security_hold = true, security_hold_version = 1 WHERE id = :w"), {"w": worker_id}
+        )
+
+
+def test_bset_n_28_q3_a_held_worker_defers_pay_durably_and_never_a_refund_or_a_replay(database, store) -> None:  # noqa: ANN001
+    paying = world(database)
+    refunding = world(database, status="FAILED", failure="WORKER_FAULT", categories=("WORKER_FAULT", "WORKER_FAULT"))
+    hold(database, paying.worker_id)
+    hold(database, refunding.worker_id)
+    result = store.decide(intent_id=paying.intent_id, proposed_action_id=new_id())
+    assert (result.outcome, result.hold) == (SettleOutcome.HELD, HoldReason.WORKER_SECURITY_HOLD)
+    assert store.decide(intent_id=refunding.intent_id, proposed_action_id=new_id()).settlement.decision is Decision.REFUND
+    assert actions(database) == [("SETTLE", 2, refunding.intent_id)]
+    assert paying.intent_id in [o.intent_id for o in store.find_undecided(limit=10)]  # durable, not discarded
+
+
+def test_bset_n_28_q3_a_hold_set_after_the_decision_does_not_turn_it_into_a_conflict(database, store) -> None:  # noqa: ANN001
+    one = world(database)
+    first = store.decide(intent_id=one.intent_id, proposed_action_id=new_id())
+    hold(database, one.worker_id)
+    assert store.decide(intent_id=one.intent_id, proposed_action_id=new_id()).settlement == first.settlement
+
+
+# --- discovery fairness ---------------------------------------------------------------
+
+
+def test_bset_n_29_r290_07_a_held_prefix_cannot_starve_a_later_eligible_obligation(database, store) -> None:  # noqa: ANN001
+    held = [world(database, age=timedelta(hours=1), decided_offset=10 + n) for n in range(3)]
+    eligible = world(database, decided_offset=100)
+    seen: list[UUID] = []
+    cursor = None
+    for _ in range(3):
+        page = store.find_undecided(limit=2, after=cursor)
+        if not page:
+            break
+        for item in page:
+            result = store.decide(intent_id=item.intent_id, proposed_action_id=new_id())
+            seen.append(item.intent_id)
+            assert (result.outcome is SettleOutcome.ENQUEUED) is (item.intent_id == eligible.intent_id)
+        cursor = DiscoveryCursor(page[-1].decided_at, page[-1].intent_id)
+    assert set(seen) == {w.intent_id for w in held} | {eligible.intent_id}
+    kinds = {o.kind for o in store.find_undecided(limit=10)}
+    assert kinds == {ObligationKind.ADMITTED_JOB}
+
+
+# --- direct INSERT as the Manager (the backstop) --------------------------------------
+
+INSERT = (
+    "INSERT INTO chain_actions (id, chain_id, target_contract, deployment_id, action_id, kind, selector, calldata,"
+    " decision, expected_digest, business_id, obligation_id) VALUES (:id, :chain, :contract, :deployment, :action,"
+    " 'SETTLE', :selector, :calldata, :decision, :digest, :business, :obligation)"
+)
+
+
+def direct(engine: Engine, one: World, decision: int, *, escrow: bytes | None = None) -> None:
+    action = FixtureFactory().build(
+        escrow=EscrowRef(one.stream, escrow or one.escrow), decision=Decision(decision), action_id=new_id(),
+        obligation_id=one.intent_id,
+    )
+    with engine.begin() as connection:
+        connection.execute(
+            text(INSERT),
+            {
+                "id": uuid4(), "chain": one.stream.chain_id, "contract": one.stream.contract,
+                "deployment": one.stream.deployment_id, "action": action.action_id, "selector": action.selector,
+                "calldata": action.calldata, "decision": decision, "digest": action.expected_digest,
+                "business": action.business_id, "obligation": one.intent_id,
+            },
+        )
+
+
+def refused(engine: Engine, one: World, decision: int, **kwargs: object) -> str:
+    with pytest.raises(DBAPIError) as caught:
+        direct(engine, one, decision, **kwargs)
+    return caught.value.orig.diag.constraint_name or caught.value.orig.sqlstate
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "wrong"),
+    [
+        ({}, 2),  # a SUCCESS outcome refunded
+        ({"status": "FAILED", "failure": "WORKER_FAULT", "categories": ("WORKER_FAULT", "WORKER_FAULT")}, 1),
+        ({"age": timedelta(hours=1)}, 1),  # window open
+        ({"status": "CANCELLED", "categories": None, "age": timedelta(0)}, 1),
+        ({"state": "ABORTED_NO_JOB", "categories": None}, 1),
+        ({"bound": False}, 1),
+        ({"indexed": False}, 1),
+    ],
+    ids=("success-refunded", "fault-paid", "window-open", "cancelled-paid", "abort-paid", "unbound", "no-checkpoint"),
+)
+def test_bset_n_30_r290_08_the_backstop_refuses_an_unlawful_direct_insert(database, manager_engine, kwargs, wrong) -> None:  # noqa: ANN001
+    one = world(database, **kwargs)
+    assert refused(manager_engine, one, wrong) == "trg_chain_actions_settle_backstop"
+    assert actions(database) == []
+
+
+def test_bset_n_30_the_backstop_refuses_wrong_escrow_unknown_intent_and_a_held_pay(database, manager_engine) -> None:  # noqa: ANN001
+    one = world(database)
+    assert refused(manager_engine, one, 1, escrow=b"\x99" * 32) == "trg_chain_actions_settle_backstop"
+    ghost = World(uuid4(), None, None, one.stream, one.escrow)
+    assert refused(manager_engine, ghost, 2) == "trg_chain_actions_settle_backstop"
+    hold(database, one.worker_id)
+    assert refused(manager_engine, one, 1) == "trg_chain_actions_settle_backstop"
+    assert actions(database) == []
+
+
+def test_bset_n_30_a_lawful_direct_insert_is_accepted_and_a_second_is_refused(database, manager_engine) -> None:  # noqa: ANN001
+    one = world(database)
+    direct(manager_engine, one, 1)
+    with pytest.raises(DBAPIError) as caught:
+        direct(manager_engine, one, 1)
+    assert caught.value.orig.sqlstate == "23505"
+    assert len(actions(database)) == 1
+
+
+def test_bset_n_31_the_api_login_cannot_insert_a_settle_row(database, logins: Logins) -> None:  # noqa: F811
+    one = world(database)
+    api = logins.track(create_engine(logins.url(API_LOGIN)))
+    with pytest.raises(DBAPIError) as caught:
+        direct(api, one, 1)
+    assert caught.value.orig.sqlstate in {"42501"}
+
+
+# --- grants and migration -------------------------------------------------------------
+
+
+def test_bset_n_32_the_manager_reads_only_the_listed_columns(database, manager_engine) -> None:  # noqa: ANN001
+    with manager_engine.connect() as connection:
+        for statement in (
+            "SELECT intent_id, state, job_id, escrow_id, payer, payee, amount FROM escrow_intents",
+            "SELECT id, job_id, status, decision FROM disputes",
+            "SELECT block_number, block_hash, block_timestamp FROM chain_blocks",
+        ):
+            connection.execute(text(statement)).all()
+    for statement in (
+        "SELECT signature FROM escrow_intents",
+        "SELECT reason FROM disputes",
+        "SELECT decision_reason FROM disputes",
+        "SELECT parent_hash FROM chain_blocks",
+        "SELECT topics FROM chain_events",
+        "SELECT decision FROM chain_actions",
+        "SELECT calldata FROM chain_actions",
+    ):
+        with pytest.raises(DBAPIError) as caught, manager_engine.connect() as connection:
+            connection.execute(text(statement))
+        assert caught.value.orig.sqlstate == "42501", statement
+
+
+def test_bset_n_33_the_delta_refuses_a_second_upgrade_and_a_downgrade_over_evidence(database, alembic_config) -> None:  # noqa: ANN001
+    script = ScriptDirectory.from_config(alembic_config)
+    delta = load_delta()
+    with pytest.raises(Exception, match="already exist"), database.begin() as connection:
+        delta.apply_upgrade(connection, script)
+    one = world(database)
+    action = FixtureFactory().build(
+        escrow=EscrowRef(one.stream, one.escrow), decision=Decision.PAY, action_id=new_id(), obligation_id=one.intent_id
+    )
+    with database.begin() as connection:  # the owner is not a Manager: the SETTLE row is evidence
+        connection.execute(
+            text(INSERT),
+            {
+                "id": uuid4(), "chain": one.stream.chain_id, "contract": one.stream.contract,
+                "deployment": one.stream.deployment_id, "action": action.action_id, "selector": action.selector,
+                "calldata": action.calldata, "decision": 1, "digest": action.expected_digest,
+                "business": action.business_id, "obligation": one.intent_id,
+            },
+        )
+    with pytest.raises(Exception, match="evidence"), database.begin() as connection:
+        delta.apply_downgrade(connection, script)
+    with database.begin() as connection:
+        connection.execute(text("ALTER TABLE chain_actions DISABLE TRIGGER USER"))
+        connection.execute(text("DELETE FROM chain_actions"))
+        connection.execute(text("ALTER TABLE chain_actions ENABLE TRIGGER USER"))
+    with database.begin() as connection:
+        delta.apply_downgrade(connection, script)
+    with database.begin() as connection:
+        delta.apply_upgrade(connection, script)

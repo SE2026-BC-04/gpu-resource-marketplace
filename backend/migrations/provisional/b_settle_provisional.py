@@ -1,0 +1,248 @@
+"""PROVISIONAL B-SETTLE schema delta (PROPOSED, outside the Alembic graph, not applied anywhere).
+
+``DEC-P3-BSETTLE-G3-02`` grants scoped G3 implementation. The final revision number and parent are assigned only after the
+accepted predecessor lands (lane: 0024 -> #295 B04B-P -> #292 B-ADMIT -> #290 B-SETTLE -> #291 B-DIS). This file therefore
+sits in ``migrations/provisional/`` where Alembic does not see it: the graph keeps ONE head and no predecessor file or
+``APPROVED_HEADS`` tuple is edited. At assignment it becomes ``versions/NNNN_settlement_obligation.py`` with
+``revision``, ``down_revision`` and ``APPROVED_HEADS`` set, and ``PARENT``/``predecessor_grants`` extended with the
+predecessors' own ``RUNTIME_GRANTS``; the DDL and the tests do not change.
+
+The functions take ``(bind, script)`` so that the native tests can run them on a database at the parent revision.
+
+Runtime privileges: ``gpm_manager_rw`` only. An additional permissive SETTLE-only INSERT policy, a SECURITY INVOKER backstop
+trigger, a partial discovery index and the narrow column reads that the table of ``TV2_B_SETTLE_G3_CANDIDATE.md`` lists
+as NEW. Nothing is revoked, no role or login is created, no table is added and nothing is granted to any other group.
+"""
+
+from __future__ import annotations
+
+import sqlalchemy as sa
+
+PARENT = "0024_listing_versions"
+PARENT_CHAIN = (
+    "0018_signed_result_read_grants",
+    "0019_storage_schema",
+    "0020_chain_index_schema",
+    "0021_wallet_binding_schema",
+    "0022_chain_relay_schema",
+    "0023_escrow_intent_schema",
+    PARENT,
+)
+ADMIN = "0017_admin_aggregate_grants"
+LOCK_TIMEOUT = "10s"
+APPROVED_HEADS = (PARENT,)  # provisional: the graph is unchanged. Final: (revision,)
+GROUP = "gpm_manager_rw"
+POLICY = "pl_chain_actions_manager_settle_insert"
+FUNCTION = "fn_chain_actions_settle_backstop"
+TRIGGER = "trg_chain_actions_settle_backstop"
+INDEX = "ix_escrow_intents_settle_discovery"
+
+RUNTIME_GRANTS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = tuple(
+    (GROUP, "SELECT", table, tuple(columns.split()))
+    for table, columns in (
+        (
+            "escrow_intents",
+            "intent_id state job_id decided_at quote_committed_at chain_id contract deployment_id escrow_id payer payee"
+            " amount expires_at",
+        ),
+        ("disputes", "id job_id status decision"),
+        ("chain_blocks", "chain_id contract deployment_id block_number block_hash block_timestamp"),
+    )
+)
+
+_REFUSE = (
+    "RAISE EXCEPTION 'settle_backstop_refused' USING ERRCODE = 'integrity_constraint_violation', "
+    "CONSTRAINT = TG_NAME;"
+)
+
+POLICY_SQL = (
+    f"CREATE POLICY {POLICY} ON public.chain_actions AS PERMISSIVE FOR INSERT TO {GROUP} WITH CHECK (kind = 'SETTLE')"
+)
+
+# The database copy of settlement/policy.py. Lock order where applicable: Worker fence (shared, canonical key) -> intent
+# (immutable once decided, plain read) -> stream (shared, the Indexer's key) -> Job (FOR SHARE). The Worker hold is read
+# in a LATER statement than the fence. '168 hours' is elapsed time, never calendar days.
+FUNCTION_SQL = f"""
+CREATE FUNCTION public.{FUNCTION}() RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog
+AS $settle$
+DECLARE
+    v_state text; v_job uuid; v_chain bigint; v_contract bytea; v_deployment bytea; v_escrow bytea;
+    v_payer bytea; v_payee bytea; v_amount numeric; v_expires bigint; v_quoted timestamptz;
+    v_worker uuid; v_status text; v_reason text; v_terminal timestamptz;
+    v_initial text; v_effective text; v_by uuid; v_version smallint; v_found boolean;
+    v_dispute uuid; v_dstatus text; v_ddecision text; v_expected smallint; v_held boolean;
+BEGIN
+    SELECT state, job_id, chain_id, contract, deployment_id, escrow_id, payer, payee, amount, expires_at,
+           quote_committed_at
+      INTO v_state, v_job, v_chain, v_contract, v_deployment, v_escrow, v_payer, v_payee, v_amount, v_expires,
+           v_quoted
+      FROM public.escrow_intents WHERE intent_id = NEW.obligation_id;
+    IF NOT FOUND OR v_quoted IS NULL
+       OR (NEW.chain_id, NEW.target_contract, NEW.deployment_id, NEW.business_id)
+          IS DISTINCT FROM (v_chain, v_contract, v_deployment, v_escrow) THEN
+        {_REFUSE}
+    END IF;
+
+    IF v_state = 'ADMITTED' THEN
+        SELECT worker_id INTO v_worker FROM public.jobs WHERE id = v_job;
+        IF v_worker IS NULL THEN {_REFUSE} END IF;
+        PERFORM pg_advisory_xact_lock_shared(hashtextextended('gpm:worker-key:' || v_worker::text, 0));
+    ELSIF v_state <> 'ABORTED_NO_JOB' THEN
+        {_REFUSE}
+    END IF;
+
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended(
+        'chain_index:' || v_chain::text || ':' || encode(v_contract, 'hex') || ':' || encode(v_deployment, 'hex'), 0));
+
+    IF NOT EXISTS (SELECT 1 FROM public.indexer_checkpoints
+                    WHERE chain_id = v_chain AND contract = v_contract AND deployment_id = v_deployment
+                      AND quarantine_reason IS NULL)
+       OR NOT EXISTS (SELECT 1 FROM public.chain_escrows
+                       WHERE chain_id = v_chain AND contract = v_contract AND deployment_id = v_deployment
+                         AND escrow_id = v_escrow AND state = 2 AND binding_tx_hash IS NOT NULL
+                         AND payer = v_payer AND payee = v_payee AND amount = v_amount AND expires_at = v_expires) THEN
+        {_REFUSE}
+    END IF;
+
+    IF v_state = 'ABORTED_NO_JOB' THEN
+        v_expected := 2;
+    ELSE
+        PERFORM 1 FROM public.jobs WHERE id = v_job FOR SHARE;
+        SELECT true, status, failure_reason, terminal_at INTO v_found, v_status, v_reason, v_terminal
+          FROM public.jobs WHERE id = v_job AND worker_id = v_worker;
+        IF v_found IS NOT TRUE OR v_terminal IS NULL THEN {_REFUSE} END IF;
+        IF v_status = 'CANCELLED' OR v_reason = 'SYSTEM_FAULT' THEN
+            v_expected := 2;
+        ELSE
+            SELECT true, initial_category, effective_category, corrected_by_dispute_id, correction_version
+              INTO v_found, v_initial, v_effective, v_by, v_version
+              FROM public.job_reputation_contributions WHERE job_id = v_job;
+            IF v_found IS NOT TRUE
+               OR v_initial IS DISTINCT FROM CASE
+                    WHEN v_status = 'COMPLETED' THEN 'SUCCESS'
+                    WHEN v_reason = 'WORKER_FAULT' THEN 'WORKER_FAULT'
+                    WHEN v_reason = 'JOB_FAULT' THEN 'NONE' END THEN
+                {_REFUSE}
+            END IF;
+            SELECT id, status, decision INTO v_dispute, v_dstatus, v_ddecision
+              FROM public.disputes WHERE job_id = v_job;
+            IF v_dispute IS NULL THEN
+                IF clock_timestamp() < v_terminal + interval '168 hours'
+                   OR v_version <> 0 OR v_by IS NOT NULL OR v_effective <> v_initial THEN {_REFUSE} END IF;
+            ELSIF v_dstatus <> 'RESOLVED' THEN
+                {_REFUSE}
+            ELSIF v_ddecision = 'UPHELD' THEN
+                IF v_version <> 1 OR v_by IS DISTINCT FROM v_dispute THEN {_REFUSE} END IF;
+            ELSIF v_version <> 0 OR v_by IS NOT NULL OR v_effective <> v_initial THEN
+                {_REFUSE}
+            END IF;
+            v_expected := CASE WHEN v_effective = 'SUCCESS' THEN 1 ELSE 2 END;
+        END IF;
+        IF v_expected = 1 THEN
+            SELECT security_hold INTO v_held FROM public.workers WHERE id = v_worker;  -- after the fence
+            IF v_held IS DISTINCT FROM false THEN {_REFUSE} END IF;
+        END IF;
+    END IF;
+
+    IF NEW.decision IS DISTINCT FROM v_expected THEN
+        {_REFUSE}
+    END IF;
+    RETURN NEW;
+END;
+$settle$
+"""
+
+TRIGGER_SQL = (
+    f"CREATE TRIGGER {TRIGGER} BEFORE INSERT ON public.chain_actions FOR EACH ROW WHEN (NEW.kind = 'SETTLE')"
+    f" EXECUTE FUNCTION public.{FUNCTION}()"
+)
+INDEX_SQL = (
+    f"CREATE INDEX {INDEX} ON public.escrow_intents (decided_at, intent_id)"
+    " WHERE state IN ('ADMITTED', 'ABORTED_NO_JOB')"
+)
+
+
+def refuse(message: str) -> RuntimeError:
+    return RuntimeError(
+        f"Settlement schema refused: {message}. The revision is rolled back as a whole; nothing was changed"
+    )
+
+
+def predecessor_grants(script) -> tuple:  # noqa: ANN001
+    admin = script.get_revision(ADMIN).module
+    grants = admin.RUNTIME_GRANTS
+    for earlier in PARENT_CHAIN:
+        grants += script.get_revision(earlier).module.RUNTIME_GRANTS
+    return grants
+
+
+def _verify(bind: sa.engine.Connection, script, *, granted: bool) -> None:  # noqa: ANN001
+    admin = script.get_revision(ADMIN).module
+    admin.verify(bind, script, predecessor_grants(script) + (RUNTIME_GRANTS if granted else ()))
+
+
+def _present(bind: sa.engine.Connection) -> list[str]:
+    found = list(
+        bind.execute(
+            sa.text("SELECT proname FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname = :n"),
+            {"n": FUNCTION},
+        ).scalars()
+    )
+    found += list(
+        bind.execute(
+            sa.text("SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relname = :n"),
+            {"n": INDEX},
+        ).scalars()
+    )
+    found += list(
+        bind.execute(
+            sa.text("SELECT polname FROM pg_policy WHERE polrelid = 'public.chain_actions'::regclass AND polname = :n"),
+            {"n": POLICY},
+        ).scalars()
+    )
+    return found
+
+
+def apply_upgrade(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
+    script.get_revision(ADMIN).module.preflight(bind, script)
+    versions = list(bind.execute(sa.text("SELECT version_num FROM public.alembic_version")).scalars())
+    if versions != [PARENT]:
+        raise refuse(f"public.alembic_version must hold exactly [{PARENT!r}], found {versions!r}")
+    heads = script.get_heads()
+    if len(heads) != 1 or heads[0] not in APPROVED_HEADS:
+        raise refuse(f"the migration graph must have one approved head {APPROVED_HEADS!r}, found {sorted(heads)!r}")
+    _verify(bind, script, granted=False)
+    existing = _present(bind)
+    if existing:
+        raise refuse(f"these objects already exist: {existing!r}")
+    bind.execute(sa.text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
+    bind.execute(sa.text("LOCK TABLE public.chain_actions, public.escrow_intents IN ACCESS EXCLUSIVE MODE"))
+    for statement in (POLICY_SQL, INDEX_SQL, FUNCTION_SQL):
+        bind.execute(sa.text(statement))
+    bind.execute(sa.text(f"REVOKE ALL ON FUNCTION public.{FUNCTION}() FROM PUBLIC"))
+    for group, privilege, table, columns in RUNTIME_GRANTS:
+        bind.execute(sa.text(f"GRANT {privilege} ({', '.join(columns)}) ON public.{table} TO {group}"))
+    _verify(bind, script, granted=True)
+    bind.execute(sa.text(TRIGGER_SQL))
+
+
+def apply_downgrade(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
+    script.get_revision(ADMIN).module.preflight(bind, script)
+    bind.execute(sa.text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
+    bind.execute(sa.text("LOCK TABLE public.chain_actions, public.escrow_intents IN ACCESS EXCLUSIVE MODE"))
+    if bind.execute(sa.text("SELECT EXISTS (SELECT 1 FROM public.chain_actions WHERE kind = 'SETTLE')")).scalar():
+        raise refuse("a SETTLE action exists; it is evidence and there is no override")
+    for statement in (
+        f"DROP TRIGGER {TRIGGER} ON public.chain_actions",
+        f"DROP FUNCTION public.{FUNCTION}()",
+        f"DROP POLICY {POLICY} ON public.chain_actions",
+        f"DROP INDEX public.{INDEX}",
+    ):
+        bind.execute(sa.text(statement))
+    # Revoke exactly the grants this delta added; an inherited column is never touched (none overlaps: see tests).
+    for group, privilege, table, columns in RUNTIME_GRANTS:
+        bind.execute(sa.text(f"REVOKE {privilege} ({', '.join(columns)}) ON public.{table} FROM {group}"))
+    _verify(bind, script, granted=False)
