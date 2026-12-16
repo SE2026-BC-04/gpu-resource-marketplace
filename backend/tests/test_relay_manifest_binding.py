@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -163,6 +164,60 @@ def test_all_approved_positive_action_vectors_validate(case):
     assert checked.tx_hash == attempt.tx_hash
     assert checked.target == binding.contracts[_ACTION_CONTRACT[action.kind]]
     assert checked.sender == lane.signer
+
+
+@pytest.mark.parametrize("case", POSITIVE["replacementCases"], ids=lambda c: c["id"])
+def test_approved_replacement_vector_validates_only_with_matching_unresolved_attempt(case):
+    action_ref, action, binding, lane, attempt, fees, proof = _bundle(case)
+    replaced_id = UUID(int=76)
+    old_fee = TEST_MAX_FEE - 20
+    old_priority = TEST_PRIORITY_FEE - 1
+    target = binding.contracts[_ACTION_CONTRACT[action.kind]]
+    old_raw = _sign(
+        _KEYS[p.SIGNER_ROLE_OF[action.kind]],
+        binding.chain_id,
+        attempt.nonce,
+        target,
+        action.calldata,
+        gas=TEST_GAS_LIMIT,
+        fee=old_fee,
+        priority=old_priority,
+    )
+    previous = p.StoredAttempt(
+        replaced_id,
+        action_ref,
+        attempt.nonce,
+        old_raw,
+        transaction_hash(old_raw),
+        "UNRESOLVED",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    replacement = replace(attempt, replaces=replaced_id)
+    replacement_fees = replace(fees, replaces=replaced_id)
+    previous_fees = AttemptFeeAuthority(
+        action_ref, attempt.nonce, TEST_GAS_LIMIT, old_fee, old_priority, None
+    )
+
+    checked = validate_signed_attempt(
+        action_ref=action_ref,
+        action=action,
+        lane=lane,
+        attempt=replacement,
+        binding=binding,
+        fee_authority=replacement_fees,
+        previous=previous,
+        previous_fee_authority=previous_fees,
+    )
+    assert checked.tx_hash == replacement.tx_hash
+    assert checked.nonce == previous.nonce
+    assert checked.max_fee_per_gas > previous_fees.max_fee_per_gas
+    assert checked.max_priority_fee_per_gas > previous_fees.max_priority_fee_per_gas
 
 
 def _first_negative_by_check() -> dict[str, dict]:
