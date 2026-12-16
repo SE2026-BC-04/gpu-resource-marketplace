@@ -102,3 +102,29 @@ Inputs are TV3's frozen ones (C-ABI `CONTRACTS.md` sections 4 and 10, `abi/signa
 `calldata` is the selector followed by the ABI-encoded call arguments including `actionId` (position per TV3); `calldata[0:4] = selector` is already a CHECK of `chain_actions`. The `0025` guard compares `kind`, `expected_digest`, `obligation_id`, `state` and the stream; the Manager cannot read `selector`, `calldata` or `business_id`, so those three are checked by the builder's tests, not by the database.
 
 **Proposed clear on `NOT_APPLICABLE` (inert, for TV1 to authorize).** Per TV3, a successful registry call always emits its event, so the only lawful end without one is the relay closing the action `NOT_APPLICABLE` with `PROVIDER_VERSION_PASSED`, defined in `0022` for update, deactivate and reactivate only. A register action cannot be closed that way: it stays pending (fail closed) until its event or an incident resolution. Timeout, RPC or broadcast acknowledgement, a pending or unknown attempt, an expected digest without its event, `CONFLICT` and a reorg never clear. The path: one guard branch that clears the pending columns, changes no finalized column and bumps `version` by one, accepted only when (a) the matching `chain_actions` row (same stream, action id, digest, obligation = this row) has `state = 'NOT_APPLICABLE'` and `precondition_code = 'PROVIDER_VERSION_PASSED'`, (b) the kind is not register, and (c) the writer holds the stream fence. It needs `SELECT (state, precondition_code)` on `chain_actions` for the clearing role (Manager already has `state`). Not in `0025`; the decision on the role and the grant is TV1's.
+
+## 11. Obligation identity: what the single store guarantees, and the gaps
+
+Accepted direction (A-RELAY): `chain_actions.obligation_id` is the `provider_registrations.id` of the row the action acts on; no second store.
+
+What `0025` already guarantees:
+
+- `provider_registrations.id` is part of the immutable identity; the guard refuses any change to it, so the row id is stable for the life of the action.
+- While an action is open, `uq_provider_registrations_pending_action` allows at most one registration row per `pending_action_id` and per stream, and the guard requires the action to match the row's stream, action id, digest and `<kind>_PROVIDER`, with `obligation_id` equal to the row id and `state = 'PENDING'`. Borrowing, replaying or re-pointing an action is refused (R295-02 tests).
+- Prepare and the relay-action insert commit together, so a committed pending intent always has its action.
+
+Gaps, stated rather than closed (no schema change is planned for them):
+
+1. **No foreign key** from `chain_actions.obligation_id` to the row: `0022` types it as an opaque obligation identity shared with other kinds. An action inserted outside the store has no pending row. The relay's first-attempt gate must therefore require exactly one registration row with that id, the same stream, and `pending_action_id` and `pending_action_digest` equal to the action's. `0025` cannot enforce this from the registry side.
+2. **After the pending intent clears**, the row no longer names the action; the action keeps `obligation_id = row id`, so it stays resolvable by row id, but nothing in `0025` proves the pair afterwards. Auditing a finished action relies on `chain_actions` plus the event key stored on the row.
+3. **Selector, calldata and `business_id`** are not readable by the Manager and are not compared by the guard; the relay builder and TV3's vectors own them (pending the exact TV3 consumer vector confirmation).
+
+## 12. Projection input and open HANDOFF-04 items
+
+`PostgresProviderProjection.apply_finalized` takes a `FinalizedProviderEvent` keyed only by what a decoded log carries: kind, `provider_ref`, `action_id`, `action_digest`, version, block number, `tx_hash`, `log_index`. The adapter resolves the registration row inside its own transaction after the stream fence, requires the row's pending action id, digest and kind to equal the event's, and writes the pending intent's wallet and binding (deactivate keeps the finalized ones). No match returns `False` and changes nothing; a contradiction is refused by the `0025` guard. The Indexer gets no `chain_actions` access.
+
+Not in this revision (each needs a change to a guard fingerprint, a grant or a pinned definition, and is sequenced after the migration is shown to apply in CI):
+
+- the guarded no-event clear through the Manager, with the incremental `SELECT (precondition_code)` on `chain_actions`;
+- a forward guard enforcing the stream fence on direct `indexer_checkpoints` writes, with race tests in both orders including quarantine;
+- exact PostgreSQL 16 `pg_get_constraintdef` pins for the three CHECKs, to be copied from CI output.

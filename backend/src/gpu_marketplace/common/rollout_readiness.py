@@ -146,7 +146,7 @@ PROVIDER_GUARDS = (
     ),
 )
 PROVIDER_FINGERPRINTS = {
-    "fn_provider_registrations_guard": "7a1e382dfa5e5bbd0c3fb5b1168cda8f5259774aa02ffb9fdde96a162585b87e",
+    "fn_provider_registrations_guard": "c8e2509d90e9747821643ab69a62e5ff63af195e91a1a31528ccf645bbff2c4e",
     "fn_indexer_stream_verifications_guard": "6a96c19f4b58e3aaa0a2ea0561bcf5e78154442b7d27ff82ea47b38365c78aca",
 }
 LISTING_VERSION_FINGERPRINTS = {

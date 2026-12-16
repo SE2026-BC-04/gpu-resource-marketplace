@@ -330,18 +330,32 @@ class PostgresProviderPreparationStore(_Store):
 
 
 @dataclass(frozen=True)
-class FinalizedProjection:
-    """The one verified finalized event of the pending action, as the projection stores it."""
+class FinalizedProviderEvent:
+    """One finalized registry event, with only what a decoded log carries (no row id, no binding, no wallet).
 
-    row_id: UUID
-    chain_version: int
-    chain_active: bool
-    wallet: bytes
-    binding_id: UUID
-    binding_version: int
+    The adapter resolves the registration row and the pending intent inside its own transaction, after the stream fence;
+    the wallet and binding written to the projection are the pending intent's, never supplied by the caller. The
+    ``0025`` guard then checks the stored event (topic0, provider reference, action id, digest, version, data layout).
+    """
+
+    kind: ProviderKind
+    provider_ref: bytes
+    action_id: bytes
+    action_digest: bytes
+    version: int
     block_number: int
     tx_hash: bytes
     log_index: int
+
+    def __post_init__(self) -> None:
+        require(isinstance(self.kind, ProviderKind), "kind")
+        require_bytes(self.provider_ref, 32, "provider_ref", nonzero=True)
+        require_bytes(self.action_id, 32, "action_id", nonzero=True)
+        require_bytes(self.action_digest, 32, "action_digest", nonzero=True)
+        require(type(self.version) is int and self.version >= 1, "version")
+        require(type(self.block_number) is int and self.block_number >= 0, "block_number")
+        require_bytes(self.tx_hash, 32, "tx_hash")
+        require(type(self.log_index) is int and self.log_index >= 0, "log_index")
 
 
 class PostgresProviderProjection(_Store):
@@ -381,11 +395,25 @@ class PostgresProviderProjection(_Store):
 
         self._write(body, (EVIDENCE_GUARD,))
 
-    def apply_finalized(self, stream: DeploymentKey, projection: FinalizedProjection) -> None:
-        """Project the matching event and clear the pending intent; refused unless every part of it matches."""
+    def apply_finalized(self, stream: DeploymentKey, event: FinalizedProviderEvent) -> bool:
+        """Project the event of the pending action and clear the intent. False: no pending row matches, nothing changed.
 
-        def body(tx: Transaction) -> None:
+        An event of another party's provider, or one already applied, is a normal chain fact and returns False. A
+        pending row that the event contradicts is refused by the guard.
+        """
+
+        def body(tx: Transaction) -> bool:
             tx.execute(_EXCLUSIVE_LOCK, {"name": _stream_name(stream)})
+            row = tx.execute(_ROW, _key(stream, event.provider_ref)).first()
+            if (
+                row is None
+                or row.pending_action_id is None
+                or bytes(row.pending_action_id) != event.action_id
+                or bytes(row.pending_action_digest) != event.action_digest
+                or row.pending_kind != event.kind.value
+            ):
+                return False
+            deactivating = event.kind is ProviderKind.DEACTIVATE
             tx.execute(
                 text(
                     "UPDATE public.provider_registrations SET chain_version = :chain_version,"
@@ -396,16 +424,17 @@ class PostgresProviderProjection(_Store):
                     " pending_binding_version = NULL, pending_wallet = NULL WHERE id = :row_id"
                 ),
                 {
-                    "row_id": projection.row_id,
-                    "chain_version": projection.chain_version,
-                    "chain_active": projection.chain_active,
-                    "wallet": projection.wallet,
-                    "binding_id": projection.binding_id,
-                    "binding_version": projection.binding_version,
-                    "block_number": projection.block_number,
-                    "tx_hash": projection.tx_hash,
-                    "log_index": projection.log_index,
+                    "row_id": row.id,
+                    "chain_version": event.version,
+                    "chain_active": not deactivating,
+                    "wallet": row.wallet if deactivating else row.pending_wallet,
+                    "binding_id": row.wallet_binding_id if deactivating else row.pending_binding_id,
+                    "binding_version": row.wallet_binding_version if deactivating else row.pending_binding_version,
+                    "block_number": event.block_number,
+                    "tx_hash": event.tx_hash,
+                    "log_index": event.log_index,
                 },
             )
+            return True
 
-        self._write(body, (PROVIDER_GUARD,))
+        return self._write(body, (PROVIDER_GUARD,))

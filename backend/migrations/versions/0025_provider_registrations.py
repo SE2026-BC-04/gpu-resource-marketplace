@@ -365,8 +365,8 @@ BEGIN
                 OR ev.action_id IS DISTINCT FROM OLD.pending_action_id
                 OR ev.action_digest IS DISTINCT FROM OLD.pending_action_digest
                 OR pg_catalog.octet_length(ev.data) <> 64
-                OR pg_catalog.substring(ev.data FROM 1 FOR 24) <> decode(repeat('00', 24), 'hex')
-                OR pg_catalog.substring(ev.data FROM 33 FOR 32) <> OLD.pending_action_digest
+                OR pg_catalog.substr(ev.data, 1, 24) <> decode(repeat('00', 24), 'hex')
+                OR pg_catalog.substr(ev.data, 33, 32) <> OLD.pending_action_digest
                 OR event_version <> NEW.chain_version, true);
         END IF;
         IF NOT refused THEN
@@ -378,9 +378,9 @@ BEGIN
                         IS DISTINCT FROM ROW(OLD.wallet, OLD.wallet_binding_id, OLD.wallet_binding_version), true);
             ELSE
                 refused := coalesce(pg_catalog.cardinality(ev.topics) <> 4 OR ev.topics[first_topic + 3] <> ev.action_id
-                    OR pg_catalog.substring(ev.topics[first_topic + 2] FROM 1 FOR 12) <> decode(repeat('00', 12), 'hex'), true);
+                    OR pg_catalog.substr(ev.topics[first_topic + 2], 1, 12) <> decode(repeat('00', 12), 'hex'), true);
                 IF NOT refused THEN
-                    event_wallet := pg_catalog.substring(ev.topics[first_topic + 2] FROM 13 FOR 20);
+                    event_wallet := pg_catalog.substr(ev.topics[first_topic + 2], 13, 20);
                     refused := coalesce(NOT NEW.chain_active
                         OR NEW.wallet IS DISTINCT FROM event_wallet OR event_wallet <> OLD.pending_wallet
                         OR NEW.wallet_binding_id IS DISTINCT FROM OLD.pending_binding_id
