@@ -138,20 +138,21 @@ class PublicNetworkManifest(BaseModel):
                         ]
                 public_contracts[contract.value] = public_entry
 
-            return cls.model_validate(
-                {
-                    "manifest_version": document["manifestVersion"],
-                    "revision": document["revision"],
-                    "manifest_class": document["manifestClass"],
-                    "deployment_id": document["deploymentId"],
-                    "previous_deployment_id": document["previousDeploymentId"],
-                    "environment": document["environment"],
-                    "chain_id": document["chainId"],
-                    "contracts": public_contracts,
-                }
-            )
+            public_document = {
+                "manifest_version": document["manifestVersion"],
+                "revision": document["revision"],
+                "manifest_class": document["manifestClass"],
+                "deployment_id": document["deploymentId"],
+                "previous_deployment_id": document["previousDeploymentId"],
+                "environment": document["environment"],
+                "chain_id": document["chainId"],
+                "contracts": public_contracts,
+            }
         except (KeyError, TypeError, ValueError):
             raise ValueError("C-ABI manifest is missing canonical public identity fields") from None
+
+        # Keep Pydantic's structured validation errors intact for callers and tests.
+        return cls.model_validate(public_document)
 
     @model_validator(mode="after")
     def validate_manifest_identity(self) -> PublicNetworkManifest:
