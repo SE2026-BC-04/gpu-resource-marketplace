@@ -21,6 +21,7 @@ from benchmarks.perf736.fixture_attestation import (
     FixtureAttestationError,
     fixture_dirty_marker_path,
     validate_replica_attestation,
+    process_start_identity,
     write_dirty_marker,
 )
 from benchmarks.perf736.fixture_database import FixtureDatabaseError, _validate_fixture_inventory, database_identity_from_connection
@@ -116,7 +117,7 @@ def test_replica_ready_check_requires_every_loopback_api() -> None:
 def test_replica_database_attestation_rejects_missing_mixed_or_wrong_targets() -> None:
     urls = ("http://127.0.0.1:59188", "http://127.0.0.1:59189")
     reports = [
-        {"state": "VERIFIED", "base_url": url, "pid": os.getpid(), "database_instance_sha256": "a" * 64}
+        {"state": "VERIFIED", "base_url": url, "pid": os.getpid(), "process_start_identity": process_start_identity(os.getpid()), "database_instance_sha256": "a" * 64}
         for url in urls
     ]
     validate_replica_reports(reports, urls, "a" * 64)
@@ -201,6 +202,7 @@ def test_api_child_verifies_live_database_identity_before_serving(
             "state": "VERIFIED",
             "base_url": "http://127.0.0.1:59188",
             "pid": os.getpid(),
+            "process_start_identity": process_start_identity(os.getpid()),
             "database_instance_sha256": expected_identity["server_instance_sha256"],
         }]
     else:
@@ -400,7 +402,7 @@ def test_database_lineage_marker_survives_postgres_restart_and_changes_on_databa
 def test_inventory_attestation_binds_fresh_plan_snapshot_and_every_live_replica() -> None:
     urls = ["http://127.0.0.1:59188", "http://127.0.0.1:59189"]
     attestation = {
-        "schema": "perf736.disposable-api-attestation.v1",
+        "schema": "perf736.disposable-api-attestation.v2",
         "state": "CLEAN",
         "attestation_id": "fresh-test-restore",
         "fixture_plan_sha256": "a" * 64,
@@ -412,7 +414,7 @@ def test_inventory_attestation_binds_fresh_plan_snapshot_and_every_live_replica(
             "database_lineage_sha256": "d" * 64,
         },
         "replicas": [
-            {"base_url": url, "pid": os.getpid(), "database_instance_sha256": "c" * 64}
+            {"base_url": url, "pid": os.getpid(), "process_start_identity": process_start_identity(os.getpid()), "database_instance_sha256": "c" * 64}
             for url in urls
         ],
     }
@@ -424,6 +426,36 @@ def test_inventory_attestation_binds_fresh_plan_snapshot_and_every_live_replica(
     dirty = {**attestation, "state": "DIRTY"}
     with pytest.raises(FixtureAttestationError, match="dirty"):
         validate_replica_attestation(dirty, plan_sha256="a" * 64, fixture_sha256="b" * 64, base_urls=urls)
+
+
+def test_inventory_attestation_rejects_reused_live_pid_with_different_generation(monkeypatch) -> None:
+    from benchmarks.perf736 import fixture_attestation
+
+    url = "http://127.0.0.1:59188"
+    attestation = {
+        "schema": "perf736.disposable-api-attestation.v2",
+        "state": "CLEAN",
+        "attestation_id": "reused-pid-test",
+        "fixture_plan_sha256": "a" * 64,
+        "fixture_snapshot_sha256": "b" * 64,
+        "dirty_marker": os.path.abspath("reused-pid-test.dirty"),
+        "database_identity": {
+            "database_name": "gpu_marketplace_perf736_test_unit",
+            "server_instance_sha256": "c" * 64,
+            "database_lineage_sha256": "d" * 64,
+        },
+        "replicas": [{
+            "base_url": url,
+            "pid": 1234,
+            "process_start_identity": "linux:100",
+            "database_instance_sha256": "c" * 64,
+        }],
+    }
+    monkeypatch.setattr(fixture_attestation, "process_is_alive", lambda _pid: True)
+    monkeypatch.setattr(fixture_attestation, "process_start_identity", lambda _pid: "linux:101")
+
+    with pytest.raises(FixtureAttestationError, match="process generation"):
+        validate_replica_attestation(attestation, plan_sha256="a" * 64, fixture_sha256="b" * 64, base_urls=[url])
 
 
 def test_mutation_dirty_marker_is_durable_private_and_never_replaced(tmp_path) -> None:

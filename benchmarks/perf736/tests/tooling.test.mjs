@@ -152,7 +152,7 @@ test("LDCFG-04 requires exact ADR-007 hosts, runtime topology, limits, images, n
   }
 });
 import { PROFILE, ACTIONS, cohortIdentity, deterministicUnit, selectAction, selectFixtureItem, scenarioOptions, validateAccountsManifest } from "../profile.mjs";
-import { fixtureDirtyMarkerPath, validateFixtureAttestation } from "../fixture-provenance.mjs";
+import { fixtureDirtyMarkerPath, processStartIdentity, validateFixtureAttestation } from "../fixture-provenance.mjs";
 import { resolve } from "node:path";
 import {
   buildFixturePlan,
@@ -376,14 +376,14 @@ test("account binding is identity-exact and retains only the fixture's authorize
   };
   const urls = ["http://127.0.0.1:59188"];
   const attestation = {
-    schema: "perf736.disposable-api-attestation.v1",
+    schema: "perf736.disposable-api-attestation.v2",
     state: "CLEAN",
     attestation_id: "fresh-fixture-launch",
     fixture_plan_sha256: plan.plan_sha256,
     fixture_snapshot_sha256: "b".repeat(64),
     dirty_marker: fixtureDirtyMarkerPath("f".repeat(64)),
     database_identity: { database_name: "gpu_marketplace_perf736_test_unit", server_instance_sha256: "c".repeat(64), database_lineage_sha256: "f".repeat(64) },
-    replicas: [{ base_url: urls[0], pid: process.pid, database_instance_sha256: "c".repeat(64) }],
+    replicas: [{ base_url: urls[0], pid: process.pid, process_start_identity: processStartIdentity(process.pid), database_instance_sha256: "c".repeat(64) }],
   };
   const actors = {
     schema: "perf736.actor-tokens.v1",
@@ -414,6 +414,8 @@ test("account binding is identity-exact and retains only the fixture's authorize
   assert.throws(() => buildAccountsManifest(plan, actors, "b".repeat(64), { ...provenance, dirtyMarkerExists: true }), /mutation-attempt marker/);
   assert.throws(() => validateFixtureAttestation({ ...attestation, fixture_snapshot_sha256: "e".repeat(64) }, { planSha256: plan.plan_sha256, fixtureSha256: "b".repeat(64), attestationSha256: "d".repeat(64), dirtyMarkerExists: false }), /snapshot/);
   assert.throws(() => validateFixtureAttestation({ ...attestation, dirty_marker: resolve("wrong-fixture.dirty") }, { planSha256: plan.plan_sha256, fixtureSha256: "b".repeat(64), attestationSha256: "d".repeat(64), dirtyMarkerExists: false }), /database lineage/);
+  const [processPlatform] = attestation.replicas[0].process_start_identity.split(":");
+  assert.throws(() => validateFixtureAttestation({ ...attestation, replicas: [{ ...attestation.replicas[0], process_start_identity: processPlatform + ":0" }] }, { planSha256: plan.plan_sha256, fixtureSha256: "b".repeat(64), attestationSha256: "d".repeat(64), dirtyMarkerExists: false }), /process generation/);
   const tampered = structuredClone(plan);
   tampered.listings[0].worker_id = tampered.workers[1].id;
   assert.throws(() => buildAccountsManifest(tampered, actors, "b".repeat(64), provenance), /fixture plan/);

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -18,6 +19,32 @@ export function fixtureDirtyMarkerPath(databaseLineageSha256) {
   return resolve(canonicalDirectory, `perf736-fixture-${databaseLineageSha256}.dirty`);
 }
 
+export function processStartIdentity(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 1) return null;
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync("/proc/" + pid + "/stat", "ascii");
+      const close = stat.lastIndexOf(")");
+      if (close < 0) return null;
+      const startTicks = stat.slice(close + 2).trim().split(/\s+/)[19];
+      return /^\d+$/.test(startTicks || "") ? "linux:" + startTicks : null;
+    } catch {
+      return null;
+    }
+  }
+  if (process.platform === "win32") {
+    const script = "[Console]::Out.Write((Get-Process -Id " + pid + " -ErrorAction Stop).StartTime.ToFileTimeUtc())";
+    const result = spawnSync("powershell.exe", [
+      "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script,
+    ], { encoding: "utf8", windowsHide: true, timeout: 5000 });
+    const filetime = result.stdout?.trim();
+    return !result.error && result.status === 0 && /^\d+$/.test(filetime || "")
+      ? "windows:" + filetime
+      : null;
+  }
+  return null;
+}
+
 export function sha256Text(value) {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
@@ -30,7 +57,7 @@ export function validateFixtureAttestation(attestation, {
   replicaUrls,
   requireLiveReplicas = true,
 } = {}) {
-  if (!attestation || attestation.schema !== "perf736.disposable-api-attestation.v1" || attestation.state !== "CLEAN") {
+  if (!attestation || attestation.schema !== "perf736.disposable-api-attestation.v2" || attestation.state !== "CLEAN") {
     throw new TypeError("fixture API attestation is missing or dirty");
   }
   if (attestation.fixture_plan_sha256 !== planSha256 || attestation.fixture_snapshot_sha256 !== fixtureSha256) {
@@ -62,16 +89,18 @@ export function validateFixtureAttestation(attestation, {
   if (attestation.replicas.some((replica) =>
     !Number.isSafeInteger(replica?.pid) || replica.pid < 1 ||
     replica.database_instance_sha256 !== database.server_instance_sha256 ||
-    typeof replica.base_url !== "string"
+    typeof replica.base_url !== "string" ||
+    typeof replica.process_start_identity !== "string" ||
+    !/^(?:linux|windows):\d+$/.test(replica.process_start_identity)
   )) throw new TypeError("fixture API replica set is incomplete or mixed");
   if (requireLiveReplicas && attestation.replicas.some((replica) => {
     try {
       process.kill(replica.pid, 0);
-      return false;
     } catch (error) {
-      return error?.code !== "EPERM";
+      if (error?.code !== "EPERM") return true;
     }
-  })) throw new TypeError("a fixture API replica from the verified launch is no longer active");
+    return processStartIdentity(replica.pid) !== replica.process_start_identity;
+  })) throw new TypeError("a fixture API replica no longer matches the verified process generation");
   if (dirtyMarkerExists) throw new TypeError("fixture has a mutation-attempt marker; restore it before campaign admission");
   return attestation;
 }

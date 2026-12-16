@@ -1,9 +1,11 @@
 """Fail-closed validation for PERF-736 restored-fixture/API identity receipts."""
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
 import re
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,7 @@ class FixtureAttestationError(RuntimeError):
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _DB_NAME = re.compile(r"gpu_marketplace_perf736_test_[a-z0-9]{1,16}\Z")
+_PROCESS_IDENTITY = re.compile(r"(?:linux|windows):[0-9]+\Z")
 
 
 def sha256_bytes(value: bytes) -> str:
@@ -62,6 +65,63 @@ def process_is_alive(pid: int) -> bool:
         return False
 
 
+def process_start_identity(pid: int) -> str | None:
+    """Return an OS process-generation token; fail closed on unsupported hosts."""
+    if type(pid) is not int or pid < 1:
+        return None
+    if sys.platform == "linux":
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+            close = stat.rfind(")")
+            if close < 0:
+                return None
+            fields = stat[close + 2:].split()
+            start_ticks = fields[19]
+            return f"linux:{start_ticks}" if start_ticks.isdecimal() else None
+        except (OSError, IndexError, UnicodeError):
+            return None
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+
+            class _FileTime(ctypes.Structure):
+                _fields_ = [("low", wintypes.DWORD), ("high", wintypes.DWORD)]
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            kernel.GetProcessTimes.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(_FileTime),
+                ctypes.POINTER(_FileTime),
+                ctypes.POINTER(_FileTime),
+                ctypes.POINTER(_FileTime),
+            ]
+            kernel.GetProcessTimes.restype = wintypes.BOOL
+            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel.CloseHandle.restype = wintypes.BOOL
+            handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return None
+            try:
+                created = _FileTime()
+                exited = _FileTime()
+                kernel_time = _FileTime()
+                user_time = _FileTime()
+                if not kernel.GetProcessTimes(
+                    handle, ctypes.byref(created), ctypes.byref(exited),
+                    ctypes.byref(kernel_time), ctypes.byref(user_time),
+                ):
+                    return None
+                filetime = (created.high << 32) | created.low
+                return f"windows:{filetime}"
+            finally:
+                kernel.CloseHandle(handle)
+        except Exception:
+            return None
+    return None
+
+
 def validate_replica_attestation(
     attestation: Mapping[str, Any],
     *,
@@ -73,7 +133,7 @@ def validate_replica_attestation(
     """Bind exact restored snapshot and every requested URL to launched API children."""
     if (
         type(attestation) is not dict
-        or attestation.get("schema") != "perf736.disposable-api-attestation.v1"
+        or attestation.get("schema") != "perf736.disposable-api-attestation.v2"
         or attestation.get("state") != "CLEAN"
         or attestation.get("fixture_plan_sha256") != plan_sha256
         or attestation.get("fixture_snapshot_sha256") != fixture_sha256
@@ -105,12 +165,18 @@ def validate_replica_attestation(
             or type(row.get("pid")) is not int
             or row["pid"] < 1
             or row.get("database_instance_sha256") != database["server_instance_sha256"]
+            or not isinstance(row.get("process_start_identity"), str)
+            or _PROCESS_IDENTITY.fullmatch(row["process_start_identity"]) is None
             for row in replicas
         )
     ):
         raise FixtureAttestationError("fixture API replica set is incomplete or mixed")
-    if require_live_processes and any(not process_is_alive(row["pid"]) for row in replicas):
-        raise FixtureAttestationError("a fixture API replica from the verified launch is no longer active")
+    if require_live_processes and any(
+        not process_is_alive(row["pid"])
+        or process_start_identity(row["pid"]) != row["process_start_identity"]
+        for row in replicas
+    ):
+        raise FixtureAttestationError("a fixture API replica no longer matches the verified process generation")
 
 
 def write_dirty_marker(path: str | Path, *, attestation_sha256: str, repository_root: str | Path) -> None:

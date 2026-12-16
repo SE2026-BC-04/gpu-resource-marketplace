@@ -27,7 +27,7 @@ from .fixture_database import (
     create_fixture_engine,
     database_identity_from_connection,
 )
-from .fixture_attestation import fixture_dirty_marker_path
+from .fixture_attestation import fixture_dirty_marker_path, process_start_identity
 from .fixture_provisioner import (
     assert_disposable_target,
     normalized_fixture_snapshot_sha256,
@@ -78,10 +78,14 @@ def _serve(
                 revision = connection.execute(text("SELECT version_num FROM public.alembic_version")).scalars().all()
                 if identity["server_instance_sha256"] != expected_instance_sha256 or revision != [expected_alembic_revision]:
                     raise DisposableApiReplicaError("API replica is connected to a different fixture or schema revision")
+            process_generation = process_start_identity(os.getpid())
+            if process_generation is None:
+                raise DisposableApiReplicaError("API replica process generation could not be attested")
             identity_queue.put({
                 "state": "VERIFIED",
                 "base_url": base_url,
                 "pid": os.getpid(),
+                "process_start_identity": process_generation,
                 "database_instance_sha256": identity["server_instance_sha256"],
             })
         finally:
@@ -189,6 +193,8 @@ def validate_replica_reports(reports: list[dict[str, object]], urls: tuple[str, 
             or report.get("database_instance_sha256") != instance_sha256
             or type(report.get("pid")) is not int
             or report["pid"] < 1
+            or not isinstance(report.get("process_start_identity"), str)
+            or process_start_identity(report["pid"]) != report["process_start_identity"]
             for report in reports
         )
     ):
@@ -271,7 +277,7 @@ def run_replicas(
         validate_replica_reports(verified, urls, identity["server_instance_sha256"])
         wait_until_ready(urls, processes, timeout_seconds=startup_timeout_seconds)
         attestation = {
-            "schema": "perf736.disposable-api-attestation.v1",
+            "schema": "perf736.disposable-api-attestation.v2",
             "state": "CLEAN",
             "attestation_id": str(uuid4()),
             "created_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -283,6 +289,7 @@ def run_replicas(
                 {
                     "base_url": report["base_url"],
                     "pid": report["pid"],
+                    "process_start_identity": report["process_start_identity"],
                     "database_instance_sha256": report["database_instance_sha256"],
                 }
                 for report in verified
