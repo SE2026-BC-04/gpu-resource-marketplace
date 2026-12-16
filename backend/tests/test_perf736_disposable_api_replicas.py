@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 import json
 import os
+import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -470,3 +471,25 @@ def test_mutation_dirty_marker_is_durable_private_and_never_replaced(tmp_path) -
         assert marker.stat().st_mode & 0o777 == 0o600
     with pytest.raises(FixtureAttestationError, match="new private"):
         write_dirty_marker(marker, attestation_sha256="e" * 64, repository_root=repo)
+
+
+def test_node_campaign_admission_runs_process_generation_regression() -> None:
+    repository_root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        [
+            "node",
+            "--test",
+            "--test-name-pattern=account binding is identity-exact",
+            "benchmarks/perf736/tests/tooling.test.mjs",
+        ],
+        cwd=repository_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output[-5000:]
+    assert "account binding is identity-exact" in result.stdout, output[-5000:]
+    assert "# pass 1" in result.stdout, output[-5000:]
+    assert "# fail 0" in result.stdout, output[-5000:]
