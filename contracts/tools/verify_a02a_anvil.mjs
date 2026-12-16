@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 
 const root = new URL("../", import.meta.url);
-const fixture = JSON.parse(readFileSync(new URL("../backend/tests/fixtures/a02a/manifest_fixture_anvil.json", import.meta.url), "utf8"));
+const fixture = JSON.parse(readFileSync(new URL("../../backend/tests/fixtures/a02a/manifest_fixture_anvil.json", import.meta.url), "utf8"));
 const port = Number(process.env.A02A_ANVIL_PORT || "18545");
 const rpcUrl = "http://127.0.0.1:" + port;
 const mnemonic = "test test test test test test test test test test test junk";
