@@ -13,10 +13,42 @@ const fixture = JSON.parse(readFileSync(new URL("../../backend/tests/fixtures/a0
 const anvilProfile = JSON.parse(readFileSync(new URL("../../backend/tests/fixtures/a02b/anvil_profile.json", import.meta.url), "utf8"));
 const cabiBundle = JSON.parse(readFileSync(new URL("../../backend/src/gpu_marketplace/common/cabi_manifest/provenance.json", import.meta.url), "utf8"));
 const freezeRecord = readFileSync(new URL("../../docs/architecture/phases/phase3-mvp/c-abi/FREEZE_RECORD.md", import.meta.url), "utf8");
-const freezeStatus = /^Status:.*$/m.exec(freezeRecord)?.[0] || "UNKNOWN";
+const freezeRecordStatus = /^Status:.*$/m.exec(freezeRecord)?.[0] || "UNKNOWN";
+const FROZEN_CABI = {
+  pullRequest: 198,
+  revision: "26240d0b366cf02d55961deaed22a7b107434d14",
+  tree: "fe0316fa721a437ed1b44d77ce4e5a48f7caafc6",
+  status: "FROZEN",
+};
+assert.deepEqual(anvilProfile.cabi, FROZEN_CABI, "Anvil profile must pin TV1's authoritative frozen C-ABI revision");
 assert.deepEqual(anvilProfile.missingImplementations, ["JobEscrow"], "A02B profile must continue to fail closed on missing JobEscrow");
 assert.equal(anvilProfile.deploymentAllowed, false, "Anvil profile must not authorize deployment");
-assert.equal(cabiBundle.source.status, "PROPOSED_NOT_FROZEN", "canonical manifest bundle must expose its actual non-frozen source status");
+assert.equal(cabiBundle.source.pullRequest, FROZEN_CABI.pullRequest, "packaged ABI artifacts must retain PR provenance");
+assert.equal(cabiBundle.source.revision, "fda5047c311d6fe30d6fd130f45959d771e5baa4", "packaged ABI source revision is provenance metadata, not the freeze decision");
+assert.equal(cabiBundle.source.tree, "285488e7c712bbaac05e85cffe7288e479d5499e", "packaged ABI source tree is provenance metadata, not the freeze decision");
+
+function verifyBlobTable(table, basePath, label) {
+  assert.ok(table && typeof table === "object" && !Array.isArray(table), label + " blob table");
+  for (const [path, expected] of Object.entries(table)) {
+    const raw = readFileSync(new URL(basePath + path, import.meta.url));
+    const normalized = Buffer.from(raw.toString("utf8").replace(/\\r\\n/g, "\\n"), "utf8");
+    const header = Buffer.from("blob " + normalized.length + "\\0", "utf8");
+    const actual = createHash("sha1").update(header).update(normalized).digest("hex");
+    assert.equal(actual, expected, label + " frozen blob " + path);
+  }
+  return Object.keys(table).length;
+}
+
+const frozenReferenceFilesVerified = verifyBlobTable(
+  cabiBundle.referenceBlobs,
+  "../../docs/architecture/phases/phase3-mvp/c-abi/",
+  "C-ABI reference",
+);
+const packagedArtifactFilesVerified = verifyBlobTable(
+  cabiBundle.bundledBlobs,
+  "../../backend/src/gpu_marketplace/common/cabi_manifest/",
+  "packaged C-ABI",
+);
 const port = Number(process.env.A02A_ANVIL_PORT || "18545");
 const rpcUrl = "http://127.0.0.1:" + port;
 const mnemonic = "test test test test test test test test test test test junk";
@@ -353,14 +385,23 @@ async function main() {
       deploymentId,
       observedBlock: { number: Number(BigInt(current.number)), hash: lower(current.hash) },
       finality: "NOT_ESTABLISHED",
-      manifestValidation: "BLOCKED_MISSING_JOB_ESCROW_AND_CABI_PROVENANCE_MISMATCH; no verified four-contract manifest produced",
-      cAbiStatus: freezeStatus,
+      manifestValidation: "BLOCKED_MISSING_JOB_ESCROW; no verified four-contract manifest produced",
+      cAbiFreeze: {
+        authoritativeStatus: anvilProfile.cabi.status,
+        revision: anvilProfile.cabi.revision,
+        tree: anvilProfile.cabi.tree,
+        staticRecordStatus: freezeRecordStatus,
+        packageSourceRevision: cabiBundle.source.revision,
+        packageSourceStatusMetadata: cabiBundle.source.status,
+        frozenReferenceFilesVerified,
+        packagedArtifactFilesVerified,
+      },
       aRpcProvenance: {
-        manifestBundleStatus: cabiBundle.source.status,
-        manifestBundleRevision: cabiBundle.source.revision,
         anvilProfileStatus: anvilProfile.cabi.status,
         anvilProfileRevision: anvilProfile.cabi.revision,
-        profileAndBundleAgree: cabiBundle.source.status === anvilProfile.cabi.status,
+        profileMatchesAuthoritativeFreezePin:
+          anvilProfile.cabi.revision === FROZEN_CABI.revision && anvilProfile.cabi.tree === FROZEN_CABI.tree,
+        artifactBlobTablesVerified: true,
         missingImplementations: anvilProfile.missingImplementations,
         deploymentAllowedByProfile: anvilProfile.deploymentAllowed,
       },
