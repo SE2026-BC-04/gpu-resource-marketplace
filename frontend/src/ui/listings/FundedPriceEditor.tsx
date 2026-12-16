@@ -5,6 +5,10 @@ import { ListingsApiError } from "../../api/listings";
 import type { FundedPriceSnapshot, ListingsApi } from "../../api/listings";
 
 const maxUint256 = String(2n ** 256n - 1n);
+// A cancelled browser request may still commit on the server. A replacement
+// editor waits for the prior attempt to settle, then reads the stored version.
+// This carries no account data or price across session changes.
+const pendingWrites = new Map<string, Promise<void>>();
 
 function validPrice(value: string): boolean {
   return /^[1-9][0-9]*$/.test(value)
@@ -26,7 +30,6 @@ export function FundedPriceEditor({ listingId, api, sharedBusy, acquireMutation,
   const request = useRef<AbortController | null>(null);
   const saving = useRef<number | null>(null);
   const writeSeq = useRef(0);
-  const releaseRef = useRef<(() => void) | null>(null);
   const currentContext = useRef({ api, listingId });
   currentContext.current = { api, listingId };
   const isCurrent = () => currentContext.current.api === api && currentContext.current.listingId === listingId;
@@ -37,19 +40,26 @@ export function FundedPriceEditor({ listingId, api, sharedBusy, acquireMutation,
     setError(null);
     setNotice(null);
     setLoading(true);
-    setBusy(false);
     const controller = new AbortController();
     request.current = controller;
-    api.readFundedPrice(listingId, controller.signal)
-      .then(result => { if (!controller.signal.aborted && isCurrent()) { setLoaded({ api, listingId, snapshot: result }); setValue(result.price_per_gpu_second_base_units ?? ""); } })
-      .catch(failure => { if (!controller.signal.aborted && isCurrent()) setError(failure instanceof Error ? failure.message : "Funded price unavailable."); })
-      .finally(() => { if (!controller.signal.aborted && isCurrent()) setLoading(false); });
+    void (async () => {
+      await pendingWrites.get(listingId);
+      if (controller.signal.aborted || !isCurrent()) return;
+      try {
+        const result = await api.readFundedPrice(listingId, controller.signal);
+        if (!controller.signal.aborted && isCurrent()) {
+          setLoaded({ api, listingId, snapshot: result });
+          setValue(result.price_per_gpu_second_base_units ?? "");
+        }
+      } catch (failure) {
+        if (!controller.signal.aborted && isCurrent()) setError(failure instanceof Error ? failure.message : "Funded price unavailable.");
+      } finally {
+        if (!controller.signal.aborted && isCurrent()) setLoading(false);
+      }
+    })();
     return () => {
       controller.abort();
       request.current?.abort();
-      releaseRef.current?.();
-      releaseRef.current = null;
-      saving.current = null;
     };
   }, [api, listingId]);
 
@@ -79,7 +89,7 @@ export function FundedPriceEditor({ listingId, api, sharedBusy, acquireMutation,
   }
 
   async function write(price: string | null) {
-    if (!snapshot || saving.current !== null || loading) return;
+    if (!snapshot || saving.current !== null || loading || pendingWrites.has(listingId)) return;
     if (price !== null && !validPrice(price)) {
       setError("Enter a canonical positive integer amount in base units (up to uint256).");
       return;
@@ -88,7 +98,9 @@ export function FundedPriceEditor({ listingId, api, sharedBusy, acquireMutation,
     if (!release) return;
     const generation = ++writeSeq.current;
     saving.current = generation;
-    releaseRef.current = release;
+    let settle!: () => void;
+    const settled = new Promise<void>(resolve => { settle = resolve; });
+    pendingWrites.set(listingId, settled);
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -118,9 +130,10 @@ export function FundedPriceEditor({ listingId, api, sharedBusy, acquireMutation,
     } finally {
       if (saving.current === generation) {
         saving.current = null;
-        releaseRef.current = null;
-        if (isCurrent()) setBusy(false);
+        setBusy(false);
       }
+      if (pendingWrites.get(listingId) === settled) pendingWrites.delete(listingId);
+      settle();
       release();
     }
   }
