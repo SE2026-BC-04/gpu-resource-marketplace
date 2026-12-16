@@ -45,7 +45,7 @@ class PublicContractDeployment(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     address: str = Field(pattern=r"^0x[0-9a-fA-F]{40}$")
-    version: str = Field(min_length=1, max_length=128)
+    version: str = Field(min_length=1)
     stream_deployment_id: str = Field(pattern=r"^0x[0-9a-fA-F]{64}$")
     reused: bool | None = None
     prior_manifest_deployment_id: str | None = Field(

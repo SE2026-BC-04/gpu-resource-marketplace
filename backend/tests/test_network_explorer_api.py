@@ -86,6 +86,16 @@ def test_reused_compute_token_keeps_its_prior_stream_deployment_identity() -> No
     assert projected.contracts["ComputeToken"].prior_manifest_deployment_id == prior_deployment_id
 
 
+def test_manifest_projection_does_not_invent_a_version_length_limit() -> None:
+    document = deepcopy(cabi_manifest_document())
+    version = "v" * 256
+    document["contracts"]["JobEscrow"]["version"] = version
+
+    projected = PublicNetworkManifest.from_validated_cabi(document)
+
+    assert projected.contracts["JobEscrow"].version == version
+
+
 def test_manifest_projection_rejects_contract_identity_mismatch() -> None:
     document = deepcopy(cabi_manifest_document())
     document["contracts"]["JobEscrow"]["provenance"]["constructorArgs"][
