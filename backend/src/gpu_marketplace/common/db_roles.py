@@ -56,6 +56,8 @@ class RoleNames:
     purge_login: str = "gpm_purge_app"
     indexer_group: str = "gpm_indexer_rw"
     indexer_login: str = "gpm_indexer_app"
+    relay_group: str = "gpm_relay_rw"
+    relay_login: str = "gpm_relay_app"
 
     def __post_init__(self) -> None:
         for name in (
@@ -64,6 +66,7 @@ class RoleNames:
             self.recovery_owner, self.recovery_approver, self.recovery_executor,
             self.purge_group, self.purge_login,
             self.indexer_group, self.indexer_login,
+            self.relay_group, self.relay_login,
         ):
             if not ROLE_NAME_PATTERN.fullmatch(name):
                 raise ValueError("role name must match ^[a-z][a-z0-9_]{0,62}$")
@@ -167,6 +170,8 @@ def _definitions(names: RoleNames) -> tuple[tuple[str, bool, set[str], set[str] 
         (names.purge_login, True, {names.purge_group}, set()),
         (names.indexer_group, False, set(), {names.indexer_login}),
         (names.indexer_login, True, {names.indexer_group}, set()),
+        (names.relay_group, False, set(), {names.relay_login}),
+        (names.relay_login, True, {names.relay_group}, set()),
     )
 
 
@@ -207,7 +212,7 @@ def bootstrap_roles(
 ) -> None:
     """Create missing roles, verify existing ones, optionally rotate login passwords.
 
-    The provisioning login, the purge login, the Indexer login and every recovery login are never created and no password of theirs is
+    The provisioning login, the purge login, the Indexer and Relayer logins and every recovery login are never created and no password of theirs is
     changed here.
     The three recovery roles are created as ``NOLOGIN`` groups without members.
 

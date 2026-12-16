@@ -290,7 +290,14 @@ def create_dispatch_router(
                 "Service temporarily unavailable.",
             )
 
-        if outcome.state == 'FINISHED' and retained_replay is not None:
+        cache_admission_new = getattr(
+            outcome.cache_admission, "newly_admitted", outcome.newly_admitted
+        )
+        if (
+            outcome.state == "FINISHED"
+            and cache_admission_new is not True
+            and retained_replay is not None
+        ):
             try:
                 registered = retained_replay(dispatch, outcome.receipt)
             except Exception:
