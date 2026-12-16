@@ -6,6 +6,10 @@ from uuid import UUID
 import pytest
 from gpu_marketplace.chain_relay import ports as p
 from gpu_marketplace.chain_relay.relay import Observation, Relay, transaction_hash
+from gpu_marketplace.chain_relay.transaction_validation import (
+    RelayTransactionValidationError,
+    ValidatedRelayTransaction,
+)
 from gpu_marketplace.common.chain_values import (
     ChainValueError,
     CommitOutcomeUnknown,
@@ -59,6 +63,22 @@ CLAIM = p.LaneClaim(LANE, "worker", 3, 10, NOW)
 STATE = p.LaneState(LANE, ROLE, 4, None, None, "worker", 3, NOW, None, 10)
 
 
+def _test_validation_result(action, attempt, previous):
+    """Test-only proof shape; cryptographic validation is exercised in test_relay_manifest_binding."""
+    return ValidatedRelayTransaction(
+        attempt.action_ref,
+        attempt.attempt_id if isinstance(attempt, p.StoredAttempt) else None,
+        attempt.tx_hash,
+        LANE.signer,
+        attempt.nonce,
+        action.deployment.contract,
+        action.calldata,
+        100_000,
+        100,
+        2,
+    )
+
+
 @pytest.fixture
 def relay():
     db = Mock(spec=p.RelayStore)
@@ -102,7 +122,111 @@ def relay():
         timedelta(seconds=3),
         Mock(return_value=b"signed"),
         Mock(side_effect=transaction_hash),
+        validate_attempt=_test_validation_result,
     )
+
+
+def test_missing_transaction_validator_fails_closed_before_sign_or_send(relay):
+    unbound = replace(relay, validate_attempt=None)
+
+    assert unbound.step(ITEM, VIEW) == "VALIDATION_REQUIRED"
+
+    unbound.sign.assert_not_called()
+    unbound.store.open_attempt.assert_not_called()
+    unbound.store.authorize_send.assert_not_called()
+    unbound.send.assert_not_called()
+
+
+def test_transaction_validation_precedes_persist_and_every_authorized_send(relay):
+    events = []
+    db = relay.store
+    persist = db.open_attempt.side_effect
+
+    def validate(action, attempt, previous):
+        events.append("validate")
+        return _test_validation_result(action, attempt, previous)
+
+    def open_attempt(claim, attempt):
+        events.append("persist")
+        return persist(claim, attempt)
+
+    def authorize(claim, attempt_id):
+        events.append("authorize")
+        saved = db.read_attempt.return_value
+        return p.SendAuthorization(saved.signed_tx, None)
+
+    def send(raw):
+        events.append("send")
+        return transaction_hash(raw)
+
+    db.open_attempt.side_effect = open_attempt
+    db.authorize_send.side_effect = authorize
+    candidate = replace(relay, validate_attempt=validate, send=Mock(side_effect=send))
+
+    assert candidate.step(ITEM, VIEW) == "SUBMITTED"
+    assert events == ["validate", "persist", "validate", "authorize", "send"]
+
+
+def test_invalid_or_unavailable_validation_never_persists_or_authorizes_send(relay):
+    db = relay.store
+
+    def refuse(action, attempt, previous):
+        raise RelayTransactionValidationError("test.invalid")
+
+    candidate = replace(relay, validate_attempt=refuse)
+    assert candidate.step(ITEM, VIEW) == "VALIDATION_REFUSED"
+    assert db.open_attempt.call_count == 0
+    assert db.authorize_send.call_count == 0
+    candidate.send.assert_not_called()
+
+    def unknown(action, attempt, previous):
+        raise CommitOutcomeUnknown
+
+    candidate = replace(relay, validate_attempt=unknown)
+    assert candidate.step(ITEM, VIEW) == "VALIDATION_UNKNOWN"
+    assert db.open_attempt.call_count == 0
+    assert db.authorize_send.call_count == 0
+    candidate.send.assert_not_called()
+
+
+def test_persisted_rebroadcast_is_revalidated_before_fresh_authorization(relay):
+    db = relay.store
+    row = p.StoredAttempt(
+        UUID(int=31),
+        ITEM.action_ref,
+        4,
+        b"signed",
+        transaction_hash(b"signed"),
+        "UNRESOLVED",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    db.read_lane.return_value = replace(
+        STATE, open_nonce=4, open_action_ref=ITEM.action_ref, next_nonce=5
+    )
+    db.read_attempts.return_value = (row,)
+    db.read_pending.return_value = ITEM
+    events = []
+
+    def refuse(action, attempt, previous):
+        events.append("validate")
+        raise RelayTransactionValidationError("stored.bytes.invalid")
+
+    def authorize(claim, attempt_id):
+        events.append("authorize")
+        return p.SendAuthorization(row.signed_tx, None)
+
+    db.authorize_send.side_effect = authorize
+    candidate = replace(relay, validate_attempt=refuse)
+    assert candidate.step(ITEM, VIEW) == "VALIDATION_REFUSED"
+    assert events == ["validate"]
+    db.authorize_send.assert_not_called()
+    candidate.send.assert_not_called()
 
 
 @pytest.mark.parametrize("committed", [True, False])
