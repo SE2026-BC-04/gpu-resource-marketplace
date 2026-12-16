@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
+from copy import deepcopy
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
+import pytest
 from sqlalchemy.exc import OperationalError
 
 from gpu_marketplace.api.app import create_app
@@ -27,31 +32,57 @@ JOBS_CURSOR_SECRET = "api-explorer-jobs-cursor-key-at-least-32-bytes"
 def settings() -> Settings:
     return Settings(
         _env_file=None,
-        jwt_secret=JWT_SECRET,
-        listing_cursor_secret=LISTING_CURSOR_SECRET,
-        jobs_cursor_secret=JOBS_CURSOR_SECRET,
-    )
+        jwt_secret=JWT_Sdef cabi_manifest_document() -> dict[str, Any]:
+    path = Path(__file__).parent / "fixtures" / "a02a" / "manifest_fixture_anvil.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
 
 def manifest() -> PublicNetworkManifest:
-    return PublicNetworkManifest.model_validate(
-        {
-            "chain_id": 31337,
-            "network": "disposable-test",
-            "contracts": {
-                "ComputeToken": {
-                    "address": "0x" + "11" * 20,
-                    "deployment_id": "0x" + "21" * 32,
-                },
-                "GPURegistry": {
-                    "address": "0x" + "12" * 20,
-                    "deployment_id": "0x" + "22" * 32,
-                },
-                "JobEscrow": {
-                    "address": "0x" + "13" * 20,
-                    "deployment_id": "0x" + "23" * 32,
-                },
-                "ResultAnchor": {
-                    "address": "0x" + "14" * 20,
+    return PublicNetworkManifest.from_validated_cabi(cabi_manifest_document())
+
+
+def test_manifest_projection_uses_cabi_top_level_and_constructor_identity() -> None:
+    projected = manifest()
+
+    assert projected.manifest_version == 1
+    assert projected.manifest_class == "placeholder-fixture"
+    assert projected.environment == "anvil"
+    assert projected.chain_id == 31337
+    assert projected.deployment_id == "0x" + "dd" * 32
+    assert projected.contracts["JobEscrow"].stream_deployment_id == projected.deployment_id
+    assert projected.contracts["ComputeToken"].reused is False
+
+
+def test_reused_compute_token_keeps_its_prior_stream_deployment_identity() -> None:
+    document = deepcopy(cabi_manifest_document())
+    prior_deployment_id = "0x" + "ab" * 32
+    token = document["contracts"]["ComputeToken"]
+    token["reused"] = True
+    token["priorManifest"] = {
+        "deploymentId": prior_deployment_id,
+        "manifestSha256": "0x" + "cd" * 32,
+        "repositoryCommit": "0123456789abcdef0123456789abcdef01234567",
+    }
+    token["provenance"]["constructorArgs"]["deploymentId_"] = prior_deployment_id
+
+    projected = PublicNetworkManifest.from_validated_cabi(document)
+
+    assert projected.deployment_id != prior_deployment_id
+    assert projected.contracts["ComputeToken"].stream_deployment_id == prior_deployment_id
+    assert projected.contracts["ComputeToken"].prior_manifest_deployment_id == prior_deployment_id
+
+
+def test_manifest_projection_rejects_contract_identity_mismatch() -> None:
+    document = deepcopy(cabi_manifest_document())
+    document["contracts"]["JobEscrow"]["provenance"]["constructorArgs"][
+        "deploymentId_"
+    ] = "0x" + "ef" * 32
+
+    with pytest.raises(ValidationError):
+        PublicNetworkManifest.from_validated_cabi(document)
+
+
+" * 20,
                     "deployment_id": "0x" + "24" * 32,
                 },
             },

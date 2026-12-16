@@ -120,7 +120,7 @@ class PostgresNetworkExplorerReader:
         key = {
             "chain_id": manifest.chain_id,
             "contract": bytes.fromhex(deployment.address[2:]),
-            "deployment_id": bytes.fromhex(deployment.deployment_id[2:]),
+            "deployment_id": bytes.fromhex(deployment.stream_deployment_id[2:]),
         }
         checkpoint = session.execute(
             text(
