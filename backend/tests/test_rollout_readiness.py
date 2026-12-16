@@ -423,4 +423,4 @@ def test_the_admission_fingerprints_match_the_reviewed_capability_module() -> No
         assert readiness.ADMISSION_FUNCTIONS[name][0] == hashlib.sha256(text_.encode("utf-8")).hexdigest(), name
     assert {guard[2] for guard in readiness.ADMISSION_GUARDS} == set(bodies)
     migration = repository_script().get_revision("0026_b_admit_admission").module
-    assert migration.down_revision == "0024_listing_versions" and migration.RUNTIME_GRANTS == ()
+    assert migration.down_revision == "0025_provider_registrations" and migration.RUNTIME_GRANTS == ()
