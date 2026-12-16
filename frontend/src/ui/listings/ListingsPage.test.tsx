@@ -194,6 +194,15 @@ describe("Listings UI with injected session and test API", () => {
     expect(screen.queryByRole("heading", { name: "Listing details" })).not.toBeInTheDocument();
   });
 
+  it.each(["GPU model on this page", "Provider on this page"])("closes hidden Listing details when %s changes", async filter => {
+    const api = fakeApi();
+    render(<ListingsPage session={worker} api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: "View details" }));
+    await screen.findByRole("heading", { name: "Listing details" });
+    fireEvent.change(screen.getByLabelText(filter), { target: { value: "not on this page" } });
+    expect(screen.queryByRole("heading", { name: "Listing details" })).not.toBeInTheDocument();
+  });
+
   it("does not restore stale data after a scope change or logout", async () => {
     const api = fakeApi();
     let finishFirst!: (value: ListingPage) => void;

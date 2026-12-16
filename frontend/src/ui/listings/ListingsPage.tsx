@@ -144,8 +144,8 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         {scope !== "marketplace" && <label>Status<select value={status} disabled={busy} onChange={event => { setStatus(event.target.value as ListingStatus | ""); setSelectedId(null); setCursors([undefined]); }}>
           <option value="">All statuses</option><option value="ACTIVE">ACTIVE</option><option value="PAUSED">PAUSED</option>
         </select></label>}
-        <label>GPU model on this page<input type="search" value={modelFilter} onChange={event => setModelFilter(event.target.value)} placeholder="Search loaded page" /></label>
-        <label>Provider on this page<input type="search" value={providerFilter} onChange={event => setProviderFilter(event.target.value)} placeholder="Search loaded page" /></label>
+        <label>GPU model on this page<input type="search" value={modelFilter} onChange={event => { setModelFilter(event.target.value); setSelectedId(null); }} placeholder="Search loaded page" /></label>
+        <label>Provider on this page<input type="search" value={providerFilter} onChange={event => { setProviderFilter(event.target.value); setSelectedId(null); }} placeholder="Search loaded page" /></label>
         <button type="button" disabled={loading || busy} onClick={resetPage}>Refresh</button>
       </Surface>
       {editor && <ListingForm key={editor.kind === "edit" ? editor.listing.id : "new"} listing={editor.kind === "edit" ? editor.listing : undefined} busy={busy} onSubmit={save} onCancel={() => setEditor(null)} />}
