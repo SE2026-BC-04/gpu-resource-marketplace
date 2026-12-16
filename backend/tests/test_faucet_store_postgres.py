@@ -832,6 +832,36 @@ def test_fs17_a_claim_and_its_action_commit_together_or_not_at_all(
     assert counts(database) == (1, 1)
 
 
+def test_fs17_a_claim_of_another_deployment_than_its_action_is_refused_by_the_foreign_key(
+    database: Engine,
+) -> None:
+    account = new_account(database)
+    made = call(account)
+    values = claim_values(account, made) | {"contract": OTHER_TOKEN.contract, "deployment": OTHER_TOKEN.deployment_id}
+    set_guard(database, False)  # the guard answers first; the composite foreign key is what is attacked here
+    with pytest.raises(DBAPIError) as caught:
+        with database.begin() as connection:
+            api_action(connection, made, made.action.obligation_id)  # the action is on TOKEN
+            connection.execute(text(_INSERT), values)  # the claim names OTHER_TOKEN
+    assert constraint(caught.value) == "fk_faucet_claims_action"
+    assert counts(database) == (0, 0)
+
+
+def test_fs17_the_readback_of_an_action_that_has_no_claim_is_none(
+    database: Engine, logins: Logins, store: PostgresFaucetStore  # noqa: F811
+) -> None:
+    api = logins.track(create_engine(logins.url(API_LOGIN)))
+    account = new_account(database)
+    made = call(account)
+    with pytest.raises(DBAPIError) as orphan:  # an action alone cannot commit, so no such row is ever stored
+        with api.begin() as connection:
+            api_action(connection, made, made.action.obligation_id)
+    assert constraint(orphan.value) == "ctrg_chain_actions_mint_claim_reserved"
+    assert store.read_claim_by_id(made.action.action_id) is None
+    assert store.read_claim(TOKEN, account.user, made.request.request_key) is None
+    assert counts(database) == (0, 0)
+
+
 # --- FS-12 arguments ------------------------------------------------------------------
 
 
