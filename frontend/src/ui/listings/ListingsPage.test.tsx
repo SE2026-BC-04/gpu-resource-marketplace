@@ -176,6 +176,24 @@ describe("Listings UI with injected session and test API", () => {
     await waitFor(() => expect(api.list).toHaveBeenLastCalledWith(expect.objectContaining({ cursor: undefined }), expect.anything()));
   });
 
+  it("closes stale Listing details when the status filter or page changes", async () => {
+    const api = fakeApi();
+    vi.mocked(api.list).mockResolvedValue({ items: [sample()], next_cursor: "opaque-next-page" });
+    render(<ListingsPage session={worker} api={api} initialScope="mine" />);
+    await screen.findByText("A100 simulated");
+    fireEvent.click(screen.getByRole("button", { name: "View details" }));
+    await screen.findByRole("heading", { name: "Listing details" });
+
+    fireEvent.change(screen.getByLabelText("Status"), { target: { value: "PAUSED" } });
+    expect(screen.queryByRole("heading", { name: "Listing details" })).not.toBeInTheDocument();
+
+    fireEvent.click(await screen.findByRole("button", { name: "View details" }));
+    await screen.findByRole("heading", { name: "Listing details" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Next page" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    expect(screen.queryByRole("heading", { name: "Listing details" })).not.toBeInTheDocument();
+  });
+
   it("does not restore stale data after a scope change or logout", async () => {
     const api = fakeApi();
     let finishFirst!: (value: ListingPage) => void;

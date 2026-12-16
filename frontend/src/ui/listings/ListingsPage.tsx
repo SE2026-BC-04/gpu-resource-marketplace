@@ -141,7 +141,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
           {session.role === "WORKER" && <option value="mine">My Listings</option>}
           {session.role === "ADMIN" && <option value="all">All Listings</option>}
         </select></label>
-        {scope !== "marketplace" && <label>Status<select value={status} disabled={busy} onChange={event => { setStatus(event.target.value as ListingStatus | ""); setCursors([undefined]); }}>
+        {scope !== "marketplace" && <label>Status<select value={status} disabled={busy} onChange={event => { setStatus(event.target.value as ListingStatus | ""); setSelectedId(null); setCursors([undefined]); }}>
           <option value="">All statuses</option><option value="ACTIVE">ACTIVE</option><option value="PAUSED">PAUSED</option>
         </select></label>}
         <label>GPU model on this page<input type="search" value={modelFilter} onChange={event => setModelFilter(event.target.value)} placeholder="Search loaded page" /></label>
@@ -165,9 +165,9 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         </article>)}
       </section>
       <nav className="listings-actions" aria-label="Pagination">
-        <button type="button" disabled={cursors.length === 1 || loading || busy} onClick={() => setCursors(values => values.slice(0, -1))}>Previous page</button>
+        <button type="button" disabled={cursors.length === 1 || loading || busy} onClick={() => { setSelectedId(null); setCursors(values => values.slice(0, -1)); }}>Previous page</button>
         <span>Page {cursors.length}</span>
-        <button type="button" disabled={!nextCursor || loading || busy} onClick={() => { if (nextCursor) setCursors(values => [...values, nextCursor]); }}>Next page</button>
+        <button type="button" disabled={!nextCursor || loading || busy} onClick={() => { if (nextCursor) { setSelectedId(null); setCursors(values => [...values, nextCursor]); } }}>Next page</button>
       </nav>
       {selectedId && <section className="listings-panel" aria-labelledby="listing-detail-title">
         <div className="listings-card-heading"><h2 id="listing-detail-title">Listing details</h2><button type="button" onClick={() => setSelectedId(null)}>Close details</button></div>
