@@ -99,7 +99,7 @@ def _sign(
     ]
     sighash = _keccak(b"\x02" + _rlp_encode(fields))
     signature = key.sign_recoverable(sighash, hasher=None)
-    fields.extend((bytes((signature[64],)), _int_bytes(int.from_bytes(signature[:32], "big")),
+    fields.extend((_int_bytes(signature[64]), _int_bytes(int.from_bytes(signature[:32], "big")),
                    _int_bytes(int.from_bytes(signature[32:64], "big"))))
     return b"\x02" + _rlp_encode(fields)
 
