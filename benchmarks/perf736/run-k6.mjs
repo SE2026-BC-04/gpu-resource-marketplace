@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -6,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { buildCampaignPlan, K6_IMAGE, validateCandidateManifest, validateHostManifest, requireCleanSource } from "./campaign-plan.mjs";
 import { classifyK6Result } from "./k6-result.mjs";
 import { validateAccountsManifest } from "./profile.mjs";
+import { sha256Text, validateFixtureAttestation } from "./fixture-provenance.mjs";
 
 function arg(name) {
   const prefix = `--${name}=`;
@@ -15,6 +17,7 @@ function arg(name) {
 const dataset = arg("dataset");
 const repetition = Number.parseInt(arg("repetition") || "", 10);
 const accountsPath = arg("accounts");
+const attestationPath = arg("fixture-attestation");
 const candidatePath = arg("candidate");
 const telemetryPath = arg("telemetry-contract");
 const evidenceDir = arg("evidence-dir");
@@ -22,8 +25,8 @@ const epoch = process.env.PERF736_FIXTURE_EPOCH_UTC;
 const baseUrl = process.env.PERF736_BASE_URL;
 const hostManifestPath = process.env.PERF736_HOST_MANIFEST;
 
-if (!dataset || !["SCA-1X", "SCA-5X"].includes(dataset) || !Number.isInteger(repetition) || repetition < 1 || repetition > 3 || !accountsPath || !candidatePath || !telemetryPath || !evidenceDir || !epoch || !baseUrl || !hostManifestPath) {
-  process.stderr.write("refused: supply dataset/repetition/accounts/candidate/telemetry-contract/evidence-dir and explicit PERF736_BASE_URL, PERF736_FIXTURE_EPOCH_UTC, PERF736_HOST_MANIFEST\n");
+if (!dataset || !["SCA-1X", "SCA-5X"].includes(dataset) || !Number.isInteger(repetition) || repetition < 1 || repetition > 3 || !accountsPath || !attestationPath || !candidatePath || !telemetryPath || !evidenceDir || !epoch || !baseUrl || !hostManifestPath) {
+  process.stderr.write("refused: supply dataset/repetition/accounts/fixture-attestation/candidate/telemetry-contract/evidence-dir and explicit PERF736_BASE_URL, PERF736_FIXTURE_EPOCH_UTC, PERF736_HOST_MANIFEST\n");
   process.exit(2);
 }
 
@@ -39,14 +42,25 @@ const sourceRevision = gitHead.stdout.trim();
 const gitStatus = spawnSync("git", ["status", "--porcelain=v1", "--untracked-files=all"], { cwd: repoRoot, encoding: "utf8" });
 if (gitStatus.status !== 0) throw new Error("could not verify source worktree cleanliness");
 requireCleanSource(gitStatus.stdout);
-const [accountsText, candidateText, telemetryText, hostManifestText] = await Promise.all([
+const [accountsText, attestationText, candidateText, telemetryText, hostManifestText] = await Promise.all([
   readFile(accountsPath, "utf8"),
+  readFile(attestationPath, "utf8"),
   readFile(candidatePath, "utf8"),
   readFile(telemetryPath, "utf8"),
   readFile(hostManifestPath, "utf8"),
 ]);
-const [accountManifest, candidateManifest, telemetryContract, actualHostManifest] = [accountsText, candidateText, telemetryText, hostManifestText].map(JSON.parse);
+const [accountManifest, fixtureAttestation, candidateManifest, telemetryContract, actualHostManifest] = [accountsText, attestationText, candidateText, telemetryText, hostManifestText].map(JSON.parse);
 validateAccountsManifest(accountManifest, dataset);
+const fixtureAttestationSha256 = sha256Text(attestationText);
+validateFixtureAttestation(fixtureAttestation, {
+  planSha256: accountManifest.fixture_plan_sha256,
+  fixtureSha256: accountManifest.fixture_sha256,
+  attestationSha256: fixtureAttestationSha256,
+  dirtyMarkerExists: existsSync(fixtureAttestation.dirty_marker),
+});
+if (accountManifest.fixture_attestation_sha256 !== fixtureAttestationSha256 || accountManifest.fixture_attestation_id !== fixtureAttestation.attestation_id) {
+  throw new TypeError("account manifest does not match the current clean fixture API attestation");
+}
 if (accountManifest.source_revision !== sourceRevision || accountManifest.fixture_epoch_utc !== epoch) throw new TypeError("account fixture source/epoch must match this run");
 validateCandidateManifest(candidateManifest, sourceRevision);
 if (telemetryContract.schema !== "perf736.telemetry-contract.v1" || telemetryContract.source_revision !== sourceRevision) throw new TypeError("telemetry contract revision mismatch");
@@ -69,7 +83,10 @@ const runProvenance = {
   source_revision: sourceRevision,
   source_tree: sourceTree.stdout.trim(),
   fixture_epoch_utc: campaign.fixture_epoch_utc,
+  fixture_plan_sha256: accountManifest.fixture_plan_sha256,
   fixture_snapshot_sha256: accountManifest.fixture_sha256,
+  fixture_attestation_sha256: accountManifest.fixture_attestation_sha256,
+  fixture_attestation_id: accountManifest.fixture_attestation_id,
   candidate_manifest_sha256: digest(candidateText),
   host_manifest_sha256: digest(hostManifestText),
   telemetry_contract_sha256: digest(telemetryText),

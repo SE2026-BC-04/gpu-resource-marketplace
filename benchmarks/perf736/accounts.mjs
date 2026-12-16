@@ -1,5 +1,6 @@
 import { PROFILE } from "./profile.mjs";
 import { validateFixturePlan } from "./fixture-plan.mjs";
+import { validateFixtureAttestation } from "./fixture-provenance.mjs";
 
 function requireToken(actorAccounts, role, userId) {
   const entry = actorAccounts?.[role]?.find((item) => item.profile_id === userId);
@@ -18,12 +19,30 @@ function requireReviewTargets(actor) {
   return actor.review_targets;
 }
 
-export function buildAccountsManifest(plan, actors, fixtureSha) {
+export function buildAccountsManifest(plan, actors, fixtureSha, provenance) {
   if (!/^[0-9a-f]{64}$/.test(fixtureSha || "")) throw new TypeError("fixture snapshot hash must be SHA-256");
   if (plan?.schema !== "perf736.fixture-plan.v1" || actors?.schema !== "perf736.actor-tokens.v1" || actors.source_revision !== plan.source_revision) {
     throw new TypeError("fixture plan and actor-token inventory do not match");
   }
   validateFixturePlan(plan);
+  if (
+    actors.fixture_plan_sha256 !== plan.plan_sha256 ||
+    actors.fixture_sha256 !== fixtureSha ||
+    actors.fixture_discard_required !== false ||
+    actors.workload_mutation_smoke !== null ||
+    !Array.isArray(actors.api_replica_urls)
+  ) throw new TypeError("actor-token inventory is stale, mutated, or not bound to the exact fixture");
+  validateFixtureAttestation(provenance?.attestation, {
+    planSha256: plan.plan_sha256,
+    fixtureSha256: fixtureSha,
+    attestationSha256: provenance?.attestationSha256,
+    dirtyMarkerExists: provenance?.dirtyMarkerExists,
+    replicaUrls: actors.api_replica_urls,
+  });
+  if (
+    actors.fixture_attestation_sha256 !== provenance.attestationSha256 ||
+    actors.fixture_attestation_id !== provenance.attestation.attestation_id
+  ) throw new TypeError("actor-token inventory does not match the current launch attestation");
   for (const role of Object.keys(PROFILE.roles)) {
     const planned = role === "CLIENT" ? plan.client_accounts : role === "WORKER" ? plan.workers.filter((worker) => worker.active_test_worker) : plan.admin_accounts;
     const supplied = actors.accounts?.[role];
@@ -61,7 +80,10 @@ export function buildAccountsManifest(plan, actors, fixtureSha) {
     seed: plan.seed,
     source_revision: plan.source_revision,
     fixture_epoch_utc: plan.fixture_epoch_utc,
+    fixture_plan_sha256: plan.plan_sha256,
     fixture_sha256: fixtureSha,
+    fixture_attestation_sha256: provenance.attestationSha256,
+    fixture_attestation_id: provenance.attestation.attestation_id,
     accounts: {
       CLIENT: plan.client_accounts.map((account) => ({
         profile_id: account.user_id,
