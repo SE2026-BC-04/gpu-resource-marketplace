@@ -620,6 +620,8 @@ def test_ba10_only_a_finalized_matching_bound_row_admits(  # noqa: ANN001
     elif setup == "quarantined":
         seed_escrow(candidate, value)
         with candidate.begin() as connection:
+            # fixture authority: the checkpoint fence trigger of 0025 asks a real writer for the stream fence
+            connection.execute(text("SET LOCAL session_replication_role = replica"))
             connection.execute(
                 text(
                     "UPDATE indexer_checkpoints SET quarantine_reason = 'TEST_FAULT', generation = generation + 1"
