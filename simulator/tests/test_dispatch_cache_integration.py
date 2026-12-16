@@ -33,6 +33,7 @@ from gpu_marketplace_simulator.dispatch import (
     AttemptAdmissionOutcome,
     AttemptAdmissionUnavailable,
     DispatchRequest,
+    create_dispatch_router,
 )
 
 
@@ -250,7 +251,8 @@ class FakeProducerRegistrar:
 
 def make_app(*, max_entries: int = 32, concurrency: int = 32,
              ttl: float = 60.0, registrar: FakeProducerRegistrar | None = None,
-             executor_workers: int = 4, max_outstanding: int = 16):
+             executor_workers: int = 4, max_outstanding: int = 16,
+             retained_replay=None):
     producer = registrar or FakeProducerRegistrar()
     settings = Settings(
         manager_dispatch_token=SecretStr(MANAGER_TOKEN),
@@ -262,8 +264,473 @@ def make_app(*, max_entries: int = 32, concurrency: int = 32,
         admission_max_outstanding=max_outstanding,
         shutdown_drain_timeout_seconds=0.05,
     )
-    app = create_app(settings, producer_registrar=producer)
+    app = create_app(
+        settings, producer_registrar=producer, retained_replay=retained_replay
+    )
     return app, producer, LocalASGIClient(app)
+
+
+@pytest.mark.parametrize("disappearance", ["evicted", "expired"])
+def test_completed_registration_slot_released_when_finished_entry_disappears(
+    disappearance: str,
+) -> None:
+    now = [0.0]
+    cache = AttemptCache(max_entries=1, ttl_seconds=1, clock=lambda: now[0])
+
+    class FirstRegistrationBlockedRegistrar(FakeProducerRegistrar):
+        def __init__(self) -> None:
+            super().__init__()
+            self.registration_started = Event()
+            self.release_registration = Event()
+            self._block_first_admission = True
+
+        def register(
+            self, request: DispatchRequest, admission: Admission,
+            lifecycle: ProducerLifecycle,
+        ) -> bool:
+            with self.lock:
+                should_block = (
+                    self._block_first_admission
+                    and request.attempt_id == ATTEMPT
+                )
+                if should_block:
+                    self._block_first_admission = False
+            registered = super().register(request, admission, lifecycle)
+            if should_block:
+                self.registration_started.set()
+                if not self.release_registration.wait(timeout=2):
+                    raise AssertionError("test did not release producer registration")
+            return registered
+
+    registrar = FirstRegistrationBlockedRegistrar()
+    adapter = AttemptCacheAdmissionAdapter(
+        cache=cache,
+        producer=registrar,
+        max_concurrent_producers=2,
+    )
+    first_request = DispatchRequest.model_validate(dispatch())
+    first_errors: list[BaseException] = []
+
+    def admit_first() -> None:
+        try:
+            adapter.admit(first_request)
+        except BaseException as error:
+            first_errors.append(error)
+
+    first_thread = Thread(target=admit_first, name="registration-owner-a")
+    first_thread.start()
+    assert registrar.registration_started.wait(timeout=2)
+    first_lifecycle = registrar.tickets[ATTEMPT][2]
+    first_lifecycle.complete(make_receipt(result_id=UUID("77777777-7777-4777-8777-777777777777")))
+
+    other_attempt = "55555555-5555-4555-8555-555555555555"
+    if disappearance == "expired":
+        now[0] = 2.0
+        assert cache.snapshot(UUID(ATTEMPT)) is None
+
+    second = adapter.admit(
+        DispatchRequest.model_validate(dispatch(other_attempt))
+    )
+    assert second.newly_admitted and second.producer_registered
+    second_lifecycle = registrar.tickets[other_attempt][2]
+    if disappearance == "evicted":
+        assert cache.snapshot(UUID(ATTEMPT)) is None
+
+    registrar.release_registration.set()
+    first_thread.join(timeout=2)
+    assert not first_thread.is_alive()
+    assert len(first_errors) == 1
+    assert isinstance(first_errors[0], AttemptAdmissionUnavailable)
+
+    # The missing terminal cache entry must not strand producer A's slot;
+    # producer B remains owned until its own receipt completes.
+    assert adapter.active_producer_count == 1
+    second_lifecycle.complete(make_receipt(
+        attempt_id=other_attempt,
+        result_id=UUID("99999999-9999-4999-8999-999999999999"),
+    ))
+    assert adapter.active_producer_count == 0
+
+    # Re-admit A after its terminal entry disappeared. A stale callback from
+    # the old token must not release this new owner's producer slot.
+    re_admitted = adapter.admit(first_request)
+    assert re_admitted.newly_admitted and re_admitted.producer_registered
+    replacement_lifecycle = registrar.tickets[ATTEMPT][2]
+    assert adapter.active_producer_count == 1
+    with pytest.raises(AttemptAdmissionUnavailable, match="registration is stale"):
+        first_lifecycle.complete(make_receipt(
+            result_id=UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+        ))
+    assert adapter.active_producer_count == 1
+    replacement_lifecycle.complete(make_receipt(
+        result_id=UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+    ))
+    assert adapter.active_producer_count == 0
+
+    third_attempt = "66666666-6666-4666-8666-666666666666"
+    third = adapter.admit(
+        DispatchRequest.model_validate(dispatch(third_attempt))
+    )
+    assert third.newly_admitted and third.producer_registered
+    assert registrar.calls == 4
+    registrar.tickets[third_attempt][2].complete(make_receipt(
+        attempt_id=third_attempt,
+        result_id=UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
+    ))
+    assert adapter.active_producer_count == 0
+
+
+@pytest.mark.parametrize("disappearance", ["evicted", "expired"])
+@pytest.mark.parametrize("replacement_finished", [False, True])
+@pytest.mark.parametrize("same_fingerprint", [False, True])
+def test_late_registration_cannot_accept_or_replay_replacement_owner(
+    disappearance: str, replacement_finished: bool, same_fingerprint: bool,
+) -> None:
+    now = [0.0]
+    cache = AttemptCache(max_entries=1, ttl_seconds=1, clock=lambda: now[0])
+    decoy_attempt = "55555555-5555-4555-8555-555555555555"
+    followup_attempt = "66666666-6666-4666-8666-666666666666"
+    receipt_a = make_receipt(
+        result_id=UUID("77777777-7777-4777-8777-777777777777")
+    )
+    receipt_b = make_receipt(
+        result_id=UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    )
+
+    class HeldFirstRegistrar:
+        def __init__(self) -> None:
+            self.lock = Lock()
+            self.registrations: list[
+                tuple[DispatchRequest, Admission, ProducerLifecycle]
+            ] = []
+            self.first_entered = Event()
+            self.release_first = Event()
+            self.first_token: object | None = None
+
+        def register(
+            self, request: DispatchRequest, admission: Admission,
+            lifecycle: ProducerLifecycle,
+        ) -> bool:
+            with self.lock:
+                index = len(self.registrations)
+                self.registrations.append((request, admission, lifecycle))
+                if index == 0:
+                    self.first_token = admission._producer_token
+            if index == 0:
+                self.first_entered.set()
+                if not self.release_first.wait(timeout=5):
+                    raise AssertionError("test did not release the original registration")
+            elif request.attempt_id == decoy_attempt:
+                lifecycle.complete(make_receipt(
+                    attempt_id=decoy_attempt,
+                    result_id=UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
+                ))
+            elif (
+                request.attempt_id == ATTEMPT
+                and admission._producer_token is not self.first_token
+                and replacement_finished
+            ):
+                lifecycle.complete(receipt_b)
+            return True
+
+    registrar = HeldFirstRegistrar()
+    adapter = AttemptCacheAdmissionAdapter(
+        cache=cache,
+        producer=registrar,
+        max_concurrent_producers=3,
+    )
+    first_request = DispatchRequest.model_validate(dispatch())
+    first_result: list[object] = []
+    first_errors: list[BaseException] = []
+
+    def admit_first() -> None:
+        try:
+            first_result.append(adapter.admit(first_request))
+        except BaseException as error:
+            first_errors.append(error)
+
+    first_thread = Thread(target=admit_first, name="late-registration-owner-a")
+    first_thread.start()
+    assert registrar.first_entered.wait(timeout=2)
+    first_admission = registrar.registrations[0][1]
+    first_lifecycle = registrar.registrations[0][2]
+    first_lifecycle.complete(receipt_a)
+
+    if disappearance == "expired":
+        now[0] = 2.0
+        assert cache.snapshot(UUID(ATTEMPT)) is None
+    else:
+        decoy = adapter.admit(DispatchRequest.model_validate(dispatch(decoy_attempt)))
+        assert decoy.producer_registered
+        assert decoy.state == AttemptState.FINISHED.value
+        assert cache.snapshot(UUID(ATTEMPT)) is None
+
+    replacement_request_data = dispatch()
+    if not same_fingerprint:
+        replacement_request_data["gpu_count"] = 1
+    replacement_request = DispatchRequest.model_validate(replacement_request_data)
+    replacement_outcome = adapter.admit(replacement_request)
+    assert replacement_outcome.producer_registered
+    assert replacement_outcome.attempt_id == ATTEMPT
+    replacement = next(
+        item for item in reversed(registrar.registrations)
+        if item[0].attempt_id == ATTEMPT
+        and item[1]._producer_token is not first_admission._producer_token
+    )
+    replacement_admission = replacement[1]
+    replacement_lifecycle = replacement[2]
+    assert replacement_admission._producer_token is not first_admission._producer_token
+    if same_fingerprint:
+        assert replacement_admission.fingerprint == first_admission.fingerprint
+    else:
+        assert replacement_admission.fingerprint != first_admission.fingerprint
+
+    retained = cache.snapshot(UUID(ATTEMPT))
+    assert retained is not None
+    if replacement_finished:
+        assert retained.state is AttemptState.FINISHED
+        assert retained.receipt is not None
+        assert retained.receipt.raw_envelope == receipt_b.raw_envelope
+    else:
+        assert retained.state is AttemptState.IN_FLIGHT
+        assert adapter.active_producer_count == 1
+
+    registrar.release_first.set()
+    first_thread.join(timeout=2)
+    assert not first_thread.is_alive()
+    assert first_result == []
+    assert len(first_errors) == 1
+    assert isinstance(first_errors[0], AttemptAdmissionUnavailable)
+
+    # The stale owner cannot return B's outcome. B's cache identity and slot
+    # remain intact, regardless of fingerprint equality or terminal state.
+    retained = cache.snapshot(UUID(ATTEMPT))
+    assert retained is not None
+    assert retained.fingerprint == replacement_admission.fingerprint
+    assert retained._producer_token is replacement_admission._producer_token
+    if not replacement_finished:
+        assert adapter.active_producer_count == 1
+        replacement_lifecycle.complete(receipt_b)
+        assert adapter.active_producer_count == 0
+    else:
+        assert adapter.active_producer_count == 0
+
+    # A legitimate duplicate still receives B's retained receipt. Dispatch's
+    # existing duplicate path is the only path that schedules callback replay.
+    duplicate = adapter.admit(replacement_request)
+    assert not duplicate.newly_admitted
+    assert duplicate.receipt is not None
+    assert duplicate.receipt.raw_envelope == receipt_b.raw_envelope
+
+    followup = adapter.admit(DispatchRequest.model_validate(dispatch(followup_attempt)))
+    assert followup.newly_admitted and followup.producer_registered
+    assert adapter.active_producer_count == 1
+    registrar.registrations[-1][2].complete(make_receipt(
+        attempt_id=followup_attempt,
+        result_id=UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+    ))
+    assert adapter.active_producer_count == 0
+
+
+def test_stale_registration_failure_does_not_schedule_retained_callback_replay() -> None:
+    class StaleAdmissionPort:
+        def admit(self, _request: DispatchRequest) -> AttemptAdmissionOutcome:
+            raise AttemptAdmissionUnavailable("producer registration is stale")
+
+    class InlineAdmissionExecutor:
+        async def run(self, operation, *args):
+            return operation(*args)
+
+    replayed: list[Receipt] = []
+    app = FastAPI()
+    app.include_router(create_dispatch_router(
+        manager_token=SecretStr(MANAGER_TOKEN),
+        admission=StaleAdmissionPort(),
+        max_request_body_bytes=4096,
+        admission_executor=InlineAdmissionExecutor(),
+        retained_replay=lambda _request, receipt: replayed.append(receipt) is None,
+    ))
+
+    response = LocalASGIClient(app).post("/internal/v1/executions")
+    assert response.status_code == 503
+    assert replayed == []
+
+
+def test_legitimate_finished_duplicate_still_schedules_retained_callback_replay() -> None:
+    class ImmediateCompletionRegistrar(FakeProducerRegistrar):
+        def register(
+            self, request: DispatchRequest, admission: Admission,
+            lifecycle: ProducerLifecycle,
+        ) -> bool:
+            assert super().register(request, admission, lifecycle)
+            lifecycle.complete(make_receipt())
+            return True
+
+    class InlineAdmissionExecutor:
+        async def run(self, operation, *args):
+            return operation(*args)
+
+    registrar = ImmediateCompletionRegistrar()
+    cache = AttemptCache(max_entries=4, ttl_seconds=60)
+    adapter = AttemptCacheAdmissionAdapter(
+        cache=cache, producer=registrar, max_concurrent_producers=2
+    )
+    request = DispatchRequest.model_validate(dispatch())
+    first = adapter.admit(request)
+    assert first.producer_registered
+    receipt = cache.snapshot(UUID(ATTEMPT)).receipt
+    assert receipt is not None
+
+    replayed: list[tuple[str, bytes]] = []
+    app = FastAPI()
+    app.include_router(create_dispatch_router(
+        manager_token=SecretStr(MANAGER_TOKEN),
+        admission=adapter,
+        max_request_body_bytes=4096,
+        admission_executor=InlineAdmissionExecutor(),
+        retained_replay=lambda dispatch_request, retained_receipt: (
+            replayed.append((dispatch_request.attempt_id, retained_receipt.raw_envelope))
+            is None
+        ),
+    ))
+
+    response = LocalASGIClient(app).post("/internal/v1/executions")
+    assert response.status_code == 202
+    assert registrar.calls == 1
+    assert replayed == [(ATTEMPT, receipt.raw_envelope)]
+
+
+
+def test_fast_completion_before_registration_return_preserves_first_admission() -> None:
+    class ImmediateCompletionRegistrar(FakeProducerRegistrar):
+        def register(
+            self, request: DispatchRequest, admission: Admission,
+            lifecycle: ProducerLifecycle,
+        ) -> bool:
+            assert super().register(request, admission, lifecycle)
+            lifecycle.complete(make_receipt())
+            return True
+
+    cache = AttemptCache(max_entries=2, ttl_seconds=60)
+    registrar = ImmediateCompletionRegistrar()
+    adapter = AttemptCacheAdmissionAdapter(
+        cache=cache,
+        producer=registrar,
+        max_concurrent_producers=1,
+    )
+    request = DispatchRequest.model_validate(dispatch())
+
+    first = adapter.admit(request)
+    assert first.state == "FINISHED"
+    assert first.cache_admission.newly_admitted is True
+    assert adapter.active_producer_count == 0
+
+    duplicate = adapter.admit(request)
+    assert duplicate.state == "FINISHED"
+    assert duplicate.newly_admitted is False
+    assert duplicate.receipt.raw_envelope == first.receipt.raw_envelope
+    assert registrar.calls == 1
+
+
+def test_close_during_unfinished_registration_retains_slot_until_completion() -> None:
+    class HeldRegistrar(FakeProducerRegistrar):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = Event()
+            self.release = Event()
+
+        def register(
+            self, request: DispatchRequest, admission: Admission,
+            lifecycle: ProducerLifecycle,
+        ) -> bool:
+            assert super().register(request, admission, lifecycle)
+            self.entered.set()
+            if not self.release.wait(timeout=2):
+                raise AssertionError("test did not release producer registration")
+            return True
+
+    registrar = HeldRegistrar()
+    cache = AttemptCache(max_entries=2, ttl_seconds=60)
+    adapter = AttemptCacheAdmissionAdapter(
+        cache=cache,
+        producer=registrar,
+        max_concurrent_producers=1,
+    )
+    request = DispatchRequest.model_validate(dispatch())
+    errors: list[BaseException] = []
+
+    def admit() -> None:
+        try:
+            adapter.admit(request)
+        except BaseException as error:
+            errors.append(error)
+
+    registration = Thread(target=admit, name="shutdown-registration-owner")
+    registration.start()
+    assert registrar.entered.wait(timeout=2)
+    adapter.close()
+    registrar.release.set()
+    registration.join(timeout=2)
+
+    assert not registration.is_alive()
+    assert len(errors) == 1
+    assert isinstance(errors[0], AttemptAdmissionUnavailable)
+    assert adapter.active_producer_count == 1
+    assert not adapter.drain(0)
+
+    registrar.tickets[ATTEMPT][2].complete(make_receipt())
+    assert adapter.active_producer_count == 0
+    assert adapter.drain(0)
+
+
+@pytest.mark.parametrize("_round", range(10))
+def test_fast_completed_first_admission_is_not_replayed_as_duplicate(_round: int) -> None:
+    replayed: list[str] = []
+
+    class FastCompletingRegistrar(FakeProducerRegistrar):
+        def register(
+            self, request: DispatchRequest, admission: Admission,
+            lifecycle: ProducerLifecycle,
+        ) -> bool:
+            assert super().register(request, admission, lifecycle)
+            completed = Event()
+            errors: list[BaseException] = []
+
+            def finish_receipt() -> None:
+                try:
+                    lifecycle.complete(make_receipt())
+                except BaseException as error:
+                    errors.append(error)
+                finally:
+                    completed.set()
+
+            worker = Thread(target=finish_receipt, name="fast-test-producer")
+            worker.start()
+            assert completed.wait(timeout=2)
+            worker.join(timeout=2)
+            assert not worker.is_alive()
+            assert errors == []
+            return True
+
+    def retained_replay(request: DispatchRequest, _receipt: Receipt) -> bool:
+        replayed.append(request.attempt_id)
+        return True
+
+    app, producer, client = make_app(
+        registrar=FastCompletingRegistrar(),
+        retained_replay=retained_replay,
+    )
+
+    first = client.post("/internal/v1/executions")
+    assert first.status_code == 202
+    assert producer.calls == 1
+    assert replayed == []
+
+    duplicate = client.post("/internal/v1/executions")
+    assert duplicate.status_code == 202
+    assert producer.calls == 1
+    assert replayed == [ATTEMPT]
+    assert app.state.attempt_cache.snapshot(UUID(ATTEMPT)).state is AttemptState.FINISHED
 
 
 def test_first_admission_registers_one_producer_before_202_and_preserves_ten_fields() -> None:
