@@ -479,6 +479,7 @@ def test_node_campaign_admission_runs_process_generation_regression() -> None:
         [
             "node",
             "--test",
+            "--test-reporter=tap",
             "--test-name-pattern=account binding is identity-exact",
             "benchmarks/perf736/tests/tooling.test.mjs",
         ],
