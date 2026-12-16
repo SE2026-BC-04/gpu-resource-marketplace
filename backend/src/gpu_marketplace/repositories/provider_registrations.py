@@ -349,11 +349,15 @@ class PostgresProviderPreparationStore(_Store):
                         "UPDATE public.provider_registrations SET version = version + 1, pending_action_id = :action,"
                         " pending_kind = :kind, pending_action_digest = :digest, pending_expected_version = :expected,"
                         " pending_binding_id = :binding, pending_binding_version = :bversion, pending_wallet = :wallet"
-                        " WHERE id = :id AND worker_id = :worker_id"
+                        " WHERE id = :id AND worker_id = :worker_id AND chain_id = :chain_id AND contract = :contract"
+                        " AND deployment_id = :deployment_id AND provider_ref = :provider_ref"
                     ),
-                    values | {"id": row_id, "worker_id": worker_id},
+                    # the full identity the caller supplied: the state read back below is this very row's
+                    _key(stream, provider_ref) | values | {"id": row_id, "worker_id": worker_id},
                 )
                 if updated.rowcount != 1:
+                    # no row has this id, Worker, stream and provider reference together: nothing was changed, and
+                    # raising here rolls back the action written by ``enqueue`` as well
                     raise ProviderStoreUnavailable
             row = tx.execute(_ROW, _key(stream, provider_ref)).first()
             if row is None:

@@ -24,6 +24,7 @@ from gpu_marketplace.repositories.provider_registrations import (
     PostgresProviderPreparationStore,
     ProviderKind,
     ProviderRefused,
+    ProviderStoreUnavailable,
     VerifiedProviderObligation,
 )
 from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork, Transaction
@@ -41,6 +42,7 @@ from test_provider_registrations_postgres import (  # noqa: F401 - fixtures
     registered,
     scene,
 )
+from test_schema_constraints import add_worker
 from test_rollout_readiness_postgres import Logins, logins, owner, rolled_out, script  # noqa: F401
 
 STREAM_KEY = DeploymentKey(CHAIN, REGISTRY, DEPLOYMENT)
@@ -55,7 +57,9 @@ def store(manager_engine: Engine) -> PostgresProviderPreparationStore:
     )
 
 
-def enqueue_for(scene: Scene, kind: str, action_id: bytes, digest: bytes, *, fail: bool = False):  # noqa: ANN201
+def enqueue_for(
+    scene: Scene, kind: str, action_id: bytes, digest: bytes, *, fail: bool = False, obligation: str | None = None
+):  # noqa: ANN201
     """A relay action as the Manager may write it (fixture values; the TV3 builder vectors are not integrated)."""
 
     def enqueue(tx: Transaction) -> None:
@@ -76,7 +80,7 @@ def enqueue_for(scene: Scene, kind: str, action_id: bytes, digest: bytes, *, fai
                 "calldata": b"\x01\x02\x03\x04" + h(1),
                 "digest": digest,
                 "business": scene.ref,
-                "obligation": scene.row_id,
+                "obligation": obligation or scene.row_id,
             },
         )
         if fail:
@@ -107,6 +111,45 @@ def test_prepare_writes_the_action_and_the_pending_intent_in_one_transaction(
     with scene.owner.connect() as connection:
         assert connection.execute(text("SELECT count(*) FROM chain_actions")).scalar_one() == 1
     assert store.read(STREAM_KEY, scene.ref) == state
+
+
+def test_an_update_is_refused_when_the_provider_reference_belongs_to_another_registration(
+    registered: Scene, store: PostgresProviderPreparationStore
+) -> None:
+    """Row A's id and Worker with row B's reference must not commit an intent on A and then describe B (Codex P2)."""
+    with registered.owner.begin() as connection:
+        user_b, worker_b = add_worker(connection)
+        binding_b, version_b = registered.bind(connection, b"\x55" * 20, user_id=user_b)
+    row_b, ref_b = uuid4(), h(0xB2F)
+    store.prepare(
+        STREAM_KEY,
+        row_id=row_b,
+        worker_id=UUID(worker_b),
+        provider_ref=ref_b,
+        intent=PendingIntent(ProviderKind.REGISTER, h(0xA9), h(0xD9), 0, UUID(binding_b), version_b, b"\x55" * 20),
+        enqueue=enqueue_for(registered, "REGISTER", h(0xA9), h(0xD9), obligation=str(row_b)),
+    )
+
+    def snapshot() -> tuple[list[object], int]:
+        with registered.owner.connect() as connection:
+            rows = connection.execute(text("SELECT * FROM provider_registrations ORDER BY id")).all()
+            actions = connection.execute(text("SELECT count(*) FROM chain_actions")).scalar_one()
+        return [tuple(row) for row in rows], actions
+
+    before = snapshot()
+    update = PendingIntent(
+        ProviderKind.UPDATE, h(0xAA), h(0xDA), 1, UUID(registered.binding_id), registered.binding_version, WALLET
+    )
+    with pytest.raises((ProviderStoreUnavailable, ProviderRefused)):
+        store.prepare(
+            STREAM_KEY,
+            row_id=UUID(registered.row_id),
+            worker_id=UUID(registered.worker_id),
+            provider_ref=ref_b,  # B's reference with A's row and Worker
+            intent=update,
+            enqueue=enqueue_for(registered, "UPDATE", h(0xAA), h(0xDA)),
+        )
+    assert snapshot() == before  # neither registration changed, and no action was left behind
 
 
 def test_a_failed_enqueue_leaves_neither_the_action_nor_the_intent(
