@@ -509,6 +509,21 @@ All errors use the Section 3.3 shape `{ "error": { "code", "message", "request_i
 
 **Review outcome (2026-10-18):** the Listings group was first reviewed in v0.2; the user subsequently approved the consolidated v0.4 Markdown design baseline. The six Listing endpoints and 18 `API-LIST` tests are **APPROVED_DESIGN** and `NOT_RUN`. The same design-level approval applies to the other documented API groups. The owner-approved API decisions `API-OPEN-01/02/06` are synchronized at their approved scope; the additional Auth profile details listed in §§4.5 and 14.3 remain pending. ADR-008 is already ACCEPTED. Future code evidence may require an explicit contract revision.
 
+### 7.12. Phase 3 E-ATTACH public wire extension (DEC-P3-EATTACH-HTTP-01/02)
+
+This extension records the scoped Phase 3 decision on [Issue #189](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7762182278) and the TV4/TV5 [wire mapping ACK](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7765404144). It does not change the Phase 1 Listing endpoints or claim that the Attachment router is mounted. The earlier three-step HTTP sketch in `docs/development/handoffs/phase3/B-STORE_attachment_port_PROPOSED.md` is a **proposed** handoff; the approved single-request upload decision governs this public slice. No public snapshot or pin route is exposed.
+
+All routes below require a Client bearer token. Authorization and owner checks precede content consumption; missing and foreign objects share an indistinguishable `404`. Preserve the existing error envelope and `request_id`, apply `Cache-Control: private, no-store`, and never expose owner ID, reservation/request key, bucket, storage path or credentials. A public manifest flattens the immutable `AttachmentRef` into exactly `object_id` (UUID), `content_version` (opaque string), `sha256` (lowercase hex), `size_bytes` (integer), `purpose`, `state`, `content_type`, `created_at` (UTC ISO-8601).
+
+| Method and route | Request | Success |
+|---|---|---|
+| `POST /api/v1/artifacts/uploads` | Raw streamed bytes; required `Idempotency-Key`, `X-Artifact-Purpose`, `X-Artifact-SHA256`, artifact `Content-Type`, and `Content-Length` equal to declared size | `201` and public manifest only when the canonical finalize transaction proves `CREATED`; `200` and the same manifest only for authoritative exact `REPLAYED`. Indeterminate disposition fails closed. |
+| `GET /api/v1/artifacts/{object_id}` | Owner-checked manifest read | `200 application/json` public manifest. |
+| `GET /api/v1/artifacts/{object_id}/content` | Owner-checked download; `AVAILABLE` object only; no Range support | `200` bounded stream with trusted manifest `Content-Type`, `Content-Length` = `size_bytes`, `Content-Disposition: attachment` without user-supplied filename, and `X-Content-SHA256` = manifest digest. A post-header stream failure aborts the response; no JSON is appended to partial bytes. |
+| `DELETE /api/v1/artifacts/{object_id}` | Owner-checked delete, preserving pin/reference guards | Authoritative `DELETE_PENDING` -> `202 application/json` with exactly `{"state":"DELETE_PENDING"}`; confirmed `DELETED` -> `204` with an empty body. Unknown outcome fails closed. |
+
+Use the scoped HTTP-01 error mapping: `401` unauthenticated, `403` wrong role, `404` missing/foreign, `409` quota/version/idempotency/in-progress/held, `410` expired upload, `413` request size limit, `422` invalid metadata/declared size/digest and `503` storage/dependency unavailable. Map each canonical `ArtifactErrorCode` safely; do not add a parallel persistence or error authority. The router remains unmounted until TV2 provides authoritative `CREATED`/`REPLAYED` finalize disposition and Agent C injects the canonical consumer plus validated size cap. Native storage/PostgreSQL and HTTP acceptance remain `NOT_RUN` for this documentation change.
+
 
 ## 8. Client Jobs API (APPROVED_DESIGN; implementation `NOT_RUN`)
 
