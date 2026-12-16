@@ -315,7 +315,7 @@ def test_keyset_page_is_bounded_and_returns_progress_cursor() -> None:
 
     stream = _stream_for(result, ExplorerContract.JOB_ESCROW)
     assert len(stream.escrows) == 50
-    assert stream.next_after_escrow_id == "0x" + bytes([50]).hex()
+    assert stream.next_after_escrow_id == "0x" + (bytes([50]) * 32).hex()
     query, params = next((sql, p) for sql, p in session.statements if "FROM chain_escrows" in sql)
     assert "ORDER BY escrow_id LIMIT :query_limit" in query
     assert params is not None and params["query_limit"] == 51
