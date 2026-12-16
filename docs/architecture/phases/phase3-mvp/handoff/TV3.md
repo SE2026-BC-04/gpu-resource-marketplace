@@ -47,7 +47,8 @@ Basis: [DEC-P3-FAUCETSTORE-HANDOFF-03](https://github.com/SE2026-BC-04/gpu-resou
 | claim `MINTED` or `RELEASED` | `finish_claim`, a replay without a write | that `FinishResult` |
 | `RESERVED` under another version | none | `STALE_VERSION` |
 | `RESERVED` under the expected version | `finish_claim` | the store's: `MINTED`, `RELEASED` or `STILL_OPEN` |
-| `CommitOutcomeUnknown` from that call | one `read_claim_by_id` | terminal: that state; `RESERVED`: `STILL_OPEN`; no answer: `FaucetUnavailable` |
+| `CommitOutcomeUnknown` on a claim read `RESERVED` | one `read_claim_by_id` | terminal at a higher version: that state; `RESERVED`: `STILL_OPEN`; no answer: `FaucetUnavailable` |
+| `CommitOutcomeUnknown` on a replay | one `read_claim_by_id` | the unchanged claim: that state; anything else: `FaucetStoreConflict` |
 
 - `read_claim_by_id` must wait on the claim lock of an in-doubt close (the adapter's `faucet-claim:` lock). Without that, `RESERVED` proves no rollback.
 - The adapter's `ClaimNotFound` and `ClaimVersionStale` are not part of the port. The finisher answers both cases from the readback; if the adapter still raises, the finisher reports `FaucetUnavailable` and does not retry.

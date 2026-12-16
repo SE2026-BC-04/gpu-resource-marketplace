@@ -85,28 +85,35 @@ class ClaimFinisher:
             allowed = {FinishResult(claim.state.value)}
         elif claim.version != expected_version:
             return FinishRefusal.STALE_VERSION
-        return self._ask(claim_id, expected_version, allowed)
+        return self._ask(claim, expected_version, allowed)
 
     def _read(self, claim_id: bytes) -> ClaimState | None:
         claim = _call(lambda: self._claims.read_claim_by_id(claim_id))
         return None if claim is None else _checked_claim(claim, claim_id)
 
-    def _ask(self, claim_id: bytes, expected_version: int, allowed: set[FinishResult]) -> FinishResult | FinishRefusal:
+    def _ask(
+        self, before: ClaimState, expected_version: int, allowed: set[FinishResult]
+    ) -> FinishResult | FinishRefusal:
         """One ``finish_claim``. Its answer is passed on, unless it contradicts a terminal claim just read."""
         try:
-            result = self._claims.finish_claim(claim_id, expected_version)
+            result = self._claims.finish_claim(before.claim_id, expected_version)
         except CommitOutcomeUnknown:
-            return self._readback(claim_id, expected_version)
+            return self._readback(before, expected_version)
         except Exception:  # noqa: BLE001 - no store or driver detail leaves the finisher
             raise FaucetUnavailable from None
         if not isinstance(result, FinishResult) or result not in allowed:
             raise FaucetStoreConflict
         return result
 
-    def _readback(self, claim_id: bytes, expected_version: int) -> FinishResult | FinishRefusal:
-        claim = self._read(claim_id)
+    def _readback(self, before: ClaimState, expected_version: int) -> FinishResult | FinishRefusal:
+        """Conclude an unknown COMMIT against the claim read before the call."""
+        claim = self._read(before.claim_id)
         if claim is None:
             raise FaucetStoreConflict  # a claim that existed cannot have vanished
+        if before.state is not ClaimStatus.RESERVED:
+            if claim != before:
+                raise FaucetStoreConflict  # a terminal claim never changes, whatever version the caller read
+            return FinishResult(before.state.value)
         if claim.state is ClaimStatus.RESERVED:
             if claim.version != expected_version:
                 return FinishRefusal.STALE_VERSION
