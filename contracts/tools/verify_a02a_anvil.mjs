@@ -394,7 +394,8 @@ async function main() {
     assert.equal(lower(await call(deployed.GPURegistry.address, registry, "actionDigestOf", [actionId])), zero32, "reorged state must disappear");
 
     const reset = await rpc("anvil_reset", []);
-    assert.equal(reset, true, "Anvil reset must succeed");
+    // Foundry exposes anvil_reset as Result<()>; JSON-RPC encodes unit as null.
+    assert.equal(reset, null, "Anvil reset must return the unit result");
     for (const name of ["ComputeToken", "GPURegistry", "ResultAnchor"]) {
       assert.equal(await rpc("eth_getCode", [deployed[name].address, "latest"]), "0x", name + " must disappear after chain reset");
     }
