@@ -104,6 +104,21 @@ def _sign(
     return b"\x02" + _rlp_encode(fields)
 
 
+def _expected_provider_version(action: p.NewAction) -> int | None:
+    if action.kind is p.ActionKind.REGISTER_PROVIDER:
+        return 0
+    word_index = {
+        p.ActionKind.UPDATE_PROVIDER: 2,
+        p.ActionKind.DEACTIVATE_PROVIDER: 1,
+        p.ActionKind.REACTIVATE_PROVIDER: 2,
+    }.get(action.kind)
+    if word_index is None:
+        return None
+    start = 4 + 32 * word_index
+    encoded = action.calldata[start : start + 32]
+    return int.from_bytes(encoded, "big") if len(encoded) == 32 else None
+
+
 def _bundle(case: dict, *, tx_overrides: dict | None = None, signing_key: PrivateKey | None = None):
     action = _action(case)
     binding = _binding(case)
@@ -133,7 +148,7 @@ def _bundle(case: dict, *, tx_overrides: dict | None = None, signing_key: Privat
     )
     proof = VerifiedActionObligation(
         action_ref, action.obligation_id, action.action_id, action.kind, action.business_id,
-        action.deployment, action.expected_digest
+        action.deployment, action.expected_digest, _expected_provider_version(action)
     )
     return action_ref, action, binding, lane, attempt, authority, proof
 

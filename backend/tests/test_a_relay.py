@@ -1,6 +1,5 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 from coincurve import PrivateKey
@@ -72,6 +71,7 @@ ACTION = vector_action(p.ActionKind.REGISTER_PROVIDER)
 def _binding_for(action):
     names = ("ComputeToken", "GPURegistry", "JobEscrow", "ResultAnchor")
     target_name = _ACTION_CONTRACT[action.kind]
+    active_role = p.SIGNER_ROLE_OF[action.kind]
     contracts = {target_name: action.deployment.contract}
     candidate = 1
     for name in names:
@@ -85,7 +85,7 @@ def _binding_for(action):
                 break
     holders = {}
     for index, role in enumerate(p.SignerRole, start=1):
-        holders[role] = LANE.signer if role is ROLE else bytes((0x60 + index,)) * 20
+        holders[role] = LANE.signer if role is active_role else bytes((0x60 + index,)) * 20
     lanes = {role: p.LaneKey(action.deployment.chain_id, holder) for role, holder in holders.items()}
     return RelayManifestBinding(
         action.deployment.chain_id,
@@ -127,6 +127,20 @@ def _sign_tx(lane, action, nonce, previous):
     return b"\x02" + _rlp_encode(fields)
 
 
+def _expected_provider_version(action):
+    if action.kind is p.ActionKind.REGISTER_PROVIDER:
+        return 0
+    word_index = {
+        p.ActionKind.UPDATE_PROVIDER: 2,
+        p.ActionKind.DEACTIVATE_PROVIDER: 1,
+        p.ActionKind.REACTIVATE_PROVIDER: 2,
+    }.get(action.kind)
+    if word_index is None:
+        return None
+    start = 4 + 32 * word_index
+    return int.from_bytes(action.calldata[start : start + 32], "big")
+
+
 def _validation_context(action, attempt, previous):
     tx = _decode_type2(attempt.signed_tx)
     fees = AttemptFeeAuthority(
@@ -146,6 +160,7 @@ def _validation_context(action, attempt, previous):
         action.business_id,
         action.deployment,
         action.expected_digest,
+        _expected_provider_version(action),
     )
     return RelayValidationContext(
         _binding_for(action), fees, obligation=obligation, previous_fee_authority=previous_fees
@@ -230,7 +245,8 @@ def test_missing_transaction_validator_fails_closed_before_sign_or_send(relay):
     ],
     ids=lambda kind: kind.value,
 )
-def test_provider_obligation_version_mismatch_refuses_before_persist_or_send(relay, kind):
+@pytest.mark.parametrize("mismatch", ["different", "missing"])
+def test_provider_obligation_version_mismatch_refuses_before_persist_or_send(relay, kind, mismatch):
     action = vector_action(kind)
     if kind is p.ActionKind.REGISTER_PROVIDER:
         calldata_version = 0
@@ -242,15 +258,9 @@ def test_provider_obligation_version_mismatch_refuses_before_persist_or_send(rel
     def mismatched_context(candidate_action, attempt, previous):
         context = _validation_context(candidate_action, attempt, previous)
         proof = context.obligation
-        mismatched = SimpleNamespace(
-            action_ref=proof.action_ref,
-            obligation_id=proof.obligation_id,
-            action_id=proof.action_id,
-            kind=proof.kind,
-            business_id=proof.business_id,
-            deployment=proof.deployment,
-            expected_digest=proof.expected_digest,
-            expected_version=calldata_version + 1,
+        mismatched = replace(
+            proof,
+            expected_version=calldata_version + 1 if mismatch == "different" else None,
         )
         return replace(context, obligation=mismatched)
 
@@ -499,7 +509,6 @@ def test_reauthorize_after_timeout(relay, refusal):
 def test_replacement_original_wins(relay):
     assert relay.step(ITEM, VIEW) == "SUBMITTED"
     (first,) = relay.discover(1)
-    relay.sign.return_value = b"replacement"
     assert relay.step(ITEM, VIEW, replace_hash=first.tx_hash) == "SUBMITTED"
     tx = relay.store.open_attempt.call_args.args[1]
     assert (tx.replaces, tx.nonce, tx.action_ref) == (
@@ -603,13 +612,12 @@ def test_live_attempt_progresses_when_finalized_precondition_is_false(
 
     finalized = replace(view, proof=replace(view.proof, precondition_code=precondition))
     if replace_live_attempt:
-        worker.sign.return_value = b"replacement"
         result = worker.step(item, finalized, replace_hash=first.tx_hash)
         assert result == "SUBMITTED"
         replacement_tx = worker.store.open_attempt.call_args.args[1]
         assert replacement_tx.replaces == first.attempt_id
         assert replacement_tx.nonce == first.nonce
-        worker.send.assert_called_once_with(b"replacement")
+        worker.send.assert_called_once_with(replacement_tx.signed_tx)
     else:
         assert worker.step(item, finalized) == "SUBMITTED"
         worker.store.open_attempt.assert_called_once()

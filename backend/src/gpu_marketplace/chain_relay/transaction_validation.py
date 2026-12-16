@@ -17,6 +17,20 @@ class RelayTransactionValidationError(ValueError):
     """Refuse a transaction that lacks exact manifest, action, lane, obligation, or fee evidence."""
 
 
+def _expected_provider_version(action: p.NewAction) -> int:
+    """Read the frozen ABI version argument used to authorize the provider transition."""
+    if action.kind is p.ActionKind.REGISTER_PROVIDER:
+        return 0
+    word_index = _PROVIDER_VERSION_WORD_INDEX.get(action.kind)
+    if word_index is None:
+        raise RelayTransactionValidationError("action.expected_version_kind")
+    start = 4 + word_index * 32
+    encoded = action.calldata[start : start + 32]
+    if len(encoded) != 32:
+        raise RelayTransactionValidationError("action.expected_version_calldata")
+    return int.from_bytes(encoded, "big")
+
+
 _ACTION_CONTRACT = {
     p.ActionKind.MINT_CLAIM: "ComputeToken",
     p.ActionKind.REGISTER_PROVIDER: "GPURegistry",
@@ -34,6 +48,17 @@ _ROLE_CONTRACT = {
     p.SignerRole.SETTLEMENT: "JobEscrow",
     p.SignerRole.ANCHOR_PUBLISHER: "ResultAnchor",
 }
+_PROVIDER_VERSION_WORD_INDEX = {
+    p.ActionKind.UPDATE_PROVIDER: 2,
+    p.ActionKind.DEACTIVATE_PROVIDER: 1,
+    p.ActionKind.REACTIVATE_PROVIDER: 2,
+}
+_PROVIDER_VERSIONED_ACTIONS = frozenset({
+    p.ActionKind.REGISTER_PROVIDER,
+    p.ActionKind.UPDATE_PROVIDER,
+    p.ActionKind.DEACTIVATE_PROVIDER,
+    p.ActionKind.REACTIVATE_PROVIDER,
+})
 _SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
 
 
@@ -111,6 +136,7 @@ class VerifiedActionObligation:
     business_id: bytes
     deployment: p.DeploymentKey
     expected_digest: bytes
+    expected_version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,6 +344,13 @@ def validate_signed_attempt(
                 action.business_id, action.deployment, action.expected_digest
             ):
                 raise RelayTransactionValidationError("action.obligation_proof")
+            if action.kind in _PROVIDER_VERSIONED_ACTIONS:
+                expected_version = _expected_provider_version(action)
+                if (
+                    type(obligation.expected_version) is not int
+                    or obligation.expected_version != expected_version
+                ):
+                    raise RelayTransactionValidationError("action.expected_version")
         if isinstance(attempt, p.StoredAttempt) and attempt.outcome != "UNRESOLVED":
             raise RelayTransactionValidationError("attempt.not_unresolved")
         replaces = _replaces(attempt)
