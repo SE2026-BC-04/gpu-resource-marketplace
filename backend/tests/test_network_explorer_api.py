@@ -47,6 +47,10 @@ def manifest() -> PublicNetworkManifest:
     return PublicNetworkManifest.from_validated_cabi(cabi_manifest_document())
 
 
+def _stream_for(snapshot: NetworkExplorerSnapshot, contract: ExplorerContract):
+    return next(stream for stream in snapshot.streams if stream.contract is contract)
+
+
 def test_manifest_projection_uses_cabi_top_level_and_constructor_identity() -> None:
     projected = manifest()
 
@@ -252,11 +256,15 @@ def test_database_manifest_without_checkpoint_reports_pending_and_other_domains_
 
     result = reader.read(manifest=manifest(), after_escrow_id=None)
 
-    escrow_stream = result.streams[3]
+    escrow_stream = _stream_for(result, ExplorerContract.JOB_ESCROW)
     assert escrow_stream.contract is ExplorerContract.JOB_ESCROW
     assert escrow_stream.status is ProjectionStatus.PENDING
     assert escrow_stream.reason is ProjectionReason.STREAM_NOT_STARTED
-    assert all(item.status is ProjectionStatus.UNAVAILABLE for item in result.streams[:3])
+    assert all(
+        item.status is ProjectionStatus.UNAVAILABLE
+        for item in result.streams
+        if item.contract is not ExplorerContract.JOB_ESCROW
+    )
     assert not any("FROM chain_escrows" in sql for sql, _ in session.statements)
 
 def test_quarantine_suppresses_projection_rows() -> None:
@@ -265,7 +273,7 @@ def test_quarantine_suppresses_projection_rows() -> None:
 
     result = reader.read(manifest=manifest(), after_escrow_id=None)
 
-    stream = result.streams[3]
+    stream = _stream_for(result, ExplorerContract.JOB_ESCROW)
     assert stream.status is ProjectionStatus.QUARANTINED
     assert stream.reason is ProjectionReason.CHECKPOINT_QUARANTINED
     assert stream.escrows == ()
@@ -277,7 +285,7 @@ def test_unverified_checkpoint_is_stale_and_exposes_only_public_projection_field
 
     result = reader.read(manifest=manifest(), after_escrow_id=None)
 
-    stream = result.streams[3]
+    stream = _stream_for(result, ExplorerContract.JOB_ESCROW)
     assert stream.status is ProjectionStatus.STALE
     assert stream.reason is ProjectionReason.FRESHNESS_UNVERIFIED
     assert stream.checkpoint is not None and stream.checkpoint.block_number == 123
@@ -296,8 +304,8 @@ def test_verified_checkpoint_is_finalized() -> None:
 
     result = reader.read(manifest=manifest(), after_escrow_id=None)
 
-    assert result.streams[3].status is ProjectionStatus.FINALIZED
-    assert result.streams[3].reason is None
+    assert _stream_for(result, ExplorerContract.JOB_ESCROW).status is ProjectionStatus.FINALIZED
+    assert _stream_for(result, ExplorerContract.JOB_ESCROW).reason is None
 
 def test_keyset_page_is_bounded_and_returns_progress_cursor() -> None:
     session = FakeSession(checkpoint(), [escrow(i) for i in range(1, 52)])
@@ -305,7 +313,7 @@ def test_keyset_page_is_bounded_and_returns_progress_cursor() -> None:
 
     result = reader.read(manifest=manifest(), after_escrow_id=bytes([1]) * 32)
 
-    stream = result.streams[3]
+    stream = _stream_for(result, ExplorerContract.JOB_ESCROW)
     assert len(stream.escrows) == 50
     assert stream.next_after_escrow_id == "0x" + bytes([50]).hex()
     query, params = next((sql, p) for sql, p in session.statements if "FROM chain_escrows" in sql)
@@ -331,6 +339,6 @@ def test_database_failure_is_redacted_and_unavailable() -> None:
 
     result = reader.read(manifest=manifest(), after_escrow_id=None)
 
-    assert result.streams[3].status is ProjectionStatus.UNAVAILABLE
-    assert result.streams[3].reason is ProjectionReason.DATABASE_UNAVAILABLE
+    assert _stream_for(result, ExplorerContract.JOB_ESCROW).status is ProjectionStatus.UNAVAILABLE
+    assert _stream_for(result, ExplorerContract.JOB_ESCROW).reason is ProjectionReason.DATABASE_UNAVAILABLE
     assert "private-dsn-secret" not in repr(result.model_dump(mode="json"))
