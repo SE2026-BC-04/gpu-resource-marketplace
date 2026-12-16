@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+from contextlib import AbstractContextManager
+from types import SimpleNamespace
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy.exc import OperationalError
+
+from gpu_marketplace.api.app import create_app
+from gpu_marketplace.api.network_explorer import create_network_explorer_router
+from gpu_marketplace.common.config import Settings
+from gpu_marketplace.network_explorer import (
+    ExplorerContract,
+    NetworkExplorerSnapshot,
+    ProjectionReason,
+    ProjectionStatus,
+    PublicNetworkManifest,
+)
+from gpu_marketplace.repositories.network_explorer import PostgresNetworkExplorerReader
+
+JWT_SECRET = "api-network-explorer-tests-secret-32-bytes"
+LISTING_CURSOR_SECRET = "api-explorer-listing-cursor-key-32-bytes"
+JOBS_CURSOR_SECRET = "api-explorer-jobs-cursor-key-at-least-32-bytes"
+
+def settings() -> Settings:
+    return Settings(
+        _env_file=None,
+        jwt_secret=JWT_SECRET,
+        listing_cursor_secret=LISTING_CURSOR_SECRET,
+        jobs_cursor_secret=JOBS_CURSOR_SECRET,
+    )
+
+def manifest() -> PublicNetworkManifest:
+    return PublicNetworkManifest.model_validate(
+        {
+            "chain_id": 31337,
+            "network": "disposable-test",
+            "contracts": {
+                "ComputeToken": {
+                    "address": "0x" + "11" * 20,
+                    "deployment_id": "0x" + "21" * 32,
+                },
+                "GPURegistry": {
+                    "address": "0x" + "12" * 20,
+                    "deployment_id": "0x" + "22" * 32,
+                },
+                "JobEscrow": {
+                    "address": "0x" + "13" * 20,
+                    "deployment_id": "0x" + "23" * 32,
+                },
+                "ResultAnchor": {
+                    "address": "0x" + "14" * 20,
+                    "deployment_id": "0x" + "24" * 32,
+                },
+            },
+        }
+    )
+
+class FakeReadResult:
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def first(self) -> Any | None:
+        return self._rows[0] if self._rows else None
+
+    def __iter__(self):
+        return iter(self._rows)
+
+class FakeSession(AbstractContextManager["FakeSession"]):
+    def __init__(self, checkpoint: Any | None, rows: list[Any] | None = None) -> None:
+        self.checkpoint = checkpoint
+        self.rows = rows or []
+        self.statements: list[tuple[str, dict[str, Any] | None]] = []
+
+    def __enter__(self) -> FakeSession:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def begin(self) -> FakeSession:
+        return self
+
+    def execute(self, statement: Any, params: dict[str, Any] | None = None) -> FakeReadResult:
+        sql = str(statement)
+        self.statements.append((sql, params))
+        if "FROM indexer_checkpoints" in sql:
+            return FakeReadResult([] if self.checkpoint is None else [self.checkpoint])
+        if "FROM chain_escrows" in sql:
+            return FakeReadResult(self.rows)
+        return FakeReadResult([])
+
+class FakeSessions:
+    def __init__(self, session: FakeSession) -> None:
+        self.session = session
+
+    def __call__(self) -> FakeSession:
+        return self.session
+
+def escrow(
+    index: int,
+    *,
+    state: int = 1,
+    binding: bool = False,
+    terminal: bool = False,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        escrow_id=bytes([index]) * 32,
+        payer=bytes.fromhex("aa" * 20),
+        payee=bytes.fromhex("bb" * 20),
+        amount_base_units="9007199254740997",
+        expires_at=2_000_000_000,
+        state=state,
+        funding_tx_hash=bytes([index + 1]) * 32,
+        funding_log_index=index,
+        binding_tx_hash=(bytes([index + 2]) * 32) if binding else None,
+        binding_log_index=index + 1 if binding else None,
+        terminal_tx_hash=(bytes([index + 3]) * 32) if terminal else None,
+        terminal_log_index=index + 2 if terminal else None,
+    )
+
+def checkpoint(*, quarantine: str | None = None) -> SimpleNamespace:
+    return SimpleNamespace(
+        block_number=123,
+        block_hash=bytes.fromhex("cc" * 32),
+        generation=2 if quarantine else 1,
+        quarantine_reason=quarantine,
+    )
+
+def test_public_route_is_registered_and_fails_closed_without_manifest() -> None:
+    app = create_app(
+        settings(),
+        database_probe=lambda: True,
+        auth_schema_probe=lambda: True,
+        account_sessions=FakeSessions(FakeSession(None)),  # type: ignore[arg-type]
+    )
+
+    with TestClient(app) as client:
+        response = client.get("/api/v1/network/explorer")
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert body["manifest"] is None
+    assert [item["status"] for item in body["streams"]] == ["unavailable"] * 4
+    assert all(item["reason"] == "manifest_unconfigured" for item in body["streams"])
+
+def test_router_rejects_noncanonical_cursor_without_querying_reader() -> None:
+    class Reader:
+        def read(self, **kwargs: Any) -> NetworkExplorerSnapshot:
+            raise AssertionError("reader must not receive an invalid cursor")
+
+    app = FastAPI()
+    app.include_router(create_network_explorer_router(Reader(), manifest=manifest()))
+
+    with TestClient(app) as client:
+        response = client.get("/api/v1/network/explorer?after_escrow_id=not-a-cursor")
+
+    assert response.status_code == 422
+
+def test_database_manifest_without_checkpoint_reports_pending_and_other_domains_unavailable() -> None:
+    session = FakeSession(None)
+    reader = PostgresNetworkExplorerReader(FakeSessions(session))  # type: ignore[arg-type]
+
+    result = reader.read(manifest=manifest(), after_escrow_id=None)
+
+    escrow_stream = result.streams[3]
+    assert escrow_stream.contract is ExplorerContract.JOB_ESCROW
+    assert escrow_stream.status is ProjectionStatus.PENDING
+    assert escrow_stream.reason is ProjectionReason.STREAM_NOT_STARTED
+    assert all(item.status is ProjectionStatus.UNAVAILABLE for item in result.streams[:3])
+    assert not any("FROM chain_escrows" in sql for sql, _ in session.statements)
+
+def test_quarantine_suppresses_projection_rows() -> None:
+    session = FakeSession(checkpoint(quarantine="REORG_DETECTED"), [escrow(1)])
+    reader = PostgresNetworkExplorerReader(FakeSessions(session))  # type: ignore[arg-type]
+
+    result = reader.read(manifest=manifest(), after_escrow_id=None)
+
+    stream = result.streams[3]
+    assert stream.status is ProjectionStatus.QUARANTINED
+    assert stream.reason is ProjectionReason.CHECKPOINT_QUARANTINED
+    assert stream.escrows == ()
+    assert not any("FROM chain_escrows" in sql for sql, _ in session.statements)
+
+def test_unverified_checkpoint_is_stale_and_exposes_only_public_projection_fields() -> None:
+    session = FakeSession(checkpoint(), [escrow(7, state=3, binding=True, terminal=True)])
+    reader = PostgresNetworkExplorerReader(FakeSessions(session))  # type: ignore[arg-type]
+
+    result = reader.read(manifest=manifest(), after_escrow_id=None)
+
+    stream = result.streams[3]
+    assert stream.status is ProjectionStatus.STALE
+    assert stream.reason is ProjectionReason.FRESHNESS_UNVERIFIED
+    assert stream.checkpoint is not None and stream.checkpoint.block_number == 123
+    assert len(stream.escrows) == 1
+    serialized = stream.escrows[0].model_dump(mode="json")
+    assert serialized["state"] == "PAID"
+    assert serialized["amount_base_units"] == "9007199254740997"
+    assert "worker_id" not in serialized and "binding_id" not in serialized
+
+def test_verified_checkpoint_is_finalized() -> None:
+    session = FakeSession(checkpoint(), [escrow(9)])
+    reader = PostgresNetworkExplorerReader(
+        FakeSessions(session),  # type: ignore[arg-type]
+        freshness_check=lambda contract, point: contract is ExplorerContract.JOB_ESCROW and point.block_number == 123,
+    )
+
+    result = reader.read(manifest=manifest(), after_escrow_id=None)
+
+    assert result.streams[3].status is ProjectionStatus.FINALIZED
+    assert result.streams[3].reason is None
+
+def test_keyset_page_is_bounded_and_returns_progress_cursor() -> None:
+    session = FakeSession(checkpoint(), [escrow(i) for i in range(1, 52)])
+    reader = PostgresNetworkExplorerReader(FakeSessions(session))  # type: ignore[arg-type]
+
+    result = reader.read(manifest=manifest(), after_escrow_id=bytes([1]) * 32)
+
+    stream = result.streams[3]
+    assert len(stream.escrows) == 50
+    assert stream.next_after_escrow_id == "0x" + bytes([50]).hex()
+    query, params = next((sql, p) for sql, p in session.statements if "FROM chain_escrows" in sql)
+    assert "ORDER BY escrow_id LIMIT :query_limit" in query
+    assert params is not None and params["query_limit"] == 51
+    assert params["after_escrow_id"] == bytes([1]) * 32
+
+def test_missing_manifest_does_not_touch_database() -> None:
+    session = FakeSession(checkpoint(), [escrow(1)])
+    reader = PostgresNetworkExplorerReader(FakeSessions(session))  # type: ignore[arg-type]
+
+    result = reader.read(manifest=None, after_escrow_id=None)
+
+    assert all(item.status is ProjectionStatus.UNAVAILABLE for item in result.streams)
+    assert session.statements == []
+
+def test_database_failure_is_redacted_and_unavailable() -> None:
+    class BrokenSession(FakeSession):
+        def execute(self, statement: Any, params: dict[str, Any] | None = None) -> FakeReadResult:
+            raise OperationalError("SELECT", params, RuntimeError("private-dsn-secret"))
+
+    reader = PostgresNetworkExplorerReader(FakeSessions(BrokenSession(None)))  # type: ignore[arg-type]
+
+    result = reader.read(manifest=manifest(), after_escrow_id=None)
+
+    assert result.streams[3].status is ProjectionStatus.UNAVAILABLE
+    assert result.streams[3].reason is ProjectionReason.DATABASE_UNAVAILABLE
+    assert "private-dsn-secret" not in repr(result.model_dump(mode="json"))
