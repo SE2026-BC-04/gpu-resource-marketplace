@@ -363,7 +363,7 @@ def test_bset_n_27_r290_05_a_quarantined_stream_refuses_a_new_decision_but_not_t
     assert store.decide(intent_id=decided.intent_id, proposed_action_id=new_id()).outcome is SettleOutcome.ENQUEUED
     with database.begin() as connection:
         connection.execute(text(f"SET LOCAL ROLE {INDEXER}"))
-        connection.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = 'FIXTURE_QUARANTINE'"))
+        connection.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = 'FIXTURE_QUARANTINE', generation = generation + 1"))
     assert store.decide(intent_id=refused.intent_id, proposed_action_id=new_id()).outcome is SettleOutcome.EVIDENCE_UNAVAILABLE
     assert store.decide(intent_id=decided.intent_id, proposed_action_id=new_id()).outcome is SettleOutcome.ALREADY_DECIDED
     assert len(actions(database)) == 1
