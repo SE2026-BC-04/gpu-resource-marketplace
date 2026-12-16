@@ -53,6 +53,7 @@ def test_create_app_mounts_signed_result_read_with_shared_principal() -> None:
         (f"{PREFIX}/{{job_id}}", "GET"),
         (f"{PREFIX}/{{job_id}}/cancel", "POST"),
         (f"{PREFIX}/{{job_id}}/dispute", "GET"),
+        (f"{PREFIX}/{{job_id}}/dispute", "POST"),
         (f"{PREFIX}/{{job_id}}/signed-result", "GET"),
         (f"{PREFIX}/{{job_id}}/signed-result", "POST"),
         (f"{PREFIX}/{{job_id}}/signed-result", "PUT"),
