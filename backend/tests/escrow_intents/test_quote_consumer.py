@@ -34,6 +34,7 @@ from gpu_marketplace.escrow_intents.quote_consumer import (
 from gpu_marketplace.escrow_intents.quote_fingerprint import quote_request_sha256
 from gpu_marketplace.escrow_intents.quote_terms_policy import (
     QuoteDeploymentPins,
+    QuoteTermsRefusal,
     ScopedCurrentBinding,
     TrustedListingQuoteSnapshot,
     TrustedProviderQuoteSnapshot,
@@ -460,6 +461,22 @@ def test_commit_deadline_refusal_never_signs_or_returns_signature():
     assert store.signature is None
 
 
+def test_stale_provider_snapshot_fails_before_commit_or_signing():
+    values = context()
+    values["snapshot"] = replace(values["snapshot"], provider=None)
+    store = FakeQuoteStore(values["record"])
+    consumer, signer = make_consumer(store)
+
+    with pytest.raises(QuoteTermsRefusal, match="PROVIDER_STALE"):
+        consumer.publish_for_intent(
+            **{key: value for key, value in values.items() if key != "record"}
+        )
+
+    assert store.commit_calls == 0
+    assert signer.calls == []
+    assert store.publish_calls == 0
+
+
 def test_stale_payer_fence_returns_no_signature():
     values = context()
     store = FakeQuoteStore(values["record"])
@@ -472,6 +489,33 @@ def test_stale_payer_fence_returns_no_signature():
 
     assert result == PublishOutcome(QuoteResult.PAYER_BINDING_STALE, None)
     assert len(signer.calls) == 1
+    assert store.signature is None
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        QuoteResult.LISTING_CHANGED,
+        QuoteResult.LISTING_UNAVAILABLE,
+        QuoteResult.NOT_PENDING,
+        QuoteResult.DEADLINE_PASSED,
+        QuoteResult.PIN_MISMATCH,
+    ],
+)
+def test_fenced_publication_refusals_never_disclose_the_signature(refusal):
+    values = context()
+    store = FakeQuoteStore(values["record"])
+    store.publish_refusal = refusal
+    consumer, signer = make_consumer(store)
+
+    result = consumer.publish_for_intent(
+        **{key: value for key, value in values.items() if key != "record"}
+    )
+
+    assert result == PublishOutcome(refusal, None)
+    assert store.record.quote is not None and not store.record.quote.published
+    assert len(signer.calls) == 1
+    assert signer.calls[0] == store.record.quote.terms
     assert store.signature is None
 
 
