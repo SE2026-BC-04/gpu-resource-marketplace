@@ -123,11 +123,12 @@ def _bundle(case: dict, *, tx_overrides: dict | None = None, signing_key: Privat
     opts.update(tx_overrides or {})
     raw = _sign(signing_key or _KEYS[role], **opts)
     action_ref = uuid5(NAMESPACE_URL, case["id"])
+    attempt_nonce = case["stored"]["nonce"]
     attempt = p.SignedAttempt(
-        action_ref, opts["nonce"], raw, transaction_hash(raw), None, None, None
+        action_ref, attempt_nonce, raw, transaction_hash(raw), None, None, None
     )
     authority = AttemptFeeAuthority(
-        action_ref, opts["nonce"], TEST_GAS_LIMIT, TEST_MAX_FEE, TEST_PRIORITY_FEE, None
+        action_ref, attempt_nonce, TEST_GAS_LIMIT, TEST_MAX_FEE, TEST_PRIORITY_FEE, None
     )
     proof = VerifiedActionObligation(
         action_ref, action.obligation_id, action.action_id, action.kind, action.business_id,
@@ -224,7 +225,8 @@ def test_each_approved_negative_category_refuses_without_a_send(n):
         binding_override = RelayManifestBinding(binding.chain_id, binding.deployment_id, changed,
                                                   binding.role_contracts, binding.role_holders, binding.lanes)
     elif n == "N-12":
-        bundle = _bundle(base, tx_overrides={"data": attempt.signed_tx[-1:] + _hex(tx["data"])[1:]})
+        original = _hex(tx["data"])
+        bundle = _bundle(base, tx_overrides={"data": original[:-1] + bytes((original[-1] ^ 1,))})
     elif n == "N-13":
         bundle = _bundle(base, tx_overrides={"data": _hex(tx["data"]) + b"\x00"})
     elif n == "N-14":
@@ -239,6 +241,7 @@ def test_each_approved_negative_category_refuses_without_a_send(n):
         bundle = _bundle(base, tx_overrides={"data": bytes(data)})
     elif n == "N-17":
         action = replace(action, action_id=b"\xb0" * 32)
+        bundle = (action_ref, action, binding, lane, attempt, fees, proof)
     elif n == "N-18":
         bundle = _bundle(base, tx_overrides={"value": 1})
     elif n == "N-19":
@@ -264,13 +267,13 @@ def test_each_approved_negative_category_refuses_without_a_send(n):
                                    replaces=replace_id)
         fees = AttemptFeeAuthority(action_ref, attempt.nonce, TEST_GAS_LIMIT,
                                    TEST_MAX_FEE, TEST_PRIORITY_FEE, replace_id)
+        bundle = (action_ref, action, binding, lane, attempt_override, fees, proof)
     elif n == "N-23":
         obligation_override = replace(proof, obligation_id=UUID(int=78))
 
     if n in {"N-04", "N-05"}:
         bundle = _bundle(base, signing_key=signer)
-    if bundle is not _bundle:
-        action_ref, action, binding, lane, attempt, fees, proof = bundle
+    action_ref, action, binding, lane, attempt, fees, proof = bundle
     sent = []
     try:
         validate_signed_attempt(
