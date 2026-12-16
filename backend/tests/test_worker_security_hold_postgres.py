@@ -52,7 +52,10 @@ GUARD = "trg_workers_security_hold_guard"
 DELETE_GUARD = "trg_jobs_guard_delete"
 COLUMNS = ("security_hold", "security_hold_at", "security_hold_version")
 MANAGER = "gpm_manager_rw"
-MANAGER_READS = {("SELECT", "workers", name) for name in ("id", "security_hold", "security_hold_version")}
+# ``user_id`` is the 0025 addition: the provider registration guard resolves the Worker's account for the wallet lock.
+MANAGER_READS = {
+    ("SELECT", "workers", name) for name in ("id", "security_hold", "security_hold_version", "user_id")
+}
 SET_HOLD = (
     "UPDATE workers SET security_hold = true, security_hold_at = clock_timestamp(), "
     "security_hold_version = security_hold_version + 1 "

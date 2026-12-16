@@ -1693,3 +1693,21 @@ def test_not_run_authenticated_indexer_login_proof() -> None:
 )
 def test_not_run_integrated_bp14_and_external_authorities() -> None:
     raise AssertionError("not reachable")
+
+
+def test_diagnostic_report_the_postgresql_check_definitions(database: Engine) -> None:
+    """TEMPORARY: surfaces the PostgreSQL 16 deparse of the 0025 CHECKs in the skip reason of the CI summary.
+
+    The definitions are pinned from this output in the next revision of the readiness probe, and this test is then
+    removed. It asserts nothing and is never counted as evidence.
+    """
+    with database.connect() as connection:
+        rows = connection.execute(
+            text(
+                "SELECT conrelid::regclass::text || '.' || conname || ' = ' || pg_get_constraintdef(oid) "
+                "FROM pg_constraint WHERE contype = 'c' AND connamespace = 'public'::regnamespace "
+                "AND conrelid::regclass::text IN ('provider_registrations', 'indexer_stream_verifications') "
+                "ORDER BY conname"
+            )
+        ).scalars().all()
+    pytest.skip("DIAGNOSTIC DEFS: " + " || ".join(" ".join(row.split()) for row in rows))
