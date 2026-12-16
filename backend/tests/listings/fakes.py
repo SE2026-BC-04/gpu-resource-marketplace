@@ -6,11 +6,13 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 from gpu_marketplace.listings.models import (
+    FundedPrice,
     ListingPosition,
     ListingQuery,
     ListingRecord,
     WorkerProfile,
 )
+from gpu_marketplace.listings.ports import ListingVersionExhausted, StaleListingVersion
 
 NOW = datetime(2026, 10, 24, 9, 0, tzinfo=UTC)
 
@@ -60,6 +62,7 @@ class Store:
             NOW,
         )
         self.records = {self.l1.id: self.l1, self.l2.id: self.l2}
+        self.funded_prices = {identity: FundedPrice(None, 1, 1) for identity in self.records}
         self.job_rows = {self.l1.id: [("RUNNING", 3), ("QUEUED", 6)]}
         self.events = []
         self.audit_events = []
@@ -76,6 +79,7 @@ class FakeUow:
     def __init__(self, store):
         self.store = store
         self.rows = dict(store.records)
+        self.prices = dict(store.funded_prices)
         self.locked = set()
         self.workers = Workers(store)
         self.listings = Listings(self)
@@ -101,6 +105,7 @@ class FakeUow:
                 pass
             raise error
         self.store.records = dict(self.rows)
+        self.store.funded_prices = dict(self.prices)
         self.store.audit_events.extend(self.pending_audit_events)
         self.store.commits += 1
         self.committed = True
@@ -192,6 +197,20 @@ class Listings:
         result = replace(self.get(listing_id), status=status)
         self.uow.rows[listing_id] = result
         return result
+
+    def set_funded_price(self, listing_id, *, expected_listing_version, price_per_gpu_second_base_units):
+        assert listing_id in self.uow.locked
+        previous = self.uow.prices[listing_id]
+        if previous.listing_version != expected_listing_version:
+            raise StaleListingVersion
+        if previous.price_per_gpu_second_base_units == price_per_gpu_second_base_units:
+            return previous
+        if previous.listing_version == 2**63 - 1 or previous.price_version == 2**63 - 1:
+            raise ListingVersionExhausted
+        current = FundedPrice(price_per_gpu_second_base_units, previous.listing_version + 1, previous.price_version + 1)
+        self.uow.prices[listing_id] = current
+        self.uow.store.events.append(("funded_price", listing_id))
+        return current
 
 
 class Jobs:

@@ -4,10 +4,13 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from gpu_marketplace.common.audit import AuditOutcomeWriter
+from gpu_marketplace.pricing.amount import AmountCalculationError, calculate_amount_base_units
 
 from .cursors import ListingCursorCodec
+from .commercial_request import FundedPriceChange
 from .errors import ListingDependencyUnavailable, ListingError, not_found
 from .models import (
+    FundedPrice,
     ListingChanges,
     ListingPage,
     ListingPosition,
@@ -17,7 +20,7 @@ from .models import (
     ListingStatus,
     TrustedPrincipal,
 )
-from .ports import ListingUnitOfWork, UnitOfWorkFactory
+from .ports import ListingUnitOfWork, ListingVersionExhausted, StaleListingVersion, UnitOfWorkFactory
 from .policy import normalized_changes
 
 
@@ -44,10 +47,79 @@ class ListingService:
         unit_of_work: UnitOfWorkFactory,
         cursors: ListingCursorCodec,
         audit_writer: AuditOutcomeWriter | None = None,
+        funded_token_cap_base_units: str | None = None,
     ) -> None:
         self._uow = unit_of_work
         self._cursors = cursors
         self._audit_writer = audit_writer
+        self._funded_token_cap_base_units = funded_token_cap_base_units
+
+    def set_funded_price(
+        self,
+        principal: TrustedPrincipal,
+        listing_id: UUID,
+        change: FundedPriceChange,
+        *,
+        correlation_id: UUID | None = None,
+    ) -> FundedPrice:
+        """Worker-owned price write in the existing Listing transaction/lock."""
+        require_worker(principal)
+        if not isinstance(change, FundedPriceChange):
+            raise TypeError("validated funded price change required")
+        correlation_id = correlation_id or uuid4()
+        try:
+            with self._uow() as uow:
+                self._owned_locked(uow, principal, listing_id)
+                cap = self._funded_token_cap_base_units
+                if cap is None:
+                    raise ListingDependencyUnavailable()
+                price_text = change.price_per_gpu_second_base_units
+                try:
+                    # Clearing still requires valid trusted manifest configuration.
+                    calculate_amount_base_units(
+                        price_per_gpu_second_base_units=price_text if price_text is not None else "1",
+                        gpu_count=1,
+                        duration_seconds=1,
+                        total_gpu_count=1,
+                        token_supply_cap_base_units=cap,
+                    )
+                except AmountCalculationError as exc:
+                    if price_text is None or exc.reason == "INVALID_TOKEN_CAP":
+                        raise ListingDependencyUnavailable() from exc
+                    raise ListingError(422, "VALIDATION_ERROR", "Invalid funded price.") from exc
+                expected = int(change.expected_listing_version)
+                try:
+                    result = uow.listings.set_funded_price(
+                        listing_id,
+                        expected_listing_version=expected,
+                        price_per_gpu_second_base_units=None if price_text is None else int(price_text),
+                    )
+                except StaleListingVersion as exc:
+                    raise ListingError(409, "STALE_LISTING_VERSION", "Listing version is stale.") from exc
+                except ListingVersionExhausted as exc:
+                    raise ListingError(409, "LISTING_VERSION_EXHAUSTED", "Listing version is exhausted.") from exc
+                if result.listing_version != expected:
+                    uow.record_audit_event(
+                        actor_ref=str(principal.user_id),
+                        correlation_id=correlation_id,
+                        subject_type="LISTING",
+                        subject_id=listing_id,
+                        event_type="LISTING_FUNDED_PRICE_UPDATE",
+                        metadata_redacted={"price_configured": result.price_per_gpu_second_base_units is not None},
+                    )
+                uow.commit()
+                return result
+        except ListingDependencyUnavailable as error:
+            if getattr(error, "transaction_outcome", None) != "COMMIT_OUTCOME_UNKNOWN":
+                self._record_failure(
+                    principal, listing_id, "LISTING_FUNDED_PRICE_UPDATE", correlation_id, "ERROR", "DEPENDENCY_UNAVAILABLE"
+                )
+            raise
+        except ListingError as error:
+            self._record_failure(
+                principal, listing_id, "LISTING_FUNDED_PRICE_UPDATE", correlation_id, "REJECTED", error.code
+            )
+            raise
 
     def browse(
         self,
