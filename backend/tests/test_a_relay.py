@@ -1,14 +1,24 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
+
+from coincurve import PrivateKey
 from uuid import UUID
 
 import pytest
 from gpu_marketplace.chain_relay import ports as p
 from gpu_marketplace.chain_relay.relay import Observation, Relay, transaction_hash
 from gpu_marketplace.chain_relay.transaction_validation import (
+    AttemptFeeAuthority,
+    RelayManifestBinding,
     RelayTransactionValidationError,
-    ValidatedRelayTransaction,
+    RelayValidationContext,
+    VerifiedActionObligation,
+    _ACTION_CONTRACT,
+    _ROLE_CONTRACT,
+    _decode_type2,
+    _keccak,
+    _rlp_encode,
 )
 from gpu_marketplace.common.chain_values import (
     ChainValueError,
@@ -17,7 +27,9 @@ from gpu_marketplace.common.chain_values import (
 )
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
-LANE = p.LaneKey(31337, b"s" * 20)
+_SIGNING_KEY = PrivateKey((97).to_bytes(32, "big"))
+_SIGNER = _keccak(_SIGNING_KEY.public_key.format(compressed=False)[1:])[-20:]
+LANE = p.LaneKey(31337, _SIGNER)
 ROLE = p.SignerRole.REGISTRAR
 
 
