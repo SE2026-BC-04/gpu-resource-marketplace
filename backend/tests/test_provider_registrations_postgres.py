@@ -1,13 +1,13 @@
-"""B04B-P native tests BP-01 to BP-17 against the G3 CANDIDATE SQL (PROPOSED), on real PostgreSQL.
+"""B04B-P native tests BP-01 to BP-17 and the R295-01 to R295-06 regressions for ``0025_provider_registrations``.
 
-There is no migration for ``provider_registrations`` and none is reserved. The disposable database is upgraded to
-``0023_escrow_intent_schema`` and the candidate files under ``docs/development/handoffs/phase3/b04b_p/`` are applied to it
-exactly as written, so these tests exercise the statements a later revision would wrap. Only the disposable cluster that
-passes ``db_safety.py`` is used; otherwise they are NOT_RUN.
+The disposable database is migrated to ``head`` with Alembic, so the revision is exercised as shipped (preflight, grants,
+guards, readback). Only the disposable cluster that passes ``db_safety.py`` is used; otherwise they are NOT_RUN.
 
 Roles: the API and the Manager use their real logins. ``gpm_indexer_app`` does not exist yet (``0020`` creates the group
 only), so the Indexer is the group ``gpm_indexer_rw`` entered with ``SET LOCAL ROLE`` on the owner connection, the same
-way the ``0020`` tests do it. Barriers are advisory-lock waits observed in ``pg_stat_activity``, not sleeps.
+way the ``0020`` tests do it. That is NOT authenticated Indexer login evidence. The Indexer observation, the registry
+events and the relay actions are disposable fixtures written by ``Scene``; they are not integrated evidence from
+TV1/Agent C, TV3 or TV4. Barriers are advisory-lock waits observed in ``pg_stat_activity``, not sleeps.
 
 Written, not verified: CI is the test run.
 """
@@ -17,16 +17,18 @@ from __future__ import annotations
 import itertools
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import DBAPIError
 
+from gpu_marketplace.common import rollout_readiness as readiness
+from gpu_marketplace.common.rollout_readiness import ProblemCode
 from test_admin_aggregate_grants_postgres import API_LOGIN
 from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins, rolled_out and script are fixtures
     MANAGER_LOGIN,
@@ -38,10 +40,8 @@ from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins, rol
 )
 from test_schema_constraints import add_worker, violated
 
-PARENT_REVISION = "0023_escrow_intent_schema"
-SQL_DIR = Path(__file__).resolve().parents[2] / "docs" / "development" / "handoffs" / "phase3" / "b04b_p"
-UPGRADE = (SQL_DIR / "candidate_upgrade.sql").read_text(encoding="utf-8")
-DOWNGRADE = (SQL_DIR / "candidate_downgrade.sql").read_text(encoding="utf-8")
+PARENT_REVISION = "0024_listing_versions"
+REVISION = "0025_provider_registrations"
 
 CHAIN = 11155111
 REGISTRY = b"\x66" * 20
@@ -107,15 +107,6 @@ def h(number: int) -> bytes:
     return number.to_bytes(32, "big")
 
 
-def run_script(connection: Connection, sql: str) -> None:
-    """The statements of a candidate file in one simple-protocol call (no parameters, so ``%`` is not interpreted)."""
-    cursor = connection.connection.cursor()
-    try:
-        cursor.execute(sql)
-    finally:
-        cursor.close()
-
-
 def guard_refusal(call, constraint: str = GUARD) -> None:  # noqa: ANN001
     with pytest.raises(DBAPIError) as caught:
         call()
@@ -130,9 +121,7 @@ def privilege_refusal(call) -> None:  # noqa: ANN001
 
 @pytest.fixture
 def database(owner: Engine, logins: Logins, alembic_config: Config) -> Engine:  # noqa: F811
-    command.upgrade(alembic_config, PARENT_REVISION)
-    with owner.begin() as connection:
-        run_script(connection, UPGRADE)
+    command.upgrade(alembic_config, "head")
     return owner
 
 
@@ -213,7 +202,7 @@ class Scene:
             STREAM | {"number": number, "hash": h(number), "parent": h(number - 1)},
         )
 
-    def new_action(self, kind: str) -> tuple[bytes, bytes]:
+    def new_action(self, kind: str, obligation: str | None = None) -> tuple[bytes, bytes]:
         self.counter += 1
         action_id, digest = h(0xA000 + self.counter), h(0xD000 + self.counter)
         with self.owner.begin() as connection:
@@ -234,12 +223,26 @@ class Scene:
                     "fingerprint": b"\x00" * 32,
                     "digest": digest,
                     "business": h(0xB000 + self.counter),
-                    "obligation": str(uuid4()),
+                    "obligation": obligation or self.row_id,
                 },
             )
         return action_id, digest
 
     # --- the Manager --------------------------------------------------------------------
+
+    def manager_locks(self, connection: Connection, kind: str, omit: tuple[str, ...] = ()) -> None:
+        """The Manager's order: the Worker fence (shared), the registry stream fence, then the account wallet lock."""
+        if "worker" not in omit:
+            connection.execute(
+                text("SELECT pg_advisory_xact_lock_shared(hashtextextended('gpm:worker-key:' || CAST(:w AS text), 0))"),
+                {"w": self.worker_id},
+            ).scalar_one_or_none()
+        if "stream" not in omit:
+            connection.execute(text(fence_sql(False))).scalar_one_or_none()
+        if kind != "DEACTIVATE" and "wallet" not in omit:
+            connection.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"), {"k": f"wallet:{self.user_id}:{CHAIN}"}
+            ).scalar_one_or_none()
 
     def row(self) -> dict[str, object]:
         with self.owner.connect() as connection:
@@ -252,6 +255,7 @@ class Scene:
     def register(self, *, binding: str | None = None, wallet: bytes = WALLET, action: tuple[bytes, bytes] | None = None):
         action_id, digest = action or self.new_action("REGISTER")
         with self.manager.begin() as connection:
+            self.manager_locks(connection, "REGISTER")
             connection.execute(
                 text(
                     "INSERT INTO provider_registrations (id, worker_id, chain_id, contract, deployment_id,"
@@ -304,9 +308,11 @@ class Scene:
             " WHERE id = :id"
         )
         if connection is not None:
+            self.manager_locks(connection, kind)
             connection.execute(statement, values)
         else:
             with self.manager.begin() as own:
+                self.manager_locks(own, kind)
                 own.execute(statement, values)
         return action_id, digest
 
@@ -365,8 +371,10 @@ class Scene:
         set_: dict[str, object] | None = None,
         event: dict[str, object] | None = None,
         between=None,  # noqa: ANN001 - runs after the event is stored and before the projection is written
+        verify: bool = True,
     ) -> None:
         """One verified finalized event of the pending action, projected by the Indexer in the same transaction."""
+        connection.execute(text(fence_sql(False))).scalar_one_or_none()  # the Indexer takes the stream fence first
         row = dict(
             connection.execute(text("SELECT * FROM provider_registrations WHERE id = :id"), {"id": self.row_id})
             .mappings()
@@ -382,6 +390,8 @@ class Scene:
             "wallet": wallet,
         } | (event or {})
         number, tx = self.event(connection, kind, **arguments)  # type: ignore[arg-type]
+        if verify:
+            self.verify(connection)  # the observation of the checkpoint the event is now below
         if between is not None:
             between(connection)
         values = {
@@ -415,6 +425,7 @@ class Scene:
         """The Indexer's freshness evidence for the checkpoint as it is now; the first call inserts, later ones renew."""
 
         def write(target: Connection) -> None:
+            target.execute(text(fence_sql(False))).scalar_one_or_none()
             target.execute(text("SET LOCAL ROLE gpm_indexer_rw"))
             checkpoint = target.execute(
                 text("SELECT block_number, block_hash, generation FROM indexer_checkpoints")
@@ -435,6 +446,7 @@ class Scene:
                     ),
                     STREAM | {"n": checkpoint.block_number, "h": bytes(checkpoint.block_hash), "g": checkpoint.generation},
                 )
+            target.execute(text("RESET ROLE"))
 
         if connection is not None:
             write(connection)
@@ -481,27 +493,33 @@ def registered(scene: Scene) -> Scene:
 # --- BP-01 -------------------------------------------------------------------------------
 
 
-def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_everything(scene: Scene) -> None:
+def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_everything(
+    scene: Scene, alembic_config: Config
+) -> None:
     owner = scene.owner
+    script = ScriptDirectory.from_config(alembic_config)
+    assert script.get_heads() == [REVISION]
+    assert script.get_revision(REVISION).down_revision == PARENT_REVISION
     with owner.connect() as connection:
         for table in TABLES:
             assert connection.execute(text(f"SELECT count(*) FROM {table}")).scalar_one() == 0
+        assert readiness.provider_registration_problems(connection) == []
     scene.registered()
 
-    with pytest.raises(Exception, match="evidence"):
-        with owner.begin() as connection:
-            run_script(connection, DOWNGRADE)
+    # the downgrade preserves stored rows: it refuses as a whole while any exists
+    with pytest.raises(RuntimeError, match="evidence"):
+        command.downgrade(alembic_config, PARENT_REVISION)
     with owner.connect() as connection:
         assert connection.execute(text("SELECT count(*) FROM provider_registrations")).scalar_one() == 1
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == REVISION
 
     with owner.begin() as connection:
         connection.execute(text("DELETE FROM provider_registrations"))
-    with pytest.raises(Exception, match="evidence"):
-        with owner.begin() as connection:
-            run_script(connection, DOWNGRADE)
+    with pytest.raises(RuntimeError, match="evidence"):
+        command.downgrade(alembic_config, PARENT_REVISION)
     with owner.begin() as connection:
         connection.execute(text("DELETE FROM indexer_stream_verifications"))
-        run_script(connection, DOWNGRADE)
+    command.downgrade(alembic_config, PARENT_REVISION)
     with owner.connect() as connection:
         left = connection.execute(
             text(
@@ -511,9 +529,14 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
             ),
             {"tables": list(TABLES)},
         ).one()
-    assert tuple(left) == (0, 0)
-    with owner.connect() as connection:
+        assert tuple(left) == (0, 0)
         assert "user_id" not in held(connection, MANAGER, "workers", "SELECT")
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == PARENT_REVISION
+
+    command.upgrade(alembic_config, "head")  # and the revision installs again, with nothing left over
+    with owner.connect() as connection:
+        assert readiness.provider_registration_problems(connection) == []
+        assert "user_id" in held(connection, MANAGER, "workers", "SELECT")
 
 
 # --- BP-02 -------------------------------------------------------------------------------
@@ -723,6 +746,7 @@ def test_bp05_each_wrong_event_is_refused_and_leaves_the_row_open(scene: Scene) 
 def test_bp05_an_update_without_a_pending_action_is_refused_and_a_replay_is_not_a_second_apply(registered: Scene) -> None:
     def second() -> None:
         with registered.owner.begin() as connection:
+            connection.execute(text(fence_sql(False))).scalar_one_or_none()
             connection.execute(text("SET LOCAL ROLE gpm_indexer_rw"))
             connection.execute(
                 text("UPDATE provider_registrations SET chain_version = 2, version = version + 1 WHERE id = :id"),
@@ -833,6 +857,8 @@ def test_bp09_immutable_columns_cannot_change_for_any_role(registered: Scene, as
     def attempt() -> None:
         engine = registered.manager if who == "manager" else registered.owner
         with engine.begin() as connection:
+            if who != "manager":
+                connection.execute(text(fence_sql(False))).scalar_one_or_none()
             if who == "indexer":
                 connection.execute(text("SET LOCAL ROLE gpm_indexer_rw"))
             connection.execute(
@@ -856,6 +882,7 @@ def test_bp09_finalized_columns_change_only_through_a_matching_event(registered:
         engine = registered.owner if who == "indexer" else registered.manager
         with engine.begin() as connection:
             if who == "indexer":
+                connection.execute(text(fence_sql(False))).scalar_one_or_none()
                 connection.execute(text("SET LOCAL ROLE gpm_indexer_rw"))
             connection.execute(
                 text(f"UPDATE provider_registrations SET {assignment}, version = version + 1 WHERE id = :id"),
@@ -929,6 +956,7 @@ def test_bp11_freshness_is_renewed_only_by_a_matching_verification_and_expires_b
     # a caller cannot set the time, and cannot move the evidence off the checkpoint
     def forged() -> None:
         with registered.owner.begin() as connection:
+            connection.execute(text(fence_sql(False))).scalar_one_or_none()
             connection.execute(text("SET LOCAL ROLE gpm_indexer_rw"))
             connection.execute(text("UPDATE indexer_stream_verifications SET verified_block_number = 10"))
 
@@ -954,6 +982,7 @@ def test_bp11_evidence_for_another_head_or_generation_is_refused(scene: Scene) -
     def insert(**overrides: object) -> None:
         values = STREAM | {"n": 10, "h": h(10), "g": 0} | overrides
         with scene.owner.begin() as connection:
+            connection.execute(text(fence_sql(False))).scalar_one_or_none()
             connection.execute(text("SET LOCAL ROLE gpm_indexer_rw"))
             connection.execute(
                 text(
@@ -1005,6 +1034,7 @@ def test_bp13_pending_success_refusal_and_ambiguity(registered: Scene) -> None:
     # the Manager cannot clear it (an RPC acknowledgement, a broadcast or a failed action is not a resolution)
     def clear_by_manager() -> None:
         with registered.manager.begin() as connection:
+            registered.manager_locks(connection, "DEACTIVATE")  # holding the fences, the missing privilege is what refuses
             connection.execute(
                 text(
                     "UPDATE provider_registrations SET version = version + 1, pending_action_id = NULL,"
@@ -1323,6 +1353,7 @@ def test_bp17_nothing_is_created_from_caller_input_alone(scene: Scene) -> None:
 
     def claimed() -> None:
         with scene.manager.begin() as connection:
+            scene.manager_locks(connection, "REGISTER")
             connection.execute(
                 text(
                     "INSERT INTO provider_registrations (id, worker_id, chain_id, contract, deployment_id, provider_ref)"
@@ -1334,3 +1365,331 @@ def test_bp17_nothing_is_created_from_caller_input_alone(scene: Scene) -> None:
     guard_refusal(claimed)
     with scene.owner.connect() as connection:
         assert connection.execute(text("SELECT count(*) FROM provider_registrations")).scalar_one() == 0
+
+
+# --- R295-01: NULL-safe guards and shape checks -------------------------------------------------------------------
+
+
+def raw_register(scene: Scene, **overrides: object) -> None:
+    """A Manager insert written out by hand (the real login, the locks taken), so a malformed shape can be tried."""
+    action_id, digest = scene.new_action("REGISTER")
+    values = {
+        "id": scene.row_id,
+        "worker": scene.worker_id,
+        "ref": scene.ref,
+        "action": action_id,
+        "kind": "REGISTER",
+        "digest": digest,
+        "expected": 0,
+        "binding": scene.binding_id,
+        "bversion": scene.binding_version,
+        "wallet": WALLET,
+    } | overrides
+    with scene.manager.begin() as connection:
+        scene.manager_locks(connection, "REGISTER")
+        connection.execute(
+            text(
+                "INSERT INTO provider_registrations (id, worker_id, chain_id, contract, deployment_id, provider_ref,"
+                " pending_action_id, pending_kind, pending_action_digest, pending_expected_version,"
+                " pending_binding_id, pending_binding_version, pending_wallet) VALUES (:id, :worker, :chain, :contract,"
+                " :deployment, :ref, :action, :kind, :digest, :expected, :binding, :bversion, :wallet)"
+            ),
+            STREAM | values,
+        )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "constraint"),
+    (
+        ({"kind": None}, GUARD),
+        ({"kind": "BOGUS"}, GUARD),
+        ({"binding": None}, GUARD),
+        ({"bversion": None}, GUARD),
+        ({"wallet": None}, GUARD),
+        ({"digest": None}, GUARD),
+        ({"expected": None}, "ck_provider_registrations_pending"),
+        ({"expected": 5}, "ck_provider_registrations_pending"),
+    ),
+    ids=lambda value: str(value)[:40],
+)
+def test_r295_01_a_malformed_pending_shape_is_refused_for_the_real_manager(
+    scene: Scene, overrides: dict[str, object], constraint: str
+) -> None:
+    guard_refusal(lambda: raw_register(scene, **overrides), constraint)
+    with scene.owner.connect() as connection:
+        assert connection.execute(text("SELECT count(*) FROM provider_registrations")).scalar_one() == 0
+    raw_register(scene)  # the canonical shape is accepted
+
+
+def test_r295_01_the_table_checks_refuse_an_unknown_result_too(scene: Scene) -> None:
+    """A CHECK that evaluates to UNKNOWN would pass; these are wrapped so that it cannot."""
+    action_id, digest = scene.new_action("REGISTER")
+    base = STREAM | {"id": scene.row_id, "worker": scene.worker_id, "ref": scene.ref, "action": action_id, "digest": digest}
+    statement = (
+        "INSERT INTO provider_registrations (id, worker_id, chain_id, contract, deployment_id, provider_ref,"
+        " pending_action_id, pending_kind, pending_action_digest, pending_expected_version, pending_binding_id,"
+        " pending_binding_version, pending_wallet) VALUES (:id, :worker, :chain, :contract, :deployment, :ref,"
+        " :action, :kind, :digest, 0, :binding, 1, decode(repeat('44', 20), 'hex'))"
+    )
+    with scene.owner.begin() as connection:
+        connection.execute(text(f"ALTER TABLE provider_registrations DISABLE TRIGGER {GUARD}"))
+        assert violated(connection, statement, **(base | {"kind": None, "binding": scene.binding_id})) == (
+            "ck_provider_registrations_pending"
+        )
+        assert violated(connection, statement, **(base | {"kind": "REGISTER", "binding": None})) == (
+            "ck_provider_registrations_pending"
+        )
+
+
+# --- R295-02: canonical action ------------------------------------------------------------------------------------
+
+
+def test_r295_02_the_pending_action_must_be_this_registrations_own_open_action(scene: Scene) -> None:
+    foreign = scene.new_action("REGISTER", obligation=str(uuid4()))  # another obligation: not this registration's
+    guard_refusal(lambda: scene.register(action=foreign))
+    wrong_kind = scene.new_action("UPDATE")
+    guard_refusal(lambda: scene.register(action=wrong_kind))
+    own = scene.new_action("REGISTER")
+    scene.register(action=own)  # one transaction: the action existed, the pending intent was written under all locks
+    row = scene.row()
+    assert bytes(row["pending_action_id"]) == own[0] and bytes(row["pending_action_digest"]) == own[1]
+    # the action id is pending on one row only: a second registration cannot borrow it
+    with scene.owner.begin() as connection:
+        _, other_worker = add_worker(connection)
+    other = Scene.__new__(Scene)
+    other.__dict__.update(scene.__dict__ | {"worker_id": other_worker, "row_id": str(uuid4()), "ref": h(0x7F0)})
+    guard_refusal(lambda: other.register(action=own))
+
+
+def test_r295_02_an_unknown_commit_is_a_readback_not_a_second_action(registered: Scene) -> None:
+    """Replay of a prepare that already committed is refused by identity, never turned into a second action."""
+    action = registered.prepare("DEACTIVATE")
+    guard_refusal(lambda: registered.prepare("DEACTIVATE", action=action))
+    row = registered.row()
+    assert (bytes(row["pending_action_id"]), row["pending_kind"]) == (action[0], "DEACTIVATE")
+    assert row["version"] == 3  # the rolled-back replay left no second change behind
+
+
+# --- R295-03: the lock graph, including direct role writers -----------------------------------------------------
+
+
+def test_r295_03_a_writer_without_the_fences_is_refused_at_once_not_blocked(scene: Scene) -> None:
+    import time
+
+    holder_ready, release = threading.Event(), threading.Event()
+
+    def hold_stream() -> None:
+        with scene.owner.begin() as connection:
+            connection.execute(text(fence_sql(False))).scalar_one_or_none()
+            holder_ready.set()
+            assert release.wait(30)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(hold_stream)
+        assert holder_ready.wait(30)
+        started = time.monotonic()
+        # no lock taken at all: a direct SQL writer is refused before it can queue behind anyone
+        guard_refusal(lambda: raw_without_locks(scene))
+        assert time.monotonic() - started < 10
+        release.set()
+        future.result(30)
+
+
+def raw_without_locks(scene: Scene) -> None:
+    action_id, digest = scene.new_action("REGISTER")
+    with scene.manager.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO provider_registrations (id, worker_id, chain_id, contract, deployment_id, provider_ref,"
+                " pending_action_id, pending_kind, pending_action_digest, pending_expected_version, pending_binding_id,"
+                " pending_binding_version, pending_wallet) VALUES (:id, :worker, :chain, :contract, :deployment, :ref,"
+                " :action, 'REGISTER', :digest, 0, :binding, :bversion, :wallet)"
+            ),
+            STREAM
+            | {
+                "id": scene.row_id,
+                "worker": scene.worker_id,
+                "ref": scene.ref,
+                "action": action_id,
+                "digest": digest,
+                "binding": scene.binding_id,
+                "bversion": scene.binding_version,
+                "wallet": WALLET,
+            },
+        )
+
+
+@pytest.mark.parametrize("omitted", ("worker", "stream", "wallet"))
+def test_r295_03_the_manager_must_hold_the_worker_stream_and_wallet_locks(scene: Scene, omitted: str) -> None:
+    action_id, digest = scene.new_action("REGISTER")
+
+    def attempt() -> None:
+        with scene.manager.begin() as connection:
+            scene.manager_locks(connection, "REGISTER", omit=(omitted,))
+            connection.execute(
+                text(
+                    "INSERT INTO provider_registrations (id, worker_id, chain_id, contract, deployment_id,"
+                    " provider_ref, pending_action_id, pending_kind, pending_action_digest, pending_expected_version,"
+                    " pending_binding_id, pending_binding_version, pending_wallet) VALUES (:id, :worker, :chain,"
+                    " :contract, :deployment, :ref, :action, 'REGISTER', :digest, 0, :binding, :bversion, :wallet)"
+                ),
+                STREAM
+                | {
+                    "id": scene.row_id,
+                    "worker": scene.worker_id,
+                    "ref": scene.ref,
+                    "action": action_id,
+                    "digest": digest,
+                    "binding": scene.binding_id,
+                    "bversion": scene.binding_version,
+                    "wallet": WALLET,
+                },
+            )
+
+    guard_refusal(attempt)
+    scene.register(action=(action_id, digest))
+
+
+def test_r295_03_the_indexer_and_the_evidence_write_also_need_the_stream_fence(registered: Scene) -> None:
+    registered.prepare("DEACTIVATE")
+
+    def apply_without_the_fence() -> None:
+        with registered.owner.begin() as connection:
+            connection.execute(text("SET LOCAL ROLE gpm_indexer_rw"))
+            connection.execute(
+                text(
+                    "UPDATE provider_registrations SET version = version + 1, pending_action_id = NULL,"
+                    " pending_kind = NULL, pending_action_digest = NULL, pending_expected_version = NULL,"
+                    " pending_binding_id = NULL, pending_binding_version = NULL, pending_wallet = NULL WHERE id = :id"
+                ),
+                {"id": registered.row_id},
+            )
+
+    def evidence_without_the_fence() -> None:
+        with registered.owner.begin() as connection:
+            connection.execute(text("SET LOCAL ROLE gpm_indexer_rw"))
+            connection.execute(text("UPDATE indexer_stream_verifications SET verified_generation = verified_generation"))
+
+    guard_refusal(apply_without_the_fence)
+    guard_refusal(evidence_without_the_fence, EVIDENCE_GUARD)
+
+
+# --- R295-04: verified finalized boundary --------------------------------------------------------------------------
+
+
+def test_r295_04_a_projection_needs_the_observation_of_the_checkpoint_it_lies_under(registered: Scene) -> None:
+    registered.prepare("DEACTIVATE")
+    guard_refusal(lambda: registered.apply(verify=False))  # the observation still describes the older head
+    registered.head = 11
+    with registered.owner.connect() as connection:
+        assert connection.execute(text("SELECT chain_version FROM provider_registrations")).scalar_one() == 1
+    registered.apply()  # the same projection with the checkpoint observed
+    assert registered.row()["chain_active"] is False
+
+
+def test_r295_04_a_first_projection_without_any_observation_is_refused(scene: Scene) -> None:
+    scene.register()
+    guard_refusal(lambda: scene.apply(verify=False))
+    assert scene.row()["chain_version"] == 0
+
+
+# --- R295-05: no clearing without the matching event ----------------------------------------------------------
+
+
+def test_r295_05_no_role_clears_a_pending_action_without_its_event(registered: Scene) -> None:
+    action = registered.prepare("DEACTIVATE")
+
+    def indexer_clear() -> None:
+        with registered.owner.begin() as connection:
+            connection.execute(text(fence_sql(False))).scalar_one_or_none()
+            connection.execute(text("SET LOCAL ROLE gpm_indexer_rw"))
+            connection.execute(
+                text(
+                    "UPDATE provider_registrations SET version = version + 1, pending_action_id = NULL,"
+                    " pending_kind = NULL, pending_action_digest = NULL, pending_expected_version = NULL,"
+                    " pending_binding_id = NULL, pending_binding_version = NULL, pending_wallet = NULL WHERE id = :id"
+                ),
+                {"id": registered.row_id},
+            )
+
+    guard_refusal(indexer_clear)
+    row = registered.row()
+    assert (bytes(row["pending_action_id"]), row["chain_version"], row["chain_active"]) == (action[0], 1, True)
+    assert not registered.read()  # unresolved: the quote path stays closed, nothing is released by absence
+
+
+# --- R295-06: readiness at the definition level -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("statement", "code"),
+    (
+        (f"ALTER TABLE provider_registrations DISABLE TRIGGER {GUARD}", ProblemCode.GUARD_DISABLED),
+        (f"ALTER TABLE indexer_stream_verifications DISABLE TRIGGER {EVIDENCE_GUARD}", ProblemCode.GUARD_DISABLED),
+        (
+            "CREATE OR REPLACE FUNCTION public.fn_provider_registrations_guard() RETURNS trigger LANGUAGE plpgsql"
+            " SECURITY INVOKER SET search_path = pg_catalog AS $x$ BEGIN RETURN NEW; END; $x$",
+            ProblemCode.GUARD_FUNCTION_BODY,
+        ),
+        (
+            "CREATE TRIGGER trg_bystander BEFORE UPDATE ON provider_registrations FOR EACH ROW"
+            " EXECUTE FUNCTION public.fn_provider_registrations_guard()",
+            ProblemCode.UNEXPECTED_TRIGGER,
+        ),
+        (
+            "ALTER TABLE provider_registrations DROP CONSTRAINT ck_provider_registrations_pending",
+            ProblemCode.PROVIDER_CONSTRAINT_MISSING,
+        ),
+        (
+            "ALTER TABLE provider_registrations ADD CONSTRAINT ck_provider_registrations_extra CHECK (version < 100)",
+            ProblemCode.PROVIDER_CONSTRAINT_SHAPE,
+        ),
+        (
+            "ALTER TABLE provider_registrations DROP CONSTRAINT fk_provider_registrations_event,"
+            " ADD CONSTRAINT fk_provider_registrations_event FOREIGN KEY (chain_id, contract, deployment_id, tx_hash,"
+            " log_index) REFERENCES chain_events (chain_id, contract, deployment_id, tx_hash, log_index)"
+            " ON DELETE CASCADE",
+            ProblemCode.PROVIDER_CONSTRAINT_SHAPE,
+        ),
+        ("DROP INDEX uq_provider_registrations_pending_action", ProblemCode.PROVIDER_INDEX_SHAPE),
+        (
+            "ALTER TABLE provider_registrations ALTER COLUMN chain_version SET DEFAULT 1",
+            ProblemCode.PROVIDER_COLUMN_SHAPE,
+        ),
+    ),
+    ids=lambda value: str(value)[:48],
+)
+def test_r295_06_readiness_names_each_same_name_drift(database: Engine, statement: str, code: ProblemCode) -> None:
+    with database.connect() as connection:
+        assert readiness.provider_registration_problems(connection) == []
+    with database.connect() as connection:
+        transaction = connection.begin()
+        try:
+            connection.execute(text(statement))
+            assert code in {problem.code for problem in readiness.provider_registration_problems(connection)}, statement
+        finally:
+            transaction.rollback()
+
+
+# --- NOT_RUN, never PASS --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.skip(
+    reason=(
+        "NOT_RUN: authenticated gpm_indexer_app login proof. 0020 creates the group only; the login is not provisioned, "
+        "and a group role entered with SET LOCAL ROLE is not login evidence."
+    )
+)
+def test_not_run_authenticated_indexer_login_proof() -> None:
+    raise AssertionError("not reachable")
+
+
+@pytest.mark.skip(
+    reason=(
+        "NOT_RUN: integrated BP-14 (safe exits, incident, dispute and settlement guards) belongs to B-ADMIT, B-SETTLE "
+        "and B-DIS and is not integrated with this store. TV3 relay first-attempt authorization and TV4 snapshot "
+        "consumption are likewise external."
+    )
+)
+def test_not_run_integrated_bp14_and_external_authorities() -> None:
+    raise AssertionError("not reachable")

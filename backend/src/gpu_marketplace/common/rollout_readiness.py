@@ -46,7 +46,7 @@ PHASE2_ROLLOUT_REVISION = "0015_job_purge"
 # Approved descendants of the Phase 2 pin. The pin and the Phase 2 matrix stay as they are: a descendant is accepted
 # only by its exact id, in an unbroken chain from the pin, and adds the ``RUNTIME_GRANTS`` of the chain so far (TV2 owner
 # decision for B-DIS-SCHEMA, 2026-12-09). Nothing here lets a later revision in without review.
-APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions")
+APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations")
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
 HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
@@ -134,6 +134,21 @@ QUOTE_GUARDS = (
     ("escrow_intents", "trg_escrow_intents_guard_listing", "fn_escrow_intents_guard_listing", "UPDATE"),
 )
 CONDITIONAL_GUARDS = frozenset({"trg_escrow_intents_guard_listing"})  # BEFORE UPDATE ... WHEN (...)
+# The guards that exist only from the approved descendant 0025 (B04B-P provider registration projection).
+PROVIDER_REVISION = "0025_provider_registrations"
+PROVIDER_GUARDS = (
+    ("provider_registrations", "trg_provider_registrations_guard", "fn_provider_registrations_guard", "INSERT_UPDATE"),
+    (
+        "indexer_stream_verifications",
+        "trg_indexer_stream_verifications_guard",
+        "fn_indexer_stream_verifications_guard",
+        "INSERT_UPDATE",
+    ),
+)
+PROVIDER_FINGERPRINTS = {
+    "fn_provider_registrations_guard": "7a1e382dfa5e5bbd0c3fb5b1168cda8f5259774aa02ffb9fdde96a162585b87e",
+    "fn_indexer_stream_verifications_guard": "6a96c19f4b58e3aaa0a2ea0561bcf5e78154442b7d27ff82ea47b38365c78aca",
+}
 LISTING_VERSION_FINGERPRINTS = {
     "fn_gpu_listings_versions": "c51511f5a9d016dc6243330bc88d298a90b919f22f543fd83f2ee1dade715520",
     "fn_escrow_intents_guard_listing": "330074dd2472b0f9ca4fa0fe27b84fbc0ba533fdcdc4d9177289d658fe4b5a91",
@@ -219,6 +234,11 @@ class ProblemCode(StrEnum):
     LISTING_COLUMN_SHAPE = "LISTING_COLUMN_SHAPE"
     LISTING_CHECK_MISSING = "LISTING_CHECK_MISSING"
     LISTING_CHECK_SHAPE = "LISTING_CHECK_SHAPE"
+    PROVIDER_COLUMN_MISSING = "PROVIDER_COLUMN_MISSING"
+    PROVIDER_COLUMN_SHAPE = "PROVIDER_COLUMN_SHAPE"
+    PROVIDER_CONSTRAINT_MISSING = "PROVIDER_CONSTRAINT_MISSING"
+    PROVIDER_CONSTRAINT_SHAPE = "PROVIDER_CONSTRAINT_SHAPE"
+    PROVIDER_INDEX_SHAPE = "PROVIDER_INDEX_SHAPE"
 
 
 @dataclass(frozen=True)
@@ -404,7 +424,9 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     added = graph.descendants.get(deployed, ()) if deployed is not None else ()
     _matrix_checks(connection, graph.matrix, graph.delta + added, graph.widened, found)
     versioned = _has_listing_versions(deployed)
-    _guard_checks(connection, found, GUARDS + LISTING_VERSION_GUARDS + QUOTE_GUARDS if versioned else GUARDS)
+    provider = _has_provider_registrations(deployed)
+    guards = GUARDS + LISTING_VERSION_GUARDS + QUOTE_GUARDS if versioned else GUARDS
+    _guard_checks(connection, found, guards + PROVIDER_GUARDS if provider else guards)
     _unique_key_checks(connection, found)
     _hold_checks(connection, found)
     _provisioning_checks(connection, graph.provisioning, graph.provision_grants, found)
@@ -416,6 +438,13 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
         found.extend(admin_view_problems(connection))
     if versioned:  # the Listing columns, CHECKs and the quote guards of 0024
         _listing_version_shape(connection, found)
+    if provider:  # the two tables of 0025
+        _provider_registration_shape(connection, found)
+
+
+def _has_provider_registrations(deployed: str | None) -> bool:
+    order = APPROVED_DESCENDANT_REVISIONS
+    return deployed in order and order.index(deployed) >= order.index(PROVIDER_REVISION)
 
 
 def _has_listing_versions(deployed: str | None) -> bool:
@@ -931,7 +960,8 @@ def _guard_problems(row: RowMapping, function: str, event_name: str) -> list[Pro
     pinned = (
         GUARD_FINGERPRINTS.get(function)
         or DISPUTE_GUARD_FINGERPRINTS.get(function)
-        or LISTING_VERSION_FINGERPRINTS[function]
+        or LISTING_VERSION_FINGERPRINTS.get(function)
+        or PROVIDER_FINGERPRINTS[function]
     )
     if hashlib.sha256(row["body"].encode("utf-8")).hexdigest() != pinned:
         codes.append(ProblemCode.GUARD_FUNCTION_BODY)
@@ -1027,3 +1057,181 @@ def _listing_version_shape(connection: Connection, found: list[Problem]) -> None
     # A missing trigger is already reported by the guard pass; a present one must carry exactly the pinned WHEN.
     if predicate is not None and squash(predicate) != QUOTE_GUARD_PREDICATE:
         found.append(Problem(ProblemCode.GUARD_SHAPE, trigger))
+
+
+# Revision 0025: the provider store and the stream verification. Columns, constraints and the partial index are read back
+# from the catalog and compared with these reviewed definitions. The CHECK bodies are judged by name, validation and the
+# columns they reference (their exact deparse is not pinned; see the B04B-P handoff, residual R-PIN).
+_PROVIDER_COLUMNS = {
+    "provider_registrations": {
+        "id": ("uuid", True, None),
+        "worker_id": ("uuid", True, None),
+        "chain_id": ("bigint", True, None),
+        "contract": ("bytea", True, None),
+        "deployment_id": ("bytea", True, None),
+        "provider_ref": ("bytea", True, None),
+        "chain_version": ("bigint", True, "0"),
+        "chain_active": ("boolean", True, "false"),
+        "wallet": ("bytea", False, None),
+        "wallet_binding_id": ("uuid", False, None),
+        "wallet_binding_version": ("bigint", False, None),
+        "block_number": ("bigint", False, None),
+        "tx_hash": ("bytea", False, None),
+        "log_index": ("bigint", False, None),
+        "version": ("bigint", True, "1"),
+        "pending_action_id": ("bytea", False, None),
+        "pending_kind": ("character varying(10)", False, None),
+        "pending_action_digest": ("bytea", False, None),
+        "pending_expected_version": ("bigint", False, None),
+        "pending_binding_id": ("uuid", False, None),
+        "pending_binding_version": ("bigint", False, None),
+        "pending_wallet": ("bytea", False, None),
+    },
+    "indexer_stream_verifications": {
+        "chain_id": ("bigint", True, None),
+        "contract": ("bytea", True, None),
+        "deployment_id": ("bytea", True, None),
+        "verified_block_number": ("bigint", True, None),
+        "verified_block_hash": ("bytea", True, None),
+        "verified_generation": ("bigint", True, None),
+        "verified_at": ("timestamp with time zone", True, "clock_timestamp()"),
+    },
+}
+_STREAM_COLUMNS = ("chain_id", "contract", "deployment_id")
+# (table, name) -> (type, columns, referenced table, referenced columns, delete action)
+_PROVIDER_CONSTRAINTS = {
+    ("provider_registrations", "pk_provider_registrations"): ("p", ("id",), None, (), None),
+    ("provider_registrations", "uq_provider_registrations_ref"): (
+        "u", (*_STREAM_COLUMNS, "provider_ref"), None, (), None),
+    ("provider_registrations", "uq_provider_registrations_worker"): (
+        "u", (*_STREAM_COLUMNS, "worker_id"), None, (), None),
+    ("provider_registrations", "fk_provider_registrations_worker"): ("f", ("worker_id",), "workers", ("id",), "r"),
+    ("provider_registrations", "fk_provider_registrations_binding"): (
+        "f", ("wallet_binding_id",), "wallet_bindings", ("id",), "r"),
+    ("provider_registrations", "fk_provider_registrations_pending_binding"): (
+        "f", ("pending_binding_id",), "wallet_bindings", ("id",), "r"),
+    ("provider_registrations", "fk_provider_registrations_event"): (
+        "f", (*_STREAM_COLUMNS, "tx_hash", "log_index"), "chain_events",
+        (*_STREAM_COLUMNS, "tx_hash", "log_index"), "r"),
+    ("provider_registrations", "fk_provider_registrations_action"): (
+        "f", (*_STREAM_COLUMNS, "pending_action_id"), "chain_actions",
+        ("chain_id", "target_contract", "deployment_id", "action_id"), "r"),
+    ("provider_registrations", "ck_provider_registrations_identity"): (
+        "c", ("chain_id", "contract", "deployment_id", "provider_ref"), None, (), None),
+    ("provider_registrations", "ck_provider_registrations_projection"): (
+        "c", ("chain_version", "chain_active", "wallet", "wallet_binding_id", "wallet_binding_version", "block_number",
+              "tx_hash", "log_index", "version"), None, (), None),
+    ("provider_registrations", "ck_provider_registrations_pending"): (
+        "c", ("pending_action_id", "pending_kind", "pending_action_digest", "pending_expected_version",
+              "pending_binding_id", "pending_binding_version", "pending_wallet"), None, (), None),
+    ("indexer_stream_verifications", "pk_indexer_stream_verifications"): ("p", _STREAM_COLUMNS, None, (), None),
+    ("indexer_stream_verifications", "fk_indexer_stream_verifications_checkpoint"): (
+        "f", _STREAM_COLUMNS, "indexer_checkpoints", _STREAM_COLUMNS, "r"),
+    ("indexer_stream_verifications", "fk_indexer_stream_verifications_block"): (
+        "f", (*_STREAM_COLUMNS, "verified_block_number", "verified_block_hash"), "chain_blocks",
+        (*_STREAM_COLUMNS, "block_number", "block_hash"), "r"),
+    ("indexer_stream_verifications", "ck_indexer_stream_verifications_values"): (
+        "c", ("chain_id", "contract", "deployment_id", "verified_block_number", "verified_block_hash",
+              "verified_generation"), None, (), None),
+}
+PROVIDER_PENDING_INDEX = "uq_provider_registrations_pending_action"
+PROVIDER_PENDING_INDEX_COLUMNS = (*_STREAM_COLUMNS, "pending_action_id")
+
+_PROVIDER_COLUMN_QUERY = text("""
+    SELECT c.relname AS table_name, a.attname AS name,
+           pg_catalog.format_type(a.atttypid, a.atttypmod) AS type,
+           a.attnotnull AS not_null,
+           pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default_expression,
+           a.attgenerated = '' AND a.attidentity = '' AS plain
+    FROM pg_catalog.pg_class AS c
+    JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+    LEFT JOIN pg_catalog.pg_attrdef AS d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE c.relnamespace = 'public'::pg_catalog.regnamespace
+      AND c.relname = ANY(CAST(:tables AS pg_catalog.text[]))
+""")
+_PROVIDER_CONSTRAINT_QUERY = text("""
+    SELECT rel.relname AS table_name, c.conname AS name, c.contype AS kind, c.convalidated AS validated,
+           NOT c.condeferrable AND c.confupdtype IN ('a', ' ') AND c.confmatchtype IN ('s', ' ') AS plain,
+           c.confdeltype AS delete_action, ref.relname AS ref_table,
+           ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(num, ord)
+                 JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.conrelid AND a.attnum = k.num
+                 ORDER BY k.ord) AS columns,
+           ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.unnest(c.confkey) WITH ORDINALITY AS k(num, ord)
+                 JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.confrelid AND a.attnum = k.num
+                 ORDER BY k.ord) AS ref_columns
+    FROM pg_catalog.pg_constraint AS c
+    JOIN pg_catalog.pg_class AS rel ON rel.oid = c.conrelid
+    LEFT JOIN pg_catalog.pg_class AS ref ON ref.oid = c.confrelid
+    WHERE rel.relnamespace = 'public'::pg_catalog.regnamespace
+      AND rel.relname = ANY(CAST(:tables AS pg_catalog.text[]))
+""")
+_PROVIDER_INDEX_QUERY = text("""
+    SELECT i.indisunique AS is_unique, i.indisvalid AS valid,
+           pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS predicate,
+           ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.unnest(i.indkey::pg_catalog.int2[])
+                 WITH ORDINALITY AS k(num, ord)
+                 JOIN pg_catalog.pg_attribute AS a ON a.attrelid = i.indrelid AND a.attnum = k.num
+                 ORDER BY k.ord) AS columns
+    FROM pg_catalog.pg_index AS i
+    JOIN pg_catalog.pg_class AS x ON x.oid = i.indexrelid
+    WHERE x.relnamespace = 'public'::pg_catalog.regnamespace AND x.relname = :name
+      AND i.indrelid = pg_catalog.to_regclass('public.provider_registrations')
+""")
+
+
+def provider_registration_problems(connection: Connection) -> list[Problem]:
+    """Everything 0025 adds, for that revision's readback (catalog reads only)."""
+    found: list[Problem] = []
+    _guard_checks(connection, found, PROVIDER_GUARDS)
+    _provider_registration_shape(connection, found)
+    return found
+
+
+def _provider_registration_shape(connection: Connection, found: list[Problem]) -> None:
+    """Columns, constraints and the partial unique index of both tables; the guards are judged by the guard pass."""
+    tables = list(_PROVIDER_COLUMNS)
+    columns = {
+        (row["table_name"], row["name"]): row
+        for row in connection.execute(_PROVIDER_COLUMN_QUERY, {"tables": tables}).mappings()
+    }
+    for table, expected in _PROVIDER_COLUMNS.items():
+        for name, (kind, not_null, default) in expected.items():
+            row = columns.get((table, name))
+            if row is None:
+                found.append(Problem(ProblemCode.PROVIDER_COLUMN_MISSING, f"{table}.{name}"))
+            elif (row["type"], row["not_null"], row["default_expression"]) != (kind, not_null, default) or not row["plain"]:
+                found.append(Problem(ProblemCode.PROVIDER_COLUMN_SHAPE, f"{table}.{name}"))
+        extra = sorted(name for (owner, name) in columns if owner == table and name not in expected)
+        found.extend(Problem(ProblemCode.PROVIDER_COLUMN_SHAPE, f"{table}.{name}") for name in extra)
+    constraints = {
+        (row["table_name"], row["name"]): row
+        for row in connection.execute(_PROVIDER_CONSTRAINT_QUERY, {"tables": tables}).mappings()
+    }
+    for key, (kind, cols, ref_table, ref_cols, delete_action) in _PROVIDER_CONSTRAINTS.items():
+        row = constraints.pop(key, None)
+        if row is None:
+            found.append(Problem(ProblemCode.PROVIDER_CONSTRAINT_MISSING, key[1]))
+            continue
+        shape = (row["kind"], tuple(row["columns"]) if kind != "c" else tuple(sorted(row["columns"])))
+        wanted = (kind, cols if kind != "c" else tuple(sorted(cols)))
+        if shape != wanted or not row["validated"]:
+            found.append(Problem(ProblemCode.PROVIDER_CONSTRAINT_SHAPE, key[1]))
+        elif kind == "f" and (
+            (row["ref_table"], tuple(row["ref_columns"]), row["delete_action"]) != (ref_table, ref_cols, delete_action)
+            or not row["plain"]
+        ):
+            found.append(Problem(ProblemCode.PROVIDER_CONSTRAINT_SHAPE, key[1]))
+    # Anything else on these tables (an extra CHECK, a second key) is drift.
+    found.extend(Problem(ProblemCode.PROVIDER_CONSTRAINT_SHAPE, key[1]) for key in sorted(constraints))
+    index = connection.execute(_PROVIDER_INDEX_QUERY, {"name": PROVIDER_PENDING_INDEX}).mappings().first()
+    if index is None:
+        found.append(Problem(ProblemCode.PROVIDER_INDEX_SHAPE, PROVIDER_PENDING_INDEX))
+    else:
+        predicate = "".join((index["predicate"] or "").replace("(", " ").replace(")", " ").split())
+        if (
+            not index["is_unique"]
+            or not index["valid"]
+            or tuple(index["columns"]) != PROVIDER_PENDING_INDEX_COLUMNS
+            or predicate != "pending_action_idISNOTNULL"
+        ):
+            found.append(Problem(ProblemCode.PROVIDER_INDEX_SHAPE, PROVIDER_PENDING_INDEX))

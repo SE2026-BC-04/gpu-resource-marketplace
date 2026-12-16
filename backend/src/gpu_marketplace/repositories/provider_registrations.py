@@ -1,0 +1,411 @@
+"""B04B-P persistence: the provider store and the Indexer projection over ``0025_provider_registrations`` (PROPOSED).
+
+Two adapters, one per runtime identity, and no port: the registry-event port amendment is TV1/Agent C's (DEC-P3-B04BP-
+PREPARATION-01 Q5), so this module is the persistence the typed port will wrap.
+
+* :class:`PostgresProviderPreparationStore` runs as ``gpm_manager_app``. One unit of work takes the locks in the order of
+  ``TV2_D_LIST_PERSISTENCE.md`` section 5 as amended: the Worker fence (shared), the registry stream fence (exclusive),
+  the account wallet lock (exclusive, except for a deactivation), then writes. The relay ``enqueue`` callback runs inside
+  the same transaction, before the pending intent is written, so the action and the intent commit together or not at all.
+  The ``0025`` guard refuses a writer that did not take those locks, and no RPC, signing or nested unit of work runs
+  under them.
+* :class:`PostgresProviderProjection` runs as the Indexer: the stream fence first and nothing else, one transaction with
+  the verified observation and the projection of exactly the matching event.
+* A COMMIT whose answer is lost is :class:`CommitOutcomeUnknown`: read back with :meth:`read` (it takes the same fence,
+  so an in-doubt transaction is waited for) and never mint a second action.
+* A refusal by the guards is :class:`ProviderRefused` and nothing is durable. Anything else that stops the call is
+  :class:`ProviderStoreUnavailable`.
+
+``read_current`` is the one quote-path read. It answers only when the state is current, and it never reports a reason a
+caller could act on: no row is ``PROVIDER_STALE``. The freshness bound is a parameter (``PENDING_PARAMS``): an absent or
+non-positive bound refuses.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, TypeVar
+from uuid import UUID
+
+from sqlalchemy import text
+
+from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey, require, require_bytes
+from gpu_marketplace.repositories.unit_of_work import (
+    Abandon,
+    Abandoned,
+    Committed,
+    CommitUnknown,
+    DependencyUnavailable,
+    PostgresUnitOfWork,
+    Transaction,
+)
+
+T = TypeVar("T")
+
+PROVIDER_GUARD = "trg_provider_registrations_guard"
+EVIDENCE_GUARD = "trg_indexer_stream_verifications_guard"
+
+
+class ProviderKind(StrEnum):
+    REGISTER = "REGISTER"
+    UPDATE = "UPDATE"
+    DEACTIVATE = "DEACTIVATE"
+    REACTIVATE = "REACTIVATE"
+
+
+class ProviderStoreUnavailable(Exception):
+    """The database did not complete the call and nothing is durable."""
+
+
+class ProviderRefused(Exception):
+    """A guard of ``0025`` refused the change; nothing is durable. Carries the guard name only."""
+
+    def __init__(self, guard: str) -> None:
+        super().__init__("provider registration change refused")
+        self.guard = guard
+
+
+@dataclass(frozen=True)
+class PendingIntent:
+    """What the Manager intends: exactly one open action of one kind, with its binding and wallet unless deactivating."""
+
+    kind: ProviderKind
+    action_id: bytes
+    action_digest: bytes
+    expected_version: int
+    binding_id: UUID | None
+    binding_version: int | None
+    wallet: bytes | None
+
+    def __post_init__(self) -> None:
+        require(isinstance(self.kind, ProviderKind), "kind")
+        require_bytes(self.action_id, 32, "action_id", nonzero=True)
+        require_bytes(self.action_digest, 32, "action_digest", nonzero=True)
+        require(type(self.expected_version) is int and self.expected_version >= 0, "expected_version")
+        require((self.kind is ProviderKind.REGISTER) == (self.expected_version == 0), "expected_version")
+        if self.kind is ProviderKind.DEACTIVATE:
+            require(self.binding_id is None and self.binding_version is None and self.wallet is None, "binding")
+        else:
+            require(isinstance(self.binding_id, UUID), "binding_id")
+            require(type(self.binding_version) is int and self.binding_version >= 1, "binding_version")
+            require_bytes(self.wallet, 20, "wallet", nonzero=True)
+
+
+@dataclass(frozen=True)
+class ProviderState:
+    row_id: UUID
+    chain_version: int
+    chain_active: bool
+    wallet: bytes | None
+    binding_id: UUID | None
+    binding_version: int | None
+    pending: PendingIntent | None
+    version: int
+
+
+# The reference currentness read: a row only when the finalized state is current. Parameters are the exact stream, the
+# Worker, the provider reference, the quoted version and payee, and the freshness bound in seconds.
+CURRENT_READ = text(
+    """
+SELECT p.id FROM public.provider_registrations AS p
+JOIN public.workers AS w ON w.id = p.worker_id
+JOIN public.wallet_bindings AS b ON b.id = p.wallet_binding_id
+JOIN public.indexer_checkpoints AS c
+    ON c.chain_id = p.chain_id AND c.contract = p.contract AND c.deployment_id = p.deployment_id
+JOIN public.indexer_stream_verifications AS v
+    ON v.chain_id = p.chain_id AND v.contract = p.contract AND v.deployment_id = p.deployment_id
+WHERE p.chain_id = :chain_id AND p.contract = :contract AND p.deployment_id = :deployment_id
+    AND p.worker_id = :worker_id AND p.provider_ref = :provider_ref
+    AND p.chain_version >= 1 AND p.chain_active AND p.chain_version = :version AND p.wallet = :payee
+    AND p.pending_action_id IS NULL
+    AND b.state = 'ACTIVE' AND b.user_id = w.user_id AND b.chain_id = p.chain_id
+    AND b.version = p.wallet_binding_version AND b.address = p.wallet
+    AND c.quarantine_reason IS NULL AND c.block_number >= p.block_number
+    AND v.verified_block_number = c.block_number AND v.verified_block_hash = c.block_hash
+    AND v.verified_generation = c.generation
+    AND v.verified_at <= clock_timestamp()
+    AND v.verified_at > clock_timestamp() - make_interval(secs => CAST(:bound AS double precision))
+"""
+)
+
+_ROW = text(
+    "SELECT id, chain_version, chain_active, wallet, wallet_binding_id, wallet_binding_version, version,"
+    " pending_action_id, pending_kind, pending_action_digest, pending_expected_version, pending_binding_id,"
+    " pending_binding_version, pending_wallet FROM public.provider_registrations"
+    " WHERE chain_id = :chain_id AND contract = :contract AND deployment_id = :deployment_id"
+    " AND provider_ref = :provider_ref"
+)
+_WORKER_LOCK = text(
+    "SELECT pg_catalog.pg_advisory_xact_lock_shared(pg_catalog.hashtextextended('gpm:worker-key:' || CAST(:name AS pg_catalog.text), 0))"
+)
+_EXCLUSIVE_LOCK = text("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(:name, 0))")
+_SHARED_LOCK = text("SELECT pg_catalog.pg_advisory_xact_lock_shared(pg_catalog.hashtextextended(:name, 0))")
+_ACCOUNT = text("SELECT user_id FROM public.workers WHERE id = :worker_id")
+
+
+def _stream_name(stream: DeploymentKey) -> str:
+    return f"chain_index:{stream.chain_id}:{stream.contract.hex()}:{stream.deployment_id.hex()}"
+
+
+def _key(stream: DeploymentKey, provider_ref: bytes) -> dict[str, Any]:
+    return {
+        "chain_id": stream.chain_id,
+        "contract": stream.contract,
+        "deployment_id": stream.deployment_id,
+        "provider_ref": provider_ref,
+    }
+
+
+def _state(row: Any) -> ProviderState:
+    pending = None
+    if row.pending_action_id is not None:
+        pending = PendingIntent(
+            ProviderKind(row.pending_kind),
+            bytes(row.pending_action_id),
+            bytes(row.pending_action_digest),
+            row.pending_expected_version,
+            row.pending_binding_id,
+            row.pending_binding_version,
+            None if row.pending_wallet is None else bytes(row.pending_wallet),
+        )
+    return ProviderState(
+        row.id,
+        row.chain_version,
+        row.chain_active,
+        None if row.wallet is None else bytes(row.wallet),
+        row.wallet_binding_id,
+        row.wallet_binding_version,
+        pending,
+        row.version,
+    )
+
+
+class _Store:
+    def __init__(self, unit_of_work: PostgresUnitOfWork) -> None:
+        self._unit = unit_of_work
+
+    def _write(self, body: Callable[[Transaction], T | Abandon[T]], guards: tuple[str, ...]) -> T:
+        try:
+            result = self._unit.write(body)
+        except DependencyUnavailable as error:
+            if error.constraint in guards:
+                raise ProviderRefused(error.constraint) from None
+            raise ProviderStoreUnavailable from None
+        if isinstance(result, Committed | Abandoned):
+            return result.value
+        if isinstance(result, CommitUnknown):
+            raise CommitOutcomeUnknown
+        raise ProviderStoreUnavailable
+
+    def read(self, stream: DeploymentKey, provider_ref: bytes) -> ProviderState | None:
+        """Read back the row under the shared stream fence; an in-doubt writer is waited for, so absent means rolled back."""
+        require_bytes(provider_ref, 32, "provider_ref", nonzero=True)
+
+        def body(tx: Transaction) -> ProviderState | None:
+            tx.execute(_SHARED_LOCK, {"name": _stream_name(stream)})
+            row = tx.execute(_ROW, _key(stream, provider_ref)).first()
+            return None if row is None else _state(row)
+
+        try:
+            return self._unit.read(body)
+        except DependencyUnavailable:
+            raise ProviderStoreUnavailable from None
+
+    def read_current(
+        self,
+        stream: DeploymentKey,
+        *,
+        worker_id: UUID,
+        provider_ref: bytes,
+        version: int,
+        payee: bytes,
+        freshness_bound_seconds: float | None,
+    ) -> bool:
+        """True only for current provider state. Absent, stale, pending, quarantined or unbound all answer False."""
+        if (
+            freshness_bound_seconds is None
+            or isinstance(freshness_bound_seconds, bool)
+            or not math.isfinite(freshness_bound_seconds)
+            or freshness_bound_seconds <= 0
+        ):
+            return False  # PENDING_PARAMS: without an approved positive finite bound nothing is current
+        require_bytes(provider_ref, 32, "provider_ref", nonzero=True)
+        require_bytes(payee, 20, "payee", nonzero=True)
+
+        def body(tx: Transaction) -> bool:
+            tx.execute(_SHARED_LOCK, {"name": _stream_name(stream)})  # position 4 of the lock order
+            return (
+                tx.execute(
+                    CURRENT_READ,
+                    {
+                        "chain_id": stream.chain_id,
+                        "contract": stream.contract,
+                        "deployment_id": stream.deployment_id,
+                        "worker_id": worker_id,
+                        "provider_ref": provider_ref,
+                        "version": version,
+                        "payee": payee,
+                        "bound": float(freshness_bound_seconds),
+                    },
+                ).first()
+                is not None
+            )
+
+        try:
+            return self._unit.read(body)
+        except DependencyUnavailable:
+            raise ProviderStoreUnavailable from None
+
+
+class PostgresProviderPreparationStore(_Store):
+    """The Manager's side: durable intent, atomic with the relay action."""
+
+    def prepare(
+        self,
+        stream: DeploymentKey,
+        *,
+        row_id: UUID,
+        worker_id: UUID,
+        provider_ref: bytes,
+        intent: PendingIntent,
+        enqueue: Callable[[Transaction], None],
+    ) -> ProviderState:
+        """Insert (register) or update the row with ``intent``. ``enqueue`` writes the relay action in the same unit.
+
+        ``enqueue`` must create the ``chain_actions`` row whose ``obligation_id`` is ``row_id`` and whose digest and kind
+        are the intent's; the guard refuses anything else. It runs after the locks and before the intent.
+        """
+        require_bytes(provider_ref, 32, "provider_ref", nonzero=True)
+
+        def body(tx: Transaction) -> ProviderState:
+            tx.execute(_WORKER_LOCK, {"name": worker_id})
+            tx.execute(_EXCLUSIVE_LOCK, {"name": _stream_name(stream)})
+            if intent.kind is not ProviderKind.DEACTIVATE:
+                user = tx.execute(_ACCOUNT, {"worker_id": worker_id}).scalar_one_or_none()
+                if user is None:
+                    raise ProviderStoreUnavailable
+                tx.execute(_EXCLUSIVE_LOCK, {"name": f"wallet:{user}:{stream.chain_id}"})
+            enqueue(tx)
+            values = {
+                "action": intent.action_id,
+                "kind": intent.kind.value,
+                "digest": intent.action_digest,
+                "expected": intent.expected_version,
+                "binding": intent.binding_id,
+                "bversion": intent.binding_version,
+                "wallet": intent.wallet,
+            }
+            if intent.kind is ProviderKind.REGISTER:
+                tx.execute(
+                    text(
+                        "INSERT INTO public.provider_registrations (id, worker_id, chain_id, contract, deployment_id,"
+                        " provider_ref, pending_action_id, pending_kind, pending_action_digest,"
+                        " pending_expected_version, pending_binding_id, pending_binding_version, pending_wallet)"
+                        " VALUES (:id, :worker_id, :chain_id, :contract, :deployment_id, :provider_ref, :action, :kind,"
+                        " :digest, :expected, :binding, :bversion, :wallet)"
+                    ),
+                    _key(stream, provider_ref) | values | {"id": row_id, "worker_id": worker_id},
+                )
+            else:
+                updated = tx.execute(
+                    text(
+                        "UPDATE public.provider_registrations SET version = version + 1, pending_action_id = :action,"
+                        " pending_kind = :kind, pending_action_digest = :digest, pending_expected_version = :expected,"
+                        " pending_binding_id = :binding, pending_binding_version = :bversion, pending_wallet = :wallet"
+                        " WHERE id = :id AND worker_id = :worker_id"
+                    ),
+                    values | {"id": row_id, "worker_id": worker_id},
+                )
+                if updated.rowcount != 1:
+                    raise ProviderStoreUnavailable
+            row = tx.execute(_ROW, _key(stream, provider_ref)).first()
+            if row is None:
+                raise ProviderStoreUnavailable
+            return _state(row)
+
+        return self._write(body, (PROVIDER_GUARD,))
+
+
+@dataclass(frozen=True)
+class FinalizedProjection:
+    """The one verified finalized event of the pending action, as the projection stores it."""
+
+    row_id: UUID
+    chain_version: int
+    chain_active: bool
+    wallet: bytes
+    binding_id: UUID
+    binding_version: int
+    block_number: int
+    tx_hash: bytes
+    log_index: int
+
+
+class PostgresProviderProjection(_Store):
+    """The Indexer's side. Runs as the Indexer identity once its login exists (NOT_RUN until then)."""
+
+    def observe(self, stream: DeploymentKey, *, block_number: int, block_hash: bytes, generation: int) -> None:
+        """Record that the checkpoint head was verified against the chain. Never call this for a heartbeat."""
+        require_bytes(block_hash, 32, "block_hash")
+
+        def body(tx: Transaction) -> None:
+            tx.execute(_EXCLUSIVE_LOCK, {"name": _stream_name(stream)})
+            values = {
+                "chain_id": stream.chain_id,
+                "contract": stream.contract,
+                "deployment_id": stream.deployment_id,
+                "number": block_number,
+                "hash": block_hash,
+                "generation": generation,
+            }
+            updated = tx.execute(
+                text(
+                    "UPDATE public.indexer_stream_verifications SET verified_block_number = :number,"
+                    " verified_block_hash = :hash, verified_generation = :generation WHERE chain_id = :chain_id"
+                    " AND contract = :contract AND deployment_id = :deployment_id"
+                ),
+                values,
+            )
+            if updated.rowcount == 0:
+                tx.execute(
+                    text(
+                        "INSERT INTO public.indexer_stream_verifications (chain_id, contract, deployment_id,"
+                        " verified_block_number, verified_block_hash, verified_generation) VALUES (:chain_id,"
+                        " :contract, :deployment_id, :number, :hash, :generation)"
+                    ),
+                    values,
+                )
+
+        self._write(body, (EVIDENCE_GUARD,))
+
+    def apply_finalized(self, stream: DeploymentKey, projection: FinalizedProjection) -> None:
+        """Project the matching event and clear the pending intent; refused unless every part of it matches."""
+
+        def body(tx: Transaction) -> None:
+            tx.execute(_EXCLUSIVE_LOCK, {"name": _stream_name(stream)})
+            tx.execute(
+                text(
+                    "UPDATE public.provider_registrations SET chain_version = :chain_version,"
+                    " chain_active = :chain_active, wallet = :wallet, wallet_binding_id = :binding_id,"
+                    " wallet_binding_version = :binding_version, block_number = :block_number, tx_hash = :tx_hash,"
+                    " log_index = :log_index, version = version + 1, pending_action_id = NULL, pending_kind = NULL,"
+                    " pending_action_digest = NULL, pending_expected_version = NULL, pending_binding_id = NULL,"
+                    " pending_binding_version = NULL, pending_wallet = NULL WHERE id = :row_id"
+                ),
+                {
+                    "row_id": projection.row_id,
+                    "chain_version": projection.chain_version,
+                    "chain_active": projection.chain_active,
+                    "wallet": projection.wallet,
+                    "binding_id": projection.binding_id,
+                    "binding_version": projection.binding_version,
+                    "block_number": projection.block_number,
+                    "tx_hash": projection.tx_hash,
+                    "log_index": projection.log_index,
+                },
+            )
+
+        self._write(body, (PROVIDER_GUARD,))

@@ -89,8 +89,9 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         "0022_chain_relay_schema",
         "0023_escrow_intent_schema",
         "0024_listing_versions",
+        "0025_provider_registrations",
     )
-    assert script.get_heads() == ["0024_listing_versions"]
+    assert script.get_heads() == ["0025_provider_registrations"]
     graph = readiness.load_rollout_graph(script)
     assert graph is not None
     dispute = script.get_revision("0016_dispute_schema").module.RUNTIME_GRANTS
@@ -102,6 +103,7 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
     relay = script.get_revision("0022_chain_relay_schema").module.RUNTIME_GRANTS
     intent = script.get_revision("0023_escrow_intent_schema").module.RUNTIME_GRANTS
     listing = script.get_revision("0024_listing_versions").module.RUNTIME_GRANTS
+    provider = script.get_revision("0025_provider_registrations").module.RUNTIME_GRANTS
     assert graph.descendants == {
         "0016_dispute_schema": dispute,
         "0017_admin_aggregate_grants": dispute + admin,
@@ -112,6 +114,7 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         "0022_chain_relay_schema": dispute + admin + receipt + storage + chain_index + wallet + relay,
         "0023_escrow_intent_schema": dispute + admin + receipt + storage + chain_index + wallet + relay + intent,
         "0024_listing_versions": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing,
+        "0025_provider_registrations": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing + provider,
     }
     assert script.get_revision("0016_dispute_schema").down_revision == PHASE2_ROLLOUT_REVISION
 
@@ -165,6 +168,27 @@ def test_the_listing_version_fingerprints_match_the_reviewed_migrations() -> Non
     ):
         assert re.search(rf"\${tag}\$(.*?)\${tag}\$", statement, re.DOTALL).group(1) == bodies[name]
     assert {guard[2] for guard in readiness.LISTING_VERSION_GUARDS + readiness.QUOTE_GUARDS} == set(bodies)
+
+
+def test_the_provider_registration_fingerprints_match_the_reviewed_migration() -> None:
+    provider = repository_script().get_revision("0025_provider_registrations").module
+    bodies = {
+        "fn_provider_registrations_guard": provider.PROVIDER_BODY,
+        "fn_indexer_stream_verifications_guard": provider.EVIDENCE_BODY,
+    }
+
+    assert set(readiness.PROVIDER_FINGERPRINTS) == set(bodies)
+    for name, body in bodies.items():
+        assert "\\" not in body, name
+        assert readiness.PROVIDER_FINGERPRINTS[name] == hashlib.sha256(body.encode("utf-8")).hexdigest(), name
+    for statement, (name, tag) in zip(
+        provider.FUNCTION_SQL,
+        (("fn_provider_registrations_guard", "provider"), ("fn_indexer_stream_verifications_guard", "evidence")),
+        strict=True,
+    ):
+        assert re.search(rf"\${tag}\$(.*?)\${tag}\$", statement, re.DOTALL).group(1) == bodies[name]
+    assert {guard[2] for guard in readiness.PROVIDER_GUARDS} == set(bodies)
+    assert provider.APPROVED_HEADS == ("0025_provider_registrations",)
 
 
 def test_the_pinned_recovery_function_fingerprints_match_the_reviewed_migration() -> None:

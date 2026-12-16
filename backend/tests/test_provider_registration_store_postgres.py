@@ -1,0 +1,169 @@
+"""B04B-P adapter tests for ``PostgresProviderPreparationStore`` under the real Manager login (PROPOSED).
+
+The relay action, the registry events and the Indexer observation are disposable fixtures written by ``Scene``; they are
+not integrated evidence from TV1/Agent C or TV3. The Indexer adapter (``PostgresProviderProjection``) needs the
+``gpm_indexer_app`` login, which does not exist yet: NOT_RUN, never PASS.
+
+Written, not verified: CI is the test run.
+"""
+
+from __future__ import annotations
+
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import sessionmaker
+
+from gpu_marketplace.common.chain_values import DeploymentKey
+from gpu_marketplace.repositories.provider_registrations import (
+    PendingIntent,
+    PostgresProviderPreparationStore,
+    ProviderKind,
+    ProviderRefused,
+)
+from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork, Transaction
+from test_provider_registrations_postgres import (  # noqa: F401 - fixtures
+    CHAIN,
+    DEPLOYMENT,
+    REGISTRY,
+    WALLET,
+    Scene,
+    api_engine,
+    database,
+    h,
+    manager_engine,
+    registered,
+    scene,
+)
+from test_rollout_readiness_postgres import Logins, logins, owner, rolled_out, script  # noqa: F401
+
+STREAM_KEY = DeploymentKey(CHAIN, REGISTRY, DEPLOYMENT)
+
+
+@pytest.fixture
+def store(manager_engine: Engine) -> PostgresProviderPreparationStore:
+    return PostgresProviderPreparationStore(
+        PostgresUnitOfWork(
+            sessionmaker(manager_engine), identity=MANAGER_IDENTITY, lock_timeout_ms=5000, statement_timeout_ms=5000
+        )
+    )
+
+
+def enqueue_for(scene: Scene, kind: str, action_id: bytes, digest: bytes, *, fail: bool = False):  # noqa: ANN201
+    """A relay action as the Manager may write it (fixture values; the TV3 builder vectors are not integrated)."""
+
+    def enqueue(tx: Transaction) -> None:
+        tx.execute(
+            text(
+                "INSERT INTO chain_actions (id, chain_id, target_contract, deployment_id, action_id, kind, selector,"
+                " calldata, expected_digest, business_id, obligation_id) VALUES (:id, :chain, :contract, :deployment,"
+                " :action, :kind, :selector, :calldata, :digest, :business, :obligation)"
+            ),
+            {
+                "id": str(uuid4()),
+                "chain": CHAIN,
+                "contract": REGISTRY,
+                "deployment": DEPLOYMENT,
+                "action": action_id,
+                "kind": f"{kind}_PROVIDER",
+                "selector": b"\x01\x02\x03\x04",
+                "calldata": b"\x01\x02\x03\x04" + h(1),
+                "digest": digest,
+                "business": scene.ref,
+                "obligation": scene.row_id,
+            },
+        )
+        if fail:
+            raise RuntimeError("enqueue failed after the action was written")
+
+    return enqueue
+
+
+def register_intent(scene: Scene, action_id: bytes, digest: bytes) -> PendingIntent:
+    return PendingIntent(
+        ProviderKind.REGISTER, action_id, digest, 0, UUID(scene.binding_id), scene.binding_version, WALLET
+    )
+
+
+def test_prepare_writes_the_action_and_the_pending_intent_in_one_transaction(
+    scene: Scene, store: PostgresProviderPreparationStore
+) -> None:
+    action_id, digest = h(0xA1), h(0xD1)
+    state = store.prepare(
+        STREAM_KEY,
+        row_id=UUID(scene.row_id),
+        worker_id=UUID(scene.worker_id),
+        provider_ref=scene.ref,
+        intent=register_intent(scene, action_id, digest),
+        enqueue=enqueue_for(scene, "REGISTER", action_id, digest),
+    )
+    assert state.pending is not None and state.pending.action_id == action_id and state.chain_version == 0
+    with scene.owner.connect() as connection:
+        assert connection.execute(text("SELECT count(*) FROM chain_actions")).scalar_one() == 1
+    assert store.read(STREAM_KEY, scene.ref) == state
+
+
+def test_a_failed_enqueue_leaves_neither_the_action_nor_the_intent(
+    scene: Scene, store: PostgresProviderPreparationStore
+) -> None:
+    action_id, digest = h(0xA2), h(0xD2)
+    with pytest.raises(Exception):  # the rolled-back unit surfaces the callback's failure
+        store.prepare(
+            STREAM_KEY,
+            row_id=UUID(scene.row_id),
+            worker_id=UUID(scene.worker_id),
+            provider_ref=scene.ref,
+            intent=register_intent(scene, action_id, digest),
+            enqueue=enqueue_for(scene, "REGISTER", action_id, digest, fail=True),
+        )
+    with scene.owner.connect() as connection:
+        assert connection.execute(text("SELECT count(*) FROM chain_actions")).scalar_one() == 0
+        assert connection.execute(text("SELECT count(*) FROM provider_registrations")).scalar_one() == 0
+    assert store.read(STREAM_KEY, scene.ref) is None
+
+
+def test_a_digest_that_does_not_match_the_action_is_refused_and_nothing_is_durable(
+    scene: Scene, store: PostgresProviderPreparationStore
+) -> None:
+    action_id, digest = h(0xA3), h(0xD3)
+    with pytest.raises(ProviderRefused):
+        store.prepare(
+            STREAM_KEY,
+            row_id=UUID(scene.row_id),
+            worker_id=UUID(scene.worker_id),
+            provider_ref=scene.ref,
+            intent=register_intent(scene, action_id, h(0xBAD)),
+            enqueue=enqueue_for(scene, "REGISTER", action_id, digest),
+        )
+    with scene.owner.connect() as connection:
+        assert connection.execute(text("SELECT count(*) FROM chain_actions")).scalar_one() == 0
+
+
+def test_read_current_answers_only_for_current_fresh_state(
+    registered: Scene, store: PostgresProviderPreparationStore
+) -> None:
+    arguments = {
+        "worker_id": UUID(registered.worker_id),
+        "provider_ref": registered.ref,
+        "version": 1,
+        "payee": WALLET,
+    }
+    assert store.read_current(STREAM_KEY, freshness_bound_seconds=60.0, **arguments)
+    assert not store.read_current(STREAM_KEY, freshness_bound_seconds=None, **arguments)  # PENDING_PARAMS
+    assert not store.read_current(STREAM_KEY, freshness_bound_seconds=0.0, **arguments)
+    assert not store.read_current(STREAM_KEY, freshness_bound_seconds=float("inf"), **arguments)
+    assert not store.read_current(STREAM_KEY, freshness_bound_seconds=60.0, **(arguments | {"version": 2}))
+    registered.prepare("DEACTIVATE")  # an open action fails the quote path closed
+    assert not store.read_current(STREAM_KEY, freshness_bound_seconds=60.0, **arguments)
+
+
+@pytest.mark.skip(
+    reason=(
+        "NOT_RUN: PostgresProviderProjection runs as gpm_indexer_app, whose login does not exist yet. The group-role "
+        "switch used in test_provider_registrations_postgres.py is not authenticated Indexer login evidence."
+    )
+)
+def test_not_run_the_indexer_adapter_under_its_own_login() -> None:
+    raise AssertionError("not reachable")

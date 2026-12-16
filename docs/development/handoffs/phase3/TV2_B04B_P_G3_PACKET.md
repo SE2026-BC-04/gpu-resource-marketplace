@@ -1,0 +1,78 @@
+# TV2 packet: B04B-P migration `0025_provider_registrations` (scoped G3 implementation)
+
+**Delivery ID:** B04B-P. **Status: PROPOSED, written, not verified.** CI on the exact head is the only test run. Applying the revision to a deployment, accepting B-FIN and activating funded quotes are not authorized by this packet.
+
+Authority: `DEC-P3-B04BP-PREPARATION-01` (Q1 to Q7), `DEC-P3-B04BP-CANDIDATE-02` (Q1 to Q6, R295-01..06) and `DEC-P3-B04BP-G3-03` (scoped G3 implementation) on [#295](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/295); TV3's handoff of 2026-12-16 for the frozen ABI inputs. Design: `TV2_B04B_P_PROVIDER_REGISTRATION.md` (#285, including the wallet-free deactivation rule) and `TV2_D_LIST_PERSISTENCE.md` section 5 (#277).
+
+## 1. What is in the change
+
+| Path | What |
+|---|---|
+| `backend/migrations/versions/0025_provider_registrations.py` | the revision: parent `0024_listing_versions`, single head; preflight, `lock_timeout`, exact grant read-back before and after, downgrade |
+| `backend/src/gpu_marketplace/common/rollout_readiness.py` | `0025` added as an approved descendant; guard pins, column, constraint and index read-back |
+| `backend/src/gpu_marketplace/repositories/provider_registrations.py` | typed Manager preparation store, Indexer projection adapter, the reference current read |
+| `backend/migrations/versions/0008` to `0024` | `APPROVED_HEADS` names `0025` (the same change #289 made for `0024`) |
+| tests | `test_provider_registrations_postgres.py` (BP-01..17, R295 regressions), `test_provider_registration_store_postgres.py`, updated head pins and the forked-graph fixture |
+
+No role, login, extension, `DELETE` grant or new service. Two tables, two functions, two triggers, one partial unique index.
+
+## 2. Objects
+
+`provider_registrations`: identity (`id`, `worker_id`, stream, `provider_ref`; immutable), finalized projection (`chain_version`, `chain_active`, `wallet`, `wallet_binding_id/version`, event key; Indexer only, from a verified event), pending intent (seven columns; Manager sets, the matching event clears). Unique per stream on `provider_ref` and on `worker_id`; a partial unique index keeps one pending action per row and per stream. Composite foreign keys tie the event to `chain_events` and the pending action to `chain_actions`.
+
+`indexer_stream_verifications`: one row per stream, the verified head number, hash and generation, and `verified_at` set by the database clock.
+
+Every CHECK is wrapped in `coalesce(..., false)`, so an UNKNOWN result refuses (R295-01).
+
+## 3. Guards (`SECURITY INVOKER`, `search_path = pg_catalog`)
+
+Neither guard takes the registry stream fence. Each **requires that the writer already holds it** (read from `pg_locks`, the way `0015` proves the Worker lock) and then extends it to the transaction. A direct SQL writer that did not take the locks first is refused, not blocked, so no reverse edge Worker/stream/wallet vs row can form (R295-03). The Manager prepare also requires the Worker fence (shared) and, except for a deactivation, the account wallet lock (exclusive). Every refusal condition is `coalesce(..., true)`; the final `ELSE` refuses (R295-01).
+
+- **Prepare** (insert, or update that sets pending on a row with none): kind legal for the stored state, `pending_expected_version = chain_version`, finalized columns untouched, a `chain_actions` row of this registry deployment with the same id, digest and `<kind>_PROVIDER`, `obligation_id` equal to the registration row id and `state = 'PENDING'`; for register, update and reactivate a clear Worker and the Worker's account's ACTIVE binding at the stated version and address. Deactivation needs neither (safe exit).
+- **Apply** (update that clears pending): exact `+1` version, the event is the one stored under the new event key, strictly later than the previous one, topic0 and topic positions as in `abi/signatures.json`, the 64-byte data layout, action id and digest of the pending intent; wallet and binding come from the pending intent, never from an address; deactivation keeps the finalized wallet and binding. It also requires the stream's verification to equal the current checkpoint head, hash and generation and to be at or above the event (R295-04).
+- **Evidence guard**: stream unquarantined, head, hash and generation equal to the checkpoint, never backwards, `verified_at` overwritten by the database clock.
+
+## 4. ACL delta (cumulative over `0024`)
+
+| Role group | `provider_registrations` | `indexer_stream_verifications` | other |
+|---|---|---|---|
+| `gpm_api_rw` | SELECT (all columns) | SELECT | none |
+| `gpm_manager_rw` | SELECT; INSERT identity and pending; UPDATE `version` and pending | SELECT | `SELECT (user_id)` on `workers` |
+| `gpm_indexer_rw` | SELECT; UPDATE finalized, `version`, pending | SELECT; INSERT stream and the three verified columns; UPDATE the three | none |
+
+Nobody holds `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`; nothing for `PUBLIC`; both functions revoked from `PUBLIC`. The API takes the shared stream fence with `pg_advisory_xact_lock_shared`, as it already does for the Worker fence: no row-lock or dummy `UPDATE` grant. The downgrade revokes only the one `workers` column it added; predecessor privileges are untouched.
+
+## 5. Lock order
+
+Worker fence (shared) -> intent -> Listing -> registry stream fence -> account wallet locks -> escrow, Job. Manager: Worker, stream, wallet. Indexer: stream fence first and nothing else. Quote, publish, release and admission readers take the stream fence shared. No RPC, signing or nested unit of work under a lock. The adapter and the tests take the locks in exactly this order.
+
+## 6. Readiness and migration
+
+The probe accepts `0025` only by its exact id, in an unbroken chain, and adds its `RUNTIME_GRANTS` to the matrix. It pins the two function bodies (SHA-256 derived from the migration in a unit test), attributes, `search_path`, no `PUBLIC` execute, trigger timing, events and enabled state with no bystander trigger, every column (type, nullability, default), every constraint (kind, columns, referenced table and columns, delete action, validated) and the partial index. Upgrade: preflight, single head, parent and graph checks, grant read-back before and after, `lock_timeout = 10s`, post-install readback. Downgrade: refuses while either table holds a row ("evidence, no override"), then removes guards, tables and the `workers` column grant.
+
+## 7. R295 to test map
+
+| Finding | Where it is proven (CI result: pending) |
+|---|---|
+| R295-01 NULL safety | `test_r295_01_*` (eight malformed shapes under the real Manager login, UNKNOWN CHECKs), BP-03 |
+| R295-02 canonical action, atomic enqueue and pending | `test_r295_02_*`, adapter tests: one transaction, failed enqueue leaves nothing, digest mismatch refused |
+| R295-03 lock graph | `test_r295_03_*` (no locks refused at once, each missing lock refused, direct Indexer and evidence writers), BP-15 (both orders, six-permutation barrier test) |
+| R295-04 verified boundary | `test_r295_04_*` (projection needs the observation of the current checkpoint), BP-11 |
+| R295-05 no-event reconciliation | `test_r295_05_*`: no role clears without the event; pending stays closed |
+| R295-06 readiness, migration | BP-01 (upgrade, downgrade preserving rows, re-upgrade, single head), `test_r295_06_*` (nine same-name drifts), unit fingerprint test, updated head pins |
+
+## 8. Not implemented, and why (targeted deltas for TV1)
+
+1. **Lawful no-event reconciliation (R295-05).** TV3: the only lawful end without an event is the relay closing the action `NOT_APPLICABLE` / `PROVIDER_VERSION_PASSED` for update, deactivate or reactivate; register has no such code in `0022`. Clearing it needs a role to read `chain_actions.state` and `precondition_code`, which the Indexer cannot, and a guard branch. Delta, inert here: a third guard branch that clears pending, with no finalized change, only when the matching action is closed `NOT_APPLICABLE` with the code and the kind is not register, plus `SELECT (state, precondition_code)` on `chain_actions` for the clearing role. The Manager already holds the pending-column UPDATE; whether the Manager or the relay does it is TV1's decision.
+2. **Direct checkpoint writers.** `0020`'s checkpoint UPDATE guard does not take the stream fence, and tests of `0020` and `0022` update the checkpoint directly. This revision refuses provider and evidence writes that did not take the fence and fails the read closed on any evidence mismatch, but a quarantine written by a direct role is not blocked by a shared reader. Delta: a fence-held requirement on `indexer_checkpoints` UPDATE (changes a `0020` guard and its tests). Not made.
+3. **Exact CHECK text pins.** Constraint bodies are judged by name, validation and referenced columns, not by their PostgreSQL 16 deparse (it cannot be produced without running a server). Residual R-PIN; a later pass can pin it from the CI output.
+4. **Relay identity beyond what the Manager can read.** The Manager reads `chain_actions` columns `kind, expected_digest, obligation_id, state` only, so selector, calldata and `business_id = providerRef` are the relay builder's. `obligation_id = registration row id` is this packet's definition of the canonical correlation (TV3 asked for the vector). No new read was added.
+5. **Orphan action.** An action inserted outside the store is not tied to a pending intent by the database; the relay's first-attempt authorization (its own dependency) must require the pending intent.
+
+## 9. External dependencies and NOT_RUN (never PASS)
+
+- BP-07 (registry-stream initialization proof): TV1/Agent C A-IDX port amendment. Skipped with that name.
+- Authenticated `gpm_indexer_app` login proof: the login does not exist; the group role switch is not login evidence. The Indexer adapter test is NOT_RUN.
+- Integrated BP-14 (safe exits, incident, dispute, settlement guards): B-ADMIT, B-SETTLE, B-DIS.
+- TV3: ABI vectors for the four `NewAction` kinds against `0xca027f5d`, `0x43f716d4`, `0x609f33fb`, `0xbfaf3972` and the digest formula; the relay builder; the no-event closing. TV1/Agent C: typed registry observations, initialization, verified-only observation writes (the database cannot tell a verified head from a heartbeat). TV4: typed snapshot consumer. All are fixtures here; none is integrated evidence.
+- Freshness bound: `PENDING_PARAMS`. The store refuses without an approved positive finite bound.
