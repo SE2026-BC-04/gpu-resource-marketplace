@@ -1,9 +1,9 @@
 """B-ADMIT admission and abort on real PostgreSQL. PROPOSED, written and not run.
 
-The adapters (``repositories/escrow_admission.py``) call two ``SECURITY DEFINER`` functions and a decision guard that are
-the G3 candidate of ``docs/development/handoffs/phase3/TV2_B_ADMIT_G3_CANDIDATE.md``. They are in no migration:
-``b_admit_candidate_sql.py`` holds their exact text and the ``candidate`` fixture applies it to the disposable database
-only. ``gpm_api_app`` admits, ``gpm_manager_app`` aborts, and neither holds a table grant on the decision columns.
+The adapters (``repositories/escrow_admission.py``) call two ``SECURITY DEFINER`` functions of the dedicated owner role
+``gpm_admission_owner`` and a decision guard: migration ``0025_b_admit_admission`` installs them (exact text:
+``common/admission_capability.py``). ``b_admit_candidate_sql.py`` holds only what the deployment (manifest pin) and the
+G4 activation (cutover marker, abort gate) would replace, applied by the owner connection as a test device. ``gpm_api_app`` admits, ``gpm_manager_app`` aborts, and neither holds a table grant on the decision columns.
 Anything that waits on B04B-P (#295), B-SETTLE (#290), B-CLEAN or the relay is a skipped placeholder that names its
 dependency, never a pass. Only the disposable cluster that passes ``db_safety.py`` is used; otherwise these tests are
 NOT_RUN. Fixture authority (the owner engine, ``session_replication_role = replica`` for chain rows) is a test device
@@ -20,7 +20,9 @@ from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
-from b_admit_candidate_sql import ADMIT_SIGNATURE, ABORT_SIGNATURE, INSTALL, marker_body, pin_body
+from alembic import command
+from alembic.config import Config
+from b_admit_candidate_sql import ABORT_SIGNATURE, ADMIT_SIGNATURE, gate_body, marker_body, pin_body
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import DBAPIError
@@ -47,7 +49,6 @@ from test_admin_aggregate_grants_postgres import API_LOGIN
 from test_escrow_intent_store_postgres import (  # noqa: F401 - fixtures and helpers of the E-INTENT tests
     _LostAfterCommit,
     _LostWithRollback,
-    database,
     market,
     new_intent,
     publish,
@@ -81,13 +82,22 @@ class _ProvenRollback(PostgresUnitOfWork):
         return CommitRolledBack("40001", super().write(lambda tx: Abandon(work(tx)), report=report).value)
 
 
+REVISION = "0025_b_admit_admission"
+
+
 @pytest.fixture
-def candidate(database: Engine) -> Engine:  # noqa: F811
-    """The G3 candidate (two definer functions, their ``EXECUTE`` grants and the decision guard), disposable DB only."""
+def database(owner: Engine, alembic_config: Config) -> Engine:  # noqa: F811
+    """The disposable database migrated to the capability revision (shadows the E-INTENT fixture of the same name)."""
+    command.upgrade(alembic_config, REVISION)
+    return owner
+
+
+@pytest.fixture
+def candidate(database: Engine) -> Engine:
+    """The migrated database with the two inert installations the deployment and the G4 revision would make."""
     with database.begin() as connection:
-        for statement in INSTALL:
-            connection.exec_driver_sql(statement)
         set_pin(connection, terms().deployment)
+        connection.exec_driver_sql(gate_body(True))
     return database
 
 
@@ -1056,15 +1066,13 @@ def _function_facts(owner: Engine, signature: str) -> dict[str, object]:  # noqa
 
 
 def test_the_capability_boundary_is_pinned_in_the_catalog(candidate) -> None:  # noqa: ANN001
-    with candidate.connect() as connection:
-        database_owner = connection.execute(
-            text("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = current_database()")
-        ).scalar_one()
     for signature, group in ((ADMIT_SIGNATURE, "gpm_api_rw"), (ABORT_SIGNATURE, "gpm_manager_rw")):
         facts = _function_facts(candidate, signature)
         assert facts["definer"] is True and facts["config"] == ["search_path=pg_catalog, pg_temp"]
-        assert facts["owner"] == database_owner  # no least-privilege owner role exists for admission (see the candidate)
-        assert f"{group}=X/" in str(facts["acl"]) and "=X/" not in str(facts["acl"]).replace(f"{group}=X/", "")
+        assert facts["owner"] == "gpm_admission_owner"  # the dedicated NOLOGIN owner, never the database owner
+        acl = str(facts["acl"])
+        assert f"{group}=X/gpm_admission_owner" in acl and "gpm_admission_owner=X/gpm_admission_owner" in acl
+        assert "{=X" not in acl and ",=X" not in acl  # no PUBLIC entry
     with candidate.connect() as connection:
         grants = {
             (role, function): connection.execute(
@@ -1153,8 +1161,10 @@ def test_the_admitted_pair_refuses_a_decision_without_a_job_or_without_a_bound_e
     )
 
     with pytest.raises(DBAPIError), candidate.begin() as connection:  # a Job that matches, an escrow that is not BOUND
+        connection.exec_driver_sql("SET LOCAL ROLE gpm_admission_owner")  # the one role the guard lets decide
         connection.execute(text(decide), {"job": job, "id": intent_id})
     with pytest.raises(DBAPIError), candidate.begin() as connection:  # no Job at all
+        connection.exec_driver_sql("SET LOCAL ROLE gpm_admission_owner")
         connection.execute(text(decide), {"job": uuid4(), "id": intent_id})
     assert decision(candidate, intent_id) == ("PENDING", None, False)
 
@@ -1178,3 +1188,78 @@ _WAITING = {
 @pytest.mark.parametrize("test_id", sorted(_WAITING))
 def test_placeholder(test_id: str) -> None:
     pytest.skip(f"{test_id} is NOT_RUN: waits for {_WAITING[test_id]}")
+
+
+# --- the dedicated owner (DEC-P3-BADMIT-G3-02) ------------------------------------------------
+
+
+def test_the_readiness_probe_accepts_exactly_the_shipped_capability(candidate) -> None:  # noqa: ANN001
+    from gpu_marketplace.common.rollout_readiness import admission_problems
+
+    with candidate.connect() as connection:
+        assert admission_problems(connection) == []
+
+
+def test_the_owner_is_nologin_has_no_member_and_cannot_be_assumed_by_a_runtime_login(candidate, logins) -> None:  # noqa: ANN001
+    with candidate.connect() as connection:
+        row = connection.execute(
+            text(
+                "SELECT rolcanlogin, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication,"
+                " (SELECT count(*) FROM pg_auth_members WHERE roleid = r.oid OR member = r.oid) AS links"
+                " FROM pg_roles r WHERE rolname = 'gpm_admission_owner'"
+            )
+        ).one()
+    assert tuple(row) == (False, False, False, False, False, False, 0)
+    for login in (API_LOGIN, MANAGER_LOGIN):
+        engine = logins.track(create_engine(logins.url(login)))
+        with pytest.raises(DBAPIError), engine.begin() as connection:
+            connection.exec_driver_sql("SET ROLE gpm_admission_owner")
+
+
+def test_the_owner_privileges_are_exactly_the_derived_matrix(candidate) -> None:  # noqa: ANN001
+    from gpu_marketplace.common.admission_capability import OWNER_GRANTS
+
+    expected = {(p, table, column) for p, table, columns in OWNER_GRANTS for column in columns}
+    with candidate.connect() as connection:
+        columns = {
+            tuple(row)
+            for row in connection.execute(
+                text(
+                    "SELECT x.privilege_type, c.relname, a.attname FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid"
+                    " CROSS JOIN LATERAL aclexplode(a.attacl) x WHERE x.grantee = 'gpm_admission_owner'::regrole"
+                )
+            )
+        }
+        table_wide = connection.execute(
+            text("SELECT count(*) FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) x WHERE x.grantee = 'gpm_admission_owner'::regrole")
+        ).scalar_one()
+        no_delete = connection.execute(
+            text(
+                "SELECT bool_or(has_table_privilege('gpm_admission_owner', c.oid, 'DELETE') OR has_table_privilege("
+                "'gpm_admission_owner', c.oid, 'TRUNCATE')) FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace"
+                " AND c.relkind = 'r'"
+            )
+        ).scalar_one()
+    assert columns == expected and table_wide == 0 and not no_delete
+
+
+def test_the_shipped_abort_gate_fails_closed_even_for_an_expired_intent(candidate, store, aborter, market) -> None:  # noqa: ANN001
+    intent_id = funded_intent(store, market)
+    expire(candidate, intent_id)
+    with candidate.begin() as connection:
+        connection.exec_driver_sql(gate_body(False))  # the shipped body
+
+    assert aborter.abort(intent_id=intent_id).result is AbortResult.NOT_ELIGIBLE
+    _unchanged(candidate, intent_id)
+
+
+def test_deferred_triggers_run_at_commit_under_the_login_that_commits(candidate, logins, store, admission, market) -> None:  # noqa: ANN001
+    """An admission under the API login, with the cutover active: the commit-time checks read as that login."""
+    legacy = _stray_job(candidate, market[0])
+    _activate(candidate)
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms())
+
+    outcome = admit(admission, market, intent_id)
+
+    assert outcome.result is AdmitResult.ADMITTED and outcome.job_id != legacy

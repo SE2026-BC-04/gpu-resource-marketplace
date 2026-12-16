@@ -39,6 +39,7 @@ from sqlalchemy.engine import Connection, Engine, RowMapping
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
+from gpu_marketplace.common import admission_capability
 from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 
 # The pins change only through review, together with the migration that moves the head or the runtime grants.
@@ -46,7 +47,7 @@ PHASE2_ROLLOUT_REVISION = "0015_job_purge"
 # Approved descendants of the Phase 2 pin. The pin and the Phase 2 matrix stay as they are: a descendant is accepted
 # only by its exact id, in an unbroken chain from the pin, and adds the ``RUNTIME_GRANTS`` of the chain so far (TV2 owner
 # decision for B-DIS-SCHEMA, 2026-12-09). Nothing here lets a later revision in without review.
-APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions")
+APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_b_admit_admission")
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
 HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
@@ -133,7 +134,14 @@ QUOTE_GUARDS = (
     ("escrow_intents", "trg_escrow_intents_guard_update", "fn_escrow_intents_guard_update", "UPDATE"),
     ("escrow_intents", "trg_escrow_intents_guard_listing", "fn_escrow_intents_guard_listing", "UPDATE"),
 )
-CONDITIONAL_GUARDS = frozenset({"trg_escrow_intents_guard_listing"})  # BEFORE UPDATE ... WHEN (...)
+CONDITIONAL_GUARDS = frozenset(
+    {
+        "trg_escrow_intents_guard_listing",
+        "trg_escrow_intents_guard_decision",
+        "trg_escrow_intents_admitted_consistency",
+        "trg_jobs_funded_consistency",
+    }
+)  # BEFORE UPDATE ... WHEN (...)
 LISTING_VERSION_FINGERPRINTS = {
     "fn_gpu_listings_versions": "c51511f5a9d016dc6243330bc88d298a90b919f22f543fd83f2ee1dade715520",
     "fn_escrow_intents_guard_listing": "330074dd2472b0f9ca4fa0fe27b84fbc0ba533fdcdc4d9177289d658fe4b5a91",
@@ -219,6 +227,11 @@ class ProblemCode(StrEnum):
     LISTING_COLUMN_SHAPE = "LISTING_COLUMN_SHAPE"
     LISTING_CHECK_MISSING = "LISTING_CHECK_MISSING"
     LISTING_CHECK_SHAPE = "LISTING_CHECK_SHAPE"
+    ADMISSION_OWNER = "ADMISSION_OWNER"
+    ADMISSION_FUNCTION = "ADMISSION_FUNCTION"
+    ADMISSION_PRIVILEGES = "ADMISSION_PRIVILEGES"
+    ADMISSION_EXECUTE = "ADMISSION_EXECUTE"
+    ADMISSION_POLICY = "ADMISSION_POLICY"
 
 
 @dataclass(frozen=True)
@@ -404,7 +417,9 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     added = graph.descendants.get(deployed, ()) if deployed is not None else ()
     _matrix_checks(connection, graph.matrix, graph.delta + added, graph.widened, found)
     versioned = _has_listing_versions(deployed)
-    _guard_checks(connection, found, GUARDS + LISTING_VERSION_GUARDS + QUOTE_GUARDS if versioned else GUARDS)
+    admitted = _has_admission(deployed)
+    guards = GUARDS + LISTING_VERSION_GUARDS + QUOTE_GUARDS if versioned else GUARDS
+    _guard_checks(connection, found, guards + ADMISSION_GUARDS if admitted else guards)
     _unique_key_checks(connection, found)
     _hold_checks(connection, found)
     _provisioning_checks(connection, graph.provisioning, graph.provision_grants, found)
@@ -416,6 +431,13 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
         found.extend(admin_view_problems(connection))
     if versioned:  # the Listing columns, CHECKs and the quote guards of 0024
         _listing_version_shape(connection, found)
+    if admitted:  # the capability of 0025; its trigger guards were judged with the others above
+        _admission_shape(connection, found)
+
+
+def _has_admission(deployed: str | None) -> bool:
+    order = APPROVED_DESCENDANT_REVISIONS
+    return deployed in order and order.index(deployed) >= order.index(ADMISSION_REVISION)
 
 
 def _has_listing_versions(deployed: str | None) -> bool:
@@ -931,7 +953,8 @@ def _guard_problems(row: RowMapping, function: str, event_name: str) -> list[Pro
     pinned = (
         GUARD_FINGERPRINTS.get(function)
         or DISPUTE_GUARD_FINGERPRINTS.get(function)
-        or LISTING_VERSION_FINGERPRINTS[function]
+        or LISTING_VERSION_FINGERPRINTS.get(function)
+        or ADMISSION_FINGERPRINTS[function]
     )
     if hashlib.sha256(row["body"].encode("utf-8")).hexdigest() != pinned:
         codes.append(ProblemCode.GUARD_FUNCTION_BODY)
@@ -1027,3 +1050,183 @@ def _listing_version_shape(connection: Connection, found: list[Problem]) -> None
     # A missing trigger is already reported by the guard pass; a present one must carry exactly the pinned WHEN.
     if predicate is not None and squash(predicate) != QUOTE_GUARD_PREDICATE:
         found.append(Problem(ProblemCode.GUARD_SHAPE, trigger))
+
+
+# Revision 0025: the admission capability (``admission_capability.py``): two definer functions of a dedicated owner,
+# three guards and the privileges derived for that owner. ``TV2_B_ADMIT_G3_CANDIDATE.md`` section 2.
+ADMISSION_REVISION = "0025_b_admit_admission"
+ADMISSION_GUARDS = (
+    ("escrow_intents", "trg_escrow_intents_guard_decision", "fn_escrow_intents_guard_decision", "UPDATE"),
+    (
+        "escrow_intents",
+        "trg_escrow_intents_admitted_consistency",
+        "fn_escrow_intents_admitted_consistency",
+        "DEFERRED_UPDATE",
+    ),
+    ("jobs", "trg_jobs_funded_consistency", "fn_jobs_funded_consistency", "DEFERRED_INSERT"),
+)
+ADMISSION_FINGERPRINTS = {
+    "fn_escrow_intents_guard_decision": "01655cc66ebb24f575b6e3d6399df9402fc4f056c55f3d491428b3167e8f9ec1",
+    "fn_escrow_intents_admitted_consistency": "24a806b6689004b797e7ae965c7dd77fa66d3e0da265c18ed2ceefb4334ec934",
+    "fn_jobs_funded_consistency": "b01b0af84eb6bdaaa098cc1e488179eed9cf3b02e1f4be3b35246a22b8af10c9",
+}
+# The two decision functions: (body SHA-256, who may execute besides the owner). The inert markers are the
+# deployment's, so only their callers are pinned.
+ADMISSION_FUNCTIONS = {
+    "fn_admit_intent": ("a5b29362ac3de147f72ed726b3f671ec84d41284054182ac5797c84e002f0650", RoleNames().api_group),
+    "fn_abort_intent": ("2dfd3ea7374cc6f6d6de9cf2e7865ec21590fabd3a2f05d4eec9343ca0cd7403", RoleNames().manager_group),
+}
+ADMISSION_MARKERS = {
+    "fn_job_escrow_pin": frozenset(),
+    "fn_funded_cutover_seq": frozenset({RoleNames().api_group}),
+    "fn_intent_abort_authorized": frozenset(),
+}
+ADMISSION_DECISION_COLUMNS = ("state", "decided_at", "job_id")
+
+_ADMISSION_FUNCTION_QUERY = text("""
+    SELECT p.proname AS name,
+           p.prosecdef AS definer,
+           pg_catalog.pg_get_userbyid(p.proowner)::text AS owner,
+           p.proconfig AS config,
+           p.prosrc AS body,
+           p.prolang = (SELECT oid FROM pg_catalog.pg_language WHERE lanname = 'plpgsql') AS plpgsql,
+           ARRAY(SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee)::text END
+                 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS a
+                 WHERE a.privilege_type = 'EXECUTE' ORDER BY 1) AS executors
+    FROM pg_catalog.pg_proc AS p
+    WHERE p.pronamespace = 'public'::pg_catalog.regnamespace AND p.proname = ANY(CAST(:names AS text[]))
+""")
+_ADMISSION_COLUMN_ACL_QUERY = text("""
+    SELECT c.relname AS table_name, a.attname AS column_name, x.privilege_type AS privilege
+    FROM pg_catalog.pg_class AS c
+    JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+    CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) AS x
+    WHERE c.relnamespace = 'public'::pg_catalog.regnamespace AND x.grantee = (
+        SELECT oid FROM pg_catalog.pg_roles WHERE rolname = :owner)
+""")
+_ADMISSION_TABLE_ACL_QUERY = text("""
+    SELECT count(*) FROM pg_catalog.pg_class AS c CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) AS x
+    WHERE x.grantee = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = :owner)
+""")
+_ADMISSION_OWNED_QUERY = text("""
+    SELECT (SELECT count(*) FROM pg_catalog.pg_class AS c
+             WHERE c.relowner = r.oid)
+         + (SELECT count(*) FROM pg_catalog.pg_proc AS p
+             WHERE p.proowner = r.oid AND NOT (p.proname = ANY(CAST(:functions AS text[]))))
+         + (SELECT count(*) FROM pg_catalog.pg_type AS t WHERE t.typowner = r.oid AND t.typtype <> 'c')
+         + (SELECT count(*) FROM pg_catalog.pg_namespace AS n WHERE n.nspowner = r.oid)
+    FROM pg_catalog.pg_roles AS r WHERE r.rolname = :owner
+""")
+_ADMISSION_POLICY_QUERY = text("""
+    SELECT pol.polname AS name, pol.polcmd AS command, pol.polpermissive AS permissive,
+           (SELECT array_agg(CASE WHEN o = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(o)::text END ORDER BY 1)
+            FROM unnest(pol.polroles) AS o) AS roles,
+           pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) AS using_expression,
+           pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) AS check_expression
+    FROM pg_catalog.pg_policy AS pol
+    WHERE pol.polrelid = 'public.chain_actions'::pg_catalog.regclass
+      AND (pol.polname = :name OR :owner = ANY(
+           ARRAY(SELECT pg_catalog.pg_get_userbyid(o)::text FROM unnest(pol.polroles) AS o)))
+""")
+_ADMISSION_RUNTIME_QUERY = text("""
+    SELECT r.rolname AS role_name, c.column_name AS column_name,
+           pg_catalog.has_column_privilege(r.oid, 'public.escrow_intents'::pg_catalog.regclass, c.column_name, 'UPDATE')
+               AS can_update
+    FROM pg_catalog.pg_roles AS r CROSS JOIN unnest(CAST(:columns AS text[])) AS c(column_name)
+    WHERE r.rolname = ANY(CAST(:roles AS text[]))
+""")
+
+
+def admission_problems(connection: Connection) -> list[Problem]:
+    """Everything 0025 adds, for that revision's readback and for startup readiness (catalog reads only)."""
+    found: list[Problem] = []
+    _guard_checks(
+        connection,
+        found,
+        tuple(guard for guard in GUARDS if guard[0] == "jobs")
+        + ADMISSION_GUARDS
+        + QUOTE_GUARDS,
+    )
+    _admission_shape(connection, found)
+    return found
+
+
+def _admission_shape(connection: Connection, found: list[Problem]) -> None:
+    names = RoleNames()
+    owner = admission_capability.OWNER
+    runtime = [names.api_group, names.manager_group, names.api_login, names.manager_login]
+    # the owner: NOLOGIN, restricted, no membership, no member, owns nothing but the two functions
+    owner_row = connection.execute(
+        text("SELECT rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = :owner"), {"owner": owner}
+    ).one_or_none()
+    if owner_row is None or owner_row.rolcanlogin or any(
+        owner in problem for problem in role_definition_problems(connection)
+    ):
+        found.append(Problem(ProblemCode.ADMISSION_OWNER, owner))
+    else:
+        owned = connection.execute(
+            _ADMISSION_OWNED_QUERY, {"owner": owner, "functions": list(ADMISSION_FUNCTIONS)}
+        ).scalar_one()
+        if owned:
+            found.append(Problem(ProblemCode.ADMISSION_OWNER, owner))
+    # the two functions and the three inert markers
+    rows = {
+        row["name"]: row
+        for row in connection.execute(
+            _ADMISSION_FUNCTION_QUERY, {"names": [*ADMISSION_FUNCTIONS, *ADMISSION_MARKERS]}
+        ).mappings()
+    }
+    for name, (fingerprint, caller) in ADMISSION_FUNCTIONS.items():
+        row = rows.get(name)
+        if row is None:
+            found.append(Problem(ProblemCode.ADMISSION_FUNCTION, name))
+            continue
+        if (
+            not row["definer"]
+            or not row["plpgsql"]
+            or row["owner"] != owner
+            or row["config"] != ["search_path=pg_catalog, pg_temp"]
+            or hashlib.sha256(row["body"].encode("utf-8")).hexdigest() != fingerprint
+        ):
+            found.append(Problem(ProblemCode.ADMISSION_FUNCTION, name))
+        if sorted(row["executors"]) != sorted({owner, caller}):
+            found.append(Problem(ProblemCode.ADMISSION_EXECUTE, name))
+    for name, callers in ADMISSION_MARKERS.items():
+        row = rows.get(name)
+        if row is None or row["definer"] or row["owner"] == owner:
+            found.append(Problem(ProblemCode.ADMISSION_FUNCTION, name))
+        elif set(row["executors"]) - {row["owner"]} != {owner, *callers}:
+            found.append(Problem(ProblemCode.ADMISSION_EXECUTE, name))
+    # the owner's privileges equal the derived matrix, column by column; nothing table-wide
+    expected = {
+        (privilege, table, column)
+        for privilege, table, columns in admission_capability.OWNER_GRANTS
+        for column in columns
+    }
+    actual = {
+        (row["privilege"], row["table_name"], row["column_name"])
+        for row in connection.execute(_ADMISSION_COLUMN_ACL_QUERY, {"owner": owner}).mappings()
+    }
+    if actual != expected or connection.execute(_ADMISSION_TABLE_ACL_QUERY, {"owner": owner}).scalar_one():
+        found.append(Problem(ProblemCode.ADMISSION_PRIVILEGES, owner))
+    # no runtime role holds a direct decision UPDATE
+    for row in connection.execute(
+        _ADMISSION_RUNTIME_QUERY, {"roles": runtime, "columns": list(ADMISSION_DECISION_COLUMNS)}
+    ).mappings():
+        if row["can_update"]:
+            found.append(Problem(ProblemCode.ADMISSION_PRIVILEGES, row["role_name"]))
+    # the one policy delta
+    policies = list(
+        connection.execute(_ADMISSION_POLICY_QUERY, {"name": admission_capability.OWNER_POLICY, "owner": owner}).mappings()
+    )
+    expression = squash(policies[0]["using_expression"] or "") if len(policies) == 1 else ""
+    if (
+        len(policies) != 1
+        or policies[0]["name"] != admission_capability.OWNER_POLICY
+        or policies[0]["command"] != "r"
+        or not policies[0]["permissive"]
+        or policies[0]["roles"] != [owner]
+        or policies[0]["check_expression"] is not None
+        or expression not in {"(kind = 'BIND'::text)", "kind = 'BIND'::text"}
+    ):
+        found.append(Problem(ProblemCode.ADMISSION_POLICY, admission_capability.OWNER_POLICY))
