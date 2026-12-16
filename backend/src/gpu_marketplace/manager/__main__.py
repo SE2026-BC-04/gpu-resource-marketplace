@@ -80,6 +80,7 @@ async def run(
                 engine,
                 getattr(composition, "probe_engine", None),
                 getattr(composition, "purge_engine", None),
+                getattr(composition, "indexer_engine", None),
             ):
                 if owned_engine is not None and all(owned_engine is not item for item in engines):
                     engines.append(owned_engine)
