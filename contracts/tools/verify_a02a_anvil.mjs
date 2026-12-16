@@ -31,8 +31,8 @@ function verifyBlobTable(table, basePath, label) {
   assert.ok(table && typeof table === "object" && !Array.isArray(table), label + " blob table");
   for (const [path, expected] of Object.entries(table)) {
     const raw = readFileSync(new URL(basePath + path, import.meta.url));
-    const normalized = Buffer.from(raw.toString("utf8").replace(/\\r\\n/g, "\\n"), "utf8");
-    const header = Buffer.from("blob " + normalized.length + "\\0", "utf8");
+    const normalized = Buffer.from(raw.toString("utf8").replace(/\r\n/g, "\n"), "utf8");
+    const header = Buffer.from("blob " + normalized.length + "\0", "utf8");
     const actual = createHash("sha1").update(header).update(normalized).digest("hex");
     assert.equal(actual, expected, label + " frozen blob " + path);
   }
