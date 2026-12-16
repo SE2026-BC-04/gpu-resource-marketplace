@@ -348,7 +348,7 @@ async function main() {
       deploymentId,
       observedBlock: { number: Number(BigInt(current.number)), hash: lower(current.hash) },
       finality: "NOT_ESTABLISHED",
-      manifestValidation: "BLOCKED_MISSING_JOB_ESCROW; no verified four-contract manifest produced",
+      manifestValidation: "BLOCKED_MISSING_JOB_ESCROW_AND_CABI_PROVENANCE_MISMATCH; no verified four-contract manifest produced",
       cAbiStatus: freezeStatus,
       aRpcProvenance: {
         manifestBundleStatus: cabiBundle.source.status,
