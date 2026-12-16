@@ -509,6 +509,7 @@ def test_reauthorize_after_timeout(relay, refusal):
 def test_replacement_original_wins(relay):
     assert relay.step(ITEM, VIEW) == "SUBMITTED"
     (first,) = relay.discover(1)
+    relay.store.read_attempt_by_id.return_value = first
     assert relay.step(ITEM, VIEW, replace_hash=first.tx_hash) == "SUBMITTED"
     tx = relay.store.open_attempt.call_args.args[1]
     assert (tx.replaces, tx.nonce, tx.action_ref) == (
@@ -527,6 +528,43 @@ def test_replacement_original_wins(relay):
     relay.store.record_outcome.assert_called_once_with(CLAIM, first.attempt_id, receipt)
     relay.store.close_action.assert_not_called()
     assert relay.send.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "readback",
+    ["missing", "foreign_attempt", "foreign_action", "unknown"],
+)
+def test_replacement_requires_exact_previous_attempt_readback(relay, readback):
+    assert relay.step(ITEM, VIEW) == "SUBMITTED"
+    (first,) = relay.discover(1)
+    relay.store.read_attempt_by_id.reset_mock()
+    relay.store.authorize_send.reset_mock()
+    relay.send.reset_mock()
+
+    if readback == "missing":
+        relay.store.read_attempt_by_id.return_value = None
+    elif readback == "foreign_attempt":
+        relay.store.read_attempt_by_id.return_value = replace(
+            first, attempt_id=UUID(int=999)
+        )
+    elif readback == "foreign_action":
+        relay.store.read_attempt_by_id.return_value = replace(
+            first, action_ref=UUID(int=999)
+        )
+    else:
+        relay.store.read_attempt_by_id.side_effect = CommitOutcomeUnknown
+
+    result = relay.step(ITEM, VIEW, replace_hash=first.tx_hash)
+
+    assert result == (
+        "VALIDATION_UNKNOWN" if readback == "unknown" else "VALIDATION_REFUSED"
+    )
+    relay.store.read_attempt_by_id.assert_called_once_with(first.attempt_id)
+    assert relay.store.open_attempt.call_count == 2
+    replacement = relay.store.open_attempt.call_args.args[1]
+    assert replacement.replaces == first.attempt_id
+    relay.store.authorize_send.assert_not_called()
+    relay.send.assert_not_called()
 
 
 def test_fenced(relay):
@@ -612,11 +650,13 @@ def test_live_attempt_progresses_when_finalized_precondition_is_false(
 
     finalized = replace(view, proof=replace(view.proof, precondition_code=precondition))
     if replace_live_attempt:
+        worker.store.read_attempt_by_id.return_value = first
         result = worker.step(item, finalized, replace_hash=first.tx_hash)
         assert result == "SUBMITTED"
         replacement_tx = worker.store.open_attempt.call_args.args[1]
         assert replacement_tx.replaces == first.attempt_id
         assert replacement_tx.nonce == first.nonce
+        worker.store.read_attempt_by_id.assert_called_once_with(first.attempt_id)
         worker.send.assert_called_once_with(replacement_tx.signed_tx)
     else:
         assert worker.step(item, finalized) == "SUBMITTED"
