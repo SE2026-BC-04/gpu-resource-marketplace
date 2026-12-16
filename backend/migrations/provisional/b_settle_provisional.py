@@ -18,6 +18,9 @@ from __future__ import annotations
 
 import sqlalchemy as sa
 
+from gpu_marketplace.common import rollout_readiness
+from gpu_marketplace.common.db_roles import role_definition_problems
+
 PARENT = "0024_listing_versions"
 PARENT_CHAIN = (
     "0018_signed_result_read_grants",
@@ -180,8 +183,39 @@ def predecessor_grants(script) -> tuple:  # noqa: ANN001
 
 
 def _verify(bind: sa.engine.Connection, script, *, granted: bool) -> None:  # noqa: ANN001
+    """The predecessor state judged with the earlier revisions' own checks, as ``0017.verify`` does, except that the
+    guard pass includes the 0024 and 0023 guards (``0017.verify`` knows only the guards of 0003 to 0015, so it reads a
+    database at 0024 as drift). Nothing is weakened: every check of ``0017.verify`` still runs, and the 0024 pins and
+    the Listing version read-back are added. No accepted revision is edited."""
     admin = script.get_revision(ADMIN).module
-    admin.verify(bind, script, predecessor_grants(script) + (RUNTIME_GRANTS if granted else ()))
+    parent = script.get_revision(admin.PARENT).module
+    matrix = script.get_revision(parent.MATRIX).module
+    added = predecessor_grants(script) + (RUNTIME_GRANTS if granted else ())
+    script.get_revision(parent.READER).module.check_privileges(
+        bind, matrix, parent.base_grants(script, matrix) + parent.RUNTIME_GRANTS + added
+    )
+    keys = script.get_revision(parent.KEYS).module
+    hold = script.get_revision(parent.HOLD).module
+    keys.check_provisioning(bind, matrix, keys.PROVISION_GRANTS + hold.PROVISION_GRANTS, granted=True)
+    found: list[str] = []
+    drift = role_definition_problems(bind)
+    if drift:
+        found.append("roles differ from the approved definition: " + matrix.report(drift))
+    found += script.get_revision(parent.RECOVERY).module.recovery_problems(bind)
+    found += [
+        str(problem)
+        for problem in rollout_readiness.guard_problems(
+            bind, rollout_readiness.GUARDS + rollout_readiness.LISTING_VERSION_GUARDS + rollout_readiness.QUOTE_GUARDS
+        )
+        + rollout_readiness.unique_key_problems(bind)
+        + rollout_readiness.hold_problems(bind)
+    ]
+    found += script.get_revision(admin.PURGE).module.purge_problems(bind, script, granted=True)
+    found += [str(problem) for problem in rollout_readiness.dispute_problems(bind)]
+    found += [str(problem) for problem in rollout_readiness.admin_view_problems(bind)]
+    found += [str(problem) for problem in rollout_readiness.listing_version_problems(bind)]
+    if found:
+        raise refuse("privileges or guards differ from the matrix: " + matrix.report(found))
 
 
 def _present(bind: sa.engine.Connection) -> list[str]:
