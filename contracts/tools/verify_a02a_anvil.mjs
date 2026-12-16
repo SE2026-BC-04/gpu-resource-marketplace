@@ -10,6 +10,13 @@ import { keccak_256 } from "@noble/hashes/sha3.js";
 
 const root = new URL("../", import.meta.url);
 const fixture = JSON.parse(readFileSync(new URL("../../backend/tests/fixtures/a02a/manifest_fixture_anvil.json", import.meta.url), "utf8"));
+const anvilProfile = JSON.parse(readFileSync(new URL("../../backend/tests/fixtures/a02b/anvil_profile.json", import.meta.url), "utf8"));
+const cabiBundle = JSON.parse(readFileSync(new URL("../../backend/src/gpu_marketplace/common/cabi_manifest/provenance.json", import.meta.url), "utf8"));
+const freezeRecord = readFileSync(new URL("../../docs/architecture/phases/phase3-mvp/c-abi/FREEZE_RECORD.md", import.meta.url), "utf8");
+const freezeStatus = /^Status:.*$/m.exec(freezeRecord)?.[0] || "UNKNOWN";
+assert.deepEqual(anvilProfile.missingImplementations, ["JobEscrow"], "A02B profile must continue to fail closed on missing JobEscrow");
+assert.equal(anvilProfile.deploymentAllowed, false, "Anvil profile must not authorize deployment");
+assert.equal(cabiBundle.source.status, "PROPOSED_NOT_FROZEN", "canonical manifest bundle must expose its actual non-frozen source status");
 const port = Number(process.env.A02A_ANVIL_PORT || "18545");
 const rpcUrl = "http://127.0.0.1:" + port;
 const mnemonic = "test test test test test test test test test test test junk";
@@ -342,7 +349,16 @@ async function main() {
       observedBlock: { number: Number(BigInt(current.number)), hash: lower(current.hash) },
       finality: "NOT_ESTABLISHED",
       manifestValidation: "BLOCKED_MISSING_JOB_ESCROW; no verified four-contract manifest produced",
-      cAbiStatus: "PROPOSED_NOT_FROZEN in main FREEZE_RECORD; this is not a release manifest",
+      cAbiStatus: freezeStatus,
+      aRpcProvenance: {
+        manifestBundleStatus: cabiBundle.source.status,
+        manifestBundleRevision: cabiBundle.source.revision,
+        anvilProfileStatus: anvilProfile.cabi.status,
+        anvilProfileRevision: anvilProfile.cabi.revision,
+        profileAndBundleAgree: cabiBundle.source.status === anvilProfile.cabi.status,
+        missingImplementations: anvilProfile.missingImplementations,
+        deploymentAllowedByProfile: anvilProfile.deploymentAllowed,
+      },
       contracts: Object.fromEntries(["ComputeToken", "GPURegistry", "ResultAnchor"].map((name) => [
         name,
         {
