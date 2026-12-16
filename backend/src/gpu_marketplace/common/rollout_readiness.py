@@ -1111,7 +1111,7 @@ ADMISSION_FINGERPRINTS = {
 # The two decision functions: (body SHA-256, who may execute besides the owner). The inert markers are the
 # deployment's, so only their callers are pinned.
 ADMISSION_FUNCTIONS = {
-    "fn_admit_intent": ("855b690ea73c195c1b1c7c83190f97b053f7e6956af70ba49bddd03b1612a8c3", RoleNames().api_group),
+    "fn_admit_intent": ("8e9c20ca4c6cf5068fc7709e3fcd2297085b94bca3b0849b05cc5714d276dbf8", RoleNames().api_group),
     "fn_abort_intent": ("2dfd3ea7374cc6f6d6de9cf2e7865ec21590fabd3a2f05d4eec9343ca0cd7403", RoleNames().manager_group),
 }
 ADMISSION_MARKERS = {

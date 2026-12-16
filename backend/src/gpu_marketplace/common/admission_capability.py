@@ -304,13 +304,7 @@ BEGIN
     END IF;
     -- the provider and payee fence and the registry stream evidence (B04B-P), read after the last wait. Anything missing,
     -- mismatched, pending, stale, quarantined or unverifiable refuses; a pending registration is never finalized evidence
-    -- the Worker's account: the owner holds no ``workers (user_id)`` grant in this revision (it is a separate request),
-    -- so the read is refused and the account stays unknown: a NEW admission then refuses, it never guesses
-    BEGIN
-        SELECT w.user_id INTO v_account FROM public.workers w WHERE w.id = v_worker;
-    EXCEPTION WHEN insufficient_privilege THEN
-        v_account := NULL;
-    END;
+    SELECT w.user_id INTO v_account FROM public.workers w WHERE w.id = v_worker;
     SELECT r.chain_version, r.chain_active, r.wallet, r.wallet_binding_id, r.wallet_binding_version, r.block_number,
            r.tx_hash, r.log_index, r.provider_ref, r.pending_action_id INTO v_r
         FROM public.provider_registrations r
@@ -543,7 +537,8 @@ OWNER_GRANTS: tuple[tuple[str, str, tuple[str, ...]], ...] = tuple(
             "id worker_id status total_gpu_count listing_version price_version price_per_gpu_second_base_units",
         ),
         ("UPDATE", "gpu_listings", "updated_at"),
-        ("SELECT", "workers", "id security_hold"),
+        # ``user_id``: the Worker's account, to prove the ACTIVE payee binding is the Worker's (DEC-P3-BADMIT-CLOSEOUT-06).
+        ("SELECT", "workers", "id user_id security_hold"),
         ("SELECT", "wallet_bindings", "id user_id chain_id address version state"),
         (
             "SELECT",

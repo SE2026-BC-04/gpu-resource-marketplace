@@ -105,7 +105,7 @@ def database(owner: Engine, alembic_config: Config) -> Engine:  # noqa: F811
 @pytest.fixture
 def shipped(database: Engine) -> Engine:
     """The migrated database with the installations the deployment and the G4 revision would make, and nothing else:
-    ``gpm_admission_owner`` holds exactly the privileges the revision grants (no ``workers (user_id)``)."""
+    ``gpm_admission_owner`` holds exactly the privileges the revision grants."""
     with database.begin() as connection:
         set_pin(connection, terms().deployment)
         set_registry(connection, REGISTRY, "1 hour")
@@ -115,11 +115,8 @@ def shipped(database: Engine) -> Engine:
 
 @pytest.fixture
 def candidate(shipped: Engine) -> Engine:
-    """``shipped`` plus the one test device that is NOT part of this revision: the request for ``SELECT (user_id)`` on
-    ``workers`` is separate (TV1, #292), so the admission success paths run with the grant the owner would hold if that
-    request is approved. Fixture authority only; ``shipped`` shows the revision without it."""
-    with shipped.begin() as connection:
-        connection.exec_driver_sql("GRANT SELECT (user_id) ON public.workers TO gpm_admission_owner")
+    """The shipped matrix is what the success paths run on: no test-only grant (``workers (user_id)`` is approved and
+    part of ``OWNER_GRANTS``, DEC-P3-BADMIT-CLOSEOUT-06)."""
     return shipped
 
 
@@ -1597,38 +1594,41 @@ def test_ba07_no_runtime_role_can_call_the_registry_inputs_or_widen_its_provider
     assert callable_by == [] and owner_member_of == 0
 
 
-# --- the Worker account read: two callers, separately (TV1, #292) ---------------------------------
+# --- the Worker account read: two callers, separately (DEC-P3-BADMIT-CLOSEOUT-06) -------------------
 
 
-def test_the_shipped_owner_cannot_read_the_worker_account_and_a_new_admission_fails_closed(  # noqa: ANN001
-    shipped, store, unit, market
+def test_the_owner_and_the_api_identity_each_hold_their_own_read_of_the_worker_account(  # noqa: ANN001
+    shipped, logins, market
 ) -> None:
-    """Effective privilege and actual read result at the canonical query boundary, for ``gpm_admission_owner`` only."""
-    intent_id = funded_intent(store, market)
-    seed_escrow(shipped, terms())
+    """Effective privileges and actual read results at the canonical query boundary, per caller. The owner's grant is
+    the one approved column; the API identity reads through its own privilege, which a definer body does not inherit."""
     with shipped.connect() as connection:
-        effective = connection.execute(
-            text("SELECT has_column_privilege('gpm_admission_owner', 'public.workers', 'user_id', 'SELECT')")
-        ).scalar_one()
-    with pytest.raises(DBAPIError, match="permission denied"), shipped.begin() as connection:
-        connection.exec_driver_sql("SET LOCAL ROLE gpm_admission_owner")  # the owner's own read of the exact column
-        connection.exec_driver_sql("SELECT user_id FROM public.workers")
-    assert effective is False
-
-    assert build(unit).admit(intent_id=intent_id, client_id=market[0], correlation_id=CORRELATION).result is (
-        AdmitResult.PROVIDER_STALE
-    )
-    _unchanged(shipped, intent_id)
-
-
-def test_the_api_identity_reads_the_worker_account_through_its_own_privilege(shipped, logins, market) -> None:  # noqa: ANN001
-    """The other caller: the API login (the identity of #282's trusted snapshot) holds ``workers`` ``SELECT`` already.
-    A ``SECURITY DEFINER`` body runs as the owner, so that privilege is not available to the admission function."""
-    with shipped.connect() as connection:
-        effective = connection.execute(
-            text("SELECT has_column_privilege('gpm_api_rw', 'public.workers', 'user_id', 'SELECT')")
-        ).scalar_one()
+        effective = {
+            role: connection.execute(
+                text("SELECT has_column_privilege(:role, 'public.workers', 'user_id', 'SELECT')"), {"role": role}
+            ).scalar_one()
+            for role in ("gpm_admission_owner", "gpm_api_rw", "gpm_manager_rw")
+        }
+    with shipped.begin() as connection:
+        connection.exec_driver_sql("SET LOCAL ROLE gpm_admission_owner")
+        owner_read = connection.execute(text("SELECT count(user_id) FROM public.workers")).scalar_one()
     engine = logins.track(create_engine(logins.url(API_LOGIN)))
     with engine.connect() as connection:
-        read = connection.execute(text("SELECT count(user_id) FROM public.workers")).scalar_one()
-    assert effective is True and read >= 1
+        api_read = connection.execute(text("SELECT count(user_id) FROM public.workers")).scalar_one()
+    assert effective == {"gpm_admission_owner": True, "gpm_api_rw": True, "gpm_manager_rw": True}
+    assert owner_read >= 1 and api_read >= 1
+
+
+def test_without_the_approved_column_the_admission_function_fails_and_decides_nothing(  # noqa: ANN001
+    shipped, logins, store, market
+) -> None:
+    """The regression for a lost grant (a revoke by hand or a bad restore): the function errors, it never guesses the
+    account, and nothing is written."""
+    intent_id = funded_intent(store, market)
+    seed_escrow(shipped, terms())
+    with shipped.begin() as connection:
+        connection.exec_driver_sql("REVOKE SELECT (user_id) ON public.workers FROM gpm_admission_owner")
+    engine = logins.track(create_engine(logins.url(API_LOGIN)))
+    with pytest.raises(DBAPIError, match="permission denied"):
+        _direct_admit(engine, intent_id, market[0], _worker_of(shipped))
+    _unchanged(shipped, intent_id)
