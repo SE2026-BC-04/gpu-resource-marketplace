@@ -25,7 +25,7 @@ from test_wallet_service import (
     _sign,
 )
 
-from gpu_marketplace.chain_accounts.ports import BindResult, IssuedChallenge
+from gpu_marketplace.chain_accounts.ports import Binding, BindResult, IssuedChallenge
 from gpu_marketplace.chain_accounts.siwe_v1 import ProofRefusal
 from gpu_marketplace.chain_accounts.wallet_router import (
     Refusal,
@@ -305,6 +305,93 @@ def test_a_transport_that_leaves_an_outcome_unmapped_is_refused_at_build_time() 
 
     with pytest.raises(TypeError):
         create_wallet_router(**Harness().arguments(transport=Partial()))
+
+
+def test_another_account_cannot_use_a_challenge(harness: Harness) -> None:
+    issued = harness.challenge()
+    signature = _sign(issued["m"])
+    owner = harness.principal
+    harness.principal = AuthenticatedPrincipal(user_id=uuid4(), role="CLIENT")
+
+    _assert_error(harness.prove(issued, signature), 409, "FIXTURE_NOT_FOUND")
+
+    assert "consume_and_bind" not in harness.store.calls
+    harness.principal = owner
+    assert harness.prove(issued, signature).status_code == 200
+
+
+def test_a_stale_version_from_the_store_uses_the_transport_code(harness: Harness) -> None:
+    # The STUB does not compare versions: this is the mapping only, the comparison is the real store's.
+    issued = harness.challenge()
+    harness.store.answer = Binding(BindResult.STALE_VERSION, None, None)
+
+    _assert_error(harness.prove(issued, _sign(issued["m"])), 409, "FIXTURE_STALE_VERSION")
+
+
+@pytest.mark.parametrize("path", [CHALLENGE_PATH, PROOF_PATH])
+def test_both_routes_require_authentication(harness: Harness, path: str) -> None:
+    harness.auth_status = 401
+
+    response = harness.client.post(path, json={})
+
+    _assert_error(response, 401, "FIXTURE_UNAUTHENTICATED")
+    assert harness.limiter.calls == harness.store.calls == []
+
+
+@pytest.mark.parametrize(
+    ("content", "status", "code"),
+    [
+        (b"{", 400, "INVALID_JSON"),
+        (b'{"c":1,"c":2}', 400, "INVALID_JSON"),
+        (b" " * (BODY_LIMIT + 1), 413, "PAYLOAD_TOO_LARGE"),
+        (b"[]", 422, "VALIDATION_ERROR"),
+    ],
+)
+def test_a_bad_proof_body_is_refused_before_the_store(harness: Harness, content: bytes, status: int, code: str) -> None:
+    response = harness.client.post(PROOF_PATH, content=content, headers={"Content-Type": "application/json"})
+
+    _assert_error(response, status, code)
+    assert harness.store.calls == []
+
+
+def test_a_malformed_signature_consumes_nothing(harness: Harness) -> None:
+    issued = harness.challenge()
+
+    response = harness.prove(issued, b"\x01" * 64)
+
+    assert response.status_code == 409, response.text
+    assert "consume_and_bind" not in harness.store.calls
+    assert harness.prove(issued, _sign(issued["m"])).status_code == 200
+
+
+class TestOnlyInMemoryLimiter:
+    """TEST ONLY. One call per account and operation, for ever: not a proposed algorithm, key or number."""
+
+    __test__ = False
+
+    def __init__(self) -> None:
+        self.seen: set[tuple[UUID, WalletOperation]] = set()
+
+    def admit(self, user_id: UUID, operation: WalletOperation) -> bool:
+        first = (user_id, operation) not in self.seen
+        self.seen.add((user_id, operation))
+        return first
+
+
+def test_the_limiter_is_asked_per_account_and_operation() -> None:
+    harness = Harness()
+    app = FastAPI()
+    app.include_router(create_wallet_router(**harness.arguments(rate_limit=TestOnlyInMemoryLimiter())))
+    with TestClient(app) as client:
+        harness.client = client
+        issued = harness.challenge()
+
+        _assert_error(client.post(CHALLENGE_PATH, json={"a": ADDRESS.hex()}), 418, "FIXTURE_LIMITED")
+        assert harness.store.calls.count("issue_challenge") == 1
+        assert harness.prove(issued, _sign(issued["m"])).status_code == 200
+
+        harness.principal = AuthenticatedPrincipal(user_id=uuid4(), role="WORKER")
+        harness.challenge()
 
 
 def test_the_api_application_does_not_mount_the_wallet_router() -> None:
