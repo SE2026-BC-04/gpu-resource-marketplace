@@ -25,7 +25,9 @@ from gpu_marketplace.chain_relay.ports import (
     ActionState,
     ClosedState,
     EnqueueResult,
+    FinalizedProof,
     NewAction,
+    PreconditionCode,
     StoredAction,
 )
 from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey
@@ -66,17 +68,22 @@ def lawful_no_event_close(
     pending: PendingIntent,
     stored: StoredAction | None,
     state: ActionState | None,
+    proof: FinalizedProof | None = None,
 ) -> bool:
-    """Whether the stored evidence would allow ``pending`` to end without its event (``CONTRACTS.md`` section 10.3).
+    """Whether the evidence would allow ``pending`` to end without its event (``CONTRACTS.md`` section 10.3).
 
-    Only A-RELAY's reconciled ``NOT_APPLICABLE`` close of exactly this action counts. A timeout, an absent row, a pending
-    or unknown attempt, ``CONFLICT`` or a quarantine never does. ``REGISTER_PROVIDER`` has no precondition code in
-    ``0022``, so it cannot be closed this way: an open question, not decided here.
+    Only A-RELAY's reconciled ``NOT_APPLICABLE`` / ``PROVIDER_VERSION_PASSED`` close of exactly this action counts. A
+    timeout, an absent row, a pending or unknown attempt, ``CONFLICT`` or a quarantine never does. A registration has no
+    precondition code in ``0022``, so it is never closed this way.
+
+    Neither ``StoredAction`` nor ``ActionState`` carries the precondition code, so it must come as the reconciliation's
+    own ``proof`` of this action; without one the answer is False. No port reads the recorded code back, so nothing can
+    supply the proof for a stored row today.
 
     Nothing calls this to release a record. The clear is the guarded UPDATE of ``0025`` on the Manager path, which no
     adapter method performs yet, so a pending action stays pending.
     """
-    if stored is None or state is None or pending.kind is ProviderKind.REGISTER:
+    if stored is None or state is None or proof is None or pending.kind is ProviderKind.REGISTER:
         return False
     return (
         stored.deployment == registry
@@ -87,6 +94,10 @@ def lawful_no_event_close(
         and state.action_ref == stored.action_ref
         and state.state == ClosedState.NOT_APPLICABLE
         and state.quarantine_reason is None
+        and (proof.deployment, proof.action_id) == (registry, pending.action_id)
+        and proof.precondition_code is PreconditionCode.PROVIDER_VERSION_PASSED
+        and proof.digest_at_block == bytes(32)
+        and proof.event is None
     )
 
 
