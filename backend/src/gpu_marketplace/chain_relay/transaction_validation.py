@@ -44,6 +44,7 @@ class RelayManifestBinding:
     chain_id: int
     deployment_id: bytes
     contracts: Mapping[str, bytes]
+    role_contracts: Mapping[p.SignerRole, str]
     role_holders: Mapping[p.SignerRole, bytes]
     lanes: Mapping[p.SignerRole, p.LaneKey]
 
@@ -54,20 +55,21 @@ class RelayManifestBinding:
             raise RelayTransactionValidationError("binding.chain_id")
         if type(self.deployment_id) is not bytes or len(self.deployment_id) != 32 or not any(self.deployment_id):
             raise RelayTransactionValidationError("binding.deployment_id")
-        if set(self.contracts) != names or set(self.role_holders) != roles or set(self.lanes) != roles:
+        if set(self.contracts) != names or set(self.role_contracts) != roles or set(self.role_holders) != roles or set(self.lanes) != roles:
             raise RelayTransactionValidationError("binding.shape")
         addresses = tuple(self.contracts[name] for name in sorted(names))
         if any(type(a) is not bytes or len(a) != 20 or not any(a) for a in addresses) or len(set(addresses)) != 4:
             raise RelayTransactionValidationError("binding.contracts")
         for role in roles:
             holder, lane = self.role_holders[role], self.lanes[role]
-            if _ROLE_CONTRACT[role] not in self.contracts:
+            if self.role_contracts[role] != _ROLE_CONTRACT[role]:
                 raise RelayTransactionValidationError("binding.role_contract")
             if type(holder) is not bytes or len(holder) != 20 or not any(holder):
                 raise RelayTransactionValidationError("binding.holder")
             if not isinstance(lane, p.LaneKey) or lane.chain_id != self.chain_id or lane.signer != holder:
                 raise RelayTransactionValidationError("binding.lane")
         object.__setattr__(self, "contracts", MappingProxyType(dict(self.contracts)))
+        object.__setattr__(self, "role_contracts", MappingProxyType(dict(self.role_contracts)))
         object.__setattr__(self, "role_holders", MappingProxyType(dict(self.role_holders)))
         object.__setattr__(self, "lanes", MappingProxyType(dict(self.lanes)))
 
