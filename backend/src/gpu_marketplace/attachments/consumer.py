@@ -272,6 +272,7 @@ class AttachmentConsumer:
             manifest=manifest,
             expected_purpose=purpose,
             expected_object_id=object_id,
+            require_available=False,
         )
         return manifest
 
@@ -285,6 +286,13 @@ class AttachmentConsumer:
         abort the response instead of appending an error body to partial content.
         """
         manifest = self.read_owned_attachment(principal=principal, object_id=object_id)
+        if manifest.state is not ArtifactState.AVAILABLE:
+            # Match the canonical store's hidden-object refusal before opening a
+            # stream. The provider repeats this state check to fence a race.
+            raise AttachmentStoreFailure(
+                operation=AttachmentStoreOperation.DOWNLOAD,
+                code=ArtifactErrorCode.OBJECT_NOT_FOUND,
+            )
         chunks = _store_call(
             AttachmentStoreOperation.DOWNLOAD,
             lambda: self._store.download(principal=principal, object_id=object_id),
@@ -486,6 +494,7 @@ class AttachmentConsumer:
         expected_purpose: ArtifactPurpose,
         expected_object_id: UUID | None = None,
         expected_ref: AttachmentRef | None = None,
+        require_available: bool = True,
     ) -> AttachmentRef:
         if not isinstance(manifest, ObjectManifest):
             raise AttachmentConsumerError(
@@ -510,7 +519,9 @@ class AttachmentConsumer:
             raise AttachmentConsumerError(
                 AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
             )
-        if state is not ArtifactState.AVAILABLE or purpose is not expected_purpose:
+        if (
+            require_available and state is not ArtifactState.AVAILABLE
+        ) or purpose is not expected_purpose:
             raise AttachmentConsumerError(
                 AttachmentConsumerErrorCode.INVALID_ATTACHMENT
             )
