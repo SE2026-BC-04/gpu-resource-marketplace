@@ -22,6 +22,8 @@ Limits (cooldown, daily cap, amount) are the caller's per-call configuration; no
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
+from enum import StrEnum
 from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Any, TypeVar
@@ -84,6 +86,23 @@ class ClaimNotFound(Exception):
 
 class ClaimVersionStale(Exception):
     """``finish_claim`` for a ``RESERVED`` claim whose version is not the expected one. Nothing was written."""
+
+
+@dataclass(frozen=True)
+class VerifiedReservation:
+    """The one authoritative ``RESERVED`` claim bound to a ``MINT_CLAIM`` action: exactly these three values."""
+
+    obligation_id: UUID
+    claim_id: bytes
+    deployment: DeploymentKey
+
+
+class NotVerified(StrEnum):
+    """Every outcome of ``verify_reservation`` that is not a verified reservation. None of them permits a send."""
+
+    NOT_FOUND = "NOT_FOUND"  # no claim with this obligation id, claim id and deployment key (a mismatch is the same)
+    NOT_RESERVED = "NOT_RESERVED"  # the claim is MINTED or RELEASED
+    UNAVAILABLE = "UNAVAILABLE"  # the read failed or the inputs were malformed: indeterminate, never verified
 
 
 _REQUEST_DOMAIN = b"FOXISM:FAUCET-REQUEST:V1\x00"
@@ -310,6 +329,42 @@ class PostgresFaucetStore:
             return None if row is None else _state(row)
 
         return self._read(body)
+
+    def verify_reservation(
+        self, obligation_id: UUID, action_id: bytes, deployment: DeploymentKey
+    ) -> VerifiedReservation | NotVerified:
+        """One read, no write and no lock, for the relay's check before it may send a ``MINT_CLAIM`` (the inputs are
+        the canonical ``chain_actions`` row). ``VerifiedReservation`` only when one claim matches the obligation id,
+        the claim id and the whole deployment key and is ``RESERVED``. Never raises: a failed or indeterminate read
+        is ``NotVerified.UNAVAILABLE``."""
+        try:
+            require(isinstance(obligation_id, UUID), "obligation_id")
+            require(type(action_id) is bytes and len(action_id) == 32, "action_id")
+            require(isinstance(deployment, DeploymentKey), "deployment")
+
+            def body(tx: Transaction) -> Any:
+                return tx.execute(
+                    text(
+                        "SELECT state FROM faucet_claims WHERE id = :id AND claim_id = :claim AND chain_id = :chain"
+                        " AND token_contract = :contract AND deployment_id = :deployment"
+                    ),
+                    {
+                        "id": obligation_id,
+                        "claim": action_id,
+                        "chain": deployment.chain_id,
+                        "contract": deployment.contract,
+                        "deployment": deployment.deployment_id,
+                    },
+                ).first()
+
+            row = self._unit.read(body)
+        except Exception:  # noqa: BLE001 - no driver or SQL detail leaves; an unreadable store is never verified
+            return NotVerified.UNAVAILABLE
+        if row is None:
+            return NotVerified.NOT_FOUND
+        if row.state != ClaimStatus.RESERVED.value:
+            return NotVerified.NOT_RESERVED
+        return VerifiedReservation(obligation_id, action_id, deployment)
 
     def finish_claim(self, claim_id: bytes, expected_version: int) -> FinishResult:
         """The one write that leaves ``RESERVED``. ``MINTED`` only for a ``SUCCEEDED`` action, ``RELEASED`` only for a

@@ -325,6 +325,7 @@ PostgreSQL 16, real logins `gpm_api_app` and `gpm_manager_app`, barriers rather 
 | FS-17 | orphan and mismatched `MINT_CLAIM` cannot commit; claim and action commit together; one claim per action | written |
 | FS-18 | `finish_claim`: SUCCEEDED gives MINTED, NOT_APPLICABLE gives RELEASED, PENDING and CONFLICT keep RESERVED, stale version, terminal replay, competing closers, unknown COMMIT and serialized readback | written |
 | FS-19 | adapter refuses a wrong fingerprint, a foreign deployment and a limit amount different from the pinned mint amount; account disabled while the reservation waits | written |
+| FS-21 | `verify_reservation`: verified, each mismatched identity, missing, closed, failed read and malformed input | written |
 | FS-20 | exact definitions of the constraints, functions, triggers and indexes | written |
 
 FS-11 sets the action states with `ALTER TABLE chain_actions DISABLE TRIGGER USER` as the table owner, a fixture bypass of A-RELAY's close proof, which `FIN-14` and `FIN-20` already cover.
@@ -400,3 +401,13 @@ Typed unknown COMMIT: `CommitOutcomeUnknown`; the readback is `read_claim_by_id`
 Pinned by exact definition, not name: `ck_faucet_claims_values`, `ck_faucet_claims_expiry`, `ck_faucet_claims_state`, the three foreign keys, the two unique constraints, `ix_faucet_claims_account|wallet|epoch` (including the `WHERE state <> 'RELEASED'` predicate), `fn_faucet_claims_guard` and `fn_chain_actions_mint_claim_reserved` (body fingerprint, `SECURITY INVOKER`, `search_path = pg_catalog`), `trg_faucet_claims_guard` (enabled, `BEFORE INSERT OR UPDATE`, row level) and `ctrg_chain_actions_mint_claim_reserved` (enabled, `AFTER INSERT`, deferrable initially deferred, `WHEN (NEW.kind = 'MINT_CLAIM')`).
 
 **Downgrade preserving evidence:** refuse while `faucet_claims` has any row, so no claim or its action evidence is ever deleted; drop the constraint trigger and its function first, then the guard, then the table. The `chain_actions` tombstone lifecycle (`purged_at`) is unchanged; the foreign key is `RESTRICT`.
+
+## 18. Relay reservation check (DEC-P3-FAUCETSTORE-HANDOFF-03, option 2)
+
+**Implemented (store only):** `PostgresFaucetStore.verify_reservation(obligation_id: UUID, action_id: bytes, deployment: DeploymentKey) -> VerifiedReservation | NotVerified`. One read, no write, no lock, existing grants only, `ClaimState` unchanged. `VerifiedReservation(obligation_id, claim_id, deployment)` is returned only when one claim has `id = obligation_id`, `claim_id = action_id`, the whole deployment key and state `RESERVED`. Otherwise `NotVerified.NOT_FOUND` (missing, or any mismatch), `NOT_RESERVED` (MINTED or RELEASED) or `UNAVAILABLE` (failed read, malformed input). It never raises and never reports verified on an indeterminate read. FS-21.
+
+**Authorized caller, finding:** the store runs today as the API login (reservation, readbacks) and as the Manager login (`finish_claim`). Both hold `SELECT` on `faucet_claims` (section 4). The relay login `gpm_relay_rw` / `gpm_relay_app` has **no** grant on `faucet_claims`, so the relay process cannot run this check today, and no authenticated path from the relay to a store instance exists. Send must stay blocked.
+
+**Narrow call-path proposal (not implemented, for review):**
+1. *Preferred:* a Manager-owned `ReservationVerifier` port, implemented by a `PostgresFaucetStore` built on the Manager unit of work in the Manager composition, and handed to the relay component only as that one method. No grant changes, no new service; the relay process needs the Manager database identity or an authenticated in-process or internal call into the Manager composition, which TV1 must confirm fits the process model (the relay is a separate login today).
+2. *Alternative:* a column grant `SELECT (id, claim_id, chain_id, token_contract, deployment_id, state)` on `faucet_claims` to `gpm_relay_rw`, so the relay runs `verify_reservation` itself. It is a new authority and needs its own targeted decision; not requested here.

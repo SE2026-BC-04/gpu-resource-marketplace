@@ -44,7 +44,9 @@ from gpu_marketplace.repositories.faucet import (
     ClaimVersionStale,
     FaucetStoreConflict,
     FaucetStoreUnavailable,
+    NotVerified,
     PostgresFaucetStore,
+    VerifiedReservation,
     _expected_fingerprint,
 )
 from gpu_marketplace.repositories.unit_of_work import API_IDENTITY, MANAGER_IDENTITY, Abandon, CommitUnknown, PostgresUnitOfWork
@@ -1079,3 +1081,63 @@ def test_fs20_the_constraints_functions_triggers_and_indexes_have_their_exact_de
                 text("SELECT prosecdef, proconfig FROM pg_proc WHERE proname = :n"), {"n": function}
             ).one()
             assert secdef is False and config == ["search_path=pg_catalog"]
+
+
+# --- FS-21 the relay's read-only reservation check ------------------------------------
+
+
+class _ReadFails(PostgresUnitOfWork):
+    def read(self, work, *, report=None):  # noqa: ANN001, ANN201
+        from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
+
+        raise DependencyUnavailable
+
+
+def test_fs21_a_matching_reserved_claim_is_verified_with_exactly_its_identity(
+    store: PostgresFaucetStore, database: Engine
+) -> None:
+    made = call(new_account(database))
+    assert reserve(store, made).result is ReserveResult.RESERVED
+    result = store.verify_reservation(made.action.obligation_id, made.action.action_id, TOKEN)
+    assert result == VerifiedReservation(made.action.obligation_id, made.action.action_id, TOKEN)
+    assert [f for f in VerifiedReservation.__dataclass_fields__] == ["obligation_id", "claim_id", "deployment"]
+
+
+@pytest.mark.parametrize("field", ["obligation", "action", "contract", "deployment", "chain"])
+def test_fs21_any_mismatched_identity_is_not_verified(store: PostgresFaucetStore, database: Engine, field: str) -> None:
+    made = call(new_account(database))
+    assert reserve(store, made).result is ReserveResult.RESERVED
+    obligation, action, token = made.action.obligation_id, made.action.action_id, TOKEN
+    if field == "obligation":
+        obligation = uuid4()
+    elif field == "action":
+        action = b"\x0a" * 32
+    elif field == "contract":
+        token = DeploymentKey(token.chain_id, b"\x31" * 20, token.deployment_id)
+    elif field == "deployment":
+        token = DeploymentKey(token.chain_id, token.contract, b"\x32" * 32)
+    else:
+        token = DeploymentKey(token.chain_id + 1, token.contract, token.deployment_id)
+    assert store.verify_reservation(obligation, action, token) is NotVerified.NOT_FOUND
+
+
+def test_fs21_a_missing_claim_and_a_closed_claim_are_not_verified(
+    store: PostgresFaucetStore, make_finisher: Callable[..., PostgresFaucetStore], database: Engine
+) -> None:
+    made = call(new_account(database))
+    assert store.verify_reservation(made.action.obligation_id, made.action.action_id, TOKEN) is NotVerified.NOT_FOUND
+    assert reserve(store, made).result is ReserveResult.RESERVED
+    close_action(database, made.action.action_id, "SUCCEEDED")
+    assert make_finisher().finish_claim(made.action.action_id, 1) is FinishResult.MINTED
+    assert store.verify_reservation(made.action.obligation_id, made.action.action_id, TOKEN) is NotVerified.NOT_RESERVED
+
+
+def test_fs21_a_failed_read_or_a_malformed_input_is_never_verified(
+    store: PostgresFaucetStore, make_store: Callable[..., PostgresFaucetStore], database: Engine
+) -> None:
+    made = call(new_account(database))
+    assert reserve(store, made).result is ReserveResult.RESERVED
+    failing = make_store(_ReadFails)
+    assert failing.verify_reservation(made.action.obligation_id, made.action.action_id, TOKEN) is NotVerified.UNAVAILABLE
+    assert store.verify_reservation("not-a-uuid", made.action.action_id, TOKEN) is NotVerified.UNAVAILABLE  # type: ignore[arg-type]
+    assert store.verify_reservation(made.action.obligation_id, b"\x01", TOKEN) is NotVerified.UNAVAILABLE
