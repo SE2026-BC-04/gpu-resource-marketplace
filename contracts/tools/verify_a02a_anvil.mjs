@@ -14,16 +14,22 @@ const anvilProfile = JSON.parse(readFileSync(new URL("../../backend/tests/fixtur
 const cabiBundle = JSON.parse(readFileSync(new URL("../../backend/src/gpu_marketplace/common/cabi_manifest/provenance.json", import.meta.url), "utf8"));
 const freezeRecord = readFileSync(new URL("../../docs/architecture/phases/phase3-mvp/c-abi/FREEZE_RECORD.md", import.meta.url), "utf8");
 const freezeRecordStatus = /^Status:.*$/m.exec(freezeRecord)?.[0] || "UNKNOWN";
-const FROZEN_CABI = {
+const freezeRecordState = /^Status:\s*\*\*(.*?)\*\*/m.exec(freezeRecord)?.[1] || "UNKNOWN";
+const freezeRecordIsFrozen = freezeRecordState === "FROZEN";
+const authoritativeCabiStatus = freezeRecordIsFrozen
+  ? "FROZEN"
+  : freezeRecordState.includes("NOT FROZEN") ? "PROPOSED_NOT_FROZEN" : "UNKNOWN";
+const CABI_PROFILE_PIN = {
   pullRequest: 198,
   revision: "26240d0b366cf02d55961deaed22a7b107434d14",
   tree: "fe0316fa721a437ed1b44d77ce4e5a48f7caafc6",
-  status: "FROZEN",
 };
-assert.deepEqual(anvilProfile.cabi, FROZEN_CABI, "Anvil profile must pin TV1's authoritative frozen C-ABI revision");
+assert.equal(anvilProfile.cabi.pullRequest, CABI_PROFILE_PIN.pullRequest, "Anvil profile PR provenance");
+assert.equal(anvilProfile.cabi.revision, CABI_PROFILE_PIN.revision, "Anvil profile artifact revision pin");
+assert.equal(anvilProfile.cabi.tree, CABI_PROFILE_PIN.tree, "Anvil profile artifact tree pin");
 assert.deepEqual(anvilProfile.missingImplementations, ["JobEscrow"], "A02B profile must continue to fail closed on missing JobEscrow");
 assert.equal(anvilProfile.deploymentAllowed, false, "Anvil profile must not authorize deployment");
-assert.equal(cabiBundle.source.pullRequest, FROZEN_CABI.pullRequest, "packaged ABI artifacts must retain PR provenance");
+assert.equal(cabiBundle.source.pullRequest, CABI_PROFILE_PIN.pullRequest, "packaged ABI artifacts must retain PR provenance");
 assert.equal(cabiBundle.source.revision, "fda5047c311d6fe30d6fd130f45959d771e5baa4", "packaged ABI source revision is provenance metadata, not the freeze decision");
 assert.equal(cabiBundle.source.tree, "285488e7c712bbaac05e85cffe7288e479d5499e", "packaged ABI source tree is provenance metadata, not the freeze decision");
 
@@ -400,6 +406,20 @@ async function main() {
       assert.equal(await rpc("eth_getCode", [deployed[name].address, "latest"]), "0x", name + " must disappear after chain reset");
     }
 
+    const manifestBlockers = [];
+    if (!freezeRecordIsFrozen) manifestBlockers.push("C_ABI_NOT_FROZEN");
+    if (anvilProfile.missingImplementations.includes("JobEscrow")) manifestBlockers.push("MISSING_JOB_ESCROW");
+    const manifestValidation = manifestBlockers.length
+      ? "BLOCKED_" + manifestBlockers.join("_AND_") + "; no verified four-contract manifest produced"
+      : "NOT_ESTABLISHED_BY_THIS_RUNNER; no verified four-contract manifest produced";
+    const profileMatchesAuthoritativeFreezePin = freezeRecordIsFrozen
+      && anvilProfile.cabi.status === "FROZEN"
+      && anvilProfile.cabi.revision === CABI_PROFILE_PIN.revision
+      && anvilProfile.cabi.tree === CABI_PROFILE_PIN.tree;
+    const effectiveDeploymentAllowed = anvilProfile.deploymentAllowed === true
+      && freezeRecordIsFrozen
+      && anvilProfile.missingImplementations.length === 0;
+
     const report = {
       result: "THREE_OF_FOUR_CONTRACTS_VERIFIED",
       source,
@@ -407,11 +427,13 @@ async function main() {
       deploymentId,
       observedBlock: { number: Number(BigInt(current.number)), hash: lower(current.hash) },
       finality: "NOT_ESTABLISHED",
-      manifestValidation: "BLOCKED_MISSING_JOB_ESCROW; no verified four-contract manifest produced",
+      manifestValidation,
       cAbiFreeze: {
-        authoritativeStatus: anvilProfile.cabi.status,
-        revision: anvilProfile.cabi.revision,
-        tree: anvilProfile.cabi.tree,
+        authoritativeStatus: authoritativeCabiStatus,
+        profileDeclaredStatus: anvilProfile.cabi.status,
+        profilePinRevision: anvilProfile.cabi.revision,
+        profilePinTree: anvilProfile.cabi.tree,
+        statusConsistentWithStaticRecord: profileMatchesAuthoritativeFreezePin,
         staticRecordStatus: freezeRecordStatus,
         packageSourceRevision: cabiBundle.source.revision,
         packageSourceStatusMetadata: cabiBundle.source.status,
@@ -421,11 +443,10 @@ async function main() {
       aRpcProvenance: {
         anvilProfileStatus: anvilProfile.cabi.status,
         anvilProfileRevision: anvilProfile.cabi.revision,
-        profileMatchesAuthoritativeFreezePin:
-          anvilProfile.cabi.revision === FROZEN_CABI.revision && anvilProfile.cabi.tree === FROZEN_CABI.tree,
+        profileMatchesAuthoritativeFreezePin,
         artifactBlobTablesVerified: true,
         missingImplementations: anvilProfile.missingImplementations,
-        deploymentAllowedByProfile: anvilProfile.deploymentAllowed,
+        deploymentAllowedByProfile: effectiveDeploymentAllowed,
       },
       contracts: Object.fromEntries(["ComputeToken", "GPURegistry", "ResultAnchor"].map((name) => [
         name,
@@ -446,6 +467,18 @@ async function main() {
       missingContract: "JobEscrow",
       deploymentAllowed: false,
     };
+    // Regression guard: a profile pin cannot overrule the authoritative freeze record.
+    assert.equal(
+      report.cAbiFreeze.authoritativeStatus === "FROZEN",
+      /^Status:\s*\*\*FROZEN\*\*/m.test(report.cAbiFreeze.staticRecordStatus),
+      "reported C-ABI freeze state must come from FREEZE_RECORD",
+    );
+    if (report.cAbiFreeze.authoritativeStatus !== "FROZEN") {
+      assert.equal(report.aRpcProvenance.profileMatchesAuthoritativeFreezePin, false);
+      assert.equal(report.aRpcProvenance.deploymentAllowedByProfile, false);
+      assert.match(report.manifestValidation, /C_ABI_NOT_FROZEN/);
+    }
+
     const output = new URL("out/a02a-anvil-evidence.json", root);
     mkdirSync(new URL("out/", root), { recursive: true });
     writeFileSync(output, JSON.stringify(report, null, 2) + "\n", "utf8");
