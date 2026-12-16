@@ -361,8 +361,11 @@ class Scene:
             },
         )
         connection.execute(
-            text("UPDATE indexer_checkpoints SET block_number = :number, block_hash = :hash"),
-            {"number": number, "hash": h(number)},
+            text(
+                "UPDATE indexer_checkpoints SET block_number = :number, block_hash = :hash"
+                " WHERE chain_id = :chain AND contract = :contract AND deployment_id = :deployment"
+            ),
+            STREAM | {"number": number, "hash": h(number)},
         )
         return number, tx
 
@@ -430,14 +433,19 @@ class Scene:
             target.execute(text(fence_sql(False))).scalar_one_or_none()
             target.execute(text("SET LOCAL ROLE gpm_indexer_rw"))
             checkpoint = target.execute(
-                text("SELECT block_number, block_hash, generation FROM indexer_checkpoints")
+                text(
+                    "SELECT block_number, block_hash, generation FROM indexer_checkpoints"
+                    " WHERE chain_id = :chain AND contract = :contract AND deployment_id = :deployment"
+                ),
+                STREAM,
             ).one()
             updated = target.execute(
                 text(
                     "UPDATE indexer_stream_verifications SET verified_block_number = :n, verified_block_hash = :h,"
-                    " verified_generation = :g"
+                    " verified_generation = :g WHERE chain_id = :chain AND contract = :contract"
+                    " AND deployment_id = :deployment"
                 ),
-                {"n": checkpoint.block_number, "h": bytes(checkpoint.block_hash), "g": checkpoint.generation},
+                STREAM | {"n": checkpoint.block_number, "h": bytes(checkpoint.block_hash), "g": checkpoint.generation},
             )
             if updated.rowcount == 0:
                 target.execute(

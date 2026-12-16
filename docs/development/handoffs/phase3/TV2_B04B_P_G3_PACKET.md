@@ -154,6 +154,8 @@ Inputs, all bound to the same single row: registration row id, deployment (`Depl
 
 Only a verified result for that exact action makes a send eligible; every other result is zero sends.
 
+The caller must pass `expected_version` as decoded from the action's calldata (the third argument word for update and reactivate, the second for deactivate, zero for register), never a value read back from the registration row; otherwise the calldata's version word would not be compared with the pending intent. A row and calldata that disagree return `CONTRADICTORY` and nothing is sent (the Manager-side test passes version 1 for a pending REGISTER at version 0).
+
 **Wiring is not in this PR.** The proposed internal operation needs, from the composition owner: Relay service identity only (no other caller), an authenticated internal transport (the existing direction-specific service token, never the public API), a bounded timeout shorter than the send attempt so a timeout is `UNAVAILABLE`, and a read-only route that returns the result type above. No route, caller authentication or timeout exists in this change, so the gate stays closed until that proposal is accepted.
 
 ## 15. HANDOFF-04 status: two items deferred to a later push
