@@ -17,8 +17,10 @@ value. No validator, signer, ABI, contract or production parameter is added or c
 | CONTRACTS sections 11.2 and 11.3, ROLES_DEPLOYMENT section 2: exits after every service role is revoked; a `BOUND` deposit waits for a replacement settlement key | `test_after_every_service_role_is_revoked_only_the_payer_exit_and_transfers_remain` |
 | CONTRACTS section 6: anchoring and settlement are independent | `test_anchoring_and_settlement_do_not_depend_on_each_other` |
 | INV-12, INV-14: a provider wallet that is restored does not revive an older version (ABA) | `test_a_restored_provider_wallet_does_not_revive_an_old_version` |
-| ROLES_DEPLOYMENT section 1.2: after a `JobEscrow` admin handover the old governance cannot resume or grant | `test_an_escrow_governance_handover_moves_resume_and_grant_rights` |
-| ROLES_DEPLOYMENT section 3: version drain and redeploy isolation | the four tests of `JobEscrowDrain.t.sol` |
+| ROLES_DEPLOYMENT section 1.2: after a `JobEscrow` admin handover the old governance cannot resume or grant, and a settler granted by the new one settles | `test_an_escrow_governance_handover_moves_resume_and_grant_rights` |
+| ROLES_DEPLOYMENT section 3: redeploy isolation | `test_a_quote_funds_only_the_version_it_was_signed_for`, `test_new_version_starts_without_roles_allowance_or_records`, `test_action_ids_are_scoped_to_one_version` |
+| ROLES_DEPLOYMENT section 3, proposed drain order, on-chain part of steps 2, 4 and 5 | `test_old_escrow_drains_in_order_after_its_quotes_expire` |
+| Exits under an early pause, before quotes expire (not the drain order) | `test_old_obligations_drain_while_the_new_version_takes_funds` |
 
 ## Reused, not repeated
 
@@ -44,5 +46,6 @@ value. No validator, signer, ABI, contract or production parameter is added or c
 | Settlement builder against `settle` | the builder is not on this base |
 | Anchor commitment from canonical custody to `publish` | the custody and publisher path |
 | Finality, reorg, unknown outcome and readback | relay, indexer and database integration |
+| Drain order steps 1, 3, 6 and 7: stopping quote issuance, finality of bindings, keeping lanes until reconciled, proof before retiring | off-chain quote issuer, relay, indexer and operations |
 | Static analysis | no tool and version is approved |
 | Fuzz calibration | open question whether it belongs to C05B or A07B |

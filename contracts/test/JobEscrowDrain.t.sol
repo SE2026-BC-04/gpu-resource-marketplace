@@ -57,7 +57,8 @@ contract JobEscrowDrainTest is EscrowFixture {
         next.bind(ID, ACTION);
     }
 
-    /// Drain order: pause the old version, retire its signer, then let BOUND settle and FUNDED reclaim at expiry.
+    /// Early pause, before any quote has expired: BOUND still settles and FUNDED is still reclaimed at expiry.
+    /// This is an exit under pause, not the drain order of section 3.
     function test_old_obligations_drain_while_the_new_version_takes_funds() public {
         JobEscrow.Quote memory bound = _quote();
         _fund(bound);
@@ -96,6 +97,37 @@ contract JobEscrowDrainTest is EscrowFixture {
         assertEq(token.balanceOf(PAYEE), AMOUNT, "payee");
         assertEq(token.balanceOf(PAYER), payer, "payer: one new deposit, one reclaim");
         assertEq(token.totalSupply(), supply, "a version change must not mint or burn");
+    }
+
+    /// ROLES_DEPLOYMENT.md section 3, on-chain part of steps 2 to 5: every quote expires, then funding is paused,
+    /// then FUNDED is reclaimed and BOUND is settled. Stopping quote issuance and finality are off chain.
+    function test_old_escrow_drains_in_order_after_its_quotes_expire() public {
+        _fund(_quote());
+        JobEscrow.Quote memory unbound = _quote();
+        unbound.escrowId = ID_2;
+        _fund(unbound);
+        vm.prank(BINDER);
+        escrow.bind(ID, ACTION);
+        JobEscrow.Quote memory unsent = _quote();
+        unsent.escrowId = keccak256("escrow-3");
+        bytes memory signature = _sign(SIGNER_KEY, unsent);
+
+        vm.warp(unsent.expiresAt);
+        _refusedSigned(unsent, signature, PAYER, JobEscrow.QuoteExpired.selector);
+        vm.prank(BINDER);
+        vm.expectRevert(JobEscrow.QuoteExpired.selector);
+        escrow.bind(ID_2, OTHER_ACTION);
+
+        vm.prank(PAUSER);
+        escrow.pauseFunding();
+        vm.prank(PAYER);
+        escrow.reclaimExpired(ID_2);
+        vm.prank(SETTLER);
+        escrow.settle(ID, 1, OTHER_ACTION);
+
+        assertEq(escrow.totalHeld(), 0, "old version still holds");
+        assertEq(token.balanceOf(address(escrow)), 0, "old balance");
+        assertEq(token.balanceOf(PAYEE), AMOUNT, "payee");
     }
 
     function test_action_ids_are_scoped_to_one_version() public {

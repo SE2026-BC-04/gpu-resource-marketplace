@@ -157,7 +157,9 @@ contract PreflightCrossContractTest is EscrowFixture {
         _revoke(address(escrow), escrow.BINDER_ROLE(), BINDER);
         _revoke(address(escrow), escrow.SETTLEMENT_ROLE(), SETTLER);
         _revoke(address(anchor), anchor.ANCHOR_PUBLISHER_ROLE(), PUBLISHER);
+        _revoke(address(escrow), escrow.PAUSER_ROLE(), PAUSER);
 
+        _denied(PAUSER, escrow.PAUSER_ROLE(), address(escrow), abi.encodeCall(escrow.pauseFunding, ()));
         _refusedSigned(unsent, signature, PAYER, JobEscrow.InvalidQuoteSignature.selector);
         uint64 epoch = uint64(block.timestamp / 1 days);
         _denied(
@@ -236,6 +238,9 @@ contract PreflightCrossContractTest is EscrowFixture {
     }
 
     function test_an_escrow_governance_handover_moves_resume_and_grant_rights() public {
+        _fund(_quote());
+        vm.prank(BINDER);
+        escrow.bind(ID, ACTION);
         vm.prank(PAUSER);
         escrow.pauseFunding();
         vm.prank(GOVERNANCE);
@@ -250,6 +255,14 @@ contract PreflightCrossContractTest is EscrowFixture {
         vm.prank(GOVERNANCE_2);
         escrow.resumeFunding();
         assertTrue(!escrow.fundingPaused(), "still paused");
+
+        // The new governance's grant works: the new holder settles the bound escrow.
+        vm.prank(GOVERNANCE_2);
+        escrow.grantRole(role, SETTLER_2);
+        vm.prank(SETTLER_2);
+        escrow.settle(ID, 1, ACTION_2);
+        _assertState(ID, JobEscrow.EscrowState.PAID);
+        assertEq(token.balanceOf(PAYEE), AMOUNT, "the new settler did not pay");
     }
 
     function _quoteFor(bytes32 escrowId) private view returns (JobEscrow.Quote memory quote) {
