@@ -1,11 +1,11 @@
-"""``repositories/faucet.py`` and the ``faucet_claims`` DDL of ``TV2_FAUCET_STORE.md`` on real PostgreSQL (FS-01 to FS-14).
+"""``repositories/faucet.py`` and the ``faucet_claims`` DDL of ``TV2_FAUCET_STORE.md`` on real PostgreSQL (FS-01 to FS-14, FS-17 to FS-20).
 
 No migration carries the table yet: the database is upgraded to ``0023_escrow_intent_schema`` and the SQL blocks between
 the ``faucet-ddl`` markers of the handoff are executed as the owner, so the text that is reviewed is the text that is
 tested. ``gpm_api_app`` does every store call and ``gpm_manager_app`` every Manager statement. Waiting is by a barrier on
 ``pg_locks`` (every contender is blocked), never by a fixed sleep. Only the disposable cluster that passes
 ``db_safety.py`` is used; otherwise these tests are NOT_RUN. The migration, readiness and downgrade oracle (FS-15) and
-``finish_claim`` (FS-16) are not here: they wait for the numbered revision and for open question Q5.
+FS-16 (finish against actual relay-closed actions) are not here: they wait for the numbered revision and for A-RELAY integration.
 """
 
 from __future__ import annotations
@@ -38,8 +38,16 @@ from gpu_marketplace.chain_accounts.ports import (
 from gpu_marketplace.chain_relay.ports import ActionKind, NewAction
 from gpu_marketplace.common.chain_values import ChainValueError, CommitOutcomeUnknown, DeploymentKey
 from gpu_marketplace.faucet.eligibility import decide
-from gpu_marketplace.repositories.faucet import FaucetStoreConflict, FaucetStoreUnavailable, PostgresFaucetStore
-from gpu_marketplace.repositories.unit_of_work import API_IDENTITY, Abandon, CommitUnknown, PostgresUnitOfWork
+from gpu_marketplace.chain_accounts.ports import FinishResult
+from gpu_marketplace.repositories.faucet import (
+    ClaimNotFound,
+    ClaimVersionStale,
+    FaucetStoreConflict,
+    FaucetStoreUnavailable,
+    PostgresFaucetStore,
+    _expected_fingerprint,
+)
+from gpu_marketplace.repositories.unit_of_work import API_IDENTITY, MANAGER_IDENTITY, Abandon, CommitUnknown, PostgresUnitOfWork
 from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins, rolled_out and script are fixtures
     API_LOGIN,
     MANAGER_LOGIN,
@@ -51,7 +59,7 @@ from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins, rol
 )
 from test_schema_constraints import add_user
 
-REVISION = "0023_escrow_intent_schema"
+REVISION = "0024_listing_versions"
 HANDOFF = Path(__file__).resolve().parents[2] / "docs/development/handoffs/phase3/TV2_FAUCET_STORE.md"
 CHAIN = 31337
 TOKEN = DeploymentKey(CHAIN, b"\x22" * 20, b"\xdd" * 32)
@@ -74,7 +82,7 @@ def handoff_ddl() -> list[str]:
     document = HANDOFF.read_text(encoding="utf-8")
     begin, end = document.index("<!-- faucet-ddl:begin -->"), document.index("<!-- faucet-ddl:end -->")
     blocks = re.findall(r"```sql\n(.*?)\n```", document[begin:end], flags=re.DOTALL)
-    assert len(blocks) == 10, "the DDL block list of the handoff changed; update this test with it"
+    assert len(blocks) == 13, "the DDL block list of the handoff changed; update this test with it"
     return blocks
 
 
@@ -93,7 +101,7 @@ def make_store(database: Engine, logins: Logins) -> Iterator[Callable[..., Postg
 
     def build(unit_class: type[PostgresUnitOfWork] = PostgresUnitOfWork) -> PostgresFaucetStore:
         unit = unit_class(sessionmaker(engine), identity=API_IDENTITY, lock_timeout_ms=15000, statement_timeout_ms=15000)
-        return PostgresFaucetStore(unit, decide)
+        return PostgresFaucetStore(unit, decide, LIMITS.amount)
 
     yield build
 
@@ -101,6 +109,19 @@ def make_store(database: Engine, logins: Logins) -> Iterator[Callable[..., Postg
 @pytest.fixture
 def store(make_store: Callable[..., PostgresFaucetStore]) -> PostgresFaucetStore:
     return make_store()
+
+
+@pytest.fixture
+def make_finisher(database: Engine, logins: Logins) -> Callable[..., PostgresFaucetStore]:  # noqa: F811
+    engine = logins.track(create_engine(logins.url(MANAGER_LOGIN)))
+
+    def build(unit_class: type[PostgresUnitOfWork] = PostgresUnitOfWork) -> PostgresFaucetStore:
+        unit = unit_class(
+            sessionmaker(engine), identity=MANAGER_IDENTITY, lock_timeout_ms=15000, statement_timeout_ms=15000
+        )
+        return PostgresFaucetStore(unit, decide, LIMITS.amount)
+
+    return build
 
 
 @pytest.fixture
@@ -136,7 +157,7 @@ def new_account(database: Engine, address: bytes | None = None) -> Account:
 
 
 def fingerprint(token: DeploymentKey) -> bytes:
-    return sha256(b"test-fingerprint" + token.chain_id.to_bytes(8, "big") + token.contract + token.deployment_id).digest()
+    return _expected_fingerprint(token)
 
 
 @dataclass(frozen=True)
@@ -754,48 +775,62 @@ def claim_values(account: Account, made: Call) -> dict[str, object]:
     )
 
 
-def api_action(api: Engine, made: Call, obligation: UUID) -> None:
-    with api.begin() as connection:
-        connection.execute(
-            text(
-                "INSERT INTO chain_actions (id, chain_id, target_contract, deployment_id, action_id, kind, selector,"
-                " calldata, expected_digest, business_id, obligation_id) VALUES (:id, :chain, :contract, :deployment,"
-                " :claim, 'MINT_CLAIM', :selector, :calldata, :digest, :claim, :obligation)"
-            ),
-            {
-                "id": uuid4(),
-                "chain": CHAIN,
-                "contract": TOKEN.contract,
-                "deployment": TOKEN.deployment_id,
-                "claim": made.action.action_id,
-                "selector": SELECTOR,
-                "calldata": made.action.calldata,
-                "digest": made.action.expected_digest,
-                "obligation": obligation,
-            },
-        )
+def api_action(connection, made: Call, obligation: UUID) -> None:  # noqa: ANN001
+    connection.execute(
+        text(
+            "INSERT INTO chain_actions (id, chain_id, target_contract, deployment_id, action_id, kind, selector,"
+            " calldata, expected_digest, business_id, obligation_id) VALUES (:id, :chain, :contract, :deployment,"
+            " :claim, 'MINT_CLAIM', :selector, :calldata, :digest, :claim, :obligation)"
+        ),
+        {
+            "id": uuid4(),
+            "chain": CHAIN,
+            "contract": TOKEN.contract,
+            "deployment": TOKEN.deployment_id,
+            "claim": made.action.action_id,
+            "selector": SELECTOR,
+            "calldata": made.action.calldata,
+            "digest": made.action.expected_digest,
+            "obligation": obligation,
+        },
+    )
 
 
-def test_fs11_a_claim_needs_its_pending_action_with_its_own_obligation_id(
+def test_fs17_a_claim_and_its_action_commit_together_or_not_at_all(
     database: Engine, logins: Logins  # noqa: F811
 ) -> None:
     api = logins.track(create_engine(logins.url(API_LOGIN)))
-    accounts = [new_account(database) for _ in range(4)]
-    none, wrong, closed, good = (call(account) for account in accounts)
+    accounts = [new_account(database) for _ in range(3)]
+    none, wrong, good = (call(account) for account in accounts)
 
+    # a claim without an action
     assert constraint(refused(api, _INSERT, **claim_values(accounts[0], none))) == "trg_faucet_claims_guard"
 
-    api_action(api, wrong, uuid4())  # an action of another obligation
-    assert constraint(refused(api, _INSERT, **claim_values(accounts[1], wrong))) == "trg_faucet_claims_guard"
+    # an action alone never commits (R293-01)
+    with pytest.raises(DBAPIError) as orphan:
+        with api.begin() as connection:
+            api_action(connection, none, none.action.obligation_id)
+    assert constraint(orphan.value) == "ctrg_chain_actions_mint_claim_reserved"
 
-    api_action(api, closed, closed.action.obligation_id)
-    close_action(database, closed.action.action_id, "SUCCEEDED")  # no longer PENDING
-    assert constraint(refused(api, _INSERT, **claim_values(accounts[2], closed))) == "trg_faucet_claims_guard"
+    # an action of another obligation, then the claim: the claim guard refuses and nothing commits
+    with pytest.raises(DBAPIError) as mismatch:
+        with api.begin() as connection:
+            api_action(connection, wrong, uuid4())
+            connection.execute(text(_INSERT), claim_values(accounts[1], wrong))
+    assert constraint(mismatch.value) == "trg_faucet_claims_guard"
+    assert counts(database) == (0, 0)
 
-    api_action(api, good, good.action.obligation_id)
     with api.begin() as connection:
-        connection.execute(text(_INSERT), claim_values(accounts[3], good))
-    assert rows(database, "faucet_claims") == 1
+        api_action(connection, good, good.action.obligation_id)
+        connection.execute(text(_INSERT), claim_values(accounts[2], good))
+    assert counts(database) == (1, 1)
+
+    # a second claim for the same action
+    again = baseline(**{**claim_values(accounts[0], good), "key": uuid4()}) | {"id": uuid4(), "user": accounts[0].user,
+                                                                            "binding": accounts[0].binding,
+                                                                            "recipient": accounts[0].address}
+    assert constraint(refused(api, _INSERT, **again)) == "trg_faucet_claims_guard"
+    assert counts(database) == (1, 1)
 
 
 # --- FS-12 arguments ------------------------------------------------------------------
@@ -858,3 +893,160 @@ def test_fs14_a_claim_id_that_is_already_an_action_is_refused_and_leaves_nothing
     with pytest.raises(FaucetStoreUnavailable):
         reserve(store, clash)
     assert counts(database) == (1, 1)
+
+
+# --- FS-18 finish ---------------------------------------------------------------------
+
+
+def finish_setup(store: PostgresFaucetStore, database: Engine) -> bytes:
+    return reserved_claim(store, database)
+
+
+@pytest.mark.parametrize(
+    ("action_state", "expected"),
+    [
+        ("SUCCEEDED", FinishResult.MINTED),
+        ("NOT_APPLICABLE", FinishResult.RELEASED),
+        ("PENDING", FinishResult.STILL_OPEN),
+        ("CONFLICT", FinishResult.STILL_OPEN),
+    ],
+)
+def test_fs18_a_claim_closes_only_with_its_closed_action(
+    store: PostgresFaucetStore, make_finisher: Callable[..., PostgresFaucetStore], database: Engine,
+    action_state: str, expected: FinishResult,
+) -> None:
+    claim = finish_setup(store, database)
+    close_action(database, claim, action_state)
+    finisher = make_finisher()
+    assert finisher.finish_claim(claim, 1) is expected
+    state = store.read_claim_by_id(claim)
+    if expected is FinishResult.STILL_OPEN:
+        assert (state.state, state.version) == (ClaimStatus.RESERVED, 1)
+    else:
+        assert (state.state, state.version) == (ClaimStatus(expected.value), 2)
+        assert finisher.finish_claim(claim, 1) is expected  # an immutable replay
+        assert finisher.finish_claim(claim, 7) is expected
+        assert store.read_claim_by_id(claim).version == 2
+
+
+def test_fs18_a_stale_version_and_an_unknown_claim_are_typed_and_write_nothing(
+    store: PostgresFaucetStore, make_finisher: Callable[..., PostgresFaucetStore], database: Engine
+) -> None:
+    claim = finish_setup(store, database)
+    close_action(database, claim, "SUCCEEDED")
+    with pytest.raises(ClaimVersionStale):
+        make_finisher().finish_claim(claim, 2)
+    with pytest.raises(ClaimNotFound):
+        make_finisher().finish_claim(b"\x09" * 32, 1)
+    assert store.read_claim_by_id(claim).state is ClaimStatus.RESERVED
+
+
+def test_fs18_the_api_login_cannot_finish(store: PostgresFaucetStore, database: Engine) -> None:
+    claim = finish_setup(store, database)
+    close_action(database, claim, "SUCCEEDED")
+    with pytest.raises(FaucetStoreUnavailable):
+        store.finish_claim(claim, 1)
+    assert store.read_claim_by_id(claim).state is ClaimStatus.RESERVED
+
+
+def test_fs18_two_competing_closers_write_once(
+    store: PostgresFaucetStore, make_finisher: Callable[..., PostgresFaucetStore], database: Engine
+) -> None:
+    claim = finish_setup(store, database)
+    close_action(database, claim, "SUCCEEDED")
+    results = race(database, [lambda f=make_finisher(): f.finish_claim(claim, 1) for _ in range(2)])
+    assert results == [FinishResult.MINTED, FinishResult.MINTED]
+    assert store.read_claim_by_id(claim).version == 2
+
+
+def test_fs18_unknown_commit_and_the_serialized_readback(
+    store: PostgresFaucetStore, make_finisher: Callable[..., PostgresFaucetStore], database: Engine
+) -> None:
+    claim = finish_setup(store, database)
+    close_action(database, claim, "SUCCEEDED")
+    with pytest.raises(CommitOutcomeUnknown):
+        make_finisher(_LostWithRollback).finish_claim(claim, 1)
+    assert store.read_claim_by_id(claim).state is ClaimStatus.RESERVED  # rolled back, no writer in doubt
+    with pytest.raises(CommitOutcomeUnknown):
+        make_finisher(_LostAfterCommit).finish_claim(claim, 1)
+    assert store.read_claim_by_id(claim).state is ClaimStatus.MINTED
+    other = finish_setup(store, database)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with database.begin() as in_doubt:
+            in_doubt.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:name, 0))"), {"name": f"faucet-claim:{other.hex()}"}
+            )
+            attempt = pool.submit(lambda: store.read_claim_by_id(other))
+            wait_until_blocked(database, 1)
+            assert not attempt.done()  # RESERVED is not proof of rollback while the close is in doubt
+        assert attempt.result(timeout=60).state is ClaimStatus.RESERVED
+
+
+# --- FS-19 configuration and the disable race -----------------------------------------
+
+
+def test_fs19_wrong_fingerprint_deployment_or_amount_is_refused_before_any_write(
+    store: PostgresFaucetStore, database: Engine, make_store: Callable[..., PostgresFaucetStore]
+) -> None:
+    account = new_account(database)
+    good = call(account)
+    wrong_fingerprint = replace(good, request=replace(good.request, request_fingerprint=b"\x01" * 32))
+    other_deployment = call(account, token=OTHER_TOKEN)
+    other_deployment = replace(
+        other_deployment, request=replace(other_deployment.request, request_fingerprint=fingerprint(TOKEN))
+    )
+    for bad in (wrong_fingerprint, other_deployment):
+        with pytest.raises(ChainValueError):
+            reserve(store, bad)
+    with pytest.raises(ChainValueError):
+        reserve(store, good, replace(LIMITS, amount=LIMITS.amount + 1))
+    with pytest.raises(ChainValueError):
+        PostgresFaucetStore(store._unit, decide, 0)
+    assert counts(database) == (0, 0)
+
+
+def test_fs19_an_account_disable_that_takes_the_wallet_lock_decides_the_reservation(
+    make_store: Callable[..., PostgresFaucetStore], database: Engine
+) -> None:
+    account = new_account(database)
+    made = call(account)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with database.begin() as disabler:
+            disabler.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:name, 0))"), {"name": f"wallet:{account.user}:{CHAIN}"}
+            )
+            attempt = pool.submit(lambda: reserve(make_store(), made))
+            wait_until_blocked(database, 1)
+            disabler.execute(text("UPDATE users SET status = 'DISABLED' WHERE id = :id"), {"id": account.user})
+        assert attempt.result(timeout=60).result is ReserveResult.BINDING_STALE
+    assert counts(database) == (0, 0)
+
+
+# --- FS-20 definitions ----------------------------------------------------------------
+
+
+def test_fs20_the_constraints_functions_triggers_and_indexes_have_their_exact_definitions(database: Engine) -> None:
+    with database.connect() as c:
+        def one(statement: str, **parameters: object) -> str:
+            return c.execute(text(statement), parameters).scalar_one()
+
+        expiry = one("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ck_faucet_claims_expiry'")
+        assert "86400" in expiry and "claim_epoch" in expiry and "expires_at" in expiry
+        action = one("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'fk_faucet_claims_action'")
+        assert "(chain_id, token_contract, deployment_id, claim_id)" in action and "RESTRICT" in action
+        assert "UNIQUE (claim_id)" in one("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'uq_faucet_claims_claim_id'")
+        assert "UNIQUE (user_id, request_key)" in one(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'uq_faucet_claims_request_key'"
+        )
+        for name in ("account", "wallet", "epoch"):
+            definition = one("SELECT indexdef FROM pg_indexes WHERE indexname = :n", n=f"ix_faucet_claims_{name}")
+            assert "RELEASED" in definition and "deployment_id" in definition
+        deferred = one("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'ctrg_chain_actions_mint_claim_reserved'")
+        assert "AFTER INSERT" in deferred and "DEFERRABLE INITIALLY DEFERRED" in deferred and "MINT_CLAIM" in deferred
+        guard = one("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'trg_faucet_claims_guard'")
+        assert "BEFORE INSERT OR UPDATE" in guard and "FOR EACH ROW" in guard
+        for function in ("fn_faucet_claims_guard", "fn_chain_actions_mint_claim_reserved"):
+            secdef, config = c.execute(
+                text("SELECT prosecdef, proconfig FROM pg_proc WHERE proname = :n"), {"n": function}
+            ).one()
+            assert secdef is False and config == ["search_path=pg_catalog"]

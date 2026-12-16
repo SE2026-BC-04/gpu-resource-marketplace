@@ -150,6 +150,35 @@ CREATE TRIGGER trg_faucet_claims_guard BEFORE INSERT OR UPDATE ON public.faucet_
 ```
 
 ```sql
+CREATE FUNCTION public.fn_chain_actions_mint_claim_reserved() RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog
+AS $orphan$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM public.faucet_claims f
+        WHERE f.id = NEW.obligation_id AND f.claim_id = NEW.action_id AND f.chain_id = NEW.chain_id
+            AND f.token_contract = NEW.target_contract AND f.deployment_id = NEW.deployment_id) THEN
+        RAISE EXCEPTION 'mint_claim_without_reservation'
+            USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = TG_NAME;
+    END IF;
+    RETURN NULL;
+END;
+$orphan$
+```
+
+```sql
+REVOKE ALL ON FUNCTION public.fn_chain_actions_mint_claim_reserved() FROM PUBLIC
+```
+
+```sql
+CREATE CONSTRAINT TRIGGER ctrg_chain_actions_mint_claim_reserved AFTER INSERT ON public.chain_actions
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.kind = 'MINT_CLAIM')
+    EXECUTE FUNCTION public.fn_chain_actions_mint_claim_reserved()
+```
+
+```sql
 GRANT SELECT (id, user_id, request_key, request_fingerprint, wallet_binding_id, chain_id, token_contract,
     deployment_id, claim_id, recipient, amount, claim_epoch, expires_at, state, created_at, version)
     ON public.faucet_claims TO gpm_api_rw, gpm_manager_rw
@@ -236,7 +265,7 @@ A refusal returns through `Abandon`: the transaction rolls back, so no row and n
 - **No cycle.** F1, F3 and F4 are taken only by a faucet reservation, in the order F1, F2, F3, F4. Wallet rebind takes only the nonce lock, the wallet lock and the challenge row; it never takes F1, F3 or F4. Quote, publish, release and admission take wallet locks (position 5) and never take F1, F3 or F4. A relayer takes lane, action and hash locks and no domain lock. The Manager's claim update touches only the claim row.
 - **Binding rule for later slices, proposed:** no transaction takes a wallet lock after F3. A B-ADMIT or B-SETTLE transaction that enqueues a `BIND` or `SETTLE` takes `chain_enqueue:` locks for other action ids, so it does not meet F4 of a claim.
 - A replay (step 2) returns before F2, so a replay never waits for a wallet rebind or for the daily-cap lock.
-- `finish_claim` is out of this PR, but it is designed not to lock: it updates one claim row compare-and-set on `version` and takes none of F1 to F4, so it cannot close a cycle with a reservation (the reservation inserts the row after its locks).
+- **`finish_claim` (Manager login) takes one more lock, F5 `faucet-claim:{claim_id hex}`, then the claim row `FOR UPDATE`.** It takes none of F1 to F4. A reservation inserts its claim row only after F1 to F4 and never takes F5, so there is no cycle. `read_claim_by_id` takes F5 too, so a readback after an in-doubt close waits for it: `RESERVED` read after that wait means the close rolled back (TV3 handoff 7760264431). Terminal rows are immutable.
 - Throughput: F3 serializes all reservations of one token deployment for a few statements. No figure is claimed.
 
 ## 7. Exactly once, unknown COMMIT, replay
@@ -269,11 +298,11 @@ The wallet cooldown is by `recipient` within one token deployment, across accoun
 - The API login can insert and read only `MINT_CLAIM` rows (RLS), and cannot read `calldata`. The adapter therefore never reads the action back; it relies on the `enqueue_action` result and, for evidence, on `chain_actions` read set fields only.
 - A-RELAY owns send, nonce, signed bytes, rebroadcast and the close proof. It never touches `faucet_claims`.
 - Later, the Manager moves a claim to `MINTED` or `RELEASED` in its own transaction, which only reads the closed action state (update guard). `CONFLICT` or an unresolved action keeps the claim `RESERVED` and counted.
-- A `MINT_CLAIM` action inserted without a claim row is possible for any code holding the API login, since `0022` grants the insert on `chain_actions` directly. The adapter is the only intended writer; a deferred constraint on `chain_actions` would close it but changes a `0022` object (Q9).
+- **R293-01 backstop (Q9, implemented).** `ctrg_chain_actions_mint_claim_reserved` is a deferred constraint trigger on `chain_actions`: at `COMMIT`, every `MINT_CLAIM` insert must have exactly one `faucet_claims` row with `id = obligation_id`, `claim_id = action_id` and the same token deployment key. Together with the claim's composite foreign key and insert guard this is a pair: neither row can commit alone, so an orphan action never exists in committed state and cannot become sendable, and no reservation, cooldown or cap check is bypassed. It adds no lock (it reads one row of `faucet_claims` by key at commit) and no grant (the API login already selects `faucet_claims`). It is a new trigger on a `0022` table; `0022`'s functions, triggers and fingerprints are unchanged. The relay-side refusal of an orphan is NOT_RUN until A-RELAY integration exists; the database already makes the case unreachable.
 
 ## 10. Native test plan
 
-PostgreSQL 16, real logins `gpm_api_app` and `gpm_manager_app`, barriers rather than sleeps (the existing `_race` pattern holds a table lock so every call starts together). File: `backend/tests/test_faucet_store_postgres.py`. Status: **written, NOT_RUN**; CI is the test run, and nothing is claimed until it passes on the exact head. All start from `0023_escrow_intent_schema` plus the DDL of section 3.
+PostgreSQL 16, real logins `gpm_api_app` and `gpm_manager_app`, barriers rather than sleeps (the existing `_race` pattern holds a table lock so every call starts together). File: `backend/tests/test_faucet_store_postgres.py`. Status: **written, NOT_RUN until CI**; CI is the test run, and nothing is claimed until it passes on the exact head. All start from `0023_escrow_intent_schema` plus the DDL of section 3.
 
 | ID | Oracle | State |
 |---|---|---|
@@ -292,7 +321,11 @@ PostgreSQL 16, real logins `gpm_api_app` and `gpm_manager_app`, barriers rather 
 | FS-13 | the same key under another deployment is `KEY_REUSED` and creates no second claim | written |
 | FS-14 | a failing step 8 (a claim id already used) leaves neither a claim nor an action | written |
 | FS-15 | migration lane: upgrade from the accepted parent gives one head; preflight refuses a second head; downgrade refuses with a row and then removes the table and function; readiness pins the guard and its fingerprint; offline SQL refused | NOT_RUN, needs the numbered revision at G3 |
-| FS-16 | `finish_claim` against `Succeeded`, `NotApplicable`, `Conflict` and stale version | NOT_RUN, blocked (Q5) |
+| FS-16 | `finish_claim` against actual relay-closed actions (finalized evidence from A-RELAY) | NOT_RUN: fixture closure only, no relay integration |
+| FS-17 | orphan and mismatched `MINT_CLAIM` cannot commit; claim and action commit together; one claim per action | written |
+| FS-18 | `finish_claim`: SUCCEEDED gives MINTED, NOT_APPLICABLE gives RELEASED, PENDING and CONFLICT keep RESERVED, stale version, terminal replay, competing closers, unknown COMMIT and serialized readback | written |
+| FS-19 | adapter refuses a wrong fingerprint, a foreign deployment and a limit amount different from the pinned mint amount; account disabled while the reservation waits | written |
+| FS-20 | exact definitions of the constraints, functions, triggers and indexes | written |
 
 FS-11 sets the action states with `ALTER TABLE chain_actions DISABLE TRIGGER USER` as the table owner, a fixture bypass of A-RELAY's close proof, which `FIN-14` and `FIN-20` already cover.
 
@@ -308,7 +341,8 @@ FS-11 sets the action states with `ALTER TABLE chain_actions DISABLE TRIGGER USE
 | `repositories/faucet.py`: `reserve_claim`, `read_claim`, `read_claim_by_id` as `gpm_api_app` | written, NOT_RUN (CI) |
 | native tests FS-01 to FS-14 | written, NOT_RUN (CI) |
 | migration file, FS-15, readiness code | blocked on the lane and G3 |
-| `finish_claim` | blocked: `FinishResult` has no stale-version result and the port does not say what a repeated or terminal claim returns; it needs the Manager login, so a second adapter (Q5). The method exists on the class and raises `NotImplementedError`, so no caller can mistake it for working |
+| `finish_claim` (section 15) | implemented as `PostgresFaucetStore.finish_claim`, built on a Manager unit of work; typed stale and not-found as exceptions; NOT_RUN until CI |
+| R293-01 deferred backstop, R293-02 validations (section 16) | implemented, NOT_RUN until CI |
 | wiring into `FaucetService`, HTTP route | blocked on #269 landing and runtime composition (TV3, TV1) |
 
 The adapter imports only what is on `main` (`chain_accounts.ports`, `chain_relay`, `faucet.eligibility`, `common.chain_values`). It imports nothing from #269's `faucet/service.py`. Until #269 lands, `FaucetService` is not exercised against it; the tests use the port types directly.
@@ -334,3 +368,35 @@ The adapter imports only what is on `main` (`chain_accounts.ports`, `chain_relay
 2. Answers to Q1 to Q5 and Q10 (TV3 for Q4 and Q5).
 3. Confirm the lock order of section 6.3 as the binding rule for the faucet and later slices.
 4. Number and parent of the revision at G3, in the order D-LIST, B04B-P, B-ADMIT, B-SETTLE, B-DIS, then this one.
+
+## 15. `finish_claim`: one canonical authority (DEC-P3-FAUCETSTORE-HANDOFF-03)
+
+`PostgresFaucetStore.finish_claim(claim_id, expected_version) -> FinishResult` is the only write path that moves a claim out of `RESERVED`. It runs on a **Manager** unit of work (`MANAGER_IDENTITY`); the API-side instance never calls it. One transaction: F5 lock, claim row `FOR UPDATE`, then a read of the claim's action through the Manager's existing `chain_actions` read set (`kind`, deployment key, `action_id`, `obligation_id`, `state`; RLS lets the Manager read `MINT_CLAIM`). No new grant is needed and none is requested; the Indexer gets nothing.
+
+| Stored claim | Action (kind `MINT_CLAIM`, this deployment, `action_id = claim_id`, `obligation_id = claim.id`) | Result |
+|---|---|---|
+| no row | | `ClaimNotFound` |
+| `MINTED` or `RELEASED` | any | that state, no write (immutable replay) |
+| `RESERVED`, `version != expected_version` | any | `ClaimVersionStale`, no write |
+| `RESERVED` | `SUCCEEDED` | `MINTED`, version +1 |
+| `RESERVED` | `NOT_APPLICABLE` | `RELEASED`, version +1 |
+| `RESERVED` | `PENDING`, `CONFLICT`, absent, or an identity mismatch | `STILL_OPEN`, no write |
+
+`NOT_APPLICABLE` for `MINT_CLAIM` is lawful only with `precondition_code = CLAIM_EXPIRED` and only with every attempt reverted or absent: `0022` enforces both at close time, so the Manager needs no read of the code. The database guard repeats the pairing (section 3). Expiry alone, unknown evidence and a quarantine never release.
+
+Typed unknown COMMIT: `CommitOutcomeUnknown`; the readback is `read_claim_by_id` (F5), which waits for the in-doubt close, so `RESERVED` after it means rolled back.
+
+**Mapping for TV3's `ClaimCloseStore` (a facade may only delegate; no second write path):** `read_claim_for_close(claim_id)` is `read_claim_by_id` (`claim_id`, `state`, `version`; the obligation id is the claim row id and is not part of `ClaimState`; a facade that needs it adds a read, not a write). `close_claim(claim_id, expected_version, target)` is `finish_claim` with the target decided by the action state the store reads itself: `CLOSED` is `MINTED` or `RELEASED`, `STALE_VERSION` is `ClaimVersionStale`, `TERMINAL` is the replayed terminal result. The caller cannot choose the target; TV3 supplies orchestration and evidence interpretation only.
+
+## 16. R293-02 validations (adapter)
+
+- The adapter is built with the **manifest-pinned mint amount**; `reserve_claim` refuses `limits.amount` different from it, so the stored reservation units equal the minted units. The value comes from the validated manifest at composition; nothing is invented here.
+- `request_fingerprint` must equal the version 1 fingerprint derived from `action.deployment` (D1 encoding of `claim_request_fingerprint`, #269). Until #269 lands, the adapter holds a copy of that derivation; it is replaced by the import then.
+- Chain time, epoch, expiry and freshness stay in the service and the composition root (D4); the adapter checks only the structure the port already checks plus the calldata match. Database time is the cooldown clock. Cap, cooldown, lifetime and freshness values remain `PENDING_PARAMS`.
+- Account disable against a new reservation: the reservation reads `users.status` after F2; a disable that commits first is `BINDING_STALE`. The disable writer must take `wallet:{user}:{chain}` for a true fence (Q2): documented, no writer exists in code, and FS-19 proves both orders against a writer that does take it.
+
+## 17. Readiness definitions to pin (FS-20)
+
+Pinned by exact definition, not name: `ck_faucet_claims_values`, `ck_faucet_claims_expiry`, `ck_faucet_claims_state`, the three foreign keys, the two unique constraints, `ix_faucet_claims_account|wallet|epoch` (including the `WHERE state <> 'RELEASED'` predicate), `fn_faucet_claims_guard` and `fn_chain_actions_mint_claim_reserved` (body fingerprint, `SECURITY INVOKER`, `search_path = pg_catalog`), `trg_faucet_claims_guard` (enabled, `BEFORE INSERT OR UPDATE`, row level) and `ctrg_chain_actions_mint_claim_reserved` (enabled, `AFTER INSERT`, deferrable initially deferred, `WHEN (NEW.kind = 'MINT_CLAIM')`).
+
+**Downgrade preserving evidence:** refuse while `faucet_claims` has any row, so no claim or its action evidence is ever deleted; drop the constraint trigger and its function first, then the guard, then the table. The `chain_actions` tombstone lifecycle (`purged_at`) is unchanged; the foreign key is `RESTRICT`.

@@ -12,7 +12,9 @@ The table, its guard and its grants are a candidate for their own G3; no migrati
   did not happen. ``read_claim_by_id`` is a plain read.
 * A lost COMMIT answer is :class:`CommitOutcomeUnknown` and is never retried here. Any other database failure is
   :class:`FaucetStoreUnavailable` with nothing durable. Neither carries an address, a key or a claim.
-* ``finish_claim`` is not implemented: see the handoff, open question Q5.
+* ``finish_claim`` (Manager unit of work only) takes ``faucet-claim:{claim_id}``, then the claim row ``FOR UPDATE``, and
+  reads the claim's action through the Manager's existing ``chain_actions`` read set. ``read_claim_by_id`` takes the
+  same lock, so a readback after an in-doubt close waits for it: ``RESERVED`` then means rolled back.
 
 Limits (cooldown, daily cap, amount) are the caller's per-call configuration; nothing here has a default.
 """
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime, timezone
+from hashlib import sha256
 from typing import Any, TypeVar
 from uuid import UUID
 
@@ -39,7 +42,7 @@ from gpu_marketplace.chain_accounts.ports import (
     check_claim_action,
 )
 from gpu_marketplace.chain_relay.ports import EnqueueResult, NewAction
-from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey, require
+from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey, require, require_int
 from gpu_marketplace.repositories.chain_relay import enqueue_action
 from gpu_marketplace.repositories.unit_of_work import (
     Abandon,
@@ -73,6 +76,22 @@ class FaucetStoreUnavailable(Exception):
 
 class FaucetStoreConflict(FaucetStoreUnavailable):
     """The stored claim of this call's own claim id contradicts the call. Nothing was written."""
+
+
+class ClaimNotFound(Exception):
+    """``finish_claim`` for a claim id that is not stored."""
+
+
+class ClaimVersionStale(Exception):
+    """``finish_claim`` for a ``RESERVED`` claim whose version is not the expected one. Nothing was written."""
+
+
+_REQUEST_DOMAIN = b"FOXISM:FAUCET-REQUEST:V1\x00"
+
+
+def _expected_fingerprint(token: DeploymentKey) -> bytes:
+    """Version 1 of ``claim_request_fingerprint`` (DEC-P3-CFAUCET-SERVICE-01 D1, #269). Replace by that import on landing."""
+    return sha256(_REQUEST_DOMAIN + token.chain_id.to_bytes(8, "big") + token.contract + token.deployment_id).digest()
 
 
 def _lock(tx: Transaction, name: str) -> None:
@@ -121,11 +140,16 @@ def _check_call(request: ClaimRequest, action: NewAction) -> None:
 
 
 class PostgresFaucetStore:
-    """``FaucetStore`` for the API login. ``rule`` is C-FAUCET's pure ``EligibilityRule``."""
+    """``FaucetStore``. ``rule`` is C-FAUCET's pure ``EligibilityRule``; ``mint_amount`` is the amount the token
+    deployment mints, from the validated manifest. A reservation of another amount is refused, so the units that count
+    against the cap are the units that are minted. The reservation calls run as the API login, ``finish_claim`` as the
+    Manager login: build one instance per login."""
 
-    def __init__(self, unit_of_work: PostgresUnitOfWork, rule: EligibilityRule) -> None:
+    def __init__(self, unit_of_work: PostgresUnitOfWork, rule: EligibilityRule, mint_amount: int) -> None:
+        require_int(mint_amount, "mint_amount", minimum=1)
         self._unit = unit_of_work
         self._rule = rule
+        self._mint_amount = mint_amount
 
     # --- units of work --------------------------------------------------------------
 
@@ -154,6 +178,8 @@ class PostgresFaucetStore:
         require(isinstance(action, NewAction), "action")
         _check_call(request, action)
         token = action.deployment
+        require(request.request_fingerprint == _expected_fingerprint(token), "request_fingerprint")
+        require(limits.amount == self._mint_amount, "amount")
         claim_id = action.action_id
 
         def refused(result: ReserveResult, *, until: datetime | None = None) -> Abandon[Reservation]:
@@ -276,11 +302,53 @@ class PostgresFaucetStore:
         return self._read(body)
 
     def read_claim_by_id(self, claim_id: bytes) -> ClaimState | None:
+        """Takes the claim lock of ``finish_claim``: after an in-doubt close, ``RESERVED`` means it rolled back."""
+
         def body(tx: Transaction) -> ClaimState | None:
+            _lock(tx, f"faucet-claim:{claim_id.hex()}")
             row = tx.execute(text(f"{_CLAIM} WHERE claim_id = :claim"), {"claim": claim_id}).first()
             return None if row is None else _state(row)
 
         return self._read(body)
 
     def finish_claim(self, claim_id: bytes, expected_version: int) -> FinishResult:
-        raise NotImplementedError("finish_claim is blocked: TV2_FAUCET_STORE.md, open question Q5")
+        """The one write that leaves ``RESERVED``. ``MINTED`` only for a ``SUCCEEDED`` action, ``RELEASED`` only for a
+        ``NOT_APPLICABLE`` one (``0022`` allows that for ``MINT_CLAIM`` only as ``CLAIM_EXPIRED`` with no mined
+        attempt); anything else, expiry included, is ``STILL_OPEN``. A terminal claim answers its own state and is
+        never written. Raises :class:`ClaimNotFound`, :class:`ClaimVersionStale` and ``CommitOutcomeUnknown``."""
+        require(type(claim_id) is bytes and len(claim_id) == 32, "claim_id")
+        require_int(expected_version, "expected_version", minimum=1)
+
+        def body(tx: Transaction) -> FinishResult:
+            _lock(tx, f"faucet-claim:{claim_id.hex()}")
+            row = tx.execute(text(f"{_CLAIM} WHERE claim_id = :claim FOR UPDATE"), {"claim": claim_id}).first()
+            if row is None:
+                raise ClaimNotFound
+            if row.state != ClaimStatus.RESERVED.value:
+                return FinishResult(row.state)
+            if row.version != expected_version:
+                raise ClaimVersionStale
+            action = tx.execute(
+                text(
+                    "SELECT state FROM chain_actions WHERE chain_id = :chain AND target_contract = :contract"
+                    " AND deployment_id = :deployment AND action_id = :claim AND kind = 'MINT_CLAIM'"
+                    " AND obligation_id = :obligation"
+                ),
+                {
+                    "chain": row.chain_id,
+                    "contract": bytes(row.token_contract),
+                    "deployment": bytes(row.deployment_id),
+                    "claim": claim_id,
+                    "obligation": row.id,
+                },
+            ).scalar()
+            target = {"SUCCEEDED": FinishResult.MINTED, "NOT_APPLICABLE": FinishResult.RELEASED}.get(action)
+            if target is None:
+                return FinishResult.STILL_OPEN
+            tx.execute(
+                text("UPDATE faucet_claims SET state = :state, version = :version WHERE id = :id"),
+                {"state": target.value, "version": row.version + 1, "id": row.id},
+            )
+            return target
+
+        return self._write(body)
