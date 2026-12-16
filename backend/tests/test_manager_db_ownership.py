@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import threading
 
 import pytest
@@ -12,6 +14,7 @@ from gpu_marketplace.common.uow_cleanup import (
     CleanupEvidence,
     UowCleanupReport,
 )
+from gpu_marketplace.common.logging import JsonFormatter
 from gpu_marketplace.jobs.cancel_ports import CommitOutcomeUnknown
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor
 from gpu_marketplace.manager.executor_lifecycle import (
@@ -73,7 +76,7 @@ async def _shutdown(admission, executors):
         await executor.shutdown()
 
 
-def test_missing_cleanup_report_retains_db_after_worker_completion():
+def test_missing_cleanup_report_retains_db_after_worker_completion(caplog):
     async def run():
         admission, executors = _admission()
         capabilities = []
@@ -112,6 +115,50 @@ def test_missing_cleanup_report_retains_db_after_worker_completion():
             await _shutdown(admission, executors)
 
     asyncio.run(run())
+    [record] = [item for item in caplog.records if item.getMessage().startswith("manager_db_ownership_unresolved ")]
+    assert record.operation_id == 1
+    assert record.manager_lane == "scheduler"
+    assert record.cleanup_disposition == "MISSING"
+    assert record.cleanup_evidence == ()
+    assert record.conflicting_reports is False
+    assert record.exception_type is None
+
+
+def test_unresolved_cleanup_diagnostic_is_operation_scoped_and_redacted(caplog):
+    caplog.set_level(logging.ERROR)
+
+    async def run():
+        admission, executors = _admission()
+        try:
+            def operation(report_cleanup):
+                report_cleanup(UNRESOLVED)
+                raise RuntimeError("private database credential")
+
+            handle = admission.submit_db(
+                ManagerResourceLane.SCHEDULER,
+                VECTOR,
+                operation,
+                on_outcome=lambda completion: None,
+            )
+            with pytest.raises(RuntimeError):
+                await handle.wait()
+            await admission.wait_for_workers_idle()
+            assert admission.snapshot().db_admissions_closed
+        finally:
+            await _shutdown(admission, executors)
+
+    asyncio.run(run())
+    [record] = [item for item in caplog.records if item.getMessage().startswith("manager_db_ownership_unresolved ")]
+    assert record.operation_id == 1
+    assert record.manager_lane == "scheduler"
+    assert record.cleanup_disposition == CleanupDisposition.UNRESOLVED.value
+    assert record.cleanup_evidence == ()
+    assert record.conflicting_reports is False
+    assert record.exception_type == "RuntimeError"
+    assert "private database credential" not in record.getMessage()
+    public_event = json.loads(JsonFormatter().format(record))["event"]
+    assert "operation_id=1 lane=scheduler disposition=unresolved evidence=none" in public_event
+    assert "private database credential" not in public_event
 
 
 @pytest.mark.parametrize("proof_source", ["callable_return", "exception_attribute"])

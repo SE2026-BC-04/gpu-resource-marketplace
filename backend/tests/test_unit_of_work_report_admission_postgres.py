@@ -280,7 +280,9 @@ def test_a_durable_commit_with_a_failed_check_in_is_retained(
     assert _rows(probe_database) == [62]
 
 
-def test_a_refused_connection_keeps_its_error_and_is_retained(native: dict[str, Any]) -> None:
+def test_a_refused_connection_keeps_its_error_and_is_retained(
+    native: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
     url = make_url(native["gpm_manager_app"].kw["bind"].url).set(password="not-the-password")
     engine = create_engine(url.render_as_string(hide_password=False))
     unit: PostgresUnitOfWork = _unit(sessionmaker(engine))
@@ -297,6 +299,16 @@ def test_a_refused_connection_keeps_its_error_and_is_retained(native: dict[str, 
     finally:
         engine.dispose()
     assert _dispositions(reports) == [CleanupDisposition.UNRESOLVED]
+    [record] = [
+        item for item in caplog.records
+        if item.getMessage().startswith("manager_db_ownership_unresolved ")
+    ]
+    assert record.operation_id == 1
+    assert record.manager_lane == "scheduler"
+    assert record.cleanup_disposition == CleanupDisposition.UNRESOLVED.value
+    assert record.cleanup_evidence == ()
+    assert record.conflicting_reports is False
+    assert record.exception_type == "DependencyUnavailable"
 
 
 async def _interrupted(admission: ManagerResourceAdmission, handle: Any) -> BaseException:

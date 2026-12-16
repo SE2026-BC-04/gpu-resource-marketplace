@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -54,6 +55,7 @@ from gpu_marketplace.manager.bounded_executor import (
 )
 
 T = TypeVar("T")
+logger = logging.getLogger(__name__)
 _RESOURCE_FIELDS = (
     "executor_slots",
     "database_connections",
@@ -971,6 +973,31 @@ class ManagerResourceAdmission:
             else:
                 # Missing, conflicting and UNRESOLVED reports all fail closed
                 # for the complete DB pool shared by this admission owner.
+                disposition = report.disposition.value if report is not None else "MISSING"
+                evidence = (
+                    tuple(sorted(item.value for item in report.evidence))
+                    if report is not None else ()
+                )
+                error_type = type(outcome.error).__name__ if outcome.error is not None else None
+                logger.error(
+                    "manager_db_ownership_unresolved operation_id=%d lane=%s "
+                    "disposition=%s evidence=%s conflicting=%s exception_type=%s",
+                    operation_id,
+                    record.operation.lane.value,
+                    disposition,
+                    ",".join(evidence) if evidence else "none",
+                    str(conflicting).lower(),
+                    error_type or "none",
+                    extra={
+                        "event_id": "manager.db_ownership.unresolved",
+                        "operation_id": operation_id,
+                        "manager_lane": record.operation.lane.value,
+                        "cleanup_disposition": disposition,
+                        "cleanup_evidence": evidence,
+                        "conflicting_reports": conflicting,
+                        "exception_type": error_type,
+                    },
+                )
                 self.close_db_admissions()
 
         self._used_by_lane[record.operation.lane] = (
