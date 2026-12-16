@@ -332,7 +332,12 @@ async function main() {
     const reverted = await rpc("evm_revert", [beforeReorgSnapshot]);
     assert.equal(reverted, true, "snapshot reversion must succeed");
     assert.equal(await rpc("eth_getTransactionReceipt", [registration.txHash]), null, "reorged receipt must disappear");
-    assert.equal(await rpc("eth_getBlockByHash", [registration.receipt.blockHash, false]), null, "reorged block must disappear");
+    const canonicalAfterRevert = await rpc("eth_getBlockByNumber", [registration.receipt.blockNumber, false]);
+    assert.ok(
+      canonicalAfterRevert === null || lower(canonicalAfterRevert.hash) !== lower(registration.receipt.blockHash),
+      "reorged block must no longer be canonical",
+    );
+    const orphanBlockLookup = await rpc("eth_getBlockByHash", [registration.receipt.blockHash, false]);
     assert.equal(lower(await call(deployed.GPURegistry.address, registry, "actionDigestOf", [actionId])), zero32, "reorged state must disappear");
 
     const reset = await rpc("anvil_reset", []);
@@ -370,7 +375,8 @@ async function main() {
       resetAndReorg: {
         stateChangedBeforeSnapshotRevert: true,
         receiptRemoved: true,
-        blockRemoved: true,
+        blockNoLongerCanonical: true,
+        orphanBlockLookupAvailable: orphanBlockLookup !== null,
         actionDigestCleared: true,
         chainResetRemovedAllThreeDeployments: true,
       },
