@@ -10,11 +10,12 @@ import httpx
 import pytest
 
 from benchmarks.perf736 import actor_token_inventory as inventory
+from benchmarks.perf736.fixture_attestation import process_start_identity
 
 
 def _attestation(plan_sha256: str, fixture_sha256: str, urls: list[str]) -> dict[str, object]:
     return {
-        "schema": "perf736.disposable-api-attestation.v1",
+        "schema": "perf736.disposable-api-attestation.v2",
         "state": "CLEAN",
         "attestation_id": "unit-attestation",
         "fixture_plan_sha256": plan_sha256,
@@ -26,7 +27,7 @@ def _attestation(plan_sha256: str, fixture_sha256: str, urls: list[str]) -> dict
             "database_lineage_sha256": "2" * 64,
         },
         "replicas": [
-            {"base_url": url, "pid": os.getpid(), "database_instance_sha256": "1" * 64}
+            {"base_url": url, "pid": os.getpid(), "process_start_identity": process_start_identity(os.getpid()), "database_instance_sha256": "1" * 64}
             for url in urls
         ],
     }

@@ -16,6 +16,7 @@ from uuid import UUID
 import httpx
 
 import pytest
+from benchmarks.perf736.fixture_attestation import process_start_identity
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sqlalchemy.engine import make_url
@@ -449,7 +450,7 @@ def test_actor_inventory_uses_login_me_and_existing_role_read_routes(tmp_path: P
             fixture_sha256="f" * 64,
             base_urls=["http://api:8000"],
             fixture_attestation={
-                "schema": "perf736.disposable-api-attestation.v1",
+                "schema": "perf736.disposable-api-attestation.v2",
                 "state": "CLEAN",
                 "attestation_id": "fixture-test-attestation",
                 "fixture_plan_sha256": value["plan_sha256"],
@@ -460,7 +461,7 @@ def test_actor_inventory_uses_login_me_and_existing_role_read_routes(tmp_path: P
                     "server_instance_sha256": "1" * 64,
                     "database_lineage_sha256": "2" * 64,
                 },
-                "replicas": [{"base_url": "http://api:8000", "pid": os.getpid(), "database_instance_sha256": "1" * 64}],
+                "replicas": [{"base_url": "http://api:8000", "pid": os.getpid(), "process_start_identity": process_start_identity(os.getpid()), "database_instance_sha256": "1" * 64}],
             },
             attestation_sha256="2" * 64,
             password="disposable-unit-password",
