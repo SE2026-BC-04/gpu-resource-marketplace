@@ -143,6 +143,70 @@ def test_relay_runner_binds_restart_aware_resume_to_relayer_group():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    "unsafe_state",
+    ["inconsistent_history", "quarantined_lane"],
+    ids=["foreign-attempt-identity", "quarantined-lane"],
+)
+def test_relay_resume_does_not_advance_after_wait_without_clear_lane_history(unsafe_state):
+    lane = p.LaneKey(31337, b"s" * 20)
+    first_ref = UUID(int=7)
+    second_ref = UUID(int=8)
+    first = SimpleNamespace(
+        action_ref=first_ref,
+        action=SimpleNamespace(deployment=SimpleNamespace(chain_id=lane.chain_id)),
+    )
+    second = SimpleNamespace(
+        action_ref=second_ref,
+        action=SimpleNamespace(deployment=SimpleNamespace(chain_id=lane.chain_id)),
+    )
+    lane_state = SimpleNamespace(
+        lane=lane,
+        role=p.SignerRole.REGISTRAR,
+        quarantine_reason="OPERATOR_STOP" if unsafe_state == "quarantined_lane" else None,
+        open_action_ref=None,
+        open_nonce=None,
+    )
+    store = Mock(spec=p.RelayStore)
+    store.read_lane.side_effect = (None, lane_state)
+    store.next_pending.return_value = (first, second)
+    if unsafe_state == "inconsistent_history":
+        store.read_attempts.return_value = (
+            SimpleNamespace(action_ref=UUID(int=99), outcome="MINED"),
+        )
+
+    relay = Relay(
+        store,
+        lane,
+        p.SignerRole.REGISTRAR,
+        "test-relay",
+        timedelta(seconds=1),
+        Mock(),
+        Mock(),
+    )
+    observed = []
+
+    def observe(item):
+        observed.append(item.action_ref)
+        return object()
+
+    def return_wait(_self, _item, _view, **_kwargs):
+        return "WAIT"
+
+    with patch.object(Relay, "step", autospec=True, side_effect=return_wait):
+        assert relay.resume(2, observe) == "WAIT"
+
+    assert observed == [first_ref]
+    store.next_pending.assert_called_once()
+    store.open_attempt.assert_not_called()
+    store.authorize_send.assert_not_called()
+    store.read_pending.assert_not_called()
+    if unsafe_state == "inconsistent_history":
+        store.read_attempts.assert_called_once_with(first_ref)
+    else:
+        store.read_attempts.assert_not_called()
+
+
 def test_relay_runner_does_not_retry_unknown_outcome_in_same_cycle():
     async def scenario() -> None:
         _, context = _context()
