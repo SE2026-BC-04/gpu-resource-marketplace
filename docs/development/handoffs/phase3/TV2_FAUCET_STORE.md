@@ -102,6 +102,7 @@ AS $faucet$
 DECLARE
     refused boolean := false;
     settled varchar;
+    quarantined varchar;
 BEGIN
     IF TG_OP = 'INSERT' THEN
         refused := NEW.state <> 'RESERVED' OR NEW.version <> 1
@@ -125,11 +126,11 @@ BEGIN
                 OLD.token_contract, OLD.deployment_id, OLD.claim_id, OLD.recipient, OLD.amount, OLD.claim_epoch,
                 OLD.expires_at, OLD.created_at);
         IF NOT refused THEN
-            SELECT a.state INTO settled FROM public.chain_actions a
+            SELECT a.state, a.quarantine_reason INTO settled, quarantined FROM public.chain_actions a
             WHERE a.chain_id = OLD.chain_id AND a.target_contract = OLD.token_contract
                 AND a.deployment_id = OLD.deployment_id AND a.action_id = OLD.claim_id
                 AND a.kind = 'MINT_CLAIM' AND a.obligation_id = OLD.id;
-            refused := settled IS DISTINCT FROM (CASE NEW.state WHEN 'MINTED' THEN 'SUCCEEDED' ELSE 'NOT_APPLICABLE' END);
+            refused := quarantined IS NOT NULL OR settled IS DISTINCT FROM (CASE NEW.state WHEN 'MINTED' THEN 'SUCCEEDED' ELSE 'NOT_APPLICABLE' END);
         END IF;
     END IF;
     IF refused THEN
@@ -194,6 +195,10 @@ GRANT INSERT (id, user_id, request_key, request_fingerprint, wallet_binding_id, 
 GRANT UPDATE (state, version) ON public.faucet_claims TO gpm_manager_rw
 ```
 
+```sql
+GRANT SELECT (quarantine_reason) ON public.chain_actions TO gpm_manager_rw
+```
+
 <!-- faucet-ddl:end -->
 
 Notes on the DDL, each a difference from or a reading of `TV2_B_FIN_SCHEMA_INTERFACE.md` section 2.1 that TV1 should confirm at G3:
@@ -218,6 +223,8 @@ No new role and no new login. `gpm_api_rw` and `gpm_manager_rw` exist (`0002`, `
 `state`, `created_at` and `version` are set by defaults, so no role can choose them on insert. No role holds `DELETE` or `TRUNCATE`.
 
 Deviation from the matrix of `TV2_B_FIN_SCHEMA_INTERFACE.md` section 3, which lists `S` for the Indexer: it is withheld here because no Indexer consumer of `faucet_claims` exists (Q6). A subset of the accepted matrix needs no new decision to add later.
+
+One grant outside `faucet_claims` (section 19): `gpm_manager_rw` `SELECT (quarantine_reason)` on `chain_actions`, nothing else.
 
 Grants this slice relies on and does not change: `0022` gives the API `SELECT` on the `chain_actions` read set and `INSERT` of the identity columns with RLS limited to `MINT_CLAIM`, and the Manager `SELECT` of `MINT_CLAIM` rows. `0021` gives both `SELECT` on `wallet_bindings`.
 
@@ -326,6 +333,7 @@ PostgreSQL 16, real logins `gpm_api_app` and `gpm_manager_app`, barriers rather 
 | FS-18 | `finish_claim`: SUCCEEDED gives MINTED, NOT_APPLICABLE gives RELEASED, PENDING and CONFLICT keep RESERVED, stale version, terminal replay, competing closers, unknown COMMIT and serialized readback | written |
 | FS-19 | adapter refuses a wrong fingerprint, a foreign deployment and a limit amount different from the pinned mint amount; account disabled while the reservation waits | written |
 | FS-21 | `verify_reservation`: verified, each mismatched identity, missing, closed, failed read and malformed input | written |
+| FS-22 | a quarantined terminal action keeps the claim RESERVED (`finish_claim` and a direct write); an ordinary close still mints or releases; the Manager's `chain_actions` column grant is exactly the `0022` read set plus `quarantine_reason`, and no other login gained it | written |
 | FS-20 | exact definitions of the constraints, functions, triggers and indexes | written |
 
 FS-11 sets the action states with `ALTER TABLE chain_actions DISABLE TRIGGER USER` as the table owner, a fixture bypass of A-RELAY's close proof, which `FIN-14` and `FIN-20` already cover.
@@ -372,7 +380,7 @@ The adapter imports only what is on `main` (`chain_accounts.ports`, `chain_relay
 
 ## 15. `finish_claim`: one canonical authority (DEC-P3-FAUCETSTORE-HANDOFF-03)
 
-`PostgresFaucetStore.finish_claim(claim_id, expected_version) -> FinishResult` is the only write path that moves a claim out of `RESERVED`. It runs on a **Manager** unit of work (`MANAGER_IDENTITY`); the API-side instance never calls it. One transaction: F5 lock, claim row `FOR UPDATE`, then a read of the claim's action through the Manager's existing `chain_actions` read set (`kind`, deployment key, `action_id`, `obligation_id`, `state`; RLS lets the Manager read `MINT_CLAIM`). No new grant is needed and none is requested; the Indexer gets nothing.
+`PostgresFaucetStore.finish_claim(claim_id, expected_version) -> FinishResult` is the only write path that moves a claim out of `RESERVED`. It runs on a **Manager** unit of work (`MANAGER_IDENTITY`); the API-side instance never calls it. One transaction: F5 lock, claim row `FOR UPDATE`, then a read of the claim's action through the Manager's `chain_actions` read set (`kind`, deployment key, `action_id`, `obligation_id`, `state`) plus the one column `quarantine_reason` (RLS lets the Manager read `MINT_CLAIM`). The one new grant is `SELECT (quarantine_reason)` on `chain_actions` for `gpm_manager_rw` (DEC-P3-FAUCETSTORE-CLOSEOUT-04); the API, relay and Indexer logins are unchanged and the Indexer gets nothing.
 
 | Stored claim | Action (kind `MINT_CLAIM`, this deployment, `action_id = claim_id`, `obligation_id = claim.id`) | Result |
 |---|---|---|
@@ -381,7 +389,7 @@ The adapter imports only what is on `main` (`chain_accounts.ports`, `chain_relay
 | `RESERVED`, `version != expected_version` | any | `ClaimVersionStale`, no write |
 | `RESERVED` | `SUCCEEDED` | `MINTED`, version +1 |
 | `RESERVED` | `NOT_APPLICABLE` | `RELEASED`, version +1 |
-| `RESERVED` | `PENDING`, `CONFLICT`, absent, or an identity mismatch | `STILL_OPEN`, no write |
+| `RESERVED` | any state with `quarantine_reason` set (a closed `SUCCEEDED` or `NOT_APPLICABLE` included), `PENDING`, `CONFLICT`, absent, or an identity mismatch | `STILL_OPEN`, no write |
 
 `NOT_APPLICABLE` for `MINT_CLAIM` is lawful only with `precondition_code = CLAIM_EXPIRED` and only with every attempt reverted or absent: `0022` enforces both at close time, so the Manager needs no read of the code. The database guard repeats the pairing (section 3). Expiry alone, unknown evidence and a quarantine never release.
 
@@ -412,6 +420,11 @@ Pinned by exact definition, not name: `ck_faucet_claims_values`, `ck_faucet_clai
 1. *Preferred:* a Manager-owned `ReservationVerifier` port, implemented by a `PostgresFaucetStore` built on the Manager unit of work in the Manager composition, and handed to the relay component only as that one method. No grant changes, no new service; the relay process needs the Manager database identity or an authenticated in-process or internal call into the Manager composition, which TV1 must confirm fits the process model (the relay is a separate login today).
 2. *Alternative:* a column grant `SELECT (id, claim_id, chain_id, token_contract, deployment_id, state)` on `faucet_claims` to `gpm_relay_rw`, so the relay runs `verify_reservation` itself. It is a new authority and needs its own targeted decision; not requested here.
 
-## 19. Dependency on a single closer of `chain_actions`
+## 19. Quarantined closed actions (DEC-P3-FAUCETSTORE-CLOSEOUT-04)
 
-The claim outcome of `finish_claim` (`MINTED` or `RELEASED`) is decided from `chain_actions.state` alone. It therefore relies on `Relay.step` being the only closer of `chain_actions`: `0022` lets an action that carries a `quarantine_reason` be closed (the close guard tests the stream's checkpoint quarantine, not the action's own reason, and `close_action` keeps the reason with `COALESCE`), and the Manager login cannot read `quarantine_reason` (it is outside the Manager's read set), so the store cannot tell. Today `Relay.step` returns `STALE` for a quarantined action before closing, and a quarantine in between bumps the version, so the case is not reached. A second closer must go through the same stale and quarantine check. Otherwise one of two decisions comes first: (a) a Manager column grant on `quarantine_reason`, with `finish_claim` returning `STILL_OPEN` when it is set and one test, or (b) a new revision after #295 that makes the database refuse to close a quarantined action. Neither is implemented or requested here.
+`0022` lets an action that carries a `quarantine_reason` be closed (the close guard tests the stream's checkpoint quarantine, not the action's own reason, and `close_action` keeps the reason with `COALESCE`). Through today's relay this is not reached, but the store must not depend on that. Therefore:
+
+- `finish_claim` also reads the matching action's `quarantine_reason`; when it is set, even for a terminal `SUCCEEDED` or `NOT_APPLICABLE`, it returns `STILL_OPEN` with no mutation and no release. Immutable terminal replay and the lawful release rules are unchanged.
+- The claim update guard refuses a direct `RESERVED` to `MINTED` or `RELEASED` update while the matching action has `quarantine_reason` set. It runs as the caller (`SECURITY INVOKER`, the Manager), takes no lock on `chain_actions` (a plain read of the same row the guard already reads), adds no `FOR UPDATE` and no reverse lock edge, and changes no `0022` object.
+- ACL delta, exactly one: `gpm_manager_rw` `SELECT (quarantine_reason)` on `chain_actions`. Cumulative Manager `SELECT` on `chain_actions` is the `0022` read set plus that column. Downgrade revokes exactly that column grant (`REVOKE SELECT (quarantine_reason) ON public.chain_actions FROM gpm_manager_rw`) before dropping the table, and readiness pins the grant.
+- Tests FS-22. The action states in them are set by fixture (`close_action`, which bypasses A-RELAY's close proof); they are not integrated relay proof, and FS-16 stays NOT_RUN.

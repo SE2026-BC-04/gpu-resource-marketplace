@@ -84,7 +84,7 @@ def handoff_ddl() -> list[str]:
     document = HANDOFF.read_text(encoding="utf-8")
     begin, end = document.index("<!-- faucet-ddl:begin -->"), document.index("<!-- faucet-ddl:end -->")
     blocks = re.findall(r"```sql\n(.*?)\n```", document[begin:end], flags=re.DOTALL)
-    assert len(blocks) == 13, "the DDL block list of the handoff changed; update this test with it"
+    assert len(blocks) == 14, "the DDL block list of the handoff changed; update this test with it"
     return blocks
 
 
@@ -227,7 +227,7 @@ def set_guard(database: Engine, enabled: bool) -> None:
         connection.exec_driver_sql(f"ALTER TABLE faucet_claims {'ENABLE' if enabled else 'DISABLE'} TRIGGER trg_faucet_claims_guard")
 
 
-def close_action(database: Engine, claim_id: bytes, state: str) -> None:
+def close_action(database: Engine, claim_id: bytes, state: str, *, quarantined: bool = False) -> None:
     """Fixture bypass of A-RELAY's close proof (FIN-14 and FIN-20 cover the proof): put the action in ``state``."""
     pending = state == "PENDING"
     with database.begin() as connection:
@@ -245,7 +245,7 @@ def close_action(database: Engine, claim_id: bytes, state: str) -> None:
                 "event": b"\x77" * 32 if state == "SUCCEEDED" else None,
                 "log": 0 if state == "SUCCEEDED" else None,
                 "code": "CLAIM_EXPIRED" if state == "NOT_APPLICABLE" else None,
-                "reason": "test" if state == "CONFLICT" else None,
+                "reason": "test" if state == "CONFLICT" or quarantined else None,
                 "claim": claim_id,
             },
         )
@@ -1141,3 +1141,48 @@ def test_fs21_a_failed_read_or_a_malformed_input_is_never_verified(
     assert failing.verify_reservation(made.action.obligation_id, made.action.action_id, TOKEN) is NotVerified.UNAVAILABLE
     assert store.verify_reservation("not-a-uuid", made.action.action_id, TOKEN) is NotVerified.UNAVAILABLE  # type: ignore[arg-type]
     assert store.verify_reservation(made.action.obligation_id, b"\x01", TOKEN) is NotVerified.UNAVAILABLE
+
+
+# --- FS-22 a quarantined closed action never frees or mints ---------------------------
+
+
+@pytest.mark.parametrize("action_state", ["SUCCEEDED", "NOT_APPLICABLE"])
+def test_fs22_a_quarantined_terminal_action_keeps_the_claim_reserved(
+    store: PostgresFaucetStore, make_finisher: Callable[..., PostgresFaucetStore], database: Engine,
+    manager: Engine, action_state: str,
+) -> None:
+    claim = reserved_claim(store, database)
+    close_action(database, claim, action_state, quarantined=True)
+    assert make_finisher().finish_claim(claim, 1) is FinishResult.STILL_OPEN
+    target = "MINTED" if action_state == "SUCCEEDED" else "RELEASED"
+    assert constraint(refused(manager, _UPDATE, state=target, version=2, claim=claim)) == "trg_faucet_claims_guard"
+    state = store.read_claim_by_id(claim)
+    assert (state.state, state.version) == (ClaimStatus.RESERVED, 1)
+
+
+@pytest.mark.parametrize(("action_state", "expected"), [("SUCCEEDED", FinishResult.MINTED), ("NOT_APPLICABLE", FinishResult.RELEASED)])
+def test_fs22_an_ordinary_close_still_mints_or_releases(
+    store: PostgresFaucetStore, make_finisher: Callable[..., PostgresFaucetStore], database: Engine,
+    action_state: str, expected: FinishResult,
+) -> None:
+    claim = reserved_claim(store, database)
+    close_action(database, claim, action_state)
+    assert make_finisher().finish_claim(claim, 1) is expected
+
+
+def test_fs22_the_manager_gained_exactly_one_column_on_chain_actions(database: Engine) -> None:
+    query = (
+        "SELECT string_agg(a.attname, ' ' ORDER BY a.attname) FROM pg_attribute a"
+        " WHERE a.attrelid = 'public.chain_actions'::regclass AND a.attnum > 0 AND NOT a.attisdropped"
+        " AND has_column_privilege(:role, 'public.chain_actions'::regclass, a.attnum, 'SELECT')"
+    )
+    read_set = "id chain_id target_contract deployment_id action_id kind expected_digest obligation_id call_fingerprint state"
+    with database.connect() as c:
+        def columns(role: str) -> set[str]:
+            return set((c.execute(text(query), {"role": role}).scalar() or "").split())
+
+        assert columns("gpm_manager_rw") == set(read_set.split()) | {"quarantine_reason"}
+        assert columns("gpm_manager_app") == columns("gpm_manager_rw")
+        assert "quarantine_reason" not in columns("gpm_api_rw")
+        assert "quarantine_reason" not in columns("gpm_api_app")
+        assert "quarantine_reason" not in columns("gpm_indexer_rw")

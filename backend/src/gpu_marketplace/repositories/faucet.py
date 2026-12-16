@@ -369,7 +369,7 @@ class PostgresFaucetStore:
     def finish_claim(self, claim_id: bytes, expected_version: int) -> FinishResult:
         """The one write that leaves ``RESERVED``. ``MINTED`` only for a ``SUCCEEDED`` action, ``RELEASED`` only for a
         ``NOT_APPLICABLE`` one (``0022`` allows that for ``MINT_CLAIM`` only as ``CLAIM_EXPIRED`` with no mined
-        attempt); anything else, expiry included, is ``STILL_OPEN``. A terminal claim answers its own state and is
+        attempt); anything else, expiry and any action carrying a ``quarantine_reason`` included, is ``STILL_OPEN``. A terminal claim answers its own state and is
         never written. Raises :class:`ClaimNotFound`, :class:`ClaimVersionStale` and ``CommitOutcomeUnknown``."""
         require(type(claim_id) is bytes and len(claim_id) == 32, "claim_id")
         require_int(expected_version, "expected_version", minimum=1)
@@ -385,7 +385,7 @@ class PostgresFaucetStore:
                 raise ClaimVersionStale
             action = tx.execute(
                 text(
-                    "SELECT state FROM chain_actions WHERE chain_id = :chain AND target_contract = :contract"
+                    "SELECT state, quarantine_reason FROM chain_actions WHERE chain_id = :chain AND target_contract = :contract"
                     " AND deployment_id = :deployment AND action_id = :claim AND kind = 'MINT_CLAIM'"
                     " AND obligation_id = :obligation"
                 ),
@@ -396,8 +396,10 @@ class PostgresFaucetStore:
                     "claim": claim_id,
                     "obligation": row.id,
                 },
-            ).scalar()
-            target = {"SUCCEEDED": FinishResult.MINTED, "NOT_APPLICABLE": FinishResult.RELEASED}.get(action)
+            ).first()
+            if action is None or action.quarantine_reason is not None:
+                return FinishResult.STILL_OPEN  # a quarantined action never frees or mints, even when closed
+            target = {"SUCCEEDED": FinishResult.MINTED, "NOT_APPLICABLE": FinishResult.RELEASED}.get(action.state)
             if target is None:
                 return FinishResult.STILL_OPEN
             tx.execute(
