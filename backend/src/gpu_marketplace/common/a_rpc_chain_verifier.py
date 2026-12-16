@@ -81,16 +81,105 @@ def _address(value: object) -> str:
     return value.lower()
 
 
-def _normal(value: object) -> object:
-    if isinstance(value, bytes):
-        return "0x" + value.hex()
-    if isinstance(value, tuple):
-        return tuple(_normal(item) for item in value)
-    if isinstance(value, list):
-        return tuple(_normal(item) for item in value)
-    if isinstance(value, str) and value.startswith("0x"):
-        return value.lower()
-    return value
+def _normal(value: object, abi_output: Mapping[str, Any]) -> object:
+    """Normalize a decoded getter value according to its ABI type."""
+    if not isinstance(abi_output, Mapping):
+        raise _failure(RpcErrorKind.ABI_DECODE)
+    kind = abi_output.get("type")
+    if not isinstance(kind, str):
+        raise _failure(RpcErrorKind.ABI_DECODE)
+
+    array = re.fullmatch(r"(.+)\[([0-9]*)\]", kind)
+    if array:
+        if not isinstance(value, (tuple, list)):
+            raise _failure(RpcErrorKind.CONTRACT_MISMATCH)
+        element_kind, fixed_length = array.groups()
+        if fixed_length == "0":
+            raise _failure(RpcErrorKind.ABI_DECODE)
+        if fixed_length and len(value) != int(fixed_length):
+            raise _failure(RpcErrorKind.CONTRACT_MISMATCH)
+        element_output = dict(abi_output)
+        element_output["type"] = element_kind
+        return tuple(_normal(item, element_output) for item in value)
+
+    if kind == "tuple":
+        components = abi_output.get("components")
+        if not isinstance(components, Sequence) or isinstance(components, (str, bytes)):
+            raise _failure(RpcErrorKind.ABI_DECODE)
+        if any(not isinstance(component, Mapping) for component in components):
+            raise _failure(RpcErrorKind.ABI_DECODE)
+        if not isinstance(value, (tuple, list)) or len(value) != len(components):
+            raise _failure(RpcErrorKind.CONTRACT_MISMATCH)
+        return tuple(_normal(item, component) for item, component in zip(value, components, strict=True))
+
+    if kind == "string":
+        if not isinstance(value, str):
+            raise _failure(RpcErrorKind.CONTRACT_MISMATCH)
+        return value
+
+    if kind == "address":
+        return _address(value)
+
+    if kind == "bytes" or re.fullmatch(r"bytes[0-9]+", kind):
+        if isinstance(value, bytes):
+            raw = value
+        elif isinstance(value, str) and re.fullmatch(r"0x(?:[0-9a-fA-F]{2})*", value):
+            raw = bytes.fromhex(value[2:])
+        else:
+            raise _failure(RpcErrorKind.CONTRACT_MISMATCH)
+        fixed_bytes = re.fullmatch(r"bytes([0-9]+)", kind)
+        if fixed_bytes:
+            size = int(fixed_bytes.group(1))
+            if not 1 <= size <= 32:
+                raise _failure(RpcErrorKind.ABI_DECODE)
+            if len(raw) != size:
+                raise _failure(RpcErrorKind.CONTRACT_MISMATCH)
+        return "0x" + raw.hex()
+
+    integer = re.fullmatch(r"(u?)int([0-9]*)", kind)
+    if integer:
+        is_unsigned = bool(integer.group(1))
+        bits = int(integer.group(2) or "256")
+        if bits < 8 or bits > 256 or bits % 8:
+            raise _failure(RpcErrorKind.ABI_DECODE)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise _failure(RpcErrorKind.CONTRACT_MISMATCH)
+        lower = 0 if is_unsigned else -(1 << (bits - 1))
+        upper = (1 << bits) if is_unsigned else (1 << (bits - 1))
+        if not lower <= value < upper:
+            raise _failure(RpcErrorKind.CONTRACT_MISMATCH)
+        return value
+
+    if kind == "bool":
+        if type(value) is not bool:
+            raise _failure(RpcErrorKind.CONTRACT_MISMATCH)
+        return value
+
+    raise _failure(RpcErrorKind.ABI_DECODE)
+
+
+def _normal_outputs(values: Sequence[object], outputs: Sequence[Mapping[str, Any]]) -> object:
+    if (
+        not isinstance(values, (tuple, list))
+        or not isinstance(outputs, Sequence)
+        or isinstance(outputs, (str, bytes))
+        or len(values) != len(outputs)
+    ):
+        raise _failure(RpcErrorKind.CONTRACT_MISMATCH)
+    if any(not isinstance(output, Mapping) for output in outputs):
+        raise _failure(RpcErrorKind.ABI_DECODE)
+    normalized = tuple(_normal(value, output) for value, output in zip(values, outputs, strict=True))
+    return normalized[0] if len(normalized) == 1 else normalized
+
+
+def _normal_expected_output(value: object, outputs: Sequence[Mapping[str, Any]]) -> object:
+    if len(outputs) == 1:
+        values = (value,)
+    elif isinstance(value, (tuple, list)):
+        values = value
+    else:
+        raise _failure(RpcErrorKind.CONTRACT_MISMATCH)
+    return _normal_outputs(values, outputs)
 
 
 def _method_artifacts(contract: str, name: str) -> tuple[bytes, Mapping[str, Any]]:
@@ -376,12 +465,20 @@ async def verify_manifest_snapshot(
         observed_getters: dict[str, object] = {}
         for name, expected in _expected_getters(manifest, contract).items():
             observed = await _call_getter(client, contract, address, name, block)
-            normalized = _normal(observed[0] if len(observed) == 1 else observed)
-            if normalized != _normal(expected):
+            _, getter_abi = _method_artifacts(contract, name)
+            outputs = getter_abi.get("outputs")
+            if not isinstance(outputs, Sequence) or isinstance(outputs, (str, bytes)):
+                raise _failure(RpcErrorKind.ABI_DECODE)
+            normalized = _normal_outputs(observed, outputs)
+            if normalized != _normal_expected_output(expected, outputs):
                 raise _failure(RpcErrorKind.CONTRACT_MISMATCH)
             observed_getters[name] = normalized
         if contract == "JobEscrow":
             domain = await _call_getter(client, contract, address, "eip712Domain", block)
+            _, domain_abi = _method_artifacts(contract, "eip712Domain")
+            domain_outputs = domain_abi.get("outputs")
+            if not isinstance(domain_outputs, Sequence) or isinstance(domain_outputs, (str, bytes)):
+                raise _failure(RpcErrorKind.ABI_DECODE)
             fields, name, version, observed_chain, verifying, salt, extensions = domain
             if (
                 fields != b"\x0f"
@@ -396,7 +493,7 @@ async def verify_manifest_snapshot(
             domain_hash = "0x" + _domain_separator(name, version, observed_chain, address).hex()
             if domain_hash != manifest["eip712"]["domainSeparator"].lower():
                 raise _failure(RpcErrorKind.CONTRACT_MISMATCH)
-            observed_getters["eip712Domain"] = _normal(domain)
+            observed_getters["eip712Domain"] = _normal_outputs(domain, domain_outputs)
             observed_getters["domainSeparator"] = domain_hash
         getter_values[contract] = MappingProxyType(observed_getters)
         role_members[contract] = MappingProxyType(

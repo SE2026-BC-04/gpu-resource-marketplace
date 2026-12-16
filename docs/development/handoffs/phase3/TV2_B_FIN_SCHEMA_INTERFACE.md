@@ -56,6 +56,19 @@ Foreign keys to `users` and `workers` are `RESTRICT`. No role below receives `DE
 - Only `RESERVED` to `MINTED` (its action is `SUCCEEDED`) or to `RELEASED` (its action is `NOT_APPLICABLE`). A `CONFLICT` or unresolved action keeps the reservation. Expiry alone never releases it.
 - **Cap and cooldown:** every `RESERVED` and `MINTED` row counts. Reservation takes one transaction-scoped advisory lock per token deployment key, then checks the account cooldown, the wallet cooldown and the day's sum, then inserts, in `READ COMMITTED`. The lock uses a key space disjoint from the Worker locks. No extra counter table.
 
+### 2.1.1 B04A wallet binding as implemented by `0021_wallet_binding_schema`
+
+PROPOSED: built on the B04A port and the tables of §2.1, ahead of TV3's confirmation and of a G3 decision for this DDL and ACL (DEC-P3-BFIN-B04B-G3-01 covers B04B only). It is not for landing until both exist. `provider_registrations` and `faucet_claims` are not part of it.
+
+- `wallet_bindings` and `wallet_challenges` with the columns and unique keys of §2.1, grants as in the matrix of §3. No runtime role holds `DELETE`.
+- Guards (`SECURITY INVOKER`): a binding is inserted `ACTIVE` with version one above the account's highest and only changes to `REVOKED`; a challenge is consumed once, while `clock_timestamp() < expires_at`, and nothing else in it changes.
+- `issued_at` and `expires_at` are whole milliseconds (`CHECK`), the precision of the signed message; the adapter truncates the lifetime to milliseconds too.
+- Adapter `repositories/wallet.PostgresWalletStore(unit_of_work)` as `API_IDENTITY`. Lock order: nonce advisory lock, account-and-chain advisory lock, challenge row. `read_challenge` and `read_binding` take those locks, so they settle an unknown COMMIT.
+- An address already `ACTIVE` for another account gives `AddressInUse` and leaves the challenge unused. A disabled or foreign account gives `NotFound`.
+- `consume_and_bind` requires purpose `BIND` when the account has no `ACTIVE` binding on the chain and `REBIND` when it has one; otherwise `PurposeMismatch`, with the challenge unused and no binding changed.
+- `read_challenge` of a consumed challenge returns the binding that consumption made (account, chain, address, version = stored `binding_version` + 1), even if it was revoked later. It is commit evidence; `read_binding` gives the current state. This relies on a binding being revoked only by the rebind that replaces it; an unbind path would have to revisit it.
+- The downgrade refuses while either table holds a row. No cleanup or retention of expired challenges is implemented.
+
 ### 2.2 B04B: finalized projection (A-IDX)
 
 **`indexer_checkpoints`**: primary key = deployment key (emitting contract); `block_number`; `block_hash`; `generation`; `quarantine_reason` (null when healthy).
@@ -72,6 +85,31 @@ Foreign keys to `users` and `workers` are `RESTRICT`. No role below receives `DE
 - Provider reference and version are not in `EscrowFunded`; they come from the intent, or from a finalized `getEscrow` read.
 
 **`escrow_intents`** (backend terms, so a projection can be compared with what was quoted): `intent_id`; deployment key; `escrow_id` (unique with the key); `payer`; `payee`; `amount`; `expires_at`; `provider_ref`; `provider_version`; `payer_binding_id`. Written once and immutable after (see open point 2 on the pre-quote row). A mismatch with `chain_escrows` quarantines; neither row is rewritten.
+
+**`indexer_initialization_changes`**: primary key `(chain_id, tx_hash, log_index)`; deployment key; `escrow_id`; `change` (`FUNDED`, `BOUND`, `PAID`, `REFUNDED`); `payer`, `payee`, `amount`, `expires_at`, all set for `FUNDED` and all null otherwise; foreign key (deployment key, `tx_hash`, `log_index`) to `chain_events`. The original projection changes of the deployment block, append-only.
+
+### 2.2.2 B04B as implemented by `0020_chain_index_schema`
+
+Authorized by TV1 decision DEC-P3-BFIN-B04B-G3-01 on [#252](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/252), for this escrow-only slice. It accepts no B-FIN-SCHEMA or A-IDX runtime, creates no login and authorizes no deployment. The status text at the top of this file still applies to every other part.
+
+`checkpoints` below is `indexer_checkpoints`, which also holds the fixed `deploy_block_number`.
+
+| Table | `gpm_indexer_rw` | `gpm_api_rw`, `gpm_manager_rw` |
+|---|---|---|
+| `indexer_checkpoints` | S, I, U(`block_number`, `block_hash`, `generation`, `quarantine_reason`) | S |
+| `chain_blocks` | S, I | - |
+| `chain_events` | S, I | - |
+| `chain_escrows` | S, I, U(`state`, `binding_tx_hash`, `binding_log_index`, `terminal_tx_hash`, `terminal_log_index`, `version`) | S |
+| `indexer_initialization_changes` | S, I | - |
+
+- All grants are column grants. `gpm_indexer_rw` also has `CONNECT` and schema `USAGE`. No role has `DELETE` or `TRUNCATE`.
+- The `gpm_relay_rw` read grants of section 3 come with B04D, which creates that role. Provider registration stays in B04B-P.
+- **Serialization.** One transaction advisory lock per deployment key: `pg_advisory_xact_lock(hashtextextended('chain_index:' || chain_id || ':' || encode(contract, 'hex') || ':' || encode(deployment_id, 'hex'), 0))`. The insert guards of blocks, events, initialization changes and checkpoints and the escrow guard take it. The adapter takes it before it writes, and `read_initialization` takes it before it reads, so "absent" means rolled back.
+- **Sealing.** `start_stream` inserts the deployment block, its ordered events, the initialization changes, the initial escrows and the generation-0 checkpoint in one transaction. The checkpoint seals the proof: afterwards no initialization change, and no event or block at or below the checkpoint, is accepted. At `COMMIT`, a deferred guard refuses a change whose event is not in the block named by `deploy_block_number`.
+- **Proof reconstruction** (`InitializationProof`, [#242](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/242)): the block is `chain_blocks` at `deploy_block_number`; the events are `chain_events` of that block in `log_index` order; the changes are `indexer_initialization_changes` of the deployment key in `log_index` order; the deployment-time escrow snapshots are derived from those changes. The live `chain_escrows` rows are never used.
+- A stream that was never initialized has no checkpoint row, so there is nothing to quarantine.
+- **Adapter** (`repositories/chain_index.py`, identity `gpm_indexer_app`; runtime wiring is not part of it). Behind a checkpoint, `apply_finalized` returns `STALE_CHECKPOINT` when the stored blocks and events equal the batch up to the checkpoint and `CONFLICT` when they differ; ahead of it, or with a wrong parent hash, `GAP`. Quarantining a quarantined stream at its current generation returns `QUARANTINED` and keeps the first reason. A lost `COMMIT` raises `CommitOutcomeUnknown`; any other database failure raises `ChainIndexUnavailable` with nothing durable.
+- **Downgrade** refuses while any of the five tables holds a row.
 
 ### 2.2.1 `escrow_intents` with its pre-quote row (PROPOSED)
 
@@ -99,6 +137,15 @@ TV4 answered `ACK_WITH_ACTIONS` on #215 at `7cfa475`: `escrow_intents` is the si
   - Version check and increase share the Listing lock and unit of work; a stale commercial write rejects every field.
   - **`PATCH` direction (D3):** the new versioned commercial write takes `expected_listing_version` as a canonical decimal string. It is not mandatory for v1 Create or `PATCH`, and the mock price is not reinterpreted. A legacy edit that really changes a commercial field also bumps `listing_version`. API-LIST-01..08 and authorization are unchanged.
   - **Open for TV4 and TV2:** exact DTO, routing, error mapping and coexistence tests, before the public API is implemented.
+
+**As implemented by `0023_escrow_intent_schema` (PROPOSED, no G3).** Port: `escrow_intents/ports.py`; adapter: `repositories/escrow_intents.py`; pins: `storage_attachment_pins` with `pin_attachment` in the storage repository. Differences from the table above and still open:
+
+- The quote group is written in two steps (`SIGNING.md` section 1.3): `commit_quote` sets `quote_committed_at` and the terms, which now include `payer_binding_version`; TV4 signs outside any transaction; `publish_quote` sets `signature` (65 bytes) and `quote_published_at`. Both are written once. "Quoted" in the rules above means committed.
+- `commit_quote`, `publish_quote` and `release_quote` refuse alike (`NOT_PENDING`, `DEADLINE_PASSED`, `PAYER_BINDING_STALE`) and then return no quote, so a signature is never handed out for an expired, decided or stale intent. The deadline and the binding are read after every lock wait; the binding under the account lock of `consume_and_bind`. `read_intent` never carries the signature. The re-check at admission belongs to B-ADMIT, and the payee side is TV4's.
+- `attachment_object_id` is the client's chosen object. The pin names it, or a `TEMP_JOB` snapshot whose `source_object_id` is it; `find_snapshot` recovers a finished snapshot after the original is deleted.
+- Open: `gpu_listings` has no version or funded price columns yet, so nothing in these calls re-checks `listing_version` or `price_version`. TV4's Listing comparison runs before `publish_quote` without a fence until that revision exists.
+- `listing_id` has no foreign key, so deleting a legacy Listing behaves as before; `create_intent` checks that it exists.
+- Only `gpm_api_rw` has grants. Reads for the Indexer, Relayer and Manager and `UPDATE` of the decision columns wait for their consumers and B-ADMIT.
 
 ### 2.3 B04D: actions, attempts, nonce lanes (A-RELAY)
 
@@ -145,6 +192,21 @@ TV4 answered `ACK_WITH_ACTIONS` on #215 at `7cfa475`: `escrow_intents` is the si
 - Enforced by guard, not only by the port: `open_nonce` and `open_action_ref` are cleared only together, and only when an attempt with exactly that `(chain_id, signer, nonce = open_nonce, action_ref = open_action_ref)` is `MINED_*`; an attempt becomes `CANNOT_TAKE_EFFECT` only when a sibling of the same chain, signer, nonce and action is `MINED_*`.
 - A new lease needs the previous one to be null or expired by the database clock, and increments `lease_generation`.
 - **Expiry fences by itself (R215-06).** A lane write or an attempt write is accepted only while `lease_owner` and `lease_generation` match and `clock_timestamp() < lease_expires_at`, checked under the lane row lock. An expired holder gets `StaleLane` even if nobody has claimed the lane; it claims again, which raises the generation. A guard enforces the expiry check, not only the port.
+
+### 2.3.1 B04D as implemented by `0022_chain_relay_schema`
+
+PROPOSED: built on the A-RELAY port and the tables of §2.3, ahead of a G3 decision for this DDL and ACL (DEC-P3-BFIN-B04B-G3-01 covers B04B only). It is not for landing until that decision exists.
+
+- `chain_actions` (row level security), `chain_nonce_lanes`, `chain_tx_attempts`, with `SECURITY INVOKER` guards for the rules of §2.3. The insert guard computes `call_fingerprint`. No runtime role holds `DELETE`.
+- New group `gpm_relay_rw` for the login `gpm_relay_app` (identity `RELAY_IDENTITY`). The migration creates no login. The group also gets the deferred reads on `indexer_checkpoints`, `chain_blocks`, `chain_events` and `chain_escrows`.
+- Inserts: API `MINT_CLAIM`, Manager the four provider kinds. `BIND`, `SETTLE` and `PUBLISH` have no inserting role yet. `gpm_anchor_rw`, the anchor tables and `escrow_intents` are not part of it.
+- A writer enqueues inside its own transaction with `repositories.chain_relay.enqueue_action(tx, action)`; `PostgresChainActionStore(unit_of_work)` is the stand-alone writer and readback. A key already used by an action the writer cannot see answers `ActionConflict`.
+- Adapter `PostgresRelayStore(unit_of_work, signed_bytes_match=...)`. It checks that `tx_hash` is Keccak-256 of `signed_tx`. The rest of the binding (chain, signer, nonce, recipient, data, value, digest) is the injected `signed_bytes_match(action, lane_key, nonce, signed_tx)`, because no transaction decoder is an approved backend dependency. **Open:** which component owns that decoder; proposed: the adapter, once C-WALLET's `coincurve` is on `main`.
+- Lock order: lane advisory lock, action advisory lock, transaction-hash advisory lock, then rows. Every readback takes the lock of the write it settles.
+- A lane owner may renew its own live lease; another owner waits for expiry, as the port states. Every claim raises the generation, so this narrows the sentence of §2.3 about a new lease.
+- `close_action` also requires a checkpoint of the stream at or above the proof block that is not quarantined, and a proof block not older than any block recorded on the action's attempts.
+- A stored `tx_hash` presented again to `open_attempt` answers `BytesMismatch`; the readback is `read_attempt`.
+- The downgrade refuses while any of the three tables holds a row.
 
 ### 2.4 Anchor obligation and salt (D15-01, D15-04)
 
@@ -299,7 +361,7 @@ Value types, all frozen dataclasses. `bytes32` and `address` are `bytes` of exac
 |---|---|
 | `issue_challenge(user, chain, address, domain, purpose, binding_version, nonce_digest, render, ttl)` | `Issued` with the stored message |
 | `load_challenge(challenge_id, user)`; `read_binding(user, chain)` | the stored challenge; the active binding, or none |
-| `consume_and_bind(challenge_id, user)` | `Bound(version)`, `NotFound`, `Expired`, `Consumed` (every second submission), `AddressInUse`, `StaleVersion` |
+| `consume_and_bind(challenge_id, user)` | `Bound(version)`, `NotFound`, `Expired`, `Consumed` (every second submission), `AddressInUse`, `StaleVersion`, `PurposeMismatch` (proposed) |
 | `reserve_claim(user, request_key, fingerprint, binding_id, recipient, claim_epoch, expires_at, limits, action)` | `Reserved`, `AlreadyReserved`, `KeyReused` (other fingerprint), `Cooldown(until)`, `CapReached`, `BindingStale` (also a recipient or chain that does not match the binding) |
 | `finish_claim(claim_id, expected_version)` | `Minted`, `Released`, `StillOpen` |
 

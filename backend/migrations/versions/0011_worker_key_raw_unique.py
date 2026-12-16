@@ -32,7 +32,7 @@ depends_on: Union[str, Sequence[str], None] = None
 
 PARENT = "0010_settlement_fence"
 # A later revision adds its exact id here; no descendant is accepted automatically.
-APPROVED_HEADS = (revision, "0012_key_provisioning_grants", "0013_worker_security_hold", "0014_gate_b_recovery", "0015_job_purge", "0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema")
+APPROVED_HEADS = (revision, "0012_key_provisioning_grants", "0013_worker_security_hold", "0014_gate_b_recovery", "0015_job_purge", "0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions")
 TABLE = "worker_public_keys"
 CONSTRAINT = "uq_worker_public_keys_raw"
 NAMED_KEY_IDS = 20

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 from types import MappingProxyType
 import re
-from typing import Mapping, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence
 
 from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey
 from gpu_marketplace.chain_index.ports import (
@@ -156,7 +157,7 @@ class BoundedEscrowIndexer:
         self._pending = (
             ((unfinalized_from, head.number),) if unfinalized_from is not None else ()
         )
-        checkpoint = self._store.read_checkpoint(self._cfg.stream)
+        checkpoint = await self._store_call("read_checkpoint", self._cfg.stream)
         if checkpoint is None:
             if finalized_height < self._cfg.deploy_block:
                 self._pending = ()
@@ -177,11 +178,13 @@ class BoundedEscrowIndexer:
                 return await self._quarantine(None, "FINALIZED_REORG")
             initialization_readback: InitializationReadback | None = None
             try:
-                started = self._store.start_stream(
+                started = await self._store_call(
+                    "start_stream",
                     self._cfg.stream, deploy, deployment_events, deployment_changes
                 )
             except CommitOutcomeUnknown:
-                initialization_readback = self._store.read_initialization(
+                initialization_readback = await self._store_call(
+                    "read_initialization",
                     self._cfg.stream, deploy.number, deployment_escrow_ids
                 )
                 if initialization_applied(
@@ -197,8 +200,8 @@ class BoundedEscrowIndexer:
                     return await self._quarantine(None, "START_OUTCOME_CONFLICT")
             if started is StartResult.CONFLICT:
                 return await self._quarantine(None, "DEPLOYMENT_BLOCK_CONFLICT")
-            initialized = initialization_readback or self._store.read_initialization(
-                self._cfg.stream, deploy.number, deployment_escrow_ids
+            initialized = initialization_readback or await self._store_call(
+                "read_initialization", self._cfg.stream, deploy.number, deployment_escrow_ids
             )
             if not initialization_applied(
                 initialized, self._cfg.stream, deploy, deployment_events, deployment_changes
@@ -238,11 +241,14 @@ class BoundedEscrowIndexer:
             changes = tuple(item.change for item in logs if item.change is not None)
             expected_generation = checkpoint.generation
             try:
-                result = self._store.apply_finalized(
+                result = await self._store_call(
+                    "apply_finalized",
                     self._cfg.stream, expected_generation, checkpoint.block_number, blocks, events, changes
                 )
             except CommitOutcomeUnknown:
-                readback = self._store.read_batch(self._cfg.stream, first, last)
+                readback = await self._store_call(
+                    "read_batch", self._cfg.stream, first, last
+                )
                 if batch_applied(readback, blocks, events):
                     result = ApplyResult.APPLIED
                 elif (readback.checkpoint is not None
@@ -252,14 +258,15 @@ class BoundedEscrowIndexer:
                       and readback.checkpoint.quarantine_reason is None
                       and not readback.blocks and not readback.events):
                     # Locking readback proved rollback. Re-submit the same immutable batch once.
-                    result = self._store.apply_finalized(
+                    result = await self._store_call(
+                        "apply_finalized",
                         self._cfg.stream, expected_generation, checkpoint.block_number, blocks, events, changes
                     )
                 else:
                     conflict_generation = readback.checkpoint.generation if readback.checkpoint is not None else checkpoint.generation
                     return await self._quarantine(conflict_generation, "UNKNOWN_COMMIT_CONFLICT")
             if result is ApplyResult.APPLIED:
-                checkpoint = self._store.read_checkpoint(self._cfg.stream)
+                checkpoint = await self._store_call("read_checkpoint", self._cfg.stream)
                 if checkpoint is None:
                     raise ChainIndexFault("CHECKPOINT_READBACK_MISSING")
                 if checkpoint.quarantine_reason is not None:
@@ -293,15 +300,36 @@ class BoundedEscrowIndexer:
             checkpoint.block_number, applied, unfinalized_from, backlog_from
         )
 
+    async def _store_call(self, method: str, *args: object) -> Any:
+        """Run one persistence operation and await it when the supplied store is async.
+
+        The native ChainIndexStore contract remains synchronous. Manager-owned runtime
+        adapters expose awaitable methods so each DB operation can have its own bounded
+        admission and report-bound cleanup lifetime; awaiting them here keeps that scope
+        separate from the surrounding RPC work. Synchronous stores remain supported for
+        direct adapter use and tests.
+        """
+        result = getattr(self._store, method)(*args)
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
     async def _quarantine(self, generation: int | None, reason: str) -> CycleResult:
         self._pending = ()
-        current = self._store.read_checkpoint(self._cfg.stream)
+        current = await self._store_call("read_checkpoint", self._cfg.stream)
+        if current is None:
+            # Before initialization there is no durable checkpoint row to quarantine.
+            # Preserve the observed chain fault instead of translating the provider's
+            # expected stale-row result into STALE_GENERATION.
+            raise ChainIndexFault(reason)
         if generation is None:
-            generation = current.generation if current is not None else 0
+            generation = current.generation
         try:
-            result = self._store.quarantine(self._cfg.stream, generation, reason)
+            result = await self._store_call(
+                "quarantine", self._cfg.stream, generation, reason
+            )
         except CommitOutcomeUnknown:
-            observed = self._store.read_checkpoint(self._cfg.stream)
+            observed = await self._store_call("read_checkpoint", self._cfg.stream)
             if observed is None or observed.quarantine_reason != reason or observed.generation <= generation:
                 raise ChainIndexFault("QUARANTINE_OUTCOME_UNRESOLVED") from None
             result = QuarantineResult.QUARANTINED

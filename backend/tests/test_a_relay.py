@@ -308,6 +308,146 @@ def test_proof_and_indexer(relay):
     relay.send.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("kind", "precondition"),
+    [
+        (p.ActionKind.MINT_CLAIM, p.PreconditionCode.CLAIM_EXPIRED),
+        (p.ActionKind.BIND, p.PreconditionCode.ESCROW_EXPIRED),
+        (p.ActionKind.SETTLE, p.PreconditionCode.ESCROW_STATE_PASSED),
+        (p.ActionKind.UPDATE_PROVIDER, p.PreconditionCode.PROVIDER_VERSION_PASSED),
+    ],
+)
+@pytest.mark.parametrize("replace_live_attempt", [False, True], ids=["rebroadcast", "replace"])
+def test_live_attempt_progresses_when_finalized_precondition_is_false(
+    relay, kind, precondition, replace_live_attempt
+):
+    action = vector_action(kind)
+    worker = replace(relay, role=p.SIGNER_ROLE_OF[kind])
+    worker.store.read_lane.return_value = replace(STATE, role=worker.role)
+    persist_attempt = worker.store.open_attempt.side_effect
+
+    def persist_with_role(claim, tx):
+        result = persist_attempt(claim, tx)
+        worker.store.read_lane.return_value = replace(
+            worker.store.read_lane.return_value, role=worker.role
+        )
+        return result
+
+    worker.store.open_attempt.side_effect = persist_with_role
+    item = replace(ITEM, action=action)
+    view = replace(
+        VIEW,
+        fingerprint=action.call_fingerprint(),
+        proof=replace(PROOF, deployment=action.deployment, action_id=action.action_id),
+    )
+
+    assert worker.step(item, view) == "SUBMITTED"
+    (first,) = worker.store.read_attempts.return_value
+    worker.send.reset_mock()
+    worker.store.authorize_send.reset_mock()
+
+    finalized = replace(view, proof=replace(view.proof, precondition_code=precondition))
+    if replace_live_attempt:
+        worker.sign.return_value = b"replacement"
+        result = worker.step(item, finalized, replace_hash=first.tx_hash)
+        assert result == "SUBMITTED"
+        replacement_tx = worker.store.open_attempt.call_args.args[1]
+        assert replacement_tx.replaces == first.attempt_id
+        assert replacement_tx.nonce == first.nonce
+        worker.send.assert_called_once_with(b"replacement")
+    else:
+        assert worker.step(item, finalized) == "SUBMITTED"
+        worker.store.open_attempt.assert_called_once()
+        worker.store.authorize_send.assert_called_once_with(CLAIM, first.attempt_id)
+        worker.send.assert_called_once_with(first.signed_tx)
+
+
+def test_live_attempt_progresses_when_finalized_digest_event_is_present(relay):
+    assert relay.step(ITEM, VIEW) == "SUBMITTED"
+    (first,) = relay.store.read_attempts.return_value
+    proof = replace(PROOF, digest_at_block=ACTION.expected_digest, event=(b"m" * 32, 0))
+
+    assert relay.step(ITEM, replace(VIEW, proof=proof)) == "SUBMITTED"
+    relay.store.open_attempt.assert_called_once()
+    relay.store.authorize_send.assert_called_with(CLAIM, first.attempt_id)
+    relay.send.assert_called_with(first.signed_tx)
+
+
+def test_resume_skips_waiting_action_without_open_attempt_and_advances(relay):
+    action_b = vector_action(p.ActionKind.REGISTER_PROVIDER)
+    action_id_b = b"b" * 32
+    business_id_b = b"c" * 32
+    calldata_b = bytearray(action_b.calldata)
+    calldata_b[4:36] = business_id_b
+    calldata_b[-32:] = action_id_b
+    payload = bytes(calldata_b[4:-32])
+    digest_preimage = (
+        transaction_hash(b"FOXISM:ACTION:V1")
+        + action_b.deployment.deployment_id
+        + action_b.deployment.contract.rjust(32, b"\0")
+        + action_b.selector.ljust(32, b"\0")
+        + payload
+    )
+    action_b = replace(
+        action_b,
+        action_id=action_id_b,
+        business_id=business_id_b,
+        calldata=bytes(calldata_b),
+        expected_digest=transaction_hash(digest_preimage),
+        obligation_id=UUID(int=77),
+    )
+    item_b = p.PendingAction(UUID(int=3), action_b, 1, NOW)
+    relay.store.next_pending.return_value = (ITEM, item_b)
+    relay.store.read_action_state.side_effect = lambda ref: p.ActionState(ref, "PENDING", 1, None)
+    attempts_by_action = {ITEM.action_ref: (), item_b.action_ref: ()}
+    relay.store.read_attempts.side_effect = lambda ref: attempts_by_action[ref]
+
+    def persist(claim, tx):
+        row = p.StoredAttempt(
+            UUID(int=90),
+            tx.action_ref,
+            tx.nonce,
+            tx.signed_tx,
+            tx.tx_hash,
+            "UNRESOLVED",
+            None,
+            None,
+            replaces=tx.replaces,
+            cleared_block_number=tx.cleared_block_number,
+            cleared_block_hash=tx.cleared_block_hash,
+            receipt_status=None,
+            event=None,
+        )
+        attempts_by_action[tx.action_ref] = (row,)
+        relay.store.read_attempt.return_value = row
+        relay.store.read_lane.return_value = replace(
+            STATE, open_nonce=tx.nonce, open_action_ref=tx.action_ref, next_nonce=tx.nonce + 1
+        )
+        relay.store.authorize_send.return_value = p.SendAuthorization(tx.signed_tx, None)
+        return p.OpenedAttempt(p.OpenAttemptResult.OPENED, row.attempt_id)
+
+    relay.store.open_attempt.side_effect = persist
+    observed = []
+
+    def observe(item):
+        observed.append(item.action_ref)
+        if item.action_ref == ITEM.action_ref:
+            proof = replace(PROOF, precondition_code=p.PreconditionCode.PROVIDER_VERSION_PASSED)
+            return replace(VIEW, proof=proof)
+        return replace(
+            VIEW,
+            fingerprint=item.action.call_fingerprint(),
+            proof=replace(PROOF, deployment=item.action.deployment, action_id=item.action.action_id),
+        )
+
+    assert relay.resume(2, observe) == "SUBMITTED"
+    assert observed == [ITEM.action_ref, item_b.action_ref]
+    relay.store.open_attempt.assert_called_once()
+    submitted_tx = relay.store.open_attempt.call_args.args[1]
+    assert submitted_tx.action_ref == item_b.action_ref
+    relay.send.assert_called_once_with(submitted_tx.signed_tx)
+
+
 def test_conflicts(relay):
     with pytest.raises(ChainValueError):
         relay.step(ITEM, replace(VIEW, fingerprint=bytes(32)))

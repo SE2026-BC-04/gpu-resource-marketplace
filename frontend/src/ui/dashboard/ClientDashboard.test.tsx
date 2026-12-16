@@ -29,6 +29,7 @@ function apiWith(listJobs: JobsApi["listJobs"]): JobsApi {
   return {
     listJobs,
     getJob: vi.fn(),
+    getSignedResult: vi.fn(),
     submitJob: vi.fn(),
     cancelJob: vi.fn(),
   };
@@ -80,5 +81,34 @@ describe("ClientDashboard", () => {
     expect(await screen.findByText("33333333-3333-4333-8333-333333333337")).toBeInTheDocument();
     await act(async () => pending[0]({ items: [job("33333333-3333-4333-8333-333333333338", "FAILED")], next_cursor: null }));
     expect(screen.queryByText("33333333-3333-4333-8333-333333333338")).not.toBeInTheDocument();
+  });
+
+  it("refreshes the current role-scoped Job snapshot on demand", async () => {
+    const first = job("33333333-3333-4333-8333-333333333341", "QUEUED");
+    const refreshed = job("33333333-3333-4333-8333-333333333342", "RUNNING");
+    const pending: Array<(page: JobCollectionResponse) => void> = [];
+    const listJobs = vi.fn<JobsApi["listJobs"]>(() => new Promise((resolve) => pending.push(resolve)));
+    const api = apiWith(listJobs);
+
+    render(<ClientDashboard api={api} user={CLIENT} />);
+
+    const refresh = screen.getByRole("button", { name: "Refresh Jobs" });
+    expect(refresh).toBeDisabled();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => pending[0]({ items: [first], next_cursor: "opaque-next" }));
+    expect(await screen.findByRole("link", { name: `Open details for Job ${first.id}` })).toBeInTheDocument();
+    expect(refresh).toBeEnabled();
+
+    fireEvent.click(refresh);
+    await waitFor(() => expect(pending).toHaveLength(2));
+    expect(refresh).toBeDisabled();
+    fireEvent.click(refresh);
+    expect(listJobs).toHaveBeenCalledTimes(2);
+    await act(async () => pending[1]({ items: [refreshed], next_cursor: null }));
+
+    expect(await screen.findByRole("link", { name: `Open details for Job ${refreshed.id}` })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: `Open details for Job ${first.id}` })).not.toBeInTheDocument();
+    expect(listJobs).toHaveBeenCalledTimes(2);
+    expect(listJobs).toHaveBeenNthCalledWith(2, { scope: "mine", limit: 20 }, expect.any(AbortSignal));
   });
 });

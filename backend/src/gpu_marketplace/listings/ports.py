@@ -13,6 +13,7 @@ from typing import Protocol
 from uuid import UUID
 
 from .models import (
+    FundedPrice,
     ListingChanges,
     ListingPosition,
     ListingQuery,
@@ -20,6 +21,14 @@ from .models import (
     ListingStatus,
     WorkerProfile,
 )
+
+
+class StaleListingVersion(Exception):
+    """``expected_listing_version`` differs from the locked Listing; nothing was written."""
+
+
+class ListingVersionExhausted(Exception):
+    """A managed version is at its maximum and the write would move it; nothing was written."""
 
 
 class WorkerReader(Protocol):
@@ -51,6 +60,17 @@ class ListingRepository(Protocol):
         ...
 
     def set_status(self, listing_id: UUID, status: ListingStatus) -> ListingRecord: ...
+
+    def set_funded_price(
+        self, listing_id: UUID, *, expected_listing_version: int, price_per_gpu_second_base_units: int | None
+    ) -> FundedPrice:
+        """The only writer of the funded unit price (null clears). Needs the row lock.
+
+        Compares ``expected_listing_version`` with the locked row (``StaleListingVersion``, nothing written), refuses
+        when a version is at its maximum (``ListingVersionExhausted``) and writes only where the version trigger of
+        ``0024`` is present and enabled. An equal price writes nothing and moves no version.
+        """
+        ...
 
 
 class JobConstraintReader(Protocol):

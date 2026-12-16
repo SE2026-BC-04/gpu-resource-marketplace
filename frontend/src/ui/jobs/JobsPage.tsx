@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
 import type { AuthUser } from "../../api/auth";
@@ -8,7 +8,9 @@ import {
   JobsApiError,
   JOB_STATUSES,
 } from "../../api/jobs";
-import type { JobCollectionResponse, JobFailureReason, JobResponse, JobStatus, JobsApi, SubmitJobRequest } from "../../api/jobs";
+import type { JobCollectionResponse, JobFailureReason, JobResponse, JobStatus, JobsApi, SignedResultResponse, SubmitJobRequest } from "../../api/jobs";
+import { ListingsApiError } from "../../api/listings";
+import type { Listing, ListingsApi } from "../../api/listings";
 import { jobDetailsHref } from "../shell/routes";
 import "./jobs.css";
 
@@ -44,6 +46,67 @@ function ErrorNotice({ error, retry, retryLabel = "Thử lại" }: { error: unkn
 
 export function JobStatusBadge({ status }: { status: JobStatus }) {
   return <span className={`job-status job-status--${status.toLowerCase()}`} role="status">{statusLabels[status]}</span>;
+}
+
+function SignedResultPanel({ jobId, api }: { jobId: string; api: JobsApi }) {
+  const [receipt, setReceipt] = useState<SignedResultResponse | null>(null);
+  const [error, setError] = useState<unknown | null>(null);
+  const [loading, setLoading] = useState(false);
+  const activeRequest = useRef<AbortController | null>(null);
+
+  useEffect(() => () => {
+    activeRequest.current?.abort();
+    activeRequest.current = null;
+  }, []);
+
+  async function load() {
+    if (activeRequest.current) return;
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await api.getSignedResult(jobId, controller.signal);
+      if (!controller.signal.aborted) setReceipt(result);
+    } catch (caught) {
+      if (!controller.signal.aborted) setError(caught);
+    } finally {
+      if (activeRequest.current === controller) {
+        activeRequest.current = null;
+        setLoading(false);
+      }
+    }
+  }
+
+  const missing = error instanceof JobsApiError && error.code === "SIGNED_RESULT_NOT_FOUND";
+  return (
+    <section className="signed-result" aria-labelledby="signed-result-title">
+      <h4 id="signed-result-title">Kết quả đã ký</h4>
+      {!receipt && <button type="button" disabled={loading} onClick={() => void load()}>
+        {loading ? "Đang tải kết quả…" : missing ? "Thử lại kết quả đã ký" : "Xem kết quả đã ký"}
+      </button>}
+      {loading && <p role="status">Đang tải biên nhận Signed Result V1…</p>}
+      {missing && <p role="status">Chưa có kết quả đã ký được chấp nhận cho công việc này.</p>}
+      {error !== null && !missing && <ErrorNotice error={error} />}
+      {receipt && <>
+        <p role="status">API xác nhận biên nhận Signed Result V1 đã được chấp nhận.</p>
+        <p className="signed-result-note">Biên nhận đã được Manager chấp nhận; kết quả mô phỏng không phải ground truth.</p>
+        <dl>
+          <dt>Kết quả</dt><dd>{receipt.payload.outcome}</dd>
+          {receipt.payload.failure_reason && <><dt>Lý do</dt><dd>{failureLabels[receipt.payload.failure_reason]}</dd></>}
+          <dt>Result ID</dt><dd><code>{receipt.payload.result_id}</code></dd>
+          <dt>Attempt ID</dt><dd><code>{receipt.payload.attempt_id}</code></dd>
+          <dt>Worker ID</dt><dd><code>{receipt.payload.worker_id}</code></dd>
+          <dt>Listing ID</dt><dd><code>{receipt.payload.listing_id}</code></dd>
+          <dt>Key ID</dt><dd><code>{receipt.payload.key_id}</code></dd>
+          <dt>SHA-256</dt><dd><code>{receipt.payload.result_digest}</code></dd>
+          <dt>Hoàn tất lúc</dt><dd><time dateTime={receipt.payload.finished_at}>{receipt.payload.finished_at}</time></dd>
+          <dt>Chấp nhận lúc</dt><dd><time dateTime={receipt.accepted_at}>{receipt.accepted_at}</time></dd>
+          <dt>Chữ ký</dt><dd><code>{receipt.signature}</code></dd>
+        </dl>
+      </>}
+    </section>
+  );
 }
 
 export function JobsList({
@@ -185,6 +248,8 @@ export function JobDetail({ job, role, api, requestContext, cancelLifecycle, onC
         {job.terminal_at && <><dt>Kết thúc</dt><dd>{job.terminal_at}</dd></>}
         {job.status === "FAILED" && job.failure_reason && <><dt>Lý do</dt><dd>{failureLabels[job.failure_reason]}</dd></>}
       </dl>
+      {role === "CLIENT" && (job.status === "COMPLETED" || (job.status === "FAILED" && (job.failure_reason === "WORKER_FAULT" || job.failure_reason === "JOB_FAULT"))) &&
+        <SignedResultPanel jobId={job.id} api={api} />}
       {role === "CLIENT" && <CancelJobAction
         key={job.id}
         job={job}
@@ -205,11 +270,17 @@ function uncertainSubmit(error: unknown): boolean {
   return error instanceof JobsApiError && (error.status === 0 || error.status >= 500);
 }
 
-export function SubmitJobForm({ onSubmit, onSubmitted }: {
+export function SubmitJobForm({ onSubmit, onSubmitted, listingsApi }: {
   onSubmit: (attempt: ReturnType<typeof createJobSubmissionAttempt>) => Promise<JobResponse>;
   onSubmitted: (job: JobResponse) => void;
+  listingsApi?: ListingsApi;
 }) {
   const [listingId, setListingId] = useState("");
+  const [availableListings, setAvailableListings] = useState<Listing[]>([]);
+  const [listingCursor, setListingCursor] = useState<string | null>(null);
+  const [listingLoadError, setListingLoadError] = useState(false);
+  const [listingCursorInvalid, setListingCursorInvalid] = useState(false);
+  const [listingsLoading, setListingsLoading] = useState(false);
   const [gpuCount, setGpuCount] = useState("1");
   const [duration, setDuration] = useState("60");
   const [busy, setBusy] = useState(false);
@@ -218,6 +289,59 @@ export function SubmitJobForm({ onSubmit, onSubmitted }: {
   const [error, setError] = useState<unknown>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const inFlight = useRef(false);
+  const listingRequest = useRef<AbortController | null>(null);
+  const listingGeneration = useRef(0);
+  const listingLoadingRef = useRef(false);
+
+  const loadListingPage = useCallback(async (cursor: string | undefined, append: boolean) => {
+    if (!listingsApi || listingLoadingRef.current) return;
+    const controller = new AbortController();
+    const generation = ++listingGeneration.current;
+    listingRequest.current = controller;
+    listingLoadingRef.current = true;
+    setListingsLoading(true);
+    setListingLoadError(false);
+    try {
+      const page = await listingsApi.list(
+        { scope: "marketplace", status: "ACTIVE", limit: 20, cursor },
+        controller.signal,
+      );
+      if (controller.signal.aborted || generation !== listingGeneration.current) return;
+      const eligible = page.items.filter((listing) =>
+        listing.status === "ACTIVE" && listing.accepting_jobs,
+      );
+      setAvailableListings((current) => {
+        if (!append) return eligible;
+        const byId = new Map(current.map((listing) => [listing.id, listing]));
+        for (const listing of eligible) byId.set(listing.id, listing);
+        return [...byId.values()];
+      });
+      setListingCursor(page.next_cursor);
+      setListingCursorInvalid(false);
+    } catch (error) {
+      if (!controller.signal.aborted && generation === listingGeneration.current) {
+        setListingCursorInvalid(error instanceof ListingsApiError && error.code === "INVALID_CURSOR");
+        setListingLoadError(true);
+      }
+    } finally {
+      if (listingRequest.current === controller) {
+        listingRequest.current = null;
+        listingLoadingRef.current = false;
+        setListingsLoading(false);
+      }
+    }
+  }, [listingsApi]);
+
+  useEffect(() => {
+    if (!listingsApi) return;
+    void loadListingPage(undefined, false);
+    return () => {
+      listingGeneration.current += 1;
+      listingRequest.current?.abort();
+      listingRequest.current = null;
+      listingLoadingRef.current = false;
+    };
+  }, [listingsApi, loadListingPage]);
 
   async function sendAttempt(attempt: ReturnType<typeof createJobSubmissionAttempt>) {
     if (inFlight.current) return;
@@ -245,6 +369,10 @@ export function SubmitJobForm({ onSubmit, onSubmitted }: {
     event.preventDefault();
     if (inFlight.current || uncertainAttempt) return;
     setError(null);
+    if (listingsApi && !availableListings.some((listing) => listing.id === listingId)) {
+      setError(new JobsApiError("VALIDATION_ERROR", 422));
+      return;
+    }
     try {
       const request: SubmitJobRequest = {
         listing_id: listingId,
@@ -267,11 +395,42 @@ export function SubmitJobForm({ onSubmit, onSubmitted }: {
   return (
     <section className="submit-job" aria-labelledby="submit-job-title">
       <h2 id="submit-job-title">Gửi công việc</h2>
-      <p>Chọn Listing ID và thông số yêu cầu. API sẽ xác thực trạng thái Listing, quyền sở hữu và dung lượng.</p>
+      <p>API sẽ kiểm tra lại trạng thái Listing, quyền và dung lượng hiện tại khi nhận yêu cầu.</p>
       <form onSubmit={submit} noValidate>
-        <label>Listing ID (UUIDv4)
+        {listingsApi ? <>
+          <label>Listing có thể nhận Job
+            <select
+              value={listingId}
+              onChange={(event) => setListingId(event.target.value)}
+              disabled={busy || !!uncertainAttempt || listingsLoading || availableListings.length === 0}
+              required
+            >
+              <option value="">Chọn Listing</option>
+              {availableListings.map((listing) => <option key={listing.id} value={listing.id}>
+                {listing.worker.display_name} · {listing.gpu_model} · {listing.vram_gb} GB · {listing.available_gpu_count} GPU còn trống
+              </option>)}
+            </select>
+          </label>
+          <p className="jobs-listing-note">Danh sách và số GPU còn trống chỉ là ảnh chụp; không giữ chỗ. Máy chủ kiểm tra lại trước khi tạo Job.</p>
+          {listingsLoading && <p role="status">Đang tải Listing…</p>}
+          {listingLoadError && <div className="jobs-error" role="alert">
+            <span>Không thể tải danh sách Listing.</span>
+            <button type="button" disabled={listingsLoading} onClick={() => void (listingCursorInvalid
+              ? loadListingPage(undefined, false)
+              : loadListingPage(listingCursor ?? undefined, availableListings.length > 0))}>
+              {listingCursorInvalid ? "Tải lại từ đầu" : availableListings.length > 0 ? "Thử tải thêm Listing" : "Thử tải lại Listing"}
+            </button>
+          </div>}
+          {!listingsLoading && !listingLoadError && availableListings.length === 0 && listingCursor === null &&
+            <p role="status">Chưa có Listing đang nhận Job.</p>}
+          {listingCursor !== null && <button
+            type="button"
+            disabled={listingsLoading || !!uncertainAttempt}
+            onClick={() => void loadListingPage(listingCursor, true)}
+          >{listingsLoading ? "Đang tải Listing…" : "Tải thêm Listing"}</button>}
+        </> : <label>Listing ID (UUIDv4)
           <input value={listingId} onChange={(event) => setListingId(event.target.value)} disabled={busy || !!uncertainAttempt} required />
-        </label>
+        </label>}
         <div className="submit-job-numbers">
           <label>Số GPU
             <input type="number" min="1" max="2147483647" step="1" value={gpuCount} onChange={(event) => setGpuCount(event.target.value)} disabled={busy || !!uncertainAttempt} required />
@@ -280,7 +439,9 @@ export function SubmitJobForm({ onSubmit, onSubmitted }: {
             <input type="number" min="1" max="2147483647" step="1" value={duration} onChange={(event) => setDuration(event.target.value)} disabled={busy || !!uncertainAttempt} required />
           </label>
         </div>
-        <button type="submit" disabled={busy || !!uncertainAttempt}>{busy ? "Đang gửi…" : "Gửi công việc"}</button>
+        <button type="submit" disabled={busy || !!uncertainAttempt || (!!listingsApi && !availableListings.some((listing) => listing.id === listingId))}>
+          {busy ? "Đang gửi…" : "Gửi công việc"}
+        </button>
       </form>
       {error !== null && <ErrorNotice error={error} />}
       {success && <p className="jobs-success" role="status">{success}</p>}
@@ -296,7 +457,13 @@ export function SubmitJobForm({ onSubmit, onSubmitted }: {
   );
 }
 
-export function JobsPage({ api, user, allowSubmit = true, selectedJobId }: { api: JobsApi; user: AuthUser; allowSubmit?: boolean; selectedJobId?: string | null }) {
+export function JobsPage({ api, user, allowSubmit = true, selectedJobId, listingsApi }: {
+  api: JobsApi;
+  user: AuthUser;
+  allowSubmit?: boolean;
+  selectedJobId?: string | null;
+  listingsApi?: ListingsApi;
+}) {
   const emptyCollection: JobCollectionResponse = { items: [], next_cursor: null };
   const [listResult, setListResult] = useState<{
     key: string;
@@ -472,7 +639,7 @@ export function JobsPage({ api, user, allowSubmit = true, selectedJobId }: { api
         <div><p className="jobs-eyebrow">GPU Resource Marketplace</p><h1 id="jobs-page-title">{user.role === "CLIENT" ? "My Jobs" : user.role === "WORKER" ? "Assigned Jobs" : "All Jobs"}</h1></div>
         <span className="jobs-role">{user.role}</span>
       </header>
-      {user.role === "CLIENT" && allowSubmit && <SubmitJobForm key={user.id} onSubmit={(attempt) => api.submitJob(attempt)} onSubmitted={submitSucceeded} />}
+      {user.role === "CLIENT" && allowSubmit && <SubmitJobForm key={user.id} listingsApi={listingsApi} onSubmit={(attempt) => api.submitJob(attempt)} onSubmitted={submitSucceeded} />}
       {user.role === "CLIENT" && !allowSubmit && <p className="jobs-muted">Gửi Job đang chờ hoàn tất các gate TX-SUBMIT đã được ghi trong handoff.</p>}
       <section className="jobs-browser" aria-labelledby="jobs-list-title">
         <div className="jobs-section-heading"><h2 id="jobs-list-title">Công việc</h2>
