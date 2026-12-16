@@ -123,7 +123,7 @@ def test_an_open_dispute_keeps_the_whole_graph_and_is_a_typed_refusal(
 
     outcome = subject.purge(job_id, report=reports.append)
 
-    assert outcome == PurgeOutcome.refused(PurgeRefusal.GUARD_REFUSED)
+    assert outcome == PurgeOutcome.refused(PurgeRefusal.DISPUTE_HELD)
     assert len(reports) == 1
     assert graph_rows(owner, job_id) == before
     assert graph_rows(owner, other_id) == other
@@ -182,15 +182,31 @@ def test_the_managed_consumer_takes_the_refusal_and_goes_on(owner: Engine, purge
     asyncio.run(scenario())
 
     assert operations.outcomes == {
-        held: PurgeOutcome.refused(PurgeRefusal.GUARD_REFUSED),
+        held: PurgeOutcome.refused(PurgeRefusal.DISPUTE_HELD),
         due: PurgeOutcome.purged(),
     }
     assert graph_rows(owner, held)["jobs"] == 1 and graph_rows(owner, due)["jobs"] == 0
 
 
+@pytest.mark.parametrize(
+    ("constraint", "refusal"),
+    [("trg_disputes_guard_delete", PurgeRefusal.DISPUTE_HELD), ("trg_jobs_guard_delete", PurgeRefusal.GUARD_REFUSED)],
+)
+def test_each_delete_guard_has_its_own_refusal(constraint: str, refusal: PurgeRefusal) -> None:
+    class Failing:
+        def write(self, operation, *, report=None):  # noqa: ANN001, ANN201
+            raise DependencyUnavailable(sqlstate="23000", constraint=constraint)
+
+    subject = PostgresJobPurge(Session, lock_timeout_ms=1_000, statement_timeout_ms=1_000)
+    subject._uow = Failing()  # noqa: SLF001
+
+    assert subject.purge(uuid.uuid4()) == PurgeOutcome.refused(refusal)
+
+
 @pytest.mark.parametrize("constraint", [None, "fk_disputes_job_id", "trg_disputes_guard_update"])
 def test_another_constraint_is_not_taken_for_a_guard_refusal(constraint: str | None) -> None:
-    """Only the two delete guards are a refusal; every other failure stays ``UNAVAILABLE`` and is not retried."""
+    """Only the two delete guards are a refusal (``DISPUTE_HELD``, ``GUARD_REFUSED``); every other failure stays
+    ``UNAVAILABLE`` and is not retried."""
     calls: list[int] = []
 
     class Failing:
