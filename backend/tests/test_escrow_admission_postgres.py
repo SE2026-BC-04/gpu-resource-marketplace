@@ -281,7 +281,10 @@ def expire(owner: Engine, intent_id: UUID) -> None:  # noqa: F811
     with owner.begin() as connection:
         connection.execute(text("SET LOCAL session_replication_role = replica"))
         connection.execute(
-            text("UPDATE escrow_intents SET admit_by = clock_timestamp() - interval '1 second' WHERE intent_id = :id"),
+            text(
+                "UPDATE escrow_intents SET created_at = clock_timestamp() - interval '2 seconds',"
+                " admit_by = clock_timestamp() - interval '1 second' WHERE intent_id = :id"  # admit_by > created_at (CHECK)
+            ),
             {"id": intent_id},
         )
 
@@ -296,8 +299,14 @@ def funded_intent(store: PostgresEscrowIntentStore, market: tuple[UUID, UUID], *
 def counts(owner: Engine) -> dict[str, int]:  # noqa: F811
     with owner.connect() as connection:
         return {
-            name: connection.execute(text(f"SELECT count(*) FROM {name}")).scalar_one()
-            for name in ("jobs", "simulation_references", "allocations", "chain_actions")
+            name: connection.execute(text(f"SELECT count(*) FROM {name}{where}")).scalar_one()
+            for name, where in (
+                ("jobs", ""),
+                ("simulation_references", ""),
+                ("allocations", ""),
+                # The seeded BIND action is the fixture's own row: admission and abort write no chain action of any kind.
+                ("chain_actions", " WHERE kind <> 'BIND'"),
+            )
         }
 
 
@@ -431,8 +440,9 @@ def test_ba05_a_paused_listing_refuses(candidate, store, admission, market) -> N
 
 def test_the_listing_must_still_hold_the_requested_gpus(candidate, store, admission, market) -> None:  # noqa: ANN001
     intent_id = store.create_intent(new_intent(market, requested_gpu_count=4)).intent.intent_id
-    assert publish(store, market[0], intent_id, terms()).result is QuoteResult.PUBLISHED
-    seed_escrow(candidate, terms())
+    value = terms(amount=480)  # price 2 x 4 GPUs x 60 seconds
+    assert publish(store, market[0], intent_id, value).result is QuoteResult.PUBLISHED
+    seed_escrow(candidate, value)
     with candidate.begin() as connection:
         connection.execute(text("UPDATE gpu_listings SET total_gpu_count = 2"))
 
@@ -943,7 +953,7 @@ def _snapshot_intent(store, storage, market, candidate):  # noqa: ANN001, ANN202
     (
         "UPDATE storage_objects SET source_content_version = 'forged-version' WHERE id = :copy",
         "UPDATE storage_objects SET content_version = 'moved-on-version' WHERE id = :original",
-        "UPDATE storage_objects SET sha256 = repeat('a', 64) WHERE id = :original",
+        "UPDATE storage_objects SET sha256 = repeat('b', 64) WHERE id = :original",
         "UPDATE storage_objects SET size_bytes = size_bytes + 1 WHERE id = :original",
         "UPDATE storage_objects SET owner_id = (SELECT id FROM users WHERE id <> :client LIMIT 1) WHERE id = :original",
         "UPDATE storage_objects SET purpose = 'TEMP_JOB' WHERE id = :original",
