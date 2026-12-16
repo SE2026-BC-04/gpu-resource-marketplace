@@ -114,6 +114,16 @@ class VerifiedActionObligation:
 
 
 @dataclass(frozen=True, slots=True)
+class RelayValidationContext:
+    """Per-attempt evidence read outside database locks by the canonical composition."""
+
+    binding: RelayManifestBinding
+    fee_authority: AttemptFeeAuthority
+    obligation: VerifiedActionObligation | None = None
+    previous_fee_authority: AttemptFeeAuthority | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ValidatedRelayTransaction:
     action_ref: UUID
     attempt_id: UUID | None
