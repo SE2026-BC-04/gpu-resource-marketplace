@@ -6,7 +6,6 @@ from hashlib import sha256
 from uuid import UUID, uuid4
 
 import pytest
-
 from gpu_marketplace.attachments.consumer import (
     AttachmentConsumer,
     AttachmentConsumerError,
@@ -280,3 +279,36 @@ def test_delete_rejects_unrecognized_state_as_store_contract_violation() -> None
         )
 
     assert raised.value.code == "STORE_CONTRACT_VIOLATION"
+
+
+@pytest.mark.parametrize("advance", [False, True])
+def test_download_explicit_close_releases_provider_once(advance):
+    principal = _principal()
+    store = MemoryArtifactStore()
+    manifest = _manifest(principal)
+    store.manifests[manifest.ref.object_id] = manifest
+
+    class CloseTrackingIterator:
+        closed = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return _BODY
+
+        def close(self):
+            self.closed += 1
+
+    source = CloseTrackingIterator()
+    store.download_result = source
+    _, chunks = AttachmentConsumer(store=store).download_owned_attachment(
+        principal=principal, object_id=manifest.ref.object_id
+    )
+    if advance:
+        assert next(chunks) == _BODY
+    chunks.close()
+    chunks.close()
+    assert source.closed == 1
+    with pytest.raises(StopIteration):
+        next(chunks)

@@ -279,12 +279,11 @@ class AttachmentConsumer:
 
     def download_owned_attachment(
         self, *, principal: ArtifactPrincipal, object_id: UUID
-    ) -> tuple[ObjectManifest, Iterator[bytes]]:
-        """Validate ownership before returning a lazy stream of canonical bytes.
+    ) -> tuple[ObjectManifest, _ValidatedDownloadChunks]:
+        """Return a closeable, owner-checked canonical stream.
 
-        Store errors raised while iterating (for example a late digest failure)
-        remain typed and redacted. HTTP consumers must let a post-header failure
-        abort the response instead of appending an error body to partial content.
+        HTTP consumers must exhaust and verify the stream before response-start.
+        The caller owns closing the iterator even if it is never advanced.
         """
         manifest = self.read_owned_attachment(principal=principal, object_id=object_id)
         if manifest.state is not ArtifactState.AVAILABLE:
@@ -300,21 +299,34 @@ class AttachmentConsumer:
         )
         try:
             iterator = iter(chunks)
-        except TypeError:
+        except BaseException:  # noqa: BLE001 -- close even on cancellation.
+            # The returned object may own resources even if iter() fails.
+            _close_download_source(chunks, suppress=True)
+            try:
+                raise
+            except TypeError:
+                raise AttachmentConsumerError(
+                    AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+                ) from None
+            except ArtifactError as error:
+                raise AttachmentStoreFailure(
+                    operation=AttachmentStoreOperation.DOWNLOAD,
+                    code=error.code
+                    if isinstance(error.code, ArtifactErrorCode)
+                    else None,
+                ) from None
+            except Exception:  # noqa: BLE001 -- redact unknown iterator-provider details.
+                raise AttachmentStoreFailure(
+                    operation=AttachmentStoreOperation.DOWNLOAD,
+                    code=None,
+                ) from None
+        if iterator is not chunks:
+            _close_download_source(iterator, suppress=True)
+            _close_download_source(chunks, suppress=True)
             raise AttachmentConsumerError(
                 AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
-            ) from None
-        except ArtifactError as error:
-            raise AttachmentStoreFailure(
-                operation=AttachmentStoreOperation.DOWNLOAD,
-                code=error.code,
-            ) from None
-        except Exception:  # noqa: BLE001 -- redact unknown iterator-provider details.
-            raise AttachmentStoreFailure(
-                operation=AttachmentStoreOperation.DOWNLOAD,
-                code=None,
-            ) from None
-        return manifest, _validated_download_chunks(iterator)
+            )
+        return manifest, _ValidatedDownloadChunks(iterator)
 
     def read_owned_intent_attachment(
         self, *, principal: ArtifactPrincipal, object_id: UUID
@@ -614,27 +626,63 @@ def _validated_chunks(chunks: Iterable[bytes]) -> Iterable[bytes]:
         yield chunk
 
 
-def _validated_download_chunks(chunks: Iterator[bytes]) -> Iterator[bytes]:
-    while True:
+def _close_download_source(source: object, *, suppress: bool = False) -> None:
+    try:
+        close = getattr(source, "close", None)
+        if callable(close):
+            close()
+    except Exception:  # noqa: BLE001 -- never leak provider cleanup details.
+        if not suppress:
+            raise AttachmentStoreFailure(
+                operation=AttachmentStoreOperation.DOWNLOAD, code=None
+            ) from None
+
+
+class _ValidatedDownloadChunks(Iterator[bytes]):
+    """Close the canonical iterator exactly once, including before first next()."""
+
+    def __init__(self, source: Iterator[bytes]) -> None:
+        self._source = source
+        self._closed = False
+
+    def __next__(self) -> bytes:
+        if self._closed:
+            raise StopIteration
         try:
-            chunk = next(chunks)
+            chunk = next(self._source)
+            if not isinstance(chunk, bytes):
+                raise AttachmentConsumerError(
+                    AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+                )
         except StopIteration:
-            return
-        except ArtifactError as error:
-            raise AttachmentStoreFailure(
-                operation=AttachmentStoreOperation.DOWNLOAD,
-                code=error.code,
-            ) from None
-        except Exception:  # noqa: BLE001 -- redact unknown stream-provider details.
-            raise AttachmentStoreFailure(
-                operation=AttachmentStoreOperation.DOWNLOAD,
-                code=None,
-            ) from None
-        if not isinstance(chunk, bytes):
-            raise AttachmentConsumerError(
-                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
-            )
-        yield chunk
+            self.close()
+            raise
+        except BaseException:  # noqa: BLE001 -- close even on cancellation.
+            self._close(suppress=True)
+            try:
+                raise
+            except AttachmentConsumerError:
+                raise
+            except ArtifactError as error:
+                raise AttachmentStoreFailure(
+                    operation=AttachmentStoreOperation.DOWNLOAD,
+                    code=error.code
+                    if isinstance(error.code, ArtifactErrorCode)
+                    else None,
+                ) from None
+            except Exception:  # noqa: BLE001 -- redact provider details.
+                raise AttachmentStoreFailure(
+                    operation=AttachmentStoreOperation.DOWNLOAD, code=None
+                ) from None
+        return chunk
+
+    def close(self) -> None:
+        self._close(suppress=False)
+
+    def _close(self, *, suppress: bool) -> None:
+        if not self._closed:
+            self._closed = True
+            _close_download_source(self._source, suppress=suppress)
 
 
 def _store_call[T](operation: AttachmentStoreOperation, call: Callable[[], T]) -> T:

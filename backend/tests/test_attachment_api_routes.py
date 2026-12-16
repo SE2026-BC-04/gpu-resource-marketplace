@@ -1,14 +1,24 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import tempfile
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
+from threading import Event
+from time import monotonic
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from gpu_marketplace.api.attachments import create_attachment_router
+from gpu_marketplace.api.attachments import (
+    DownloadSpoolBudget,
+    DownloadSpoolPolicy,
+    create_attachment_router,
+)
 from gpu_marketplace.attachments.consumer import AttachmentConsumer
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 from gpu_marketplace.storage.ports import (
@@ -93,12 +103,32 @@ def _manifest(
     )
 
 
+def _budget(**overrides) -> DownloadSpoolBudget:
+    # Test-only small limits; production composition must supply approved values.
+    return DownloadSpoolBudget(
+        replace(
+            DownloadSpoolPolicy(
+                max_file_bytes=1024,
+                memory_spool_bytes=8,
+                total_memory_bytes=256,
+                total_disk_bytes=2048,
+                max_concurrent=2,
+                chunk_bytes=64,
+                timeout_seconds=5,
+                temp_dir=tempfile.gettempdir(),
+            ),
+            **overrides,
+        )
+    )
+
+
 def _client(
     store: MemoryArtifactStore,
     *,
     principal: AuthenticatedPrincipal | None = None,
     unauthenticated: bool = False,
     raise_stream_errors: bool = True,
+    budget: DownloadSpoolBudget | None = None,
 ) -> TestClient:
     app = FastAPI()
     identity = principal or AuthenticatedPrincipal(_OWNER, "CLIENT")
@@ -112,6 +142,7 @@ def _client(
         create_attachment_router(
             consumer=AttachmentConsumer(store=store),
             principal_dependency=current_principal,
+            download_budget=budget or _budget(),
         )
     )
     return TestClient(app, raise_server_exceptions=raise_stream_errors)
@@ -238,17 +269,16 @@ def test_delete_hides_foreign_and_missing_objects_with_the_same_not_found() -> N
     assert foreign.json()["error"]["code"] == missing.json()["error"]["code"]
 
 
-def test_late_stream_failure_aborts_without_appending_an_error_envelope() -> None:
+def test_late_provider_digest_failure_is_503_before_content() -> None:
     store = MemoryArtifactStore(_manifest())
     store.stream_chunks = (_BODY[:5],)
     store.download_error = ArtifactErrorCode.DIGEST_MISMATCH
-    response = _client(store, raise_stream_errors=False).get(
-        f"/api/v1/artifacts/{_OBJECT}/content"
-    )
+    response = _client(store).get(f"/api/v1/artifacts/{_OBJECT}/content")
 
-    assert response.status_code == 200
-    assert response.content == _BODY[:5]
-    assert b'"error"' not in response.content
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+    assert _BODY[:5] not in response.content
+    assert "x-content-sha256" not in response.headers
 
 
 @pytest.mark.parametrize(
@@ -349,3 +379,392 @@ def test_unclassified_store_error_is_sanitized() -> None:
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
     assert "private bucket credential" not in response.text
+
+
+class _TrackingIterator:
+    def __init__(self, chunks, *, error=None, block=False):
+        self.chunks = iter(chunks)
+        self.error = error
+        self.entered = Event()
+        self.release = Event()
+        self.closed = Event()
+        self.close_calls = 0
+        self.block = block
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.entered.set()
+        if self.block:
+            assert self.release.wait(5)
+        try:
+            return next(self.chunks)
+        except StopIteration:
+            if self.error is not None:
+                raise self.error
+            raise
+
+    def close(self):
+        self.close_calls += 1
+        self.closed.set()
+
+
+def _tracking_store(source):
+    store = MemoryArtifactStore(_manifest())
+
+    def download(**kwargs):
+        store.download_calls += 1
+        return source
+
+    store.download = download
+    return store
+
+
+def _scope():
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": f"/api/v1/artifacts/{_OBJECT}/content",
+        "raw_path": f"/api/v1/artifacts/{_OBJECT}/content".encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [],
+        "client": ("127.0.0.1", 1),
+        "server": ("test", 80),
+    }
+
+
+async def _capture(app, messages, *, disconnect=None, send_hook=None):
+    async def receive():
+        if disconnect is None:
+            await asyncio.Future()
+        else:
+            await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        messages.append(message)
+        if send_hook is not None:
+            await send_hook(message)
+
+    await app(_scope(), receive, send)
+
+
+def _assert_503(messages):
+    starts = [x for x in messages if x["type"] == "http.response.start"]
+    assert [x["status"] for x in starts] == [503]
+    headers = dict(starts[0]["headers"])
+    assert b"x-content-sha256" not in headers
+    assert headers[b"cache-control"] == b"private, no-store"
+    body = b"".join(x.get("body", b"") for x in messages)
+    assert json.loads(body)["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+    assert _BODY not in body
+    assert b"private-provider-detail" not in body
+
+
+@pytest.mark.parametrize(
+    "chunks,error",
+    [
+        ([b"x" * len(_BODY)], None),
+        ([_BODY[:-1]], None),
+        ([_BODY, b"x"], None),
+        ([_BODY], ArtifactError(ArtifactErrorCode.DIGEST_MISMATCH)),
+        ([_BODY[:5]], RuntimeError("private-provider-detail")),
+        ([b"x" * 65], None),
+    ],
+)
+def test_integrity_failures_never_send_200_or_artifact_bytes(chunks, error):
+    source = _TrackingIterator(chunks, error=error)
+    store = _tracking_store(source)
+    messages = []
+    asyncio.run(_capture(_client(store).app, messages))
+
+    _assert_503(messages)
+    assert source.close_calls == 1
+    assert store.download_calls == 1
+
+
+@pytest.mark.parametrize(
+    "limit",
+    [
+        {"max_file_bytes": len(_BODY) - 1},
+        {"total_disk_bytes": len(_BODY) - 1},
+        {"total_memory_bytes": 127},
+    ],
+)
+def test_spool_resource_exhaustion_is_503_without_content(limit):
+    source = _TrackingIterator([_BODY])
+    messages = []
+    asyncio.run(
+        _capture(
+            _client(_tracking_store(source), budget=_budget(**limit)).app, messages
+        )
+    )
+    _assert_503(messages)
+    assert not source.entered.is_set()
+    # Admission may fail before even asking the canonical store for an iterator.
+    if "total_memory_bytes" not in limit:
+        assert source.close_calls == 1
+
+
+def test_temporary_spool_creation_failure_is_503_and_closes_iterator(monkeypatch):
+    source = _TrackingIterator([_BODY])
+
+    def unavailable(**kwargs):
+        raise OSError("private-provider-detail")
+
+    monkeypatch.setattr(tempfile, "SpooledTemporaryFile", unavailable)
+    messages = []
+    asyncio.run(_capture(_client(_tracking_store(source)).app, messages))
+    _assert_503(messages)
+    assert source.close_calls == 1
+
+
+@pytest.mark.parametrize("memory_spool_bytes", [8, 64])
+def test_verified_spool_is_the_only_source_and_closes_on_send_failure(
+    monkeypatch, memory_spool_bytes
+):
+    source = _TrackingIterator([_BODY[:5], _BODY[5:]])
+    store = _tracking_store(source)
+    spools = []
+    original = tempfile.SpooledTemporaryFile
+
+    def track(**kwargs):
+        spool = original(**kwargs)
+        spools.append(spool)
+        return spool
+
+    monkeypatch.setattr(tempfile, "SpooledTemporaryFile", track)
+
+    async def send_hook(message):
+        if message["type"] == "http.response.start":
+            assert source.closed.is_set()
+            assert spools[0]._rolled == (len(_BODY) > memory_spool_bytes)
+        else:
+            raise OSError("client disconnected")
+
+    messages = []
+    with pytest.raises(OSError):
+        asyncio.run(
+            _capture(
+                _client(
+                    store,
+                    budget=_budget(
+                        memory_spool_bytes=memory_spool_bytes, total_memory_bytes=512
+                    ),
+                ).app,
+                messages,
+                send_hook=send_hook,
+            )
+        )
+    assert [x["status"] for x in messages if x["type"] == "http.response.start"] == [
+        200
+    ]
+    assert source.close_calls == store.download_calls == 1
+    assert spools[0].closed
+
+
+async def _wait_for_event(event):
+    deadline = monotonic() + 3
+    while not event.is_set():
+        assert monotonic() < deadline
+        await asyncio.sleep(0.005)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_disconnect_or_cancellation_during_verification_closes_when_provider_returns(
+    cancel,
+):
+    source = _TrackingIterator([_BODY], block=True)
+    budget = _budget(max_concurrent=1)
+    messages = []
+
+    async def scenario():
+        disconnect = asyncio.Event()
+        task = asyncio.create_task(
+            _capture(
+                _client(_tracking_store(source), budget=budget).app,
+                messages,
+                disconnect=disconnect,
+            )
+        )
+        await _wait_for_event(source.entered)
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            disconnect.set()
+            await asyncio.wait_for(task, 1)
+        assert messages == []
+        assert not source.closed.is_set()
+        # Abandoned synchronous worker still owns the sole budget slot.
+        rejected = []
+        await _capture(
+            _client(MemoryArtifactStore(_manifest()), budget=budget).app, rejected
+        )
+        _assert_503(rejected)
+        source.release.set()
+        await _wait_for_event(source.closed)
+        assert messages == []
+        assert source.close_calls == 1
+
+    asyncio.run(scenario())
+
+
+def test_deadline_returns_503_and_holds_budget_until_provider_cleanup():
+    source = _TrackingIterator([_BODY], block=True)
+    budget = _budget(max_concurrent=1, timeout_seconds=0.3)
+    messages = []
+
+    async def scenario():
+        task = asyncio.create_task(
+            _capture(_client(_tracking_store(source), budget=budget).app, messages)
+        )
+        await _wait_for_event(source.entered)
+        await asyncio.wait_for(task, 2)
+        _assert_503(messages)
+        assert not source.closed.is_set()
+        source.release.set()
+        await _wait_for_event(source.closed)
+        assert source.close_calls == 1
+        assert len([x for x in messages if x["type"] == "http.response.start"]) == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("resource", ["disk", "memory"])
+def test_aggregate_spool_reservation_stays_charged_through_transmission(resource):
+    # Two requests fit the active-count limit, but not the selected byte budget.
+    limits = (
+        {"total_disk_bytes": len(_BODY)}
+        if resource == "disk"
+        else {
+            "memory_spool_bytes": 64,
+            "total_memory_bytes": 4 * 64 + 2 * len(_BODY),
+        }
+    )
+    # For disk, leave RAM for two independent worker chunk reservations.
+    budget = _budget(**limits)
+    first = _TrackingIterator([_BODY])
+    second = _TrackingIterator([_BODY])
+
+    async def scenario():
+        sent_start = asyncio.Event()
+        finish = asyncio.Event()
+        messages = []
+
+        async def send_hook(message):
+            if message["type"] == "http.response.start":
+                sent_start.set()
+                await finish.wait()
+
+        task = asyncio.create_task(
+            _capture(
+                _client(_tracking_store(first), budget=budget).app,
+                messages,
+                send_hook=send_hook,
+            )
+        )
+        await asyncio.wait_for(sent_start.wait(), 2)
+        rejected = []
+        await _capture(_client(_tracking_store(second), budget=budget).app, rejected)
+        _assert_503(rejected)
+        assert not second.entered.is_set()
+        assert second.closed.is_set()
+        finish.set()
+        await asyncio.wait_for(task, 2)
+        assert b"".join(m.get("body", b"") for m in messages) == _BODY
+        # The reservation is released after the spool closes.
+        later = []
+        await _capture(
+            _client(MemoryArtifactStore(_manifest()), budget=budget).app, later
+        )
+        assert [m["status"] for m in later if m["type"] == "http.response.start"] == [
+            200
+        ]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_stream_cancellation_or_disconnect_releases_verified_spool(monkeypatch, cancel):
+    spools = []
+    original = tempfile.SpooledTemporaryFile
+
+    def track(**kwargs):
+        spool = original(**kwargs)
+        spools.append(spool)
+        return spool
+
+    monkeypatch.setattr(tempfile, "SpooledTemporaryFile", track)
+    source = _TrackingIterator([_BODY])
+    budget = _budget(max_concurrent=1)
+
+    async def scenario():
+        sending = asyncio.Event()
+        disconnect = asyncio.Event()
+
+        async def send_hook(message):
+            if message["type"] == "http.response.start":
+                sending.set()
+                await asyncio.Future()
+
+        messages = []
+        task = asyncio.create_task(
+            _capture(
+                _client(_tracking_store(source), budget=budget).app,
+                messages,
+                send_hook=send_hook,
+                disconnect=disconnect,
+            )
+        )
+        await asyncio.wait_for(sending.wait(), 2)
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            disconnect.set()
+            await asyncio.wait_for(task, 2)
+        deadline = monotonic() + 2
+        while not spools[0].closed:
+            assert monotonic() < deadline
+            await asyncio.sleep(0.005)
+        assert source.close_calls == 1
+        assert [m["status"] for m in messages] == [200]
+
+    asyncio.run(scenario())
+
+
+def test_canonical_b_store_iterator_cleanup_on_oversize():
+    from gpu_marketplace.storage.artifact_store import S3ArtifactStore
+
+    closed = Event()
+    calls = []
+
+    class Repository:
+        def get_manifest(self, owner, object_id):
+            assert owner == _OWNER
+            assert object_id == _OBJECT
+            return _manifest()
+
+    class Objects:
+        def read(self, key, version):
+            calls.append((key, version))
+            try:
+                yield _BODY
+                yield b"x"
+            finally:
+                closed.set()
+
+    store = S3ArtifactStore(Repository(), Objects())
+    messages = []
+    asyncio.run(_capture(_client(store).app, messages))
+    _assert_503(messages)
+    assert closed.is_set()
+    assert len(calls) == 1

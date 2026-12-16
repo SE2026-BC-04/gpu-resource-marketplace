@@ -6,17 +6,26 @@ ArtifactStore provider and validated application composition are available.
 
 from __future__ import annotations
 
+import hashlib
 import logging
-from collections.abc import Callable
+import math
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from threading import Event, Lock
+from time import monotonic
 from uuid import UUID, uuid4
 
+import anyio
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, field_serializer
 from starlette.exceptions import HTTPException
+from starlette.types import Message, Receive, Scope, Send
 
 from gpu_marketplace.attachments.consumer import (
     AttachmentConsumer,
@@ -108,7 +117,7 @@ def _artifact_error(failure: AttachmentStoreFailure) -> tuple[int, str, str]:
 
 
 class AttachmentAPIRoute(APIRoute):
-    """Sanitize pre-response failures while allowing late stream errors to abort."""
+    """Sanitize route failures while preserving the public error envelope."""
 
     def get_route_handler(self) -> Callable:
         original = super().get_route_handler()
@@ -258,10 +267,313 @@ def _safe_content_type(value: object) -> str:
     return value
 
 
+@dataclass(frozen=True)
+class DownloadSpoolPolicy:
+    """Composition-supplied limits; never infer deployment values from a manifest.
+
+    max_file_bytes must be the accepted B-STORE StorageLimits.max_file_bytes.
+    Limits are per shared API budget; composition must partition them across
+    processes and choose a private, capacity-limited temporary volume.
+    """
+
+    max_file_bytes: int
+    memory_spool_bytes: int
+    total_memory_bytes: int
+    total_disk_bytes: int
+    max_concurrent: int
+    chunk_bytes: int
+    timeout_seconds: float
+    temp_dir: str
+
+    def __post_init__(self) -> None:
+        for value in (
+            self.max_file_bytes,
+            self.memory_spool_bytes,
+            self.total_memory_bytes,
+            self.total_disk_bytes,
+            self.max_concurrent,
+            self.chunk_bytes,
+        ):
+            if type(value) is not int or value <= 0:
+                raise ValueError("Download limits must be positive integers.")
+        if (
+            isinstance(self.timeout_seconds, bool)
+            or not math.isfinite(self.timeout_seconds)
+            or self.timeout_seconds <= 0
+            or not self.temp_dir
+        ):
+            raise ValueError(
+                "Download requires a finite deadline and temporary directory."
+            )
+
+
+class _SpoolUnavailable(Exception):
+    """Internal redacted download budget or verification failure."""
+
+
+class DownloadSpoolBudget:
+    """Shared, non-waiting admission and byte reservations through spool close."""
+
+    def __init__(self, policy: DownloadSpoolPolicy) -> None:
+        self.policy = policy
+        self._lock = Lock()
+        self._active = self._memory = self._disk = 0
+
+    @contextmanager
+    def admit(self) -> Iterator[None]:
+        # Account for bounded provider/read chunks independently of payload.
+        buffers = 2 * self.policy.chunk_bytes
+        with self._lock:
+            if (
+                self._active >= self.policy.max_concurrent
+                or self._memory + buffers > self.policy.total_memory_bytes
+            ):
+                raise _SpoolUnavailable
+            self._active += 1
+            self._memory += buffers
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._active -= 1
+                self._memory -= buffers
+
+    @contextmanager
+    def reserve(self, size: int) -> Iterator[bool]:
+        policy = self.policy
+        if not 0 < size <= policy.max_file_bytes:
+            raise _SpoolUnavailable
+        on_disk = size > policy.memory_spool_bytes
+        # Reserve conservatively for BytesIO allocation/copy overhead.
+        memory, disk = (0, size) if on_disk else (2 * size, 0)
+        with self._lock:
+            if (
+                self._memory + memory > policy.total_memory_bytes
+                or self._disk + disk > policy.total_disk_bytes
+            ):
+                raise _SpoolUnavailable
+            self._memory += memory
+            self._disk += disk
+        try:
+            yield on_disk
+        finally:
+            with self._lock:
+                self._memory -= memory
+                self._disk -= disk
+
+
+class _VerifiedDownloadResponse(Response):
+    """Own the canonical iterator and spool in a single bounded worker.
+
+    No resource is acquired by the route handler. The worker owns cleanup,
+    including if the request coroutine is cancelled while a synchronous store
+    operation is blocked. Its admission remains charged until actual cleanup.
+    A timed-out/disconnected request cannot send bytes from that worker later.
+    """
+
+    def __init__(
+        self,
+        *,
+        consumer: AttachmentConsumer,
+        principal: AuthenticatedPrincipal,
+        object_id: UUID,
+        budget: DownloadSpoolBudget,
+    ) -> None:
+        super().__init__(status_code=200)
+        self._consumer = consumer
+        self._principal = principal
+        self._object_id = object_id
+        self._budget = budget
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        policy = self._budget.policy
+        deadline = monotonic() + policy.timeout_seconds
+        stopped = Event()
+        started = False
+        disconnected = False
+        send_scope: anyio.CancelScope | None = None
+        request_id = self.headers["X-Request-ID"]
+
+        def checkpoint() -> None:
+            if stopped.is_set() or monotonic() >= deadline:
+                raise _SpoolUnavailable
+
+        async def guarded_send(message: Message) -> None:
+            nonlocal started, send_scope
+            checkpoint()
+            if message["type"] == "http.response.start":
+                started = True  # Send failure can be ambiguous, so never append JSON.
+            # from_thread.run schedules a separate async task. Raw asyncio task
+            # cancellation may not cancel that task through the AnyIO group.
+            # Explicitly retain its cancel scope until send leaves.
+            with anyio.CancelScope() as active_send:
+                send_scope = active_send
+                try:
+                    await send(message)
+                finally:
+                    send_scope = None
+
+        def verify_and_send() -> None:
+            checkpoint()
+            with self._budget.admit():
+                checkpoint()
+                manifest, chunks = self._consumer.download_owned_attachment(
+                    principal=self._principal, object_id=self._object_id
+                )
+                # Spool and admission remain worker-owned across all send failures.
+                try:
+                    checkpoint()
+                    content_type = _safe_content_type(manifest.content_type)
+                    with (
+                        self._budget.reserve(manifest.ref.size_bytes) as on_disk,
+                        tempfile.SpooledTemporaryFile(
+                            max_size=policy.memory_spool_bytes,
+                            mode="w+b",
+                            dir=policy.temp_dir,
+                        ) as spool,
+                    ):
+                        if on_disk:
+                            # Never copy an oversized write through BytesIO.
+                            spool.rollover()
+                        size = 0
+                        digest = hashlib.sha256()
+                        while True:
+                            checkpoint()
+                            try:
+                                chunk = next(chunks)
+                            except StopIteration:
+                                break
+                            checkpoint()
+                            size += len(chunk)
+                            if (
+                                len(chunk) > policy.chunk_bytes
+                                or size > manifest.ref.size_bytes
+                                or size > policy.max_file_bytes
+                            ):
+                                raise _SpoolUnavailable
+                            digest.update(chunk)
+                            if spool.write(chunk) != len(chunk):
+                                raise _SpoolUnavailable
+                            checkpoint()
+                        # Exhaustion includes the provider's final digest check.
+                        chunks.close()
+                        if (
+                            size != manifest.ref.size_bytes
+                            or digest.hexdigest() != manifest.ref.sha256
+                        ):
+                            raise _SpoolUnavailable
+                        spool.seek(0)
+                        checkpoint()
+                        headers = Response(
+                            status_code=200,
+                            media_type=content_type,
+                            headers={
+                                "Content-Length": str(size),
+                                "Content-Disposition": "attachment",
+                                "X-Content-SHA256": manifest.ref.sha256,
+                                "X-Request-ID": request_id,
+                                "Cache-Control": "private, no-store",
+                            },
+                        ).raw_headers
+                        anyio.from_thread.run(
+                            guarded_send,
+                            {
+                                "type": "http.response.start",
+                                "status": 200,
+                                "headers": headers,
+                            },
+                        )
+                        while True:
+                            checkpoint()
+                            body = spool.read(policy.chunk_bytes)
+                            if not body:
+                                break
+                            checkpoint()
+                            anyio.from_thread.run(
+                                guarded_send,
+                                {
+                                    "type": "http.response.body",
+                                    "body": body,
+                                    "more_body": True,
+                                },
+                            )
+                        anyio.from_thread.run(
+                            guarded_send,
+                            {
+                                "type": "http.response.body",
+                                "body": b"",
+                                "more_body": False,
+                            },
+                        )
+                finally:
+                    chunks.close()
+
+        async def watch_disconnect() -> None:
+            nonlocal disconnected
+            while True:
+                if (await receive())["type"] == "http.disconnect":
+                    disconnected = True
+                    stopped.set()
+                    group.cancel_scope.cancel()
+                    return
+
+        error: tuple[int, str, str] | None = None
+        try:
+            async with anyio.create_task_group() as group:
+                group.start_soon(watch_disconnect)
+                try:
+                    with anyio.move_on_after(policy.timeout_seconds) as timeout:
+                        try:
+                            await anyio.to_thread.run_sync(
+                                verify_and_send, abandon_on_cancel=True
+                            )
+                        except AttachmentStoreFailure as failure:
+                            if failure.code is ArtifactErrorCode.OBJECT_NOT_FOUND:
+                                error = _artifact_error(failure)
+                            else:
+                                error = (
+                                    503,
+                                    "DEPENDENCY_UNAVAILABLE",
+                                    "Storage is temporarily unavailable.",
+                                )
+                        except Exception:  # noqa: BLE001 -- redact spool/provider details.
+                            error = (
+                                503,
+                                "DEPENDENCY_UNAVAILABLE",
+                                "Storage is temporarily unavailable.",
+                            )
+                    if timeout.cancel_called:
+                        error = (
+                            503,
+                            "DEPENDENCY_UNAVAILABLE",
+                            "Storage is temporarily unavailable.",
+                        )
+                finally:
+                    stopped.set()
+                    if send_scope is not None:
+                        send_scope.cancel()
+                    group.cancel_scope.cancel()
+        finally:
+            stopped.set()
+            if send_scope is not None:
+                send_scope.cancel()
+        if disconnected:
+            return
+        if error is not None:
+            if started:
+                # A post-start spool/send failure cannot become a second response.
+                raise OSError("Verified attachment response interrupted.") from None
+            status, code, message = error
+            await _error(request_id, status=status, code=code, message=message)(
+                scope, receive, send
+            )
+
+
 def create_attachment_router(
     *,
     consumer: AttachmentConsumer,
     principal_dependency: PrincipalDependency,
+    download_budget: DownloadSpoolBudget,
 ) -> APIRouter:
     """Create the agreed read/download/delete routes without mounting them."""
     router = APIRouter(
@@ -289,26 +601,17 @@ def create_attachment_router(
     def download_attachment(
         object_id: str,
         principal: AuthenticatedPrincipal = Depends(principal_dependency),  # noqa: B008
-    ) -> StreamingResponse:
+    ) -> Response:
         client = _require_authenticated_client(principal)
         try:
             parsed_object_id = _parse_object_id(object_id)
         except ValueError:
             raise HTTPException(status_code=422) from None
-        manifest, chunks = consumer.download_owned_attachment(
-            principal=client, object_id=parsed_object_id
-        )
-        content_type = _safe_content_type(manifest.content_type)
-        return StreamingResponse(
-            chunks,
-            status_code=200,
-            media_type=content_type,
-            headers={
-                "Content-Length": str(manifest.ref.size_bytes),
-                "Content-Disposition": "attachment",
-                "X-Content-SHA256": manifest.ref.sha256,
-                "Cache-Control": "private, no-store",
-            },
+        return _VerifiedDownloadResponse(
+            consumer=consumer,
+            principal=client,
+            object_id=parsed_object_id,
+            budget=download_budget,
         )
 
     @router.delete("/{object_id}")
