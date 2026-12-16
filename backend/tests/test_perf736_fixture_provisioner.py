@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
@@ -287,6 +288,10 @@ def test_identity_records_preserve_roles_worker_state_and_listing_capacity(tmp_p
     assert by_login["perf736-worker-0148"]["status"] == "DISABLED"
     assert all(row["total_gpu_count"] == 4 and row["allocated_gpu_count"] == 0 for row in records["listings"])
     assert all(row["gpu_model"] and row["vram_gb"] > 0 for row in records["listings"])
+    reserved = next(item for item in value["listings"] if item["reserved_for_worker_price_edit"])
+    listing_rows = {str(row["id"]): row for row in records["listings"]}
+    assert listing_rows[reserved["id"]]["mock_price_per_hour"] == Decimal("12.50")
+    assert reserved["worker_price_edit_value"] == "13.50"
     assert build_active_worker_manifest(value)["worker_ids"] == [item["id"] for item in value["workers"] if item["active_test_worker"]]
 
 
@@ -317,6 +322,11 @@ def test_snapshot_digest_changes_when_listing_or_queued_job_state_changes(tmp_pa
     def digest(rows: dict[str, list[dict[str, object]]]) -> str:
         summary = normalized_snapshot_summary(
             plan=fixture_plan,
+            database_identity={
+                "database_name": "gpu_marketplace_perf736_test_unit",
+                "server_instance_sha256": "a" * 64,
+                "database_lineage_sha256": "c" * 64,
+            },
             outcome_counts={},
             row_counts=row_counts,
             reference_rows=[],
@@ -335,6 +345,20 @@ def test_snapshot_digest_changes_when_listing_or_queued_job_state_changes(tmp_pa
     changed_dimensions = {key: [dict(row) for row in rows] for key, rows in workload_rows.items()}
     changed_dimensions["jobs"][0]["requested_gpu_count"] = int(changed_dimensions["jobs"][0]["requested_gpu_count"]) + 1
     assert digest(changed_dimensions) != original
+
+    other_database_identity = normalized_snapshot_summary(
+        plan=fixture_plan,
+        database_identity={
+            "database_name": "gpu_marketplace_perf736_test_unit",
+            "server_instance_sha256": "b" * 64,
+            "database_lineage_sha256": "d" * 64,
+        },
+        outcome_counts={},
+        row_counts=row_counts,
+        reference_rows=[],
+        workload_rows=workload_rows,
+    )
+    assert normalized_fixture_snapshot_sha256(other_database_identity) != original
     changed_owner = {key: [dict(row) for row in rows] for key, rows in workload_rows.items()}
     changed_owner["jobs"][0]["client_id"] = fixture_plan["client_accounts"][1]["user_id"]
     assert digest(changed_owner) != original
@@ -424,6 +448,21 @@ def test_actor_inventory_uses_login_me_and_existing_role_read_routes(tmp_path: P
             value,
             fixture_sha256="f" * 64,
             base_urls=["http://api:8000"],
+            fixture_attestation={
+                "schema": "perf736.disposable-api-attestation.v1",
+                "state": "CLEAN",
+                "attestation_id": "fixture-test-attestation",
+                "fixture_plan_sha256": value["plan_sha256"],
+                "fixture_snapshot_sha256": "f" * 64,
+                "dirty_marker": os.path.abspath("fixture-test-attestation.json.dirty"),
+                "database_identity": {
+                    "database_name": "gpu_marketplace_perf736_test_fixture",
+                    "server_instance_sha256": "1" * 64,
+                    "database_lineage_sha256": "2" * 64,
+                },
+                "replicas": [{"base_url": "http://api:8000", "pid": os.getpid(), "database_instance_sha256": "1" * 64}],
+            },
+            attestation_sha256="2" * 64,
             password="disposable-unit-password",
             timeout_seconds=1.0,
             login_concurrency=2,

@@ -152,6 +152,8 @@ test("LDCFG-04 requires exact ADR-007 hosts, runtime topology, limits, images, n
   }
 });
 import { PROFILE, ACTIONS, cohortIdentity, deterministicUnit, selectAction, selectFixtureItem, scenarioOptions, validateAccountsManifest } from "../profile.mjs";
+import { fixtureDirtyMarkerPath, validateFixtureAttestation } from "../fixture-provenance.mjs";
+import { resolve } from "node:path";
 import {
   buildFixturePlan,
   compareBaselinePreserved,
@@ -358,10 +360,11 @@ test("queued fixture job dimensions use the ADR-007 accepted 80/15/5 and 50/30/2
 
 test("account manifest rejects wrong identity counts, duplicates, missing tokens and wrong dataset", () => {
   const accounts = Object.fromEntries(Object.entries(PROFILE.roles).map(([role, count]) => [role, Array.from({ length: count }, (_, i) => ({ profile_id: `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`, access_token: `test-only-account-token-${role}-${i}-not-a-credential` }))]));
-  const valid = { schema: "perf736.accounts.v1", dataset: "SCA-1X", source_revision: "b".repeat(40), fixture_sha256: "c".repeat(64), accounts };
+  const valid = { schema: "perf736.accounts.v1", dataset: "SCA-1X", source_revision: "b".repeat(40), fixture_plan_sha256: "a".repeat(64), fixture_sha256: "c".repeat(64), fixture_attestation_sha256: "d".repeat(64), fixture_attestation_id: "fresh-fixture-launch", accounts };
   assert.equal(validateAccountsManifest(valid, "SCA-1X"), valid);
   assert.throws(() => validateAccountsManifest({ ...valid, dataset: "SCA-5X" }, "SCA-1X"), /mismatch/);
   assert.throws(() => validateAccountsManifest({ ...valid, accounts: { ...accounts, CLIENT: accounts.CLIENT.slice(1) } }, "SCA-1X"), /552 CLIENT/);
+  assert.throws(() => validateAccountsManifest({ ...valid, fixture_attestation_sha256: undefined }, "SCA-1X"), /bind the fixture plan/);
 });
 
 test("account binding is identity-exact and retains only the fixture's authorized targets", () => {
@@ -371,25 +374,49 @@ test("account binding is identity-exact and retains only the fixture's authorize
     WORKER: plan.workers.filter((worker) => worker.active_test_worker),
     ADMIN: plan.admin_accounts,
   };
+  const urls = ["http://127.0.0.1:59188"];
+  const attestation = {
+    schema: "perf736.disposable-api-attestation.v1",
+    state: "CLEAN",
+    attestation_id: "fresh-fixture-launch",
+    fixture_plan_sha256: plan.plan_sha256,
+    fixture_snapshot_sha256: "b".repeat(64),
+    dirty_marker: fixtureDirtyMarkerPath("f".repeat(64)),
+    database_identity: { database_name: "gpu_marketplace_perf736_test_unit", server_instance_sha256: "c".repeat(64), database_lineage_sha256: "f".repeat(64) },
+    replicas: [{ base_url: urls[0], pid: process.pid, database_instance_sha256: "c".repeat(64) }],
+  };
   const actors = {
     schema: "perf736.actor-tokens.v1",
     source_revision: plan.source_revision,
+    fixture_plan_sha256: plan.plan_sha256,
+    fixture_sha256: "b".repeat(64),
+    fixture_attestation_sha256: "d".repeat(64),
+    fixture_attestation_id: attestation.attestation_id,
+    fixture_discard_required: false,
+    workload_mutation_smoke: null,
+    api_replica_urls: urls,
     accounts: Object.fromEntries(Object.entries(planned).map(([role, rows]) => [role, rows.map((row) => ({
       profile_id: row.user_id,
       access_token: `test-only-token-${row.user_id}-not-a-credential`,
       ...(role === "ADMIN" ? { review_targets: [{ kind: "reputation", worker_id: plan.workers[0].id }, { kind: "dispute", job_id: plan.terminal_jobs[0].id }] } : {}),
     }))])),
   };
-  const manifest = buildAccountsManifest(plan, actors, "b".repeat(64));
+  const provenance = { attestation, attestationSha256: "d".repeat(64), dirtyMarkerExists: false };
+  const manifest = buildAccountsManifest(plan, actors, "b".repeat(64), provenance);
   assert.deepEqual(Object.fromEntries(Object.entries(manifest.accounts).map(([role, rows]) => [role, rows.length])), PROFILE.roles);
   assert.ok(manifest.accounts.CLIENT.every((account) => account.signed_result_job_ids.length > 0));
   assert.ok(manifest.accounts.WORKER.every((account) => account.reserved_price_listings.length === 1));
   assert.deepEqual(manifest.accounts.ADMIN[0].review_targets.map((target) => target.kind), ["reputation", "dispute"]);
-  assert.throws(() => buildAccountsManifest(plan, { ...actors, accounts: { ...actors.accounts, ADMIN: [] } }, "b".repeat(64)), /count differ/);
-  assert.throws(() => buildAccountsManifest(plan, actors, "bad-hash"), /SHA-256/);
+  assert.throws(() => buildAccountsManifest(plan, { ...actors, accounts: { ...actors.accounts, ADMIN: [] } }, "b".repeat(64), provenance), /count differ/);
+  assert.throws(() => buildAccountsManifest(plan, actors, "bad-hash", provenance), /SHA-256/);
+  assert.throws(() => buildAccountsManifest(plan, { ...actors, fixture_discard_required: true }, "b".repeat(64), provenance), /stale, mutated/);
+  assert.throws(() => buildAccountsManifest(plan, { ...actors, api_replica_urls: ["http://127.0.0.1:59189"] }, "b".repeat(64), provenance), /replica targets/);
+  assert.throws(() => buildAccountsManifest(plan, actors, "b".repeat(64), { ...provenance, dirtyMarkerExists: true }), /mutation-attempt marker/);
+  assert.throws(() => validateFixtureAttestation({ ...attestation, fixture_snapshot_sha256: "e".repeat(64) }, { planSha256: plan.plan_sha256, fixtureSha256: "b".repeat(64), attestationSha256: "d".repeat(64), dirtyMarkerExists: false }), /snapshot/);
+  assert.throws(() => validateFixtureAttestation({ ...attestation, dirty_marker: resolve("wrong-fixture.dirty") }, { planSha256: plan.plan_sha256, fixtureSha256: "b".repeat(64), attestationSha256: "d".repeat(64), dirtyMarkerExists: false }), /database lineage/);
   const tampered = structuredClone(plan);
   tampered.listings[0].worker_id = tampered.workers[1].id;
-  assert.throws(() => buildAccountsManifest(tampered, actors, "b".repeat(64)), /fixture plan/);
+  assert.throws(() => buildAccountsManifest(tampered, actors, "b".repeat(64), provenance), /fixture plan/);
 });
 
 test("acceptance oracle requires native evidence and every correctness check", () => {

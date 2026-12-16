@@ -3,12 +3,33 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import time
 
 import httpx
 import pytest
 
 from benchmarks.perf736 import actor_token_inventory as inventory
+
+
+def _attestation(plan_sha256: str, fixture_sha256: str, urls: list[str]) -> dict[str, object]:
+    return {
+        "schema": "perf736.disposable-api-attestation.v1",
+        "state": "CLEAN",
+        "attestation_id": "unit-attestation",
+        "fixture_plan_sha256": plan_sha256,
+        "fixture_snapshot_sha256": fixture_sha256,
+        "dirty_marker": os.path.abspath("unit-fixture-attestation.json.dirty"),
+        "database_identity": {
+            "database_name": "gpu_marketplace_perf736_test_unit",
+            "server_instance_sha256": "1" * 64,
+            "database_lineage_sha256": "2" * 64,
+        },
+        "replicas": [
+            {"base_url": url, "pid": os.getpid(), "database_instance_sha256": "1" * 64}
+            for url in urls
+        ],
+    }
 
 
 def test_real_auth_inventory_uses_bounded_parallelism_and_smokes_each_role(monkeypatch) -> None:
@@ -69,6 +90,8 @@ def test_real_auth_inventory_uses_bounded_parallelism_and_smokes_each_role(monke
         },
         fixture_sha256="c" * 64,
         base_urls=["http://127.0.0.1:8000"],
+        fixture_attestation=_attestation("b" * 64, "c" * 64, ["http://127.0.0.1:8000"]),
+        attestation_sha256="d" * 64,
         password="disposable-test-password",
         timeout_seconds=5,
         login_concurrency=2,
@@ -117,7 +140,143 @@ def test_real_auth_inventory_uses_bounded_parallelism_and_smokes_each_role(monke
     assert result["accounts"]["ADMIN"][0]["review_targets"] == [{"kind": "reputation", "worker_id": "worker-id-1"}]
     assert result["accounts"]["ADMIN"][1]["review_targets"] == [{"kind": "reputation", "worker_id": "worker-id-2"}]
     assert result["minimum_token_runway_seconds"] >= 720
+    assert result["workload_mutation_smoke"] is None
+    assert result["fixture_discard_required"] is False
+    assert result["fixture_attestation_sha256"] == "d" * 64
+    assert result["fixture_attestation_id"] == "unit-attestation"
+    assert result["api_replica_urls"] == ["http://127.0.0.1:8000"]
     assert "disposable-test-password" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [None, "post_timeout", "post_malformed", "patch_timeout", "patch_rejected"],
+)
+def test_opt_in_mutation_smoke_submits_and_edits_only_reserved_disposable_targets(
+    monkeypatch, failure: str | None
+) -> None:
+    actors = {
+        "CLIENT": [{"user_id": "client-1", "login_name": "client-one"}],
+        "WORKER": [{"id": "worker-id-1", "user_id": "worker-1", "login_name": "worker-one"}],
+        "ADMIN": [{"user_id": "admin-1", "login_name": "admin-one"}],
+    }
+    monkeypatch.setattr(inventory, "_actors_by_role", lambda _plan: actors)
+    identities = {
+        account["login_name"]: {"id": account["user_id"], "login_name": account["login_name"], "role": role}
+        for role, records in actors.items()
+        for account in records
+    }
+    writes: list[tuple[str, str, dict[str, object], str | None]] = []
+    events: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/auth/login":
+            user = identities[json.loads(request.content)["login_name"]]
+            encode = lambda value: base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+            token = f"{encode({'alg': 'HS256'})}.{encode({'sub': user['id'], 'exp': int(time.time()) + 900})}.signature"
+            return httpx.Response(200, json={"user": user, "access_token": token, "expires_in": 900})
+        token = request.headers.get("Authorization", "").removeprefix("Bearer ")
+        payload = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "==="))
+        user = next(value for value in identities.values() if value["id"] == payload["sub"])
+        if request.url.path == "/api/v1/auth/me":
+            return httpx.Response(200, json=user)
+        if request.method == "POST" and request.url.path == "/api/v1/jobs":
+            body = json.loads(request.content)
+            writes.append((request.method, request.url.path, body, request.headers.get("Idempotency-Key")))
+            events.append("post")
+            if failure == "post_timeout":
+                raise httpx.ReadTimeout("unit timeout")
+            if failure == "post_malformed":
+                return httpx.Response(201, text="not-json")
+            return httpx.Response(201, json={
+                "id": "smoke-job-id",
+                "listing_id": body["listing_id"],
+                "status": "QUEUED",
+                "gpu_count": body["gpu_count"],
+                "duration_seconds": body["duration_seconds"],
+            })
+        if request.method == "PATCH":
+            body = json.loads(request.content)
+            writes.append((request.method, request.url.path, body, None))
+            events.append("patch")
+            if failure == "patch_timeout":
+                raise httpx.ReadTimeout("unit timeout")
+            return httpx.Response(503 if failure == "patch_rejected" else 200, json={"id": "price-listing-1", **body})
+        return httpx.Response(200, json=[])
+
+    plan = {
+        "source_revision": "a" * 40,
+        "fixture_epoch_utc": "2026-12-10T12:00:00Z",
+        "plan_sha256": "b" * 64,
+        "dataset": "SCA-1X",
+        "terminal_jobs": [{
+            "id": "terminal-job-1",
+            "client_id": "client-1",
+            "lifecycle": "terminal_with_signed_result",
+        }],
+        "listings": [
+            {
+                "id": "submit-listing-1",
+                "worker_id": "worker-id-1",
+                "reserved_for_worker_price_edit": False,
+                "mock_price_per_hour": "12.50",
+                "worker_price_edit_value": None,
+            },
+            {
+                "id": "price-listing-1",
+                "worker_id": "worker-id-1",
+                "reserved_for_worker_price_edit": True,
+                "mock_price_per_hour": "12.50",
+                "worker_price_edit_value": "13.50",
+            },
+        ],
+    }
+    def run() -> dict[str, object]:
+        return asyncio.run(inventory.authenticate_test_cohort(
+            plan,
+            fixture_sha256="c" * 64,
+            base_urls=["http://127.0.0.1:8000", "http://127.0.0.1:8001"],
+            fixture_attestation=_attestation("b" * 64, "c" * 64, ["http://127.0.0.1:8000", "http://127.0.0.1:8001"]),
+            attestation_sha256="d" * 64,
+            password="disposable-test-password",
+            timeout_seconds=5,
+            login_concurrency=2,
+            minimum_token_runway_seconds=720,
+            smoke_workload_mutations=True,
+            before_mutation=lambda: events.append("dirty-marker"),
+            transport=httpx.MockTransport(handler),
+        ))
+
+    expected_writes = [
+        (
+            "POST",
+            "/api/v1/jobs",
+            {"listing_id": "submit-listing-1", "gpu_count": 1, "duration_seconds": 2},
+            f"perf736-smoke-sca-1x-{'c' * 32}",
+        ),
+        (
+            "PATCH",
+            "/api/v1/gpu-listings/price-listing-1",
+            {"mock_price_per_hour": "13.50"},
+            None,
+        ),
+    ]
+    if failure is not None:
+        with pytest.raises(inventory.ActorTokenInventoryError):
+            run()
+        assert events[0] == "dirty-marker"
+        assert writes == (expected_writes[:1] if failure in {"post_timeout", "post_malformed"} else expected_writes)
+        assert events.count("post") == 1
+        assert events.count("patch") == (0 if failure in {"post_timeout", "post_malformed"} else 1)
+        return
+    result = run()
+    assert events[0] == "dirty-marker"
+    assert writes == expected_writes
+    assert result["workload_mutation_smoke"] == {
+        "client_submit_job": 201,
+        "worker_edit_mock_price": 200,
+    }
+    assert result["fixture_discard_required"] is True
 
 
 def test_auth_inventory_rejects_unbounded_login_concurrency() -> None:
@@ -126,11 +285,48 @@ def test_auth_inventory_rejects_unbounded_login_concurrency() -> None:
             {"source_revision": "a" * 40},
             fixture_sha256="b" * 64,
             base_urls=["http://localhost:8000"],
+            fixture_attestation=_attestation("b" * 64, "b" * 64, ["http://localhost:8000"]),
+            attestation_sha256="d" * 64,
             password="disposable-test-password",
             timeout_seconds=5,
             login_concurrency=33,
             minimum_token_runway_seconds=720,
         ))
+
+
+@pytest.mark.parametrize("corruption", ["dirty", "stale_snapshot", "mixed_replica", "unknown_replica"])
+def test_invalid_fixture_or_replica_identity_refuses_before_any_api_request(corruption: str) -> None:
+    plan_sha, fixture_sha = "b" * 64, "c" * 64
+    urls = ["http://127.0.0.1:8000", "http://127.0.0.1:8001"]
+    attestation = _attestation(plan_sha, fixture_sha, urls)
+    if corruption == "dirty":
+        attestation["state"] = "DIRTY"
+    elif corruption == "stale_snapshot":
+        attestation["fixture_snapshot_sha256"] = "e" * 64
+    elif corruption == "mixed_replica":
+        attestation["replicas"][1]["database_instance_sha256"] = "f" * 64
+    else:
+        attestation["replicas"].pop()
+    requests: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        return httpx.Response(500)
+
+    with pytest.raises(inventory.ActorTokenInventoryError):
+        asyncio.run(inventory.authenticate_test_cohort(
+            {"source_revision": "a" * 40, "plan_sha256": plan_sha},
+            fixture_sha256=fixture_sha,
+            base_urls=urls,
+            fixture_attestation=attestation,
+            attestation_sha256="d" * 64,
+            password="disposable-test-password",
+            timeout_seconds=5,
+            login_concurrency=2,
+            minimum_token_runway_seconds=720,
+            transport=httpx.MockTransport(handler),
+        ))
+    assert requests == []
 
 
 def test_auth_inventory_rejects_tokens_that_will_expire_before_the_requested_runway(monkeypatch) -> None:
@@ -181,6 +377,8 @@ def test_auth_inventory_rejects_tokens_that_will_expire_before_the_requested_run
             },
             fixture_sha256="c" * 64,
             base_urls=["http://127.0.0.1:8000"],
+            fixture_attestation=_attestation("b" * 64, "c" * 64, ["http://127.0.0.1:8000"]),
+            attestation_sha256="d" * 64,
             password="disposable-test-password",
             timeout_seconds=5,
             login_concurrency=2,
@@ -221,10 +419,13 @@ def test_auth_inventory_requires_a_client_owned_signed_result_smoke_target(monke
                 {
                     "source_revision": "a" * 40,
                     "fixture_epoch_utc": "2026-12-10T12:00:00Z",
+                    "plan_sha256": "b" * 64,
                     "terminal_jobs": [],
                 },
                 fixture_sha256="b" * 64,
                 base_urls=["http://127.0.0.1:8000"],
+                fixture_attestation=_attestation("b" * 64, "b" * 64, ["http://127.0.0.1:8000"]),
+                attestation_sha256="d" * 64,
                 password="disposable-test-password",
                 timeout_seconds=5,
                 login_concurrency=2,
