@@ -63,6 +63,23 @@ describe("Listings UI with injected session and test API", () => {
     expect(api.setFundedPrice).not.toHaveBeenCalled();
   });
 
+  it("reconciles an uncertain write before another attempt", async () => {
+    const api = fakeApi();
+    vi.mocked(api.readFundedPrice)
+      .mockResolvedValueOnce({ listing_version: "3", price_version: "3", price_per_gpu_second_base_units: "11" })
+      .mockResolvedValueOnce({ listing_version: "4", price_version: "4", price_per_gpu_second_base_units: "12" });
+    vi.mocked(api.setFundedPrice).mockRejectedValueOnce(new ListingsApiError("DEPENDENCY_UNAVAILABLE", 503));
+    render(<ListingsPage session={worker} api={api} initialScope="mine" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Funded price" }));
+    const input = await screen.findByLabelText("Price per GPU second (base units)");
+    fireEvent.change(input, { target: { value: "12" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set price" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("write result is uncertain");
+    expect(input).toHaveValue("12");
+    expect(api.readFundedPrice).toHaveBeenCalledTimes(2);
+    expect(api.setFundedPrice).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects noncanonical input without a write and prevents duplicate submissions while pending", async () => {
     const api = fakeApi();
     let finish!: (value: { listing_version: string; price_version: string; price_per_gpu_second_base_units: string }) => void;
