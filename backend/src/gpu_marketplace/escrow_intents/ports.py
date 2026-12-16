@@ -1,7 +1,7 @@
 """PROPOSED escrow intent port for D-QUOTE and E-INTENT (interface §2.2.1, ``DEC-P3-EINTENT-IMPLEMENTATION-01``,
 ``DEC-P3-EINTENT-CONTRACT-02``).
 
-No table, adapter or grant exists yet. TV4 computes the fingerprint and the quote terms and signs outside database
+``0023_escrow_intent_schema`` and ``repositories/escrow_intents.py`` implement it. TV4 computes the fingerprint and the quote terms and signs outside database
 locks; TV5 orchestrates create, publish and recovery; TV2 implements this port.
 
 * The client id comes from the authenticated Client principal, never from a request body.
@@ -14,9 +14,11 @@ locks; TV5 orchestrates create, publish and recovery; TV2 implements this port.
   first. A readback takes the lock the write holds, so ``None`` means rolled back, also when no row exists. A published
   quote is recovered with ``release_quote``. Committed terms with no signature may be signed again, exactly as stored,
   after the caller's policy checks.
-* Not fenced yet (CONTRACT-02 D2): price, ``price_version`` and ``listing_version`` are stored as the caller states them
-  and are not compared with the current Listing, provider or payee. Until D-LIST persistence and those locked checks
-  exist, no funded quote route or runtime may use this port.
+* Listing fence (D-LIST, ``0024_listing_versions``): ``commit_quote``, ``publish_quote`` and ``release_quote`` read the
+  locked Listing and refuse with ``LISTING_UNAVAILABLE`` (Worker held, not ACTIVE or no funded price) or
+  ``LISTING_CHANGED`` (a version or the price differs, or at commit the count or amount does not fit). Not fenced yet:
+  provider and payee (B04B-P, ``PROVIDER_STALE``), which are stored as the caller states them. Until that lands, no
+  funded quote route or runtime may use this port.
 * Any other store failure raises ``IntentStoreUnavailable`` with nothing durable.
 * Passing ``admit_by`` decides nothing by itself: no pin is released and nothing is refunded.
 """
@@ -170,6 +172,12 @@ class QuoteResult(StrEnum):
     DEADLINE_PASSED = "DEADLINE_PASSED"
     # terms.payer, payer_binding_id and payer_binding_version are not the client's ACTIVE binding on the chain
     PAYER_BINDING_STALE = "PAYER_BINDING_STALE"
+    # The Listing's Worker is under a security hold, or the Listing is not ACTIVE or has no funded price. The hold is
+    # not exposed: it has the same name as a pause.
+    LISTING_UNAVAILABLE = "LISTING_UNAVAILABLE"
+    # The Listing's versions or price differ from the terms (permanent for stored terms), or at commit the count or
+    # amount does not fit it.
+    LISTING_CHANGED = "LISTING_CHANGED"
     PIN_MISMATCH = "PIN_MISMATCH"  # the pin is missing or differs from terms.attachment
     NOT_COMMITTED = "NOT_COMMITTED"  # no terms are stored
     NOT_PUBLISHED = "NOT_PUBLISHED"  # no signature is stored
@@ -196,8 +204,9 @@ class IntentRecord:
 
 class EscrowIntentStore(Protocol):
     """The three quote calls refuse in this order: ``INTENT_NOT_FOUND``, ``QUOTE_CONFLICT`` (commit only),
-    ``NOT_PENDING``, ``DEADLINE_PASSED``, ``PAYER_BINDING_STALE``. The clock and the binding are read after every lock
-    wait, and a refusal returns no quote. Nothing is repriced.
+    ``NOT_PENDING``, ``DEADLINE_PASSED``, ``PAYER_BINDING_STALE``, ``LISTING_UNAVAILABLE``, ``LISTING_CHANGED``. The
+    clock, the binding and the Listing are read after every lock wait, and a refusal returns no quote. Nothing is
+    repriced.
     """
 
     def create_intent(self, new: NewIntent) -> CreateOutcome: ...

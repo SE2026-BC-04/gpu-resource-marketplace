@@ -13,7 +13,7 @@ Every relation and function is schema qualified, and the identity pins ``search_
 
 The Dispute hold of ``0016_dispute_schema`` is not rechecked here: this login holds no privilege on Disputes.
 ``trg_disputes_guard_delete`` refuses the cascade of an OPEN Dispute, so the whole delete fails and is reported as
-``GUARD_REFUSED``. A RESOLVED Dispute goes with its Job by the foreign keys.
+``DISPUTE_HELD`` (TV1 decision Q1 on PR #287; no purge privilege is added to tell it apart). A RESOLVED Dispute goes with its Job by the foreign keys.
 """
 
 from __future__ import annotations
@@ -38,8 +38,9 @@ from gpu_marketplace.repositories.unit_of_work import (
 
 _RETENTION = "552 hours"  # the figure of trg_jobs_guard_delete
 _BUSY_STATES = frozenset({"55P03", "40P01"})
-# The two delete guards that keep a Job: its own, and the one of an OPEN Dispute reached by the cascade.
-_GUARDS = frozenset({"trg_jobs_guard_delete", "trg_disputes_guard_delete"})
+# The delete guard of the Job itself, and the one of an OPEN Dispute reached by the cascade.
+_JOB_GUARD = "trg_jobs_guard_delete"
+_DISPUTE_GUARD = "trg_disputes_guard_delete"
 
 _LOCATOR = text("SELECT listing_id, worker_id FROM public.jobs WHERE id = :job")
 _WORKER_SHARED_LOCK = text(
@@ -117,7 +118,9 @@ class PostgresJobPurge:
         try:
             result = self._uow.write(lambda tx: _purge(tx, job_id), report=report)
         except DependencyUnavailable as error:
-            if error.constraint in _GUARDS:
+            if error.constraint == _DISPUTE_GUARD:
+                return PurgeOutcome.refused(PurgeRefusal.DISPUTE_HELD)
+            if error.constraint == _JOB_GUARD:
                 return PurgeOutcome.refused(PurgeRefusal.GUARD_REFUSED)
             if error.sqlstate in _BUSY_STATES:
                 return PurgeOutcome.busy()

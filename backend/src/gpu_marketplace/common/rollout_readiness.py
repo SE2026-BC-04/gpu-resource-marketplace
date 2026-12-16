@@ -46,7 +46,7 @@ PHASE2_ROLLOUT_REVISION = "0015_job_purge"
 # Approved descendants of the Phase 2 pin. The pin and the Phase 2 matrix stay as they are: a descendant is accepted
 # only by its exact id, in an unbroken chain from the pin, and adds the ``RUNTIME_GRANTS`` of the chain so far (TV2 owner
 # decision for B-DIS-SCHEMA, 2026-12-09). Nothing here lets a later revision in without review.
-APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema")
+APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions")
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
 HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
@@ -121,6 +121,23 @@ DISPUTE_GUARD_FINGERPRINTS = {
     "fn_disputes_guard_update": "a3fe197393c5d109163d8035ecc0817b0eaad7ce14710947d8753db22fc2ddac",
     "fn_disputes_guard_delete": "8068c46e4af740f59fd1826b45baee82a221d438d78e7161d9788013b83a1064",
     "fn_retention_exceptions_guard_update": "8b6c8d5d0358310e029ba6a7eeb1398a195678513320aed8c5ccb733c4caf479",
+}
+
+# The guards that exist only from the approved descendant 0024 (D-LIST persistence, #277 section 2.5).
+LISTING_VERSION_REVISION = "0024_listing_versions"
+LISTING_VERSION_GUARDS = (
+    ("gpu_listings", "trg_gpu_listings_versions", "fn_gpu_listings_versions", "INSERT_UPDATE"),
+)
+# ``escrow_intents`` carries two guards from 0024: the frozen-quote guard of 0023 and the conditional Listing fence.
+QUOTE_GUARDS = (
+    ("escrow_intents", "trg_escrow_intents_guard_update", "fn_escrow_intents_guard_update", "UPDATE"),
+    ("escrow_intents", "trg_escrow_intents_guard_listing", "fn_escrow_intents_guard_listing", "UPDATE"),
+)
+CONDITIONAL_GUARDS = frozenset({"trg_escrow_intents_guard_listing"})  # BEFORE UPDATE ... WHEN (...)
+LISTING_VERSION_FINGERPRINTS = {
+    "fn_gpu_listings_versions": "c51511f5a9d016dc6243330bc88d298a90b919f22f543fd83f2ee1dade715520",
+    "fn_escrow_intents_guard_listing": "330074dd2472b0f9ca4fa0fe27b84fbc0ba533fdcdc4d9177289d658fe4b5a91",
+    "fn_escrow_intents_guard_update": "a2aeb5f8d269ed085c19961f2ef31192b55554796e669e5ce16585f8cb4816ca",
 }
 
 # SHA-256 of each function body (``pg_proc.prosrc``, UTF-8, no normalization) as the reviewed migration files define
@@ -198,6 +215,10 @@ class ProblemCode(StrEnum):
     DISPUTE_CONSTRAINT_MISSING = "DISPUTE_CONSTRAINT_MISSING"
     DISPUTE_CONSTRAINT_SHAPE = "DISPUTE_CONSTRAINT_SHAPE"
     ADMIN_VIEW_SHAPE = "ADMIN_VIEW_SHAPE"
+    LISTING_COLUMN_MISSING = "LISTING_COLUMN_MISSING"
+    LISTING_COLUMN_SHAPE = "LISTING_COLUMN_SHAPE"
+    LISTING_CHECK_MISSING = "LISTING_CHECK_MISSING"
+    LISTING_CHECK_SHAPE = "LISTING_CHECK_SHAPE"
 
 
 @dataclass(frozen=True)
@@ -382,7 +403,8 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     # Only the deployed revision's own additions count: the descendant's grants on a Phase 2 database are drift.
     added = graph.descendants.get(deployed, ()) if deployed is not None else ()
     _matrix_checks(connection, graph.matrix, graph.delta + added, graph.widened, found)
-    _guard_checks(connection, found)
+    versioned = _has_listing_versions(deployed)
+    _guard_checks(connection, found, GUARDS + LISTING_VERSION_GUARDS + QUOTE_GUARDS if versioned else GUARDS)
     _unique_key_checks(connection, found)
     _hold_checks(connection, found)
     _provisioning_checks(connection, graph.provisioning, graph.provision_grants, found)
@@ -392,6 +414,13 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
         found.extend(dispute_problems(connection))
     if any(grant[2] == ADMIN_VIEW for grant in added):
         found.extend(admin_view_problems(connection))
+    if versioned:  # the Listing columns, CHECKs and the quote guards of 0024
+        _listing_version_shape(connection, found)
+
+
+def _has_listing_versions(deployed: str | None) -> bool:
+    order = APPROVED_DESCENDANT_REVISIONS
+    return deployed in order and order.index(deployed) >= order.index(LISTING_VERSION_REVISION)
 
 
 def _session_checks(connection: Connection, found: list[Problem]) -> None:
@@ -528,6 +557,8 @@ _TRIGGER_QUERY = text("""
            t.tgtype AS kind,
            t.tgqual IS NULL AND t.tgattr = ''::pg_catalog.int2vector AND t.tgnargs = 0
                AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL AND t.tgparentid = 0 AS plain,
+           t.tgqual IS NOT NULL AND t.tgattr = ''::pg_catalog.int2vector AND t.tgnargs = 0
+               AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL AND t.tgparentid = 0 AS conditional,
            t.tgconstraint = 0 AND NOT t.tgdeferrable AND NOT t.tginitdeferred AS immediate,
            t.tgconstraint <> 0 AND t.tgdeferrable AND t.tginitdeferred AS deferred,
            n.nspname AS function_schema,
@@ -886,7 +917,8 @@ def _guard_problems(row: RowMapping, function: str, event_name: str) -> list[Pro
         codes.append(ProblemCode.GUARD_DISABLED)
     deferred = event_name in _DEFERRED_TYPES
     kind = _DEFERRED_TYPES[event_name] if deferred else _TRIGGER_TYPES[event_name]
-    if row["kind"] != kind or not row["plain"] or not row["deferred" if deferred else "immediate"]:
+    shaped = row["conditional"] if row["trigger_name"] in CONDITIONAL_GUARDS else row["plain"]
+    if row["kind"] != kind or not shaped or not row["deferred" if deferred else "immediate"]:
         codes.append(ProblemCode.GUARD_SHAPE)
     if (row["function_schema"], row["function_name"]) != ("public", function) or not row["trigger_signature"]:
         return [*codes, ProblemCode.GUARD_FUNCTION]
@@ -896,7 +928,102 @@ def _guard_problems(row: RowMapping, function: str, event_name: str) -> list[Pro
         codes.append(ProblemCode.GUARD_FUNCTION_CONFIG)
     if row["public_execute"]:
         codes.append(ProblemCode.GUARD_FUNCTION_PUBLIC)
-    pinned = GUARD_FINGERPRINTS.get(function) or DISPUTE_GUARD_FINGERPRINTS[function]
+    pinned = (
+        GUARD_FINGERPRINTS.get(function)
+        or DISPUTE_GUARD_FINGERPRINTS.get(function)
+        or LISTING_VERSION_FINGERPRINTS[function]
+    )
     if hashlib.sha256(row["body"].encode("utf-8")).hexdigest() != pinned:
         codes.append(ProblemCode.GUARD_FUNCTION_BODY)
     return codes
+
+
+# Revision 0024: the funded price and the two version columns of ``gpu_listings`` (#277 section 2.1).
+LISTING_COLUMNS = {
+    "price_per_gpu_second_base_units": ("numeric", False, None),
+    "listing_version": ("bigint", True, "1"),
+    "price_version": ("bigint", True, "1"),
+}
+_UINT256 = 2**256 - 1
+def squash(text_: str) -> str:
+    """Whitespace runs collapsed, nothing else: casts, quotes and grouping are part of the pinned PostgreSQL 16 deparse."""
+    return " ".join(text_.split())
+
+
+# ``pg_get_constraintdef`` of the two CHECKs of 0024 as PostgreSQL 16 prints them. A same-name CHECK with another body
+# (a dropped cast, other grouping, a different bound) is drift.
+LISTING_CHECK_DEFINITIONS = {
+    "ck_gpu_listings_price_base_units": (
+        "CHECK (((price_per_gpu_second_base_units IS NULL) OR ((price_per_gpu_second_base_units > (0)::numeric)"
+        f" AND (price_per_gpu_second_base_units <= '{_UINT256}'::numeric) AND (scale(price_per_gpu_second_base_units) = 0))))"
+    ),
+    "ck_gpu_listings_versions": "CHECK (((listing_version > 0) AND (price_version > 0)))",
+}
+LISTING_CHECKS = tuple(LISTING_CHECK_DEFINITIONS)
+# The WHEN clause of ``trg_escrow_intents_guard_listing`` (read from ``pg_get_triggerdef``), flattened.
+QUOTE_GUARD_PREDICATE = "(((old.quote_committed_at IS NULL) AND (new.quote_committed_at IS NOT NULL)))"
+
+_LISTING_COLUMN_QUERY = text("""
+    SELECT a.attname AS name,
+           pg_catalog.format_type(a.atttypid, a.atttypmod) AS type,
+           a.attnotnull AS not_null,
+           pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default_expression,
+           a.attgenerated = '' AND a.attidentity = '' AS plain
+    FROM pg_catalog.pg_attribute AS a
+    LEFT JOIN pg_catalog.pg_attrdef AS d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE a.attrelid = pg_catalog.to_regclass('public.gpu_listings') AND a.attnum > 0 AND NOT a.attisdropped
+      AND a.attname = ANY(CAST(:names AS pg_catalog.text[]))
+""")
+_LISTING_CHECK_QUERY = text("""
+    SELECT c.conname AS name, c.convalidated AS validated, pg_catalog.pg_get_constraintdef(c.oid) AS definition
+    FROM pg_catalog.pg_constraint AS c
+    WHERE c.conrelid = pg_catalog.to_regclass('public.gpu_listings') AND c.contype = 'c'
+      AND c.conname = ANY(CAST(:names AS pg_catalog.text[]))
+""")
+_QUOTE_PREDICATE_QUERY = text("""
+    SELECT pg_catalog.substring(pg_catalog.pg_get_triggerdef(t.oid), ' WHEN (.*) EXECUTE (FUNCTION|PROCEDURE) ')
+    FROM pg_catalog.pg_trigger AS t
+    WHERE t.tgrelid = pg_catalog.to_regclass('public.escrow_intents') AND t.tgname = :name AND NOT t.tgisinternal
+""")
+
+
+def listing_version_problems(connection: Connection) -> list[Problem]:
+    """Everything 0024 adds, for that revision's readback (catalog reads only).
+
+    The CHECK definitions and the WHEN predicate of the quote guard are compared with the pinned PostgreSQL 16 text, at
+    the migration readback and at startup readiness alike.
+    """
+    found: list[Problem] = []
+    # Every trigger on gpu_listings is judged together, so a bystander is drift and the new guard is not.
+    listing_guards = tuple(guard for guard in GUARDS if guard[0] == "gpu_listings") + LISTING_VERSION_GUARDS
+    _guard_checks(connection, found, listing_guards + QUOTE_GUARDS)
+    _listing_version_shape(connection, found)
+    return found
+
+
+def _listing_version_shape(connection: Connection, found: list[Problem]) -> None:
+    """Columns and CHECK names of 0024. Its guards are judged by the one guard pass. Targeted, not a schema audit."""
+    columns = {
+        row["name"]: row
+        for row in connection.execute(_LISTING_COLUMN_QUERY, {"names": list(LISTING_COLUMNS)}).mappings()
+    }
+    for name, (kind, not_null, default) in LISTING_COLUMNS.items():
+        row = columns.get(name)
+        if row is None:
+            found.append(Problem(ProblemCode.LISTING_COLUMN_MISSING, name))
+        elif (row["type"], row["not_null"], row["default_expression"]) != (kind, not_null, default) or not row["plain"]:
+            found.append(Problem(ProblemCode.LISTING_COLUMN_SHAPE, name))
+    checks = {
+        row["name"]: row for row in connection.execute(_LISTING_CHECK_QUERY, {"names": list(LISTING_CHECKS)}).mappings()
+    }
+    for name in LISTING_CHECKS:
+        row = checks.get(name)
+        if row is None:
+            found.append(Problem(ProblemCode.LISTING_CHECK_MISSING, name))
+        elif not row["validated"] or (squash(row["definition"]) != LISTING_CHECK_DEFINITIONS[name]):
+            found.append(Problem(ProblemCode.LISTING_CHECK_SHAPE, name))
+    trigger = "trg_escrow_intents_guard_listing"
+    predicate = connection.execute(_QUOTE_PREDICATE_QUERY, {"name": trigger}).scalar_one_or_none()
+    # A missing trigger is already reported by the guard pass; a present one must carry exactly the pinned WHEN.
+    if predicate is not None and squash(predicate) != QUOTE_GUARD_PREDICATE:
+        found.append(Problem(ProblemCode.GUARD_SHAPE, trigger))
