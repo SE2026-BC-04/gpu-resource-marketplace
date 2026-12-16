@@ -1,0 +1,380 @@
+// Disposable real-Anvil smoke for the three C-ABI implementations currently in main.
+// This verifies deployed bytecode, immutable configuration, role grants and snapshot/reorg behavior.
+// It intentionally does not fabricate the missing JobEscrow or a verified four-contract manifest.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
+import { keccak_256 } from "@noble/hashes/sha3.js";
+
+const root = new URL("../", import.meta.url);
+const fixture = JSON.parse(readFileSync(new URL("../backend/tests/fixtures/a02a/manifest_fixture_anvil.json", import.meta.url), "utf8"));
+const port = Number(process.env.A02A_ANVIL_PORT || "18545");
+const rpcUrl = "http://127.0.0.1:" + port;
+const mnemonic = "test test test test test test test test test test test junk";
+const zero32 = "0x" + "00".repeat(32);
+const testGas = "0x1c9c380"; // Disposable Anvil deployment/call cap only; not a production gas parameter.
+let requestId = 0;
+
+const keccak = (input) => "0x" + Buffer.from(keccak_256(input)).toString("hex");
+const bytes32From = (text) => keccak(Buffer.from(text, "utf8"));
+const lower = (value) => String(value).toLowerCase();
+const url = (path) => new URL(path, root);
+const readJson = (path) => JSON.parse(readFileSync(url(path), "utf8"));
+
+async function rpc(method, params = []) {
+  const response = await fetch(rpcUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: ++requestId, method, params }),
+    signal: AbortSignal.timeout(3000),
+  });
+  assert.equal(response.status, 200, "Anvil JSON-RPC HTTP status");
+  const payload = await response.json();
+  if (payload.error) throw new Error(method + " failed: " + JSON.stringify(payload.error));
+  return payload.result;
+}
+
+function findAbi(artifact, type, name) {
+  const entry = artifact.abi.find((item) => item.type === type && (name === undefined || item.name === name));
+  assert.ok(entry, "missing ABI " + type + (name ? " " + name : ""));
+  return entry;
+}
+
+function signature(entry) {
+  return entry.name + "(" + (entry.inputs || []).map((item) => item.type).join(",") + ")";
+}
+
+function selector(entry) {
+  return "0x" + Buffer.from(keccak_256(Buffer.from(signature(entry), "utf8"))).subarray(0, 4).toString("hex");
+}
+
+function uintWord(value, bits = 256) {
+  const number = BigInt(value);
+  assert.ok(number >= 0n && number < (1n << BigInt(bits)), "integer does not fit uint" + bits);
+  return number.toString(16).padStart(64, "0");
+}
+
+function staticWord(type, value) {
+  if (type === "bytes32") {
+    assert.match(value, /^0x[0-9a-fA-F]{64}$/);
+    return value.slice(2).toLowerCase();
+  }
+  if (type === "bytes4") {
+    assert.match(value, /^0x[0-9a-fA-F]{8}$/);
+    return value.slice(2).toLowerCase().padEnd(64, "0");
+  }
+  if (type === "address") {
+    assert.match(value, /^0x[0-9a-fA-F]{40}$/);
+    return value.slice(2).toLowerCase().padStart(64, "0");
+  }
+  const integer = /^uint([0-9]*)$/.exec(type);
+  if (integer) return uintWord(value, Number(integer[1] || "256"));
+  throw new Error("unsupported test ABI type: " + type);
+}
+
+function encodeArgs(inputs, values) {
+  assert.equal(inputs.length, values.length);
+  const headSize = inputs.length * 32;
+  const head = [];
+  const tail = [];
+  let tailBytes = 0;
+  for (let index = 0; index < inputs.length; index++) {
+    const input = inputs[index];
+    const value = values[index];
+    if (input.type === "string") {
+      const bytes = Buffer.from(value, "utf8");
+      const encoded = uintWord(bytes.length) + bytes.toString("hex").padEnd(Math.ceil(bytes.length / 32) * 64, "0");
+      head.push(uintWord(headSize + tailBytes));
+      tail.push(encoded);
+      tailBytes += encoded.length / 2;
+    } else {
+      head.push(staticWord(input.type, value));
+    }
+  }
+  return head.join("") + tail.join("");
+}
+
+function encodeCall(artifact, name, args) {
+  const entry = findAbi(artifact, "function", name);
+  return selector(entry) + encodeArgs(entry.inputs, args);
+}
+
+function decodeOutput(raw, output) {
+  const data = Buffer.from(raw.slice(2), "hex");
+  if (output.type === "string") {
+    const offset = Number(BigInt("0x" + data.subarray(0, 32).toString("hex")));
+    const length = Number(BigInt("0x" + data.subarray(offset, offset + 32).toString("hex")));
+    return data.subarray(offset + 32, offset + 32 + length).toString("utf8");
+  }
+  const word = data.subarray(0, 32);
+  if (output.type === "address") return "0x" + word.subarray(12).toString("hex");
+  if (output.type === "bytes32") return "0x" + word.toString("hex");
+  if (output.type === "bool") return BigInt("0x" + word.toString("hex")) === 1n;
+  if (/^uint([0-9]*)$/.test(output.type)) return BigInt("0x" + word.toString("hex"));
+  throw new Error("unsupported test ABI output type: " + output.type);
+}
+
+async function call(address, artifact, name, args = []) {
+  const entry = findAbi(artifact, "function", name);
+  const data = selector(entry) + encodeArgs(entry.inputs, args);
+  const result = await rpc("eth_call", [{ to: address, data }, "latest"]);
+  if (!entry.outputs || entry.outputs.length === 0) return undefined;
+  if (entry.outputs.length === 1) return decodeOutput(result, entry.outputs[0]);
+  return entry.outputs.map((output, index) => decodeOutput("0x" + result.slice(2 + index * 64, 2 + (index + 1) * 64), output));
+}
+
+async function waitReceipt(txHash, child) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (child.exitCode !== null) throw new Error("Anvil exited before transaction receipt: " + child.exitCode);
+    const receipt = await rpc("eth_getTransactionReceipt", [txHash]);
+    if (receipt) return receipt;
+    await delay(50);
+  }
+  throw new Error("timed out waiting for Anvil receipt " + txHash);
+}
+
+async function send(from, to, data, child) {
+  const txHash = await rpc("eth_sendTransaction", [{ from, to, data, gas: testGas }]);
+  const receipt = await waitReceipt(txHash, child);
+  assert.equal(receipt.status, "0x1", "Anvil transaction must succeed");
+  return { txHash, receipt };
+}
+
+async function deploy(name, artifact, args, deployer, child) {
+  const constructor = findAbi(artifact, "constructor");
+  const bytecode = artifact.bytecode.object.replace(/^0x/, "");
+  assert.match(bytecode, /^[0-9a-fA-F]+$/, name + " creation bytecode must be fully linked");
+  const data = "0x" + bytecode + encodeArgs(constructor.inputs, args);
+  const txHash = await rpc("eth_sendTransaction", [{ from: deployer, data, gas: testGas }]);
+  const receipt = await waitReceipt(txHash, child);
+  assert.equal(receipt.status, "0x1", name + " deployment receipt");
+  assert.match(receipt.contractAddress, /^0x[0-9a-fA-F]{40}$/);
+  const code = await rpc("eth_getCode", [receipt.contractAddress, "latest"]);
+  assert.notEqual(code, "0x", name + " deployed code must be present");
+  return { address: lower(receipt.contractAddress), txHash, receipt, code };
+}
+
+function removeImmutables(bytecodeHex, references) {
+  const bytes = Buffer.from(bytecodeHex.replace(/^0x/, ""), "hex");
+  for (const slots of Object.values(references || {})) {
+    for (const slot of slots) bytes.fill(0, slot.start, slot.start + slot.length);
+  }
+  return bytes;
+}
+
+function assertRuntimeMatchesArtifact(name, artifact, runtimeHex) {
+  const expected = artifact.deployedBytecode.object;
+  assert.match(expected, /^[0-9a-fA-F]+$/, name + " deployed artifact must be linked");
+  const expectedCode = removeImmutables(expected, artifact.deployedBytecode.immutableReferences);
+  const actualCode = removeImmutables(runtimeHex, artifact.deployedBytecode.immutableReferences);
+  assert.deepEqual(actualCode, expectedCode, name + " runtime differs from exact compiled artifact outside Solidity immutables");
+}
+
+function artifactRecord(name, artifact, deployed, source) {
+  return {
+    address: deployed.address,
+    deployTxHash: deployed.txHash,
+    deployBlock: Number(BigInt(deployed.receipt.blockNumber)),
+    deployBlockHash: lower(deployed.receipt.blockHash),
+    artifactSha256: createHash("sha256").update(readFileSync(url("out/" + name + ".sol/" + name + ".json"))).digest("hex"),
+    runtimeBytecodeKeccak256: keccak(Buffer.from(deployed.code.slice(2), "hex")),
+    runtimeMatchesArtifactOutsideImmutables: true,
+    sourceRevision: source.revision,
+    sourceTree: source.tree,
+  };
+}
+
+async function main() {
+  const child = spawn("anvil", [
+    "--host", "127.0.0.1",
+    "--port", String(port),
+    "--chain-id", "31337",
+    "--hardfork", "cancun",
+    "--accounts", "10",
+    "--balance", "10000",
+    "--mnemonic", mnemonic,
+    "--silent",
+  ], { stdio: ["ignore", "pipe", "pipe"] });
+  let childOutput = "";
+  child.stdout.on("data", (chunk) => { childOutput = (childOutput + chunk.toString()).slice(-4000); });
+  child.stderr.on("data", (chunk) => { childOutput = (childOutput + chunk.toString()).slice(-4000); });
+
+  try {
+    let ready = false;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (child.exitCode !== null) throw new Error("Anvil exited during startup: " + childOutput);
+      try {
+        if (await rpc("eth_chainId") === "0x7a69") { ready = true; break; }
+      } catch {}
+      await delay(50);
+    }
+    assert.ok(ready, "disposable Anvil must become ready on chain 31337: " + childOutput);
+    const accounts = await rpc("eth_accounts");
+    assert.equal(accounts.length, 10);
+    const deployer = lower(accounts[0]);
+    const governance = lower(accounts[9]);
+    const deploymentId = bytes32From("A02A disposable Anvil deployment " + process.env.GITHUB_SHA);
+    const token = readJson("out/ComputeToken.sol/ComputeToken.json");
+    const registry = readJson("out/GPURegistry.sol/GPURegistry.json");
+    const anchor = readJson("out/ResultAnchor.sol/ResultAnchor.json");
+    const artifacts = { ComputeToken: token, GPURegistry: registry, ResultAnchor: anchor };
+    const delaySeconds = fixture.contracts.ComputeToken.provenance.constructorArgs.initialAdminDelay;
+    const tokenConfig = fixture.config.token;
+    const faucetConfig = fixture.config.faucet;
+
+    const deployed = {};
+    deployed.ComputeToken = await deploy("ComputeToken", token, [
+      tokenConfig.name, tokenConfig.symbol, tokenConfig.decimals,
+      tokenConfig.supplyCapBaseUnits, faucetConfig.claimAmountBaseUnits,
+      faucetConfig.dailyCapBaseUnits, deploymentId, delaySeconds, governance,
+    ], deployer, child);
+    deployed.GPURegistry = await deploy("GPURegistry", registry, [deploymentId, delaySeconds, governance], deployer, child);
+    deployed.ResultAnchor = await deploy("ResultAnchor", anchor, [deploymentId, delaySeconds, governance], deployer, child);
+
+    const chainId = await rpc("eth_chainId");
+    assert.equal(chainId, "0x7a69");
+    const current = await rpc("eth_getBlockByNumber", ["latest", false]);
+    const source = {
+      revision: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
+      tree: execFileSync("git", ["rev-parse", "HEAD^{tree}"], { encoding: "utf8" }).trim(),
+      foundry: execFileSync("forge", ["--version"], { encoding: "utf8" }).trim().split("\n")[0],
+    };
+
+    for (const name of ["ComputeToken", "GPURegistry", "ResultAnchor"]) {
+      assertRuntimeMatchesArtifact(name, artifacts[name], deployed[name].code);
+    }
+
+    const getters = {
+      ComputeToken: {
+        deploymentId: await call(deployed.ComputeToken.address, token, "deploymentId"),
+        name: await call(deployed.ComputeToken.address, token, "name"),
+        symbol: await call(deployed.ComputeToken.address, token, "symbol"),
+        decimals: await call(deployed.ComputeToken.address, token, "decimals"),
+        cap: await call(deployed.ComputeToken.address, token, "cap"),
+        claimAmount: await call(deployed.ComputeToken.address, token, "claimAmount"),
+        dailyCap: await call(deployed.ComputeToken.address, token, "dailyCap"),
+      },
+      GPURegistry: { deploymentId: await call(deployed.GPURegistry.address, registry, "deploymentId") },
+      ResultAnchor: {
+        deploymentId: await call(deployed.ResultAnchor.address, anchor, "deploymentId"),
+        supportedSchemeVersion: await call(deployed.ResultAnchor.address, anchor, "supportedSchemeVersion"),
+      },
+    };
+    assert.equal(lower(getters.ComputeToken.deploymentId), lower(deploymentId));
+    assert.equal(getters.ComputeToken.name, tokenConfig.name);
+    assert.equal(getters.ComputeToken.symbol, tokenConfig.symbol);
+    assert.equal(getters.ComputeToken.decimals, BigInt(tokenConfig.decimals));
+    assert.equal(getters.ComputeToken.cap, BigInt(tokenConfig.supplyCapBaseUnits));
+    assert.equal(getters.ComputeToken.claimAmount, BigInt(faucetConfig.claimAmountBaseUnits));
+    assert.equal(getters.ComputeToken.dailyCap, BigInt(faucetConfig.dailyCapBaseUnits));
+    assert.equal(lower(getters.GPURegistry.deploymentId), lower(deploymentId));
+    assert.equal(lower(getters.ResultAnchor.deploymentId), lower(deploymentId));
+    assert.equal(getters.ResultAnchor.supportedSchemeVersion, 1n);
+
+    const roleHolders = {};
+    const serviceRows = fixture.roles.filter((row) =>
+      row.role !== "DEFAULT_ADMIN_ROLE" && Object.hasOwn(artifacts, row.contract)
+    );
+    for (let index = 0; index < serviceRows.length; index++) {
+      const row = serviceRows[index];
+      const artifact = artifacts[row.contract];
+      const address = deployed[row.contract].address;
+      const holder = lower(accounts[index + 1]);
+      const role = await call(address, artifact, row.role);
+      const grant = await send(governance, address, encodeCall(artifact, "grantRole", [role, holder]), child);
+      assert.equal(await call(address, artifact, "hasRole", [role, holder]), true, row.role + " holder");
+      assert.equal(await call(address, artifact, "hasRole", [role, deployer]), false, "deployer must not hold " + row.role);
+      assert.equal(await call(address, artifact, "hasRole", [role, lower(accounts[8])]), false, "unassigned account must not hold " + row.role);
+      roleHolders[row.contract + ":" + row.role] = { address: holder, grantTxHash: grant.txHash, role };
+    }
+    const defaultAdmin = zero32;
+    for (const name of ["ComputeToken", "GPURegistry", "ResultAnchor"]) {
+      assert.equal(await call(deployed[name].address, artifacts[name], "hasRole", [defaultAdmin, governance]), true, name + " governance admin");
+      assert.equal(await call(deployed[name].address, artifacts[name], "hasRole", [defaultAdmin, deployer]), false, name + " deployer is not admin");
+    }
+
+    const beforeReorgSnapshot = await rpc("evm_snapshot");
+    const ref = bytes32From("A02A disposable provider ref");
+    const actionId = bytes32From("A02A disposable provider action id");
+    const wallet = lower(accounts[4]);
+    const register = findAbi(registry, "function", "registerProvider");
+    const callData = encodeCall(registry, "registerProvider", [ref, wallet, actionId]);
+    const actionDomain = bytes32From("FOXISM:ACTION:V1");
+    const expectedDigest = keccak(Buffer.concat([
+      Buffer.from(actionDomain.slice(2), "hex"),
+      Buffer.from(deploymentId.slice(2), "hex"),
+      Buffer.from(staticWord("address", deployed.GPURegistry.address), "hex"),
+      Buffer.from(staticWord("bytes4", selector(register)), "hex"),
+      Buffer.from(staticWord("bytes32", ref), "hex"),
+      Buffer.from(staticWord("address", wallet), "hex"),
+    ]));
+    const registration = await send(roleHolders["GPURegistry:REGISTRAR_ROLE"].address, deployed.GPURegistry.address, callData, child);
+    assert.equal(lower(await call(deployed.GPURegistry.address, registry, "actionDigestOf", [actionId])), lower(expectedDigest));
+    const event = findAbi(registry, "event", "ProviderRegistered");
+    const eventTopic = keccak(Buffer.from(signature(event), "utf8"));
+    const log = registration.receipt.logs.find((item) => lower(item.topics[0]) === lower(eventTopic));
+    assert.ok(log, "registration event must be in the receipt");
+    assert.equal(lower(log.topics[1]), lower(ref));
+    assert.equal(lower(log.topics[2].slice(-40)), lower(wallet).slice(2));
+    assert.equal(lower(log.topics[3]), lower(actionId));
+    assert.equal(lower("0x" + log.data.slice(-64)), lower(expectedDigest));
+    const registeredBlock = await rpc("eth_getBlockByHash", [registration.receipt.blockHash, false]);
+    assert.ok(registeredBlock, "mined receipt block exists before revert");
+    const reverted = await rpc("evm_revert", [beforeReorgSnapshot]);
+    assert.equal(reverted, true, "snapshot reversion must succeed");
+    assert.equal(await rpc("eth_getTransactionReceipt", [registration.txHash]), null, "reorged receipt must disappear");
+    assert.equal(await rpc("eth_getBlockByHash", [registration.receipt.blockHash, false]), null, "reorged block must disappear");
+    assert.equal(lower(await call(deployed.GPURegistry.address, registry, "actionDigestOf", [actionId])), zero32, "reorged state must disappear");
+
+    const reset = await rpc("anvil_reset", []);
+    assert.equal(reset, true, "Anvil reset must succeed");
+    for (const name of ["ComputeToken", "GPURegistry", "ResultAnchor"]) {
+      assert.equal(await rpc("eth_getCode", [deployed[name].address, "latest"]), "0x", name + " must disappear after chain reset");
+    }
+
+    const report = {
+      result: "THREE_OF_FOUR_CONTRACTS_VERIFIED",
+      source,
+      chainId: Number(BigInt(chainId)),
+      deploymentId,
+      observedBlock: { number: Number(BigInt(current.number)), hash: lower(current.hash) },
+      finality: "NOT_ESTABLISHED",
+      manifestValidation: "BLOCKED_MISSING_JOB_ESCROW; no verified four-contract manifest produced",
+      cAbiStatus: "PROPOSED_NOT_FROZEN in main FREEZE_RECORD; this is not a release manifest",
+      contracts: Object.fromEntries(["ComputeToken", "GPURegistry", "ResultAnchor"].map((name) => [
+        name,
+        {
+          ...artifactRecord(name, artifacts[name], deployed[name], source),
+          getters: Object.fromEntries(Object.entries(getters[name]).map(([key, value]) => [key, typeof value === "bigint" ? value.toString() : value])),
+        },
+      ])),
+      roleHolders,
+      resetAndReorg: {
+        stateChangedBeforeSnapshotRevert: true,
+        receiptRemoved: true,
+        blockRemoved: true,
+        actionDigestCleared: true,
+        chainResetRemovedAllThreeDeployments: true,
+      },
+      missingContract: "JobEscrow",
+      deploymentAllowed: false,
+    };
+    const output = new URL("out/a02a-anvil-evidence.json", root);
+    mkdirSync(new URL("out/", root), { recursive: true });
+    writeFileSync(output, JSON.stringify(report, null, 2) + "\n", "utf8");
+    console.log(JSON.stringify(report, null, 2));
+  } finally {
+    if (child.exitCode === null) {
+      child.kill("SIGTERM");
+      await Promise.race([new Promise((resolve) => child.once("exit", resolve)), delay(3000)]);
+      if (child.exitCode === null) child.kill("SIGKILL");
+    }
+  }
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
