@@ -427,6 +427,17 @@ def test_real_commit_then_lost_ack_is_unknown_and_persists_on_fresh_connection(
 def test_migration_round_trip_preserves_rows_d1_acls_and_rejects_missing_d7(
     baseline_database, test_database, alembic_config, sessions, data
 ):
+    # 0024 refuses to downgrade once a Listing was edited, and earlier tests of this module edit Listings. Restore the
+    # pristine versions first, outside the version trigger, and before the snapshot below (the D7 trigger moves updated_at).
+    with baseline_database.begin() as owner:
+        owner.execute(text("ALTER TABLE public.gpu_listings DISABLE TRIGGER trg_gpu_listings_versions"))
+        owner.execute(
+            text(
+                "UPDATE public.gpu_listings SET listing_version = 1, price_version = 1,"
+                " price_per_gpu_second_base_units = NULL"
+            )
+        )
+        owner.execute(text("ALTER TABLE public.gpu_listings ENABLE TRIGGER trg_gpu_listings_versions"))
     with make_uow(sessions) as uow:
         before = uow.listings.get(data.listing)
     with baseline_database.connect() as owner:
