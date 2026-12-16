@@ -432,8 +432,7 @@ def test_fs04_a_replay_returns_the_original_claim_and_writes_nothing(store: Post
     replay = reserve(store, again)
     assert (replay.result, replay.claim_id) == (ReserveResult.ALREADY_RESERVED, first.action.action_id)
     assert counts(database) == (1, 1)
-    other = replace(call(account, key=first.request.request_key).request, request_fingerprint=fingerprint(OTHER_TOKEN))
-    changed = store.reserve_claim(other, LIMITS, call(account, key=first.request.request_key).action)
+    changed = reserve(store, call(account, key=first.request.request_key, token=OTHER_TOKEN))
     assert (changed.result, changed.claim_id) == (ReserveResult.KEY_REUSED, None)
     assert counts(database) == (1, 1)
 
