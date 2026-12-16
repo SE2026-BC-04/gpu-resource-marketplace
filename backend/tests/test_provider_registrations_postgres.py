@@ -523,7 +523,8 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
         command.downgrade(alembic_config, PARENT_REVISION)
     with owner.connect() as connection:
         assert connection.execute(text("SELECT count(*) FROM provider_registrations")).scalar_one() == 1
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == REVISION
+        # the refused downgrade rolls back as a whole, so the database stays at the head (a later revision sits on 0025)
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0026_b_admit_admission"
 
     with owner.begin() as connection:
         connection.execute(text("DELETE FROM provider_registrations"))

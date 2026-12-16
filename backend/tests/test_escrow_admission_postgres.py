@@ -354,8 +354,11 @@ def seed_chain(
             )
         if checkpoint:
             connection.execute(
-                text("UPDATE indexer_checkpoints SET block_number = :n, block_hash = :h"),
-                {"n": advanced, "h": advanced.to_bytes(32, "big")},
+                text(
+                    "UPDATE indexer_checkpoints SET block_number = :n, block_hash = :h WHERE chain_id = :chain"
+                    " AND contract = :contract AND deployment_id = :deployment"
+                ),
+                _key(stream) | {"n": advanced, "h": advanced.to_bytes(32, "big")},
             )
 
 
@@ -617,8 +620,15 @@ def test_ba10_only_a_finalized_matching_bound_row_admits(  # noqa: ANN001
     elif setup == "quarantined":
         seed_escrow(candidate, value)
         with candidate.begin() as connection:
-            connection.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = 'TEST_FAULT', generation = generation + 1"))
-    # else: no stream at all (blocks cannot exist without a checkpoint), so there is no checkpoint to read
+            connection.execute(
+                text(
+                    "UPDATE indexer_checkpoints SET quarantine_reason = 'TEST_FAULT', generation = generation + 1"
+                    " WHERE contract = :contract"
+                ),
+                {"contract": value.deployment.contract},  # the JobEscrow stream; the registry stream stays healthy
+            )
+    else:  # no JobEscrow stream at all (blocks cannot exist without a checkpoint), so there is no checkpoint to read
+        seed_provider(candidate, value)  # the registry facts are fine: the refusal under test is the missing stream
 
     if isinstance(expected, AdmitResult):
         assert admit(admission, market, intent_id).result is expected
@@ -1452,7 +1462,7 @@ def test_ba23b_the_bound_is_not_a_caller_or_session_input(candidate, store, logi
         connection.exec_driver_sql(freshness_bound_body(None))
     engine = logins.track(create_engine(logins.url(API_LOGIN)))
     with engine.begin() as connection:
-        for setting in ("gpm.registry_freshness_bound", "gpm.freshness_bound", "registry_freshness_bound"):
+        for setting in ("gpm.registry_freshness_bound", "gpm.freshness_bound", "gpm.registry_freshness"):
             connection.execute(text("SELECT set_config(:name, '1 year', false)"), {"name": setting})
     assert _direct_admit(engine, intent_id, market[0], _worker_of(candidate)) == "PROVIDER_STALE"
     _unchanged(candidate, intent_id)
