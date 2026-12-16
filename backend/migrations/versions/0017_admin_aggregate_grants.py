@@ -35,7 +35,7 @@ depends_on: Union[str, Sequence[str], None] = None
 PARENT = "0016_dispute_schema"
 PURGE = "0015_job_purge"
 # A later revision adds its exact id here; no descendant is accepted automatically.
-APPROVED_HEADS = (revision, "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_dispute_authority")
+APPROVED_HEADS = (revision, "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations", "0026_dispute_authority")
 
 API_GROUP = "gpm_api_rw"
 

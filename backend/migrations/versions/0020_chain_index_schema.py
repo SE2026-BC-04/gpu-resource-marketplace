@@ -44,7 +44,7 @@ RECEIPT = "0018_signed_result_read_grants"
 KEYS = "0012_key_provisioning_grants"  # owns the role-agnostic privilege findings
 MATRIX = "0007_phase2b_r2_grants"
 # A later revision adds its exact id here; no descendant is accepted automatically.
-APPROVED_HEADS = (revision, "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_dispute_authority")
+APPROVED_HEADS = (revision, "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations", "0026_dispute_authority")
 LOCK_TIMEOUT = "10s"
 GROUP = RoleNames().indexer_group
 LOGIN = RoleNames().indexer_login

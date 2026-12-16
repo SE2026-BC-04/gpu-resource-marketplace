@@ -3,7 +3,7 @@
 Only an Engine from the verified disposable fixtures (``migrated_database_with_teardown``) may be passed. Seeds commit,
 so independent logins see them; teardown resets the disposable schema.
 
-The grants and the four guards are installed by the migration ``0025_dispute_authority`` itself; nothing is applied here.
+The grants and the four guards are installed by the migration ``0026_dispute_authority`` itself; nothing is applied here.
 ``AUTHORITY_GRANTS`` only lists them so a test can revoke them as the owner.
 """
 

@@ -1,6 +1,6 @@
 """``TX-OPEN-DISPUTE`` on real PostgreSQL under the native ``gpm_api_app`` login (B-DIS).
 
-Needs the API ``SELECT`` on ``signed_results (result_id)`` that migration ``0025_dispute_authority`` grants. Only the disposable cluster
+Needs the API ``SELECT`` on ``signed_results (result_id)`` that migration ``0026_dispute_authority`` grants. Only the disposable cluster
 that passes ``db_safety.py`` is used; otherwise these tests are NOT_RUN. Waiting is on observed lock state, never a sleep.
 """
 

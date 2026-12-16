@@ -52,7 +52,7 @@ WALLET = "0021_wallet_binding_schema"
 RELAY = "0022_chain_relay_schema"
 INTENT = "0023_escrow_intent_schema"
 LISTING = "0024_listing_versions"
-HEAD = "0025_dispute_authority"
+HEAD = "0026_dispute_authority"
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
 

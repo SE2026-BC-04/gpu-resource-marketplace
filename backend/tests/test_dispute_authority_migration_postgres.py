@@ -1,4 +1,4 @@
-"""``0025_dispute_authority`` (B-DIS G3) on real PostgreSQL: upgrade, downgrade, effective ACL, guards, readiness.
+"""``0026_dispute_authority`` (B-DIS G3) on real PostgreSQL: upgrade, downgrade, effective ACL, guards, readiness.
 
 Scoped by ``DEC-P3-BDIS-G3-01``. Only the disposable cluster that passes ``db_safety.py`` is used; otherwise these tests are
 NOT_RUN. The revision is exercised on a disposable database only; nothing here touches a deployed database.
@@ -25,8 +25,8 @@ from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins and 
     script,
 )
 
-REVISION = "0025_dispute_authority"
-PARENT = "0024_listing_versions"
+REVISION = "0026_dispute_authority"
+PARENT = "0025_provider_registrations"
 ROLES = ("gpm_api_rw", "gpm_manager_rw", "gpm_api_app", "gpm_manager_app", "gpm_purge_rw")
 TABLES = ("signed_results", "disputes", "job_reputation_contributions", "worker_reputation_aggregates", "retention_exceptions")
 TRIGGERS = (

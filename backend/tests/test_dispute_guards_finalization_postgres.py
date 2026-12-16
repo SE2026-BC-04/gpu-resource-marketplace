@@ -1,4 +1,4 @@
-"""The guards of ``0025_dispute_authority`` against the ACTUAL finalization transaction.
+"""The guards of ``0026_dispute_authority`` against the ACTUAL finalization transaction.
 
 ``TV2_B_DIS_IMPLEMENTATION.md`` 5.6 adds a once-per-transaction write guard on ``worker_reputation_aggregates``. A synthetic
 single UPDATE does not show that the authorized writer still works, so this module re-runs the real finalization tests of
