@@ -12,7 +12,14 @@ from uuid import UUID, uuid4
 import pytest
 
 from gpu_marketplace.chain_accounts.ports import CurrentBinding
-from gpu_marketplace.chain_relay.ports import ActionKind, ActionState, EnqueueResult, StoredAction
+from gpu_marketplace.chain_relay.ports import (
+    ActionKind,
+    ActionState,
+    EnqueueResult,
+    FinalizedProof,
+    PreconditionCode,
+    StoredAction,
+)
 from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 from gpu_marketplace.providers.ports import PendingIntent, ProviderKind, ProviderRecord, ProviderState
@@ -380,10 +387,53 @@ def _closing(kind=ProviderKind.UPDATE, **changes):
     return pending, replace(stored, **changes.get("stored", {})), replace(state, **changes.get("state", {}))
 
 
-@pytest.mark.parametrize("kind", [ProviderKind.UPDATE, ProviderKind.DEACTIVATE, ProviderKind.REACTIVATE])
+def _proof(pending, **changes):
+    """The reconciliation proof of the same action; a disposable value, not A-RELAY's."""
+    proof = FinalizedProof(
+        REGISTRY,
+        pending.action_id,
+        9,
+        b"\x04" * 32,
+        b"\x00" * 32,
+        None,
+        PreconditionCode.PROVIDER_VERSION_PASSED,
+    )
+    return replace(proof, **changes)
+
+
+CLOSABLE = [ProviderKind.UPDATE, ProviderKind.DEACTIVATE, ProviderKind.REACTIVATE]
+
+
+@pytest.mark.parametrize("kind", CLOSABLE)
 def test_only_reconciled_not_applicable_evidence_allows_a_no_event_close(kind):
     pending, stored, state = _closing(kind)
-    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, state) is True
+    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, state, _proof(pending)) is True
+
+
+@pytest.mark.parametrize("kind", CLOSABLE)
+def test_a_not_applicable_state_without_the_proof_is_not_enough(kind):
+    pending, stored, state = _closing(kind)
+    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, state) is False
+    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, state, None) is False
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"precondition_code": None},
+        {"precondition_code": "PROVIDER_VERSION_PASSED"},
+        {"precondition_code": PreconditionCode.ESCROW_STATE_PASSED},
+        {"precondition_code": PreconditionCode.ESCROW_EXPIRED},
+        {"precondition_code": PreconditionCode.CLAIM_EXPIRED},
+        {"action_id": b"\x09" * 32},
+        {"deployment": DeploymentKey(31337, b"\x23" * 20, b"\xdd" * 32)},
+        {"digest_at_block": b"\x02" * 32},
+        {"event": (b"\x05" * 32, 0)},
+    ],
+)
+def test_a_missing_wrong_or_foreign_proof_is_refused(changes):
+    pending, stored, state = _closing()
+    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, state, _proof(pending, **changes)) is False
 
 
 @pytest.mark.parametrize(
@@ -403,11 +453,12 @@ def test_only_reconciled_not_applicable_evidence_allows_a_no_event_close(kind):
 )
 def test_no_event_close_refuses_anything_else(changes):
     pending, stored, state = _closing(**changes)
-    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, state) is False
+    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, state, _proof(pending)) is False
 
 
 def test_registration_has_no_lawful_no_event_close_and_absence_is_not_evidence():
-    assert lawful_no_event_close(REGISTRY, ROW, *_closing(ProviderKind.REGISTER)) is False
+    pending, stored, state = _closing(ProviderKind.REGISTER)
+    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, state, _proof(pending)) is False
     pending, stored, state = _closing()
-    assert lawful_no_event_close(REGISTRY, ROW, pending, None, state) is False
-    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, None) is False
+    assert lawful_no_event_close(REGISTRY, ROW, pending, None, state, _proof(pending)) is False
+    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, None, _proof(pending)) is False
