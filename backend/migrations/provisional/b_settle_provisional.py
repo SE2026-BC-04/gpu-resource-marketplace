@@ -249,10 +249,10 @@ def apply_upgrade(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
     heads = script.get_heads()
     if len(heads) != 1 or heads[0] not in APPROVED_HEADS:
         raise refuse(f"the migration graph must have one approved head {APPROVED_HEADS!r}, found {sorted(heads)!r}")
-    _verify(bind, script, granted=False)
     existing = _present(bind)
     if existing:
         raise refuse(f"these objects already exist: {existing!r}")
+    _verify(bind, script, granted=False)
     bind.execute(sa.text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
     bind.execute(sa.text("LOCK TABLE public.chain_actions, public.escrow_intents IN ACCESS EXCLUSIVE MODE"))
     for statement in (POLICY_SQL, INDEX_SQL, FUNCTION_SQL):

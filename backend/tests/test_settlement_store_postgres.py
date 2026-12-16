@@ -120,13 +120,14 @@ def index_stream(
         )
 
     def event(number: int) -> None:
+        unique = (int.from_bytes(stream.deployment_id, "big") << 16) + number
         connection.execute(
             text(
                 "INSERT INTO chain_events (chain_id, tx_hash, log_index, contract, deployment_id, block_number,"
                 " block_hash, topics, data) VALUES (:chain, :tx, 0, :contract, :deployment, :n, :hash,"
                 " ARRAY[CAST(:topic AS bytea)], ''::bytea)"
             ),
-            key | {"n": number, "hash": h(number), "tx": h(1000 + number), "topic": h(1)},
+            key | {"n": number, "hash": h(number), "tx": h(1000000 + unique), "topic": h(1)},
         )
 
     def advance(number: int) -> None:
@@ -154,7 +155,7 @@ def index_stream(
             " state, funding_tx_hash, funding_log_index) VALUES (:chain, :contract, :deployment, :escrow, :payer,"
             " :payee, :amount, 1800000000, 1, :tx, 0)"
         ),
-        key | {"escrow": escrow, "payer": b"\x04" * 20, "payee": b"\x05" * 20, "amount": amount, "tx": h(1011)},
+        key | {"escrow": escrow, "payer": b"\x04" * 20, "payee": b"\x05" * 20, "amount": amount, "tx": h(1000000 + (int.from_bytes(stream.deployment_id, "big") << 16) + 11)},
     )
     advance(11)
     if bound:
@@ -165,7 +166,7 @@ def index_stream(
                 "UPDATE chain_escrows SET state = 2, binding_tx_hash = :tx, binding_log_index = 0, version = version + 1"
                 " WHERE chain_id = :chain AND contract = :contract AND deployment_id = :deployment AND escrow_id = :escrow"
             ),
-            key | {"tx": h(1012), "escrow": escrow},
+            key | {"tx": h(1000000 + (int.from_bytes(stream.deployment_id, "big") << 16) + 12), "escrow": escrow},
         )
         advance(12)
 

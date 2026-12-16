@@ -104,7 +104,9 @@ _ESCROW = text(
 
 
 def _stream(row: Any) -> DeploymentKey:
-    return DeploymentKey(row.chain_id, bytes(row.contract), bytes(row.deployment_id))
+    """The stream of an intent row (``contract``) or of a stored ``chain_actions`` row (``target_contract``)."""
+    contract = row.contract if hasattr(row, "contract") else row.target_contract
+    return DeploymentKey(row.chain_id, bytes(contract), bytes(row.deployment_id))
 
 
 def _bytes(value: Any) -> bytes:
