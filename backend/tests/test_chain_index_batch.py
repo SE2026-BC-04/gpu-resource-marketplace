@@ -1246,7 +1246,8 @@ def test_domain_wrong_deployment_is_quarantined_before_batch_persistence():
         provider_projection=provider,
     )
 
-    asyncio.run(indexer.run_once())
+    with pytest.raises(ChainIndexFault, match="MALFORMED_FINALIZED_BATCH"):
+        asyncio.run(indexer.run_once())
 
     assert store.calls == []
     assert store.quarantines == ["MALFORMED_FINALIZED_BATCH"]
