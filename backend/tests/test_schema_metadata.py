@@ -73,6 +73,8 @@ EXPECTED_CHECKS = {
     "ck_gpu_listings_allocated_range",
     "ck_gpu_listings_status",
     "ck_gpu_listings_price_nonnegative",
+    "ck_gpu_listings_price_base_units",
+    "ck_gpu_listings_versions",
     "ck_jobs_client_role",
     "ck_jobs_requested_gpu_count_positive",
     "ck_jobs_duration_seconds_positive",
