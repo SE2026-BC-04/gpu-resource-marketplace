@@ -46,7 +46,9 @@ def _wait_for_failed_manager(container_id: str) -> dict[str, Any]:
 
 
 def _case_external_restart(runtime: _R11Runtime) -> None:
-    runtime.execution_state.arm("hold-simulation", scenario="P0-F08-EXTERNAL-RESTART")
+    # The test-only fault proxy accepts the registered R11-F08 scenario. The
+    # experiment has its own case/artifact name but exercises that same gate.
+    runtime.execution_state.arm("hold-simulation", scenario="R11-F08")
     listing_id, job_id, details = runtime._listing_and_job(duration=2)
     runtime.execution_state.wait_reached()
     before = runtime._job_state(job_id)
