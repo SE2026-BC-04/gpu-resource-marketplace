@@ -62,6 +62,7 @@ def test_manifest_projection_uses_cabi_top_level_and_constructor_identity() -> N
 def test_reused_compute_token_keeps_its_prior_stream_deployment_identity() -> None:
     document = deepcopy(cabi_manifest_document())
     prior_deployment_id = "0x" + "ab" * 32
+    document["previousDeploymentId"] = prior_deployment_id
     token = document["contracts"]["ComputeToken"]
     token["reused"] = True
     token["priorManifest"] = {
@@ -76,6 +77,22 @@ def test_reused_compute_token_keeps_its_prior_stream_deployment_identity() -> No
     assert projected.deployment_id != prior_deployment_id
     assert projected.contracts["ComputeToken"].stream_deployment_id == prior_deployment_id
     assert projected.contracts["ComputeToken"].prior_manifest_deployment_id == prior_deployment_id
+
+
+def test_reused_compute_token_requires_a_previous_deployment() -> None:
+    document = deepcopy(cabi_manifest_document())
+    prior_deployment_id = "0x" + "ab" * 32
+    token = document["contracts"]["ComputeToken"]
+    token["reused"] = True
+    token["priorManifest"] = {
+        "deploymentId": prior_deployment_id,
+        "manifestSha256": "0x" + "cd" * 32,
+        "repositoryCommit": "0123456789abcdef0123456789abcdef01234567",
+    }
+    token["provenance"]["constructorArgs"]["deploymentId_"] = prior_deployment_id
+
+    with pytest.raises(ValidationError):
+        PublicNetworkManifest.from_validated_cabi(document)
 
 
 def test_manifest_projection_does_not_invent_a_version_length_limit() -> None:

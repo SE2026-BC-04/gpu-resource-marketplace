@@ -175,6 +175,8 @@ class PublicNetworkManifest(BaseModel):
                 if contract.reused is None:
                     raise ValueError("ComputeToken reuse state is required")
                 if contract.reused:
+                    if self.previous_deployment_id is None:
+                        raise ValueError("reused ComputeToken requires a previous deployment")
                     if contract.stream_deployment_id != contract.prior_manifest_deployment_id:
                         raise ValueError("reused ComputeToken must retain prior stream identity")
                 elif contract.stream_deployment_id != self.deployment_id:
