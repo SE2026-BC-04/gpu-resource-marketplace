@@ -24,6 +24,7 @@ AuditOutcome = Literal["SUCCESS", "REJECTED", "ERROR"]
 _EVENT_METADATA_KEYS: dict[str, frozenset[str]] = {
     "LISTING_CREATE": frozenset({"status"}),
     "LISTING_UPDATE": frozenset({"changed_fields"}),
+    "LISTING_FUNDED_PRICE_UPDATE": frozenset({"price_configured"}),
     "LISTING_PAUSE": frozenset({"from_status", "to_status"}),
     "LISTING_RESUME": frozenset({"from_status", "to_status"}),
     "JOB_SUBMIT": frozenset({"requested_gpu_count", "duration_seconds"}),
@@ -80,6 +81,9 @@ def append_audit_event(
             or any(not isinstance(field, str) or field not in _LISTING_FIELDS for field in fields)
         ):
             raise ValueError("invalid redacted Listing change metadata")
+    elif event_type == "LISTING_FUNDED_PRICE_UPDATE":
+        if set(metadata) != {"price_configured"} or type(metadata["price_configured"]) is not bool:
+            raise ValueError("invalid redacted funded price metadata")
     elif event_type in {"LISTING_PAUSE", "LISTING_RESUME", "JOB_CANCEL"}:
         if set(metadata) != {"from_status", "to_status"}:
             raise ValueError("invalid redacted status transition metadata")

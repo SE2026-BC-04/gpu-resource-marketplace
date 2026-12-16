@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 
@@ -64,3 +65,11 @@ def test_versioned_service_uses_real_owner_lock_and_database_versions(database: 
     )
     assert (cleared.price_per_gpu_second_base_units, cleared.listing_version, cleared.price_version) == (None, 3, 3)
     assert versions(database, listing) == (3, 3, None)
+    with database.connect() as connection:
+        audit = connection.execute(
+            text("SELECT metadata_redacted FROM audit_events WHERE subject_id = :listing "
+                 "AND event_type = 'LISTING_FUNDED_PRICE_UPDATE' AND outcome = 'SUCCESS'"),
+            {"listing": listing},
+        ).scalars().all()
+    assert len(audit) == 2
+    assert {tuple(row.items()) for row in audit} == {(("price_configured", True),), (("price_configured", False),)}
