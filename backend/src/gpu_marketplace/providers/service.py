@@ -73,7 +73,8 @@ def lawful_no_event_close(
     or unknown attempt, ``CONFLICT`` or a quarantine never does. ``REGISTER_PROVIDER`` has no precondition code in
     ``0022``, so it cannot be closed this way: an open question, not decided here.
 
-    Nothing calls this to release a record: #295 has no clearing capability, so a pending action stays pending.
+    Nothing calls this to release a record. The clear is the guarded UPDATE of ``0025`` on the Manager path, which no
+    adapter method performs yet, so a pending action stays pending.
     """
     if stored is None or state is None or pending.kind is ProviderKind.REGISTER:
         return False

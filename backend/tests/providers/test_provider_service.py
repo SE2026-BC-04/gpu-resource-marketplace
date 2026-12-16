@@ -1,6 +1,6 @@
 """Contract tests of the provider service against DISPOSABLE seams.
 
-``DisposableAuthority`` stands in for the unmerged #295 store and ``DisposableBindings`` for the wallet store. They
+``DisposableAuthority`` stands in for the provider store and ``DisposableBindings`` for the wallet store. They
 prove the service's own decisions only: nothing here is evidence about the real provider, its guards or its locks.
 """
 
