@@ -119,7 +119,7 @@ def _sign_tx(lane, action, nonce, previous):
     digest = _keccak(b"\x02" + _rlp_encode(fields))
     signature = _SIGNING_KEY.sign_recoverable(digest, hasher=None)
     fields.extend((
-        bytes((signature[64],)),
+        _int_bytes(signature[64]),
         _int_bytes(int.from_bytes(signature[:32], "big")),
         _int_bytes(int.from_bytes(signature[32:64], "big")),
     ))
