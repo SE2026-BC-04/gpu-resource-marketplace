@@ -46,4 +46,10 @@ Source: [#293 review, R293-03 and Q5](https://github.com/SE2026-BC-04/gpu-resour
 4. TV1: which Manager process calls `finish`, and when does it retry a `KEPT_RESERVED` claim? No schedule is set here.
 5. TV2 / TV1: how `FinishStatus` is mapped, if at all, to the old `FinishResult`; the existing port is left as it is.
 
+**Found by a local trial** (#293 at `edc7c4fe` merged on this branch, disposable PostgreSQL 16.15; not CI, not acceptance). The claim side of `FaucetService` works with the wallet and faucet adapters. For the close side:
+- The Manager cannot read the evidence this module needs. `0022` grants it `state` of `chain_actions` but not `quarantine_reason` or `version`, so `PostgresRelayStore.read_action_state` is refused for that login. TV2 and Agent B: either a scoped column grant (its own G3) or another canonical read. Until then `finish` has no evidence source as the Manager. Do not drop the quarantine rule to fit the grant without a decision.
+- The update guard of #293 checks the action `state` only, so the database would allow a close of a quarantined action that the finisher refuses. TV2: is that intended?
+- The adapter raises its own `FaucetStoreUnavailable` and `FaucetStoreConflict`, so `FaucetService` reports an adapter conflict as plain `FaucetUnavailable` (the P3 of the #293 review).
+- `finish_claim` of the `FaucetStore` port is still unimplemented in the adapter and unchanged here. TV1 Q5 asks for a separate narrow capability; which of the two is the port is for TV1 and TV2 to confirm.
+
 **PENDING.** The adapter, the DDL, a real compare and set and competing close on PostgreSQL, integration with real relay evidence, and the orphan `MINT_CLAIM` backstop of R293-01. All are NOT_RUN.
