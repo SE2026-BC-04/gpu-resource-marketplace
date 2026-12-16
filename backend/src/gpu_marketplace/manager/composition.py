@@ -52,7 +52,12 @@ from gpu_marketplace.manager.outbox_http import (
     SimulatorDispatchHttpAdapter,
     decide_dispatch_observation,
 )
-from gpu_marketplace.manager.scheduler import WaitForInterval
+from gpu_marketplace.manager.scheduler import (
+    SchedulerRecoveryStopped,
+    SchedulerUowRetryExhausted,
+    WaitForInterval,
+    _wait_for_stop_or_interval,
+)
 from gpu_marketplace.manager.scheduler_runtime import create_scheduler_group_runner
 from gpu_marketplace.manager.outbox_runtime import (
     DispatchDeadlineElapsed,
@@ -95,7 +100,13 @@ from gpu_marketplace.repositories.allocation_reconciliation import (
     AllocationReconciliation,
     PostgresAllocationReconciliation,
 )
-from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
+from gpu_marketplace.repositories.unit_of_work import (
+    Cleanup,
+    CommitRolledBack,
+    CommitUnknown,
+    MANAGER_IDENTITY,
+    PostgresUnitOfWork,
+)
 from gpu_marketplace.repositories.candidate_discovery import (
     CandidateBatch,
     CandidateLocator,
@@ -162,6 +173,51 @@ from gpu_marketplace.manager.supervisor import (
 
 TransportOutcomeT = TypeVar("TransportOutcomeT")
 logger = logging.getLogger(__name__)
+
+SCHEDULER_UOW_MAX_ATTEMPTS = 3
+_SAFE_PRECOMMIT_RETRY_SQLSTATES = frozenset(
+    {
+        "08001",  # client unable to establish connection
+        "08003",  # connection no longer exists
+        "08006",  # connection failure
+        "40001",  # serialization failure
+        "40P01",  # deadlock
+        "55P03",  # lock not available
+        "57P01",  # administrative shutdown
+        "57P02",  # crash shutdown
+        "57P03",  # server cannot accept a connection now
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _SchedulerRecoveryRuntime:
+    stop_event: asyncio.Event
+    claims_allowed: Callable[[], bool]
+    wait_for_interval: WaitForInterval
+    scan_interval_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingAllocationReconciliation:
+    expected: tuple[UUID, UUID, UUID, UUID]
+    unit_of_work: PostgresUnitOfWork
+
+
+class AllocationReconciliationDeferred(RuntimeError):
+    """Unknown allocation COMMIT remains read-only and gated for later scans."""
+
+    def __init__(self, expected: tuple[UUID, UUID, UUID, UUID]) -> None:
+        self.expected = expected
+        super().__init__("allocation outcome remains unresolved")
+
+
+class AllocationCapacityDeferred(RuntimeError):
+    """Allocation admission waits while unresolved identities occupy the bound."""
+
+
+class SchedulerAllocationCommitAttempted(RuntimeError):
+    """A provider translated a post-COMMIT result into a generic dependency error."""
 
 _PHASE3_GROUP_LANES = {
     Phase3ManagerGroup.RELAYER: Phase3ResourceLane.RELAYER,
@@ -469,6 +525,7 @@ class AdmissionManagerComposition:
             admission, on_outcome, candidate_observation_seconds,
             deadline_observation_seconds, phase2_readiness_operation,
         )
+        self.indexer_engine = None
         async def drain_outcome_owners() -> None:
             failures: list[BaseException] = []
             for drain in (
@@ -688,17 +745,173 @@ class ManagerOwnedResources:
         /,
         *args,
         owner_identity: str | tuple[str, str] | None = None,
+        on_observed: Callable[[ManagerResourceCompletion], None] | None = None,
     ):
         """Submit one report-bound UoW through the canonical admission owner."""
         lane = _phase3_lane(group)
+        if on_observed is not None and not callable(on_observed):
+            raise TypeError("on_observed must be callable")
+
+        def deliver(completion: ManagerResourceCompletion) -> None:
+            try:
+                self._deliver_outcome(completion)
+            finally:
+                if on_observed is not None:
+                    on_observed(completion)
+
         return self._admission.submit_db(
             lane,
             resources,
             operation,
             *args,
-            on_outcome=self._deliver_outcome,
+            on_outcome=deliver,
             owner_identity=owner_identity,
         )
+
+    def create_postgres_chain_index_store(
+        self,
+        *,
+        unit_of_work: PostgresUnitOfWork,
+        stream,
+        resource_vector: ManagerResourceVector,
+    ) -> "_ManagerOwnedChainIndexStore":
+        """Bind each synchronous B04B store call to one canonical DB admission.
+
+        The returned async adapter submits one store method at a time. Its
+        operation-bound report is injected into the provider's UoW, so the
+        synchronous provider remains unchanged while Manager retains cleanup
+        ownership for every read, write, and unknown-COMMIT readback.
+        """
+        from gpu_marketplace.common.chain_values import DeploymentKey
+        from gpu_marketplace.repositories.unit_of_work import INDEXER_IDENTITY
+
+        if Phase3ResourceLane.INDEXER not in self._admission.lanes:
+            raise ManagerCompositionError(
+                missing_dependencies=(Phase3ManagerGroup.INDEXER.value + " resource lane",)
+            )
+        if type(unit_of_work) is not PostgresUnitOfWork:
+            raise TypeError("chain index requires the real PostgreSQL unit of work")
+        if unit_of_work._identity is not INDEXER_IDENTITY:
+            raise ValueError("chain index requires the gpm_indexer_app database identity")
+        if type(stream) is not DeploymentKey:
+            raise TypeError("chain index requires an explicit DeploymentKey")
+        if type(resource_vector) is not ManagerResourceVector:
+            raise TypeError("chain index requires explicit Manager resource capacity")
+        if resource_vector != ManagerResourceVector(1, 1, 1):
+            raise ValueError("each chain-index UoW must reserve one executor, DB, and outstanding slot")
+        return _ManagerOwnedChainIndexStore(
+            owner=self,
+            unit_of_work=unit_of_work,
+            stream=stream,
+            resource_vector=resource_vector,
+        )
+
+    def create_postgres_escrow_indexer_runner(
+        self,
+        *,
+        unit_of_work: PostgresUnitOfWork,
+        rpc_endpoint: str,
+        rpc_policy,
+        indexer_config,
+        resource_vector: ManagerResourceVector,
+        max_attempts_per_cycle: int,
+        wait_before_retry: Callable[[asyncio.Event], Awaitable[bool]],
+        wait_after_cycle: Callable[[asyncio.Event], Awaitable[bool]],
+    ) -> GroupRunner:
+        """Compose A-RPC, the bounded A-IDX coordinator and B04B under this owner.
+
+        The indexer performs read-only RPC between store calls. Each store call
+        submits exactly one B04B UoW through this composition's INDEXER lane;
+        no database reservation spans RPC. Timing and retry limits are injected
+        from the approved runtime profile.
+        """
+        from httpx import URL
+
+        from gpu_marketplace.chain_index.indexer import (
+            BoundedEscrowIndexer,
+            IndexerConfig,
+            event_topics_from_cabi,
+        )
+        from gpu_marketplace.common.a_rpc_readonly import (
+            JsonRpcReadClient,
+            RpcErrorKind,
+            RpcFailure,
+            RpcMethod,
+            RpcPolicy,
+        )
+        from gpu_marketplace.manager.phase3_cycle_runtime import (
+            create_phase3_cycle_group_runner,
+        )
+        from gpu_marketplace.repositories.chain_index import ChainIndexUnavailable
+        from gpu_marketplace.manager.supervisor import TransientManagerDependencyError
+
+        if not callable(getattr(BoundedEscrowIndexer, "_store_call", None)):
+            raise ManagerCompositionError(
+                missing_dependencies=("awaitable A-IDX store consumer (#268)",)
+            )
+        if type(rpc_endpoint) is not str:
+            raise TypeError("an explicit read-only RPC endpoint is required")
+        parsed_endpoint = URL(rpc_endpoint)
+        if (
+            parsed_endpoint.scheme not in {"http", "https"}
+            or not parsed_endpoint.host
+            or parsed_endpoint.username
+            or parsed_endpoint.password
+        ):
+            raise ValueError("RPC endpoint must be an absolute HTTP(S) URL without user information")
+        if type(rpc_policy) is not RpcPolicy:
+            raise TypeError("a bounded A-RPC policy is required")
+        if type(indexer_config) is not IndexerConfig:
+            raise TypeError("the canonical BoundedEscrowIndexer configuration is required")
+        if indexer_config.block_by_number_method is not RpcMethod.BLOCK_BY_NUMBER:
+            raise ValueError("indexer must use the read-only BLOCK_BY_NUMBER method")
+        if dict(indexer_config.event_topics) != dict(event_topics_from_cabi()):
+            raise ValueError("indexer event topics must match the frozen C-ABI")
+        if type(max_attempts_per_cycle) is not int or max_attempts_per_cycle < 1:
+            raise ValueError("max_attempts_per_cycle must be an explicit positive integer")
+        if not callable(wait_before_retry) or not callable(wait_after_cycle):
+            raise TypeError("explicit stop-aware retry and cycle waits are required")
+
+        store = self.create_postgres_chain_index_store(
+            unit_of_work=unit_of_work,
+            stream=indexer_config.stream,
+            resource_vector=resource_vector,
+        )
+
+        async def run(context) -> None:
+            rpc = JsonRpcReadClient(rpc_endpoint, rpc_policy)
+            try:
+                indexer = BoundedEscrowIndexer(rpc, store, indexer_config)
+
+                async def cycle() -> None:
+                    try:
+                        await indexer.run_once()
+                    except ChainIndexUnavailable:
+                        raise TransientManagerDependencyError(
+                            "chain index database dependency unavailable"
+                        ) from None
+                    except RpcFailure as error:
+                        if error.retryable or error.kind in {
+                            RpcErrorKind.TRANSPORT,
+                            RpcErrorKind.TIMEOUT,
+                        }:
+                            raise TransientManagerDependencyError(
+                                "read-only chain RPC dependency unavailable"
+                            ) from None
+                        raise
+
+                runner = create_phase3_cycle_group_runner(
+                    group=Phase3ManagerGroup.INDEXER,
+                    cycle=cycle,
+                    max_attempts_per_cycle=max_attempts_per_cycle,
+                    wait_before_retry=wait_before_retry,
+                    wait_after_cycle=wait_after_cycle,
+                )
+                await runner(context)
+            finally:
+                await rpc.aclose()
+
+        return run
 
     def create_postgres_job_purge_owner(
         self,
@@ -767,7 +980,7 @@ class ManagerOwnedResources:
             retry_spacing_seconds=retry_spacing_seconds,
         )
         return ManagerSignerReadinessResourceAdapter(
-            self._admission, verifier, self._deliver_outcome
+            self._admission, verifier, self._deliver_outcome, scheduler=self.scheduler
         )
 
     def create_fenced_outbox_runner(
@@ -937,13 +1150,21 @@ class ManagerOwnedResources:
                 raise TypeError("Job purge owner must use this composition's canonical admission owner")
         cursor: UUID | None = None
 
-        async def cycle() -> None:
+        async def cycle() -> bool:
             nonlocal cursor
-            batch = await self.scheduler.observe(self.scheduler.submit_listing_discovery(
-                unit_of_work,
-                cursor=cursor,
-                max_listings=max_listings,
-            ))
+            degraded = bool(await self.scheduler.reconcile_pending_allocations())
+            try:
+                batch = await self.scheduler.observe_uow(
+                    lambda: self.scheduler.submit_listing_discovery(
+                        unit_of_work,
+                        cursor=cursor,
+                        max_listings=max_listings,
+                    ),
+                    repeatable=True,
+                    operation_kind="listing-discovery",
+                )
+            except SchedulerUowRetryExhausted:
+                return False
             if type(batch) is not ListingDiscoveryBatch:
                 raise TypeError("Listing discovery returned an invalid batch")
             if batch.starting_cursor != cursor:
@@ -955,7 +1176,15 @@ class ManagerOwnedResources:
             for locator in batch.locators:
                 if type(locator) is not ListingLocator:
                     raise TypeError("Listing discovery returned an invalid locator")
-                signer = await signer_readiness.for_worker(locator.worker_id)
+                if self.scheduler.has_pending_allocation_for_listing(locator.listing_id):
+                    degraded = True
+                    inspected += 1
+                    cursor = batch.cursor_after(inspected)
+                    continue
+                try:
+                    signer = await signer_readiness.for_worker(locator.worker_id)
+                except SchedulerUowRetryExhausted:
+                    return False
                 if (
                     type(signer) is not SignerReadiness
                     or signer.worker_id != locator.worker_id
@@ -964,12 +1193,25 @@ class ManagerOwnedResources:
                     inspected += 1
                     cursor = batch.cursor_after(inspected)
                     continue
-                allocation = await self.scheduler.resolve_allocation(
-                    self.scheduler.submit_allocation_transaction(
-                        unit_of_work, listing_id=locator.listing_id, signer=signer,
-                    ),
-                    unit_of_work,
-                )
+                try:
+                    allocation = await self.scheduler.resolve_allocation(
+                        lambda: self.scheduler.submit_allocation_transaction(
+                            unit_of_work,
+                            listing_id=locator.listing_id,
+                            signer=signer,
+                        ),
+                        unit_of_work,
+                    )
+                except SchedulerUowRetryExhausted:
+                    return False
+                except (
+                    AllocationReconciliationDeferred,
+                    AllocationCapacityDeferred,
+                ):
+                    degraded = True
+                    inspected += 1
+                    cursor = batch.cursor_after(inspected)
+                    continue
                 if (
                     type(allocation) is Blocked
                     and allocation.reason == "WORKER_SECURITY_HOLD"
@@ -984,9 +1226,13 @@ class ManagerOwnedResources:
                 cursor = batch.cursor_after(inspected)
 
             if job_purge_owner is not None:
-                await job_purge_owner.run_once()
+                try:
+                    await job_purge_owner.run_once()
+                except SchedulerUowRetryExhausted:
+                    return False
+            return not degraded
 
-        return create_scheduler_group_runner(
+        scheduler_runner = create_scheduler_group_runner(
             cycle=cycle,
             initial_scan_immediately=initial_scan_immediately,
             scan_interval_seconds=scan_interval_seconds,
@@ -994,6 +1240,20 @@ class ManagerOwnedResources:
             wait_for_interval=wait_for_interval,
             monotonic_clock=monotonic_clock,
         )
+
+        async def run(context) -> None:
+            self.scheduler.configure_recovery(
+                stop_event=context.stop_event,
+                claims_allowed=lambda: context.claims_allowed,
+                wait_for_interval=wait_for_interval or _wait_for_stop_or_interval,
+                scan_interval_seconds=scan_interval_seconds,
+            )
+            try:
+                await scheduler_runner(context)
+            finally:
+                self.scheduler.clear_recovery()
+
+        return run
 
     def create_postgres_finalization_runner(
         self,
@@ -1972,6 +2232,8 @@ class ManagerSignerReadinessResourceAdapter:
         admission: ManagerResourceAdmission,
         verifier: SignerReadinessVerifier,
         on_outcome: Callable[[ManagerResourceCompletion], Any],
+        *,
+        scheduler: SchedulerResourceAdapter | None = None,
     ) -> None:
         if not isinstance(admission, ManagerResourceAdmission):
             raise TypeError("admission must be a ManagerResourceAdmission")
@@ -1982,23 +2244,36 @@ class ManagerSignerReadinessResourceAdapter:
         self._admission = admission
         self._verifier = verifier
         self._on_outcome = on_outcome
+        if scheduler is not None and scheduler._admission is not admission:
+            raise TypeError("signer readiness must use the same Manager admission owner")
+        self._scheduler = scheduler
 
     async def for_worker(self, worker_id: UUID) -> SignerReadiness | SignerNotReady:
         """Read one trusted key snapshot, then prove it only after DB cleanup."""
 
-        read_completion = await self._submit_and_observe(
-            lambda on_outcome: self._admission.submit_db(
-                ManagerResourceLane.SCHEDULER,
-                ManagerResourceVector(1, 1, 1),
-                self._verifier.read_key_snapshot,
-                worker_id,
-                on_outcome=on_outcome,
+        if self._scheduler is None:
+            read_completion = await self._submit_and_observe(
+                lambda on_outcome: self._admission.submit_db(
+                    ManagerResourceLane.SCHEDULER,
+                    ManagerResourceVector(1, 1, 1),
+                    self._verifier.read_key_snapshot,
+                    worker_id,
+                    on_outcome=on_outcome,
+                )
             )
-        )
-        if read_completion.outcome.error is not None:
-            raise read_completion.outcome.error
-
-        read = read_completion.outcome.value
+            if read_completion.outcome.error is not None:
+                raise read_completion.outcome.error
+            read = read_completion.outcome.value
+        else:
+            read = await self._scheduler.observe_uow(
+                lambda: self._scheduler.submit(
+                    self._verifier.read_key_snapshot,
+                    worker_id,
+                    owner_identity=("signer-key-read", str(worker_id)),
+                ),
+                repeatable=True,
+                operation_kind="signer-key-read",
+            )
         if type(read) is SignerNotReady:
             return read
         if type(read) is not SignerKeyReadV1:
@@ -2129,35 +2404,106 @@ class SchedulerResourceAdapter:
         self._on_outcome = on_outcome
         self._allocation_tasks = set()
         self._allocation_failures = []
+        self._allocation_reservations = 0
         self._allocation_overflow = False
+        self._pending_allocation_reconciliations: dict[
+            tuple[UUID, UUID, UUID, UUID], _PendingAllocationReconciliation
+        ] = {}
+        self._recovery_runtime: _SchedulerRecoveryRuntime | None = None
+        self._completion_events: dict[object, asyncio.Event] = {}
 
+    def configure_recovery(
+        self,
+        *,
+        stop_event: asyncio.Event,
+        claims_allowed: Callable[[], bool],
+        wait_for_interval: WaitForInterval,
+        scan_interval_seconds: float,
+    ) -> None:
+        if not isinstance(stop_event, asyncio.Event):
+            raise TypeError("scheduler recovery requires the Supervisor stop event")
+        if not callable(claims_allowed) or not callable(wait_for_interval):
+            raise TypeError("scheduler recovery lifecycle callbacks are required")
+        if (
+            isinstance(scan_interval_seconds, bool)
+            or not isinstance(scan_interval_seconds, (int, float))
+            or scan_interval_seconds <= 0
+        ):
+            raise ValueError("scan_interval_seconds must be positive")
+        self._recovery_runtime = _SchedulerRecoveryRuntime(
+            stop_event,
+            claims_allowed,
+            wait_for_interval,
+            float(scan_interval_seconds),
+        )
 
-    def submit(self, operation, /, *args, **kwargs):
-        return self._admission.submit_db(
+    def clear_recovery(self) -> None:
+        self._recovery_runtime = None
+
+    def submit(self, operation, /, *args, owner_identity=None, **kwargs):
+        return self._submit_db(
+            operation,
+            *args,
+            owner_identity=owner_identity,
+            **kwargs,
+        )
+
+    def _submit_db(self, operation, /, *args, owner_identity=None, **kwargs):
+        loop = asyncio.get_running_loop()
+        delivered = asyncio.Event()
+
+        def observe_completion(completion) -> None:
+            try:
+                self._on_outcome(completion)
+            finally:
+                # ManagerResourceAdmission accounts cleanup and releases its
+                # operation after the synchronous callback returns.
+                loop.call_soon(delivered.set)
+
+        handle = self._admission.submit_db(
             ManagerResourceLane.SCHEDULER,
             ManagerResourceVector(1, 1, 1),
             operation,
             *args,
-            on_outcome=self._on_outcome,
+            on_outcome=observe_completion,
+            owner_identity=owner_identity,
             **kwargs,
         )
+        self._completion_events[handle] = delivered
+        return handle
 
     def submit_owned(self, operation, /, *, owner_identity: str | tuple[str, str]):
         """Submit a report-bound DB operation with stable redacted ownership."""
-        return self._admission.submit_db(
-            ManagerResourceLane.SCHEDULER,
-            ManagerResourceVector(1, 1, 1),
+        return self._submit_db(
             operation,
-            on_outcome=self._on_outcome,
             owner_identity=owner_identity,
         )
 
     async def observe(self, handle):
         """Do not advance the Scheduler after ownership or delivery fails."""
-        result = await handle.wait()
-        # Admission's completion observer runs on this loop; give its callback
-        # an event-loop turn before reading the shared fail-closed barriers.
-        await asyncio.sleep(0)
+        delivered = self._completion_events.pop(handle, None)
+        try:
+            result = await handle.wait()
+        except asyncio.CancelledError:
+            # Caller cancellation never transfers the accepted DB operation's
+            # ownership to this waiter; the admission owner still drains it.
+            raise
+        except BaseException:
+            if delivered is None:
+                await asyncio.sleep(0)
+            else:
+                await delivered.wait()
+            self._check_observation_barriers()
+            raise
+        if delivered is None:
+            # Compatibility for a direct handle from the same admission owner.
+            await asyncio.sleep(0)
+        else:
+            await delivered.wait()
+        self._check_observation_barriers()
+        return result
+
+    def _check_observation_barriers(self) -> None:
         snapshot = self._admission.snapshot()
         if snapshot.unresolved_outcome_deliveries:
             raise ManagerResourceOutcomeDeliveryError(
@@ -2166,54 +2512,308 @@ class SchedulerResourceAdapter:
             )
         if snapshot.db_admissions_closed:
             raise ManagerResourceOwnershipError(snapshot.unresolved_db_ownership)
-        return result
 
-    async def resolve_allocation(self, handle, unit_of_work):
-        """Own accepted allocation and its read-only reconciliation past cancellation."""
-        async def resolve():
-            identity = ("allocation", "pending")
+    async def observe_uow(
+        self,
+        submit,
+        *,
+        repeatable: bool,
+        operation_kind: str,
+        max_attempts: int = SCHEDULER_UOW_MAX_ATTEMPTS,
+    ):
+        """Observe one report-bound operation with the approved retry cap.
+
+        ``submit`` creates one fresh canonical Manager UoW per call. Retry
+        spacing reuses the Supervisor's configured scan wait. A typed exception
+        alone never authorizes a replay: its SQLSTATE, cleanup report, outcome
+        delivery, admission state and operation repeatability must all qualify.
+        """
+        if not callable(submit) or type(repeatable) is not bool:
+            raise TypeError("a UoW submit factory and repeatability decision are required")
+        if not isinstance(operation_kind, str) or not operation_kind:
+            raise ValueError("operation_kind must be a non-empty string")
+        if (
+            type(max_attempts) is not int
+            or not 1 <= max_attempts <= SCHEDULER_UOW_MAX_ATTEMPTS
+        ):
+            raise ValueError("max_attempts must be within the approved three-attempt bound")
+
+        runtime = self._recovery_runtime
+        attempt_limit = max_attempts if runtime is not None and repeatable else 1
+        for attempt in range(1, attempt_limit + 1):
+            if runtime is not None and (
+                runtime.stop_event.is_set() or not runtime.claims_allowed()
+            ):
+                raise SchedulerRecoveryStopped()
             try:
-                result = await self.observe(handle)
+                result = await self.observe(submit())
+            except DependencyUnavailable as error:
+                if not repeatable or not self._retry_is_authorized(error):
+                    raise
+                if attempt >= attempt_limit:
+                    if runtime is None:
+                        raise
+                    logger.warning(
+                        "manager_scheduler_uow_retry_exhausted",
+                        extra={"manager_operation_kind": operation_kind},
+                    )
+                    raise SchedulerUowRetryExhausted(operation_kind) from None
+                if runtime is None:
+                    raise
+                if self._admission.snapshot().lifecycle is not ManagerResourceAdmissionState.ACCEPTING:
+                    raise
+                if await runtime.wait_for_interval(
+                    runtime.stop_event, runtime.scan_interval_seconds
+                ):
+                    raise SchedulerRecoveryStopped() from None
+                continue
+
+            return result
+
+        raise AssertionError("bounded scheduler UoW loop exited without an outcome")
+
+    def _retry_is_authorized(self, error: DependencyUnavailable) -> bool:
+        if (
+            type(error) is not DependencyUnavailable
+            or error.sqlstate not in _SAFE_PRECOMMIT_RETRY_SQLSTATES
+            or error.constraint is not None
+            or error.uow_cleanup not in {Cleanup.CLEAN, Cleanup.INVALIDATED}
+        ):
+            return False
+        snapshot = self._admission.snapshot()
+        return (
+            snapshot.lifecycle is ManagerResourceAdmissionState.ACCEPTING
+            and not snapshot.db_admissions_closed
+            and not snapshot.unresolved_outcome_deliveries
+        )
+
+    async def resolve_allocation(self, submit_factory, unit_of_work):
+        """Reserve bounded identity capacity before TX-ALLOCATE is submitted.
+
+        Production must pass a submission factory so the reservation exists
+        before the write can be accepted. A raw, already-submitted handle cannot
+        provide that ownership guarantee and is rejected.
+        """
+        if not callable(submit_factory):
+            raise TypeError("allocation resolution requires a submission factory")
+        last_handle = None
+
+        async def resolve():
+            nonlocal last_handle
+            reservation_held = False
+            try:
+                self._reserve_allocation_identity_capacity()
+                reservation_held = True
+
+                def submit():
+                    nonlocal last_handle
+                    last_handle = submit_factory()
+                    return last_handle
+
+                result = await self.observe_uow(
+                    submit,
+                    repeatable=True,
+                    operation_kind="allocation",
+                )
                 if type(result) is CommitOutcomeUnknown:
-                    expected = (result.listing_id, result.job_id, result.attempt_id, result.event_id)
-                    identity = (str(result.job_id), str(result.attempt_id))
-                    reconciled = await self.observe(self.submit_allocation_reconciliation(
-                        unit_of_work, expected=expected
-                    ))
-                    if type(reconciled) is AllocationNotCommitted:
-                        return result
-                    if type(reconciled) is not AllocationCommitted or (
-                        reconciled.job_id, reconciled.attempt_id, reconciled.event_id
-                    ) != expected[1:]:
-                        raise RuntimeError("allocation durable state remains unresolved")
+                    expected = (
+                        result.listing_id,
+                        result.job_id,
+                        result.attempt_id,
+                        result.event_id,
+                    )
+                    record = self._remember_pending_allocation(
+                        expected,
+                        unit_of_work,
+                        reservation_held=reservation_held,
+                    )
+                    reservation_held = False
+                    if not await self._reconcile_pending_allocation(record):
+                        raise AllocationReconciliationDeferred(expected)
                     return result
                 if type(result) not in {Allocated, Blocked, Noop}:
                     raise TypeError("invalid allocation outcome")
                 return result
-            except BaseException:
-                outcome = handle.outcome().value
-                if type(outcome) in {CommitOutcomeUnknown, Allocated}:
-                    identity = (str(outcome.job_id), str(outcome.attempt_id))
-                self._allocation_failures.append(identity)
-                if type(outcome) is CommitOutcomeUnknown:
-                    # Preserve all four original UUIDs in the existing redacted
-                    # owner-identity envelope; these are transient outcomes only.
-                    self._allocation_failures.append((str(outcome.listing_id), str(outcome.event_id)))
+            except (
+                SchedulerUowRetryExhausted,
+                SchedulerRecoveryStopped,
+                AllocationReconciliationDeferred,
+                AllocationCapacityDeferred,
+            ):
                 raise
-        # A runner submits only one allocation at a time. Retained work and
-        # failures share the existing admission registry's explicit bound.
+            except BaseException:
+                outcome = None
+                if last_handle is not None:
+                    try:
+                        outcome = last_handle.outcome()
+                    except asyncio.InvalidStateError:
+                        outcome = None
+                value = None if outcome is None else outcome.value
+                if type(value) is CommitOutcomeUnknown:
+                    expected = (
+                        value.listing_id,
+                        value.job_id,
+                        value.attempt_id,
+                        value.event_id,
+                    )
+                    self._remember_pending_allocation(
+                        expected,
+                        unit_of_work,
+                        reservation_held=reservation_held,
+                    )
+                    reservation_held = False
+                else:
+                    identity = ("allocation", "pending")
+                    if type(value) is Allocated:
+                        identity = (str(value.job_id), str(value.attempt_id))
+                    self._allocation_failures.append(identity)
+                raise
+            finally:
+                if reservation_held:
+                    self._release_allocation_identity_reservation()
+
+        task = self._create_owned_allocation_task(resolve(), "allocation")
+        return await asyncio.shield(task)
+
+    def _reserve_allocation_identity_capacity(self) -> None:
         bound = self._admission.snapshot().capacity.outstanding_operations
-        if len(self._allocation_tasks) + len(self._allocation_failures) >= bound:
+        owned = (
+            len(self._pending_allocation_reconciliations)
+            + len(self._allocation_failures)
+            + self._allocation_reservations
+        )
+        if self._allocation_overflow or owned >= bound:
+            raise AllocationCapacityDeferred()
+        self._allocation_reservations += 1
+
+    def _release_allocation_identity_reservation(self) -> None:
+        if self._allocation_reservations < 1:
+            raise AssertionError("allocation identity reservation underflow")
+        self._allocation_reservations -= 1
+
+    def _create_owned_allocation_task(self, awaitable, task_kind: str):
+        bound = self._admission.snapshot().capacity.outstanding_operations
+        # A task and its pending identity can represent the same unknown
+        # allocation. Pending identities have their own cap below.
+        owned = len(self._allocation_tasks) + len(self._allocation_failures)
+        if owned >= bound:
             self._allocation_overflow = True
-            raise ManagerResourceOutcomeDeliveryError(unresolved_owner_identities=tuple(self._allocation_failures) + (("allocation", "owner_capacity"),))
-        task = asyncio.create_task(resolve(), name="manager:allocation-reconciliation")
+            raise self._allocation_owner_error()
+        task = asyncio.create_task(awaitable, name=f"manager:{task_kind}-reconciliation")
         self._allocation_tasks.add(task)
+
         def finished(done):
             self._allocation_tasks.discard(done)
             if not done.cancelled():
                 done.exception()
+
         task.add_done_callback(finished)
-        return await asyncio.shield(task)
+        return task
+
+    def _remember_pending_allocation(
+        self,
+        expected: tuple[UUID, UUID, UUID, UUID],
+        unit_of_work: PostgresUnitOfWork,
+        *,
+        reservation_held: bool = False,
+    ) -> _PendingAllocationReconciliation:
+        existing = self._pending_allocation_reconciliations.get(expected)
+        if existing is not None:
+            if reservation_held:
+                self._release_allocation_identity_reservation()
+            return existing
+        bound = self._admission.snapshot().capacity.outstanding_operations
+        reserved_elsewhere = self._allocation_reservations - int(reservation_held)
+        if reserved_elsewhere < 0:
+            raise AssertionError("allocation identity reservation underflow")
+        owned_elsewhere = (
+            len(self._pending_allocation_reconciliations)
+            + len(self._allocation_failures)
+            + reserved_elsewhere
+        )
+        if owned_elsewhere >= bound:
+            self._allocation_overflow = True
+            raise self._allocation_owner_error()
+        if reservation_held:
+            self._release_allocation_identity_reservation()
+        record = _PendingAllocationReconciliation(expected, unit_of_work)
+        self._pending_allocation_reconciliations[expected] = record
+        return record
+
+    async def _reconcile_pending_allocation(
+        self, record: _PendingAllocationReconciliation
+    ) -> bool:
+        expected = record.expected
+        for attempt in range(1, SCHEDULER_UOW_MAX_ATTEMPTS + 1):
+            try:
+                # One UoW per readback: the three-read D3 budget is shared
+                # across inconclusive answers and transient read failures.
+                reconciled = await self.observe_uow(
+                    lambda: self.submit_allocation_reconciliation(
+                        record.unit_of_work,
+                        expected=expected,
+                    ),
+                    repeatable=True,
+                    operation_kind="allocation-reconciliation",
+                    max_attempts=1,
+                )
+            except SchedulerUowRetryExhausted:
+                reconciled = None
+            if type(reconciled) is AllocationNotCommitted:
+                self._pending_allocation_reconciliations.pop(expected, None)
+                return True
+            if type(reconciled) is AllocationCommitted and (
+                reconciled.job_id,
+                reconciled.attempt_id,
+                reconciled.event_id,
+            ) == expected[1:]:
+                self._pending_allocation_reconciliations.pop(expected, None)
+                return True
+            if reconciled is not None and type(reconciled) is not AllocationUnknown:
+                raise TypeError("allocation reconciliation returned an invalid outcome")
+            if attempt == SCHEDULER_UOW_MAX_ATTEMPTS:
+                break
+            runtime = self._recovery_runtime
+            if runtime is None:
+                break
+            if runtime.stop_event.is_set() or not runtime.claims_allowed():
+                raise SchedulerRecoveryStopped()
+            if await runtime.wait_for_interval(
+                runtime.stop_event, runtime.scan_interval_seconds
+            ):
+                raise SchedulerRecoveryStopped() from None
+        return False
+
+    async def reconcile_pending_allocations(self) -> frozenset[UUID]:
+        """Run at most three read-only checks per pending outcome on this scan."""
+        pending_listings: set[UUID] = set()
+        for record in tuple(self._pending_allocation_reconciliations.values()):
+            task = self._create_owned_allocation_task(
+                self._reconcile_pending_allocation(record),
+                "allocation-reconciliation",
+            )
+            if not await asyncio.shield(task):
+                pending_listings.add(record.expected[0])
+        return frozenset(pending_listings)
+
+    def has_pending_allocation_for_listing(self, listing_id: UUID) -> bool:
+        return any(
+            expected[0] == listing_id
+            for expected in self._pending_allocation_reconciliations
+        )
+
+    def _allocation_owner_error(self) -> ManagerResourceOutcomeDeliveryError:
+        identities: list[tuple[str, str]] = list(self._allocation_failures)
+        for expected in self._pending_allocation_reconciliations:
+            listing_id, job_id, attempt_id, event_id = expected
+            identities.extend(
+                ((str(job_id), str(attempt_id)), (str(listing_id), str(event_id)))
+            )
+        if self._allocation_overflow:
+            identities.append(("allocation", "owner_capacity"))
+        return ManagerResourceOutcomeDeliveryError(
+            unresolved_owner_identities=tuple(identities)
+        )
 
     async def drain(self):
         cancellation = None
@@ -2227,10 +2827,12 @@ class SchedulerResourceAdapter:
                         cancellation = error
             await joined
         failure = None
-        if self._allocation_failures or self._allocation_overflow:
-            failure = ManagerResourceOutcomeDeliveryError(
-                unresolved_owner_identities=tuple(self._allocation_failures) + ((("allocation", "owner_capacity"),) if self._allocation_overflow else ())
-            )
+        if (
+            self._allocation_failures
+            or self._pending_allocation_reconciliations
+            or self._allocation_overflow
+        ):
+            failure = self._allocation_owner_error()
         if cancellation is not None:
             if failure is not None:
                 cancellation.outcome_delivery_error = failure
@@ -2275,11 +2877,30 @@ class SchedulerResourceAdapter:
             operation_uow = _OperationBoundReadUnitOfWork(
                 unit_of_work, report_sink
             )
-            return PostgresAllocationTransaction(
-                operation_uow
-            ).allocate_one_listing(listing_id, signer)
+            try:
+                return PostgresAllocationTransaction(
+                    operation_uow
+                ).allocate_one_listing(listing_id, signer)
+            except DependencyUnavailable:
+                write_result = operation_uow.last_write_result
+                if isinstance(write_result, CommitUnknown):
+                    intended = write_result.intended
+                    if isinstance(intended, Allocated):
+                        return CommitOutcomeUnknown(
+                            listing_id,
+                            intended.job_id,
+                            intended.attempt_id,
+                            intended.event_id,
+                        )
+                    raise SchedulerAllocationCommitAttempted() from None
+                if isinstance(write_result, CommitRolledBack):
+                    raise SchedulerAllocationCommitAttempted() from None
+                raise
 
-        return self.submit(allocate)
+        return self.submit(
+            allocate,
+            owner_identity=("allocation", str(listing_id)),
+        )
 
     def submit_allocation_reconciliation(
         self,
@@ -2310,6 +2931,7 @@ class _OperationBoundReadUnitOfWork:
     ) -> None:
         self._unit_of_work = unit_of_work
         self._report_sink = report_sink
+        self.last_write_result = None
 
     def read(self, operation, *, report=None):
         if report is not None:
@@ -2319,7 +2941,132 @@ class _OperationBoundReadUnitOfWork:
     def write(self, operation, *, report=None):
         if report is not None:
             raise ValueError("the operation-bound cleanup report cannot be replaced")
-        return self._unit_of_work.write(operation, report=self._report_sink)
+        result = self._unit_of_work.write(operation, report=self._report_sink)
+        self.last_write_result = result
+        return result
+
+
+class _ManagerOwnedChainIndexStore:
+    """Async B04B port adapter; each call is one report-bound INDEXER operation."""
+
+    def __init__(self, *, owner, unit_of_work, stream, resource_vector) -> None:
+        self._owner = owner
+        self._unit_of_work = unit_of_work
+        self._stream = stream
+        self._resource_vector = resource_vector
+        self._owner_identity = (
+            "chain-index",
+            f"{stream.chain_id}:{stream.contract.hex()}:{stream.deployment_id.hex()}",
+        )
+
+    def _require_stream(self, stream) -> None:
+        if stream != self._stream:
+            raise ValueError("a Manager-owned chain-index adapter is bound to one deployment stream")
+
+    async def _run_one(self, operation):
+        from gpu_marketplace.repositories.chain_index import PostgresChainIndexStore
+
+        def run(report_sink):
+            store = PostgresChainIndexStore(
+                _OperationBoundReadUnitOfWork(self._unit_of_work, report_sink)
+            )
+            return operation(store)
+
+        loop = asyncio.get_running_loop()
+        observed: asyncio.Future[ManagerResourceCompletion] = loop.create_future()
+
+        def note_observed(completion: ManagerResourceCompletion) -> None:
+            if not observed.done():
+                observed.set_result(completion)
+
+        handle = self._owner.submit_phase3_db(
+            Phase3ManagerGroup.INDEXER,
+            self._resource_vector,
+            run,
+            owner_identity=self._owner_identity,
+            on_observed=note_observed,
+        )
+        result = None
+        operation_error: BaseException | None = None
+        try:
+            result = await handle.wait()
+        except asyncio.CancelledError:
+            # The admission owner retains the accepted worker and will deliver
+            # its exact outcome during drain. The canceled indexer performs no
+            # follow-up RPC or DB operation.
+            raise
+        except BaseException as error:
+            operation_error = error
+
+        completion = await asyncio.shield(observed)
+        operation_id = completion.operation.operation_id
+        snapshot = self._owner._admission.snapshot()
+        unresolved_ownership = tuple(
+            item
+            for item in snapshot.unresolved_db_ownership
+            if item.operation.operation_id == operation_id
+        )
+        if unresolved_ownership:
+            raise ManagerResourceOwnershipError(unresolved_ownership) from None
+        unresolved_delivery = tuple(
+            item
+            for item in self._owner._admission.unresolved_outcome_completions()
+            if item.operation.operation_id == operation_id
+        )
+        if unresolved_delivery:
+            raise ManagerResourceOutcomeDeliveryError(
+                unresolved_completions=unresolved_delivery
+            ) from None
+        if operation_error is not None:
+            raise operation_error
+        return result
+
+    async def read_checkpoint(self, stream):
+        self._require_stream(stream)
+        return await self._run_one(lambda store: store.read_checkpoint(self._stream))
+
+    async def read_initialization(self, stream, deploy_block, escrow_ids):
+        self._require_stream(stream)
+        return await self._run_one(
+            lambda store: store.read_initialization(
+                self._stream, deploy_block, escrow_ids
+            )
+        )
+
+    async def start_stream(self, stream, block, events, projection_changes):
+        self._require_stream(stream)
+        return await self._run_one(
+            lambda store: store.start_stream(
+                self._stream, block, events, projection_changes
+            )
+        )
+
+    async def apply_finalized(
+        self, stream, expected_generation, expected_block, blocks, events, projection_changes
+    ):
+        self._require_stream(stream)
+        return await self._run_one(
+            lambda store: store.apply_finalized(
+                self._stream,
+                expected_generation,
+                expected_block,
+                blocks,
+                events,
+                projection_changes,
+            )
+        )
+
+    async def quarantine(self, stream, expected_generation, reason):
+        self._require_stream(stream)
+        return await self._run_one(
+            lambda store: store.quarantine(self._stream, expected_generation, reason)
+        )
+
+    async def read_batch(self, stream, first_block, last_block):
+        self._require_stream(stream)
+        return await self._run_one(
+            lambda store: store.read_batch(self._stream, first_block, last_block)
+        )
 
 
 def build_postgres_manager_composition(
@@ -2459,12 +3206,44 @@ def build_engine_bound_manager(
     signer_inputs, scheduler_inputs, outbox_inputs, finalization_inputs,
     phase3_runner_factories, phase3_drain_budget_seconds,
     phase3_drain_deadline_waiter,
+    indexer_engine=None, indexer_runner_inputs=None,
+    indexer_lock_timeout_ms=None, indexer_statement_timeout_ms=None,
 ):
-    """Bind Manager/readiness ports plus retention purge's separate identity."""
+    """Bind Manager/readiness ports and explicitly injected Phase 3 DB identities.
+
+    When A-IDX is enabled, the builder owns its restricted-role engine and
+    installs its runner in the canonical INDEXER group. RELAYER and
+    STORAGE_MAINTENANCE remain explicit dependencies; partial Phase 3
+    composition is rejected by the normal composition validation.
+    """
     from sqlalchemy.engine import Engine, make_url
     from sqlalchemy.orm import sessionmaker
     from gpu_marketplace.manager.signer_http import SignerProofHttpTransport
     from gpu_marketplace.repositories.job_purge import PostgresJobPurge
+    from gpu_marketplace.repositories.unit_of_work import INDEXER_IDENTITY
+
+    indexer_bindings = (
+        indexer_engine,
+        indexer_runner_inputs,
+        indexer_lock_timeout_ms,
+        indexer_statement_timeout_ms,
+    )
+    indexer_enabled = any(value is not None for value in indexer_bindings)
+    if indexer_enabled and any(value is None for value in indexer_bindings):
+        missing = tuple(
+            name
+            for name, value in zip(
+                (
+                    "indexer_engine",
+                    "indexer_runner_inputs",
+                    "indexer_lock_timeout_ms",
+                    "indexer_statement_timeout_ms",
+                ),
+                indexer_bindings,
+            )
+            if value is None
+        )
+        raise ManagerCompositionError(missing_dependencies=missing)
 
     if not all(isinstance(engine, Engine) for engine in (runtime_engine, probe_engine, purge_engine)):
         raise TypeError("Manager, readiness, and purge require PostgreSQL engines")
@@ -2484,6 +3263,81 @@ def build_engine_bound_manager(
         != (manager_url.host, manager_url.port, manager_url.database)
     ):
         raise ValueError("retention purge requires a separate gpm_purge_app engine for the same database")
+    resolved_phase3_factories = phase3_runner_factories
+    indexer_unit = None
+    if indexer_enabled:
+        from gpu_marketplace.manager.supervisor import PHASE3_MANAGER_GROUPS, Phase3ManagerGroup
+
+        if not isinstance(indexer_engine, Engine) or indexer_engine.dialect.name != "postgresql":
+            raise TypeError("A-IDX requires an explicit PostgreSQL engine")
+        if any(indexer_engine is engine for engine in (runtime_engine, probe_engine, purge_engine)):
+            raise ValueError("A-IDX requires its own gpm_indexer_app engine")
+        indexer_url = make_url(indexer_engine.url)
+        if (
+            indexer_url.drivername != manager_url.drivername
+            or indexer_url.username != INDEXER_IDENTITY.login
+            or not indexer_url.password
+            or indexer_url.query != manager_url.query
+            or (indexer_url.host, indexer_url.port, indexer_url.database)
+            != (manager_url.host, manager_url.port, manager_url.database)
+        ):
+            raise ValueError("A-IDX requires a separate gpm_indexer_app engine for the same database")
+        for value in (indexer_lock_timeout_ms, indexer_statement_timeout_ms):
+            if type(value) is not int or value < 1:
+                raise ValueError(
+                    "A-IDX lock and statement timeouts must be explicit positive milliseconds"
+                )
+        if not isinstance(indexer_runner_inputs, Mapping):
+            raise TypeError("A-IDX runner inputs must be an explicit mapping")
+        expected_indexer_inputs = {
+            "rpc_endpoint",
+            "rpc_policy",
+            "indexer_config",
+            "resource_vector",
+            "max_attempts_per_cycle",
+            "wait_before_retry",
+            "wait_after_cycle",
+        }
+        if set(indexer_runner_inputs) != expected_indexer_inputs:
+            raise ManagerCompositionError(
+                invalid_dependencies=("indexer_runner_inputs",),
+                missing_dependencies=tuple(
+                    sorted(expected_indexer_inputs - set(indexer_runner_inputs))
+                ),
+            )
+        other_phase3_groups = PHASE3_MANAGER_GROUPS - {Phase3ManagerGroup.INDEXER}
+        if (
+            not isinstance(phase3_runner_factories, Mapping)
+            or set(phase3_runner_factories) != other_phase3_groups
+        ):
+            supplied_groups = (
+                set(phase3_runner_factories)
+                if isinstance(phase3_runner_factories, Mapping)
+                else set()
+            )
+            raise ManagerCompositionError(
+                missing_dependencies=tuple(
+                    sorted(group.value for group in other_phase3_groups - supplied_groups)
+                ),
+                invalid_dependencies=("phase3_runner_factories",),
+            )
+        if any(not callable(factory) for factory in phase3_runner_factories.values()):
+            raise ManagerCompositionError(invalid_dependencies=("phase3_runner_factories",))
+
+        indexer_unit = PostgresUnitOfWork(
+            sessionmaker(bind=indexer_engine),
+            identity=INDEXER_IDENTITY,
+            lock_timeout_ms=indexer_lock_timeout_ms,
+            statement_timeout_ms=indexer_statement_timeout_ms,
+        )
+        indexer_values = dict(indexer_runner_inputs)
+        resolved_phase3_factories = dict(phase3_runner_factories)
+        resolved_phase3_factories[Phase3ManagerGroup.INDEXER] = (
+            lambda resources: resources.create_postgres_escrow_indexer_runner(
+                unit_of_work=indexer_unit,
+                **indexer_values,
+            )
+        )
     if type(purge_scan_bound) is not int or purge_scan_bound < 1:
         raise ValueError('purge_scan_bound must be explicitly positive')
     if type(purge_max_per_cycle) is not int or not 1 <= purge_max_per_cycle <= purge_scan_bound:
@@ -2532,10 +3386,11 @@ def build_engine_bound_manager(
         on_outcome=on_outcome, candidate_observation_seconds=candidate_observation_seconds,
         deadline_observation_seconds=deadline_observation_seconds, signer_inputs=signer,
         scheduler_inputs=scheduler, outbox_inputs=outbox, finalization_inputs=finalization,
-        phase3_runner_factories=phase3_runner_factories,
+        phase3_runner_factories=resolved_phase3_factories,
         phase3_drain_budget_seconds=phase3_drain_budget_seconds,
         phase3_drain_deadline_waiter=phase3_drain_deadline_waiter,
     )
     if isinstance(result, AdmissionManagerComposition):
         result.purge_engine = purge_engine
+        result.indexer_engine = indexer_engine
     return result
