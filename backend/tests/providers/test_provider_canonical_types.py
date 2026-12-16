@@ -24,7 +24,6 @@ from .test_provider_service import (
     ROW,
     USER,
     WALLET,
-    WORKER,
     DisposableBindings,
     DisposableWorkers,
 )

@@ -22,6 +22,16 @@ from gpu_marketplace.common.chain_values import DeploymentKey
 from gpu_marketplace.repositories.provider_registrations import PendingIntent, ProviderKind, ProviderState
 from gpu_marketplace.repositories.unit_of_work import Transaction
 
+__all__ = [
+    "BindingReader",
+    "PendingIntent",
+    "ProviderAuthority",
+    "ProviderKind",
+    "ProviderRecord",
+    "ProviderState",
+    "WorkerDirectory",
+]
+
 
 @dataclass(frozen=True)
 class ProviderRecord:
