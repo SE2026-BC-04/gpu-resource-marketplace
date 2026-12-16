@@ -258,6 +258,14 @@ def create_listing_router(
         )
         return FundedPriceDTO.from_record(record)
 
+    @router.get("/{listing_id}/funded-price", response_model=FundedPriceDTO)
+    async def read_funded_price(
+        listing_id: ListingId, principal=Depends(principal_dependency)
+    ) -> FundedPriceDTO:
+        require_worker(principal)
+        record = await run_in_threadpool(service.read_funded_price, principal, listing_id)
+        return FundedPriceDTO.from_record(record)
+
     async def change_status(
         listing_id: UUID4, request: Request, principal: TrustedPrincipal, target: str
     ) -> ListingDTO:

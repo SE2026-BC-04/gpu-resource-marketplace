@@ -145,6 +145,9 @@ class Listings:
     def get(self, listing_id):
         return self.uow.rows.get(listing_id)
 
+    def funded_price(self, listing_id):
+        return self.uow.prices.get(listing_id)
+
     def get_for_update(self, listing_id):
         self.uow.locked.add(listing_id)
         self.uow.store.events.append(("lock", listing_id))

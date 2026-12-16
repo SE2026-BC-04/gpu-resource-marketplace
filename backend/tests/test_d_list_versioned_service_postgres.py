@@ -38,10 +38,16 @@ def test_versioned_service_uses_real_owner_lock_and_database_versions(database: 
     owner = SimpleNamespace(user_id=UUID(user), role="WORKER", status="ACTIVE")
     foreign = SimpleNamespace(user_id=UUID(foreign_user), role="WORKER", status="ACTIVE")
 
+    assert service.read_funded_price(owner, listing).listing_version == 1
+    with pytest.raises(ListingError) as foreign_read:
+        service.read_funded_price(foreign, listing)
+    assert (foreign_read.value.status_code, foreign_read.value.code) == (404, "LISTING_NOT_FOUND")
+
     set_price = FundedPriceChange(expected_listing_version="1", price_per_gpu_second_base_units="7")
     result = service.set_funded_price(owner, listing, set_price)
     assert (result.price_per_gpu_second_base_units, result.listing_version, result.price_version) == (7, 2, 2)
     assert versions(database, listing) == (2, 2, 7)
+    assert service.read_funded_price(owner, listing) == result
 
     with pytest.raises(ListingError) as refused:
         service.set_funded_price(foreign, listing, FundedPriceChange(expected_listing_version="2", price_per_gpu_second_base_units="9"))

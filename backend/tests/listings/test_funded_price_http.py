@@ -38,6 +38,44 @@ def change(price="7", version="1"):
     return {"expected_listing_version": version, "price_per_gpu_second_base_units": price}
 
 
+def test_owner_reads_authoritative_price_without_cap_or_write(env):
+    env.service._funded_token_cap_base_units = None
+    before = (env.store.commits, len(env.store.audit_events))
+    response = env.client.get(path(env))
+    assert response.status_code == 200
+    assert response.json() == {"price_per_gpu_second_base_units": None, "listing_version": "1", "price_version": "1"}
+    assert (env.store.commits, len(env.store.audit_events)) == before
+    assert not any(event[0] == "lock" for event in env.store.events)
+
+
+def test_owner_read_preserves_large_decimal_precision(env):
+    exact_price = 2**80 + 17
+    exact_version = 2**53 + 19
+    env.store.funded_prices[env.store.l1.id] = FundedPrice(exact_price, exact_version, exact_version)
+    response = env.client.get(path(env))
+    assert response.status_code == 200
+    assert response.json() == {
+        "price_per_gpu_second_base_units": str(exact_price),
+        "listing_version": str(exact_version),
+        "price_version": str(exact_version),
+    }
+
+
+def test_owner_read_after_set_and_clear_and_safe_refusals(env):
+    assert env.client.patch(path(env), json=change()).status_code == 200
+    assert env.client.get(path(env)).json() == {"price_per_gpu_second_base_units": "7", "listing_version": "2", "price_version": "2"}
+    env.store.actor = env.store.w2
+    foreign = env.client.get(path(env))
+    missing = env.client.get(path(env, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"))
+    assert (foreign.status_code, foreign.json()["error"]["code"]) == (404, "LISTING_NOT_FOUND")
+    assert (missing.status_code, missing.json()["error"]["code"]) == (404, "LISTING_NOT_FOUND")
+    env.store.actor = env.store.client
+    assert env.client.get(path(env)).status_code == 403
+    env.store.actor = env.store.w1
+    assert env.client.patch(path(env), json=change(None, "2")).status_code == 200
+    assert env.client.get(path(env)).json() == {"price_per_gpu_second_base_units": None, "listing_version": "3", "price_version": "3"}
+
+
 def test_worker_sets_noops_and_clears_exact_decimal_price(env):
     original = env.store.records[env.store.l1.id]
     result = env.client.patch(path(env), json=change()).json()

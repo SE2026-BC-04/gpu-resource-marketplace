@@ -54,6 +54,19 @@ class ListingService:
         self._audit_writer = audit_writer
         self._funded_token_cap_base_units = funded_token_cap_base_units
 
+    def read_funded_price(self, principal: TrustedPrincipal, listing_id: UUID) -> FundedPrice:
+        """Read the stored commercial projection for its Worker owner, without a write lock."""
+        require_worker(principal)
+        with self._uow() as uow:
+            record = uow.listings.get(listing_id)
+            worker = uow.workers.find_by_user_id(principal.user_id)
+            if record is None or worker is None or record.worker.id != worker.id:
+                raise not_found()
+            price = uow.listings.funded_price(listing_id)
+            if price is None:
+                raise ListingDependencyUnavailable()
+            return price
+
     def set_funded_price(
         self,
         principal: TrustedPrincipal,
