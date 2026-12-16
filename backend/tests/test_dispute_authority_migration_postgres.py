@@ -133,7 +133,7 @@ def test_the_guards_are_pinned_exactly(at_parent: Engine, alembic_config: Config
     found = triggers(at_parent)
 
     for table, name, kind, deferred in TRIGGERS:
-        (relation, tgtype, enabled, is_deferred, function, definer, config, owned, source, no_public) = found[name]
+        (relation, tgtype, enabled, is_deferred, _when, function, definer, config, owned, source, no_public) = found[name]
         assert (relation, tgtype, enabled, is_deferred) == (table, kind, "O", deferred), name
         assert definer is False and config == ["search_path=pg_catalog"], name  # SECURITY INVOKER, fixed search_path
         assert owned is True and no_public is True, name  # owned by the table owner, no PUBLIC EXECUTE

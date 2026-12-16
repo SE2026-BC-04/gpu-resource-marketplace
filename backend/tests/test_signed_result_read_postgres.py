@@ -26,8 +26,9 @@ from test_schema_constraints import add_user
 
 API_GROUP = "gpm_api_rw"
 API_LOGIN = "gpm_api_app"
+# ``result_id`` joins them from 0025_dispute_authority (DEC-P3-BDIS-G3-01): filing a Dispute reads the receipt id and nothing more.
 RESULT_COLUMNS = frozenset(
-    {"job_id", "payload_jcs_raw", "signature_raw", "accepted_at"}
+    {"result_id", "job_id", "payload_jcs_raw", "signature_raw", "accepted_at"}
 )
 ACL_B_COLUMNS = frozenset({"payload_jcs_raw", "signature_raw", "accepted_at"})
 ALL_RESULT_COLUMNS = frozenset(
