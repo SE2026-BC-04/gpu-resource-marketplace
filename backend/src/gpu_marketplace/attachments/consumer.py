@@ -16,10 +16,9 @@ Jobs. Storage owns atomic authorization, idempotency, and pin conflict checks.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import is_dataclass
 from enum import StrEnum
-from typing import TypeVar
 from uuid import UUID
 
 from gpu_marketplace.storage.ports import (
@@ -38,7 +37,6 @@ from gpu_marketplace.storage.ports import (
 
 _LOWER_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _REQUEST_KEY = re.compile(r"[ -~]{8,128}\Z")
-_T = TypeVar("_T")
 
 
 class AttachmentStoreOperation(StrEnum):
@@ -46,6 +44,7 @@ class AttachmentStoreOperation(StrEnum):
     UPLOAD = "upload"
     FINALIZE_UPLOAD = "finalize_upload"
     GET_MANIFEST = "get_manifest"
+    DOWNLOAD = "download"
     FIND_SNAPSHOT = "find_snapshot"
     SNAPSHOT_TO_TEMP = "snapshot_to_temp"
     PIN_ATTACHMENT = "pin_attachment"
@@ -240,6 +239,73 @@ class AttachmentConsumer:
             expected_purpose=ArtifactPurpose.DURABLE_USER,
             expected_object_id=object_id,
         )
+
+    def read_owned_attachment(
+        self, *, principal: ArtifactPrincipal, object_id: UUID
+    ) -> ObjectManifest:
+        """Return an authoritative, owner-checked manifest for public reads."""
+        self._require_client(principal)
+        if not isinstance(object_id, UUID):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.INVALID_ATTACHMENT
+            )
+        manifest = _store_call(
+            AttachmentStoreOperation.GET_MANIFEST,
+            lambda: self._store.get_manifest(principal=principal, object_id=object_id),
+        )
+        if not isinstance(manifest, ObjectManifest):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
+        try:
+            purpose = manifest.purpose
+        except AttributeError:
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            ) from None
+        if not isinstance(purpose, ArtifactPurpose):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
+        self._validate_manifest(
+            principal=principal,
+            manifest=manifest,
+            expected_purpose=purpose,
+            expected_object_id=object_id,
+        )
+        return manifest
+
+    def download_owned_attachment(
+        self, *, principal: ArtifactPrincipal, object_id: UUID
+    ) -> tuple[ObjectManifest, Iterator[bytes]]:
+        """Validate ownership before returning a lazy stream of canonical bytes.
+
+        Store errors raised while iterating (for example a late digest failure)
+        remain typed and redacted. HTTP consumers must let a post-header failure
+        abort the response instead of appending an error body to partial content.
+        """
+        manifest = self.read_owned_attachment(principal=principal, object_id=object_id)
+        chunks = _store_call(
+            AttachmentStoreOperation.DOWNLOAD,
+            lambda: self._store.download(principal=principal, object_id=object_id),
+        )
+        try:
+            iterator = iter(chunks)
+        except TypeError:
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            ) from None
+        except ArtifactError as error:
+            raise AttachmentStoreFailure(
+                operation=AttachmentStoreOperation.DOWNLOAD,
+                code=error.code,
+            ) from None
+        except Exception:  # noqa: BLE001 -- redact unknown iterator-provider details.
+            raise AttachmentStoreFailure(
+                operation=AttachmentStoreOperation.DOWNLOAD,
+                code=None,
+            ) from None
+        return manifest, _validated_download_chunks(iterator)
 
     def read_owned_intent_attachment(
         self, *, principal: ArtifactPrincipal, object_id: UUID
@@ -536,7 +602,30 @@ def _validated_chunks(chunks: Iterable[bytes]) -> Iterable[bytes]:
         yield chunk
 
 
-def _store_call(operation: AttachmentStoreOperation, call: Callable[[], _T]) -> _T:
+def _validated_download_chunks(chunks: Iterator[bytes]) -> Iterator[bytes]:
+    while True:
+        try:
+            chunk = next(chunks)
+        except StopIteration:
+            return
+        except ArtifactError as error:
+            raise AttachmentStoreFailure(
+                operation=AttachmentStoreOperation.DOWNLOAD,
+                code=error.code,
+            ) from None
+        except Exception:  # noqa: BLE001 -- redact unknown stream-provider details.
+            raise AttachmentStoreFailure(
+                operation=AttachmentStoreOperation.DOWNLOAD,
+                code=None,
+            ) from None
+        if not isinstance(chunk, bytes):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
+        yield chunk
+
+
+def _store_call[T](operation: AttachmentStoreOperation, call: Callable[[], T]) -> T:
     try:
         return call()
     except AttachmentConsumerError:
