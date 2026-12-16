@@ -348,6 +348,7 @@ def test_native_precedence_keeps_queued_job_and_no_graph(
             ).scalar_one() == "QUEUED"
     assert native_engines["gpm_manager_app"].pool.checkedout() == 0
 
+
 def test_native_constraint_failure_after_allocation_writes_rolls_back_every_effect(
     r2_database: Engine, native_engines: dict[str, Engine]
 ) -> None:
@@ -355,6 +356,9 @@ def test_native_constraint_failure_after_allocation_writes_rolls_back_every_effe
     with r2_database.begin() as owner:
         seed = seed_phase1(owner, status="QUEUED")
         proof = signer(owner, seed)
+        owner.execute(text(
+            "ALTER TABLE allocations DROP CONSTRAINT IF EXISTS p2d_drt05_reject_allocation"
+        ))
         owner.execute(
             text(
                 "ALTER TABLE allocations ADD CONSTRAINT "

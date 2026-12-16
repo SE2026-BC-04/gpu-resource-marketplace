@@ -480,6 +480,7 @@ def test_cancel_remains_legal_when_listing_is_paused(
             {"id": seed.listing_id},
         ).scalar_one() == "PAUSED"
 
+
 def test_tx_submit_enqueue_seq_is_fifo_when_submission_timestamp_and_uuid_order_conflict(
     r2_database: Engine, native_engines: dict[str, Engine]
 ) -> None:
