@@ -116,14 +116,14 @@ def _sign_tx(lane, action, nonce, previous):
         action.calldata,
         [],
     ]
-    digest = _keccak(b"\\x02" + _rlp_encode(fields))
+    digest = _keccak(b"\x02" + _rlp_encode(fields))
     signature = _SIGNING_KEY.sign_recoverable(digest, hasher=None)
     fields.extend((
         bytes((signature[64],)),
         _int_bytes(int.from_bytes(signature[:32], "big")),
         _int_bytes(int.from_bytes(signature[32:64], "big")),
     ))
-    return b"\\x02" + _rlp_encode(fields)
+    return b"\x02" + _rlp_encode(fields)
 
 
 def _validation_context(action, attempt, previous):
@@ -159,22 +159,6 @@ PROOF = p.FinalizedProof(
 VIEW = Observation(LANE, ACTION.call_fingerprint(), 4, PROOF)
 CLAIM = p.LaneClaim(LANE, "worker", 3, 10, NOW)
 STATE = p.LaneState(LANE, ROLE, 4, None, None, "worker", 3, NOW, None, 10)
-
-
-def _test_validation_result(action, attempt, previous):
-    """Test-only proof shape; cryptographic validation is exercised in test_relay_manifest_binding."""
-    return ValidatedRelayTransaction(
-        attempt.action_ref,
-        attempt.attempt_id if isinstance(attempt, p.StoredAttempt) else None,
-        attempt.tx_hash,
-        LANE.signer,
-        attempt.nonce,
-        action.deployment.contract,
-        action.calldata,
-        100_000,
-        100,
-        2,
-    )
 
 
 @pytest.fixture
@@ -218,14 +202,14 @@ def relay():
         ROLE,
         "worker",
         timedelta(seconds=3),
-        Mock(return_value=b"signed"),
+        Mock(side_effect=_sign_tx),
         Mock(side_effect=transaction_hash),
-        validate_attempt=_test_validation_result,
+        validation_context=_validation_context,
     )
 
 
 def test_missing_transaction_validator_fails_closed_before_sign_or_send(relay):
-    unbound = replace(relay, validate_attempt=None)
+    unbound = replace(relay, validation_context=None)
 
     assert unbound.step(ITEM, VIEW) == "VALIDATION_REQUIRED"
 
@@ -242,7 +226,7 @@ def test_transaction_validation_precedes_persist_and_every_authorized_send(relay
 
     def validate(action, attempt, previous):
         events.append("validate")
-        return _test_validation_result(action, attempt, previous)
+        return _validation_context(action, attempt, previous)
 
     def open_attempt(claim, attempt):
         events.append("persist")
@@ -259,7 +243,7 @@ def test_transaction_validation_precedes_persist_and_every_authorized_send(relay
 
     db.open_attempt.side_effect = open_attempt
     db.authorize_send.side_effect = authorize
-    candidate = replace(relay, validate_attempt=validate, send=Mock(side_effect=send))
+    candidate = replace(relay, validation_context=validate, send=Mock(side_effect=send))
 
     assert candidate.step(ITEM, VIEW) == "SUBMITTED"
     assert events == ["validate", "persist", "validate", "authorize", "send"]
@@ -271,7 +255,7 @@ def test_invalid_or_unavailable_validation_never_persists_or_authorizes_send(rel
     def refuse(action, attempt, previous):
         raise RelayTransactionValidationError("test.invalid")
 
-    candidate = replace(relay, validate_attempt=refuse)
+    candidate = replace(relay, validation_context=refuse)
     assert candidate.step(ITEM, VIEW) == "VALIDATION_REFUSED"
     assert db.open_attempt.call_count == 0
     assert db.authorize_send.call_count == 0
@@ -280,7 +264,7 @@ def test_invalid_or_unavailable_validation_never_persists_or_authorizes_send(rel
     def unknown(action, attempt, previous):
         raise CommitOutcomeUnknown
 
-    candidate = replace(relay, validate_attempt=unknown)
+    candidate = replace(relay, validation_context=unknown)
     assert candidate.step(ITEM, VIEW) == "VALIDATION_UNKNOWN"
     assert db.open_attempt.call_count == 0
     assert db.authorize_send.call_count == 0
@@ -293,8 +277,8 @@ def test_persisted_rebroadcast_is_revalidated_before_fresh_authorization(relay):
         UUID(int=31),
         ITEM.action_ref,
         4,
-        b"signed",
-        transaction_hash(b"signed"),
+        _SIGNED,
+        transaction_hash(_SIGNED),
         "UNRESOLVED",
         None,
         None,
@@ -320,7 +304,7 @@ def test_persisted_rebroadcast_is_revalidated_before_fresh_authorization(relay):
         return p.SendAuthorization(row.signed_tx, None)
 
     db.authorize_send.side_effect = authorize
-    candidate = replace(relay, validate_attempt=refuse)
+    candidate = replace(relay, validation_context=refuse)
     assert candidate.step(ITEM, VIEW) == "VALIDATION_REFUSED"
     assert events == ["validate"]
     db.authorize_send.assert_not_called()
@@ -341,7 +325,7 @@ def test_restart_after_unknown_open_commit_reconciles_before_broadcast(relay, co
 
     db.open_attempt.side_effect = lose
     result = relay.step(ITEM, VIEW)
-    db.read_attempt.assert_called_once_with(31337, transaction_hash(b"signed"))
+    db.read_attempt.assert_called_once_with(31337, transaction_hash(_SIGNED))
     if not committed:
         assert result == "OPEN_UNKNOWN"
         db.authorize_send.assert_not_called()
@@ -352,7 +336,7 @@ def test_restart_after_unknown_open_commit_reconciles_before_broadcast(relay, co
     saved = db.read_attempt.return_value
     assert saved.records_attempt(db.open_attempt.call_args.args[1])
     db.authorize_send.assert_called_once_with(CLAIM, saved.attempt_id)
-    relay.send.assert_called_once_with(b"signed")
+    relay.send.assert_called_once_with(_SIGNED)
 
     # Restart reuses the one persisted attempt and asks for fresh authorization before rebroadcast.
     db.read_pending.return_value = ITEM
@@ -396,7 +380,7 @@ def test_unknown_open_commit_never_sends_without_exact_complete_readback(relay, 
                 block_number=12,
                 block_hash=PROOF.block_hash,
                 receipt_status=1,
-                event=(transaction_hash(b"signed"), 0),
+                event=(transaction_hash(_SIGNED), 0),
             )
         elif corruption == "partial_projection":
             saved = replace(saved, replaces=p.NOT_READ)
@@ -415,7 +399,7 @@ def test_unknown_open_commit_never_sends_without_exact_complete_readback(relay, 
 
     db.open_attempt.side_effect = commit_then_lose
     assert relay.step(ITEM, VIEW) == "OPEN_UNKNOWN"
-    db.read_attempt.assert_called_once_with(LANE.chain_id, transaction_hash(b"signed"))
+    db.read_attempt.assert_called_once_with(LANE.chain_id, transaction_hash(_SIGNED))
     db.authorize_send.assert_not_called()
     relay.send.assert_not_called()
 
@@ -446,7 +430,7 @@ def test_send_requires_exact_persisted_attempt_readback(relay, readback):
     relay.store.open_attempt.side_effect = commit_then_corrupt_readback
     assert relay.step(ITEM, VIEW) == "WAIT"
     relay.store.read_attempt.assert_called_once_with(
-        LANE.chain_id, transaction_hash(b"signed")
+        LANE.chain_id, transaction_hash(_SIGNED)
     )
     relay.store.authorize_send.assert_not_called()
     relay.send.assert_not_called()
@@ -702,7 +686,7 @@ def test_restart_using_only_lane(relay):
     assert restarted.resume(1, lambda item: VIEW) == "SUBMITTED"
     db.read_pending.assert_called_once_with(ITEM.action_ref)
     db.next_pending.assert_not_called()
-    restarted.send.assert_called_once_with(b"signed")
+    restarted.send.assert_called_once_with(_SIGNED)
     assert db.open_attempt.call_count == 1
     assert db.authorize_send.call_count == 2
 
