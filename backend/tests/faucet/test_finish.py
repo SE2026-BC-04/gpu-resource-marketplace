@@ -244,6 +244,54 @@ def test_an_unknown_commit_with_a_failing_readback_is_unavailable_and_closes_onc
     assert len(bench.store.finish_calls) == 1
 
 
+def _unknown_replay(bench: Bench, state: ClaimStatus, after: Callable[[ClaimState], ClaimState | None]) -> None:
+    """A replay of a terminal claim whose COMMIT answer is lost; ``after`` is what the one readback then sees."""
+    bench.store.row = claim_row(state, 4)
+
+    def finish_claim(claim_id: bytes, expected_version: int) -> FinishResult:
+        bench.store.finish_calls.append((claim_id, expected_version))
+        bench.store.view_override = after(bench.store.row)
+        if bench.store.view_override is None:
+            bench.store.row = claim_row(claim_id=b"\xc2" * 32)  # the claim is gone
+        raise CommitOutcomeUnknown
+
+    bench.store.finish_claim = finish_claim  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("expected_version", [3, 4, 5], ids=["below", "equal", "above"])
+@pytest.mark.parametrize("state", [ClaimStatus.MINTED, ClaimStatus.RELEASED])
+def test_a_terminal_replay_survives_an_unknown_commit(bench: Bench, state: ClaimStatus, expected_version: int) -> None:
+    _unknown_replay(bench, state, lambda row: row)
+    assert bench.finish(expected_version).value == state.value
+    assert len(bench.store.finish_calls) == 1
+    assert bench.store.reads == 2
+
+
+@pytest.mark.parametrize("expected_version", [3, 4, 5], ids=["below", "equal", "above"])
+@pytest.mark.parametrize(
+    ("state", "other"),
+    [(ClaimStatus.MINTED, ClaimStatus.RELEASED), (ClaimStatus.RELEASED, ClaimStatus.MINTED)],
+    ids=["minted", "released"],
+)
+@pytest.mark.parametrize("change", ["other_state", "reserved", "version_up", "version_down", "other_field", "gone"])
+def test_a_readback_that_contradicts_a_terminal_claim_is_a_conflict(
+    bench: Bench, state: ClaimStatus, other: ClaimStatus, expected_version: int, change: str
+) -> None:
+    changes: dict[str, Callable[[ClaimState], ClaimState | None]] = {
+        "other_state": lambda row: replace(row, state=other),
+        "reserved": lambda row: replace(row, state=ClaimStatus.RESERVED),
+        "version_up": lambda row: replace(row, version=5),
+        "version_down": lambda row: replace(row, version=3),
+        "other_field": lambda row: replace(row, recipient=b"\x33" * 20),
+        "gone": lambda row: None,
+    }
+    _unknown_replay(bench, state, changes[change])
+    with pytest.raises(FaucetStoreConflict):
+        bench.finish(expected_version)
+    assert len(bench.store.finish_calls) == 1
+    assert bench.store.reads == 2
+
+
 # --- failures and malformed answers ----------------------------------------------------------------------------------
 
 
