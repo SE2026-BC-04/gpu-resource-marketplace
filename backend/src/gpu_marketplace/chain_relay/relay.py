@@ -18,7 +18,9 @@ from gpu_marketplace.common.chain_values import (
 from . import ports as p
 from .transaction_validation import (
     RelayTransactionValidationError,
+    RelayValidationContext,
     ValidatedRelayTransaction,
+    validate_signed_attempt,
 )
 
 
@@ -225,9 +227,9 @@ class Relay:
     ttl: timedelta
     sign: Callable[[p.LaneKey, p.NewAction, int, p.StoredAttempt | None], bytes]
     send: Callable[[bytes], bytes]
-    validate_attempt: Callable[
+    validation_context: Callable[
         [p.NewAction, p.SignedAttempt | p.StoredAttempt, p.StoredAttempt | None],
-        ValidatedRelayTransaction,
+        RelayValidationContext,
     ] | None = None
 
     def _validate_attempt(
@@ -236,8 +238,8 @@ class Relay:
         attempt: p.SignedAttempt | p.StoredAttempt,
         previous: p.StoredAttempt | None = None,
     ) -> str | None:
-        validator = self.validate_attempt
-        if validator is None:
+        context_reader = self.validation_context
+        if context_reader is None:
             return "VALIDATION_REQUIRED"
         replaces = attempt.replaces
         if replaces is None:
@@ -256,7 +258,20 @@ class Relay:
             ):
                 return "VALIDATION_REFUSED"
         try:
-            checked = validator(action, attempt, previous)
+            context = context_reader(action, attempt, previous)
+            if not isinstance(context, RelayValidationContext):
+                return "VALIDATION_REFUSED"
+            checked = validate_signed_attempt(
+                action_ref=attempt.action_ref,
+                action=action,
+                lane=self.lane,
+                attempt=attempt,
+                binding=context.binding,
+                fee_authority=context.fee_authority,
+                obligation=context.obligation,
+                previous=previous,
+                previous_fee_authority=context.previous_fee_authority,
+            )
         except CommitOutcomeUnknown:
             return "VALIDATION_UNKNOWN"
         except RelayTransactionValidationError:
@@ -547,7 +562,7 @@ class Relay:
                     )
                 ):
                     return "WAIT"
-            if self.validate_attempt is None:
+            if self.validation_context is None:
                 return "VALIDATION_REQUIRED"
             raw = self.sign(self.lane, action, nonce, latest)
             tx = p.SignedAttempt(
