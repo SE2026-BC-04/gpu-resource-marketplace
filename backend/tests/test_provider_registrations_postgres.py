@@ -1056,7 +1056,7 @@ def test_bp13_pending_success_refusal_and_ambiguity(registered: Scene) -> None:
     # the Manager cannot clear it (an RPC acknowledgement, a broadcast or a failed action is not a resolution)
     def clear_by_manager() -> None:
         with registered.manager.begin() as connection:
-            registered.manager_locks(connection, "DEACTIVATE")  # holding the fences, the missing privilege is what refuses
+            registered.manager_locks(connection, "DEACTIVATE")  # holding the fences, the guard is what refuses
             connection.execute(
                 text(
                     "UPDATE provider_registrations SET version = version + 1, pending_action_id = NULL,"
@@ -1066,8 +1066,11 @@ def test_bp13_pending_success_refusal_and_ambiguity(registered: Scene) -> None:
                 {"id": registered.row_id},
             )
 
-    # the guard reads chain_events to verify an apply, and the Manager has no such privilege: refused either way
-    privilege_refusal(clear_by_manager)
+    # The Manager can read the relay's close of the action (SELECT precondition_code, HANDOFF-04), so a clear without a
+    # NOT_APPLICABLE / PROVIDER_VERSION_PASSED close reaches the guard's clear branch and is refused there, not by a
+    # missing privilege. An acknowledgement, a broadcast or a failed action is not that close.
+    guard_refusal(clear_by_manager)
+    assert registered.row() == row  # the pending action and the version are unchanged
     assert bytes(registered.row()["pending_action_id"]) == action[0]
 
     # an unrelated event of another action does not clear it either

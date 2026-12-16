@@ -23,7 +23,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, NoResultFound
 
 import test_provider_registrations_postgres as base
 from test_provider_registrations_postgres import (  # noqa: F401 - the fixtures are used by name
@@ -156,6 +156,14 @@ def insert_action(scene: Scene, vector: Vector, **overrides: object) -> tuple[by
     return values["action"], values["digest"]  # type: ignore[return-value]
 
 
+def row_or_none(scene: Scene) -> dict[str, object] | None:
+    """The registration row, or None before a REGISTER has created it."""
+    try:
+        return scene.row()
+    except NoResultFound:
+        return None
+
+
 def submit(scene: Scene, vector: Vector, action: tuple[bytes, bytes], *, expected: int | None = None) -> None:
     if vector.kind == "REGISTER":
         scene.register(action=action, wallet=VECTOR_WALLET)
@@ -211,9 +219,9 @@ def test_a_vector_intent_that_disagrees_with_its_action_row_is_refused(vector_sc
     action = insert_action(vector_scene, vector, **overrides)
     if flaw == "digest":
         action = (action[0], bytes.fromhex("11" * 32))
-    before = vector_scene.row()
+    before = row_or_none(vector_scene)
     guard_refusal(lambda: submit(vector_scene, vector, action, expected=2 if flaw == "expected-version" else None))
-    assert vector_scene.row() == before  # nothing was taken from the refused intent
+    assert row_or_none(vector_scene) == before  # nothing was taken from the refused intent
 
 
 @pytest.mark.parametrize("kind", tuple(VECTORS))
