@@ -52,7 +52,7 @@ from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins, rol
 from test_schema_constraints import add_listing, add_user, add_worker
 from test_storage_repository_postgres import LIMITS, _race, finished, finished_durable, rejected
 
-REVISION = "0023_escrow_intent_schema"
+REVISION = "0024_listing_versions"
 STREAM = DeploymentKey(31337, b"\x22" * 20, b"\xdd" * 32)
 SIGNATURE = b"\x07" * 65
 
@@ -88,6 +88,10 @@ def market(database: Engine) -> tuple[UUID, UUID]:
         client = UUID(add_user(connection, "CLIENT"))
         _, worker = add_worker(connection)
         listing = UUID(add_listing(connection, worker))
+        # A funded Listing: setting the price moves both versions from 1 to 2 (the version trigger of 0024).
+        connection.execute(
+            text("UPDATE gpu_listings SET price_per_gpu_second_base_units = 2 WHERE id = :id"), {"id": listing}
+        )
         connection.execute(
             text(
                 "INSERT INTO wallet_bindings (id, user_id, chain_id, address, version)"
@@ -107,13 +111,13 @@ def terms(**overrides: object) -> QuoteTerms:
     base = QuoteTerms(
         request_sha256=b"\x01" * 32,
         price_per_gpu_second_base_units=2,
-        price_version=1,
-        listing_version=1,
+        price_version=2,
+        listing_version=2,
         deployment=STREAM,
         escrow_id=b"\x03" * 32,
         payer=b"\x04" * 20,
         payee=b"\x05" * 20,
-        amount=2**255,
+        amount=120,  # price 2 x 1 GPU x 60 seconds
         expires_at=1_800_000_000,
         provider_ref=b"\x06" * 32,
         provider_version=1,
