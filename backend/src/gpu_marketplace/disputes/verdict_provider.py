@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from gpu_marketplace.disputes.comparison import ReceiptFields, ReferenceFields
+from gpu_marketplace.disputes.comparison import ReceiptFields, ReferenceFields, category, compare_fields
 from gpu_marketplace.disputes.comparison_ports import Comparison, DisputeSubject, Refusal, Refused
 from gpu_marketplace.jobs.reputation_policy import ReputationCategory
 
@@ -67,4 +67,28 @@ class ProtectedVerdictProvider:
         self._source = source
 
     def verdict(self, subject: DisputeSubject) -> PinnedVerdict | Refused:
-        raise NotImplementedError
+        try:
+            return self._compare(subject)
+        except Exception:  # noqa: BLE001 - an error of the source can carry protected values: keep nothing of it
+            return Refused(subject, Refusal.CAPABILITY_UNAVAILABLE)
+
+    def _compare(self, subject: DisputeSubject) -> PinnedVerdict | Refused:
+        snapshot = self._source.read(subject)
+        if type(snapshot) is Refusal:
+            return Refused(subject, snapshot)
+        if type(snapshot) is not EvidenceSnapshot:
+            return Refused(subject, Refusal.CAPABILITY_UNAVAILABLE)
+        if snapshot.subject != subject:
+            return Refused(subject, Refusal.IDENTITY_MISMATCH)
+        if type(snapshot.version) is not int or snapshot.version < 0:
+            return Refused(subject, Refusal.EVIDENCE_UNAVAILABLE)
+        compared = compare_fields(subject, snapshot.receipt, snapshot.reference)
+        if isinstance(compared, Refused):
+            return compared
+        current = self._source.current_version(subject)
+        if type(current) is not int or current != snapshot.version:
+            return Refused(subject, Refusal.EVIDENCE_UNAVAILABLE)
+        expected = None
+        if compared.comparison is Comparison.MISMATCH:
+            expected = category(snapshot.reference.expected_outcome, snapshot.reference.expected_failure_reason)
+        return PinnedVerdict(subject, compared.comparison, expected, EvidencePin(subject, snapshot.version))
