@@ -316,22 +316,41 @@ async function main() {
     const serviceRows = fixture.roles.filter((row) =>
       row.role !== "DEFAULT_ADMIN_ROLE" && Object.hasOwn(artifacts, row.contract)
     );
+    const serviceAssignments = [];
     for (let index = 0; index < serviceRows.length; index++) {
       const row = serviceRows[index];
       const artifact = artifacts[row.contract];
       const address = deployed[row.contract].address;
+      assert.ok(index + 1 < accounts.length, "each fixture service role needs a distinct disposable Anvil account");
       const holder = lower(accounts[index + 1]);
       const role = await call(address, artifact, row.role);
       const grant = await send(governance, address, encodeCall(artifact, "grantRole", [role, holder]), child);
-      assert.equal(await call(address, artifact, "hasRole", [role, holder]), true, row.role + " holder");
-      assert.equal(await call(address, artifact, "hasRole", [role, deployer]), false, "deployer must not hold " + row.role);
-      assert.equal(await call(address, artifact, "hasRole", [role, lower(accounts[8])]), false, "unassigned account must not hold " + row.role);
+      serviceAssignments.push({ row, artifact, address, holder, role });
       roleHolders[row.contract + ":" + row.role] = { address: holder, grantTxHash: grant.txHash, role };
+    }
+    // Verify the complete configured role matrix for every disposable Anvil identity.
+    // Checking only one positive holder and one negative account could miss a role
+    // accidentally shared with another lane holder.
+    for (const { row, artifact, address, holder, role } of serviceAssignments) {
+      for (const account of accounts) {
+        const expected = lower(account) === holder;
+        assert.equal(
+          await call(address, artifact, "hasRole", [role, lower(account)]),
+          expected,
+          row.contract + ":" + row.role + " membership for " + lower(account),
+        );
+      }
     }
     const defaultAdmin = zero32;
     for (const name of ["ComputeToken", "GPURegistry", "ResultAnchor"]) {
-      assert.equal(await call(deployed[name].address, artifacts[name], "hasRole", [defaultAdmin, governance]), true, name + " governance admin");
-      assert.equal(await call(deployed[name].address, artifacts[name], "hasRole", [defaultAdmin, deployer]), false, name + " deployer is not admin");
+      for (const account of accounts) {
+        const expected = lower(account) === governance;
+        assert.equal(
+          await call(deployed[name].address, artifacts[name], "hasRole", [defaultAdmin, lower(account)]),
+          expected,
+          name + " DEFAULT_ADMIN_ROLE membership for " + lower(account),
+        );
+      }
     }
 
     const beforeReorgSnapshot = await rpc("evm_snapshot");
