@@ -158,7 +158,8 @@ def upgrade() -> None:
     op.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
     op.execute("LOCK TABLE public.escrow_intents, public.jobs IN ACCESS EXCLUSIVE MODE")
     for statement in capability.INSTALL:
-        op.execute(statement)
+        # driver level: the bodies carry colons ('gpm:worker-key:') that ``text()`` would read as bind parameters
+        bind.exec_driver_sql(statement)
     for signature in capability.OWNED_FUNCTIONS:
         op.execute(f"ALTER FUNCTION {signature} OWNER TO {OWNER}")
     op.execute(f"GRANT USAGE ON SCHEMA public TO {OWNER}")
