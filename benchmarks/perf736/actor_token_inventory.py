@@ -11,7 +11,14 @@ from typing import Any
 
 import httpx
 
-from .fixture_provisioner import validate_fixture_plan
+from .fixture_provisioner import normalized_fixture_snapshot_sha256, validate_fixture_plan
+from .fixture_attestation import (
+    FixtureAttestationError,
+    fixture_dirty_marker_path,
+    sha256_bytes,
+    validate_replica_attestation,
+    write_dirty_marker,
+)
 
 
 class ActorTokenInventoryError(RuntimeError):
@@ -63,7 +70,10 @@ async def authenticate_test_cohort(
     timeout_seconds: float,
     login_concurrency: int,
     minimum_token_runway_seconds: int,
+    fixture_attestation: Mapping[str, Any],
+    attestation_sha256: str,
     smoke_workload_mutations: bool = False,
+    before_mutation: Callable[[], None] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     wall_clock: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
@@ -89,6 +99,17 @@ async def authenticate_test_cohort(
         or type(smoke_workload_mutations) is not bool
     ):
         raise ActorTokenInventoryError("disposable authentication inputs are invalid")
+    try:
+        validate_replica_attestation(
+            fixture_attestation,
+            plan_sha256=str(plan.get("plan_sha256", "")),
+            fixture_sha256=fixture_sha256,
+            base_urls=apis,
+        )
+    except FixtureAttestationError as error:
+        raise ActorTokenInventoryError(str(error)) from None
+    if len(attestation_sha256) != 64 or any(c not in "0123456789abcdef" for c in attestation_sha256):
+        raise ActorTokenInventoryError("fixture API attestation digest is invalid")
     actors = _actors_by_role(plan)
     tokens: dict[str, list[dict[str, Any]]] = {role: [] for role in actors}
     routes = {
@@ -228,6 +249,8 @@ async def authenticate_test_cohort(
                     f"test tokens expire before the explicit workload runway ({minimum_remaining}s available)"
                 )
             if smoke_workload_mutations:
+                if before_mutation is None:
+                    raise ActorTokenInventoryError("mutation smoke requires a durable fixture dirty guard")
                 worker_identity = actors["WORKER"][0]
                 worker_listings = [
                     listing for listing in plan["listings"]
@@ -254,6 +277,8 @@ async def authenticate_test_cohort(
                 worker_api = clients[len(actors["CLIENT"]) % len(clients)]
                 request_key = f"perf736-smoke-{plan['dataset'].lower()}-{fixture_sha256[:32]}"
                 try:
+                    # Persist discard-required state before the first request can reach the API.
+                    before_mutation()
                     submit = await client_api.post(
                         "/api/v1/jobs",
                         headers={
@@ -326,6 +351,9 @@ async def authenticate_test_cohort(
         "fixture_epoch_utc": plan["fixture_epoch_utc"],
         "fixture_plan_sha256": plan["plan_sha256"],
         "fixture_sha256": fixture_sha256,
+        "fixture_attestation_sha256": attestation_sha256,
+        "fixture_attestation_id": fixture_attestation["attestation_id"],
+        "api_replica_urls": apis,
         "accounts": tokens,
         "minimum_token_runway_seconds": minimum_remaining,
         "provisioning_duration_seconds": round(time.monotonic() - started_at, 3),
@@ -353,6 +381,7 @@ def main() -> int:
     parser.add_argument("--profile", choices=("TEST_PROFILE",), required=True)
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--snapshot", type=Path, required=True)
+    parser.add_argument("--attestation", type=Path, required=True)
     parser.add_argument("--api-base-url", action="append", required=True)
     parser.add_argument("--password-env", required=True)
     parser.add_argument("--timeout-seconds", type=float, required=True)
@@ -364,14 +393,48 @@ def main() -> int:
         help="opt in to one Job submit and one mock-price edit on a disposable fixture that will be discarded",
     )
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--dirty-marker", type=Path)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     try:
         plan = json.loads(args.plan.read_text(encoding="utf-8"))
         snapshot = json.loads(args.snapshot.read_text(encoding="utf-8"))
         password = os.environ.get(args.password_env, "")
-        if snapshot.get("schema") != "perf736.fixture-snapshot.v1" or snapshot.get("summary", {}).get("plan_sha256") != plan.get("plan_sha256"):
+        if (
+            snapshot.get("schema") != "perf736.fixture-snapshot.v1"
+            or snapshot.get("summary", {}).get("plan_sha256") != plan.get("plan_sha256")
+            or snapshot.get("sha256") != normalized_fixture_snapshot_sha256(snapshot.get("summary", {}))
+            or not isinstance(snapshot.get("summary", {}).get("database_identity"), dict)
+        ):
             raise ActorTokenInventoryError("fixture snapshot and source plan do not match")
+        attestation_raw = args.attestation.read_bytes()
+        attestation = json.loads(attestation_raw)
+        attestation_sha256 = sha256_bytes(attestation_raw)
+        normalized_apis = [_validate_api_base(value) for value in args.api_base_url]
+        validate_replica_attestation(
+            attestation,
+            plan_sha256=plan["plan_sha256"],
+            fixture_sha256=snapshot["sha256"],
+            base_urls=normalized_apis,
+        )
+        if snapshot["summary"].get("database_identity") != attestation.get("database_identity"):
+            raise ActorTokenInventoryError("snapshot database identity does not match the verified API replicas")
+        snapshot_identity = snapshot["summary"]["database_identity"]["database_lineage_sha256"]
+        dirty_marker = fixture_dirty_marker_path(snapshot_identity)
+        attested_marker = Path(str(attestation.get("dirty_marker", "")))
+        requested_marker = args.dirty_marker or dirty_marker
+        if requested_marker.resolve() != dirty_marker.resolve() or attested_marker.resolve() != dirty_marker.resolve():
+            raise ActorTokenInventoryError("dirty marker path does not match the approved fixture snapshot")
+        if dirty_marker.exists() or dirty_marker.is_symlink():
+            raise ActorTokenInventoryError("fixture was previously mutated or has an unknown mutation outcome; restore it before inventory")
+
+        def mark_dirty() -> None:
+            write_dirty_marker(
+                dirty_marker,
+                attestation_sha256=attestation_sha256,
+                repository_root=root,
+            )
+
         result = asyncio.run(authenticate_test_cohort(
             plan,
             fixture_sha256=snapshot["sha256"],
@@ -380,7 +443,10 @@ def main() -> int:
             timeout_seconds=args.timeout_seconds,
             login_concurrency=args.login_concurrency,
             minimum_token_runway_seconds=args.minimum_token_runway_seconds,
+            fixture_attestation=attestation,
+            attestation_sha256=attestation_sha256,
             smoke_workload_mutations=args.smoke_workload_mutations,
+            before_mutation=mark_dirty if args.smoke_workload_mutations else None,
         ))
         write_private_json(args.output, result, repository_root=root)
         status = "DISPOSABLE_FIXTURE_SMOKED_DISCARD_REQUIRED" if args.smoke_workload_mutations else "AUTHENTICATED_TEST_COHORT_READY"

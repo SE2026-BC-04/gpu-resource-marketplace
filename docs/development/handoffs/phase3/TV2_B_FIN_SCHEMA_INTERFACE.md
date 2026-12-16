@@ -138,6 +138,15 @@ TV4 answered `ACK_WITH_ACTIONS` on #215 at `7cfa475`: `escrow_intents` is the si
   - **`PATCH` direction (D3):** the new versioned commercial write takes `expected_listing_version` as a canonical decimal string. It is not mandatory for v1 Create or `PATCH`, and the mock price is not reinterpreted. A legacy edit that really changes a commercial field also bumps `listing_version`. API-LIST-01..08 and authorization are unchanged.
   - **Open for TV4 and TV2:** exact DTO, routing, error mapping and coexistence tests, before the public API is implemented.
 
+**As implemented by `0023_escrow_intent_schema` (PROPOSED, no G3).** Port: `escrow_intents/ports.py`; adapter: `repositories/escrow_intents.py`; pins: `storage_attachment_pins` with `pin_attachment` in the storage repository. Differences from the table above and still open:
+
+- The quote group is written in two steps (`SIGNING.md` section 1.3): `commit_quote` sets `quote_committed_at` and the terms, which now include `payer_binding_version`; TV4 signs outside any transaction; `publish_quote` sets `signature` (65 bytes) and `quote_published_at`. Both are written once. "Quoted" in the rules above means committed.
+- `commit_quote`, `publish_quote` and `release_quote` refuse alike (`NOT_PENDING`, `DEADLINE_PASSED`, `PAYER_BINDING_STALE`) and then return no quote, so a signature is never handed out for an expired, decided or stale intent. The deadline and the binding are read after every lock wait; the binding under the account lock of `consume_and_bind`. `read_intent` never carries the signature. The re-check at admission belongs to B-ADMIT, and the payee side is TV4's.
+- `attachment_object_id` is the client's chosen object. The pin names it, or a `TEMP_JOB` snapshot whose `source_object_id` is it; `find_snapshot` recovers a finished snapshot after the original is deleted.
+- Open: `gpu_listings` has no version or funded price columns yet, so nothing in these calls re-checks `listing_version` or `price_version`. TV4's Listing comparison runs before `publish_quote` without a fence until that revision exists.
+- `listing_id` has no foreign key, so deleting a legacy Listing behaves as before; `create_intent` checks that it exists.
+- Only `gpm_api_rw` has grants. Reads for the Indexer, Relayer and Manager and `UPDATE` of the decision columns wait for their consumers and B-ADMIT.
+
 ### 2.3 B04D: actions, attempts, nonce lanes (A-RELAY)
 
 **`chain_actions`** (D15-01, D15-02, D15-03, D15-05): `id`; deployment key (target); `action_id` (for `mintClaim` it is `claimId`); `kind`; `selector`; `calldata`; `call_fingerprint bytes32`; `decision` (1 or 2 exactly when `kind = 'SETTLE'`); `expected_digest`; `business_id` (`escrowId`, `anchorId`, `claimId` or `providerRef`); `obligation_id`; `state`; `quarantine_reason`; `due_at`; `close_block_number`; `close_block_hash`; `close_digest`; `precondition_code`; `event_tx_hash`; `event_log_index`; `version`; `purged_at`.
@@ -183,6 +192,21 @@ TV4 answered `ACK_WITH_ACTIONS` on #215 at `7cfa475`: `escrow_intents` is the si
 - Enforced by guard, not only by the port: `open_nonce` and `open_action_ref` are cleared only together, and only when an attempt with exactly that `(chain_id, signer, nonce = open_nonce, action_ref = open_action_ref)` is `MINED_*`; an attempt becomes `CANNOT_TAKE_EFFECT` only when a sibling of the same chain, signer, nonce and action is `MINED_*`.
 - A new lease needs the previous one to be null or expired by the database clock, and increments `lease_generation`.
 - **Expiry fences by itself (R215-06).** A lane write or an attempt write is accepted only while `lease_owner` and `lease_generation` match and `clock_timestamp() < lease_expires_at`, checked under the lane row lock. An expired holder gets `StaleLane` even if nobody has claimed the lane; it claims again, which raises the generation. A guard enforces the expiry check, not only the port.
+
+### 2.3.1 B04D as implemented by `0022_chain_relay_schema`
+
+PROPOSED: built on the A-RELAY port and the tables of §2.3, ahead of a G3 decision for this DDL and ACL (DEC-P3-BFIN-B04B-G3-01 covers B04B only). It is not for landing until that decision exists.
+
+- `chain_actions` (row level security), `chain_nonce_lanes`, `chain_tx_attempts`, with `SECURITY INVOKER` guards for the rules of §2.3. The insert guard computes `call_fingerprint`. No runtime role holds `DELETE`.
+- New group `gpm_relay_rw` for the login `gpm_relay_app` (identity `RELAY_IDENTITY`). The migration creates no login. The group also gets the deferred reads on `indexer_checkpoints`, `chain_blocks`, `chain_events` and `chain_escrows`.
+- Inserts: API `MINT_CLAIM`, Manager the four provider kinds. `BIND`, `SETTLE` and `PUBLISH` have no inserting role yet. `gpm_anchor_rw`, the anchor tables and `escrow_intents` are not part of it.
+- A writer enqueues inside its own transaction with `repositories.chain_relay.enqueue_action(tx, action)`; `PostgresChainActionStore(unit_of_work)` is the stand-alone writer and readback. A key already used by an action the writer cannot see answers `ActionConflict`.
+- Adapter `PostgresRelayStore(unit_of_work, signed_bytes_match=...)`. It checks that `tx_hash` is Keccak-256 of `signed_tx`. The rest of the binding (chain, signer, nonce, recipient, data, value, digest) is the injected `signed_bytes_match(action, lane_key, nonce, signed_tx)`, because no transaction decoder is an approved backend dependency. **Open:** which component owns that decoder; proposed: the adapter, once C-WALLET's `coincurve` is on `main`.
+- Lock order: lane advisory lock, action advisory lock, transaction-hash advisory lock, then rows. Every readback takes the lock of the write it settles.
+- A lane owner may renew its own live lease; another owner waits for expiry, as the port states. Every claim raises the generation, so this narrows the sentence of §2.3 about a new lease.
+- `close_action` also requires a checkpoint of the stream at or above the proof block that is not quarantined, and a proof block not older than any block recorded on the action's attempts.
+- A stored `tx_hash` presented again to `open_attempt` answers `BytesMismatch`; the readback is `read_attempt`.
+- The downgrade refuses while any of the three tables holds a row.
 
 ### 2.4 Anchor obligation and salt (D15-01, D15-04)
 

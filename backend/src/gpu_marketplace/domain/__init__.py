@@ -9,7 +9,9 @@ from gpu_marketplace.domain.chain_index import (
     IndexerCheckpoint,
     IndexerInitializationChange,
 )
+from gpu_marketplace.domain.chain_relay import ChainAction, ChainNonceLane, ChainTxAttempt
 from gpu_marketplace.domain.disputes import Dispute, RetentionException
+from gpu_marketplace.domain.escrow_intents import EscrowIntent, StorageAttachmentPin
 from gpu_marketplace.domain.evidence import JobReputationContribution, ResultInbox, SignedResult
 from gpu_marketplace.domain.execution import Allocation, ExecutionAttempt, ExecutionOutbox
 from gpu_marketplace.domain.identity import (
@@ -29,10 +31,14 @@ __all__ = [
     "Allocation",
     "AuditEvent",
     "Base",
+    "ChainAction",
     "ChainBlock",
     "ChainEscrow",
     "ChainEvent",
+    "ChainNonceLane",
+    "ChainTxAttempt",
     "Dispute",
+    "EscrowIntent",
     "ExecutionAttempt",
     "ExecutionOutbox",
     "GpuListing",
@@ -45,6 +51,7 @@ __all__ = [
     "Role",
     "SignedResult",
     "SimulationReference",
+    "StorageAttachmentPin",
     "StorageObject",
     "StorageOperation",
     "StorageQuota",

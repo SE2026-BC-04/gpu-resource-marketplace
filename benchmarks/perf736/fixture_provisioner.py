@@ -534,6 +534,7 @@ def normalized_fixture_snapshot_sha256(snapshot: Mapping[str, Any]) -> str:
 def normalized_snapshot_summary(
     *,
     plan: Mapping[str, Any],
+    database_identity: Mapping[str, Any],
     outcome_counts: Mapping[str, int],
     row_counts: Mapping[str, int],
     reference_rows: Sequence[Mapping[str, Any]],
@@ -541,6 +542,16 @@ def normalized_snapshot_summary(
 ) -> dict[str, Any]:
     """Build a stable, secret-free snapshot input for a restored fixture."""
     validate_fixture_plan(dict(plan))
+    if (
+        type(database_identity) is not dict
+        or not isinstance(database_identity.get("database_name"), str)
+        or _DISPOSABLE_DB.fullmatch(database_identity["database_name"]) is None
+        or not isinstance(database_identity.get("server_instance_sha256"), str)
+        or _HASH_SHA.fullmatch(database_identity["server_instance_sha256"]) is None
+        or not isinstance(database_identity.get("database_lineage_sha256"), str)
+        or _HASH_SHA.fullmatch(database_identity["database_lineage_sha256"]) is None
+    ):
+        raise ValueError("fixture snapshot database identity is invalid")
     if any(type(value) is not int or value < 0 for value in (*outcome_counts.values(), *row_counts.values())):
         raise ValueError("fixture snapshot counters must be non-negative integers")
     records = []
@@ -568,6 +579,7 @@ def normalized_snapshot_summary(
         "source_revision": plan["source_revision"],
         "fixture_epoch_utc": plan["fixture_epoch_utc"],
         "plan_sha256": plan["plan_sha256"],
+        "database_identity": dict(database_identity),
         "outcome_counts": dict(sorted(outcome_counts.items())),
         "row_counts": dict(sorted(row_counts.items())),
         "workload_row_sha256": workload_digests,
