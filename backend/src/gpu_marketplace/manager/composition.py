@@ -212,6 +212,10 @@ class AllocationReconciliationDeferred(RuntimeError):
         super().__init__("allocation outcome remains unresolved")
 
 
+class AllocationCapacityDeferred(RuntimeError):
+    """Allocation admission waits while unresolved identities occupy the bound."""
+
+
 class SchedulerAllocationCommitAttempted(RuntimeError):
     """A provider translated a post-COMMIT result into a generic dependency error."""
 
@@ -1200,7 +1204,10 @@ class ManagerOwnedResources:
                     )
                 except SchedulerUowRetryExhausted:
                     return False
-                except AllocationReconciliationDeferred:
+                except (
+                    AllocationReconciliationDeferred,
+                    AllocationCapacityDeferred,
+                ):
                     degraded = True
                     inspected += 1
                     cursor = batch.cursor_after(inspected)
@@ -2397,6 +2404,7 @@ class SchedulerResourceAdapter:
         self._on_outcome = on_outcome
         self._allocation_tasks = set()
         self._allocation_failures = []
+        self._allocation_reservations = 0
         self._allocation_overflow = False
         self._pending_allocation_reconciliations: dict[
             tuple[UUID, UUID, UUID, UUID], _PendingAllocationReconciliation
@@ -2579,31 +2587,32 @@ class SchedulerResourceAdapter:
             and not snapshot.unresolved_outcome_deliveries
         )
 
-    async def resolve_allocation(self, handle_or_submit, unit_of_work):
-        """Own TX-ALLOCATE and reconcile unknown COMMITs by original identity.
+    async def resolve_allocation(self, submit_factory, unit_of_work):
+        """Reserve bounded identity capacity before TX-ALLOCATE is submitted.
 
-        Production passes a submission factory so only a verified pre-COMMIT
-        failure can create a fresh UoW. The legacy handle form remains a single
-        observed operation for isolated ownership tests.
+        Production must pass a submission factory so the reservation exists
+        before the write can be accepted. A raw, already-submitted handle cannot
+        provide that ownership guarantee and is rejected.
         """
-        repeatable = callable(handle_or_submit)
-        submit_factory = (
-            handle_or_submit if repeatable else lambda: handle_or_submit
-        )
+        if not callable(submit_factory):
+            raise TypeError("allocation resolution requires a submission factory")
         last_handle = None
 
         async def resolve():
             nonlocal last_handle
-
-            def submit():
-                nonlocal last_handle
-                last_handle = submit_factory()
-                return last_handle
-
+            reservation_held = False
             try:
+                self._reserve_allocation_identity_capacity()
+                reservation_held = True
+
+                def submit():
+                    nonlocal last_handle
+                    last_handle = submit_factory()
+                    return last_handle
+
                 result = await self.observe_uow(
                     submit,
-                    repeatable=repeatable,
+                    repeatable=True,
                     operation_kind="allocation",
                 )
                 if type(result) is CommitOutcomeUnknown:
@@ -2613,7 +2622,12 @@ class SchedulerResourceAdapter:
                         result.attempt_id,
                         result.event_id,
                     )
-                    record = self._remember_pending_allocation(expected, unit_of_work)
+                    record = self._remember_pending_allocation(
+                        expected,
+                        unit_of_work,
+                        reservation_held=reservation_held,
+                    )
+                    reservation_held = False
                     if not await self._reconcile_pending_allocation(record):
                         raise AllocationReconciliationDeferred(expected)
                     return result
@@ -2624,6 +2638,7 @@ class SchedulerResourceAdapter:
                 SchedulerUowRetryExhausted,
                 SchedulerRecoveryStopped,
                 AllocationReconciliationDeferred,
+                AllocationCapacityDeferred,
             ):
                 raise
             except BaseException:
@@ -2641,16 +2656,40 @@ class SchedulerResourceAdapter:
                         value.attempt_id,
                         value.event_id,
                     )
-                    self._remember_pending_allocation(expected, unit_of_work)
+                    self._remember_pending_allocation(
+                        expected,
+                        unit_of_work,
+                        reservation_held=reservation_held,
+                    )
+                    reservation_held = False
                 else:
                     identity = ("allocation", "pending")
                     if type(value) is Allocated:
                         identity = (str(value.job_id), str(value.attempt_id))
                     self._allocation_failures.append(identity)
                 raise
+            finally:
+                if reservation_held:
+                    self._release_allocation_identity_reservation()
 
         task = self._create_owned_allocation_task(resolve(), "allocation")
         return await asyncio.shield(task)
+
+    def _reserve_allocation_identity_capacity(self) -> None:
+        bound = self._admission.snapshot().capacity.outstanding_operations
+        owned = (
+            len(self._pending_allocation_reconciliations)
+            + len(self._allocation_failures)
+            + self._allocation_reservations
+        )
+        if self._allocation_overflow or owned >= bound:
+            raise AllocationCapacityDeferred()
+        self._allocation_reservations += 1
+
+    def _release_allocation_identity_reservation(self) -> None:
+        if self._allocation_reservations < 1:
+            raise AssertionError("allocation identity reservation underflow")
+        self._allocation_reservations -= 1
 
     def _create_owned_allocation_task(self, awaitable, task_kind: str):
         bound = self._admission.snapshot().capacity.outstanding_operations
@@ -2675,14 +2714,28 @@ class SchedulerResourceAdapter:
         self,
         expected: tuple[UUID, UUID, UUID, UUID],
         unit_of_work: PostgresUnitOfWork,
+        *,
+        reservation_held: bool = False,
     ) -> _PendingAllocationReconciliation:
         existing = self._pending_allocation_reconciliations.get(expected)
         if existing is not None:
+            if reservation_held:
+                self._release_allocation_identity_reservation()
             return existing
         bound = self._admission.snapshot().capacity.outstanding_operations
-        if len(self._pending_allocation_reconciliations) >= bound:
+        reserved_elsewhere = self._allocation_reservations - int(reservation_held)
+        if reserved_elsewhere < 0:
+            raise AssertionError("allocation identity reservation underflow")
+        owned_elsewhere = (
+            len(self._pending_allocation_reconciliations)
+            + len(self._allocation_failures)
+            + reserved_elsewhere
+        )
+        if owned_elsewhere >= bound:
             self._allocation_overflow = True
             raise self._allocation_owner_error()
+        if reservation_held:
+            self._release_allocation_identity_reservation()
         record = _PendingAllocationReconciliation(expected, unit_of_work)
         self._pending_allocation_reconciliations[expected] = record
         return record

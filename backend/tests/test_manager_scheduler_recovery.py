@@ -291,13 +291,15 @@ def test_unknown_allocation_reconciles_with_original_ids_and_recovers_later(
             )
 
         monkeypatch.setattr(adapter, "submit_allocation_reconciliation", reconcile)
-        handle = adapter.submit(
-            lambda report_sink: (_report_clean(report_sink), unknown)[1],
-            owner_identity=("allocation", str(expected[0])),
-        )
+        def submit_unknown():
+            return adapter.submit(
+                lambda report_sink: (_report_clean(report_sink), unknown)[1],
+                owner_identity=("allocation", str(expected[0])),
+            )
+
         try:
             with pytest.raises(manager_composition.AllocationReconciliationDeferred):
-                await adapter.resolve_allocation(handle, object())
+                await adapter.resolve_allocation(submit_unknown, object())
             assert adapter.has_pending_allocation_for_listing(expected[0])
             assert observed == [expected, expected, expected]
             assert read_count == 3
@@ -434,6 +436,71 @@ def test_unknown_allocation_commit_is_reconciled_without_replay(
                 await adapter.drain()
             assert (str(expected[1]), str(expected[2])) in raised.value.unresolved_owner_identities
             assert (str(expected[0]), str(expected[3])) in raised.value.unresolved_owner_identities
+        finally:
+            await _close_admission(admission)
+
+    asyncio.run(scenario())
+
+
+def test_pending_allocation_capacity_defers_new_writes_and_drain_keeps_all_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        adapter, admission = _new_adapter()
+        stop_event = asyncio.Event()
+        waits: list[float] = []
+        existing = [tuple(uuid4() for _ in range(4)) for _ in range(5)]
+        reads: list[tuple] = []
+        submissions: list[tuple] = []
+
+        async def wait_for_interval(_event: asyncio.Event, seconds: float) -> bool:
+            waits.append(seconds)
+            return False
+
+        _configure(adapter, stop_event, wait_for_interval)
+
+        def reconcile(_unit, *, expected):
+            reads.append(expected)
+            return adapter.submit(
+                lambda report_sink: (_report_clean(report_sink), AllocationUnknown())[1]
+            )
+
+        def submit_unknown(expected):
+            def submit():
+                submissions.append(expected)
+                return adapter.submit(
+                    lambda report_sink: (
+                        _report_clean(report_sink), CommitOutcomeUnknown(*expected)
+                    )[1],
+                    owner_identity=("allocation", str(expected[0])),
+                )
+
+            return submit
+
+        monkeypatch.setattr(adapter, "submit_allocation_reconciliation", reconcile)
+        try:
+            for expected in existing:
+                with pytest.raises(manager_composition.AllocationReconciliationDeferred):
+                    await adapter.resolve_allocation(submit_unknown(expected), object())
+
+            assert submissions == existing
+            assert len(adapter._pending_allocation_reconciliations) == 5
+            assert len(reads) == 15
+            assert waits == [7.5] * 10
+
+            rejected = tuple(uuid4() for _ in range(4))
+            with pytest.raises(manager_composition.AllocationCapacityDeferred):
+                await adapter.resolve_allocation(submit_unknown(rejected), object())
+            assert submissions == existing
+            assert rejected not in reads
+
+            with pytest.raises(ManagerResourceOutcomeDeliveryError) as raised:
+                await adapter.drain()
+            identities = set(raised.value.unresolved_owner_identities)
+            for listing_id, job_id, _attempt_id, event_id in existing:
+                assert (str(job_id), str(_attempt_id)) in identities
+                assert (str(listing_id), str(event_id)) in identities
+            assert ("allocation", "owner_capacity") not in identities
         finally:
             await _close_admission(admission)
 
