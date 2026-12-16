@@ -28,6 +28,7 @@ pinned functions of 0014 (targeted, not a schema audit). It does not replace
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
@@ -1227,6 +1228,6 @@ def _admission_shape(connection: Connection, found: list[Problem]) -> None:
         or not policies[0]["permissive"]
         or policies[0]["roles"] != [owner]
         or policies[0]["check_expression"] is not None
-        or expression not in {"(kind = 'BIND'::text)", "kind = 'BIND'::text"}
+        or not re.fullmatch(r"\(*\(?kind\)?(::[a-z ]+)? = 'BIND'(::[a-z ]+)?\)*", expression)
     ):
         found.append(Problem(ProblemCode.ADMISSION_POLICY, admission_capability.OWNER_POLICY))
