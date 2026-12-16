@@ -66,6 +66,92 @@ def vector_action(kind):
 
 
 ACTION = vector_action(p.ActionKind.REGISTER_PROVIDER)
+
+
+def _binding_for(action):
+    names = ("ComputeToken", "GPURegistry", "JobEscrow", "ResultAnchor")
+    target_name = _ACTION_CONTRACT[action.kind]
+    contracts = {target_name: action.deployment.contract}
+    candidate = 1
+    for name in names:
+        if name == target_name:
+            continue
+        while True:
+            address = bytes((candidate,)) * 20
+            candidate += 1
+            if address not in contracts.values() and any(address):
+                contracts[name] = address
+                break
+    holders = {}
+    for index, role in enumerate(p.SignerRole, start=1):
+        holders[role] = LANE.signer if role is ROLE else bytes((0x60 + index,)) * 20
+    lanes = {role: p.LaneKey(action.deployment.chain_id, holder) for role, holder in holders.items()}
+    return RelayManifestBinding(
+        action.deployment.chain_id,
+        action.deployment.deployment_id,
+        contracts,
+        _ROLE_CONTRACT,
+        holders,
+        lanes,
+    )
+
+
+def _int_bytes(value):
+    return b"" if value == 0 else value.to_bytes((value.bit_length() + 7) // 8, "big")
+
+
+def _sign_tx(lane, action, nonce, previous):
+    previous_tx = _decode_type2(previous.signed_tx) if previous is not None else None
+    gas = 100_000
+    fee = 100 if previous_tx is None else previous_tx.fee + 1
+    priority = 2 if previous_tx is None else previous_tx.priority + 1
+    fields = [
+        _int_bytes(lane.chain_id),
+        _int_bytes(nonce),
+        _int_bytes(priority),
+        _int_bytes(fee),
+        _int_bytes(gas),
+        action.deployment.contract,
+        b"",
+        action.calldata,
+        [],
+    ]
+    digest = _keccak(b"\\x02" + _rlp_encode(fields))
+    signature = _SIGNING_KEY.sign_recoverable(digest, hasher=None)
+    fields.extend((
+        bytes((signature[64],)),
+        _int_bytes(int.from_bytes(signature[:32], "big")),
+        _int_bytes(int.from_bytes(signature[32:64], "big")),
+    ))
+    return b"\\x02" + _rlp_encode(fields)
+
+
+def _validation_context(action, attempt, previous):
+    tx = _decode_type2(attempt.signed_tx)
+    fees = AttemptFeeAuthority(
+        attempt.action_ref, attempt.nonce, tx.gas, tx.fee, tx.priority, attempt.replaces
+    )
+    previous_fees = None
+    if previous is not None:
+        old = _decode_type2(previous.signed_tx)
+        previous_fees = AttemptFeeAuthority(
+            previous.action_ref, previous.nonce, old.gas, old.fee, old.priority, previous.replaces
+        )
+    obligation = VerifiedActionObligation(
+        attempt.action_ref,
+        action.obligation_id,
+        action.action_id,
+        action.kind,
+        action.business_id,
+        action.deployment,
+        action.expected_digest,
+    )
+    return RelayValidationContext(
+        _binding_for(action), fees, obligation=obligation, previous_fee_authority=previous_fees
+    )
+
+
+_SIGNED = _sign_tx(LANE, ACTION, 4, None)
 ITEM = p.PendingAction(UUID(int=2), ACTION, 1, NOW)
 PROOF = p.FinalizedProof(
     ACTION.deployment, ACTION.action_id, 12, b"x" * 32, bytes(32), None, None
