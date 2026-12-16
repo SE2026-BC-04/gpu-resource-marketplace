@@ -55,4 +55,6 @@ Basis: [DEC-P3-FAUCETSTORE-HANDOFF-03](https://github.com/SE2026-BC-04/gpu-resou
 
 **Open question for TV1:** which Manager process calls `finish`, and when does it retry a `STILL_OPEN` claim? No schedule is set here.
 
-**NOT_RUN:** this revision against the real adapter and PostgreSQL (the earlier local trial used the previous revision), A-RELAY's close, chain, FS-15/16, runtime composition, CI.
+**Local trial (not part of the branch, not CI):** this finisher over #293's adapter at `5149c5fb` on disposable PostgreSQL 16.15, 18 passed. Actions were closed by an owner-only test fixture, so it is not relay or chain evidence.
+
+**NOT_RUN:** native coverage in this branch, A-RELAY's close, chain, FS-15/16, runtime composition, CI.
