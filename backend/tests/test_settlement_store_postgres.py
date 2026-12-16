@@ -34,7 +34,13 @@ from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, Deployment
 from gpu_marketplace.repositories.settlement import PostgresSettlementStore
 from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, Abandon, CommitUnknown, PostgresUnitOfWork
 from gpu_marketplace.settlement.policy import Decision, HoldReason
-from gpu_marketplace.settlement.ports import DiscoveryCursor, EscrowRef, ObligationKind, SettleOutcome
+from gpu_marketplace.settlement.ports import (
+    DiscoveryCursor,
+    EscrowRef,
+    ObligationKind,
+    SettleOutcome,
+    SettlementStoreUnavailable,
+)
 from phase2_pg_support import seed_phase1
 from test_admin_aggregate_grants_postgres import API_LOGIN
 from test_rollout_readiness_postgres import MANAGER_LOGIN, Logins, logins, owner  # noqa: F401
@@ -77,7 +83,19 @@ def database(owner: Engine, logins: Logins, alembic_config: Config) -> Engine:  
     command.upgrade(alembic_config, PARENT)
     with owner.begin() as connection:
         load_delta().apply_upgrade(connection, ScriptDirectory.from_config(alembic_config))
+    set_bound(owner, "3600")  # CONTROLLED TEST INPUT, owner-only; production keeps the NULL body (PENDING_PARAMS)
     return owner
+
+
+def set_bound(owner: Engine, expression: str) -> None:
+    """The owner replaces the body of the bound function. A runtime login cannot: the function is not its own."""
+    with owner.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE OR REPLACE FUNCTION public.fn_settle_checkpoint_max_age_seconds() RETURNS numeric LANGUAGE sql"
+                f" STABLE SECURITY INVOKER SET search_path = pg_catalog AS $bound$SELECT CAST({expression} AS numeric)$bound$"
+            )
+        )
 
 
 @pytest.fixture
@@ -430,10 +448,9 @@ INSERT = (
 
 
 FENCES = ("worker", "intent", "stream")
-FRESH = "3600"
 
 
-def take_fences(connection: Connection, one: World, fences: tuple[str, ...], age: str | None) -> None:
+def take_fences(connection: Connection, one: World, fences: tuple[str, ...]) -> None:
     """What the adapter holds when it inserts: the canonical keys of the Worker, the intent and the stream, and the bound."""
     if "worker" in fences and one.worker_id is not None:
         connection.execute(
@@ -447,20 +464,18 @@ def take_fences(connection: Connection, one: World, fences: tuple[str, ...], age
     if "stream" in fences:
         name = f"chain_index:{one.stream.chain_id}:{one.stream.contract.hex()}:{one.stream.deployment_id.hex()}"
         connection.execute(text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:name, 0))"), {"name": name})
-    if age is not None:
-        connection.execute(text("SELECT set_config('gpm.settle_checkpoint_max_age_seconds', :age, true)"), {"age": age})
 
 
 def direct(
     engine: Engine, one: World, decision: int, *, escrow: bytes | None = None, fences: tuple[str, ...] = FENCES,
-    age: str | None = FRESH, inside=None,  # noqa: ANN001
+    inside=None,  # noqa: ANN001
 ) -> None:
     action = FixtureFactory().build(
         escrow=EscrowRef(one.stream, escrow or one.escrow), decision=Decision(decision), action_id=new_id(),
         obligation_id=one.intent_id,
     )
     with engine.begin() as connection:
-        take_fences(connection, one, fences, age)
+        take_fences(connection, one, fences)
         connection.execute(
             text(INSERT),
             {
@@ -590,18 +605,67 @@ def test_bset_n_34_r290_06_the_no_job_path_needs_only_the_intent_and_the_stream(
     assert actions(database) == [("SETTLE", 2, one.intent_id)]
 
 
-@pytest.mark.parametrize("age", [None, "", "0", "-5"], ids=("absent", "empty", "zero", "negative"))
-def test_bset_n_35_r290_05_a_missing_or_invalid_freshness_bound_fails_closed(database, manager_engine, age) -> None:  # noqa: ANN001
+@pytest.mark.parametrize(
+    "bound",
+    ["NULL", "'NaN'", "'Infinity'", "'-Infinity'", "0", "-5", "1e300"],
+    ids=("unapproved", "nan", "infinity", "minus-infinity", "zero", "negative", "oversized"),
+)
+def test_bset_n_35_r290_05_an_absent_or_unusable_bound_fails_closed_for_every_caller(database, manager_engine, bound) -> None:  # noqa: ANN001
     one = world(database)
-    assert refused(manager_engine, one, 1, age=age) == "trg_chain_actions_settle_backstop"
+    set_bound(database, bound)
+    assert refused(manager_engine, one, 1) == "trg_chain_actions_settle_backstop"
+    store = PostgresSettlementStore(make_unit(manager_engine), factory=FixtureFactory(), max_checkpoint_age=AGE)
+    with pytest.raises(SettlementStoreUnavailable):
+        store.decide(intent_id=one.intent_id, proposed_action_id=new_id())  # the adapter is gated by the same bound
     assert actions(database) == []
+    assert [o.intent_id for o in store.find_undecided(limit=10)] == [one.intent_id]  # the obligation stays durable
 
 
-def test_bset_n_35_r290_05_a_stale_checkpoint_is_refused_by_the_database_with_the_declared_bound(database, manager_engine) -> None:  # noqa: ANN001
+def test_bset_n_35_r290_05_a_refund_is_also_gated_by_the_bound(database, manager_engine) -> None:  # noqa: ANN001
+    one = world(database, status="FAILED", failure="WORKER_FAULT", categories=("WORKER_FAULT", "WORKER_FAULT"))
+    set_bound(database, "NULL")
+    assert refused(manager_engine, one, 2) == "trg_chain_actions_settle_backstop"  # no bypass of the evidence gate
+    set_bound(database, "3600")
+    direct(manager_engine, one, 2)  # the controlled test input makes the lawful refund pass
+    assert actions(database) == [("SETTLE", 2, one.intent_id)]
+
+
+def test_bset_n_35_r290_05_the_runtime_login_cannot_replace_or_shadow_the_bound(database, manager_engine) -> None:  # noqa: ANN001
+    with manager_engine.connect() as connection:
+        with pytest.raises(DBAPIError) as caught:
+            connection.execute(
+                text(
+                    "CREATE OR REPLACE FUNCTION public.fn_settle_checkpoint_max_age_seconds() RETURNS numeric"
+                    " LANGUAGE sql AS 'SELECT 1e9::numeric'"
+                )
+            )
+        assert caught.value.orig.sqlstate in {"42501", "42P07"}
+
+
+def test_bset_n_35_r290_05_a_stale_checkpoint_is_refused_and_a_wider_owner_bound_makes_it_fresh(database, manager_engine) -> None:  # noqa: ANN001
     one = world(database, stamp_age=7200)
-    assert refused(manager_engine, one, 1, age="3600") == "trg_chain_actions_settle_backstop"
-    direct(manager_engine, one, 1, age="86400")  # the same evidence under a wider declared bound is fresh
+    assert refused(manager_engine, one, 1) == "trg_chain_actions_settle_backstop"  # the controlled bound is 3600 s
+    set_bound(database, "86400")
+    direct(manager_engine, one, 1)
     assert len(actions(database)) == 1
+
+
+def test_bset_n_37_r290_05_the_binding_reference_alone_does_not_prove_a_finalized_bind(database) -> None:  # noqa: ANN001
+    """Characterization, not acceptance: 0020 only requires the referenced event to exist in the same stream. Nothing
+    binds its topics or data to the escrow, so a BOUND escrow may reference any event of its deployment. This is the
+    reason the production enqueue stays gated and the minimum evidence seam is named in the delivery packet."""
+    one = world(database)
+    with database.connect() as connection:
+        row = connection.execute(
+            text(
+                "SELECT e.topics, e.data, e.action_id FROM chain_escrows s JOIN chain_events e ON e.chain_id = s.chain_id"
+                " AND e.contract = s.contract AND e.deployment_id = s.deployment_id AND e.tx_hash = s.binding_tx_hash"
+                " AND e.log_index = s.binding_log_index WHERE s.escrow_id = :escrow"
+            ),
+            {"escrow": one.escrow},
+        ).one()
+    assert one.escrow not in [bytes(topic) for topic in row.topics] and one.escrow not in bytes(row.data)
+    assert row.action_id is None  # no BIND action is tied to the referenced event
 
 
 def blocked(database: Engine, *, minimum: int = 1) -> None:

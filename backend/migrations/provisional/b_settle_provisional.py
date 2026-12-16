@@ -69,9 +69,15 @@ _EXCLUSIVE = "'ExclusiveLock'"
 _WORKER_KEY = "'gpm:worker-key:' || v_worker::text"
 _INTENT_KEY = "'settle:' || NEW.obligation_id::text"
 _STREAM_KEY = "'chain_index:' || v_chain::text || ':' || encode(v_contract, 'hex') || ':' || encode(v_deployment, 'hex')"
-# The caller-declared checkpoint freshness bound. There is no database-resident approved bound (PENDING_PARAMS): without it
-# the guard fails closed. The adapter sets it from its own required ``max_checkpoint_age``.
-FRESHNESS_SETTING = "gpm.settle_checkpoint_max_age_seconds"
+# The approved checkpoint freshness bound is PENDING_PARAMS. It lives in the body of an owner-owned function that a runtime
+# login can neither replace nor shadow (the guard names it by schema, under ``search_path = pg_catalog``). It returns NULL, so
+# the guard fails closed for every caller, direct SQL included, until the owner approves a value in a later revision.
+# A native test replaces the body as the owner: that is the controlled test input and never an authorization path.
+BOUND_FUNCTION = "fn_settle_checkpoint_max_age_seconds"
+BOUND_SQL = (
+    f"CREATE FUNCTION public.{BOUND_FUNCTION}() RETURNS numeric LANGUAGE sql STABLE SECURITY INVOKER"
+    " SET search_path = pg_catalog AS 'SELECT CAST(NULL AS numeric)'"
+)
 
 _REFUSE = (
     "RAISE EXCEPTION 'settle_backstop_refused' USING ERRCODE = 'integrity_constraint_violation', "
@@ -141,17 +147,22 @@ BEGIN
         {_REFUSE}
     END IF;
 
-    v_age := NULLIF(pg_catalog.current_setting('{FRESHNESS_SETTING}', true), '')::numeric;
-    IF v_age IS NULL OR v_age <= 0 THEN
+    v_age := public.{BOUND_FUNCTION}();
+    IF v_age IS NULL OR v_age = 'NaN' OR v_age = 'Infinity' OR v_age = '-Infinity' OR v_age <= 0 THEN
         {_REFUSE}
     END IF;
-    SELECT true INTO v_found
-      FROM public.indexer_checkpoints c
-      JOIN public.chain_blocks b ON b.chain_id = c.chain_id AND b.contract = c.contract
-           AND b.deployment_id = c.deployment_id AND b.block_number = c.block_number AND b.block_hash = c.block_hash
-     WHERE c.chain_id = v_chain AND c.contract = v_contract AND c.deployment_id = v_deployment
-       AND c.quarantine_reason IS NULL
-       AND clock_timestamp() - to_timestamp(b.block_timestamp) <= make_interval(secs => v_age::double precision);
+    BEGIN
+        SELECT true INTO v_found
+          FROM public.indexer_checkpoints c
+          JOIN public.chain_blocks b ON b.chain_id = c.chain_id AND b.contract = c.contract
+               AND b.deployment_id = c.deployment_id AND b.block_number = c.block_number
+               AND b.block_hash = c.block_hash
+         WHERE c.chain_id = v_chain AND c.contract = v_contract AND c.deployment_id = v_deployment
+           AND c.quarantine_reason IS NULL
+           AND clock_timestamp() - to_timestamp(b.block_timestamp) <= make_interval(secs => v_age::double precision);
+    EXCEPTION WHEN data_exception THEN  -- an oversized bound overflows the interval: refuse, never accept
+        {_REFUSE}
+    END;
     IF v_found IS NOT TRUE
        OR NOT EXISTS (SELECT 1 FROM public.chain_escrows
                        WHERE chain_id = v_chain AND contract = v_contract AND deployment_id = v_deployment
@@ -273,8 +284,8 @@ def _verify(bind: sa.engine.Connection, script, *, granted: bool) -> None:  # no
 def _present(bind: sa.engine.Connection) -> list[str]:
     found = list(
         bind.execute(
-            sa.text("SELECT proname FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname = :n"),
-            {"n": FUNCTION},
+            sa.text("SELECT proname FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname = ANY(:n)"),
+            {"n": [FUNCTION, BOUND_FUNCTION]},
         ).scalars()
     )
     found += list(
@@ -306,9 +317,11 @@ def apply_upgrade(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
     _verify(bind, script, granted=False)
     bind.execute(sa.text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
     bind.execute(sa.text("LOCK TABLE public.chain_actions, public.escrow_intents IN ACCESS EXCLUSIVE MODE"))
-    for statement in (POLICY_SQL, INDEX_SQL, FUNCTION_SQL):
+    for statement in (POLICY_SQL, INDEX_SQL, BOUND_SQL, FUNCTION_SQL):
         bind.execute(sa.text(statement))
     bind.execute(sa.text(f"REVOKE ALL ON FUNCTION public.{FUNCTION}() FROM PUBLIC"))
+    bind.execute(sa.text(f"REVOKE ALL ON FUNCTION public.{BOUND_FUNCTION}() FROM PUBLIC"))
+    bind.execute(sa.text(f"GRANT EXECUTE ON FUNCTION public.{BOUND_FUNCTION}() TO {GROUP}"))
     for group, privilege, table, columns in RUNTIME_GRANTS:
         bind.execute(sa.text(f"GRANT {privilege} ({', '.join(columns)}) ON public.{table} TO {group}"))
     _verify(bind, script, granted=True)
@@ -324,6 +337,7 @@ def apply_downgrade(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
     for statement in (
         f"DROP TRIGGER {TRIGGER} ON public.chain_actions",
         f"DROP FUNCTION public.{FUNCTION}()",
+        f"DROP FUNCTION public.{BOUND_FUNCTION}()",
         f"DROP POLICY {POLICY} ON public.chain_actions",
         f"DROP INDEX public.{INDEX}",
     ):
