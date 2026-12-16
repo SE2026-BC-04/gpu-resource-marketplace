@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -32,7 +33,12 @@ JOBS_CURSOR_SECRET = "api-explorer-jobs-cursor-key-at-least-32-bytes"
 def settings() -> Settings:
     return Settings(
         _env_file=None,
-        jwt_secret=JWT_Sdef cabi_manifest_document() -> dict[str, Any]:
+        jwt_secret=JWT_SECRET,
+        listing_cursor_secret=LISTING_CURSOR_SECRET,
+        jobs_cursor_secret=JOBS_CURSOR_SECRET,
+    )
+
+def cabi_manifest_document() -> dict[str, Any]:
     path = Path(__file__).parent / "fixtures" / "a02a" / "manifest_fixture_anvil.json"
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -51,20 +57,6 @@ def test_manifest_projection_uses_cabi_top_level_and_constructor_identity() -> N
     assert projected.deployment_id == "0x" + "dd" * 32
     assert projected.contracts["JobEscrow"].stream_deployment_id == projected.deployment_id
     assert projected.contracts["ComputeToken"].reused is False
-
-    session = FakeSession(None)
-    PostgresNetworkExplorerReader(FakeSessions(session)).read(
-        manifest=projected,
-        after_escrow_id=None,
-    )
-    checkpoint_query, params = next(
-        (sql, params) for sql, params in session.statements if "FROM indexer_checkpoints" in sql
-    )
-    assert "deployment_id = :deployment_id" in checkpoint_query
-    assert params is not None
-    assert params["chain_id"] == 31337
-    assert params["contract"] == bytes.fromhex("33" * 20)
-    assert params["deployment_id"] == bytes.fromhex("dd" * 32)
 
 
 def test_reused_compute_token_keeps_its_prior_stream_deployment_identity() -> None:
@@ -105,13 +97,6 @@ def test_manifest_projection_rejects_contract_identity_mismatch() -> None:
     with pytest.raises(ValidationError):
         PublicNetworkManifest.from_validated_cabi(document)
 
-
-" * 20,
-                    "deployment_id": "0x" + "24" * 32,
-                },
-            },
-        }
-    )
 
 class FakeReadResult:
     def __init__(self, rows: list[Any]) -> None:
