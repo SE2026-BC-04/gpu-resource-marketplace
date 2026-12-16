@@ -5,8 +5,9 @@ import { ListingsApiError } from "../../api/listings";
 import type { FundedPriceSnapshot, ListingsApi } from "../../api/listings";
 
 const maxUint256 = String(2n ** 256n - 1n);
-// A cancelled browser request may still commit on the server. A replacement
-// editor waits for the prior attempt to settle, then reads the stored version.
+// A browser request may still commit on the server after the editor unmounts.
+// Keep an in-flight PATCH alive; a replacement editor waits for its settlement
+// before reading the stored version.
 // This carries no account data or price across session changes.
 const pendingWrites = new Map<string, Promise<void>>();
 
@@ -59,7 +60,6 @@ export function FundedPriceEditor({ listingId, api, sharedBusy, acquireMutation,
     })();
     return () => {
       controller.abort();
-      request.current?.abort();
     };
   }, [api, listingId]);
 

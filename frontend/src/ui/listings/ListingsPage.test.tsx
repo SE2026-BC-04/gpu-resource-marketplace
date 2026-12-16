@@ -16,7 +16,7 @@ async function mine() {
 }
 
 describe("Listings UI with injected session and test API", () => {
-  it("waits for a cancelled PATCH before new API readback and blocks writes after failed readback", async () => {
+  it("keeps a pending PATCH alive across API replacement before authoritative readback", async () => {
     const oldApi = fakeApi();
     const newApi = fakeApi();
     vi.mocked(oldApi.readFundedPrice).mockResolvedValue({ listing_version: "1", price_version: "1", price_per_gpu_second_base_units: "7" });
@@ -29,7 +29,9 @@ describe("Listings UI with injected session and test API", () => {
     const view = render(<FundedPriceEditor {...props} api={oldApi} />);
     fireEvent.change(await screen.findByLabelText("Price per GPU second (base units)"), { target: { value: "8" } });
     fireEvent.click(screen.getByRole("button", { name: "Set price" }));
+    const oldWriteSignal = vi.mocked(oldApi.setFundedPrice).mock.calls[0][3];
     view.rerender(<FundedPriceEditor {...props} api={newApi} />);
+    expect(oldWriteSignal?.aborted).toBe(false);
     expect(screen.queryByText("Listing version: 1 · Price version: 1")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Set price" })).not.toBeInTheDocument();
     expect(newApi.readFundedPrice).not.toHaveBeenCalled();
@@ -56,7 +58,9 @@ describe("Listings UI with injected session and test API", () => {
     const oldView = render(<FundedPriceEditor {...props} api={oldApi} />);
     fireEvent.change(await screen.findByLabelText("Price per GPU second (base units)"), { target: { value: "78" } });
     fireEvent.click(screen.getByRole("button", { name: "Set price" }));
+    const oldWriteSignal = vi.mocked(oldApi.setFundedPrice).mock.calls[0][3];
     oldView.unmount();
+    expect(oldWriteSignal?.aborted).toBe(false);
     render(<FundedPriceEditor {...props} api={nextApi} />);
     expect(screen.queryByText("77")).not.toBeInTheDocument();
     expect(nextApi.readFundedPrice).not.toHaveBeenCalled();
