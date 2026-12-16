@@ -1,7 +1,7 @@
 """R291-04: what the REAL ``gpm_manager_app`` login can and cannot do to Dispute and correction rows, by direct SQL.
 
-The candidate authority of ``dispute_pg_support`` (grants AND the guards of section 5.6 of ``TV2_B_DIS_IMPLEMENTATION.md``)
-is applied by the owner in the disposable database. Every case below is an EXECUTED negative: it passes only when the
+The authority of migration ``0025_dispute_authority`` (grants AND the guards of section 5.6 of
+``TV2_B_DIS_IMPLEMENTATION.md``) is what the disposable database holds at head. Every case below is an EXECUTED negative: it passes only when the
 database itself refuses the statement or the COMMIT. Nothing here is an expected failure.
 
 The two-way invariant is a COMMIT-time fact: a correction commits only together with the same Dispute RESOLVED as UPHELD,
@@ -18,7 +18,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 
-from dispute_pg_support import MANAGER_LOGIN, apply_candidate_grants, insert_open_dispute, seed_job
+from dispute_pg_support import MANAGER_LOGIN, insert_open_dispute, seed_job
 from gpu_marketplace.disputes.policy import correction_delta
 from gpu_marketplace.jobs.reputation_policy import ReputationCategory as C
 from test_dispute_resolution_postgres import mismatch, resolver, snapshot  # noqa: F401
@@ -27,7 +27,6 @@ from test_outbox_delivery_postgres import native  # noqa: F401 - fixture
 
 @pytest.fixture
 def owner(migrated_database_with_teardown: Engine) -> Engine:
-    apply_candidate_grants(migrated_database_with_teardown)
     return migrated_database_with_teardown
 
 
@@ -378,11 +377,20 @@ def test_one_aggregate_write_per_transaction_leaves_finalization_alone(owner: En
     """A single aggregate write outside a resolution is the existing finalization capability and still commits; a second
     write to the same row in one transaction does not."""
     seeded = seed_job(owner, aggregate=(1, 0))
+
+    def aggregate() -> tuple[int, int]:  # no Dispute exists here, so the joined snapshot has nothing to return
+        with owner.connect() as c:
+            return tuple(
+                c.execute(
+                    text("SELECT successful_jobs, worker_fault_jobs FROM worker_reputation_aggregates WHERE worker_id = :w"),
+                    {"w": seeded.worker_id},
+                ).one()
+            )
+
     manager_script(native, [EXTRA_DELTA], w=seeded.worker_id)
-    assert snapshot(owner, seeded)["aggregate"] == (6, 3)
-    before = snapshot(owner, seeded)
+    assert aggregate() == (6, 3)
     refused(native, [EXTRA_DELTA, EXTRA_DELTA], "aggregate_second_write_in_transaction", w=seeded.worker_id)
-    assert snapshot(owner, seeded) == before
+    assert aggregate() == (6, 3)
 
 
 def test_a_replayed_or_repeated_correction_cannot_apply_a_second_delta(owner: Engine, native) -> None:  # noqa: F811

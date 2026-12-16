@@ -1,11 +1,10 @@
 """Native PostgreSQL support for the B-DIS transaction tests.
 
 Only an Engine from the verified disposable fixtures (``migrated_database_with_teardown``) may be passed. Seeds commit,
-so independent logins see them; teardown resets the disposable schema, which also discards the candidate grants.
+so independent logins see them; teardown resets the disposable schema.
 
-``CANDIDATE_G3_GRANTS`` is the privilege matrix of section 5 of ``TV2_B_DIS_IMPLEMENTATION.md``. It is applied by the
-owner inside the test database ONLY: no migration carries it yet, so a green test proves the transactions work with
-exactly these grants, not that the grants are accepted or installed.
+The grants and the four guards are installed by the migration ``0025_dispute_authority`` itself; nothing is applied here.
+``AUTHORITY_GRANTS`` only lists them so a test can revoke them as the owner.
 """
 
 from __future__ import annotations
@@ -31,141 +30,31 @@ from test_schema_constraints import add_user, new_id
 API_LOGIN = "gpm_api_app"
 MANAGER_LOGIN = "gpm_manager_app"
 
-CANDIDATE_G3_GRANTS = (
-    "GRANT SELECT (result_id) ON public.signed_results TO gpm_api_rw",
-    "GRANT SELECT (id, job_id, signed_result_id, status, decision, resolved_at, next_retry_at, resolution_attempts) "
-    "ON public.disputes TO gpm_manager_rw",
-    "GRANT UPDATE (status, decision, resolved_at, decision_reason, next_retry_at, resolution_attempts) "
-    "ON public.disputes TO gpm_manager_rw",
-    "GRANT UPDATE (effective_category, correction_version, corrected_by_dispute_id, updated_at) "
-    "ON public.job_reputation_contributions TO gpm_manager_rw",
-)
-
-# Candidate guards of section 5.6: a BEFORE UPDATE row guard (a correction is written once, while its Dispute is OPEN, carries its
-# net aggregate delta in the same statement, and never changes again) and two DEFERRED constraint triggers that make the two-way invariant a COMMIT-time fact: a
-# correction commits only with the same Dispute RESOLVED as UPHELD, and an UPHELD resolution commits only with exactly its
-# correction. Like the grants they are applied by the owner inside the disposable database only.
-CANDIDATE_G3_GUARDS = (
-    """CREATE FUNCTION public.fn_job_reputation_contributions_guard_update() RETURNS trigger
-LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $g$
-BEGIN
-    IF NEW.correction_version IS DISTINCT FROM OLD.correction_version
-       OR NEW.corrected_by_dispute_id IS DISTINCT FROM OLD.corrected_by_dispute_id
-       OR NEW.effective_category IS DISTINCT FROM OLD.effective_category THEN
-        IF OLD.correction_version <> 0 THEN
-            RAISE EXCEPTION 'contribution_correction_immutable'
-                USING ERRCODE = 'integrity_constraint_violation',
-                      CONSTRAINT = 'trg_job_reputation_contributions_guard_update';
-        END IF;
-        IF NEW.correction_version <> 1 OR NOT EXISTS (
-               SELECT 1 FROM public.disputes d
-                WHERE d.id = NEW.corrected_by_dispute_id AND d.job_id = NEW.job_id AND d.status = 'OPEN') THEN
-            RAISE EXCEPTION 'contribution_correction_without_open_dispute'
-                USING ERRCODE = 'integrity_constraint_violation',
-                      CONSTRAINT = 'trg_job_reputation_contributions_guard_update';
-        END IF;
-        -- The net lifetime delta is part of the correction: the same statement moves the aggregate, once, because a
-        -- correction can only be written once. The aggregate is written even for a zero delta, so that the single
-        -- write per transaction below also fences a separate aggregate UPDATE next to a zero-delta correction. A missing
-        -- aggregate row refuses the whole correction.
-        UPDATE public.worker_reputation_aggregates a
-           SET successful_jobs = a.successful_jobs
-                   + (CASE WHEN NEW.effective_category = 'SUCCESS' THEN 1 ELSE 0 END)
-                   - (CASE WHEN OLD.effective_category = 'SUCCESS' THEN 1 ELSE 0 END),
-               worker_fault_jobs = a.worker_fault_jobs
-                   + (CASE WHEN NEW.effective_category = 'WORKER_FAULT' THEN 1 ELSE 0 END)
-                   - (CASE WHEN OLD.effective_category = 'WORKER_FAULT' THEN 1 ELSE 0 END),
-               updated_at = clock_timestamp()
-         WHERE a.worker_id = NEW.worker_id;
-        IF NOT FOUND THEN
-            RAISE EXCEPTION 'contribution_correction_without_aggregate'
-                USING ERRCODE = 'integrity_constraint_violation',
-                      CONSTRAINT = 'trg_job_reputation_contributions_guard_update';
-        END IF;
-    END IF;
-    RETURN NEW;
-END;
-$g$""",
-    """CREATE TRIGGER trg_job_reputation_contributions_guard_update
-    BEFORE UPDATE ON public.job_reputation_contributions
-    FOR EACH ROW EXECUTE FUNCTION public.fn_job_reputation_contributions_guard_update()""",
-    """CREATE FUNCTION public.fn_job_reputation_contributions_check_correction() RETURNS trigger
-LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $g$
-BEGIN
-    IF NEW.correction_version = 1 AND NOT EXISTS (
-           SELECT 1 FROM public.disputes d
-            WHERE d.id = NEW.corrected_by_dispute_id AND d.job_id = NEW.job_id
-              AND d.status = 'RESOLVED' AND d.decision = 'UPHELD') THEN
-        RAISE EXCEPTION 'contribution_correction_without_upheld_dispute'
-            USING ERRCODE = 'integrity_constraint_violation',
-                  CONSTRAINT = 'trg_job_reputation_contributions_check_correction';
-    END IF;
-    RETURN NULL;
-END;
-$g$""",
-    """CREATE CONSTRAINT TRIGGER trg_job_reputation_contributions_check_correction
-    AFTER UPDATE ON public.job_reputation_contributions
-    DEFERRABLE INITIALLY DEFERRED
-    FOR EACH ROW EXECUTE FUNCTION public.fn_job_reputation_contributions_check_correction()""",
-    """CREATE FUNCTION public.fn_worker_reputation_aggregates_guard_update() RETURNS trigger
-LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $g$
-DECLARE
-    writer xid8;
-BEGIN
-    -- One write per aggregate row per transaction. A resolution transaction writes the aggregate exactly once, through the
-    -- correction; any other aggregate write in it, before or after, is a second write and is refused. Finalization writes one
-    -- aggregate row once per transaction and is unchanged.
-    -- ``OLD.xmin`` is the transaction that wrote the old version, and inside a SAVEPOINT that is the SUBTRANSACTION id, which
-    -- never equals the top-level id of ``pg_current_xact_id()``. So the test is not an id comparison: the old version was
-    -- written by this very transaction exactly when its writer is still ``in progress`` (a released savepoint stays in
-    -- progress until the top-level COMMIT; a rolled-back one is aborted and leaves no visible version). A version written
-    -- by another transaction that we can see has committed.
-    writer := (((pg_current_xact_id()::text::bigint >> 32) << 32) | OLD.xmin::text::bigint)::text::xid8;
-    IF pg_xact_status(writer) = 'in progress' THEN
-        RAISE EXCEPTION 'aggregate_second_write_in_transaction'
-            USING ERRCODE = 'integrity_constraint_violation',
-                  CONSTRAINT = 'trg_worker_reputation_aggregates_guard_update';
-    END IF;
-    RETURN NEW;
-END;
-$g$""",
-    """CREATE TRIGGER trg_worker_reputation_aggregates_guard_update
-    BEFORE UPDATE ON public.worker_reputation_aggregates
-    FOR EACH ROW EXECUTE FUNCTION public.fn_worker_reputation_aggregates_guard_update()""",
-    """CREATE FUNCTION public.fn_disputes_check_resolution() RETURNS trigger
-LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $g$
-BEGIN
-    IF NEW.decision = 'UPHELD' AND NOT EXISTS (
-           SELECT 1 FROM public.job_reputation_contributions c
-            WHERE c.job_id = NEW.job_id AND c.correction_version = 1 AND c.corrected_by_dispute_id = NEW.id) THEN
-        RAISE EXCEPTION 'dispute_upheld_without_correction'
-            USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = 'trg_disputes_check_resolution';
-    END IF;
-    IF EXISTS (SELECT 1 FROM public.retention_exceptions e WHERE e.dispute_id = NEW.id AND e.status = 'OPEN') THEN
-        RAISE EXCEPTION 'dispute_resolved_with_open_marker'
-            USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = 'trg_disputes_check_resolution';
-    END IF;
-    IF NEW.decision = 'REJECTED' AND EXISTS (
-           SELECT 1 FROM public.job_reputation_contributions c WHERE c.corrected_by_dispute_id = NEW.id) THEN
-        RAISE EXCEPTION 'dispute_rejected_with_correction'
-            USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = 'trg_disputes_check_resolution';
-    END IF;
-    RETURN NULL;
-END;
-$g$""",
-    """CREATE CONSTRAINT TRIGGER trg_disputes_check_resolution
-    AFTER UPDATE ON public.disputes
-    DEFERRABLE INITIALLY DEFERRED
-    FOR EACH ROW WHEN (OLD.status = 'OPEN' AND NEW.status = 'RESOLVED')
-    EXECUTE FUNCTION public.fn_disputes_check_resolution()""",
+AUTHORITY_GRANTS = (
+    ("SELECT (result_id)", "signed_results", "gpm_api_rw"),
+    (
+        "SELECT (id, job_id, signed_result_id, status, decision, resolved_at, next_retry_at, resolution_attempts)",
+        "disputes",
+        "gpm_manager_rw",
+    ),
+    (
+        "UPDATE (status, decision, resolved_at, decision_reason, next_retry_at, resolution_attempts)",
+        "disputes",
+        "gpm_manager_rw",
+    ),
+    (
+        "UPDATE (effective_category, correction_version, corrected_by_dispute_id, updated_at)",
+        "job_reputation_contributions",
+        "gpm_manager_rw",
+    ),
 )
 
 
-def apply_candidate_grants(engine: Engine) -> None:
-    """The candidate authority: the grants, then the guards. The name is kept for the existing fixtures."""
+def revoke_authority_grants(engine: Engine) -> None:
+    """Take the 0025 grants away again as the owner, for the tests that prove the adapters fail closed without them."""
     with engine.begin() as connection:
-        for statement in CANDIDATE_G3_GRANTS + CANDIDATE_G3_GUARDS:
-            connection.exec_driver_sql(statement)
+        for privilege, table, group in AUTHORITY_GRANTS:
+            connection.exec_driver_sql(f"REVOKE {privilege} ON public.{table} FROM {group}")
 
 
 @dataclass(frozen=True)

@@ -17,9 +17,9 @@ PENDING = (
     ),
     (
         "granted_schema_at_head",
-        "Needs the G3 migration of TV2_B_DIS_IMPLEMENTATION.md section 5 (provisional id, number assigned at G3, after "
-        "D-LIST 0024, B04B-P, B-ADMIT, B-SETTLE). The native tests apply the grants inside the test database as a "
-        "candidate; native upgrade, downgrade and negative-role tests of the real revision are not run.",
+        "The G3 migration 0025_dispute_authority is written and tested natively in CI on a disposable database, but "
+        "its revision id and parent are provisional until the accepted single-head predecessor is known (B04B-P, "
+        "B-ADMIT and B-SETTLE migrations may land first). Applying it to a deployed database is not authorized.",
     ),
     (
         "adjudication_retry_driver",

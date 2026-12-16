@@ -89,8 +89,9 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         "0022_chain_relay_schema",
         "0023_escrow_intent_schema",
         "0024_listing_versions",
+        "0025_dispute_authority",
     )
-    assert script.get_heads() == ["0024_listing_versions"]
+    assert script.get_heads() == ["0025_dispute_authority"]
     graph = readiness.load_rollout_graph(script)
     assert graph is not None
     dispute = script.get_revision("0016_dispute_schema").module.RUNTIME_GRANTS
@@ -102,6 +103,7 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
     relay = script.get_revision("0022_chain_relay_schema").module.RUNTIME_GRANTS
     intent = script.get_revision("0023_escrow_intent_schema").module.RUNTIME_GRANTS
     listing = script.get_revision("0024_listing_versions").module.RUNTIME_GRANTS
+    authority = script.get_revision("0025_dispute_authority").module.RUNTIME_GRANTS
     assert graph.descendants == {
         "0016_dispute_schema": dispute,
         "0017_admin_aggregate_grants": dispute + admin,
@@ -112,6 +114,16 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         "0022_chain_relay_schema": dispute + admin + receipt + storage + chain_index + wallet + relay,
         "0023_escrow_intent_schema": dispute + admin + receipt + storage + chain_index + wallet + relay + intent,
         "0024_listing_versions": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing,
+        "0025_dispute_authority": dispute
+        + admin
+        + receipt
+        + storage
+        + chain_index
+        + wallet
+        + relay
+        + intent
+        + listing
+        + authority,
     }
     assert script.get_revision("0016_dispute_schema").down_revision == PHASE2_ROLLOUT_REVISION
 
@@ -165,6 +177,23 @@ def test_the_listing_version_fingerprints_match_the_reviewed_migrations() -> Non
     ):
         assert re.search(rf"\${tag}\$(.*?)\${tag}\$", statement, re.DOTALL).group(1) == bodies[name]
     assert {guard[2] for guard in readiness.LISTING_VERSION_GUARDS + readiness.QUOTE_GUARDS} == set(bodies)
+
+
+def test_the_dispute_authority_fingerprints_match_the_reviewed_migration() -> None:
+    authority = repository_script().get_revision("0025_dispute_authority").module
+    bodies = {name: body for name, (_, body) in authority.BODIES.items()}
+
+    assert set(readiness.AUTHORITY_FINGERPRINTS) == set(bodies) == set(authority.FUNCTIONS)
+    for name, body in bodies.items():
+        assert "\\" not in body, name
+        assert readiness.AUTHORITY_FINGERPRINTS[name] == hashlib.sha256(body.encode("utf-8")).hexdigest(), name
+    # the SQL the migration runs carries exactly those bodies
+    for statement, (name, (tag, _)) in zip(authority.FUNCTION_SQL, authority.BODIES.items(), strict=True):
+        assert re.search(rf"\${tag}\$(.*?)\${tag}\$", statement, re.DOTALL).group(1) == bodies[name]
+    # the four triggers the migration creates are exactly the four the probe expects
+    expected = {(table, trigger, function) for table, trigger, function, _ in authority.GUARD_DEFINITIONS}
+    pinned = {(guard[0], guard[1], guard[2]) for guard in readiness.AUTHORITY_GUARDS + readiness.AUTHORITY_DISPUTE_GUARDS}
+    assert expected == pinned
 
 
 def test_the_pinned_recovery_function_fingerprints_match_the_reviewed_migration() -> None:

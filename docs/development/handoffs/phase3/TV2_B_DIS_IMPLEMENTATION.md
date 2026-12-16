@@ -104,8 +104,33 @@ Every placeholder is a skip (`NOT_RUN`), never a pass.
 
 ## 4. Migration lane
 
-The order of the grants revision is D-LIST `0024`, then B04B-P, B-ADMIT, B-SETTLE, then B-DIS. **No number is chosen here.**
-The provisional id is `PROVISIONAL_b_dis_open_resolve_grants`; the number and the `down_revision` are assigned at G3.
+## 4. Migration lane (G3 implemented, `DEC-P3-BDIS-G3-01`)
+
+The order of the migration lane is D-LIST `0024`, then B04B-P, B-ADMIT, B-SETTLE, then B-DIS. The revision is
+`backend/migrations/versions/0025_dispute_authority.py` with `down_revision = 0024_listing_versions`, the accepted single head
+today. **The id and the parent are provisional**: if another revision lands first, TV2 re-parents this one against the new single
+head and keeps only the privileges still missing from it. Applying it to a deployed database is not authorized and this is not
+G4 activation.
+
+What the revision does (written, not verified until CI is green on the exact head):
+
+* Preflight, exact parent, one approved head, predecessor verification (the `0024` guards on `gpu_listings` and `escrow_intents`
+  are part of the expected state), `LOCK TABLE` with a 10 s `lock_timeout`, grants, readback, then the four functions and four
+  triggers (`REVOKE ALL ... FROM PUBLIC`), and a second readback that judges the guards.
+* The four guard bodies are byte for byte the reviewed candidate; `rollout_readiness.AUTHORITY_FINGERPRINTS` pins their SHA-256,
+  the trigger types (BEFORE UPDATE row, deferred AFTER UPDATE row), the `WHEN` predicate of `trg_disputes_check_resolution`,
+  `SECURITY INVOKER`, `search_path = pg_catalog`, no `PUBLIC EXECUTE`, owner equal to the table owner. A further trigger on a
+  guarded table is `UNEXPECTED_TRIGGER`.
+* No `next_retry_at` default and no backfill: `NULL` stays first due.
+* Downgrade: preflight, then drop exactly the four triggers and four functions and revoke exactly the four grants. Inherited
+  grants and every stored Dispute, correction, aggregate and marker row stay.
+* The native tests of this branch run at head; nothing applies candidate grants or guards any more. Fail-closed tests revoke the
+  grants as the owner. `test_dispute_authority_migration_postgres.py` covers upgrade, effective ACL delta, guard definitions,
+  downgrade with data, readiness drift and the offline refusal.
+* Still `NOT_RUN` / hold: the real C-COMPARE verdict (R291-03) and the placeholders of `test_dispute_pending_dependencies.py`.
+
+Sections 5.1 to 5.7 below describe the candidate this revision implements; where they mention a `next_retry_at` default, that part
+was dropped by the G3 decision.
 
 ## 5. G3 candidate: grants and one default (complete, self-contained)
 

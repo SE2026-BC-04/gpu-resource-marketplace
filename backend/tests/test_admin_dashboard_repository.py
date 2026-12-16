@@ -218,7 +218,7 @@ def test_native_api_role_has_only_the_dashboard_aggregate_capability(native, own
     assert (dispute_status, dispute_reason, dispute_retry, disputes_exist) == (True, True, False, True)
     with owner.connect() as connection:
         version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-    assert version == "0024_listing_versions"
+    assert version == "0025_dispute_authority"
 
     with native["gpm_api_app"]() as session, pytest.raises(DBAPIError) as refused:
         session.execute(text("SELECT state FROM public.result_inbox"))

@@ -1,7 +1,6 @@
 """``TX-OPEN-DISPUTE`` on real PostgreSQL under the native ``gpm_api_app`` login (B-DIS).
 
-Needs the candidate grants of ``dispute_pg_support.CANDIDATE_G3_GRANTS`` (applied by the owner inside the disposable
-database): ``0023`` gives the API no ``SELECT`` on ``signed_results (result_id)``. Only the disposable cluster
+Needs the API ``SELECT`` on ``signed_results (result_id)`` that migration ``0025_dispute_authority`` grants. Only the disposable cluster
 that passes ``db_safety.py`` is used; otherwise these tests are NOT_RUN. Waiting is on observed lock state, never a sleep.
 """
 
@@ -18,10 +17,10 @@ from sqlalchemy.engine import Engine
 
 from dispute_pg_support import (
     API_LOGIN,
-    apply_candidate_grants,
     blocked_on_lock,
     dispute_count,
     other_client,
+    revoke_authority_grants,
     seed_job,
     wait_for,
     window_closed,
@@ -36,7 +35,6 @@ from test_outbox_delivery_postgres import native  # noqa: F401 - fixture
 
 @pytest.fixture
 def owner(migrated_database_with_teardown: Engine) -> Engine:
-    apply_candidate_grants(migrated_database_with_teardown)
     return migrated_database_with_teardown
 
 
@@ -173,7 +171,8 @@ def test_the_clock_is_sampled_after_the_job_lock(owner: Engine, filing: Postgres
 def test_without_the_receipt_grant_the_filing_fails_closed(
     migrated_database_with_teardown: Engine, native  # noqa: F811
 ) -> None:
-    """No candidate grant applied: the API cannot read the receipt id, so nothing is inserted."""
+    """The receipt grant revoked: the API cannot read the receipt id, so nothing is inserted."""
+    revoke_authority_grants(migrated_database_with_teardown)
     seeded = seed_job(migrated_database_with_teardown)
     plain = PostgresDisputeFiling(native(API_LOGIN), lock_timeout_ms=10_000, statement_timeout_ms=15_000)
     with pytest.raises(DependencyUnavailable):

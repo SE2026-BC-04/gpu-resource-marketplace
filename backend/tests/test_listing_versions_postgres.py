@@ -183,7 +183,8 @@ def raw_commit(connection: Connection, intent_id: UUID, value: QuoteTerms) -> No
 
 # ------------------------------------------------------------------------------------------------------ DL-01
 def test_dl01_the_upgrade_leaves_one_head_and_untouched_rows(owner: Engine, alembic_config: Config, script) -> None:  # noqa: ANN001, F811
-    assert script.get_heads() == [REVISION]
+    assert script.get_heads() == ["0025_dispute_authority"]  # the approved descendant
+    assert script.get_revision("0025_dispute_authority").down_revision == REVISION
     assert script.get_revision(REVISION).down_revision == PRIOR
     command.upgrade(alembic_config, PRIOR)
     with owner.begin() as connection:

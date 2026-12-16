@@ -1,8 +1,8 @@
 """``TX-RESOLVE-DISPUTE`` on real PostgreSQL under the native ``gpm_manager_app`` login (B-DIS).
 
 The protected verdict is an in-process fake of ``ProtectedVerdictPort``: the real capability (C-COMPARE) is not on
-``main`` (see ``test_dispute_pending_dependencies.py``). The candidate grants of ``dispute_pg_support`` are applied by the
-owner inside the disposable database. Waiting is on observed lock state, never a sleep.
+``main`` (see ``test_dispute_pending_dependencies.py``). The grants and guards are the ones migration ``0025_dispute_authority``
+installs. Waiting is on observed lock state, never a sleep.
 """
 
 from __future__ import annotations
@@ -22,10 +22,10 @@ from sqlalchemy.orm import Session, sessionmaker
 from dispute_pg_support import (
     MANAGER_LOGIN,
     Disputable,
-    apply_candidate_grants,
     blocked_on_lock,
     hold_worker,
     insert_open_dispute,
+    revoke_authority_grants,
     seed_job,
     wait_for,
 )
@@ -71,7 +71,6 @@ MATCH = FakeVerdicts(Comparison.MATCH)
 
 @pytest.fixture
 def owner(migrated_database_with_teardown: Engine) -> Engine:
-    apply_candidate_grants(migrated_database_with_teardown)
     return migrated_database_with_teardown
 
 
@@ -445,6 +444,7 @@ def test_hold_set_after_the_resolver_took_its_lock_waits_for_the_commit(owner: E
 def test_without_the_dispute_grants_the_resolver_fails_closed(
     migrated_database_with_teardown: Engine, native  # noqa: F811
 ) -> None:
+    revoke_authority_grants(migrated_database_with_teardown)
     seeded = seed_job(migrated_database_with_teardown)
     dispute_id = insert_open_dispute(migrated_database_with_teardown, seeded)
     adapter = resolver(native, mismatch(C.NONE))
