@@ -1000,3 +1000,30 @@ def test_restart_fails_closed_when_open_action_lookup_is_not_exact(relay, pendin
     db.authorize_send.assert_not_called()
     db.record_outcome.assert_not_called()
     assert row.action_ref == ITEM.action_ref
+
+@pytest.mark.parametrize("unproven", ["quarantined_lane", "foreign_attempt_history"])
+def test_resume_does_not_advance_after_wait_without_safe_continuation(
+    relay, monkeypatch, unproven
+):
+    next_item = replace(ITEM, action_ref=UUID(int=99))
+    relay.store.next_pending.return_value = (ITEM, next_item)
+    if unproven == "quarantined_lane":
+        relay.store.read_lane.return_value = replace(
+            STATE, quarantine_reason="TEST_QUARANTINE"
+        )
+        relay.store.read_attempts.return_value = ()
+    else:
+        relay.store.read_lane.return_value = STATE
+        relay.store.read_attempts.return_value = (Mock(action_ref=UUID(int=99)),)
+
+    observed = []
+
+    def observe(item):
+        observed.append(item.action_ref)
+        return VIEW
+
+    monkeypatch.setattr(Relay, "step", lambda _self, _pending, _view: "WAIT")
+
+    assert relay.resume(2, observe) == "WAIT"
+    assert observed == [ITEM.action_ref]
+    relay.store.next_pending.assert_called_once()
