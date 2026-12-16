@@ -19,9 +19,12 @@ from sqlalchemy import func, insert, select, text, tuple_, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from gpu_marketplace.common.rollout_readiness import LISTING_VERSION_FINGERPRINTS
 from gpu_marketplace.domain.identity import Worker, WorkerReputationAggregate
 from gpu_marketplace.domain.jobs import Job
 from gpu_marketplace.domain.listings import GpuListing
+from gpu_marketplace.listings.models import FundedPrice
+from gpu_marketplace.listings.ports import ListingVersionExhausted, StaleListingVersion
 from gpu_marketplace.repositories.audit import append_audit_event
 from gpu_marketplace.repositories.commit_outcome import is_definite_commit_rollback
 
@@ -50,6 +53,37 @@ D7_READY = text("""
           AND pg_catalog.current_setting('session_replication_role') = 'origin'
     )
 """)
+
+
+# The version trigger of 0024 as the reviewed migration installed it: enabled, BEFORE INSERT OR UPDATE (tgtype 23), plain,
+# SECURITY INVOKER, pinned search_path and the exact function body (SHA-256 of ``prosrc``). A disabled or substituted
+# trigger is refused on every statement that checks it, not only at startup.
+_VERSIONS_EXACT = f"""
+    EXISTS (
+        SELECT 1 FROM pg_catalog.pg_trigger AS t
+        JOIN pg_catalog.pg_proc AS p ON p.oid = t.tgfoid
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+        WHERE t.tgrelid = 'public.gpu_listings'::pg_catalog.regclass
+          AND t.tgname = 'trg_gpu_listings_versions'
+          AND NOT t.tgisinternal AND t.tgenabled IN ('O', 'A')
+          AND t.tgtype = 23 AND t.tgqual IS NULL
+          AND t.tgattr = ''::pg_catalog.int2vector
+          AND n.nspname = 'public' AND p.proname = 'fn_gpu_listings_versions'
+          AND p.pronargs = 0 AND NOT p.prosecdef
+          AND p.prorettype = 'pg_catalog.trigger'::pg_catalog.regtype
+          AND 'search_path=pg_catalog' = ANY(p.proconfig)
+          AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc, 'UTF8')), 'hex')
+              = '{LISTING_VERSION_FINGERPRINTS["fn_gpu_listings_versions"]}'
+          AND pg_catalog.current_setting('session_replication_role') = 'origin'
+    )
+"""
+VERSIONS_READY = text(_VERSIONS_EXACT)
+# The supported pre-0024 path has no version columns and needs no version trigger; from 0024 on it is required.
+VERSIONS_OR_PRE_0024 = text(
+    "(NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.gpu_listings'::pg_catalog.regclass"
+    " AND attname = 'listing_version' AND NOT attisdropped) OR " + _VERSIONS_EXACT + ")"
+)
+MAX_VERSION = 2**63 - 1
 
 
 class TransactionOutcome(StrEnum):
@@ -375,12 +409,57 @@ class PostgresListingRepository(Generic[W, L]):
             return record
         return self._write(listing_id, {"status": status})
 
+    def funded_price(self, listing_id: UUID) -> FundedPrice | None:
+        row = self._uow._execute(
+            select(
+                GpuListing.price_per_gpu_second_base_units, GpuListing.listing_version, GpuListing.price_version
+            ).where(GpuListing.id == listing_id)
+        ).one_or_none()
+        if row is None:
+            return None
+        # numeric without scale: the database holds an exact integer
+        return FundedPrice(None if row[0] is None else int(row[0]), row[1], row[2])
+
+    def set_funded_price(
+        self, listing_id: UUID, *, expected_listing_version: int, price_per_gpu_second_base_units: int | None
+    ) -> FundedPrice:
+        self._uow._require_lock(listing_id)
+        price = price_per_gpu_second_base_units
+        if type(expected_listing_version) is not int or not 1 <= expected_listing_version <= MAX_VERSION:
+            raise ValueError("Invalid internal expected version")
+        if price is not None and (type(price) is not int or not 1 <= price <= 2**256 - 1):
+            raise ValueError("Invalid internal funded price")
+        # Before any early return: a stale or equal-price call must not look fine over a broken version guard.
+        if not self._uow._execute(select(VERSIONS_READY)).scalar_one():
+            self._uow._fail()
+        record = self.funded_price(listing_id)
+        if record is None:
+            self._uow._fail()
+        if record.listing_version != expected_listing_version:
+            raise StaleListingVersion
+        if record.price_per_gpu_second_base_units == price:
+            return record
+        if MAX_VERSION in (record.listing_version, record.price_version):
+            raise ListingVersionExhausted
+        changed_id = self._uow._execute(
+            update(GpuListing.__table__)
+            .where(GpuListing.id == listing_id, D7_READY, VERSIONS_READY)
+            .values(price_per_gpu_second_base_units=price)
+            .returning(GpuListing.id)
+        ).scalar_one_or_none()
+        if changed_id is None:
+            self._uow._fail()
+        written = self.funded_price(changed_id)
+        if written is None:
+            self._uow._fail()
+        return written
+
     def _write(self, listing_id: UUID, changes: Mapping[str, Any]) -> L:
         # Column allowlists are validated by update/set_status. Never send the
         # complete ORM row, allocation/owner or a caller-computed timestamp.
         changed_id = self._uow._execute(
             update(GpuListing.__table__)
-            .where(GpuListing.id == listing_id, D7_READY)
+            .where(GpuListing.id == listing_id, D7_READY, VERSIONS_OR_PRE_0024)
             .values(**changes)
             .returning(GpuListing.id)
         ).scalar_one_or_none()
