@@ -12,57 +12,83 @@ function validPrice(value: string): boolean {
 }
 
 /** Worker-only editor. Every attempt is fenced by an authoritative version read. */
-export function FundedPriceEditor({ listingId, api, onClose }: { listingId: string; api: ListingsApi; onClose: () => void }) {
-  const [snapshot, setSnapshot] = useState<FundedPriceSnapshot | null>(null);
+export function FundedPriceEditor({ listingId, api, sharedBusy, acquireMutation, onClose }: {
+  listingId: string; api: ListingsApi; sharedBusy: boolean;
+  acquireMutation: () => (() => void) | null; onClose: () => void;
+}) {
+  const [loaded, setLoaded] = useState<{ api: ListingsApi; listingId: string; snapshot: FundedPriceSnapshot } | null>(null);
+  const snapshot = loaded?.api === api && loaded.listingId === listingId ? loaded.snapshot : null;
   const [value, setValue] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const request = useRef<AbortController | null>(null);
-  const saving = useRef(false);
-
-  useEffect(() => () => request.current?.abort(), []);
+  const saving = useRef<number | null>(null);
+  const writeSeq = useRef(0);
+  const releaseRef = useRef<(() => void) | null>(null);
+  const currentContext = useRef({ api, listingId });
+  currentContext.current = { api, listingId };
+  const isCurrent = () => currentContext.current.api === api && currentContext.current.listingId === listingId;
 
   useEffect(() => {
+    setLoaded(null);
+    setValue("");
+    setError(null);
+    setNotice(null);
+    setLoading(true);
+    setBusy(false);
     const controller = new AbortController();
     request.current = controller;
     api.readFundedPrice(listingId, controller.signal)
-      .then(result => { if (!controller.signal.aborted) { setSnapshot(result); setValue(result.price_per_gpu_second_base_units ?? ""); } })
-      .catch(failure => { if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Funded price unavailable."); })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
-    return () => controller.abort();
+      .then(result => { if (!controller.signal.aborted && isCurrent()) { setLoaded({ api, listingId, snapshot: result }); setValue(result.price_per_gpu_second_base_units ?? ""); } })
+      .catch(failure => { if (!controller.signal.aborted && isCurrent()) setError(failure instanceof Error ? failure.message : "Funded price unavailable."); })
+      .finally(() => { if (!controller.signal.aborted && isCurrent()) setLoading(false); });
+    return () => {
+      controller.abort();
+      request.current?.abort();
+      releaseRef.current?.();
+      releaseRef.current = null;
+      saving.current = null;
+    };
   }, [api, listingId]);
 
   async function refresh(): Promise<boolean> {
+    request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
+    setLoaded(null);
+    setError(null);
+    setNotice(null);
     setLoading(true);
     try {
       const latest = await api.readFundedPrice(listingId, controller.signal);
-      if (!controller.signal.aborted) {
-        setSnapshot(latest);
+      if (!controller.signal.aborted && isCurrent()) {
+        setLoaded({ api, listingId, snapshot: latest });
         setValue(latest.price_per_gpu_second_base_units ?? "");
       }
-      return !controller.signal.aborted;
+      return !controller.signal.aborted && isCurrent();
     } catch (failure) {
-      if (!controller.signal.aborted) {
-        setSnapshot(null);
+      if (!controller.signal.aborted && isCurrent()) {
         setError(failure instanceof Error ? failure.message : "Funded price unavailable.");
       }
       return false;
     } finally {
-      if (!controller.signal.aborted) setLoading(false);
+      if (!controller.signal.aborted && isCurrent()) setLoading(false);
     }
   }
 
   async function write(price: string | null) {
-    if (!snapshot || saving.current) return;
+    if (!snapshot || saving.current !== null || loading) return;
     if (price !== null && !validPrice(price)) {
       setError("Enter a canonical positive integer amount in base units (up to uint256).");
       return;
     }
-    saving.current = true;
+    const release = acquireMutation();
+    if (!release) return;
+    const generation = ++writeSeq.current;
+    saving.current = generation;
+    releaseRef.current = release;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -70,19 +96,18 @@ export function FundedPriceEditor({ listingId, api, onClose }: { listingId: stri
     request.current = controller;
     try {
       const updated = await api.setFundedPrice(listingId, snapshot.listing_version, price, controller.signal);
-      if (!controller.signal.aborted) {
-        setSnapshot(updated);
+      if (!controller.signal.aborted && isCurrent()) {
+        setLoaded({ api, listingId, snapshot: updated });
         setValue(updated.price_per_gpu_second_base_units ?? "");
         setNotice("Stored funded price refreshed. This does not confirm provider readiness or a quote.");
       }
     } catch (failure) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !isCurrent()) return;
       const ambiguous = failure instanceof ListingsApiError
         && (failure.status === 0 || failure.status >= 500 || failure.code === "INVALID_RESPONSE");
       if (failure instanceof ListingsApiError && (failure.code === "STALE_LISTING_VERSION" || ambiguous)) {
-        setSnapshot(null);
         const reloaded = await refresh();
-        setError(reloaded
+        if (isCurrent()) setError(reloaded
           ? ambiguous
             ? "The write result is uncertain. Current stored values were reloaded; review and edit again."
             : "Listing changed. Current stored values were reloaded; review and edit again."
@@ -91,8 +116,12 @@ export function FundedPriceEditor({ listingId, api, onClose }: { listingId: stri
         setError(failure instanceof Error ? failure.message : "Unable to update funded price.");
       }
     } finally {
-      saving.current = false;
-      if (!controller.signal.aborted) setBusy(false);
+      if (saving.current === generation) {
+        saving.current = null;
+        releaseRef.current = null;
+        if (isCurrent()) setBusy(false);
+      }
+      release();
     }
   }
 
@@ -110,18 +139,18 @@ export function FundedPriceEditor({ listingId, api, onClose }: { listingId: stri
     {notice && <p role="status">{notice}</p>}
     {snapshot && <form onSubmit={submit}>
       <label>Price per GPU second (base units)
-        <input inputMode="numeric" autoComplete="off" value={value} disabled={busy || loading}
+        <input inputMode="numeric" autoComplete="off" value={value} disabled={busy || sharedBusy || loading}
           onChange={event => setValue(event.target.value)} placeholder="Not configured" />
       </label>
       <div className="listings-actions">
-        <button type="submit" disabled={busy || loading}>{busy ? "Saving…" : "Set price"}</button>
-        <button type="button" disabled={busy || loading || snapshot.price_per_gpu_second_base_units === null}
+        <button type="submit" disabled={busy || sharedBusy || loading}>{busy ? "Saving…" : "Set price"}</button>
+        <button type="button" disabled={busy || sharedBusy || loading || snapshot.price_per_gpu_second_base_units === null}
           onClick={() => { void write(null); }}>Clear price</button>
       </div>
     </form>}
     <div className="listings-actions">
-      <button type="button" disabled={busy || loading} onClick={() => { setError(null); setNotice(null); void refresh(); }}>Refresh stored price</button>
-      <button type="button" disabled={busy} onClick={onClose}>Close</button>
+      <button type="button" disabled={busy || sharedBusy || loading} onClick={() => { void refresh(); }}>Refresh stored price</button>
+      <button type="button" disabled={busy || sharedBusy} onClick={onClose}>Close</button>
     </div>
   </section>;
 }

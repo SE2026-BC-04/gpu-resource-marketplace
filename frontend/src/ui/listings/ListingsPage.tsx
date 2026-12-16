@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { Listing, ListingInput, ListingScope, ListingStatus, ListingsApi, UserRole } from "../../api/listings";
 import { PageIntro, StatusPill, Surface } from "../design-system/components";
@@ -38,7 +38,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
   const [editor, setEditor] = useState<Editor | null>(null);
   const [fundedId, setFundedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const mutationLock = useRef(false);
+  const mutationLock = useRef<symbol | null>(null);
   const mutationController = useRef<AbortController | null>(null);
   const cursor = cursors[cursors.length - 1];
   const visibleItems = items.filter(item =>
@@ -50,6 +50,19 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
   const availableOnPage = items.reduce((total, item) => total + item.available_gpu_count, 0);
 
   useEffect(() => () => mutationController.current?.abort(), []);
+
+  const acquireMutation = useCallback((): (() => void) | null => {
+    if (mutationLock.current !== null) return null;
+    const owner = Symbol("listing-mutation");
+    mutationLock.current = owner;
+    setBusy(true);
+    return () => {
+      if (mutationLock.current === owner) {
+        mutationLock.current = null;
+        setBusy(false);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -81,11 +94,10 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
   function resetPage() { setCursors([undefined]); setRefresh(value => value + 1); }
 
   async function mutate(action: (signal: AbortSignal) => Promise<Listing>): Promise<void> {
-    if (mutationLock.current) return;
-    mutationLock.current = true;
+    const release = acquireMutation();
+    if (!release) return;
     const controller = new AbortController();
     mutationController.current = controller;
-    setBusy(true);
     setError(null);
     try {
       const result = await action(controller.signal);
@@ -96,20 +108,19 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         resetPage();
       }
     } finally {
-      mutationLock.current = false;
-      if (!controller.signal.aborted) setBusy(false);
+      release();
     }
   }
 
   function actions(item: Listing) {
     if (session.role !== "WORKER" || scope !== "mine") return null;
     return <div className="listings-actions">
-      <button type="button" disabled={busy} onClick={() => setEditor({ kind: "edit", listing: item })}>Edit</button>
+      <button type="button" disabled={busy} onClick={() => { setFundedId(null); setEditor({ kind: "edit", listing: item }); }}>Edit</button>
       <button type="button" disabled={busy} onClick={() => {
         void mutate(signal => item.status === "ACTIVE" ? api.pause(item.id, signal) : api.resume(item.id, signal))
           .catch(failure => { if (!(failure instanceof Error && failure.name === "AbortError")) setError(failureMessage(failure)); });
       }}>{item.status === "ACTIVE" ? "Pause" : "Resume"}</button>
-      <button type="button" disabled={busy} onClick={() => setFundedId(item.id)}>Funded price</button>
+      <button type="button" disabled={busy} onClick={() => { setEditor(null); setFundedId(item.id); }}>Funded price</button>
     </div>;
   }
 
@@ -126,7 +137,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         eyebrow={isProvider ? "Provider workspace" : "Explore available compute"}
         title="GPU Listings"
         description={isProvider ? "Manage your simulated GPU resources using live Listings data." : "Explore simulated GPUs accepting jobs. Available capacity is a snapshot taken when the page loads."}
-        actions={session.role === "WORKER" ? <button type="button" className="listings-primary" disabled={busy} onClick={() => setEditor({ kind: "create" })}>Create Listing</button> : undefined}
+        actions={session.role === "WORKER" ? <button type="button" className="listings-primary" disabled={busy} onClick={() => { setFundedId(null); setEditor({ kind: "create" }); }}>Create Listing</button> : undefined}
       />
       {isProvider && !loading && !error && <section className="listings-overview" aria-label="Provider dashboard — current page">
         <Surface className="listings-metric"><span>Active</span><strong>{activeOnPage}</strong></Surface>
@@ -139,12 +150,12 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         <StatusPill tone="pending" dot>Integration pending</StatusPill>
       </Surface>}
       <Surface className="listings-toolbar" aria-label="Listing filters">
-        <label>Scope<select value={scope} disabled={busy} onChange={event => { setScope(event.target.value as ListingScope); setStatus(""); setSelectedId(null); setEditor(null); setCursors([undefined]); }}>
+        <label>Scope<select value={scope} disabled={busy} onChange={event => { setScope(event.target.value as ListingScope); setStatus(""); setSelectedId(null); setEditor(null); setFundedId(null); setCursors([undefined]); }}>
           <option value="marketplace">Marketplace</option>
           {session.role === "WORKER" && <option value="mine">My Listings</option>}
           {session.role === "ADMIN" && <option value="all">All Listings</option>}
         </select></label>
-        {scope !== "marketplace" && <label>Status<select value={status} disabled={busy} onChange={event => { setStatus(event.target.value as ListingStatus | ""); setCursors([undefined]); }}>
+        {scope !== "marketplace" && <label>Status<select value={status} disabled={busy} onChange={event => { setStatus(event.target.value as ListingStatus | ""); setFundedId(null); setCursors([undefined]); }}>
           <option value="">All statuses</option><option value="ACTIVE">ACTIVE</option><option value="PAUSED">PAUSED</option>
         </select></label>}
         <label>GPU model on this page<input type="search" value={modelFilter} onChange={event => setModelFilter(event.target.value)} placeholder="Search loaded page" /></label>
@@ -152,7 +163,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         <button type="button" disabled={loading || busy} onClick={resetPage}>Refresh</button>
       </Surface>
       {editor && <ListingForm key={editor.kind === "edit" ? editor.listing.id : "new"} listing={editor.kind === "edit" ? editor.listing : undefined} busy={busy} onSubmit={save} onCancel={() => setEditor(null)} />}
-      {fundedId && <FundedPriceEditor key={fundedId} listingId={fundedId} api={api} onClose={() => setFundedId(null)} />}
+      {fundedId && <FundedPriceEditor key={fundedId} listingId={fundedId} api={api} sharedBusy={busy} acquireMutation={acquireMutation} onClose={() => setFundedId(null)} />}
       {error && <p role="alert" className="listings-error">{error}</p>}
       {loading && <p role="status">Loading Listings…</p>}
       {!loading && !error && items.length === 0 && <p>No matching Listings.</p>}
