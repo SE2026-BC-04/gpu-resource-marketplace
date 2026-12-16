@@ -1,8 +1,9 @@
 """TV5's adapter-free E-ATTACH consumer orchestration.
 
 The consumer uses the canonical ArtifactStore value types and protocol from
-``gpu_marketplace.storage.ports``. Store adapters, routes, and persistence
-remain owned by TV2.
+``gpu_marketplace.storage.ports``. Store adapters and persistence remain owned
+by TV2. The TV5 HTTP route factory is intentionally unmounted until validated
+application composition is available.
 It preserves the complete immutable ref for the quote consumer; it does not
 define a competing fingerprint. Quote construction uses
 ``gpu_marketplace.storage.policy.attachment_identity(ref)``.
