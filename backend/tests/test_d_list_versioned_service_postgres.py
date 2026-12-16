@@ -15,6 +15,7 @@ from gpu_marketplace.listings.service import ListingService
 from gpu_marketplace.repositories.listings import PostgresListingUnitOfWork
 
 from test_listing_versions_postgres import api_engine, database, logins, versions  # noqa: F401 - fixtures
+from test_rollout_readiness_postgres import owner  # noqa: F401 - required fixture for database
 from test_schema_constraints import add_listing, add_worker
 
 
