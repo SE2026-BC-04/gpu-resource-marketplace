@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from coincurve import PrivateKey
@@ -217,6 +218,54 @@ def test_missing_transaction_validator_fails_closed_before_sign_or_send(relay):
     unbound.store.open_attempt.assert_not_called()
     unbound.store.authorize_send.assert_not_called()
     unbound.send.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        p.ActionKind.REGISTER_PROVIDER,
+        p.ActionKind.UPDATE_PROVIDER,
+        p.ActionKind.DEACTIVATE_PROVIDER,
+        p.ActionKind.REACTIVATE_PROVIDER,
+    ],
+    ids=lambda kind: kind.value,
+)
+def test_provider_obligation_version_mismatch_refuses_before_persist_or_send(relay, kind):
+    action = vector_action(kind)
+    if kind is p.ActionKind.REGISTER_PROVIDER:
+        calldata_version = 0
+    else:
+        version_word = 1 if kind is p.ActionKind.DEACTIVATE_PROVIDER else 2
+        start = 4 + 32 * version_word
+        calldata_version = int.from_bytes(action.calldata[start : start + 32], "big")
+
+    def mismatched_context(candidate_action, attempt, previous):
+        context = _validation_context(candidate_action, attempt, previous)
+        proof = context.obligation
+        mismatched = SimpleNamespace(
+            action_ref=proof.action_ref,
+            obligation_id=proof.obligation_id,
+            action_id=proof.action_id,
+            kind=proof.kind,
+            business_id=proof.business_id,
+            deployment=proof.deployment,
+            expected_digest=proof.expected_digest,
+            expected_version=calldata_version + 1,
+        )
+        return replace(context, obligation=mismatched)
+
+    candidate = replace(relay, validation_context=mismatched_context)
+    pending = replace(ITEM, action=action)
+    view = replace(
+        VIEW,
+        fingerprint=action.call_fingerprint(),
+        proof=replace(PROOF, deployment=action.deployment, action_id=action.action_id),
+    )
+
+    assert candidate.step(pending, view) == "VALIDATION_REFUSED"
+    candidate.store.open_attempt.assert_not_called()
+    candidate.store.authorize_send.assert_not_called()
+    candidate.send.assert_not_called()
 
 
 def test_transaction_validation_precedes_persist_and_every_authorized_send(relay):
