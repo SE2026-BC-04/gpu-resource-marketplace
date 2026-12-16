@@ -74,9 +74,9 @@ def clock(uow):
 
 def without_provisioning(acls):
     # 0012 grants the provisioning group, 0014 the recovery roles and 0015 the purge group CONNECT and schema USAGE, 0015
-    # also DELETE on jobs; 0020 grants the indexer group CONNECT and schema USAGE. The downgrades, passed here, take them back.
+    # also DELETE on jobs; 0020 grants the indexer group CONNECT and schema USAGE and 0022 the relay group. The downgrades, passed here, take them back.
     relations, database, schema = acls
-    group = re.compile(r",gpm_(?:provision_rw|purge_rw|indexer_rw|recovery_\w+)=\w+/\w+")
+    group = re.compile(r",gpm_(?:provision_rw|purge_rw|indexer_rw|relay_rw|recovery_\w+)=\w+/\w+")
     assert group.search(database) and group.search(schema)
     relations = [(name, acl if acl is None else group.sub("", acl)) for name, acl in relations]
     return relations, group.sub("", database), group.sub("", schema)
@@ -99,17 +99,24 @@ def acl_snapshot(connection):
                 "AND relname NOT IN ('execution_attempts','allocations','execution_outbox',"
                 "'result_inbox','signed_results','job_reputation_contributions','disputes','retention_exceptions',"
                 "'storage_objects','storage_operations','storage_quotas','chain_blocks','chain_events',"
-                "'indexer_checkpoints','chain_escrows','indexer_initialization_changes') "
+                "'indexer_checkpoints','chain_escrows','indexer_initialization_changes','wallet_bindings',"
+                "'wallet_challenges','chain_actions','chain_tx_attempts','chain_nonce_lanes','chain_tx_attempts_seq_seq','escrow_intents','storage_attachment_pins') "
                 "ORDER BY relname"
             )
         ).all(),
+        # Database and schema ACL entries follow grant order, and database grants outlive the schema reset between
+        # tests, so the order depends on what ran earlier. Compare the entries, not their order.
         connection.execute(
             text(
-                "SELECT datacl::text FROM pg_database WHERE datname=current_database()"
+                'SELECT ARRAY(SELECT a::text FROM unnest(datacl) a ORDER BY a::text COLLATE "C")::text '
+                "FROM pg_database WHERE datname=current_database()"
             )
         ).scalar_one(),
         connection.execute(
-            text("SELECT nspacl::text FROM pg_namespace WHERE nspname='public'")
+            text(
+                'SELECT ARRAY(SELECT a::text FROM unnest(nspacl) a ORDER BY a::text COLLATE "C")::text '
+                "FROM pg_namespace WHERE nspname='public'"
+            )
         ).scalar_one(),
     )
 
@@ -420,6 +427,17 @@ def test_real_commit_then_lost_ack_is_unknown_and_persists_on_fresh_connection(
 def test_migration_round_trip_preserves_rows_d1_acls_and_rejects_missing_d7(
     baseline_database, test_database, alembic_config, sessions, data
 ):
+    # 0024 refuses to downgrade once a Listing was edited, and earlier tests of this module edit Listings. Restore the
+    # pristine versions first, outside the version trigger, and before the snapshot below (the D7 trigger moves updated_at).
+    with baseline_database.begin() as owner:
+        owner.execute(text("ALTER TABLE public.gpu_listings DISABLE TRIGGER trg_gpu_listings_versions"))
+        owner.execute(
+            text(
+                "UPDATE public.gpu_listings SET listing_version = 1, price_version = 1,"
+                " price_per_gpu_second_base_units = NULL"
+            )
+        )
+        owner.execute(text("ALTER TABLE public.gpu_listings ENABLE TRIGGER trg_gpu_listings_versions"))
     with make_uow(sessions) as uow:
         before = uow.listings.get(data.listing)
     with baseline_database.connect() as owner:
