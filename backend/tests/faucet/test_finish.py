@@ -414,6 +414,28 @@ def test_a_store_answer_that_is_not_a_close_write_fails_closed(bench: Bench) -> 
         bench.finish()
 
 
+# --- a write answer the readback contradicts -------------------------------------------------------------------------
+
+
+def test_a_close_that_did_not_raise_the_version_is_a_conflict(bench: Bench) -> None:
+    bench.evidence.settle("SUCCEEDED")
+
+    def same_version(claim_id: bytes, expected_version: int, target: ClaimStatus) -> CloseWrite:
+        bench.store.row = ClaimCloseView(claim_id, target, expected_version, bench.obligation)
+        return CloseWrite.CLOSED
+
+    bench.store.close_claim = same_version  # type: ignore[method-assign]
+    with pytest.raises(FaucetStoreConflict):
+        bench.finish()
+
+
+def test_a_stale_answer_for_an_unchanged_claim_is_a_conflict(bench: Bench) -> None:
+    bench.evidence.settle("SUCCEEDED")
+    bench.store.close_claim = lambda *args: CloseWrite.STALE_VERSION  # type: ignore[method-assign]
+    with pytest.raises(FaucetStoreConflict):
+        bench.finish()
+
+
 # --- the existing port is not widened --------------------------------------------------------------------------------
 
 
