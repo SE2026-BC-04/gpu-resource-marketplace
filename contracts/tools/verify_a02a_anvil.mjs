@@ -204,7 +204,9 @@ function removeImmutables(bytecodeHex, references) {
 }
 
 function assertRuntimeMatchesArtifact(name, artifact, runtimeHex) {
-  const expected = artifact.deployedBytecode.object;
+  const deployedObject = artifact.deployedBytecode.object;
+  assert.equal(typeof deployedObject, "string", name + " deployed artifact object");
+  const expected = deployedObject.replace(/^0x/, "");
   assert.match(expected, /^[0-9a-fA-F]+$/, name + " deployed artifact must be linked");
   const expectedCode = removeImmutables(expected, artifact.deployedBytecode.immutableReferences);
   const actualCode = removeImmutables(runtimeHex, artifact.deployedBytecode.immutableReferences);
