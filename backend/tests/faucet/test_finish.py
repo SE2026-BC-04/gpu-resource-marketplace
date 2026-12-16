@@ -1,8 +1,8 @@
-"""C-FAUCET finish orchestration over STUB doubles of ``FaucetStore`` and the canonical relay readers.
+"""C-FAUCET finish orchestration over a STUB double of ``FaucetStore``.
 
-``StubFaucetStore`` and ``StubEvidenceReader`` are test doubles, not adapters. They keep rows in memory and take no
-lock, so they show what the finisher does with each answer of a port and nothing about PostgreSQL. A real compare and
-set, the claim lock of a readback and the relay's real evidence are not shown here.
+``StubFaucetStore`` is a test double, not an adapter. It keeps one row in memory and takes no lock, so it shows what
+the finisher does with each answer of the port and nothing about PostgreSQL. A real compare and set, the claim lock of
+a readback and the store's own matching of the action, its quarantine included, are not shown here.
 """
 
 from __future__ import annotations
@@ -10,19 +10,16 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 from inspect import signature
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 
 from gpu_marketplace.chain_accounts.ports import ClaimState, ClaimStatus, FaucetStore, FinishResult
-from gpu_marketplace.chain_relay.ports import ActionKind, ActionState, ClosedState, StoredAction
-from gpu_marketplace.common.chain_values import ChainValueError, CommitOutcomeUnknown, DeploymentKey
+from gpu_marketplace.common.chain_values import ChainValueError, CommitOutcomeUnknown
 from gpu_marketplace.faucet import finish as finish_module
-from gpu_marketplace.faucet.finish import ClaimFinisher, ClaimFinishStore, FinishRefusal, close_target
+from gpu_marketplace.faucet.finish import ClaimFinisher, ClaimFinishStore, FinishRefusal
 from gpu_marketplace.faucet.service import FaucetService, FaucetStoreConflict, FaucetUnavailable
 
-TOKEN = DeploymentKey(chain_id=31337, contract=b"\x11" * 20, deployment_id=b"\xdd" * 32)
-OTHER_TOKEN = DeploymentKey(chain_id=31337, contract=b"\x11" * 20, deployment_id=b"\xee" * 32)
 CLAIM_ID = b"\xc1" * 32
 
 
@@ -35,10 +32,10 @@ class StaleInStore(Exception):
 
 
 class StubFaucetStore:
-    """STUB, not an adapter: one claim row. Like the adapter it decides the target from the action state it reads."""
+    """STUB, not an adapter: one claim row. ``decision`` stands for what the adapter concludes from its own read."""
 
-    def __init__(self, evidence: StubEvidenceReader) -> None:
-        self.evidence = evidence
+    def __init__(self) -> None:
+        self.decision = FinishResult.STILL_OPEN
         self.row = claim_row()
         self.reads = 0
         self.finish_calls: list[tuple[bytes, int]] = []
@@ -66,11 +63,9 @@ class StubFaucetStore:
             return FinishResult(self.row.state.value)
         if self.row.version != expected_version:
             raise StaleInStore
-        state = None if self.evidence.state is None else self.evidence.state.state
-        closes = {"SUCCEEDED": FinishResult.MINTED, "NOT_APPLICABLE": FinishResult.RELEASED}
-        target = closes.get(state or "")
-        if target is None:
-            return FinishResult.STILL_OPEN
+        target = self.decision
+        if target is FinishResult.STILL_OPEN:
+            return target
         if self.unknown_commit != "lost":
             self.row = replace(self.row, state=ClaimStatus(target.value), version=self.row.version + 1)
         if self.unknown_commit is not None:
@@ -83,48 +78,10 @@ class StubFaucetStore:
         self.row = replace(self.row, state=state, version=self.row.version + 1)
 
 
-class StubEvidenceReader:
-    """STUB, not an adapter: the two canonical relay reads, ``read_action`` and ``read_action_state``."""
-
-    def __init__(self) -> None:
-        self.action = StoredAction(
-            action_ref=uuid4(),
-            deployment=TOKEN,
-            action_id=CLAIM_ID,
-            kind=ActionKind.MINT_CLAIM,
-            expected_digest=b"\x0d" * 32,
-            obligation_id=uuid4(),
-            call_fingerprint=b"\x0f" * 32,
-        )
-        self.state: ActionState | None = ActionState(self.action.action_ref, "PENDING", 1, None)
-        self.action_reads = 0
-        self.state_reads = 0
-        self.failure: Exception | None = None
-        self.hidden = False
-
-    def settle(self, state: str, quarantine_reason: str | None = None) -> None:
-        self.state = ActionState(self.action.action_ref, state, 2, quarantine_reason)
-
-    def read_action(self, deployment: DeploymentKey, action_id: bytes) -> StoredAction | None:
-        self.action_reads += 1
-        if self.failure is not None:
-            raise self.failure
-        if self.hidden or (deployment, action_id) != (self.action.deployment, self.action.action_id):
-            return None
-        return self.action
-
-    def read_action_state(self, action_ref: UUID) -> ActionState | None:
-        self.state_reads += 1
-        if self.failure is not None:
-            raise self.failure
-        return self.state if self.state is not None and self.state.action_ref == action_ref else None
-
-
 class Bench:
     def __init__(self) -> None:
-        self.evidence = StubEvidenceReader()
-        self.store = StubFaucetStore(self.evidence)
-        self.finisher = ClaimFinisher(TOKEN, self.store, self.evidence)
+        self.store = StubFaucetStore()
+        self.finisher = ClaimFinisher(self.store)
 
     def finish(self, expected_version: int = 3, claim_id: bytes = CLAIM_ID) -> FinishResult | FinishRefusal:
         return self.finisher.finish(claim_id, expected_version)
@@ -153,7 +110,15 @@ def test_the_store_seam_is_the_faucet_stores_own_signature(name: str) -> None:
 def test_the_module_offers_no_second_write_path() -> None:
     declared = {name for name in vars(ClaimFinishStore) if not name.startswith("_")}
     assert declared == {"finish_claim", "read_claim_by_id"}
-    for gone in ("ClaimCloseStore", "CloseWrite", "ClaimCloseView", "FinishOutcome", "FinishStatus"):
+    for gone in (
+        "ClaimCloseStore",
+        "CloseWrite",
+        "ClaimCloseView",
+        "FinishOutcome",
+        "FinishStatus",
+        "CloseEvidenceReader",
+        "close_target",
+    ):
         assert not hasattr(finish_module, gone), gone
 
 
@@ -162,151 +127,50 @@ def test_the_existing_finish_result_and_the_api_service_are_unchanged() -> None:
     assert not any(name.startswith("finish") for name in dir(FaucetService))
 
 
-# --- the pure close rule -------------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("state", "target"),
-    [
-        (ClosedState.SUCCEEDED.value, FinishResult.MINTED),
-        (ClosedState.NOT_APPLICABLE.value, FinishResult.RELEASED),
-        (ClosedState.CONFLICT.value, None),
-        ("PENDING", None),
-        ("QUARANTINED", None),
-        ("", None),
-        ("succeeded", None),
-        (None, None),
-        (ClosedState.SUCCEEDED, FinishResult.MINTED),  # the enum member is the same string
-        (b"SUCCEEDED", None),
-        (1, None),
-    ],
-)
-def test_the_close_rule_closes_only_on_canonical_proof(state: object, target: FinishResult | None) -> None:
-    assert close_target(state, None) is target
-
-
-def test_a_quarantined_action_keeps_the_reservation_whatever_its_state() -> None:
-    assert close_target("SUCCEEDED", "stuck") is None
-    assert close_target("NOT_APPLICABLE", "stuck") is None
-
-
 # --- close -----------------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("state", "result"), [("SUCCEEDED", FinishResult.MINTED), ("NOT_APPLICABLE", FinishResult.RELEASED)]
-)
-def test_canonical_proof_closes_through_finish_claim(bench: Bench, state: str, result: FinishResult) -> None:
-    bench.evidence.settle(state)
-    assert bench.finish() is result
+@pytest.mark.parametrize("decision", list(FinishResult))
+def test_the_stores_decision_is_the_answer(bench: Bench, decision: FinishResult) -> None:
+    bench.store.decision = decision
+    assert bench.finish() is decision
     assert bench.store.finish_calls == [(CLAIM_ID, 3)]
-    assert bench.store.row.state.value == result.value
     assert bench.store.reads == 1  # the typed answer of the store is the answer
 
 
-@pytest.mark.parametrize("state", ["PENDING", "CONFLICT", "SOMETHING_NEW", ""])
-def test_open_conflicting_or_unknown_evidence_keeps_the_reservation(bench: Bench, state: str) -> None:
-    bench.evidence.settle(state)
-    assert bench.finish() is FinishResult.STILL_OPEN
-    kept(bench)
-
-
-@pytest.mark.parametrize("state", ["SUCCEEDED", "NOT_APPLICABLE"])
-def test_a_quarantined_close_is_never_sent_to_the_store(bench: Bench, state: str) -> None:
-    # The adapter reads only the action state, so this gate is the one that holds a quarantined action back.
-    bench.evidence.settle(state, quarantine_reason="reorg")
-    assert bench.finish() is FinishResult.STILL_OPEN
-    kept(bench)
-
-
-def test_no_action_row_keeps_the_reservation(bench: Bench) -> None:
-    bench.evidence.hidden = True
-    assert bench.finish() is FinishResult.STILL_OPEN
-    kept(bench)
-
-
-def test_no_action_state_keeps_the_reservation(bench: Bench) -> None:
-    bench.evidence.state = None
-    assert bench.finish() is FinishResult.STILL_OPEN
-    kept(bench)
-
-
 def test_expiry_alone_closes_nothing(bench: Bench) -> None:
-    # The finisher takes no clock and no expiry: a claim past its expiry with an open action is still reserved.
+    # The finisher takes no clock and no expiry: what an expired claim becomes is the store's decision.
     bench.store.row = replace(bench.store.row, expires_at=1)
     assert bench.finish() is FinishResult.STILL_OPEN
-    kept(bench)
-
-
-def test_a_still_open_answer_of_the_store_is_passed_on(bench: Bench) -> None:
-    # The store also matches the obligation id, which the claim read does not carry: it may refuse what looked proven.
-    bench.evidence.settle("SUCCEEDED")
-    bench.store.finish_claim = lambda claim_id, version: FinishResult.STILL_OPEN  # type: ignore[method-assign]
-    assert bench.finish() is FinishResult.STILL_OPEN
+    assert bench.store.row.state is ClaimStatus.RESERVED
 
 
 def test_an_unknown_claim_is_typed_and_closes_nothing(bench: Bench) -> None:
     assert bench.finish(claim_id=b"\xc2" * 32) is FinishRefusal.NOT_FOUND
-    assert bench.evidence.action_reads == 0
-    kept(bench)
-
-
-# --- the evidence belongs to the claim -------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "changes",
-    [{"action_id": b"\xc2" * 32}, {"kind": ActionKind.BIND}, {"deployment": OTHER_TOKEN}],
-    ids=["action_id", "kind", "deployment"],
-)
-def test_an_action_that_is_not_this_claims_is_refused(bench: Bench, changes: dict[str, object]) -> None:
-    other = replace(bench.evidence.action, **changes)
-    bench.evidence.state = ActionState(other.action_ref, "SUCCEEDED", 2, None)
-    # The stub answers by the action's own key, so serve it for the key the claim asks with.
-    bench.evidence.read_action = lambda deployment, action_id: other  # type: ignore[method-assign]
-    assert bench.finish() is FinishRefusal.EVIDENCE_MISMATCH
-    kept(bench)
-
-
-def test_a_state_of_another_action_is_refused(bench: Bench) -> None:
-    bench.evidence.state = ActionState(uuid4(), "SUCCEEDED", 2, None)
-    bench.evidence.read_action_state = lambda ref: bench.evidence.state  # type: ignore[method-assign]
-    assert bench.finish() is FinishRefusal.EVIDENCE_MISMATCH
     kept(bench)
 
 
 # --- stale and replay ------------------------------------------------------------------------------------------------
 
 
-def test_a_stale_version_is_typed_and_reads_no_evidence(bench: Bench) -> None:
-    bench.evidence.settle("SUCCEEDED")
+def test_a_stale_version_is_typed_and_asks_for_no_close(bench: Bench) -> None:
     assert bench.finish(expected_version=2) is FinishRefusal.STALE_VERSION
-    assert bench.evidence.action_reads == 0
     kept(bench)
 
 
 @pytest.mark.parametrize("state", [ClaimStatus.MINTED, ClaimStatus.RELEASED])
-def test_a_terminal_claim_replays_the_stores_answer_whatever_the_evidence(bench: Bench, state: ClaimStatus) -> None:
+def test_a_terminal_claim_replays_the_stores_answer(bench: Bench, state: ClaimStatus) -> None:
     bench.store.row = claim_row(state, 4)
-    bench.evidence.failure = RuntimeError("relay down")  # a replay needs no evidence
     for expected_version in (3, 4, 99):
         assert bench.finish(expected_version).value == state.value
-    assert bench.evidence.action_reads == 0
     assert bench.store.row == replace(bench.store.row, state=state, version=4)
 
 
 def test_two_competing_finishes_have_one_transition(bench: Bench) -> None:
-    bench.evidence.settle("SUCCEEDED")
+    bench.store.decision = FinishResult.MINTED
     bench.store.before_finish = lambda: bench.store.finish_elsewhere(ClaimStatus.MINTED)
     assert bench.finish() is FinishResult.MINTED
     assert bench.store.row.version == 4
-
-
-def test_a_terminal_answer_that_contradicts_the_evidence_is_a_conflict(bench: Bench) -> None:
-    bench.evidence.settle("SUCCEEDED")
-    bench.store.before_finish = lambda: bench.store.finish_elsewhere(ClaimStatus.RELEASED)
-    with pytest.raises(FaucetStoreConflict):
-        bench.finish()
 
 
 def test_a_replay_that_contradicts_the_readback_is_a_conflict(bench: Bench) -> None:
@@ -318,7 +182,6 @@ def test_a_replay_that_contradicts_the_readback_is_a_conflict(bench: Bench) -> N
 
 @pytest.mark.parametrize("answer", ["MINTED", None, True])
 def test_an_answer_that_is_not_a_finish_result_fails_closed(bench: Bench, answer: object) -> None:
-    bench.evidence.settle("SUCCEEDED")
     bench.store.finish_claim = lambda claim_id, version: answer  # type: ignore[method-assign]
     with pytest.raises(FaucetStoreConflict):
         bench.finish()
@@ -328,7 +191,7 @@ def test_an_answer_that_is_not_a_finish_result_fails_closed(bench: Bench, answer
 
 
 def test_an_unknown_commit_that_applied_is_concluded_by_one_readback(bench: Bench) -> None:
-    bench.evidence.settle("SUCCEEDED")
+    bench.store.decision = FinishResult.MINTED
     bench.store.unknown_commit = "applied"
     assert bench.finish() is FinishResult.MINTED
     assert len(bench.store.finish_calls) == 1  # never a second close
@@ -336,7 +199,7 @@ def test_an_unknown_commit_that_applied_is_concluded_by_one_readback(bench: Benc
 
 
 def test_an_unknown_commit_that_was_lost_keeps_the_reservation_and_closes_once(bench: Bench) -> None:
-    bench.evidence.settle("NOT_APPLICABLE")
+    bench.store.decision = FinishResult.RELEASED
     bench.store.unknown_commit = "lost"
     assert bench.finish() is FinishResult.STILL_OPEN
     assert len(bench.store.finish_calls) == 1
@@ -350,16 +213,15 @@ def _unknown_then(bench: Bench, change: Callable[[], None]) -> None:
         change()
         raise CommitOutcomeUnknown
 
-    bench.evidence.settle("SUCCEEDED")
     bench.store.finish_claim = finish_claim  # type: ignore[method-assign]
 
 
 @pytest.mark.parametrize(
     ("state", "version"),
-    [(ClaimStatus.RELEASED, 4), (ClaimStatus.MINTED, 3)],
-    ids=["other_state", "version_not_raised"],
+    [(ClaimStatus.RELEASED, 3), (ClaimStatus.MINTED, 3)],
+    ids=["released", "minted"],
 )
-def test_a_readback_that_no_close_of_this_call_could_leave_is_a_conflict(
+def test_a_terminal_readback_without_a_version_step_is_a_conflict(
     bench: Bench, state: ClaimStatus, version: int
 ) -> None:
     _unknown_then(bench, lambda: setattr(bench.store, "row", claim_row(state, version)))
@@ -406,16 +268,8 @@ def test_a_store_failure_is_unavailable_without_detail(bench: Bench) -> None:
     assert "secret" not in str(caught.value)
 
 
-def test_an_evidence_failure_is_unavailable_and_keeps_the_reservation(bench: Bench) -> None:
-    bench.evidence.failure = RuntimeError("relay down")
-    with pytest.raises(FaucetUnavailable):
-        bench.finish()
-    kept(bench)
-
-
 @pytest.mark.parametrize("failure", [RuntimeError("boom"), StaleInStore()], ids=["driver", "adapter_stale"])
 def test_a_finish_failure_is_unavailable_and_is_not_retried(bench: Bench, failure: Exception) -> None:
-    bench.evidence.settle("SUCCEEDED")
     bench.store.finish_failure = failure
     with pytest.raises(FaucetUnavailable):
         bench.finish()
