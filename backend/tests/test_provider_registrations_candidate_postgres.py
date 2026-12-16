@@ -1014,7 +1014,8 @@ def test_bp13_pending_success_refusal_and_ambiguity(registered: Scene) -> None:
                 {"id": registered.row_id},
             )
 
-    guard_refusal(clear_by_manager)
+    # the guard reads chain_events to verify an apply, and the Manager has no such privilege: refused either way
+    privilege_refusal(clear_by_manager)
     assert bytes(registered.row()["pending_action_id"]) == action[0]
 
     # an unrelated event of another action does not clear it either
@@ -1073,6 +1074,8 @@ def wait_blocked(owner: Engine, application: str, timeout: float = 20.0) -> None
     deadline = time.monotonic() + timeout
     with owner.connect() as connection:
         while time.monotonic() < deadline:
+            # pg_stat_activity is cached for the rest of a transaction: drop the snapshot before every look
+            connection.execute(text("SELECT pg_stat_clear_snapshot()"))
             blocked = connection.execute(
                 text("SELECT count(*) FROM pg_stat_activity WHERE application_name = :a AND wait_event_type = 'Lock'"),
                 {"a": application},
