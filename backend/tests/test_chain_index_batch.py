@@ -1234,3 +1234,20 @@ def test_gpu_registry_refuses_incomplete_provider_recovery_port():
             Rpc(), Store(), _domain_config(DomainContract.GPU_REGISTRY),
             provider_projection=ObserveOnly(),
         )
+
+
+def test_domain_wrong_deployment_is_quarantined_before_batch_persistence():
+    raw = _provider_registration_log()
+    raw["address"] = hx(bytes.fromhex("99" * 20))
+    store = Store()
+    provider = RecordingProviderRecovery()
+    indexer = BoundedEscrowIndexer(
+        Rpc([raw]), store, _domain_config(DomainContract.GPU_REGISTRY),
+        provider_projection=provider,
+    )
+
+    asyncio.run(indexer.run_once())
+
+    assert store.calls == []
+    assert store.quarantines == ["MALFORMED_FINALIZED_BATCH"]
+    assert provider.calls == []

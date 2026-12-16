@@ -176,6 +176,10 @@ class _RemovedFinalizedLog(ChainIndexFault):
     """An RPC provider reported a removed log for a range requested as finalized."""
 
 
+class _MalformedFinalizedLog(ChainIndexFault):
+    """A domain-stream log failed structural decoding before ABI validation."""
+
+
 class BoundedEscrowIndexer:
     """Bounded coordinator for one deployment. Persistence remains behind B04B."""
 
@@ -225,6 +229,8 @@ class BoundedEscrowIndexer:
                 deployment_logs = await self._bounded_logs(deploy.number, deploy.number)
             except _RemovedFinalizedLog:
                 return await self._quarantine(None, "REMOVED_FINALIZED_LOG")
+            except _MalformedFinalizedLog:
+                return await self._quarantine(None, "MALFORMED_DEPLOYMENT_INITIALIZATION")
             if (await self._block(deploy.number)).block_hash != deploy.block_hash:
                 return await self._quarantine(None, "FINALIZED_REORG")
             try:
@@ -292,6 +298,10 @@ class BoundedEscrowIndexer:
             except _RemovedFinalizedLog:
                 return await self._quarantine(
                     checkpoint.generation, "REMOVED_FINALIZED_LOG"
+                )
+            except _MalformedFinalizedLog:
+                return await self._quarantine(
+                    checkpoint.generation, "MALFORMED_FINALIZED_BATCH"
                 )
             blocks = tuple([await self._block(n) for n in range(first, last + 1)])
             # Recheck the chain boundary after the RPC batch, before any database transaction.
@@ -507,7 +517,14 @@ class BoundedEscrowIndexer:
                 await fetch(mid + 1, hi)
                 return
             for raw in result:
-                out.append(_decode_log(raw, self._cfg))
+                try:
+                    out.append(_decode_log(raw, self._cfg))
+                except _RemovedFinalizedLog:
+                    raise
+                except ChainIndexFault as exc:
+                    if self._cfg.domain_contract is None:
+                        raise
+                    raise _MalformedFinalizedLog(exc.reason) from None
         await fetch(first, last)
         out.sort(key=lambda x: (x.block_number, x.event.log_index))
         return tuple(out)
@@ -553,13 +570,18 @@ def _decode_log(raw: Mapping[str, object], config: IndexerConfig) -> _Log:
     topics = tuple(_hex(value, 32) for value in topics_raw)
     kind = config.event_topics.get(topics[0])
     if kind is None:
-        raise ChainIndexFault("UNKNOWN_EVENT_TOPIC")
+        if config.domain_contract is None:
+            raise ChainIndexFault("UNKNOWN_EVENT_TOPIC")
+        kind = "Other"
     block_number = _quantity(raw.get("blockNumber"))
     block_hash = _hex(raw.get("blockHash"), 32)
     tx_hash = _hex(raw.get("transactionHash"), 32)
     log_index = _quantity(raw.get("logIndex"))
     data = _hex_data(raw.get("data"))
-    if _hex(raw.get("address"), 20) != config.stream.contract:
+    if (
+        config.domain_contract is None
+        and _hex(raw.get("address"), 20) != config.stream.contract
+    ):
         raise ChainIndexFault("LOG_ADDRESS_MISMATCH")
     values = [int.from_bytes(data[i:i + 32], "big") for i in range(0, len(data), 32)]
     escrow_id = topics[1] if len(topics) > 1 else None
