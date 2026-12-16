@@ -429,13 +429,49 @@ def refuse(message: str) -> RuntimeError:
     )
 
 
+def _admin_verify(bind: sa.engine.Connection, script, added: tuple) -> None:  # noqa: ANN001
+    """``0017``'s read-back, with the guards of 0024 known.
+
+    ``admin.verify`` judges the guards of revisions 0003 to 0015 only, so a database at 0024 reads as drift: it has the
+    Listing version trigger and the conditional quote guard. This is the same check with those guards added; nothing
+    else differs.
+    """
+    admin = script.get_revision(ADMIN).module
+    parent = script.get_revision(admin.PARENT).module
+    matrix = script.get_revision(parent.MATRIX).module
+    script.get_revision(parent.READER).module.check_privileges(
+        bind, matrix, parent.base_grants(script, matrix) + parent.RUNTIME_GRANTS + added
+    )
+    keys = script.get_revision(parent.KEYS).module
+    hold = script.get_revision(parent.HOLD).module
+    keys.check_provisioning(bind, matrix, keys.PROVISION_GRANTS + hold.PROVISION_GRANTS, granted=True)
+    problems: list[str] = []
+    drift = rollout_readiness.role_definition_problems(bind)
+    if drift:
+        problems.append("roles differ from the approved definition: " + matrix.report(drift))
+    problems += script.get_revision(parent.RECOVERY).module.recovery_problems(bind)
+    guards = rollout_readiness.GUARDS + rollout_readiness.LISTING_VERSION_GUARDS + rollout_readiness.QUOTE_GUARDS
+    problems += [
+        str(problem)
+        for problem in rollout_readiness.guard_problems(bind, guards)
+        + rollout_readiness.unique_key_problems(bind)
+        + rollout_readiness.hold_problems(bind)
+    ]
+    problems += script.get_revision(admin.PURGE).module.purge_problems(bind, script, granted=True)
+    problems += [str(problem) for problem in rollout_readiness.dispute_problems(bind)]
+    if any(grant[2] == rollout_readiness.ADMIN_VIEW for grant in added):
+        problems += [str(problem) for problem in rollout_readiness.admin_view_problems(bind)]
+    if problems:
+        raise refuse("privileges or guards differ from the matrix: " + matrix.report(problems))
+
+
 def _verify(bind: sa.engine.Connection, script, *, granted: bool) -> None:  # noqa: ANN001
     """API and Manager with 0017's read-back; the Indexer group against the 0020 and 0021 matrices plus this one."""
     admin = script.get_revision(ADMIN).module
     predecessors = admin.RUNTIME_GRANTS
     for earlier in (*CHAIN_PARENTS, INTENT, LISTING):
         predecessors += script.get_revision(earlier).module.RUNTIME_GRANTS
-    admin.verify(bind, script, predecessors + (RUNTIME_GRANTS if granted else ()))
+    _admin_verify(bind, script, predecessors + (RUNTIME_GRANTS if granted else ()))
 
     chain = script.get_revision(CHAIN).module
     keys = script.get_revision(chain.KEYS).module

@@ -76,3 +76,29 @@ The probe accepts `0025` only by its exact id, in an unbroken chain, and adds it
 - Integrated BP-14 (safe exits, incident, dispute, settlement guards): B-ADMIT, B-SETTLE, B-DIS.
 - TV3: ABI vectors for the four `NewAction` kinds against `0xca027f5d`, `0x43f716d4`, `0x609f33fb`, `0xbfaf3972` and the digest formula; the relay builder; the no-event closing. TV1/Agent C: typed registry observations, initialization, verified-only observation writes (the database cannot tell a verified head from a heartbeat). TV4: typed snapshot consumer. All are fixtures here; none is integrated evidence.
 - Freshness bound: `PENDING_PARAMS`. The store refuses without an approved positive finite bound.
+
+## 10. For TV3: the `NewAction` the adapter's `enqueue` must write, and the proposed no-event path
+
+Inputs are TV3's frozen ones (C-ABI `CONTRACTS.md` sections 4 and 10, `abi/signatures.json`). Nothing here invents an ABI value. Numeric vectors (a concrete `calldata` and `expected_digest` per kind) are **not** supplied: this environment has no Keccak-256 and the position of `actionId` among the call arguments is not stated in TV3's comment. They are requested from TV3 as the fixed vectors the adapter test will then pin.
+
+| Field | Value, all four kinds |
+|---|---|
+| `chain_id`, `deployment_id` | the registry stream's (`DeploymentKey`) |
+| `target_contract` | the registry address of that stream |
+| `kind` | `REGISTER_PROVIDER`, `UPDATE_PROVIDER`, `DEACTIVATE_PROVIDER`, `REACTIVATE_PROVIDER` |
+| `action_id` | 32 random bytes minted by the Manager; not hashed |
+| `business_id` | `providerRef` (32 bytes) |
+| `obligation_id` | the `provider_registrations.id` of the row (the guard requires it) |
+| `decision` | NULL |
+| `state` | `PENDING` (default) |
+
+| Kind | `selector` | Digest arguments, in order (`expected_digest = keccak256(abi.encode(keccak256("FOXISM:ACTION:V1"), deploymentId, registry, selector, ...arguments))`) | `pending_expected_version` |
+|---|---|---|---|
+| `REGISTER_PROVIDER` | `0xca027f5d` | `providerRef`, `wallet` | 0 |
+| `UPDATE_PROVIDER` | `0x43f716d4` | `providerRef`, `wallet`, `expectedVersion` | current `chain_version` |
+| `REACTIVATE_PROVIDER` | `0x609f33fb` | `providerRef`, `wallet`, `expectedVersion` | current `chain_version` |
+| `DEACTIVATE_PROVIDER` | `0xbfaf3972` | `providerRef`, `expectedVersion` | current `chain_version` |
+
+`calldata` is the selector followed by the ABI-encoded call arguments including `actionId` (position per TV3); `calldata[0:4] = selector` is already a CHECK of `chain_actions`. The `0025` guard compares `kind`, `expected_digest`, `obligation_id`, `state` and the stream; the Manager cannot read `selector`, `calldata` or `business_id`, so those three are checked by the builder's tests, not by the database.
+
+**Proposed clear on `NOT_APPLICABLE` (inert, for TV1 to authorize).** Per TV3, a successful registry call always emits its event, so the only lawful end without one is the relay closing the action `NOT_APPLICABLE` with `PROVIDER_VERSION_PASSED`, defined in `0022` for update, deactivate and reactivate only. A register action cannot be closed that way: it stays pending (fail closed) until its event or an incident resolution. Timeout, RPC or broadcast acknowledgement, a pending or unknown attempt, an expected digest without its event, `CONFLICT` and a reorg never clear. The path: one guard branch that clears the pending columns, changes no finalized column and bumps `version` by one, accepted only when (a) the matching `chain_actions` row (same stream, action id, digest, obligation = this row) has `state = 'NOT_APPLICABLE'` and `precondition_code = 'PROVIDER_VERSION_PASSED'`, (b) the kind is not register, and (c) the writer holds the stream fence. It needs `SELECT (state, precondition_code)` on `chain_actions` for the clearing role (Manager already has `state`). Not in `0025`; the decision on the role and the grant is TV1's.
