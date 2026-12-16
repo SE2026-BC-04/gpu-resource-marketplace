@@ -65,7 +65,7 @@ The probe accepts `0025` only by its exact id, in an unbroken chain, and adds it
 
 1. **Lawful no-event reconciliation (R295-05).** TV3: the only lawful end without an event is the relay closing the action `NOT_APPLICABLE` / `PROVIDER_VERSION_PASSED` for update, deactivate or reactivate; register has no such code in `0022`. Clearing it needs a role to read `chain_actions.state` and `precondition_code`, which the Indexer cannot, and a guard branch. Delta, inert here: a third guard branch that clears pending, with no finalized change, only when the matching action is closed `NOT_APPLICABLE` with the code and the kind is not register, plus `SELECT (state, precondition_code)` on `chain_actions` for the clearing role. The Manager already holds the pending-column UPDATE; whether the Manager or the relay does it is TV1's decision.
 2. **Direct checkpoint writers.** `0020`'s checkpoint UPDATE guard does not take the stream fence, and tests of `0020` and `0022` update the checkpoint directly. This revision refuses provider and evidence writes that did not take the fence and fails the read closed on any evidence mismatch, but a quarantine written by a direct role is not blocked by a shared reader. Delta: a fence-held requirement on `indexer_checkpoints` UPDATE (changes a `0020` guard and its tests). Not made.
-3. **Exact CHECK text pins.** Constraint bodies are judged by name, validation and referenced columns, not by their PostgreSQL 16 deparse (it cannot be produced without running a server). Residual R-PIN; a later pass can pin it from the CI output.
+3. **Exact CHECK text pins.** Done in a later revision: the four CHECKs are pinned to their PostgreSQL 16 `pg_get_constraintdef` text, taken from the CI output of the first run that applied the migration (`PROVIDER_CHECK_DEFINITIONS`); a same-name CHECK with another body is drift.
 4. **Relay identity beyond what the Manager can read.** The Manager reads `chain_actions` columns `kind, expected_digest, obligation_id, state` only, so selector, calldata and `business_id = providerRef` are the relay builder's. `obligation_id = registration row id` is this packet's definition of the canonical correlation (TV3 asked for the vector). No new read was added.
 5. **Orphan action.** An action inserted outside the store is not tied to a pending intent by the database; the relay's first-attempt authorization (its own dependency) must require the pending intent.
 
@@ -127,4 +127,40 @@ Not in this revision (each needs a change to a guard fingerprint, a grant or a p
 
 - the guarded no-event clear through the Manager, with the incremental `SELECT (precondition_code)` on `chain_actions`;
 - a forward guard enforcing the stream fence on direct `indexer_checkpoints` writes, with race tests in both orders including quarantine;
-- exact PostgreSQL 16 `pg_get_constraintdef` pins for the three CHECKs, to be copied from CI output.
+
+## 13. Replay after the commit boundary: `reconcile_pending`
+
+The chain index store commits events, escrow projections and the checkpoint in one transaction; the provider projection commits separately. A crash between them leaves the event stored, the checkpoint advanced and the pending intent set, and the next bounded cycle resumes after the checkpoint, so the event is never emitted again. The intent then stays pending (fail closed): a liveness gap, not a safety gap.
+
+`PostgresProviderProjection.reconcile_pending(stream)` closes it without a second store, a port change, a grant or a guard change. Under the exclusive stream fence it selects the pending rows of the stream whose `pending_action_id` and `pending_action_digest` equal an already stored `chain_events` row, in log order, and re-applies each with the same guarded `UPDATE` as `apply_finalized`. The kind is the row's `pending_kind`, the version is `pending_expected_version + 1`, and block, `tx_hash` and `log_index` come from the stored event, so no ABI decoding is repeated; the `0025` guard re-verifies topic0, reference, action id, digest, data layout, version, wallet and binding. A cleared row is not selected, so a second call is a no-op. A pending row with no matching stored event stays pending; an event stored under another stream is not matched. The guard still refuses until `indexer_stream_verifications` equals the checkpoint head, so the consumer calls `observe` for the current head first.
+
+Tests (the adapter's SQL run as the Indexer group role; the authenticated login stays NOT_RUN): stored event with a pending intent refused before the observation, applied once after it, a second call is a no-op; all kinds in order with deactivation keeping the wallet; no stored event stays pending; an event under another stream is not used.
+
+**Still open, TV1's design decision (BP-07 port amendment):** an atomic consumer path that runs the provider projection in the same transaction as the events and checkpoint. Not implemented here; `reconcile_pending` is the replay guarantee until then.
+
+## 14. Relay send gate: `verify_provider_obligation`
+
+`PostgresProviderPreparationStore.verify_provider_obligation(...)` is the typed read behind the Relay's send gate (HANDOFF-04). It runs as the Manager's existing database identity, under the shared stream fence, in one read, with no new grant and no schema change. It never raises.
+
+Inputs, all bound to the same single row: registration row id, deployment (`DeploymentKey`), `provider_ref`, expected Worker, pending kind, action id, expected digest and expected version. Candidates are the rows matching the id, or the stream with that provider reference or pending action id; the count must be exactly one.
+
+| Result | When |
+|---|---|
+| `VerifiedProviderObligation` (row id, stream, provider reference, Worker, kind, action id, digest, expected version) | the one row is pending on exactly this action |
+| `NotVerified(NOT_FOUND)` | no candidate row |
+| `NotVerified(NOT_PENDING)` | the row matches the identity but its intent is cleared (terminal) |
+| `NotVerified(CONTRADICTORY)` | more than one candidate, a row under another stream, or any field differing; malformed input |
+| `NotVerified(UNAVAILABLE)` | a read failure, a lock timeout or any other error |
+
+Only a verified result for that exact action makes a send eligible; every other result is zero sends.
+
+**Wiring is not in this PR.** The proposed internal operation needs, from the composition owner: Relay service identity only (no other caller), an authenticated internal transport (the existing direction-specific service token, never the public API), a bounded timeout shorter than the send attempt so a timeout is `UNAVAILABLE`, and a read-only route that returns the result type above. No route, caller authentication or timeout exists in this change, so the gate stays closed until that proposal is accepted.
+
+## 15. HANDOFF-04 status: two items deferred to a later push
+
+By the owner's decision, these two items required by `DEC-P3-B04BP-HANDOFF-04` are **not** in this revision and are planned as a separate push after the CI run on this one is green:
+
+1. the guarded pending clear through the Manager for a no-event end (`NOT_APPLICABLE` / `PROVIDER_VERSION_PASSED`, never for register), with the incremental Manager read of `chain_actions.precondition_code`;
+2. a forward guard that enforces the canonical stream fence on direct `indexer_checkpoints` writes, with race tests in both orders including quarantine.
+
+HANDOFF-04 is therefore **not complete** in this revision. Each of the two will change only its own guard fingerprint and ACL line, with the read-back and the readiness pins updated in the same commit and nothing revoked. Until then the no-event path stays closed (a pending intent without its event stays pending) and direct checkpoint writers stay unfenced, as stated in section 8.

@@ -28,7 +28,9 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import DBAPIError
 
 from gpu_marketplace.common import rollout_readiness as readiness
+from gpu_marketplace.common.chain_values import DeploymentKey
 from gpu_marketplace.common.rollout_readiness import ProblemCode
+from gpu_marketplace.repositories.provider_registrations import reconcile_pending_in
 from test_admin_aggregate_grants_postgres import API_LOGIN
 from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins, rolled_out and script are fixtures
     MANAGER_LOGIN,
@@ -1653,6 +1655,13 @@ def test_r295_05_no_role_clears_a_pending_action_without_its_event(registered: S
         ),
         ("DROP INDEX uq_provider_registrations_pending_action", ProblemCode.PROVIDER_INDEX_SHAPE),
         (
+            # the same name and column set as the pending CHECK, with a body that accepts more
+            "ALTER TABLE provider_registrations DROP CONSTRAINT ck_provider_registrations_identity,"
+            " ADD CONSTRAINT ck_provider_registrations_identity CHECK (chain_id >= 0 AND octet_length(contract) = 20"
+            " AND octet_length(deployment_id) = 32 AND octet_length(provider_ref) = 32)",
+            ProblemCode.PROVIDER_CONSTRAINT_SHAPE,
+        ),
+        (
             "ALTER TABLE provider_registrations ALTER COLUMN chain_version SET DEFAULT 1",
             ProblemCode.PROVIDER_COLUMN_SHAPE,
         ),
@@ -1695,19 +1704,156 @@ def test_not_run_integrated_bp14_and_external_authorities() -> None:
     raise AssertionError("not reachable")
 
 
-def test_diagnostic_report_the_postgresql_check_definitions(database: Engine) -> None:
-    """TEMPORARY: surfaces the PostgreSQL 16 deparse of the 0025 CHECKs in the skip reason of the CI summary.
+# --- reconcile_pending: the crash window between the chain index commit and the provider projection -------------------
+# The adapter statements run here as the Indexer group role on the owner connection: the ``gpm_indexer_app`` login does
+# not exist, so this is the SQL of ``reconcile_pending``, not authenticated adapter evidence (that stays NOT_RUN).
 
-    The definitions are pinned from this output in the next revision of the readiness probe, and this test is then
-    removed. It asserts nothing and is never counted as evidence.
-    """
-    with database.connect() as connection:
-        rows = connection.execute(
-            text(
-                "SELECT conrelid::regclass::text || '.' || conname || ' = ' || pg_get_constraintdef(oid) "
-                "FROM pg_constraint WHERE contype = 'c' AND connamespace = 'public'::regnamespace "
-                "AND conrelid::regclass::text IN ('provider_registrations', 'indexer_stream_verifications') "
-                "ORDER BY conname"
+KEY = DeploymentKey(CHAIN, REGISTRY, DEPLOYMENT)
+
+
+def store_event_without_projection(scene: Scene, **overrides: object) -> None:
+    """The first transaction of the crash window: the event and the checkpoint are committed, the projection is not."""
+    row = scene.row()
+    arguments = {
+        "version": row["chain_version"] + 1,
+        "action_id": row["pending_action_id"],
+        "digest": row["pending_action_digest"],
+        "wallet": row["pending_wallet"] or WALLET,
+    } | overrides
+    with scene.owner.begin() as connection:
+        connection.execute(text(fence_sql(False))).scalar_one_or_none()
+        scene.event(connection, row["pending_kind"], **arguments)  # type: ignore[arg-type]
+
+
+def reconcile_refused(scene: Scene) -> None:
+    with scene.owner.begin() as connection:
+        connection.execute(text("SET LOCAL ROLE gpm_indexer_rw"))
+        with pytest.raises(DBAPIError) as refused:
+            reconcile_pending_in(connection, KEY)
+        assert refused.value.orig.diag.constraint_name == "trg_provider_registrations_guard"
+
+
+def reconcile(scene: Scene) -> int:
+    with scene.owner.begin() as connection:
+        connection.execute(text("SET LOCAL ROLE gpm_indexer_rw"))
+        return reconcile_pending_in(connection, KEY)
+
+
+def test_reconcile_applies_a_stored_event_once_and_a_second_call_is_a_no_op(scene: Scene) -> None:
+    scene.register()
+    store_event_without_projection(scene)  # crash here: the checkpoint is past the event, the intent is still pending
+    assert scene.row()["pending_action_id"] is not None
+    # no observation of this head yet: the guard refuses and the intent stays pending
+    reconcile_refused(scene)
+    assert scene.row()["pending_action_id"] is not None
+    scene.verify()  # the consumer observes the head first
+    assert reconcile(scene) == 1
+    row = scene.row()
+    assert (row["chain_version"], row["chain_active"], row["wallet"], row["pending_action_id"]) == (1, True, WALLET, None)
+    assert row["block_number"] == scene.head and row["log_index"] == 0
+    version = row["version"]
+    assert reconcile(scene) == 0  # idempotent: a cleared row is not touched
+    assert scene.row()["version"] == version
+
+
+def test_reconcile_applies_every_kind_in_order_and_deactivation_keeps_the_wallet(registered: Scene) -> None:
+    registered.prepare("DEACTIVATE")
+    store_event_without_projection(registered)
+    registered.verify()
+    assert reconcile(registered) == 1
+    row = registered.row()
+    assert (row["chain_version"], row["chain_active"], row["wallet"], row["pending_action_id"]) == (2, False, WALLET, None)
+    registered.prepare("REACTIVATE")
+    store_event_without_projection(registered)
+    registered.verify()
+    assert reconcile(registered) == 1
+    assert registered.row()["chain_active"] is True and registered.row()["chain_version"] == 3
+
+
+def test_reconcile_restarts_from_the_advanced_checkpoint_with_no_new_events(scene: Scene) -> None:
+    scene.register()
+    store_event_without_projection(scene)  # crash after the event and the checkpoint committed
+    scene.verify()  # the restarted cycle observes the current head; it adds no event and no block
+    head = scene.head
+    assert reconcile(scene) == 1
+    assert scene.row()["pending_action_id"] is None and scene.head == head
+    assert reconcile(scene) == 0
+
+
+def test_reconcile_refuses_a_stale_verification_and_keeps_the_intent_pending(scene: Scene) -> None:
+    scene.register()
+    scene.verify()  # an observation of block 10 ...
+    store_event_without_projection(scene)  # ... and the checkpoint has since moved to the event's block
+    reconcile_refused(scene)
+    assert scene.row()["pending_action_id"] is not None and scene.row()["chain_version"] == 0
+    scene.verify()
+    assert reconcile(scene) == 1
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"topic0": TOPIC0["UPDATE"]},  # another kind's event signature
+        {"version": 7},  # a version that is not the pending expected version + 1
+        {"ref": h(0x7E1)},  # another provider reference
+        {"wallet": b"\x55" * 20},  # another wallet than the pending intent's
+    ],
+    ids=["kind", "version", "provider-ref", "wallet"],
+)
+def test_reconcile_keeps_the_intent_pending_for_a_mismatched_stored_event(
+    scene: Scene, overrides: dict[str, object]
+) -> None:
+    scene.register()
+    store_event_without_projection(scene, **overrides)
+    scene.verify()
+    reconcile_refused(scene)
+    row = scene.row()
+    assert row["pending_action_id"] is not None and row["chain_version"] == 0
+
+
+def test_reconcile_leaves_a_pending_row_with_no_stored_event_pending(scene: Scene) -> None:
+    scene.register()
+    scene.verify()
+    assert reconcile(scene) == 0
+    assert scene.row()["pending_action_id"] is not None and scene.row()["chain_version"] == 0
+
+
+def test_reconcile_does_not_use_an_event_of_another_digest_or_stream(scene: Scene) -> None:
+    action_id, digest = scene.register()
+    other = b"\x23" * 32
+    with scene.owner.begin() as connection:
+        for number in (10, 11):
+            connection.execute(
+                text(
+                    "INSERT INTO chain_blocks (chain_id, contract, deployment_id, block_number, block_hash,"
+                    " parent_hash, block_timestamp) VALUES (:chain, :contract, :other, :n, :hash, :parent, :n)"
+                ),
+                {"chain": CHAIN, "contract": REGISTRY, "other": other, "n": number, "hash": h(number), "parent": h(number - 1)},
             )
-        ).scalars().all()
-    pytest.skip("DIAGNOSTIC DEFS: " + " || ".join(" ".join(row.split()) for row in rows))
+            if number == 10:
+                connection.execute(
+                    text(
+                        "INSERT INTO indexer_checkpoints (chain_id, contract, deployment_id, deploy_block_number,"
+                        " block_number, block_hash) VALUES (:chain, :contract, :other, 10, 10, :hash)"
+                    ),
+                    {"chain": CHAIN, "contract": REGISTRY, "other": other, "hash": h(10)},
+                )
+        connection.execute(
+            text(
+                "INSERT INTO chain_events (chain_id, tx_hash, log_index, contract, deployment_id, block_number,"
+                " block_hash, topics, data, action_id, action_digest) VALUES (:chain, :tx, 0, :contract, :other, 11,"
+                " :hash, :topics, :data, :action, :digest)"
+            ),
+            {
+                "chain": CHAIN, "tx": h(0x9999), "contract": REGISTRY, "other": other, "hash": h(11),
+                "topics": [TOPIC0["REGISTER"], scene.ref, b"\x00" * 12 + WALLET, action_id],
+                "data": (1).to_bytes(32, "big") + digest, "action": action_id, "digest": digest,
+            },
+        )
+        connection.execute(
+            text("UPDATE indexer_checkpoints SET block_number = 11, block_hash = :hash WHERE deployment_id = :other"),
+            {"hash": h(11), "other": other},
+        )
+    scene.verify()
+    assert reconcile(scene) == 0  # the only event with that action id and digest lies under another stream
+    assert scene.row()["pending_action_id"] is not None

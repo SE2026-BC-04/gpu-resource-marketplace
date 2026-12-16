@@ -507,7 +507,7 @@ def _constraint_names(kind: type) -> set[str]:
 
 def test_metadata_contains_exactly_the_ten_phase_1b_six_phase_2b_and_seventeen_phase_3_tables() -> None:
     assert set(Base.metadata.tables) == ALL_TABLES
-    assert len(ALL_TABLES) == 33
+    assert len(ALL_TABLES) == 35
 
 
 def test_every_table_has_a_named_primary_key() -> None:

@@ -1149,8 +1149,51 @@ _PROVIDER_COLUMN_QUERY = text("""
     WHERE c.relnamespace = 'public'::pg_catalog.regnamespace
       AND c.relname = ANY(CAST(:tables AS pg_catalog.text[]))
 """)
+# ``pg_get_constraintdef`` of the four CHECKs of 0025 as PostgreSQL 16 prints them (taken from CI output). A same-name
+# CHECK with another body is drift.
+PROVIDER_CHECK_DEFINITIONS = {
+    "ck_indexer_stream_verifications_values": (
+        'CHECK (COALESCE(((chain_id >= 0) AND (octet_length(contract) = 20) AND (contract <> '
+        "decode(repeat('00'::text, 20), 'hex'::text)) AND (octet_length(deployment_id) = 32) AND "
+        "(deployment_id <> decode(repeat('00'::text, 32), 'hex'::text)) AND (verified_block_number >= 0) "
+        'AND (octet_length(verified_block_hash) = 32) AND (verified_generation >= 0)), false))'
+    ),
+    "ck_provider_registrations_identity": (
+        'CHECK (COALESCE(((chain_id >= 0) AND (octet_length(contract) = 20) AND (contract <> '
+        "decode(repeat('00'::text, 20), 'hex'::text)) AND (octet_length(deployment_id) = 32) AND "
+        "(deployment_id <> decode(repeat('00'::text, 32), 'hex'::text)) AND (octet_length(provider_ref) = "
+        "32) AND (provider_ref <> decode(repeat('00'::text, 32), 'hex'::text))), false))"
+    ),
+    "ck_provider_registrations_pending": (
+        'CHECK (COALESCE((((pending_action_id IS NULL) AND (num_nonnulls(pending_kind, '
+        'pending_action_digest, pending_expected_version, pending_binding_id, pending_binding_version, '
+        'pending_wallet) = 0)) OR ((pending_action_id IS NOT NULL) AND (octet_length(pending_action_id) = '
+        "32) AND (pending_action_id <> decode(repeat('00'::text, 32), 'hex'::text)) AND (pending_kind IS "
+        "NOT NULL) AND ((pending_kind)::text = ANY ((ARRAY['REGISTER'::character varying, "
+        "'UPDATE'::character varying, 'DEACTIVATE'::character varying, 'REACTIVATE'::character "
+        'varying])::text[])) AND (pending_action_digest IS NOT NULL) AND '
+        '(octet_length(pending_action_digest) = 32) AND (pending_action_digest <> '
+        "decode(repeat('00'::text, 32), 'hex'::text)) AND (pending_expected_version IS NOT NULL) AND "
+        "(pending_expected_version >= 0) AND (((pending_kind)::text = 'REGISTER'::text) = "
+        "(pending_expected_version = 0)) AND CASE WHEN ((pending_kind)::text = 'DEACTIVATE'::text) THEN "
+        '(num_nonnulls(pending_binding_id, pending_binding_version, pending_wallet) = 0) ELSE '
+        '((num_nonnulls(pending_binding_id, pending_binding_version, pending_wallet) = 3) AND '
+        '(pending_binding_version >= 1) AND (octet_length(pending_wallet) = 20) AND (pending_wallet <> '
+        "decode(repeat('00'::text, 20), 'hex'::text))) END)), false))"
+    ),
+    "ck_provider_registrations_projection": (
+        'CHECK (COALESCE(((chain_version >= 0) AND (version >= 1) AND ((chain_version > 0) OR (NOT '
+        'chain_active)) AND (num_nonnulls(wallet, wallet_binding_id, wallet_binding_version, '
+        'block_number, tx_hash, log_index) = CASE WHEN (chain_version = 0) THEN 0 ELSE 6 END) AND '
+        "((wallet IS NULL) OR ((octet_length(wallet) = 20) AND (wallet <> decode(repeat('00'::text, 20), "
+        "'hex'::text)))) AND ((wallet_binding_version IS NULL) OR (wallet_binding_version >= 1)) AND "
+        '((block_number IS NULL) OR (block_number >= 0)) AND ((tx_hash IS NULL) OR (octet_length(tx_hash) '
+        '= 32)) AND ((log_index IS NULL) OR (log_index >= 0))), false))'
+    ),
+}
 _PROVIDER_CONSTRAINT_QUERY = text("""
     SELECT rel.relname AS table_name, c.conname AS name, c.contype AS kind, c.convalidated AS validated,
+           pg_catalog.pg_get_constraintdef(c.oid) AS definition,
            NOT c.condeferrable AND c.confupdtype IN ('a', ' ') AND c.confmatchtype IN ('s', ' ') AS plain,
            c.confdeltype AS delete_action, ref.relname AS ref_table,
            ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(num, ord)
@@ -1215,6 +1258,8 @@ def _provider_registration_shape(connection: Connection, found: list[Problem]) -
         shape = (row["kind"], tuple(row["columns"]) if kind != "c" else tuple(sorted(row["columns"])))
         wanted = (kind, cols if kind != "c" else tuple(sorted(cols)))
         if shape != wanted or not row["validated"]:
+            found.append(Problem(ProblemCode.PROVIDER_CONSTRAINT_SHAPE, key[1]))
+        elif kind == "c" and row["definition"] != PROVIDER_CHECK_DEFINITIONS[key[1]]:
             found.append(Problem(ProblemCode.PROVIDER_CONSTRAINT_SHAPE, key[1]))
         elif kind == "f" and (
             (row["ref_table"], tuple(row["ref_columns"]), row["delete_action"]) != (ref_table, ref_cols, delete_action)
