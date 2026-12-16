@@ -8,7 +8,7 @@ authority records the intent with its relay action in one transaction, and only 
   with the finalized version and never trusted as a source.
 * One open action per record: while it is open every further request is refused.
 * Deactivation needs no wallet and is not stopped by a security hold; the other three are.
-* An unknown COMMIT is read back under the same action identity. A second action is never made.
+* An unknown COMMIT is read back: the same row and the whole intent, or the outcome stays unknown. No second action.
 
 The codes of :class:`ProviderServiceError` are internal: no HTTP route or public DTO exists for this service.
 """
@@ -212,14 +212,14 @@ class ProviderRegistrationService:
                 enqueue=enqueue,
             )
         except CommitOutcomeUnknown:
-            self._read_back(provider_ref, action.action_id)
+            self._read_back(provider_ref, row_id, intent)
         return accepted
 
-    def _read_back(self, provider_ref: bytes, action_id: bytes) -> None:
-        """Accepted only when our own action is the open one. Anything else stays unknown: no retry."""
+    def _read_back(self, provider_ref: bytes, row_id: UUID, intent: PendingIntent) -> None:
+        """Accepted only when our row holds exactly our open intent. Anything else stays unknown: no retry."""
         try:
             state = self._authority.read(self._registry, provider_ref)
         except Exception:  # noqa: BLE001 - no read, so no claim about the outcome
             raise ProviderServiceError("OUTCOME_UNKNOWN") from None
-        if state is None or state.pending is None or state.pending.action_id != action_id:
+        if state is None or state.row_id != row_id or state.pending != intent:
             raise ProviderServiceError("OUTCOME_UNKNOWN")
