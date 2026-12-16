@@ -661,6 +661,8 @@ def test_postgres_scheduler_runner_uses_operation_bound_cleanup_and_reconciles_u
             stop_event=stop,
             claims_allowed=True,
             heartbeat=heartbeat,
+            report_transient=lambda _error: None,
+            report_recovered=lambda: None,
         )
         try:
             await runner(context)
@@ -785,6 +787,8 @@ def test_scheduler_skips_unready_signers_and_advances_cursor_for_other_listings(
             stop_event=stop,
             claims_allowed=True,
             heartbeat=heartbeat,
+            report_transient=lambda _error: None,
+            report_recovered=lambda: None,
         )
         try:
             await runner(context)
@@ -885,6 +889,8 @@ def test_scheduler_security_hold_alerts_and_continues_unrelated_listing(
             stop_event=stop,
             claims_allowed=True,
             heartbeat=heartbeat,
+            report_transient=lambda _error: None,
+            report_recovered=lambda: None,
         )
         try:
             with caplog.at_level(logging.WARNING):
@@ -1075,7 +1081,9 @@ def test_scheduler_owned_allocation_reconciles_after_caller_cancellation(monkeyp
             reconciled.append(expected)
             return adapter.submit(_with_clean_report(lambda: AllocationCommitted(expected[1], expected[2], expected[3], 'RUNNING', 'ACTIVE')))
         monkeypatch.setattr(adapter, 'submit_allocation_reconciliation', reconcile)
-        task = asyncio.create_task(adapter.resolve_allocation(adapter.submit(allocate), object()))
+        task = asyncio.create_task(
+            adapter.resolve_allocation(lambda: adapter.submit(allocate), object())
+        )
         try:
             assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 2), 3)
             task.cancel()
@@ -1102,7 +1110,9 @@ def test_scheduler_unresolved_allocation_prevents_owner_drain(monkeypatch):
         monkeypatch.setattr(adapter, 'submit_allocation_reconciliation', lambda unit, *, expected: adapter.submit(_with_clean_report(lambda: AllocationUnknown())))
         try:
             with pytest.raises(RuntimeError, match='unresolved'):
-                await adapter.resolve_allocation(adapter.submit(_with_clean_report(lambda: unknown)), object())
+                await adapter.resolve_allocation(
+                    lambda: adapter.submit(_with_clean_report(lambda: unknown)), object()
+                )
             with pytest.raises(ManagerResourceOutcomeDeliveryError) as error:
                 await adapter.drain()
             assert (str(unknown.job_id), str(unknown.attempt_id)) in error.value.unresolved_owner_identities
@@ -1131,7 +1141,9 @@ def test_scheduler_owner_drain_survives_repeated_cancellation(monkeypatch):
             assert release.wait(3)
             _report_clean(report)
             return unknown
-        waiter = asyncio.create_task(adapter.resolve_allocation(adapter.submit(allocate), object()))
+        waiter = asyncio.create_task(
+            adapter.resolve_allocation(lambda: adapter.submit(allocate), object())
+        )
         drain = None
         try:
             assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 2), 3)
@@ -1219,8 +1231,14 @@ def test_native_late_allocation_keeps_ownership_until_reconciliation(native_worl
         waiter = cleanup = None
         try:
             proof = await signer.for_worker(UUID(worker_id))
-            handle = adapter.submit_allocation_transaction(unit, listing_id=UUID(listing_id), signer=proof)
-            waiter = asyncio.create_task(adapter.resolve_allocation(handle, unit))
+            waiter = asyncio.create_task(
+                adapter.resolve_allocation(
+                    lambda: adapter.submit_allocation_transaction(
+                        unit, listing_id=UUID(listing_id), signer=proof
+                    ),
+                    unit,
+                )
+            )
             assert await asyncio.wait_for(asyncio.to_thread(committed.wait, 5), 6)
             waiter.cancel()
             with pytest.raises(asyncio.CancelledError):
