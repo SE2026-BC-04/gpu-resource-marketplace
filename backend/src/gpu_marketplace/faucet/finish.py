@@ -198,11 +198,13 @@ class ClaimFinisher:
         if view.state is ClaimStatus.RESERVED:
             if write is CloseWrite.CLOSED or write is CloseWrite.TERMINAL:
                 raise FaucetStoreConflict
+            if write is CloseWrite.STALE_VERSION and view.version == expected_version:
+                raise FaucetStoreConflict  # the claim is not stale: it is at the version that was sent
             if write is None and view.version == expected_version:
                 return FinishOutcome(FinishStatus.KEPT_RESERVED, None, view.version)  # the unknown commit was lost
             return FinishOutcome(FinishStatus.STALE_VERSION, None, view.version)
         if write is CloseWrite.TERMINAL or write is CloseWrite.STALE_VERSION:
             return FinishOutcome(FinishStatus.REPLAY, view.state, view.version)  # another finish won
-        if view.state is not target:
-            raise FaucetStoreConflict  # not the state this call closed it to
+        if view.state is not target or view.version <= expected_version:
+            raise FaucetStoreConflict  # not the state, or not the version step, of a close by this compare and set
         return FinishOutcome(FinishStatus.CLOSED, view.state, view.version)
