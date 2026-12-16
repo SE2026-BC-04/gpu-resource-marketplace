@@ -103,13 +103,24 @@ def database(owner: Engine, alembic_config: Config) -> Engine:  # noqa: F811
 
 
 @pytest.fixture
-def candidate(database: Engine) -> Engine:
-    """The migrated database with the two inert installations the deployment and the G4 revision would make."""
+def shipped(database: Engine) -> Engine:
+    """The migrated database with the installations the deployment and the G4 revision would make, and nothing else:
+    ``gpm_admission_owner`` holds exactly the privileges the revision grants (no ``workers (user_id)``)."""
     with database.begin() as connection:
         set_pin(connection, terms().deployment)
         set_registry(connection, REGISTRY, "1 hour")
         connection.exec_driver_sql(gate_body(True))
     return database
+
+
+@pytest.fixture
+def candidate(shipped: Engine) -> Engine:
+    """``shipped`` plus the one test device that is NOT part of this revision: the request for ``SELECT (user_id)`` on
+    ``workers`` is separate (TV1, #292), so the admission success paths run with the grant the owner would hold if that
+    request is approved. Fixture authority only; ``shipped`` shows the revision without it."""
+    with shipped.begin() as connection:
+        connection.exec_driver_sql("GRANT SELECT (user_id) ON public.workers TO gpm_admission_owner")
+    return shipped
 
 
 def set_pin(connection: Connection, stream: DeploymentKey) -> None:
@@ -1297,7 +1308,8 @@ def test_placeholder(test_id: str) -> None:
 # --- the dedicated owner (DEC-P3-BADMIT-G3-02) ------------------------------------------------
 
 
-def test_the_readiness_probe_accepts_exactly_the_shipped_capability(candidate) -> None:  # noqa: ANN001
+def test_the_readiness_probe_accepts_exactly_the_shipped_capability(shipped) -> None:  # noqa: ANN001
+    candidate = shipped
     from gpu_marketplace.common.rollout_readiness import admission_problems
 
     with candidate.connect() as connection:
@@ -1320,7 +1332,8 @@ def test_the_owner_is_nologin_has_no_member_and_cannot_be_assumed_by_a_runtime_l
             connection.exec_driver_sql("SET ROLE gpm_admission_owner")
 
 
-def test_the_owner_privileges_are_exactly_the_derived_matrix(candidate) -> None:  # noqa: ANN001
+def test_the_owner_privileges_are_exactly_the_derived_matrix(shipped) -> None:  # noqa: ANN001
+    candidate = shipped
     from gpu_marketplace.common.admission_capability import OWNER_GRANTS
 
     expected = {(p, table, column) for p, table, columns in OWNER_GRANTS for column in columns}
@@ -1582,3 +1595,40 @@ def test_ba07_no_runtime_role_can_call_the_registry_inputs_or_widen_its_provider
                  " WHERE r.rolname = 'gpm_admission_owner'")
         ).scalar_one()
     assert callable_by == [] and owner_member_of == 0
+
+
+# --- the Worker account read: two callers, separately (TV1, #292) ---------------------------------
+
+
+def test_the_shipped_owner_cannot_read_the_worker_account_and_a_new_admission_fails_closed(  # noqa: ANN001
+    shipped, store, unit, market
+) -> None:
+    """Effective privilege and actual read result at the canonical query boundary, for ``gpm_admission_owner`` only."""
+    intent_id = funded_intent(store, market)
+    seed_escrow(shipped, terms())
+    with shipped.connect() as connection:
+        effective = connection.execute(
+            text("SELECT has_column_privilege('gpm_admission_owner', 'public.workers', 'user_id', 'SELECT')")
+        ).scalar_one()
+    with pytest.raises(DBAPIError, match="permission denied"), shipped.begin() as connection:
+        connection.exec_driver_sql("SET LOCAL ROLE gpm_admission_owner")  # the owner's own read of the exact column
+        connection.exec_driver_sql("SELECT user_id FROM public.workers")
+    assert effective is False
+
+    assert build(unit).admit(intent_id=intent_id, client_id=market[0], correlation_id=CORRELATION).result is (
+        AdmitResult.PROVIDER_STALE
+    )
+    _unchanged(shipped, intent_id)
+
+
+def test_the_api_identity_reads_the_worker_account_through_its_own_privilege(shipped, logins, market) -> None:  # noqa: ANN001
+    """The other caller: the API login (the identity of #282's trusted snapshot) holds ``workers`` ``SELECT`` already.
+    A ``SECURITY DEFINER`` body runs as the owner, so that privilege is not available to the admission function."""
+    with shipped.connect() as connection:
+        effective = connection.execute(
+            text("SELECT has_column_privilege('gpm_api_rw', 'public.workers', 'user_id', 'SELECT')")
+        ).scalar_one()
+    engine = logins.track(create_engine(logins.url(API_LOGIN)))
+    with engine.connect() as connection:
+        read = connection.execute(text("SELECT count(user_id) FROM public.workers")).scalar_one()
+    assert effective is True and read >= 1
