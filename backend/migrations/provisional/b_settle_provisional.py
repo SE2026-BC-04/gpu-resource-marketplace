@@ -53,6 +53,26 @@ RUNTIME_GRANTS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = tuple(
     )
 )
 
+def _held(key: str, modes: str) -> str:
+    """Proof that this backend already holds the advisory lock ``key`` in one of ``modes`` (the pattern of 0015)."""
+    return (
+        "EXISTS (SELECT 1 FROM pg_catalog.pg_locks k"
+        " JOIN pg_catalog.pg_database d ON d.oid = k.database AND d.datname = pg_catalog.current_database()"
+        " WHERE k.locktype = 'advisory' AND k.granted AND k.pid = pg_catalog.pg_backend_pid() AND k.objsubid = 1"
+        f" AND k.mode IN ({modes})"
+        f" AND ((k.classid::bigint << 32) | k.objid::bigint) = pg_catalog.hashtextextended({key}, 0))"
+    )
+
+
+_SHARE = "'ShareLock', 'ExclusiveLock'"
+_EXCLUSIVE = "'ExclusiveLock'"
+_WORKER_KEY = "'gpm:worker-key:' || v_worker::text"
+_INTENT_KEY = "'settle:' || NEW.obligation_id::text"
+_STREAM_KEY = "'chain_index:' || v_chain::text || ':' || encode(v_contract, 'hex') || ':' || encode(v_deployment, 'hex')"
+# The caller-declared checkpoint freshness bound. There is no database-resident approved bound (PENDING_PARAMS): without it
+# the guard fails closed. The adapter sets it from its own required ``max_checkpoint_age``.
+FRESHNESS_SETTING = "gpm.settle_checkpoint_max_age_seconds"
+
 _REFUSE = (
     "RAISE EXCEPTION 'settle_backstop_refused' USING ERRCODE = 'integrity_constraint_violation', "
     "CONSTRAINT = TG_NAME;"
@@ -62,8 +82,8 @@ POLICY_SQL = (
     f"CREATE POLICY {POLICY} ON public.chain_actions AS PERMISSIVE FOR INSERT TO {GROUP} WITH CHECK (kind = 'SETTLE')"
 )
 
-# The database copy of settlement/policy.py. Lock order where applicable: Worker fence (shared, canonical key) -> intent
-# (immutable once decided, plain read) -> stream (shared, the Indexer's key) -> Job (FOR SHARE). The Worker hold is read
+# The database copy of settlement/policy.py. Pre-held fences, canonical order Worker (shared) -> intent (exclusive) ->
+# Listing (FOR UPDATE NOWAIT) -> stream (shared) -> Job (FOR SHARE); no-Job: intent -> stream. The Worker hold is read
 # in a LATER statement than the fence. '168 hours' is elapsed time, never calendar days.
 FUNCTION_SQL = f"""
 CREATE FUNCTION public.{FUNCTION}() RETURNS trigger
@@ -76,7 +96,7 @@ DECLARE
     v_payer bytea; v_payee bytea; v_amount numeric; v_expires bigint; v_quoted timestamptz;
     v_worker uuid; v_status text; v_reason text; v_terminal timestamptz;
     v_initial text; v_category text; v_effective text; v_by uuid; v_version smallint; v_found boolean;
-    v_dispute uuid; v_dstatus text; v_ddecision text; v_expected smallint; v_held boolean;
+    v_listing uuid; v_age numeric; v_dispute uuid; v_dstatus text; v_ddecision text; v_expected smallint; v_held boolean;
 BEGIN
     SELECT state, job_id, chain_id, contract, deployment_id, escrow_id, payer, payee, amount, expires_at,
            quote_committed_at
@@ -89,23 +109,54 @@ BEGIN
         {_REFUSE}
     END IF;
 
+    -- Pre-held fences (the pattern of 0015 and 0025): this guard never waits for a lock that the canonical order puts
+    -- earlier than one the caller may already hold, so it cannot add a reverse edge. A caller that has not taken the
+    -- fences in the order Worker -> intent -> Listing -> stream -> Job is refused, not serialized. What is held may be a
+    -- session lock; the try form extends it to the transaction and never waits.
     IF v_state = 'ADMITTED' THEN
-        SELECT worker_id INTO v_worker FROM public.jobs WHERE id = v_job;
-        IF v_worker IS NULL THEN {_REFUSE} END IF;
-        PERFORM pg_advisory_xact_lock_shared(hashtextextended('gpm:worker-key:' || v_worker::text, 0));
+        SELECT worker_id, listing_id INTO v_worker, v_listing FROM public.jobs WHERE id = v_job;
+        IF v_worker IS NULL OR v_listing IS NULL THEN {_REFUSE} END IF;
+        IF NOT {_held(_WORKER_KEY, _SHARE)}
+           OR NOT pg_try_advisory_xact_lock_shared(hashtextextended({_WORKER_KEY}, 0)) THEN {_REFUSE} END IF;
     ELSIF v_state <> 'ABORTED_NO_JOB' THEN
         {_REFUSE}
     END IF;
 
-    PERFORM pg_advisory_xact_lock_shared(hashtextextended(
-        'chain_index:' || v_chain::text || ':' || encode(v_contract, 'hex') || ':' || encode(v_deployment, 'hex'), 0));
+    IF NOT {_held(_INTENT_KEY, _EXCLUSIVE)}
+       OR NOT pg_try_advisory_xact_lock(hashtextextended({_INTENT_KEY}, 0)) THEN
+        {_REFUSE}
+    END IF;
 
-    IF NOT EXISTS (SELECT 1 FROM public.indexer_checkpoints
-                    WHERE chain_id = v_chain AND contract = v_contract AND deployment_id = v_deployment
-                      AND quarantine_reason IS NULL)
+    IF v_state = 'ADMITTED' THEN
+        BEGIN
+            PERFORM 1 FROM public.gpu_listings WHERE id = v_listing AND worker_id = v_worker FOR UPDATE NOWAIT;
+        EXCEPTION WHEN lock_not_available THEN
+            {_REFUSE}
+        END;
+        IF NOT FOUND THEN {_REFUSE} END IF;
+    END IF;
+
+    IF NOT {_held(_STREAM_KEY, _SHARE)}
+       OR NOT pg_try_advisory_xact_lock_shared(hashtextextended({_STREAM_KEY}, 0)) THEN
+        {_REFUSE}
+    END IF;
+
+    v_age := NULLIF(pg_catalog.current_setting('{FRESHNESS_SETTING}', true), '')::numeric;
+    IF v_age IS NULL OR v_age <= 0 THEN
+        {_REFUSE}
+    END IF;
+    SELECT true INTO v_found
+      FROM public.indexer_checkpoints c
+      JOIN public.chain_blocks b ON b.chain_id = c.chain_id AND b.contract = c.contract
+           AND b.deployment_id = c.deployment_id AND b.block_number = c.block_number AND b.block_hash = c.block_hash
+     WHERE c.chain_id = v_chain AND c.contract = v_contract AND c.deployment_id = v_deployment
+       AND c.quarantine_reason IS NULL
+       AND clock_timestamp() - to_timestamp(b.block_timestamp) <= make_interval(secs => v_age::double precision);
+    IF v_found IS NOT TRUE
        OR NOT EXISTS (SELECT 1 FROM public.chain_escrows
                        WHERE chain_id = v_chain AND contract = v_contract AND deployment_id = v_deployment
-                         AND escrow_id = v_escrow AND state = 2 AND binding_tx_hash IS NOT NULL
+                         AND escrow_id = v_escrow AND state = 2
+                         AND binding_tx_hash IS NOT NULL AND binding_log_index IS NOT NULL
                          AND payer = v_payer AND payee = v_payee AND amount = v_amount AND expires_at = v_expires) THEN
         {_REFUSE}
     END IF;

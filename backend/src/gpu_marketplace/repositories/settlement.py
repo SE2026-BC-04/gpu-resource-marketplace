@@ -283,6 +283,11 @@ class PostgresSettlementStore:
             action_id=proposed_action_id,
             obligation_id=intent_id,
         )
+        # The backstop of the database re-judges the evidence with this caller-declared bound and fails closed without it.
+        tx.execute(
+            text("SELECT set_config('gpm.settle_checkpoint_max_age_seconds', :seconds, true)"),
+            {"seconds": repr(self._age.total_seconds())},
+        )
         if enqueue_action(tx, action) is not EnqueueResult.CREATED:
             return SettleResult(SettleOutcome.CONFLICT)  # an action id owned by another obligation
         created, _ = self._stored(tx, intent_id, intent)

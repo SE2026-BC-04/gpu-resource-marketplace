@@ -429,12 +429,38 @@ INSERT = (
 )
 
 
-def direct(engine: Engine, one: World, decision: int, *, escrow: bytes | None = None) -> None:
+FENCES = ("worker", "intent", "stream")
+FRESH = "3600"
+
+
+def take_fences(connection: Connection, one: World, fences: tuple[str, ...], age: str | None) -> None:
+    """What the adapter holds when it inserts: the canonical keys of the Worker, the intent and the stream, and the bound."""
+    if "worker" in fences and one.worker_id is not None:
+        connection.execute(
+            text("SELECT pg_advisory_xact_lock_shared(hashtextextended('gpm:worker-key:' || CAST(:w AS text), 0))"),
+            {"w": one.worker_id},
+        )
+    if "intent" in fences:
+        connection.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended('settle:' || CAST(:i AS text), 0))"), {"i": one.intent_id}
+        )
+    if "stream" in fences:
+        name = f"chain_index:{one.stream.chain_id}:{one.stream.contract.hex()}:{one.stream.deployment_id.hex()}"
+        connection.execute(text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:name, 0))"), {"name": name})
+    if age is not None:
+        connection.execute(text("SELECT set_config('gpm.settle_checkpoint_max_age_seconds', :age, true)"), {"age": age})
+
+
+def direct(
+    engine: Engine, one: World, decision: int, *, escrow: bytes | None = None, fences: tuple[str, ...] = FENCES,
+    age: str | None = FRESH, inside=None,  # noqa: ANN001
+) -> None:
     action = FixtureFactory().build(
         escrow=EscrowRef(one.stream, escrow or one.escrow), decision=Decision(decision), action_id=new_id(),
         obligation_id=one.intent_id,
     )
     with engine.begin() as connection:
+        take_fences(connection, one, fences, age)
         connection.execute(
             text(INSERT),
             {
@@ -444,6 +470,8 @@ def direct(engine: Engine, one: World, decision: int, *, escrow: bytes | None = 
                 "business": action.business_id, "obligation": one.intent_id,
             },
         )
+        if inside is not None:
+            inside()
 
 
 def refused(engine: Engine, one: World, decision: int, **kwargs: object) -> str:
@@ -529,19 +557,7 @@ def test_bset_n_33_the_delta_refuses_a_second_upgrade_and_a_downgrade_over_evide
     with pytest.raises(Exception, match="already exist"), database.begin() as connection:
         delta.apply_upgrade(connection, script)
     one = world(database)
-    action = FixtureFactory().build(
-        escrow=EscrowRef(one.stream, one.escrow), decision=Decision.PAY, action_id=new_id(), obligation_id=one.intent_id
-    )
-    with database.begin() as connection:  # the owner is not a Manager: the SETTLE row is evidence
-        connection.execute(
-            text(INSERT),
-            {
-                "id": uuid4(), "chain": one.stream.chain_id, "contract": one.stream.contract,
-                "deployment": one.stream.deployment_id, "action": action.action_id, "selector": action.selector,
-                "calldata": action.calldata, "decision": 1, "digest": action.expected_digest,
-                "business": action.business_id, "obligation": one.intent_id,
-            },
-        )
+    direct(database, one, 1)  # the owner is not a Manager: the SETTLE row is evidence
     with pytest.raises(Exception, match="evidence"), database.begin() as connection:
         delta.apply_downgrade(connection, script)
     with database.begin() as connection:
@@ -552,3 +568,112 @@ def test_bset_n_33_the_delta_refuses_a_second_upgrade_and_a_downgrade_over_evide
         delta.apply_downgrade(connection, script)
     with database.begin() as connection:
         delta.apply_upgrade(connection, script)
+
+
+# --- the backstop takes no lock out of order and does not guess the evidence (R290-05, R290-06, R290-08) ---------
+
+
+@pytest.mark.parametrize(
+    "missing", [("intent", "stream"), ("worker", "stream"), ("worker", "intent")], ids=("no-worker", "no-intent", "no-stream")
+)
+def test_bset_n_34_r290_06_a_direct_insert_without_a_canonical_fence_is_refused(database, manager_engine, missing) -> None:  # noqa: ANN001
+    one = world(database)
+    assert refused(manager_engine, one, 1, fences=missing) == "trg_chain_actions_settle_backstop"
+    assert actions(database) == []
+
+
+def test_bset_n_34_r290_06_the_no_job_path_needs_only_the_intent_and_the_stream(database, manager_engine) -> None:  # noqa: ANN001
+    one = world(database, state="ABORTED_NO_JOB", categories=None)
+    assert refused(manager_engine, one, 2, fences=("stream",)) == "trg_chain_actions_settle_backstop"
+    assert refused(manager_engine, one, 2, fences=("intent",)) == "trg_chain_actions_settle_backstop"
+    direct(manager_engine, one, 2, fences=("intent", "stream"))
+    assert actions(database) == [("SETTLE", 2, one.intent_id)]
+
+
+@pytest.mark.parametrize("age", [None, "", "0", "-5"], ids=("absent", "empty", "zero", "negative"))
+def test_bset_n_35_r290_05_a_missing_or_invalid_freshness_bound_fails_closed(database, manager_engine, age) -> None:  # noqa: ANN001
+    one = world(database)
+    assert refused(manager_engine, one, 1, age=age) == "trg_chain_actions_settle_backstop"
+    assert actions(database) == []
+
+
+def test_bset_n_35_r290_05_a_stale_checkpoint_is_refused_by_the_database_with_the_declared_bound(database, manager_engine) -> None:  # noqa: ANN001
+    one = world(database, stamp_age=7200)
+    assert refused(manager_engine, one, 1, age="3600") == "trg_chain_actions_settle_backstop"
+    direct(manager_engine, one, 1, age="86400")  # the same evidence under a wider declared bound is fresh
+    assert len(actions(database)) == 1
+
+
+def blocked(database: Engine, *, minimum: int = 1) -> None:
+    """Waits (bounded) until another session is waiting on an advisory lock."""
+    deadline = time.monotonic() + 20
+    pause = threading.Event()
+    while time.monotonic() < deadline:
+        with database.connect() as connection:
+            waiting = connection.execute(
+                text("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
+            ).scalar_one()
+        if waiting >= minimum:
+            return
+        pause.wait(0.05)
+    raise AssertionError("no session is waiting for the lock")
+
+
+def test_bset_n_36_r290_06_a_direct_insert_that_commits_first_is_replayed_by_the_adapter(database, manager_engine) -> None:  # noqa: ANN001
+    one = world(database)
+    inserted, release = threading.Event(), threading.Event()
+    outcome: list = []
+
+    def hold() -> None:
+        inserted.set()
+        assert release.wait(30)
+
+    inserter = threading.Thread(target=direct, args=(manager_engine, one, 1), kwargs={"inside": hold})
+    inserter.start()
+    assert inserted.wait(30)
+    own = PostgresSettlementStore(make_unit(manager_engine), factory=FixtureFactory(), max_checkpoint_age=AGE)
+    decider = threading.Thread(target=lambda: outcome.append(own.decide(intent_id=one.intent_id, proposed_action_id=new_id())))
+    decider.start()
+    blocked(database)  # the adapter waits on the obligation the direct writer holds
+    assert outcome == []
+    release.set()
+    inserter.join()
+    decider.join()
+    assert outcome[0].outcome is SettleOutcome.ALREADY_DECIDED and outcome[0].settlement.decision is Decision.PAY
+    assert len(actions(database)) == 1
+
+
+class GatedFactory(FixtureFactory):
+    def __init__(self) -> None:
+        self.built, self.go = threading.Event(), threading.Event()
+
+    def build(self, **kwargs):  # noqa: ANN003, ANN201
+        self.built.set()
+        assert self.go.wait(30)
+        return super().build(**kwargs)
+
+
+def test_bset_n_36_r290_06_an_adapter_that_holds_the_fences_first_makes_the_direct_insert_lose(database, manager_engine) -> None:  # noqa: ANN001
+    one = world(database)
+    gated = GatedFactory()
+    own = PostgresSettlementStore(make_unit(manager_engine), factory=gated, max_checkpoint_age=AGE)
+    outcome: list = []
+    decider = threading.Thread(target=lambda: outcome.append(own.decide(intent_id=one.intent_id, proposed_action_id=new_id())))
+    decider.start()
+    assert gated.built.wait(30)  # the adapter holds Worker, intent, Listing, stream and Job
+    failure: list = []
+
+    def attempt() -> None:
+        try:
+            direct(manager_engine, one, 1)
+        except DBAPIError as error:
+            failure.append(error.orig.sqlstate)
+
+    inserter = threading.Thread(target=attempt)
+    inserter.start()
+    blocked(database)  # the direct writer waits on the intent fence the adapter holds
+    gated.go.set()
+    decider.join()
+    inserter.join()
+    assert outcome[0].outcome is SettleOutcome.ENQUEUED and failure == ["23505"]
+    assert len(actions(database)) == 1
