@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 
@@ -15,6 +16,7 @@ from gpu_marketplace.listings.service import ListingService
 from gpu_marketplace.repositories.listings import PostgresListingUnitOfWork
 
 from test_listing_versions_postgres import api_engine, database, logins, versions  # noqa: F401 - fixtures
+from test_rollout_readiness_postgres import owner  # noqa: F401 - required fixture for database
 from test_schema_constraints import add_listing, add_worker
 
 
@@ -63,3 +65,11 @@ def test_versioned_service_uses_real_owner_lock_and_database_versions(database: 
     )
     assert (cleared.price_per_gpu_second_base_units, cleared.listing_version, cleared.price_version) == (None, 3, 3)
     assert versions(database, listing) == (3, 3, None)
+    with database.connect() as connection:
+        audit = connection.execute(
+            text("SELECT metadata_redacted FROM audit_events WHERE subject_id = :listing "
+                 "AND event_type = 'LISTING_FUNDED_PRICE_UPDATE' AND outcome = 'SUCCESS'"),
+            {"listing": listing},
+        ).scalars().all()
+    assert len(audit) == 2
+    assert {tuple(row.items()) for row in audit} == {(("price_configured", True),), (("price_configured", False),)}
