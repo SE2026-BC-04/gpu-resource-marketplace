@@ -13,6 +13,7 @@ from uuid import UUID
 import pytest
 
 from gpu_marketplace.chain_relay.ports import ActionKind
+from gpu_marketplace.chain_relay.relay import validate_action
 from gpu_marketplace.common.chain_values import ChainValueError, DeploymentKey
 from gpu_marketplace.providers.action import ProviderActionBuilder
 from gpu_marketplace.providers.ports import ProviderKind
@@ -89,6 +90,11 @@ def test_identity_of_each_kind(kind, wallet, version, action_kind, selector, cal
     assert action.business_id == REF
     assert action.obligation_id == ROW
     assert action.decision is None
+
+
+@pytest.mark.parametrize(("kind", "wallet", "version"), [(case[0], case[1], case[2]) for case in CASES])
+def test_the_relay_accepts_each_action(kind, wallet, version):
+    validate_action(_build(kind, wallet, version))
 
 
 @pytest.mark.parametrize(
