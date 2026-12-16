@@ -313,6 +313,7 @@ def test_only_a_client_is_served_even_with_the_owners_id(database, store, client
                 principal=intruder, source_object_id=ref.object_id, request_key="snapshot-key-1"
             ),
             lambda: target.delete(principal=intruder, object_id=ref.object_id),
+            lambda: target.pin_attachment(principal=intruder, intent_id=client.user_id, ref=ref),
         ):
             rejected(call, ArtifactErrorCode.OBJECT_NOT_FOUND)
 
