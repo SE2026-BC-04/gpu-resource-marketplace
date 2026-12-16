@@ -1,16 +1,16 @@
 from __future__ import annotations
 
+import json
 from contextlib import AbstractContextManager
 from copy import deepcopy
-import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-import pytest
 from sqlalchemy.exc import OperationalError
 
 from gpu_marketplace.api.app import create_app
@@ -51,6 +51,20 @@ def test_manifest_projection_uses_cabi_top_level_and_constructor_identity() -> N
     assert projected.deployment_id == "0x" + "dd" * 32
     assert projected.contracts["JobEscrow"].stream_deployment_id == projected.deployment_id
     assert projected.contracts["ComputeToken"].reused is False
+
+    session = FakeSession(None)
+    PostgresNetworkExplorerReader(FakeSessions(session)).read(
+        manifest=projected,
+        after_escrow_id=None,
+    )
+    checkpoint_query, params = next(
+        (sql, params) for sql, params in session.statements if "FROM indexer_checkpoints" in sql
+    )
+    assert "deployment_id = :deployment_id" in checkpoint_query
+    assert params is not None
+    assert params["chain_id"] == 31337
+    assert params["contract"] == bytes.fromhex("33" * 20)
+    assert params["deployment_id"] == bytes.fromhex("dd" * 32)
 
 
 def test_reused_compute_token_keeps_its_prior_stream_deployment_identity() -> None:
