@@ -1222,6 +1222,11 @@ _PROVIDER_INDEX_QUERY = text("""
 """)
 
 
+def _flat(definition: str) -> str:
+    """A constraint definition with every run of whitespace (including the newlines of an indented CASE) as one space."""
+    return " ".join(definition.split())
+
+
 def provider_registration_problems(connection: Connection) -> list[Problem]:
     """Everything 0025 adds, for that revision's readback (catalog reads only)."""
     found: list[Problem] = []
@@ -1259,7 +1264,8 @@ def _provider_registration_shape(connection: Connection, found: list[Problem]) -
         wanted = (kind, cols if kind != "c" else tuple(sorted(cols)))
         if shape != wanted or not row["validated"]:
             found.append(Problem(ProblemCode.PROVIDER_CONSTRAINT_SHAPE, key[1]))
-        elif kind == "c" and row["definition"] != PROVIDER_CHECK_DEFINITIONS[key[1]]:
+        elif kind == "c" and _flat(row["definition"]) != PROVIDER_CHECK_DEFINITIONS[key[1]]:
+            # PostgreSQL indents a CASE inside a CHECK with newlines, so the text is compared with whitespace collapsed.
             found.append(Problem(ProblemCode.PROVIDER_CONSTRAINT_SHAPE, key[1]))
         elif kind == "f" and (
             (row["ref_table"], tuple(row["ref_columns"]), row["delete_action"]) != (ref_table, ref_cols, delete_action)
