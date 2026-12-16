@@ -82,7 +82,17 @@ DROP_SIGNATURES = (
 )
 
 
+def _log(message: str) -> None:
+    """Closed codes and object names only, to the server log: the Compose smoke hides the migration's stderr."""
+    safe = "".join(ch for ch in message if ch.isalnum() or ch in " _:,.()[]-")[:900]
+    try:
+        op.get_bind().exec_driver_sql(f"DO $log$ BEGIN RAISE WARNING '{safe}'; END $log$")
+    except Exception:  # noqa: BLE001 - diagnostics must never change the outcome
+        pass
+
+
 def refuse(message: str) -> RuntimeError:
+    _log("B-ADMIT refused: " + message)
     return RuntimeError(
         f"B-ADMIT admission refused: {message}. The revision is rolled back as a whole; nothing was changed"
     )
