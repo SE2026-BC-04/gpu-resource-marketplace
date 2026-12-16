@@ -1,7 +1,7 @@
 """B-ADMIT admission and abort on real PostgreSQL. PROPOSED, written and not run.
 
 The adapters (``repositories/escrow_admission.py``) call two ``SECURITY DEFINER`` functions of the dedicated owner role
-``gpm_admission_owner`` and a decision guard: migration ``0025_b_admit_admission`` installs them (exact text:
+``gpm_admission_owner`` and a decision guard: migration ``0026_b_admit_admission`` installs them (exact text:
 ``common/admission_capability.py``). ``b_admit_candidate_sql.py`` holds only what the deployment (manifest pin) and the
 G4 activation (cutover marker, abort gate) would replace, applied by the owner connection as a test device. ``gpm_api_app`` admits, ``gpm_manager_app`` aborts, and neither holds a table grant on the decision columns.
 Anything that waits on B04B-P (#295), B-SETTLE (#290), B-CLEAN or the relay is a skipped placeholder that names its
@@ -82,7 +82,7 @@ class _ProvenRollback(PostgresUnitOfWork):
         return CommitRolledBack("40001", super().write(lambda tx: Abandon(work(tx)), report=report).value)
 
 
-REVISION = "0025_b_admit_admission"
+REVISION = "0026_b_admit_admission"
 
 
 @pytest.fixture

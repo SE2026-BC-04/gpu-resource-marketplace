@@ -1,6 +1,6 @@
 """The B-ADMIT capability: two ``SECURITY DEFINER`` functions, the owner-based decision guard and the inert C-3 pair.
 
-Revision ``0025_b_admit_admission`` installs exactly these statements (``INSTALL``, one statement each) and the privileges
+Revision ``0026_b_admit_admission`` installs exactly these statements (``INSTALL``, one statement each) and the privileges
 of ``OWNER_GRANTS``. Source of the function bodies for the readiness fingerprints and for the native tests. Nothing here
 activates a funded path: the manifest pin returns no row, the cutover marker is ``NULL`` and the abort gate is ``false``.
 

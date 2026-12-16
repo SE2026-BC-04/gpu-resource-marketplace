@@ -29,7 +29,7 @@ RECEIPT = "0018_signed_result_read_grants"
 MATRIX = "0012_key_provisioning_grants"  # report()
 
 LOCK_TIMEOUT = "5s"
-APPROVED_HEADS = (revision, "0023_escrow_intent_schema", "0024_listing_versions", "0025_b_admit_admission")
+APPROVED_HEADS = (revision, "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations", "0026_b_admit_admission")
 GROUP = RoleNames().relay_group
 LOGIN = RoleNames().relay_login
 # Creation order; the reverse order drops them.

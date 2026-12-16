@@ -1,4 +1,4 @@
-"""Fixture authority for the B-ADMIT native tests. The capability itself is migration ``0025_b_admit_admission``.
+"""Fixture authority for the B-ADMIT native tests. The capability itself is migration ``0026_b_admit_admission``.
 
 ``gpu_marketplace.common.admission_capability`` holds the exact SQL the migration installs. This module only holds what
 the *deployment* (the manifest pin) and the *G4 activation revision* (cutover marker, abort gate) would replace, as test
