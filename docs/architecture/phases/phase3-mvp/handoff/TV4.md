@@ -50,3 +50,38 @@ trusted snapshot-to-`QuoteTerms` policy and typed signer, and TV5 owns
 create/commit/publish/release recovery. No funded route is enabled before the
 Listing and provider/payee fences, payer binding, provenance and separate
 deadlines are enforced.
+
+### Provisional preparation seam and refusals
+
+`prepare_quote_terms` consumes one TV2-authoritative
+`TrustedQuotePreparationSnapshot`: Listing ID, immutable Worker/account ID and
+current commercial facts; finalized GPURegistry provider ref/version/active
+payee and registration wallet-binding ID/version; and that Worker's current
+ACTIVE binding, scoped to the same account and chain. The separate payer
+binding is an ACTIVE account-and-chain-scoped read for the authenticated Client.
+The `QuoteDeploymentPins` registry and JobEscrow keys come from one validated
+manifest and must share chain ID and deployment ID but use their own distinct
+contract addresses. The provider projection is checked against the exact
+registry key; `QuoteTerms.deployment` is the exact escrow key. The mapper
+checks the provider binding ID, version and address, including rebinds to the
+same address. A `CurrentBinding` value alone does not prove account or chain;
+the authoritative read scope and later locked recheck establish that.
+
+For the TV5 consumer, internal `QuoteTermsRefusal` values map through the
+decided public contract in [DEC-P3-DLIST-COMMERCIAL-FENCE-02](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/277#issuecomment-7727447563):
+
+| Preparation result | Safe public direction |
+|---|---|
+| Paused/unpriced Listing → `LISTING_UNAVAILABLE`; mismatched Listing ID/current terms → `LISTING_CHANGED` | `409` with the same code and a generic message |
+| Missing/stale provider, registration or Worker binding → `PROVIDER_STALE`; missing/stale payer binding → `PAYER_BINDING_STALE`; missing/mismatched pin → `PIN_MISMATCH` | `409` with a generic message; never expose wallet/binding/incident details |
+| Invalid Client-controlled dimensions or amount over cap → `VALIDATION_ERROR` | `422` after the authoritative request and price policy check |
+| Malformed trusted Listing/provider/config/manifest facts → `DEPENDENCY_UNAVAILABLE` | `503`; never present trusted-state corruption as Client input error |
+| Non-owned intent → `INTENT_NOT_FOUND`; committed/decided intent → `USE_COMMITTED_TERMS` | Preserve store owner/state/refusal precedence; recover committed terms or a decided historical outcome instead of recomputing |
+
+This pure snapshot is only a preparation candidate. The store and admission
+must recheck Listing, Worker hold, provider, both wallet bindings, pin lineage
+and deadlines under the canonical locks. Pin presence does not prove provenance;
+chain expiry and database `admit_by` are separate trusted checks. TV5 commits
+terms first, signs the *stored* terms outside locks, publishes under the fence,
+and releases only after a fresh authoritative recheck. No capacity is reserved
+and no signature leaves from preparation or historical readback.
