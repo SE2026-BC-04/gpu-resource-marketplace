@@ -11,8 +11,9 @@ role ``gpm_admission_owner``; no runtime role holds a direct ``UPDATE (state, de
 * ``fn_admit_intent``: ``EXECUTE`` for ``gpm_api_rw`` only.
 * ``fn_abort_intent``: ``EXECUTE`` for ``gpm_manager_rw`` only; fails closed until the abort gate is activated.
 
-Not here: the provider and payee fence and the registry stream fence (B04B-P), the funded cutover value (G4), the
-admitted pin lifecycle (B-CLEAN) and the settlement obligation (B-SETTLE).
+The provider and payee fence and the registry stream evidence of B04B-P (``DEC-P3-BADMIT-CLOSEOUT-05``) are read by
+``fn_admit_intent`` for a NEW admission only, from the two inert trusted inputs below. Not here: the funded cutover value
+(G4), the admitted pin lifecycle (B-CLEAN) and the settlement obligation (B-SETTLE).
 """
 
 from __future__ import annotations
@@ -77,6 +78,30 @@ REVOKE ALL ON FUNCTION public.fn_job_escrow_pin() FROM PUBLIC;
 """
 
 
+
+
+# The registry stream (GPURegistry) of the validated manifest and its freshness bound. Both are the deployment's and ship
+# inert: no row means "not pinned" and ``NULL`` means "no approved bound", and a NEW funded admission then refuses.
+# Neither is an argument and neither is a session setting. Only the definer owner calls them.
+REGISTRY_PIN_FUNCTION = """
+CREATE FUNCTION public.fn_registry_pin() RETURNS TABLE (p_chain bigint, p_contract bytea, p_deployment bytea)
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $registry$ SELECT NULL::bigint, NULL::bytea, NULL::bytea WHERE false $registry$;
+REVOKE ALL ON FUNCTION public.fn_registry_pin() FROM PUBLIC;
+"""
+
+FRESHNESS_BOUND_FUNCTION = """
+CREATE FUNCTION public.fn_registry_freshness_bound() RETURNS interval
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $bound$ SELECT NULL::interval $bound$;
+REVOKE ALL ON FUNCTION public.fn_registry_freshness_bound() FROM PUBLIC;
+"""
 
 
 # C-3: the inert funded-cutover marker and the deferred consistency pair. The marker is ``NULL`` (inert): the ``WHEN``
@@ -190,6 +215,12 @@ DECLARE
     v_held boolean;
     v_stream text;
     v_pin RECORD;
+    v_rp RECORD;
+    v_account uuid;
+    v_r RECORD;
+    v_rc RECORD;
+    v_bound interval;
+    v_verified timestamptz;
 BEGIN
     -- 1. the Worker fence, from an unlocked locator read (the Listing's Worker is immutable)
     SELECT l.worker_id INTO v_worker FROM public.escrow_intents i
@@ -222,11 +253,21 @@ BEGIN
        IS DISTINCT FROM (v_mp.p_chain, v_mp.p_contract, v_mp.p_deployment)) THEN
         RETURN QUERY SELECT 'TRUSTED_STATE_FAILURE'::text, NULL::uuid; RETURN;
     END IF;
-    -- 4. the JobEscrow stream fence (shared), 5. the payer wallet lock, 6. the escrow lock
+    -- the registry stream is the manifest's too: a database fact, distinct from the JobEscrow stream
+    SELECT * INTO v_rp FROM public.fn_registry_pin();
+    IF NOT FOUND OR (v_rp.p_chain, v_rp.p_contract, v_rp.p_deployment)
+       IS NOT DISTINCT FROM (v_mp.p_chain, v_mp.p_contract, v_mp.p_deployment) THEN
+        RETURN QUERY SELECT 'TRUSTED_STATE_FAILURE'::text, NULL::uuid; RETURN;
+    END IF;
+    -- 4. the JobEscrow stream fence (shared) and the registry stream fence (shared), 5. the payer wallet lock,
+    -- 6. the escrow lock
     IF v_i.quote_committed_at IS NOT NULL THEN
         v_stream := 'chain_index:' || v_i.chain_id::text || ':' || pg_catalog.encode(v_i.contract, 'hex') || ':'
                     || pg_catalog.encode(v_i.deployment_id, 'hex');
         PERFORM pg_catalog.pg_advisory_xact_lock_shared(pg_catalog.hashtextextended(v_stream, 0));
+        PERFORM pg_catalog.pg_advisory_xact_lock_shared(pg_catalog.hashtextextended(
+            'chain_index:' || v_rp.p_chain::text || ':' || pg_catalog.encode(v_rp.p_contract, 'hex') || ':'
+            || pg_catalog.encode(v_rp.p_deployment, 'hex'), 0));
         PERFORM pg_catalog.pg_advisory_xact_lock(
             pg_catalog.hashtextextended('wallet:' || p_client::text || ':' || v_i.chain_id::text, 0));
         PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
@@ -261,7 +302,53 @@ BEGIN
        OR v_l.price_per_gpu_second_base_units IS DISTINCT FROM v_i.price_per_gpu_second_base_units THEN
         RETURN QUERY SELECT 'LISTING_CHANGED'::text, NULL::uuid; RETURN;
     END IF;
-    -- (B04B-P: the provider and payee fence and the registry stream fence are inserted here when #295 lands)
+    -- the provider and payee fence and the registry stream evidence (B04B-P), read after the last wait. Anything missing,
+    -- mismatched, pending, stale, quarantined or unverifiable refuses; a pending registration is never finalized evidence
+    SELECT w.user_id INTO v_account FROM public.workers w WHERE w.id = v_worker;
+    SELECT r.chain_version, r.chain_active, r.wallet, r.wallet_binding_id, r.wallet_binding_version, r.block_number,
+           r.tx_hash, r.log_index, r.provider_ref, r.pending_action_id INTO v_r
+        FROM public.provider_registrations r
+        WHERE r.chain_id = v_rp.p_chain AND r.contract = v_rp.p_contract AND r.deployment_id = v_rp.p_deployment
+          AND r.worker_id = v_worker;
+    IF NOT FOUND OR v_account IS NULL OR v_rp.p_chain <> v_i.chain_id OR v_r.chain_version <= 0
+       OR NOT coalesce(v_r.chain_active, false) OR v_r.pending_action_id IS NOT NULL
+       OR v_r.provider_ref IS DISTINCT FROM v_i.provider_ref OR v_r.chain_version <> v_i.provider_version
+       OR v_r.wallet IS DISTINCT FROM v_i.payee THEN
+        RETURN QUERY SELECT 'PROVIDER_STALE'::text, NULL::uuid; RETURN;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.wallet_bindings b WHERE b.id = v_r.wallet_binding_id
+                   AND b.version = v_r.wallet_binding_version AND b.user_id = v_account AND b.chain_id = v_rp.p_chain
+                   AND b.address = v_r.wallet AND b.state = 'ACTIVE') THEN
+        RETURN QUERY SELECT 'PROVIDER_STALE'::text, NULL::uuid; RETURN;
+    END IF;
+    SELECT k.quarantine_reason, k.block_number, k.block_hash, k.generation INTO v_rc FROM public.indexer_checkpoints k
+        WHERE k.chain_id = v_rp.p_chain AND k.contract = v_rp.p_contract AND k.deployment_id = v_rp.p_deployment;
+    IF NOT FOUND OR v_rc.quarantine_reason IS NOT NULL OR v_rc.block_number < v_r.block_number THEN
+        RETURN QUERY SELECT 'PROVIDER_STALE'::text, NULL::uuid; RETURN;
+    END IF;
+    -- the registration's own event, on the canonical chain at or below the checkpoint
+    IF NOT EXISTS (
+        SELECT 1 FROM public.chain_events ev
+          JOIN public.chain_blocks cb ON cb.chain_id = ev.chain_id AND cb.contract = ev.contract
+           AND cb.deployment_id = ev.deployment_id AND cb.block_number = ev.block_number AND cb.block_hash = ev.block_hash
+         WHERE ev.chain_id = v_rp.p_chain AND ev.contract = v_rp.p_contract AND ev.deployment_id = v_rp.p_deployment
+           AND ev.tx_hash = v_r.tx_hash AND ev.log_index = v_r.log_index AND ev.block_number = v_r.block_number
+           AND ev.block_number <= v_rc.block_number) THEN
+        RETURN QUERY SELECT 'PROVIDER_STALE'::text, NULL::uuid; RETURN;
+    END IF;
+    -- the verified observation of the very head the checkpoint holds, inside the approved bound; no bound, no admission
+    v_bound := public.fn_registry_freshness_bound();
+    IF v_bound IS NULL OR v_bound <= interval '0' THEN
+        RETURN QUERY SELECT 'PROVIDER_STALE'::text, NULL::uuid; RETURN;
+    END IF;
+    SELECT s.verified_at INTO v_verified FROM public.indexer_stream_verifications s
+        WHERE s.chain_id = v_rp.p_chain AND s.contract = v_rp.p_contract AND s.deployment_id = v_rp.p_deployment
+          AND s.verified_block_number = v_rc.block_number AND s.verified_block_hash = v_rc.block_hash
+          AND s.verified_generation = v_rc.generation;
+    IF NOT FOUND OR v_verified > pg_catalog.clock_timestamp()
+       OR pg_catalog.clock_timestamp() - v_verified > v_bound THEN
+        RETURN QUERY SELECT 'PROVIDER_STALE'::text, NULL::uuid; RETURN;
+    END IF;
     -- the finalized stream, checkpoint and escrow
     SELECT k.quarantine_reason, k.block_number, k.generation INTO v_c FROM public.indexer_checkpoints k
         WHERE k.chain_id = v_i.chain_id AND k.contract = v_i.contract AND k.deployment_id = v_i.deployment_id;
@@ -422,7 +509,7 @@ def _statements(*blocks: str) -> tuple[str, ...]:
 
 # The functions first, then the guard that names them.
 INSTALL = _statements(
-    PIN_FUNCTION, CUTOVER_MARKER, ABORT_GATE, ADMIT_FUNCTION, ABORT_FUNCTION, DECISION_GUARD, ADMITTED_CONSISTENCY,
+    PIN_FUNCTION, REGISTRY_PIN_FUNCTION, FRESHNESS_BOUND_FUNCTION, CUTOVER_MARKER, ABORT_GATE, ADMIT_FUNCTION, ABORT_FUNCTION, DECISION_GUARD, ADMITTED_CONSISTENCY,
     FUNDED_JOB_CONSISTENCY,
 )
 
@@ -450,12 +537,26 @@ OWNER_GRANTS: tuple[tuple[str, str, tuple[str, ...]], ...] = tuple(
             "id worker_id status total_gpu_count listing_version price_version price_per_gpu_second_base_units",
         ),
         ("UPDATE", "gpu_listings", "updated_at"),
-        ("SELECT", "workers", "id security_hold"),
+        ("SELECT", "workers", "id user_id security_hold"),
         ("SELECT", "wallet_bindings", "id user_id chain_id address version state"),
         (
             "SELECT",
             "indexer_checkpoints",
-            "chain_id contract deployment_id quarantine_reason block_number generation",
+            "chain_id contract deployment_id quarantine_reason block_number block_hash generation",
+        ),
+        # The registry stream's finalized provider projection and its verified observation (B04B-P, 0025): read only. The
+        # identity and projection columns, the pending marker (a pending registration refuses) and the observation. No
+        # pending-action detail, no write, and no grant to any runtime role.
+        (
+            "SELECT",
+            "provider_registrations",
+            "worker_id chain_id contract deployment_id provider_ref chain_version chain_active wallet"
+            " wallet_binding_id wallet_binding_version block_number tx_hash log_index pending_action_id",
+        ),
+        (
+            "SELECT",
+            "indexer_stream_verifications",
+            "chain_id contract deployment_id verified_block_number verified_block_hash verified_generation verified_at",
         ),
         (
             "SELECT",
@@ -502,7 +603,13 @@ OWNER_GRANTS: tuple[tuple[str, str, tuple[str, ...]], ...] = tuple(
     )
 )
 # ``EXECUTE`` the owner needs for the functions it calls but does not own (their body is the deployment's or G4's).
-OWNER_EXECUTE = ("fn_job_escrow_pin()", "fn_funded_cutover_seq()", "fn_intent_abort_authorized()")
+OWNER_EXECUTE = (
+    "fn_job_escrow_pin()",
+    "fn_registry_pin()",
+    "fn_registry_freshness_bound()",
+    "fn_funded_cutover_seq()",
+    "fn_intent_abort_authorized()",
+)
 # The one policy delta: ``chain_actions`` has row level security and the function owner is not the table owner.
 OWNER_POLICY = "pl_chain_actions_admission_read"
 OWNER_POLICY_SQL = (

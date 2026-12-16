@@ -213,11 +213,23 @@ Every pin uses the repository's catalog and deparse approach (`common/rollout_re
 | C-3 | inert marker leaves a Phase 2 API Job insert unchanged; active marker refuses a bare Job insert at commit and leaves no Job/reference; the function still admits when active; a legacy Job below the marker is untouched; the admitted pair refuses a decision without a Job or a BOUND escrow; `EXECUTE` of the marker per role: written. Activation serialization and restore (BA-01, BA-18): G4 placeholders |
 | C-5 | BA-17, BA-25 |
 | trusted inputs | direct call with another Worker, count, duration, client; table-CHECK refusals roll back whole; reused Job id rolls back whole; quote for an unpinned stream and an uninstalled pin fail closed; catalog pin of owner, `prosecdef`, `proconfig`, `proacl` and no direct decision `UPDATE` |
-| blocked placeholders (skipped, named) | BA-01 and BA-18 (G4 activation), BA-07 (#295), BA-08, BA-17, BA-22, BA-23b (freshness), BA-25 (relay and B-SETTLE), BA-27 (B-CLEAN), BA-29 (discovery) |
+| blocked placeholders (skipped, named) | BA-01 and BA-18 (G4 activation), BA-08, BA-17, BA-22 and BA-23b (production observation and bound; section 10b), BA-25 (relay and B-SETTLE), BA-27 (B-CLEAN), BA-29 (discovery) |
 
 ## 10a. Owner decision implemented (`DEC-P3-BADMIT-G3-02`)
 
 Dedicated `NOLOGIN` role `gpm_admission_owner`, created by the role bootstrap (no member, no membership, no `SUPERUSER`, `BYPASSRLS`, `CREATEROLE`). It owns exactly `fn_admit_intent` and `fn_abort_intent`. Its privileges are column-level, derived from the function bodies and the triggers firing in their transaction (`OWNER_GRANTS`; `UPDATE (updated_at)` on two tables only because PostgreSQL needs an `UPDATE` column for a row lock), plus `EXECUTE` on the three inert markers and one `chain_actions` read policy for `BIND` rows (`pl_chain_actions_admission_read`). No `DELETE`, no sequence, no table-wide grant. `gpm_recovery_owner` is untouched. The deferred trigger functions stay `SECURITY INVOKER` and run at `COMMIT` as the login that commits (the API for an admission); the API already holds the reads they need. The abort capability fails closed behind `fn_intent_abort_authorized()` (shipped `false`); the admission pin is empty and the cutover marker `NULL`. The migration refuses unless the migration role is a superuser or a member of the owner role. Downgrade refuses once any intent is decided.
+
+## 10b. Provider and payee fence, registry evidence and freshness (`DEC-P3-BADMIT-CLOSEOUT-05`)
+
+For a NEW admission only (a decided replay returns before any of this; abort reads none of it). Two further inert trusted inputs, owner-callable only, shipped inert like the JobEscrow pin: `fn_registry_pin()` (no row: the manifest's GPURegistry stream, which must differ from the JobEscrow stream) and `fn_registry_freshness_bound()` (`NULL`: no approved bound, and the table's `PENDING_PARAMS` stays open). No session setting, argument or test value is read as authority.
+
+Lock order is unchanged: Worker fence, intent, Listing, then the JobEscrow stream fence and the registry stream fence (both shared; no writer takes both), the payer wallet lock, the escrow lock. Every fact below is read after the last wait.
+
+Refusal `PROVIDER_STALE` (no Job, no decision) when any of these fails: one finalized registration of the intent's Worker on the registry stream, active, `chain_version` above zero, no pending action, `provider_ref` and `chain_version` equal to the quote's `provider_ref` and `provider_version`, `wallet` equal to the quote's payee; the registration's binding is the Worker account's ACTIVE binding of that version, on the registry chain, with the same address; the registration event exists on the canonical block at or below the registry checkpoint; the registry checkpoint exists, is unquarantined and is at or above the registration block; a bound exists and is positive; the verified observation equals the checkpoint's head number, hash and generation, is not in the future and is no older than the bound. A missing or equal registry pin refuses as `TRUSTED_STATE_FAILURE`, like the JobEscrow pin.
+
+Owner grants added, all column level `SELECT`, no write, no runtime grant, no membership: `provider_registrations (worker_id, chain_id, contract, deployment_id, provider_ref, chain_version, chain_active, wallet, wallet_binding_id, wallet_binding_version, block_number, tx_hash, log_index, pending_action_id)` (identity to find the row, the projection compared with the quote and the binding, the event key, and the pending marker only); `indexer_stream_verifications (chain_id, contract, deployment_id, verified_block_number, verified_block_hash, verified_generation, verified_at)` (the observation, its head and its database-clock time); `indexer_checkpoints (block_hash)` (the checkpoint's head hash, compared with the observation); `workers (user_id)` (the Worker's account for the binding). No pending-action detail, no `id` or `version`. Downgrade revokes them with the rest of the owner's matrix and drops the two inputs.
+
+Not claimed: BA-22 and BA-23b production integration. The production bound is `PENDING_PARAMS` and no authenticated Indexer observation proof exists; the mechanism is tested with a test bound installed by the disposable owner. BA-01, BA-18, BA-25, BA-27 and BA-29 stay NOT_RUN.
 
 ## 11. Open items for TV1 before final G3
 
@@ -227,7 +239,7 @@ Dedicated `NOLOGIN` role `gpm_admission_owner`, created by the role bootstrap (n
 | Q15, Q16 | the inert-marker function (C-3, now written) and `SECURITY INVOKER` for its two trigger functions (the Job trigger's `WHEN` calls the marker, so `gpm_api_rw` holds `EXECUTE` on it only) |
 | Q18 | first-attempt reconciliation: whether the abort eligibility needs more than "deadline passed and no in-flight BIND" |
 | Q20 | the owner of the maintenance job that calls `fn_abort_intent` |
-| freshness | the checkpoint has no verification-time column; a rule needs the Indexer owner (`BA-23b`) |
-| #295 | where the provider and registry fence enters `fn_admit_intent` (a marked insertion point exists) |
+| freshness | the observation exists (`indexer_stream_verifications`); the production bound is `PENDING_PARAMS` (`BA-23b`) |
+| #295 | entered `fn_admit_intent` in section 10b |
 
 Nothing here has been run. CI is the test run; until CI is green on the exact head every statement above is written, not verified.

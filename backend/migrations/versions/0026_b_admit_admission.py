@@ -12,9 +12,10 @@ What it installs, with nothing activated:
   ``escrow_intents`` and of a funded Job. No runtime role gets a direct ``UPDATE (state, decided_at, job_id)``.
 * the decision guard (``BEFORE UPDATE``, the owner of the matching function is the only legal writer) and the inert
   deferred consistency pair (intent to Job, Job to intent), whose cutover marker is ``NULL``.
-* ``fn_job_escrow_pin`` returning no row (admission fails closed), ``fn_funded_cutover_seq`` returning ``NULL`` and
-  ``fn_intent_abort_authorized`` returning ``false`` (abort fails closed). The deployment and the G4 activation replace
-  those three bodies; this revision does not.
+* ``fn_job_escrow_pin`` and ``fn_registry_pin`` returning no row, ``fn_registry_freshness_bound`` returning ``NULL``
+  (a NEW admission fails closed), ``fn_funded_cutover_seq`` returning ``NULL`` and ``fn_intent_abort_authorized``
+  returning ``false`` (abort fails closed). The deployment and the G4 activation replace those bodies; this revision
+  does not.
 * the owner's column privileges (``OWNER_GRANTS``) and one ``chain_actions`` read policy for ``BIND`` rows.
 
 The migration role must be a superuser or a member of the owner role (``ALTER FUNCTION ... OWNER TO``). The downgrade
@@ -62,6 +63,8 @@ FUNCTIONS = (
     "fn_admit_intent",
     "fn_abort_intent",
     "fn_job_escrow_pin",
+    "fn_registry_pin",
+    "fn_registry_freshness_bound",
     "fn_funded_cutover_seq",
     "fn_intent_abort_authorized",
     "fn_escrow_intents_guard_decision",
@@ -77,6 +80,8 @@ DROP_SIGNATURES = (
     capability.ADMIT_SIGNATURE,
     capability.ABORT_SIGNATURE,
     "public.fn_job_escrow_pin()",
+    "public.fn_registry_pin()",
+    "public.fn_registry_freshness_bound()",
     "public.fn_funded_cutover_seq()",
     "public.fn_intent_abort_authorized()",
     "public.fn_escrow_intents_guard_decision()",
