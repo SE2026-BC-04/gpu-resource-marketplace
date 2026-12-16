@@ -326,7 +326,8 @@ def test_concurrent_refusals_schedule_exactly_one_retry(owner: Engine, native) -
     assert sorted(result.state.value for result in results) == ["NOT_DUE", "NOT_DUE", "RETRY_SCHEDULED"]
     state = retry_state(owner, dispute_id)
     assert (state.resolution_attempts, state.in_window) == (1, True)
-    assert verdicts.calls == 1
+    # Option A: every caller may ask before the locks; only the first one under the locks records the retry.
+    assert 1 <= verdicts.calls <= 3
 
 
 def test_a_refusal_about_another_subject_schedules_nothing(owner: Engine, native) -> None:  # noqa: F811
@@ -393,52 +394,167 @@ def test_simultaneous_resolutions_apply_the_correction_once(owner: Engine, nativ
     after = snapshot(owner, seeded)
     assert after["aggregate"] == (0, 1), "the net delta must be applied exactly once"
     assert after["contribution"] == ("SUCCESS", "WORKER_FAULT", 1, dispute_id)
-    assert verdicts.calls == 1
+    assert 1 <= verdicts.calls <= 2, "a caller may hold a verdict that the locks then discard, never more"
 
 
-def test_hold_set_after_the_resolver_took_its_lock_waits_for_the_commit(owner: Engine, native) -> None:  # noqa: F811
-    """D02, the commit order where resolution wins: the hold writer needs the exclusive Worker lock the resolver
-    holds shared, so the hold lands after the resolution and cannot change it."""
+def set_worker_hold(owner: Engine, worker_id: str) -> None:
+    with owner.begin() as c:
+        c.execute(text("SET LOCAL session_replication_role = replica"))
+        c.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended('gpm:worker-key:' || CAST(:w AS text), 0))"),
+            {"w": worker_id},
+        )
+        c.execute(
+            text(
+                "UPDATE workers SET security_hold = true, security_hold_at = clock_timestamp(), "
+                "security_hold_version = security_hold_version + 1 WHERE id = :w"
+            ),
+            {"w": worker_id},
+        )
+
+
+def test_the_verdict_is_computed_while_no_domain_lock_is_held(owner: Engine, native) -> None:  # noqa: F811
+    """DEC-P3-BDIS-COMPARE-CALL-05: while the provider runs, the exclusive Worker lock, the Dispute row lock and the
+    Listing and Job row locks are all free, and no transaction of the Manager login is open."""
     seeded = seed_job(owner, aggregate=(1, 0))
     dispute_id = insert_open_dispute(owner, seeded)
     verdicts = mismatch(C.WORKER_FAULT)
     verdicts.gate = threading.Event()
     adapter = resolver(native, verdicts)
+    with ThreadPoolExecutor(1) as pool:
+        resolving = pool.submit(adapter.resolve, UUID(dispute_id))
+        assert verdicts.entered.wait(30), "the resolver never reached its verdict"
+        with owner.begin() as c:
+            c.execute(text("SET LOCAL lock_timeout = '1s'"))
+            assert c.execute(
+                text(
+                    "SELECT pg_try_advisory_xact_lock(hashtextextended('gpm:worker-key:' || CAST(:w AS text), 0))"
+                ),
+                {"w": seeded.worker_id},
+            ).scalar_one(), "the Worker lock must be free while the provider runs"
+            for table, key in (("disputes", "id"), ("jobs", "id")):
+                row = dispute_id if table == "disputes" else seeded.job_id
+                assert c.execute(
+                    text(f"SELECT {key} FROM {table} WHERE {key} = :r FOR UPDATE NOWAIT"), {"r": row}
+                ).one_or_none() is not None, f"{table} must not be locked while the provider runs"
+            assert c.execute(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity WHERE usename = :u AND state <> 'idle' "
+                    "AND pid <> pg_backend_pid() AND xact_start IS NOT NULL"
+                ),
+                {"u": MANAGER_LOGIN},
+            ).scalar_one() == 0, "the resolver must hold no open transaction while the provider runs"
+        verdicts.gate.set()
+        assert resolving.result(30).state is ResolutionState.RESOLVED
 
-    def set_hold() -> None:
+
+def test_a_hold_set_while_the_verdict_is_computed_defers_the_resolution(owner: Engine, native) -> None:  # noqa: F811
+    """D02 with the verdict off the locks: the hold writer is not blocked by the provider; the resolver then finds the
+    hold under its own Worker lock, discards the verdict and writes nothing."""
+    seeded = seed_job(owner, aggregate=(1, 0))
+    dispute_id = insert_open_dispute(owner, seeded)
+    verdicts = mismatch(C.WORKER_FAULT)
+    verdicts.gate = threading.Event()
+    adapter = resolver(native, verdicts)
+    with ThreadPoolExecutor(1) as pool:
+        resolving = pool.submit(adapter.resolve, UUID(dispute_id))
+        assert verdicts.entered.wait(30), "the resolver never reached its verdict"
+        set_worker_hold(owner, seeded.worker_id)  # returns at once: nothing holds the Worker lock
+        before = snapshot(owner, seeded)
+        verdicts.gate.set()
+        assert resolving.result(30) == Resolution(ResolutionState.DEFERRED_HELD, UUID(dispute_id))
+    assert snapshot(owner, seeded) == before
+    assert before["dispute"][:2] == ("OPEN", None)  # type: ignore[index]
+
+
+def test_a_dispute_resolved_first_stays_immutable(owner: Engine, native) -> None:  # noqa: F811
+    """Two callers hold a verdict; the faster one resolves. The slower one finds RESOLVED under the locks and writes
+    nothing, whatever its own verdict says."""
+    seeded = seed_job(owner, aggregate=(1, 0))
+    dispute_id = insert_open_dispute(owner, seeded)
+    slow = mismatch(C.WORKER_FAULT)
+    slow.gate = threading.Event()
+    with ThreadPoolExecutor(1) as pool:
+        waiting = pool.submit(resolver(native, slow).resolve, UUID(dispute_id))
+        assert slow.entered.wait(30)
+        first = resolver(native, MATCH_REJECTING()).resolve(UUID(dispute_id))
+        assert first == Resolution(ResolutionState.RESOLVED, UUID(dispute_id), decision="REJECTED")
+        settled = snapshot(owner, seeded)
+        slow.gate.set()
+        assert waiting.result(30) == Resolution(ResolutionState.ALREADY_RESOLVED, UUID(dispute_id), decision="REJECTED")
+    assert snapshot(owner, seeded) == settled
+    assert settled["aggregate"] == (1, 0)
+
+
+def MATCH_REJECTING() -> FakeVerdicts:  # noqa: N802 - a fresh fake per caller
+    return FakeVerdicts(Comparison.MATCH)
+
+
+def test_a_subject_that_changed_before_the_locks_discards_the_verdict(owner: Engine, native) -> None:  # noqa: F811
+    """The verdict names one signed result; under the locks the Dispute points at another. Nothing is decided."""
+    seeded = seed_job(owner, aggregate=(1, 0))
+    dispute_id = insert_open_dispute(owner, seeded)
+    verdicts = mismatch(C.WORKER_FAULT)
+    verdicts.gate = threading.Event()
+    adapter = resolver(native, verdicts)
+    with ThreadPoolExecutor(1) as pool:
+        resolving = pool.submit(adapter.resolve, UUID(dispute_id))
+        assert verdicts.entered.wait(30)
         with owner.begin() as c:
             c.execute(text("SET LOCAL session_replication_role = replica"))
             c.execute(
-                text("SELECT pg_advisory_xact_lock(hashtextextended('gpm:worker-key:' || CAST(:w AS text), 0))"),
-                {"w": seeded.worker_id},
+                text("UPDATE disputes SET signed_result_id = :other WHERE id = :d"),
+                {"other": str(uuid4()), "d": dispute_id},
             )
-            c.execute(
-                text(
-                    "UPDATE workers SET security_hold = true, security_hold_at = clock_timestamp(), "
-                    "security_hold_version = security_hold_version + 1 WHERE id = :w"
-                ),
-                {"w": seeded.worker_id},
-            )
-
-    with ThreadPoolExecutor(2) as pool:
-        resolving = pool.submit(adapter.resolve, UUID(dispute_id))
-        assert verdicts.entered.wait(30), "the resolver never reached its verdict"
-        holding = pool.submit(set_hold)
-        wait_for(
-            lambda: blocked_on_lock(owner, owner.url.username, "advisory"),
-            what="the hold writer to wait for the Worker lock",
-        )
-        with owner.connect() as c:
-            assert c.execute(text("SELECT status FROM disputes WHERE id = :d"), {"d": dispute_id}).scalar_one() == "OPEN"
+        before = snapshot_unlinked(owner, seeded)
         verdicts.gate.set()
-        outcome = resolving.result(30)
-        holding.result(30)
-    assert outcome.state is ResolutionState.RESOLVED
-    after = snapshot(owner, seeded)
-    assert after["dispute"][:2] == ("RESOLVED", "UPHELD")  # type: ignore[index]
-    assert after["aggregate"] == (0, 1)
+        with pytest.raises(DependencyUnavailable):
+            resolving.result(30)
+    assert snapshot_unlinked(owner, seeded) == before
+
+
+def snapshot_unlinked(owner: Engine, seeded: Disputable) -> tuple[object, ...]:
+    """The state the resolver could write, read without the receipt join (the Dispute no longer points at it)."""
     with owner.connect() as c:
-        assert c.execute(text("SELECT security_hold FROM workers WHERE id = :w"), {"w": seeded.worker_id}).scalar_one()
+        return (
+            tuple(
+                c.execute(
+                    text("SELECT status, decision, next_retry_at, resolution_attempts FROM disputes WHERE job_id = :j"),
+                    {"j": seeded.job_id},
+                ).one()
+            ),
+            tuple(
+                c.execute(
+                    text(
+                        "SELECT effective_category, correction_version FROM job_reputation_contributions WHERE job_id = :j"
+                    ),
+                    {"j": seeded.job_id},
+                ).one()
+            ),
+            tuple(
+                c.execute(
+                    text(
+                        "SELECT successful_jobs, worker_fault_jobs FROM worker_reputation_aggregates WHERE worker_id = :w"
+                    ),
+                    {"w": seeded.worker_id},
+                ).one()
+            ),
+        )
+
+
+def test_an_unavailable_provider_creates_no_resolution_or_correction(owner: Engine, native) -> None:  # noqa: F811
+    class Down:
+        def verdict(self, subject: DisputeSubject) -> ProtectedVerdict | Refused:
+            raise RuntimeError("provider down")
+
+    seeded = seed_job(owner, aggregate=(1, 0))
+    dispute_id = insert_open_dispute(owner, seeded)
+    before = snapshot(owner, seeded)
+    with pytest.raises(RuntimeError):
+        PostgresDisputeResolution(
+            native(MANAGER_LOGIN), Down(), lock_timeout_ms=10_000, statement_timeout_ms=15_000
+        ).resolve(UUID(dispute_id))
+    assert snapshot(owner, seeded) == before
 
 
 def test_without_the_dispute_grants_the_resolver_fails_closed(

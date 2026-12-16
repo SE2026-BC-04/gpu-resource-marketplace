@@ -1,23 +1,35 @@
 """PostgreSQL provider of :class:`~gpu_marketplace.disputes.resolution_ports.DisputeResolution`
 (``TX-RESOLVE-DISPUTE``).
 
-One ``READ COMMITTED`` unit of work under the native Manager login. Order (database design 9.5 C, fence delta 3.4.1):
+Two ``READ COMMITTED`` units of work under the native Manager login (DEC-P3-BDIS-COMPARE-CALL-05, option A). The
+protected verdict is computed BEFORE any domain lock and is rechecked under the canonical locks (database design 9.5 C,
+fence delta 3.4.1):
 
-1. unlocked locator read (Job, Listing, Worker of the Dispute);
-2. the Worker lock SHARED, then the hold read in a LATER statement; a held Worker leaves the Dispute ``OPEN`` and
-   writes nothing (D02);
-3. Listing, Job, Dispute locks, then the locator is rechecked; a ``RESOLVED`` Dispute is a no-op;
-4. the Dispute must be DUE: ``next_retry_at`` is ``NULL`` (first attempt, immediately due) or not after the database
-   clock sampled under the locks; otherwise the call is ``NOT_DUE`` and writes nothing (R291-02). Then the verdict of
-   the protected capability (``ProtectedVerdictPort``); its subject must be exactly the subject asked for, for a
-   verdict and for a refusal alike. A refusal records the 15 minute retry IN THE SAME transaction
-   (``attempts + 1``, the next instant of the 900 second grid of ``policy.next_retry_due``) and commits it: no verdict-dependent write precedes it, and
-   the retry can be recorded only while the Dispute is due, so replays, concurrent callers and an unknown COMMIT can
-   neither burst nor postpone the due time;
+1. UNLOCKED, read only, nothing held afterwards: locator read (Job, Listing, Worker of the Dispute) and an identity-only
+   ``DisputeSubject(dispute_id, job_id, result_id)``. A ``RESOLVED`` Dispute, a Dispute that is not due and a held Worker
+   end here without a verdict;
+2. the protected verdict is requested OUTSIDE every unit of work: no transaction, no row lock and no advisory lock is
+   held while the capability runs. Its subject must be exactly the subject asked for, for a verdict and for a refusal
+   alike, otherwise nothing is written;
+3. ONE write unit of work: the Worker lock SHARED, then the hold read in a LATER statement; a held Worker leaves the
+   Dispute ``OPEN`` and writes nothing (D02). Listing, Job, Dispute locks, then the locator AND the subject are
+   rechecked against the locked rows: a changed Dispute, Job or signed result discards the verdict and fails closed. A
+   ``RESOLVED`` Dispute is a no-op;
+4. the Dispute must be DUE under the locks: ``next_retry_at`` is ``NULL`` (first attempt, immediately due) or not after
+   the database clock sampled under the locks; otherwise the call is ``NOT_DUE`` and writes nothing (R291-02). A refusal
+   records the 15 minute retry IN THE SAME transaction (``attempts + 1``, the next instant of the 900 second grid of
+   ``policy.next_retry_due``) and commits it: no verdict-dependent write precedes it, and the retry can be recorded only
+   while the Dispute is due, so replays, concurrent callers and an unknown COMMIT can neither burst nor postpone the
+   due time;
 5. ``MISMATCH`` is ``UPHELD``: the contribution row, then the aggregate row, are locked; the contribution is corrected
    once (``correction_version 0 -> 1``); the row guard of that UPDATE applies the single net delta in the same statement; ``MATCH`` is ``REJECTED`` and
    touches no reputation;
 6. the Dispute becomes ``RESOLVED`` and an existing retention exception is closed; one COMMIT.
+
+Several callers can hold a verdict for the same Dispute at once; the Dispute lock and its guarded UPDATEs let exactly one
+of them decide. The verdict carries no evidence version yet: the protected evidence identity/version that TV1 requires
+TV3 to attest (DEC-P3-BDIS-COMPARE-CALL-05, freshness boundary) has no typed seam, so it cannot be revalidated here and
+is NOT claimed.
 
 The reference, its seed and its expected values never enter this module. The signed receipt is never updated.
 
@@ -61,6 +73,11 @@ REJECTED_REASON = "The signed outcome matches the protected reference."
 _LOCATOR = text(
     "SELECT d.job_id, j.listing_id, j.worker_id FROM public.disputes AS d "
     "JOIN public.jobs AS j ON j.id = d.job_id WHERE d.id = :dispute"
+)
+_PRELOCK = text(
+    "SELECT d.job_id, d.signed_result_id, d.status, d.decision, j.worker_id, "
+    "(d.next_retry_at IS NULL OR d.next_retry_at <= pg_catalog.clock_timestamp()) AS due "
+    "FROM public.disputes AS d JOIN public.jobs AS j ON j.id = d.job_id WHERE d.id = :dispute"
 )
 _LOCK_LISTING = text("SELECT id FROM gpu_listings WHERE id = :listing FOR UPDATE")
 _LOCK_JOB = text("SELECT listing_id, worker_id FROM jobs WHERE id = :job FOR UPDATE")
@@ -124,7 +141,7 @@ class _Locked:
         )
 
 
-def _lock_prefix(tx: Transaction, dispute_id: UUID) -> _Locked | Abandon[Resolution]:
+def _lock_prefix(tx: Transaction, dispute_id: UUID, subject: DisputeSubject) -> _Locked | Abandon[Resolution]:
     """Steps 1 to 3. Returns the locked Dispute, or the Abandon that ends the transaction."""
     located = tx.execute(_LOCATOR, {"dispute": dispute_id}).one_or_none()
     if located is None:
@@ -140,23 +157,39 @@ def _lock_prefix(tx: Transaction, dispute_id: UUID) -> _Locked | Abandon[Resolut
         or dispute is None
         or (job.listing_id, job.worker_id) != (located.listing_id, located.worker_id)
         or dispute.job_id != located.job_id
+        or located.job_id != subject.job_id
     ):
         raise DependencyUnavailable()  # the locator changed: nothing may be written on a stale view
     if dispute.status == "RESOLVED":
         return Abandon(Resolution(ResolutionState.ALREADY_RESOLVED, dispute_id, decision=dispute.decision))
     if not tx.execute(_IS_DUE, {"dispute": dispute_id}).scalar_one():  # sampled after the locks
         return Abandon(Resolution(ResolutionState.NOT_DUE, dispute_id))
+    if dispute.signed_result_id != subject.result_id:
+        raise DependencyUnavailable()  # the verdict was computed for another signed result: discard it
     return _Locked(dispute.job_id, dispute.signed_result_id, dispute.status, dispute.decision, located.worker_id)
 
 
-def _resolve(tx: Transaction, dispute_id: UUID, verdicts: ProtectedVerdictPort) -> Resolution | Abandon:
-    locked = _lock_prefix(tx, dispute_id)
+def _unlocked(tx: Transaction, dispute_id: UUID) -> Resolution | DisputeSubject:
+    """Step 1: no lock is taken. A Dispute that needs no verdict is answered here; otherwise its identity-only subject."""
+    row = tx.execute(_PRELOCK, {"dispute": dispute_id}).one_or_none()
+    if row is None:
+        return Resolution(ResolutionState.NOT_FOUND, dispute_id)
+    if row.status == "RESOLVED":
+        return Resolution(ResolutionState.ALREADY_RESOLVED, dispute_id, decision=row.decision)
+    if worker_is_held(tx, row.worker_id):
+        return Resolution(ResolutionState.DEFERRED_HELD, dispute_id)
+    if not row.due:
+        return Resolution(ResolutionState.NOT_DUE, dispute_id)
+    return DisputeSubject(dispute_id=dispute_id, job_id=row.job_id, result_id=row.signed_result_id)
+
+
+def _resolve(
+    tx: Transaction, dispute_id: UUID, subject: DisputeSubject, verdict: ProtectedVerdict | Refused
+) -> Resolution | Abandon:
+    """Steps 3 to 6 with a verdict computed before the locks. The locked rows, not the verdict, decide what is written."""
+    locked = _lock_prefix(tx, dispute_id, subject)
     if isinstance(locked, Abandon):
         return locked
-    subject = DisputeSubject(dispute_id=dispute_id, job_id=locked.job_id, result_id=locked.result_id)
-    verdict = verdicts.verdict(subject)
-    if type(verdict) not in (ProtectedVerdict, Refused) or verdict.subject != subject:
-        raise DependencyUnavailable()  # a verdict or refusal about another subject must never schedule or decide
     if isinstance(verdict, Refused):
         if tx.execute(_SCHEDULE_RETRY, {"dispute": dispute_id}).one_or_none() is None:
             raise DependencyUnavailable()
@@ -218,7 +251,13 @@ class PostgresDisputeResolution:
         )
 
     def resolve(self, dispute_id: UUID, *, report: UowCleanupReportSink | None = None) -> Resolution:
-        return self._write(lambda tx: _resolve(tx, dispute_id, self._verdicts), report)
+        early = self._uow.read(lambda tx: _unlocked(tx, dispute_id), report=report)
+        if isinstance(early, Resolution):
+            return early
+        verdict = self._verdicts.verdict(early)  # no transaction, row lock or advisory lock is held here
+        if type(verdict) not in (ProtectedVerdict, Refused) or verdict.subject != early:
+            raise DependencyUnavailable()  # a verdict or refusal about another subject must never schedule or decide
+        return self._write(lambda tx: _resolve(tx, dispute_id, early, verdict), report)
 
     def _write(self, work: Callable[[Transaction], Resolution | Abandon], report: UowCleanupReportSink | None) -> Resolution:
         result = self._uow.write(work, report=report)

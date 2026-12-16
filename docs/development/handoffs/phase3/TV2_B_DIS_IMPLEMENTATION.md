@@ -59,7 +59,7 @@ Native tests (real `gpm_api_app` and `gpm_manager_app` logins, lock-state waits 
 `test_dispute_open_postgres.py` (owner, stranger, ineligible Jobs, window inside and outside, duplicate, simultaneous
 filings, clock sampled after the Job lock, missing grant fails closed, wrong login) and
 `test_dispute_resolution_postgres.py` (REJECTED, five UPHELD category pairs including zero delta, replay, unknown id,
-refused verdict, held Worker, simultaneous resolutions, hold writer waiting on the resolver's shared lock, missing
+refused verdict, held Worker, simultaneous resolutions, verdict computed with no lock held, hold set while the verdict is computed, resolved-first, changed subject, unavailable provider, missing
 grants fail closed). `test_dispute_policy.py` is the pure suite (`API-DSP-02` boundary, delta table).
 
 The native tests apply the grants of section 5 inside the disposable database. A green run proves the transactions work
@@ -98,9 +98,16 @@ Every placeholder is a skip (`NOT_RUN`), never a pass.
    DISPUTE_NOT_ELIGIBLE`, `DISPUTE_ALREADY_EXISTS`, `DISPUTE_WINDOW_CLOSED` (TV1, TV5).
 6. **Q6, marker closing.** Design 9.5 C closes an existing retention exception inside the resolution transaction, and this
    change does that. B-CLEAN's post-resolution bound would then read `disputes.resolved_at`, not the marker (TV1, B-CLEAN).
-7. **Q7, verdict in the transaction.** The verdict port is called while the Listing, Job and Dispute locks are held. That
-   is safe only while it is a database read with no network call and no nested independent locking unit of work.
-   Confirm the C-COMPARE adapter stays that way (TV3). Not proven here: the tests use an in-process fake.
+7. **Q7, verdict call placement (closed by DEC-P3-BDIS-COMPARE-CALL-05, option A).** The verdict port is called BEFORE
+   the domain locks, outside every unit of work, with an identity-only `DisputeSubject(dispute_id, job_id, result_id)` read
+   unlocked. The resolver then takes the canonical Worker, Listing, Job, Dispute locks and rechecks the locator, the signed
+   result identity, OPEN status, due time and hold; a changed subject discards the verdict and fails closed, a `RESOLVED`
+   Dispute stays an immutable no-op, and a refusal or provider failure writes no resolution or correction. Several callers
+   can hold a verdict for one Dispute; the Dispute lock lets one decide.
+   Open for TV3: `ProtectedVerdict` carries no evidence version, so the protected evidence identity/version and its
+   freshness cannot be revalidated under the locks. That needs a typed TV3 seam; until then it is not claimed.
+   The optional cleanup `report` now goes to both the read and the write unit of work, so a sink may see two reports per
+   resolve call. The tests use an in-process fake; R291-03 (real provider, isolation, redaction) stays NOT_RUN.
 
 ## 4. Migration lane
 
