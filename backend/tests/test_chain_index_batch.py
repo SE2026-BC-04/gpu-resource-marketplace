@@ -13,8 +13,10 @@ from gpu_marketplace.chain_index.indexer import (
     _hex,
     _quantity,
     _decode_log,
+    domain_event_topics_for_cabi,
     event_topics_from_cabi,
 )
+from gpu_marketplace.chain_index.domain_events import DomainContract, domain_event_topics_from_cabi
 from gpu_marketplace.chain_index.ports import (
     ApplyResult, BatchReadback, Bound, Checkpoint, EscrowChange,
     EscrowState, FinalizedBlock, InitializationProof, InitializationReadback, Paid,
@@ -970,3 +972,265 @@ def test_funded_golden_projection_preserves_terms_and_event_identity():
     assert change.change.payer == payer
     assert change.change.payee == payee
     assert (change.change.amount, change.change.expires_at) == (123, 456)
+
+
+def _domain_config(contract):
+    return config(
+        domain_contract=contract,
+        event_topics=domain_event_topics_for_cabi(contract),
+    )
+
+
+def _domain_topic(contract, name):
+    topics = domain_event_topics_from_cabi()[contract]
+    return next(topic for topic, event_name in topics.items() if event_name == name)
+
+
+class RecordingProviderRecovery:
+    def __init__(self, trace=None, *, observe_error=None, reconcile_error=None, count=0):
+        self.trace = trace if trace is not None else []
+        self.observe_error = observe_error
+        self.reconcile_error = reconcile_error
+        self.count = count
+        self.calls = []
+
+    async def observe(self, stream, *, block_number, block_hash, generation):
+        self.trace.append("observe")
+        self.calls.append(("observe", stream, block_number, block_hash, generation))
+        await asyncio.sleep(0)
+        if self.observe_error is not None:
+            raise self.observe_error
+
+    async def reconcile_pending(self, stream):
+        self.trace.append("reconcile")
+        self.calls.append(("reconcile", stream))
+        await asyncio.sleep(0)
+        if self.reconcile_error is not None:
+            raise self.reconcile_error
+        return self.count
+
+
+def _provider_registration_log(number=2):
+    topic = _domain_topic(DomainContract.GPU_REGISTRY, "ProviderRegistered")
+    provider_ref = word(700)
+    wallet = bytes(12) + bytes.fromhex("33" * 20)
+    action_id = word(701)
+    digest = word(702)
+    return log(topic, number, [provider_ref, wallet, action_id], word(3) + digest)
+
+
+def test_gpu_registry_runner_persists_decoded_event_then_observes_and_reconciles():
+    trace = []
+
+    class TracingStore(Store):
+        def apply_finalized(self, *args):
+            trace.append("apply")
+            return super().apply_finalized(*args)
+
+    rpc, store = Rpc([_provider_registration_log()]), TracingStore()
+    provider = RecordingProviderRecovery(trace, count=1)
+    indexer = BoundedEscrowIndexer(
+        rpc, store, _domain_config(DomainContract.GPU_REGISTRY),
+        provider_projection=provider,
+    )
+
+    result = asyncio.run(indexer.run_once())
+
+    assert result.checkpoint == 3
+    persisted = store.calls[0][1]
+    assert len(persisted) == 1
+    event = persisted[0]
+    assert event.topics[0] == _domain_topic(DomainContract.GPU_REGISTRY, "ProviderRegistered")
+    assert event.action_id == word(701)
+    assert event.action_digest == word(702)
+    assert (event.block_number, event.block_hash, event.tx_hash, event.log_index) == (
+        2, word(2), word(102), 0
+    )
+    assert trace == ["apply", "observe", "reconcile"]
+    assert provider.calls == [
+        ("observe", STREAM, 3, word(3), 0),
+        ("reconcile", STREAM),
+    ]
+
+
+def test_gpu_registry_recovery_runs_on_verified_no_event_cycles_including_repeats():
+    store = Store()
+    store.checkpoint = Checkpoint(STREAM, 3, word(3), 7, None)
+    provider = RecordingProviderRecovery(count=0)
+    indexer = BoundedEscrowIndexer(
+        Rpc(head=4), store, _domain_config(DomainContract.GPU_REGISTRY),
+        provider_projection=provider,
+    )
+
+    first = asyncio.run(indexer.run_once())
+    second = asyncio.run(indexer.run_once())
+
+    assert first.checkpoint == second.checkpoint == 3
+    assert provider.calls == [
+        ("observe", STREAM, 3, word(3), 7),
+        ("reconcile", STREAM),
+        ("observe", STREAM, 3, word(3), 7),
+        ("reconcile", STREAM),
+    ]
+    assert store.quarantines == []
+
+
+def test_gpu_registry_indexer_refuses_to_start_without_recovery_port():
+    with pytest.raises(ValueError, match="requires the provider recovery port"):
+        BoundedEscrowIndexer(Rpc(), Store(), _domain_config(DomainContract.GPU_REGISTRY))
+
+
+@pytest.mark.parametrize(
+    ("contract", "event_name", "subtopics", "data", "expected_action_id", "expected_digest"),
+    [
+        (
+            DomainContract.COMPUTE_TOKEN,
+            "FaucetClaimMinted",
+            [word(801), bytes(12) + bytes.fromhex("44" * 20)],
+            word(900) + word(901),
+            None,
+            None,
+        ),
+        (
+            DomainContract.RESULT_ANCHOR,
+            "ResultAnchored",
+            [word(802), word(803)],
+            word(804) + word(1) + word(805),
+            word(803),
+            word(805),
+        ),
+    ],
+)
+def test_non_provider_domain_events_enter_the_existing_canonical_batch(
+    contract, event_name, subtopics, data, expected_action_id, expected_digest
+):
+    topic = _domain_topic(contract, event_name)
+    rpc, store = Rpc([log(topic, 2, subtopics, data)]), Store()
+    result = asyncio.run(
+        BoundedEscrowIndexer(rpc, store, _domain_config(contract)).run_once()
+    )
+
+    assert result.checkpoint == 3
+    assert len(store.calls) == 1
+    event = store.calls[0][1][0]
+    assert event.topics[0] == topic
+    assert event.data == data
+    assert event.action_id == expected_action_id
+    assert event.action_digest == expected_digest
+
+
+def test_provider_reconciliation_failure_never_reports_cycle_success_or_quarantines():
+    store = Store()
+    provider = RecordingProviderRecovery(reconcile_error=RuntimeError("provider unavailable"))
+    indexer = BoundedEscrowIndexer(
+        Rpc(head=2), store, _domain_config(DomainContract.GPU_REGISTRY),
+        provider_projection=provider,
+    )
+
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        asyncio.run(indexer.run_once())
+
+    assert [call[0] for call in provider.calls] == ["observe", "reconcile"]
+    assert store.quarantines == []
+
+
+def test_provider_observation_failure_stops_before_reconciliation():
+    store = Store()
+    provider = RecordingProviderRecovery(observe_error=RuntimeError("observation unavailable"))
+    indexer = BoundedEscrowIndexer(
+        Rpc(head=2), store, _domain_config(DomainContract.GPU_REGISTRY),
+        provider_projection=provider,
+    )
+
+    with pytest.raises(RuntimeError, match="observation unavailable"):
+        asyncio.run(indexer.run_once())
+
+    assert [call[0] for call in provider.calls] == ["observe"]
+    assert store.quarantines == []
+
+
+def test_unknown_batch_commit_exact_readback_recovers_provider_projection_without_retry():
+    class PersistThenUnknown(ExactBatchReadbackStore):
+        def __init__(self):
+            super().__init__()
+            self.unknown_raised = False
+
+        def apply_finalized(self, *args):
+            result = super().apply_finalized(*args)
+            if not self.unknown_raised:
+                self.unknown_raised = True
+                raise CommitOutcomeUnknown()
+            return result
+
+    trace = []
+    class TracingStore(PersistThenUnknown):
+        def apply_finalized(self, *args):
+            trace.append("apply")
+            return super().apply_finalized(*args)
+
+    store = TracingStore()
+    provider = RecordingProviderRecovery(trace)
+    indexer = BoundedEscrowIndexer(
+        Rpc([_provider_registration_log()]), store,
+        _domain_config(DomainContract.GPU_REGISTRY),
+        provider_projection=provider,
+    )
+
+    result = asyncio.run(indexer.run_once())
+
+    assert result.checkpoint == 3
+    assert len(store.calls) == 1
+    assert trace == ["apply", "observe", "reconcile"]
+    assert provider.calls[-2:] == [
+        ("observe", STREAM, 3, word(3), 0),
+        ("reconcile", STREAM),
+    ]
+
+
+def test_gpu_registry_deployment_block_event_is_decoded_in_atomic_initialization():
+    provider = RecordingProviderRecovery()
+    store = Store()
+    indexer = BoundedEscrowIndexer(
+        Rpc([_provider_registration_log(number=1)], head=2),
+        store,
+        _domain_config(DomainContract.GPU_REGISTRY),
+        provider_projection=provider,
+    )
+
+    result = asyncio.run(indexer.run_once())
+
+    assert result.checkpoint == 1
+    assert len(store.start_calls) == 1
+    event = store.start_calls[0][2][0]
+    assert event.action_id == word(701)
+    assert event.action_digest == word(702)
+    assert provider.calls == [
+        ("observe", STREAM, 1, word(1), 0),
+        ("reconcile", STREAM),
+    ]
+
+
+def test_provider_reconciliation_rejects_invalid_count_without_success_or_quarantine():
+    store = Store()
+    provider = RecordingProviderRecovery(count=True)
+    indexer = BoundedEscrowIndexer(
+        Rpc(head=2), store, _domain_config(DomainContract.GPU_REGISTRY),
+        provider_projection=provider,
+    )
+
+    with pytest.raises(ChainIndexFault, match="PROVIDER_RECONCILIATION_INVALID_RESULT"):
+        asyncio.run(indexer.run_once())
+
+    assert store.quarantines == []
+
+
+def test_gpu_registry_refuses_incomplete_provider_recovery_port():
+    class ObserveOnly:
+        async def observe(self, stream, *, block_number, block_hash, generation):
+            return None
+
+    with pytest.raises(ValueError, match="requires observe and reconcile_pending"):
+        BoundedEscrowIndexer(
+            Rpc(), Store(), _domain_config(DomainContract.GPU_REGISTRY),
+            provider_projection=ObserveOnly(),
+        )

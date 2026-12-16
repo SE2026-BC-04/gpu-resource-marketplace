@@ -4,13 +4,21 @@ from dataclasses import dataclass
 import inspect
 from types import MappingProxyType
 import re
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Awaitable, Mapping, Protocol, Sequence
 
 from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey
+from gpu_marketplace.chain_index.domain_events import (
+    DomainContract,
+    DomainEventFault,
+    FinalizedBoundary,
+    decode_finalized_domain_batch,
+    domain_event_topics_from_cabi,
+)
 from gpu_marketplace.chain_index.ports import (
     ApplyResult,
     Bound,
     ChainIndexStore,
+    Checkpoint,
     EscrowChange,
     FinalizedBlock,
     FinalizedEvent,
@@ -45,6 +53,7 @@ class IndexerConfig:
     max_batches_per_cycle: int
     event_topics: Mapping[bytes, str]
     block_by_number_method: object
+    domain_contract: DomainContract | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -68,6 +77,12 @@ class IndexerConfig:
         object.__setattr__(self, "event_topics", MappingProxyType(dict(self.event_topics)))
         if any(v not in {"Funded", "Bound", "Paid", "Refunded", "Reclaimed", "Other"} for v in self.event_topics.values()):
             raise ValueError("unsupported escrow event kind")
+        if self.domain_contract is not None:
+            if not isinstance(self.domain_contract, DomainContract):
+                raise ValueError("domain_contract must be an explicit DomainContract")
+            expected = domain_event_topics_for_cabi(self.domain_contract)
+            if dict(self.event_topics) != dict(expected):
+                raise ValueError("domain event topics must exactly match the pinned C-ABI inventory")
 
 
 @dataclass(frozen=True)
@@ -83,6 +98,32 @@ class _Log:
     block_number: int
     event: FinalizedEvent
     change: EscrowChange | None
+    raw: Mapping[str, object]
+
+
+class ProviderProjectionRecovery(Protocol):
+    """Canonical recovery port for pending GPURegistry projections.
+
+    Implementations must submit observe and reconcile_pending as separate bounded
+    INDEXER-owned database operations; no transaction or admission may span RPC.
+    """
+
+    def observe(
+        self, stream: DeploymentKey, *, block_number: int, block_hash: bytes, generation: int
+    ) -> None | Awaitable[None]: ...
+    def reconcile_pending(self, stream: DeploymentKey) -> int | Awaitable[int]: ...
+
+
+def domain_event_topics_for_cabi(
+    contract: DomainContract, artifacts: object | None = None
+) -> Mapping[bytes, str]:
+    """Return the exact pinned event selectors for one non-escrow contract."""
+    if not isinstance(contract, DomainContract):
+        raise ValueError("domain contract must be explicit")
+    topics = domain_event_topics_from_cabi(artifacts).get(contract)
+    if topics is None or not topics:
+        raise ValueError("pinned domain event inventory is missing")
+    return MappingProxyType({topic: "Other" for topic in topics})
 
 
 def event_topics_from_cabi(artifacts: object | None = None) -> Mapping[bytes, str]:
@@ -136,12 +177,29 @@ class _RemovedFinalizedLog(ChainIndexFault):
 
 
 class BoundedEscrowIndexer:
-    """Pure coordinator for one escrow deployment. Persistence remains behind B04B."""
+    """Bounded coordinator for one deployment. Persistence remains behind B04B."""
 
-    def __init__(self, rpc: ReadRpc, store: ChainIndexStore, config: IndexerConfig):
+    def __init__(
+        self,
+        rpc: ReadRpc,
+        store: ChainIndexStore,
+        config: IndexerConfig,
+        *,
+        provider_projection: ProviderProjectionRecovery | None = None,
+    ):
+        if config.domain_contract is DomainContract.GPU_REGISTRY and provider_projection is None:
+            raise ValueError("GPURegistry indexing requires the provider recovery port")
+        if provider_projection is not None and config.domain_contract is not DomainContract.GPU_REGISTRY:
+            raise ValueError("provider recovery is only valid for the GPURegistry stream")
+        if provider_projection is not None and any(
+            not callable(getattr(provider_projection, name, None))
+            for name in ("observe", "reconcile_pending")
+        ):
+            raise ValueError("provider recovery requires observe and reconcile_pending")
         self._rpc = rpc
         self._store = store
         self._cfg = config
+        self._provider_projection = provider_projection
         self._pending: tuple[object, ...] = ()
 
     @property
@@ -167,6 +225,13 @@ class BoundedEscrowIndexer:
                 deployment_logs = await self._bounded_logs(deploy.number, deploy.number)
             except _RemovedFinalizedLog:
                 return await self._quarantine(None, "REMOVED_FINALIZED_LOG")
+            if (await self._block(deploy.number)).block_hash != deploy.block_hash:
+                return await self._quarantine(None, "FINALIZED_REORG")
+            try:
+                deployment_logs = self._decode_domain_logs(deployment_logs, (deploy,), 0)
+            except ChainIndexFault as fault:
+                reason = "FINALIZED_REORG" if fault.reason == "FINALIZED_REORG" else "MALFORMED_DEPLOYMENT_INITIALIZATION"
+                return await self._quarantine(None, reason)
             deployment_events = tuple(item.event for item in deployment_logs)
             deployment_changes = tuple(item.change for item in deployment_logs if item.change is not None)
             deployment_escrow_ids = initialization_escrow_ids(deployment_changes)
@@ -174,8 +239,6 @@ class BoundedEscrowIndexer:
                 check_initialization_shape(deploy, deployment_events, deployment_changes)
             except ValueError:
                 return await self._quarantine(None, "MALFORMED_DEPLOYMENT_INITIALIZATION")
-            if (await self._block(deploy.number)).block_hash != deploy.block_hash:
-                return await self._quarantine(None, "FINALIZED_REORG")
             initialization_readback: InitializationReadback | None = None
             try:
                 started = await self._store_call(
@@ -218,6 +281,7 @@ class BoundedEscrowIndexer:
         if canonical.block_hash != checkpoint.block_hash:
             return await self._quarantine(checkpoint.generation, "FINALIZED_REORG")
         if finalized_height <= checkpoint.block_number:
+            await self._recover_provider_projection(checkpoint)
             return CycleResult(checkpoint.block_number, 0, unfinalized_from)
         first = checkpoint.block_number + 1
         applied = 0
@@ -233,6 +297,11 @@ class BoundedEscrowIndexer:
             # Recheck the chain boundary after the RPC batch, before any database transaction.
             if (await self._block(blocks[-1].number)).block_hash != blocks[-1].block_hash:
                 return await self._quarantine(checkpoint.generation, "FINALIZED_REORG")
+            try:
+                logs = self._decode_domain_logs(logs, blocks, checkpoint.generation)
+            except ChainIndexFault as fault:
+                reason = "FINALIZED_REORG" if fault.reason == "FINALIZED_REORG" else "MALFORMED_FINALIZED_BATCH"
+                return await self._quarantine(checkpoint.generation, reason)
             events = tuple(item.event for item in logs)
             try:
                 check_batch_shape(checkpoint.block_number, blocks, events)
@@ -295,10 +364,69 @@ class BoundedEscrowIndexer:
                 raise ChainIndexFault("STREAM_QUARANTINED")
             if result in {ApplyResult.GAP, ApplyResult.CONFLICT}:
                 return await self._quarantine(checkpoint.generation, result.value)
+        await self._recover_provider_projection(checkpoint)
         backlog_from = first if first <= finalized_height else None
         return CycleResult(
             checkpoint.block_number, applied, unfinalized_from, backlog_from
         )
+
+    def _decode_domain_logs(
+        self,
+        logs: tuple[_Log, ...],
+        blocks: tuple[FinalizedBlock, ...],
+        generation: int,
+    ) -> tuple[_Log, ...]:
+        contract = self._cfg.domain_contract
+        if contract is None or not logs:
+            return logs
+        boundary = FinalizedBoundary(
+            self._cfg.stream,
+            contract,
+            self._cfg.stream.chain_id,
+            generation,
+            {block.number: block.block_hash for block in blocks},
+        )
+        try:
+            raw_logs: list[Mapping[str, object]] = []
+            for item in logs:
+                raw = dict(item.raw)
+                raw["topics"] = list(item.raw["topics"])
+                raw_logs.append(MappingProxyType(raw))
+            observations = decode_finalized_domain_batch(tuple(raw_logs), boundary)
+        except DomainEventFault as exc:
+            raise ChainIndexFault(exc.reason) from None
+        by_key = {item.identity.event_key: item for item in observations}
+        decoded: list[_Log] = []
+        for item in logs:
+            key = (self._cfg.stream.chain_id, item.event.tx_hash, item.event.log_index)
+            observation = by_key.get(key)
+            if observation is None:
+                raise ChainIndexFault("DOMAIN_EVENT_IDENTITY_MISSING")
+            decoded.append(_Log(item.block_number, observation.identity.event, item.change, item.raw))
+        return tuple(decoded)
+
+    async def _recover_provider_projection(self, checkpoint: Checkpoint) -> None:
+        provider = self._provider_projection
+        if provider is None:
+            return
+        # This runs only after the checkpoint hash/generation was verified. The two
+        # calls are separate persistence operations, and neither overlaps RPC work.
+        await self._provider_call(
+            "observe",
+            self._cfg.stream,
+            block_number=checkpoint.block_number,
+            block_hash=checkpoint.block_hash,
+            generation=checkpoint.generation,
+        )
+        reconciled = await self._provider_call("reconcile_pending", self._cfg.stream)
+        if type(reconciled) is not int or reconciled < 0:
+            raise ChainIndexFault("PROVIDER_RECONCILIATION_INVALID_RESULT")
+
+    async def _provider_call(self, method: str, *args: object, **kwargs: object) -> Any:
+        result = getattr(self._provider_projection, method)(*args, **kwargs)
+        if inspect.isawaitable(result):
+            return await result
+        return result
 
     async def _store_call(self, method: str, *args: object) -> Any:
         """Run one persistence operation and await it when the supplied store is async.
@@ -459,7 +587,14 @@ def _decode_log(raw: Mapping[str, object], config: IndexerConfig) -> _Log:
             raise ChainIndexFault("MALFORMED_RECLAIMED")
         _word_address(topics[2])
         change = EscrowChange(escrow_id, tx_hash, log_index, Refunded())
-    return _Log(block_number, FinalizedEvent(tx_hash, log_index, block_number, block_hash, topics, data, action_id, action_digest), change)
+    raw_copy = dict(raw)
+    raw_copy["topics"] = tuple(topics_raw)
+    return _Log(
+        block_number,
+        FinalizedEvent(tx_hash, log_index, block_number, block_hash, topics, data, action_id, action_digest),
+        change,
+        MappingProxyType(raw_copy),
+    )
 
 
 def _hex_data(value: object) -> bytes:

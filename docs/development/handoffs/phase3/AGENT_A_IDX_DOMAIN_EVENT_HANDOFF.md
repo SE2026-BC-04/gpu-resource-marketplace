@@ -14,17 +14,27 @@ The decoder has no database or RPC capability. It accepts a caller-provided depl
 
 Pending heights have no decoder or projection DTO. A pending observation cannot be mistaken for finalized state. Replaying the same finalized log produces the same immutable observation and canonical key; duplicate keys inside one returned batch are refused. The decoder does not reconcile actions without an event, read `chain_actions`, clear Manager pending state, write projections, or authorize external calls.
 
-## Required persistence handoff
+## Runner integration and persistence handoff
 
-Current main's `ChainIndexStore` still accepts escrow-only projection changes. Its existing batch contract atomically writes events, projections and checkpoint, checks generation, and requires exact readback on unknown COMMIT. This decoder must not be wired as a separate post-commit projection write: the eventual TV2-owned provider/faucet/anchor transaction contract must include its accepted projection changes in the same transaction as canonical event/checkpoint advancement, or expose an explicitly accepted equivalent atomic contract.
+The existing `BoundedEscrowIndexer` can now be configured for one explicit `DomainContract` using the hash-verified C-ABI selector inventory. For ComputeToken/Faucet and ResultAnchor, it passes only bounded finalized logs through the accepted domain decoder and stores the resulting immutable `FinalizedEvent` facts in the existing canonical ChainIndexStore batch. This is event persistence, not a new domain read model; no wallet/binding, faucet balance, anchor lookup API, or alternate store is invented.
 
-- **Provider registration:** #295 is still Draft/unmerged. TV2's reply at https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/295#issuecomment-7761464484 rejects the earlier `FinalizedProjection` row/binding fields and defines the intended event-keyed adapter input: stream/deployment, provider_ref, kind/topic, action_id, action_digest, version, tx_hash, log_index and block. The adapter resolves the pending row under its own stream fence; it reads wallet/binding from the row and verifies the exact pending action. A third-party finalized event with no matching pending row is a normal no-op. Indexer must not read `chain_actions` or clear Manager state. TV2 confirms event/projection/checkpoint atomicity still needs the BP-07 typed port amendment; exact unknown-COMMIT readback remains adapter-owned and must precede any retry. TV2 owns adapter, schema, ACL and transaction.
-- **Faucet mint:** #293 is still Draft/unmerged and does not add a landed canonical ChainIndexStore projection port. Persisting mint observations waits for its accepted consumer contract.
-- **ResultAnchor:** no landed projection persistence contract is present on this base. Persisting observations waits for the TV2-owned port/adapter contract.
+For GPURegistry, construction fails closed unless a provider-recovery port exposes the existing #295 signatures:
 
-These are persistence dependencies, not reasons to fabricate a store or expand database grants.
+- `observe(stream, *, block_number: int, block_hash: bytes, generation: int) -> None`
+- `reconcile_pending(stream) -> int`
+
+After it has verified the checkpoint hash and generation, the runner awaits these as separate persistence operations, in that order. It does so on successful cycles with no new events and after exact unknown-COMMIT readback; it never invokes reconciliation before the canonical event/checkpoint batch is read back. Reconciliation faults propagate and cannot be reported as a successful cycle or converted to chain quarantine. There is no direct `apply_finalized` call, `chain_actions` read, blind retry, or database owner held over RPC. A Manager integration must route each method through one fresh bounded INDEXER operation and operation-bound cleanup report.
+
+This implements TV1's interim recovery direction at #295 comment 7763906295. The latest observed provider candidate is HEAD `803785bbed6d332848838afc4f9208ec1e65002f` (PR #295, still Draft/unmerged; exact-head Compose run `49765879076` was pending at review). The provider implementation blob is unchanged from the prior verified signature read and still does not establish authenticated Indexer execution. Its pending-event reconciliation repairs the split-commit liveness window by resolving exact persisted event/action identity under the stream fence. **BP-07 remains a separate TV2-owned atomic transaction dependency**: chain events, checkpoint/verified observation and Provider projection must ultimately commit together, with exact whole-operation unknown-COMMIT reconciliation and UNRESOLVED quarantine under the accepted contract in comment 7764810031. This consumer change does not claim BP-07 or native projection acceptance.
+
+- **Faucet/ComputeToken:** decoded canonical events are persisted, but no landed TV2 canonical faucet projection/read contract is used here.
+- **ResultAnchor:** decoded canonical events are persisted, but no landed TV2 projection/read contract is used here.
+
+No schema, grant, Manager pending-clear, or persistence API is added.
 
 ## Verification boundary
 
-New unit tests use the hash-verified bundled C-ABI artifacts and exercise selector inventory, event decoding, canonical identity, duplicates/replay, wrong deployment, malformed and partial batches, finalized/pending separation, reorg classification, generation fencing, and deployment block zero. These tests do not establish native PostgreSQL atomicity or unknown-COMMIT behavior for domain projections. Those require the exact TV2 adapter contract and native PostgreSQL tests.
+The existing decoder tests exercise selector inventory, canonical identity, duplicate/replay, wrong deployment, malformed and partial batches, finalized/pending separation, reorg classification, generation fencing, and deployment block zero. New indexer regressions cover runner-to-store domain event decoding for GPURegistry/Faucet/ResultAnchor, the deployment block, exact provider action identity, no-event restart recovery, async observer ordering, invalid recovery results, exact unknown-COMMIT readback without resubmission, and failure propagation.
+
+Local execution is currently blocked by Windows process creation (`CreateProcessWithLogonW failed: 1920`). The prior Compose run on the pre-integration decoder tree was raw SUCCESS, but exceeded the repository's 20-minute acceptance cap; it does not verify this change. Fresh exact-head CI is therefore still required. No new native PostgreSQL test is claimed. TV2 owns BP-07's atomic provider transaction tests; TV2/Agent C own authenticated provider execution and Manager resource-owner wiring. The existing #278 native Manager-owned lifecycle evidence remains separate and is not replaced by these unit regressions.
 
