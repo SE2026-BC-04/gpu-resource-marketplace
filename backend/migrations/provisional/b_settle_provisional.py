@@ -75,7 +75,7 @@ DECLARE
     v_state text; v_job uuid; v_chain bigint; v_contract bytea; v_deployment bytea; v_escrow bytea;
     v_payer bytea; v_payee bytea; v_amount numeric; v_expires bigint; v_quoted timestamptz;
     v_worker uuid; v_status text; v_reason text; v_terminal timestamptz;
-    v_initial text; v_effective text; v_by uuid; v_version smallint; v_found boolean;
+    v_initial text; v_category text; v_effective text; v_by uuid; v_version smallint; v_found boolean;
     v_dispute uuid; v_dstatus text; v_ddecision text; v_expected smallint; v_held boolean;
 BEGIN
     SELECT state, job_id, chain_id, contract, deployment_id, escrow_id, payer, payee, amount, expires_at,
@@ -123,11 +123,12 @@ BEGIN
             SELECT true, initial_category, effective_category, corrected_by_dispute_id, correction_version
               INTO v_found, v_initial, v_effective, v_by, v_version
               FROM public.job_reputation_contributions WHERE job_id = v_job;
-            IF v_found IS NOT TRUE
-               OR v_initial IS DISTINCT FROM CASE
-                    WHEN v_status = 'COMPLETED' THEN 'SUCCESS'
-                    WHEN v_reason = 'WORKER_FAULT' THEN 'WORKER_FAULT'
-                    WHEN v_reason = 'JOB_FAULT' THEN 'NONE' END THEN
+            -- PL/pgSQL ends an IF condition at the first THEN, so a CASE must not sit inside one.
+            v_category := CASE
+                WHEN v_status = 'COMPLETED' THEN 'SUCCESS'
+                WHEN v_reason = 'WORKER_FAULT' THEN 'WORKER_FAULT'
+                WHEN v_reason = 'JOB_FAULT' THEN 'NONE' END;
+            IF v_found IS NOT TRUE OR v_initial IS DISTINCT FROM v_category THEN
                 {_REFUSE}
             END IF;
             SELECT id, status, decision INTO v_dispute, v_dstatus, v_ddecision
