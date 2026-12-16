@@ -165,9 +165,7 @@ def test_admin_is_forbidden_before_limit_body_and_store(harness: Harness, path: 
     assert harness.limiter.calls == harness.store.calls == []
 
 
-@pytest.mark.parametrize(
-    ("status", "code"), [(401, "FIXTURE_UNAUTHENTICATED"), (503, "DEPENDENCY_UNAVAILABLE")]
-)
+@pytest.mark.parametrize(("status", "code"), [(401, "FIXTURE_UNAUTHENTICATED"), (503, "DEPENDENCY_UNAVAILABLE")])
 def test_authentication_failure_is_mapped_and_reaches_nothing(harness: Harness, status: int, code: str) -> None:
     harness.auth_status = status
 
@@ -305,7 +303,7 @@ def test_a_transport_that_leaves_an_outcome_unmapped_is_refused_at_build_time() 
                 return None  # type: ignore[return-value]
             return super().refuse_outcome(status)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError):
         create_wallet_router(**Harness().arguments(transport=Partial()))
 
 
