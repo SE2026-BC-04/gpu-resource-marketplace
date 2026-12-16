@@ -599,7 +599,7 @@ class Relay:
                 or not saved.records_attempt(tx)
             ):
                 return "WAIT"
-            return self._broadcast(claim, saved)
+            return self._broadcast(claim, saved, action)
         except CommitOutcomeUnknown:
             db.read_lane(self.lane)
             db.read_action_state(ref)
