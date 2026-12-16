@@ -16,6 +16,10 @@ from gpu_marketplace.common.chain_values import (
 )
 
 from . import ports as p
+from .transaction_validation import (
+    RelayTransactionValidationError,
+    ValidatedRelayTransaction,
+)
 
 
 def transaction_hash(raw: bytes) -> bytes:
@@ -221,6 +225,62 @@ class Relay:
     ttl: timedelta
     sign: Callable[[p.LaneKey, p.NewAction, int, p.StoredAttempt | None], bytes]
     send: Callable[[bytes], bytes]
+    validate_attempt: Callable[
+        [p.NewAction, p.SignedAttempt | p.StoredAttempt, p.StoredAttempt | None],
+        ValidatedRelayTransaction,
+    ] | None = None
+
+    def _validate_attempt(
+        self,
+        action: p.NewAction,
+        attempt: p.SignedAttempt | p.StoredAttempt,
+        previous: p.StoredAttempt | None = None,
+    ) -> str | None:
+        validator = self.validate_attempt
+        if validator is None:
+            return "VALIDATION_REQUIRED"
+        replaces = attempt.replaces
+        if replaces is None:
+            if previous is not None:
+                return "VALIDATION_REFUSED"
+        else:
+            if previous is None:
+                try:
+                    previous = self.store.read_attempt_by_id(replaces)
+                except CommitOutcomeUnknown:
+                    return "VALIDATION_UNKNOWN"
+            if (
+                previous is None
+                or previous.attempt_id != replaces
+                or previous.action_ref != attempt.action_ref
+            ):
+                return "VALIDATION_REFUSED"
+        try:
+            checked = validator(action, attempt, previous)
+        except CommitOutcomeUnknown:
+            return "VALIDATION_UNKNOWN"
+        except RelayTransactionValidationError:
+            return "VALIDATION_REFUSED"
+        attempt_id = attempt.attempt_id if isinstance(attempt, p.StoredAttempt) else None
+        if not isinstance(checked, ValidatedRelayTransaction) or (
+            checked.action_ref,
+            checked.attempt_id,
+            checked.tx_hash,
+            checked.sender,
+            checked.nonce,
+            checked.target,
+            checked.calldata,
+        ) != (
+            attempt.action_ref,
+            attempt_id,
+            attempt.tx_hash,
+            self.lane.signer,
+            attempt.nonce,
+            action.deployment.contract,
+            action.calldata,
+        ):
+            return "VALIDATION_REFUSED"
+        return None
 
     def discover(self, limit: int):
         require_int(limit, "limit", minimum=1)
@@ -454,7 +514,7 @@ class Relay:
             ):
                 return "STALE"
             if latest and replace_hash is None:
-                return self._broadcast(claim, latest)
+                return self._broadcast(claim, latest, action)
             retry = bool(rows and not live)
             if retry:
                 if any(
@@ -487,6 +547,8 @@ class Relay:
                     )
                 ):
                     return "WAIT"
+            if self.validate_attempt is None:
+                return "VALIDATION_REQUIRED"
             raw = self.sign(self.lane, action, nonce, latest)
             tx = p.SignedAttempt(
                 ref,
@@ -498,13 +560,18 @@ class Relay:
                 proof.block_hash if retry else None,
             )
             require(all(r.tx_hash != tx.tx_hash for r in rows), "duplicate")
+            validation_failure = self._validate_attempt(
+                action, tx, latest if tx.replaces is not None else None
+            )
+            if validation_failure is not None:
+                return validation_failure
             try:
                 opened = db.open_attempt(claim, tx)
             except CommitOutcomeUnknown:
                 saved = db.read_attempt(self.lane.chain_id, tx.tx_hash)
                 if not saved or not saved.records_attempt(tx):
                     return "OPEN_UNKNOWN"
-                return self._broadcast(claim, saved)
+                return self._broadcast(claim, saved, action)
             if (
                 opened.result is not p.OpenAttemptResult.OPENED
                 or opened.attempt_id is None
@@ -523,9 +590,12 @@ class Relay:
             db.read_action_state(ref)
             return "COMMIT_UNKNOWN"
 
-    def _broadcast(self, claim, row):
+    def _broadcast(self, claim, row, action):
         if transaction_hash(row.signed_tx) != row.tx_hash:
             return "BLOCKED"
+        validation_failure = self._validate_attempt(action, row)
+        if validation_failure is not None:
+            return validation_failure
         auth = self.store.authorize_send(claim, row.attempt_id)
         if (
             auth.refusal is not None
