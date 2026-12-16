@@ -1,0 +1,127 @@
+import { useEffect, useRef, useState } from "react";
+import type { FormEvent } from "react";
+
+import { ListingsApiError } from "../../api/listings";
+import type { FundedPriceSnapshot, ListingsApi } from "../../api/listings";
+
+const maxUint256 = String(2n ** 256n - 1n);
+
+function validPrice(value: string): boolean {
+  return /^[1-9][0-9]*$/.test(value)
+    && (value.length < maxUint256.length || (value.length === maxUint256.length && value <= maxUint256));
+}
+
+/** Worker-only editor. Every attempt is fenced by an authoritative version read. */
+export function FundedPriceEditor({ listingId, api, onClose }: { listingId: string; api: ListingsApi; onClose: () => void }) {
+  const [snapshot, setSnapshot] = useState<FundedPriceSnapshot | null>(null);
+  const [value, setValue] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const request = useRef<AbortController | null>(null);
+  const saving = useRef(false);
+
+  useEffect(() => () => request.current?.abort(), []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    request.current = controller;
+    api.readFundedPrice(listingId, controller.signal)
+      .then(result => { if (!controller.signal.aborted) { setSnapshot(result); setValue(result.price_per_gpu_second_base_units ?? ""); } })
+      .catch(failure => { if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Funded price unavailable."); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [api, listingId]);
+
+  async function refresh(): Promise<boolean> {
+    const controller = new AbortController();
+    request.current = controller;
+    setLoading(true);
+    try {
+      const latest = await api.readFundedPrice(listingId, controller.signal);
+      if (!controller.signal.aborted) {
+        setSnapshot(latest);
+        setValue(latest.price_per_gpu_second_base_units ?? "");
+      }
+      return !controller.signal.aborted;
+    } catch (failure) {
+      if (!controller.signal.aborted) {
+        setSnapshot(null);
+        setError(failure instanceof Error ? failure.message : "Funded price unavailable.");
+      }
+      return false;
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
+    }
+  }
+
+  async function write(price: string | null) {
+    if (!snapshot || saving.current) return;
+    if (price !== null && !validPrice(price)) {
+      setError("Enter a canonical positive integer amount in base units (up to uint256).");
+      return;
+    }
+    saving.current = true;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    const controller = new AbortController();
+    request.current = controller;
+    try {
+      const updated = await api.setFundedPrice(listingId, snapshot.listing_version, price, controller.signal);
+      if (!controller.signal.aborted) {
+        setSnapshot(updated);
+        setValue(updated.price_per_gpu_second_base_units ?? "");
+        setNotice("Stored funded price refreshed. This does not confirm provider readiness or a quote.");
+      }
+    } catch (failure) {
+      if (controller.signal.aborted) return;
+      const ambiguous = failure instanceof ListingsApiError
+        && (failure.status === 0 || failure.status >= 500 || failure.code === "INVALID_RESPONSE");
+      if (failure instanceof ListingsApiError && (failure.code === "STALE_LISTING_VERSION" || ambiguous)) {
+        setSnapshot(null);
+        const reloaded = await refresh();
+        setError(reloaded
+          ? ambiguous
+            ? "The write result is uncertain. Current stored values were reloaded; review and edit again."
+            : "Listing changed. Current stored values were reloaded; review and edit again."
+          : "The write result could not be confirmed. Refresh stored price before editing again.");
+      } else {
+        setError(failure instanceof Error ? failure.message : "Unable to update funded price.");
+      }
+    } finally {
+      saving.current = false;
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    void write(value);
+  }
+
+  return <section className="listings-panel" aria-label="Funded price editor">
+    <h2>Funded price</h2>
+    <p>Stored price in base units per GPU second. A configured price does not mean this provider is ready for funded jobs.</p>
+    {loading && <p role="status">Loading stored funded price…</p>}
+    {snapshot && <p>Listing version: {snapshot.listing_version} · Price version: {snapshot.price_version}</p>}
+    {error && <p role="alert" className="listings-error">{error}</p>}
+    {notice && <p role="status">{notice}</p>}
+    {snapshot && <form onSubmit={submit}>
+      <label>Price per GPU second (base units)
+        <input inputMode="numeric" autoComplete="off" value={value} disabled={busy || loading}
+          onChange={event => setValue(event.target.value)} placeholder="Not configured" />
+      </label>
+      <div className="listings-actions">
+        <button type="submit" disabled={busy || loading}>{busy ? "Saving…" : "Set price"}</button>
+        <button type="button" disabled={busy || loading || snapshot.price_per_gpu_second_base_units === null}
+          onClick={() => { void write(null); }}>Clear price</button>
+      </div>
+    </form>}
+    <div className="listings-actions">
+      <button type="button" disabled={busy || loading} onClick={() => { setError(null); setNotice(null); void refresh(); }}>Refresh stored price</button>
+      <button type="button" disabled={busy} onClick={onClose}>Close</button>
+    </div>
+  </section>;
+}

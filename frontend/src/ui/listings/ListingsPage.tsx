@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Listing, ListingInput, ListingScope, ListingStatus, ListingsApi, UserRole } from "../../api/listings";
 import { PageIntro, StatusPill, Surface } from "../design-system/components";
 import { ListingForm } from "./ListingForm";
+import { FundedPriceEditor } from "./FundedPriceEditor";
 import "./listings.css";
 
 export interface ListingsSession { userId: string; role: UserRole }
@@ -35,6 +36,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
   const [detail, setDetail] = useState<Listing | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [editor, setEditor] = useState<Editor | null>(null);
+  const [fundedId, setFundedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const mutationLock = useRef(false);
   const mutationController = useRef<AbortController | null>(null);
@@ -107,6 +109,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         void mutate(signal => item.status === "ACTIVE" ? api.pause(item.id, signal) : api.resume(item.id, signal))
           .catch(failure => { if (!(failure instanceof Error && failure.name === "AbortError")) setError(failureMessage(failure)); });
       }}>{item.status === "ACTIVE" ? "Pause" : "Resume"}</button>
+      <button type="button" disabled={busy} onClick={() => setFundedId(item.id)}>Funded price</button>
     </div>;
   }
 
@@ -149,6 +152,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         <button type="button" disabled={loading || busy} onClick={resetPage}>Refresh</button>
       </Surface>
       {editor && <ListingForm key={editor.kind === "edit" ? editor.listing.id : "new"} listing={editor.kind === "edit" ? editor.listing : undefined} busy={busy} onSubmit={save} onCancel={() => setEditor(null)} />}
+      {fundedId && <FundedPriceEditor key={fundedId} listingId={fundedId} api={api} onClose={() => setFundedId(null)} />}
       {error && <p role="alert" className="listings-error">{error}</p>}
       {loading && <p role="status">Loading Listings…</p>}
       {!loading && !error && items.length === 0 && <p>No matching Listings.</p>}
