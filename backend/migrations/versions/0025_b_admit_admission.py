@@ -82,28 +82,46 @@ DROP_SIGNATURES = (
 )
 
 
-def _log(message: str) -> None:
-    """Closed codes and object names only, to the server log: the Compose smoke hides the migration's stderr."""
-    safe = "".join(ch for ch in message if ch.isalnum() or ch in " _:,.()[]-")[:900]
-    try:
-        op.get_bind().exec_driver_sql(f"DO $log$ BEGIN RAISE WARNING '{safe}'; END $log$")
-    except Exception:  # noqa: BLE001 - diagnostics must never change the outcome
-        pass
-
-
 def refuse(message: str) -> RuntimeError:
-    _log("B-ADMIT refused: " + message)
     return RuntimeError(
         f"B-ADMIT admission refused: {message}. The revision is rolled back as a whole; nothing was changed"
     )
 
 
 def _verify(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
+    """The predecessor state judged with the earlier revisions' own checks, as ``0017.verify`` does, except that the
+    guard pass includes the 0024 guards (``0017.verify`` knows only the guards of 0003 to 0015)."""
     admin = script.get_revision(ADMIN).module
-    predecessors = admin.RUNTIME_GRANTS
+    parent = script.get_revision(admin.PARENT).module
+    matrix = script.get_revision(parent.MATRIX).module
+    added = admin.RUNTIME_GRANTS
     for earlier in (*CHAIN_PARENTS, INTENT, PARENT):
-        predecessors += script.get_revision(earlier).module.RUNTIME_GRANTS
-    admin.verify(bind, script, predecessors)
+        added += script.get_revision(earlier).module.RUNTIME_GRANTS
+    script.get_revision(parent.READER).module.check_privileges(
+        bind, matrix, parent.base_grants(script, matrix) + parent.RUNTIME_GRANTS + added
+    )
+    keys = script.get_revision(parent.KEYS).module
+    hold = script.get_revision(parent.HOLD).module
+    keys.check_provisioning(bind, matrix, keys.PROVISION_GRANTS + hold.PROVISION_GRANTS, granted=True)
+    found: list[str] = []
+    drift = role_definition_problems(bind)
+    if drift:
+        found.append("roles differ from the approved definition: " + matrix.report(drift))
+    found += script.get_revision(parent.RECOVERY).module.recovery_problems(bind)
+    found += [
+        str(problem)
+        for problem in rollout_readiness.guard_problems(
+            bind, rollout_readiness.GUARDS + rollout_readiness.LISTING_VERSION_GUARDS + rollout_readiness.QUOTE_GUARDS
+        )
+        + rollout_readiness.unique_key_problems(bind)
+        + rollout_readiness.hold_problems(bind)
+    ]
+    found += script.get_revision(admin.PURGE).module.purge_problems(bind, script, granted=True)
+    found += [str(problem) for problem in rollout_readiness.dispute_problems(bind)]
+    found += [str(problem) for problem in rollout_readiness.admin_view_problems(bind)]
+    found += [str(problem) for problem in rollout_readiness.listing_version_problems(bind)]
+    if found:
+        raise refuse("privileges or guards differ from the matrix: " + matrix.report(found))
 
 
 def _owner_ready(bind: sa.engine.Connection) -> None:
