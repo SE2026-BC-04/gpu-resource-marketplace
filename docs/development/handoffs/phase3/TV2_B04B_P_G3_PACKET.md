@@ -12,9 +12,9 @@ Authority: `DEC-P3-B04BP-PREPARATION-01` (Q1 to Q7), `DEC-P3-B04BP-CANDIDATE-02`
 | `backend/src/gpu_marketplace/common/rollout_readiness.py` | `0025` added as an approved descendant; guard pins, column, constraint and index read-back |
 | `backend/src/gpu_marketplace/repositories/provider_registrations.py` | typed Manager preparation store, Indexer projection adapter, the reference current read |
 | `backend/migrations/versions/0008` to `0024` | `APPROVED_HEADS` names `0025` (the same change #289 made for `0024`) |
-| tests | `test_provider_registrations_postgres.py` (BP-01..17, R295 regressions), `test_provider_registration_store_postgres.py`, updated head pins and the forked-graph fixture |
+| tests | `test_provider_registrations_postgres.py` (BP-01..17, R295 regressions), `test_provider_registration_store_postgres.py`, `test_provider_registrations_handoff04_postgres.py` (clear and fence), `test_provider_action_vectors_postgres.py` (TV3 vectors), updated head pins and the forked-graph fixture |
 
-No role, login, extension, `DELETE` grant or new service. Two tables, two functions, two triggers, one partial unique index.
+No role, login, extension, `DELETE` grant or new service. Two tables, three functions, three triggers (one of them a forward fence trigger on the existing `indexer_checkpoints`), one partial unique index.
 
 ## 2. Objects
 
@@ -26,10 +26,11 @@ Every CHECK is wrapped in `coalesce(..., false)`, so an UNKNOWN result refuses (
 
 ## 3. Guards (`SECURITY INVOKER`, `search_path = pg_catalog`)
 
-Neither guard takes the registry stream fence. Each **requires that the writer already holds it** (read from `pg_locks`, the way `0015` proves the Worker lock) and then extends it to the transaction. A direct SQL writer that did not take the locks first is refused, not blocked, so no reverse edge Worker/stream/wallet vs row can form (R295-03). The Manager prepare also requires the Worker fence (shared) and, except for a deactivation, the account wallet lock (exclusive). Every refusal condition is `coalesce(..., true)`; the final `ELSE` refuses (R295-01).
+None of the guards takes the registry stream fence. Each **requires that the writer already holds it** (read from `pg_locks`, the way `0015` proves the Worker lock) and then extends it to the transaction. A direct SQL writer that did not take the locks first is refused, not blocked, so no reverse edge Worker/stream/wallet vs row can form (R295-03). The Manager prepare also requires the Worker fence (shared) and, except for a deactivation, the account wallet lock (exclusive). Every refusal condition is `coalesce(..., true)`; the final `ELSE` refuses (R295-01).
 
 - **Prepare** (insert, or update that sets pending on a row with none): kind legal for the stored state, `pending_expected_version = chain_version`, finalized columns untouched, a `chain_actions` row of this registry deployment with the same id, digest and `<kind>_PROVIDER`, `obligation_id` equal to the registration row id and `state = 'PENDING'`; for register, update and reactivate a clear Worker and the Worker's account's ACTIVE binding at the stated version and address. Deactivation needs neither (safe exit).
 - **Apply** (update that clears pending): exact `+1` version, the event is the one stored under the new event key, strictly later than the previous one, topic0 and topic positions as in `abi/signatures.json`, the 64-byte data layout, action id and digest of the pending intent; wallet and binding come from the pending intent, never from an address; deactivation keeps the finalized wallet and binding. It also requires the stream's verification to equal the current checkpoint head, hash and generation and to be at or above the event (R295-04).
+- **Clear (no event)**: an update that clears pending and changes no finalized column (null-safe row comparison) is accepted only when the pending kind is not register and the `chain_actions` row of this stream with the same action id, digest, `<kind>_PROVIDER` and `obligation_id` = the registration row has `state = 'NOT_APPLICABLE'` and `precondition_code = 'PROVIDER_VERSION_PASSED'`. It needs the stream fence like any provider write and refuses a quarantined stream. A clear that also moves a finalized column is not this branch and is judged by the apply branch (and refused). See section 16.
 - **Evidence guard**: stream unquarantined, head, hash and generation equal to the checkpoint, never backwards, `verified_at` overwritten by the database clock.
 
 ## 4. ACL delta (cumulative over `0024`)
@@ -37,10 +38,10 @@ Neither guard takes the registry stream fence. Each **requires that the writer a
 | Role group | `provider_registrations` | `indexer_stream_verifications` | other |
 |---|---|---|---|
 | `gpm_api_rw` | SELECT (all columns) | SELECT | none |
-| `gpm_manager_rw` | SELECT; INSERT identity and pending; UPDATE `version` and pending | SELECT | `SELECT (user_id)` on `workers` |
+| `gpm_manager_rw` | SELECT; INSERT identity and pending; UPDATE `version` and pending | SELECT | `SELECT (user_id)` on `workers`; `SELECT (precondition_code)` on `chain_actions` |
 | `gpm_indexer_rw` | SELECT; UPDATE finalized, `version`, pending | SELECT; INSERT stream and the three verified columns; UPDATE the three | none |
 
-Nobody holds `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`; nothing for `PUBLIC`; both functions revoked from `PUBLIC`. The API takes the shared stream fence with `pg_advisory_xact_lock_shared`, as it already does for the Worker fence: no row-lock or dummy `UPDATE` grant. The downgrade revokes only the one `workers` column it added; predecessor privileges are untouched.
+Nobody holds `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`; nothing for `PUBLIC`; both functions revoked from `PUBLIC`. The API takes the shared stream fence with `pg_advisory_xact_lock_shared`, as it already does for the Worker fence: no row-lock or dummy `UPDATE` grant. The downgrade revokes exactly the two column grants it added (`workers.user_id`, `chain_actions.precondition_code`); predecessor privileges are untouched.
 
 ## 5. Lock order
 
@@ -48,7 +49,7 @@ Worker fence (shared) -> intent -> Listing -> registry stream fence -> account w
 
 ## 6. Readiness and migration
 
-The probe accepts `0025` only by its exact id, in an unbroken chain, and adds its `RUNTIME_GRANTS` to the matrix. It pins the two function bodies (SHA-256 derived from the migration in a unit test), attributes, `search_path`, no `PUBLIC` execute, trigger timing, events and enabled state with no bystander trigger, every column (type, nullability, default), every constraint (kind, columns, referenced table and columns, delete action, validated) and the partial index. Upgrade: preflight, single head, parent and graph checks, grant read-back before and after, `lock_timeout = 10s`, post-install readback. Downgrade: refuses while either table holds a row ("evidence, no override"), then removes guards, tables and the `workers` column grant.
+The probe accepts `0025` only by its exact id, in an unbroken chain, and adds its `RUNTIME_GRANTS` to the matrix. It pins the function bodies (SHA-256 derived from the migration files in a unit test: the two guards, the checkpoint fence function, and the body `0020` created for the checkpoint guard), attributes, `search_path`, no `PUBLIC` execute, trigger timing, events and enabled state with no bystander trigger, every column (type, nullability, default), every constraint (kind, columns, referenced table and columns, delete action, validated) and the partial index. Upgrade: preflight, single head, parent and graph checks, grant read-back before and after, `lock_timeout = 10s`, post-install readback. Downgrade: refuses while either table holds a row ("evidence, no override"), then removes the fence trigger and function, the guards, the tables and the two column grants.
 
 ## 7. R295 to test map
 
@@ -58,15 +59,15 @@ The probe accepts `0025` only by its exact id, in an unbroken chain, and adds it
 | R295-02 canonical action, atomic enqueue and pending | `test_r295_02_*`, adapter tests: one transaction, failed enqueue leaves nothing, digest mismatch refused |
 | R295-03 lock graph | `test_r295_03_*` (no locks refused at once, each missing lock refused, direct Indexer and evidence writers), BP-15 (both orders, six-permutation barrier test) |
 | R295-04 verified boundary | `test_r295_04_*` (projection needs the observation of the current checkpoint), BP-11 |
-| R295-05 no-event reconciliation | `test_r295_05_*`: no role clears without the event; pending stays closed |
+| R295-05 no-event reconciliation | `test_r295_05_*`: no role clears without the event; pending stays closed. Since HANDOFF-04: `test_provider_registrations_handoff04_postgres.py` (the guarded clear, section 16) |
 | R295-06 readiness, migration | BP-01 (upgrade, downgrade preserving rows, re-upgrade, single head), `test_r295_06_*` (nine same-name drifts), unit fingerprint test, updated head pins |
 
 ## 8. Not implemented, and why (targeted deltas for TV1)
 
-1. **Lawful no-event reconciliation (R295-05).** TV3: the only lawful end without an event is the relay closing the action `NOT_APPLICABLE` / `PROVIDER_VERSION_PASSED` for update, deactivate or reactivate; register has no such code in `0022`. Clearing it needs a role to read `chain_actions.state` and `precondition_code`, which the Indexer cannot, and a guard branch. Delta, inert here: a third guard branch that clears pending, with no finalized change, only when the matching action is closed `NOT_APPLICABLE` with the code and the kind is not register, plus `SELECT (state, precondition_code)` on `chain_actions` for the clearing role. The Manager already holds the pending-column UPDATE; whether the Manager or the relay does it is TV1's decision.
-2. **Direct checkpoint writers.** `0020`'s checkpoint UPDATE guard does not take the stream fence, and tests of `0020` and `0022` update the checkpoint directly. This revision refuses provider and evidence writes that did not take the fence and fails the read closed on any evidence mismatch, but a quarantine written by a direct role is not blocked by a shared reader. Delta: a fence-held requirement on `indexer_checkpoints` UPDATE (changes a `0020` guard and its tests). Not made.
+1. **Lawful no-event reconciliation (R295-05).** Now implemented (section 16).
+2. **Direct checkpoint writers.** Now implemented (section 16).
 3. **Exact CHECK text pins.** Done in a later revision: the four CHECKs are pinned to their PostgreSQL 16 `pg_get_constraintdef` text, taken from the CI output of the first run that applied the migration (`PROVIDER_CHECK_DEFINITIONS`); a same-name CHECK with another body is drift.
-4. **Relay identity beyond what the Manager can read.** The Manager reads `chain_actions` columns `kind, expected_digest, obligation_id, state` only, so selector, calldata and `business_id = providerRef` are the relay builder's. `obligation_id = registration row id` is this packet's definition of the canonical correlation (TV3 asked for the vector). No new read was added.
+4. **Relay identity beyond what the Manager can read.** The Manager reads `chain_actions` columns `kind, expected_digest, obligation_id, state` and, for the clear only, `precondition_code`, so selector, calldata and `business_id = providerRef` are the relay builder's. `obligation_id = registration row id` is this packet's definition of the canonical correlation (TV3 asked for the vector). No further read was added.
 5. **Orphan action.** An action inserted outside the store is not tied to a pending intent by the database; the relay's first-attempt authorization (its own dependency) must require the pending intent.
 
 ## 9. External dependencies and NOT_RUN (never PASS)
@@ -101,7 +102,7 @@ Inputs are TV3's frozen ones (C-ABI `CONTRACTS.md` sections 4 and 10, `abi/signa
 
 `calldata` is the selector followed by the ABI-encoded call arguments including `actionId` (position per TV3); `calldata[0:4] = selector` is already a CHECK of `chain_actions`. The `0025` guard compares `kind`, `expected_digest`, `obligation_id`, `state` and the stream; the Manager cannot read `selector`, `calldata` or `business_id`, so those three are checked by the builder's tests, not by the database.
 
-**Proposed clear on `NOT_APPLICABLE` (inert, for TV1 to authorize).** Per TV3, a successful registry call always emits its event, so the only lawful end without one is the relay closing the action `NOT_APPLICABLE` with `PROVIDER_VERSION_PASSED`, defined in `0022` for update, deactivate and reactivate only. A register action cannot be closed that way: it stays pending (fail closed) until its event or an incident resolution. Timeout, RPC or broadcast acknowledgement, a pending or unknown attempt, an expected digest without its event, `CONFLICT` and a reorg never clear. The path: one guard branch that clears the pending columns, changes no finalized column and bumps `version` by one, accepted only when (a) the matching `chain_actions` row (same stream, action id, digest, obligation = this row) has `state = 'NOT_APPLICABLE'` and `precondition_code = 'PROVIDER_VERSION_PASSED'`, (b) the kind is not register, and (c) the writer holds the stream fence. It needs `SELECT (state, precondition_code)` on `chain_actions` for the clearing role (Manager already has `state`). Not in `0025`; the decision on the role and the grant is TV1's.
+**Clear on `NOT_APPLICABLE`.** Implemented in this revision; see section 16 for the exact rule and its tests.
 
 ## 11. Obligation identity: what the single store guarantees, and the gaps
 
@@ -123,10 +124,7 @@ Gaps, stated rather than closed (no schema change is planned for them):
 
 `PostgresProviderProjection.apply_finalized` takes a `FinalizedProviderEvent` keyed only by what a decoded log carries: kind, `provider_ref`, `action_id`, `action_digest`, version, block number, `tx_hash`, `log_index`. The adapter resolves the registration row inside its own transaction after the stream fence, requires the row's pending action id, digest and kind to equal the event's, and writes the pending intent's wallet and binding (deactivate keeps the finalized ones). No match returns `False` and changes nothing; a contradiction is refused by the `0025` guard. The Indexer gets no `chain_actions` access.
 
-Not in this revision (each needs a change to a guard fingerprint, a grant or a pinned definition, and is sequenced after the migration is shown to apply in CI):
-
-- the guarded no-event clear through the Manager, with the incremental `SELECT (precondition_code)` on `chain_actions`;
-- a forward guard enforcing the stream fence on direct `indexer_checkpoints` writes, with race tests in both orders including quarantine;
+The two HANDOFF-04 items that were deferred from the first pushes are in this revision (section 16).
 
 ## 13. Replay after the commit boundary: `reconcile_pending`
 
@@ -140,7 +138,7 @@ Tests (the adapter's SQL run as the Indexer group role; the authenticated login 
 
 ## 14. Relay send gate: `verify_provider_obligation`
 
-`PostgresProviderPreparationStore.verify_provider_obligation(...)` is the typed read behind the Relay's send gate (HANDOFF-04). It runs as the Manager's existing database identity, under the shared stream fence, in one read, with no new grant and no schema change. It never raises.
+`PostgresProviderPreparationStore.verify_provider_obligation(...)` is the typed read behind the Relay's send gate (HANDOFF-04). It runs as the Manager's existing database identity, under the shared stream fence, in one read, with no grant or schema change of its own (the single new grant of section 16 serves the clear, not this read). It never raises.
 
 Inputs, all bound to the same single row: registration row id, deployment (`DeploymentKey`), `provider_ref`, expected Worker, pending kind, action id, expected digest and expected version. Candidates are the rows matching the id, or the stream with that provider reference or pending action id; the count must be exactly one.
 
@@ -158,11 +156,22 @@ The caller must pass `expected_version` as decoded from the action's calldata (t
 
 **Wiring is not in this PR.** The proposed internal operation needs, from the composition owner: Relay service identity only (no other caller), an authenticated internal transport (the existing direction-specific service token, never the public API), a bounded timeout shorter than the send attempt so a timeout is `UNAVAILABLE`, and a read-only route that returns the result type above. No route, caller authentication or timeout exists in this change, so the gate stays closed until that proposal is accepted.
 
-## 15. HANDOFF-04 status: two items deferred to a later push
+## 15. HANDOFF-04 status
 
-By the owner's decision, these two items required by `DEC-P3-B04BP-HANDOFF-04` are **not** in this revision and are planned as a separate push after the CI run on this one is green:
+Both required items are in this revision (section 16). Not done, still NOT_RUN: BP-07 (the single-transaction provider projection in `PostgresChainIndexStore.apply_finalized`, its own topic PR after this one lands, no second consumer and no migration); the authenticated `gpm_indexer_app` login proof; integrated BP-14; TV3's relay first-attempt authorization and builder; TV4's snapshot consumer; the freshness bound (`PENDING_PARAMS`). The unwired send and projection paths stay inert: no route, caller or scheduler uses `verify_provider_obligation`, `reconcile_pending` or the clear.
 
-1. the guarded pending clear through the Manager for a no-event end (`NOT_APPLICABLE` / `PROVIDER_VERSION_PASSED`, never for register), with the incremental Manager read of `chain_actions.precondition_code`;
-2. a forward guard that enforces the canonical stream fence on direct `indexer_checkpoints` writes, with race tests in both orders including quarantine.
+## 16. HANDOFF-04: the guarded no-event clear and the forward checkpoint writer fence
 
-HANDOFF-04 is therefore **not complete** in this revision. Each of the two will change only its own guard fingerprint and ACL line, with the read-back and the readiness pins updated in the same commit and nothing revoked. Until then the no-event path stays closed (a pending intent without its event stays pending) and direct checkpoint writers stay unfenced, as stated in section 8.
+**Clear.** Only the relay's close of the registration's own action as `NOT_APPLICABLE` / `PROVIDER_VERSION_PASSED` ends a pending Update, Deactivate or Reactivate without its event (`0022` admits that code for those three kinds only, with a verified close block at or below an unquarantined checkpoint and no unresolved or mined attempt). The guard compares the action's stream, action id, digest, `<kind>_PROVIDER`, `obligation_id` = row id and the two close columns. A register is never cleared this way, and `CONFLICT`, a pending action, another action or another kind never clear. The Manager performs it with its existing pending-column UPDATE under the same lock order as a prepare (Worker shared, stream exclusive; no wallet lock is needed to clear). The only new privilege is `SELECT (precondition_code)` on `chain_actions` for `gpm_manager_rw`; the existing row policy shows it provider kinds only, and the Manager still holds no `UPDATE` on `chain_actions`, so it cannot mutate a finalized or action column.
+
+*Accepted property: the clear branch checks evidence, not a role.* Whoever writes the UPDATE (Manager, Indexer, owner) gets the same answer for the same evidence. In practice a role must be able to read `chain_actions` to be evaluated: the Indexer holds no grant on it and therefore fails closed with a privilege error rather than clearing. The test `test_the_clear_branch_is_role_agnostic_and_the_evidence_decides` proves both: the owner role clears only with the matching closed action, and the Indexer role never clears.
+
+**Fence.** `trg_indexer_checkpoints_fence` (`BEFORE UPDATE` on `indexer_checkpoints`, function `fn_indexer_checkpoints_fence`, created by `0025`; `0020` is not rewritten) refuses any checkpoint UPDATE, advance or quarantine, from any role or direct SQL, unless the writer holds the registry stream advisory fence **exclusively** (read from `pg_locks`, as the provider and evidence guards do). A shared fence is not enough. The store's `_lock` already takes that fence before every checkpoint write, so no production writer changes. `0020`'s own guard (monotonic head, final quarantine) still runs after it. Race orders, both proven with a barrier on `pg_stat_activity` rather than sleeps: the advance holds the fence and a concurrent quarantine waits and then applies (head advanced, stream quarantined, no provider write accepted afterwards); the quarantine holds the fence and a later advance, or a same-height write, is refused by `0020`'s frozen-history guards after it waits, never accepted.
+
+**Readiness.** Judging `indexer_checkpoints` makes the existing trigger of `0020` a bystander unless it is known, so `PROVIDER_GUARDS` lists both: `trg_indexer_checkpoints_guard` (`BEFORE INSERT OR UPDATE`, function `fn_indexer_checkpoints_guard`) with the body fingerprint `0020` created, derived from the `0020` file in the unit test, and the new fence trigger (`BEFORE UPDATE`). Any further trigger on that table is `UNEXPECTED_TRIGGER`.
+
+**Fingerprints** (SHA-256 of `pg_proc.prosrc`): `fn_provider_registrations_guard` changed (the clear branch); `fn_indexer_checkpoints_fence` is new; `fn_indexer_stream_verifications_guard` and the `0020` checkpoint guard are unchanged. The CHECK-text pins are unchanged and still compared whitespace-collapsed.
+
+**Tests that now take the fence.** Every direct test write to `indexer_checkpoints` in `test_provider_registrations_postgres.py` takes the stream fence first, as the store does; the tests of `0020` and `0022` run at their own revisions, where the trigger does not exist.
+
+**Not covered.** TV3's vector tests (`test_provider_action_vectors_postgres.py`) prove the intent, the stored action row and the apply for the four fixed vectors; the database cannot say that a selector belongs to its kind, that `actionId` is the last call argument, or which expected version the calldata carries. Those stay the relay builder's and validator's checks, with the version compared through the calldata-decoded word (section 14).

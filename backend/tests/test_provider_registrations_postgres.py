@@ -360,6 +360,7 @@ class Scene:
                 "digest": digest,
             },
         )
+        connection.execute(text(fence_sql(False))).scalar_one_or_none()  # a checkpoint advance holds the stream fence
         connection.execute(
             text(
                 "UPDATE indexer_checkpoints SET block_number = :number, block_hash = :hash"
@@ -535,18 +536,21 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
             text(
                 "SELECT (SELECT count(*) FROM pg_class WHERE relname = ANY(:tables)),"
                 " (SELECT count(*) FROM pg_proc WHERE proname IN ('fn_provider_registrations_guard',"
-                " 'fn_indexer_stream_verifications_guard'))"
+                " 'fn_indexer_stream_verifications_guard', 'fn_indexer_checkpoints_fence')),"
+                " (SELECT count(*) FROM pg_trigger WHERE tgname = 'trg_indexer_checkpoints_fence')"
             ),
             {"tables": list(TABLES)},
         ).one()
-        assert tuple(left) == (0, 0)
+        assert tuple(left) == (0, 0, 0)
         assert "user_id" not in held(connection, MANAGER, "workers", "SELECT")
+        assert "precondition_code" not in held(connection, MANAGER, "chain_actions", "SELECT")  # exactly that grant is revoked
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == PARENT_REVISION
 
     command.upgrade(alembic_config, "head")  # and the revision installs again, with nothing left over
     with owner.connect() as connection:
         assert readiness.provider_registration_problems(connection) == []
         assert "user_id" in held(connection, MANAGER, "workers", "SELECT")
+        assert "precondition_code" in held(connection, MANAGER, "chain_actions", "SELECT")
 
 
 # --- BP-02 -------------------------------------------------------------------------------
@@ -600,8 +604,11 @@ def test_bp02_the_grant_matrix_is_exact_for_groups_and_real_logins(database: Eng
                 ).scalar_one(), (role, table, privilege)
 
 
-def test_bp02_the_only_grant_outside_the_two_tables_is_the_managers_read_of_workers_user_id(database: Engine) -> None:
+def test_bp02_the_only_grants_outside_the_two_tables_are_the_managers_two_column_reads(database: Engine) -> None:
     with database.connect() as connection:
+        # workers.user_id (to match a binding with the Worker's account) and chain_actions.precondition_code (the no-event clear)
+        assert held(connection, MANAGER, "chain_actions", "SELECT") >= {"state", "precondition_code"}
+        assert not {"calldata", "selector", "business_id"} & held(connection, MANAGER, "chain_actions", "SELECT")
         assert held(connection, MANAGER, "workers", "SELECT") >= {"id", "security_hold", "security_hold_version", "user_id"}
         assert "user_id" not in held(connection, INDEXER, "workers", "SELECT")
         assert held(connection, MANAGER, "workers", "UPDATE") == set()
@@ -620,7 +627,8 @@ def test_bp02_nothing_is_granted_on_the_whole_table_or_to_public(database: Engin
         functions = connection.execute(
             text(
                 "SELECT p.proname FROM pg_proc p WHERE p.proname IN ('fn_provider_registrations_guard',"
-                " 'fn_indexer_stream_verifications_guard') AND has_function_privilege('public', p.oid, 'EXECUTE')"
+                " 'fn_indexer_stream_verifications_guard', 'fn_indexer_checkpoints_fence')"
+                " AND has_function_privilege('public', p.oid, 'EXECUTE')"
             )
         ).all()
     assert entries == []
@@ -772,6 +780,7 @@ def test_bp05_an_update_without_a_pending_action_is_refused_and_a_replay_is_not_
 
 def quarantine(scene: Scene) -> None:
     with scene.owner.begin() as connection:
+        connection.execute(text(fence_sql(False))).scalar_one_or_none()
         connection.execute(text("SET LOCAL ROLE gpm_indexer_rw"))
         connection.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = 'TEST', generation = generation + 1"))
 
@@ -780,6 +789,7 @@ def test_bp06_a_quarantined_registry_stream_accepts_no_provider_write_and_cannot
     registered.prepare("DEACTIVATE")
 
     def quarantined_in_the_same_transaction(connection: Connection) -> None:
+        connection.execute(text(fence_sql(False))).scalar_one_or_none()
         connection.execute(text("SET LOCAL ROLE gpm_indexer_rw"))
         connection.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = 'TEST', generation = generation + 1"))
         connection.execute(text("RESET ROLE"))
@@ -794,6 +804,7 @@ def test_bp06_a_quarantined_registry_stream_accepts_no_provider_write_and_cannot
 
     def clear() -> None:
         with registered.owner.begin() as connection:
+            connection.execute(text(fence_sql(False))).scalar_one_or_none()  # with the fence it is 0020's own guard
             connection.execute(text("SET LOCAL ROLE gpm_indexer_rw"))
             connection.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = NULL"))
 
@@ -943,6 +954,7 @@ def test_bp10_a_checkpoint_ahead_of_the_evidence_or_below_the_row_is_stale(regis
     with registered.owner.begin() as connection:
         registered.add_block(connection, registered.head + 1)
         registered.head += 1
+        connection.execute(text(fence_sql(False))).scalar_one_or_none()
         connection.execute(
             text("UPDATE indexer_checkpoints SET block_number = :n, block_hash = :h"),
             {"n": registered.head, "h": h(registered.head)},
@@ -1610,6 +1622,8 @@ def test_r295_05_no_role_clears_a_pending_action_without_its_event(registered: S
     action = registered.prepare("DEACTIVATE")
 
     def indexer_clear() -> None:
+        # the clear branch is role-agnostic: the evidence decides. The Indexer holds no read of chain_actions, so it
+        # cannot even look at the evidence and fails closed (the clear with the evidence is in the HANDOFF-04 file)
         with registered.owner.begin() as connection:
             connection.execute(text(fence_sql(False))).scalar_one_or_none()
             connection.execute(text("SET LOCAL ROLE gpm_indexer_rw"))
@@ -1622,7 +1636,7 @@ def test_r295_05_no_role_clears_a_pending_action_without_its_event(registered: S
                 {"id": registered.row_id},
             )
 
-    guard_refusal(indexer_clear)
+    privilege_refusal(indexer_clear)
     row = registered.row()
     assert (bytes(row["pending_action_id"]), row["chain_version"], row["chain_active"]) == (action[0], 1, True)
     assert not registered.read()  # unresolved: the quote path stays closed, nothing is released by absence
@@ -1858,6 +1872,10 @@ def test_reconcile_does_not_use_an_event_of_another_digest_or_stream(scene: Scen
                 "data": (1).to_bytes(32, "big") + digest, "action": action_id, "digest": digest,
             },
         )
+        connection.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:name, 0))"),
+            {"name": f"chain_index:{CHAIN}:{REGISTRY.hex()}:{other.hex()}"},
+        ).scalar_one_or_none()
         connection.execute(
             text("UPDATE indexer_checkpoints SET block_number = 11, block_hash = :hash WHERE deployment_id = :other"),
             {"hash": h(11), "other": other},

@@ -144,10 +144,17 @@ PROVIDER_GUARDS = (
         "fn_indexer_stream_verifications_guard",
         "INSERT_UPDATE",
     ),
+    # 0025 adds a forward fence trigger to the existing checkpoint table. Judging that table also makes the guard of 0020
+    # known, so it is listed with the body 0020 created (pinned below) instead of being read as a bystander trigger.
+    ("indexer_checkpoints", "trg_indexer_checkpoints_guard", "fn_indexer_checkpoints_guard", "INSERT_UPDATE"),
+    ("indexer_checkpoints", "trg_indexer_checkpoints_fence", "fn_indexer_checkpoints_fence", "UPDATE"),
 )
 PROVIDER_FINGERPRINTS = {
-    "fn_provider_registrations_guard": "c8e2509d90e9747821643ab69a62e5ff63af195e91a1a31528ccf645bbff2c4e",
+    "fn_provider_registrations_guard": "2ce687a63578f10164984acb8da76daf97efafaabd2ac3ab0a6f13273847c47f",
     "fn_indexer_stream_verifications_guard": "6a96c19f4b58e3aaa0a2ea0561bcf5e78154442b7d27ff82ea47b38365c78aca",
+    "fn_indexer_checkpoints_fence": "146741a1002959f0c7b7c5f2b158066401e49c0549a22fc36cb5c3196dd37e9f",
+    # the body of 0020 as created, unchanged by 0025
+    "fn_indexer_checkpoints_guard": "8ca72551d9261d0f1f4d874c7e897800f4f1458eb18170671a36d8a9fd16e94e",
 }
 LISTING_VERSION_FINGERPRINTS = {
     "fn_gpu_listings_versions": "c51511f5a9d016dc6243330bc88d298a90b919f22f543fd83f2ee1dade715520",

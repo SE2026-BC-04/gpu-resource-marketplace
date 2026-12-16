@@ -14,8 +14,12 @@ create the reverse lock edge. A writer that did not take the locks first is refu
 
 Runtime privileges: API reads; Manager reads, inserts the identity and pending columns, updates the pending columns and
 ``version``; Indexer reads and updates the finalized and pending columns of the provider store and writes the stream
-verification. ``gpm_manager_rw`` also gets ``SELECT (user_id)`` on ``workers``. The no-event clearing of a pending
-action is NOT implemented: it needs a new permission and stays a targeted delta for TV1 (see the handoff).
+verification. ``gpm_manager_rw`` also gets ``SELECT (user_id)`` on ``workers`` and ``SELECT (precondition_code)`` on
+``chain_actions``. The last one is read by the guard when the Manager clears a pending Update, Deactivate or Reactivate
+whose action the relay closed ``NOT_APPLICABLE`` / ``PROVIDER_VERSION_PASSED`` (no event follows such a close). A register
+is never cleared that way. A forward ``BEFORE UPDATE`` trigger on ``indexer_checkpoints`` (``0020`` is not rewritten)
+requires the writer to hold the registry stream fence, so a checkpoint advance or quarantine can never overtake a provider
+or verification writer, whichever order they arrive in.
 
 The downgrade refuses while either table holds a row: the rows are evidence and there is no override.
 
@@ -55,10 +59,11 @@ API_GROUP = "gpm_api_rw"
 MANAGER_GROUP = "gpm_manager_rw"
 INDEXER_GROUP = "gpm_indexer_rw"
 TABLES = ("provider_registrations", "indexer_stream_verifications")  # creation order
-FUNCTIONS = ("fn_provider_registrations_guard", "fn_indexer_stream_verifications_guard")
+FUNCTIONS = ("fn_provider_registrations_guard", "fn_indexer_stream_verifications_guard", "fn_indexer_checkpoints_fence")
 TRIGGERS = (
     ("provider_registrations", "trg_provider_registrations_guard"),
     ("indexer_stream_verifications", "trg_indexer_stream_verifications_guard"),
+    ("indexer_checkpoints", "trg_indexer_checkpoints_fence"),
 )
 
 PROVIDER_COLUMNS = (
@@ -95,6 +100,9 @@ RUNTIME_GRANTS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     # The Worker's account, so a binding can be matched with the account that owns the Worker. 0013 pins the Manager's
     # reads of workers to id, security_hold and security_hold_version; this is the one column added.
     _grant(MANAGER_GROUP, "SELECT", "workers", ["user_id"]),
+    # The no-event end of a pending Update, Deactivate or Reactivate: the guard reads the relay's close of the action
+    # (state is already in the Manager's read set; the row policy of 0022 already shows it provider kinds only).
+    _grant(MANAGER_GROUP, "SELECT", "chain_actions", ["precondition_code"]),
 )
 # The Indexer group is judged on its own, as in 0020 and 0021.
 INDEXER_GRANTS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
@@ -258,6 +266,18 @@ BEGIN
 END;
 """
 
+# A forward trigger on the existing checkpoint table (0020 is not rewritten). Every advance and quarantine must already hold
+# the registry stream fence the Indexer store takes first; a writer that did not is refused at once, not blocked.
+FENCE_BODY = f"""
+BEGIN
+    IF NOT {_held(_STREAM_KEY.replace("NEW.", "OLD."), _EXCLUSIVE)} THEN
+        RAISE EXCEPTION 'indexer_checkpoint_fence_not_held'
+            USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = TG_NAME;
+    END IF;
+    RETURN NEW;
+END;
+"""
+
 PROVIDER_BODY = f"""
 DECLARE
     refused boolean := false;
@@ -329,6 +349,23 @@ BEGIN
                     OR binding.address <> NEW.pending_wallet, true);
             END IF;
         END IF;
+    ELSIF NOT refused AND TG_OP = 'UPDATE' AND OLD.pending_action_id IS NOT NULL AND NEW.pending_action_id IS NULL
+        AND ROW(NEW.chain_version, NEW.chain_active, NEW.wallet, NEW.wallet_binding_id, NEW.wallet_binding_version,
+            NEW.block_number, NEW.tx_hash, NEW.log_index)
+            IS NOT DISTINCT FROM ROW(OLD.chain_version, OLD.chain_active, OLD.wallet, OLD.wallet_binding_id,
+            OLD.wallet_binding_version, OLD.block_number, OLD.tx_hash, OLD.log_index) THEN
+        -- clear: the no-event end. Only the relay's close of this registration's own action as NOT_APPLICABLE with
+        -- PROVIDER_VERSION_PASSED (0022 admits that code for Update, Deactivate and Reactivate alone, and only with a
+        -- verified close block on an unquarantined stream), never for a register. Nothing finalized changes. The
+        -- evidence is the same whichever role writes: a role that cannot read chain_actions fails closed.
+        refused := coalesce(OLD.pending_kind = 'REGISTER', true)
+            OR NOT EXISTS (SELECT 1 FROM public.chain_actions AS a
+                WHERE a.chain_id = OLD.chain_id AND a.target_contract = OLD.contract
+                    AND a.deployment_id = OLD.deployment_id AND a.action_id = OLD.pending_action_id
+                    AND a.expected_digest = OLD.pending_action_digest
+                    AND a.kind = OLD.pending_kind || '_PROVIDER'
+                    AND a.obligation_id = OLD.id AND a.state = 'NOT_APPLICABLE'
+                    AND a.precondition_code = 'PROVIDER_VERSION_PASSED');
     ELSIF NOT refused AND TG_OP = 'UPDATE' AND OLD.pending_action_id IS NOT NULL AND NEW.pending_action_id IS NULL THEN
         -- apply: exactly the verified finalized event of the pending action, nothing inferred from an address
         SELECT * INTO ev FROM public.chain_events
@@ -414,12 +451,15 @@ def _function(name: str, tag: str, body: str) -> str:
 FUNCTION_SQL = (
     _function("fn_provider_registrations_guard", "provider", PROVIDER_BODY),
     _function("fn_indexer_stream_verifications_guard", "evidence", EVIDENCE_BODY),
+    _function("fn_indexer_checkpoints_fence", "fence", FENCE_BODY),
 )
 TRIGGER_SQL = (
     "CREATE TRIGGER trg_provider_registrations_guard BEFORE INSERT OR UPDATE ON public.provider_registrations"
     " FOR EACH ROW EXECUTE FUNCTION public.fn_provider_registrations_guard()",
     "CREATE TRIGGER trg_indexer_stream_verifications_guard BEFORE INSERT OR UPDATE ON public.indexer_stream_verifications"
     " FOR EACH ROW EXECUTE FUNCTION public.fn_indexer_stream_verifications_guard()",
+    "CREATE TRIGGER trg_indexer_checkpoints_fence BEFORE UPDATE ON public.indexer_checkpoints"
+    " FOR EACH ROW EXECUTE FUNCTION public.fn_indexer_checkpoints_fence()",
 )
 
 
@@ -561,5 +601,6 @@ def downgrade() -> None:
     for name in FUNCTIONS:
         op.execute(f"DROP FUNCTION public.{name}()")
     op.execute("REVOKE SELECT (user_id) ON public.workers FROM gpm_manager_rw")
+    op.execute("REVOKE SELECT (precondition_code) ON public.chain_actions FROM gpm_manager_rw")
     for table in reversed(TABLES):
         op.execute(f"DROP TABLE public.{table}")

@@ -175,6 +175,17 @@ def test_the_provider_registration_fingerprints_match_the_reviewed_migration() -
     bodies = {
         "fn_provider_registrations_guard": provider.PROVIDER_BODY,
         "fn_indexer_stream_verifications_guard": provider.EVIDENCE_BODY,
+        "fn_indexer_checkpoints_fence": provider.FENCE_BODY,
+        # the guard of 0020 is listed because the fence trigger shares its table; its body is the one 0020 created
+        "fn_indexer_checkpoints_guard": re.search(
+            r"\$chain\$(.*?)\$chain\$",
+            next(
+                statement
+                for statement in repository_script().get_revision("0020_chain_index_schema").module.FUNCTIONS
+                if "CREATE FUNCTION public.fn_indexer_checkpoints_guard()" in statement
+            ),
+            re.DOTALL,
+        ).group(1),
     }
 
     assert set(readiness.PROVIDER_FINGERPRINTS) == set(bodies)
@@ -183,7 +194,11 @@ def test_the_provider_registration_fingerprints_match_the_reviewed_migration() -
         assert readiness.PROVIDER_FINGERPRINTS[name] == hashlib.sha256(body.encode("utf-8")).hexdigest(), name
     for statement, (name, tag) in zip(
         provider.FUNCTION_SQL,
-        (("fn_provider_registrations_guard", "provider"), ("fn_indexer_stream_verifications_guard", "evidence")),
+        (
+            ("fn_provider_registrations_guard", "provider"),
+            ("fn_indexer_stream_verifications_guard", "evidence"),
+            ("fn_indexer_checkpoints_fence", "fence"),
+        ),
         strict=True,
     ):
         assert re.search(rf"\${tag}\$(.*?)\${tag}\$", statement, re.DOTALL).group(1) == bodies[name]
