@@ -6,7 +6,6 @@ from typing import Any
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-import pytest
 from sqlalchemy.exc import OperationalError
 
 from gpu_marketplace.api.app import create_app
@@ -160,6 +159,35 @@ def test_router_rejects_noncanonical_cursor_without_querying_reader() -> None:
         response = client.get("/api/v1/network/explorer?after_escrow_id=not-a-cursor")
 
     assert response.status_code == 422
+
+def test_router_passes_a_valid_keyset_cursor_to_the_reader() -> None:
+    observed: dict[str, bytes | None] = {}
+
+    class Reader:
+        def read(self, *, manifest: PublicNetworkManifest | None, after_escrow_id: bytes | None) -> NetworkExplorerSnapshot:
+            observed["cursor"] = after_escrow_id
+            from gpu_marketplace.network_explorer import ExplorerStream
+
+            return NetworkExplorerSnapshot(
+                schema_version=1,
+                manifest=manifest,
+                streams=tuple(
+                    ExplorerStream(contract=contract, status=ProjectionStatus.UNAVAILABLE,
+                                   reason=ProjectionReason.PROJECTION_NOT_LANDED)
+                    for contract in ExplorerContract
+                ),
+            )
+
+    app = FastAPI()
+    app.include_router(create_network_explorer_router(Reader(), manifest=manifest()))
+    cursor = "ab" * 32
+
+    with TestClient(app) as client:
+        response = client.get("/api/v1/network/explorer", params={"after_escrow_id": cursor})
+
+    assert response.status_code == 200
+    assert observed["cursor"] == bytes.fromhex(cursor)
+
 
 def test_database_manifest_without_checkpoint_reports_pending_and_other_domains_unavailable() -> None:
     session = FakeSession(None)

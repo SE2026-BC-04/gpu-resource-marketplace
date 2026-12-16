@@ -5,8 +5,8 @@ operator quarantine details, and database error text are never represented here.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from enum import StrEnum
-import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -66,6 +66,8 @@ class ExplorerCheckpoint(BaseModel):
     block_number: int = Field(ge=0)
     block_hash: str = Field(pattern=r"^0x[0-9a-fA-F]{64}$")
     generation: int = Field(ge=0)
+
+FreshnessCheck = Callable[[ExplorerContract, ExplorerCheckpoint], bool]
 
 class ExplorerEventReference(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)

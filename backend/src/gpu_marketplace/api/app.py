@@ -47,7 +47,7 @@ from gpu_marketplace.api.callback_cleanup_owner import CallbackCleanupOwner
 from gpu_marketplace.api.disposable_callback_profile import DisposableCallbackProfile
 from gpu_marketplace.api.admin_dashboard import create_admin_dashboard_router
 from gpu_marketplace.api.network_explorer import create_network_explorer_router
-from gpu_marketplace.network_explorer import PublicNetworkManifest
+from gpu_marketplace.network_explorer import FreshnessCheck, PublicNetworkManifest
 from gpu_marketplace.repositories.network_explorer import PostgresNetworkExplorerReader
 from gpu_marketplace.api.dispute_read import create_dispute_read_router
 from gpu_marketplace.repositories.result_ingress import PostgresResultIngress
@@ -65,6 +65,7 @@ def create_app(
     account_sessions: sessionmaker[Session] | None = None,
     disposable_callback_profile: DisposableCallbackProfile | None = None,
     network_explorer_manifest: PublicNetworkManifest | None = None,
+    network_explorer_freshness_check: FreshnessCheck | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     if resolved_settings.jwt_secret is None:
@@ -183,7 +184,9 @@ def create_app(
     app.include_router(create_auth_router(service=auth_service))
     app.include_router(
         create_network_explorer_router(
-            PostgresNetworkExplorerReader(account_sessions),
+            PostgresNetworkExplorerReader(
+                account_sessions, freshness_check=network_explorer_freshness_check
+            ),
             manifest=network_explorer_manifest,
         )
     )

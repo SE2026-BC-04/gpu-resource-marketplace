@@ -42,7 +42,9 @@ def _hex(value: bytes | memoryview) -> str:
     return "0x" + bytes(value).hex()
 
 def _event(tx_hash: bytes | memoryview | None, log_index: int | None) -> ExplorerEventReference | None:
-    if tx_hash is None or log_index is None:
+    if (tx_hash is None) != (log_index is None):
+        raise ValueError("persisted event reference is incomplete")
+    if tx_hash is None:
         return None
     return ExplorerEventReference(tx_hash=_hex(tx_hash), log_index=int(log_index))
 
@@ -186,12 +188,21 @@ class PostgresNetworkExplorerReader:
         if self._freshness_check is None:
             status = ProjectionStatus.STALE
             reason = ProjectionReason.FRESHNESS_UNVERIFIED
-        elif self._freshness_check(ExplorerContract.JOB_ESCROW, public_checkpoint):
-            status = ProjectionStatus.FINALIZED
-            reason = None
         else:
-            status = ProjectionStatus.STALE
-            reason = ProjectionReason.FRESHNESS_STALE
+            try:
+                fresh = self._freshness_check(ExplorerContract.JOB_ESCROW, public_checkpoint)
+            except Exception:
+                fresh = None
+            if fresh is True:
+                status = ProjectionStatus.FINALIZED
+                reason = None
+            else:
+                status = ProjectionStatus.STALE
+                reason = (
+                    ProjectionReason.FRESHNESS_STALE
+                    if fresh is False
+                    else ProjectionReason.FRESHNESS_UNVERIFIED
+                )
         next_cursor = _hex(rows[-1].escrow_id) if has_more and rows else None
         return ExplorerStream(
             contract=ExplorerContract.JOB_ESCROW,
