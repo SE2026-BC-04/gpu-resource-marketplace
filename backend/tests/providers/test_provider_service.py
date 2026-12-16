@@ -6,6 +6,7 @@ prove the service's own decisions only: nothing here is evidence about the real 
 
 from __future__ import annotations
 
+import copy
 from dataclasses import replace
 from uuid import UUID, uuid4
 
@@ -349,6 +350,47 @@ def test_unknown_commit_without_a_readback_of_our_action_is_unknown(harness, fai
         harness.run("update")
     assert error.value.code == "OUTCOME_UNKNOWN"
     assert len(harness.actions) <= 1
+
+
+class ContradictingAuthority(DisposableAuthority):
+    """The COMMIT answer is lost and the readback shows our action id with something else changed."""
+
+    def __init__(self, **changes) -> None:
+        super().__init__()
+        self.changes = changes
+
+    def read(self, stream, provider_ref):
+        state = super().read(stream, provider_ref)
+        row_id = self.changes.get("row_id", state.row_id)
+        pending = dict(self.changes.get("pending", {}))
+        intent = copy.copy(state.pending)
+        for name, value in pending.items():
+            object.__setattr__(intent, name, value)  # past the type's own checks: a readback that contradicts itself
+        return replace(state, row_id=row_id, pending=intent)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"row_id": uuid4()},
+        {"pending": {"kind": ProviderKind.REACTIVATE}},
+        {"pending": {"action_digest": b"\x09" * 32}},
+        {"pending": {"expected_version": 2}},
+        {"pending": {"binding_id": uuid4()}},
+        {"pending": {"binding_version": 2}},
+        {"pending": {"wallet": OTHER_WALLET}},
+        {"pending": {"binding_id": None, "binding_version": None, "wallet": None}},
+    ],
+)
+def test_unknown_commit_read_back_with_a_contradicting_field_is_unknown(harness, changes):
+    harness.authority = ContradictingAuthority(**changes)
+    harness.service._authority = harness.authority
+    harness.ready("update")
+    harness.authority.fail = "committed"
+    with pytest.raises(ProviderServiceError) as error:
+        harness.run("update")
+    assert error.value.code == "OUTCOME_UNKNOWN"
+    assert len(harness.actions) == 1
 
 
 def _pending(kind=ProviderKind.UPDATE):
