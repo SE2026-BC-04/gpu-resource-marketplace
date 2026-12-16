@@ -187,7 +187,7 @@ DECLARE
     v_c RECORD;
     v_e RECORD;
     v_a RECORD;
-    v_pin RECORD;
+    v_mp RECORD;
     v_o RECORD;
     v_s RECORD;
     v_held boolean;
@@ -220,9 +220,9 @@ BEGIN
         RETURN QUERY SELECT 'TRUSTED_STATE_FAILURE'::text, NULL::uuid; RETURN;
     END IF;
     -- the manifest pin is a database fact the caller cannot choose; no row means "not pinned": fail closed
-    SELECT * INTO v_pin FROM public.fn_job_escrow_pin();
+    SELECT * INTO v_mp FROM public.fn_job_escrow_pin();
     IF NOT FOUND OR (v_i.quote_committed_at IS NOT NULL AND (v_i.chain_id, v_i.contract, v_i.deployment_id)
-       IS DISTINCT FROM (v_pin.p_chain, v_pin.p_contract, v_pin.p_deployment)) THEN
+       IS DISTINCT FROM (v_mp.p_chain, v_mp.p_contract, v_mp.p_deployment)) THEN
         RETURN QUERY SELECT 'TRUSTED_STATE_FAILURE'::text, NULL::uuid; RETURN;
     END IF;
     -- 4. the JobEscrow stream fence (shared), 5. the payer wallet lock, 6. the escrow lock
@@ -303,7 +303,7 @@ BEGIN
            AND ev.tx_hash = v_e.binding_tx_hash AND ev.log_index = v_e.binding_log_index
            AND ev.action_id = v_a.action_id AND ev.action_digest = v_a.expected_digest
            -- the decoded EscrowBound: pinned kind topic, this escrow, this action, the action digest as data
-           AND pg_catalog.cardinality(ev.topics) = 3 AND ev.topics[1] = v_pin.p_bound_topic
+           AND pg_catalog.cardinality(ev.topics) = 3 AND ev.topics[1] = v_mp.p_bound_topic
            AND ev.topics[2] = v_i.escrow_id AND ev.topics[3] = v_a.action_id AND ev.data = v_a.expected_digest
            AND ev.block_number <= v_c.block_number) THEN
         RETURN QUERY SELECT 'TRUSTED_STATE_FAILURE'::text, NULL::uuid; RETURN;
