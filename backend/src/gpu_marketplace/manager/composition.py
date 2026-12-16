@@ -469,6 +469,7 @@ class AdmissionManagerComposition:
             admission, on_outcome, candidate_observation_seconds,
             deadline_observation_seconds, phase2_readiness_operation,
         )
+        self.indexer_engine = None
         async def drain_outcome_owners() -> None:
             failures: list[BaseException] = []
             for drain in (
@@ -688,17 +689,173 @@ class ManagerOwnedResources:
         /,
         *args,
         owner_identity: str | tuple[str, str] | None = None,
+        on_observed: Callable[[ManagerResourceCompletion], None] | None = None,
     ):
         """Submit one report-bound UoW through the canonical admission owner."""
         lane = _phase3_lane(group)
+        if on_observed is not None and not callable(on_observed):
+            raise TypeError("on_observed must be callable")
+
+        def deliver(completion: ManagerResourceCompletion) -> None:
+            try:
+                self._deliver_outcome(completion)
+            finally:
+                if on_observed is not None:
+                    on_observed(completion)
+
         return self._admission.submit_db(
             lane,
             resources,
             operation,
             *args,
-            on_outcome=self._deliver_outcome,
+            on_outcome=deliver,
             owner_identity=owner_identity,
         )
+
+    def create_postgres_chain_index_store(
+        self,
+        *,
+        unit_of_work: PostgresUnitOfWork,
+        stream,
+        resource_vector: ManagerResourceVector,
+    ) -> "_ManagerOwnedChainIndexStore":
+        """Bind each synchronous B04B store call to one canonical DB admission.
+
+        The returned async adapter submits one store method at a time. Its
+        operation-bound report is injected into the provider's UoW, so the
+        synchronous provider remains unchanged while Manager retains cleanup
+        ownership for every read, write, and unknown-COMMIT readback.
+        """
+        from gpu_marketplace.common.chain_values import DeploymentKey
+        from gpu_marketplace.repositories.unit_of_work import INDEXER_IDENTITY
+
+        if Phase3ResourceLane.INDEXER not in self._admission.lanes:
+            raise ManagerCompositionError(
+                missing_dependencies=(Phase3ManagerGroup.INDEXER.value + " resource lane",)
+            )
+        if type(unit_of_work) is not PostgresUnitOfWork:
+            raise TypeError("chain index requires the real PostgreSQL unit of work")
+        if unit_of_work._identity is not INDEXER_IDENTITY:
+            raise ValueError("chain index requires the gpm_indexer_app database identity")
+        if type(stream) is not DeploymentKey:
+            raise TypeError("chain index requires an explicit DeploymentKey")
+        if type(resource_vector) is not ManagerResourceVector:
+            raise TypeError("chain index requires explicit Manager resource capacity")
+        if resource_vector != ManagerResourceVector(1, 1, 1):
+            raise ValueError("each chain-index UoW must reserve one executor, DB, and outstanding slot")
+        return _ManagerOwnedChainIndexStore(
+            owner=self,
+            unit_of_work=unit_of_work,
+            stream=stream,
+            resource_vector=resource_vector,
+        )
+
+    def create_postgres_escrow_indexer_runner(
+        self,
+        *,
+        unit_of_work: PostgresUnitOfWork,
+        rpc_endpoint: str,
+        rpc_policy,
+        indexer_config,
+        resource_vector: ManagerResourceVector,
+        max_attempts_per_cycle: int,
+        wait_before_retry: Callable[[asyncio.Event], Awaitable[bool]],
+        wait_after_cycle: Callable[[asyncio.Event], Awaitable[bool]],
+    ) -> GroupRunner:
+        """Compose A-RPC, the bounded A-IDX coordinator and B04B under this owner.
+
+        The indexer performs read-only RPC between store calls. Each store call
+        submits exactly one B04B UoW through this composition's INDEXER lane;
+        no database reservation spans RPC. Timing and retry limits are injected
+        from the approved runtime profile.
+        """
+        from httpx import URL
+
+        from gpu_marketplace.chain_index.indexer import (
+            BoundedEscrowIndexer,
+            IndexerConfig,
+            event_topics_from_cabi,
+        )
+        from gpu_marketplace.common.a_rpc_readonly import (
+            JsonRpcReadClient,
+            RpcErrorKind,
+            RpcFailure,
+            RpcMethod,
+            RpcPolicy,
+        )
+        from gpu_marketplace.manager.phase3_cycle_runtime import (
+            create_phase3_cycle_group_runner,
+        )
+        from gpu_marketplace.repositories.chain_index import ChainIndexUnavailable
+        from gpu_marketplace.manager.supervisor import TransientManagerDependencyError
+
+        if not callable(getattr(BoundedEscrowIndexer, "_store_call", None)):
+            raise ManagerCompositionError(
+                missing_dependencies=("awaitable A-IDX store consumer (#268)",)
+            )
+        if type(rpc_endpoint) is not str:
+            raise TypeError("an explicit read-only RPC endpoint is required")
+        parsed_endpoint = URL(rpc_endpoint)
+        if (
+            parsed_endpoint.scheme not in {"http", "https"}
+            or not parsed_endpoint.host
+            or parsed_endpoint.username
+            or parsed_endpoint.password
+        ):
+            raise ValueError("RPC endpoint must be an absolute HTTP(S) URL without user information")
+        if type(rpc_policy) is not RpcPolicy:
+            raise TypeError("a bounded A-RPC policy is required")
+        if type(indexer_config) is not IndexerConfig:
+            raise TypeError("the canonical BoundedEscrowIndexer configuration is required")
+        if indexer_config.block_by_number_method is not RpcMethod.BLOCK_BY_NUMBER:
+            raise ValueError("indexer must use the read-only BLOCK_BY_NUMBER method")
+        if dict(indexer_config.event_topics) != dict(event_topics_from_cabi()):
+            raise ValueError("indexer event topics must match the frozen C-ABI")
+        if type(max_attempts_per_cycle) is not int or max_attempts_per_cycle < 1:
+            raise ValueError("max_attempts_per_cycle must be an explicit positive integer")
+        if not callable(wait_before_retry) or not callable(wait_after_cycle):
+            raise TypeError("explicit stop-aware retry and cycle waits are required")
+
+        store = self.create_postgres_chain_index_store(
+            unit_of_work=unit_of_work,
+            stream=indexer_config.stream,
+            resource_vector=resource_vector,
+        )
+
+        async def run(context) -> None:
+            rpc = JsonRpcReadClient(rpc_endpoint, rpc_policy)
+            try:
+                indexer = BoundedEscrowIndexer(rpc, store, indexer_config)
+
+                async def cycle() -> None:
+                    try:
+                        await indexer.run_once()
+                    except ChainIndexUnavailable:
+                        raise TransientManagerDependencyError(
+                            "chain index database dependency unavailable"
+                        ) from None
+                    except RpcFailure as error:
+                        if error.retryable or error.kind in {
+                            RpcErrorKind.TRANSPORT,
+                            RpcErrorKind.TIMEOUT,
+                        }:
+                            raise TransientManagerDependencyError(
+                                "read-only chain RPC dependency unavailable"
+                            ) from None
+                        raise
+
+                runner = create_phase3_cycle_group_runner(
+                    group=Phase3ManagerGroup.INDEXER,
+                    cycle=cycle,
+                    max_attempts_per_cycle=max_attempts_per_cycle,
+                    wait_before_retry=wait_before_retry,
+                    wait_after_cycle=wait_after_cycle,
+                )
+                await runner(context)
+            finally:
+                await rpc.aclose()
+
+        return run
 
     def create_postgres_job_purge_owner(
         self,
@@ -2322,6 +2479,129 @@ class _OperationBoundReadUnitOfWork:
         return self._unit_of_work.write(operation, report=self._report_sink)
 
 
+class _ManagerOwnedChainIndexStore:
+    """Async B04B port adapter; each call is one report-bound INDEXER operation."""
+
+    def __init__(self, *, owner, unit_of_work, stream, resource_vector) -> None:
+        self._owner = owner
+        self._unit_of_work = unit_of_work
+        self._stream = stream
+        self._resource_vector = resource_vector
+        self._owner_identity = (
+            "chain-index",
+            f"{stream.chain_id}:{stream.contract.hex()}:{stream.deployment_id.hex()}",
+        )
+
+    def _require_stream(self, stream) -> None:
+        if stream != self._stream:
+            raise ValueError("a Manager-owned chain-index adapter is bound to one deployment stream")
+
+    async def _run_one(self, operation):
+        from gpu_marketplace.repositories.chain_index import PostgresChainIndexStore
+
+        def run(report_sink):
+            store = PostgresChainIndexStore(
+                _OperationBoundReadUnitOfWork(self._unit_of_work, report_sink)
+            )
+            return operation(store)
+
+        loop = asyncio.get_running_loop()
+        observed: asyncio.Future[ManagerResourceCompletion] = loop.create_future()
+
+        def note_observed(completion: ManagerResourceCompletion) -> None:
+            if not observed.done():
+                observed.set_result(completion)
+
+        handle = self._owner.submit_phase3_db(
+            Phase3ManagerGroup.INDEXER,
+            self._resource_vector,
+            run,
+            owner_identity=self._owner_identity,
+            on_observed=note_observed,
+        )
+        result = None
+        operation_error: BaseException | None = None
+        try:
+            result = await handle.wait()
+        except asyncio.CancelledError:
+            # The admission owner retains the accepted worker and will deliver
+            # its exact outcome during drain. The canceled indexer performs no
+            # follow-up RPC or DB operation.
+            raise
+        except BaseException as error:
+            operation_error = error
+
+        completion = await asyncio.shield(observed)
+        operation_id = completion.operation.operation_id
+        snapshot = self._owner._admission.snapshot()
+        unresolved_ownership = tuple(
+            item
+            for item in snapshot.unresolved_db_ownership
+            if item.operation.operation_id == operation_id
+        )
+        if unresolved_ownership:
+            raise ManagerResourceOwnershipError(unresolved_ownership) from None
+        unresolved_delivery = tuple(
+            item
+            for item in self._owner._admission.unresolved_outcome_completions()
+            if item.operation.operation_id == operation_id
+        )
+        if unresolved_delivery:
+            raise ManagerResourceOutcomeDeliveryError(
+                unresolved_completions=unresolved_delivery
+            ) from None
+        if operation_error is not None:
+            raise operation_error
+        return result
+
+    async def read_checkpoint(self, stream):
+        self._require_stream(stream)
+        return await self._run_one(lambda store: store.read_checkpoint(self._stream))
+
+    async def read_initialization(self, stream, deploy_block, escrow_ids):
+        self._require_stream(stream)
+        return await self._run_one(
+            lambda store: store.read_initialization(
+                self._stream, deploy_block, escrow_ids
+            )
+        )
+
+    async def start_stream(self, stream, block, events, projection_changes):
+        self._require_stream(stream)
+        return await self._run_one(
+            lambda store: store.start_stream(
+                self._stream, block, events, projection_changes
+            )
+        )
+
+    async def apply_finalized(
+        self, stream, expected_generation, expected_block, blocks, events, projection_changes
+    ):
+        self._require_stream(stream)
+        return await self._run_one(
+            lambda store: store.apply_finalized(
+                self._stream,
+                expected_generation,
+                expected_block,
+                blocks,
+                events,
+                projection_changes,
+            )
+        )
+
+    async def quarantine(self, stream, expected_generation, reason):
+        self._require_stream(stream)
+        return await self._run_one(
+            lambda store: store.quarantine(self._stream, expected_generation, reason)
+        )
+
+    async def read_batch(self, stream, first_block, last_block):
+        self._require_stream(stream)
+        return await self._run_one(
+            lambda store: store.read_batch(self._stream, first_block, last_block)
+        )
+
+
 def build_postgres_manager_composition(
     *,
     admission,
@@ -2459,12 +2739,44 @@ def build_engine_bound_manager(
     signer_inputs, scheduler_inputs, outbox_inputs, finalization_inputs,
     phase3_runner_factories, phase3_drain_budget_seconds,
     phase3_drain_deadline_waiter,
+    indexer_engine=None, indexer_runner_inputs=None,
+    indexer_lock_timeout_ms=None, indexer_statement_timeout_ms=None,
 ):
-    """Bind Manager/readiness ports plus retention purge's separate identity."""
+    """Bind Manager/readiness ports and explicitly injected Phase 3 DB identities.
+
+    When A-IDX is enabled, the builder owns its restricted-role engine and
+    installs its runner in the canonical INDEXER group. RELAYER and
+    STORAGE_MAINTENANCE remain explicit dependencies; partial Phase 3
+    composition is rejected by the normal composition validation.
+    """
     from sqlalchemy.engine import Engine, make_url
     from sqlalchemy.orm import sessionmaker
     from gpu_marketplace.manager.signer_http import SignerProofHttpTransport
     from gpu_marketplace.repositories.job_purge import PostgresJobPurge
+    from gpu_marketplace.repositories.unit_of_work import INDEXER_IDENTITY
+
+    indexer_bindings = (
+        indexer_engine,
+        indexer_runner_inputs,
+        indexer_lock_timeout_ms,
+        indexer_statement_timeout_ms,
+    )
+    indexer_enabled = any(value is not None for value in indexer_bindings)
+    if indexer_enabled and any(value is None for value in indexer_bindings):
+        missing = tuple(
+            name
+            for name, value in zip(
+                (
+                    "indexer_engine",
+                    "indexer_runner_inputs",
+                    "indexer_lock_timeout_ms",
+                    "indexer_statement_timeout_ms",
+                ),
+                indexer_bindings,
+            )
+            if value is None
+        )
+        raise ManagerCompositionError(missing_dependencies=missing)
 
     if not all(isinstance(engine, Engine) for engine in (runtime_engine, probe_engine, purge_engine)):
         raise TypeError("Manager, readiness, and purge require PostgreSQL engines")
@@ -2484,6 +2796,81 @@ def build_engine_bound_manager(
         != (manager_url.host, manager_url.port, manager_url.database)
     ):
         raise ValueError("retention purge requires a separate gpm_purge_app engine for the same database")
+    resolved_phase3_factories = phase3_runner_factories
+    indexer_unit = None
+    if indexer_enabled:
+        from gpu_marketplace.manager.supervisor import PHASE3_MANAGER_GROUPS, Phase3ManagerGroup
+
+        if not isinstance(indexer_engine, Engine) or indexer_engine.dialect.name != "postgresql":
+            raise TypeError("A-IDX requires an explicit PostgreSQL engine")
+        if any(indexer_engine is engine for engine in (runtime_engine, probe_engine, purge_engine)):
+            raise ValueError("A-IDX requires its own gpm_indexer_app engine")
+        indexer_url = make_url(indexer_engine.url)
+        if (
+            indexer_url.drivername != manager_url.drivername
+            or indexer_url.username != INDEXER_IDENTITY.login
+            or not indexer_url.password
+            or indexer_url.query != manager_url.query
+            or (indexer_url.host, indexer_url.port, indexer_url.database)
+            != (manager_url.host, manager_url.port, manager_url.database)
+        ):
+            raise ValueError("A-IDX requires a separate gpm_indexer_app engine for the same database")
+        for value in (indexer_lock_timeout_ms, indexer_statement_timeout_ms):
+            if type(value) is not int or value < 1:
+                raise ValueError(
+                    "A-IDX lock and statement timeouts must be explicit positive milliseconds"
+                )
+        if not isinstance(indexer_runner_inputs, Mapping):
+            raise TypeError("A-IDX runner inputs must be an explicit mapping")
+        expected_indexer_inputs = {
+            "rpc_endpoint",
+            "rpc_policy",
+            "indexer_config",
+            "resource_vector",
+            "max_attempts_per_cycle",
+            "wait_before_retry",
+            "wait_after_cycle",
+        }
+        if set(indexer_runner_inputs) != expected_indexer_inputs:
+            raise ManagerCompositionError(
+                invalid_dependencies=("indexer_runner_inputs",),
+                missing_dependencies=tuple(
+                    sorted(expected_indexer_inputs - set(indexer_runner_inputs))
+                ),
+            )
+        other_phase3_groups = PHASE3_MANAGER_GROUPS - {Phase3ManagerGroup.INDEXER}
+        if (
+            not isinstance(phase3_runner_factories, Mapping)
+            or set(phase3_runner_factories) != other_phase3_groups
+        ):
+            supplied_groups = (
+                set(phase3_runner_factories)
+                if isinstance(phase3_runner_factories, Mapping)
+                else set()
+            )
+            raise ManagerCompositionError(
+                missing_dependencies=tuple(
+                    sorted(group.value for group in other_phase3_groups - supplied_groups)
+                ),
+                invalid_dependencies=("phase3_runner_factories",),
+            )
+        if any(not callable(factory) for factory in phase3_runner_factories.values()):
+            raise ManagerCompositionError(invalid_dependencies=("phase3_runner_factories",))
+
+        indexer_unit = PostgresUnitOfWork(
+            sessionmaker(bind=indexer_engine),
+            identity=INDEXER_IDENTITY,
+            lock_timeout_ms=indexer_lock_timeout_ms,
+            statement_timeout_ms=indexer_statement_timeout_ms,
+        )
+        indexer_values = dict(indexer_runner_inputs)
+        resolved_phase3_factories = dict(phase3_runner_factories)
+        resolved_phase3_factories[Phase3ManagerGroup.INDEXER] = (
+            lambda resources: resources.create_postgres_escrow_indexer_runner(
+                unit_of_work=indexer_unit,
+                **indexer_values,
+            )
+        )
     if type(purge_scan_bound) is not int or purge_scan_bound < 1:
         raise ValueError('purge_scan_bound must be explicitly positive')
     if type(purge_max_per_cycle) is not int or not 1 <= purge_max_per_cycle <= purge_scan_bound:
@@ -2532,10 +2919,11 @@ def build_engine_bound_manager(
         on_outcome=on_outcome, candidate_observation_seconds=candidate_observation_seconds,
         deadline_observation_seconds=deadline_observation_seconds, signer_inputs=signer,
         scheduler_inputs=scheduler, outbox_inputs=outbox, finalization_inputs=finalization,
-        phase3_runner_factories=phase3_runner_factories,
+        phase3_runner_factories=resolved_phase3_factories,
         phase3_drain_budget_seconds=phase3_drain_budget_seconds,
         phase3_drain_deadline_waiter=phase3_drain_deadline_waiter,
     )
     if isinstance(result, AdmissionManagerComposition):
         result.purge_engine = purge_engine
+        result.indexer_engine = indexer_engine
     return result
