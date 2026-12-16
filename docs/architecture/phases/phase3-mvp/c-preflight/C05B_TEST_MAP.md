@@ -37,8 +37,8 @@ value. No validator, signer, ABI, contract or production parameter is added or c
 
 | Case | Missing prerequisite |
 |---|---|
-| Signed-transaction negatives N-01..N-23 of PR #294 against a validator | the manifest-bound relay validator (Agent B); #294 is not on this base |
-| The calldata of the #294 positive cases executed on the contracts | #294 on the base, and a test input the Foundry `fs_permissions` allow |
+| Signed-transaction negatives N-01..N-23 of PR #294 against a validator | a run of the #294 cases (now on main) against the manifest-bound relay validator (Agent B); none is included here |
+| The calldata of the #294 positive cases executed on the contracts | a test input the Foundry `fs_permissions` allow (#294 is on main) |
 | Wallet binding identity against the registry payee | integrated C-WALLET and provider registration |
 | Quote composed from price, snapshot and the API quote signer | D-QUOTE and custody integration |
 | Settlement builder against `settle` | the builder is not on this base |
