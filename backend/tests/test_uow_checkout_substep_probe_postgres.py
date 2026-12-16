@@ -53,6 +53,7 @@ class _Relay:
         self._upstream = upstream
         self._sockets: list[socket.socket] = []
         self._listener: socket.socket | None = None
+        self._thread: threading.Thread | None = None
         self._running = threading.Event()
         self.port = 0
 
@@ -65,11 +66,15 @@ class _Relay:
         self.port = listener.getsockname()[1]
         self._listener = listener
         self._running.set()
-        threading.Thread(target=self._accept, args=(listener, blackhole), daemon=True).start()
+        self._thread = threading.Thread(target=self._accept, args=(listener, blackhole), daemon=True)
+        self._thread.start()
 
     def stop(self) -> None:
         """Close the listener and every relayed or held connection; the port then refuses."""
         self._running.clear()
+        if self._thread is not None:
+            self._thread.join(timeout=5)  # accept() holds the descriptor; the port is free only after it returns
+            self._thread = None
         if self._listener is not None:
             self._listener.close()
             self._listener = None
@@ -249,10 +254,14 @@ def _facts(
     }
 
 
-def _publish(record_property: Any, facts: dict[str, Any]) -> None:
-    text_value = json.dumps(facts, sort_keys=True)
-    record_property("uow_substep_probe", text_value)
-    print("UOW_SUBSTEP_PROBE " + text_value)  # noqa: T201 - read from the CI log with -s or from the junit property
+def _publish(config: Any, facts: dict[str, Any]) -> None:
+    """Write the facts to the terminal report, which pytest prints even for a passing test and without ``-s``."""
+    line = "UOW_SUBSTEP_PROBE " + json.dumps(facts, sort_keys=True)
+    reporter = config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        reporter.write_line(line)
+    else:  # pragma: no cover - only without the terminal plugin
+        print(line)  # noqa: T201
 
 
 def _assert_checkout_never_happened(facts: dict[str, Any]) -> None:
@@ -301,7 +310,7 @@ def _exhaust_and_recover(
 def test_a_checkout_that_raises_leaves_no_proxy_no_slot_and_an_unresolved_report(
     fault: str,
     native: dict[str, Any],
-    record_property: Any,
+    pytestconfig: pytest.Config,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     factory = native["gpm_manager_app"]
@@ -326,7 +335,7 @@ def test_a_checkout_that_raises_leaves_no_proxy_no_slot_and_an_unresolved_report
             reports, error, result = _run_managed(observed, unit, lambda tx: 1, expect_retained=True)
         facts = _facts(fault, observed, reports, error, result)
         facts["pool_probe"] = _exhaust_and_recover(unit, engine, relay, rounds=_POOL_SIZE + _MAX_OVERFLOW + 1)
-        _publish(record_property, facts)
+        _publish(pytestconfig, facts)
         _assert_checkout_never_happened(facts)
         assert facts["pool_probe"]["slot_returned"] is True
         assert facts["pool_probe"]["pool_after_recovery"]["checkedout"] == 0
@@ -337,7 +346,7 @@ def test_a_checkout_that_raises_leaves_no_proxy_no_slot_and_an_unresolved_report
 
 def test_a_fault_after_the_checkout_keeps_a_proxy_and_evidence(
     native: dict[str, Any],
-    record_property: Any,
+    pytestconfig: pytest.Config,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Contrast: a typed ``DependencyUnavailable`` raised in ``_begin`` is not the checkout fault."""
@@ -361,7 +370,7 @@ def test_a_fault_after_the_checkout_keeps_a_proxy_and_evidence(
         finally:
             event.remove(engine, "before_cursor_execute", fault_before_begin)
         facts = _facts("fault_in_begin_after_checkout", observed, reports, error, result)
-        _publish(record_property, facts)
+        _publish(pytestconfig, facts)
         assert type(error) is DependencyUnavailable
         assert "check_out:ok" in facts["steps"] and "observe_return" in facts["steps"]
         assert facts["at_report"]["held_is_none"] is False
@@ -378,7 +387,7 @@ def test_a_fault_after_the_checkout_keeps_a_proxy_and_evidence(
 def test_a_backend_lost_in_the_body_is_invalidated_with_evidence(
     native: dict[str, Any],
     probe_database: Engine,
-    record_property: Any,
+    pytestconfig: pytest.Config,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Contrast: the connection dies after checkout; the report still carries closed-session evidence."""
@@ -398,7 +407,7 @@ def test_a_backend_lost_in_the_body_is_invalidated_with_evidence(
             observed.install(patch)
             reports, error, result = _run_managed(observed, unit, lose_the_backend, expect_retained=False)
         facts = _facts("backend_lost_in_body_after_checkout", observed, reports, error, result)
-        _publish(record_property, facts)
+        _publish(pytestconfig, facts)
         assert type(error) is DependencyUnavailable
         assert "check_out:ok" in facts["steps"]
         assert facts["at_report"]["held_is_none"] is False
