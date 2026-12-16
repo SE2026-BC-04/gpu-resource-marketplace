@@ -273,7 +273,7 @@ def test_generation_fence_rejects_stale_projection_batch(topics):
 
 def test_deployment_block_zero_is_a_valid_finalized_boundary(topics):
     boundary_zero = FinalizedBoundary(
-        TOKEN, DomainContract.COMPUTE_TOKEN, TOKEN.chain_id, 0, {0: bytes.fromhex("00" * 32)}
+        TOKEN, DomainContract.COMPUTE_TOKEN, TOKEN.chain_id, 0, {0: bytes.fromhex("01" * 32)}
     )
     raw = event_log(
         TOKEN, event_topic(topics, DomainContract.COMPUTE_TOKEN, "FaucetClaimMinted"),
