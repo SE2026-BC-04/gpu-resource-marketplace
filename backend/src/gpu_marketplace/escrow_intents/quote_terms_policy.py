@@ -122,7 +122,9 @@ def prepare_quote_terms(
     listing, provider = snapshot.listing, snapshot.provider
     if listing.listing_id != request.listing_id:
         raise QuoteTermsRefusal("LISTING_CHANGED")
-    if not isinstance(pins, QuoteDeploymentPins) or not isinstance(provider, TrustedProviderQuoteSnapshot):
+    if not isinstance(pins, QuoteDeploymentPins):
+        raise QuoteTermsRefusal("DEPENDENCY_UNAVAILABLE")
+    if not isinstance(provider, TrustedProviderQuoteSnapshot):
         raise QuoteTermsRefusal("PROVIDER_STALE")
     if (
         not isinstance(listing.worker_id, UUID)

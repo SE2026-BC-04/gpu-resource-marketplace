@@ -136,6 +136,21 @@ def test_rejects_swapped_registry_and_escrow_contracts():
         QuoteDeploymentPins(kwargs["pins"].registry, kwargs["pins"].registry)
 
 
+@pytest.mark.parametrize("bad_pins", [None, "unverified-manifest", object()])
+def test_missing_or_malformed_trusted_pins_are_dependency_unavailable(bad_pins):
+    kwargs = context()
+    kwargs["pins"] = bad_pins
+    with pytest.raises(QuoteTermsRefusal, match="^DEPENDENCY_UNAVAILABLE$"):
+        prepare_quote_terms(**kwargs)
+
+
+def test_missing_authoritative_provider_is_stale_even_with_valid_pins():
+    kwargs = context()
+    kwargs["snapshot"] = replace(kwargs["snapshot"], provider=None)
+    with pytest.raises(QuoteTermsRefusal, match="^PROVIDER_STALE$"):
+        prepare_quote_terms(**kwargs)
+
+
 @pytest.mark.parametrize("mutation", [
     lambda p: replace(p, registration_binding_id=CLIENT),
     lambda p: replace(p, current_binding=replace(p.current_binding, binding=replace(p.current_binding.binding, binding_id=CLIENT))),
