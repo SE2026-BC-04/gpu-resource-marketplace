@@ -29,7 +29,7 @@ Recorded from [TV1 on #269](https://github.com/SE2026-BC-04/gpu-resource-marketp
 
 ## C-FAUCET finish: orchestration over `FaucetStore.finish_claim` (proposed, not accepted)
 
-Basis: [DEC-P3-FAUCETSTORE-HANDOFF-03](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/293#issuecomment-7760464497). `FaucetStore.finish_claim` is the one finish authority and `FinishResult` its answer. `faucet/finish.py` has no write path of its own: `ClaimFinishStore` is `finish_claim` and `read_claim_by_id` of that port, with the same signatures. The adapter is #293's (read at `78c0f626`, Draft, not on main).
+Basis: [DEC-P3-FAUCETSTORE-HANDOFF-03](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/293#issuecomment-7760464497). `FaucetStore.finish_claim` is the one finish authority and `FinishResult` its answer. `faucet/finish.py` has no write path and no action read of its own: `ClaimFinishStore` is `finish_claim` and `read_claim_by_id` of that port, with the same signatures. The adapter is #293's (read at `5149c5fb`, not on main): it matches the action and obligation and keeps a quarantined action's claim `RESERVED`, inside the writing transaction.
 
 **Mapping, to agree once with TV2.**
 
@@ -38,23 +38,13 @@ Basis: [DEC-P3-FAUCETSTORE-HANDOFF-03](https://github.com/SE2026-BC-04/gpu-resou
 | no claim | none | `NOT_FOUND` |
 | claim `MINTED` or `RELEASED` | `finish_claim`, a replay without a write | that `FinishResult` |
 | `RESERVED` under another version | none | `STALE_VERSION` |
-| action or action state of something else | none | `EVIDENCE_MISMATCH` |
-| no action or state, `PENDING`, `CONFLICT`, unknown state, quarantine | none | `STILL_OPEN` |
-| `SUCCEEDED` / `NOT_APPLICABLE`, not quarantined | `finish_claim` | the store's: `MINTED` / `RELEASED`, or `STILL_OPEN` |
+| `RESERVED` under the expected version | `finish_claim` | the store's: `MINTED`, `RELEASED` or `STILL_OPEN` |
 | `CommitOutcomeUnknown` from that call | one `read_claim_by_id` | terminal: that state; `RESERVED`: `STILL_OPEN`; no answer: `FaucetUnavailable` |
 
 - `read_claim_by_id` must wait on the claim lock of an in-doubt close (the adapter's `faucet-claim:` lock). Without that, `RESERVED` proves no rollback.
-- The obligation id is not in `ClaimState`, so only the store matches it against the action.
 - The adapter's `ClaimNotFound` and `ClaimVersionStale` are not part of the port. The finisher answers both cases from the readback; if the adapter still raises, the finisher reports `FaucetUnavailable` and does not retry.
+- The Manager needs no grant for this module beyond what the adapter itself needs.
 
-**Manager permissions, measured on a disposable database.** The Manager login reads `id chain_id target_contract deployment_id action_id kind expected_digest obligation_id call_fingerprint state` of `chain_actions`, and not `quarantine_reason` or `version`. `PostgresRelayStore.read_action_state` is therefore refused for it, so in the Manager process the finisher answers `FaucetUnavailable` and nothing closes.
+**Open question for TV1:** which Manager process calls `finish`, and when does it retry a `STILL_OPEN` claim? No schedule is set here.
 
-**Proposed delta, not requested as broad access.** `GRANT SELECT (quarantine_reason, version) ON public.chain_actions TO gpm_manager_rw`, plus one narrow canonical read in TV2's adapter that returns `ActionState` from `state, version, quarantine_reason`. The grant alone does not make the existing `read_action_state` work: it reads the whole row. It needs its own decision, revision and ACL reconcile. No Indexer `SELECT`.
-
-**Finding for TV2 and Agent B.** `close_action` can close a quarantined `PENDING` action and keeps its `quarantine_reason`. `finish_claim` and the claim guard check `state` only, so the store alone moves such a claim to `MINTED`. The finisher refuses first; a closed action never changes again, so its check cannot be overtaken. A caller that uses the store directly has no such gate. With the grant above the store could check it itself.
-
-**Open questions.**
-1. TV1: which Manager process calls `finish`, and when does it retry a `STILL_OPEN` claim? No schedule is set here.
-2. Agent B: is `ActionState.state` after `close_action` enough as evidence, or must the finisher also read the `FinalizedProof`? This module does not read one.
-
-**Local trial** (#293 `78c0f626` merged on this branch, disposable PostgreSQL 16.15; not CI, not acceptance). The finisher over the real Manager adapter closes, replays, keeps and reads back as the table says. Actions were closed by an owner-only test fixture that bypasses the relay's proof, and the action state was read as the owner where the Manager has no grant. **NOT_RUN:** A-RELAY's close, chain, FS-15/16, runtime composition.
+**NOT_RUN:** this revision against the real adapter and PostgreSQL (the earlier local trial used the previous revision), A-RELAY's close, chain, FS-15/16, runtime composition, CI.
