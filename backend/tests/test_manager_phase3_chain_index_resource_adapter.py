@@ -827,3 +827,40 @@ def test_non_retryable_json_rpc_fault_is_fatal_not_a_cycle_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     asyncio.run(_run_non_retryable_json_rpc_fault_propagates_without_cycle_retry(monkeypatch))
+
+def test_provider_recovery_uses_two_independent_indexer_operations() -> None:
+    async def exercise() -> None:
+        completions = []
+        reports = []
+        owner, admission, executors = _owned_resources(completions.append)
+        unit = _indexer_unit()
+
+        def write(_work, *, report=None):
+            assert report is not None
+            reports.append(report)
+            report(CLEAN_REPORT)
+            return Committed(None if len(reports) == 1 else 3)
+
+        unit.write = write
+        try:
+            store = owner.create_postgres_chain_index_store(
+                unit_of_work=unit, stream=STREAM, resource_vector=DB_RESOURCES,
+            )
+            other = DeploymentKey(31337, b"\x23" * 20, b"\xde" * 32)
+            checkpoint = dict(block_number=2, block_hash=b"x" * 32, generation=1)
+            with pytest.raises(ValueError):
+                await store.observe(other, **checkpoint)
+            with pytest.raises(ValueError):
+                await store.reconcile_pending(other)
+            assert not reports
+            await store.observe(STREAM, **checkpoint)
+            assert admission.snapshot().used.database_connections == 0
+            assert await store.reconcile_pending(STREAM) == 3
+            assert await admission.wait_for_registry_settlement()
+            assert len(reports) == 2 and reports[0] is not reports[1]
+            assert len({c.operation.operation_id for c in completions}) == 2
+            assert all(c.operation.lane is Phase3ResourceLane.INDEXER for c in completions)
+        finally:
+            await _shutdown(admission, executors)
+
+    asyncio.run(exercise())
