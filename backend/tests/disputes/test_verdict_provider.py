@@ -11,20 +11,21 @@ import logging
 import pickle
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import fields, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
 
 from gpu_marketplace.disputes import verdict_provider
-from gpu_marketplace.disputes.comparison import ReceiptFields, ReferenceFields
+from gpu_marketplace.disputes.comparison import ReceiptFields, ReferenceFields, compare_fields
 from gpu_marketplace.disputes.comparison_ports import Comparison, DisputeSubject, Refusal, Refused
 from gpu_marketplace.disputes.verdict_provider import (
     EvidenceSnapshot,
     PinnedRefusal,
     PinnedVerdict,
     ProtectedVerdictProvider,
+    ResolverVerdictAdapter,
 )
 from gpu_marketplace.jobs.reputation_policy import ReputationCategory
 
@@ -266,3 +267,86 @@ def test_the_module_cannot_open_a_transaction_or_log_and_holds_no_rule_of_its_ow
     }
     assert verdict_provider.compare_fields.__module__ == "gpu_marketplace.disputes.comparison"
     assert verdict_provider.category.__module__ == "gpu_marketplace.disputes.comparison"
+
+
+@dataclass(frozen=True, slots=True)
+class ResolverVerdict:
+    """Stand-in with the fields of ``ProtectedVerdict`` (PR #291), which is not on ``main``."""
+
+    subject: DisputeSubject
+    comparison: Comparison
+    expected_category: ReputationCategory | None
+
+
+def adapter_of(source: DisposableSource | None) -> ResolverVerdictAdapter:
+    return ResolverVerdictAdapter(ProtectedVerdictProvider(source), ResolverVerdict)
+
+
+def test_without_a_protected_source_every_verdict_is_capability_unavailable() -> None:
+    of = subject()
+    assert ProtectedVerdictProvider().verdict(of) == PinnedRefusal(of, Refusal.CAPABILITY_UNAVAILABLE, None)
+    result = adapter_of(None).verdict(of)
+    assert type(result) is Refused
+    assert result == Refused(of, Refusal.CAPABILITY_UNAVAILABLE)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    (
+        {},
+        {"expected_failure_reason": "JOB_FAULT"},
+        {"expected_outcome": "SUCCESS", "expected_failure_reason": None, "expected_digest": CLAIMED_DIGEST},
+        {"expected_outcome": "SUCCESS", "expected_failure_reason": None},
+        {"algorithm_version": "other"},
+        {"expected_digest": "sha256:short"},
+        {"job_id": UUID(int=1)},
+    ),
+    ids=("worker-fault", "job-fault", "match", "digest-differs", "version", "malformed", "other-job"),
+)
+def test_the_provider_decides_exactly_what_compare_fields_decides(changes: dict[str, object]) -> None:
+    of = subject()
+    row = snapshot(of, **changes)
+    expected = compare_fields(of, row.receipt, row.reference)
+    result = verdict_of(DisposableSource(row), of)
+    if isinstance(expected, Refused):
+        assert result == PinnedRefusal(of, expected.reason, version(7))
+    else:
+        assert isinstance(result, PinnedVerdict)
+        assert (result.subject, result.comparison) == (expected.subject, expected.comparison)
+
+
+@pytest.mark.parametrize("make", (matching, snapshot), ids=("match", "mismatch"))
+def test_the_adapter_gives_the_exact_resolver_type_and_keeps_the_version_apart(make) -> None:
+    of = subject()
+    pinned = verdict_of(DisposableSource(make(of, 41)), of)
+    assert isinstance(pinned, PinnedVerdict)
+    adapted = adapter_of(DisposableSource(make(of, 41))).pinned(of)
+    assert type(adapted.verdict) is ResolverVerdict
+    assert adapted.verdict == ResolverVerdict(of, pinned.comparison, pinned.expected_category)
+    assert adapted.evidence_version == version(41)
+    assert adapter_of(DisposableSource(make(of, 41))).verdict(of) == adapted.verdict
+
+
+def test_the_adapter_gives_the_exact_refused_type_and_keeps_the_version_apart() -> None:
+    of = subject()
+    adapted = adapter_of(DisposableSource(replace(matching(of), reference=None))).pinned(of)
+    assert type(adapted.verdict) is Refused
+    assert adapted.verdict == Refused(of, Refusal.REFERENCE_UNAVAILABLE)
+    assert adapted.evidence_version == version(7)
+
+
+@pytest.mark.parametrize("make", (matching, snapshot), ids=("match", "mismatch"))
+def test_nothing_protected_leaves_through_the_adapter(make, caplog: pytest.LogCaptureFixture) -> None:
+    of = subject()
+    with caplog.at_level(logging.DEBUG):
+        adapted = adapter_of(DisposableSource(make(of))).pinned(of)
+    text = [repr(adapted), str(adapted), pickle.dumps(adapted).decode("latin-1"), caplog.text]
+    for protected in (EXPECTED_DIGEST, "e7" * 32, SEED, "demo-v1-public1"):
+        assert not any(protected in seen for seen in text), protected
+
+
+def test_the_unvalidated_snapshot_cannot_be_pickled() -> None:
+    with pytest.raises(TypeError) as raised:
+        pickle.dumps(snapshot(subject()))
+    seen = str(raised.value) + repr(raised.value)
+    assert not any(protected in seen for protected in PROTECTED)
