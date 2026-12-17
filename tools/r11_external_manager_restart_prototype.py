@@ -38,19 +38,24 @@ def identities(runtime, job_id):
             return tuple(map(str, row))
 
 
-def _stopped_manager_state(container_id: str) -> tuple[str, int, int]:
+def _stopped_manager_state(container_id: str) -> tuple[str, int, int, bool]:
     inspected = subprocess.run(
-        ["docker", "inspect", "--format", "{{.State.Status}} {{.State.Pid}} {{.State.ExitCode}}", container_id],
+        ["docker", "inspect", "--format",
+         "{{.State.Status}} {{.State.Pid}} {{.State.ExitCode}} {{.State.OOMKilled}}", container_id],
         cwd=ROOT, text=True, capture_output=True, check=False,
     )
     parts = inspected.stdout.strip().split()
-    if inspected.returncode or len(parts) != 3:
+    if inspected.returncode or len(parts) != 4:
         raise AssertionError("Prototype could not inspect the test-owned Manager generation")
     try:
-        status, pid, exit_code = parts[0], int(parts[1]), int(parts[2])
+        status, pid, exit_code, oom_killed = (
+            parts[0], int(parts[1]), int(parts[2]), parts[3].lower() == "true"
+        )
     except ValueError:
         raise AssertionError("Prototype Manager process state was malformed") from None
-    return status, pid, exit_code
+    if parts[3].lower() not in {"true", "false"}:
+        raise AssertionError("Prototype Manager OOM state was malformed")
+    return status, pid, exit_code, oom_killed
 
 
 def _wait_for_failed_manager(container_id: str) -> dict[str, Any]:
@@ -58,9 +63,12 @@ def _wait_for_failed_manager(container_id: str) -> dict[str, Any]:
     # deadline. The outage is kept open until the old process is provably gone.
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
-        status, pid, exit_code = _stopped_manager_state(container_id)
-        if status == "exited" and pid == 0 and exit_code != 0:
-            return {"container_id": container_id, "status": status, "pid": pid, "exit_code": exit_code}
+        status, pid, exit_code, oom_killed = _stopped_manager_state(container_id)
+        if status == "exited" and pid == 0 and exit_code == 1 and not oom_killed:
+            return {
+                "container_id": container_id, "status": status, "pid": pid,
+                "exit_code": exit_code, "oom_killed": oom_killed,
+            }
         if status not in {"running", "exited"}:
             raise AssertionError("Prototype Manager entered an unexpected process state")
         threading.Event().wait(0.2)
