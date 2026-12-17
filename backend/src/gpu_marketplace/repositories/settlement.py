@@ -84,7 +84,7 @@ def _lock_stream(tx: Transaction, stream: DeploymentKey) -> None:
 
 
 _INTENT = text(
-    "SELECT state, job_id, decided_at, quote_committed_at, chain_id, contract, deployment_id, escrow_id, payer, payee,"
+    "SELECT intent_id, state, job_id, decided_at, quote_committed_at, chain_id, contract, deployment_id, escrow_id, payer, payee,"
     " amount, expires_at FROM escrow_intents WHERE intent_id = :intent"
 )
 _STORED = text(
@@ -98,8 +98,14 @@ _EVIDENCE = text(
     " WHERE c.chain_id = :chain AND c.contract = :contract AND c.deployment_id = :deployment"
 )
 _ESCROW = text(
-    "SELECT state, payer, payee, amount, expires_at, binding_tx_hash FROM chain_escrows WHERE chain_id = :chain"
-    " AND contract = :contract AND deployment_id = :deployment AND escrow_id = :escrow"
+    "SELECT state, payer, payee, amount, expires_at, binding_tx_hash, binding_log_index FROM chain_escrows"
+    " WHERE chain_id = :chain AND contract = :contract AND deployment_id = :deployment AND escrow_id = :escrow"
+)
+# The finalized BIND: the canonical action of this intent. Only columns of the Manager read set plus the two event
+# reference columns of DEC-P3-BSETTLE-CLOSEOUT-06; no ``chain_events`` access.
+_BIND = text(
+    "SELECT state, expected_digest, event_tx_hash, event_log_index FROM chain_actions WHERE kind = 'BIND'"
+    " AND obligation_id = :intent AND chain_id = :chain AND target_contract = :contract AND deployment_id = :deployment"
 )
 
 
@@ -115,13 +121,21 @@ def _bytes(value: Any) -> bytes:
 
 class PostgresSettlementStore:
     def __init__(
-        self, unit_of_work: PostgresUnitOfWork, *, factory: SettleActionFactory, max_checkpoint_age: timedelta
+        self,
+        unit_of_work: PostgresUnitOfWork,
+        *,
+        factory: SettleActionFactory,
+        max_checkpoint_age: timedelta,
+        bind_digest: Callable[[DeploymentKey, bytes], bytes],
     ) -> None:
         if not isinstance(max_checkpoint_age, timedelta) or max_checkpoint_age <= timedelta(0):
             raise ValueError("max_checkpoint_age")  # PENDING_PARAMS: the value is a deployment decision, never a default
         self._unit = unit_of_work
         self._factory = factory
         self._age = max_checkpoint_age
+        # The BIND action digest, derived from the stored deployment and escrow by the frozen builder (TV3). It is never
+        # read from a caller or from a row: the stored digest is compared with it.
+        self._bind_digest = bind_digest
 
     # --- unit of work ------------------------------------------------------------------
 
@@ -329,6 +343,21 @@ class PostgresSettlementStore:
             bytes(intent.payer), bytes(intent.payee), intent.amount, intent.expires_at,
         ):
             return SettleResult(SettleOutcome.CONFLICT)
+        bind = tx.execute(
+            _BIND, key | {"intent": intent.intent_id}
+        ).first()
+        if bind is None or bind.state == "PENDING":
+            return SettleResult(SettleOutcome.EVIDENCE_UNAVAILABLE)  # the BIND is not finalized (yet)
+        if bind.state != "SUCCEEDED" or bind.event_tx_hash is None:
+            return SettleResult(SettleOutcome.CONFLICT)
+        try:
+            wanted = self._bind_digest(stream, bytes(intent.escrow_id))
+        except Exception:  # a builder fault is not a verdict about the evidence
+            raise SettlementStoreUnavailable from None
+        if _bytes(bind.expected_digest) != wanted or (
+            _bytes(bind.event_tx_hash), bind.event_log_index
+        ) != (_bytes(escrow.binding_tx_hash), escrow.binding_log_index):
+            return SettleResult(SettleOutcome.CONFLICT)  # another escrow's BIND, or an unrelated binding event
         return None
 
     def _facts(self, tx, intent, job_row, admitted, worker_held, now):  # noqa: ANN001, ANN202, PLR0913

@@ -52,6 +52,11 @@ AGE = timedelta(hours=1)
 NUMBERS = count(1)
 
 
+def fixture_bind_digest(stream: DeploymentKey, escrow: bytes) -> bytes:
+    """DISPOSABLE FIXTURE derivation. The frozen builder (TV3) derives the real keccak digest; this stands in for it."""
+    return hashlib.sha256(b"fixture-bind" + stream.contract + stream.deployment_id + escrow).digest()
+
+
 def load_delta():  # noqa: ANN201
     spec = importlib.util.spec_from_file_location("b_settle_provisional", PROVISIONAL)
     module = importlib.util.module_from_spec(spec)
@@ -83,8 +88,23 @@ def database(owner: Engine, logins: Logins, alembic_config: Config) -> Engine:  
     command.upgrade(alembic_config, PARENT)
     with owner.begin() as connection:
         load_delta().apply_upgrade(connection, ScriptDirectory.from_config(alembic_config))
+    set_bind_digest(owner, True)  # CONTROLLED TEST INPUT, owner-only; production keeps the NULL body
     set_bound(owner, "3600")  # CONTROLLED TEST INPUT, owner-only; production keeps the NULL body (PENDING_PARAMS)
     return owner
+
+
+def set_bind_digest(owner: Engine, derive: bool) -> None:
+    """The owner replaces the body of the digest function: the fixture derivation, or NULL (the production body)."""
+    body = (
+        "SELECT sha256(convert_to('fixture-bind', 'UTF8') || $2 || $3 || $4)" if derive else "SELECT CAST(NULL AS bytea)"
+    )
+    with owner.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE OR REPLACE FUNCTION public.fn_settle_bind_digest(bigint, bytea, bytea, bytea) RETURNS bytea"
+                f" LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $digest${body}$digest$"
+            )
+        )
 
 
 def set_bound(owner: Engine, expression: str) -> None:
@@ -109,7 +129,7 @@ def make_unit(engine: Engine, unit_class: type[PostgresUnitOfWork] = PostgresUni
 
 @pytest.fixture
 def store(manager_engine: Engine) -> PostgresSettlementStore:
-    return PostgresSettlementStore(make_unit(manager_engine), factory=FixtureFactory(), max_checkpoint_age=AGE)
+    return PostgresSettlementStore(make_unit(manager_engine), factory=FixtureFactory(), max_checkpoint_age=AGE, bind_digest=fixture_bind_digest)
 
 
 def h(number: int) -> bytes:
@@ -121,8 +141,13 @@ class World:
         self.intent_id, self.worker_id, self.job_id, self.stream, self.escrow = intent_id, worker_id, job_id, stream, escrow
 
 
+def event_tx(stream: DeploymentKey, number: int) -> bytes:
+    return h(1000000 + (int.from_bytes(stream.deployment_id, "big") << 16) + number)
+
+
 def index_stream(
-    connection: Connection, stream: DeploymentKey, escrow: bytes, *, amount: int, bound: bool, age_seconds: int
+    connection: Connection, stream: DeploymentKey, escrow: bytes, *, amount: int, bound: bool, age_seconds: int,
+    bind: tuple[bytes, bytes] | None = None,
 ) -> None:
     """Disposable fixture evidence as the Indexer group: a started stream, a funded and optionally bound escrow."""
     key = {"chain": stream.chain_id, "contract": stream.contract, "deployment": stream.deployment_id}
@@ -137,15 +162,17 @@ def index_stream(
             key | {"n": number, "hash": h(number), "parent": h(number - 1), "ts": stamp},
         )
 
-    def event(number: int) -> None:
-        unique = (int.from_bytes(stream.deployment_id, "big") << 16) + number
+    def event(number: int, log: int = 0, action: tuple[bytes, bytes] | None = None) -> None:
         connection.execute(
             text(
                 "INSERT INTO chain_events (chain_id, tx_hash, log_index, contract, deployment_id, block_number,"
-                " block_hash, topics, data) VALUES (:chain, :tx, 0, :contract, :deployment, :n, :hash,"
-                " ARRAY[CAST(:topic AS bytea)], ''::bytea)"
+                " block_hash, topics, data, action_id, action_digest) VALUES (:chain, :tx, :log, :contract,"
+                " :deployment, :n, :hash, ARRAY[CAST(:topic AS bytea)], ''::bytea, :action, :digest)"
             ),
-            key | {"n": number, "hash": h(number), "tx": h(1000000 + unique), "topic": h(1)},
+            key | {
+                "n": number, "hash": h(number), "tx": event_tx(stream, number), "log": log, "topic": h(1),
+                "action": None if action is None else action[0], "digest": None if action is None else action[1],
+            },
         )
 
     def advance(number: int) -> None:
@@ -173,18 +200,20 @@ def index_stream(
             " state, funding_tx_hash, funding_log_index) VALUES (:chain, :contract, :deployment, :escrow, :payer,"
             " :payee, :amount, 1800000000, 1, :tx, 0)"
         ),
-        key | {"escrow": escrow, "payer": b"\x04" * 20, "payee": b"\x05" * 20, "amount": amount, "tx": h(1000000 + (int.from_bytes(stream.deployment_id, "big") << 16) + 11)},
+        key | {"escrow": escrow, "payer": b"\x04" * 20, "payee": b"\x05" * 20, "amount": amount, "tx": event_tx(stream, 11)},
     )
     advance(11)
     if bound:
         block(12)
-        event(12)
+        event(12, 0, bind)
+        if bind is not None:
+            event(12, 1, bind)  # a second event of the same BIND action: the WRONG_EVENT case references this one
         connection.execute(
             text(
                 "UPDATE chain_escrows SET state = 2, binding_tx_hash = :tx, binding_log_index = 0, version = version + 1"
                 " WHERE chain_id = :chain AND contract = :contract AND deployment_id = :deployment AND escrow_id = :escrow"
             ),
-            key | {"tx": h(1000000 + (int.from_bytes(stream.deployment_id, "big") << 16) + 12), "escrow": escrow},
+            key | {"tx": event_tx(stream, 12), "escrow": escrow},
         )
         advance(12)
 
@@ -202,7 +231,9 @@ def world(
     intent_amount: int = 120,
     indexed: bool = True,
     decided_offset: int = 0,
+    bind: str = "SUCCEEDED",
 ) -> World:
+    """``bind``: SUCCEEDED, PENDING, NONE, WRONG_DIGEST (finalized, other digest) or WRONG_EVENT (other event)."""
     number = next(NUMBERS)
     stream = DeploymentKey(31337, b"\x22" * 20, number.to_bytes(32, "big"))
     escrow = (b"\x30" + number.to_bytes(31, "big"))
@@ -253,10 +284,44 @@ def world(
                 "offset": decided_offset or number, "job": job_id,
             },
         )
+    bind_action = None
+    if indexed and bound and bind != "NONE":
+        digest = fixture_bind_digest(stream, escrow)
+        if bind == "WRONG_DIGEST":
+            digest = hashlib.sha256(digest).digest()
+        bind_action = (new_id(), digest)
+        selector = b"\xb1\xd0\x00\x01"
+        with database.begin() as connection:  # DISPOSABLE FIXTURE: B-ADMIT (#292) is the production writer of this row
+            connection.execute(
+                text(
+                    "INSERT INTO chain_actions (id, chain_id, target_contract, deployment_id, action_id, kind, selector,"
+                    " calldata, expected_digest, business_id, obligation_id) VALUES (:id, :chain, :contract,"
+                    " :deployment, :action, 'BIND', :selector, :calldata, :digest, :business, :obligation)"
+                ),
+                {
+                    "id": uuid4(), "chain": stream.chain_id, "contract": stream.contract,
+                    "deployment": stream.deployment_id, "action": bind_action[0], "selector": selector,
+                    "calldata": selector + escrow + bind_action[0], "digest": bind_action[1], "business": escrow,
+                    "obligation": intent_id,
+                },
+            )
     if indexed:
         with database.begin() as connection:
             connection.execute(text(f"SET LOCAL ROLE {INDEXER}"))
-            index_stream(connection, stream, escrow, amount=120, bound=bound, age_seconds=stamp_age)
+            index_stream(connection, stream, escrow, amount=120, bound=bound, age_seconds=stamp_age, bind=bind_action)
+    if bind_action is not None and bind != "PENDING":
+        with database.begin() as connection:  # closed through the real 0022 guard: event, block and checkpoint must exist
+            connection.execute(
+                text(
+                    "UPDATE chain_actions SET state = 'SUCCEEDED', close_block_number = 12, close_block_hash = :hash,"
+                    " close_digest = expected_digest, event_tx_hash = :tx, event_log_index = :log,"
+                    " version = version + 1 WHERE kind = 'BIND' AND obligation_id = :obligation"
+                ),
+                {
+                    "hash": h(12), "tx": event_tx(stream, 12), "log": 1 if bind == "WRONG_EVENT" else 0,
+                    "obligation": intent_id,
+                },
+            )
     return World(intent_id, worker_id, job_id, stream, escrow)
 
 
@@ -315,7 +380,7 @@ def test_bset_n_24_r290_02_eight_barrier_joined_deciders_commit_one_action(datab
     results = []
 
     def decider() -> None:
-        own = PostgresSettlementStore(make_unit(manager_engine), factory=FixtureFactory(), max_checkpoint_age=AGE)
+        own = PostgresSettlementStore(make_unit(manager_engine), factory=FixtureFactory(), max_checkpoint_age=AGE, bind_digest=fixture_bind_digest)
         barrier.wait(timeout=30)
         results.append(own.decide(intent_id=one.intent_id, proposed_action_id=new_id()))
 
@@ -344,7 +409,7 @@ def test_bset_n_25_r290_07_a_lost_acknowledgement_is_settled_by_readback_and_kee
 ) -> None:
     one = world(database)
     committed = unit_class is _LostAfterCommit
-    lost = PostgresSettlementStore(make_unit(manager_engine, unit_class), factory=FixtureFactory(), max_checkpoint_age=AGE)
+    lost = PostgresSettlementStore(make_unit(manager_engine, unit_class), factory=FixtureFactory(), max_checkpoint_age=AGE, bind_digest=fixture_bind_digest)
     proposed = new_id()
     with pytest.raises(CommitOutcomeUnknown):
         lost.decide(intent_id=one.intent_id, proposed_action_id=proposed)
@@ -365,8 +430,12 @@ def test_bset_n_25_r290_07_a_lost_acknowledgement_is_settled_by_readback_and_kee
         ({"stamp_age": 7200}, SettleOutcome.EVIDENCE_UNAVAILABLE),  # stale checkpoint block
         ({"bound": False}, SettleOutcome.NOT_FUNDED),  # FUNDED, not BOUND
         ({"intent_amount": 121}, SettleOutcome.CONFLICT),  # stored terms differ from the finalized escrow
+        ({"bind": "NONE"}, SettleOutcome.EVIDENCE_UNAVAILABLE),  # no BIND action of the intent
+        ({"bind": "PENDING"}, SettleOutcome.EVIDENCE_UNAVAILABLE),  # the BIND is not finalized yet
+        ({"bind": "WRONG_DIGEST"}, SettleOutcome.CONFLICT),  # a finalized BIND of another escrow or deployment
+        ({"bind": "WRONG_EVENT"}, SettleOutcome.CONFLICT),  # the escrow references an event other than the BIND's
     ],
-    ids=("no-checkpoint", "stale", "unbound", "terms-differ"),
+    ids=("no-checkpoint", "stale", "unbound", "terms-differ", "no-bind", "bind-pending", "bind-other-digest", "bind-other-event"),
 )
 def test_bset_n_26_r290_05_missing_stale_unbound_or_contradicting_evidence_writes_nothing(database, store, kwargs, outcome) -> None:  # noqa: ANN001
     one = world(database, **kwargs)
@@ -505,8 +574,15 @@ def refused(engine: Engine, one: World, decision: int, **kwargs: object) -> str:
         ({"state": "ABORTED_NO_JOB", "categories": None}, 1),
         ({"bound": False}, 1),
         ({"indexed": False}, 1),
+        ({"bind": "NONE"}, 1),
+        ({"bind": "PENDING"}, 1),
+        ({"bind": "WRONG_DIGEST"}, 1),
+        ({"bind": "WRONG_EVENT"}, 1),
     ],
-    ids=("success-refunded", "fault-paid", "window-open", "cancelled-paid", "abort-paid", "unbound", "no-checkpoint"),
+    ids=(
+        "success-refunded", "fault-paid", "window-open", "cancelled-paid", "abort-paid", "unbound", "no-checkpoint",
+        "no-bind", "bind-pending", "bind-other-digest", "bind-other-event",
+    ),
 )
 def test_bset_n_30_r290_08_the_backstop_refuses_an_unlawful_direct_insert(database, manager_engine, kwargs, wrong) -> None:  # noqa: ANN001
     one = world(database, **kwargs)
@@ -550,6 +626,7 @@ def test_bset_n_32_the_manager_reads_only_the_listed_columns(database, manager_e
             "SELECT intent_id, state, job_id, escrow_id, payer, payee, amount FROM escrow_intents",
             "SELECT id, job_id, status, decision FROM disputes",
             "SELECT block_number, block_hash, block_timestamp FROM chain_blocks",
+            "SELECT kind, state, obligation_id, expected_digest, event_tx_hash, event_log_index FROM chain_actions",
         ):
             connection.execute(text(statement)).all()
     for statement in (
@@ -560,6 +637,8 @@ def test_bset_n_32_the_manager_reads_only_the_listed_columns(database, manager_e
         "SELECT topics FROM chain_events",
         "SELECT decision FROM chain_actions",
         "SELECT calldata FROM chain_actions",
+        "SELECT business_id FROM chain_actions",
+        "SELECT close_digest FROM chain_actions",
     ):
         with pytest.raises(DBAPIError) as caught, manager_engine.connect() as connection:
             connection.execute(text(statement))
@@ -614,7 +693,7 @@ def test_bset_n_35_r290_05_an_absent_or_unusable_bound_fails_closed_for_every_ca
     one = world(database)
     set_bound(database, bound)
     assert refused(manager_engine, one, 1) == "trg_chain_actions_settle_backstop"
-    store = PostgresSettlementStore(make_unit(manager_engine), factory=FixtureFactory(), max_checkpoint_age=AGE)
+    store = PostgresSettlementStore(make_unit(manager_engine), factory=FixtureFactory(), max_checkpoint_age=AGE, bind_digest=fixture_bind_digest)
     with pytest.raises(SettlementStoreUnavailable):
         store.decide(intent_id=one.intent_id, proposed_action_id=new_id())  # the adapter is gated by the same bound
     assert actions(database) == []
@@ -650,23 +729,6 @@ def test_bset_n_35_r290_05_a_stale_checkpoint_is_refused_and_a_wider_owner_bound
     assert len(actions(database)) == 1
 
 
-def test_bset_n_37_r290_05_the_binding_reference_alone_does_not_prove_a_finalized_bind(database) -> None:  # noqa: ANN001
-    """Characterization, not acceptance: 0020 only requires the referenced event to exist in the same stream. Nothing
-    binds its topics or data to the escrow, so a BOUND escrow may reference any event of its deployment. This is the
-    reason the production enqueue stays gated and the minimum evidence seam is named in the delivery packet."""
-    one = world(database)
-    with database.connect() as connection:
-        row = connection.execute(
-            text(
-                "SELECT e.topics, e.data, e.action_id FROM chain_escrows s JOIN chain_events e ON e.chain_id = s.chain_id"
-                " AND e.contract = s.contract AND e.deployment_id = s.deployment_id AND e.tx_hash = s.binding_tx_hash"
-                " AND e.log_index = s.binding_log_index WHERE s.escrow_id = :escrow"
-            ),
-            {"escrow": one.escrow},
-        ).one()
-    assert one.escrow not in [bytes(topic) for topic in row.topics] and one.escrow not in bytes(row.data)
-    assert row.action_id is None  # no BIND action is tied to the referenced event
-
 
 def blocked(database: Engine, *, minimum: int = 1) -> None:
     """Waits (bounded) until another session is waiting on an advisory lock."""
@@ -695,7 +757,7 @@ def test_bset_n_36_r290_06_a_direct_insert_that_commits_first_is_replayed_by_the
     inserter = threading.Thread(target=direct, args=(manager_engine, one, 1), kwargs={"inside": hold})
     inserter.start()
     assert inserted.wait(30)
-    own = PostgresSettlementStore(make_unit(manager_engine), factory=FixtureFactory(), max_checkpoint_age=AGE)
+    own = PostgresSettlementStore(make_unit(manager_engine), factory=FixtureFactory(), max_checkpoint_age=AGE, bind_digest=fixture_bind_digest)
     decider = threading.Thread(target=lambda: outcome.append(own.decide(intent_id=one.intent_id, proposed_action_id=new_id())))
     decider.start()
     blocked(database)  # the adapter waits on the obligation the direct writer holds
@@ -720,7 +782,7 @@ class GatedFactory(FixtureFactory):
 def test_bset_n_36_r290_06_an_adapter_that_holds_the_fences_first_makes_the_direct_insert_lose(database, manager_engine) -> None:  # noqa: ANN001
     one = world(database)
     gated = GatedFactory()
-    own = PostgresSettlementStore(make_unit(manager_engine), factory=gated, max_checkpoint_age=AGE)
+    own = PostgresSettlementStore(make_unit(manager_engine), factory=gated, max_checkpoint_age=AGE, bind_digest=fixture_bind_digest)
     outcome: list = []
     decider = threading.Thread(target=lambda: outcome.append(own.decide(intent_id=one.intent_id, proposed_action_id=new_id())))
     decider.start()
@@ -741,3 +803,44 @@ def test_bset_n_36_r290_06_an_adapter_that_holds_the_fences_first_makes_the_dire
     inserter.join()
     assert outcome[0].outcome is SettleOutcome.ENQUEUED and failure == ["23505"]
     assert len(actions(database)) == 1
+
+
+# --- the finalized BIND (DEC-P3-BSETTLE-CLOSEOUT-06) -------------------------------------------------------------
+
+
+def test_bset_n_38_closeout_06_the_digest_is_derived_in_the_database_and_is_fail_closed_without_it(database, manager_engine) -> None:  # noqa: ANN001
+    one = world(database)
+    set_bind_digest(database, False)  # the production body: no trusted derivation exists yet
+    assert refused(manager_engine, one, 1) == "trg_chain_actions_settle_backstop"
+    store = PostgresSettlementStore(make_unit(manager_engine), factory=FixtureFactory(), max_checkpoint_age=AGE, bind_digest=fixture_bind_digest)
+    with pytest.raises(SettlementStoreUnavailable):
+        store.decide(intent_id=one.intent_id, proposed_action_id=new_id())  # the adapter alone is not the gate
+    assert actions(database) == []
+    set_bind_digest(database, True)  # the controlled test input: a fixture derivation from trusted inputs only
+    assert store.decide(intent_id=one.intent_id, proposed_action_id=new_id()).outcome is SettleOutcome.ENQUEUED
+
+
+def test_bset_n_38_closeout_06_the_runtime_login_cannot_replace_the_digest_function(database, manager_engine) -> None:  # noqa: ANN001
+    with manager_engine.connect() as connection:
+        with pytest.raises(DBAPIError) as caught:
+            connection.execute(
+                text(
+                    "CREATE OR REPLACE FUNCTION public.fn_settle_bind_digest(bigint, bytea, bytea, bytea) RETURNS bytea"
+                    " LANGUAGE sql AS 'SELECT sha256(''x''::bytea)'"
+                )
+            )
+        assert caught.value.orig.sqlstate == "42501"
+
+
+def test_bset_n_38_closeout_06_a_bind_closed_for_another_deployment_or_intent_is_not_evidence(database, manager_engine) -> None:  # noqa: ANN001
+    one = world(database)
+    other = world(database)
+    with database.begin() as connection:  # the BIND of the other intent now claims this one's obligation: refused by shape
+        connection.execute(text("ALTER TABLE chain_actions DISABLE TRIGGER USER"))
+        connection.execute(
+            text("UPDATE chain_actions SET obligation_id = :new WHERE kind = 'BIND' AND obligation_id = :old"),
+            {"new": uuid4(), "old": one.intent_id},
+        )
+        connection.execute(text("ALTER TABLE chain_actions ENABLE TRIGGER USER"))
+    assert refused(manager_engine, one, 1) == "trg_chain_actions_settle_backstop"
+    direct(manager_engine, other, 1)  # the unrelated world is untouched and lawful

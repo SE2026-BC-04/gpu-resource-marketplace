@@ -51,6 +51,8 @@ RUNTIME_GRANTS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = tuple(
         ),
         ("disputes", "id job_id status decision"),
         ("chain_blocks", "chain_id contract deployment_id block_number block_hash block_timestamp"),
+        # DEC-P3-BSETTLE-CLOSEOUT-06: the only new privilege for the finalized BIND. No chain_events access.
+        ("chain_actions", "event_tx_hash event_log_index"),
     )
 )
 
@@ -75,6 +77,14 @@ _STREAM_KEY = "'chain_index:' || v_chain::text || ':' || encode(v_contract, 'hex
 # the guard fails closed for every caller, direct SQL included, until the owner approves a value in a later revision.
 # A native test replaces the body as the owner: that is the controlled test input and never an authorization path.
 BOUND_FUNCTION = "fn_settle_checkpoint_max_age_seconds"
+# The BIND digest is derived in the database from trusted inputs only. Keccak is not available there, so the shipped body
+# returns NULL and the guard fails closed; a later owner revision supplies a trusted derivation. A native test replaces the
+# body, as the owner, with a labelled fixture derivation. A caller-supplied digest is never accepted.
+BIND_DIGEST_FUNCTION = "fn_settle_bind_digest"
+BIND_DIGEST_SQL = (
+    f"CREATE FUNCTION public.{BIND_DIGEST_FUNCTION}(bigint, bytea, bytea, bytea) RETURNS bytea LANGUAGE sql STABLE"
+    " SECURITY INVOKER SET search_path = pg_catalog AS 'SELECT CAST(NULL AS bytea)'"
+)
 BOUND_SQL = (
     f"CREATE FUNCTION public.{BOUND_FUNCTION}() RETURNS numeric LANGUAGE sql STABLE SECURITY INVOKER"
     " SET search_path = pg_catalog AS 'SELECT CAST(NULL AS numeric)'"
@@ -103,7 +113,7 @@ DECLARE
     v_payer bytea; v_payee bytea; v_amount numeric; v_expires bigint; v_quoted timestamptz;
     v_worker uuid; v_status text; v_reason text; v_terminal timestamptz;
     v_initial text; v_category text; v_effective text; v_by uuid; v_version smallint; v_found boolean;
-    v_listing uuid; v_age numeric; v_dispute uuid; v_dstatus text; v_ddecision text; v_expected smallint; v_held boolean;
+    v_listing uuid; v_age numeric; v_digest bytea; v_dispute uuid; v_dstatus text; v_ddecision text; v_expected smallint; v_held boolean;
 BEGIN
     SELECT state, job_id, chain_id, contract, deployment_id, escrow_id, payer, payee, amount, expires_at,
            quote_committed_at
@@ -164,12 +174,22 @@ BEGIN
     EXCEPTION WHEN data_exception THEN  -- an oversized bound overflows the interval: refuse, never accept
         {_REFUSE}
     END;
-    IF v_found IS NOT TRUE
-       OR NOT EXISTS (SELECT 1 FROM public.chain_escrows
-                       WHERE chain_id = v_chain AND contract = v_contract AND deployment_id = v_deployment
-                         AND escrow_id = v_escrow AND state = 2
-                         AND binding_tx_hash IS NOT NULL AND binding_log_index IS NOT NULL
-                         AND payer = v_payer AND payee = v_payee AND amount = v_amount AND expires_at = v_expires) THEN
+    v_digest := public.{BIND_DIGEST_FUNCTION}(v_chain, v_contract, v_deployment, v_escrow);
+    IF v_found IS NOT TRUE OR v_digest IS NULL
+       OR NOT EXISTS (SELECT 1 FROM public.chain_escrows e
+                       WHERE e.chain_id = v_chain AND e.contract = v_contract AND e.deployment_id = v_deployment
+                         AND e.escrow_id = v_escrow AND e.state = 2
+                         AND e.binding_tx_hash IS NOT NULL AND e.binding_log_index IS NOT NULL
+                         AND e.payer = v_payer AND e.payee = v_payee AND e.amount = v_amount AND e.expires_at = v_expires
+                         -- the finalized BIND: the canonical action of this intent, closed by the relay guard (0022),
+                         -- with the digest derived here and the event the escrow itself references
+                         AND EXISTS (SELECT 1 FROM public.chain_actions a
+                                      WHERE a.kind = 'BIND' AND a.obligation_id = NEW.obligation_id
+                                        AND a.state = 'SUCCEEDED' AND a.chain_id = v_chain
+                                        AND a.target_contract = v_contract AND a.deployment_id = v_deployment
+                                        AND a.expected_digest = v_digest
+                                        AND a.event_tx_hash = e.binding_tx_hash
+                                        AND a.event_log_index = e.binding_log_index)) THEN
         {_REFUSE}
     END IF;
 
@@ -286,7 +306,7 @@ def _present(bind: sa.engine.Connection) -> list[str]:
     found = list(
         bind.execute(
             sa.text("SELECT proname FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname = ANY(:n)"),
-            {"n": [FUNCTION, BOUND_FUNCTION]},
+            {"n": [FUNCTION, BOUND_FUNCTION, BIND_DIGEST_FUNCTION]},
         ).scalars()
     )
     found += list(
@@ -318,11 +338,13 @@ def apply_upgrade(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
     _verify(bind, script, granted=False)
     bind.execute(sa.text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
     bind.execute(sa.text("LOCK TABLE public.chain_actions, public.escrow_intents IN ACCESS EXCLUSIVE MODE"))
-    for statement in (POLICY_SQL, INDEX_SQL, BOUND_SQL, FUNCTION_SQL):
+    for statement in (POLICY_SQL, INDEX_SQL, BOUND_SQL, BIND_DIGEST_SQL, FUNCTION_SQL):
         bind.execute(sa.text(statement))
     bind.execute(sa.text(f"REVOKE ALL ON FUNCTION public.{FUNCTION}() FROM PUBLIC"))
     bind.execute(sa.text(f"REVOKE ALL ON FUNCTION public.{BOUND_FUNCTION}() FROM PUBLIC"))
     bind.execute(sa.text(f"GRANT EXECUTE ON FUNCTION public.{BOUND_FUNCTION}() TO {GROUP}"))
+    bind.execute(sa.text(f"REVOKE ALL ON FUNCTION public.{BIND_DIGEST_FUNCTION}(bigint, bytea, bytea, bytea) FROM PUBLIC"))
+    bind.execute(sa.text(f"GRANT EXECUTE ON FUNCTION public.{BIND_DIGEST_FUNCTION}(bigint, bytea, bytea, bytea) TO {GROUP}"))
     for group, privilege, table, columns in RUNTIME_GRANTS:
         bind.execute(sa.text(f"GRANT {privilege} ({', '.join(columns)}) ON public.{table} TO {group}"))
     _verify(bind, script, granted=True)
@@ -339,6 +361,7 @@ def apply_downgrade(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
         f"DROP TRIGGER {TRIGGER} ON public.chain_actions",
         f"DROP FUNCTION public.{FUNCTION}()",
         f"DROP FUNCTION public.{BOUND_FUNCTION}()",
+        f"DROP FUNCTION public.{BIND_DIGEST_FUNCTION}(bigint, bytea, bytea, bytea)",
         f"DROP POLICY {POLICY} ON public.chain_actions",
         f"DROP INDEX public.{INDEX}",
     ):
