@@ -134,6 +134,11 @@ def event_tx(stream: DeploymentKey, number: int) -> bytes:
     return h(1000000 + (int.from_bytes(stream.deployment_id, "big") << 16) + number)
 
 
+def hold_stream_fence(connection: Connection, stream: DeploymentKey) -> None:
+    name = f"chain_index:{stream.chain_id}:{stream.contract.hex()}:{stream.deployment_id.hex()}"
+    connection.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:name, 0))"), {"name": name})
+
+
 def index_stream(
     connection: Connection, stream: DeploymentKey, escrow: bytes, *, amount: int, bound: bool, age_seconds: int,
     bind: tuple[bytes, bytes] | None = None,
@@ -141,6 +146,7 @@ def index_stream(
     """Disposable fixture evidence as the Indexer group: a started stream, a funded and optionally bound escrow."""
     key = {"chain": stream.chain_id, "contract": stream.contract, "deployment": stream.deployment_id}
     stamp = int(time.time()) - age_seconds
+    hold_stream_fence(connection, stream)  # 0025: every checkpoint advance holds the exclusive stream fence
 
     def block(number: int) -> None:
         connection.execute(
@@ -439,6 +445,8 @@ def test_bset_n_27_r290_05_a_quarantined_stream_refuses_a_new_decision_but_not_t
     assert store.decide(intent_id=decided.intent_id, proposed_action_id=new_id()).outcome is SettleOutcome.ENQUEUED
     with database.begin() as connection:
         connection.execute(text(f"SET LOCAL ROLE {INDEXER}"))
+        for one in (refused, decided):
+            hold_stream_fence(connection, one.stream)
         connection.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = 'FIXTURE_QUARANTINE', generation = generation + 1"))
     assert store.decide(intent_id=refused.intent_id, proposed_action_id=new_id()).outcome is SettleOutcome.EVIDENCE_UNAVAILABLE
     assert store.decide(intent_id=decided.intent_id, proposed_action_id=new_id()).outcome is SettleOutcome.ALREADY_DECIDED
@@ -651,7 +659,8 @@ def test_bset_n_33_the_revision_refuses_a_replayed_upgrade_and_a_downgrade_over_
     with database.connect() as connection:  # nothing of the revision is left
         left = connection.execute(
             text(
-                "SELECT (SELECT count(*) FROM pg_proc WHERE proname LIKE 'fn\\_%settle%')"
+                "SELECT (SELECT count(*) FROM pg_proc WHERE proname IN ('fn_chain_actions_settle_backstop',"
+                " 'fn_settle_checkpoint_max_age_seconds', 'fn_settle_bind_digest'))"
                 " + (SELECT count(*) FROM pg_policy WHERE polname = 'pl_chain_actions_manager_settle_insert')"
                 " + (SELECT count(*) FROM pg_class WHERE relname = 'ix_escrow_intents_settle_discovery')"
                 " + (SELECT count(*) FROM pg_trigger WHERE tgname = 'trg_chain_actions_settle_backstop')"
