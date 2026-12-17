@@ -19,7 +19,12 @@ from gpu_marketplace.repositories.allocation_reconciliation import (
     PostgresAllocationReconciliation,
 )
 from gpu_marketplace.repositories.allocation import PostgresAllocationTransaction
-from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, PostgresUnitOfWork
+from gpu_marketplace.repositories.unit_of_work import (
+    Cleanup,
+    DependencyUnavailable,
+    MANAGER_IDENTITY,
+    PostgresUnitOfWork,
+)
 from fence_pg_support import at_fenced_head  # noqa: F401 - autouse
 from test_phase2_role_grants_postgres import native_engines, r1_database, r2_database  # noqa: F401
 from phase2_pg_support import key_raw, seed_phase1
@@ -342,3 +347,49 @@ def test_native_precedence_keeps_queued_job_and_no_graph(
                 text("SELECT status FROM jobs WHERE id = :id"), {"id": large}
             ).scalar_one() == "QUEUED"
     assert native_engines["gpm_manager_app"].pool.checkedout() == 0
+
+
+def test_native_constraint_failure_after_allocation_writes_rolls_back_every_effect(
+    r2_database: Engine, native_engines: dict[str, Engine]
+) -> None:
+    """P2D-DRT-05: a failed allocation insert rolls back prior counter and Job writes."""
+    with r2_database.begin() as owner:
+        seed = seed_phase1(owner, status="QUEUED")
+        proof = signer(owner, seed)
+        owner.execute(text(
+            "ALTER TABLE allocations DROP CONSTRAINT IF EXISTS p2d_drt05_reject_allocation"
+        ))
+        owner.execute(
+            text(
+                "ALTER TABLE allocations ADD CONSTRAINT "
+                "p2d_drt05_reject_allocation CHECK (false) NOT VALID"
+            )
+        )
+
+    manager = native_engines["gpm_manager_app"]
+    try:
+        with pytest.raises(DependencyUnavailable) as caught:
+            adapter(manager).allocate_one_listing(UUID(seed.listing_id), proof)
+
+        assert caught.value.sqlstate == "23514"
+        assert caught.value.uow_cleanup is Cleanup.CLEAN
+        with r2_database.connect() as observer:
+            assert observer.execute(
+                text("SELECT allocated_gpu_count FROM gpu_listings WHERE id = :id"),
+                {"id": seed.listing_id},
+            ).scalar_one() == 0
+            assert observer.execute(
+                text("SELECT status FROM jobs WHERE id = :id"),
+                {"id": seed.job_id},
+            ).scalar_one() == "QUEUED"
+            for table in ("allocations", "execution_attempts", "execution_outbox"):
+                assert observer.execute(text(f"SELECT count(*) FROM {table}")).scalar_one() == 0
+        assert manager.pool.checkedout() == 0
+    finally:
+        with r2_database.begin() as owner:
+            owner.execute(
+                text(
+                    "ALTER TABLE allocations DROP CONSTRAINT IF EXISTS "
+                    "p2d_drt05_reject_allocation"
+                )
+            )
