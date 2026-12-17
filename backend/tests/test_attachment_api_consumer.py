@@ -6,6 +6,7 @@ from hashlib import sha256
 from uuid import UUID, uuid4
 
 import pytest
+
 from gpu_marketplace.attachments.consumer import (
     AttachmentConsumer,
     AttachmentConsumerError,

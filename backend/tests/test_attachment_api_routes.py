@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+
 from gpu_marketplace.api.attachments import (
     DownloadSpoolBudget,
     DownloadSpoolPolicy,
