@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Listing, ListingPage } from "../../api/listings";
@@ -30,6 +30,25 @@ describe("Listings UI with injected session and test API", () => {
     expect(screen.getByText("No rated jobs")).toBeInTheDocument();
     expect(screen.getByText("No unallocated GPUs in this snapshot.")).toBeInTheDocument();
     expect(api.list).toHaveBeenCalledTimes(1);
+  });
+  it("separates GPU capacity from funded price and Provider readiness", async () => {
+    const api = fakeApi();
+    vi.mocked(api.list).mockResolvedValue({ items: [
+      sample(),
+      sample({ id: "44444444-4444-4444-8444-444444444444", gpu_model: "Paused GPU", status: "PAUSED", accepting_jobs: false, available_gpu_count: 2, allocated_gpu_count: 6 }),
+      sample({ id: "66666666-6666-4666-8666-666666666666", gpu_model: "Full GPU", available_gpu_count: 0, allocated_gpu_count: 8 }),
+    ], next_cursor: null });
+    render(<ListingsPage session={{ userId: USER_ID, role: "CLIENT" }} api={api} />);
+    await screen.findByText("Full GPU");
+    const cards = screen.getAllByRole("article");
+    expect(within(cards[0]).getByText("5 free (snapshot)")).toBeInTheDocument();
+    expect(within(cards[1]).getByText("Paused for new jobs")).toBeInTheDocument();
+    expect(within(cards[2]).getByText("No free GPUs")).toBeInTheDocument();
+    for (const card of cards) {
+      expect(within(card).getByText("Unavailable from catalog API")).toBeInTheDocument();
+      expect(within(card).getByText("Unverified by catalog API")).toBeInTheDocument();
+    }
+    expect(api.get).not.toHaveBeenCalled();
   });
   it("opens a Worker provider deep link in My Listings without exposing mine to a Client", async () => {
     const workerApi = fakeApi();
