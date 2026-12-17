@@ -2,21 +2,29 @@
 
 import json
 import subprocess
+import time
 
 import pytest
 
 from tools.r11_process_recovery import _R11Runtime
 
+OUTAGE_STARTED_AT = "2026-12-17T00:00:01+00:00"
+
 
 @pytest.fixture
 def recovery(monkeypatch):
     runtime = object.__new__(_R11Runtime)
-    state = dict(Status="exited", Pid=0, ExitCode=1, StartedAt="original", OOMKilled=False)
+    state = dict(Status="exited", Pid=0, ExitCode=1, StartedAt="original",
+                 FinishedAt="2026-12-17T00:00:05+00:00", OOMKilled=False)
     events = [
-        dict(event="bounded_executor_operation_failed", exception_type="DependencyUnavailable"),
-        dict(event="manager_group_fatal", manager_group="scheduling_allocation",
+        dict(timestamp="2026-12-17T00:00:02+00:00",
+             event="bounded_executor_operation_failed", operation_id=17,
+             exception_type="DependencyUnavailable"),
+        dict(timestamp="2026-12-17T00:00:03+00:00",
+             event="manager_group_fatal", manager_group="scheduling_allocation",
              error_type="ManagerResourceOwnershipError"),
-        dict(event="manager_supervisor_failed", manager_group="scheduling_allocation",
+        dict(timestamp="2026-12-17T00:00:04+00:00",
+             event="manager_supervisor_failed", manager_group="scheduling_allocation",
              error_type="ManagerResourceOwnershipError"),
     ]
     starts = []
@@ -25,25 +33,38 @@ def recovery(monkeypatch):
         assert "old" in args
         if args[1] == "inspect":
             return subprocess.CompletedProcess(args, 0, json.dumps(state), "")
-        assert args[1] == "logs" and "original" in args
+        assert args[1] == "logs" and OUTAGE_STARTED_AT in args
         return subprocess.CompletedProcess(args, 0, "\n".join(map(json.dumps, events)), "")
 
     monkeypatch.setattr(subprocess, "run", docker)
-    runtime._restart = lambda service: (starts.append(service) or "old", "22 running")
+    runtime._restart = lambda service, *, wait_timeout=120: (
+        starts.append((service, wait_timeout)) or "old", "22 running"
+    )
     runtime._service_started_at = lambda cid: "replacement"
     return runtime, state, events, starts
+
+
+def recover(
+    runtime, record, *, outage=OUTAGE_STARTED_AT, deadline=None, process="11 running"
+):
+    return runtime._recover_f08_manager(
+        "old", process, "original", outage,
+        deadline if deadline is not None else time.monotonic() + 120,
+        record,
+    )
 
 
 def test_external_recovery_requires_fatal_exit_and_preserves_generation_evidence(recovery):
     runtime, state, events, starts = recovery
     record = {}
-    runtime._recover_f08_manager("old", "11 running", "original", record)
-    assert starts == ["manager"]
+    recover(runtime, record)
+    assert starts and starts[0][0] == "manager"
     assert record["old_exit_code"] == 1
     assert record["new_started_at"] == "replacement"
+    assert record["failure_operation_id"] == 17
     with pytest.raises(AssertionError):
-        runtime._recover_f08_manager("old", "11 running", "original", record)
-    assert starts == ["manager"]
+        recover(runtime, record)
+    assert len(starts) == 1
 
 
 @pytest.mark.parametrize("change", [
@@ -54,14 +75,21 @@ def test_external_recovery_refuses_uncertain_exit(recovery, change):
     runtime, state, events, starts = recovery
     state.update(change)
     with pytest.raises(AssertionError):
-        runtime._recover_f08_manager("old", "11 running", "original", {})
+        recover(runtime, {})
     assert not starts
 
 
 def test_external_recovery_leaves_running_manager_alone(recovery):
     runtime, state, events, starts = recovery
     state.update(Status="running", Pid=11, ExitCode=0)
-    runtime._recover_f08_manager("old", "11 running", "original", {})
+    recover(runtime, {})
+    assert not starts
+
+
+def test_external_recovery_requires_observed_original_process(recovery):
+    runtime, state, events, starts = recovery
+    with pytest.raises(AssertionError, match="original Manager process"):
+        recover(runtime, {}, process="0 exited")
     assert not starts
 
 
@@ -69,7 +97,7 @@ def test_external_recovery_refuses_unrelated_fatal(recovery):
     runtime, state, events, starts = recovery
     events[1]["error_type"] = "ValueError"
     with pytest.raises(AssertionError):
-        runtime._recover_f08_manager("old", "11 running", "original", {})
+        recover(runtime, {})
     assert not starts
 
 
@@ -77,15 +105,15 @@ def test_external_recovery_rejects_same_generation(recovery):
     runtime, state, events, starts = recovery
     runtime._service_started_at = lambda cid: "original"
     with pytest.raises(AssertionError, match="distinct"):
-        runtime._recover_f08_manager("old", "11 running", "original", {})
-    assert starts == ["manager"]
+        recover(runtime, {})
+    assert starts and starts[0][0] == "manager"
 
 
 def test_external_recovery_requires_both_fatal_records(recovery):
     runtime, state, events, starts = recovery
     events.pop()
     with pytest.raises(AssertionError):
-        runtime._recover_f08_manager("old", "11 running", "original", {})
+        recover(runtime, {})
     assert not starts
 
 
@@ -94,5 +122,73 @@ def test_external_recovery_accepts_observed_inbox_outage(recovery):
     for item in events[1:]:
         item.update(manager_group="inbox_verification_finalization_deadline",
                     error_type="DependencyUnavailable")
-    runtime._recover_f08_manager("old", "11 running", "original", {})
-    assert starts == ["manager"]
+    recover(runtime, {})
+    assert starts and starts[0][0] == "manager"
+
+
+def test_external_recovery_rejects_dependency_failure_before_outage(recovery):
+    runtime, state, events, starts = recovery
+    events[0]["timestamp"] = "2026-12-17T00:00:00+00:00"
+    with pytest.raises(AssertionError, match="correlated post-outage"):
+        recover(runtime, {})
+    assert not starts
+
+
+def test_external_recovery_requires_failure_before_fatal_sequence(recovery):
+    runtime, state, events, starts = recovery
+    events[0]["timestamp"] = "2026-12-17T00:00:04+00:00"
+    with pytest.raises(AssertionError, match="correlated post-outage"):
+        recover(runtime, {})
+    assert not starts
+
+
+def test_external_recovery_requires_one_identified_dependency_operation(recovery):
+    runtime, state, events, starts = recovery
+    events[0]["operation_id"] = None
+    with pytest.raises(AssertionError, match="correlated post-outage"):
+        recover(runtime, {})
+    assert not starts
+
+
+def test_external_recovery_refuses_ambiguous_worker_failures(recovery):
+    runtime, state, events, starts = recovery
+    events.insert(1, dict(
+        timestamp="2026-12-17T00:00:02.500000+00:00",
+        event="bounded_executor_operation_failed", operation_id=18,
+        exception_type="DependencyUnavailable",
+    ))
+    with pytest.raises(AssertionError, match="observed outage path"):
+        recover(runtime, {})
+    assert not starts
+
+
+def test_external_recovery_does_not_restart_after_replacement_start_failure(recovery):
+    runtime, state, events, starts = recovery
+
+    def failed_restart(service, *, wait_timeout=120):
+        starts.append((service, wait_timeout))
+        raise subprocess.CalledProcessError(1, ["docker", "compose", "up", service])
+
+    runtime._restart = failed_restart
+    record = {}
+    with pytest.raises(subprocess.CalledProcessError):
+        recover(runtime, record)
+    assert record["failure_operation_id"] == 17
+    assert len(starts) == 1
+    with pytest.raises(AssertionError, match="single-use"):
+        recover(runtime, record)
+    assert len(starts) == 1
+
+
+def test_external_recovery_respects_remaining_original_deadline(recovery):
+    runtime, state, events, starts = recovery
+    with pytest.raises(AssertionError, match="deadline expired"):
+        recover(runtime, {}, deadline=time.monotonic() - 1)
+    assert not starts
+
+
+def test_external_recovery_bounds_replacement_to_remaining_deadline(recovery):
+    runtime, state, events, starts = recovery
+    recover(runtime, {}, deadline=time.monotonic() + 10)
+    assert starts[0][0] == "manager"
+    assert 1 <= starts[0][1] <= 10
