@@ -91,11 +91,23 @@ jobs:
             test "${#merge_parents[@]}" -eq 2
             base_sha="${merge_parents[0]}"
             source_sha="${merge_parents[1]}"
-            test "$source_sha" = "$PR_HEAD_SHA"
-            git fetch --no-tags --depth=1 origin "$base_sha"
-            git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/head"
+            if [[ "$source_sha" != "$PR_HEAD_SHA" ]]; then
+              echo "::error::PR merge source $source_sha does not match event head $PR_HEAD_SHA"
+              exit 1
+            fi
+            if ! git fetch --no-tags --depth=1 origin "$base_sha"; then
+              echo "::error::Could not fetch exact PR base commit $base_sha"
+              exit 1
+            fi
+            if ! git fetch --no-tags --depth=1 origin "$source_sha"; then
+              echo "::error::Could not fetch exact PR source commit $source_sha"
+              exit 1
+            fi
             fetched_source_sha="$(git rev-parse FETCH_HEAD)"
-            test "$fetched_source_sha" = "$source_sha"
+            if [[ "$fetched_source_sha" != "$source_sha" ]]; then
+              echo "::error::Fetched PR source $fetched_source_sha does not match tested merge parent $source_sha"
+              exit 1
+            fi
             source_tree_sha="$(git rev-parse "${source_sha}^{tree}")"
             base_tree_sha="$(git rev-parse "${base_sha}^{tree}")"
             tested_merge_tree_sha="$tested_tree_sha"
@@ -817,11 +829,23 @@ jobs:
             test "${#merge_parents[@]}" -eq 2
             base_commit_sha="${merge_parents[0]}"
             source_commit_sha="${merge_parents[1]}"
-            test "$source_commit_sha" = "$SOURCE_COMMIT_SHA"
-            git fetch --no-tags --depth=1 origin "$base_commit_sha"
-            git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/head"
+            if [[ "$source_commit_sha" != "$SOURCE_COMMIT_SHA" ]]; then
+              echo "::error::PR merge source $source_commit_sha does not match event head $SOURCE_COMMIT_SHA"
+              exit 1
+            fi
+            if ! git fetch --no-tags --depth=1 origin "$base_commit_sha"; then
+              echo "::error::Could not fetch exact PR base commit $base_commit_sha"
+              exit 1
+            fi
+            if ! git fetch --no-tags --depth=1 origin "$source_commit_sha"; then
+              echo "::error::Could not fetch exact PR source commit $source_commit_sha"
+              exit 1
+            fi
             fetched_source_sha="$(git rev-parse FETCH_HEAD)"
-            test "$fetched_source_sha" = "$source_commit_sha"
+            if [[ "$fetched_source_sha" != "$source_commit_sha" ]]; then
+              echo "::error::Fetched PR source $fetched_source_sha does not match tested merge parent $source_commit_sha"
+              exit 1
+            fi
             source_tree_sha="$(git rev-parse "$source_commit_sha^{tree}")"
             base_tree_sha="$(git rev-parse "$base_commit_sha^{tree}")"
           else
