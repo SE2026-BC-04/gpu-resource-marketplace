@@ -3,7 +3,7 @@
 Only an Engine from the verified disposable fixtures (``migrated_database_with_teardown``) may be passed. Seeds commit,
 so independent logins see them; teardown resets the disposable schema.
 
-The grants and the four guards are installed by the migration ``0025_dispute_authority`` itself; nothing is applied here.
+The grants and the four guards are installed by the migration ``0028_dispute_authority`` itself; nothing is applied here.
 ``AUTHORITY_GRANTS`` only lists them so a test can revoke them as the owner.
 """
 
@@ -33,7 +33,7 @@ MANAGER_LOGIN = "gpm_manager_app"
 AUTHORITY_GRANTS = (
     ("SELECT (result_id)", "signed_results", "gpm_api_rw"),
     (
-        "SELECT (id, job_id, signed_result_id, status, decision, resolved_at, next_retry_at, resolution_attempts)",
+        "SELECT (signed_result_id, resolved_at, next_retry_at, resolution_attempts)",
         "disputes",
         "gpm_manager_rw",
     ),

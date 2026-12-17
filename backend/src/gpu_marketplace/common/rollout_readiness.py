@@ -40,6 +40,7 @@ from sqlalchemy.engine import Connection, Engine, RowMapping
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
+from gpu_marketplace.common import admission_capability
 from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 
 # The pins change only through review, together with the migration that moves the head or the runtime grants.
@@ -47,7 +48,7 @@ PHASE2_ROLLOUT_REVISION = "0015_job_purge"
 # Approved descendants of the Phase 2 pin. The pin and the Phase 2 matrix stay as they are: a descendant is accepted
 # only by its exact id, in an unbroken chain from the pin, and adds the ``RUNTIME_GRANTS`` of the chain so far (TV2 owner
 # decision for B-DIS-SCHEMA, 2026-12-09). Nothing here lets a later revision in without review.
-APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_dispute_authority")
+APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation", "0028_dispute_authority")
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
 HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
@@ -134,15 +135,45 @@ QUOTE_GUARDS = (
     ("escrow_intents", "trg_escrow_intents_guard_update", "fn_escrow_intents_guard_update", "UPDATE"),
     ("escrow_intents", "trg_escrow_intents_guard_listing", "fn_escrow_intents_guard_listing", "UPDATE"),
 )
-CONDITIONAL_GUARDS = frozenset({"trg_escrow_intents_guard_listing", "trg_disputes_check_resolution"})  # BEFORE UPDATE ... WHEN (...)
+CONDITIONAL_GUARDS = frozenset(
+    {
+        "trg_escrow_intents_guard_listing",
+        "trg_disputes_check_resolution",
+        "trg_escrow_intents_guard_decision",
+        "trg_escrow_intents_admitted_consistency",
+        "trg_jobs_funded_consistency",
+    }
+)  # BEFORE UPDATE ... WHEN (...)
+# The guards that exist only from the approved descendant 0025 (B04B-P provider registration projection).
+PROVIDER_REVISION = "0025_provider_registrations"
+PROVIDER_GUARDS = (
+    ("provider_registrations", "trg_provider_registrations_guard", "fn_provider_registrations_guard", "INSERT_UPDATE"),
+    (
+        "indexer_stream_verifications",
+        "trg_indexer_stream_verifications_guard",
+        "fn_indexer_stream_verifications_guard",
+        "INSERT_UPDATE",
+    ),
+    # 0025 adds a forward fence trigger to the existing checkpoint table. Judging that table also makes the guard of 0020
+    # known, so it is listed with the body 0020 created (pinned below) instead of being read as a bystander trigger.
+    ("indexer_checkpoints", "trg_indexer_checkpoints_guard", "fn_indexer_checkpoints_guard", "INSERT_UPDATE"),
+    ("indexer_checkpoints", "trg_indexer_checkpoints_fence", "fn_indexer_checkpoints_fence", "UPDATE"),
+)
+PROVIDER_FINGERPRINTS = {
+    "fn_provider_registrations_guard": "2ce687a63578f10164984acb8da76daf97efafaabd2ac3ab0a6f13273847c47f",
+    "fn_indexer_stream_verifications_guard": "6a96c19f4b58e3aaa0a2ea0561bcf5e78154442b7d27ff82ea47b38365c78aca",
+    "fn_indexer_checkpoints_fence": "146741a1002959f0c7b7c5f2b158066401e49c0549a22fc36cb5c3196dd37e9f",
+    # the body of 0020 as created, unchanged by 0025
+    "fn_indexer_checkpoints_guard": "8ca72551d9261d0f1f4d874c7e897800f4f1458eb18170671a36d8a9fd16e94e",
+}
 LISTING_VERSION_FINGERPRINTS = {
     "fn_gpu_listings_versions": "c51511f5a9d016dc6243330bc88d298a90b919f22f543fd83f2ee1dade715520",
     "fn_escrow_intents_guard_listing": "330074dd2472b0f9ca4fa0fe27b84fbc0ba533fdcdc4d9177289d658fe4b5a91",
     "fn_escrow_intents_guard_update": "a2aeb5f8d269ed085c19961f2ef31192b55554796e669e5ce16585f8cb4816ca",
 }
 
-# The guards that exist only from the approved descendant 0025 (B-DIS authority, TV2_B_DIS_IMPLEMENTATION.md 5.6).
-AUTHORITY_REVISION = "0025_dispute_authority"
+# The guards that exist only from the approved descendant 0026 (B-DIS authority, TV2_B_DIS_IMPLEMENTATION.md 5.6).
+AUTHORITY_REVISION = "0028_dispute_authority"
 # Tables other than ``disputes``; ``disputes`` carries its one guard in ``AUTHORITY_DISPUTE_GUARDS`` because the Dispute
 # guards of 0016 are judged by ``dispute_problems``.
 AUTHORITY_GUARDS = (
@@ -252,6 +283,21 @@ class ProblemCode(StrEnum):
     LISTING_COLUMN_SHAPE = "LISTING_COLUMN_SHAPE"
     LISTING_CHECK_MISSING = "LISTING_CHECK_MISSING"
     LISTING_CHECK_SHAPE = "LISTING_CHECK_SHAPE"
+    ADMISSION_OWNER = "ADMISSION_OWNER"
+    ADMISSION_FUNCTION = "ADMISSION_FUNCTION"
+    ADMISSION_PRIVILEGES = "ADMISSION_PRIVILEGES"
+    ADMISSION_EXECUTE = "ADMISSION_EXECUTE"
+    ADMISSION_POLICY = "ADMISSION_POLICY"
+    SETTLEMENT_FUNCTION = "SETTLEMENT_FUNCTION"
+    SETTLEMENT_EXECUTE = "SETTLEMENT_EXECUTE"
+    SETTLEMENT_TRIGGER = "SETTLEMENT_TRIGGER"
+    SETTLEMENT_POLICY = "SETTLEMENT_POLICY"
+    SETTLEMENT_INDEX = "SETTLEMENT_INDEX"
+    PROVIDER_COLUMN_MISSING = "PROVIDER_COLUMN_MISSING"
+    PROVIDER_COLUMN_SHAPE = "PROVIDER_COLUMN_SHAPE"
+    PROVIDER_CONSTRAINT_MISSING = "PROVIDER_CONSTRAINT_MISSING"
+    PROVIDER_CONSTRAINT_SHAPE = "PROVIDER_CONSTRAINT_SHAPE"
+    PROVIDER_INDEX_SHAPE = "PROVIDER_INDEX_SHAPE"
 
 
 @dataclass(frozen=True)
@@ -437,8 +483,12 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     added = graph.descendants.get(deployed, ()) if deployed is not None else ()
     _matrix_checks(connection, graph.matrix, graph.delta + added, graph.widened, found)
     versioned = _has_listing_versions(deployed)
+    provider = _has_provider_registrations(deployed)
+    admitted = _has_admission(deployed)
     authorized = _at_or_after(deployed, AUTHORITY_REVISION)
     guards = GUARDS + LISTING_VERSION_GUARDS + QUOTE_GUARDS if versioned else GUARDS
+    guards = guards + PROVIDER_GUARDS if provider else guards
+    guards = guards + ADMISSION_GUARDS if admitted else guards
     _guard_checks(connection, found, guards + AUTHORITY_GUARDS if authorized else guards)
     _unique_key_checks(connection, found)
     _hold_checks(connection, found)
@@ -451,6 +501,27 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
         found.extend(admin_view_problems(connection))
     if versioned:  # the Listing columns, CHECKs and the quote guards of 0024
         _listing_version_shape(connection, found)
+    if provider:  # the two tables of 0025
+        _provider_registration_shape(connection, found)
+    if admitted:  # the capability of 0026; its trigger guards were judged with the others above
+        _admission_shape(connection, found)
+    if _has_settlement(deployed):  # the SETTLE policy, backstop, index and owner functions of 0027
+        found.extend(settlement_problems(connection))
+
+
+def _has_provider_registrations(deployed: str | None) -> bool:
+    order = APPROVED_DESCENDANT_REVISIONS
+    return deployed in order and order.index(deployed) >= order.index(PROVIDER_REVISION)
+
+
+def _has_settlement(deployed: str | None) -> bool:
+    order = APPROVED_DESCENDANT_REVISIONS
+    return deployed in order and order.index(deployed) >= order.index(SETTLEMENT_REVISION)
+
+
+def _has_admission(deployed: str | None) -> bool:
+    order = APPROVED_DESCENDANT_REVISIONS
+    return deployed in order and order.index(deployed) >= order.index(ADMISSION_REVISION)
 
 
 def _at_or_after(deployed: str | None, revision: str) -> bool:
@@ -886,7 +957,7 @@ _DISPUTE_CONSTRAINT_QUERY = text("""
 def dispute_problems(connection: Connection, *, authority: bool = False) -> list[Problem]:
     """The security boundary of 0016, for the probe and for that revision's readback (catalog reads only).
 
-    ``authority`` is True from the approved descendant 0025, which adds one deferred guard on ``disputes``."""
+    ``authority`` is True from the approved descendant 0026, which adds one deferred guard on ``disputes``."""
     found: list[Problem] = []
     _guard_checks(connection, found, DISPUTE_GUARDS + AUTHORITY_DISPUTE_GUARDS if authority else DISPUTE_GUARDS)
     rows = {
@@ -992,12 +1063,14 @@ def _guard_problems(row: RowMapping, function: str, event_name: str) -> list[Pro
     if row["public_execute"]:
         codes.append(ProblemCode.GUARD_FUNCTION_PUBLIC)
     if function in AUTHORITY_FINGERPRINTS and not row["owned_by_table_owner"]:
-        codes.append(ProblemCode.GUARD_FUNCTION)  # the 0025 guards are owned by the table owner, as the migration creates them
+        codes.append(ProblemCode.GUARD_FUNCTION)  # the 0026 guards are owned by the table owner, as the migration creates them
     pinned = (
         GUARD_FINGERPRINTS.get(function)
         or DISPUTE_GUARD_FINGERPRINTS.get(function)
         or AUTHORITY_FINGERPRINTS.get(function)
-        or LISTING_VERSION_FINGERPRINTS[function]
+        or LISTING_VERSION_FINGERPRINTS.get(function)
+        or PROVIDER_FINGERPRINTS.get(function)
+        or ADMISSION_FINGERPRINTS[function]
     )
     if hashlib.sha256(row["body"].encode("utf-8")).hexdigest() != pinned:
         codes.append(ProblemCode.GUARD_FUNCTION_BODY)
@@ -1053,6 +1126,15 @@ _QUOTE_PREDICATE_QUERY = text("""
 """)
 
 
+def listing_version_shape_problems(connection: Connection) -> list[Problem]:
+    """The columns, CHECKs and quote-guard predicate of 0024 only. A later revision judges every trigger of its tables
+    itself (``listing_version_problems`` judges ``escrow_intents`` with the guards of 0024 alone, so it reads the triggers
+    that 0026 adds to that table as drift)."""
+    found: list[Problem] = []
+    _listing_version_shape(connection, found)
+    return found
+
+
 def listing_version_problems(connection: Connection) -> list[Problem]:
     """Everything 0024 adds, for that revision's readback (catalog reads only).
 
@@ -1093,3 +1175,539 @@ def _listing_version_shape(connection: Connection, found: list[Problem]) -> None
     # A missing trigger is already reported by the guard pass; a present one must carry exactly the pinned WHEN.
     if predicate is not None and squash(predicate) != QUOTE_GUARD_PREDICATE:
         found.append(Problem(ProblemCode.GUARD_SHAPE, trigger))
+
+
+# Revision 0026: the admission capability (``admission_capability.py``): two definer functions of a dedicated owner,
+# three guards and the privileges derived for that owner. ``TV2_B_ADMIT_G3_CANDIDATE.md`` section 2.
+ADMISSION_REVISION = "0026_b_admit_admission"
+ADMISSION_GUARDS = (
+    ("escrow_intents", "trg_escrow_intents_guard_decision", "fn_escrow_intents_guard_decision", "UPDATE"),
+    (
+        "escrow_intents",
+        "trg_escrow_intents_admitted_consistency",
+        "fn_escrow_intents_admitted_consistency",
+        "DEFERRED_UPDATE",
+    ),
+    ("jobs", "trg_jobs_funded_consistency", "fn_jobs_funded_consistency", "DEFERRED_INSERT"),
+)
+ADMISSION_FINGERPRINTS = {
+    "fn_escrow_intents_guard_decision": "01655cc66ebb24f575b6e3d6399df9402fc4f056c55f3d491428b3167e8f9ec1",
+    "fn_escrow_intents_admitted_consistency": "24a806b6689004b797e7ae965c7dd77fa66d3e0da265c18ed2ceefb4334ec934",
+    "fn_jobs_funded_consistency": "b01b0af84eb6bdaaa098cc1e488179eed9cf3b02e1f4be3b35246a22b8af10c9",
+}
+# The two decision functions: (body SHA-256, who may execute besides the owner). The inert markers are the
+# deployment's, so only their callers are pinned.
+ADMISSION_FUNCTIONS = {
+    "fn_admit_intent": ("855b690ea73c195c1b1c7c83190f97b053f7e6956af70ba49bddd03b1612a8c3", RoleNames().api_group),
+    "fn_abort_intent": ("2dfd3ea7374cc6f6d6de9cf2e7865ec21590fabd3a2f05d4eec9343ca0cd7403", RoleNames().manager_group),
+}
+ADMISSION_MARKERS = {
+    "fn_job_escrow_pin": frozenset(),
+    "fn_registry_pin": frozenset(),
+    "fn_registry_freshness_bound": frozenset(),
+    "fn_funded_cutover_seq": frozenset({RoleNames().api_group}),
+    "fn_intent_abort_authorized": frozenset(),
+}
+ADMISSION_DECISION_COLUMNS = ("state", "decided_at", "job_id")
+
+_ADMISSION_FUNCTION_QUERY = text("""
+    SELECT p.proname AS name,
+           p.prosecdef AS definer,
+           pg_catalog.pg_get_userbyid(p.proowner)::text AS owner,
+           p.proconfig AS config,
+           p.prosrc AS body,
+           p.prolang = (SELECT oid FROM pg_catalog.pg_language WHERE lanname = 'plpgsql') AS plpgsql,
+           ARRAY(SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee)::text END
+                 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS a
+                 WHERE a.privilege_type = 'EXECUTE' ORDER BY 1) AS executors
+    FROM pg_catalog.pg_proc AS p
+    WHERE p.pronamespace = 'public'::pg_catalog.regnamespace AND p.proname = ANY(CAST(:names AS text[]))
+""")
+_ADMISSION_COLUMN_ACL_QUERY = text("""
+    SELECT c.relname AS table_name, a.attname AS column_name, x.privilege_type AS privilege
+    FROM pg_catalog.pg_class AS c
+    JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+    CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) AS x
+    WHERE c.relnamespace = 'public'::pg_catalog.regnamespace AND x.grantee = (
+        SELECT oid FROM pg_catalog.pg_roles WHERE rolname = :owner)
+""")
+_ADMISSION_TABLE_ACL_QUERY = text("""
+    SELECT count(*) FROM pg_catalog.pg_class AS c CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) AS x
+    WHERE x.grantee = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = :owner)
+""")
+_ADMISSION_OWNED_QUERY = text("""
+    SELECT (SELECT count(*) FROM pg_catalog.pg_class AS c
+             WHERE c.relowner = r.oid)
+         + (SELECT count(*) FROM pg_catalog.pg_proc AS p
+             WHERE p.proowner = r.oid AND NOT (p.proname = ANY(CAST(:functions AS text[]))))
+         + (SELECT count(*) FROM pg_catalog.pg_type AS t WHERE t.typowner = r.oid AND t.typtype <> 'c')
+         + (SELECT count(*) FROM pg_catalog.pg_namespace AS n WHERE n.nspowner = r.oid)
+    FROM pg_catalog.pg_roles AS r WHERE r.rolname = :owner
+""")
+_ADMISSION_POLICY_QUERY = text("""
+    SELECT pol.polname AS name, pol.polcmd AS command, pol.polpermissive AS permissive,
+           (SELECT array_agg(CASE WHEN o = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(o)::text END ORDER BY 1)
+            FROM unnest(pol.polroles) AS o) AS roles,
+           pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) AS using_expression,
+           pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) AS check_expression
+    FROM pg_catalog.pg_policy AS pol
+    WHERE pol.polrelid = 'public.chain_actions'::pg_catalog.regclass
+      AND (pol.polname = :name OR :owner = ANY(
+           ARRAY(SELECT pg_catalog.pg_get_userbyid(o)::text FROM unnest(pol.polroles) AS o)))
+""")
+_ADMISSION_RUNTIME_QUERY = text("""
+    SELECT r.rolname AS role_name, c.column_name AS column_name,
+           pg_catalog.has_column_privilege(r.oid, 'public.escrow_intents'::pg_catalog.regclass, c.column_name, 'UPDATE')
+               AS can_update
+    FROM pg_catalog.pg_roles AS r CROSS JOIN unnest(CAST(:columns AS text[])) AS c(column_name)
+    WHERE r.rolname = ANY(CAST(:roles AS text[]))
+""")
+
+
+def admission_problems(connection: Connection) -> list[Problem]:
+    """Everything 0025 adds, for that revision's readback and for startup readiness (catalog reads only)."""
+    found: list[Problem] = []
+    _guard_checks(
+        connection,
+        found,
+        tuple(guard for guard in GUARDS if guard[0] == "jobs")
+        + ADMISSION_GUARDS
+        + QUOTE_GUARDS,
+    )
+    _admission_shape(connection, found)
+    return found
+
+
+def _admission_shape(connection: Connection, found: list[Problem]) -> None:
+    names = RoleNames()
+    owner = admission_capability.OWNER
+    runtime = [names.api_group, names.manager_group, names.api_login, names.manager_login]
+    # the owner: NOLOGIN, restricted, no membership, no member, owns nothing but the two functions
+    owner_row = connection.execute(
+        text("SELECT rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = :owner"), {"owner": owner}
+    ).one_or_none()
+    if owner_row is None or owner_row.rolcanlogin or any(
+        owner in problem for problem in role_definition_problems(connection)
+    ):
+        found.append(Problem(ProblemCode.ADMISSION_OWNER, owner))
+    else:
+        owned = connection.execute(
+            _ADMISSION_OWNED_QUERY, {"owner": owner, "functions": list(ADMISSION_FUNCTIONS)}
+        ).scalar_one()
+        if owned:
+            found.append(Problem(ProblemCode.ADMISSION_OWNER, owner))
+    # the two functions and the three inert markers
+    rows = {
+        row["name"]: row
+        for row in connection.execute(
+            _ADMISSION_FUNCTION_QUERY, {"names": [*ADMISSION_FUNCTIONS, *ADMISSION_MARKERS]}
+        ).mappings()
+    }
+    for name, (fingerprint, caller) in ADMISSION_FUNCTIONS.items():
+        row = rows.get(name)
+        if row is None:
+            found.append(Problem(ProblemCode.ADMISSION_FUNCTION, name))
+            continue
+        if (
+            not row["definer"]
+            or not row["plpgsql"]
+            or row["owner"] != owner
+            or row["config"] != ["search_path=pg_catalog, pg_temp"]
+            or hashlib.sha256(row["body"].encode("utf-8")).hexdigest() != fingerprint
+        ):
+            found.append(Problem(ProblemCode.ADMISSION_FUNCTION, name))
+        if sorted(row["executors"]) != sorted({owner, caller}):
+            found.append(Problem(ProblemCode.ADMISSION_EXECUTE, name))
+    for name, callers in ADMISSION_MARKERS.items():
+        row = rows.get(name)
+        if row is None or row["definer"] or row["owner"] == owner:
+            found.append(Problem(ProblemCode.ADMISSION_FUNCTION, name))
+        elif set(row["executors"]) - {row["owner"]} != {owner, *callers}:
+            found.append(Problem(ProblemCode.ADMISSION_EXECUTE, name))
+    # the owner's privileges equal the derived matrix, column by column; nothing table-wide
+    expected = {
+        (privilege, table, column)
+        for privilege, table, columns in admission_capability.OWNER_GRANTS
+        for column in columns
+    }
+    actual = {
+        (row["privilege"], row["table_name"], row["column_name"])
+        for row in connection.execute(_ADMISSION_COLUMN_ACL_QUERY, {"owner": owner}).mappings()
+    }
+    if actual != expected or connection.execute(_ADMISSION_TABLE_ACL_QUERY, {"owner": owner}).scalar_one():
+        found.append(Problem(ProblemCode.ADMISSION_PRIVILEGES, owner))
+    # no runtime role holds a direct decision UPDATE
+    for row in connection.execute(
+        _ADMISSION_RUNTIME_QUERY, {"roles": runtime, "columns": list(ADMISSION_DECISION_COLUMNS)}
+    ).mappings():
+        if row["can_update"]:
+            found.append(Problem(ProblemCode.ADMISSION_PRIVILEGES, row["role_name"]))
+    # the one policy delta
+    policies = list(
+        connection.execute(_ADMISSION_POLICY_QUERY, {"name": admission_capability.OWNER_POLICY, "owner": owner}).mappings()
+    )
+    expression = squash(policies[0]["using_expression"] or "") if len(policies) == 1 else ""
+    if (
+        len(policies) != 1
+        or policies[0]["name"] != admission_capability.OWNER_POLICY
+        or policies[0]["command"] != "r"
+        or not policies[0]["permissive"]
+        or policies[0]["roles"] != [owner]
+        or policies[0]["check_expression"] is not None
+        or not re.fullmatch(r"\(*\(?kind\)?(::[a-z ]+)? = 'BIND'(::[a-z ]+)?\)*", expression)
+    ):
+        found.append(Problem(ProblemCode.ADMISSION_POLICY, admission_capability.OWNER_POLICY))
+
+
+# Revision 0027: the SETTLE backstop (``TV2_B_SETTLE_*``, #290). The pins are read from the catalog: the backstop body by
+# SHA-256, the trigger by timing, event, enabled state and WHEN predicate, the policy by command, roles and check, the index
+# by columns and predicate. The two owner-owned inputs (freshness bound, BIND digest) pin their shape, never their body: the
+# body is the owner's approved value and ships returning NULL, which keeps the production enqueue closed.
+SETTLEMENT_REVISION = "0027_settlement_obligation"
+SETTLEMENT_FUNCTION_NAME = "fn_chain_actions_settle_backstop"
+SETTLEMENT_TRIGGER_NAME = "trg_chain_actions_settle_backstop"
+SETTLEMENT_POLICY_NAME = "pl_chain_actions_manager_settle_insert"
+SETTLEMENT_INDEX_NAME = "ix_escrow_intents_settle_discovery"
+SETTLEMENT_BACKSTOP_FINGERPRINT = "385c00f3f804eb73afcc2ba852bc5d5ab7cb77a3b98089bd10d00aaebd82a76b"
+SETTLEMENT_INPUTS = {"fn_settle_checkpoint_max_age_seconds": 0, "fn_settle_bind_digest": 4}  # name: argument count
+
+_SETTLEMENT_TRIGGER_QUERY = text("""
+    SELECT t.tgenabled = 'O' AS enabled, t.tgtype AS type, NOT t.tgisinternal AS user_defined,
+           p.proname AS function_name, pg_catalog.substring(pg_catalog.pg_get_triggerdef(t.oid), ' WHEN (.*) EXECUTE (FUNCTION|PROCEDURE) ') AS predicate
+    FROM pg_catalog.pg_trigger AS t JOIN pg_catalog.pg_proc AS p ON p.oid = t.tgfoid
+    WHERE t.tgrelid = 'public.chain_actions'::pg_catalog.regclass AND t.tgname = :name
+""")
+_SETTLEMENT_POLICY_QUERY = text("""
+    SELECT pol.polcmd AS command, pol.polpermissive AS permissive,
+           (SELECT array_agg(CASE WHEN o = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(o)::text END ORDER BY 1)
+            FROM unnest(pol.polroles) AS o) AS roles,
+           pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) AS using_expression,
+           pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) AS check_expression
+    FROM pg_catalog.pg_policy AS pol
+    WHERE pol.polrelid = 'public.chain_actions'::pg_catalog.regclass AND pol.polname = :name
+""")
+_SETTLEMENT_INDEX_QUERY = text("""
+    SELECT i.indisvalid AS valid, i.indisready AS ready, i.indisunique AS is_unique, i.indnatts AS width,
+           pg_catalog.pg_get_indexdef(i.indexrelid, 1, true) AS first_column,
+           pg_catalog.pg_get_indexdef(i.indexrelid, 2, true) AS second_column,
+           pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS predicate,
+           (SELECT amname FROM pg_catalog.pg_am WHERE oid = c.relam) AS method
+    FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_index AS i ON i.indexrelid = c.oid
+    WHERE c.relnamespace = 'public'::pg_catalog.regnamespace AND c.relname = :name
+      AND i.indrelid = 'public.escrow_intents'::pg_catalog.regclass
+""")
+_SETTLEMENT_FUNCTION_QUERY = text("""
+    SELECT p.proname AS name, p.pronargs AS arguments, p.prosecdef AS definer, p.proconfig AS config,
+           p.prosrc AS body, p.provolatile AS volatility, p.proisstrict AS strict,
+           (SELECT lanname FROM pg_catalog.pg_language WHERE oid = p.prolang) AS language,
+           pg_catalog.pg_get_userbyid(p.proowner)::text AS owner,
+           ARRAY(SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee)::text END
+                 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS a
+                 WHERE a.privilege_type = 'EXECUTE' ORDER BY 1) AS executors
+    FROM pg_catalog.pg_proc AS p
+    WHERE p.pronamespace = 'public'::pg_catalog.regnamespace AND p.proname = ANY(CAST(:names AS text[]))
+""")
+
+
+def settlement_problems(connection: Connection) -> list[Problem]:
+    """Everything 0027 adds, read back from the catalog (catalog reads only)."""
+    found: list[Problem] = []
+    manager = RoleNames().manager_group
+    rows = {
+        row["name"]: row
+        for row in connection.execute(
+            _SETTLEMENT_FUNCTION_QUERY, {"names": [SETTLEMENT_FUNCTION_NAME, *SETTLEMENT_INPUTS]}
+        ).mappings()
+    }
+    backstop = rows.get(SETTLEMENT_FUNCTION_NAME)
+    if (
+        backstop is None
+        or backstop["definer"]
+        or backstop["language"] != "plpgsql"
+        or backstop["volatility"] != "v"
+        or backstop["strict"]
+        or backstop["config"] != _FUNCTION_CONFIG
+        or hashlib.sha256(backstop["body"].encode("utf-8")).hexdigest() != SETTLEMENT_BACKSTOP_FINGERPRINT
+    ):
+        found.append(Problem(ProblemCode.SETTLEMENT_FUNCTION, SETTLEMENT_FUNCTION_NAME))
+    elif backstop["executors"] != [backstop["owner"]]:
+        found.append(Problem(ProblemCode.SETTLEMENT_EXECUTE, SETTLEMENT_FUNCTION_NAME))
+    for name, arguments in SETTLEMENT_INPUTS.items():
+        row = rows.get(name)
+        if (
+            row is None
+            or row["definer"]
+            or row["language"] != "sql"
+            or row["strict"]
+            or row["arguments"] != arguments
+            or row["config"] != _FUNCTION_CONFIG
+        ):
+            found.append(Problem(ProblemCode.SETTLEMENT_FUNCTION, name))
+        elif sorted(row["executors"]) != sorted({row["owner"], manager}):
+            found.append(Problem(ProblemCode.SETTLEMENT_EXECUTE, name))
+    trigger = connection.execute(_SETTLEMENT_TRIGGER_QUERY, {"name": SETTLEMENT_TRIGGER_NAME}).mappings().one_or_none()
+    predicate = squash(trigger["predicate"] or "") if trigger is not None else ""
+    if (
+        trigger is None
+        or not trigger["enabled"]
+        or not trigger["user_defined"]
+        or trigger["type"] != 7  # ROW | BEFORE | INSERT
+        or trigger["function_name"] != SETTLEMENT_FUNCTION_NAME
+        or not re.fullmatch(r"\(*\(?new\.kind\)?(::[a-z ]+)? = 'SETTLE'(::[a-z ]+)?\)*", predicate)
+    ):
+        found.append(Problem(ProblemCode.SETTLEMENT_TRIGGER, SETTLEMENT_TRIGGER_NAME))
+    policy = connection.execute(_SETTLEMENT_POLICY_QUERY, {"name": SETTLEMENT_POLICY_NAME}).mappings().one_or_none()
+    check = squash(policy["check_expression"] or "") if policy is not None else ""
+    if (
+        policy is None
+        or policy["command"] != "a"
+        or not policy["permissive"]
+        or policy["roles"] != [manager]
+        or policy["using_expression"] is not None
+        or not re.fullmatch(r"\(*\(?kind\)?(::[a-z ]+)? = 'SETTLE'(::[a-z ]+)?\)*", check)
+    ):
+        found.append(Problem(ProblemCode.SETTLEMENT_POLICY, SETTLEMENT_POLICY_NAME))
+    index = connection.execute(_SETTLEMENT_INDEX_QUERY, {"name": SETTLEMENT_INDEX_NAME}).mappings().one_or_none()
+    pred = squash(index["predicate"] or "") if index is not None else ""
+    if (
+        index is None
+        or not index["valid"]
+        or not index["ready"]
+        or index["is_unique"]
+        or index["width"] != 2
+        or index["method"] != "btree"
+        or (index["first_column"], index["second_column"]) != ("decided_at", "intent_id")
+        or not all(literal in pred for literal in ("'ADMITTED'", "'ABORTED_NO_JOB'", "state"))
+        or "'PENDING'" in pred
+    ):
+        found.append(Problem(ProblemCode.SETTLEMENT_INDEX, SETTLEMENT_INDEX_NAME))
+    return found
+
+
+# Revision 0025: the provider store and the stream verification. Columns, constraints and the partial index are read back
+# from the catalog and compared with these reviewed definitions. The CHECK bodies are judged by name, validation and the
+# columns they reference (their exact deparse is not pinned; see the B04B-P handoff, residual R-PIN).
+_PROVIDER_COLUMNS = {
+    "provider_registrations": {
+        "id": ("uuid", True, None),
+        "worker_id": ("uuid", True, None),
+        "chain_id": ("bigint", True, None),
+        "contract": ("bytea", True, None),
+        "deployment_id": ("bytea", True, None),
+        "provider_ref": ("bytea", True, None),
+        "chain_version": ("bigint", True, "0"),
+        "chain_active": ("boolean", True, "false"),
+        "wallet": ("bytea", False, None),
+        "wallet_binding_id": ("uuid", False, None),
+        "wallet_binding_version": ("bigint", False, None),
+        "block_number": ("bigint", False, None),
+        "tx_hash": ("bytea", False, None),
+        "log_index": ("bigint", False, None),
+        "version": ("bigint", True, "1"),
+        "pending_action_id": ("bytea", False, None),
+        "pending_kind": ("character varying(10)", False, None),
+        "pending_action_digest": ("bytea", False, None),
+        "pending_expected_version": ("bigint", False, None),
+        "pending_binding_id": ("uuid", False, None),
+        "pending_binding_version": ("bigint", False, None),
+        "pending_wallet": ("bytea", False, None),
+    },
+    "indexer_stream_verifications": {
+        "chain_id": ("bigint", True, None),
+        "contract": ("bytea", True, None),
+        "deployment_id": ("bytea", True, None),
+        "verified_block_number": ("bigint", True, None),
+        "verified_block_hash": ("bytea", True, None),
+        "verified_generation": ("bigint", True, None),
+        "verified_at": ("timestamp with time zone", True, "clock_timestamp()"),
+    },
+}
+_STREAM_COLUMNS = ("chain_id", "contract", "deployment_id")
+# (table, name) -> (type, columns, referenced table, referenced columns, delete action)
+_PROVIDER_CONSTRAINTS = {
+    ("provider_registrations", "pk_provider_registrations"): ("p", ("id",), None, (), None),
+    ("provider_registrations", "uq_provider_registrations_ref"): (
+        "u", (*_STREAM_COLUMNS, "provider_ref"), None, (), None),
+    ("provider_registrations", "uq_provider_registrations_worker"): (
+        "u", (*_STREAM_COLUMNS, "worker_id"), None, (), None),
+    ("provider_registrations", "fk_provider_registrations_worker"): ("f", ("worker_id",), "workers", ("id",), "r"),
+    ("provider_registrations", "fk_provider_registrations_binding"): (
+        "f", ("wallet_binding_id",), "wallet_bindings", ("id",), "r"),
+    ("provider_registrations", "fk_provider_registrations_pending_binding"): (
+        "f", ("pending_binding_id",), "wallet_bindings", ("id",), "r"),
+    ("provider_registrations", "fk_provider_registrations_event"): (
+        "f", (*_STREAM_COLUMNS, "tx_hash", "log_index"), "chain_events",
+        (*_STREAM_COLUMNS, "tx_hash", "log_index"), "r"),
+    ("provider_registrations", "fk_provider_registrations_action"): (
+        "f", (*_STREAM_COLUMNS, "pending_action_id"), "chain_actions",
+        ("chain_id", "target_contract", "deployment_id", "action_id"), "r"),
+    ("provider_registrations", "ck_provider_registrations_identity"): (
+        "c", ("chain_id", "contract", "deployment_id", "provider_ref"), None, (), None),
+    ("provider_registrations", "ck_provider_registrations_projection"): (
+        "c", ("chain_version", "chain_active", "wallet", "wallet_binding_id", "wallet_binding_version", "block_number",
+              "tx_hash", "log_index", "version"), None, (), None),
+    ("provider_registrations", "ck_provider_registrations_pending"): (
+        "c", ("pending_action_id", "pending_kind", "pending_action_digest", "pending_expected_version",
+              "pending_binding_id", "pending_binding_version", "pending_wallet"), None, (), None),
+    ("indexer_stream_verifications", "pk_indexer_stream_verifications"): ("p", _STREAM_COLUMNS, None, (), None),
+    ("indexer_stream_verifications", "fk_indexer_stream_verifications_checkpoint"): (
+        "f", _STREAM_COLUMNS, "indexer_checkpoints", _STREAM_COLUMNS, "r"),
+    ("indexer_stream_verifications", "fk_indexer_stream_verifications_block"): (
+        "f", (*_STREAM_COLUMNS, "verified_block_number", "verified_block_hash"), "chain_blocks",
+        (*_STREAM_COLUMNS, "block_number", "block_hash"), "r"),
+    ("indexer_stream_verifications", "ck_indexer_stream_verifications_values"): (
+        "c", ("chain_id", "contract", "deployment_id", "verified_block_number", "verified_block_hash",
+              "verified_generation"), None, (), None),
+}
+PROVIDER_PENDING_INDEX = "uq_provider_registrations_pending_action"
+PROVIDER_PENDING_INDEX_COLUMNS = (*_STREAM_COLUMNS, "pending_action_id")
+
+_PROVIDER_COLUMN_QUERY = text("""
+    SELECT c.relname AS table_name, a.attname AS name,
+           pg_catalog.format_type(a.atttypid, a.atttypmod) AS type,
+           a.attnotnull AS not_null,
+           pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default_expression,
+           a.attgenerated = '' AND a.attidentity = '' AS plain
+    FROM pg_catalog.pg_class AS c
+    JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+    LEFT JOIN pg_catalog.pg_attrdef AS d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE c.relnamespace = 'public'::pg_catalog.regnamespace
+      AND c.relname = ANY(CAST(:tables AS pg_catalog.text[]))
+""")
+# ``pg_get_constraintdef`` of the four CHECKs of 0025 as PostgreSQL 16 prints them (taken from CI output). A same-name
+# CHECK with another body is drift.
+PROVIDER_CHECK_DEFINITIONS = {
+    "ck_indexer_stream_verifications_values": (
+        'CHECK (COALESCE(((chain_id >= 0) AND (octet_length(contract) = 20) AND (contract <> '
+        "decode(repeat('00'::text, 20), 'hex'::text)) AND (octet_length(deployment_id) = 32) AND "
+        "(deployment_id <> decode(repeat('00'::text, 32), 'hex'::text)) AND (verified_block_number >= 0) "
+        'AND (octet_length(verified_block_hash) = 32) AND (verified_generation >= 0)), false))'
+    ),
+    "ck_provider_registrations_identity": (
+        'CHECK (COALESCE(((chain_id >= 0) AND (octet_length(contract) = 20) AND (contract <> '
+        "decode(repeat('00'::text, 20), 'hex'::text)) AND (octet_length(deployment_id) = 32) AND "
+        "(deployment_id <> decode(repeat('00'::text, 32), 'hex'::text)) AND (octet_length(provider_ref) = "
+        "32) AND (provider_ref <> decode(repeat('00'::text, 32), 'hex'::text))), false))"
+    ),
+    "ck_provider_registrations_pending": (
+        'CHECK (COALESCE((((pending_action_id IS NULL) AND (num_nonnulls(pending_kind, '
+        'pending_action_digest, pending_expected_version, pending_binding_id, pending_binding_version, '
+        'pending_wallet) = 0)) OR ((pending_action_id IS NOT NULL) AND (octet_length(pending_action_id) = '
+        "32) AND (pending_action_id <> decode(repeat('00'::text, 32), 'hex'::text)) AND (pending_kind IS "
+        "NOT NULL) AND ((pending_kind)::text = ANY ((ARRAY['REGISTER'::character varying, "
+        "'UPDATE'::character varying, 'DEACTIVATE'::character varying, 'REACTIVATE'::character "
+        'varying])::text[])) AND (pending_action_digest IS NOT NULL) AND '
+        '(octet_length(pending_action_digest) = 32) AND (pending_action_digest <> '
+        "decode(repeat('00'::text, 32), 'hex'::text)) AND (pending_expected_version IS NOT NULL) AND "
+        "(pending_expected_version >= 0) AND (((pending_kind)::text = 'REGISTER'::text) = "
+        "(pending_expected_version = 0)) AND CASE WHEN ((pending_kind)::text = 'DEACTIVATE'::text) THEN "
+        '(num_nonnulls(pending_binding_id, pending_binding_version, pending_wallet) = 0) ELSE '
+        '((num_nonnulls(pending_binding_id, pending_binding_version, pending_wallet) = 3) AND '
+        '(pending_binding_version >= 1) AND (octet_length(pending_wallet) = 20) AND (pending_wallet <> '
+        "decode(repeat('00'::text, 20), 'hex'::text))) END)), false))"
+    ),
+    "ck_provider_registrations_projection": (
+        'CHECK (COALESCE(((chain_version >= 0) AND (version >= 1) AND ((chain_version > 0) OR (NOT '
+        'chain_active)) AND (num_nonnulls(wallet, wallet_binding_id, wallet_binding_version, '
+        'block_number, tx_hash, log_index) = CASE WHEN (chain_version = 0) THEN 0 ELSE 6 END) AND '
+        "((wallet IS NULL) OR ((octet_length(wallet) = 20) AND (wallet <> decode(repeat('00'::text, 20), "
+        "'hex'::text)))) AND ((wallet_binding_version IS NULL) OR (wallet_binding_version >= 1)) AND "
+        '((block_number IS NULL) OR (block_number >= 0)) AND ((tx_hash IS NULL) OR (octet_length(tx_hash) '
+        '= 32)) AND ((log_index IS NULL) OR (log_index >= 0))), false))'
+    ),
+}
+_PROVIDER_CONSTRAINT_QUERY = text("""
+    SELECT rel.relname AS table_name, c.conname AS name, c.contype AS kind, c.convalidated AS validated,
+           pg_catalog.pg_get_constraintdef(c.oid) AS definition,
+           NOT c.condeferrable AND c.confupdtype IN ('a', ' ') AND c.confmatchtype IN ('s', ' ') AS plain,
+           c.confdeltype AS delete_action, ref.relname AS ref_table,
+           ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(num, ord)
+                 JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.conrelid AND a.attnum = k.num
+                 ORDER BY k.ord) AS columns,
+           ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.unnest(c.confkey) WITH ORDINALITY AS k(num, ord)
+                 JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.confrelid AND a.attnum = k.num
+                 ORDER BY k.ord) AS ref_columns
+    FROM pg_catalog.pg_constraint AS c
+    JOIN pg_catalog.pg_class AS rel ON rel.oid = c.conrelid
+    LEFT JOIN pg_catalog.pg_class AS ref ON ref.oid = c.confrelid
+    WHERE rel.relnamespace = 'public'::pg_catalog.regnamespace
+      AND rel.relname = ANY(CAST(:tables AS pg_catalog.text[]))
+""")
+_PROVIDER_INDEX_QUERY = text("""
+    SELECT i.indisunique AS is_unique, i.indisvalid AS valid,
+           pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS predicate,
+           ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.unnest(i.indkey::pg_catalog.int2[])
+                 WITH ORDINALITY AS k(num, ord)
+                 JOIN pg_catalog.pg_attribute AS a ON a.attrelid = i.indrelid AND a.attnum = k.num
+                 ORDER BY k.ord) AS columns
+    FROM pg_catalog.pg_index AS i
+    JOIN pg_catalog.pg_class AS x ON x.oid = i.indexrelid
+    WHERE x.relnamespace = 'public'::pg_catalog.regnamespace AND x.relname = :name
+      AND i.indrelid = pg_catalog.to_regclass('public.provider_registrations')
+""")
+
+
+def _flat(definition: str) -> str:
+    """A constraint definition with every run of whitespace (including the newlines of an indented CASE) as one space."""
+    return " ".join(definition.split())
+
+
+def provider_registration_problems(connection: Connection) -> list[Problem]:
+    """Everything 0025 adds, for that revision's readback (catalog reads only)."""
+    found: list[Problem] = []
+    _guard_checks(connection, found, PROVIDER_GUARDS)
+    _provider_registration_shape(connection, found)
+    return found
+
+
+def _provider_registration_shape(connection: Connection, found: list[Problem]) -> None:
+    """Columns, constraints and the partial unique index of both tables; the guards are judged by the guard pass."""
+    tables = list(_PROVIDER_COLUMNS)
+    columns = {
+        (row["table_name"], row["name"]): row
+        for row in connection.execute(_PROVIDER_COLUMN_QUERY, {"tables": tables}).mappings()
+    }
+    for table, expected in _PROVIDER_COLUMNS.items():
+        for name, (kind, not_null, default) in expected.items():
+            row = columns.get((table, name))
+            if row is None:
+                found.append(Problem(ProblemCode.PROVIDER_COLUMN_MISSING, f"{table}.{name}"))
+            elif (row["type"], row["not_null"], row["default_expression"]) != (kind, not_null, default) or not row["plain"]:
+                found.append(Problem(ProblemCode.PROVIDER_COLUMN_SHAPE, f"{table}.{name}"))
+        extra = sorted(name for (owner, name) in columns if owner == table and name not in expected)
+        found.extend(Problem(ProblemCode.PROVIDER_COLUMN_SHAPE, f"{table}.{name}") for name in extra)
+    constraints = {
+        (row["table_name"], row["name"]): row
+        for row in connection.execute(_PROVIDER_CONSTRAINT_QUERY, {"tables": tables}).mappings()
+    }
+    for key, (kind, cols, ref_table, ref_cols, delete_action) in _PROVIDER_CONSTRAINTS.items():
+        row = constraints.pop(key, None)
+        if row is None:
+            found.append(Problem(ProblemCode.PROVIDER_CONSTRAINT_MISSING, key[1]))
+            continue
+        shape = (row["kind"], tuple(row["columns"]) if kind != "c" else tuple(sorted(row["columns"])))
+        wanted = (kind, cols if kind != "c" else tuple(sorted(cols)))
+        if shape != wanted or not row["validated"]:
+            found.append(Problem(ProblemCode.PROVIDER_CONSTRAINT_SHAPE, key[1]))
+        elif kind == "c" and _flat(row["definition"]) != PROVIDER_CHECK_DEFINITIONS[key[1]]:
+            # PostgreSQL indents a CASE inside a CHECK with newlines, so the text is compared with whitespace collapsed.
+            found.append(Problem(ProblemCode.PROVIDER_CONSTRAINT_SHAPE, key[1]))
+        elif kind == "f" and (
+            (row["ref_table"], tuple(row["ref_columns"]), row["delete_action"]) != (ref_table, ref_cols, delete_action)
+            or not row["plain"]
+        ):
+            found.append(Problem(ProblemCode.PROVIDER_CONSTRAINT_SHAPE, key[1]))
+    # Anything else on these tables (an extra CHECK, a second key) is drift.
+    found.extend(Problem(ProblemCode.PROVIDER_CONSTRAINT_SHAPE, key[1]) for key in sorted(constraints))
+    index = connection.execute(_PROVIDER_INDEX_QUERY, {"name": PROVIDER_PENDING_INDEX}).mappings().first()
+    if index is None:
+        found.append(Problem(ProblemCode.PROVIDER_INDEX_SHAPE, PROVIDER_PENDING_INDEX))
+    else:
+        predicate = "".join((index["predicate"] or "").replace("(", " ").replace(")", " ").split())
+        if (
+            not index["is_unique"]
+            or not index["valid"]
+            or tuple(index["columns"]) != PROVIDER_PENDING_INDEX_COLUMNS
+            or predicate != "pending_action_idISNOTNULL"
+        ):
+            found.append(Problem(ProblemCode.PROVIDER_INDEX_SHAPE, PROVIDER_PENDING_INDEX))

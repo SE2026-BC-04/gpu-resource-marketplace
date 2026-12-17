@@ -1,4 +1,4 @@
-"""``0025_dispute_authority`` (B-DIS G3) on real PostgreSQL: upgrade, downgrade, effective ACL, guards, readiness.
+"""``0028_dispute_authority`` (B-DIS G3) on real PostgreSQL: upgrade, downgrade, effective ACL, guards, readiness.
 
 Scoped by ``DEC-P3-BDIS-G3-01``. Only the disposable cluster that passes ``db_safety.py`` is used; otherwise these tests are
 NOT_RUN. The revision is exercised on a disposable database only; nothing here touches a deployed database.
@@ -25,8 +25,8 @@ from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins and 
     script,
 )
 
-REVISION = "0025_dispute_authority"
-PARENT = "0024_listing_versions"
+REVISION = "0028_dispute_authority"
+PARENT = "0027_settlement_obligation"
 ROLES = ("gpm_api_rw", "gpm_manager_rw", "gpm_api_app", "gpm_manager_app", "gpm_purge_rw")
 TABLES = ("signed_results", "disputes", "job_reputation_contributions", "worker_reputation_aggregates", "retention_exceptions")
 TRIGGERS = (
@@ -166,6 +166,9 @@ def test_the_downgrade_removes_only_its_own_rights_and_guards_and_keeps_every_ro
     at_parent: Engine, alembic_config: Config, logins: Logins  # noqa: F811
 ) -> None:
     columns, tables = column_rights(at_parent), table_rights(at_parent)
+    inherited = {(role, "disputes", column, "SELECT") for role in ("gpm_manager_rw", "gpm_manager_app")
+                 for column in ("id", "job_id", "status", "decision")}
+    assert inherited <= columns  # 0027 owns these; 0028 must not revoke them.
     command.upgrade(alembic_config, REVISION)
     seeded = seed_job(at_parent)
     dispute = insert_open_dispute(at_parent, seeded)
@@ -174,6 +177,7 @@ def test_the_downgrade_removes_only_its_own_rights_and_guards_and_keeps_every_ro
     command.downgrade(alembic_config, PARENT)
 
     assert column_rights(at_parent) == columns  # every inherited grant stays, the four increments are gone
+    assert inherited <= column_rights(at_parent)
     assert table_rights(at_parent) == tables
     assert triggers(at_parent) == {}
     with at_parent.connect() as connection:

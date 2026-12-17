@@ -2,10 +2,9 @@
 
 ``docs/development/handoffs/phase3/TV2_B_DIS_IMPLEMENTATION.md`` sections 5.1 to 5.7, authorized by
 ``DEC-P3-BDIS-G3-01`` (scoped G3 implementation, issue #291). Applying this revision to a deployment is not authorized:
-it is for disposable native verification and review. The revision number and parent are provisional until the single
-accepted predecessor head is known; today that head is ``0024_listing_versions``.
+it is for disposable native verification and review. Its accepted predecessor is ``0027_settlement_obligation``.
 
-Runtime privileges (``RUNTIME_GRANTS``), exactly the increment missing from ``0024``, no table-level privilege:
+Runtime privileges (``RUNTIME_GRANTS``), exactly the increment missing from ``0027``, no table-level privilege:
 
 * ``gpm_api_rw``: ``SELECT (result_id)`` on ``signed_results`` (``job_id`` is held since ``0017``).
 * ``gpm_manager_rw``: ``SELECT`` of the Dispute lifecycle columns, ``UPDATE`` of the Dispute resolution columns and
@@ -27,12 +26,12 @@ the table owner; their bodies are pinned by SHA-256 in ``rollout_readiness``):
 Not changed: the ``next_retry_at`` column has no default (``NULL`` means due), no row is updated, no bulk backfill.
 
 Preconditions, all fail closed: exact parent revision, one approved head, and every role, privilege, guard and constraint
-exactly as ``0024`` leaves them. Privileges and guards are read back before commit. Downgrade drops exactly the four
+exactly as ``0027`` leaves them. Privileges and guards are read back before commit. Downgrade drops exactly the four
 triggers and four functions and revokes exactly these grants; inherited grants and every stored Dispute, correction,
 aggregate and marker row stay.
 
-Revision ID: 0025_dispute_authority
-Revises: 0024_listing_versions
+Revision ID: 0028_dispute_authority
+Revises: 0027_settlement_obligation
 """
 
 from collections.abc import Sequence
@@ -42,15 +41,20 @@ from alembic import context, op
 
 from gpu_marketplace.common import rollout_readiness
 
-revision: str = "0025_dispute_authority"
-down_revision: str | None = "0024_listing_versions"
+revision: str = "0028_dispute_authority"
+down_revision: str | None = "0027_settlement_obligation"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-PARENT = "0024_listing_versions"
+PARENT = "0027_settlement_obligation"
+PROVIDER = "0025_provider_registrations"
+ADMISSION = "0026_b_admit_admission"
 ADMIN = "0017_admin_aggregate_grants"
 DISPUTE = "0016_dispute_schema"
 INTENT = "0023_escrow_intent_schema"
+LISTING = "0024_listing_versions"
+CHAIN = "0020_chain_index_schema"
+WALLET = "0021_wallet_binding_schema"
 CHAIN_PARENTS = (
     "0018_signed_result_read_grants",
     "0019_storage_schema",
@@ -71,7 +75,7 @@ RUNTIME_GRANTS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         MANAGER_GROUP,
         "SELECT",
         "disputes",
-        ("id", "job_id", "signed_result_id", "status", "decision", "resolved_at", "next_retry_at", "resolution_attempts"),
+        ("signed_result_id", "resolved_at", "next_retry_at", "resolution_attempts"),
     ),
     (
         MANAGER_GROUP,
@@ -251,7 +255,7 @@ def grant(statement: str) -> None:
 
 
 def verify(bind: sa.engine.Connection, script, *, granted: bool, guarded: bool) -> None:  # noqa: ANN001
-    """The state of ``0024`` (``granted`` and ``guarded`` False) or of this revision (both True), read-only.
+    """The state of ``0027`` (``granted`` and ``guarded`` False) or of this revision (both True), read-only.
 
     ``0017.verify`` judges the guards of ``0003`` to ``0015`` by the default list, which does not know the ``0024`` Listing
     guards, so the same checks are assembled here with the guard list of the deployed state."""
@@ -259,7 +263,7 @@ def verify(bind: sa.engine.Connection, script, *, granted: bool, guarded: bool) 
     dispute = script.get_revision(DISPUTE).module
     matrix = script.get_revision(dispute.MATRIX).module
     added = admin.RUNTIME_GRANTS
-    for earlier in (*CHAIN_PARENTS, INTENT, PARENT):
+    for earlier in (*CHAIN_PARENTS, INTENT, LISTING, PROVIDER, ADMISSION, PARENT):
         added += script.get_revision(earlier).module.RUNTIME_GRANTS
     if granted:
         added += RUNTIME_GRANTS
@@ -274,7 +278,13 @@ def verify(bind: sa.engine.Connection, script, *, granted: bool, guarded: bool) 
     if drift:
         problems.append("roles differ from the approved definition: " + matrix.report(drift))
     problems += script.get_revision(dispute.RECOVERY).module.recovery_problems(bind)
-    guards = rollout_readiness.GUARDS + rollout_readiness.LISTING_VERSION_GUARDS + rollout_readiness.QUOTE_GUARDS
+    guards = (
+        rollout_readiness.GUARDS
+        + rollout_readiness.LISTING_VERSION_GUARDS
+        + rollout_readiness.QUOTE_GUARDS
+        + rollout_readiness.PROVIDER_GUARDS
+        + rollout_readiness.ADMISSION_GUARDS
+    )
     if guarded:
         guards += rollout_readiness.AUTHORITY_GUARDS
     problems += [
@@ -282,13 +292,37 @@ def verify(bind: sa.engine.Connection, script, *, granted: bool, guarded: bool) 
         for problem in rollout_readiness.guard_problems(bind, guards)
         + rollout_readiness.unique_key_problems(bind)
         + rollout_readiness.hold_problems(bind)
-        + rollout_readiness.listing_version_problems(bind)
+        + rollout_readiness.listing_version_shape_problems(bind)
+        + rollout_readiness.provider_registration_problems(bind)
+        + rollout_readiness.admission_problems(bind)
+        + rollout_readiness.settlement_problems(bind)
         + rollout_readiness.dispute_problems(bind, authority=guarded)
     ]
     problems += script.get_revision(admin.PURGE).module.purge_problems(bind, script, granted=True)
     problems += [str(problem) for problem in rollout_readiness.admin_view_problems(bind)]
     if problems:
         raise refuse("privileges or guards differ from the matrix: " + matrix.report(problems))
+    # The Indexer group is not touched by this revision; it must still read exactly as 0025 leaves it.
+    chain = script.get_revision(CHAIN).module
+    chain_keys = script.get_revision(chain.KEYS).module
+    roles = list(
+        bind.execute(
+            sa.text("SELECT rolname FROM pg_roles WHERE rolname = ANY(:names) ORDER BY rolname"),
+            {"names": [chain.GROUP, chain.LOGIN]},
+        ).scalars()
+    )
+    expected = {
+        (privilege, table, column)
+        for _, privilege, table, columns in (
+            chain.INDEXER_GRANTS
+            + script.get_revision(WALLET).module.INDEXER_GRANTS
+            + script.get_revision(PROVIDER).module.INDEXER_GRANTS
+        )
+        for column in columns
+    }
+    indexer = chain_keys.effective_findings(bind, roles, expected) + chain_keys.ownership_findings(bind, roles)
+    if indexer:
+        raise refuse("Indexer privileges differ from the matrix: " + matrix.report(indexer))
 
 
 def upgrade() -> None:

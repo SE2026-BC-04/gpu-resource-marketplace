@@ -1,7 +1,7 @@
 """``TX-RESOLVE-DISPUTE`` on real PostgreSQL under the native ``gpm_manager_app`` login (B-DIS).
 
 The protected verdict is an in-process fake of ``ProtectedVerdictPort``: the real capability (C-COMPARE) is not on
-``main`` (see ``test_dispute_pending_dependencies.py``). The grants and guards are the ones migration ``0025_dispute_authority``
+``main`` (see ``test_dispute_pending_dependencies.py``). The grants and guards are the ones migration ``0028_dispute_authority``
 installs. Waiting is on observed lock state, never a sleep.
 """
 

@@ -154,6 +154,9 @@ def test_the_new_privileges_reach_the_runtime_roles_and_nobody_else(
         ).all()
         assert extra == []
         roles = set(c.execute(text("SELECT rolname FROM pg_roles WHERE rolname LIKE 'gpm\\_%'")).scalars())
+    # ``gpm_admission_owner`` is the dedicated NOLOGIN owner of the B-ADMIT decision functions (DEC-P3-BADMIT-G3-02);
+    # the role bootstrap creates it before any revision runs and it holds nothing on the dispute tables.
+    roles.discard("gpm_admission_owner")
     assert not {r for r in roles if "adjudicator" in r or "chain" in r or "admission" in r or "maintenance" in r}
 
 

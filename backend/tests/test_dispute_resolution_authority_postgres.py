@@ -1,6 +1,6 @@
 """R291-04: what the REAL ``gpm_manager_app`` login can and cannot do to Dispute and correction rows, by direct SQL.
 
-The authority of migration ``0025_dispute_authority`` (grants AND the guards of section 5.6 of
+The authority of migration ``0028_dispute_authority`` (grants AND the guards of section 5.6 of
 ``TV2_B_DIS_IMPLEMENTATION.md``) is what the disposable database holds at head. Every case below is an EXECUTED negative: it passes only when the
 database itself refuses the statement or the COMMIT. Nothing here is an expected failure.
 
