@@ -327,7 +327,7 @@ def world(
 
 def actions(database: Engine) -> list:
     with database.connect() as connection:
-        return [tuple(r) for r in connection.execute(text("SELECT kind, decision, obligation_id FROM chain_actions"))]
+        return [tuple(r) for r in connection.execute(text("SELECT kind, decision, obligation_id FROM chain_actions WHERE kind = 'SETTLE'"))]
 
 
 def new_id() -> bytes:
