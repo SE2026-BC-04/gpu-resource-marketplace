@@ -1,21 +1,20 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
-
-from coincurve import PrivateKey
 from uuid import UUID
 
 import pytest
+from coincurve import PrivateKey
 from gpu_marketplace.chain_relay import ports as p
 from gpu_marketplace.chain_relay.relay import Observation, Relay, transaction_hash
 from gpu_marketplace.chain_relay.transaction_validation import (
+    _ACTION_CONTRACT,
+    _ROLE_CONTRACT,
     AttemptFeeAuthority,
     RelayManifestBinding,
     RelayTransactionValidationError,
     RelayValidationContext,
     VerifiedActionObligation,
-    _ACTION_CONTRACT,
-    _ROLE_CONTRACT,
     _decode_type2,
     _keccak,
     _rlp_encode,
@@ -332,6 +331,7 @@ def test_invalid_or_unavailable_validation_never_persists_or_authorizes_send(rel
 
 def test_duplicate_signer_binding_refuses_before_state_or_send(relay):
     before = relay.store.read_lane.return_value
+
     def duplicate_signer(action, attempt, previous):
         context = _validation_context(action, attempt, previous)
         binding = context.binding
