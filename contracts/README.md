@@ -1,4 +1,4 @@
-# Contracts (C-TOKEN, C-ANCHOR)
+# Contracts (C-TOKEN, C-ANCHOR, C-ESCROW)
 
 `ComputeToken` and `GPURegistry`, written against the C-ABI interface of
 [PR #198](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/198), which is **PROPOSED and not frozen**.
@@ -8,6 +8,10 @@ Authorized scope: C01B (Foundry scaffold), C02A (`ComputeToken`), C03B (`GPURegi
 `ResultAnchor` (C-ANCHOR, legacy C03D) is written against the same interface at
 `fda5047c311d6fe30d6fd130f45959d771e5baa4`, under the scoped preparation of
 [DEC-P3-PARALLEL-EXECUTION-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7657516984).
+
+`JobEscrow` (C-ESCROW slice 1, legacy C02C, C02D and C04B) is written against C-ABI frozen at
+`26240d0b366cf02d55961deaed22a7b107434d14`, under
+[DEC-P3-CESCROW-SLICE1-G3-01](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/189#issuecomment-7673080209).
 
 Nothing here is deployed. The tests run in Foundry's in-memory EVM. This is not an ABI acceptance, not a runtime
 acceptance and not a release.
@@ -53,9 +57,12 @@ a push that changes `contracts/` or `.github/` is never routed to Fast CI.
 | `src/ComputeToken.sol` | capped ERC-20 test credit; the only mint is `mintClaim` |
 | `src/GPURegistry.sol` | provider wallet records with a version that only increases |
 | `src/ResultAnchor.sol` | write-once record of result commitments; it does not verify them |
+| `src/JobEscrow.sol` | escrow of job payments: `fund`, `bind`, `settle`, `reclaimExpired`, funding pause |
 | `src/ActionDigest.sol` | domain constant of the action digest |
 | `test/ComputeToken.t.sol`, `test/GPURegistry.t.sol` | unit, fuzz and negative authorization tests |
 | `test/ResultAnchor.t.sol` | unit, fuzz and negative tests of `ResultAnchor`, vector AD-008 and its executable mutations |
+| `test/JobEscrow.t.sol` | unit, fuzz and negative tests of `JobEscrow`, with hostile tokens for reentrancy and exact transfer |
+| `test/JobEscrowVectors.t.sol` | `quote.json` and the `JobEscrow` cases of `action_digest.json`, through the real contract |
 | `test/*.invariant.t.sol` | invariant tests (INV-01, INV-02, INV-09, INV-10, INV-14, INV-15, INV-16) |
 | `test/ActionDigestVectors.t.sol` | C-ABI action digest vectors of these two contracts |
 | `test/ActionDigestMutations.t.sol` | executed mutations: one input changed, real call, stored digest compared |
@@ -135,6 +142,61 @@ contract and requires the stored digest to differ and to equal the checked value
 | `expectedVersion` | AD-N014, N019, N025 |
 
 AD-N006, N011 and N022 pair a selector with arguments that no function takes, so only the checker covers them.
+
+## JobEscrow (C-ESCROW slice 1)
+
+Copies added from commit `26240d0b366cf02d55961deaed22a7b107434d14`:
+
+| Copy in `test/fixtures/c-abi/` | Source file | SHA-256 |
+|---|---|---|
+| `JobEscrow.abi.json` | `abi/JobEscrow.abi.json` | `3dd77bd5b1f3d65c11f0f8a641ea2d453d12540b6d3a9eff809f714654902660` |
+| `quote.json` | `vectors/quote.json` | `8c2b8cc641c49674117cebc8b09a7b6eb46188bbec7088383d120a63cedf61cd` |
+
+`abiSha256` is `0x3dd77bd5b1f3d65c11f0f8a641ea2d453d12540b6d3a9eff809f714654902660`, the SHA-256 of the copy.
+`signatures.json` above already lists `JobEscrow`.
+
+Constructor, in this order:
+`JobEscrow(address token_, address registry_, bytes32 deploymentId_, uint64 maxQuoteTtl_, uint48 initialAdminDelay, address initialGovernance)`.
+A zero `token_`, `registry_`, `deploymentId_` or `maxQuoteTtl_` reverts with `ZeroValue`; a zero governance account is
+refused by the library. No value of `MAX_QUOTE_TTL` or of the admin delay is chosen here.
+
+| Role | ID |
+|---|---|
+| `QUOTE_SIGNER_ROLE` | `0x5ad4c58af6038875a8389a5a539d5aa4662d7168cd0c214c7c203da21c0a0d4f` |
+| `BINDER_ROLE` | `0xc7fb4d86ae6684d33d924529843f233a4fb7219ed34aa8553fa9217fa1baff1f` |
+| `SETTLEMENT_ROLE` | `0x300f9ae985dc711960f7a4d1dd013f9c19ecf40bff149522ab7523b2187a3846` |
+| `PAUSER_ROLE` | `0x65d7a28e3265b37a6474929f336521b332c1681b933f6cb9f3376673440d862a` |
+
+`pauseFunding` and `resumeFunding` are idempotent for their role: without a change of state they succeed and emit
+nothing. The pause blocks `fund` and `bind` only.
+
+### Order of checks
+
+A call that reverts changes no state, balance or action digest. CONTRACTS.md section 10.2 fixes the order of `bind` and
+`settle` up to the unused action ID, and UNITS_AND_AMOUNT.md section 6 puts expiry before the remaining lifetime. The
+rest of the order below is a choice of this implementation, not part of the interface:
+
+| Function | Order |
+|---|---|
+| `fund` | caller is `payer`, pause, non-zero `escrowId` and `amount`, unused `escrowId`, signature, `deploymentId`, provider, expiry, lifetime, transfer |
+| `bind` | role, action ID, pause, state, expiry, provider |
+| `reclaimExpired` | caller is the stored `payer`, state, expiry. An unused `escrowId` therefore gives `PayerMismatch` |
+| `settle` | role, action ID, state, decision |
+
+`fund`, `bind`, `reclaimExpired` and `settle` are `nonReentrant`.
+
+The signature is checked before `deploymentId` because vector Q-009 expects `InvalidQuoteSignature`.
+
+`fund` requires that the contract's balance grows by exactly `amount`. The exits use `SafeERC20` only.
+
+### Not executed
+
+AD-N032 and AD-N037 pair a selector with arguments that no function takes; only `tools/check_digests.mjs` covers them.
+Q-010 to Q-013 change the signing domain, which a deployed contract cannot: the test signer signs the vector's digest
+for the changed domain and the contract refuses it.
+
+The invariant tests of `JobEscrow` (INV-03 to 08, 10 to 13, 15 to 17) are C04C and are not written. INV here is covered
+by unit, negative and fuzz tests only.
 
 ## Handoff to A02C
 
@@ -244,7 +306,7 @@ The C-ABI documents did not settle these.
 
 ## Not done
 
-- `JobEscrow`.
+- `JobEscrow` invariant tests (C04C).
 - Commitment V1 module (C03C), anchor relayer, salt storage and the database side of anchoring. `ResultAnchor` computes
   no commitment.
 - Faucet workflow and persistence (C02B): eligibility, cooldown, reservations.
