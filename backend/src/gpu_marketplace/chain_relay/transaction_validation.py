@@ -93,6 +93,10 @@ class RelayManifestBinding:
                 raise RelayTransactionValidationError("binding.holder")
             if not isinstance(lane, p.LaneKey) or lane.chain_id != self.chain_id or lane.signer != holder:
                 raise RelayTransactionValidationError("binding.lane")
+        if len(set(self.role_holders.values())) != len(roles):
+            raise RelayTransactionValidationError("binding.holder_reused")
+        if len(set(self.lanes.values())) != len(roles):
+            raise RelayTransactionValidationError("binding.lane_reused")
         object.__setattr__(self, "contracts", MappingProxyType(dict(self.contracts)))
         object.__setattr__(self, "role_contracts", MappingProxyType(dict(self.role_contracts)))
         object.__setattr__(self, "role_holders", MappingProxyType(dict(self.role_holders)))
@@ -296,6 +300,11 @@ def _sender(tx: _Tx) -> bytes:
     return _keccak(pub.format(compressed=False)[1:])[-20:]
 
 
+def _require_empty_access_list(tx: _Tx, error_field: str) -> None:
+    if tx.access_list != []:
+        raise RelayTransactionValidationError(error_field)
+
+
 def _replaces(attempt: p.SignedAttempt | p.StoredAttempt) -> UUID | None:
     value = attempt.replaces
     if value is not None and not isinstance(value, UUID):
@@ -312,8 +321,11 @@ def validate_signed_attempt(
 ) -> ValidatedRelayTransaction:
     """Validate a new signature before persistence or persisted bytes before every send.
 
-    Call before open_attempt and again after fresh authorize_send. This function never mutates,
-    releases, signs, sends, performs RPC, or holds a database transaction.
+    For a new attempt, call before ``open_attempt``. For initial send and every replay,
+    validate the exact persisted attempt before requesting fresh ``authorize_send``. The Relay
+    then compares the authorized bytes with the validated persisted bytes and broadcasts only
+    after that comparison succeeds. This function never mutates, releases, signs, sends, performs
+    RPC, or holds a database transaction.
     """
     from .relay import validate_action
 
@@ -361,11 +373,12 @@ def validate_signed_attempt(
         ):
             raise RelayTransactionValidationError("fee.identity")
         tx = _decode_type2(attempt.signed_tx)
+        _require_empty_access_list(tx, "tx.access_list")
         sender = _sender(tx)
         if (
             tx.chain != binding.chain_id or lane.chain_id != binding.chain_id or tx.nonce != attempt.nonce
             or tx.target != target or tx.target != action.deployment.contract or tx.data != action.calldata
-            or tx.value != 0 or tx.access_list != [] or sender != lane.signer
+            or tx.value != 0 or sender != lane.signer
             or tx.gas != fee_authority.gas_limit or tx.fee != fee_authority.max_fee_per_gas
             or tx.priority != fee_authority.max_priority_fee_per_gas or tx.priority > tx.fee
             or tx.tx_hash != attempt.tx_hash
@@ -386,6 +399,7 @@ def validate_signed_attempt(
             ):
                 raise RelayTransactionValidationError("replacement.identity")
             old = _decode_type2(previous.signed_tx)
+            _require_empty_access_list(old, "replacement.previous_access_list")
             old_sender = _sender(old)
             if (
                 old.tx_hash != previous.tx_hash or old_sender != lane.signer

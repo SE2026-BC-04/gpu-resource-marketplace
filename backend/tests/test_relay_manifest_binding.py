@@ -235,6 +235,73 @@ def test_approved_replacement_vector_validates_only_with_matching_unresolved_att
     assert checked.max_priority_fee_per_gas > previous_fees.max_priority_fee_per_gas
 
 
+def test_replacement_refuses_predecessor_with_nonempty_access_list():
+    case = POSITIVE["replacementCases"][0]
+    action_ref, action, binding, lane, attempt, fees, proof = _bundle(case)
+    old_id = UUID(int=76)
+    old_fee, old_priority = TEST_MAX_FEE - 20, TEST_PRIORITY_FEE - 1
+    raw = _sign(
+        _KEYS[p.SIGNER_ROLE_OF[action.kind]], binding.chain_id, attempt.nonce,
+        binding.contracts[_ACTION_CONTRACT[action.kind]], action.calldata,
+        gas=TEST_GAS_LIMIT, fee=old_fee, priority=old_priority,
+        access_list=[[lane.signer, []]],
+    )
+    previous = p.StoredAttempt(
+        old_id, action_ref, attempt.nonce, raw, transaction_hash(raw), "UNRESOLVED",
+        None, None, None, None, None, None, None,
+    )
+    replacement = replace(attempt, replaces=old_id)
+    with pytest.raises(RelayTransactionValidationError, match="replacement.previous_access_list"):
+        validate_signed_attempt(
+            action_ref=action_ref, action=action, lane=lane, attempt=replacement,
+            binding=binding, fee_authority=replace(fees, replaces=old_id), obligation=proof,
+            previous=previous,
+            previous_fee_authority=AttemptFeeAuthority(
+                action_ref, attempt.nonce, TEST_GAS_LIMIT, old_fee, old_priority, None
+            ),
+        )
+
+
+@pytest.mark.parametrize("case", POSITIVE["cases"][:1])
+def test_manifest_binding_rejects_duplicate_signer_and_lane(case):
+    _, _, binding, _, _, _, _ = _bundle(case)
+    holders = dict(binding.role_holders)
+    lanes = dict(binding.lanes)
+    holders[p.SignerRole.BINDER] = holders[p.SignerRole.REGISTRAR]
+    lanes[p.SignerRole.BINDER] = p.LaneKey(binding.chain_id, holders[p.SignerRole.BINDER])
+    with pytest.raises(RelayTransactionValidationError):
+        RelayManifestBinding(
+            binding.chain_id, binding.deployment_id, binding.contracts,
+            binding.role_contracts, holders, lanes,
+        )
+
+
+def test_manifest_binding_rejects_shared_lane_and_holder_lane_mismatch():
+    case = POSITIVE["cases"][0]
+    _, _, binding, _, _, _, _ = _bundle(case)
+    lanes = dict(binding.lanes)
+    lanes[p.SignerRole.BINDER] = lanes[p.SignerRole.REGISTRAR]
+    with pytest.raises(RelayTransactionValidationError):
+        RelayManifestBinding(
+            binding.chain_id, binding.deployment_id, binding.contracts,
+            binding.role_contracts, binding.role_holders, lanes,
+        )
+    holders = dict(binding.role_holders)
+    holders.pop(p.SignerRole.BINDER)
+    with pytest.raises(RelayTransactionValidationError):
+        RelayManifestBinding(
+            binding.chain_id, binding.deployment_id, binding.contracts,
+            binding.role_contracts, holders, binding.lanes,
+        )
+    role_contracts = dict(binding.role_contracts)
+    role_contracts[p.SignerRole.BINDER] = "GPURegistry"
+    with pytest.raises(RelayTransactionValidationError):
+        RelayManifestBinding(
+            binding.chain_id, binding.deployment_id, binding.contracts,
+            role_contracts, binding.role_holders, binding.lanes,
+        )
+
+
 def _first_negative_by_check() -> dict[str, dict]:
     first = {}
     for case in NEGATIVE["cases"]:
