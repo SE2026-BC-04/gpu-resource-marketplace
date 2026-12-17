@@ -7,11 +7,15 @@ passes ``db_safety.py`` is used; otherwise these tests are NOT_RUN.
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from types import SimpleNamespace
 
 import pytest
 from alembic import command
@@ -38,7 +42,18 @@ from gpu_marketplace.chain_index.ports import (
     initialization_absent,
     initialization_applied,
 )
+from gpu_marketplace.common.a_rpc_readonly import RpcMethod, RpcPolicy
 from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey
+from gpu_marketplace.manager.bounded_executor import BoundedExecutor
+from gpu_marketplace.manager.composition import ManagerOwnedResources
+from gpu_marketplace.manager.resource_admission import (
+    ALL_MANAGER_RESOURCE_LANES,
+    ManagerResourceAdmission,
+    ManagerResourceBudget,
+    ManagerResourceVector,
+    Phase3ResourceLane,
+)
+from gpu_marketplace.manager.supervisor import Phase3ManagerGroup
 from gpu_marketplace.repositories.chain_index import PostgresChainIndexStore
 from gpu_marketplace.repositories.unit_of_work import (
     INDEXER_IDENTITY,
@@ -63,6 +78,10 @@ PAYER, PAYEE = b"\x44" * 20, b"\x55" * 20
 
 def w(number: int) -> bytes:
     return number.to_bytes(32, "big")
+
+
+def hx(value: bytes) -> str:
+    return "0x" + value.hex()
 
 
 def block(number: int, **overrides: object) -> FinalizedBlock:
@@ -459,3 +478,220 @@ def test_the_bounded_indexer_runs_on_the_postgres_store(store, database: Engine)
     assert result.checkpoint == 5
     assert escrow_row(database, w(1)) == (3, 3)
     assert asyncio.run(BoundedEscrowIndexer(rpc, store, settings).run_once()).checkpoint == 5
+
+
+class _ManagedIndexerRpcHandler(BaseHTTPRequestHandler):
+    head_number = 3
+    logs: list[dict[str, object]] = []
+
+    def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        size = int(self.headers["content-length"])
+        request = json.loads(self.rfile.read(size))
+        method = request["method"]
+        if method == "eth_chainId":
+            result: object = hex(31337)
+        elif method == "eth_getBlockByNumber":
+            requested = request["params"][0]
+            number = type(self).head_number if requested == "latest" else int(requested, 16)
+            result = {
+                "number": hex(number),
+                "hash": hx(w(number)),
+                "parentHash": hx(w(max(0, number - 1))),
+                "timestamp": hex(1000 + number),
+            }
+        elif method == "eth_getLogs":
+            query = request["params"][0]
+            first, last = int(query["fromBlock"], 16), int(query["toBlock"], 16)
+            result = [
+                item
+                for item in type(self).logs
+                if first <= int(item["blockNumber"], 16) <= last
+            ]
+        else:
+            self.send_error(400)
+            return
+        body = json.dumps(
+            {"jsonrpc": "2.0", "id": request["id"], "result": result}
+        ).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.send_header("connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args) -> None:
+        return
+
+
+@pytest.mark.skipif(
+    not callable(getattr(BoundedEscrowIndexer, "_store_call", None)),
+    reason="Manager-owned indexer runner requires the awaitable store consumer from #268",
+)
+def test_manager_owned_runner_initializes_applies_and_replays_real_postgres(
+    make_store, database: Engine
+) -> None:  # noqa: ANN001
+    """Exercise the real B04B store behind per-operation Manager admission on PostgreSQL."""
+    from gpu_marketplace.chain_index.indexer import IndexerConfig, event_topics_from_cabi
+
+    base_store = make_store()
+    unit = base_store._unit
+    assert type(unit) is PostgresUnitOfWork
+    assert unit._identity is INDEXER_IDENTITY
+    stream = DeploymentKey(31337, b"\x22" * 20, secrets.token_bytes(32))
+    event_topics = event_topics_from_cabi()
+    funded_topic = next(topic for topic, kind in event_topics.items() if kind == "Funded")
+    escrow_id = secrets.token_bytes(32)
+    payer, payee = w(2), w(3)
+    event_log = {
+        "address": hx(stream.contract),
+        "blockNumber": hex(1),
+        "blockHash": hx(w(1)),
+        "transactionHash": hx(secrets.token_bytes(32)),
+        "logIndex": hex(0),
+        "topics": [hx(funded_topic), hx(escrow_id), hx(payer), hx(payee)],
+        "data": hx(w(500) + w(2000)),
+    }
+    _ManagedIndexerRpcHandler.head_number = 3
+    _ManagedIndexerRpcHandler.logs = [event_log]
+    rpc_server = ThreadingHTTPServer(("127.0.0.1", 0), _ManagedIndexerRpcHandler)
+    rpc_thread = Thread(target=rpc_server.serve_forever, daemon=True)
+    rpc_thread.start()
+
+    vector = ManagerResourceVector(1, 1, 1)
+    reservations = {lane: vector for lane in ALL_MANAGER_RESOURCE_LANES}
+    executors = {
+        lane: BoundedExecutor(max_workers=1, max_pending=0)
+        for lane in ALL_MANAGER_RESOURCE_LANES
+    }
+    completions = []
+    settings = IndexerConfig(
+        stream=stream,
+        deploy_block=1,
+        finality_depth=1,
+        max_block_span=2,
+        max_logs_per_range=20,
+        max_batches_per_cycle=2,
+        event_topics=event_topics,
+        block_by_number_method=RpcMethod.BLOCK_BY_NUMBER,
+    )
+
+    async def run_manager_cycles() -> None:
+        admission = ManagerResourceAdmission(
+            ManagerResourceBudget(
+                capacity=ManagerResourceVector(
+                    len(reservations), len(reservations), len(reservations)
+                ),
+                reservations=reservations,
+            ),
+            lane_executors=executors,
+        )
+        resources = ManagerOwnedResources(
+            admission,
+            completions.append,
+            1,
+            1,
+            phase2_readiness_operation=lambda _report_sink: None,
+        )
+
+        async def wait_before_retry(_stop_event: asyncio.Event) -> bool:
+            return False
+
+        async def wait_after_cycle(_stop_event: asyncio.Event) -> bool:
+            return True
+
+        async def run_one_manager_cycle() -> None:
+            runner = resources.create_postgres_escrow_indexer_runner(
+                unit_of_work=unit,
+                rpc_endpoint=f"http://127.0.0.1:{rpc_server.server_port}/",
+                rpc_policy=RpcPolicy(
+                    connect_timeout_seconds=1,
+                    read_timeout_seconds=1,
+                    write_timeout_seconds=1,
+                    pool_timeout_seconds=1,
+                    operation_timeout_seconds=3,
+                    max_attempts=1,
+                    max_in_flight=1,
+                    max_response_bytes=16384,
+                    max_request_bytes=8192,
+                    retry_delay_seconds=0,
+                ),
+                indexer_config=settings,
+                resource_vector=vector,
+                max_attempts_per_cycle=1,
+                wait_before_retry=wait_before_retry,
+                wait_after_cycle=wait_after_cycle,
+            )
+            context = SimpleNamespace(
+                group=Phase3ManagerGroup.INDEXER,
+                stop_event=asyncio.Event(),
+                claims_allowed=True,
+                heartbeat=lambda: None,
+                report_transient=lambda error: pytest.fail(str(error)),
+                report_recovered=lambda: None,
+            )
+            await runner(context)
+            idle = await admission.wait_for_workers_idle()
+            assert idle.worker_idle
+            assert await admission.wait_for_db_ownership_resolution()
+            assert await admission.wait_for_outcome_delivery()
+            assert await admission.wait_for_registry_settlement()
+            assert admission.snapshot().used.database_connections == 0
+            assert all(item.outcome.succeeded for item in completions)
+            assert all(item.operation.lane is Phase3ResourceLane.INDEXER for item in completions)
+
+        try:
+            before = snapshot(database)
+            await run_one_manager_cycle()
+            first_cycle = snapshot(database)
+            assert first_cycle != before
+            with database.connect() as connection:
+                checkpoint = connection.execute(
+                    text(
+                        "SELECT block_number, quarantine_reason FROM indexer_checkpoints "
+                        "WHERE chain_id = :chain_id AND contract = :contract "
+                        "AND deployment_id = :deployment_id"
+                    ),
+                    {
+                        "chain_id": stream.chain_id,
+                        "contract": stream.contract,
+                        "deployment_id": stream.deployment_id,
+                    },
+                ).one()
+                assert checkpoint.block_number == 2
+                assert checkpoint.quarantine_reason is None
+                assert connection.execute(
+                    text(
+                        "SELECT count(*) FROM chain_blocks WHERE chain_id = :chain_id "
+                        "AND contract = :contract AND deployment_id = :deployment_id"
+                    ),
+                    {
+                        "chain_id": stream.chain_id,
+                        "contract": stream.contract,
+                        "deployment_id": stream.deployment_id,
+                    },
+                ).scalar_one() == 2
+                assert connection.execute(
+                    text("SELECT state, version FROM chain_escrows WHERE escrow_id = :escrow_id"),
+                    {"escrow_id": escrow_id},
+                ).one() == (1, 1)
+            first_operation_count = len(completions)
+            assert first_operation_count == 5
+
+            await run_one_manager_cycle()
+            assert len(completions) == first_operation_count + 1
+            assert snapshot(database) == first_cycle
+        finally:
+            admission.close_admission()
+            try:
+                await admission.drain()
+            finally:
+                for executor in executors.values():
+                    await executor.shutdown()
+
+    try:
+        asyncio.run(run_manager_cycles())
+    finally:
+        rpc_server.shutdown()
+        rpc_server.server_close()
+        rpc_thread.join(timeout=2)

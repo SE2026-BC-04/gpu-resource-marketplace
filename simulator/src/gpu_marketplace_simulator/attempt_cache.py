@@ -377,7 +377,8 @@ class AttemptCache:
             if entry is None:
                 return None
             return Admission(attempt_id, entry.fingerprint, entry.state,
-                             False, entry.receipt)
+                             False, entry.receipt,
+                             _producer_token=entry.producer_token)
 
     def close(self) -> None:
         """Reject later admissions. In-flight work remains available to drain."""
