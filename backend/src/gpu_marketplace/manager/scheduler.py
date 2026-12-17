@@ -1,9 +1,8 @@
-"""Isolated scheduler-loop orchestration; not a production allocator.
+"""Scheduler loop orchestration over Manager-owned asynchronous cycle ports.
 
-The async cycle port is deliberately local and carries no Listing/Job DTO. It is
-not the pending TV2 ``TX-ALLOCATE`` or TV4 FIFO-policy interface. A future adapter
-must keep each complete synchronous UoW in one bounded-executor worker context;
-this module never owns a database Session and is not wired into Manager runtime.
+The loop carries no Listing/Job DTO and owns no database Session. Production
+composition supplies the UoW adapters and TX-ALLOCATE/FIFO policy; this module
+owns only non-overlapping cycle timing, progress and lifecycle reporting.
 """
 
 from __future__ import annotations
@@ -21,12 +20,20 @@ DEFAULT_SCAN_INTERVAL_SECONDS = 2.0
 
 
 class SchedulingCycle(Protocol):
-    """A completed scan operation with no cross-owner result DTO."""
+    """A scan with no cross-owner DTO; ``False`` means safe transient defer."""
 
-    async def __call__(self) -> None: ...
+    async def __call__(self) -> bool | None: ...
 
 
 WaitForInterval = Callable[[asyncio.Event, float], Awaitable[bool]]
+
+
+class SchedulerUowRetryExhausted(RuntimeError):
+    """A safe, bounded UoW retry budget ended; the next scan may re-enter."""
+
+
+class SchedulerRecoveryStopped(RuntimeError):
+    """Stop arrived during a retry wait, so no new UoW may be admitted."""
 
 
 async def _wait_for_stop_or_interval(
@@ -50,9 +57,11 @@ class SchedulerOrchestrator:
     Manager readiness, and runs after that timestamp is recorded. If it raises,
     the runner fails and propagates the error; the completed business cycle
     remains recorded and is not retried.
-    Transient classification is injected; transient failures are logged without
-    exception details and propagate because no retry budget is approved here.
-    Other exceptions also propagate and stop this runner.
+    Safe UoW retries happen below this loop at the report-bound operation
+    boundary. A cycle returns ``False`` only when such work remains degraded;
+    it receives no heartbeat and is retried on the existing scan cadence. Bare
+    classified exceptions still propagate because a type classifier alone is
+    not proof that repeating the operation is safe.
     """
 
     def __init__(
@@ -65,6 +74,8 @@ class SchedulerOrchestrator:
         scan_interval_seconds: float = DEFAULT_SCAN_INTERVAL_SECONDS,
         is_transient_failure: Callable[[Exception], bool] | None,
         on_cycle_completed: Callable[[], None] | None = None,
+        on_cycle_degraded: Callable[[], None] | None = None,
+        on_cycle_recovered: Callable[[], None] | None = None,
         monotonic_clock: Callable[[], float] = time.monotonic,
         wait_for_interval: WaitForInterval = _wait_for_stop_or_interval,
     ) -> None:
@@ -93,9 +104,12 @@ class SchedulerOrchestrator:
         self._scan_interval_seconds = float(scan_interval_seconds)
         self._is_transient_failure = is_transient_failure
         self._on_cycle_completed = on_cycle_completed
+        self._on_cycle_degraded = on_cycle_degraded
+        self._on_cycle_recovered = on_cycle_recovered
         self._monotonic_clock = monotonic_clock
         self._wait_for_interval = wait_for_interval
         self._running = False
+        self._degraded = False
         self._last_completed_monotonic: float | None = None
 
     @property
@@ -129,15 +143,25 @@ class SchedulerOrchestrator:
                     return
 
                 try:
-                    await self._cycle()
+                    cycle_completed = await self._cycle()
+                except SchedulerRecoveryStopped:
+                    return
                 except Exception as exc:
                     if self._is_transient_failure(exc):
                         logger.warning("manager_scheduler_cycle_transient_failure")
                     raise
                 else:
-                    self._last_completed_monotonic = self._monotonic_clock()
-                    if self._on_cycle_completed is not None:
-                        self._on_cycle_completed()
+                    if cycle_completed is False:
+                        if not self._degraded and self._on_cycle_degraded is not None:
+                            self._on_cycle_degraded()
+                        self._degraded = True
+                    else:
+                        if self._degraded and self._on_cycle_recovered is not None:
+                            self._on_cycle_recovered()
+                        self._degraded = False
+                        self._last_completed_monotonic = self._monotonic_clock()
+                        if self._on_cycle_completed is not None:
+                            self._on_cycle_completed()
 
                 if self._stop_event.is_set():
                     return

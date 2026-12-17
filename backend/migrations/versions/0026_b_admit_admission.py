@@ -12,16 +12,17 @@ What it installs, with nothing activated:
   ``escrow_intents`` and of a funded Job. No runtime role gets a direct ``UPDATE (state, decided_at, job_id)``.
 * the decision guard (``BEFORE UPDATE``, the owner of the matching function is the only legal writer) and the inert
   deferred consistency pair (intent to Job, Job to intent), whose cutover marker is ``NULL``.
-* ``fn_job_escrow_pin`` returning no row (admission fails closed), ``fn_funded_cutover_seq`` returning ``NULL`` and
-  ``fn_intent_abort_authorized`` returning ``false`` (abort fails closed). The deployment and the G4 activation replace
-  those three bodies; this revision does not.
+* ``fn_job_escrow_pin`` and ``fn_registry_pin`` returning no row, ``fn_registry_freshness_bound`` returning ``NULL``
+  (a NEW admission fails closed), ``fn_funded_cutover_seq`` returning ``NULL`` and ``fn_intent_abort_authorized``
+  returning ``false`` (abort fails closed). The deployment and the G4 activation replace those bodies; this revision
+  does not.
 * the owner's column privileges (``OWNER_GRANTS``) and one ``chain_actions`` read policy for ``BIND`` rows.
 
 The migration role must be a superuser or a member of the owner role (``ALTER FUNCTION ... OWNER TO``). The downgrade
 refuses once any intent is decided: a decision is evidence and there is no override.
 
-Revision ID: 0025_b_admit_admission
-Revises: 0024_listing_versions
+Revision ID: 0026_b_admit_admission
+Revises: 0025_provider_registrations
 """
 
 from collections.abc import Sequence
@@ -33,12 +34,15 @@ from gpu_marketplace.common import admission_capability as capability
 from gpu_marketplace.common import rollout_readiness
 from gpu_marketplace.common.db_roles import role_definition_problems
 
-revision: str = "0025_b_admit_admission"
-down_revision: str | None = "0024_listing_versions"
+revision: str = "0026_b_admit_admission"
+down_revision: str | None = "0025_provider_registrations"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-PARENT = "0024_listing_versions"
+PARENT = "0025_provider_registrations"
+LISTING = "0024_listing_versions"
+CHAIN = "0020_chain_index_schema"
+WALLET = "0021_wallet_binding_schema"
 INTENT = "0023_escrow_intent_schema"
 CHAIN_PARENTS = (
     "0018_signed_result_read_grants",
@@ -59,6 +63,8 @@ FUNCTIONS = (
     "fn_admit_intent",
     "fn_abort_intent",
     "fn_job_escrow_pin",
+    "fn_registry_pin",
+    "fn_registry_freshness_bound",
     "fn_funded_cutover_seq",
     "fn_intent_abort_authorized",
     "fn_escrow_intents_guard_decision",
@@ -74,6 +80,8 @@ DROP_SIGNATURES = (
     capability.ADMIT_SIGNATURE,
     capability.ABORT_SIGNATURE,
     "public.fn_job_escrow_pin()",
+    "public.fn_registry_pin()",
+    "public.fn_registry_freshness_bound()",
     "public.fn_funded_cutover_seq()",
     "public.fn_intent_abort_authorized()",
     "public.fn_escrow_intents_guard_decision()",
@@ -90,12 +98,13 @@ def refuse(message: str) -> RuntimeError:
 
 def _verify(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
     """The predecessor state judged with the earlier revisions' own checks, as ``0017.verify`` does, except that the
-    guard pass includes the 0024 guards (``0017.verify`` knows only the guards of 0003 to 0015)."""
+    guard pass includes the 0024 and 0025 guards (``0017.verify`` knows only the guards of 0003 to 0015), and the Indexer
+    group and the provider tables of 0025 are judged as 0025 does."""
     admin = script.get_revision(ADMIN).module
     parent = script.get_revision(admin.PARENT).module
     matrix = script.get_revision(parent.MATRIX).module
     added = admin.RUNTIME_GRANTS
-    for earlier in (*CHAIN_PARENTS, INTENT, PARENT):
+    for earlier in (*CHAIN_PARENTS, INTENT, LISTING, PARENT):
         added += script.get_revision(earlier).module.RUNTIME_GRANTS
     script.get_revision(parent.READER).module.check_privileges(
         bind, matrix, parent.base_grants(script, matrix) + parent.RUNTIME_GRANTS + added
@@ -111,7 +120,11 @@ def _verify(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
     found += [
         str(problem)
         for problem in rollout_readiness.guard_problems(
-            bind, rollout_readiness.GUARDS + rollout_readiness.LISTING_VERSION_GUARDS + rollout_readiness.QUOTE_GUARDS
+            bind,
+            rollout_readiness.GUARDS
+            + rollout_readiness.LISTING_VERSION_GUARDS
+            + rollout_readiness.QUOTE_GUARDS
+            + rollout_readiness.PROVIDER_GUARDS,
         )
         + rollout_readiness.unique_key_problems(bind)
         + rollout_readiness.hold_problems(bind)
@@ -120,6 +133,25 @@ def _verify(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
     found += [str(problem) for problem in rollout_readiness.dispute_problems(bind)]
     found += [str(problem) for problem in rollout_readiness.admin_view_problems(bind)]
     found += [str(problem) for problem in rollout_readiness.listing_version_problems(bind)]
+    found += [str(problem) for problem in rollout_readiness.provider_registration_problems(bind)]
+    chain = script.get_revision(CHAIN).module
+    chain_keys = script.get_revision(chain.KEYS).module
+    indexer = list(
+        bind.execute(
+            sa.text("SELECT rolname FROM pg_roles WHERE rolname = ANY(:names) ORDER BY rolname"),
+            {"names": [chain.GROUP, chain.LOGIN]},
+        ).scalars()
+    )
+    expected = {
+        (privilege, table, column)
+        for _, privilege, table, columns in (
+            chain.INDEXER_GRANTS
+            + script.get_revision(WALLET).module.INDEXER_GRANTS
+            + script.get_revision(PARENT).module.INDEXER_GRANTS
+        )
+        for column in columns
+    }
+    found += chain_keys.effective_findings(bind, indexer, expected) + chain_keys.ownership_findings(bind, indexer)
     if found:
         raise refuse("privileges or guards differ from the matrix: " + matrix.report(found))
 

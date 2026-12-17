@@ -1,4 +1,4 @@
-"""Fixture authority for the B-ADMIT native tests. The capability itself is migration ``0025_b_admit_admission``.
+"""Fixture authority for the B-ADMIT native tests. The capability itself is migration ``0026_b_admit_admission``.
 
 ``gpu_marketplace.common.admission_capability`` holds the exact SQL the migration installs. This module only holds what
 the *deployment* (the manifest pin) and the *G4 activation revision* (cutover marker, abort gate) would replace, as test
@@ -18,6 +18,24 @@ def pin_body(chain: int, contract: bytes, deployment: bytes, bound_topic: bytes)
         " SET search_path = pg_catalog, pg_temp AS $pin$ SELECT "
         f"{chain}::bigint, '\\x{contract.hex()}'::bytea, '\\x{deployment.hex()}'::bytea, "
         f"'\\x{bound_topic.hex()}'::bytea $pin$"
+    )
+
+
+def registry_pin_body(chain: int, contract: bytes, deployment: bytes) -> str:
+    """The deployment's replacement of the inert registry pin body: the validated manifest's GPURegistry stream."""
+    return (
+        "CREATE OR REPLACE FUNCTION public.fn_registry_pin() RETURNS TABLE (p_chain bigint, p_contract bytea,"
+        " p_deployment bytea) LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $registry$ "
+        f"SELECT {chain}::bigint, '\\x{contract.hex()}'::bytea, '\\x{deployment.hex()}'::bytea $registry$"
+    )
+
+
+def freshness_bound_body(interval: str | None) -> str:
+    """The owner-controlled approved freshness bound (a test device: no production value exists, ``PENDING_PARAMS``)."""
+    literal = "NULL::interval" if interval is None else f"interval '{interval}'"
+    return (
+        "CREATE OR REPLACE FUNCTION public.fn_registry_freshness_bound() RETURNS interval LANGUAGE sql STABLE"
+        " SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $bound$ SELECT " + literal + " $bound$"
     )
 
 

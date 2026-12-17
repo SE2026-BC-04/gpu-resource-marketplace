@@ -74,7 +74,7 @@ def clock(uow):
 
 def without_provisioning(acls):
     # 0012 grants the provisioning group, 0014 the recovery roles and 0015 the purge group CONNECT and schema USAGE, 0015
-    # also DELETE on jobs; 0020 grants the indexer group CONNECT and schema USAGE and 0022 the relay group, 0025 the admission owner schema USAGE. The downgrades, passed here, take them back.
+    # also DELETE on jobs; 0020 grants the indexer group CONNECT and schema USAGE and 0022 the relay group, 0026 the admission owner schema USAGE. The downgrades, passed here, take them back.
     relations, database, schema = acls
     group = re.compile(r"gpm_(?:provision_rw|purge_rw|indexer_rw|relay_rw|admission_owner|recovery_\w+)=\w+/\w+")
 
@@ -106,7 +106,7 @@ def acl_snapshot(connection):
                 "'result_inbox','signed_results','job_reputation_contributions','disputes','retention_exceptions',"
                 "'storage_objects','storage_operations','storage_quotas','chain_blocks','chain_events',"
                 "'indexer_checkpoints','chain_escrows','indexer_initialization_changes','wallet_bindings',"
-                "'wallet_challenges','chain_actions','chain_tx_attempts','chain_nonce_lanes','chain_tx_attempts_seq_seq','escrow_intents','storage_attachment_pins') "
+                "'wallet_challenges','chain_actions','chain_tx_attempts','chain_nonce_lanes','chain_tx_attempts_seq_seq','escrow_intents','storage_attachment_pins','provider_registrations','indexer_stream_verifications') "
                 "ORDER BY relname"
             )
         ).all(),
