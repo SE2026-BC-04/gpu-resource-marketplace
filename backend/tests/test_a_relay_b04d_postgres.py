@@ -5,33 +5,40 @@ from datetime import timedelta
 import pytest
 from gpu_marketplace.chain_relay import ports as p
 from gpu_marketplace.chain_relay.relay import Observation, Relay, transaction_hash
-from test_a_relay import vector_action
+from test_a_relay import LANE, _sign_tx, _validation_context, vector_action
 from test_chain_relay_postgres import (  # noqa: F401 - re-export fixtures for pytest discovery
-    LANE,
+    RELAY_IDENTITY,
     database,
     engines,
     logins,
-    make_relay,
+    PostgresRelayStore,
     manager,
     owner,
-    relay,
+    unit,
     rolled_out,
     script,
 )
 
 
 def test_live_attempt_restarts_over_b04d_and_rebroadcasts_persisted_bytes(
-    manager, relay
+    manager, engines
 ) -> None:  # noqa: ANN001
     action = vector_action(p.ActionKind.UPDATE_PROVIDER)
     assert manager.enqueue(action) is p.EnqueueResult.CREATED
-    (pending,) = relay.next_pending([action.kind], 1)
+
 
     signed: list[bytes] = []
     sent: list[bytes] = []
 
+    def matches(wanted, lane, nonce, raw):
+        return wanted == action and lane == LANE and nonce == 0 and signed == [raw]
+
+    relay = PostgresRelayStore(unit(engines["relay"], RELAY_IDENTITY), signed_bytes_match=matches)
+
+    (pending,) = relay.next_pending([action.kind], 1)
+
     def sign(lane, candidate, nonce, previous):  # noqa: ANN001, ANN202
-        raw = b"signed:" + bytes([nonce]) + candidate.action_id
+        raw = _sign_tx(lane, candidate, nonce, previous)
         signed.append(raw)
         return raw
 
@@ -49,6 +56,7 @@ def test_live_attempt_restarts_over_b04d_and_rebroadcasts_persisted_bytes(
         timedelta(seconds=30),
         sign,
         send,
+        validation_context=_validation_context,
     )
 
     def observe(item, *, precondition=None):  # noqa: ANN001
@@ -78,6 +86,7 @@ def test_live_attempt_restarts_over_b04d_and_rebroadcasts_persisted_bytes(
         timedelta(seconds=30),
         lambda *_: pytest.fail("restart must not sign a second transaction"),
         send,
+        validation_context=_validation_context,
     )
     result = restarted.resume(
         1,
