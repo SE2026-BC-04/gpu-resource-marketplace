@@ -100,7 +100,7 @@ def acl_snapshot(connection):
                 "'result_inbox','signed_results','job_reputation_contributions','disputes','retention_exceptions',"
                 "'storage_objects','storage_operations','storage_quotas','chain_blocks','chain_events',"
                 "'indexer_checkpoints','chain_escrows','indexer_initialization_changes','wallet_bindings',"
-                "'wallet_challenges','chain_actions','chain_tx_attempts','chain_nonce_lanes','chain_tx_attempts_seq_seq') "
+                "'wallet_challenges','chain_actions','chain_tx_attempts','chain_nonce_lanes','chain_tx_attempts_seq_seq','escrow_intents','storage_attachment_pins','provider_registrations','indexer_stream_verifications') "
                 "ORDER BY relname"
             )
         ).all(),
@@ -427,6 +427,17 @@ def test_real_commit_then_lost_ack_is_unknown_and_persists_on_fresh_connection(
 def test_migration_round_trip_preserves_rows_d1_acls_and_rejects_missing_d7(
     baseline_database, test_database, alembic_config, sessions, data
 ):
+    # 0024 refuses to downgrade once a Listing was edited, and earlier tests of this module edit Listings. Restore the
+    # pristine versions first, outside the version trigger, and before the snapshot below (the D7 trigger moves updated_at).
+    with baseline_database.begin() as owner:
+        owner.execute(text("ALTER TABLE public.gpu_listings DISABLE TRIGGER trg_gpu_listings_versions"))
+        owner.execute(
+            text(
+                "UPDATE public.gpu_listings SET listing_version = 1, price_version = 1,"
+                " price_per_gpu_second_base_units = NULL"
+            )
+        )
+        owner.execute(text("ALTER TABLE public.gpu_listings ENABLE TRIGGER trg_gpu_listings_versions"))
     with make_uow(sessions) as uow:
         before = uow.listings.get(data.listing)
     with baseline_database.connect() as owner:

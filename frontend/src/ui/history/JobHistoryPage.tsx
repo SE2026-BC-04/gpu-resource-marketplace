@@ -143,6 +143,10 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
     setReload((value) => value + 1);
   }
 
+  function disputeExpandedFor(jobId: string): boolean {
+    return disputeLookup?.ownerId === user.id && disputeLookup.jobId === jobId;
+  }
+
   return (
     <div className="job-history">
       <PageIntro
@@ -182,7 +186,7 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
         {matchingJobs.length > 0 && (
           <ul className="job-history__list" aria-label="Job history results">
             {matchingJobs.map((job) => {
-              const isDisputeOpen = disputeLookup?.ownerId === user.id && disputeLookup.jobId === job.id;
+              const isDisputeOpen = disputeExpandedFor(job.id);
               return (
                 <li key={job.id}>
                   <div className="job-history__identity">
@@ -227,6 +231,9 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
                         {isDisputeOpen && currentDisputeResult?.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND" && (
                           <p role="status">No visible dispute record exists for this Job.</p>
                         )}
+                        {isDisputeOpen && currentDisputeResult?.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND" && (
+                          <button type="button" onClick={() => checkDispute(job.id)}>Refresh dispute status</button>
+                        )}
                         {isDisputeOpen && currentDisputeResult?.error !== null && currentDisputeResult?.error !== undefined &&
                           !(currentDisputeResult.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND") && (
                             <div role="alert">
@@ -234,7 +241,7 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
                               <button type="button" onClick={() => checkDispute(job.id)}>Retry dispute lookup</button>
                             </div>
                           )}
-                      </div>
+                    </div>
                     </div>
                   )}
                 </li>

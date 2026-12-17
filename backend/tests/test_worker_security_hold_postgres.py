@@ -52,7 +52,10 @@ GUARD = "trg_workers_security_hold_guard"
 DELETE_GUARD = "trg_jobs_guard_delete"
 COLUMNS = ("security_hold", "security_hold_at", "security_hold_version")
 MANAGER = "gpm_manager_rw"
-MANAGER_READS = {("SELECT", "workers", name) for name in ("id", "security_hold", "security_hold_version")}
+# ``user_id`` is the 0025 addition: the provider registration guard resolves the Worker's account for the wallet lock.
+MANAGER_READS = {
+    ("SELECT", "workers", name) for name in ("id", "security_hold", "security_hold_version", "user_id")
+}
 SET_HOLD = (
     "UPDATE workers SET security_hold = true, security_hold_at = clock_timestamp(), "
     "security_hold_version = security_hold_version + 1 "
@@ -138,13 +141,13 @@ def test_upgrade_of_a_populated_database_leaves_every_worker_clear(at_parent: En
 def test_the_revision_is_the_single_head_and_every_earlier_one_names_it(alembic_config: Config) -> None:
     script = ScriptDirectory.from_config(alembic_config)
 
-    assert script.get_heads() == ["0022_chain_relay_schema"]
+    assert script.get_heads() == ["0025_provider_registrations"]
     assert script.get_revision(REVISION).down_revision == PARENT
     for revision in (
         "0008_manager_revision_read", "0009_outbox_repair_fence", "0010_settlement_fence",
         "0011_worker_key_raw_unique", PARENT, REVISION,
     ):
-        assert {REVISION, "0015_job_purge", "0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema"} <= set(script.get_revision(revision).module.APPROVED_HEADS), revision
+        assert {REVISION, "0015_job_purge", "0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations"} <= set(script.get_revision(revision).module.APPROVED_HEADS), revision
     module = script.get_revision(REVISION).module
     parent_grants = script.get_revision("0010_settlement_fence").module.METADATA_GRANTS
     assert module.METADATA_GRANTS == parent_grants + module.MANAGER_GRANTS

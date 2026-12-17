@@ -42,7 +42,7 @@ depends_on: Union[str, Sequence[str], None] = None
 PARENT = "0018_signed_result_read_grants"
 ADMIN = "0017_admin_aggregate_grants"  # owns the preflight and the privilege read-back this chain reuses
 # A later revision adds its exact id here; no descendant is accepted automatically.
-APPROVED_HEADS = (revision, "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema")
+APPROVED_HEADS = (revision, "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations")
 TABLES = ("storage_quotas", "storage_objects", "storage_operations")
 LOCK_TIMEOUT = "10s"
 API_GROUP = "gpm_api_rw"

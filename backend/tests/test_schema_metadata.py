@@ -73,6 +73,8 @@ EXPECTED_CHECKS = {
     "ck_gpu_listings_allocated_range",
     "ck_gpu_listings_status",
     "ck_gpu_listings_price_nonnegative",
+    "ck_gpu_listings_price_base_units",
+    "ck_gpu_listings_versions",
     "ck_jobs_client_role",
     "ck_jobs_requested_gpu_count_positive",
     "ck_jobs_duration_seconds_positive",
@@ -411,8 +413,66 @@ RELAY_INDEXES = {
     "ix_chain_tx_attempts_action",
 }
 
+INTENT_TABLES = {"escrow_intents", "storage_attachment_pins"}
+INTENT_FOREIGN_KEYS = {
+    "fk_escrow_intents_client": ("escrow_intents", ("client_id",), "users", ("id",), "RESTRICT"),
+    "fk_storage_attachment_pins_intent": (
+        "storage_attachment_pins", ("intent_id",), "escrow_intents", ("intent_id",), "RESTRICT",
+    ),
+    "fk_storage_attachment_pins_object": (
+        "storage_attachment_pins", ("object_id",), "storage_objects", ("id",), "RESTRICT",
+    ),
+}
+INTENT_CHECKS = {
+    "ck_escrow_intents_request",
+    "ck_escrow_intents_quote_together",
+    "ck_escrow_intents_quote_values",
+    "ck_escrow_intents_signature",
+    "ck_escrow_intents_state",
+    "ck_escrow_intents_decision",
+    "ck_storage_attachment_pins_content",
+}
+INTENT_UNIQUES = {"uq_escrow_intents_client_request_key", "uq_escrow_intents_job"}
+INTENT_INDEXES = {"uq_escrow_intents_escrow", "ix_storage_attachment_pins_object"}
+
+PROVIDER_TABLES = {"provider_registrations", "indexer_stream_verifications"}
+_PROVIDER_STREAM = ("chain_id", "contract", "deployment_id")
+PROVIDER_FOREIGN_KEYS = {
+    "fk_provider_registrations_worker": ("provider_registrations", ("worker_id",), "workers", ("id",), "RESTRICT"),
+    "fk_provider_registrations_binding": (
+        "provider_registrations", ("wallet_binding_id",), "wallet_bindings", ("id",), "RESTRICT",
+    ),
+    "fk_provider_registrations_pending_binding": (
+        "provider_registrations", ("pending_binding_id",), "wallet_bindings", ("id",), "RESTRICT",
+    ),
+    "fk_provider_registrations_event": (
+        "provider_registrations", (*_PROVIDER_STREAM, "tx_hash", "log_index"), "chain_events",
+        (*_PROVIDER_STREAM, "tx_hash", "log_index"), "RESTRICT",
+    ),
+    "fk_provider_registrations_action": (
+        "provider_registrations", (*_PROVIDER_STREAM, "pending_action_id"), "chain_actions",
+        ("chain_id", "target_contract", "deployment_id", "action_id"), "RESTRICT",
+    ),
+    "fk_indexer_stream_verifications_checkpoint": (
+        "indexer_stream_verifications", _PROVIDER_STREAM, "indexer_checkpoints", _PROVIDER_STREAM, "RESTRICT",
+    ),
+    "fk_indexer_stream_verifications_block": (
+        "indexer_stream_verifications", (*_PROVIDER_STREAM, "verified_block_number", "verified_block_hash"),
+        "chain_blocks", (*_PROVIDER_STREAM, "block_number", "block_hash"), "RESTRICT",
+    ),
+}
+PROVIDER_CHECKS = {
+    "ck_provider_registrations_identity",
+    "ck_provider_registrations_projection",
+    "ck_provider_registrations_pending",
+    "ck_indexer_stream_verifications_values",
+}
+PROVIDER_UNIQUES = {"uq_provider_registrations_ref", "uq_provider_registrations_worker"}
+PROVIDER_INDEXES = {"uq_provider_registrations_pending_action"}
+
 ALL_TABLES = (
     EXPECTED_TABLES | PHASE2_TABLES | PHASE3_TABLES | STORAGE_TABLES | CHAIN_TABLES | WALLET_TABLES | RELAY_TABLES
+    | INTENT_TABLES | PROVIDER_TABLES
 )
 ALL_FOREIGN_KEYS = {
     **EXPECTED_FOREIGN_KEYS,
@@ -422,6 +482,8 @@ ALL_FOREIGN_KEYS = {
     **CHAIN_FOREIGN_KEYS,
     **WALLET_FOREIGN_KEYS,
     **RELAY_FOREIGN_KEYS,
+    **INTENT_FOREIGN_KEYS,
+    **PROVIDER_FOREIGN_KEYS,
 }
 OUTBOX_REPAIR_CHECKS = {
     "ck_execution_outbox_repair_version_nonneg",
@@ -429,9 +491,9 @@ OUTBOX_REPAIR_CHECKS = {
     "ck_execution_outbox_repair_lease_pair",
     "ck_execution_outbox_repair_state_lease",
 }
-ALL_CHECKS = (EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS | FENCE_CHECKS | PHASE3_CHECKS | STORAGE_CHECKS | CHAIN_CHECKS | WALLET_CHECKS | RELAY_CHECKS) - SUPERSEDED_CHECKS
-ALL_UNIQUES = EXPECTED_UNIQUES | PHASE2_UNIQUES | PHASE3_UNIQUES | STORAGE_UNIQUES | CHAIN_UNIQUES | WALLET_UNIQUES | RELAY_UNIQUES
-ALL_INDEXES = EXPECTED_INDEXES | PHASE2_INDEXES | PHASE3_INDEXES | STORAGE_INDEXES | CHAIN_INDEXES | WALLET_INDEXES | RELAY_INDEXES
+ALL_CHECKS = (EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS | FENCE_CHECKS | PHASE3_CHECKS | STORAGE_CHECKS | CHAIN_CHECKS | WALLET_CHECKS | RELAY_CHECKS | INTENT_CHECKS | PROVIDER_CHECKS) - SUPERSEDED_CHECKS
+ALL_UNIQUES = EXPECTED_UNIQUES | PHASE2_UNIQUES | PHASE3_UNIQUES | STORAGE_UNIQUES | CHAIN_UNIQUES | WALLET_UNIQUES | RELAY_UNIQUES | INTENT_UNIQUES | PROVIDER_UNIQUES
+ALL_INDEXES = EXPECTED_INDEXES | PHASE2_INDEXES | PHASE3_INDEXES | STORAGE_INDEXES | CHAIN_INDEXES | WALLET_INDEXES | RELAY_INDEXES | INTENT_INDEXES | PROVIDER_INDEXES
 
 
 def _constraint_names(kind: type) -> set[str]:
@@ -443,9 +505,9 @@ def _constraint_names(kind: type) -> set[str]:
     }
 
 
-def test_metadata_contains_exactly_the_ten_phase_1b_six_phase_2b_and_fifteen_phase_3_tables() -> None:
+def test_metadata_contains_exactly_the_ten_phase_1b_six_phase_2b_and_seventeen_phase_3_tables() -> None:
     assert set(Base.metadata.tables) == ALL_TABLES
-    assert len(ALL_TABLES) == 31
+    assert len(ALL_TABLES) == 35
 
 
 def test_every_table_has_a_named_primary_key() -> None:

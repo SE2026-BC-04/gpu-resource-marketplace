@@ -31,6 +31,7 @@ class PurgeRefusal(StrEnum):
     SETTLEMENT_HELD = "SETTLEMENT_HELD"
     ALLOCATION_ACTIVE = "ALLOCATION_ACTIVE"  # not released: nothing is released or repaired here
     LOCATOR_CHANGED = "LOCATOR_CHANGED"
+    DISPUTE_HELD = "DISPUTE_HELD"  # an OPEN Dispute keeps the whole graph (trg_disputes_guard_delete)
     GUARD_REFUSED = "GUARD_REFUSED"  # the database delete guard, the last line of defence
 
 
