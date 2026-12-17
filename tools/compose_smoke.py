@@ -457,10 +457,36 @@ def expect_http_status(
     raise RuntimeError(f"HTTP check could not reach {url}: {type(last_error).__name__}")
 
 
+_EXCEPTION_LINE = re.compile(r"^(?:[A-Za-z_][\w.]*\.)?[A-Za-z_]\w*(?:Error|Exception|Exit|Refused): .+$")
+_SECRET_SHAPES = (
+    re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+"),  # a DSN or any URL
+    re.compile(r"(?i)\b(?:password|passwd|secret|token|bearer|key)\b\s*[=:]\s*\S+"),
+    re.compile(r"\bgpm_[a-z0-9_]*(?:_app|_login)\b"),  # runtime login names
+    re.compile(r"[A-Za-z0-9+/_=-]{32,}"),  # long opaque values
+)
+
+
+def migration_failure_detail(stderr: str) -> str:
+    """The last exception line of a failed migration, sanitized: class and message only, never the environment."""
+    lines = [line.strip() for line in stderr.splitlines() if _EXCEPTION_LINE.match(line.strip())]
+    if not lines:
+        return ""
+    detail = lines[-1]
+    for shape in _SECRET_SHAPES:
+        detail = shape.sub("<redacted>", detail)
+    return detail[:600]
+
+
 def require_compose_success(result: subprocess.CompletedProcess[str], action: str) -> None:
     if result.returncode:
-        # Compose stderr may echo environment values; report only the operation and exit code.
-        raise RuntimeError(f"Smoke-only {action} failed (exit {result.returncode})")
+        # Compose stderr may echo environment values; report the operation and exit code, and for a migration only the
+        # sanitized final exception line (class and message).
+        suffix = ""
+        if "migration" in action:
+            detail = migration_failure_detail(result.stderr or "")
+            if detail:
+                suffix = f": {detail}"
+        raise RuntimeError(f"Smoke-only {action} failed (exit {result.returncode}){suffix}")
 
 
 def verify_runtime_role(
