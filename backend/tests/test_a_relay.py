@@ -331,6 +331,7 @@ def test_invalid_or_unavailable_validation_never_persists_or_authorizes_send(rel
 
 
 def test_duplicate_signer_binding_refuses_before_state_or_send(relay):
+    before = relay.store.read_lane.return_value
     def duplicate_signer(action, attempt, previous):
         context = _validation_context(action, attempt, previous)
         binding = context.binding
@@ -347,6 +348,9 @@ def test_duplicate_signer_binding_refuses_before_state_or_send(relay):
     assert candidate.step(ITEM, VIEW) == "VALIDATION_REFUSED"
     assert relay.store.open_attempt.call_count == 0
     assert relay.store.authorize_send.call_count == 0
+    assert relay.store.read_attempts.return_value == ()
+    assert relay.store.read_lane.return_value == before
+    relay.store.record_outcome.assert_not_called()
     relay.send.assert_not_called()
 
 
@@ -363,8 +367,10 @@ def test_replacement_with_invalid_previous_access_list_does_not_advance_state(re
 
     assert relay.step(ITEM, VIEW, replace_hash=previous.tx_hash) == "VALIDATION_REFUSED"
     assert db.open_attempt.call_count == 0
+    assert db.read_attempts.return_value == (previous,)
     assert db.read_lane.return_value == before
     db.authorize_send.assert_not_called()
+    db.record_outcome.assert_not_called()
     relay.send.assert_not_called()
 
 def test_persisted_rebroadcast_is_revalidated_before_fresh_authorization(relay):
