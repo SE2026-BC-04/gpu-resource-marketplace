@@ -314,7 +314,7 @@ def _verify(bind: sa.engine.Connection, script, *, granted: bool) -> None:  # no
     found += script.get_revision(admin.PURGE).module.purge_problems(bind, script, granted=True)
     found += [str(problem) for problem in rollout_readiness.dispute_problems(bind)]
     found += [str(problem) for problem in rollout_readiness.admin_view_problems(bind)]
-    found += [str(problem) for problem in rollout_readiness.listing_version_problems(bind)]
+    found += [str(problem) for problem in rollout_readiness.listing_version_shape_problems(bind)]
     found += [str(problem) for problem in rollout_readiness.provider_registration_problems(bind)]
     found += [str(problem) for problem in rollout_readiness.admission_problems(bind)]
     if granted:

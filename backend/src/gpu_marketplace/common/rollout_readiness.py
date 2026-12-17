@@ -1060,6 +1060,15 @@ _QUOTE_PREDICATE_QUERY = text("""
 """)
 
 
+def listing_version_shape_problems(connection: Connection) -> list[Problem]:
+    """The columns, CHECKs and quote-guard predicate of 0024 only. A later revision judges every trigger of its tables
+    itself (``listing_version_problems`` judges ``escrow_intents`` with the guards of 0024 alone, so it reads the triggers
+    that 0026 adds to that table as drift)."""
+    found: list[Problem] = []
+    _listing_version_shape(connection, found)
+    return found
+
+
 def listing_version_problems(connection: Connection) -> list[Problem]:
     """Everything 0024 adds, for that revision's readback (catalog reads only).
 
