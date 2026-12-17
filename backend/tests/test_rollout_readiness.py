@@ -91,6 +91,7 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         "0024_listing_versions",
         "0025_provider_registrations",
         "0026_b_admit_admission",
+        "0027_settlement_obligation",
         "0029_provider_quarantine_guard",
     )
     assert script.get_heads() == ["0029_provider_quarantine_guard"]
@@ -108,6 +109,7 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
     provider = script.get_revision("0025_provider_registrations").module.RUNTIME_GRANTS
     admission = script.get_revision("0026_b_admit_admission").module.RUNTIME_GRANTS
     assert admission == ()
+    settlement = script.get_revision("0027_settlement_obligation").module.RUNTIME_GRANTS
     quarantine = script.get_revision("0029_provider_quarantine_guard").module.RUNTIME_GRANTS
     assert graph.descendants == {
         "0016_dispute_schema": dispute,
@@ -122,8 +124,10 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         "0025_provider_registrations": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing + provider,
         "0026_b_admit_admission": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing
         + provider + admission,
+        "0027_settlement_obligation": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing
+        + provider + admission + settlement,
         "0029_provider_quarantine_guard": dispute + admin + receipt + storage + chain_index + wallet + relay + intent
-        + listing + provider + admission + quarantine,
+        + listing + provider + admission + settlement + quarantine,
     }
     assert script.get_revision("0016_dispute_schema").down_revision == PHASE2_ROLLOUT_REVISION
 
@@ -215,6 +219,7 @@ def test_the_provider_registration_fingerprints_match_the_reviewed_migration() -
     assert provider.APPROVED_HEADS == (
         "0025_provider_registrations",
         "0026_b_admit_admission",
+        "0027_settlement_obligation",
         "0029_provider_quarantine_guard",
     )
 
@@ -238,7 +243,7 @@ def test_the_quarantine_guard_fingerprint_is_the_0025_body_with_the_one_added_co
     assert body != provider.PROVIDER_BODY and body.count("a.quarantine_reason IS NULL") == 1
     assert body.replace("\n                    AND a.quarantine_reason IS NULL", "") == provider.PROVIDER_BODY
     assert quarantine.RUNTIME_GRANTS == (("gpm_manager_rw", "SELECT", "chain_actions", ("quarantine_reason",)),)
-    assert quarantine.down_revision == "0026_b_admit_admission"
+    assert quarantine.down_revision == "0027_settlement_obligation"
     assert quarantine.APPROVED_HEADS == ("0029_provider_quarantine_guard",)
 
 
@@ -455,3 +460,15 @@ def test_the_admission_fingerprints_match_the_reviewed_capability_module() -> No
     assert {guard[2] for guard in readiness.ADMISSION_GUARDS} == set(bodies)
     migration = repository_script().get_revision("0026_b_admit_admission").module
     assert migration.down_revision == "0025_provider_registrations" and migration.RUNTIME_GRANTS == ()
+
+
+def test_the_settlement_fingerprints_match_the_reviewed_migration() -> None:
+    migration = repository_script().get_revision("0027_settlement_obligation").module
+    body = re.search(r"\$settle\$(.*?)\$settle\$", migration.FUNCTION_SQL, re.DOTALL).group(1)
+    assert readiness.SETTLEMENT_BACKSTOP_FINGERPRINT == hashlib.sha256(body.encode("utf-8")).hexdigest()
+    assert migration.down_revision == "0026_b_admit_admission" and migration.APPROVED_HEADS == (migration.revision,)
+    assert (readiness.SETTLEMENT_FUNCTION_NAME, readiness.SETTLEMENT_TRIGGER_NAME, readiness.SETTLEMENT_POLICY_NAME) == (
+        migration.FUNCTION, migration.TRIGGER, migration.POLICY,
+    )
+    assert readiness.SETTLEMENT_INDEX_NAME == migration.INDEX and readiness.SETTLEMENT_REVISION == migration.revision
+    assert set(readiness.SETTLEMENT_INPUTS) == {migration.BOUND_FUNCTION, migration.BIND_DIGEST_FUNCTION}

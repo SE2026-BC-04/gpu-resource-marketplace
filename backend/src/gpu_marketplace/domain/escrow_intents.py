@@ -48,6 +48,11 @@ class EscrowIntent(Base):
             "uq_escrow_intents_escrow", "chain_id", "contract", "deployment_id", "escrow_id",
             unique=True, postgresql_where=text("quote_committed_at IS NOT NULL"),
         ),
+        # Revision 0027: the settlement discovery cursor (decided_at, intent_id) over decided intents.
+        Index(
+            "ix_escrow_intents_settle_discovery", "decided_at", "intent_id",
+            postgresql_where=text("state IN ('ADMITTED', 'ABORTED_NO_JOB')"),
+        ),
     )
 
     intent_id: Mapped[uuid.UUID] = mapped_column(UUID_PK)
