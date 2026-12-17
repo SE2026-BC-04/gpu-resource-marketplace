@@ -1,0 +1,288 @@
+{
+  "meta": {
+    "status": "PREPARATION: test input only, not a validator. C-PREFLIGHT stays BLOCKED.",
+    "delivery": "C-PREFLIGHT / C05A slice 1",
+    "decision": "DEC-P3-ARELAY-MANIFEST-BINDING-01 (issue #189)",
+    "source": "c-abi/abi/signatures.json and c-abi/abi/*.abi.json (selectors, argument order, abiSha256 are read from them)",
+    "mapping": "TV3 mapping, issue #189 comment 7726718483, section 1"
+  },
+  "abiSha256": {
+    "JobEscrow": "0x3dd77bd5b1f3d65c11f0f8a641ea2d453d12540b6d3a9eff809f714654902660",
+    "ResultAnchor": "0xe7489cf5f43360fef153e07c0191d026d4a4d1980c1be401a4a802a0da59f76b",
+    "ComputeToken": "0xab6af90f7170a2fe26a966f828351ff7d5c5d6ac95e058ce62518e80caad79c1",
+    "GPURegistry": "0x6fd013c232a0aeb37ebb3deaaff93e68c63b6d6e319d72a163c9f88047c7d64d"
+  },
+  "kinds": [
+    {
+      "kind": "MINT_CLAIM",
+      "signerRole": "FAUCET_MINTER",
+      "onChainRole": "FAUCET_MINTER_ROLE",
+      "contract": "ComputeToken",
+      "function": "mintClaim(bytes32,address,uint64,uint64)",
+      "selector": "0x99586938",
+      "arguments": [
+        {
+          "name": "claimId",
+          "type": "bytes32"
+        },
+        {
+          "name": "recipient",
+          "type": "address"
+        },
+        {
+          "name": "claimEpoch",
+          "type": "uint64"
+        },
+        {
+          "name": "expiresAt",
+          "type": "uint64"
+        }
+      ],
+      "businessIdArgument": "claimId",
+      "actionIdArgument": "claimId",
+      "digestArguments": [
+        "recipient",
+        "claimEpoch",
+        "expiresAt"
+      ],
+      "matchingEvents": {
+        "any": "FaucetClaimMinted"
+      }
+    },
+    {
+      "kind": "REGISTER_PROVIDER",
+      "signerRole": "REGISTRAR",
+      "onChainRole": "REGISTRAR_ROLE",
+      "contract": "GPURegistry",
+      "function": "registerProvider(bytes32,address,bytes32)",
+      "selector": "0xca027f5d",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32"
+        },
+        {
+          "name": "wallet",
+          "type": "address"
+        },
+        {
+          "name": "actionId",
+          "type": "bytes32"
+        }
+      ],
+      "businessIdArgument": "ref",
+      "actionIdArgument": "actionId",
+      "digestArguments": [
+        "ref",
+        "wallet"
+      ],
+      "matchingEvents": {
+        "any": "ProviderRegistered"
+      }
+    },
+    {
+      "kind": "UPDATE_PROVIDER",
+      "signerRole": "REGISTRAR",
+      "onChainRole": "REGISTRAR_ROLE",
+      "contract": "GPURegistry",
+      "function": "updateProvider(bytes32,address,uint64,bytes32)",
+      "selector": "0x43f716d4",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32"
+        },
+        {
+          "name": "wallet",
+          "type": "address"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64"
+        },
+        {
+          "name": "actionId",
+          "type": "bytes32"
+        }
+      ],
+      "businessIdArgument": "ref",
+      "actionIdArgument": "actionId",
+      "digestArguments": [
+        "ref",
+        "wallet",
+        "expectedVersion"
+      ],
+      "matchingEvents": {
+        "any": "ProviderUpdated"
+      }
+    },
+    {
+      "kind": "DEACTIVATE_PROVIDER",
+      "signerRole": "REGISTRAR",
+      "onChainRole": "REGISTRAR_ROLE",
+      "contract": "GPURegistry",
+      "function": "deactivateProvider(bytes32,uint64,bytes32)",
+      "selector": "0xbfaf3972",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64"
+        },
+        {
+          "name": "actionId",
+          "type": "bytes32"
+        }
+      ],
+      "businessIdArgument": "ref",
+      "actionIdArgument": "actionId",
+      "digestArguments": [
+        "ref",
+        "expectedVersion"
+      ],
+      "matchingEvents": {
+        "any": "ProviderDeactivated"
+      }
+    },
+    {
+      "kind": "REACTIVATE_PROVIDER",
+      "signerRole": "REGISTRAR",
+      "onChainRole": "REGISTRAR_ROLE",
+      "contract": "GPURegistry",
+      "function": "reactivateProvider(bytes32,address,uint64,bytes32)",
+      "selector": "0x609f33fb",
+      "arguments": [
+        {
+          "name": "ref",
+          "type": "bytes32"
+        },
+        {
+          "name": "wallet",
+          "type": "address"
+        },
+        {
+          "name": "expectedVersion",
+          "type": "uint64"
+        },
+        {
+          "name": "actionId",
+          "type": "bytes32"
+        }
+      ],
+      "businessIdArgument": "ref",
+      "actionIdArgument": "actionId",
+      "digestArguments": [
+        "ref",
+        "wallet",
+        "expectedVersion"
+      ],
+      "matchingEvents": {
+        "any": "ProviderReactivated"
+      }
+    },
+    {
+      "kind": "BIND",
+      "signerRole": "BINDER",
+      "onChainRole": "BINDER_ROLE",
+      "contract": "JobEscrow",
+      "function": "bind(bytes32,bytes32)",
+      "selector": "0x6d5de9f0",
+      "arguments": [
+        {
+          "name": "escrowId",
+          "type": "bytes32"
+        },
+        {
+          "name": "actionId",
+          "type": "bytes32"
+        }
+      ],
+      "businessIdArgument": "escrowId",
+      "actionIdArgument": "actionId",
+      "digestArguments": [
+        "escrowId"
+      ],
+      "matchingEvents": {
+        "any": "EscrowBound"
+      }
+    },
+    {
+      "kind": "SETTLE",
+      "signerRole": "SETTLEMENT",
+      "onChainRole": "SETTLEMENT_ROLE",
+      "contract": "JobEscrow",
+      "function": "settle(bytes32,uint8,bytes32)",
+      "selector": "0x30488661",
+      "arguments": [
+        {
+          "name": "escrowId",
+          "type": "bytes32"
+        },
+        {
+          "name": "decision",
+          "type": "uint8"
+        },
+        {
+          "name": "actionId",
+          "type": "bytes32"
+        }
+      ],
+      "businessIdArgument": "escrowId",
+      "actionIdArgument": "actionId",
+      "digestArguments": [
+        "escrowId",
+        "decision"
+      ],
+      "matchingEvents": {
+        "1": "EscrowPaid",
+        "2": "EscrowRefunded"
+      }
+    },
+    {
+      "kind": "PUBLISH",
+      "signerRole": "ANCHOR_PUBLISHER",
+      "onChainRole": "ANCHOR_PUBLISHER_ROLE",
+      "contract": "ResultAnchor",
+      "function": "publish(bytes32,bytes32,uint16,bytes32)",
+      "selector": "0x29f774be",
+      "arguments": [
+        {
+          "name": "anchorId",
+          "type": "bytes32"
+        },
+        {
+          "name": "commitment",
+          "type": "bytes32"
+        },
+        {
+          "name": "schemeVersion",
+          "type": "uint16"
+        },
+        {
+          "name": "actionId",
+          "type": "bytes32"
+        }
+      ],
+      "businessIdArgument": "anchorId",
+      "actionIdArgument": "actionId",
+      "digestArguments": [
+        "anchorId",
+        "commitment",
+        "schemeVersion"
+      ],
+      "matchingEvents": {
+        "any": "ResultAnchored"
+      }
+    }
+  ],
+  "excluded": [
+    "fund",
+    "reclaimExpired",
+    "pauseFunding",
+    "resumeFunding",
+    "role management and operator or governance functions"
+  ]
+}
