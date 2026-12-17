@@ -58,6 +58,7 @@ class RoleNames:
     indexer_login: str = "gpm_indexer_app"
     relay_group: str = "gpm_relay_rw"
     relay_login: str = "gpm_relay_app"
+    admission_owner: str = "gpm_admission_owner"
 
     def __post_init__(self) -> None:
         for name in (
@@ -67,6 +68,7 @@ class RoleNames:
             self.purge_group, self.purge_login,
             self.indexer_group, self.indexer_login,
             self.relay_group, self.relay_login,
+            self.admission_owner,
         ):
             if not ROLE_NAME_PATTERN.fullmatch(name):
                 raise ValueError("role name must match ^[a-z][a-z0-9_]{0,62}$")
@@ -152,7 +154,8 @@ def _drift(
 def _definitions(names: RoleNames) -> tuple[tuple[str, bool, set[str], set[str] | None], ...]:
     """(role, LOGIN, exact direct memberships, roles allowed to hold it directly or indirectly; ``None``: not judged).
 
-    The recovery owner is ``NOLOGIN`` and has no member at all. The approver and executor groups are ``NOLOGIN``;
+    The recovery owner and the admission owner (the owner of the two B-ADMIT definer functions) are ``NOLOGIN`` and have
+    no member at all and no membership. The approver and executor groups are ``NOLOGIN``;
     their personal logins are an operator's choice and are not named here (mutual exclusion is checked by the
     recovery functions, which see the actual caller).
     """
@@ -172,6 +175,7 @@ def _definitions(names: RoleNames) -> tuple[tuple[str, bool, set[str], set[str] 
         (names.indexer_login, True, {names.indexer_group}, set()),
         (names.relay_group, False, set(), {names.relay_login}),
         (names.relay_login, True, {names.relay_group}, set()),
+        (names.admission_owner, False, set(), set()),
     )
 
 
