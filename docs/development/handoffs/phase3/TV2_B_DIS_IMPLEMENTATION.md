@@ -53,7 +53,7 @@ Review round R291 (TV1, head `ad188496`) changed four things:
 Second round (TV1, head `d1beee5b`): the retry moves on the 900 second grid shared with #287 (section 7) and an
 unknown-COMMIT regression pins no duplicate attempt and no postponement; the four expected failures are now executed
 negatives against deferred constraint triggers (5.6); the Manager Dispute reads are consolidated with #287 and #290 (5.7);
-the real provider stays an explicit dependency (section 6). Merged with `main` at `0025_provider_registrations` (B04B-P, #295).
+the real provider stays an explicit dependency (section 6). The migration follows `0027_settlement_obligation` (#290).
 
 Native tests (real `gpm_api_app` and `gpm_manager_app` logins, lock-state waits and thread barriers, no sleeps):
 `test_dispute_open_postgres.py` (owner, stranger, ineligible Jobs, window inside and outside, duplicate, simultaneous
@@ -109,15 +109,12 @@ Every placeholder is a skip (`NOT_RUN`), never a pass.
    The optional cleanup `report` now goes to both the read and the write unit of work, so a sink may see two reports per
    resolve call. The tests use an in-process fake; R291-03 (real provider, isolation, redaction) stays NOT_RUN.
 
-## 4. Migration lane
-
 ## 4. Migration lane (G3 implemented, `DEC-P3-BDIS-G3-01`)
 
 The order of the migration lane is D-LIST `0024`, then B04B-P, B-ADMIT, B-SETTLE, then B-DIS. The revision is
-`backend/migrations/versions/0026_dispute_authority.py` with `down_revision = 0025_provider_registrations`, the accepted single head
-today. **The id and the parent are provisional**: if another revision lands first, TV2 re-parents this one against the new single
-head and keeps only the privileges still missing from it. Applying it to a deployed database is not authorized and this is not
-G4 activation.
+`backend/migrations/versions/0028_dispute_authority.py` with `down_revision = 0027_settlement_obligation`, the landed predecessor.
+The migration adds only privileges missing from that predecessor; downgrade preserves the dispute reads granted by 0027.
+Applying it to a deployed database is not authorized and this is not G4 activation.
 
 What the revision does (written, not verified until CI is green on the exact head):
 

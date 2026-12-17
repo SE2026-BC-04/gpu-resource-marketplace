@@ -17,7 +17,7 @@ PENDING = (
     ),
     (
         "granted_schema_at_head",
-        "The G3 migration 0026_dispute_authority is written and tested natively in CI on a disposable database, but "
+        "The G3 migration 0028_dispute_authority is written and tested natively in CI on a disposable database, but "
         "its revision id and parent are provisional until the accepted single-head predecessor is known (B04B-P, "
         "B-ADMIT and B-SETTLE migrations may land first). Applying it to a deployed database is not authorized.",
     ),
