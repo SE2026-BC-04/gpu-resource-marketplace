@@ -6,9 +6,10 @@ import { getApiReadiness } from "../api/client";
 import { createDisputesApi } from "../api/disputes";
 import { createJobsApi } from "../api/jobs";
 import type { SessionStore } from "../api/session";
-import { PageIntro, StatusPill, Surface } from "./design-system/components";
+import { PageIntro } from "./design-system/components";
 import { ClientDashboard } from "./dashboard/ClientDashboard";
 import { AdminDashboard } from "./dashboard/AdminDashboard";
+import { ExplorerStatePanel } from "./explorer/ExplorerState";
 import { JobHistoryPage } from "./history/JobHistoryPage";
 import { LandingPage, PublicExplorerPage } from "./landing/LandingPage";
 import { SessionJobsPage } from "./jobs/SessionJobsPage";
@@ -34,17 +35,9 @@ function ExplorerPage() {
       <PageIntro
         eyebrow="Network view"
         title="Blockchain Explorer"
-        description="The explorer will show verified network data after its RPC and chain manifest are approved."
+        description="Verified network activity will appear here when the approved network read service is available."
       />
-      <Surface className="fx-explorer-pending">
-        <div className="fx-explorer-symbol" aria-hidden="true">◇</div>
-        <div>
-          <StatusPill tone="pending" dot>Setup pending</StatusPill>
-          <h2>Network connection is not configured</h2>
-          <p>No chain, wallet, token or transaction data is available in this preview.</p>
-          <p className="fx-explorer-note">This view stays empty until the approved RPC and manifest are ready.</p>
-        </div>
-      </Surface>
+      <ExplorerStatePanel state="unavailable" />
     </>
   );
 }
