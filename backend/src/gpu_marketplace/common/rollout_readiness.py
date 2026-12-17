@@ -1307,7 +1307,7 @@ SETTLEMENT_INPUTS = {"fn_settle_checkpoint_max_age_seconds": 0, "fn_settle_bind_
 
 _SETTLEMENT_TRIGGER_QUERY = text("""
     SELECT t.tgenabled = 'O' AS enabled, t.tgtype AS type, NOT t.tgisinternal AS user_defined,
-           p.proname AS function_name, pg_catalog.pg_get_expr(t.tgqual, t.tgrelid) AS predicate
+           p.proname AS function_name, pg_catalog.substring(pg_catalog.pg_get_triggerdef(t.oid), ' WHEN (.*) EXECUTE (FUNCTION|PROCEDURE) ') AS predicate
     FROM pg_catalog.pg_trigger AS t JOIN pg_catalog.pg_proc AS p ON p.oid = t.tgfoid
     WHERE t.tgrelid = 'public.chain_actions'::pg_catalog.regclass AND t.tgname = :name
 """)
