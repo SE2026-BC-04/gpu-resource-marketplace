@@ -371,3 +371,40 @@ def test_missing_or_mismatched_postcommit_readback_never_claims_success(
     assert response.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
     assert len(filer.calls) == 1
     assert len(reader.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "decision", "resolved_at"),
+    [
+        ("OPEN", "UPHELD", None),
+        ("OPEN", None, FILED_AT),
+        ("RESOLVED", None, FILED_AT),
+        ("RESOLVED", "REJECTED", None),
+    ],
+)
+def test_inconsistent_state_readback_never_claims_success(
+    status: str, decision: str | None, resolved_at: datetime | None
+) -> None:
+    reader = FakeReader(
+        record=DisputeReadRecord(
+            id=DISPUTE_ID,
+            job_id=JOB_ID,
+            status=status,  # type: ignore[arg-type]
+            decision=decision,  # type: ignore[arg-type]
+            reason=REASON,
+            filed_at=FILED_AT,
+            resolved_at=resolved_at,
+            decision_reason=None,
+        )
+    )
+    filer = FakeFiler()
+
+    with client_for(filer, reader) as client:
+        response = client.post(
+            f"/api/v1/jobs/{JOB_ID}/dispute", json={"reason": REASON}
+        )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+    assert len(filer.calls) == 1
+    assert len(reader.calls) == 1
