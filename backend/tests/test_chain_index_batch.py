@@ -1088,6 +1088,65 @@ def test_lagging_rpc_cannot_refresh_provider_checkpoint():
     assert not provider.calls and not store.calls and not store.quarantines
 
 
+def _provider_projection_log(name, number):
+    provider_ref, action_id, digest = word(700), word(710 + number), word(720 + number)
+    topic = _domain_topic(DomainContract.GPU_REGISTRY, name)
+    if name == "ProviderUpdated":
+        wallet = bytes(12) + bytes.fromhex("33" * 20)
+        return log(topic, number, [provider_ref, wallet, action_id], word(4) + digest)
+    if name == "ProviderDeactivated":
+        return log(topic, number, [provider_ref, action_id], word(5) + digest)
+    raise AssertionError(name)
+
+
+def test_provider_freshness_is_not_refreshed_until_finalized_backlog_is_caught_up():
+    trace = []
+
+    class TracingStore(Store):
+        def apply_finalized(self, *args):
+            trace.append(("apply", args[3][-1].number))
+            return super().apply_finalized(*args)
+
+    class TracingProvider(RecordingProviderRecovery):
+        async def observe(self, stream, *, block_number, block_hash, generation):
+            trace.append(("observe", block_number))
+            await super().observe(stream, block_number=block_number, block_hash=block_hash,
+                                  generation=generation)
+
+    rpc = Rpc([
+        _provider_registration_log(2),
+        _provider_projection_log("ProviderUpdated", 4),
+        _provider_projection_log("ProviderDeactivated", 5),
+    ], head=6)
+    store = TracingStore()
+    provider = TracingProvider(trace, count=1)
+    indexer = BoundedEscrowIndexer(
+        rpc, store,
+        config(max_block_span=1, max_batches_per_cycle=2,
+               domain_contract=DomainContract.GPU_REGISTRY,
+               event_topics=domain_event_topics_for_cabi(DomainContract.GPU_REGISTRY)),
+        provider_projection=provider,
+    )
+
+    partial = asyncio.run(indexer.run_once())
+    assert partial.finalized_backlog_from == 4
+    assert partial.checkpoint == 3
+    assert provider.calls == []
+    assert not any(entry[0] == "observe" for entry in trace if isinstance(entry, tuple))
+
+    caught_up = asyncio.run(indexer.run_once())
+    assert caught_up.finalized_backlog_from is None
+    assert caught_up.checkpoint == 5
+    assert [call[0] for call in provider.calls] == ["observe", "reconcile"]
+    assert provider.calls[0][2] == 5
+    assert trace.index(("apply", 5)) < trace.index(("observe", 5))
+    applied = [event for _, events, _ in store.calls for event in events]
+    assert [event.block_number for event in applied if event.topics[0] in {
+        _domain_topic(DomainContract.GPU_REGISTRY, "ProviderUpdated"),
+        _domain_topic(DomainContract.GPU_REGISTRY, "ProviderDeactivated"),
+    }] == [4, 5]
+
+
 def test_restart_after_provider_observation_failure_recovers_without_event_replay():
     store = Store()
     cfg = _domain_config(DomainContract.GPU_REGISTRY)

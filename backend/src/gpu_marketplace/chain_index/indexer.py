@@ -376,8 +376,12 @@ class BoundedEscrowIndexer:
                 raise ChainIndexFault("STREAM_QUARANTINED")
             if result in {ApplyResult.GAP, ApplyResult.CONFLICT}:
                 return await self._quarantine(checkpoint.generation, result.value)
-        await self._recover_provider_projection(checkpoint, finalized_height)
         backlog_from = first if first <= finalized_height else None
+        # A checkpoint inside the finalized range is not current provider evidence.
+        # Keep bounded progress, but refresh/reconcile provider projections only once
+        # this cycle has consumed the complete finalized prefix.
+        if backlog_from is None:
+            await self._recover_provider_projection(checkpoint, finalized_height)
         return CycleResult(
             checkpoint.block_number, applied, unfinalized_from, backlog_from
         )
