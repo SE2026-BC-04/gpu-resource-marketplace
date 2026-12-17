@@ -1,0 +1,5 @@
+services:
+  manager:
+    command: ["python", "/run/wave04_manager.py"]
+    volumes:
+      - ./tools/wave04_manager.py:/run/wave04_manager.py:ro
