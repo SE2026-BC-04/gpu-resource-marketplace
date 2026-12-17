@@ -451,7 +451,7 @@ def test_the_manager_writes_retention_exceptions_only(conn: Connection, graph: G
         "UPDATE retention_exceptions SET critical_due_at = critical_due_at + interval '1 day'",
         "UPDATE retention_exceptions SET detected_at = now()",
         "DELETE FROM retention_exceptions",
-        "SELECT id FROM disputes",
+        "SELECT reason FROM disputes",  # 0027 grants the Manager only (id, job_id, status, decision)
         "UPDATE disputes SET status = 'RESOLVED'",
         "INSERT INTO disputes (job_id) VALUES (gen_random_uuid())",
         "DELETE FROM disputes",

@@ -199,7 +199,15 @@ def _intent(row: Any) -> Intent:
         row.duration_seconds,
         row.attachment_object_id,
     )
-    return Intent(row.intent_id, request, IntentState(row.state), row.created_at, row.admit_by)
+    return Intent(
+        row.intent_id,
+        request,
+        IntentState(row.state),
+        row.created_at,
+        row.admit_by,
+        getattr(row, "decided_at", None),
+        getattr(row, "job_id", None),
+    )
 
 
 def _pinned(tx: Transaction, intent_id: UUID) -> AttachmentRef | None:
