@@ -295,6 +295,22 @@ def test_unverified_checkpoint_is_stale_and_exposes_only_public_projection_field
     assert serialized["amount_base_units"] == "9007199254740997"
     assert "worker_id" not in serialized and "binding_id" not in serialized
 
+def test_empty_verified_page_is_distinct_from_unavailable_domains() -> None:
+    session = FakeSession(checkpoint(), [])
+    reader = PostgresNetworkExplorerReader(
+        FakeSessions(session),  # type: ignore[arg-type]
+        freshness_check=lambda contract, point: True,
+    )
+    result = reader.read(manifest=manifest(), after_escrow_id=None)
+    page = _stream_for(result, ExplorerContract.JOB_ESCROW)
+    assert page.status is ProjectionStatus.FINALIZED
+    assert page.escrows == () and page.next_after_escrow_id is None
+    assert sum(item.status is ProjectionStatus.UNAVAILABLE for item in result.streams) == 3
+    assert session.statements[0][0] == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+    query = next(sql for sql, _ in session.statements if "FROM chain_escrows" in sql)
+    assert "CAST(:after_escrow_id AS bytea) IS NULL" in query
+
+
 def test_verified_checkpoint_is_finalized() -> None:
     session = FakeSession(checkpoint(), [escrow(9)])
     reader = PostgresNetworkExplorerReader(

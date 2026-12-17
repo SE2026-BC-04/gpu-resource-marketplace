@@ -93,7 +93,7 @@ class PostgresNetworkExplorerReader:
         try:
             with self._sessions() as session:
                 with session.begin():
-                    session.execute(text("SET TRANSACTION READ ONLY"))
+                    session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
                     session.execute(text("SET LOCAL lock_timeout = '5s'"))
                     session.execute(text("SET LOCAL statement_timeout = '10s'"))
                     streams[ExplorerContract.JOB_ESCROW] = self._read_escrows(
@@ -157,7 +157,7 @@ class PostgresNetworkExplorerReader:
                 "binding_log_index, terminal_tx_hash, terminal_log_index "
                 "FROM chain_escrows "
                 "WHERE chain_id = :chain_id AND contract = :contract AND deployment_id = :deployment_id "
-                "AND (:after_escrow_id IS NULL OR escrow_id > :after_escrow_id) "
+                "AND (CAST(:after_escrow_id AS bytea) IS NULL OR escrow_id > :after_escrow_id) "
                 "ORDER BY escrow_id LIMIT :query_limit"
             ),
             key
