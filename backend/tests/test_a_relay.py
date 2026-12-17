@@ -1,11 +1,25 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
+
+from coincurve import PrivateKey
 from uuid import UUID
 
 import pytest
 from gpu_marketplace.chain_relay import ports as p
 from gpu_marketplace.chain_relay.relay import Observation, Relay, transaction_hash
+from gpu_marketplace.chain_relay.transaction_validation import (
+    AttemptFeeAuthority,
+    RelayManifestBinding,
+    RelayTransactionValidationError,
+    RelayValidationContext,
+    VerifiedActionObligation,
+    _ACTION_CONTRACT,
+    _ROLE_CONTRACT,
+    _decode_type2,
+    _keccak,
+    _rlp_encode,
+)
 from gpu_marketplace.common.chain_values import (
     ChainValueError,
     CommitOutcomeUnknown,
@@ -13,7 +27,9 @@ from gpu_marketplace.common.chain_values import (
 )
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
-LANE = p.LaneKey(31337, b"s" * 20)
+_SIGNING_KEY = PrivateKey((97).to_bytes(32, "big"))
+_SIGNER = _keccak(_SIGNING_KEY.public_key.format(compressed=False)[1:])[-20:]
+LANE = p.LaneKey(31337, _SIGNER)
 ROLE = p.SignerRole.REGISTRAR
 
 
@@ -50,6 +66,108 @@ def vector_action(kind):
 
 
 ACTION = vector_action(p.ActionKind.REGISTER_PROVIDER)
+
+
+def _binding_for(action):
+    names = ("ComputeToken", "GPURegistry", "JobEscrow", "ResultAnchor")
+    target_name = _ACTION_CONTRACT[action.kind]
+    active_role = p.SIGNER_ROLE_OF[action.kind]
+    contracts = {target_name: action.deployment.contract}
+    candidate = 1
+    for name in names:
+        if name == target_name:
+            continue
+        while True:
+            address = bytes((candidate,)) * 20
+            candidate += 1
+            if address not in contracts.values() and any(address):
+                contracts[name] = address
+                break
+    holders = {}
+    for index, role in enumerate(p.SignerRole, start=1):
+        holders[role] = LANE.signer if role is active_role else bytes((0x60 + index,)) * 20
+    lanes = {role: p.LaneKey(action.deployment.chain_id, holder) for role, holder in holders.items()}
+    return RelayManifestBinding(
+        action.deployment.chain_id,
+        action.deployment.deployment_id,
+        contracts,
+        _ROLE_CONTRACT,
+        holders,
+        lanes,
+    )
+
+
+def _int_bytes(value):
+    return b"" if value == 0 else value.to_bytes((value.bit_length() + 7) // 8, "big")
+
+
+def _sign_tx(lane, action, nonce, previous):
+    previous_tx = _decode_type2(previous.signed_tx) if previous is not None else None
+    gas = 100_000
+    fee = 100 if previous_tx is None else previous_tx.fee + 1
+    priority = 2 if previous_tx is None else previous_tx.priority + 1
+    fields = [
+        _int_bytes(lane.chain_id),
+        _int_bytes(nonce),
+        _int_bytes(priority),
+        _int_bytes(fee),
+        _int_bytes(gas),
+        action.deployment.contract,
+        b"",
+        action.calldata,
+        [],
+    ]
+    digest = _keccak(b"\x02" + _rlp_encode(fields))
+    signature = _SIGNING_KEY.sign_recoverable(digest, hasher=None)
+    fields.extend((
+        _int_bytes(signature[64]),
+        _int_bytes(int.from_bytes(signature[:32], "big")),
+        _int_bytes(int.from_bytes(signature[32:64], "big")),
+    ))
+    return b"\x02" + _rlp_encode(fields)
+
+
+def _expected_provider_version(action):
+    if action.kind is p.ActionKind.REGISTER_PROVIDER:
+        return 0
+    word_index = {
+        p.ActionKind.UPDATE_PROVIDER: 2,
+        p.ActionKind.DEACTIVATE_PROVIDER: 1,
+        p.ActionKind.REACTIVATE_PROVIDER: 2,
+    }.get(action.kind)
+    if word_index is None:
+        return None
+    start = 4 + 32 * word_index
+    return int.from_bytes(action.calldata[start : start + 32], "big")
+
+
+def _validation_context(action, attempt, previous):
+    tx = _decode_type2(attempt.signed_tx)
+    fees = AttemptFeeAuthority(
+        attempt.action_ref, attempt.nonce, tx.gas, tx.fee, tx.priority, attempt.replaces
+    )
+    previous_fees = None
+    if previous is not None:
+        old = _decode_type2(previous.signed_tx)
+        previous_fees = AttemptFeeAuthority(
+            previous.action_ref, previous.nonce, old.gas, old.fee, old.priority, previous.replaces
+        )
+    obligation = VerifiedActionObligation(
+        attempt.action_ref,
+        action.obligation_id,
+        action.action_id,
+        action.kind,
+        action.business_id,
+        action.deployment,
+        action.expected_digest,
+        _expected_provider_version(action),
+    )
+    return RelayValidationContext(
+        _binding_for(action), fees, obligation=obligation, previous_fee_authority=previous_fees
+    )
+
+
+_SIGNED = _sign_tx(LANE, ACTION, 4, None)
 ITEM = p.PendingAction(UUID(int=2), ACTION, 1, NOW)
 PROOF = p.FinalizedProof(
     ACTION.deployment, ACTION.action_id, 12, b"x" * 32, bytes(32), None, None
@@ -100,9 +218,156 @@ def relay():
         ROLE,
         "worker",
         timedelta(seconds=3),
-        Mock(return_value=b"signed"),
+        Mock(side_effect=_sign_tx),
         Mock(side_effect=transaction_hash),
+        validation_context=_validation_context,
     )
+
+
+def test_missing_transaction_validator_fails_closed_before_sign_or_send(relay):
+    unbound = replace(relay, validation_context=None)
+
+    assert unbound.step(ITEM, VIEW) == "VALIDATION_REQUIRED"
+
+    unbound.sign.assert_not_called()
+    unbound.store.open_attempt.assert_not_called()
+    unbound.store.authorize_send.assert_not_called()
+    unbound.send.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        p.ActionKind.REGISTER_PROVIDER,
+        p.ActionKind.UPDATE_PROVIDER,
+        p.ActionKind.DEACTIVATE_PROVIDER,
+        p.ActionKind.REACTIVATE_PROVIDER,
+    ],
+    ids=lambda kind: kind.value,
+)
+@pytest.mark.parametrize("mismatch", ["different", "missing"])
+def test_provider_obligation_version_mismatch_refuses_before_persist_or_send(relay, kind, mismatch):
+    action = vector_action(kind)
+    if kind is p.ActionKind.REGISTER_PROVIDER:
+        calldata_version = 0
+    else:
+        version_word = 1 if kind is p.ActionKind.DEACTIVATE_PROVIDER else 2
+        start = 4 + 32 * version_word
+        calldata_version = int.from_bytes(action.calldata[start : start + 32], "big")
+
+    def mismatched_context(candidate_action, attempt, previous):
+        context = _validation_context(candidate_action, attempt, previous)
+        proof = context.obligation
+        mismatched = replace(
+            proof,
+            expected_version=calldata_version + 1 if mismatch == "different" else None,
+        )
+        return replace(context, obligation=mismatched)
+
+    candidate = replace(relay, validation_context=mismatched_context)
+    pending = replace(ITEM, action=action)
+    view = replace(
+        VIEW,
+        fingerprint=action.call_fingerprint(),
+        proof=replace(PROOF, deployment=action.deployment, action_id=action.action_id),
+    )
+
+    assert candidate.step(pending, view) == "VALIDATION_REFUSED"
+    candidate.store.open_attempt.assert_not_called()
+    candidate.store.authorize_send.assert_not_called()
+    candidate.send.assert_not_called()
+
+
+def test_transaction_validation_precedes_persist_and_every_authorized_send(relay):
+    events = []
+    db = relay.store
+    persist = db.open_attempt.side_effect
+
+    def validate(action, attempt, previous):
+        events.append("validate")
+        return _validation_context(action, attempt, previous)
+
+    def open_attempt(claim, attempt):
+        events.append("persist")
+        return persist(claim, attempt)
+
+    def authorize(claim, attempt_id):
+        events.append("authorize")
+        saved = db.read_attempt.return_value
+        return p.SendAuthorization(saved.signed_tx, None)
+
+    def send(raw):
+        events.append("send")
+        return transaction_hash(raw)
+
+    db.open_attempt.side_effect = open_attempt
+    db.authorize_send.side_effect = authorize
+    candidate = replace(relay, validation_context=validate, send=Mock(side_effect=send))
+
+    assert candidate.step(ITEM, VIEW) == "SUBMITTED"
+    assert events == ["validate", "persist", "validate", "authorize", "send"]
+
+
+def test_invalid_or_unavailable_validation_never_persists_or_authorizes_send(relay):
+    db = relay.store
+
+    def refuse(action, attempt, previous):
+        raise RelayTransactionValidationError("test.invalid")
+
+    candidate = replace(relay, validation_context=refuse)
+    assert candidate.step(ITEM, VIEW) == "VALIDATION_REFUSED"
+    assert db.open_attempt.call_count == 0
+    assert db.authorize_send.call_count == 0
+    candidate.send.assert_not_called()
+
+    def unknown(action, attempt, previous):
+        raise CommitOutcomeUnknown
+
+    candidate = replace(relay, validation_context=unknown)
+    assert candidate.step(ITEM, VIEW) == "VALIDATION_UNKNOWN"
+    assert db.open_attempt.call_count == 0
+    assert db.authorize_send.call_count == 0
+    candidate.send.assert_not_called()
+
+
+def test_persisted_rebroadcast_is_revalidated_before_fresh_authorization(relay):
+    db = relay.store
+    row = p.StoredAttempt(
+        UUID(int=31),
+        ITEM.action_ref,
+        4,
+        _SIGNED,
+        transaction_hash(_SIGNED),
+        "UNRESOLVED",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    db.read_lane.return_value = replace(
+        STATE, open_nonce=4, open_action_ref=ITEM.action_ref, next_nonce=5
+    )
+    db.read_attempts.return_value = (row,)
+    db.read_pending.return_value = ITEM
+    events = []
+
+    def refuse(action, attempt, previous):
+        events.append("validate")
+        raise RelayTransactionValidationError("stored.bytes.invalid")
+
+    def authorize(claim, attempt_id):
+        events.append("authorize")
+        return p.SendAuthorization(row.signed_tx, None)
+
+    db.authorize_send.side_effect = authorize
+    candidate = replace(relay, validation_context=refuse)
+    assert candidate.step(ITEM, VIEW) == "VALIDATION_REFUSED"
+    assert events == ["validate"]
+    db.authorize_send.assert_not_called()
+    candidate.send.assert_not_called()
 
 
 @pytest.mark.parametrize("committed", [True, False])
@@ -119,7 +384,7 @@ def test_restart_after_unknown_open_commit_reconciles_before_broadcast(relay, co
 
     db.open_attempt.side_effect = lose
     result = relay.step(ITEM, VIEW)
-    db.read_attempt.assert_called_once_with(31337, transaction_hash(b"signed"))
+    db.read_attempt.assert_called_once_with(31337, transaction_hash(_SIGNED))
     if not committed:
         assert result == "OPEN_UNKNOWN"
         db.authorize_send.assert_not_called()
@@ -130,7 +395,7 @@ def test_restart_after_unknown_open_commit_reconciles_before_broadcast(relay, co
     saved = db.read_attempt.return_value
     assert saved.records_attempt(db.open_attempt.call_args.args[1])
     db.authorize_send.assert_called_once_with(CLAIM, saved.attempt_id)
-    relay.send.assert_called_once_with(b"signed")
+    relay.send.assert_called_once_with(_SIGNED)
 
     # Restart reuses the one persisted attempt and asks for fresh authorization before rebroadcast.
     db.read_pending.return_value = ITEM
@@ -174,7 +439,7 @@ def test_unknown_open_commit_never_sends_without_exact_complete_readback(relay, 
                 block_number=12,
                 block_hash=PROOF.block_hash,
                 receipt_status=1,
-                event=(transaction_hash(b"signed"), 0),
+                event=(transaction_hash(_SIGNED), 0),
             )
         elif corruption == "partial_projection":
             saved = replace(saved, replaces=p.NOT_READ)
@@ -193,7 +458,7 @@ def test_unknown_open_commit_never_sends_without_exact_complete_readback(relay, 
 
     db.open_attempt.side_effect = commit_then_lose
     assert relay.step(ITEM, VIEW) == "OPEN_UNKNOWN"
-    db.read_attempt.assert_called_once_with(LANE.chain_id, transaction_hash(b"signed"))
+    db.read_attempt.assert_called_once_with(LANE.chain_id, transaction_hash(_SIGNED))
     db.authorize_send.assert_not_called()
     relay.send.assert_not_called()
 
@@ -224,7 +489,7 @@ def test_send_requires_exact_persisted_attempt_readback(relay, readback):
     relay.store.open_attempt.side_effect = commit_then_corrupt_readback
     assert relay.step(ITEM, VIEW) == "WAIT"
     relay.store.read_attempt.assert_called_once_with(
-        LANE.chain_id, transaction_hash(b"signed")
+        LANE.chain_id, transaction_hash(_SIGNED)
     )
     relay.store.authorize_send.assert_not_called()
     relay.send.assert_not_called()
@@ -244,7 +509,7 @@ def test_reauthorize_after_timeout(relay, refusal):
 def test_replacement_original_wins(relay):
     assert relay.step(ITEM, VIEW) == "SUBMITTED"
     (first,) = relay.discover(1)
-    relay.sign.return_value = b"replacement"
+    relay.store.read_attempt_by_id.return_value = first
     assert relay.step(ITEM, VIEW, replace_hash=first.tx_hash) == "SUBMITTED"
     tx = relay.store.open_attempt.call_args.args[1]
     assert (tx.replaces, tx.nonce, tx.action_ref) == (
@@ -263,6 +528,43 @@ def test_replacement_original_wins(relay):
     relay.store.record_outcome.assert_called_once_with(CLAIM, first.attempt_id, receipt)
     relay.store.close_action.assert_not_called()
     assert relay.send.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "readback",
+    ["missing", "foreign_attempt", "foreign_action", "unknown"],
+)
+def test_replacement_requires_exact_previous_attempt_readback(relay, readback):
+    assert relay.step(ITEM, VIEW) == "SUBMITTED"
+    (first,) = relay.discover(1)
+    relay.store.read_attempt_by_id.reset_mock()
+    relay.store.authorize_send.reset_mock()
+    relay.send.reset_mock()
+
+    if readback == "missing":
+        relay.store.read_attempt_by_id.return_value = None
+    elif readback == "foreign_attempt":
+        relay.store.read_attempt_by_id.return_value = replace(
+            first, attempt_id=UUID(int=999)
+        )
+    elif readback == "foreign_action":
+        relay.store.read_attempt_by_id.return_value = replace(
+            first, action_ref=UUID(int=999)
+        )
+    else:
+        relay.store.read_attempt_by_id.side_effect = CommitOutcomeUnknown
+
+    result = relay.step(ITEM, VIEW, replace_hash=first.tx_hash)
+
+    assert result == (
+        "VALIDATION_UNKNOWN" if readback == "unknown" else "VALIDATION_REFUSED"
+    )
+    relay.store.read_attempt_by_id.assert_called_once_with(first.attempt_id)
+    assert relay.store.open_attempt.call_count == 2
+    replacement = relay.store.open_attempt.call_args.args[1]
+    assert replacement.replaces == first.attempt_id
+    relay.store.authorize_send.assert_not_called()
+    relay.send.assert_not_called()
 
 
 def test_fenced(relay):
@@ -348,13 +650,14 @@ def test_live_attempt_progresses_when_finalized_precondition_is_false(
 
     finalized = replace(view, proof=replace(view.proof, precondition_code=precondition))
     if replace_live_attempt:
-        worker.sign.return_value = b"replacement"
+        worker.store.read_attempt_by_id.return_value = first
         result = worker.step(item, finalized, replace_hash=first.tx_hash)
         assert result == "SUBMITTED"
         replacement_tx = worker.store.open_attempt.call_args.args[1]
         assert replacement_tx.replaces == first.attempt_id
         assert replacement_tx.nonce == first.nonce
-        worker.send.assert_called_once_with(b"replacement")
+        worker.store.read_attempt_by_id.assert_called_once_with(first.attempt_id)
+        worker.send.assert_called_once_with(replacement_tx.signed_tx)
     else:
         assert worker.step(item, finalized) == "SUBMITTED"
         worker.store.open_attempt.assert_called_once()
@@ -480,7 +783,7 @@ def test_restart_using_only_lane(relay):
     assert restarted.resume(1, lambda item: VIEW) == "SUBMITTED"
     db.read_pending.assert_called_once_with(ITEM.action_ref)
     db.next_pending.assert_not_called()
-    restarted.send.assert_called_once_with(b"signed")
+    restarted.send.assert_called_once_with(_SIGNED)
     assert db.open_attempt.call_count == 1
     assert db.authorize_send.call_count == 2
 
@@ -794,3 +1097,30 @@ def test_restart_fails_closed_when_open_action_lookup_is_not_exact(relay, pendin
     db.authorize_send.assert_not_called()
     db.record_outcome.assert_not_called()
     assert row.action_ref == ITEM.action_ref
+
+@pytest.mark.parametrize("unproven", ["quarantined_lane", "foreign_attempt_history"])
+def test_resume_does_not_advance_after_wait_without_safe_continuation(
+    relay, monkeypatch, unproven
+):
+    next_item = replace(ITEM, action_ref=UUID(int=99))
+    relay.store.next_pending.return_value = (ITEM, next_item)
+    if unproven == "quarantined_lane":
+        relay.store.read_lane.return_value = replace(
+            STATE, quarantine_reason="TEST_QUARANTINE"
+        )
+        relay.store.read_attempts.return_value = ()
+    else:
+        relay.store.read_lane.return_value = STATE
+        relay.store.read_attempts.return_value = (Mock(action_ref=UUID(int=99)),)
+
+    observed = []
+
+    def observe(item):
+        observed.append(item.action_ref)
+        return VIEW
+
+    monkeypatch.setattr(Relay, "step", lambda _self, _pending, _view: "WAIT")
+
+    assert relay.resume(2, observe) == "WAIT"
+    assert observed == [ITEM.action_ref]
+    relay.store.next_pending.assert_called_once()
