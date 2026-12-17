@@ -279,9 +279,17 @@ def test_scheduler_requires_one_attested_unresolved_operation(recovery, change):
     assert not starts
 
 
-def test_trace_links_real_checkout_translation_and_independent_counters(monkeypatch, capsys):
+@pytest.mark.parametrize("peer", ["idle", "running", "missing_report", "second_failure"])
+def test_trace_links_real_checkout_translation_and_independent_counters(
+    monkeypatch, capsys, peer, tmp_path, recovery
+):
     import asyncio
     import logging
+    import threading
+
+    from gpu_marketplace.manager.composition import SchedulerResourceAdapter
+    from gpu_marketplace.manager.resource_admission import ManagerResourceOwnershipError
+    from gpu_marketplace.manager.supervisor import ManagerGroup, ManagerSupervisor
 
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
@@ -301,6 +309,10 @@ def test_trace_links_real_checkout_translation_and_independent_counters(monkeypa
     handler = logging.StreamHandler()
     handler.setFormatter(JsonFormatter())
     logger.addHandler(handler)
+    supervisor_logger = logging.getLogger(ManagerSupervisor.__module__)
+    supervisor_logger.addHandler(handler)
+    monkeypatch.setattr(ManagerSupervisor, "_record_failure", trace._traced_failure)
+    monkeypatch.setattr(trace, "_arm", tmp_path / "not-armed")
 
     def unavailable():
         import psycopg
@@ -317,30 +329,72 @@ def test_trace_links_real_checkout_translation_and_independent_counters(monkeypa
             ManagerResourceBudget(ManagerResourceVector(4, 4, 4), {lane: one for lane in Lane}),
             lane_executors=executors,
         )
+        entered = threading.Event()
+        release = threading.Event()
+
+        def outbox(sink):
+            entered.set()
+            assert release.wait(10)
+            if peer == "second_failure":
+                db.read(lambda _: None, report=sink)
+
         try:
-            await owner.submit(Lane.OUTBOX, one,
-                               lambda: None, on_outcome=lambda _: None)
-            with pytest.raises(uow.DependencyUnavailable):
-                await owner.submit_db(Lane.SCHEDULER, one,
-                                      lambda sink: db.read(lambda _: None, report=sink),
-                                      on_outcome=lambda _: None)
-            snapshot = await owner.drain()
-            item, = snapshot.unresolved_db_ownership
-            assert snapshot.db_admissions_closed and item.disposition.value == "unresolved"
-            assert item.operation.operation_id == 2
+            if peer == "idle":
+                await owner.submit(Lane.OUTBOX, one, lambda: None, on_outcome=lambda _: None)
+            else:
+                other = owner.submit_db(Lane.OUTBOX, one, outbox, on_outcome=lambda _: None)
+                assert await asyncio.to_thread(entered.wait, 5)
+            scheduler = SchedulerResourceAdapter(owner, lambda _: None)
+            handle = scheduler.submit(lambda sink: db.read(lambda _: None, report=sink))
+            if peer != "running":
+                release.set()
+            if peer == "missing_report":
+                await other
+            elif peer == "second_failure":
+                with pytest.raises(uow.DependencyUnavailable):
+                    await other
+            with pytest.raises(ManagerResourceOwnershipError) as caught:
+                await scheduler.observe(handle)
+            assert caught.value.unresolved_operation_ids == ((2,) if peer == "idle" else (1, 2))
+            assert type(caught.value.__context__) is uow.DependencyUnavailable
+            ManagerSupervisor()._record_failure(ManagerGroup.SCHEDULING_ALLOCATION, caught.value)
         finally:
+            release.set()
+            snapshot = await owner.drain()
             for executor in executors.values():
                 await executor.shutdown()
+        assert snapshot.db_admissions_closed
+        item = snapshot.unresolved_db_ownership[-1]
+        assert item.disposition.value == "unresolved" and item.operation.operation_id == 2
 
     try:
         asyncio.run(run())
     finally:
+        supervisor_logger.removeHandler(handler)
         logger.removeHandler(handler)
         engine.dispose()
     captured = capsys.readouterr()
+    logs = [json.loads(line) for line in captured.err.splitlines()]
+    fatal, = [log for log in logs if log["event"] == "manager_group_fatal"]
+    if peer in {"missing_report", "second_failure"}:
+        assert "manager_operation_id" not in fatal
+        return
+    assert fatal["manager_operation_id"] == 2
+    assert fatal["ownership_lane"] == "scheduler"
+    assert fatal["disposition"] == "unresolved"
+    assert fatal["empty_evidence"] is True and fatal["conflict"] is False
     event = json.loads(captured.out)
-    worker = json.loads(captured.err.splitlines()[-1])
+    worker, = [log for log in logs if log["event"] == "bounded_executor_operation_failed"]
     assert event["checkout_error"] == "OperationalError"
     assert event["exception_type"] == worker["exception_type"] == "DependencyUnavailable"
     assert worker["manager_operation_id"] == event["manager_operation_id"] == 2
     assert worker["future_id"] == worker["operation_id"] == 1
+
+    # Replay the actual trace through the candidate with the fixture's Docker clock.
+    runtime, _, events, starts = recovery
+    for index, emitted in enumerate((event, worker, fatal)):
+        events[index] = dict(emitted, timestamp=events[index]["timestamp"])
+    record = {}
+    recover(runtime, record)
+    assert len(starts) == record["replacement_count"] == 1
+    assert (record["manager_operation_id"], record["executor_operation_id"]) == (2, 1)

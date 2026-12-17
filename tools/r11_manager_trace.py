@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 import threading
 import time
 from datetime import UTC, datetime
@@ -30,6 +31,8 @@ _ready = Path("/tmp/r11-ready")
 _release = Path("/tmp/r11-release")
 _fatal = threading.Event()
 _selected = threading.Lock()
+_active_lock = threading.Lock()
+_active_db = set()
 
 
 def _traced_checkout(session):
@@ -60,6 +63,9 @@ def _traced_checkout(session):
 
 def _traced_submit_db(self, lane, resources, operation, /, *args, **kwargs):
     def traced(sink, *operation_args, **operation_kwargs):
+        key = (id(self), sink._operation_id)
+        with _active_lock:
+            _active_db.add(key)
         _current.lane = lane.value
         try:
             return operation(sink, *operation_args, **operation_kwargs)
@@ -69,7 +75,8 @@ def _traced_submit_db(self, lane, resources, operation, /, *args, **kwargs):
             translated = type(error) is uow.DependencyUnavailable
             if translated:
                 error._r11_manager_id = sink._operation_id
-            print(json.dumps({
+                error._r11_owner = id(self)
+            sys.stdout.write(json.dumps({
                 "timestamp": datetime.now(UTC).isoformat(),
                 "event": "r11_manager_operation_failed",
                 "instrumentation": "r11_manager_trace_v2",
@@ -82,9 +89,12 @@ def _traced_submit_db(self, lane, resources, operation, /, *args, **kwargs):
                         None, "08001", "08003", "08006", "57P01", "57P02", "57P03"
                     )
                 ) else None,
-            }), flush=True)
+            }) + "\n")
+            sys.stdout.flush()
             raise
         finally:
+            with _active_lock:
+                _active_db.remove(key)
             _current.__dict__.clear()
 
     traced.__name__ = getattr(operation, "__name__", type(operation).__name__)
@@ -117,6 +127,36 @@ def _traced_failure(self, group, error):
             _fatal.set()
 
 
+def _scheduler_failure_record(error):
+    # SchedulerResourceAdapter.observe raises the admission-wide snapshot
+    # while handling the failed handle. It also contains live DB reservations.
+    cause = error.__context__
+    if type(cause) is not uow.DependencyUnavailable:
+        return None
+    failed_id = getattr(cause, "_r11_manager_id", None)
+    owner = getattr(cause, "_r11_owner", None)
+    if type(failed_id) is not int or owner is None:
+        return None
+    failed = None
+    with _active_lock:
+        for item in error.unresolved_ownership:
+            operation_id = item.operation.operation_id
+            if operation_id == failed_id:
+                if failed is not None:
+                    return None
+                failed = item
+            elif (
+                (owner, operation_id) not in _active_db
+                or item.disposition is not None
+                or item.evidence
+                or item.conflicting_reports
+            ):
+                # A missing report alone cannot distinguish a running peer
+                # from a completed operation with unknown cleanup.
+                return None
+    return failed
+
+
 def _trace_format(self, record):
     message = _format(self, record)
     if record.msg == "bounded_executor_operation_failed":
@@ -127,8 +167,10 @@ def _trace_format(self, record):
     if record.msg == "manager_group_fatal":
         error = getattr(_current, "failure", None)
         event = json.loads(message)
-        if type(error) is ManagerResourceOwnershipError and len(error.unresolved_ownership) == 1:
-            item, = error.unresolved_ownership
+        if type(error) is ManagerResourceOwnershipError:
+            item = _scheduler_failure_record(error)
+            if item is None:
+                return message
             event.update(manager_operation_id=item.operation.operation_id,
                          ownership_lane=item.operation.lane.value,
                          disposition=getattr(item.disposition, "value", None),
