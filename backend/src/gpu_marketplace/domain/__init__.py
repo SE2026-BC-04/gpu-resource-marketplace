@@ -24,6 +24,7 @@ from gpu_marketplace.domain.identity import (
 )
 from gpu_marketplace.domain.jobs import Job, SimulationReference
 from gpu_marketplace.domain.listings import GpuListing
+from gpu_marketplace.domain.provider_registrations import IndexerStreamVerification, ProviderRegistration
 from gpu_marketplace.domain.storage import StorageObject, StorageOperation, StorageQuota
 from gpu_marketplace.domain.wallet import WalletBinding, WalletChallenge
 
@@ -44,8 +45,10 @@ __all__ = [
     "GpuListing",
     "IndexerCheckpoint",
     "IndexerInitializationChange",
+    "IndexerStreamVerification",
     "Job",
     "JobReputationContribution",
+    "ProviderRegistration",
     "ResultInbox",
     "RetentionException",
     "Role",
