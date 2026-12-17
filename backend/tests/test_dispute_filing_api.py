@@ -408,3 +408,31 @@ def test_inconsistent_state_readback_never_claims_success(
     assert response.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
     assert len(filer.calls) == 1
     assert len(reader.calls) == 1
+
+def test_resolved_postcommit_readback_preserves_authoritative_state() -> None:
+    resolved_at = datetime(2026, 12, 10, 12, 0, 0, 654321, tzinfo=UTC)
+    reader = FakeReader(
+        record=DisputeReadRecord(
+            id=DISPUTE_ID,
+            job_id=JOB_ID,
+            status="RESOLVED",
+            decision="UPHELD",
+            reason=REASON,
+            filed_at=FILED_AT,
+            resolved_at=resolved_at,
+            decision_reason="The signed result was upheld.",
+        )
+    )
+    filer = FakeFiler()
+
+    with client_for(filer, reader) as client:
+        response = client.post(
+            f"/api/v1/jobs/{JOB_ID}/dispute", json={"reason": REASON}
+        )
+
+    assert response.status_code == 201
+    assert response.json()["status"] == "RESOLVED"
+    assert response.json()["decision"] == "UPHELD"
+    assert response.json()["resolved_at"] == resolved_at.isoformat().replace("+00:00", "Z")
+    assert len(filer.calls) == 1
+    assert len(reader.calls) == 1

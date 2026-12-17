@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from datetime import datetime
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -281,11 +282,22 @@ def _valid_reason(value: object) -> bool:
 
 
 def _is_filed_readback(record: object, outcome: Filed, reason: str) -> bool:
+    if type(record) is not DisputeReadRecord:
+        return False
+
+    state_is_consistent = (
+        record.status == "OPEN"
+        and record.decision is None
+        and record.resolved_at is None
+    ) or (
+        record.status == "RESOLVED"
+        and record.decision in {"UPHELD", "REJECTED"}
+        and isinstance(record.resolved_at, datetime)
+    )
     return (
-        type(record) is DisputeReadRecord
+        state_is_consistent
         and record.id == outcome.dispute_id
         and record.job_id == outcome.job_id
-        and record.status in {"OPEN", "RESOLVED"}
         and record.reason == reason
     )
 
