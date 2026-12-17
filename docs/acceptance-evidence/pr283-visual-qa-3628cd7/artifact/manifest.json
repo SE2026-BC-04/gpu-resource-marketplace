@@ -1,0 +1,748 @@
+{
+  "revision": "3628cd7ea1a7520aa862bc1d0a31e15a750978b5",
+  "tree": "c6a05955f8a35299f8e5f5b987278d1576284294",
+  "baseMain": "7bc13cc8c97a98d628be963cacaf6650329d5a4d",
+  "browser": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.8078.80 Safari/537.36",
+  "data": "Synthetic deterministic Client accounts, Jobs and dispute projections through Playwright route mocks; no live customer data or native backend acceptance.",
+  "viewports": [
+    {
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "width": 1280,
+      "height": 800
+    },
+    {
+      "width": 768,
+      "height": 1024
+    },
+    {
+      "width": 390,
+      "height": 844
+    },
+    {
+      "width": 360,
+      "height": 800
+    },
+    {
+      "width": 681,
+      "height": 900
+    },
+    {
+      "width": 700,
+      "height": 900
+    }
+  ],
+  "screens": [
+    "client-dashboard",
+    "my-jobs",
+    "job-details",
+    "job-history"
+  ],
+  "layout": [
+    {
+      "screen": "client-dashboard",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "document": {
+        "width": 1440,
+        "height": 914
+      },
+      "bodyWidth": 1440,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "my-jobs",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "document": {
+        "width": 1440,
+        "height": 1166
+      },
+      "bodyWidth": 1440,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "job-details",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "document": {
+        "width": 1440,
+        "height": 1680
+      },
+      "bodyWidth": 1440,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "job-history",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "document": {
+        "width": 1440,
+        "height": 900
+      },
+      "bodyWidth": 1440,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "client-dashboard",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "document": {
+        "width": 1280,
+        "height": 901
+      },
+      "bodyWidth": 1280,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "my-jobs",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "document": {
+        "width": 1280,
+        "height": 1153
+      },
+      "bodyWidth": 1280,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "job-details",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "document": {
+        "width": 1280,
+        "height": 1667
+      },
+      "bodyWidth": 1280,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "job-history",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "document": {
+        "width": 1280,
+        "height": 800
+      },
+      "bodyWidth": 1280,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "client-dashboard",
+      "viewport": {
+        "width": 768,
+        "height": 1024
+      },
+      "document": {
+        "width": 768,
+        "height": 1024
+      },
+      "bodyWidth": 768,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "my-jobs",
+      "viewport": {
+        "width": 768,
+        "height": 1024
+      },
+      "document": {
+        "width": 768,
+        "height": 1125
+      },
+      "bodyWidth": 768,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "job-details",
+      "viewport": {
+        "width": 768,
+        "height": 1024
+      },
+      "document": {
+        "width": 768,
+        "height": 1629
+      },
+      "bodyWidth": 768,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "job-history",
+      "viewport": {
+        "width": 768,
+        "height": 1024
+      },
+      "document": {
+        "width": 768,
+        "height": 1024
+      },
+      "bodyWidth": 768,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "client-dashboard",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "document": {
+        "width": 390,
+        "height": 1545
+      },
+      "bodyWidth": 390,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "my-jobs",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "document": {
+        "width": 390,
+        "height": 1652
+      },
+      "bodyWidth": 390,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "job-details",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "document": {
+        "width": 390,
+        "height": 2369
+      },
+      "bodyWidth": 390,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "job-history",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "document": {
+        "width": 390,
+        "height": 1319
+      },
+      "bodyWidth": 390,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "client-dashboard",
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "document": {
+        "width": 360,
+        "height": 1809
+      },
+      "bodyWidth": 360,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "my-jobs",
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "document": {
+        "width": 360,
+        "height": 1652
+      },
+      "bodyWidth": 360,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "job-details",
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "document": {
+        "width": 360,
+        "height": 2369
+      },
+      "bodyWidth": 360,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "job-history",
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "document": {
+        "width": 360,
+        "height": 1378
+      },
+      "bodyWidth": 360,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "client-dashboard",
+      "viewport": {
+        "width": 681,
+        "height": 900
+      },
+      "document": {
+        "width": 681,
+        "height": 1153
+      },
+      "bodyWidth": 681,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "my-jobs",
+      "viewport": {
+        "width": 681,
+        "height": 900
+      },
+      "document": {
+        "width": 681,
+        "height": 1298
+      },
+      "bodyWidth": 681,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "job-details",
+      "viewport": {
+        "width": 681,
+        "height": 900
+      },
+      "document": {
+        "width": 681,
+        "height": 1797
+      },
+      "bodyWidth": 681,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "job-history",
+      "viewport": {
+        "width": 681,
+        "height": 900
+      },
+      "document": {
+        "width": 681,
+        "height": 1033
+      },
+      "bodyWidth": 681,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "client-dashboard",
+      "viewport": {
+        "width": 700,
+        "height": 900
+      },
+      "document": {
+        "width": 700,
+        "height": 1154
+      },
+      "bodyWidth": 700,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "my-jobs",
+      "viewport": {
+        "width": 700,
+        "height": 900
+      },
+      "document": {
+        "width": 700,
+        "height": 1301
+      },
+      "bodyWidth": 700,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "job-details",
+      "viewport": {
+        "width": 700,
+        "height": 900
+      },
+      "document": {
+        "width": 700,
+        "height": 1801
+      },
+      "bodyWidth": 700,
+      "horizontalOverflow": false
+    },
+    {
+      "screen": "job-history",
+      "viewport": {
+        "width": 700,
+        "height": 900
+      },
+      "document": {
+        "width": 700,
+        "height": 980
+      },
+      "bodyWidth": 700,
+      "horizontalOverflow": false
+    }
+  ],
+  "expandedLayout": [
+    {
+      "width": 1440,
+      "documentWidth": 1440,
+      "bodyWidth": 1440,
+      "ariaExpanded": "true",
+      "panelHidden": false,
+      "horizontalOverflow": false
+    },
+    {
+      "width": 1280,
+      "documentWidth": 1280,
+      "bodyWidth": 1280,
+      "ariaExpanded": "true",
+      "panelHidden": false,
+      "horizontalOverflow": false
+    },
+    {
+      "width": 768,
+      "documentWidth": 768,
+      "bodyWidth": 768,
+      "ariaExpanded": "true",
+      "panelHidden": false,
+      "horizontalOverflow": false
+    },
+    {
+      "width": 390,
+      "documentWidth": 390,
+      "bodyWidth": 390,
+      "ariaExpanded": "true",
+      "panelHidden": false,
+      "horizontalOverflow": false
+    },
+    {
+      "width": 360,
+      "documentWidth": 360,
+      "bodyWidth": 360,
+      "ariaExpanded": "true",
+      "panelHidden": false,
+      "horizontalOverflow": false
+    },
+    {
+      "width": 681,
+      "documentWidth": 681,
+      "bodyWidth": 681,
+      "ariaExpanded": "true",
+      "panelHidden": false,
+      "horizontalOverflow": false
+    },
+    {
+      "width": 700,
+      "documentWidth": 700,
+      "bodyWidth": 700,
+      "ariaExpanded": "true",
+      "panelHidden": false,
+      "horizontalOverflow": false
+    }
+  ],
+  "panelStateOpen": {
+    "ariaExpanded": "true",
+    "hidden": false,
+    "statusAnnouncements": 1,
+    "identityTop": 436.609375,
+    "toggleTop": 436.609375
+  },
+  "pendingState": {
+    "expanded": "true",
+    "hidden": false
+  },
+  "focusSequence": [
+    {
+      "tag": "A",
+      "text": "FFoxismGPU MARKETPLACE",
+      "label": "Foxism workspace home",
+      "visibleRing": true
+    },
+    {
+      "tag": "A",
+      "text": "\u2302Workspace",
+      "label": null,
+      "visibleRing": true
+    },
+    {
+      "tag": "A",
+      "text": "\u25a4GPU Listings",
+      "label": null,
+      "visibleRing": true
+    },
+    {
+      "tag": "A",
+      "text": "\u25f7My Jobs",
+      "label": null,
+      "visibleRing": true
+    },
+    {
+      "tag": "A",
+      "text": "\u21baJob History",
+      "label": null,
+      "visibleRing": true
+    },
+    {
+      "tag": "A",
+      "text": "\u25c7ExplorerSETUP",
+      "label": null,
+      "visibleRing": true
+    },
+    {
+      "tag": "BUTTON",
+      "text": "Export Job History (CSV)",
+      "label": null,
+      "visibleRing": true
+    },
+    {
+      "tag": "BUTTON",
+      "text": "\u0110\u0103ng xu\u1ea5t",
+      "label": null,
+      "visibleRing": true
+    },
+    {
+      "tag": "A",
+      "text": "Open Jobs",
+      "label": null,
+      "visibleRing": true
+    },
+    {
+      "tag": "SELECT",
+      "text": "All historyCompletedFailedCancelled",
+      "label": "Filter history by status",
+      "visibleRing": true
+    },
+    {
+      "tag": "INPUT",
+      "text": "",
+      "label": "Search loaded Job IDs",
+      "visibleRing": true
+    },
+    {
+      "tag": "A",
+      "text": "33333333-3333-4333-8333-333333333361",
+      "label": "View details for Job 33333333-3333-4333-8333-333333333361",
+      "visibleRing": true
+    },
+    {
+      "tag": "BUTTON",
+      "text": "Hide dispute status",
+      "label": null,
+      "visibleRing": true
+    }
+  ],
+  "dashboardStates": [
+    "loading",
+    "empty",
+    "error"
+  ],
+  "ownerIsolation": {
+    "secondClient": "visual-client-two",
+    "visibleJob": "33333333-3333-4333-8333-333333333371",
+    "priorOwnerJobHidden": true,
+    "disputeAudit": [
+      {
+        "owner": "visual-client-one",
+        "jobId": "33333333-3333-4333-8333-333333333361",
+        "authPresent": true
+      },
+      {
+        "owner": "visual-client-one",
+        "jobId": "33333333-3333-4333-8333-333333333361",
+        "authPresent": true
+      },
+      {
+        "owner": "visual-client-one",
+        "jobId": "33333333-3333-4333-8333-333333333361",
+        "authPresent": true
+      },
+      {
+        "owner": "visual-client-one",
+        "jobId": "33333333-3333-4333-8333-333333333361",
+        "authPresent": true
+      },
+      {
+        "owner": "visual-client-one",
+        "jobId": "33333333-3333-4333-8333-333333333361",
+        "authPresent": true
+      },
+      {
+        "owner": "visual-client-two",
+        "jobId": "33333333-3333-4333-8333-333333333371",
+        "authPresent": true
+      },
+      {
+        "owner": "visual-client-two",
+        "jobId": "33333333-3333-4333-8333-333333333371",
+        "authPresent": true
+      }
+    ]
+  },
+  "requestFailures": [
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/gpu-listings?scope=marketplace&limit=20&status=ACTIVE",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/gpu-listings?scope=marketplace&limit=20&status=ACTIVE",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/gpu-listings?scope=marketplace&limit=20&status=ACTIVE",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/gpu-listings?scope=marketplace&limit=20&status=ACTIVE",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/gpu-listings?scope=marketplace&limit=20&status=ACTIVE",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/gpu-listings?scope=marketplace&limit=20&status=ACTIVE",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/gpu-listings?scope=marketplace&limit=20&status=ACTIVE",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs/33333333-3333-4333-8333-333333333361/dispute",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "url": "http://localhost:8000/api/v1/jobs?scope=mine&limit=20",
+      "error": "net::ERR_ABORTED"
+    }
+  ],
+  "pageErrors": []
+}
