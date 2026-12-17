@@ -330,6 +330,25 @@ def test_invalid_or_unavailable_validation_never_persists_or_authorizes_send(rel
     candidate.send.assert_not_called()
 
 
+def test_duplicate_signer_binding_refuses_before_state_or_send(relay):
+    def duplicate_signer(action, attempt, previous):
+        context = _validation_context(action, attempt, previous)
+        binding = context.binding
+        holders = dict(binding.role_holders)
+        lanes = dict(binding.lanes)
+        holders[p.SignerRole.BINDER] = holders[p.SignerRole.REGISTRAR]
+        lanes[p.SignerRole.BINDER] = p.LaneKey(binding.chain_id, holders[p.SignerRole.BINDER])
+        return replace(context, binding=RelayManifestBinding(
+            binding.chain_id, binding.deployment_id, binding.contracts,
+            binding.role_contracts, holders, lanes,
+        ))
+
+    candidate = replace(relay, validation_context=duplicate_signer)
+    assert candidate.step(ITEM, VIEW) == "VALIDATION_REFUSED"
+    assert relay.store.open_attempt.call_count == 0
+    assert relay.store.authorize_send.call_count == 0
+    relay.send.assert_not_called()
+
 def test_persisted_rebroadcast_is_revalidated_before_fresh_authorization(relay):
     db = relay.store
     row = p.StoredAttempt(
