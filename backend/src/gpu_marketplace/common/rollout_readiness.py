@@ -48,7 +48,7 @@ PHASE2_ROLLOUT_REVISION = "0015_job_purge"
 # Approved descendants of the Phase 2 pin. The pin and the Phase 2 matrix stay as they are: a descendant is accepted
 # only by its exact id, in an unbroken chain from the pin, and adds the ``RUNTIME_GRANTS`` of the chain so far (TV2 owner
 # decision for B-DIS-SCHEMA, 2026-12-09). Nothing here lets a later revision in without review.
-APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations", "0026_b_admit_admission")
+APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation")
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
 HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
@@ -255,6 +255,11 @@ class ProblemCode(StrEnum):
     ADMISSION_PRIVILEGES = "ADMISSION_PRIVILEGES"
     ADMISSION_EXECUTE = "ADMISSION_EXECUTE"
     ADMISSION_POLICY = "ADMISSION_POLICY"
+    SETTLEMENT_FUNCTION = "SETTLEMENT_FUNCTION"
+    SETTLEMENT_EXECUTE = "SETTLEMENT_EXECUTE"
+    SETTLEMENT_TRIGGER = "SETTLEMENT_TRIGGER"
+    SETTLEMENT_POLICY = "SETTLEMENT_POLICY"
+    SETTLEMENT_INDEX = "SETTLEMENT_INDEX"
     PROVIDER_COLUMN_MISSING = "PROVIDER_COLUMN_MISSING"
     PROVIDER_COLUMN_SHAPE = "PROVIDER_COLUMN_SHAPE"
     PROVIDER_CONSTRAINT_MISSING = "PROVIDER_CONSTRAINT_MISSING"
@@ -465,11 +470,18 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
         _provider_registration_shape(connection, found)
     if admitted:  # the capability of 0026; its trigger guards were judged with the others above
         _admission_shape(connection, found)
+    if _has_settlement(deployed):  # the SETTLE policy, backstop, index and owner functions of 0027
+        found.extend(settlement_problems(connection))
 
 
 def _has_provider_registrations(deployed: str | None) -> bool:
     order = APPROVED_DESCENDANT_REVISIONS
     return deployed in order and order.index(deployed) >= order.index(PROVIDER_REVISION)
+
+
+def _has_settlement(deployed: str | None) -> bool:
+    order = APPROVED_DESCENDANT_REVISIONS
+    return deployed in order and order.index(deployed) >= order.index(SETTLEMENT_REVISION)
 
 
 def _has_admission(deployed: str | None) -> bool:
@@ -1048,6 +1060,15 @@ _QUOTE_PREDICATE_QUERY = text("""
 """)
 
 
+def listing_version_shape_problems(connection: Connection) -> list[Problem]:
+    """The columns, CHECKs and quote-guard predicate of 0024 only. A later revision judges every trigger of its tables
+    itself (``listing_version_problems`` judges ``escrow_intents`` with the guards of 0024 alone, so it reads the triggers
+    that 0026 adds to that table as drift)."""
+    found: list[Problem] = []
+    _listing_version_shape(connection, found)
+    return found
+
+
 def listing_version_problems(connection: Connection) -> list[Problem]:
     """Everything 0024 adds, for that revision's readback (catalog reads only).
 
@@ -1270,6 +1291,131 @@ def _admission_shape(connection: Connection, found: list[Problem]) -> None:
         or not re.fullmatch(r"\(*\(?kind\)?(::[a-z ]+)? = 'BIND'(::[a-z ]+)?\)*", expression)
     ):
         found.append(Problem(ProblemCode.ADMISSION_POLICY, admission_capability.OWNER_POLICY))
+
+
+# Revision 0027: the SETTLE backstop (``TV2_B_SETTLE_*``, #290). The pins are read from the catalog: the backstop body by
+# SHA-256, the trigger by timing, event, enabled state and WHEN predicate, the policy by command, roles and check, the index
+# by columns and predicate. The two owner-owned inputs (freshness bound, BIND digest) pin their shape, never their body: the
+# body is the owner's approved value and ships returning NULL, which keeps the production enqueue closed.
+SETTLEMENT_REVISION = "0027_settlement_obligation"
+SETTLEMENT_FUNCTION_NAME = "fn_chain_actions_settle_backstop"
+SETTLEMENT_TRIGGER_NAME = "trg_chain_actions_settle_backstop"
+SETTLEMENT_POLICY_NAME = "pl_chain_actions_manager_settle_insert"
+SETTLEMENT_INDEX_NAME = "ix_escrow_intents_settle_discovery"
+SETTLEMENT_BACKSTOP_FINGERPRINT = "385c00f3f804eb73afcc2ba852bc5d5ab7cb77a3b98089bd10d00aaebd82a76b"
+SETTLEMENT_INPUTS = {"fn_settle_checkpoint_max_age_seconds": 0, "fn_settle_bind_digest": 4}  # name: argument count
+
+_SETTLEMENT_TRIGGER_QUERY = text("""
+    SELECT t.tgenabled = 'O' AS enabled, t.tgtype AS type, NOT t.tgisinternal AS user_defined,
+           p.proname AS function_name, pg_catalog.substring(pg_catalog.pg_get_triggerdef(t.oid), ' WHEN (.*) EXECUTE (FUNCTION|PROCEDURE) ') AS predicate
+    FROM pg_catalog.pg_trigger AS t JOIN pg_catalog.pg_proc AS p ON p.oid = t.tgfoid
+    WHERE t.tgrelid = 'public.chain_actions'::pg_catalog.regclass AND t.tgname = :name
+""")
+_SETTLEMENT_POLICY_QUERY = text("""
+    SELECT pol.polcmd AS command, pol.polpermissive AS permissive,
+           (SELECT array_agg(CASE WHEN o = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(o)::text END ORDER BY 1)
+            FROM unnest(pol.polroles) AS o) AS roles,
+           pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) AS using_expression,
+           pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) AS check_expression
+    FROM pg_catalog.pg_policy AS pol
+    WHERE pol.polrelid = 'public.chain_actions'::pg_catalog.regclass AND pol.polname = :name
+""")
+_SETTLEMENT_INDEX_QUERY = text("""
+    SELECT i.indisvalid AS valid, i.indisready AS ready, i.indisunique AS is_unique, i.indnatts AS width,
+           pg_catalog.pg_get_indexdef(i.indexrelid, 1, true) AS first_column,
+           pg_catalog.pg_get_indexdef(i.indexrelid, 2, true) AS second_column,
+           pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS predicate,
+           (SELECT amname FROM pg_catalog.pg_am WHERE oid = c.relam) AS method
+    FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_index AS i ON i.indexrelid = c.oid
+    WHERE c.relnamespace = 'public'::pg_catalog.regnamespace AND c.relname = :name
+      AND i.indrelid = 'public.escrow_intents'::pg_catalog.regclass
+""")
+_SETTLEMENT_FUNCTION_QUERY = text("""
+    SELECT p.proname AS name, p.pronargs AS arguments, p.prosecdef AS definer, p.proconfig AS config,
+           p.prosrc AS body, p.provolatile AS volatility, p.proisstrict AS strict,
+           (SELECT lanname FROM pg_catalog.pg_language WHERE oid = p.prolang) AS language,
+           pg_catalog.pg_get_userbyid(p.proowner)::text AS owner,
+           ARRAY(SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee)::text END
+                 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS a
+                 WHERE a.privilege_type = 'EXECUTE' ORDER BY 1) AS executors
+    FROM pg_catalog.pg_proc AS p
+    WHERE p.pronamespace = 'public'::pg_catalog.regnamespace AND p.proname = ANY(CAST(:names AS text[]))
+""")
+
+
+def settlement_problems(connection: Connection) -> list[Problem]:
+    """Everything 0027 adds, read back from the catalog (catalog reads only)."""
+    found: list[Problem] = []
+    manager = RoleNames().manager_group
+    rows = {
+        row["name"]: row
+        for row in connection.execute(
+            _SETTLEMENT_FUNCTION_QUERY, {"names": [SETTLEMENT_FUNCTION_NAME, *SETTLEMENT_INPUTS]}
+        ).mappings()
+    }
+    backstop = rows.get(SETTLEMENT_FUNCTION_NAME)
+    if (
+        backstop is None
+        or backstop["definer"]
+        or backstop["language"] != "plpgsql"
+        or backstop["volatility"] != "v"
+        or backstop["strict"]
+        or backstop["config"] != _FUNCTION_CONFIG
+        or hashlib.sha256(backstop["body"].encode("utf-8")).hexdigest() != SETTLEMENT_BACKSTOP_FINGERPRINT
+    ):
+        found.append(Problem(ProblemCode.SETTLEMENT_FUNCTION, SETTLEMENT_FUNCTION_NAME))
+    elif backstop["executors"] != [backstop["owner"]]:
+        found.append(Problem(ProblemCode.SETTLEMENT_EXECUTE, SETTLEMENT_FUNCTION_NAME))
+    for name, arguments in SETTLEMENT_INPUTS.items():
+        row = rows.get(name)
+        if (
+            row is None
+            or row["definer"]
+            or row["language"] != "sql"
+            or row["strict"]
+            or row["arguments"] != arguments
+            or row["config"] != _FUNCTION_CONFIG
+        ):
+            found.append(Problem(ProblemCode.SETTLEMENT_FUNCTION, name))
+        elif sorted(row["executors"]) != sorted({row["owner"], manager}):
+            found.append(Problem(ProblemCode.SETTLEMENT_EXECUTE, name))
+    trigger = connection.execute(_SETTLEMENT_TRIGGER_QUERY, {"name": SETTLEMENT_TRIGGER_NAME}).mappings().one_or_none()
+    predicate = squash(trigger["predicate"] or "") if trigger is not None else ""
+    if (
+        trigger is None
+        or not trigger["enabled"]
+        or not trigger["user_defined"]
+        or trigger["type"] != 7  # ROW | BEFORE | INSERT
+        or trigger["function_name"] != SETTLEMENT_FUNCTION_NAME
+        or not re.fullmatch(r"\(*\(?new\.kind\)?(::[a-z ]+)? = 'SETTLE'(::[a-z ]+)?\)*", predicate)
+    ):
+        found.append(Problem(ProblemCode.SETTLEMENT_TRIGGER, SETTLEMENT_TRIGGER_NAME))
+    policy = connection.execute(_SETTLEMENT_POLICY_QUERY, {"name": SETTLEMENT_POLICY_NAME}).mappings().one_or_none()
+    check = squash(policy["check_expression"] or "") if policy is not None else ""
+    if (
+        policy is None
+        or policy["command"] != "a"
+        or not policy["permissive"]
+        or policy["roles"] != [manager]
+        or policy["using_expression"] is not None
+        or not re.fullmatch(r"\(*\(?kind\)?(::[a-z ]+)? = 'SETTLE'(::[a-z ]+)?\)*", check)
+    ):
+        found.append(Problem(ProblemCode.SETTLEMENT_POLICY, SETTLEMENT_POLICY_NAME))
+    index = connection.execute(_SETTLEMENT_INDEX_QUERY, {"name": SETTLEMENT_INDEX_NAME}).mappings().one_or_none()
+    pred = squash(index["predicate"] or "") if index is not None else ""
+    if (
+        index is None
+        or not index["valid"]
+        or not index["ready"]
+        or index["is_unique"]
+        or index["width"] != 2
+        or index["method"] != "btree"
+        or (index["first_column"], index["second_column"]) != ("decided_at", "intent_id")
+        or not all(literal in pred for literal in ("'ADMITTED'", "'ABORTED_NO_JOB'", "state"))
+        or "'PENDING'" in pred
+    ):
+        found.append(Problem(ProblemCode.SETTLEMENT_INDEX, SETTLEMENT_INDEX_NAME))
+    return found
 
 
 # Revision 0025: the provider store and the stream verification. Columns, constraints and the partial index are read back
