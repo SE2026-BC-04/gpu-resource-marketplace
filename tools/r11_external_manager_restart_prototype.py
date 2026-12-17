@@ -20,6 +20,40 @@ from uuid import uuid4
 from tools.r11_process_recovery import ROOT, _R11Runtime, _execute_case, r11_runtime
 
 
+def _compile_python_payload(name: str, source: str) -> str:
+    compile(source, name, "exec")
+    return source
+
+
+def _scheduler_checkout_barrier_payload() -> str:
+    return _compile_python_payload(
+        "<wave04-scheduler-checkout-barrier>",
+        "\n".join(
+            (
+                "from pathlib import Path",
+                "import time",
+                "Path('/tmp/wave04-arm').touch()",
+                "for _ in range(200):",
+                "    if Path('/tmp/wave04-ready').exists(): break",
+                "    time.sleep(.05)",
+                "else: raise TimeoutError",
+            )
+        ),
+    )
+
+
+def _release_checkout_payload() -> str:
+    return _compile_python_payload(
+        "<wave04-release-checkout>",
+        "from pathlib import Path; Path('/tmp/wave04-release').touch()",
+    )
+
+
+def test_wave04_python_payloads_compile_before_native_execution() -> None:
+    compile(_scheduler_checkout_barrier_payload(), "<scheduler-barrier>", "exec")
+    compile(_release_checkout_payload(), "<release-checkout>", "exec")
+
+
 @pytest.fixture(scope="module", autouse=True)
 def scheduler_overlay():
     with pytest.MonkeyPatch.context() as patch:
@@ -92,16 +126,15 @@ def _case_external_restart(runtime: _R11Runtime) -> None:
         raise AssertionError("Prototype requires one test-owned PostgreSQL volume")
 
     allocation, _ = identities(runtime, job_id)
+    scheduler_barrier = _scheduler_checkout_barrier_payload()
     runtime._require(runtime._compose(
         "exec", "-T", "manager", "python", "-c",
-        "from pathlib import Path\\nimport time\\nPath('/tmp/wave04-arm').touch()\\n"
-        "for _ in range(200):\\n if Path('/tmp/wave04-ready').exists(): break\\n"
-        " time.sleep(.05)\\nelse: raise TimeoutError",
+        scheduler_barrier,
     ), "scheduler checkout barrier")
     postgres_kill = runtime._kill("postgres")
     runtime._require(runtime._compose(
         "exec", "-T", "manager", "python", "-c",
-        "from pathlib import Path; Path('/tmp/wave04-release').touch()",
+        _release_checkout_payload(),
     ), "release checkout during outage")
     ready_down = runtime._http_status(runtime.api_base + "/health/ready")
     if ready_down["status"] != 503:
