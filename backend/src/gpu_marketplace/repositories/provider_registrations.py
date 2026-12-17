@@ -200,7 +200,8 @@ _ROW_FOR_WORKER = text(
     " WHERE chain_id = :chain_id AND contract = :contract AND deployment_id = :deployment_id"
     " AND worker_id = :worker_id"
 )
-# The guard's own predicate of the no-event clear (``0025``), read-only, with the columns the Manager may read.
+# The guard's own predicate of the no-event clear (``0025`` with the quarantine condition of ``0029``), read-only, with
+# the columns the Manager may read. A closed action that carries a ``quarantine_reason`` is never evidence.
 _NO_EVENT_CLOSE = text(
     "SELECT r.id, r.worker_id, r.pending_kind, r.pending_action_id, r.pending_action_digest,"
     " r.pending_expected_version FROM public.provider_registrations AS r"
@@ -211,7 +212,7 @@ _NO_EVENT_CLOSE = text(
     " WHERE r.id = :id AND r.chain_id = :chain_id AND r.contract = :contract AND r.deployment_id = :deployment_id"
     " AND r.pending_action_id = :action_id AND r.pending_action_digest = :action_digest"
     " AND r.pending_kind <> 'REGISTER' AND a.state = 'NOT_APPLICABLE'"
-    " AND a.precondition_code = 'PROVIDER_VERSION_PASSED'"
+    " AND a.precondition_code = 'PROVIDER_VERSION_PASSED' AND a.quarantine_reason IS NULL"
 )
 _OBLIGATION = text(
     "SELECT id, worker_id, chain_id, contract, deployment_id, provider_ref, pending_action_id, pending_kind,"
@@ -454,7 +455,9 @@ class PostgresProviderPreparationStore(_Store):
 
         One read under the shared stream fence of exactly the predicate the ``0025`` guard applies: the registration
         is pending on this action, the kind is not a register, and the ``chain_actions`` row of the same stream, action
-        id, digest, kind and obligation is ``NOT_APPLICABLE`` with ``PROVIDER_VERSION_PASSED``. It is an early answer
+        id, digest, kind and obligation is ``NOT_APPLICABLE`` with ``PROVIDER_VERSION_PASSED`` and carries no
+        ``quarantine_reason`` (the Manager reads it since ``0029``; a role that cannot read it raises
+        :class:`ProviderStoreUnavailable`, never evidence). It is an early answer
         only: the guard re-judges the clear itself (version, fence, quarantine), so a ``None`` here is final for this
         read and a value never replaces the guard. Needs no grant beyond ``0025``. An unreadable store raises
         :class:`ProviderStoreUnavailable`.

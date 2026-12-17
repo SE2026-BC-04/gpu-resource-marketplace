@@ -90,8 +90,9 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         "0023_escrow_intent_schema",
         "0024_listing_versions",
         "0025_provider_registrations",
+        "0029_provider_quarantine_guard",
     )
-    assert script.get_heads() == ["0025_provider_registrations"]
+    assert script.get_heads() == ["0029_provider_quarantine_guard"]
     graph = readiness.load_rollout_graph(script)
     assert graph is not None
     dispute = script.get_revision("0016_dispute_schema").module.RUNTIME_GRANTS
@@ -104,6 +105,7 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
     intent = script.get_revision("0023_escrow_intent_schema").module.RUNTIME_GRANTS
     listing = script.get_revision("0024_listing_versions").module.RUNTIME_GRANTS
     provider = script.get_revision("0025_provider_registrations").module.RUNTIME_GRANTS
+    quarantine = script.get_revision("0029_provider_quarantine_guard").module.RUNTIME_GRANTS
     assert graph.descendants == {
         "0016_dispute_schema": dispute,
         "0017_admin_aggregate_grants": dispute + admin,
@@ -115,6 +117,7 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         "0023_escrow_intent_schema": dispute + admin + receipt + storage + chain_index + wallet + relay + intent,
         "0024_listing_versions": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing,
         "0025_provider_registrations": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing + provider,
+        "0029_provider_quarantine_guard": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing + provider + quarantine,
     }
     assert script.get_revision("0016_dispute_schema").down_revision == PHASE2_ROLLOUT_REVISION
 
@@ -203,7 +206,30 @@ def test_the_provider_registration_fingerprints_match_the_reviewed_migration() -
     ):
         assert re.search(rf"\${tag}\$(.*?)\${tag}\$", statement, re.DOTALL).group(1) == bodies[name]
     assert {guard[2] for guard in readiness.PROVIDER_GUARDS} == set(bodies)
-    assert provider.APPROVED_HEADS == ("0025_provider_registrations",)
+    assert provider.APPROVED_HEADS == ("0025_provider_registrations", "0029_provider_quarantine_guard")
+
+
+def test_the_quarantine_guard_fingerprint_is_the_0025_body_with_the_one_added_condition() -> None:
+    script = repository_script()
+    provider = script.get_revision("0025_provider_registrations").module
+    quarantine = script.get_revision("0029_provider_quarantine_guard").module
+    body = quarantine.new_body(provider.PROVIDER_BODY)
+
+    assert set(readiness.PROVIDER_QUARANTINE_FINGERPRINTS) == {"fn_provider_registrations_guard"}
+    assert (
+        readiness.PROVIDER_QUARANTINE_FINGERPRINTS["fn_provider_registrations_guard"]
+        == hashlib.sha256(body.encode("utf-8")).hexdigest()
+    )
+    # the 0025 pin is unchanged, so a database at 0025 and one at 0029 are told apart
+    assert (
+        readiness.PROVIDER_FINGERPRINTS["fn_provider_registrations_guard"]
+        == hashlib.sha256(provider.PROVIDER_BODY.encode("utf-8")).hexdigest()
+    )
+    assert body != provider.PROVIDER_BODY and body.count("a.quarantine_reason IS NULL") == 1
+    assert body.replace("\n                    AND a.quarantine_reason IS NULL", "") == provider.PROVIDER_BODY
+    assert quarantine.RUNTIME_GRANTS == (("gpm_manager_rw", "SELECT", "chain_actions", ("quarantine_reason",)),)
+    assert quarantine.down_revision == "0025_provider_registrations"
+    assert quarantine.APPROVED_HEADS == ("0029_provider_quarantine_guard",)
 
 
 def test_the_pinned_recovery_function_fingerprints_match_the_reviewed_migration() -> None:
