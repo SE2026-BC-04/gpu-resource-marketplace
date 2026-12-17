@@ -3,9 +3,11 @@
 import json
 import subprocess
 import time
+from types import SimpleNamespace
 
 import pytest
 
+from tools import r11_manager_trace
 from tools.r11_process_recovery import _R11Runtime
 
 OUTAGE_STARTED_AT = "2026-12-17T00:00:01+00:00"
@@ -209,3 +211,28 @@ def test_external_recovery_bounds_replacement_to_remaining_deadline(recovery):
     recover(runtime, {}, deadline=time.monotonic() + 10)
     assert starts[0][0] == "manager"
     assert 1 <= starts[0][1] <= 10
+
+
+def test_r11_manager_trace_preserves_operation_failure_and_identity(monkeypatch, capsys):
+    sink = SimpleNamespace(_operation_id=42)
+
+    def submit_db(self, lane, resources, operation, /, *args, **kwargs):
+        return operation(sink, *args, **kwargs)
+
+    monkeypatch.setattr(r11_manager_trace, "_submit_db", submit_db)
+
+    def fail_operation(received_sink):
+        assert received_sink is sink
+        raise RuntimeError("sentinel")
+
+    with pytest.raises(RuntimeError, match="sentinel"):
+        r11_manager_trace._traced_submit_db(
+            object(), SimpleNamespace(value="scheduler"), object(), fail_operation
+        )
+    event = json.loads(capsys.readouterr().out)
+    assert event["event"] == "r11_manager_operation_failed"
+    assert event["instrumentation"] == "r11_manager_trace_v1"
+    assert event["manager_operation_id"] == 42
+    assert event["manager_lane"] == "scheduler"
+    assert event["exception_type"] == "RuntimeError"
+    assert event["timestamp"]

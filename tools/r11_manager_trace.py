@@ -6,7 +6,7 @@ import asyncio
 import json
 from datetime import UTC, datetime
 
-from gpu_marketplace.manager.__main__ import main
+from gpu_marketplace.manager.__main__ import main as manager_main
 from gpu_marketplace.manager.resource_admission import ManagerResourceAdmission
 
 
@@ -40,5 +40,10 @@ def _traced_submit_db(self, lane, resources, operation, /, *args, **kwargs):
     return _submit_db(self, lane, resources, traced, *args, **kwargs)
 
 
-ManagerResourceAdmission.submit_db = _traced_submit_db
-asyncio.run(main())
+def run() -> None:
+    ManagerResourceAdmission.submit_db = _traced_submit_db
+    asyncio.run(manager_main())
+
+
+if __name__ == "__main__":
+    run()
