@@ -11,14 +11,12 @@ What they do not fix is required from the composition, with no default and no va
 A log record holds the server request id only: never a body, message, signature or exception.
 """
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import Annotated, Any, Protocol
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -230,7 +228,7 @@ def create_wallet_router(
     # The handlers take the Request only, so FastAPI reads no body on their behalf.
     @router.post(transport.challenge_path)
     async def issue_challenge(
-        request: Request, principal: AuthenticatedPrincipal = Depends(principal_dependency)
+        request: Request, principal: Annotated[AuthenticatedPrincipal, Depends(principal_dependency)]
     ) -> JSONResponse:
         body = await admitted_body(request, principal, WalletOperation.CHALLENGE)
         address = transport.parse_challenge(body)
@@ -247,7 +245,7 @@ def create_wallet_router(
 
     @router.post(transport.proof_path)
     async def prove_and_bind(
-        request: Request, principal: AuthenticatedPrincipal = Depends(principal_dependency)
+        request: Request, principal: Annotated[AuthenticatedPrincipal, Depends(principal_dependency)]
     ) -> JSONResponse:
         proof = transport.parse_proof(await admitted_body(request, principal, WalletOperation.PROOF))
         outcome = await run_in_threadpool(
