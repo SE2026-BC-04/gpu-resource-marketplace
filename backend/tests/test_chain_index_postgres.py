@@ -483,11 +483,13 @@ def test_the_bounded_indexer_runs_on_the_postgres_store(store, database: Engine)
 class _ManagedIndexerRpcHandler(BaseHTTPRequestHandler):
     head_number = 3
     logs: list[dict[str, object]] = []
+    request_methods: list[str] = []
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         size = int(self.headers["content-length"])
         request = json.loads(self.rfile.read(size))
         method = request["method"]
+        type(self).request_methods.append(method)
         if method == "eth_chainId":
             result: object = hex(31337)
         elif method == "eth_getBlockByNumber":
@@ -692,6 +694,277 @@ def test_manager_owned_runner_initializes_applies_and_replays_real_postgres(
     try:
         asyncio.run(run_manager_cycles())
     finally:
+        rpc_server.shutdown()
+        rpc_server.server_close()
+        rpc_thread.join(timeout=2)
+
+
+@pytest.mark.skipif(
+    not callable(getattr(BoundedEscrowIndexer, "_store_call", None)),
+    reason="Manager-owned indexer runner requires the awaitable consumer from #268",
+)
+def test_cancelled_supervised_indexer_waits_for_native_db_owner_before_engine_disposal(
+    make_store, database: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """A bounded Supervisor timeout cannot dispose Engines before a native UoW settles."""
+    from gpu_marketplace.manager import __main__ as manager_main
+    from gpu_marketplace.manager.composition import AdmissionManagerComposition
+    from gpu_marketplace.manager.resource_admission import (
+        ManagerResourceAdmission,
+        ManagerResourceBudget,
+        ManagerResourceVector,
+    )
+    from gpu_marketplace.manager.supervisor import (
+        DrainOutcome,
+        ManagerGroup,
+        PHASE2_REQUIRED_MANAGER_GROUPS,
+        PHASE3_MANAGER_GROUPS,
+        Phase3ManagerGroup,
+    )
+
+    from gpu_marketplace.chain_index.indexer import IndexerConfig, event_topics_from_cabi
+
+    store = make_store()
+    unit = store._unit
+    assert type(unit) is PostgresUnitOfWork
+    assert unit._identity is INDEXER_IDENTITY
+    indexer_engine = unit._sessions.kw["bind"]
+    assert isinstance(indexer_engine, Engine)
+
+    stream = DeploymentKey(31337, b"\x22" * 20, secrets.token_bytes(32))
+    vector = ManagerResourceVector(1, 1, 1)
+    reservations = {lane: vector for lane in ALL_MANAGER_RESOURCE_LANES}
+    executors = {
+        lane: BoundedExecutor(max_workers=1, max_pending=0)
+        for lane in ALL_MANAGER_RESOURCE_LANES
+    }
+    admission = ManagerResourceAdmission(
+        ManagerResourceBudget(
+            capacity=ManagerResourceVector(
+                len(reservations), len(reservations), len(reservations)
+            ),
+            reservations=reservations,
+        ),
+        lane_executors=executors,
+    )
+    completions = []
+    lock_id = secrets.randbits(62) + 1
+    blocker = database.connect()
+    blocker_transaction = blocker.begin()
+    blocker.execute(
+        text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": lock_id}
+    )
+    _ManagedIndexerRpcHandler.head_number = 3
+    _ManagedIndexerRpcHandler.logs = []
+    _ManagedIndexerRpcHandler.request_methods = []
+    rpc_server = ThreadingHTTPServer(("127.0.0.1", 0), _ManagedIndexerRpcHandler)
+    rpc_thread = Thread(target=rpc_server.serve_forever, daemon=True)
+    rpc_thread.start()
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        db_operation_entered = asyncio.Event()
+        drain_deadline_entered = asyncio.Event()
+        release_drain_deadline = asyncio.Event()
+        supervisors = []
+        disposal_calls = []
+        track_lifecycle_disposals = [True]
+        original_read = unit.read
+
+        def block_real_read(work, *, report=None):
+            def blocked_work(session):
+                loop.call_soon_threadsafe(db_operation_entered.set)
+                session.execute(
+                    text(
+                        "SELECT pg_advisory_xact_lock(:lock_id) "
+                        "/* manager-aidx-lifecycle-regression */"
+                    ),
+                    {"lock_id": lock_id},
+                )
+                return work(session)
+
+            return original_read(blocked_work, report=report)
+
+        unit.read = block_real_read
+
+        async def wait_stop(stop_event: asyncio.Event) -> bool:
+            await stop_event.wait()
+            return True
+
+        async def drain_deadline(_budget: float) -> None:
+            drain_deadline_entered.set()
+            await release_drain_deadline.wait()
+
+        async def owner_drain() -> None:
+            return None
+
+        async def idle_runner(context) -> None:
+            await context.stop_event.wait()
+
+        indexer_config = IndexerConfig(
+            stream=stream,
+            deploy_block=100,
+            finality_depth=1,
+            max_block_span=2,
+            max_logs_per_range=2,
+            max_batches_per_cycle=1,
+            event_topics=event_topics_from_cabi(),
+            block_by_number_method=RpcMethod.BLOCK_BY_NUMBER,
+        )
+
+        def indexer_factory(resources):
+            return resources.create_postgres_escrow_indexer_runner(
+                unit_of_work=unit,
+                rpc_endpoint=f"http://127.0.0.1:{rpc_server.server_port}/",
+                rpc_policy=RpcPolicy(
+                    connect_timeout_seconds=1,
+                    read_timeout_seconds=1,
+                    write_timeout_seconds=1,
+                    pool_timeout_seconds=1,
+                    operation_timeout_seconds=30,
+                    max_attempts=1,
+                    max_in_flight=1,
+                    max_response_bytes=4096,
+                    max_request_bytes=4096,
+                    retry_delay_seconds=0,
+                ),
+                indexer_config=indexer_config,
+                resource_vector=vector,
+                max_attempts_per_cycle=1,
+                wait_before_retry=wait_stop,
+                wait_after_cycle=wait_stop,
+            )
+
+        composition = AdmissionManagerComposition(
+            admission=admission,
+            runner_factories={group: (lambda _resources: idle_runner) for group in ManagerGroup},
+            phase3_runner_factories={
+                Phase3ManagerGroup.RELAYER: lambda _resources: idle_runner,
+                Phase3ManagerGroup.INDEXER: indexer_factory,
+                Phase3ManagerGroup.STORAGE_MAINTENANCE: lambda _resources: idle_runner,
+            },
+            phase3_drain_budget_seconds=5,
+            phase3_drain_deadline_waiter=drain_deadline,
+            phase2_readiness_operation=lambda _report_sink: None,
+            outcome_owner_drain=owner_drain,
+            on_outcome=completions.append,
+            candidate_observation_seconds=1,
+            deadline_observation_seconds=1,
+        )
+        composition.indexer_engine = indexer_engine
+
+        database_dispose = database.dispose
+        indexer_dispose = indexer_engine.dispose
+
+        def record_database_disposal(*args, **kwargs):
+            if not track_lifecycle_disposals[0]:
+                return database_dispose(*args, **kwargs)
+            assert composition.resource_lifecycle.engine_disposal_is_safe()
+            disposal_calls.append("manager")
+            return database_dispose(*args, **kwargs)
+
+        def record_indexer_disposal(*args, **kwargs):
+            if not track_lifecycle_disposals[0]:
+                return indexer_dispose(*args, **kwargs)
+            assert composition.resource_lifecycle.engine_disposal_is_safe()
+            disposal_calls.append("indexer")
+            return indexer_dispose(*args, **kwargs)
+
+        monkeypatch.setattr(database, "dispose", record_database_disposal)
+        monkeypatch.setattr(indexer_engine, "dispose", record_indexer_disposal)
+        monkeypatch.setattr(
+            manager_main,
+            "Settings",
+            lambda: SimpleNamespace(log_level="INFO", database_url="unused"),
+        )
+        monkeypatch.setattr(manager_main, "configure_logging", lambda _level: None)
+
+        async def run_manager(**kwargs) -> None:
+            supervisor = composition.build_supervisor(stop_event=kwargs["stop_event"])
+            supervisors.append(supervisor)
+            await composition.resource_lifecycle.run(supervisor)
+
+        monkeypatch.setattr(manager_main, "run_manager", run_manager)
+        manager_task = asyncio.create_task(
+            manager_main.run(composition=composition, engine=database)
+        )
+        try:
+            await asyncio.wait_for(db_operation_entered.wait(), timeout=10)
+
+            async def wait_for_native_lock_wait() -> None:
+                for _ in range(1000):
+                    with database.connect() as connection:
+                        waiting = connection.execute(
+                            text(
+                                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                                "WHERE usename = :role AND state = 'active' "
+                                "AND wait_event_type = 'Lock' "
+                                "AND query LIKE '%manager-aidx-lifecycle-regression%')"
+                            ),
+                            {"role": INDEXER_IDENTITY.login},
+                        ).scalar_one()
+                    if waiting:
+                        return
+                    await asyncio.sleep(0.01)
+                raise AssertionError("native A-IDX UoW did not wait on the held PostgreSQL lock")
+
+            await wait_for_native_lock_wait()
+            assert len(supervisors) == 1
+            supervisor = supervisors[0]
+            assert admission.snapshot().worker_idle is False
+            assert admission.snapshot().db_ownership_complete is False
+
+            manager_task.cancel()
+            await asyncio.wait_for(drain_deadline_entered.wait(), timeout=10)
+            assert disposal_calls == []
+            assert composition.resource_lifecycle.engine_disposal_is_safe() is False
+
+            release_drain_deadline.set()
+            assert await asyncio.wait_for(supervisor.wait_for_drain_timeout(), timeout=10) is DrainOutcome.INCOMPLETE
+            assert supervisor.active_task_count > 0
+            assert admission.snapshot().worker_idle is False
+            assert admission.snapshot().db_ownership_complete is False
+            assert disposal_calls == []
+            assert composition.resource_lifecycle.engine_disposal_is_safe() is False
+
+            blocker_transaction.rollback()
+            blocker.close()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(manager_task), timeout=20)
+
+            status = composition.resource_lifecycle.shutdown_status()
+            assert all(status.values())
+            assert composition.resource_lifecycle.engine_disposal_is_safe()
+            assert admission.snapshot().worker_idle
+            assert admission.snapshot().db_ownership_complete
+            assert admission.snapshot().outcome_delivery_complete
+            assert admission.snapshot().registry_complete
+            assert completions and all(item.outcome.succeeded for item in completions)
+            assert completions[0].operation.lane is Phase3ResourceLane.INDEXER
+            assert _ManagedIndexerRpcHandler.request_methods == [
+                "eth_chainId",
+                "eth_getBlockByNumber",
+            ]
+            assert set(disposal_calls) == {"manager", "indexer"}
+        finally:
+            release_drain_deadline.set()
+            try:
+                if blocker.in_transaction():
+                    blocker_transaction.rollback()
+                blocker.close()
+                if not manager_task.done():
+                    manager_task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(asyncio.shield(manager_task), timeout=20)
+            finally:
+                track_lifecycle_disposals[0] = False
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        if blocker.in_transaction():
+            blocker_transaction.rollback()
+        blocker.close()
         rpc_server.shutdown()
         rpc_server.server_close()
         rpc_thread.join(timeout=2)

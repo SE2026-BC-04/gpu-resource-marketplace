@@ -479,3 +479,105 @@ def test_cancel_remains_legal_when_listing_is_paused(
             text("SELECT status FROM gpu_listings WHERE id = :id"),
             {"id": seed.listing_id},
         ).scalar_one() == "PAUSED"
+
+
+def test_tx_submit_enqueue_seq_is_fifo_when_submission_timestamp_and_uuid_order_conflict(
+    r2_database: Engine, native_engines: dict[str, Engine]
+) -> None:
+    """P2D-DRT-01: TX-SUBMIT enqueue order wins when timestamp and UUID disagree."""
+    with r2_database.begin() as owner:
+        seed = seed_phase1(owner, status="QUEUED")
+        owner.execute(
+            text(
+                "UPDATE jobs SET status = 'CANCELLED', terminal_at = clock_timestamp() "
+                "WHERE id = :id"
+            ),
+            {"id": seed.job_id},
+        )
+        proof = _proof(owner, seed)
+
+    # Correlation IDs are returned as Job IDs by a test-only trigger. Give the first
+    # submission the greater UUID, so neither submitted_at nor UUID can decide FIFO.
+    correlation_prefix = uuid4().int & ~0xFF
+    first_correlation = UUID(int=correlation_prefix | 2)
+    second_correlation = UUID(int=correlation_prefix | 1)
+    with r2_database.begin() as owner:
+        owner.execute(text("""
+            CREATE OR REPLACE FUNCTION public.p2d_drt01_fixture_submission_order()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $function$
+            BEGIN
+                IF NEW.idempotency_key IN ('p2d-drt-01-first', 'p2d-drt-01-second') THEN
+                    NEW.submitted_at := TIMESTAMPTZ '2026-01-01 00:00:00+00';
+                    NEW.id := NEW.correlation_id;
+                END IF;
+                RETURN NEW;
+            END;
+            $function$
+        """))
+        owner.execute(text("DROP TRIGGER IF EXISTS p2d_drt01_fixture_submission_order ON public.jobs"))
+        owner.execute(text("""
+            CREATE TRIGGER p2d_drt01_fixture_submission_order
+            BEFORE INSERT ON public.jobs
+            FOR EACH ROW EXECUTE FUNCTION public.p2d_drt01_fixture_submission_order()
+        """))
+
+    try:
+        api = native_engines["gpm_api_app"]
+        service = JobSubmitService(store=PostgresJobSubmissionStore(sessionmaker(api)))
+        principal = ClientPrincipal(UUID(seed.client_id))
+        request = SubmitJobRequest(
+            listing_id=UUID(seed.listing_id), gpu_count=1, duration_seconds=60
+        )
+        first = service.submit(
+            principal=principal,
+            idempotency_key="p2d-drt-01-first",
+            request=request,
+            correlation_id=first_correlation,
+        )
+        second = service.submit(
+            principal=principal,
+            idempotency_key="p2d-drt-01-second",
+            request=request,
+            correlation_id=second_correlation,
+        )
+        assert not first.replayed and not second.replayed
+        assert first.job.id.int > second.job.id.int
+
+        with r2_database.connect() as observer:
+            rows = observer.execute(
+                text(
+                    "SELECT id, status, submitted_at, enqueue_seq FROM jobs "
+                    "WHERE id = ANY(:ids)"
+                ),
+                {"ids": [first.job.id, second.job.id]},
+            ).mappings().all()
+        by_id = {row["id"]: row for row in rows}
+        assert set(by_id) == {first.job.id, second.job.id}
+        assert by_id[first.job.id]["submitted_at"] == by_id[second.job.id]["submitted_at"]
+        assert by_id[first.job.id]["enqueue_seq"] < by_id[second.job.id]["enqueue_seq"]
+
+        allocated = _allocator(native_engines["gpm_manager_app"]).allocate_one_listing(
+            UUID(seed.listing_id), proof
+        )
+        assert isinstance(allocated, Allocated)
+        assert allocated.job_id == first.job.id
+
+        with r2_database.connect() as observer:
+            statuses = observer.execute(
+                text("SELECT id, status FROM jobs WHERE id = ANY(:ids)"),
+                {"ids": [first.job.id, second.job.id]},
+            ).all()
+            assert {row.id: row.status for row in statuses} == {
+                first.job.id: "RUNNING",
+                second.job.id: "QUEUED",
+            }
+            assert observer.execute(
+                text("SELECT job_id FROM allocations")
+            ).scalars().all() == [first.job.id]
+        assert native_engines["gpm_manager_app"].pool.checkedout() == 0
+    finally:
+        with r2_database.begin() as owner:
+            owner.execute(text("DROP TRIGGER IF EXISTS p2d_drt01_fixture_submission_order ON public.jobs"))
+            owner.execute(text("DROP FUNCTION IF EXISTS public.p2d_drt01_fixture_submission_order()"))
