@@ -90,8 +90,9 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         "0023_escrow_intent_schema",
         "0024_listing_versions",
         "0025_provider_registrations",
+        "0026_b_admit_admission",
     )
-    assert script.get_heads() == ["0025_provider_registrations"]
+    assert script.get_heads() == ["0026_b_admit_admission"]
     graph = readiness.load_rollout_graph(script)
     assert graph is not None
     dispute = script.get_revision("0016_dispute_schema").module.RUNTIME_GRANTS
@@ -104,6 +105,8 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
     intent = script.get_revision("0023_escrow_intent_schema").module.RUNTIME_GRANTS
     listing = script.get_revision("0024_listing_versions").module.RUNTIME_GRANTS
     provider = script.get_revision("0025_provider_registrations").module.RUNTIME_GRANTS
+    admission = script.get_revision("0026_b_admit_admission").module.RUNTIME_GRANTS
+    assert admission == ()
     assert graph.descendants == {
         "0016_dispute_schema": dispute,
         "0017_admin_aggregate_grants": dispute + admin,
@@ -115,6 +118,8 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         "0023_escrow_intent_schema": dispute + admin + receipt + storage + chain_index + wallet + relay + intent,
         "0024_listing_versions": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing,
         "0025_provider_registrations": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing + provider,
+        "0026_b_admit_admission": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing
+        + provider + admission,
     }
     assert script.get_revision("0016_dispute_schema").down_revision == PHASE2_ROLLOUT_REVISION
 
@@ -203,7 +208,7 @@ def test_the_provider_registration_fingerprints_match_the_reviewed_migration() -
     ):
         assert re.search(rf"\${tag}\$(.*?)\${tag}\$", statement, re.DOTALL).group(1) == bodies[name]
     assert {guard[2] for guard in readiness.PROVIDER_GUARDS} == set(bodies)
-    assert provider.APPROVED_HEADS == ("0025_provider_registrations",)
+    assert provider.APPROVED_HEADS == ("0025_provider_registrations", "0026_b_admit_admission")
 
 
 def test_the_pinned_recovery_function_fingerprints_match_the_reviewed_migration() -> None:
@@ -394,3 +399,28 @@ def test_the_dispute_guard_fingerprints_are_those_of_revision_0016() -> None:
     )
     assert {guard[2] for guard in readiness.DISPUTE_GUARDS} == set(rendered)
     assert {guard[:3] for guard in readiness.DISPUTE_GUARDS} == {trigger[:3] for trigger in module.GUARD_TRIGGERS}
+
+
+def test_the_admission_fingerprints_match_the_reviewed_capability_module() -> None:
+    from gpu_marketplace.common import admission_capability as capability
+
+    def body(block: str, tag: str) -> str:
+        return re.search(rf"\${tag}\$(.*?)\${tag}\$", block, re.DOTALL).group(1)
+
+    bodies = {
+        "fn_escrow_intents_guard_decision": body(capability.DECISION_GUARD, "decision"),
+        "fn_escrow_intents_admitted_consistency": body(capability.ADMITTED_CONSISTENCY, "consistency"),
+        "fn_jobs_funded_consistency": body(capability.FUNDED_JOB_CONSISTENCY, "funded"),
+    }
+    assert set(readiness.ADMISSION_FINGERPRINTS) == set(bodies)
+    for name, text_ in bodies.items():
+        assert readiness.ADMISSION_FINGERPRINTS[name] == hashlib.sha256(text_.encode("utf-8")).hexdigest(), name
+    decisions = {
+        "fn_admit_intent": body(capability.ADMIT_FUNCTION, "admit"),
+        "fn_abort_intent": body(capability.ABORT_FUNCTION, "abort"),
+    }
+    for name, text_ in decisions.items():
+        assert readiness.ADMISSION_FUNCTIONS[name][0] == hashlib.sha256(text_.encode("utf-8")).hexdigest(), name
+    assert {guard[2] for guard in readiness.ADMISSION_GUARDS} == set(bodies)
+    migration = repository_script().get_revision("0026_b_admit_admission").module
+    assert migration.down_revision == "0025_provider_registrations" and migration.RUNTIME_GRANTS == ()

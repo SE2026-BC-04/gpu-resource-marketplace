@@ -224,6 +224,7 @@ def test_preflight_accepts_the_approved_graph(at_r2: Engine, script: ScriptDirec
         "0023_escrow_intent_schema",
         "0024_listing_versions",
         "0025_provider_registrations",
+        "0026_b_admit_admission",
     )
     with at_r2.connect() as connection:
         module.run_preflight(connection, [REVISION], script.get_revision(R2_REVISION).module)
