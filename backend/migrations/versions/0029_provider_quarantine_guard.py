@@ -21,7 +21,7 @@ rows, so it needs no data guard; the readiness probe reads the restored body bac
 ``read_no_event_close`` of the provider store applies the same condition.
 
 Revision ID: 0029_provider_quarantine_guard
-Revises: 0026_b_admit_admission
+Revises: 0027_settlement_obligation
 """
 
 from collections.abc import Sequence
@@ -30,17 +30,17 @@ import sqlalchemy as sa
 from alembic import context, op
 
 from gpu_marketplace.common import rollout_readiness
-from gpu_marketplace.common.db_roles import role_definition_problems
 
 revision: str = "0029_provider_quarantine_guard"
-# Provisional: the landing order is #292 (landed, ``0026``), #290, #291, #324, #293, so the real parent is the revision
-# before this one when it lands (expected ``0028``). It is fixed at landing, after the actual Alembic predecessor is
-# verified. ``0026`` changes no guard, grant or table of ``0025``, so the 0025 body below is the one in place.
-down_revision: str | None = "0026_b_admit_admission"
+# Provisional: the landing order is #292 (``0026``) and #290 (``0027``), both landed, then #291 (``0028``), #324, #293.
+# The parent is the current head of main and moves to ``0028_dispute_authority`` when #291 lands, after the actual Alembic
+# predecessor is verified. ``0026`` and ``0027`` change no guard, grant or table of ``0025`` that this revision touches, so
+# the 0025 body below is the one in place.
+down_revision: str | None = "0027_settlement_obligation"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-PARENT = "0026_b_admit_admission"
+PARENT = "0027_settlement_obligation"
 PROVIDER = "0025_provider_registrations"
 LOCK_TIMEOUT = "10s"
 APPROVED_HEADS = (revision,)
@@ -79,13 +79,9 @@ def refuse(message: str) -> RuntimeError:
 
 
 def _predecessor_grants(script) -> tuple:  # noqa: ANN001
-    """The runtime grants of every revision up to ``0026``, as ``0026`` itself checks them."""
-    provider = script.get_revision(PROVIDER).module
-    admin = script.get_revision(provider.ADMIN).module
-    grants = admin.RUNTIME_GRANTS
-    for earlier in (*provider.CHAIN_PARENTS, provider.INTENT, provider.LISTING, PROVIDER, PARENT):
-        grants += tuple(getattr(script.get_revision(earlier).module, "RUNTIME_GRANTS", ()))
-    return grants
+    """The runtime grants of every revision up to the parent, as the parent itself checks them."""
+    parent = script.get_revision(PARENT).module
+    return parent.predecessor_grants(script) + parent.RUNTIME_GRANTS
 
 
 def _check_privileges(bind: sa.engine.Connection, script, *, granted: bool) -> None:  # noqa: ANN001
@@ -100,68 +96,14 @@ def _check_privileges(bind: sa.engine.Connection, script, *, granted: bool) -> N
 
 
 def _verify_parent(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
-    """The state of ``0026``, judged as ``0026._verify`` judges ``0025`` plus the guards and objects ``0026`` added.
+    """The state the parent leaves, judged by the parent's own complete check.
 
-    ``0026._verify`` is not reused: its guard pass lists the guards of ``0025`` and earlier, so on a database that already
-    holds ``0026`` the three admission triggers on ``escrow_intents`` and ``jobs`` read as ``UNEXPECTED_TRIGGER``.
+    ``0027._verify(granted=True)`` reads back the privileges up to ``0027``, every guard of ``0025`` and ``0026`` (with the
+    ``0025`` pin of the provider guard), the provider, admission and settlement objects and the Indexer group. It is run
+    only while this revision's grant is absent and the ``0025`` guard body is in place: before the upgrade changes
+    anything, and after the downgrade has restored both.
     """
-    admission = script.get_revision(PARENT).module
-    provider = script.get_revision(PROVIDER).module
-    admin = script.get_revision(admission.ADMIN).module
-    parent = script.get_revision(admin.PARENT).module
-    matrix = script.get_revision(parent.MATRIX).module
-    _check_privileges(bind, script, granted=False)
-    keys = script.get_revision(parent.KEYS).module
-    hold = script.get_revision(parent.HOLD).module
-    keys.check_provisioning(bind, matrix, keys.PROVISION_GRANTS + hold.PROVISION_GRANTS, granted=True)
-    found: list[str] = []
-    drift = role_definition_problems(bind)
-    if drift:
-        found.append("roles differ from the approved definition: " + matrix.report(drift))
-    found += script.get_revision(parent.RECOVERY).module.recovery_problems(bind)
-    found += [
-        str(problem)
-        for problem in rollout_readiness.guard_problems(
-            bind,
-            rollout_readiness.GUARDS
-            + rollout_readiness.LISTING_VERSION_GUARDS
-            + rollout_readiness.QUOTE_GUARDS
-            + rollout_readiness.PROVIDER_GUARDS
-            + rollout_readiness.ADMISSION_GUARDS,
-        )
-        + rollout_readiness.unique_key_problems(bind)
-        + rollout_readiness.hold_problems(bind)
-    ]
-    found += script.get_revision(admin.PURGE).module.purge_problems(bind, script, granted=True)
-    found += [str(problem) for problem in rollout_readiness.dispute_problems(bind)]
-    found += [str(problem) for problem in rollout_readiness.admin_view_problems(bind)]
-    # not ``listing_version_problems``: its guard pass lists the quote guards of 0024 only, so the admission triggers 0026
-    # added to ``escrow_intents`` would read as UNEXPECTED_TRIGGER; the guards are judged above, the shape here
-    shape: list[rollout_readiness.Problem] = []
-    rollout_readiness._listing_version_shape(bind, shape)  # noqa: SLF001
-    found += [str(problem) for problem in shape]
-    found += [str(problem) for problem in rollout_readiness.provider_registration_problems(bind)]
-    found += [str(problem) for problem in rollout_readiness.admission_problems(bind)]
-    chain = script.get_revision(admission.CHAIN).module
-    chain_keys = script.get_revision(chain.KEYS).module
-    indexer = list(
-        bind.execute(
-            sa.text("SELECT rolname FROM pg_roles WHERE rolname = ANY(:names) ORDER BY rolname"),
-            {"names": [chain.GROUP, chain.LOGIN]},
-        ).scalars()
-    )
-    expected = {
-        (privilege, table, column)
-        for _, privilege, table, columns in (
-            chain.INDEXER_GRANTS
-            + script.get_revision(admission.WALLET).module.INDEXER_GRANTS
-            + provider.INDEXER_GRANTS
-        )
-        for column in columns
-    }
-    found += chain_keys.effective_findings(bind, indexer, expected) + chain_keys.ownership_findings(bind, indexer)
-    if found:
-        raise refuse("privileges or guards differ from the matrix: " + matrix.report(found))
+    script.get_revision(PARENT).module._verify(bind, script, granted=True)  # noqa: SLF001
 
 
 def upgrade() -> None:
@@ -177,7 +119,7 @@ def upgrade() -> None:
     heads = script.get_heads()
     if len(heads) != 1 or heads[0] not in APPROVED_HEADS:
         raise refuse(f"the migration graph must have one approved head {APPROVED_HEADS!r}, found {sorted(heads)!r}")
-    _verify_parent(bind, script)  # every check of 0026 on the state 0026 left, including the admission guards
+    _verify_parent(bind, script)  # every check of the parent on the state it left
 
     op.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
     for group, privilege, table, columns in RUNTIME_GRANTS:
@@ -186,9 +128,13 @@ def upgrade() -> None:
     op.execute(f"REVOKE ALL ON FUNCTION public.{FUNCTION}() FROM PUBLIC")
 
     _check_privileges(bind, script, granted=True)
-    problems = rollout_readiness.provider_quarantine_problems(bind) + rollout_readiness.admission_problems(bind)
+    problems = (
+        rollout_readiness.provider_quarantine_problems(bind)
+        + rollout_readiness.admission_problems(bind)
+        + rollout_readiness.settlement_problems(bind)
+    )
     if problems:
-        raise refuse("the guard or the admission objects differ from the reviewed definition: " + ", ".join(map(str, problems)))
+        raise refuse("the guard, the admission or the settlement objects differ from the reviewed definition: " + ", ".join(map(str, problems)))
 
 
 def downgrade() -> None:
@@ -203,7 +149,4 @@ def downgrade() -> None:
     op.execute(f"REVOKE ALL ON FUNCTION public.{FUNCTION}() FROM PUBLIC")
     for group, privilege, table, columns in RUNTIME_GRANTS:
         op.execute(f"REVOKE {privilege} ({', '.join(columns)}) ON public.{table} FROM {group}")
-    _check_privileges(bind, script, granted=False)
-    problems = rollout_readiness.provider_registration_problems(bind) + rollout_readiness.admission_problems(bind)
-    if problems:
-        raise refuse("the 0025 guard was not restored exactly: " + ", ".join(map(str, problems)))
+    _verify_parent(bind, script)  # the 0025 guard body (its own pin) and the parent's privileges, exactly

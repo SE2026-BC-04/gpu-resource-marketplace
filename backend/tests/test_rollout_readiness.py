@@ -466,7 +466,8 @@ def test_the_settlement_fingerprints_match_the_reviewed_migration() -> None:
     migration = repository_script().get_revision("0027_settlement_obligation").module
     body = re.search(r"\$settle\$(.*?)\$settle\$", migration.FUNCTION_SQL, re.DOTALL).group(1)
     assert readiness.SETTLEMENT_BACKSTOP_FINGERPRINT == hashlib.sha256(body.encode("utf-8")).hexdigest()
-    assert migration.down_revision == "0026_b_admit_admission" and migration.APPROVED_HEADS == (migration.revision,)
+    assert migration.down_revision == "0026_b_admit_admission"
+    assert migration.APPROVED_HEADS == (migration.revision, "0029_provider_quarantine_guard")
     assert (readiness.SETTLEMENT_FUNCTION_NAME, readiness.SETTLEMENT_TRIGGER_NAME, readiness.SETTLEMENT_POLICY_NAME) == (
         migration.FUNCTION, migration.TRIGGER, migration.POLICY,
     )

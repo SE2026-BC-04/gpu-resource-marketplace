@@ -15,6 +15,7 @@ from uuid import UUID
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
@@ -224,6 +225,31 @@ def test_the_downgrade_restores_the_0025_guard_and_revokes_only_the_new_grant(
     # the 0025 guard did not know quarantine: this is the gap 0029 closes
     clear_as_manager(registered)
     assert registered.row()["pending_action_id"] is None
+
+    command.upgrade(alembic_config, "head")
+    with owner.connect() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
+        assert readiness.provider_quarantine_problems(connection) == []
+        assert "quarantine_reason" in held(connection, MANAGER, "chain_actions", "SELECT")
+
+
+def test_one_step_downgrade_leaves_exactly_the_parent_state_and_the_upgrade_returns(
+    registered: Scene, alembic_config: Config
+) -> None:
+    """Downgrade by one revision only: the database is at the actual Alembic predecessor of 0029, with the 0025 guard
+    body, without the new grant, and with every object the predecessor itself verifies (settlement and admission)."""
+    owner = registered.owner
+    parent = ScriptDirectory.from_config(alembic_config).get_revision(HEAD).down_revision
+    assert parent != PARENT  # the predecessor is the current head of main, not 0025
+
+    command.downgrade(alembic_config, "-1")
+    with owner.connect() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == parent
+        assert readiness.provider_registration_problems(connection) == []
+        assert readiness.admission_problems(connection) == []
+        assert readiness.settlement_problems(connection) == []
+        assert "quarantine_reason" not in held(connection, MANAGER, "chain_actions", "SELECT")
+        assert "precondition_code" in held(connection, MANAGER, "chain_actions", "SELECT")
 
     command.upgrade(alembic_config, "head")
     with owner.connect() as connection:
