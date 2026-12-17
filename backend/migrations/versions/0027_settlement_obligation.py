@@ -1,27 +1,38 @@
-"""PROVISIONAL B-SETTLE schema delta (PROPOSED, outside the Alembic graph, not applied anywhere).
+"""B-SETTLE: the SETTLE-only Manager insert policy, the database backstop, the discovery index and the narrow reads (PROPOSED).
 
-``DEC-P3-BSETTLE-G3-02`` grants scoped G3 implementation. The final revision number and parent are assigned only after the
-accepted predecessor lands (lane: 0024 -> #295 B04B-P -> #292 B-ADMIT -> #290 B-SETTLE -> #291 B-DIS). This file therefore
-sits in ``migrations/provisional/`` where Alembic does not see it: the graph keeps ONE head and no predecessor file or
-``APPROVED_HEADS`` tuple is edited. At assignment it becomes ``versions/NNNN_settlement_obligation.py`` with
-``revision``, ``down_revision`` and ``APPROVED_HEADS`` set, and ``PARENT``/``predecessor_grants`` extended with the
-predecessors' own ``RUNTIME_GRANTS``; the DDL and the tests do not change.
+``TV2_B_SETTLE_PREPARATION.md``, ``TV2_B_SETTLE_G3_CANDIDATE.md`` and ``DEC-P3-BSETTLE-G3-02`` / ``-CLOSEOUT-04..06`` (#290).
+Applying this revision to a deployment is not authorized.
 
-The functions take ``(bind, script)`` so that the native tests can run them on a database at the parent revision.
+Runtime privileges: ``gpm_manager_rw`` only, column ``SELECT`` on ``escrow_intents``, ``disputes``, ``chain_blocks`` and the
+two event reference columns of ``chain_actions``. A permissive SETTLE-only ``INSERT`` policy, a ``SECURITY INVOKER`` backstop
+trigger that re-judges the evidence under pre-held fences (it never waits for a lock the canonical order puts earlier), a
+partial discovery index, and two owner-owned functions whose shipped bodies return ``NULL`` so that the production enqueue
+fails closed: the checkpoint freshness bound (``PENDING_PARAMS``) and the BIND digest (no keccak in the database yet).
+Nothing is revoked, no role, login or table is added and nothing is granted to any other group. The downgrade refuses once
+any SETTLE action exists: it is evidence and there is no override.
 
-Runtime privileges: ``gpm_manager_rw`` only. An additional permissive SETTLE-only INSERT policy, a SECURITY INVOKER backstop
-trigger, a partial discovery index and the narrow column reads that the table of ``TV2_B_SETTLE_G3_CANDIDATE.md`` lists
-as NEW. Nothing is revoked, no role or login is created, no table is added and nothing is granted to any other group.
+Revision ID: 0027_settlement_obligation
+Revises: 0026_b_admit_admission
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import sqlalchemy as sa
+from alembic import context, op
 
 from gpu_marketplace.common import rollout_readiness
 from gpu_marketplace.common.db_roles import role_definition_problems
 
-PARENT = "0024_listing_versions"
+revision: str = "0027_settlement_obligation"
+down_revision: str | None = "0026_b_admit_admission"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+PARENT = "0026_b_admit_admission"
+CHAIN = "0020_chain_index_schema"
+WALLET = "0021_wallet_binding_schema"
 PARENT_CHAIN = (
     "0018_signed_result_read_grants",
     "0019_storage_schema",
@@ -29,12 +40,13 @@ PARENT_CHAIN = (
     "0021_wallet_binding_schema",
     "0022_chain_relay_schema",
     "0023_escrow_intent_schema",
+    "0024_listing_versions",
+    "0025_provider_registrations",
     PARENT,
 )
 ADMIN = "0017_admin_aggregate_grants"
 LOCK_TIMEOUT = "10s"
-# Provisional: the delta is applied by tests to a database at PARENT while the graph head is already 0025 (#295).
-APPROVED_HEADS = (PARENT, "0025_provider_registrations")  # Final: (revision,)
+APPROVED_HEADS = (revision,)
 GROUP = "gpm_manager_rw"
 POLICY = "pl_chain_actions_manager_settle_insert"
 FUNCTION = "fn_chain_actions_settle_backstop"
@@ -268,9 +280,9 @@ def predecessor_grants(script) -> tuple:  # noqa: ANN001
 
 def _verify(bind: sa.engine.Connection, script, *, granted: bool) -> None:  # noqa: ANN001
     """The predecessor state judged with the earlier revisions' own checks, as ``0017.verify`` does, except that the
-    guard pass includes the 0024 and 0023 guards (``0017.verify`` knows only the guards of 0003 to 0015, so it reads a
-    database at 0024 as drift). Nothing is weakened: every check of ``0017.verify`` still runs, and the 0024 pins and
-    the Listing version read-back are added. No accepted revision is edited."""
+    guard pass includes the guards of 0024, 0025 and 0026 (``0017.verify`` knows only 0003 to 0015), and the Indexer group,
+    the provider tables and the admission capability are judged as 0025 and 0026 do. The delta's own pins are judged by
+    ``rollout_readiness.settlement_problems`` once it is installed (``granted``)."""
     admin = script.get_revision(ADMIN).module
     parent = script.get_revision(admin.PARENT).module
     matrix = script.get_revision(parent.MATRIX).module
@@ -289,7 +301,12 @@ def _verify(bind: sa.engine.Connection, script, *, granted: bool) -> None:  # no
     found += [
         str(problem)
         for problem in rollout_readiness.guard_problems(
-            bind, rollout_readiness.GUARDS + rollout_readiness.LISTING_VERSION_GUARDS + rollout_readiness.QUOTE_GUARDS
+            bind,
+            rollout_readiness.GUARDS
+            + rollout_readiness.LISTING_VERSION_GUARDS
+            + rollout_readiness.QUOTE_GUARDS
+            + rollout_readiness.PROVIDER_GUARDS
+            + rollout_readiness.ADMISSION_GUARDS,
         )
         + rollout_readiness.unique_key_problems(bind)
         + rollout_readiness.hold_problems(bind)
@@ -298,6 +315,28 @@ def _verify(bind: sa.engine.Connection, script, *, granted: bool) -> None:  # no
     found += [str(problem) for problem in rollout_readiness.dispute_problems(bind)]
     found += [str(problem) for problem in rollout_readiness.admin_view_problems(bind)]
     found += [str(problem) for problem in rollout_readiness.listing_version_problems(bind)]
+    found += [str(problem) for problem in rollout_readiness.provider_registration_problems(bind)]
+    found += [str(problem) for problem in rollout_readiness.admission_problems(bind)]
+    if granted:
+        found += [str(problem) for problem in rollout_readiness.settlement_problems(bind)]
+    chain = script.get_revision(CHAIN).module
+    chain_keys = script.get_revision(chain.KEYS).module
+    indexer = list(
+        bind.execute(
+            sa.text("SELECT rolname FROM pg_roles WHERE rolname = ANY(:names) ORDER BY rolname"),
+            {"names": [chain.GROUP, chain.LOGIN]},
+        ).scalars()
+    )
+    expected = {
+        (privilege, table, column)
+        for _, privilege, table, columns in (
+            chain.INDEXER_GRANTS
+            + script.get_revision(WALLET).module.INDEXER_GRANTS
+            + script.get_revision("0025_provider_registrations").module.INDEXER_GRANTS
+        )
+        for column in columns
+    }
+    found += chain_keys.effective_findings(bind, indexer, expected) + chain_keys.ownership_findings(bind, indexer)
     if found:
         raise refuse("privileges or guards differ from the matrix: " + matrix.report(found))
 
@@ -347,8 +386,8 @@ def apply_upgrade(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
     bind.execute(sa.text(f"GRANT EXECUTE ON FUNCTION public.{BIND_DIGEST_FUNCTION}(bigint, bytea, bytea, bytea) TO {GROUP}"))
     for group, privilege, table, columns in RUNTIME_GRANTS:
         bind.execute(sa.text(f"GRANT {privilege} ({', '.join(columns)}) ON public.{table} TO {group}"))
-    _verify(bind, script, granted=True)
     bind.execute(sa.text(TRIGGER_SQL))
+    _verify(bind, script, granted=True)
 
 
 def apply_downgrade(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
@@ -370,3 +409,15 @@ def apply_downgrade(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
     for group, privilege, table, columns in RUNTIME_GRANTS:
         bind.execute(sa.text(f"REVOKE {privilege} ({', '.join(columns)}) ON public.{table} FROM {group}"))
     _verify(bind, script, granted=False)
+
+
+def upgrade() -> None:
+    if context.is_offline_mode():
+        raise RuntimeError("This revision needs a live connection for its preflight; offline SQL is refused")
+    apply_upgrade(op.get_bind(), op.get_context().script)
+
+
+def downgrade() -> None:
+    if context.is_offline_mode():
+        raise RuntimeError("This revision needs a live connection for its downgrade guard; offline SQL is refused")
+    apply_downgrade(op.get_bind(), op.get_context().script)

@@ -15,7 +15,7 @@ import pytest
 
 B_ADMIT = "B-ADMIT (#292): no production writer of escrow_intents.state/decided_at/job_id on main; native tests seed disposable fixture rows instead"
 B_DIS = "B-DIS: no TX-OPEN-DISPUTE / TX-RESOLVE-DISPUTE adapter on main, and the Manager has no SELECT on disputes"
-G3 = "the final revision number and parent (assigned after the accepted predecessor lands); the delta itself is provisional in migrations/provisional"
+G3 = "the revision is 0027_settlement_obligation on 0026_b_admit_admission (#292); it is not landed or authorized for a deployment until #292 lands and review closes"
 BUILDER = "TV3: the pure frozen-ABI settle calldata/selector/digest builder is not on main (Q6)"
 C_ANCHOR = "C-ANCHOR: no anchor obligation and salt DDL, no gpm_anchor_rw role"
 B_CLEAN = "B-CLEAN: the retention guard for an undecided funded obligation is not on main (Q12)"

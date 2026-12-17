@@ -3,21 +3,19 @@
 Real logins: ``gpm_manager_app`` runs the store and the direct-INSERT cases, ``gpm_api_app`` the negative role case. The
 owner seeds what B-ADMIT, B-DIS and the Indexer would write; every such row is DISPOSABLE FIXTURE EVIDENCE, not a proof
 of a production path (the funded admission and the Indexer writer are not on ``main``). The action factory below is a
-DISPOSABLE FIXTURE, not the frozen C-ABI builder (TV3's, not yet written). The provisional delta of
-``migrations/provisional/b_settle_provisional.py`` is applied by the test, outside the Alembic graph. Threads meet at
+DISPOSABLE FIXTURE, not the frozen C-ABI builder (TV3's, not yet written). The revision
+``0027_settlement_obligation`` (parent ``0026_b_admit_admission``) is applied through Alembic. Threads meet at
 barriers; nothing sleeps. Only the disposable cluster that passes ``db_safety.py`` is used; otherwise NOT_RUN.
 """
 
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import threading
 import time
 from collections.abc import Iterator
 from datetime import timedelta
 from itertools import count
-from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
@@ -45,8 +43,8 @@ from phase2_pg_support import seed_phase1
 from test_admin_aggregate_grants_postgres import API_LOGIN
 from test_rollout_readiness_postgres import MANAGER_LOGIN, Logins, logins, owner  # noqa: F401
 
-PARENT = "0024_listing_versions"
-PROVISIONAL = Path(__file__).resolve().parents[1] / "migrations" / "provisional" / "b_settle_provisional.py"
+PARENT = "0026_b_admit_admission"
+REVISION = "0027_settlement_obligation"
 INDEXER = "gpm_indexer_rw"
 AGE = timedelta(hours=1)
 NUMBERS = count(1)
@@ -55,13 +53,6 @@ NUMBERS = count(1)
 def fixture_bind_digest(stream: DeploymentKey, escrow: bytes) -> bytes:
     """DISPOSABLE FIXTURE derivation. The frozen builder (TV3) derives the real keccak digest; this stands in for it."""
     return hashlib.sha256(b"fixture-bind" + stream.contract + stream.deployment_id + escrow).digest()
-
-
-def load_delta():  # noqa: ANN201
-    spec = importlib.util.spec_from_file_location("b_settle_provisional", PROVISIONAL)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 class FixtureFactory:
@@ -85,9 +76,7 @@ class FixtureFactory:
 
 @pytest.fixture
 def database(owner: Engine, logins: Logins, alembic_config: Config) -> Engine:  # noqa: F811
-    command.upgrade(alembic_config, PARENT)
-    with owner.begin() as connection:
-        load_delta().apply_upgrade(connection, ScriptDirectory.from_config(alembic_config))
+    command.upgrade(alembic_config, REVISION)
     set_bind_digest(owner, True)  # CONTROLLED TEST INPUT, owner-only; production keeps the NULL body
     set_bound(owner, "3600")  # CONTROLLED TEST INPUT, owner-only; production keeps the NULL body (PENDING_PARAMS)
     return owner
@@ -645,23 +634,38 @@ def test_bset_n_32_the_manager_reads_only_the_listed_columns(database, manager_e
         assert caught.value.orig.sqlstate == "42501", statement
 
 
-def test_bset_n_33_the_delta_refuses_a_second_upgrade_and_a_downgrade_over_evidence(database, alembic_config) -> None:  # noqa: ANN001
+def test_bset_n_33_the_revision_refuses_a_replayed_upgrade_and_a_downgrade_over_evidence(database, alembic_config) -> None:  # noqa: ANN001
     script = ScriptDirectory.from_config(alembic_config)
-    delta = load_delta()
-    with pytest.raises(Exception, match="already exist"), database.begin() as connection:
-        delta.apply_upgrade(connection, script)
+    module = script.get_revision(REVISION).module
+    with pytest.raises(Exception, match="alembic_version"), database.begin() as connection:
+        module.apply_upgrade(connection, script)  # the version table is at the revision itself, not its parent
     one = world(database)
     direct(database, one, 1)  # the owner is not a Manager: the SETTLE row is evidence
-    with pytest.raises(Exception, match="evidence"), database.begin() as connection:
-        delta.apply_downgrade(connection, script)
+    with pytest.raises(Exception, match="evidence"):
+        command.downgrade(alembic_config, PARENT)
     with database.begin() as connection:
         connection.execute(text("ALTER TABLE chain_actions DISABLE TRIGGER USER"))
         connection.execute(text("DELETE FROM chain_actions"))
         connection.execute(text("ALTER TABLE chain_actions ENABLE TRIGGER USER"))
-    with database.begin() as connection:
-        delta.apply_downgrade(connection, script)
-    with database.begin() as connection:
-        delta.apply_upgrade(connection, script)
+    command.downgrade(alembic_config, PARENT)
+    with database.connect() as connection:  # nothing of the revision is left
+        left = connection.execute(
+            text(
+                "SELECT (SELECT count(*) FROM pg_proc WHERE proname LIKE 'fn\\_%settle%')"
+                " + (SELECT count(*) FROM pg_policy WHERE polname = 'pl_chain_actions_manager_settle_insert')"
+                " + (SELECT count(*) FROM pg_class WHERE relname = 'ix_escrow_intents_settle_discovery')"
+                " + (SELECT count(*) FROM pg_trigger WHERE tgname = 'trg_chain_actions_settle_backstop')"
+            )
+        ).scalar_one()
+        assert left == 0
+        assert connection.execute(
+            text("SELECT has_column_privilege('gpm_manager_rw', 'public.chain_actions', 'event_tx_hash', 'SELECT')")
+        ).scalar_one() is False
+    command.upgrade(alembic_config, REVISION)
+    with database.connect() as connection:
+        assert connection.execute(
+            text("SELECT has_column_privilege('gpm_manager_rw', 'public.chain_actions', 'event_tx_hash', 'SELECT')")
+        ).scalar_one() is True
 
 
 # --- the backstop takes no lock out of order and does not guess the evidence (R290-05, R290-06, R290-08) ---------
