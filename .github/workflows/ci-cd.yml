@@ -898,13 +898,14 @@ jobs:
           path: ${{ runner.temp }}/r11-evidence/
           if-no-files-found: warn
           retention-days: 14
-      - name: Run three isolated native R11-F08 recoveries
+      - name: Exercise F08 replacement after scheduler and Inbox checkout loss
         env:
           R11_EXPECTED_CHECKOUT_SHA: ${{ inputs.commit_sha || github.sha }}
           R11_EXPECTED_SOURCE_SHA: ${{ steps.image-source.outputs.source_commit_sha }}
         run: |
           set -euo pipefail
-          for attempt in 1 2 3; do
+          for attempt in scheduler inbox; do
+            export R11_FORCE_CHECKOUT="$attempt"
             export R11_EVIDENCE_DIR="$RUNNER_TEMP/r11-f08-repeat/$attempt"
             mkdir -p "$R11_EVIDENCE_DIR"
             uv run --project backend --locked --group dev pytest tools/r11_process_recovery.py \

@@ -21,13 +21,16 @@ def recovery(monkeypatch):
     events = [
         dict(timestamp="2026-12-17T00:00:01.500000+00:00",
              event="r11_manager_operation_failed", manager_operation_id=9,
-             instrumentation="r11_manager_trace_v1",
-             manager_lane="scheduler", exception_type="OperationalError"),
+             instrumentation="r11_manager_trace_v2",
+             manager_lane="scheduler", checkout_error="OperationalError",
+             exception_type="DependencyUnavailable"),
         dict(timestamp="2026-12-17T00:00:02+00:00",
-             event="bounded_executor_operation_failed", operation_id=17,
+             event="bounded_executor_operation_failed", operation_id=17, future_id=17, manager_operation_id=9,
              exception_type="DependencyUnavailable"),
         dict(timestamp="2026-12-17T00:00:03+00:00",
-             event="manager_group_fatal", manager_group="scheduling_allocation",
+             event="manager_group_fatal", manager_operation_id=9,
+             disposition="unresolved", conflict=False, empty_evidence=True,
+             ownership_lane="scheduler", manager_group="scheduling_allocation",
              error_type="ManagerResourceOwnershipError"),
         dict(timestamp="2026-12-17T00:00:04+00:00",
              event="manager_supervisor_failed", manager_group="scheduling_allocation",
@@ -129,6 +132,7 @@ def test_external_recovery_accepts_observed_inbox_outage(recovery):
     runtime, state, events, starts = recovery
     events[0].update(manager_lane="finalization_deadline",
                      exception_type="DependencyUnavailable")
+    events[2] = {key: events[2][key] for key in ("manager_operation_id", "timestamp", "event")}
     for item in events[1:]:
         item.update(manager_group="inbox_verification_finalization_deadline",
                     error_type="DependencyUnavailable")
@@ -231,8 +235,112 @@ def test_r11_manager_trace_preserves_operation_failure_and_identity(monkeypatch,
         )
     event = json.loads(capsys.readouterr().out)
     assert event["event"] == "r11_manager_operation_failed"
-    assert event["instrumentation"] == "r11_manager_trace_v1"
+    assert event["instrumentation"] == "r11_manager_trace_v2"
     assert event["manager_operation_id"] == 42
     assert event["manager_lane"] == "scheduler"
     assert event["exception_type"] == "RuntimeError"
     assert event["timestamp"]
+
+
+@pytest.mark.parametrize("index,change", [
+    (0, {"exception_type": "AssertionError"}),
+    (0, {"exception_type": "ValueError"}),
+    (0, {"manager_operation_id": 10}),
+    (1, {"operation_id": 18}),
+    (1, {"manager_operation_id": True}),
+    (1, {"exception_type": "ValueError"}),
+    (0, {"checkout_error": "ProgrammingError"}),
+    (0, {"checkout_error": None}),
+])
+def test_refuse_unbound_or_unrelated_failure(recovery, index, change):
+    runtime, _, events, starts = recovery
+    events[index].update(change)
+    with pytest.raises(AssertionError):
+        recover(runtime, {})
+    assert not starts
+
+
+def test_exact_checkout_commands_compile():
+    from tools.r11_process_recovery import _F08_ARM, _F08_RELEASE
+
+    for payload in (_F08_ARM, _F08_RELEASE):
+        compile(payload, "<r11-manager-checkout>", "exec")
+
+
+@pytest.mark.parametrize("change", [
+    {"disposition": None}, {"conflict": True}, {"empty_evidence": False},
+    {"manager_operation_id": 17}, {"ownership_lane": "outbox"},
+])
+def test_scheduler_requires_one_attested_unresolved_operation(recovery, change):
+    runtime, _, events, starts = recovery
+    events[2].update(change)
+    with pytest.raises(AssertionError):
+        recover(runtime, {})
+    assert not starts
+
+
+def test_trace_links_real_checkout_translation_and_independent_counters(monkeypatch, capsys):
+    import asyncio
+    import logging
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from gpu_marketplace.manager.resource_admission import (
+        ManagerResourceAdmission, ManagerResourceBudget, ManagerResourceLane as Lane,
+        ManagerResourceVector,
+    )
+    from tools.r11_manager_trace import BoundedExecutor, JsonFormatter, uow
+
+    trace = r11_manager_trace
+    monkeypatch.setattr(ManagerResourceAdmission, "submit_db", trace._traced_submit_db)
+    monkeypatch.setattr(BoundedExecutor, "_complete_on_loop", trace._traced_completion)
+    monkeypatch.setattr(JsonFormatter, "format", trace._trace_format)
+    monkeypatch.setattr(uow, "_check_out", trace._traced_checkout)
+    logger = logging.getLogger(BoundedExecutor.__module__)
+    handler = logging.StreamHandler()
+    handler.setFormatter(JsonFormatter())
+    logger.addHandler(handler)
+
+    def unavailable():
+        import psycopg
+        raise psycopg.OperationalError("controlled checkout failure")
+
+    engine = create_engine("postgresql+psycopg://", creator=unavailable)
+    db = uow.PostgresUnitOfWork(sessionmaker(engine), identity=uow.MANAGER_IDENTITY,
+                                lock_timeout_ms=100, statement_timeout_ms=100)
+
+    async def run():
+        executors = {lane: BoundedExecutor(max_workers=1, max_pending=0) for lane in Lane}
+        one = ManagerResourceVector(1, 1, 1)
+        owner = ManagerResourceAdmission(
+            ManagerResourceBudget(ManagerResourceVector(4, 4, 4), {lane: one for lane in Lane}),
+            lane_executors=executors,
+        )
+        try:
+            await owner.submit(Lane.OUTBOX, one,
+                               lambda: None, on_outcome=lambda _: None)
+            with pytest.raises(uow.DependencyUnavailable):
+                await owner.submit_db(Lane.SCHEDULER, one,
+                                      lambda sink: db.read(lambda _: None, report=sink),
+                                      on_outcome=lambda _: None)
+            snapshot = await owner.drain()
+            item, = snapshot.unresolved_db_ownership
+            assert snapshot.db_admissions_closed and item.disposition.value == "unresolved"
+            assert item.operation.operation_id == 2
+        finally:
+            for executor in executors.values():
+                await executor.shutdown()
+
+    try:
+        asyncio.run(run())
+    finally:
+        logger.removeHandler(handler)
+        engine.dispose()
+    captured = capsys.readouterr()
+    event = json.loads(captured.out)
+    worker = json.loads(captured.err.splitlines()[-1])
+    assert event["checkout_error"] == "OperationalError"
+    assert event["exception_type"] == worker["exception_type"] == "DependencyUnavailable"
+    assert worker["manager_operation_id"] == event["manager_operation_id"] == 2
+    assert worker["future_id"] == worker["operation_id"] == 1
