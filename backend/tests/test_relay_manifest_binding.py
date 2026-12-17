@@ -355,3 +355,19 @@ def test_each_approved_negative_category_refuses_without_a_send(n):
     except RelayTransactionValidationError:
         pass
     assert sent == []
+
+
+def test_provider_readback_requires_normalized_verified_identity():
+    from dataclasses import fields
+    from types import SimpleNamespace
+
+    from gpu_marketplace.repositories.provider_registrations import NotVerified, NotVerifiedReason
+
+    case = next(c for c in POSITIVE["cases"] if _action(c).kind == p.ActionKind.UPDATE_PROVIDER)
+    bundle = _bundle(case)
+    proof = bundle[-1]
+    for reason in NotVerifiedReason:
+        _assert_refuses(bundle, obligation=NotVerified(reason))
+    lookalike = SimpleNamespace(**{f.name: getattr(proof, f.name) for f in fields(proof)})
+    _assert_refuses(bundle, obligation=lookalike)
+    _assert_refuses(bundle, obligation=replace(proof, kind=proof.kind.value))

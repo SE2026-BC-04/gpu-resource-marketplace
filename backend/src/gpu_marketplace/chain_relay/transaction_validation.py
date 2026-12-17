@@ -336,7 +336,9 @@ def validate_signed_attempt(
             p.ActionKind.MINT_CLAIM, p.ActionKind.REGISTER_PROVIDER, p.ActionKind.UPDATE_PROVIDER,
             p.ActionKind.DEACTIVATE_PROVIDER, p.ActionKind.REACTIVATE_PROVIDER,
         }:
-            if obligation is None or (
+            if not isinstance(obligation, VerifiedActionObligation) or obligation.kind is not action.kind:
+                raise RelayTransactionValidationError("action.obligation_proof")
+            if (
                 obligation.action_ref, obligation.obligation_id, obligation.action_id, obligation.kind,
                 obligation.business_id, obligation.deployment, obligation.expected_digest
             ) != (
