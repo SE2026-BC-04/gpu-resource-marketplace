@@ -2,7 +2,8 @@
 
 The caller asks OUTSIDE its domain locks (DEC-P3-BDIS-COMPARE-CALL-05, option A). The rule is ``compare_fields``; the
 rows come from a :class:`ProtectedEvidenceSource`. NO approved source exists: no runtime login may read
-``simulation_references``, so this module is not yet a working provider.
+``simulation_references``, so the default source answers ``CAPABILITY_UNAVAILABLE`` and resolution stays deferred.
+Missing capabilities: ``docs/development/handoffs/phase3/TV3_C_COMPARE_SEAM.md``.
 
 What leaves this module is the subject, the verdict or refusal reason, the category of the reference for a MISMATCH, and
 the ``evidence_version`` of the evidence that was read. No receipt or reference value, and no error of the source, is
@@ -15,8 +16,9 @@ COMPARE-CALL-05.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import NoReturn, Protocol
 from uuid import UUID
 
 from gpu_marketplace.disputes.comparison import ReceiptFields, ReferenceFields, category, compare_fields
@@ -36,6 +38,9 @@ class EvidenceSnapshot:
     evidence_version: UUID = field(repr=False)  # not yet validated: may be anything
     receipt: ReceiptFields | None = field(repr=False)
     reference: ReferenceFields | None = field(repr=False)
+
+    def __reduce__(self) -> NoReturn:
+        raise TypeError("EvidenceSnapshot holds protected values and cannot be serialized")
 
 
 class ProtectedEvidenceSource(Protocol):
@@ -65,11 +70,21 @@ class PinnedRefusal(Refused):
     evidence_version: UUID | None
 
 
+class UnavailableSource:
+    """The default: there is no approved protected source."""
+
+    def read(self, subject: DisputeSubject) -> Refusal:
+        return Refusal.CAPABILITY_UNAVAILABLE
+
+    def current_version(self, subject: DisputeSubject) -> None:
+        return None
+
+
 class ProtectedVerdictProvider:
     """Stateless: every call reads, compares and confirms the version on its own."""
 
-    def __init__(self, source: ProtectedEvidenceSource) -> None:
-        self._source = source
+    def __init__(self, source: ProtectedEvidenceSource | None = None) -> None:
+        self._source = UnavailableSource() if source is None else source
 
     def verdict(self, subject: DisputeSubject) -> PinnedVerdict | PinnedRefusal:
         try:
@@ -101,3 +116,38 @@ class ProtectedVerdictProvider:
         if compared.comparison is Comparison.MISMATCH:
             expected = category(snapshot.reference.expected_outcome, snapshot.reference.expected_failure_reason)
         return PinnedVerdict(subject, compared.comparison, expected, version)
+
+
+@dataclass(frozen=True, slots=True)
+class AdaptedVerdict[V]:
+    """The resolver's value and, apart from it, the evidence version it was computed from."""
+
+    verdict: V | Refused
+    evidence_version: UUID | None
+
+
+class ResolverVerdictAdapter[V]:
+    """Shim to a resolver that accepts exactly its own verdict type or ``Refused`` (``ProtectedVerdictPort``, PR #291).
+
+    ``make_verdict`` is that verdict type, passed in by the composition: it is not on ``main``. ``verdict`` DROPS the
+    evidence version, so it does not satisfy COMPARE-CALL-05: a protected source must not be wired to a resolver
+    through it until the resolver takes ``pinned`` and rechecks the version under its locks.
+    """
+
+    def __init__(
+        self,
+        provider: ProtectedVerdictProvider,
+        make_verdict: Callable[[DisputeSubject, Comparison, ReputationCategory | None], V],
+    ) -> None:
+        self._provider = provider
+        self._make_verdict = make_verdict
+
+    def pinned(self, subject: DisputeSubject) -> AdaptedVerdict[V]:
+        result = self._provider.verdict(subject)
+        if isinstance(result, PinnedRefusal):
+            return AdaptedVerdict(Refused(result.subject, result.reason), result.evidence_version)
+        verdict = self._make_verdict(result.subject, result.comparison, result.expected_category)
+        return AdaptedVerdict(verdict, result.evidence_version)
+
+    def verdict(self, subject: DisputeSubject) -> V | Refused:
+        return self.pinned(subject).verdict

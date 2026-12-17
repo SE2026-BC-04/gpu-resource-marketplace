@@ -258,6 +258,7 @@ def test_the_module_cannot_open_a_transaction_or_log_and_holds_no_rule_of_its_ow
     imported |= {name.name for node in ast.walk(tree) if isinstance(node, ast.Import) for name in node.names}
     assert imported == {
         "__future__",
+        "collections.abc",
         "dataclasses",
         "typing",
         "uuid",
