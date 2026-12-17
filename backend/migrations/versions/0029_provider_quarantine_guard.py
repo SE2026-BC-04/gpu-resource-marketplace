@@ -21,7 +21,7 @@ rows, so it needs no data guard; the readiness probe reads the restored body bac
 ``read_no_event_close`` of the provider store applies the same condition.
 
 Revision ID: 0029_provider_quarantine_guard
-Revises: 0025_provider_registrations
+Revises: 0026_b_admit_admission
 """
 
 from collections.abc import Sequence
@@ -32,13 +32,15 @@ from alembic import context, op
 from gpu_marketplace.common import rollout_readiness
 
 revision: str = "0029_provider_quarantine_guard"
-# Provisional: the landing order is #292, #290, #291, #324, #293, so the real parent is the revision before this one when
-# it lands (expected ``0028``). It is fixed at landing, after the actual Alembic predecessor is verified.
-down_revision: str | None = "0025_provider_registrations"
+# Provisional: the landing order is #292 (landed, ``0026``), #290, #291, #324, #293, so the real parent is the revision
+# before this one when it lands (expected ``0028``). It is fixed at landing, after the actual Alembic predecessor is
+# verified. ``0026`` changes no guard, grant or table of ``0025``, so the 0025 body below is the one in place.
+down_revision: str | None = "0026_b_admit_admission"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-PARENT = "0025_provider_registrations"
+PARENT = "0026_b_admit_admission"
+PROVIDER = "0025_provider_registrations"
 LOCK_TIMEOUT = "10s"
 APPROVED_HEADS = (revision,)
 MANAGER_GROUP = "gpm_manager_rw"
@@ -76,18 +78,24 @@ def refuse(message: str) -> RuntimeError:
 
 
 def _predecessor_grants(script) -> tuple:  # noqa: ANN001
-    """The runtime grants of every revision up to and including 0025, as ``0025`` itself checks them."""
-    provider = script.get_revision(PARENT).module
+    """The runtime grants of every revision up to ``0026``, as ``0026`` itself checks them."""
+    provider = script.get_revision(PROVIDER).module
     admin = script.get_revision(provider.ADMIN).module
     grants = admin.RUNTIME_GRANTS
-    for earlier in (*provider.CHAIN_PARENTS, provider.INTENT, provider.LISTING, PARENT):
-        grants += script.get_revision(earlier).module.RUNTIME_GRANTS
+    for earlier in (*provider.CHAIN_PARENTS, provider.INTENT, provider.LISTING, PROVIDER, PARENT):
+        grants += tuple(getattr(script.get_revision(earlier).module, "RUNTIME_GRANTS", ()))
     return grants
 
 
-def _verify(bind: sa.engine.Connection, script, *, granted: bool) -> None:  # noqa: ANN001
-    provider = script.get_revision(PARENT).module
-    provider._admin_verify(bind, script, _predecessor_grants(script) + (RUNTIME_GRANTS if granted else ()))
+def _check_privileges(bind: sa.engine.Connection, script, *, granted: bool) -> None:  # noqa: ANN001
+    """The privilege matrix read back with ``0017``'s checker, with or without the grant of this revision."""
+    provider = script.get_revision(PROVIDER).module
+    parent = script.get_revision(script.get_revision(provider.ADMIN).module.PARENT).module
+    matrix = script.get_revision(parent.MATRIX).module
+    added = _predecessor_grants(script) + (RUNTIME_GRANTS if granted else ())
+    script.get_revision(parent.READER).module.check_privileges(
+        bind, matrix, parent.base_grants(script, matrix) + parent.RUNTIME_GRANTS + added
+    )
 
 
 def upgrade() -> None:
@@ -95,7 +103,7 @@ def upgrade() -> None:
         raise RuntimeError("This revision needs a live connection for its preflight; offline SQL is refused")
     bind = op.get_bind()
     script = op.get_context().script
-    provider = script.get_revision(PARENT).module
+    provider = script.get_revision(PROVIDER).module
     script.get_revision(provider.ADMIN).module.preflight(bind, script)
     versions = list(bind.execute(sa.text("SELECT version_num FROM public.alembic_version")).scalars())
     if versions != [PARENT]:
@@ -103,10 +111,10 @@ def upgrade() -> None:
     heads = script.get_heads()
     if len(heads) != 1 or heads[0] not in APPROVED_HEADS:
         raise refuse(f"the migration graph must have one approved head {APPROVED_HEADS!r}, found {sorted(heads)!r}")
-    provider._verify(bind, script, granted=True)  # the database is exactly the 0025 state, grants and guards included
-    problems = rollout_readiness.provider_registration_problems(bind)
+    script.get_revision(PARENT).module._verify(bind, script)  # the predecessor state, judged as 0026 judges it
+    problems = rollout_readiness.provider_registration_problems(bind) + rollout_readiness.admission_problems(bind)
     if problems:
-        raise refuse("the 0025 tables or guards differ from the reviewed definition: " + ", ".join(map(str, problems)))
+        raise refuse("the 0025 or 0026 objects differ from the reviewed definition: " + ", ".join(map(str, problems)))
 
     op.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
     for group, privilege, table, columns in RUNTIME_GRANTS:
@@ -114,10 +122,10 @@ def upgrade() -> None:
     op.execute(_function_sql(provider, new_body(provider.PROVIDER_BODY)))
     op.execute(f"REVOKE ALL ON FUNCTION public.{FUNCTION}() FROM PUBLIC")
 
-    _verify(bind, script, granted=True)
-    problems = rollout_readiness.provider_quarantine_problems(bind)
+    _check_privileges(bind, script, granted=True)
+    problems = rollout_readiness.provider_quarantine_problems(bind) + rollout_readiness.admission_problems(bind)
     if problems:
-        raise refuse("the guard differs from the reviewed definition: " + ", ".join(map(str, problems)))
+        raise refuse("the guard or the admission objects differ from the reviewed definition: " + ", ".join(map(str, problems)))
 
 
 def downgrade() -> None:
@@ -125,14 +133,14 @@ def downgrade() -> None:
         raise RuntimeError("This revision needs a live connection for its downgrade guard; offline SQL is refused")
     bind = op.get_bind()
     script = op.get_context().script
-    provider = script.get_revision(PARENT).module
+    provider = script.get_revision(PROVIDER).module
     script.get_revision(provider.ADMIN).module.preflight(bind, script)
     op.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
     op.execute(_function_sql(provider, provider.PROVIDER_BODY))
     op.execute(f"REVOKE ALL ON FUNCTION public.{FUNCTION}() FROM PUBLIC")
     for group, privilege, table, columns in RUNTIME_GRANTS:
         op.execute(f"REVOKE {privilege} ({', '.join(columns)}) ON public.{table} FROM {group}")
-    _verify(bind, script, granted=False)
-    problems = rollout_readiness.provider_registration_problems(bind)
+    _check_privileges(bind, script, granted=False)
+    problems = rollout_readiness.provider_registration_problems(bind) + rollout_readiness.admission_problems(bind)
     if problems:
         raise refuse("the 0025 guard was not restored exactly: " + ", ".join(map(str, problems)))

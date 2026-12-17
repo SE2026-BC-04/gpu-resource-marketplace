@@ -48,7 +48,7 @@ PHASE2_ROLLOUT_REVISION = "0015_job_purge"
 # Approved descendants of the Phase 2 pin. The pin and the Phase 2 matrix stay as they are: a descendant is accepted
 # only by its exact id, in an unbroken chain from the pin, and adds the ``RUNTIME_GRANTS`` of the chain so far (TV2 owner
 # decision for B-DIS-SCHEMA, 2026-12-09). Nothing here lets a later revision in without review.
-APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations", "0026_b_admit_admission")
+APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations", "0026_b_admit_admission", "0029_provider_quarantine_guard")
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
 HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
@@ -456,7 +456,8 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     admitted = _has_admission(deployed)
     guards = GUARDS + LISTING_VERSION_GUARDS + QUOTE_GUARDS if versioned else GUARDS
     guards = guards + PROVIDER_GUARDS if provider else guards
-    _guard_checks(connection, found, guards + ADMISSION_GUARDS if admitted else guards)
+    pins = PROVIDER_QUARANTINE_FINGERPRINTS if _has_provider_quarantine(deployed) else None
+    _guard_checks(connection, found, guards + ADMISSION_GUARDS if admitted else guards, pins)
     _unique_key_checks(connection, found)
     _hold_checks(connection, found)
     _provisioning_checks(connection, graph.provisioning, graph.provision_grants, found)
@@ -472,6 +473,11 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
         _provider_registration_shape(connection, found)
     if admitted:  # the capability of 0026; its trigger guards were judged with the others above
         _admission_shape(connection, found)
+
+
+def _has_provider_quarantine(deployed: str | None) -> bool:
+    order = APPROVED_DESCENDANT_REVISIONS
+    return deployed in order and order.index(deployed) >= order.index(PROVIDER_QUARANTINE_REVISION)
 
 
 def _has_provider_registrations(deployed: str | None) -> bool:

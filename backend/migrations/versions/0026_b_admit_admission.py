@@ -54,7 +54,7 @@ CHAIN_PARENTS = (
 ADMIN = "0017_admin_aggregate_grants"
 
 LOCK_TIMEOUT = "10s"
-APPROVED_HEADS = (revision,)
+APPROVED_HEADS = (revision, "0029_provider_quarantine_guard")
 OWNER = capability.OWNER
 # This revision grants the runtime groups table privileges of none: ``EXECUTE`` on two functions only.
 RUNTIME_GRANTS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = ()

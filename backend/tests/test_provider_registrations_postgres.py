@@ -510,7 +510,8 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
 ) -> None:
     owner = scene.owner
     script = ScriptDirectory.from_config(alembic_config)
-    assert script.get_heads() == ["0026_b_admit_admission"]  # a later revision, approved by name
+    assert script.get_heads() == [HEAD]
+    assert script.get_revision(HEAD).down_revision == "0026_b_admit_admission"
     assert script.get_revision("0026_b_admit_admission").down_revision == REVISION
     assert script.get_revision(REVISION).down_revision == PARENT_REVISION
     with owner.connect() as connection:
@@ -524,8 +525,8 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
         command.downgrade(alembic_config, PARENT_REVISION)
     with owner.connect() as connection:
         assert connection.execute(text("SELECT count(*) FROM provider_registrations")).scalar_one() == 1
-        # the refused downgrade rolls back as a whole, so the database stays at the head (a later revision sits on 0025)
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0026_b_admit_admission"
+        # the refused downgrade rolls back as a whole, so the database stays at the head (later revisions sit on 0025)
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
 
     with owner.begin() as connection:
         connection.execute(text("DELETE FROM provider_registrations"))
