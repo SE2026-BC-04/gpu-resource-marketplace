@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
+import pytest
 from fastapi.testclient import TestClient
 from gpu_marketplace.api.app import create_app
 from gpu_marketplace.common.config import Settings
@@ -15,15 +16,12 @@ from test_schema_constraints import add_user
 pytest_plugins = ("test_signed_result_read_postgres",)
 
 
-def test_production_app_composes_owned_job_and_signed_result_reads(
-    world,
-    native,
-    signed_result_read_capability: None,
-) -> None:
+@pytest.fixture
+def finalized_client_job(world):
+    """Finish Manager work before the native API fixture changes login passwords."""
     job, candidate = world.seed()
     receipt = candidate.receipt()
     assert type(finalize(world, job, receipt)).__name__ == "Finalized"
-
     with world.owner.connect() as connection:
         client_id = UUID(
             str(
@@ -35,9 +33,23 @@ def test_production_app_composes_owned_job_and_signed_result_reads(
         )
     with world.owner.begin() as connection:
         foreign_client_id = UUID(str(add_user(connection, "CLIENT")))
+    return world, job, client_id, foreign_client_id
+
+
+@pytest.fixture
+def api_sessions_after_finalization(finalized_client_job, native):
+    """Avoid overlapping the Manager and API fixtures' temporary role passwords."""
+    return native("gpm_api_app")
+
+
+def test_production_app_composes_owned_job_and_signed_result_reads(
+    finalized_client_job,
+    api_sessions_after_finalization,
+    signed_result_read_capability: None,
+) -> None:
+    _world, job, client_id, foreign_client_id = finalized_client_job
 
     jwt_secret = "native-jobs-result-app-jwt-secret-32-bytes"
-    api_sessions = native("gpm_api_app")
     app = create_app(
         Settings(
             _env_file=None,
@@ -46,7 +58,7 @@ def test_production_app_composes_owned_job_and_signed_result_reads(
             jobs_cursor_secret="native-jobs-result-jobs-cursor-secret-32-bytes",
         ),
         database_probe=lambda: True,
-        account_sessions=api_sessions,
+        account_sessions=api_sessions_after_finalization,
     )
     codec = AccessTokenCodec(jwt_secret.encode("utf-8"))
 
@@ -84,4 +96,4 @@ def test_production_app_composes_owned_job_and_signed_result_reads(
     assert set(foreign_job.json()["error"]) == {"code", "message", "request_id"}
     assert set(foreign_result.json()["error"]) == {"code", "message", "request_id"}
     assert not {"payload", "signature", "accepted_at"} & foreign_result.json().keys()
-    assert api_sessions.kw["bind"].pool.checkedout() == 0
+    assert api_sessions_after_finalization.kw["bind"].pool.checkedout() == 0
