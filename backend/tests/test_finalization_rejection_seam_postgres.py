@@ -494,10 +494,11 @@ _WRITE_PRIVILEGES = text(
 
 
 _DEFINER_WRITE_PRIVILEGES = text(
-    "SELECT p.privilege FROM (VALUES ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE')) AS p(privilege) "
-    "WHERE has_table_privilege('gpm_recovery_owner', 'public.worker_public_keys', p.privilege) "
+    "SELECT o.name, p.privilege FROM (VALUES ('gpm_recovery_owner'), ('gpm_admission_owner')) AS o(name), "
+    "(VALUES ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE')) AS p(privilege) "
+    "WHERE has_table_privilege(o.name, 'public.worker_public_keys', p.privilege) "
     "OR (p.privilege IN ('INSERT', 'UPDATE') AND "
-    "has_any_column_privilege('gpm_recovery_owner', 'public.worker_public_keys', p.privilege))"
+    "has_any_column_privilege(o.name, 'public.worker_public_keys', p.privilege))"
 )
 
 
@@ -505,12 +506,15 @@ def test_premise_no_runtime_role_can_write_the_key_registry(world: World) -> Non
     with world.owner.connect() as connection:
         assert connection.execute(_WRITE_PRIVILEGES).all() == []
         # No definer function can write the registry on a role's behalf. The only definers are the two recovery
-        # functions of 0014, and the role they run as holds no write privilege on it. A third one fails here.
+        # functions of 0014 and the two admission functions of 0025, and the roles they run as hold no write
+        # privilege on it. Another one fails here.
         definers = text(
             "SELECT proname, pg_get_userbyid(proowner) FROM pg_proc "
             "WHERE pronamespace = 'public'::regnamespace AND prosecdef ORDER BY proname"
         )
         assert [tuple(row) for row in connection.execute(definers)] == [
+            ("fn_abort_intent", "gpm_admission_owner"),
+            ("fn_admit_intent", "gpm_admission_owner"),
             ("settlement_apply", "gpm_recovery_owner"),
             ("settlement_approve", "gpm_recovery_owner"),
         ]

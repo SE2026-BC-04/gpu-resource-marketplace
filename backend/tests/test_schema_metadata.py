@@ -433,7 +433,7 @@ INTENT_CHECKS = {
     "ck_storage_attachment_pins_content",
 }
 INTENT_UNIQUES = {"uq_escrow_intents_client_request_key", "uq_escrow_intents_job"}
-INTENT_INDEXES = {"uq_escrow_intents_escrow", "ix_storage_attachment_pins_object"}
+INTENT_INDEXES = {"uq_escrow_intents_escrow", "ix_storage_attachment_pins_object", "ix_escrow_intents_settle_discovery"}
 
 PROVIDER_TABLES = {"provider_registrations", "indexer_stream_verifications"}
 _PROVIDER_STREAM = ("chain_id", "contract", "deployment_id")

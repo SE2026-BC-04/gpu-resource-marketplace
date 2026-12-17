@@ -40,6 +40,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
   const [busy, setBusy] = useState(false);
   const mutationLock = useRef<symbol | null>(null);
   const mutationController = useRef<AbortController | null>(null);
+  const selectionVersion = useRef(0);
   const cursor = cursors[cursors.length - 1];
   const visibleItems = items.filter(item =>
     item.gpu_model.toLocaleLowerCase().includes(modelFilter.trim().toLocaleLowerCase())
@@ -93,17 +94,23 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
 
   function resetPage() { setCursors([undefined]); setRefresh(value => value + 1); }
 
+  function changeSelection(id: string | null) {
+    selectionVersion.current += 1;
+    setSelectedId(id);
+  }
+
   async function mutate(action: (signal: AbortSignal) => Promise<Listing>): Promise<void> {
     const release = acquireMutation();
     if (!release) return;
     const controller = new AbortController();
     mutationController.current = controller;
+    const selectionVersionAtStart = selectionVersion.current;
     setError(null);
     try {
       const result = await action(controller.signal);
       if (!controller.signal.aborted) {
         setEditor(null);
-        setSelectedId(result.id);
+        if (selectionVersion.current === selectionVersionAtStart) setSelectedId(result.id);
         if (editor?.kind === "create") { setScope("mine"); setStatus(""); }
         resetPage();
       }
@@ -150,16 +157,16 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         <StatusPill tone="pending" dot>Integration pending</StatusPill>
       </Surface>}
       <Surface className="listings-toolbar" aria-label="Listing filters">
-        <label>Scope<select value={scope} disabled={busy} onChange={event => { setScope(event.target.value as ListingScope); setStatus(""); setSelectedId(null); setEditor(null); setFundedId(null); setCursors([undefined]); }}>
+        <label>Scope<select value={scope} disabled={busy} onChange={event => { setScope(event.target.value as ListingScope); setStatus(""); changeSelection(null); setEditor(null); setFundedId(null); setCursors([undefined]); }}>
           <option value="marketplace">Marketplace</option>
           {session.role === "WORKER" && <option value="mine">My Listings</option>}
           {session.role === "ADMIN" && <option value="all">All Listings</option>}
         </select></label>
-        {scope !== "marketplace" && <label>Status<select value={status} disabled={busy} onChange={event => { setStatus(event.target.value as ListingStatus | ""); setFundedId(null); setCursors([undefined]); }}>
+        {scope !== "marketplace" && <label>Status<select value={status} disabled={busy} onChange={event => { setStatus(event.target.value as ListingStatus | ""); changeSelection(null); setFundedId(null); setCursors([undefined]); }}>
           <option value="">All statuses</option><option value="ACTIVE">ACTIVE</option><option value="PAUSED">PAUSED</option>
         </select></label>}
-        <label>GPU model on this page<input type="search" value={modelFilter} onChange={event => setModelFilter(event.target.value)} placeholder="Search loaded page" /></label>
-        <label>Provider on this page<input type="search" value={providerFilter} onChange={event => setProviderFilter(event.target.value)} placeholder="Search loaded page" /></label>
+        <label>GPU model on this page<input type="search" value={modelFilter} onChange={event => { setModelFilter(event.target.value); changeSelection(null); }} placeholder="Search loaded page" /></label>
+        <label>Provider on this page<input type="search" value={providerFilter} onChange={event => { setProviderFilter(event.target.value); changeSelection(null); }} placeholder="Search loaded page" /></label>
         <button type="button" disabled={loading || busy} onClick={resetPage}>Refresh</button>
       </Surface>
       {editor && <ListingForm key={editor.kind === "edit" ? editor.listing.id : "new"} listing={editor.kind === "edit" ? editor.listing : undefined} busy={busy} onSubmit={save} onCancel={() => setEditor(null)} />}
@@ -175,17 +182,17 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
           <div className="listings-capacity" role="img" aria-label={`${item.available_gpu_count} of ${item.total_gpu_count} GPUs available`}><span style={{ width: `${Math.min(100, item.available_gpu_count / item.total_gpu_count * 100)}%` }} /></div>
           <dl><dt>VRAM</dt><dd>{item.vram_gb} GB</dd><dt>Available GPUs</dt><dd>{item.available_gpu_count} / {item.total_gpu_count}</dd><dt>Provider success rate</dt><dd>{item.worker.reputation.success_rate ?? "No rated jobs"}</dd><dt>Mock price/hour</dt><dd>{item.mock_price_per_hour ?? "Not set"}</dd></dl>
           <p className="listings-muted">{item.status === "PAUSED" ? "Paused for new jobs." : item.available_gpu_count === 0 ? "No unallocated GPUs in this snapshot." : "Unallocated GPUs shown are a snapshot, not a reservation."}</p>
-          <button type="button" onClick={() => setSelectedId(item.id)}>View details</button>
+          <button type="button" onClick={() => changeSelection(item.id)}>View details</button>
           {actions(item)}
         </article>)}
       </section>
       <nav className="listings-actions" aria-label="Pagination">
-        <button type="button" disabled={cursors.length === 1 || loading || busy} onClick={() => setCursors(values => values.slice(0, -1))}>Previous page</button>
+        <button type="button" disabled={cursors.length === 1 || loading || busy} onClick={() => { changeSelection(null); setCursors(values => values.slice(0, -1)); }}>Previous page</button>
         <span>Page {cursors.length}</span>
-        <button type="button" disabled={!nextCursor || loading || busy} onClick={() => { if (nextCursor) setCursors(values => [...values, nextCursor]); }}>Next page</button>
+        <button type="button" disabled={!nextCursor || loading || busy} onClick={() => { if (nextCursor) { changeSelection(null); setCursors(values => [...values, nextCursor]); } }}>Next page</button>
       </nav>
       {selectedId && <section className="listings-panel" aria-labelledby="listing-detail-title">
-        <div className="listings-card-heading"><h2 id="listing-detail-title">Listing details</h2><button type="button" onClick={() => setSelectedId(null)}>Close details</button></div>
+        <div className="listings-card-heading"><h2 id="listing-detail-title">Listing details</h2><button type="button" onClick={() => changeSelection(null)}>Close details</button></div>
         {detailError && <p role="alert" className="listings-error">{detailError}</p>}
         {!detail && !detailError && <p role="status">Loading details…</p>}
         {detail && <>
